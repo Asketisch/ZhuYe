@@ -143,8 +143,10 @@ def fake_llm(sandbox: Sandbox) -> Iterator[Callable[..., tuple[ScriptedGateway, 
         credentials: list[dict[str, str]] | None = None,
         pin: str | None = None,
         extra_config: str = "",
+        **gateway_kwargs: Any,
     ) -> tuple[ScriptedGateway, str]:
-        gateway = ScriptedGateway(dialect=dialect, script=script)
+        """gateway_kwargs 透传给 ScriptedGateway(如网关级 usage 覆盖)。"""
+        gateway = ScriptedGateway(dialect=dialect, script=script, **gateway_kwargs)
         created.append(gateway)
         model = f"{group_id}-1"
         config = f'\n[[model_group]]\nid = "{group_id}"\nendpoint = "{dialect}"\n'

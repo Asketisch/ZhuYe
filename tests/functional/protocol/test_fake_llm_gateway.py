@@ -9,6 +9,9 @@ test_stream_failure 的手写帧里;本文件统一走共享 gateway.py 的语�
 from __future__ import annotations
 
 import json
+from typing import Any
+
+import pytest
 
 from wire import Sandbox, ServeSession, first_event, msg_types  # noqa: F401
 
@@ -241,3 +244,118 @@ def test_网关anthropic方言_文本与工具往返(sandbox, serve_session, fak
     assert gateway.request_meta[0]["authorization"] == "Bearer test", gateway.request_meta
     assert gateway.request_meta[0]["x_api_key"] is None, gateway.request_meta
     assert gateway.request_meta[0]["path"] == "/v1/messages", gateway.request_meta
+
+
+# ── usage 可配置(进程内 mock 恒为 0 的缓存分段,网关可按需上报)──────────
+
+
+def _token_counts(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """回合内全部 token_count 事件(turn_total 汇总行除外)。"""
+    return [e["msg"] for e in events if e["msg"].get("type") == "token_count"
+            and not e["msg"].get("turn_total")]
+
+
+@pytest.mark.parametrize("dialect,path_field", [
+    ("openai", "prompt_tokens_details.cached_tokens"),
+    ("anthropic", "cache_read_input_tokens"),
+])
+def test_网关usage可配置_缓存分段上报到token_count(dialect, path_field,
+                                                   sandbox, serve_session, fake_llm) -> None:
+    """条目级 / 网关级 usage 覆盖 → token_count 的 cached / cache_write 字段。
+
+    openai 缓存命中走 `usage.prompt_tokens_details.cached_tokens`;anthropic
+    走 `message_start.usage.cache_read_input_tokens` / `cache_creation_input_tokens`
+    (引擎 fold_cache_segments 折进 input_tokens)。这是 live 层 cache_hit /
+    cache_write 两个「需真模型」场景能离线跑通的基础。
+
+    Chat Completions 线缆没有 `cache_creation_input_tokens`(引擎固定
+    cache_write = 0),所以写入分段只在 anthropic 方言可断言。
+    """
+    gateway, model = fake_llm(
+        dialect,
+        script=[
+            {"type": "text", "text": "第一轮"},
+            {"type": "text", "text": "第二轮", "usage": {"cached": 0}},
+            {"type": "text", "text": "第三轮", "usage": {"cached": 9, "cache_write": 4}},
+        ],
+    )
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "一"}]})
+        second = session.submit({"type": "user_input", "items": [{"type": "text", "text": "二"}]})
+        third = session.submit({"type": "user_input", "items": [{"type": "text", "text": "三"}]})
+    for stream in (events, second, third):
+        assert first_event(stream, "turn_complete")["msg"]["status"] == "success", msg_types(stream)
+    first_counts = _token_counts(events)
+    second_counts = _token_counts(second)
+    third_counts = _token_counts(third)
+    # 默认:cached / cache_write 为 0,input 取网关默认值。
+    assert first_counts[-1]["cached_tokens"] == 0 and first_counts[-1]["cache_write_tokens"] == 0
+    assert first_counts[-1]["input_tokens"] == 12, first_counts[-1]
+    # 条目级覆盖 cached = 0:仍无命中。
+    assert second_counts[-1]["cached_tokens"] == 0, second_counts[-1]
+    # 条目级覆盖 cached = 9:按各自 wire 落点上报。
+    assert third_counts[-1]["cached_tokens"] == 9, third_counts[-1]
+    # cache_write:anthropic 有写入分段字段;openai 线缆没有(恒 0)。
+    assert third_counts[-1]["cache_write_tokens"] == (4 if dialect == "anthropic" else 0), \
+        third_counts[-1]
+    # anthropic 线缆的 input 不含缓存分段,上报前折入 → 12 + 9 + 4;
+    # openai 的 prompt_tokens 本身含 cached,不再叠加。
+    expected_input = 25 if dialect == "anthropic" else 12
+    assert third_counts[-1]["input_tokens"] == expected_input, third_counts[-1]
+    # wire 上确实落在了对应字段路径(不只是事件层巧合)。
+    assert len(gateway.requests) == 3, len(gateway.requests)
+
+
+def test_网关级usage默认_未覆盖条目一律生效(sandbox, serve_session, fake_llm) -> None:
+    """网关级 usage 对未带条目级覆盖的回复一律生效。"""
+    _, model = fake_llm("openai", script=[
+        {"type": "text", "text": "a"}, {"type": "text", "text": "b"},
+    ], usage={"input": 100, "output": 7, "cached": 30})
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        first = session.submit({"type": "user_input", "items": [{"type": "text", "text": "一"}]})
+        second = session.submit({"type": "user_input", "items": [{"type": "text", "text": "二"}]})
+    for stream in (first, second):
+        last = _token_counts(stream)[-1]
+        assert (last["input_tokens"], last["output_tokens"], last["cached_tokens"]) == (100, 7, 30), last
+        total = first_event(stream, "turn_complete")["msg"]["usage"]
+        assert total["cached_tokens"] == 30 and total["input_tokens"] == 100, total
+
+
+def test_repeat兜底_不定次调用不吃后续脚本(sandbox, serve_session, fake_llm) -> None:
+    """`repeat` 期间的调用一律回兜底回复,直到 `end_repeat` 恢复按序消耗。
+
+    场景:保温重放 / 子代理内部调用等次数不可预知的模型调用。用子代理
+    制造「主流程脚本行之间夹着不定次调用」—— 子代理内部的模型调用全部
+    落在 repeat 段,不会偷吃主流程后续脚本行。
+    """
+    gateway, model = fake_llm("openai", script=[
+        {"type": "tool_call", "name": "call_explorer", "args": {"prompt": "调研"}},
+        {"type": "repeat", "reply": {"type": "text", "text": "子代理兜底回复"}},
+        {"type": "end_repeat"},
+        {"type": "text", "text": "主流程精确回复"},
+    ])
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "派子代理"}]},
+                                timeout=60)
+    end = [e["msg"] for e in events if e["msg"].get("type") == "tool_call_end"
+           and e["msg"].get("child_id") is None][-1]
+    assert end["is_error"] is False, end
+    assert first_event(events, "turn_complete")["msg"]["status"] == "success", msg_types(events)
+    # 主流程收尾文本来自 end_repeat 之后的精确脚本行(未被子代理调用偷吃)。
+    text = "".join(e["msg"]["delta"] for e in events
+                   if e["msg"]["type"] == "agent_message_delta" and e.get("msg", {}).get("child_id") is None)
+    assert text == "主流程精确回复", (text, msg_types(events))
+    # 子代理确实跑过(至少一次兜底调用)。
+    assert len(gateway.requests) >= 3, len(gateway.requests)
+
+
+def test_repeat条目校验(sandbox) -> None:
+    """repeat 必须带合法 reply;reply 类型不得嵌套 repeat / end_repeat。"""
+    import pytest
+
+    from gateway import ScriptedGateway
+
+    with pytest.raises(ValueError, match="repeat 条目必须带合法 reply"):
+        ScriptedGateway(script=[{"type": "repeat"}])
+    with pytest.raises(ValueError, match="repeat 条目必须带合法 reply"):
+        ScriptedGateway(script=[{"type": "repeat", "reply": {"type": "end_repeat"}}])

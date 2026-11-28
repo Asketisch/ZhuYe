@@ -48,9 +48,17 @@ DEFAULT_GATEWAY_REPLY = "fake gateway 默认回复(脚本未配置或已耗尽)"
 _USAGE_INPUT = 12
 _USAGE_OUTPUT = 8
 
+# usage 四字段的 wire 落点(双方言);`cached` / `cache_write` 默认 0 ——
+# 需要「缓存命中 / 缓存写入」的场景(prompt cache 读写)经条目级 `usage`
+# 或网关级 `usage` 覆盖,是进程内 mock 做不到的能力(mock 恒为 0)。
+
 # 语义级条目(与 mock.rs MockReply 词汇表对齐)。
 _SEMANTIC_TYPES = {
     "text", "agent_message", "tool_call", "tool_batch", "tool_call_delta", "request_echo",
+    # 不定次调用的兜底:保温重放 / 子代理内部调用等「次数不可预知」的模型
+    # 调用,按给定回复无限次应答(不消耗后续条目),直到显式的 `end_repeat`。
+    "repeat",
+    "end_repeat",
 }
 # wire 级逃生舱条目(语义级表达不了的 HTTP / 帧级场景)。
 _RAW_TYPES = {"status", "raw", "in_stream_error"}
@@ -78,14 +86,28 @@ class ScriptedGateway:
         dialect: str = "openai",
         script: list[dict[str, Any]] | None = None,
         port: int = 0,
+        usage: dict[str, int] | None = None,
+        router: Callable[[dict[str, Any], int], list[dict[str, Any]] | None] | None = None,
     ) -> None:
         if dialect not in ("openai", "anthropic"):
             raise ValueError(f"不支持的方言:{dialect!r}(仅 openai / anthropic)")
         self.dialect = dialect
+        # 请求路由钩子:`(请求体, 第几次调用) -> 脚本列表 | None`。
+        # **仅当脚本队列已空时**调用:返回列表则整段入队(按请求内容
+        # 动态编排,如 live 层按用户输入选一段多步脚本);返回 None 走
+        # 兜底回复。队列非空时不介入 —— 多步脚本(tool_call → text)
+        # 的后续步骤不会被路由结果清掉。
+        self.router = router
         self.requests: list[dict[str, Any]] = []
         self.request_meta: list[dict[str, str]] = []
         self._queue: list[dict[str, Any]] = [self._normalize(entry) for entry in (script or [])]
         self._lock = threading.Lock()
+        # 网关级 usage 默认(input / output / cached / cache_write),条目级
+        # `usage` 字段按字段覆盖。
+        self.usage = {"input": _USAGE_INPUT, "output": _USAGE_OUTPUT,
+                      "cached": 0, "cache_write": 0, **(usage or {})}
+        # `repeat` 条目的当前兜底回复(None = 无兜底,按序消耗)。
+        self._repeating: dict[str, Any] | None = None
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -134,8 +156,12 @@ class ScriptedGateway:
                 # anthropic 官方 API 用 x-api-key(自定义 base_url 才走 Bearer)。
                 "x_api_key": handler.headers.get("x-api-key"),
             })
-            entry = self._queue.pop(0) if self._queue else None
             req_no = len(self.requests)
+            if self.router is not None and self._repeating is None and not self._queue:
+                routed = self.router(parsed, req_no)
+                if routed is not None:
+                    self._queue = [self._normalize(e) for e in routed]
+            entry = self._next_entry()
         if entry is None:
             entry = {"type": "text", "text": DEFAULT_GATEWAY_REPLY}
         status, content_type, payload, extra_headers = self._render(entry, parsed, req_no)
@@ -146,6 +172,26 @@ class ScriptedGateway:
         handler.send_header("Content-Length", str(len(payload)))
         handler.end_headers()
         handler.wfile.write(payload)
+
+    def _next_entry(self) -> dict[str, Any] | None:
+        """取下一条脚本(调用方持锁)。
+
+        `repeat` 条目进入兜底态:之后的每次调用都回它(保温重放 / 子代理
+        内部调用等次数不可预知的调用不会偷吃后续脚本行),直到遇到
+        `end_repeat` 才恢复按序消耗 —— 与 mock.rs 的 warm_replay 旁路
+        同目的,但适用于任意不定次调用。
+        """
+        if self._repeating is not None and self._queue and self._queue[0].get("type") == "end_repeat":
+            self._queue.pop(0)
+            self._repeating = None
+        if self._repeating is not None:
+            return self._repeating
+        if not self._queue:
+            return None
+        entry = self._queue.pop(0)
+        if entry.get("type") == "repeat":
+            self._repeating = entry
+        return entry
 
     def _handle_get(self, handler: BaseHTTPRequestHandler) -> None:
         # 模型清单探测(list_models)一律回空清单:假网关不做动态模型目录,
@@ -159,8 +205,7 @@ class ScriptedGateway:
 
     # ── 脚本校验 ────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _normalize(entry: Any) -> dict[str, Any]:
+    def _normalize(self, entry: Any) -> dict[str, Any]:
         """条目归一:JSON 字符串 → dict(与 mock 脚本 JSONL 行互通),并校验类型。"""
         if isinstance(entry, str):
             entry = json.loads(entry)
@@ -169,6 +214,17 @@ class ScriptedGateway:
             raise ValueError(
                 f"脚本条目不合法:{entry!r}(type 必须是 {'/'.join(sorted(known))})"
             )
+        if entry["type"] == "repeat":
+            reply = entry.get("reply")
+            if not isinstance(reply, dict) or reply.get("type") not in (
+                    _SEMANTIC_TYPES - {"repeat", "end_repeat"} | _RAW_TYPES):
+                raise ValueError(
+                    f"repeat 条目必须带合法 reply(语义级或逃生舱类型):{entry!r}"
+                )
+            # reply 继承 repeat 条目的 usage 覆盖,便于「兜底回复也上报缓存命中」。
+            merged = dict(reply)
+            merged.setdefault("usage", entry.get("usage"))
+            entry = {**entry, "_reply": self._normalize(merged)}
         return entry
 
     # ── 渲染 ────────────────────────────────────────────────────────────
@@ -177,6 +233,8 @@ class ScriptedGateway:
         self, entry: dict[str, Any], request: dict[str, Any], req_no: int,
     ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         """按条目类型产出 (HTTP 状态码, Content-Type, 响应体, 附加头)。"""
+        if entry.get("type") == "repeat":
+            entry = entry["_reply"]
         etype = entry["type"]
         if etype == "status":
             code = int(entry.get("code", 500))
@@ -194,6 +252,15 @@ class ScriptedGateway:
             return 200, "text/event-stream", self._in_stream_error_sse(entry), []
         renderer = self._openai_sse if self.dialect == "openai" else self._anthropic_sse
         return 200, "text/event-stream", renderer(entry, request, req_no), []
+
+    def _usage_for(self, entry: dict[str, Any]) -> dict[str, int]:
+        """条目生效的 usage:网关级默认 ← 条目级 `usage` 字段覆盖。"""
+        override = entry.get("usage") or {}
+        merged = dict(self.usage)
+        for key in merged:
+            if key in override:
+                merged[key] = int(override[key])
+        return merged
 
     def _default_error_body(self, code: int, entry: dict[str, Any]) -> dict[str, Any]:
         """`status` 条目未给 body 时的按方言默认错误体。"""
@@ -232,11 +299,15 @@ class ScriptedGateway:
         return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
 
     @staticmethod
-    def _openai_usage_chunk(model: str) -> str:
+    def _openai_usage_chunk(model: str, usage: dict[str, int]) -> str:
         # 真 OpenAI 在 stream_options.include_usage 下以 choices:[] 的
         # 独立 chunk 送 usage —— 原样复刻,锻炼引擎的 usage 提取路径。
-        chunk = {"id": "chatcmpl-fake", "model": model, "choices": [],
-                 "usage": {"prompt_tokens": _USAGE_INPUT, "completion_tokens": _USAGE_OUTPUT}}
+        # 缓存命中走 `prompt_tokens_details.cached_tokens`(服务端前缀缓存)。
+        payload: dict[str, Any] = {"prompt_tokens": usage["input"],
+                                   "completion_tokens": usage["output"]}
+        if usage.get("cached"):
+            payload["prompt_tokens_details"] = {"cached_tokens": usage["cached"]}
+        chunk = {"id": "chatcmpl-fake", "model": model, "choices": [], "usage": payload}
         return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
 
     def _openai_sse(
@@ -266,7 +337,7 @@ class ScriptedGateway:
         else:  # _normalize 已挡住未知类型;此处仅为类型收敛
             raise ValueError(f"openai 方言未实现条目类型:{etype}")
         frames.append(self._openai_chunk(model, {}, finish_reason=finish))
-        frames.append(self._openai_usage_chunk(model))
+        frames.append(self._openai_usage_chunk(model, self._usage_for(entry)))
         frames.append("data: [DONE]\n\n")
         return "".join(frames).encode()
 
@@ -315,7 +386,7 @@ class ScriptedGateway:
             parts = self._split_deltas(text) if etype == "text" else [text]
             frames.append(self._anthropic_frame("message_start", {"type": "message_start", "message": {
                 "id": f"msg-fake-{req_no}", "model": "claude-fake",
-                "usage": {"input_tokens": _USAGE_INPUT}}}))
+                "usage": self._anthropic_start_usage(entry)}}))
             frames.append(self._anthropic_frame("content_block_start", {
                 "type": "content_block_start", "index": 0,
                 "content_block": {"type": "text", "text": ""}}))
@@ -327,7 +398,7 @@ class ScriptedGateway:
                 "type": "content_block_stop", "index": 0}))
             frames.append(self._anthropic_frame("message_delta", {
                 "type": "message_delta", "delta": {"stop_reason": "end_turn"},
-                "usage": {"output_tokens": _USAGE_OUTPUT}}))
+                "usage": {"output_tokens": self._usage_for(entry)["output"]}}))
             frames.append(self._anthropic_frame("message_stop", {"type": "message_stop"}))
         elif etype in ("tool_call", "tool_batch", "tool_call_delta"):
             # 工具块序列:tool_call / tool_call_delta 各一块,tool_batch 多块;
@@ -341,7 +412,7 @@ class ScriptedGateway:
                 blocks = [(entry["name"], list(entry.get("chunks", [])))]
             frames.append(self._anthropic_frame("message_start", {"type": "message_start", "message": {
                 "id": f"msg-fake-{req_no}", "model": "claude-fake",
-                "usage": {"input_tokens": _USAGE_INPUT}}}))
+                "usage": self._anthropic_start_usage(entry)}}))
             for index, (name, pieces) in enumerate(blocks):
                 call_id = f"toolu-{req_no}" if len(blocks) == 1 else f"toolu-{req_no}-{index}"
                 frames.append(self._anthropic_frame("content_block_start", {
@@ -355,11 +426,22 @@ class ScriptedGateway:
                     "type": "content_block_stop", "index": index}))
             frames.append(self._anthropic_frame("message_delta", {
                 "type": "message_delta", "delta": {"stop_reason": "tool_use"},
-                "usage": {"output_tokens": _USAGE_OUTPUT}}))
+                "usage": {"output_tokens": self._usage_for(entry)["output"]}}))
             frames.append(self._anthropic_frame("message_stop", {"type": "message_stop"}))
         else:  # _normalize 已挡住未知类型;此处仅为类型收敛
             raise ValueError(f"anthropic 方言未实现条目类型:{etype}")
         return "".join(frames).encode()
+
+    def _anthropic_start_usage(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """anthropic `message_start.message.usage`:缓存读 / 写分段是独立字段
+        (引擎的 fold_cache_segments 把它们折进 input_tokens 上报)。"""
+        usage = self._usage_for(entry)
+        payload: dict[str, Any] = {"input_tokens": usage["input"]}
+        if usage.get("cached"):
+            payload["cache_read_input_tokens"] = usage["cached"]
+        if usage.get("cache_write"):
+            payload["cache_creation_input_tokens"] = usage["cache_write"]
+        return payload
 
     # ── 公共助手 ────────────────────────────────────────────────────────
 
