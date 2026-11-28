@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 439 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 507 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -73,6 +73,14 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | Anthropic 流内错误和提前断流 | 本地网关模拟过载、限流及终态前断流,断言凭证切换和后续对话 | — | — | ✅ | — |
 | 真实 HTTP 限流后凭证切换及下一轮 | 场景测试(本地网关返回 429、备用凭证及后续上下文) | — | — | 路由策略与 provider 单测 | 可选实模型演练 |
 | OpenAI Chat Completions 全引擎语义网关 | 共享 `gateway.py` 脚本队列(`test_fake_llm_gateway.py` 6 条):两轮文本与第二轮 payload(裸 host:port 补 `/v1`、空 key 免 Authorization 头)、工具调用全链路回执配对、参数分片逐段转发聚合、HTTP 429 切备用凭证、双凭证烧尽 `ALL_CREDENTIALS_EXHAUSTED` 收场、anthropic 方言 Bearer + `/v1/messages` 往返冒烟 | — | — | ✅(`openai_wiremock` / `anthropic_wiremock` 覆盖同形解析) | — |
+| plan 生命周期与多次修订(场景①) | `test_plan_lifecycle.py` 15 条:进入→批准→执行补齐续跑断言(A1)、同回合连续 3 次打回(id 配对/期间只读/最终执行,A2)、跨回合打回反馈轮(A3)、改写文本+反馈进入修订请求与 plan 期工具表裁剪(A4)、manual_approve→prompt 只读语义(A5)、进入方向三选择(A6)、非 plan 模式直接提交合法(A7)、markdown 回退链 args 环+fallback(A8)、规划期结构化澄清(A9)、PlanWrite 路径校验(A10)、草稿事件不阻塞(A11)、幂等回执(A12) | — | — | ✅(`plan_approval_signal.rs` 6 条 + plan_mode_gate 25 条) | — |
+| plan 重入与长会话(场景②) | `test_plan_reentry.py` 12 条:执行完成→再入 plan→新 plan 获批执行且非陈旧快照(B1)、三周期含打回+rollout 模式轨迹(B2)、四种重入路径等价(B3)、周期间手动强制压缩后重入(before_tokens=u32::MAX + smart_prune 实测钉住,B4)、周期间 rewind(对话回退/模式/快照不动,B6)、执行中打断→再入不重放(B7)、周期间 set_effort/模型覆盖(B8)、调研触顶 max_iterations 终态(B9)、草稿未提交 check_stop 注入 nudge 后放行(B10) | — | — | ✅(compact 策略与 resume 单测) | live `plan_*` / `compact_*` 场景 |
+| plan 审批挂起期并发 | `test_plan_pending_approval.py` 11 条:挂起期 interrupt 可重提(C1)、切模式作废挂起审批且不悬挂(C2)、shutdown 干净收场(C3)、迟到/重复/未知 id 回执幂等丢弃(C4)、旧 plan_id 批准不得命中新 plan(C5)、挂起期并发新回合互不污染(C6)、compact/rewind 注入后批准续跑(C7)、强杀→resume 审批不重发历史成对(C8) | — | — | ✅(`plan_approval_signal.rs` cancel/shutdown 分支) | — |
+| plan 反馈通道(steer×revise) | `test_plan_feedback.py` 6 条:先 steer 后 revise 确定进入修订请求(D1)、反序反馈不丢失(D2)、无反馈 revise(D3)、超限 steer 被拒不影响 revise(D4)、now/attachment 包裹语义(D5)、同回合两次打回反馈有序累积(D6) | — | — | ✅(steering 队列单测) | — |
+| plan 只读边界×进入路径 | `test_plan_readonly.py` 5 条:五种进入路径(--plan-mode / 工具 EnterPlanMode / op enter / set / cycle×2)× 动作阶梯(写/edit/delete/危险bash/子代理被拒,read/安全bash/PlanWrite 放行),拒绝文案 `Denied by hook`,退出批准后写恢复 | — | — | ✅(plan_mode_gate 25 条含路径穿越/别名绕过) | — |
+| plan 持久化与恢复 | `persistence/test_plan_persistence.py` 6 条:跨周期 plan_ready/plan_rejected 记录落盘带 at 且快照一一对应(F1)、多次打回快照累积与内容一致(F2)、跨进程 --resume 续周期+历史可见(F3)、resume 模式仅来自旗标(写成功/被拒双态,F4)、修订循环中强杀→resume 历史成对(F5) | — | — | ✅(recorder serde + resume 单测) | — |
+| plan 跨功能组合 | `runtime/test_plan_cross_feature.py` 6 条:plan+goal 正交(达成/未达成续作注入,G1)、执行期远程工具配对(G2)、plan 期拒子代理/执行期放行带进度事件(G3)、执行期逐工具审批(G4)、exec --plan-mode headless 自动应答(产出即打断、退出码非 122,G5) | — | — | ✅(goal controller 单测) | — |
+| plan 状态机 wire 等价复跑 | `protocol/test_plan_lifecycle_wire.py` 7 条:三次打回+修订请求含改写文本与反馈(W1)、两周期重入(W2)、挂起打断(W3)各 × openai/anthropic 双真实 SSE 方言(修订请求体经 `gateway.requests` 断言);W4 修订中途 HTTP 429 切凭证后 plan 照常产出,凭证序列与 failover 后上下文逐条断言 | — | — | ✅(wiremock 同形解析) | — |
 | 长会话摘要压缩及恢复 | 本地网关记录摘要请求、落盘摘要、重启后增量摘要和模型请求 | — | — | ✅(压缩策略及回放单测) | — |
 | 读取、审批、修改和验证 | 场景测试(批准后真实修改与命令验证;拒绝时文件不变且理由回流) | — | — | 工具权限及审批单测 | — |
 | 中断在飞远程工具或待审批写入并继续会话 | 场景测试(取消终态、落盘、迟到回执或批准及下一轮隔离;进程强杀后的缺失回执明确提示结果未知和可能的副作用) | — | 双 SDK 打断用例 | 队列级取消与其他回合隔离 | — |
@@ -603,7 +611,26 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 
 ### 待修复
 
-当前没有记录在此处的待修复 SDK 缺陷。
+plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以下问题,
+均未阻塞能力面(有 workaround 或影响面窄),待单独任务处置:
+
+- **plan markdown 回退链第二环与文案不符**:`ExitPlanMode` 的 fallback
+  文案提示「supply plan content in your prior assistant turn」,但
+  `latest_content` 每 turn 重置(resume.rs 丢弃 + 状态机按 turn 重建),
+  上一回合的 assistant 文本实际到不了回退链;mock 下纯文本回复即收尾,
+  「同回合先文本后 ExitPlanMode」也不可达 —— 该环在现有形态下是死链
+  (A8 实测钉住 fallback 直达)。文案或实现需对齐其一。
+- **内联 `question_answer` 应答会开启新 turn 并把原 turn 的挂起工具
+  标成「回执缺失」占位**:A30 断言的功能结果正确(原 turn 解除阻塞拿到
+  答案),但原 turn 的模型请求里工具结果是 `[interrupted] 工具回执缺失`
+  占位(A9 探针实测),与「内联与专用 Op 同语义」的口径不完全一致;
+  专用 Op `ask_user_question_response` 无此现象。
+- **文档漂移**:`docs/PLAN_MODE.md` §4 的选项(批准/拒绝/中止)与
+  `PlanApprovalChoice` 三值枚举(auto_mode/manual_approve/revise)不符;
+  `PlanReady` 事件注释写「审批通过后切回 Prompt」,实际由 choice 决定
+  (auto_mode→AcceptEdits);`tests/AGENTS.md` 等处「28 场景/七组」应为
+  31 场景/八组(live README 的表是对的);Python SDK `EventMsg` Union 缺
+  7 个变体、Op Union 缺 `QueryGuardStatsOp`(见 sdks 侧清单)。
 
 ### 已修复或经复核排除
 
@@ -784,7 +811,7 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 | `functional/runtime/test_complexity_routing.py` | 2 条(v1.11 桌面#3:档位命中映射 / 回退 primary) |
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
-| **能力覆盖层合计** | **439 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **507 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 4 条(L1–L4) |
 | `live/test_live_tools.py` | 3 条(T1–T3) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |
@@ -816,6 +843,14 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
   的真实上报(见 `test_telemetry_otlp.py`);其余传输变体按需补充。
 - **其他兼容网关的交错工具分片**:OpenAI 兼容 SSE、Responses 与
   Anthropic 已有本地网关场景;其他私有协议按需补充。
+- **plan × 自动压缩的完整组合**:手动强制压缩 × plan 重入已钉(B4,smart_prune
+  路径);自动阈值触发(B5 原型)在 mock 下与 plan 流交互时序不稳,且自动
+  压缩触发本身已由 `test_long_session.py`(CI 门禁内)覆盖 —— 该组合不再
+  单独钉 mock 版,真压缩语义以 B4 + long_session 两处为准。
+- **库门面嵌入的 PlanModeGate 条件注册**:`ZhuyeBuilder` 仅
+  `plan_mode(true)` 时注册只读硬边界 —— 运行时才切进 Plan 的库嵌入会话
+  无硬拒绝(gate 白名单/拒绝面在 wire 层已由 E 组覆盖;该注册分支属
+  Rust 侧 builder 行为,wire 层不可达)。
 
 ## 9. bash 参数面 → Python 迁移路线(✅ 已完成)
 

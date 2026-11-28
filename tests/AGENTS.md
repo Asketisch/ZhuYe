@@ -59,6 +59,33 @@ provider 验证流水线可用 —— **不衡量模型能力**,真实基线必�
 - 组 id 勿用 `fake` —— builder 的 canonical_group 会把它归一成 mock
   别名,流量被进程内 mock 截走(fixture 默认已用 `stub`)。
 
+### plan 会话场景写法(tests/functional/plan_harness.py)
+
+plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
+(`plan_write` / `exit_plan` / `enter_plan` / `echo` / `script`)、用户侧
+审批驱动器(`drive_plan_turn`)、事件提取器(`wait_any` / `echo_json` /
+`mode_changes`)。写 plan 用例必须遵守以下实测口径:
+
+- **反馈先 steer 后 revise**:`PlanApprovalChoice::Revise` 不带文本,
+  修改意见走 `Op::Steer`,在 revise 之后那次 pre_loop 入口收割;反序
+  反馈并入下一回合(不丢失,但不在本次修订请求里)。
+- **plan 事件双路送达**:plan_ready 等事件经 turn 通道与 session 扇出
+  各来一份(serve 只对 session_configured / shutdown_complete 去重)——
+  驱动器已按 (kind, plan_id) 去重;用例里数事件用 timeline,别数裸事件。
+- **纯文本回复即收尾**:mock 的 `text` 回复没有工具调用,回合立刻结束;
+  「上一回合的 assistant 文本」进不了下一回合的 markdown 回退链
+  (latest_content 每 turn 重置)。
+- **plan_rejected 可能晚于所在 submission 的 submission_closed 到达**:
+  用 `wait_any` 轮询全量事件,不要 collect 单条 submission。
+- **goal 校验器每个回合结束消耗一次模型调用**(判定 JSON 见
+  `zhuye-goal/src/verifier.rs` 的 parse_verdict),脚本要预留占位行。
+- **resume 的 mock 脚本独立从头消耗**,跨进程场景每个进程写各自脚本;
+  强杀前要等目标记录确实落盘(持久化并发,事件先于记录)。
+- 执行前已被证伪的假设不要复活:permission mode `prompt` 的只读拒绝
+  需要 `ZHUYE_APPROVALS=1`;`plan_rejected` 带的是 turn(工具路径)或
+  对应 op 的 sub id,不是全局;`--plan-mode` 启动会补发一条初始模式
+  通告(auto→plan),断言「无模式切换」要排除它。
+
 ### CLI 参数面不再加新能力
 
 - `tests/rust/` 里是 CLI **参数面**的老 bash 套件(如 `tests/rust/run.sh`);新能力面统一用 Python 写,不要往这里加能力用例。
