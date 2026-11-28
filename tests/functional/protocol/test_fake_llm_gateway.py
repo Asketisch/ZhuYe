@@ -1,0 +1,243 @@
+"""脚本化假 LLM 网关(gateway.py)—— OpenAI Chat Completions 全引擎 wire 用例。
+
+此前 OpenAI chat completions 的全引擎 wire 覆盖散在 test_scenarios /
+test_stream_failure 的手写帧里;本文件统一走共享 gateway.py 的语义队列,
+补齐「配置 → registry → 真实 HTTP/SSE → 引擎工具回路 → 事件输出」
+整条链的字段级断言。所有用例零 token、零外网,CI 可跑。
+"""
+
+from __future__ import annotations
+
+import json
+
+from wire import Sandbox, ServeSession, first_event, msg_types  # noqa: F401
+
+_TOOL = {
+    "name": "gateway_lookup",
+    "description": "按 key 查询",
+    "parameters": {
+        "type": "object",
+        "properties": {"key": {"type": "string"}},
+        "required": ["key"],
+    },
+}
+
+
+def _serve_env(sandbox: Sandbox, model: str) -> dict[str, str]:
+    """serve 会话环境:显式指定假模型 spec(ZHUYE_MODEL 前缀 = 组 id)。"""
+    return {"ZHUYE_MODEL": model, "ZHUYE_HOME": str(sandbox.home / ".zhuye")}
+
+
+def _reply_remote_tool(session: ServeSession, text: str) -> None:
+    """回执一个远程工具调用(工具名固定 gateway_lookup,输出为给定文本)。"""
+    event = session.wait_global(
+        lambda e: e["msg"].get("type") == "tool_execution_request"
+        and e["msg"].get("tool") == "gateway_lookup",
+        timeout=10,
+    )
+    assert event["msg"]["args"] == {"key": "alpha"}, event
+    session.send({"type": "tool_execution_response", "call_id": event["msg"]["call_id"], "output": {
+        "content": [{"type": "text", "text": text}],
+        "is_error": False, "metadata": {}, "elapsed_ms": 0,
+    }})
+
+
+def test_网关文本两轮_第二轮请求payload完整(sandbox, serve_session, fake_llm) -> None:
+    """两轮纯文本:事件聚合正确,第二轮请求携带首轮回复 + 工具集 + system。
+
+    同时钉住三条 wire 行为:裸 host:port base 自动补 `/v1`、空 api_key
+    不发 Authorization 头、请求恒带 stream:true。
+    """
+    gateway, model = fake_llm("openai", script=[
+        {"type": "text", "text": "你好"},
+        {"type": "text", "text": "第二轮回复"},
+    ])
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        session.send({"type": "register_tools", "tools": [_TOOL]})
+        first = session.submit({"type": "user_input", "items": [{"type": "text", "text": "第一问"}]})
+        assert first_event(first, "turn_complete")["msg"]["status"] == "success", msg_types(first)
+        # text 条目拆两个 delta 回放:客户端按 delta 累积应还原完整文本。
+        assert "".join(e["msg"]["delta"] for e in first
+                       if e["msg"]["type"] == "agent_message_delta") == "你好", msg_types(first)
+        second = session.submit({"type": "user_input", "items": [{"type": "text", "text": "第二问"}]})
+        assert "".join(e["msg"]["delta"] for e in second
+                       if e["msg"]["type"] == "agent_message_delta") == "第二轮回复", msg_types(second)
+    assert len(gateway.requests) == 2, gateway.requests
+    # provider 侧 join_versioned_endpoint:裸 host:port base 自动补 /v1。
+    assert gateway.request_meta[0]["path"] == "/v1/chat/completions", gateway.request_meta
+    # 空 api_key = 免 Key 端点:整个 Authorization 头都不发。
+    assert gateway.request_meta[0]["authorization"] is None, gateway.request_meta
+    first_req = gateway.requests[0]
+    assert first_req["model"] == "stub-1", first_req
+    assert first_req["stream"] is True, first_req
+    # 远程注册工具是追加进默认内置工具集,不是替换。
+    tool_names = [t["function"]["name"] for t in first_req["tools"]]
+    assert "gateway_lookup" in tool_names, tool_names
+    assert first_req["tools"][0]["type"] == "function", first_req["tools"]
+    assert first_req["messages"][0]["role"] == "system", first_req["messages"]
+    # 第二轮请求必须带上第一轮的 assistant 回复与两问 user 消息(上下文连续)。
+    second_req = gateway.requests[1]
+    roles = [m["role"] for m in second_req["messages"]]
+    assert "assistant" in roles and roles[-1] == "user", second_req["messages"]
+    assert any("你好" in str(m.get("content")) for m in second_req["messages"]
+               if m["role"] == "assistant"), second_req["messages"]
+    assert any("第一问" in str(m.get("content")) for m in second_req["messages"]), second_req
+    assert any("第二问" in str(m.get("content")) for m in second_req["messages"]), second_req
+
+
+def test_网关工具调用全链路_回执进入第二轮请求(sandbox, serve_session, fake_llm) -> None:
+    """tool_call → 远程工具回执 → 第二轮请求带完整 tool_calls 与 tool 消息。
+
+    对标 mock 路径的 test_skills 用例,但模型回复走真实 HTTP/SSE wire。
+    """
+    gateway, model = fake_llm("openai", script=[
+        {"type": "tool_call", "name": "gateway_lookup", "args": {"key": "alpha"}},
+        {"type": "text", "text": "查到了"},
+    ])
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        session.send({"type": "register_tools", "tools": [_TOOL]})
+        submission = session.send({"type": "user_input", "items": [{"type": "text", "text": "查询 alpha"}]})
+        _reply_remote_tool(session, "结果-alpha")
+        events = session.collect(submission, timeout=30)
+        begin = first_event(events, "tool_call_begin")
+        assert begin is not None and begin["msg"]["tool_name"] == "gateway_lookup", msg_types(events)
+        end = first_event(events, "tool_call_end")
+        assert end is not None and end["msg"]["is_error"] is False, events
+        assert end["msg"]["output"]["content"] == [{"type": "text", "text": "结果-alpha"}], end
+        assert first_event(events, "turn_complete")["msg"]["status"] == "success", msg_types(events)
+        assert "".join(e["msg"]["delta"] for e in events
+                       if e["msg"]["type"] == "agent_message_delta") == "查到了", msg_types(events)
+    assert len(gateway.requests) == 2, gateway.requests
+    second_messages = gateway.requests[1]["messages"]
+    tool_calls = [tc for m in second_messages for tc in (m.get("tool_calls") or [])]
+    assert len(tool_calls) == 1 and tool_calls[0]["function"]["name"] == "gateway_lookup", second_messages
+    assert json.loads(tool_calls[0]["function"]["arguments"]) == {"key": "alpha"}, tool_calls
+    # 工具回执按 tool_call_id 配对进入第二轮请求(引擎 → 模型的结果回传)。
+    tool_results = {m["tool_call_id"]: m["content"] for m in second_messages if m.get("role") == "tool"}
+    assert tool_results == {tool_calls[0]["id"]: "结果-alpha"}, second_messages
+
+
+def test_网关工具参数分片_逐段转发并聚合成完整入参(sandbox, serve_session, fake_llm) -> None:
+    """tool_call_delta 分片:引擎逐段转发 tool_call_args_delta,入参聚合完整。"""
+    gateway, model = fake_llm("openai", script=[
+        {"type": "tool_call_delta", "name": "gateway_lookup", "chunks": ['{"key":', '"alpha"}']},
+        {"type": "text", "text": "分片查到了"},
+    ])
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        session.send({"type": "register_tools", "tools": [_TOOL]})
+        submission = session.send({"type": "user_input", "items": [{"type": "text", "text": "分片查询"}]})
+        # 第一个分片必须在工具回执前就到达(渐进渲染依赖)。
+        early = session.wait_event(submission, "tool_call_args_delta", timeout=10)["msg"]
+        assert early["delta"] == '{"key":', early
+        _reply_remote_tool(session, "结果-alpha")
+        events = session.collect(submission, timeout=30)
+        parts = "".join(e["msg"]["delta"] for e in events
+                        if e["msg"]["type"] == "tool_call_args_delta")
+        assert json.loads(parts) == {"key": "alpha"}, parts
+        assert first_event(events, "turn_complete")["msg"]["status"] == "success", msg_types(events)
+        assert "".join(e["msg"]["delta"] for e in events
+                       if e["msg"]["type"] == "agent_message_delta") == "分片查到了", msg_types(events)
+    assert len(gateway.requests) == 2, gateway.requests
+    tool_calls = [tc for m in gateway.requests[1]["messages"] for tc in (m.get("tool_calls") or [])]
+    assert json.loads(tool_calls[0]["function"]["arguments"]) == {"key": "alpha"}, tool_calls
+
+
+def test_网关HTTP429触发切凭证_限流轮以成功收场(sandbox, serve_session, fake_llm) -> None:
+    """HTTP 429 + Retry-After → stream_error(RATE_LIMITED) → 切备用凭证成功。
+
+    与 test_stream_failure 的流内限流帧互补:这里断言 HTTP 状态码层
+    (classify_status)的故障转移,走共享网关的 status 条目。
+    """
+    gateway, model = fake_llm(
+        "openai",
+        script=[
+            {"type": "status", "code": 429, "retry_after": 60},
+            {"type": "text", "text": "backup-ok"},
+        ],
+        credentials=[{"label": "primary", "api_key": "primary-key"},
+                     {"label": "backup", "api_key": "backup-key"}],
+        pin="primary",
+    )
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "第一轮"}]})
+        limited = first_event(events, "stream_error")
+        assert limited is not None and limited["msg"]["code"] == "RATE_LIMITED", msg_types(events)
+        assert limited["msg"]["credential_label"] == "primary", limited
+        switched = next((e for e in events if e["msg"]["type"] == "routing"
+                         and e["msg"]["kind"] == "switched"), None)
+        assert switched is not None and switched["msg"]["from_credential"] == "primary", events
+        assert first_event(events, "turn_complete")["msg"]["status"] == "success", msg_types(events)
+        assert "".join(e["msg"]["delta"] for e in events
+                       if e["msg"]["type"] == "agent_message_delta") == "backup-ok", events
+    # 第一击命中 primary(钉住),失败后切到 backup:凭 Authorization 头区分。
+    assert [meta["authorization"] for meta in gateway.request_meta] == [
+        "Bearer primary-key", "Bearer backup-key"], gateway.request_meta
+
+
+def test_网关429烧尽全部凭证后错误收场(sandbox, serve_session, fake_llm) -> None:
+    """双凭证都被 429 冷却 → error(ALL_CREDENTIALS_EXHAUSTED) + turn_aborted。
+
+    与 test_网关HTTP429触发切凭证 互补:那里断言切凭证后成功,这里断言
+    备用凭证也限流时的收场 —— 限流凭证立即进 cooldown(不原位重试,
+    区别于 SSE 截断这类瞬态错误的 MAX_ATTEMPTS 路径),失败回合必须带
+    turn 终态,否则客户端 turn 永远停在 streaming。
+    """
+    gateway, model = fake_llm(
+        "openai",
+        script=[
+            {"type": "status", "code": 429, "retry_after": 60},
+            {"type": "status", "code": 429, "retry_after": 60},
+        ],
+        credentials=[{"label": "primary", "api_key": "primary-key"},
+                     {"label": "backup", "api_key": "backup-key"}],
+        pin="primary",
+    )
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        events = session.submit(
+            {"type": "user_input", "items": [{"type": "text", "text": "必失败"}]}, timeout=30,
+        )
+        stream_error = first_event(events, "stream_error")
+        assert stream_error is not None and stream_error["msg"]["code"] == "RATE_LIMITED", msg_types(events)
+        error = first_event(events, "error")
+        assert error is not None and error["msg"]["code"] == "ALL_CREDENTIALS_EXHAUSTED", msg_types(events)
+        tried = error["msg"]["details"]["tried"]
+        assert [t["label"] for t in tried] == ["primary", "backup"], tried
+        aborted = first_event(events, "turn_aborted")
+        assert aborted is not None, f"失败回合必须发 turn_aborted:{msg_types(events)}"
+        assert aborted["msg"]["reason"]["type"] == "error", aborted
+        assert aborted["msg"]["reason"]["code"] == "ALL_CREDENTIALS_EXHAUSTED", aborted
+        assert first_event(events, "turn_complete") is None, msg_types(events)
+    # 每个凭证各被击中一次:primary 先烧(钉住),failover 到 backup 再烧。
+    assert [meta["authorization"] for meta in gateway.request_meta] == [
+        "Bearer primary-key", "Bearer backup-key"], gateway.request_meta
+
+
+def test_网关anthropic方言_文本与工具往返(sandbox, serve_session, fake_llm) -> None:
+    """anthropic 方言冒烟:语义条目渲染 Messages SSE,引擎工具回路正常。
+
+    anthropic 专用场景(交错分片 / 流内错误等)已有 test_anthropic_tools
+    等内联覆盖;本用例验证共享网关的 anthropic 渲染路径本身可用。
+    """
+    gateway, model = fake_llm(
+        "anthropic",
+        script=[
+            {"type": "tool_call", "name": "gateway_lookup", "args": {"key": "alpha"}},
+            {"type": "text", "text": "anthropic 查到了"},
+        ],
+        credentials=[{"label": "main", "api_key": "test"}],
+    )
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        session.send({"type": "register_tools", "tools": [_TOOL]})
+        submission = session.send({"type": "user_input", "items": [{"type": "text", "text": "查询 alpha"}]})
+        _reply_remote_tool(session, "结果-alpha")
+        events = session.collect(submission, timeout=30)
+        end = first_event(events, "tool_call_end")
+        assert end is not None and end["msg"]["is_error"] is False, msg_types(events)
+        assert first_event(events, "turn_complete")["msg"]["status"] == "success", msg_types(events)
+        assert "".join(e["msg"]["delta"] for e in events
+                       if e["msg"]["type"] == "agent_message_delta") == "anthropic 查到了", msg_types(events)
+    assert len(gateway.requests) == 2, gateway.requests
+    # 自定义 base_url 的 anthropic 客户端用 Bearer 认证(官方 API 才走 x-api-key)。
+    assert gateway.request_meta[0]["authorization"] == "Bearer test", gateway.request_meta
+    assert gateway.request_meta[0]["x_api_key"] is None, gateway.request_meta
+    assert gateway.request_meta[0]["path"] == "/v1/messages", gateway.request_meta

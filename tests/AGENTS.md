@@ -39,6 +39,26 @@ provider 验证流水线可用 —— **不衡量模型能力**,真实基线必�
 - 新增能力断言只落 `tests/functional/`,断言要到**字段级**(事件字段、落盘内容、工具成对);不接受「退出码 0」「不抛错」充当能力断言。
 - `tests/functional/` 不经任何 SDK:直接起 `zhuye serve` 子进程、走原始 wire,避免 SDK 自身的 bug 遮住 Rust 的 bug。
 
+### 假 LLM 网关(共享设施)
+
+- 需要「真实 HTTP/SSE wire + 确定性回复」的用例优先用共享网关
+  `tests/functional/gateway.py`(`ScriptedGateway`,conftest 的
+  `fake_llm` fixture 自动写好指向它的 `[[model_group]]` 配置),
+  **不要**再在用例文件里手写 `BaseHTTPRequestHandler` 内联网关;
+  存量内联网关按需渐进迁移,不强制一次性替换。
+- 脚本队列是「每条 = 一次 POST 响应」,语义条目词汇表与进程内 mock
+  (`ZHUYE_MOCK_SCRIPT`)一致(text / agent_message / tool_call /
+  tool_batch / tool_call_delta / request_echo),另有 wire 级逃生舱
+  (status / raw / in_stream_error)覆盖 HTTP 状态码、流内错误帧、
+  非 SSE 响应等场景;双方言(openai / anthropic)由
+  `[[model_group]].endpoint` 决定。
+- 同一 JSONL 脚本文件既能喂进程内 mock 也能喂网关(`--script`),
+  也可 standalone 运行(`python3 tests/functional/gateway.py`)供手动
+  演练;`gateway.requests` / `request_meta` 记录收到的请求供
+  第二轮 payload 断言。
+- 组 id 勿用 `fake` —— builder 的 canonical_group 会把它归一成 mock
+  别名,流量被进程内 mock 截走(fixture 默认已用 `stub`)。
+
 ### CLI 参数面不再加新能力
 
 - `tests/rust/` 里是 CLI **参数面**的老 bash 套件(如 `tests/rust/run.sh`);新能力面统一用 Python 写,不要往这里加能力用例。

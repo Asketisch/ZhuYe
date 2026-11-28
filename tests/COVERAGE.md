@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 432 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 439 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -72,6 +72,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | Anthropic 并行工具 | 本地 Anthropic 网关交错 content block 分片,验证逆序回执、参数归属和后续请求历史 | — | — | ✅(index/id 归属与非法标识) | — |
 | Anthropic 流内错误和提前断流 | 本地网关模拟过载、限流及终态前断流,断言凭证切换和后续对话 | — | — | ✅ | — |
 | 真实 HTTP 限流后凭证切换及下一轮 | 场景测试(本地网关返回 429、备用凭证及后续上下文) | — | — | 路由策略与 provider 单测 | 可选实模型演练 |
+| OpenAI Chat Completions 全引擎语义网关 | 共享 `gateway.py` 脚本队列(`test_fake_llm_gateway.py` 6 条):两轮文本与第二轮 payload(裸 host:port 补 `/v1`、空 key 免 Authorization 头)、工具调用全链路回执配对、参数分片逐段转发聚合、HTTP 429 切备用凭证、双凭证烧尽 `ALL_CREDENTIALS_EXHAUSTED` 收场、anthropic 方言 Bearer + `/v1/messages` 往返冒烟 | — | — | ✅(`openai_wiremock` / `anthropic_wiremock` 覆盖同形解析) | — |
 | 长会话摘要压缩及恢复 | 本地网关记录摘要请求、落盘摘要、重启后增量摘要和模型请求 | — | — | ✅(压缩策略及回放单测) | — |
 | 读取、审批、修改和验证 | 场景测试(批准后真实修改与命令验证;拒绝时文件不变且理由回流) | — | — | 工具权限及审批单测 | — |
 | 中断在飞远程工具或待审批写入并继续会话 | 场景测试(取消终态、落盘、迟到回执或批准及下一轮隔离;进程强杀后的缺失回执明确提示结果未知和可能的副作用) | — | 双 SDK 打断用例 | 队列级取消与其他回合隔离 | — |
@@ -783,7 +784,7 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 | `functional/runtime/test_complexity_routing.py` | 2 条(v1.11 桌面#3:档位命中映射 / 回退 primary) |
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
-| **能力覆盖层合计** | **432 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **439 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 4 条(L1–L4) |
 | `live/test_live_tools.py` | 3 条(T1–T3) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |

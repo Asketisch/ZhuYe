@@ -14,7 +14,7 @@ wire.py 了。
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 import json
 import hashlib
 import html
@@ -30,6 +30,7 @@ import pytest
 # 用例都能 `from wire import ...`。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from gateway import ScriptedGateway  # noqa: E402
 from wire import DRAIN_TIMEOUT, ZHUYE_BIN, Sandbox, ServeSession  # noqa: E402
 
 
@@ -118,6 +119,57 @@ def mock_script(tmp_path: Path) -> Callable[[list[str]], Path]:
 
     return _write
 
+
+
+@pytest.fixture()
+def fake_llm(sandbox: Sandbox) -> Iterator[Callable[..., tuple[ScriptedGateway, str]]]:
+    """起脚本化假 LLM 网关,并把指向它的 `[[model_group]]` 写进沙箱配置。
+
+    返回工厂 `(dialect, script, ...) -> (网关句柄, 模型 spec)`:模型 spec
+    填进 serve_session 的 `ZHUYE_MODEL` 即走真实 HTTP wire(base_url 指向
+    本网关;api_key 留空 = 免 Key 端点,不发 Authorization 头)。脚本队列
+    词汇表与进程内 mock(`ZHUYE_MOCK_SCRIPT`)一致,wire 级逃生舱条目
+    (status / raw / in_stream_error)与 standalone 用法见 gateway.py。
+
+    组 id 默认 `stub`:不能用 `fake` —— builder 的 canonical_group 把
+    `fake` 归一成 mock 别名,流量会被进程内 mock 截走而到不了本网关。
+    """
+    created: list[ScriptedGateway] = []
+
+    def _make(
+        dialect: str = "openai",
+        script: list[dict[str, Any]] | None = None,
+        group_id: str = "stub",
+        credentials: list[dict[str, str]] | None = None,
+        pin: str | None = None,
+        extra_config: str = "",
+    ) -> tuple[ScriptedGateway, str]:
+        gateway = ScriptedGateway(dialect=dialect, script=script)
+        created.append(gateway)
+        model = f"{group_id}-1"
+        config = f'\n[[model_group]]\nid = "{group_id}"\nendpoint = "{dialect}"\n'
+        if credentials:
+            # 多凭据池(故障转移用例):每条凭据都指向同一网关,靠
+            # Authorization 头区分请求来自哪个条目。
+            for entry in credentials:
+                config += (
+                    f'[[model_group.credentials]]\nlabel = "{entry["label"]}"\n'
+                    f'api_key = "{entry["api_key"]}"\nbase_url = "{gateway.base_url}"\n'
+                )
+        else:
+            config += f'api_key = ""\nbase_url = "{gateway.base_url}"\n'
+        # extra_config 落在 [active] 之前,追加自有表(如 [routing])不会被吞。
+        if extra_config:
+            config += extra_config
+        config += f'\n[active]\ngroup = "{group_id}"\n'
+        if pin:
+            config += f'credential = "{pin}"\n'
+        sandbox.write_config(config)
+        return gateway, f"{group_id}/{model}"
+
+    yield _make
+    for gateway in created:
+        gateway.close()
 
 
 @pytest.fixture()
