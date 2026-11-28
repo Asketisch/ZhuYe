@@ -55,6 +55,11 @@ def _is_rate_limited(events: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _gateway_backend() -> bool:
+    """是否为本地假 provider 后端(网关模式):回复是确定脚本,不重试、不 skip。"""
+    return os.environ.get("ZHUYE_LIVE_GATEWAY", "").strip() not in ("", "0", "false")
+
+
 def submit_with_retry(
     factory,
     op: dict[str, Any],
@@ -62,6 +67,10 @@ def submit_with_retry(
     delay: float = RETRY_DELAY,
 ) -> list[dict[str, Any]]:
     """提交一条 submission,失败时**换新会话**重试。
+
+    网关后端(`ZHUYE_LIVE_GATEWAY=1`)下**不重试、不跳过**:回复是确定
+    脚本,429 等错误是脚本刻意注入的(限流语义用例),换会话重试只会
+    把被测行为重试掉 —— 原样返回事件流交给用例断言。
 
     `factory` 是无参可调用对象,返回一个新的 `ServeSession`。
 
@@ -77,6 +86,13 @@ def submit_with_retry(
     """
     session = None
     last_error: Exception | None = None
+    if _gateway_backend():
+        # 确定后端:单次提交,事件流原样返回(含脚本注入的错误)。
+        session = factory()
+        try:
+            return session.submit(op)
+        finally:
+            _close(session)
     try:
         for attempt in range(retries + 1):
             if session is None:

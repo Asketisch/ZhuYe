@@ -13,6 +13,7 @@
 # 用法:
 #   ZHUYE_LIVE=1 ./tests/run_all.sh live
 #   ZHUYE_LIVE=1 ZHUYE_LIVE_MODELS=a,b ./tests/run_all.sh live
+#   ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 ./tests/run_all.sh live  # 本地假 provider,零 token
 
 set -u
 
@@ -24,7 +25,13 @@ cd "$ROOT"
 
 RC=0
 
-echo "── 实模型演练层:真实模型驱动真二进制(原始 wire)──"
+GATEWAY="${ZHUYE_LIVE_GATEWAY:-0}"
+
+if [ "$GATEWAY" = "1" ]; then
+    echo "── 实模型演练层:本地假 provider 驱动真二进制(原始 wire,零 token)──"
+else
+    echo "── 实模型演练层:真实模型驱动真二进制(原始 wire)──"
+fi
 
 if [ "${ZHUYE_LIVE:-}" = "" ]; then
     echo "  [SKIP] 未设 ZHUYE_LIVE=1,跳过(不发起任何网络请求)"
@@ -36,8 +43,13 @@ if ! require_cmd python3 || ! python3 -m pytest --version >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "  车道: ${ZHUYE_LIVE_BASE_URL:-https://api.kilo.ai/api/gateway}"
-echo "  模型来源:provider 清单接口(实时拉取)"
+if [ "$GATEWAY" = "1" ]; then
+    echo "  车道:本地假 provider(127.0.0.1,进程内起服务)"
+    echo "  模型来源:确定性脚本(按用户输入路由)"
+else
+    echo "  车道: ${ZHUYE_LIVE_BASE_URL:-https://api.kilo.ai/api/gateway}"
+    echo "  模型来源:provider 清单接口(实时拉取)"
+fi
 
 if HOME="$(mktemp -d)" ZHUYE_BIN="$ZHUYE_BIN" \
     python3 -m pytest "$HERE" -v --tb=short -p no:cacheprovider; then

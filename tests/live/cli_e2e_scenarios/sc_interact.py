@@ -129,10 +129,15 @@ def _run_steer(cx: lib.Ctx) -> None:
             steer_text in seen,
             f"模型看到的 user 文本={seen[:240]}",
         )
+        # 只看**转向文本自身**是否被包裹:真实 wire 格式的 user 消息里,
+        # 引擎还会注入带 <system-reminder> 的「工具输出来源数据」说明
+        # (与转向无关),整段消息是否含该标记不能说明转向消息的包裹状态。
+        wrapped = f"<system-reminder>{steer_text}" in seen or \
+            f"<system-reminder>\n{steer_text}" in seen
         cx.checks.add(
             "转向消息带 <system-reminder> 包裹(attachment 档)",
-            ("<system-reminder>" in seen) == (str(cx.p("priority") or "now") == "attachment"),
-            f"seen={seen[:160]}",
+            wrapped == (str(cx.p("priority") or "now") == "attachment"),
+            f"转向文本被包裹={wrapped},seen={seen[:160]}",
         )
     else:
         cx.checks.skip("转向消息出现在模型请求的 user 文本里",

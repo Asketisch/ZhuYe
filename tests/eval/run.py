@@ -331,8 +331,68 @@ def evaluation_interactions(session: wire.ServeSession):
     return respond
 
 
+class _EvalGateway:
+    """`--gateway` 模式的本地假 provider(进程内,真实 HTTP/SSE wire)。
+
+    与 `--offline`(进程内 mock)用同一份 `offline_script` 脚本,但模型
+    调用走完整的 provider 客户端路径(reqwest / SSE / usage 采集)。router 负责:
+
+    - **摘要调用单独应答**:压缩摘要器也调模型 —— 其请求带全套 tools、
+      system 是数组,唯一可靠特征是**最后一条 user 消息**以
+      「你是一个专业的对话摘要助手」开头(`zhuye-compact` 的
+      SUMMARIZE_PROMPT_FULL)。识别后回一段摘要文本,不消耗主流程脚本行
+      —— 因此网关模式可以保持低压缩阈值(1000),让压缩路径真实执行;
+      mock 模式做不到这点,只能把阈值调到 100 万躲开压缩;
+    - 主流程脚本按阶段(initial / resumed)整段入队,队列空了再装填。
+    """
+
+    SUMMARY_MARK = "你是一个专业的对话摘要助手"
+
+    def __init__(self) -> None:
+        from gateway import ScriptedGateway  # tests/functional(已由 wire 导入加进 sys.path)
+
+        self._phase_script: list[str] = []
+        self._gateway = ScriptedGateway(dialect="openai", script=[], router=self._route,
+                                        usage={"input": 2000, "output": 400})
+
+    def load(self, lines: list[str]) -> None:
+        """装填下一阶段的主流程脚本(整段替换未消费的旧脚本)。"""
+        self._phase_script = list(lines)
+        with self._gateway._lock:
+            self._gateway._queue = []
+            self._gateway._repeating = None
+
+    def _route(self, request: dict, _req_no: int) -> list[dict] | None:
+        """识别摘要调用:其提示词以「你是一个专业的对话摘要助手」开头,
+        作为**最后一条 user 消息**整体下发(请求仍带全套 tools,system
+        是数组 —— 只能按 user 消息文本识别,不能按 tools / system 判)。"""
+        if self._is_summary_request(request):
+            return [{"type": "text", "text": "此前的对话摘要:用户要求按约定写入结果文件。"}]
+        if self._phase_script:
+            line, self._phase_script = self._phase_script[0], self._phase_script[1:]
+            return [json.loads(line)]
+        return None
+
+    @classmethod
+    def _is_summary_request(cls, request: dict) -> bool:
+        for message in reversed(request.get("messages") or []):
+            if message.get("role") != "user":
+                continue
+            content = message.get("content")
+            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            return cls.SUMMARY_MARK in text[:len(cls.SUMMARY_MARK) + 40]
+        return False
+
+    @property
+    def base_url(self) -> str:
+        return self._gateway.base_url
+
+    def close(self) -> None:
+        self._gateway.close()
+
+
 def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, destination: Path,
-            profile: str = "default", offline: bool = False) -> dict:
+            profile: str = "default", offline: bool = False, gateway: bool = False) -> dict:
     """在独立 HOME 和工作区执行一条用例,保存脱敏事件轨迹。"""
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zhuye-eval-") as tmp:
@@ -340,6 +400,10 @@ def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, desti
         home, workspace = root / "home", root / "work"
         (home / ".zhuye").mkdir(parents=True)
         workspace.mkdir()
+        fake = None
+        if gateway:
+            fake = _EvalGateway()
+            base_url, key = fake.base_url, ""
         config = ('[hooks]\nenabled = []\n[active]\nprovider = "openai"\nmax_iterations = 30\n[openai]\n'
                   f'api_key = {json.dumps(key)}\nbase_url = {json.dumps(base_url)}\n'
                   'timeout_secs = 300\n')
@@ -361,6 +425,10 @@ def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, desti
             prompt, expected = prepare(case, workspace)
             sandbox = wire.Sandbox(home, workspace)
             env = {"ZHUYE_MODEL": f"openai/{model}", "ZHUYE_AUTO_COMPACT_INPUT_TOKENS": "1000"}
+            if gateway:
+                # 压缩阈值保持 1000:摘要调用由 router 应答,压缩路径真实执行。
+                assert fake is not None
+                fake.load(offline_script(case, expected, workspace, "initial"))
             if offline:
                 # 离线自检:用脚本化的 mock provider 把任务做完,验证流水线。
                 script_path = root / "mock-script-initial.jsonl"
@@ -429,6 +497,10 @@ def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, desti
             if case["kind"] in {"resume", "interrupted_tool"}:
                 thread_id = wire.rollout_thread_id(home)
                 resumed_env = env
+                if gateway:
+                    # 新进程从头消耗脚本:装填 resumed 阶段脚本。
+                    assert fake is not None
+                    fake.load(offline_script(case, expected, workspace, "resumed"))
                 if offline:
                     resumed_script = root / "mock-script-resumed.jsonl"
                     resumed_script.write_text(
@@ -496,10 +568,13 @@ def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, desti
                     if lifecycle[:2] != ["turn_started", "turn_started"]:
                         passed, reason = False, "未观察到两个回合同时在飞"
                 if case["kind"] == "resume" and not compacted_before_restart:
-                    if offline:
-                        # 离线自检:mock provider 没有摘要模型,压缩策略不会走
-                        # ll_m_summarize —— 这条断言只在真模型下有意义。
-                        reason = "离线自检:跳过压缩断言(mock provider 无摘要模型)"
+                    if offline or gateway:
+                        # 自检(mock / 网关)跳过压缩断言:评测脚本只回纯文本、
+                        # 无累积的旧工具结果,自动压缩判定 `nothing_prunable`
+                        # 后 noop,不会升级到 ll_m_summarize —— 摘要压缩本身
+                        # 由能力覆盖层 test_long_session(强制 compact)钉住;
+                        # 这条断言只在真模型下有意义。
+                        reason = "自检:跳过压缩断言(脚本化回复无可摘要的累积内容)"
                     else:
                         passed, reason = False, "重启前未观察到模型摘要压缩事件"
                 if premature_output:
@@ -511,6 +586,9 @@ def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, desti
             reason = str(errors) if status == "infra_error" else str(exc)
         except (OSError, AssertionError, EvaluationInfrastructureError, subprocess.SubprocessError) as exc:
             status, reason = "infra_error", str(exc)
+        if gateway:
+            assert fake is not None
+            fake.close()
         messages = [item.get("msg", {}) for item in events]
         tools = [message.get("tool_name", "") for message in messages if message.get("type") == "tool_call_begin"]
         usage = reported_usage(events)
@@ -628,7 +706,12 @@ def main() -> int:
                         help="observe 记录 would_block 不阻断;enforce 下退化/样本不足返回 1")
     parser.add_argument("--offline", action="store_true",
                         help="离线自检:用 mock provider 跑通流水线(不需要凭据;不衡量模型能力)")
+    parser.add_argument("--gateway", action="store_true",
+                        help="网关自检:用本地假 provider 按真实 HTTP/SSE wire 跑通流水线"
+                             "(不需要凭据;压缩摘要由网关应答,resume 用例的压缩断言不跳过)")
     args = parser.parse_args()
+    if args.offline and args.gateway:
+        parser.error("--offline 与 --gateway 互斥")
     if args.repetitions < 1:
         parser.error("重复次数必须大于零")
     for option, price in (("--input-price", args.input_price), ("--output-price", args.output_price)):
@@ -641,8 +724,8 @@ def main() -> int:
         print(f"质量门禁策略配置错误:{exc}", file=sys.stderr)
         return 3
     key = os.environ.get("ZHUYE_EVAL_API_KEY", "")
-    if not key and not args.offline:
-        parser.error("必须设置 ZHUYE_EVAL_API_KEY(或用 --offline 做离线自检)")
+    if not key and not args.offline and not args.gateway:
+        parser.error("必须设置 ZHUYE_EVAL_API_KEY(或用 --offline / --gateway 做自检)")
     binaries = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     profiles = {"baseline": args.baseline_profile, "candidate": args.candidate_profile}
     scorer = args.scorer.resolve()
@@ -658,7 +741,8 @@ def main() -> int:
     cases = json.loads(CASES.read_text())
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"model": args.model, "base_url": args.base_url, "repetitions": args.repetitions,
-              "offline_self_check": args.offline,
+              "offline_self_check": args.offline or args.gateway,
+              "gateway_self_check": args.gateway,
               "input_price_per_million_usd": args.input_price,
               "output_price_per_million_usd": args.output_price,
               "case_sha256": hashlib.sha256(CASES.read_bytes()).hexdigest(), "versions": {}}
@@ -677,7 +761,7 @@ def main() -> int:
                 print(f"{role}: {case['name']} 第 {iteration + 1} 次", flush=True)
                 result = run_one(case, binaries[role], args.model, args.base_url, key,
                                  args.output / role / case["name"] / str(iteration + 1),
-                                 profiles[role], offline=args.offline)
+                                 profiles[role], offline=args.offline, gateway=args.gateway)
                 report["versions"][role]["results"].append(result)
     for version_report in report["versions"].values():
         results = version_report["results"]

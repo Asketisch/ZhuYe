@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 
-from liveutil import all_events, assert_turn_shape, submit_with_retry, turn_status
+from liveutil import _gateway_backend, all_events, assert_turn_shape, submit_with_retry, turn_status
 
 
 def test_P1_会话落盘(live_session, live_sandbox) -> None:
@@ -56,9 +56,17 @@ def test_X1_限流时发出冷却事件而非静默失败(live_session) -> None:
     )
     routing = all_events(events, "routing")
     errors = all_events(events, "error") + all_events(events, "stream_error")
-    if not errors:
-        # 本轮没被限流 —— 没有可断言的冷却事件,直接通过。
+    if not errors and not _gateway_backend():
+        # 本轮没被限流 —— 没有可断言的冷却事件,直接通过(真模型碰巧没限流)。
         return
+    if _gateway_backend():
+        # 网关后端:429 是脚本确定性注入的 —— 冷却事件**必须**出现,
+        # 且限流被可观测地上报(stream_error 携带 credential_label)。
+        assert errors, "网关注入的 429 应产生 stream_error / error 事件"
+        stream_errors = all_events(events, "stream_error")
+        assert stream_errors, f"限流应以 stream_error 上报:{[e['msg'].get('type') for e in events]}"
+        assert stream_errors[0]["msg"].get("code") == "RATE_LIMITED", stream_errors[0]["msg"]
+        assert stream_errors[0]["msg"].get("credential_label"), stream_errors[0]["msg"]
     assert routing or errors, "出错时应伴随 routing 事件"
     # 若走了限流路径,终态仍应是 turn_complete 或 error(不能没有终态)。
     assert any(

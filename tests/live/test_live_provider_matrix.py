@@ -26,6 +26,7 @@ import json
 import pytest
 
 from liveutil import (
+    _gateway_backend,
     assert_no_error,
     first_event,
     submit_with_retry,
@@ -33,7 +34,10 @@ from liveutil import (
     turn_status,
 )
 
-pytestmark = [pytest.mark.usefixtures("sandbox")]
+# 依赖的是本层的 `live_sandbox`(隔离 HOME + 模型配置)。此前写的是
+# `sandbox`(能力覆盖层的 fixture,在 tests/live/ 下不存在),导致本文件 4 条
+# 用例在 setup 阶段即 error —— 真模型模式下从未真正跑过。
+pytestmark = [pytest.mark.usefixtures("live_sandbox")]
 
 
 def _model_of(events: list[dict]) -> str:
@@ -75,7 +79,7 @@ def test_M2_工具维度_echo成对且成功(live_session) -> None:
     )
     assert_no_error(events)
     ends = _tool_ends(events)
-    if not ends:
+    if not ends and not _gateway_backend():
         pytest.skip(f"模型 {_model_of(events)} 未发起工具调用(能力不支持,记跳过)")
     echo = [e for e in ends if e.get("call_id") and not e.get("is_error")]
     assert echo, f"echo 调用应成功:{[e.get('is_error') for e in ends]}"

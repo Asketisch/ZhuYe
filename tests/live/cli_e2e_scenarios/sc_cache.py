@@ -19,7 +19,12 @@
   故脚本行序不受影响。
 
 `cache_hit` 依赖真实 provider 上报缓存分段(mock 恒为 0),标记
-needs_model —— 仅在真模型模式运行。
+needs_model —— mock 自检不适用。
+
+**网关模式**(`ZHUYE_E2E_GATEWAY=1`):共享假 provider 的 usage 可配置,
+缓存读 / 写分段能按脚本确定地上报 —— 两个缓存场景都能在真实 wire 上
+确定性验证(`gateway_script` + `gateway_usage` / `gateway_dialect`),
+不再依赖真模型「碰巧命中」。
 """
 
 from __future__ import annotations
@@ -142,6 +147,18 @@ def _run_cache_hit(cx: lib.Ctx) -> None:
     )
 
 
+def _gateway_cache_hit(params: dict) -> list[dict]:
+    """网关脚本:第 1 轮无命中,第 2 轮起上报前缀缓存命中(服务端前缀
+    缓存的行为),且 cached 恒 ⊆ input。"""
+    rounds = int(params.get("rounds", 3))
+    script = [_text("已记住本轮内容。")]
+    script += [
+        {"type": "text", "text": f"第 {i + 1} 轮复述。", "usage": {"cached": 9}}
+        for i in range(1, rounds)
+    ]
+    return script
+
+
 CACHE_HIT = lib.Scenario(
     "cache_hit",
     "真模型前缀缓存命中:第 2 轮起 cached_tokens > 0",
@@ -149,6 +166,7 @@ CACHE_HIT = lib.Scenario(
     needs_model=True,
     effort="low",
     defaults={"rounds": 3},
+    gateway_script=_gateway_cache_hit,
 )
 
 
@@ -162,6 +180,8 @@ def _run_cache_write(cx: lib.Ctx) -> None:
     counts = turn.token_counts
     writes = [tc for tc in counts if (tc.get("cache_write_tokens") or 0) > 0]
     endpoint = (cx.cfg.get("endpoint") or {}).get("endpoint")
+    if cx.gateway:
+        endpoint = cx.scenario.gateway_dialect
     if str(endpoint) == "anthropic":
         cx.checks.add("Anthropic 线缆出现缓存写入(cache_write_tokens > 0)",
                       bool(writes), f"写入段={writes[:3]}")
@@ -172,6 +192,11 @@ def _run_cache_write(cx: lib.Ctx) -> None:
                   f"终态={turn.status or turn.aborted_reason}")
 
 
+def _gateway_cache_write(params: dict) -> list[dict]:
+    """网关脚本(anthropic 方言):上报缓存写入分段。"""
+    return [{"type": "text", "text": "好的。", "usage": {"cache_write": 16}}]
+
+
 CACHE_WRITE = lib.Scenario(
     "cache_write",
     "缓存写入分段(cache_write_tokens)的上报与口径",
@@ -179,6 +204,8 @@ CACHE_WRITE = lib.Scenario(
     needs_model=True,
     effort="low",
     defaults={},
+    gateway_script=_gateway_cache_write,
+    gateway_dialect="anthropic",
 )
 
 

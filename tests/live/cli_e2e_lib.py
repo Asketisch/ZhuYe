@@ -15,6 +15,12 @@
   + `ZHUYE_MOCK_SCRIPT`)脚本化模型回复,不依赖任何端点即可验证场景的
   协议机制。mock 的 `request_echo` 回复会把引擎实际发给模型的
   tools / system / messages 回显成 JSON,自检据此做字段级断言。
+- 网关模式:`ZHUYE_E2E_GATEWAY=1`(执行器 `--gateway`)时用能力覆盖层的
+  共享假 provider(`tests/functional/gateway.py` 的 `ScriptedGateway`)
+  在本进程内起一个本地 HTTP 服务,把同一份场景脚本按 OpenAI / Anthropic
+  真实 wire 回放 —— 模型调用走完整的 HTTP + SSE 路径(reqwest / 流解析 /
+  usage 采集),同样零 token、零外网。相比 mock 自检多了「真实 wire」
+  这一层,且 usage(含缓存分段)可配置,`needs_model` 的缓存场景也能跑。
 
 协议要点(与 zhuye-protocol 对齐):
 - Submission: `{"id": <客户端生成>, "op": {"type": <snake_case>, ...}}`
@@ -108,6 +114,7 @@ def engine_config_toml(
     extra_toml: str = "",
     model_windows: dict | None = None,
     max_iterations: int | None = None,
+    endpoint_override: dict | None = None,
 ) -> str:
     """生成隔离 HOME 里的引擎配置。
 
@@ -121,6 +128,9 @@ def engine_config_toml(
     import json as _json
 
     q = _json.dumps
+    # 网关模式:端点三件套(base_url / endpoint / api_key)指向本地假 provider。
+    endpoint = {**scalars_, **(endpoint_override or {})}
+    scalars_ = {**scalars_, **endpoint}
     model = scalars_.get("MODEL", "")
     window = window if window is not None else (
         int(scalars_["CONTEXT_WINDOW"]) if scalars_.get("CONTEXT_WINDOW", "").isdigit() else None
@@ -137,6 +147,7 @@ def engine_config_toml(
         f"endpoint = {q(scalars_.get('ENDPOINT') or 'openai')}",
         f"api_key = {q(scalars_.get('API_KEY', ''))}",
         f"base_url = {q(scalars_.get('BASE_URL', ''))}",
+        "timeout_secs = 60",
         f"model = {q(model)}",
         "responses_api = false",
         "credentials = []",
@@ -169,15 +180,21 @@ def engine_config_toml(
 
 
 class Env:
-    """单个场景的隔离环境:假 HOME + 引擎配置 + 工作区 + 进程环境变量。"""
+    """单个场景的隔离环境:假 HOME + 引擎配置 + 工作区 + 进程环境变量。
 
-    def __init__(self, work: str, home: str, ws: str, proc_env: dict, serve_args: list[str]):
+    `gateway` 非空表示网关模式:指向本场景的本地假 provider
+    (`ScriptedGateway`),由 `Ctx.close_all` 统一关闭。
+    """
+
+    def __init__(self, work: str, home: str, ws: str, proc_env: dict, serve_args: list[str],
+                 gateway=None):
         self.work = work
         self.home = home
         self.ws = ws
         self.zhuye_home = os.path.join(home, ".zhuye")
         self.proc_env = proc_env
         self.serve_args = serve_args
+        self.gateway = gateway
 
     # 观测面:rollout / span 日志 / model-io trace(都在假 HOME 下)。
     def rollout_files(self, session_id: str) -> list[str]:
@@ -253,18 +270,40 @@ def make_env(
     mock_script: list[dict] | None = None,
     model_windows: dict | None = None,
     max_iterations: int | None = None,
+    gateway_script: list[dict] | None = None,
+    gateway_dialect: str = "openai",
+    gateway_usage: dict | None = None,
+    gateway_model: str = "gateway-1",
 ) -> Env:
-    """在 `work` 下生成隔离环境并返回。"""
+    """在 `work` 下生成隔离环境并返回。
+
+    `gateway_script` 非空即网关模式:先起本地假 provider,再把引擎配置的
+    端点指向它(优先于 mock_script)。
+    """
     home = os.path.join(work, "home")
     ws = os.path.join(work, "ws")
     zhuye_home = os.path.join(home, ".zhuye")
     os.makedirs(zhuye_home, exist_ok=True)
     os.makedirs(ws, exist_ok=True)
     scalars_ = cfg["_scalars"]
+    gateway = None
+    endpoint_override = None
+    if gateway_script is not None:
+        from gateway import ScriptedGateway  # tests/functional(由调用方加入 sys.path)
+
+        gateway = ScriptedGateway(dialect=gateway_dialect, script=gateway_script,
+                                  usage=gateway_usage)
+        endpoint_override = {
+            "BASE_URL": gateway.base_url,
+            "ENDPOINT": gateway_dialect,
+            "API_KEY": "",
+            "MODEL": gateway_model,
+        }
     with open(os.path.join(zhuye_home, "config.toml"), "w", encoding="utf-8") as f:
         f.write(engine_config_toml(
             scalars_, window=window, plugins=plugins, extra_toml=extra_toml,
             model_windows=model_windows, max_iterations=max_iterations,
+            endpoint_override=endpoint_override,
         ))
     with open(os.path.join(home, ".gitconfig"), "w", encoding="utf-8") as f:
         f.write(
@@ -292,7 +331,10 @@ def make_env(
                 f.write(json.dumps(reply, ensure_ascii=False) + "\n")
         proc_env["ZHUYE_MODEL"] = "mock"
         proc_env["ZHUYE_MOCK_SCRIPT"] = script_path
-    return Env(work, home, ws, proc_env, list(serve_args or []))
+    if gateway is not None:
+        # 组 id 前缀 = 模型 spec 前缀;默认模型取网关模型名。
+        proc_env["ZHUYE_MODEL"] = f"e2e/{gateway_model}"
+    return Env(work, home, ws, proc_env, list(serve_args or []), gateway)
 
 
 # ── 检查报告 ────────────────────────────────────────────────────────────────
@@ -752,6 +794,15 @@ class Scenario:
     - `defaults`:可被 toml `[scenarios.<name>]` 覆盖的参数默认值;
     - `mock_script(params)`:mock 自检用的脚本化模型回复(每次模型调用
       一行);`needs_model=False` 的场景必须提供,否则自检跳过该场景。
+
+    网关模式相关(`gateway_*` 都可选;缺省回落到 mock 的同名钩子 ——
+    两套脚本词汇表一致,多数场景无需单独写):
+
+    - `gateway_script(params)`:喂给本地假 provider 的脚本;缺省用
+      `mock_script`;
+    - `gateway_dialect`:"openai"(默认)或 "anthropic";
+    - `gateway_usage`:网关级 usage 覆盖(如 `{"cached": 40}` 让每轮都
+      上报缓存命中)—— `needs_model` 的缓存场景靠它在网关模式下可跑。
     """
 
     def __init__(
@@ -765,6 +816,9 @@ class Scenario:
         effort: str | None = None,
         defaults: dict | None = None,
         mock_script=None,
+        gateway_script=None,
+        gateway_dialect: str = "openai",
+        gateway_usage: dict | None = None,
     ):
         self.name = name
         self.title = title
@@ -774,20 +828,36 @@ class Scenario:
         self.effort = effort
         self.defaults = defaults or {}
         self.mock_script = mock_script
+        self.gateway_script = gateway_script
+        self.gateway_dialect = gateway_dialect
+        self.gateway_usage = gateway_usage
+
+    def script_for(self, mode: str, params: dict) -> list[dict] | None:
+        """取某模式下的脚本:mode = "mock" | "gateway"。None = 该模式无脚本。"""
+        if mode == "gateway":
+            hook = self.gateway_script or self.mock_script
+        else:
+            hook = self.mock_script
+        return hook(params) if hook else None
 
 
 class Ctx:
     """单个场景的执行上下文:参数、检查表、会话生命周期、观测面。"""
 
-    def __init__(self, scenario: Scenario, cfg: dict, params: dict, work: str, bin: str, mock: bool):
+    def __init__(self, scenario: Scenario, cfg: dict, params: dict, work: str, bin: str,
+                 mock: bool, gateway: bool = False):
         self.scenario = scenario
         self.cfg = cfg
         self.params = params
         self.work = work
         self.bin = bin
         self.mock = mock
+        # 网关模式:mock 的超集语义 —— 场景里的 `cx.mock` 判断(脚本化 /
+        # 确定性构造)对网关同样成立,故 gateway 时 mock 也为 True。
+        self.gateway = gateway
         self.checks = Checks()
         self.sessions: list[Session] = []
+        self.envs: list[Env] = []
         self.metrics: dict = {}
         os.makedirs(work, exist_ok=True)
 
@@ -811,7 +881,10 @@ class Ctx:
             max_iterations: int | None = None) -> Env:
         """生成本场景的隔离环境(`setup(ws)` 可布置工作区夹具)。"""
         script = None
-        if self.mock:
+        gateway_script = None
+        if self.gateway:
+            gateway_script = self.scenario.script_for("gateway", self.params) or []
+        elif self.mock:
             script = self.scenario.mock_script(self.params) if self.scenario.mock_script else []
         env = make_env(
             self.work,
@@ -822,12 +895,28 @@ class Ctx:
             env_extra=env_extra,
             serve_args=serve_args,
             mock_script=script,
-            model_windows=model_windows,
+            model_windows=self._model_windows(model_windows),
             max_iterations=max_iterations,
+            gateway_script=gateway_script,
+            gateway_dialect=self.scenario.gateway_dialect,
+            gateway_usage=self.scenario.gateway_usage,
         )
+        self.envs.append(env)
         if setup:
             setup(env.ws)
         return env
+
+    def _model_windows(self, model_windows: dict | None) -> dict | None:
+        """窗口覆盖的模型 spec 重映射。
+
+        compact 场景把小窗口钉在 `mock/mock-1` 上(mock 专属的确定性
+        构造);网关模式下模型 spec 是 `e2e/<gateway_model>`,把该键
+        重映射过去 —— 同一份场景脚本在两种模式下走同一条压缩触发路径。
+        """
+        if not model_windows or not self.gateway:
+            return model_windows
+        return {("e2e/gateway-1" if spec == "mock/mock-1" else spec): w
+                for spec, w in model_windows.items()}
 
     def session(self, env: Env, *, resume: str | None = None, label: str = "main") -> Session:
         path = os.path.join(self.work, f"events-{label}.jsonl")
@@ -845,6 +934,13 @@ class Ctx:
             except Exception:
                 pass
         self.sessions = []
+        for env in self.envs:
+            if env.gateway is not None:
+                try:
+                    env.gateway.close()
+                except Exception:
+                    pass
+        self.envs = []
 
     def wait_for_span(self, env: Env, event: str, at_least: int, timeout: float = 120.0) -> list[dict]:
         """等 span 日志里 `event` 的记录数达到 `at_least`。
@@ -1031,21 +1127,64 @@ def last_json(text: str) -> dict | None:
     return None
 
 
+def _wire_content_text(content) -> str:
+    """wire 消息 content → 纯文本。
+
+    mock 的 request_echo 回显 `{"role","text"}` 紧凑格式;网关(真实
+    wire)回显 OpenAI / Anthropic 线格式 —— `content` 可能是字符串,
+    也可能是分块数组(`{"type":"text","text":...}` / Anthropic 的
+    `{"type":"text","text":...}`),tool 角色则可能是分块结果。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                # Anthropic tool_result 块 / OpenAI text 块。
+                inner = block.get("text")
+                if isinstance(inner, list):
+                    inner = " ".join(str(x.get("text", "")) for x in inner if isinstance(x, dict))
+                parts.append(str(inner if inner is not None else block.get("content") or ""))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return str(content.get("text") or content.get("content") or "")
+    return ""
+
+
 def echo_user_texts(text: str) -> list[str]:
-    """从 request_echo 回复里取出模型看到的全部 user 消息文本。"""
+    """从 request_echo 回复里取出模型看到的全部 user 消息文本。
+
+    兼容 mock 紧凑格式(`text` 字段)与网关真实 wire 格式(`content`
+    字符串 / 分块数组)。
+    """
     data = last_json(text)
     if not data:
         return []
     out = []
     for m in data.get("messages") or []:
         if m.get("role") == "user":
-            out.append(m.get("text") or "")
+            out.append(m.get("text") if "text" in m else _wire_content_text(m.get("content")))
     return out
 
 
 def echo_tools(text: str) -> list[str]:
+    """从 request_echo 回复里取出模型可见的工具名。
+
+    mock:字符串数组;网关 OpenAI:`[{"type":"function","function":{"name"}}]`;
+    网关 Anthropic:`[{"name", ...}]`。
+    """
     data = last_json(text)
-    return list((data or {}).get("tools") or [])
+    out = []
+    for item in (data or {}).get("tools") or []:
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict):
+            fn = item.get("function")
+            out.append(str((fn or {}).get("name") or item.get("name") or ""))
+    return out
 
 
 def echo_text(turn) -> str:

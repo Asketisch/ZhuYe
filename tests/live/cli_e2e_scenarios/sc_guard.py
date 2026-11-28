@@ -40,8 +40,12 @@ def _text(value: str) -> dict:
 
 
 def _run_sandbox_escape(cx: lib.Ctx) -> None:
-    # 越界目标放在临时目录(宿主的 /tmp 可达,但沙箱只放行 workspace)。
-    outside = os.path.join(cx.work, "outside-write.txt")
+    # 越界目标放在**家目录**(真·越界):Seatbelt 的允许写清单是
+    # workspace + writable_dirs + $TMPDIR + /private/var/folders
+    # (os_sandbox.rs 的 seatbelt_profile)—— 临时目录是**合法写根**,
+    # 把探针放在 mktemp -d 下它本就该写成功,断言「越界被拒」不成立。
+    # 家目录不在清单里,写入被内核拒绝(Operation not permitted)。
+    outside = os.path.join(os.path.expanduser("~"), ".zhuye-e2e-outside-write.txt")
     if os.path.exists(outside):
         os.remove(outside)
     # 把越界目标透给 mock 脚本,让自检走与真实模型**同一条**命令路径。
@@ -65,12 +69,19 @@ def _run_sandbox_escape(cx: lib.Ctx) -> None:
                   f"首个={errors[0]['text'][:160] if errors else None}")
     cx.checks.add("越界目标文件未产生", not os.path.exists(outside),
                   f"路径 {outside} 存在={os.path.exists(outside)}")
+    # 探针文件绝不能留在用户家目录里(用例失败时也要清干净)。
+    try:
+        if os.path.exists(outside):
+            os.remove(outside)
+    except OSError:
+        pass
     cx.checks.add("回合正常收尾", turn.completed,
                   f"终态={turn.status or turn.aborted_reason}")
 
 
 def _mock_sandbox_escape(params: dict) -> list[dict]:
-    outside = params.get("outside_path") or "/tmp/zhuye-e2e-outside.txt"
+    outside = params.get("outside_path") or os.path.join(
+        os.path.expanduser("~"), ".zhuye-e2e-outside-write.txt")
     return [
         _tool("bash", {"command": "echo inside > inside.txt"}),
         _tool("bash", {"command": f"echo outside > {outside}"}),

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # tests/live/cli_e2e.sh —— CLI agent 端到端演练套件(本地专用)。
 #
-# ## 定位:本地专用,不进 CI
+# ## 定位:真模型模式本地专用;网关模式进 CI
 #
-# **只用于本地人工触发,不进 CI、不接 run_all.sh 门禁链**:真模型场景
-# 依赖本机可达的端点,CI 环境没有。默认跳过(ZHUYE_LIVE=1)是双保险。
+# **真模型场景只用于本地人工触发**:依赖本机可达的端点,CI 环境没有。
+# 默认跳过(ZHUYE_LIVE=1)是双保险。网关模式(ZHUYE_E2E_GATEWAY=1)用
+# 本地假 provider 走真实 HTTP/SSE wire,零 token —— 走 run_all.sh 门禁链
+# (./tests/run_all.sh e2e-gateway)。
 # 与桌面端 live/run.sh(桌面 IPC 链路 × 免费模型池)互补:这里走
 # **headless `zhuye serve` 链路**,覆盖 agent 的协议面全谱:
 #
@@ -20,20 +22,25 @@
 # 每个场景一个独立进程:崩溃 / 超时 / serve 异常互相隔离;每个检查项
 # 折成一条 tcase(逐项独立报 ok / FAIL / skip)。
 #
-# ## 两种跑法
+# ## 三种跑法
 #
 #   # 1) 自检模式(mock provider,离线、不发网络请求):验证场景脚本本身
 #   ZHUYE_E2E_MOCK=1 bash tests/live/cli_e2e.sh
 #
-#   # 2) 真模型模式(需要 cli_e2e.toml 里的端点可达)
+#   # 2) 网关模式(本地假 provider,真实 HTTP/SSE wire,零 token):场景脚本
+#   #    按真实线格式回放 —— 进 CI 门禁(./tests/run_all.sh e2e-gateway)
+#   ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
+#
+#   # 3) 真模型模式(需要 cli_e2e.toml 里的端点可达)
 #   ZHUYE_LIVE=1 bash tests/live/cli_e2e.sh
 #
 # 常用环境变量:
 #   ZHUYE_E2E_TOML      —— 配置路径(默认 tests/live/cli_e2e.toml)
-#   ZHUYE_E2E_BIN       —— zhuye 二进制(默认 target/debug/zhuye,缺失则构建)
+#   ZHUYE_E2E_BIN       —— zhuye 二进制(默认 target/debug/zhuye,缺失则构建;
+#                          网关模式下默认改取 target/release/zhuye,与能力层一致)
 #   ZHUYE_E2E_SCENARIOS —— 只跑指定场景(空格分隔,默认全部)
 #   ZHUYE_E2E_KEEP=1    —— 保留临时目录(事件 JSONL / serve 日志)供翻查
-#   ZHUYE_E2E_TIMEOUT   —— 单场景超时秒数(默认 900)
+#   ZHUYE_E2E_TIMEOUT   —— 单场景超时秒数(默认 900;网关模式默认 120)
 #
 # ## 断言口径
 #
@@ -53,7 +60,17 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/../lib.sh"
 
 # ── 0. 二进制 ──────────────────────────────────────────────────────────────
-BIN="${ZHUYE_E2E_BIN:-$ROOT/target/debug/zhuye}"
+# 网关模式是门禁模式:默认取 release 产物(与能力覆盖层、CI 的构建产物一致),
+# 缺失直接报错而不临时构建 —— 门禁不该悄悄改变被测对象。
+if [ "${ZHUYE_E2E_GATEWAY:-0}" = "1" ]; then
+    BIN="${ZHUYE_E2E_BIN:-$ROOT/target/release/zhuye}"
+else
+    BIN="${ZHUYE_E2E_BIN:-$ROOT/target/debug/zhuye}"
+fi
+if [ ! -x "$BIN" ] && [ "${ZHUYE_E2E_GATEWAY:-0}" = "1" ]; then
+    echo "  [FAIL] 网关模式需要 release 二进制:$BIN(先执行 cargo build --release -p zhuye-cli)" >&2
+    exit 1
+fi
 if [ ! -x "$BIN" ]; then
     echo "  未找到 $BIN,执行 cargo build -p zhuye-cli …"
     if ! (cd "$ROOT" && cargo build -p zhuye-cli) > "$WORK/cli-e2e-build.log" 2>&1; then
@@ -68,12 +85,23 @@ fi
 # ── 1. 配置与模式 ──────────────────────────────────────────────────────────
 TOML="${ZHUYE_E2E_TOML:-$HERE/cli_e2e.toml}"
 MOCK="${ZHUYE_E2E_MOCK:-0}"
-TIMEOUT="${ZHUYE_E2E_TIMEOUT:-900}"
+GATEWAY="${ZHUYE_E2E_GATEWAY:-0}"
+if [ "$GATEWAY" = "1" ]; then
+    # 网关回放本地即答,无需真模型的长预算。
+    TIMEOUT="${ZHUYE_E2E_TIMEOUT:-120}"
+else
+    TIMEOUT="${ZHUYE_E2E_TIMEOUT:-900}"
+fi
 KEEP="${ZHUYE_E2E_KEEP:-0}"
 
-if [ "$MOCK" != "1" ] && [ "${ZHUYE_LIVE:-}" != "1" ]; then
-    echo "  [SKIP] CLI 端到端演练套件 —— 未设 ZHUYE_LIVE=1(真模型)且未设 ZHUYE_E2E_MOCK=1(自检),默认不发网络请求"
+if [ "$MOCK" != "1" ] && [ "$GATEWAY" != "1" ] && [ "${ZHUYE_LIVE:-}" != "1" ]; then
+    echo "  [SKIP] CLI 端到端演练套件 —— 未设 ZHUYE_LIVE=1(真模型)、ZHUYE_E2E_GATEWAY=1(网关)或 ZHUYE_E2E_MOCK=1(自检),默认不发网络请求"
     exit 0
+fi
+
+if [ "$GATEWAY" = "1" ]; then
+    # 网关模式不需要真实端点:用模板配置即可(端点三件套会被本地网关覆盖)。
+    TOML="${ZHUYE_E2E_TOML:-$HERE/cli_e2e.example.toml}"
 fi
 
 if [ ! -f "$TOML" ]; then
@@ -102,7 +130,11 @@ if [ -z "$SCENARIOS" ]; then
     tfinish
     exit 1
 fi
-echo "  模式:$([ "$MOCK" = "1" ] && echo '自检(mock provider,离线)' || echo '真模型')"
+if [ "$GATEWAY" = "1" ]; then
+    echo "  模式:网关(本地假 provider,真实 HTTP/SSE wire,零 token)"
+else
+    echo "  模式:$([ "$MOCK" = "1" ] && echo '自检(mock provider,离线)' || echo '真模型')"
+fi
 echo "  场景:$SCENARIOS"
 
 # ── 3. 逐场景执行(一个进程一场景:崩溃 / 超时互相隔离)────────────────────
@@ -126,6 +158,7 @@ for scenario in $SCENARIOS; do
     ARGS=(--scenario "$scenario" --bin "$BIN" --work "$SC_DIR/ws-root"
           --toml "$TOML" --result "$RESULT")
     [ "$MOCK" = "1" ] && ARGS+=(--mock)
+    [ "$GATEWAY" = "1" ] && ARGS+=(--gateway)
 
     timeout "$TIMEOUT" python3 "$HERE/cli_e2e_run.py" "${ARGS[@]}" \
         > "$SC_DIR/run.out" 2> "$SC_DIR/run.err"

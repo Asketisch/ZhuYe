@@ -14,6 +14,7 @@ from __future__ import annotations
 import pytest
 
 from liveutil import (
+    _gateway_backend,
     all_events,
     assert_turn_shape,
     first_event,
@@ -47,11 +48,15 @@ def test_T1_内置工具调用成对且成功(live_session, live_matrix) -> None
     )
     begins = all_events(events, "tool_call_begin")
     ends = all_events(events, "tool_call_end")
-    if not begins:
+    if not begins and not _gateway_backend():
         pytest.skip("本轮模型没有发起工具调用(免费模型行为不保证)")
+    assert begins, "网关后端:脚本保证发起工具调用"
     assert len(begins) == len(ends), f"工具调用未成对:{len(begins)}/{len(ends)}"
     assert_turn_shape(events)
     assert turn_status(events) in ("success", "max_iterations")
+    if _gateway_backend():
+        # 确定后端下可硬断言:读的是真实存在的夹具文件,调用成功。
+        assert ends[0]["msg"].get("is_error") is False, ends[0]["msg"]
 
 
 def test_T2_未注册工具报错但本轮仍收尾(live_session, live_matrix) -> None:
@@ -70,12 +75,14 @@ def test_T2_未注册工具报错但本轮仍收尾(live_session, live_matrix) -
         },
     )
     ends = all_events(events, "tool_call_end")
-    if not ends:
+    if not ends and not _gateway_backend():
         pytest.skip("本轮模型没有发起工具调用")
     # 至少有一个工具调用失败(未注册工具)—— 或模型压根没调(同样跳过)。
     errors = [e for e in ends if e["msg"].get("output", {}).get("is_error")]
-    if not errors:
+    if not errors and not _gateway_backend():
         pytest.skip("模型没有调用未注册工具(行为不保证)")
+    if _gateway_backend():
+        assert errors, "网关后端:未注册工具的调用应 is_error"
     assert_turn_shape(events)
     assert turn_status(events) in ("success", "max_iterations")
 
@@ -95,7 +102,7 @@ def test_T3_工具输出流式回传(live_session, live_matrix) -> None:
             ],
         },
     )
-    if not all_events(events, "tool_call_begin"):
+    if not all_events(events, "tool_call_begin") and not _gateway_backend():
         pytest.skip("本轮模型没有发起工具调用")
     # 输出可能一次性给完(不分片)—— 断言「有工具结果」而非「必须分片」。
     assert all_events(events, "tool_call_end"), "工具调用应有 tool_call_end"
