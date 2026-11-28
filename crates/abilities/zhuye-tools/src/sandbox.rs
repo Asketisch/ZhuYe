@@ -233,8 +233,8 @@ pub(crate) enum WritablePathDecision {
 
 /// 写 / 改 / 删路径分类:写根内 → [`WritablePathDecision::Allow`];
 /// 写根之外(非提权面)→ [`WritablePathDecision::AskApproval`] —— 调用方
-/// (写类工具)应当经审批门强制询问(ZCode alwaysAsk 同款:「写到工作区
-/// 外」是一次高危人工确认,不设路径硬墙);提权面(`.git` / `.agents` /
+/// (写类工具)应当经审批门强制询问(同类 agent 的 alwaysAsk 口径:
+/// 「写到工作区外」是一次高危人工确认,不设路径硬墙);提权面(`.git` / `.agents` /
 /// `.aws` 任意层分量,或 `.zhuye` 提权子项 [`PROTECTED_ZHUYE_CHILDREN`])
 /// → `Err`(硬拒,不提供审批通道 —— 改 hook / 配置是提权面,不是「多问
 /// 一句」能覆盖的风险)。
@@ -344,10 +344,7 @@ pub(crate) async fn resolve_writable_path_with_approval(
                         "write: 用户拒绝写入工作区外路径"
                     );
                     Err(ToolError::PermissionDenied {
-                        reason: format!(
-                            "用户拒绝写入工作区外路径 {}: {reason}",
-                            path.display()
-                        ),
+                        reason: format!("用户拒绝写入工作区外路径 {}: {reason}", path.display()),
                     })
                 }
             }

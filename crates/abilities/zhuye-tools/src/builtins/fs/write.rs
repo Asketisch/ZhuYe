@@ -61,16 +61,11 @@ impl Tool for WriteTool {
             })?;
 
         let path = std::path::Path::new(path_str);
-        // 写路径解析:写根内放行;越界经审批门强制询问(ZCode alwaysAsk
-        // 同款 —— 写工作区外是一次人工确认,不设路径硬墙);`.git` 等元
-        // 数据拒绝。
-        let final_path = crate::sandbox::resolve_writable_path_with_approval(
-            &ctx,
-            "write",
-            &args,
-            path,
-        )
-        .await?;
+        // 写路径解析:写根内放行;越界经审批门强制询问(同类 agent 的
+        // alwaysAsk 口径 —— 写工作区外是一次人工确认,不设路径硬墙);
+        // `.git` 等元数据拒绝。
+        let final_path =
+            crate::sandbox::resolve_writable_path_with_approval(&ctx, "write", &args, path).await?;
         // 固定父目录并拒绝路径替换或符号链接，再读旧内容及原子替换。
         let target = PinnedWrite::prepare(&final_path)
             .map_err(|e| ToolError::Io(format!("prepare {path_str}: {e}")))?;

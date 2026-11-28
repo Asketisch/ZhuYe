@@ -108,9 +108,8 @@ pub(super) fn copy_metadata(source: &File, destination: &File) -> io::Result<()>
         );
         let acl_state = fs::copyfile_state_alloc()?;
         // SAFETY: acl_state 由 copyfile_state_alloc 分配，调用期间保持有效且仅释放一次。
-        let acl_copied = unsafe {
-            fs::fcopyfile(source, destination, acl_state, fs::CopyfileFlags::ACL)
-        };
+        let acl_copied =
+            unsafe { fs::fcopyfile(source, destination, acl_state, fs::CopyfileFlags::ACL) };
         // SAFETY: acl_state 此前已成功分配且尚未释放。
         let acl_freed = unsafe { fs::copyfile_state_free(acl_state) };
         acl_copied?;

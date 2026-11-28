@@ -259,8 +259,7 @@ impl Tool for NotebookEditTool {
                 source,
                 cell_type,
             } => {
-                let (mut nb, abs) =
-                    load_notebook_with_approval(&ctx, "edit", &path).await?;
+                let (mut nb, abs) = load_notebook_with_approval(&ctx, "edit", &path).await?;
                 let cell = nb
                     .cells
                     .get_mut(index)
@@ -287,8 +286,7 @@ impl Tool for NotebookEditTool {
                 source,
                 cell_type,
             } => {
-                let (mut nb, abs) =
-                    load_notebook_with_approval(&ctx, "insert", &path).await?;
+                let (mut nb, abs) = load_notebook_with_approval(&ctx, "insert", &path).await?;
                 if index > nb.cells.len() {
                     return Err(ToolError::InvalidArgs {
                         message: format!("insert index {index} out of range"),
@@ -311,8 +309,7 @@ impl Tool for NotebookEditTool {
                 })
             }
             NotebookAction::Delete { path, index } => {
-                let (mut nb, abs) =
-                    load_notebook_with_approval(&ctx, "delete", &path).await?;
+                let (mut nb, abs) = load_notebook_with_approval(&ctx, "delete", &path).await?;
                 if index >= nb.cells.len() {
                     return Err(ToolError::InvalidArgs {
                         message: format!("cell index {index} out of range"),
