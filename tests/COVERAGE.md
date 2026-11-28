@@ -8,14 +8,15 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 507 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 512 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
 | SDK 单测 | `sdks/*/tests/` | SDK 纯逻辑(mock serve),随包发布 | ✅ | Python 28 / TS 40 条 |
 | 原生 Python 绑定 | `tests/native-python/` | 安装实际构建的 PyO3 wheel,验证 Python 接口 | ✅ | 2 条 |
 | crate 单测 | `crates/**/tests/` | 内部单元与集成 | — | 既有 |
-| **实模型演练层**(可选) | `tests/live/` | **真实模型**下的引擎行为(协议形状) | ❌ | 10 条 pytest + 28 场景(cli_e2e 套件,本地专用) |
+| **实模型演练层**(可选) | `tests/live/` | **真实模型**下的引擎行为(协议形状) | ❌ | 14 条 pytest + 31 场景(cli_e2e 套件,本地专用) |
+| **网关门禁**(真实调用路径) | `tests/e2e_gateway/` | 真实 LLM 调用路径走本地假 provider(真实 wire、零 token):cli_e2e / 实模型层 / 评测流水线 | ❌ | 31 场景 128 项 + 14 条 + 36 结果 |
 
 **新增能力断言只落能力覆盖层一处** —— 不要在 SDK 测试里重复写协议/能力断言。
 理由:SDK 自身的 bug 会把 Rust 的 bug 遮住(见 §6 已修复项 D1)。
@@ -80,6 +81,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | plan 只读边界×进入路径 | `test_plan_readonly.py` 5 条:五种进入路径(--plan-mode / 工具 EnterPlanMode / op enter / set / cycle×2)× 动作阶梯(写/edit/delete/危险bash/子代理被拒,read/安全bash/PlanWrite 放行),拒绝文案 `Denied by hook`,退出批准后写恢复 | — | — | ✅(plan_mode_gate 25 条含路径穿越/别名绕过) | — |
 | plan 持久化与恢复 | `persistence/test_plan_persistence.py` 6 条:跨周期 plan_ready/plan_rejected 记录落盘带 at 且快照一一对应(F1)、多次打回快照累积与内容一致(F2)、跨进程 --resume 续周期+历史可见(F3)、resume 模式仅来自旗标(写成功/被拒双态,F4)、修订循环中强杀→resume 历史成对(F5) | — | — | ✅(recorder serde + resume 单测) | — |
 | plan 跨功能组合 | `runtime/test_plan_cross_feature.py` 6 条:plan+goal 正交(达成/未达成续作注入,G1)、执行期远程工具配对(G2)、plan 期拒子代理/执行期放行带进度事件(G3)、执行期逐工具审批(G4)、exec --plan-mode headless 自动应答(产出即打断、退出码非 122,G5) | — | — | ✅(goal controller 单测) | — |
+| 真实 LLM 调用路径的网关门禁 | `tests/e2e_gateway/run.sh` 三段全绿:cli_e2e 31 场景 128 项(真实 HTTP/SSE wire,含原本 needs_model 的 cache_hit/cache_write)、实模型演练层 14 条协议形状断言(网关后端下工具类断言为硬断言,零 skip)、评测流水线 18 用例 × 2 侧(真实 wire + 压缩摘要路径真实执行) | — | — | ✅(`openai_wiremock` 同形解析) | live 真模型层 / 实测基线 |
 | plan 状态机 wire 等价复跑 | `protocol/test_plan_lifecycle_wire.py` 7 条:三次打回+修订请求含改写文本与反馈(W1)、两周期重入(W2)、挂起打断(W3)各 × openai/anthropic 双真实 SSE 方言(修订请求体经 `gateway.requests` 断言);W4 修订中途 HTTP 429 切凭证后 plan 照常产出,凭证序列与 failover 后上下文逐条断言 | — | — | ✅(wiremock 同形解析) | — |
 | 长会话摘要压缩及恢复 | 本地网关记录摘要请求、落盘摘要、重启后增量摘要和模型请求 | — | — | ✅(压缩策略及回放单测) | — |
 | 读取、审批、修改和验证 | 场景测试(批准后真实修改与命令验证;拒绝时文件不变且理由回流) | — | — | 工具权限及审批单测 | — |
@@ -611,6 +613,15 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 
 ### 待修复
 
+网关后端(真实 LLM 调用路径的离线形态)落地时发现:
+
+- **cli_e2e 的沙箱越界探针位置假设过时**:`sandbox_escape_blocked` 场景
+  原本把「越界目标」放在 `mktemp -d` 下,而 Seatbelt 的允许写清单含
+  `$TMPDIR` 与 `/private/var/folders`(os_sandbox.rs 的 seatbelt_profile)
+  —— 临时目录本就是**合法写根**,断言「越界被拒」不成立(实测静默成功)。
+  已改为家目录探针(真越界,内核拒绝)。**不是引擎回归**:Seatbelt 本身
+  工作正常(写家目录被内核 EPERM 拒绝)。
+
 plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以下问题,
 均未阻塞能力面(有 workaround 或影响面窄),待单独任务处置:
 
@@ -811,7 +822,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/runtime/test_complexity_routing.py` | 2 条(v1.11 桌面#3:档位命中映射 / 回退 primary) |
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
-| **能力覆盖层合计** | **507 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **512 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 4 条(L1–L4) |
 | `live/test_live_tools.py` | 3 条(T1–T3) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |
@@ -847,6 +858,10 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
   路径);自动阈值触发(B5 原型)在 mock 下与 plan 流交互时序不稳,且自动
   压缩触发本身已由 `test_long_session.py`(CI 门禁内)覆盖 —— 该组合不再
   单独钉 mock 版,真压缩语义以 B4 + long_session 两处为准。
+- **网关模式覆盖不到的**:上游真实行为(真实限流 / 断流 / 延迟 / 模型
+  工具选择)仍只有实模型层能测 —— 网关只保证「我们的状态机在真实 wire
+  上正确」;prompt cache 的真实命中依赖上游前缀缓存策略,网关侧是
+  确定性注入的 usage 分段。网关模式与实模型层互为补充,不互相替代。
 - **库门面嵌入的 PlanModeGate 条件注册**:`ZhuyeBuilder` 仅
   `plan_mode(true)` 时注册只读硬边界 —— 运行时才切进 Plan 的库嵌入会话
   无硬拒绝(gate 白名单/拒绝面在 wire 层已由 E 组覆盖;该注册分支属

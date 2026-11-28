@@ -236,19 +236,37 @@ scripts/free_model_practice.sh --models cohere/north-mini-code:free --out report
 形状」,而 `cli_e2e` 打的是**完整 agent 会话**(真实模型自己决定调什么
 工具、走几步、怎么收尾),断言的是协议事件形状 + 产物存在性。
 
-**定位:本地专用,不进 CI、不接 `run_all.sh` 门禁链** —— 真模型场景
-依赖本机可达的端点,CI 环境没有;默认跳过(`ZHUYE_LIVE=1` / 自检模式
-`ZHUYE_E2E_MOCK=1` 双保险)。
+**定位:真模型模式本地专用(不进 CI)** —— 真模型场景依赖本机可达的端点,
+CI 环境没有;默认跳过(`ZHUYE_LIVE=1` / 自检模式 `ZHUYE_E2E_MOCK=1`
+双保险)。**但网关模式进 CI**:见下。
 
-### 两种跑法
+### 三种跑法
 
 ```bash
-# 真模型:走 cli_e2e.toml 里的端点
+# 真模型:走 cli_e2e.toml 里的端点(本地专用,需外网与额度)
 ZHUYE_LIVE=1 bash tests/live/cli_e2e.sh
 
-# 自检:内置 mock provider,离线、不发网络请求 —— 验证场景脚本本身
+# 自检:内置 mock provider(进程内),离线、不发网络请求 —— 验证场景脚本本身
 ZHUYE_E2E_MOCK=1 bash tests/live/cli_e2e.sh
+
+# 网关:本地假 provider 按真实 HTTP/SSE wire 回放同一份脚本,零 token、可进 CI
+ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
+# CI 门禁入口(三段:cli_e2e + 实模型层 pytest + 评测流水线):
+./tests/run_all.sh e2e-gateway
 ```
+
+### 三种模型来源的分工
+
+| 模式 | 模型来源 | wire | usage 缓存分段 | 覆盖 |
+|---|---|---|---|---|
+| 自检(mock) | 进程内 `MockClient` | 无 | 恒 0 | 引擎状态机 |
+| 网关 | `tests/functional/gateway.py` 的 `ScriptedGateway` | 真 HTTP | 可配置 | 状态机 + wire + 缓存 + 压缩摘要 |
+| 真模型 | 真实 provider | 真 HTTP | 取决于上游 | 上游真实行为 |
+
+网关模式比自检多覆盖到的:真实 HTTP/SSE 线缆(reqwest / 流解析 / usage
+采集)、缓存命中与写入分段上报、压缩摘要路径(摘要调用由 router 单独
+应答,不消耗主流程脚本行)、限流故障转移。`cache_hit` / `cache_write`
+两个原本「需真模型」的场景因此也能离线跑通。
 
 ### 文件布局
 

@@ -80,7 +80,7 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 | 脚本 | 一句话职责 |
 |---|---|
 | `ofm_gateway.sh` | 本地免费模型网关的启停与状态查询助手(**不执行 `npm install`**) |
-| `free_model_practice.sh` | 免费模型横向对比演练,跑真实模型输出 Markdown 对比表 |
+| `free_model_practice.sh` | 免费模型横向对比演练,跑真实模型输出 Markdown 对比表(**真模型专用**:衡量模型能力,不走本地假 provider 网关后端) |
 
 - `ofm_gateway.sh` 不装依赖:安装依赖会修改宿主状态,必须由用户显式触发 —— 这是本目录「脚本不碰宿主状态」边界的样板。
 

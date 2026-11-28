@@ -25,7 +25,8 @@ provider 验证流水线可用 —— **不衡量模型能力**,真实基线必�
 | `tests/rust/` | CLI 参数面的老 bash 套件(参数矩阵与输出契约) |
 | `tests/sdk-python/`、`tests/sdk-ts/` | 双 SDK 真二进制绑定层:只测两个客户端自己的行为 |
 | `tests/native-python/` | 原生 Python 绑定:安装实际构建的 PyO3 wheel 并验证 |
-| `tests/live/` | 实模型演练层:真实模型下的引擎行为,默认 SKIP |
+| `tests/live/` | 实模型演练层:真实模型下的引擎行为,默认 SKIP;亦支持网关后端(离线可跑) |
+| `tests/e2e_gateway/` | 真实 LLM 调用路径的网关门禁入口(cli_e2e + live + eval 三段,零 token) |
 | `tests/contracts/` | 协议契约样本(EventMsg 全变体线格式) |
 | `tests/eval/` | 评测用例与质量跑批 |
 | `tests/verification/` | 事故回放与核心语义差分:新旧二进制在同一确定性输入上对比语义投影;Protocol v0 加变体走 `event:<TYPE>` / `rollout:<TYPE>` 逐条批准 |
@@ -99,7 +100,7 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 
 ### 入口子命令
 
-`./tests/run_all.sh` 接受 7 个子命令:
+`./tests/run_all.sh` 接受 9 个子命令:
 
 | 子命令 | 覆盖范围 |
 |---|---|
@@ -110,9 +111,43 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 | `sdk-ts` | 只跑 TS SDK 绑定层 |
 | `native-python` | 构建并安装 wheel,验证原生 Python 绑定 |
 | `live` | 实模型演练层(真实模型;默认 SKIP,需 `ZHUYE_LIVE=1`) |
+| `eval-offline` | 评测流水线离线自检(mock provider,无费用) |
+| `e2e-gateway` | 真实 LLM 调用路径的网关门禁(本地假 provider,真实 wire,零 token) |
 
 - `functional` 跳过 cargo test / clippy / fmt / doc(那部分由既有 CI job 覆盖),并对 Rust 参数面设置 `ZHUYE_SKIP_WORKSPACE=1`。
 - 拼错套件名会在触发构建前直接报错退出。
+
+### 网关门禁:真实 LLM 调用路径的离线形态
+
+仓库里真正向模型发请求的有三处:cli_e2e 场景套件(`tests/live/cli_e2e.sh`)、
+实模型演练层(`tests/live/`)、评测流水线(`tests/eval/run.py`)。三者都支持
+**网关后端** —— 模型调用由能力覆盖层的共享假 provider
+(`tests/functional/gateway.py`)应答,走完整 HTTP/SSE wire 但零 token:
+
+| 模式 | 模型来源 | wire | usage 缓存分段 | 用途 |
+|---|---|---|---|---|
+| mock(进程内) | `MockClient` | 无 | 恒 0 | 引擎状态机 |
+| 网关 | `ScriptedGateway` | 真 HTTP | 可配置 | 状态机 + wire + 缓存 + 压缩摘要 |
+| 真模型 | 真实 provider | 真 HTTP | 取决于上游 | 上游真实行为 |
+
+- `ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh` —— 31 场景走真实 wire;
+- `ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 python3 -m pytest tests/live` ——
+  14 条协议形状断言,网关后端下「模型没按预期调工具就 skip」的分支不再
+  触发,工具类断言成为硬断言;
+- `python3 tests/eval/run.py --gateway …` —— 评测流水线走真实 wire,压缩
+  摘要路径真实执行(摘要调用由 router 单独应答,不消耗主流程脚本行)。
+
+三者合起来是 `./tests/run_all.sh e2e-gateway`(CI 门禁入口,
+`tests/e2e_gateway/run.sh`)。
+
+**网关模式不能替代真模型的场景**(别误用):
+
+- `tests/eval/run_quality.sh`(真实模型质量基线)与
+  `scripts/free_model_practice.sh`(免费模型横向对比)按设计就是真模型
+  专用 —— 它们衡量的是**模型能力**,网关的确定性脚本没有能力可言;
+- 上游真实行为(真实限流 / 断流 / 延迟 / 模型工具选择)只有实模型层能测;
+- prompt cache 的**真实命中**依赖上游前缀缓存策略,网关侧是确定性注入
+  的 usage 分段 —— 验证的是「引擎正确采集与上报分段」,不是「上游会命中」。
 
 ### 离线与隔离
 

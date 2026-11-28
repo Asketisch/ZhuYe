@@ -219,6 +219,14 @@ TASKS: dict[str, dict] = {
         "note": "A-Q17~A-Q19:实模型演练层(需 ZHUYE_LIVE=1 与真实凭据)",
         "enabled": False,
     },
+    "agent.e2e.gateway": {
+        # 真实 LLM 调用路径的离线路径:cli_e2e 场景套件 + 实模型演练层 +
+        # 评测流水线,三处都走本地假 provider(真实 HTTP/SSE wire,零 token)。
+        "coverage": "deterministic",
+        "command": ["tests/run_all.sh", "e2e-gateway"],
+        "note": "真实 LLM 调用路径的网关门禁(31 场景 + 14 条 + 18 用例 ×2 侧,零 token)",
+        "timeout_s": 3600,
+    },
     "agent.quality": {
         "coverage": "conditional",
         "command": ["tests/eval/run_quality.sh"],
@@ -263,12 +271,14 @@ SUITES: dict[str, list[str]] = {
         "agent.contract.provider",
         "sdk.ts.unit", "sdk.python.unit", "sdk.binding", "sdk.binding.ts",
         "sdk.native-python", "agent.security", "agent.quality.unit",
+        "agent.e2e.gateway",
     ],
     # 夜间:完整故障、编排、fuzz、性能、语义差分
     "nightly": [
         "agent.integration.orchestration", "agent.integration.provider",
         "agent.fault", "agent.fault.lock", "agent.fuzz", "agent.performance",
         "agent.soak", "agent.eval", "agent.quality", "agent.contract.differential",
+        "agent.e2e.gateway",
     ],
     # 发布候选:最终产物与版本矩阵
     "release": [

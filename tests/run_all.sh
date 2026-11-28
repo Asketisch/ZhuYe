@@ -11,12 +11,17 @@
 #   ./tests/run_all.sh sdk-ts     # 只跑 TS SDK 绑定层
 #   ./tests/run_all.sh native-python # 构建 wheel 并验证原生 Python 绑定
 #   ./tests/run_all.sh eval-offline  # 评测流水线离线自检(mock provider,无费用)
+#   ./tests/run_all.sh e2e-gateway  # 真实 LLM 调用路径的网关门禁(本地假 provider,零 token)
 #
 # `functional` 是 CI 的门禁入口:跳过 cargo test / clippy / fmt / doc
 # (那部分由既有 CI job 覆盖),跑真正的功能覆盖。
 #
 # `live` 是**实模型演练层**:用真实模型跑同一条引擎链路,断言协议形状。
 # 默认 SKIP(不发起网络请求)—— 它需要外网与免费额度,不适合当 CI 门禁。
+#
+# `e2e-gateway` 是**真实 LLM 调用路径的离线路径**:cli_e2e 场景套件、实模型
+# 演练层、评测流水线三处都改用本地假 provider(真实 HTTP/SSE wire)跑一遍
+# —— 零 token、零外网,可当 CI 门禁,与真模型模式互为补充。
 
 set -u
 
@@ -34,8 +39,8 @@ cd "$ROOT"
 # 先校验套件名,避免拼错参数时仍触发构建。
 for s in "${SUITES[@]}"; do
     case "$s" in
-        functional|functional-layer|live|rust|sdk-python|sdk-ts|native-python|eval-offline) ;;
-        *) echo "未知套件:$s(可选:functional / functional-layer / live / rust / sdk-python / sdk-ts / native-python / eval-offline)" >&2; exit 2 ;;
+        functional|functional-layer|live|rust|sdk-python|sdk-ts|native-python|eval-offline|e2e-gateway) ;;
+        *) echo "未知套件:$s(可选:functional / functional-layer / live / rust / sdk-python / sdk-ts / native-python / eval-offline / e2e-gateway)" >&2; exit 2 ;;
     esac
 done
 
@@ -72,6 +77,7 @@ for s in "${SUITES[@]}"; do
         sdk-ts)      RUNNERS=("$HERE/sdk-ts/run.sh") ;;
         native-python) RUNNERS=("$HERE/native-python/run.sh") ;;
         eval-offline) RUNNERS=("$HERE/eval/run_offline.sh") ;;
+        e2e-gateway) RUNNERS=("$HERE/e2e_gateway/run.sh") ;;
     esac
     echo
     echo "╔══════════════════════════════════════════════════╗"

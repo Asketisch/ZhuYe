@@ -34,6 +34,7 @@
 | `agent.soak` | 高负载长稳 | env 锁压测 + 长会话压缩/重启映射 |
 | `agent.performance` | 冷启动、首事件、RSS 基线 | 映射 bench |
 | `agent.eval` | 真实模型协议与终态演练 | 条件项 |
+| `agent.e2e.gateway` | 真实 LLM 调用路径的离线门禁(cli_e2e 场景 / 实模型演练层 / 评测流水线走本地假 provider,真实 wire、零 token) | 映射 `tests/run_all.sh e2e-gateway` |
 | `agent.quality` | 固定任务集、真实模型及基线/候选版本比较 | 显式启用的观察项 |
 
 `CASE_INDEX` 保留 A 系列编号,允许按单个规划用例选择所属任务。新增能力时,
