@@ -8,6 +8,13 @@
   text, call_id?} 汇报;`Op::QuerySubagents` 回 `subagent_status`
   {children:[{child_id, role, state: running|completed|failed|cancelled,
   iteration, total_tokens, ...}]};
+- 子代理 spec 来源优先级:config `[[subagents]]` > 工作区
+  `.zhuye/subagents/*.md` > `$ZHUYE_HOME/subagents/*.md` > 内置
+  `explorer`(zhuye-exec/src/bootstrap.rs)。文件式 spec 的 frontmatter
+  必带 `name` + `role`(正文是 system_prompt 兜底);同步结果的
+  `tool_call_end` metadata 带 {subagent_role, session_id, activeWorkers},
+  子会话 rollout 的 session_meta 带 `parent_session_id`,父 rollout 落
+  `fork` {branch_name: <role>, child_session_id} 记录;
 - 后台任务:bash 工具带 `run_in_background = true` → 返回
   {"background":true, task_id} 与文本「[background task {id} started]」;
   完成后**没有**专门的 wire 事件 —— 结果被拼成文本项
@@ -28,7 +35,9 @@
 
 from __future__ import annotations
 
+import glob
 import json
+import os
 import time
 
 import cli_e2e_lib as lib
@@ -94,6 +103,99 @@ SUBAGENT = lib.Scenario(
     effort="low",
     defaults={},
     mock_script=_mock_subagent,
+)
+
+
+# ── subagent_spec_file:文件式 spec(.zhuye/subagents/*.md)─────────────────
+
+
+def _setup_scout(ws: str) -> None:
+    subagents = os.path.join(ws, ".zhuye", "subagents")
+    os.makedirs(subagents, exist_ok=True)
+    with open(os.path.join(subagents, "scout.md"), "w", encoding="utf-8") as f:
+        f.write(
+            "---\n"
+            "name: scout\n"
+            "role: scout\n"
+            "description: 侦察兵\n"
+            "---\n"
+            "你是一名侦察兵,回答以「侦察完成:」开头。\n"
+        )
+
+
+def _run_subagent_spec(cx: lib.Ctx) -> None:
+    env = cx.env(setup=_setup_scout)
+    s = cx.session(env)
+    turn = s.turn("请用 call_scout 工具侦察关键文件。", timeout=cx.timeout())
+
+    if "call_scout" not in turn.tool_names:
+        lib.skip_all(cx, ["文件式 spec 注册出 call_scout 工具并被调用",
+                          "子代理结果回到 tool_call_end(text + metadata)",
+                          "子会话 rollout 带 parent_session_id",
+                          "父 rollout 落 fork 记录(branch_name)",
+                          "回合正常收尾"],
+                     "模型未按提示调用 call_scout(真模型自由发挥)")
+        return
+    cx.checks.add("文件式 spec 注册出 call_scout 工具并被调用",
+                  "call_scout" in turn.tool_names, f"工具序列={turn.tool_names}")
+
+    calls = lib.tool_calls_by_name(turn, "call_scout")
+    call = calls[0] if calls else None
+    end = (call or {}).get("end")
+    output_text = (call or {}).get("text") or ""
+    metadata = (end or {}).get("output", {}).get("metadata") or {}
+    cx.checks.add("子代理结果回到 tool_call_end(text + metadata)",
+                  call is not None and not call["is_error"]
+                  and "侦察完成" in output_text
+                  and metadata.get("subagent_role") == "scout"
+                  and bool(metadata.get("session_id")),
+                  f"end={json.dumps(end, ensure_ascii=False)[:220]}")
+
+    # 子会话 rollout:独立 JSONL,session_meta.parent_session_id 指向父会话。
+    child_meta = None
+    for path in glob.glob(os.path.join(env.zhuye_home, "sessions", "**", "*.jsonl"),
+                          recursive=True):
+        try:
+            with open(path, encoding="utf-8") as f:
+                first_line = f.readline().strip()
+            record = json.loads(first_line) if first_line else {}
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (record.get("type") == "session_meta"
+                and record.get("parent_session_id")
+                and record.get("session_id") != s.session_id):
+            child_meta = record
+            break
+    cx.checks.add("子会话 rollout 带 parent_session_id",
+                  child_meta is not None and str(child_meta.get("parent_session_id")) == str(s.session_id),
+                  f"child_meta={json.dumps(child_meta, ensure_ascii=False)[:160]}")
+
+    # 父 rollout:fork 记录(branch_name = role,child_session_id 关联)。
+    forks = [r for r in env.rollout_records(s.session_id or "")
+             if r.get("type") == "fork"]
+    cx.checks.add("父 rollout 落 fork 记录(branch_name)",
+                  any(r.get("branch_name") == "scout" and r.get("child_session_id")
+                      for r in forks),
+                  f"forks={json.dumps(forks, ensure_ascii=False)[:200]}")
+    cx.checks.add("回合正常收尾", turn.completed,
+                  f"终态={turn.status or turn.aborted_reason}")
+
+
+def _mock_subagent_spec(params: dict) -> list[dict]:
+    return [
+        _tool("call_scout", {"prompt": "侦察关键文件"}),
+        _text("侦察完成:src/main.rs 是关键文件。"),   # 子代理自己的模型回复
+        _text("侦察兵已归队。"),
+    ]
+
+
+SUBAGENT_SPEC = lib.Scenario(
+    "subagent_spec_file",
+    "子代理:文件式 spec(.zhuye/subagents/*.md)→ 结果回流 + 父子 rollout 关联",
+    _run_subagent_spec,
+    effort="low",
+    defaults={},
+    mock_script=_mock_subagent_spec,
 )
 
 

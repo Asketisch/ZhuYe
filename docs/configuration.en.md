@@ -61,6 +61,42 @@ Groups with `endpoint = "anthropic"` also support keyless local gateways
 `endpoint = "ollama"` additionally accept the local-inference-only fields
 `keep_alive_secs` / `num_ctx` / `num_gpu`.
 
+## Persona / user preferences (`[active].persona`)
+
+`[active].persona` (default on; explicit `false` disables it) controls the
+personalization injection:
+
+```toml
+[active]
+persona = true                   # false = do not read persona.toml / preferences.json
+```
+
+A **persona profile** (the user's explicit declaration written for the agent)
+lives in `<workspace>/.zhuye/persona.toml` or `~/.zhuye/persona.toml`
+(workspace first; the local scope overrides the global one):
+
+```toml
+name = "ZhuYe"
+voice = "concise and direct"
+principles = ["never fabricate facts"]
+soul = "free-form extra body"
+```
+
+It is injected as the `## Persona` system-prompt section (before
+`## Plan Mode` / `## Agent Memory`).
+
+**User preferences** are learned by the model through the built-in
+`preference` tool and stored in `$ZHUYE_HOME/preferences.json`
+(`{"prefs": {"<key>": {value, observations, status, evidence}}}`). A learned
+preference stays `pending` and is **not injected** until the user confirms it
+with `zhuye preference accept <key>`; from the next turn on it is injected as
+the `## 用户偏好(从使用中学习,已确认)` section. `reject` stops learning that
+key; `forget` deletes it; a changed value automatically returns to pending.
+The injection side re-reads the files every turn (cross-process CLI changes
+are visible immediately) and participates in prompt-snapshot freshness
+checks, so session-written memory / accepted preferences are never masked by
+the bytes frozen at the first call.
+
 ## Migrating from v1 configs
 
 The v1 fixed sections `[anthropic]` / `[openai]` / `[ollama]` are **still

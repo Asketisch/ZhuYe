@@ -4,7 +4,7 @@
 
 ## 目录是什么
 
-`zhuye` 二进制的 16 个工具类子命令实现所在，一文件对应一个子命令；`mod.rs` 只放模块登记，分发逻辑在 `src/main.rs`。
+`zhuye` 二进制的 17 个工具类子命令实现所在，一文件对应一个子命令；`mod.rs` 只放模块登记，分发逻辑在 `src/main.rs`。
 
 ## 子命令速览
 
@@ -13,6 +13,7 @@
 | `config.rs` | `config` | 查看 / 修改配置项 |
 | `doctor.rs` | `doctor` | 环境体检与配置导出 |
 | `hooks.rs` | `hooks` | 内置 hook 的启用与停用 |
+| `preference.rs` | `preference` | 用户偏好确认与查看（个性化审批门：ls / accept / reject / forget，读写 `$ZHUYE_HOME/preferences.json`） |
 | `init.rs` | `init` | 初始化工作区 |
 | `login.rs` | `login` | 账号登录与凭据管理 |
 | `lsp.rs` | `lsp` | LSP server 列表与状态 |

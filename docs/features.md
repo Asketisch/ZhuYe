@@ -129,6 +129,11 @@ LLM 不可见)→ 执行期审批(权限规则 / floor);三层正交,不要混�
   OTLP/HTTP 上报,需先扩展插件 hook 形态(列路线图);
 - `zhuye-eval` —— 独立评测工具(`zhuye-eval-score` 二进制),非 agent
   运行时能力,不插件化。
+- Persona / 用户偏好(F19,`persona.toml` + `preferences.json` +
+  `preference` 工具 + `zhuye preference` 子命令)—— 注入点在 StateGraph
+  PreLoop 的 system prompt 组装;插件 hook 只能注入 user 消息,做不了
+  system prompt 段;偏好库需跨会话持久化 + 用户确认管理面(与内置
+  hooks 启停同型),故保留内置并走主循环。
 
 ## 多 LLM provider(默认)
 
@@ -180,6 +185,29 @@ side-channel 让用户发起的并发 agent 与主轮次并行互不干扰(由 `
 - **BM25 相关性排序**(`zhuye-bm25`)—— 本地检索排序,不依赖模型;
 - **提示词库外置**(`zhuye-prompt`)—— 提示词按模型匹配外置,见
   [docs/prompts.md](prompts.md)。
+
+## 个性化:Persona / 用户偏好(默认)
+
+`zhuye-memory` 的 F19 接线:两条互补的「用户声明 → system prompt」通道,
+都注入 core prompt(pre_loop 组装,插在 `## Plan Mode` / `## Agent Memory`
+之前;用户显式声明靠前表达权威顺序):
+
+- **Persona 档案**(用户写给 agent 的显式声明):`<workspace>/.zhuye/persona.toml`
+  或 `$ZHUYE_HOME/persona.toml`(工作区优先,局部覆盖全局),字段
+  `name` / `voice` / `principles` / `soul`,渲染为 `## Persona` 段;
+- **用户偏好**(agent 从使用中学到的,带审批门):模型经 `preference` 工具
+  记录到 `$ZHUYE_HOME/preferences.json` 的偏好默认 `pending`,**不注入**
+  —— 防止一次偶然行为被当成长期偏好;用户 `zhuye preference accept <key>`
+  确认后转 `active`,**下一 turn 起**渲染为 `## 用户偏好(从使用中学习,
+  已确认)` 段。`reject` 之后该 key 不再学习;偏好值变化自动退回 pending
+  (旧确认不再适用)。accept / reject / forget 只有 CLI 能做,模型不能
+  自我确认审批门。
+
+开关 `[active].persona`(默认开;显式 `false` 关闭):两个文件都不存在 /
+偏好库为空时零变化。注入文本参与 prompt snapshot 的新鲜度校验 —— 会话
+内写入的记忆 / CLI accept 后的偏好不会被首次调用的冻结字节顶掉,内容
+变化时下一轮按新值重渲染一次再定格。AGENTS.md(项目规范,`AgentsMdHook`
+首轮注入 user 消息)与记忆注入是另外两条独立通道,互不替代。
 
 ## Prompt cache 保温(需配置)
 

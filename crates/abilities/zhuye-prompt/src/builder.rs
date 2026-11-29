@@ -42,6 +42,13 @@ pub const PLAN_MODE_HEADER: &str = "## Plan Mode";
 /// 在 core system prompt 中标记项目指令(AGENTS.md)注入段的标题。
 pub const AGENTS_MD_HEADER: &str = "## Project Instructions";
 
+/// 在 core system prompt 中标记 Persona / 用户偏好(F19)注入段的标题。
+///
+/// 段文本由 `zhuye_memory::compose_prompt_sections` 渲染,自带
+/// `## Persona` 与 `## 用户偏好(从使用中学习,已确认)` 两级标题;
+/// 本常量供调用方与测试定位插入位置。
+pub const PERSONA_HEADER: &str = "## Persona";
+
 /// 附加到每个 agent system prompt(在 provider 序列化之前)的共享
 /// Plan mode 说明。统一放在此处可避免 Anthropic / OpenAI / Ollama
 /// 之间出现措辞漂移。
@@ -181,8 +188,38 @@ pub fn append_agents_md_section(core: &mut String, content: &str) {
          Treat them as binding conventions for this workspace.\n\n{}",
         content.trim()
     );
-    // 找 PLAN_MODE_HEADER / MEMORY_HEADER 中最先出现的位置作为插入点。
-    let insert_pos = [PLAN_MODE_HEADER, MEMORY_HEADER]
+    insert_section_before_anchors(core, &section, &[PLAN_MODE_HEADER, MEMORY_HEADER]);
+}
+
+/// v1.x F19:Persona / 用户偏好注入段。
+///
+/// `content` 是 `zhuye_memory::compose_prompt_sections` 的输出(自带
+/// `## Persona` / `## 用户偏好…` 段头;无 persona 文件且无 active 偏好时
+/// 为空)。语义上是「用户显式人格声明」—— 插在 agent 人格(custom_main)
+/// 之后、Project Instructions / Plan Mode / Agent Memory 之前:用户显式
+/// 声明优先级最高,权威顺序由**靠前的位置**表达。锚点取
+/// [`AGENTS_MD_HEADER`] / [`PLAN_MODE_HEADER`] / [`MEMORY_HEADER`] 中
+/// **最先出现**者;AGENTS.md 段通常经 hook 通道注入 user 消息而非 core,
+/// 锚点列表把它排最前只是兜底「若 core 里确实有该段,persona 仍在它前面」。
+/// 皆缺则追加到 core 末尾。`content` 为空时 no-op —— 默认部署没有
+/// persona 文件、偏好库为空,零变化。
+pub fn append_persona_section(core: &mut String, content: &str) {
+    if content.trim().is_empty() {
+        return;
+    }
+    insert_section_before_anchors(
+        core,
+        content.trim(),
+        &[AGENTS_MD_HEADER, PLAN_MODE_HEADER, MEMORY_HEADER],
+    );
+}
+
+/// 在 `anchors` 中**最先出现**者之前插入 `section`;皆缺则追加到 core
+/// 末尾(先补齐结尾换行,再空行分隔)。`append_agents_md_section` /
+/// `append_persona_section` 共用的落点逻辑 —— 两者的插入语义必须一致,
+/// 否则双通道(AGENTS.md hook / persona core)下的段序会漂移。
+fn insert_section_before_anchors(core: &mut String, section: &str, anchors: &[&str]) {
+    let insert_pos = anchors
         .iter()
         .filter_map(|h| core.find(h))
         .min()
@@ -195,11 +232,11 @@ pub fn append_agents_md_section(core: &mut String, content: &str) {
             new.push('\n');
         }
         new.push('\n');
-        new.push_str(&section);
+        new.push_str(section);
         new.push('\n');
     } else {
         new.push_str(&core[..insert_pos]);
-        new.push_str(&section);
+        new.push_str(section);
         new.push_str("\n\n");
         new.push_str(&core[insert_pos..]);
     }
@@ -842,6 +879,51 @@ mod tests {
         let mut s = original.clone();
         append_agents_md_section(&mut s, "");
         append_agents_md_section(&mut s, "  \n\t ");
+        assert_eq!(s, original, "空内容不得改动 core");
+    }
+
+    /// F19 Persona 段:插在 agent persona 之后、Plan Mode 与 Memory 之前
+    /// (用户显式声明优先级最高,权威顺序靠前表达)。
+    #[test]
+    fn append_persona_section_lands_before_plan_and_memory() {
+        let mut s = LayeredPrompt::compose_core("base persona", "remember this");
+        append_persona_section(&mut s, "## Persona\n名字:烛夜\n语气:简洁直接");
+        let agent = s.find("base persona").expect("agent persona 缺失");
+        let f19 = s.find(PERSONA_HEADER).expect("Persona 段缺失");
+        let plan_header = s.find(PLAN_MODE_HEADER).expect("Plan Mode 头缺失");
+        let memory = s.find(MEMORY_HEADER).expect("memory 头缺失");
+        assert!(
+            agent < f19 && f19 < plan_header && plan_header < memory,
+            "顺序应为 agent persona < ## Persona < ## Plan Mode < ## Agent Memory;got: {s}"
+        );
+        assert!(s.contains("简洁直接"), "Persona 正文必须完整注入");
+    }
+
+    /// F19 Persona 段:core 里已有 AGENTS.md 段(双通道兜底形态)时,
+    /// persona 仍应插在它之前(用户显式声明 > 项目规范)。
+    #[test]
+    fn append_persona_section_lands_before_agents_md_when_present() {
+        let mut s = LayeredPrompt::compose_core("base persona", "remember this");
+        append_agents_md_section(&mut s, "- 提交信息一律中文");
+        append_persona_section(&mut s, "## Persona\n名字:烛夜");
+        let f19 = s.find(PERSONA_HEADER).expect("Persona 段缺失");
+        let agents = s.find(AGENTS_MD_HEADER).expect("AGENTS 段缺失");
+        assert!(
+            f19 < agents,
+            "Persona 段应在 Project Instructions 之前;got: {s}"
+        );
+    }
+
+    /// F19 Persona 段:plan-mode 关闭且无记忆时追加到末尾;空内容 no-op。
+    #[test]
+    fn append_persona_section_appends_and_noop() {
+        let mut s = LayeredPrompt::compose_core_with_plan_mode("persona", "", false);
+        append_persona_section(&mut s, "## Persona\n语气:简洁");
+        assert!(s.contains("persona"), "既有 core 不能丢");
+        assert!(s.ends_with("语气:简洁\n"), "末尾追加应保留正文;got: {s:?}");
+        let original = s.clone();
+        append_persona_section(&mut s, "");
+        append_persona_section(&mut s, " \n ");
         assert_eq!(s, original, "空内容不得改动 core");
     }
 

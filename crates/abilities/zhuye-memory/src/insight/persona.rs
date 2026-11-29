@@ -89,7 +89,12 @@ impl Preference {
 }
 
 /// 偏好库。
-#[derive(Debug, Default)]
+///
+/// 序列化形态是 `{key: Preference}` 映射 —— `$ZHUYE_HOME/preferences.json`
+/// 直接落这个结构:运行时(preference 工具观察)、注入(pre_loop)与用户
+/// 管理面(`zhuye preference …` CLI)读写同一份文件,不需要中间格式。
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PreferenceStore {
     prefs: HashMap<String, Preference>,
 }
@@ -188,6 +193,17 @@ impl PreferenceStore {
 
     pub fn get(&self, key: &str) -> Option<&Preference> {
         self.prefs.get(key)
+    }
+
+    /// 全部偏好(按 key 排序,含 pending / active / rejected)。
+    ///
+    /// 供 `preference list` 工具与 CLI `zhuye preference ls` 渲染完整
+    /// 状态视图 —— 审批门要求用户能看到 pending 与 rejected,不能只列
+    /// active(那是注入视角的子集)。
+    pub fn all(&self) -> Vec<&Preference> {
+        let mut out: Vec<&Preference> = self.prefs.values().collect();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
     }
 
     pub fn len(&self) -> usize {
@@ -301,6 +317,104 @@ pub fn compose_prompt_sections(persona: &Persona, prefs: &PreferenceStore) -> Op
     } else {
         Some(parts.join("\n"))
     }
+}
+
+/// persona 文件缺席时的便捷组装:`persona` 为 `None` 视为空档案
+/// (`render_prompt_section` 对空档案返回 `None`,不影响偏好段)。
+/// 两者皆空返回 `None` —— 调用方不注入空段,默认部署零变化。
+pub fn compose_optional_prompt_sections(
+    persona: Option<&Persona>,
+    prefs: &PreferenceStore,
+) -> Option<String> {
+    let empty = Persona::default();
+    compose_prompt_sections(persona.unwrap_or(&empty), prefs)
+}
+
+// ── 文件加载与持久化 ────────────────────────────────────────────────────────
+
+/// Persona / 偏好文件读写错误。
+#[derive(Debug, thiserror::Error)]
+pub enum PersonaFileError {
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    #[error("cannot parse {path}: {message}")]
+    Parse {
+        path: std::path::PathBuf,
+        message: String,
+    },
+}
+
+/// 从 TOML 文件加载 Persona 档案(用户写给 agent 的人格声明)。
+///
+/// 文件不存在返回 `Ok(None)`(默认部署没有 persona 文件,零变化);
+/// 文件存在但解析失败返回 `Err` —— 档案是用户手写的显式声明,格式
+/// 错了应当报出来而不是静默吞掉(静默吞掉会让用户以为写了生效了)。
+pub fn load_persona_from_toml(path: &std::path::Path) -> Result<Option<Persona>, PersonaFileError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(PersonaFileError::Io {
+                path: path.to_path_buf(),
+                source: error,
+            });
+        }
+    };
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|error| PersonaFileError::Parse {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })
+}
+
+/// 从 JSON 文件加载偏好库(缺文件 = 空库)。
+///
+/// 与 [`load_persona_from_toml`] 的容错口径刻意不同:偏好是**运行时
+/// 写入的状态**(工具 observe / CLI accept 共同维护),文件损坏时由
+/// 调用方决定降级(注入侧 warn + 空库继续跑;CLI 侧报错让用户看到),
+/// 本函数不擅自吞错。
+pub fn load_preferences(path: &std::path::Path) -> Result<PreferenceStore, PersonaFileError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PreferenceStore::new());
+        }
+        Err(error) => {
+            return Err(PersonaFileError::Io {
+                path: path.to_path_buf(),
+                source: error,
+            });
+        }
+    };
+    serde_json::from_str(&text).map_err(|error| PersonaFileError::Parse {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })
+}
+
+/// 原子写偏好库(临时文件 + rename,防半行 JSON)。
+pub fn save_preferences(
+    path: &std::path::Path,
+    store: &PreferenceStore,
+) -> Result<(), PersonaFileError> {
+    let text = serde_json::to_string_pretty(store).map_err(|error| PersonaFileError::Parse {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| PersonaFileError::Io {
+            path: path.to_path_buf(),
+            source: error,
+        })?;
+    }
+    zhuye_fs::write_atomic(path, text.as_bytes()).map_err(|error| PersonaFileError::Io {
+        path: path.to_path_buf(),
+        source: error,
+    })
 }
 
 #[cfg(test)]
@@ -439,5 +553,60 @@ mod tests {
         let json = serde_json::to_string(&p).expect("serialize");
         let back: Persona = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn persona_toml_roundtrip() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("persona.toml");
+        // 文件不存在 = None(默认部署零变化)。
+        assert!(load_persona_from_toml(&path).expect("missing").is_none());
+        std::fs::write(
+            &path,
+            "name = \"烛夜\"\nvoice = \"简洁直接\"\nprinciples = [\"不编造事实\"]\n",
+        )
+        .expect("write");
+        let persona = load_persona_from_toml(&path)
+            .expect("load")
+            .expect("present");
+        assert_eq!(persona.name, "烛夜");
+        assert_eq!(persona.voice, "简洁直接");
+        assert_eq!(persona.principles, vec!["不编造事实".to_string()]);
+        // 格式坏了必须报错(用户显式声明不能静默吞)。
+        std::fs::write(&path, "name = [broken").expect("write");
+        assert!(load_persona_from_toml(&path).is_err(), "坏 TOML 应报错");
+    }
+
+    #[test]
+    fn preferences_json_roundtrip() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("preferences.json");
+        // 缺文件 = 空库。
+        assert!(load_preferences(&path).expect("missing").is_empty());
+        let mut store = PreferenceStore::new();
+        store.observe(Preference::new("verbosity", "concise").with_evidence("用户说「简短点」"));
+        store.observe(Preference::new("verbosity", "concise"));
+        store.accept("verbosity");
+        save_preferences(&path, &store).expect("save");
+        let back = load_preferences(&path).expect("load");
+        let pref = back.get("verbosity").expect("pref");
+        assert_eq!(pref.status, PreferenceStatus::Active);
+        assert_eq!(pref.observations, 2);
+        assert_eq!(pref.evidence, vec!["用户说「简短点」".to_string()]);
+        // 损坏文件报错(降级策略由调用方定:注入侧 warn+空库,CLI 报错)。
+        std::fs::write(&path, "{oops").expect("write");
+        assert!(load_preferences(&path).is_err(), "坏 JSON 应报错");
+    }
+
+    #[test]
+    fn compose_optional_handles_missing_persona() {
+        let mut s = PreferenceStore::new();
+        s.observe(Preference::new("verbosity", "concise"));
+        s.accept("verbosity");
+        // persona 缺席时只有偏好段;两者皆空返回 None。
+        let only_prefs = compose_optional_prompt_sections(None, &s).expect("prefs section");
+        assert!(only_prefs.contains("用户偏好"), "{only_prefs}");
+        assert!(!only_prefs.contains("## Persona"), "{only_prefs}");
+        assert!(compose_optional_prompt_sections(None, &PreferenceStore::new()).is_none());
     }
 }

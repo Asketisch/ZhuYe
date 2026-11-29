@@ -63,7 +63,9 @@ expect_commit_subject = "feat: 烽火介绍单页"
 # cli_e2e_scenarios/__init__.py)。
 #
 # 场景分组:plan(规划门控)/ goal(目标模式)/ compact(上下文压缩)/
-# cache(prompt cache)/ interact(交互)/ session(会话)/ ext(扩展)。
+# cache(prompt cache)/ interact(交互)/ session(会话)/ ext(扩展)/
+# guard(边界与策略)/ persona(个性化)/ memory(记忆)/ hooks(钩子)/
+# skills(技能)/ plugins(插件)。
 
 # ── plan 组 ────────────────────────────────────────────────────────────────
 [scenarios.plan_dev_commit]
@@ -200,6 +202,10 @@ session_total_tokens = 1
 [scenarios.background]
 # 后台任务:bash run_in_background,完成结果注入下一轮上下文。
 
+[scenarios.subagent_spec_file]
+# 文件式子代理 spec(.zhuye/subagents/*.md):call_scout 结果回流 +
+# 子会话 rollout parent_session_id + 父 rollout fork 记录。
+
 [scenarios.remote_tool]
 # 客户端远程工具:RegisterTools → tool_execution_request → 客户端回执。
 
@@ -219,3 +225,45 @@ session_total_tokens = 1
 [scenarios.permission_policy]
 # 回合级审批策略(Op::UserInput.thread_settings.approval_policy):
 # deny 直接拒绝需审批的工具(不弹审批),full_access 自动批准。
+
+# ── persona 组(个性化;确定性,自检与真模型都跑)───────────────────────
+[scenarios.persona_agents_md]
+# AGENTS.md 双级注入:用户级 + 项目级(顺序与 Source 标注)。
+
+[scenarios.persona_profile_and_prefs]
+# Persona 档案注入 + 偏好审批门:observe(pending,不注入)→ CLI accept
+# → 同会话下一 turn 注入 ## 用户偏好。
+
+# ── memory 组(记忆;确定性,自检与真模型都跑)───────────────────────────
+[scenarios.memory_scopes_inject]
+# project + user 双作用域预置注入 + rollout memory_access 读审计。
+
+[scenarios.memory_write_recall_roundtrip]
+# memory write 落盘 + 写审计 → 下一 turn 检索命中并注入。
+
+# ── hooks 组(插件 hook 真实决策;确定性,自检与真模型都跑)────────────────
+[scenarios.hooks_pretooluse_deny]
+# 插件 PreToolUse deny:工具被拒(metadata.hook=deny)、无副作用,
+# matcher 之外的工具照常执行;hook stdin 字段级断言。
+
+[scenarios.hooks_stop_veto]
+# 插件 Stop deny + inject:否决收尾 → 注入提醒续作 → attempt 1 放行。
+
+[scenarios.hooks_prompt_gate]
+# UserPromptSubmit deny(不调模型,prompt_rejected 收口)/ inject
+# (注入文本进本轮 user 输入)。
+
+[scenarios.hooks_failclosed]
+# fail-closed:hook 非零退出 / 超时一律 Deny 且无副作用。
+
+# ── skills 组(技能;确定性,自检与真模型都跑)────────────────────────────
+[scenarios.skills_activate_toolset]
+# 技能索引渐进披露 + load_skill 回执 JSON → (active) 标记。
+
+[scenarios.skills_resource]
+# read_skill_resource 三态:list / 文件读取 / 路径逃逸拒绝。
+
+# ── plugins 组(插件能力真实调用;确定性,自检与真模型都跑)────────────────
+[scenarios.plugin_agent_and_skill]
+# 插件 agents(call_suite_reviewer)/ skills(load_skill)真实调用 +
+# plugin_loaded 计数(skill_count / command_count)。

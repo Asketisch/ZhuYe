@@ -213,6 +213,15 @@ pub fn build_default_m4_with_prompts(
         prompt_dirs,
         skill_dirs: skill_dirs_owned,
         bundled_skills: zhuye_config::load_default().active.bundled_skills,
+        // v1.x F19:Persona / 偏好注入源 —— 与 exec bootstrap 同口径
+        // (SDK / 桌面经 facade 构建同样生效):persona.toml 工作区在前、
+        // 用户级在后;`[active].persona` 未表态默认开启。
+        persona_enabled: cfg.active.persona.unwrap_or(true),
+        persona_paths: vec![
+            workspace.join(".zhuye").join("persona.toml"),
+            zhuye_config::data_path_or_relative(&[]).join("persona.toml"),
+        ],
+        preferences_path: Some(zhuye_config::data_path_or_relative(&[]).join("preferences.json")),
     }
 }
 

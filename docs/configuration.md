@@ -52,6 +52,39 @@ reasoning_effort = "high"           # 思考强度:low|medium|high|max|ultra。
 `base_url`，如 LM Studio）；`endpoint = "ollama"` 的组还支持
 `keep_alive_secs` / `num_ctx` / `num_gpu` 三个本地推理专属字段。
 
+## Persona / 用户偏好([active].persona)
+
+`[active].persona`(默认开;显式 `false` 关闭)控制个性化注入:
+
+```toml
+[active]
+persona = true                   # false = 不读 persona.toml / preferences.json
+```
+
+**Persona 档案**(用户写给 agent 的显式声明)放
+`<workspace>/.zhuye/persona.toml` 或 `~/.zhuye/persona.toml`(工作区优先,
+局部覆盖全局),TOML 直落档案结构:
+
+```toml
+name = "烛夜"
+voice = "简洁直接"
+principles = ["不编造事实"]
+soul = "自由格式的补充正文"
+```
+
+注入为 system prompt 的 `## Persona` 段(在 `## Plan Mode` /
+`## Agent Memory` 之前)。
+
+**用户偏好**是模型经内置 `preference` 工具从会话中学到的,存
+`$ZHUYE_HOME/preferences.json`(`{"prefs": {"<key>": {value, observations,
+status, evidence}}}`)。学到的偏好默认 `pending`、**不注入**;用户
+`zhuye preference accept <key>` 确认后转 `active`,下一 turn 起注入
+`## 用户偏好(从使用中学习,已确认)` 段;`reject` 之后该 key 不再学习;
+`forget` 删除。偏好值变化会自动退回 pending(旧确认不再适用)。注入侧
+每 turn 从盘上重读(跨进程 CLI 改动即时可见),并参与 prompt snapshot
+的新鲜度校验 —— 会话内写入的记忆 / accept 后的偏好不会被首次调用的
+冻结字节顶掉。
+
 ## Prompt cache 保温([cache_warming])
 
 空闲期 / 回合内以廉价重放刷新 provider prompt cache 的 TTL(默认关闭,

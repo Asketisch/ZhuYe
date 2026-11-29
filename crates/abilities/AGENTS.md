@@ -17,7 +17,7 @@ Unix 前后台 shell 共用 `zhuye-tools::child_process` 管理独立进程组�
 | `zhuye-hooks` | `HookEngine`、hook 事件与决策协议、shell hook | [zhuye-hooks/](zhuye-hooks/AGENTS.md) |
 | `zhuye-bm25` | BM25 相关性排序内核 | 并入本篇 |
 | `zhuye-skills` | SKILL.md 扫描、加载与技能激活;skill 市场安装(GitHub 单仓 + skills.sh 目录生态 tarball 整目录)与 skills.sh 目录索引/本地搜索 | [zhuye-skills/](zhuye-skills/AGENTS.md) |
-| `zhuye-memory` | 三 scope 持久记忆与检索 | [zhuye-memory/](zhuye-memory/AGENTS.md) |
+| `zhuye-memory` | 三 scope 持久记忆与检索;F19 Persona / 用户偏好(审批门)注入源 | [zhuye-memory/](zhuye-memory/AGENTS.md) |
 | `zhuye-agent-def` | Markdown + frontmatter 的 agent 定义解析 | 并入本篇 |
 | `zhuye-prompt` | 提示词模板装配、provider 提示词资源、三态方案选择（default / auto / manual）与上游来源维护；v1.7 起两级目录（工具 → 模型变体，`catalog.rs`）与 auto 按模型匹配 | 并入本篇 |
 | `zhuye-compact` | 上下文压缩策略 + v1.x rapid-refill 熔断器(`refill.rs`:压缩后 ≤3 步再触发 = refill,连续 3 次 Abort 收口,force 绕过) | 并入本篇 |

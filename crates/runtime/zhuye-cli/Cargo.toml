@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 zhuye-exec       = { workspace = true }
 zhuye-core       = { workspace = true }
+# v1.x F19:preference 子命令 —— 用户偏好审批门(与 preference 工具 /
+# pre_loop 注入共用 PreferenceStore 状态机与文件口径)。
+zhuye-memory     = { workspace = true }
 zhuye-discussion = { workspace = true }
 zhuye-rollout    = { workspace = true }
 zhuye-config     = { workspace = true }

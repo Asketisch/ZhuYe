@@ -23,7 +23,7 @@ user scope,session 仅内存;检索走分节 BM25 与混合召回,写侧有确�
 | `src/lifecycle/extract.rs` | F17 会话结束自动提炼事实,管理去重 / 冲突 / 分层 / 衰减 / 驱逐 |
 | `src/lifecycle/consolidate.rs` | 确定性整理(同名合并 / 空条目剔除),零 LLM 成本 |
 | `src/lifecycle/evolution.rs` | F18 技能自进化:复盘沉淀技能候选(review 门)+ 错误-解法缓存 |
-| `src/insight/persona.rs` | F19 用户画像(偏好默认 pending 待审批)+ Persona / SOUL 注入 |
+| `src/insight/persona.rs` | F19 用户画像(偏好默认 pending 待审批)+ Persona / SOUL 注入;**已接线**:persona.toml / preferences.json 加载与组装(`load_persona_from_toml` / `load_preferences` / `save_preferences` / `compose_optional_prompt_sections`),pre_loop 每 turn 重读注入,`zhuye preference` CLI 与 `preference` 工具共用同一份文件 |
 | `src/insight/longtail.rs` | F59 记忆长尾:时态边 / 证据接地 / 命名槽 / MemFS 导出 |
 | `src/insight/topics.rs` | 多文件记忆目录:`topics/<name>.md` 承载长主题,MEMORY.md 保持精炼索引 |
 | `src/storage/editor.rs` | `MemoryEditor` 写侧端口:所有写入消费方经此 trait,不感知底层是文件还是 SQLite |
@@ -50,6 +50,12 @@ user scope,session 仅内存;检索走分节 BM25 与混合召回,写侧有确�
   注入口径同源;改值要同步调用方。
 - **检索打分复用 `zhuye-bm25`**(层契约「检索只此一份」),不要在本 crate 另写
   BM25 排序实现。
+- **Persona / 偏好注入只经 active**:`PreferenceStore::render_prompt_section`
+  只渲染 `active`(审批门语义 —— pending 必须等用户 `zhuye preference
+  accept`);注入侧每 turn 从盘上重读,不养进程内陈旧副本(CLI 跨进程改
+  状态下一 turn 即生效)。改渲染格式(段头 `## Persona` / `## 用户偏好`)要
+  同步 `zhuye-prompt` 的 `append_persona_section` 与 live 场景
+  `persona_profile_and_prefs` 的字面量断言。
 
 ## 禁止事项
 

@@ -4,7 +4,7 @@
 # ## 定位:「真调用 LLM 的脚本」也能零成本进 CI
 #
 # 仓库里真正向模型发请求的有三处:
-#   - tests/live/cli_e2e.sh  —— CLI agent 端到端演练套件(31 场景);
+#   - tests/live/cli_e2e.sh  —— CLI agent 端到端演练套件(43 场景);
 #   - tests/live/           —— 实模型演练层 pytest(14 条);
 #   - tests/eval/run.py     —— 质量评测流水线(18 个固定用例 × 2 侧)。
 #
@@ -65,7 +65,7 @@ if [ ! -x "$SCORER" ]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-eval --bin zhuye-eval-score --quiet || exit 2
 fi
 
-# ── 1. CLI agent 端到端演练(31 场景,真实 wire)───────────────────────────
+# ── 1. CLI agent 端到端演练(43 场景,真实 wire)───────────────────────────
 echo
 echo "  [1/3] cli_e2e 场景套件(网关后端)"
 if ZHUYE_E2E_GATEWAY=1 bash "$HERE/../live/cli_e2e.sh"; then

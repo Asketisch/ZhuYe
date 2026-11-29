@@ -42,7 +42,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 核心内置工具共 27 个(`BUILTIN_TOOL_COUNT` = 25 无条件 + 2 门控插件工具,门控
 关闭时为 `UNGATED_BUILTIN_TOOL_COUNT` = 25),`register_builtin_tools` 统一注册,
 实现在 `crates/abilities/zhuye-tools/src/builtins/`(`ast` 由调用方注入,
-`memory` 在 `zhuye-exec`,见下)。核心注册清单 = 25 个无条件 + 2 个门控
+`memory` / `preference` 在 `zhuye-exec`,见下)。核心注册清单 = 25 个无条件 + 2 个门控
 插件工具(`web_search` / `notebook_edit`,默认开,可经
 `[plugins].disabled_plugins` 整体禁用 —— 见 features.md「三层工具管控」)
 —— 编排 / cron / 插件 / MCP / SDK 远程工具还会再注册,不是运行时可见
@@ -60,6 +60,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 | `grep` | 正则搜索;`rank=bm25` 时按 BM25 相关性重排 |
 | `notebook_edit` | `.ipynb` 单元的增删改查(门控:notebook 插件,默认开) |
 | `memory` | 持久记忆读写:list / read / write / remove(`## <key>` 条目块,project / user 双 scope;写 Prompt、读 Auto)。存 `MEMORY.md`,与 pre_loop 注入同源 |
+| `preference` | 用户偏好观察与列举(`observe` / `list`,写 Prompt、读 Auto):`observe` 把偏好记为 `pending` 落 `$ZHUYE_HOME/preferences.json`,**不注入**;用户 `zhuye preference accept` 确认后才进 system prompt(`zhuye-exec` 注册,与 `memory` 同层) |
 | `image_view` | 把本地图片作为多模态内容块返回 |
 | `echo` | 原样回显入参(纯函数,可并发) |
 | `brief` | 把附件 / 长上下文摘要成 briefing 块 |

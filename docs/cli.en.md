@@ -4,7 +4,7 @@
 
 > Full list and usage of the subcommands of the `zhuye` binary. The
 > single `zhuye` binary is produced by the `zhuye-cli` crate and has
-> 22 top-level subcommands, **no `tui` subcommand** (the TUI has been
+> 23 top-level subcommands, **no `tui` subcommand** (the TUI has been
 > split out into the separate repository
 > [Zhuye-TUI](https://cnb.cool/Demon1019/Zhuye-CLI)), and **no
 > `import` subcommand either**. For the complete parameter list of each
@@ -24,6 +24,7 @@
 | `mcp` | list / add / remove / test / show MCP server configuration |
 | `lsp` | list / view LSP server configuration |
 | `hooks` | built-in hook on/off management (state persisted in `[hooks].disabled`) |
+| `preference` | user-preference review and confirmation (personalization approval gate; state persisted in `preferences.json`) |
 | `skill` | Skill marketplace: install skills from a GitHub repo into `~/.zhuye/skills/` |
 | `config` | view or edit `~/.zhuye/config.toml` (show / set / unset / edit / ls) |
 | `session` | list / view / delete persisted sessions |
@@ -111,6 +112,14 @@ directory itself as the install location, and `remove` will execute
 - **lsp**: list / view LSP server configuration.
 - **hooks**: built-in hook on/off; state persisted in
   `[hooks].disabled`.
+- **preference**: `ls` / `accept <key>` / `reject <key>` / `forget <key>` —
+  the user side of the personalization approval gate. Preferences the model
+  records via the `preference` tool start as `pending` (not injected);
+  `accept` moves one to `active`, which from the next turn on is injected as
+  the `## 用户偏好` system-prompt section; `reject` stops learning that key.
+  State lives in `$ZHUYE_HOME/preferences.json` and is shared with the
+  runtime (see the Persona / user preferences section of
+  [configuration.en.md](configuration.en.md)).
 - **skill install <repo>**: install a skill from a GitHub repository
   (root containing SKILL.md) into the user-level
   `~/.zhuye/skills/` (`--dir` to change it).

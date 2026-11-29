@@ -11,7 +11,7 @@
 | 文件 | 一句话职责 |
 |------|-----------|
 | `src/main.rs` | `enum Command` 子命令枚举、全局参数与 dispatch 分发 |
-| `src/commands/` | 16 个工具类子命令的实现（一文件一子命令），速览与契约见 [commands/AGENTS.md](src/commands/AGENTS.md) |
+| `src/commands/` | 17 个工具类子命令的实现（一文件一子命令），速览与契约见 [commands/AGENTS.md](src/commands/AGENTS.md) |
 | `src/plugin/mod.rs` | `zhuye plugin` 安装 / 列表 / 启停 / 卸载（`skill` 安装亦由 plugin 模块承载） |
 | `src/plugin/marketplace.rs` | `zhuye plugin marketplace` 增删 / 刷新 / 移除 |
 

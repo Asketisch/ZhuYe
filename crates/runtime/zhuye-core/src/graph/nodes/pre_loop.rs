@@ -84,6 +84,12 @@ pub(super) fn compose_prompt_core(
         &context.memory,
         guidance,
     );
+    // v1.x F19:Persona / 用户偏好段 —— 用户显式声明,插在 Plan Mode /
+    // Memory 等运行时段之前,权威顺序靠前表达(见 append_persona_section
+    // 的锚点文档)。空段(无文件、无 active 偏好)no-op。
+    if let Some(persona) = context.persona.as_deref() {
+        zhuye_prompt::append_persona_section(&mut core, persona);
+    }
     if guidance.is_some() {
         zhuye_prompt::append_active_mode_section_with_set(&mut core, context.mode, set);
     }
@@ -737,6 +743,50 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         state.memory_read_recorded = true;
     }
 
+    // 3.5 v1.x F19:Persona / 用户偏好注入段。每 turn 从盘上重读 —— 偏好
+    // 状态跨进程维护(工具 observe 写盘、`zhuye preference accept` 在另一
+    // 个进程改状态),进程内养副本会陈旧;turn 级缓存保证同一 turn 内
+    // prompt 不翻面(与 memory_retrieval_cache 同口径)。仅 active 偏好
+    // 参与注入(审批门:pending 必须等用户 `zhuye preference accept` 确认,
+    // render_prompt_section 只渲染 active —— 防「一次偶然行为被当长期
+    // 偏好」直接进 prompt)。persona.toml 取第一个存在的候选(工作区
+    // 覆盖用户级,局部优先);文件损坏 warn 降级,不阻塞回合。
+    let persona_section = match &state.persona_section_cache {
+        Some(cached) => cached.clone(),
+        None => {
+            // 缓存展平为 String(空串 = 无段):与 memory_retrieval_cache
+            // 同款形态,避免 Option<Option<..>> 嵌套。
+            let section = if m4.persona_enabled {
+                let persona = m4.persona_paths.iter().find_map(|path| {
+                    match zhuye_memory::load_persona_from_toml(path) {
+                        Ok(found) => found,
+                        Err(error) => {
+                            tracing::warn!(?error, "persona.toml 解析失败,忽略该层级");
+                            None
+                        }
+                    }
+                });
+                let empty_prefs = zhuye_memory::PreferenceStore::new();
+                let prefs = match m4.preferences_path.as_deref() {
+                    Some(path) => match zhuye_memory::load_preferences(path) {
+                        Ok(store) => store,
+                        Err(error) => {
+                            tracing::warn!(?error, "preferences.json 读取失败,按空库降级");
+                            empty_prefs
+                        }
+                    },
+                    None => empty_prefs,
+                };
+                zhuye_memory::compose_optional_prompt_sections(persona.as_ref(), &prefs)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            state.persona_section_cache = Some(section.clone());
+            section
+        }
+    };
+
     // 4. 构建分层 system prompt。
     // v1.x Plan mode:active-mode 状态告知。在 `compose_core` 之后追加
     // `## Active Mode` 段(仅在 `PermissionMode::Plan` 下),让 LLM 知道
@@ -766,6 +816,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         } else {
             memory_text
         },
+        // v1.x F19:Persona / 用户偏好段(None = 无文件无 active 偏好)。
+        persona: (!persona_section.trim().is_empty()).then_some(persona_section),
         checklist: if ctx.cfg.dynamic_context {
             None
         } else {
@@ -1172,6 +1224,9 @@ mod calibration_tests {
                 prompt_dirs: Vec::new(),
                 skill_dirs: Vec::new(),
                 bundled_skills: false,
+                persona_enabled: false,
+                persona_paths: Vec::new(),
+                preferences_path: None,
             }),
             recorder: None,
             approval_gate: None,

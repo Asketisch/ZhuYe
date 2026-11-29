@@ -20,6 +20,7 @@ pub use reload::{diff_sections_for_test, handle_reload, spawn_reload_task};
 pub use tools::cron::CronTool;
 pub use tools::goal::GoalTool;
 pub use tools::memory::MemoryTool;
+pub use tools::preference::PreferenceTool;
 pub use tools::queue::QueueTool;
 
 use clap::Args;

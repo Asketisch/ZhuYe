@@ -132,6 +132,9 @@ fn make_m4_deps_with_trigger(agent_name: &str, system_prompt: &str, trigger_toke
         prompt_dirs: Vec::new(),
         skill_dirs: Vec::new(),
         bundled_skills: false,
+        persona_enabled: false,
+        persona_paths: Vec::new(),
+        preferences_path: None,
     }
 }
 

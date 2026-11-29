@@ -202,6 +202,27 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # 真实 LLM 调用路径的网关门禁:cli_e2e 43 场景 + 实模型层 14 条 + 评测
+  # 流水线,全部走本地假 provider(真实 HTTP/SSE wire,零 token)。此前只注册
+  # 在调度器(test_registry 的 agent.e2e.gateway)而工作流未执行 —— 本 job
+  # 让门禁真正在 CI 生效;新增 cli_e2e 场景自动纳入。
+  e2e-gateway:
+    name: e2e gateway gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - name: build zhuye binary (release)
+        run: cargo build --release -p zhuye-cli
+      - run: ./tests/run_all.sh e2e-gateway
+
   nightly-quality:
     name: nightly quality
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

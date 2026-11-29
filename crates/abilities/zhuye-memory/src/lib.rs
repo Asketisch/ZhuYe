@@ -35,7 +35,9 @@ pub use insight::longtail::{
     TemporalEdge,
 };
 pub use insight::persona::{
-    Persona, Preference, PreferenceStatus, PreferenceStore, compose_prompt_sections,
+    Persona, PersonaFileError, Preference, PreferenceStatus, PreferenceStore,
+    compose_optional_prompt_sections, compose_prompt_sections, load_persona_from_toml,
+    load_preferences, save_preferences,
 };
 pub use insight::topics::validate_topic_name;
 pub use lifecycle::consolidate::{ConsolidateStats, Consolidator, consolidate_document};

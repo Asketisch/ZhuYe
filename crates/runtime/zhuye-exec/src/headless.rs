@@ -1407,6 +1407,11 @@ pub async fn bootstrap_resumed(
                 model: snap_model.clone(),
                 system_json: snap_system.clone(),
                 generation: cfg.current_cache_generation(),
+                // 可变注入段(memory / persona)落盘快照不带 —— 填空串让
+                // 首 turn 的快照校验判失配,按当轮检索值重渲染一次并重
+                // 捕获(保守正确:resume 后注入内容以当下盘上状态为准)。
+                mutable_memory: String::new(),
+                mutable_persona: String::new(),
             });
         tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
     }

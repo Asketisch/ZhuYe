@@ -288,12 +288,20 @@ ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
 | cache | `cache_warming` / `cache_hit` / `cache_write` | 空闲期保温、缓存命中读取、缓存写入分段 |
 | interact | `interrupt` / `steer` / `ask_user` / `approval` / `approval_deny` | 中断、转向、提问、审批放行与拒绝 |
 | session | `resume` / `rewind` / `max_iterations` / `token_budget` | 续作回放、回退截断、迭代上限、token 预算 |
-| ext | `subagent` / `background` / `remote_tool` / `admin_ops` | 子代理、后台任务、客户端远程工具、管理面 Op |
+| ext | `subagent` / `subagent_spec_file` / `background` / `remote_tool` / `admin_ops` | 子代理、文件式 spec(结果回流 + 子会话 parent_session_id + 父 rollout fork)、后台任务、客户端远程工具、管理面 Op |
 | guard | `sandbox_escape_blocked` / `hooks_read_before_edit` / `permission_policy` | OS 沙箱越界拦截、`read_before_edit` hook(未读先写被拒)、回合级审批策略(deny / full_access) |
+| persona | `persona_agents_md` / `persona_profile_and_prefs` | AGENTS.md 双级注入(顺序 / Source);persona.toml 注入 + 偏好审批门(observe pending → CLI accept → 下一 turn 注入) |
+| memory | `memory_scopes_inject` / `memory_write_recall_roundtrip` | project+user 双作用域注入 + `memory_access` 读审计;write 落盘/写审计 → 下一 turn 检索注入 |
+| hooks | `hooks_pretooluse_deny` / `hooks_stop_veto` / `hooks_prompt_gate` / `hooks_failclosed` | 插件 hook 真实决策:PreToolUse deny(metadata.hook=deny / 无副作用 / stdin 字段)、Stop 否决+inject 续作(attempt 0→1)、UserPromptSubmit deny(prompt_rejected)/ inject、非零退出/超时 fail-closed |
+| skills | `skills_activate_toolset` / `skills_resource` | 技能索引渐进披露 + load_skill 回执 JSON + `(active)`;`read_skill_resource` 三态(list / 文件 / 逃逸拒绝) |
+| plugins | `plugin_agent_and_skill` | 插件 agents(`call_suite_reviewer`)/ skills(load_skill)真实调用 + `plugin_loaded` 计数 |
 
 ### 两条约束
 
 1. **断言协议形状与产物,不断言模型文本** —— 模型自由发挥,文本断言不可靠;
+   能力型场景(persona / memory / hooks / skills / plugins)在 mock 自检与
+   网关后端下均为**硬断言**(路由 / 插件 hook / 预置文件保证确定性),
+   真模型模式下按「模型未按提示走」降级为 skip;
 2. **每个场景一个隔离环境** —— 假 HOME(ZHUYE_HOME)+ 独立引擎配置 +
    独立工作区,rollout / traces / session notes 全落临时目录,
    不读、不写真实 `~/.zhuye`。

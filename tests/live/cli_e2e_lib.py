@@ -397,6 +397,40 @@ def tool_output_text(evt: dict) -> str:
     return "".join(parts)
 
 
+def tool_calls_by_name(events, tool_name: str) -> list[dict]:
+    """按工具名取**成对**工具调用(begin / end 经 call_id 配对)。
+
+    返回 [{"call_id", "args", "end", "text", "is_error"}]:"args" 是
+    begin 上的模型参数,"end" 是 tool_call_end 的 msg,"text" 是输出全文。
+    wire 上 `tool_call_end` **不带 tool_name**(end 只按 call_id 关联)——
+    直接滤 end 事件会全部落空,必须经 begin 配对。
+    """
+    if hasattr(events, "events"):  # Turn 切片
+        events = events.events
+    begins: dict = {}
+    out: list[dict] = []
+    for evt in events:
+        m = _msg(evt)
+        t = m.get("type")
+        if t == "tool_call_begin":
+            begins[m.get("call_id")] = m
+        elif t == "tool_call_end":
+            begin = begins.get(m.get("call_id"))
+            if begin is None or begin.get("tool_name") != tool_name:
+                continue
+            # args:mock 走 begin(聚合后参数);真实 wire 上 begin.args 为
+            # null、参数经 tool_call_args_delta 流式下发,end.args 才是完整
+            # 原始参数 —— 两级取。
+            out.append({
+                "call_id": m.get("call_id"),
+                "args": begin.get("args") if begin.get("args") is not None else m.get("args"),
+                "end": m,
+                "text": tool_output_text(evt),
+                "is_error": bool(m.get("is_error")),
+            })
+    return out
+
+
 class Turn:
     """一个回合的事件切片与派生指标。"""
 
@@ -1109,22 +1143,29 @@ def skip_all(cx, names: list[str], reason: str) -> None:
 
 
 def last_json(text: str) -> dict | None:
-    """取文本里最后一个完整 JSON 对象(mock request_echo 回复解析用)。"""
-    end = text.rfind("}")
-    if end < 0:
-        return None
-    depth = 0
-    for i in range(end, -1, -1):
-        if text[i] == "}":
-            depth += 1
-        elif text[i] == "{":
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[i : end + 1])
-                except json.JSONDecodeError:
-                    return None
-    return None
+    """取文本里最后一个**顶层**完整 JSON 对象(request_echo 解析用)。
+
+    用 `JSONDecoder.raw_decode` 逐 `{` 起点试解,取「解码**结束位置**最
+    靠后」的候选 —— 等价于最后一个顶层对象(嵌套对象的 end 必然早于其
+    外层;两段 echo 背靠背拼接时后者 end 更靠后)。朴素括号配平会被
+    字符串内容里的花括号打断(网关真实 wire 的 system 正文 / 工具回执
+    常含 JSON 片段),按「最后开始」选又会误选 echo 内 `tools` 数组里的
+    嵌套对象(live 场景网关模式实测,两种错误各暴露一次)。
+    """
+    decoder = json.JSONDecoder()
+    best: dict | None = None
+    best_end = -1
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            pos = text.find("{", pos + 1)
+            continue
+        if isinstance(obj, dict) and end > best_end:
+            best, best_end = obj, end
+        pos = text.find("{", pos + 1)
+    return best
 
 
 def _wire_content_text(content) -> str:

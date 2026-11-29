@@ -12,6 +12,8 @@ zhuye-fs      = { workspace = true }
 tracing       = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
+# v1.x F19 接线:persona.toml 人格档案解析(用户手写的 TOML 声明)。
+toml               = { workspace = true }
 thiserror          = { workspace = true }
 parking_lot        = { workspace = true }
 # v1.11 M5a:SQLite 条目版本库(FTS5 中文检索)。bundled 自带 C 源,

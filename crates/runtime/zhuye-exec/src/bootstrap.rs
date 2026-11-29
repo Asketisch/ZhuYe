@@ -15,7 +15,7 @@ use zhuye_lsp::{LspConnectionManager, LspLifecycleEvent, LspTool};
 use zhuye_mcp::{McpConnectionManager, McpLifecycleEvent, McpServerConfig, McpToolAdapter};
 use zhuye_memory::MemoryStore;
 
-use crate::MemoryTool;
+use crate::{MemoryTool, PreferenceTool};
 use zhuye_prompt::PromptBuilder;
 use zhuye_protocol::ThreadId;
 use zhuye_rollout::JsonlRolloutWriter;
@@ -222,6 +222,13 @@ pub(crate) fn bootstrap_m4(
             .with_session(zhuye_rollout::path::default_base(), thread_id),
     ));
 
+    // v1.x F19:用户偏好观察工具 —— 与 pre_loop 注入侧共用
+    // `$ZHUYE_HOME/preferences.json`(工具 observe 写、注入每 turn 读,
+    // CLI accept/reject 在另一进程改状态)。审批门在用户侧:工具只能
+    // 记 pending,模型不能自我确认。
+    let preferences_path = user_data_dir.join("preferences.json");
+    tools.register_runtime_tool(Arc::new(PreferenceTool::new(&preferences_path)));
+
     // v1.1.0 Phase 6 P0:Session memory notes。
     //
     // 路径 = `$ZHUYE_HOME/session-notes/<thread_id>.jsonl`,落盘失败
@@ -371,6 +378,15 @@ pub(crate) fn bootstrap_m4(
         prompt_dirs: vec![home_prompts, ws_prompts],
         skill_dirs: skill_dirs_owned,
         bundled_skills: cfg.active.bundled_skills,
+        // v1.x F19:Persona / 偏好注入源。persona.toml 工作区在前、用户级
+        // 在后(第一个存在者生效 —— 工作区是更具体的局,局部覆盖全局);
+        // `[active].persona` 未表态默认开启(文件不存在零变化)。
+        persona_enabled: cfg.active.persona.unwrap_or(true),
+        persona_paths: vec![
+            workspace.join(".zhuye").join("persona.toml"),
+            user_data_dir.join("persona.toml"),
+        ],
+        preferences_path: Some(preferences_path),
     })
 }
 

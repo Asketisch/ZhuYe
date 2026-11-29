@@ -3,7 +3,7 @@
 <p align="center">  <b>中文</b> · <a href="cli.en.md">English</a>  </p>
 
 > `zhuye` 二进制的子命令全量一览与用法。单一 `zhuye` 二进制由
-> `zhuye-cli` crate 产出,共 22 个顶层子命令,**不含 `tui` 子命令**
+> `zhuye-cli` crate 产出,共 23 个顶层子命令,**不含 `tui` 子命令**
 > (TUI 已拆至独立仓库 [Zhuye-TUI](https://cnb.cool/Demon1019/Zhuye-CLI)),
 > **也没有 `import` 子命令**。
 > 每个命令的完整参数以 `zhuye <命令> --help` 为准。
@@ -21,6 +21,7 @@
 | `mcp` | 列出 / 新增 / 删除 / 测试 / 显示 MCP server 配置 |
 | `lsp` | 列出 / 查看 LSP server 配置 |
 | `hooks` | 内置 hook 启停管理(状态持久化在 `[hooks].disabled`) |
+| `preference` | 用户偏好确认与查看(个性化审批门;状态持久化在 `preferences.json`) |
 | `skill` | Skill 市场:从 GitHub 仓库安装技能到 `~/.zhuye/skills/` |
 | `config` | 查看或编辑 `~/.zhuye/config.toml`(show / set / unset / edit / ls) |
 | `session` | 列出 / 查看 / 删除持久化 session |
@@ -102,6 +103,12 @@ github / git / url / file / directory)、`ls`、`refresh`、`discover`
   `remove` / `test` / `show`;配置在 `[mcp_servers]`。
 - **lsp**:列出 / 查看 LSP server 配置。
 - **hooks**:内置 hook 启停,状态持久化在 `[hooks].disabled`。
+- **preference**:`ls` / `accept <key>` / `reject <key>` / `forget <key>` ——
+  用户偏好审批门的用户侧。模型经 `preference` 工具观察到的偏好默认
+  `pending`(不注入);`accept` 后进入 `active`,下一 turn 起注入 system
+  prompt 的 `## 用户偏好` 段;`reject` 之后该 key 不再被学习。状态存
+  `$ZHUYE_HOME/preferences.json`,与运行时共用同一份(见
+  [configuration.md](configuration.md) 的 Persona / 用户偏好一节)。
 - **skill install <repo>**:从 GitHub 仓库(根含 SKILL.md)安装技能到
   用户级 `~/.zhuye/skills/`(`--dir` 可改)。
 - **config**:`show` / `set` / `unset` / `edit` / `ls`,操作

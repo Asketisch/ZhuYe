@@ -141,12 +141,23 @@ impl ShellHook {
     }
 
     /// matcher 是否放行该工具名。`None` matcher = 全放行。
+    ///
+    /// **matcher 只约束携带工具名的事件**(PreToolUse / PostToolUse)——
+    /// 与 plugin 开发文档一致。其余事件(UserPromptSubmit / Stop /
+    /// SessionStart / PreCompact …)没有工具名可供匹配,matcher 对它们
+    /// 无意义,不能因此跳过 hook。
+    ///
+    /// 修复原因:此前 `tool=None` 直接返回 false,导致 hooks.json 里写了
+    /// `"matcher": "*"`(最自然的写法)的 UserPromptSubmit / Stop hook
+    /// **从不执行且无任何告警**;而工具类 hook 照常工作,故障面被掩盖。
+    /// live 场景 hooks_prompt_gate / hooks_stop_veto 实测暴露(deny 不
+    /// 生效、Stop 否决不触发,场景只能降级为 skip)。
     fn matcher_allows(&self, tool: Option<&str>) -> bool {
         let Some(pattern) = self.matcher.as_deref() else {
             return true;
         };
         let Some(tool) = tool else {
-            return false;
+            return true;
         };
         wildcard_match(pattern, tool)
     }
@@ -378,6 +389,40 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    /// 回归:matcher 只约束工具类事件 —— UserPromptSubmit 等无工具名的
+    /// 事件即使配了 matcher 也必须执行(此前被静默跳过,见
+    /// [`matcher_allows`] 修复字条)。
+    #[tokio::test]
+    async fn matcher_does_not_skip_non_tool_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let hook = ShellHook::new(
+            "prompt-notice",
+            HookEventKind::UserPromptSubmit,
+            Some("*".to_string()),
+            format!("printf ran >> {}", marker.display()),
+            DEFAULT_SHELL_HOOK_TIMEOUT,
+        );
+        let ev: HookEvent = serde_json::from_value(serde_json::json!({
+            "kind": "user_prompt_submit",
+            "text": "hi",
+            "ctx": {
+                "session_id": "00000000-0000-0000-0000-000000000000",
+                "turn_id": "00000000-0000-0000-0000-000000000000",
+                "workspace": "/tmp",
+                "permission_mode": "auto"
+            }
+        }))
+        .unwrap();
+        let d = hook.handle(&ev).await.unwrap();
+        assert!(matches!(d, HookDecision::Allow), "{d:?}");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "ran",
+            "非工具事件配 matcher 也必须执行"
+        );
     }
 
     #[test]

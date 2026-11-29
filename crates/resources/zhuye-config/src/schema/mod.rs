@@ -425,6 +425,18 @@ pub struct ActiveSection {
     /// 默认遵守项目约定,无需用户手动在 `system_prompt_path` 里引用。
     #[serde(default)]
     pub agents_md: Option<bool>,
+    /// Persona / 用户偏好注入开关(`[active] persona`)。
+    ///
+    /// **`Option<bool>`** 与 `agents_md` 同口径:`None` = 用户未表态 →
+    /// **默认开启**(persona 文件 / 偏好库不存在时零变化,开关只决定
+    /// 「文件存在要不要注入」);`Some(false)` = 显式关闭,不读
+    /// `<workspace>/.zhuye/persona.toml`、`~/.zhuye/persona.toml` 与
+    /// `$ZHUYE_HOME/preferences.json`。语义见
+    /// `zhuye_memory::insight::persona`(F19):Persona 是用户写给 agent
+    /// 的人格档案;用户偏好是模型经 `preference` 工具学到的,须过
+    /// `zhuye preference accept` 审批门(仅 active 参与)。
+    #[serde(default)]
+    pub persona: Option<bool>,
 }
 
 // ── 沙箱 / 提问 / 模型 / 特性开关 / 目标 ────

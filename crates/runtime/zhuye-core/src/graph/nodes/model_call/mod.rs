@@ -245,6 +245,15 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         .collect();
     let base_system = state.system_blocks.clone();
     let prompt_core = state.prompt_core.clone();
+    // v1.x 修复:可变注入段(memory / persona)的当前值 —— 快照新鲜度
+    // 校验用(见 PromptSnapshotSlot.mutable_memory 的修复说明)。
+    let cur_memory = prompt_core
+        .as_ref()
+        .map_or_else(String::new, |c| c.memory.clone());
+    let cur_persona = prompt_core
+        .as_ref()
+        .and_then(|c| c.persona.clone())
+        .unwrap_or_default();
     let prompt_library = ctx.cfg.prompt_library.read().clone();
     let selection = ctx.cfg.current_prompt_selection();
     let resolve_for_request =
@@ -275,8 +284,15 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     let snapshot_generation = ctx.cfg.current_cache_generation();
     let snapshot_active = {
         let snap = ctx.cfg.prompt_snapshot.read();
-        snap.as_ref()
-            .is_some_and(|s| s.model == spec && s.generation == snapshot_generation)
+        snap.as_ref().is_some_and(|s| {
+            s.model == spec
+                && s.generation == snapshot_generation
+                // v1.x 修复:会话期可变注入段(memory / persona)内容变化
+                // 时快照判失效 —— 否则写后检索出的记忆 / CLI accept 后的
+                // 偏好被首次调用的冻结字节顶掉,永远到不了模型。
+                && s.mutable_memory == cur_memory
+                && s.mutable_persona == cur_persona
+        })
     };
     if snapshot_active {
         let blocks_json = ctx
@@ -311,6 +327,22 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 }
             }
             system = blocks;
+            // v1.x 修复:ephemeral 块是**逐调用可变层**(Active Tools /
+            // skills 目录与 (active) 标记 / Iteration 计数),快照只应定格
+            // 稳定 core —— 回放时用本轮新渲染的 ephemeral 覆盖快照里的
+            // 旧 ephemeral。否则技能激活后的 (active) 标记 / 工具集变化 /
+            // turn 内迭代的 Iteration 计数全被冻结在首次调用的字节上
+            // (live 场景 skills_activate_toolset 实测暴露)。
+            let current_ephemeral: Vec<zhuye_llm::SystemBlock> = base_system
+                .0
+                .iter()
+                .filter(|b| b.ephemeral)
+                .cloned()
+                .collect();
+            if !current_ephemeral.is_empty() {
+                system.0.retain(|b| !b.ephemeral);
+                system.0.extend(current_ephemeral);
+            }
         }
     }
     let mut request = ChatRequest {
@@ -1186,8 +1218,14 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         let snapshot_generation = ctx.cfg.current_cache_generation();
         let needs_capture = {
             let snap = ctx.cfg.prompt_snapshot.read();
-            snap.as_ref()
-                .is_none_or(|s| s.model != spec || s.generation != snapshot_generation)
+            snap.as_ref().is_none_or(|s| {
+                s.model != spec
+                    || s.generation != snapshot_generation
+                    // v1.x 修复:可变注入段变化 → 按新 system 重捕获(下一
+                    // 轮起按新前缀回放)。
+                    || s.mutable_memory != cur_memory
+                    || s.mutable_persona != cur_persona
+            })
         };
         if needs_capture {
             let system_json =
@@ -1196,6 +1234,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 model: spec.clone(),
                 system_json: system_json.clone(),
                 generation: snapshot_generation,
+                mutable_memory: cur_memory.clone(),
+                mutable_persona: cur_persona.clone(),
             });
             if let Some(rec) = ctx.recorder.as_ref() {
                 let _ = rec

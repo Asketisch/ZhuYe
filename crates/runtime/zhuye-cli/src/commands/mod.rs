@@ -13,6 +13,7 @@
 //! | [`mcp`] | `mcp` | MCP server 的增删查与连通性测试 |
 //! | [`models`] | `models` | 模型列表与交互选择 |
 //! | [`pipeline`] | `pipeline` | DAG 流水线运行 |
+//! | [`preference`] | `preference` | 用户偏好的确认与查看(个性化审批门) |
 //! | [`secrets`] | `secrets` | 加密密钥的存取 |
 //! | [`security`] | `security` | 安全策略配置 |
 //! | [`session`] | `session` | 会话列表 / 查看 / 分叉 / 导出 / 搜索 |
@@ -30,6 +31,7 @@ pub(crate) mod lsp;
 pub(crate) mod mcp;
 pub(crate) mod models;
 pub(crate) mod pipeline;
+pub(crate) mod preference;
 pub(crate) mod secrets;
 pub(crate) mod security;
 pub(crate) mod session;

@@ -334,6 +334,20 @@ pub struct PromptSnapshotSlot {
     pub system_json: serde_json::Value,
     /// 捕获时的缓存代际。
     pub generation: u64,
+    /// v1.x 修复:捕获时的会话记忆注入文本(`PromptCoreContext.memory`)。
+    /// 记忆是**会话期可变注入**(memory 工具写入 / 后台整理都会改
+    /// MEMORY.md),旧槽位只按 model + 代际判新鲜 —— 会话内写入的记忆
+    /// 永远进不了 system prompt(快照把首次成功调用的 system 逐字冻结,
+    /// 写后检索出的新内容被旧字节顶掉;live 场景
+    /// memory_write_recall_roundtrip 实测暴露)。快照校验 / 重捕获把
+    /// 本字段与当前值比对:内容变了 → 本轮按新值重渲染并发请求,下一
+    /// 轮起按新前缀重定格(一次 re-render 是可变内容变化的必要代价,
+    /// 稳定期仍享受逐字节回放)。
+    pub mutable_memory: String,
+    /// v1.x 修复:捕获时的 Persona / 用户偏好注入段
+    /// (`PromptCoreContext.persona`,同 `mutable_memory` 口径 —— CLI
+    /// `zhuye preference accept` 跨进程改状态后,下一 turn 必须可见)。
+    pub mutable_persona: String,
 }
 
 impl AgentConfig {

@@ -160,6 +160,12 @@ pub struct AgentState {
     /// v1.x:本 turn 是否已落盘过 `MemoryAccess::Read` 审计(与缓存配套:
     /// 审计每 turn 一条,而非每迭代一条)。
     pub memory_read_recorded: bool,
+    /// v1.x F19:Persona / 用户偏好注入段的 turn 级缓存(组装后的整段文本,
+    /// 含段头)。`None` = 本 turn 尚未加载。turn 内固定:同一 turn 的
+    /// prompt 不因盘上文件中途变化而翻面(与 memory_retrieval_cache 同
+    /// 口径);跨 turn 每次重读 —— 偏好状态跨进程维护(工具 observe 写盘、
+    /// `zhuye preference accept` 在另一进程改状态),进程内养副本会陈旧。
+    pub persona_section_cache: Option<String>,
 }
 
 /// 核心提示词中与模型选择无关的会话上下文。
@@ -169,6 +175,10 @@ pub struct PromptCoreContext {
     pub custom_main: Option<String>,
     /// 已检索的会话记忆。
     pub memory: String,
+    /// v1.x F19:Persona / 用户偏好注入段(`zhuye_memory::
+    /// compose_prompt_sections` 的输出,含段头)。`None` / 空 = 无 persona
+    /// 文件且无 active 偏好,不注入空段(默认部署零变化)。
+    pub persona: Option<String>,
     /// 当前待办清单。
     pub checklist: Option<String>,
     /// 前置阶段的权限模式。

@@ -130,7 +130,7 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 | 网关 | `ScriptedGateway` | 真 HTTP | 可配置 | 状态机 + wire + 缓存 + 压缩摘要 |
 | 真模型 | 真实 provider | 真 HTTP | 取决于上游 | 上游真实行为 |
 
-- `ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh` —— 31 场景走真实 wire;
+- `ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh` —— 43 场景走真实 wire;
 - `ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 python3 -m pytest tests/live` ——
   14 条协议形状断言,网关后端下「模型没按预期调工具就 skip」的分支不再
   触发,工具类断言成为硬断言;
@@ -158,7 +158,7 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 
 - `tests/live/` 断言协议形状与运行时行为(事件序 / 终态 / usage 字段 / 工具成对),**不断言具体回答文本**。
 - 它需要外网与额度,默认 SKIP,不得当作 CI 门禁,也不与能力覆盖层互相替代。
-- `cli_e2e.sh`(**本地专用**,不进 CI / 门禁链):CLI headless 链路(`zhuye serve`)的**场景套件** —— 28 个场景覆盖 plan / goal / compact / cache / interact / session / ext 七组协议面;一场景一进程(崩溃互不牵连),每个检查项折成一条 tcase。两种模式:`ZHUYE_LIVE=1` 走 `cli_e2e.toml` 的真实模型,`ZHUYE_E2E_MOCK=1` 走内置 mock provider 离线自检(验证场景脚本本身)。隔离假 HOME + 独立工作区,配置模板 `cli_e2e.example.toml`(含各场景参数的中文注释),真实 toml 已 gitignore。免费模型池(pytest 用例)测协议形状;这个套件测**完整 agent 会话**。场景清单与断言口径见 `live/README.md`。
+- `cli_e2e.sh`(真模型模式本地专用;网关模式已进门禁链 `e2e-gateway`):CLI headless 链路(`zhuye serve`)的**场景套件** —— 43 个场景覆盖 plan / goal / compact / cache / interact / session / ext / guard / persona / memory / hooks / skills / plugins 十三组协议面与能力面;一场景一进程(崩溃互不牵连),每个检查项折成一条 tcase。两种模式:`ZHUYE_LIVE=1` 走 `cli_e2e.toml` 的真实模型,`ZHUYE_E2E_MOCK=1` 走内置 mock provider 离线自检(验证场景脚本本身)。隔离假 HOME + 独立工作区,配置模板 `cli_e2e.example.toml`(含各场景参数的中文注释),真实 toml 已 gitignore。免费模型池(pytest 用例)测协议形状;这个套件测**完整 agent 会话**。场景清单与断言口径见 `live/README.md`。
 
 ### 覆盖矩阵同步
 

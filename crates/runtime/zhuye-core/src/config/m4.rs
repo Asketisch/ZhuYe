@@ -49,6 +49,19 @@ pub struct M4Deps {
     /// 文件型 skills 后按此标志补挂内置包(与 bootstrap 同口径);core
     /// 不读 config(分层约束),状态由装配方注入。
     pub bundled_skills: bool,
+    /// v1.x F19:`[active].persona` 开关的 bootstrap 表态(false = 整段
+    /// 不注入)。core 不读 config(分层约束),状态由装配方注入
+    /// (与 `bundled_skills` 同口径)。
+    pub persona_enabled: bool,
+    /// v1.x F19:persona.toml 候选文件序(工作区在前、用户级在后,**取
+    /// 第一个存在者**;工作区是更具体的局,局部覆盖全局)。core 不反推
+    /// 目录(分层约束),默认空 = 无 persona。
+    pub persona_paths: Vec<std::path::PathBuf>,
+    /// v1.x F19:偏好库文件(`$ZHUYE_HOME/preferences.json`)。工具
+    /// (`preference` observe)与 CLI(`zhuye preference accept` 等)写
+    /// 同一份,`pre_loop` 每 turn 重读(不养进程内陈旧副本)。
+    /// `None` = 偏好注入关闭(测试默认)。
+    pub preferences_path: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for M4Deps {
@@ -131,5 +144,8 @@ pub fn default_m4_deps(agent_name: &str) -> M4Deps {
         prompt_dirs: Vec::new(),
         skill_dirs: Vec::new(),
         bundled_skills: false,
+        persona_enabled: false,
+        persona_paths: Vec::new(),
+        preferences_path: None,
     }
 }

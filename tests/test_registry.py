@@ -224,7 +224,7 @@ TASKS: dict[str, dict] = {
         # 评测流水线,三处都走本地假 provider(真实 HTTP/SSE wire,零 token)。
         "coverage": "deterministic",
         "command": ["tests/run_all.sh", "e2e-gateway"],
-        "note": "真实 LLM 调用路径的网关门禁(31 场景 + 14 条 + 18 用例 ×2 侧,零 token)",
+        "note": "真实 LLM 调用路径的网关门禁(43 场景 + 14 条 + 18 用例 ×2 侧,零 token)",
         "timeout_s": 3600,
     },
     "agent.quality": {
