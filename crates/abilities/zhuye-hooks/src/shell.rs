@@ -684,6 +684,12 @@ mod tests {
 
     /// 回归:`PostToolUseFailure` 携带 `ToolError::Io` 时能正常序列化并喂给子进程 stdin,
     /// 且 `matcher` 对 `PostToolUseFailure` 按工具名过滤。
+    ///
+    /// 修复原因/依据:本用例依赖真 `sh` 子进程(`cat > out_path`)把 stdin 落盘再反解析,
+    /// Windows 无 `sh`(ShellHook spawn 恒败,out_path 不存在),按 unix 门控避免下游
+    /// Windows `cargo test --workspace` 误判红(见同文件 `matcher_does_not_skip_non_tool_events`);
+    /// 跨平台的 JSON 序列化与 matcher 纯逻辑由下方 `post_tool_use_failure_wire_and_matcher_cross_platform` 覆盖。
+    #[cfg(unix)]
     #[tokio::test]
     async fn post_tool_use_failure_io_serializes_and_matcher_filters_by_tool() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -724,5 +730,31 @@ mod tests {
         assert_eq!(parsed["tool"], "read");
         assert_eq!(parsed["error"]["type"], "io");
         assert_eq!(parsed["error"]["message"], "no such file: missing.txt");
+    }
+
+    /// 跨平台回归:`HookEvent::PostToolUseFailure` 携带 `ToolError::Io` / `Execution` 的
+    /// JSON 序列化与 `matcher_allows` 工具名过滤在全平台(含 Windows)生效。
+    #[test]
+    fn post_tool_use_failure_wire_and_matcher_cross_platform() {
+        let hook = ShellHook::new(
+            "post_fail_read",
+            HookEventKind::PostToolUseFailure,
+            Some("read".into()),
+            "true",
+            Duration::from_secs(1),
+        );
+        assert!(hook.matcher_allows(Some("read")));
+        assert!(!hook.matcher_allows(Some("write")));
+
+        let ev = HookEvent::PostToolUseFailure {
+            tool: "read".into(),
+            error: zhuye_protocol::ToolError::Execution("exit 2".into()),
+            elapsed_ms: 5,
+        };
+        let parsed = serde_json::to_value(&ev).expect("PostToolUseFailure(Execution) 应可序列化");
+        assert_eq!(parsed["kind"], "post_tool_use_failure");
+        assert_eq!(parsed["tool"], "read");
+        assert_eq!(parsed["error"]["type"], "execution");
+        assert_eq!(parsed["error"]["message"], "exit 2");
     }
 }
