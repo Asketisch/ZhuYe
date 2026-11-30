@@ -291,6 +291,12 @@ impl QuotaTracker {
         if now.duration_since(win.window_start) >= Duration::from_secs(cfg.window_secs) {
             return false;
         }
+        // max_tokens = 0 = 不设本地窗口上限(v1.12 钱包类 check_via 凭据:
+        // 判定完全走厂商 API 的 balance;本地统计仅记账 —— 否则 API 瞬时
+        // 失败回退本地时 `used >= 0` 恒真,凭据会被误判耗尽)。
+        if cfg.max_tokens == 0 {
+            return false;
+        }
         win.used_tokens >= cfg.max_tokens
     }
 
@@ -458,6 +464,19 @@ mod tests {
         t.record_usage("anthropic", "plan-a", 600);
         assert!(t.is_exhausted("anthropic", "plan-a"));
         assert_eq!(t.used_tokens("anthropic", "plan-a"), Some(1000));
+    }
+
+    /// v1.12 智能切换:max_tokens = 0 = 不设本地窗口上限(钱包类凭据
+    /// 判定完全走厂商 API;本地统计仅记账,API 瞬时失败回退时不误判)。
+    #[test]
+    fn zero_max_tokens_means_no_local_exhaustion() {
+        let t = QuotaTracker::new();
+        t.register("deepseek", "wallet", cfg(86400, 0));
+        t.record_usage("deepseek", "wallet", 5_000_000);
+        assert!(
+            !t.is_exhausted("deepseek", "wallet"),
+            "max_tokens=0 时本地统计永不判耗尽"
+        );
     }
 
     #[test]
