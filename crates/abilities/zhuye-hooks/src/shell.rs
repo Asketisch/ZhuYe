@@ -394,6 +394,13 @@ mod tests {
     /// 回归:matcher 只约束工具类事件 —— UserPromptSubmit 等无工具名的
     /// 事件即使配了 matcher 也必须执行(此前被静默跳过,见
     /// [`matcher_allows`] 修复字条)。
+    ///
+    /// 修复字条:本用例走真 `sh` 往返(`printf ran >> marker` 落盘断言),
+    /// Windows 无 `sh`(ShellHook spawn 恒败,marker 不存在,断言 NotFound
+    /// panic),曾被下游 ZhuYe-CLI 的 Windows `cargo test --workspace`
+    /// 判红 —— 与同文件 [`hook_subprocess_cannot_see_secret_env`] 的宽断言
+    /// 不同,这条断言硬依赖 sh 语义,故按 unix 门控。
+    #[cfg(unix)]
     #[tokio::test]
     async fn matcher_does_not_skip_non_tool_events() {
         let dir = tempfile::tempdir().unwrap();
