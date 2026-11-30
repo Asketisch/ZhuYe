@@ -91,6 +91,16 @@ pub enum QuotaSource {
     Volcengine,
     AnthropicUsage,
     OpenAIUsage,
+    // ── v1.12 智能切换:钱包余额类 ──
+    Deepseek,
+    Moonshot,
+    Siliconflow,
+    Stepfun,
+    Openrouter,
+    Novita,
+    ZhipuBalance,
+    Aihubmix,
+    Newapi,
 }
 
 /// 共享句柄类型(供 `AgentConfig` / `NodeContext` 持有)。
@@ -522,6 +532,8 @@ mod tests {
                     resets_at: Some(Utc::now() + chrono::Duration::hours(3)),
                     remaining_tokens: None,
                     max_tokens: None,
+                    balance: None,
+                    currency: None,
                 }),
             }),
         );

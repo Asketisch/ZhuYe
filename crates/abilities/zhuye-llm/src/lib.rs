@@ -67,8 +67,11 @@ pub use providers::{
     ModelPricing, OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
     OpenAIResponsesConfig, QuotaError, QuotaProvider, QuotaSnapshot, RateCard, ZenmuxQuotaProvider,
     ZhipuQuotaProvider, context_window_for, context_window_override_for, cumulative_cost_usd,
-    is_priced, normalize_model_spec, price, pricing_for, pricing_table, rate_card, rate_cards,
-    set_context_window_overrides,
+    detect_wallet_provider, is_priced, normalize_model_spec, price, pricing_for, pricing_table,
+    rate_card, rate_cards, set_context_window_overrides, AihubmixQuotaProvider,
+    DeepseekQuotaProvider, MoonshotQuotaProvider, NewapiQuotaProvider, NovitaQuotaProvider,
+    OpenrouterQuotaProvider, SiliconflowQuotaProvider, StepfunQuotaProvider,
+    ZhipuBalanceQuotaProvider,
 };
 pub use quota::{CredentialKey, QuotaConfig, QuotaSource, QuotaTracker, SharedQuotaTracker};
 pub use reasoning_effort::{
