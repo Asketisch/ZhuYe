@@ -448,20 +448,16 @@ pub(crate) fn bootstrap_m5(
     let mut configs = zhuye_subagent::merge_by_priority(vec![home_md, ws_md, toml_specs]);
 
     // 全部源为空时回退硬编码 explorer(向后兼容)。v1.6:文案外置为
-    // `subagent.explorer` section —— 空字符串让 subagent 工厂按模型解析,
-    // section 缺失时由工厂回落本英文短句(内嵌默认仍在提示词库里)。
+    // 提示词库的 `subagent.explorer` section。v1.13:system_prompt 留空,
+    // 由 subagent 工厂在 spawn 时按**子代理实际模型**解析该 section
+    // (此前 `resolve("")` 在启动时焊死 default 层文案,换模型后角色
+    // 提示词不跟随);section 缺失时工厂回落通用兜底句。
     if configs.is_empty() {
         configs.push(zhuye_config::SubagentSpecConfig {
             name: "Explorer".into(),
             role: "explorer".into(),
             model: None,
-            system_prompt: zhuye_prompt::library()
-                .resolve("")
-                .get_or(
-                    "subagent.explorer",
-                    "You are an explorer subagent. Inspect the codebase and return a concise summary.",
-                )
-                .into(),
+            system_prompt: String::new(),
             allowed_tools: vec!["bash".into(), "read".into(), "grep".into(), "glob".into()],
             allowed_skills: vec![],
             max_turns: None,

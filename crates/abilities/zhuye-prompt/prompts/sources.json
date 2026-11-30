@@ -32,6 +32,7 @@
       {"id":"claude-code-fable-5.2","label":"Fable 5.2","file":"tools/claude-code/claude-code-fable-5.2.md","source":{"path":"Anthropic/claude-code/claude-code-fable-5.2.md","sha256":"014cdb10dc451f5c847f7e504f962ba45fbf340aea70453579984dcc2d3839b8"},"models":["claude-fable-5.2","claude-fable-5-2"],"model_prefixes":["claude-fable-5.2","claude-fable-5-2"],"evaluation":"unverified"}
     ]},
     {"id":"codex","label":"Codex","family_layer":"gpt","variants":[
+      {"id":"codex-gpt-5.5","label":"GPT-5.5","file":"tools/codex/codex-gpt-5.5.md","source":{"repository":"Asketisch/PromptsOfHarness","revision":"37bb62e7f5690742f1f06f0213e422d53a60ae84","path":"OpenAI/codex/system-prompts/bundled-gpt-5.5-base-instructions.md","sha256":"2351631dfc5644dc5a45eaaca4139475bd02810ee6cb792d058b551559b3242e"},"models":["gpt-5.5"],"model_prefixes":["gpt-5.5"],"evaluation":"unverified"},
       {"id":"codex-gpt-5.6","label":"GPT-5.6","file":"tools/codex/codex-gpt-5.6.md","source":{"path":"OpenAI/Codex/gpt-5.6.md","sha256":"40f053be80a6ee153b007dc4805d9f480d3847204e80c7f643ee5725054ef42d"},"models":["gpt-5.6","gpt-5.6-codex"],"model_prefixes":["gpt-5.6","gpt","o1","o3","o4","chatgpt"],"evaluation":"unverified"},
       {"id":"codex-gpt-6-astra","label":"GPT-6 Astra","file":"tools/codex/codex-gpt-6-astra.md","source":{"path":"OpenAI/Codex/gpt-6-astra.md","sha256":"c4a728f48b0bba0190d5d2c5700d65d20a7621aa7814537e218c336563dd20fe"},"models":["gpt-6-astra"],"model_prefixes":["gpt-6-astra"],"evaluation":"unverified"},
       {"id":"codex-gpt-6-luna","label":"GPT-6 Luna","file":"tools/codex/codex-gpt-6-luna.md","source":{"path":"OpenAI/Codex/gpt-6-luna.md","sha256":"49edccd1de552dfd56805fb5af1fdcae6e998c3464504da7ccd1aaec23402ff4"},"models":["gpt-6-luna"],"model_prefixes":["gpt-6-luna"],"evaluation":"unverified"},
@@ -51,10 +52,12 @@
       {"id":"qwen4.0-max","label":"Qwen4.0-Max","file":"tools/qwen/qwen4.0-max.md","source":{"path":"Qwen/qwen4.0-max.md","sha256":"289f93b381c5b1e5d1b91e9a9c05e3a685b774898caef32ca9946afb952d134e"},"models":["qwen4.0-max","qwen"],"model_prefixes":["qwen4.0-max","qwen4","qwen"],"evaluation":"unverified"}
     ]},
     {"id":"gemini-cli","label":"Gemini CLI","family_layer":"gemini","variants":[
-      {"id":"gemini","label":"Gemini CLI","profile_ref":"gemini","models":["gemini-cli","gemini"],"model_prefixes":["gemini"],"evaluation":"unverified"}
+      {"id":"gemini-2.5-pro","label":"Gemini 2.5 Pro","file":"tools/gemini-cli/gemini-2.5-pro.md","source":{"repository":"Asketisch/PromptsOfHarness","revision":"37bb62e7f5690742f1f06f0213e422d53a60ae84","path":"Google/gemini-cli/system-prompts/fixture-gemini-2.5-pro-system-instructions.md","sha256":"b57987ffdc580948f9cfba07c0596263dfad5305cecc1e88b3c3f6800bd38660"},"models":["gemini-2.5-pro"],"model_prefixes":["gemini-2.5-pro","gemini-2.5"],"evaluation":"unverified"},
+      {"id":"gemini-3","label":"Gemini 3","file":"tools/gemini-cli/gemini-3.md","source":{"repository":"Asketisch/PromptsOfHarness","revision":"37bb62e7f5690742f1f06f0213e422d53a60ae84","path":"Google/gemini-cli/system-prompts/fixture-gemini-3-flash-preview-system-instructions.md","sha256":"eaa51b6f28ee2a766c5dc56d72748f73baacc1bfaaad6fb63f9fdf7771e15606"},"models":["gemini-3-flash-preview","gemini-3-pro-preview","gemini-3-flash","gemini-3-pro"],"model_prefixes":["gemini-3-flash","gemini-3-pro","gemini-3","gemini"],"evaluation":"unverified"}
     ]},
     {"id":"deepseek","label":"DeepSeek","family_layer":"deepseek","variants":[
-      {"id":"deepseek","label":"DeepSeek","profile_ref":"deepseek","models":["deepseek-chat","deepseek"],"model_prefixes":["deepseek"],"evaluation":"unverified"}
+      {"id":"deepseek-v4-flash","label":"V4 Flash","file":"tools/deepseek/deepseek-v4-flash.md","source":{"repository":"Asketisch/PromptsOfHarness","revision":"37bb62e7f5690742f1f06f0213e422d53a60ae84","path":"DeepSeek/deepseek-harness/system-prompts/deepseek-v4-flash-headless-text-turn-assembly.md","sha256":"02876c56c99a02b2254780ca1660593a7b79b7d45719cb2a98b747327315eccb"},"models":["deepseek-v4-flash"],"model_prefixes":["deepseek-v4-flash"],"evaluation":"unverified"},
+      {"id":"deepseek-v4-pro","label":"V4 Pro","file":"tools/deepseek/deepseek-v4-pro.md","source":{"repository":"Asketisch/PromptsOfHarness","revision":"37bb62e7f5690742f1f06f0213e422d53a60ae84","path":"DeepSeek/deepseek-harness/system-prompts/deepseek-v4-pro-headless-web-fetch-assembly.md","sha256":"61d069b112b07ed0f9c61d9a344e8ab776105f63690c6082d73358d69585eaa2"},"models":["deepseek-v4-pro","deepseek-chat","deepseek"],"model_prefixes":["deepseek-v4-pro","deepseek"],"evaluation":"unverified"}
     ]},
     {"id":"glm","label":"GLM","family_layer":"glm","variants":[
       {"id":"glm","label":"GLM","profile_ref":"glm","models":["glm"],"model_prefixes":["glm"],"evaluation":"unverified"}
@@ -64,6 +67,27 @@
     ]},
     {"id":"minimax","label":"MiniMax","family_layer":"minimax","variants":[
       {"id":"minimax","label":"MiniMax","profile_ref":"minimax","models":["minimax-m2.5"],"model_prefixes":["minimax"],"evaluation":"unverified"}
+    ]},
+    {"id":"step","label":"Step","family_layer":"step","variants":[
+      {"id":"step","label":"Step","profile_ref":"step","models":["step-3"],"model_prefixes":["step-"],"evaluation":"unverified"}
+    ]},
+    {"id":"mimo","label":"MiMo","family_layer":"mimo","variants":[
+      {"id":"mimo","label":"MiMo","profile_ref":"mimo","models":["mimo"],"model_prefixes":["mimo"],"evaluation":"unverified"}
     ]}
+  ],
+  "archive_collection": {"repository": "Asketisch/PromptsOfHarness", "revision": "37bb62e7f5690742f1f06f0213e422d53a60ae84", "branch": "main"},
+  "archive_files": [
+    {"id":"step","path":"StepFun/step-code/system-prompts/stepcode-cli-default.md","sha256":"e0a6b9419d224e9285da97b654805c67ffda9cdf99f3b5d13c607a044d95f6f3","upstream":{"repository":"stepfun-ai/Step-Code","revision":"b8afa0ab674d12fc669e752d83c38824289ea3e3","path":"packages/coding-agent/src/core/system-prompt.ts"}},
+    {"id":"step-subagent-roles","path":"StepFun/step-code/agent-prompts/step-subagent-agents-1-e8d2e422e7d5.md","sha256":"1f7167ce87ebd3c7132f3f398d4975a62548ef5e9e0c476946db8146ea851c9e","upstream":{"repository":"stepfun-ai/Step-Code","revision":"b8afa0ab674d12fc669e752d83c38824289ea3e3","path":"packages/coding-agent/src/features/step-subagent-agents.ts"}},
+    {"id":"step-subagent-roles","path":"StepFun/step-code/agent-prompts/step-subagent-agents-2-08c16e14bdef.md","sha256":"a0ef96dbf44a6c48500942748a343361ecb81e317ae213b33e32758f3ff7e7aa","upstream":{"repository":"stepfun-ai/Step-Code","revision":"b8afa0ab674d12fc669e752d83c38824289ea3e3","path":"packages/coding-agent/src/features/step-subagent-agents.ts"}},
+    {"id":"step-subagent-roles","path":"StepFun/step-code/agent-prompts/step-subagent-agents-3-4b92c6205740.md","sha256":"987e1e36c5e40dd294f001341ed1ea5c1045505939a14377a0e3221c783c83a0","upstream":{"repository":"stepfun-ai/Step-Code","revision":"b8afa0ab674d12fc669e752d83c38824289ea3e3","path":"packages/coding-agent/src/features/step-subagent-agents.ts"}},
+    {"id":"step-subagent-roles","path":"StepFun/step-code/agent-prompts/step-subagent-agents-4-390c0ef16789.md","sha256":"1b0684261b6290bf0afd1b0f30c9a963e2677c9d89fa1dd078f57bfa4ae672d3","upstream":{"repository":"stepfun-ai/Step-Code","revision":"b8afa0ab674d12fc669e752d83c38824289ea3e3","path":"packages/coding-agent/src/features/step-subagent-agents.ts"}},
+    {"id":"mimo","path":"Xiaomi MiMo/mimo-code/system-prompts/mimo-system-prompts.md","sha256":"07194063fc46fa313c829ec51c0cebef6ccb8890faf9a1147d629e642980df7c","upstream":{"repository":"XiaomiMiMo/MiMo-Code","revision":"f8b87f631277fc99f956740f7c83122132f87d3e","path":"packages/cli/src/session/prompt/default.txt"}},
+    {"id":"gemini-2.5-pro","path":"Google/gemini-cli/system-prompts/fixture-gemini-2.5-pro-system-instructions.md","sha256":"b57987ffdc580948f9cfba07c0596263dfad5305cecc1e88b3c3f6800bd38660","upstream":{"repository":"google-gemini/gemini-cli","revision":"60f8082b14ffa7f10b608270232f3f57b5abbec8","path":"packages/core/src/core/__snapshots__/prompts.test.ts.snap"}},
+    {"id":"gemini-3","path":"Google/gemini-cli/system-prompts/fixture-gemini-3-flash-preview-system-instructions.md","sha256":"eaa51b6f28ee2a766c5dc56d72748f73baacc1bfaaad6fb63f9fdf7771e15606","upstream":{"repository":"google-gemini/gemini-cli","revision":"60f8082b14ffa7f10b608270232f3f57b5abbec8","path":"packages/core/src/core/__snapshots__/prompts.test.ts.snap","note":"gemini-3-flash-preview 与 gemini-3-pro-preview 快照同文,变体同时服务两个型号"}},
+    {"id":"deepseek-v4-flash","path":"DeepSeek/deepseek-harness/system-prompts/deepseek-v4-flash-headless-text-turn-assembly.md","sha256":"02876c56c99a02b2254780ca1660593a7b79b7d45719cb2a98b747327315eccb","upstream":{"repository":"deepseek-ai/deepseek-harness","revision":"841f76d3c51966375ebed9b25512ebce4ac02079","path":"snapshots/session/text-turn/system-prompt.expected.md"}},
+    {"id":"deepseek-v4-pro","path":"DeepSeek/deepseek-harness/system-prompts/deepseek-v4-pro-headless-web-fetch-assembly.md","sha256":"61d069b112b07ed0f9c61d9a344e8ab776105f63690c6082d73358d69585eaa2","upstream":{"repository":"deepseek-ai/deepseek-harness","revision":"841f76d3c51966375ebed9b25512ebce4ac02079","path":"snapshots/session/web-fetch/system-prompt.expected.md"}},
+    {"id":"codex-gpt-5.5","path":"OpenAI/codex/system-prompts/bundled-gpt-5.5-base-instructions.md","sha256":"2351631dfc5644dc5a45eaaca4139475bd02810ee6cb792d058b551559b3242e","upstream":{"repository":"openai/codex","revision":"8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df","path":"codex-rs/models-manager/models.json"}},
+    {"id":"claude-subagent-general-purpose","path":"asgeirtj/system-prompts-leaks/agent-prompts/general-purpose-142112717242.md","sha256":"0f44ae1cfbb5801d9725715c6b3bb4d03956cefa5dc500563a4d78301c2768d3","upstream":{"repository":"asgeirtj/system_prompts_leaks","revision":"6a053c2e4706d9df92b08a090fd8150ba87c56ae","path":"GLM/agents/general-purpose.md","note":"与 Anthropic/claude-code/agents/general-purpose.md 正文主体相同,采带 tools:'*' frontmatter 的版本"}}
   ]
 }

@@ -22,6 +22,8 @@ each model can load its own tuned prompt version so it performs best.
 ├── grok.md
 ├── glm.md
 ├── minimax.md
+├── step.md                  # consolidated in v1.13 (StepFun)
+├── mimo.md                  # consolidated in v1.13 (Xiaomi MiMo)
 └── claude-sonnet-4-5.md     # exact layer: overlaid when the model segment matches exactly
 ```
 
@@ -30,16 +32,16 @@ need to write the keys you want to override**; missing keys fall back
 to the compile-time embedded defaults (works out of the box, tune
 progressively).
 
-### Built-in Vendor Layers (consolidated in v1.6.1)
+### Built-in Vendor Layers (v1.6.1; 11 vendors since v1.13)
 
-Nine vendor layers with real override wording are embedded at compile
+Eleven vendor layers with real override wording are embedded at compile
 time, distilled from each vendor's official agent system prompts
 (sources and licenses in the header comments of each
 `prompts/<vendor>.md` file):
 
 | Vendor layer | Source | Notes |
 |--------|------|------|
-| claude | Claude Sonnet 5.5 (leaks) | Harness / context management / subagents (Explore/Plan) wording |
+| claude | Claude Sonnet 5.5 (leaks) | Harness / context management / subagents (Explore/Plan/general-purpose) wording |
 | gpt | GPT-5.6 (leaks) | edit constraints / autonomy boundaries / destructive-action rules |
 | gemini | Gemini CLI (leaks) | context efficiency / tool parallelism & confirmation protocol |
 | kimi | Kimi K3 (leaks) | communication / search & time-sensitive info rules |
@@ -48,6 +50,8 @@ time, distilled from each vendor's official agent system prompts
 | glm | Z.ai Code (tools repo) | working rules / UI & code style; the GLM model itself has no system prompt |
 | minimax | MiniMax M2.5 (leaks) | plan before acting / web project verification / delivery checklist |
 | deepseek | (no body source) | source only has the tool JSON skeleton, the layer is empty, everything falls back to default |
+| step | Step Code official repo (MIT) | priority order / destructive actions / workflow discipline + subagent roles (worker/scout/reviewer/planner) wording |
+| mimo | MiMo Code official repo (MIT) | exploratory questions get a recommendation, not a decided plan / careful actions / tool hygiene / end-of-turn summary |
 
 The embedded vendor layers take effect automatically via the matching
 chain: both `anthropic/claude-*` and bare `claude-*` hit
@@ -55,22 +59,28 @@ chain: both `anthropic/claude-*` and bare `claude-*` hit
 and so on. A same-named file in the user directory overrides any vendor
 layer wholesale.
 
-### Tool × Model Two-Level Catalog (v1.7)
+### Tool × Model Two-Level Catalog (v1.7; 11 groups / 31 variants since v1.13)
 
 Since v1.7 a **two-level catalog** sits on top of the vendor layers
 (`sources.json` `tools` section + `src/catalog.rs`): level one is the
 **tool** (Claude Code / Codex / Kimi / Qwen / Gemini CLI / DeepSeek /
-GLM / Grok / MiniMax), level two holds the curated **model** variants
-of that tool. Sources come from the same collection
-(`asgeirtj/system_prompts_leaks`) but are pinned by a **separate
-`tools_collection` revision**, so drift detection stays independent.
+GLM / Grok / MiniMax / Step / MiMo), level two holds the curated
+**model** variants of that tool. v1.7 content is sourced from
+`asgeirtj/system_prompts_leaks` (pinned by a separate
+`tools_collection` revision); since v1.13 new content flows through
+the user archive repo `Asketisch/PromptsOfHarness` (a CI job extracts
+the full official product repos daily), registered under the
+`archive_collection` + `archive_files` sections — drift detection
+stays independent.
 
 ```text
 crates/abilities/zhuye-prompt/prompts/tools/
 ├── claude-code/   # 13 model tiers: opus-4.6 … fable-5.2
-├── codex/         # 8 model/persona tiers: gpt-5.6, gpt-6-[astra|luna|sol], …
+├── codex/         # 9 model/persona tiers: gpt-5.5, gpt-5.6, gpt-6-[astra|luna|sol], …
 ├── kimi/          # kimi-2.6, kimi-3
-└── qwen/          # qwen3.6-plus, qwen3.8-max, qwen4.0-max
+├── qwen/          # qwen3.6-plus, qwen3.8-max, qwen4.0-max
+├── gemini-cli/    # v1.13: gemini-2.5-pro, gemini-3 (3-flash/3-pro share one snapshot)
+└── deepseek/      # v1.13: deepseek-v4-flash, deepseek-v4-pro
 ```
 
 Key points:
@@ -85,9 +95,9 @@ Key points:
   automation / artifacts / MCP lists) are stripped. Variants carry no
   `tool.*` / `subagent.*` sections — tool descriptions and subagent
   wording still come from the vendor and default layers.
-- **Single-file tools** (gemini-cli / deepseek / glm / grok / minimax)
-  reference their existing vendor layer via `profile_ref` without new
-  files; the GUI renders them as level-one leaf items.
+- **Single-file tools** (glm / grok / minimax / step / mimo) reference
+  their existing vendor layer via `profile_ref` without new files; the
+  GUI renders them as level-one leaf items.
 - **Resolution stacking**: selecting a variant stacks
   `default → family layer (vendor) → variant`; a same-named user-layer
   file overrides the embedded wording level by level
@@ -97,9 +107,9 @@ Key points:
   `evaluation:passed` preferred on ties, then catalog order;
   normalized `claude-opus-4-8` ≡ `claude-opus-4.8`. Each family carries
   a catch-all prefix (e.g. `claude-*` → sonnet-5.5,
-  `gpt-/o1/o3/o4/chatgpt-*` → codex gpt-5.6), aligned with the vendor
-  layer matching semantics; no hit falls back to default with a
-  `fallback_reason`.
+  `gpt-/o1/o3/o4/chatgpt-*` → codex gpt-5.6, `deepseek-*` → v4-pro,
+  `gemini-*` → gemini-3), aligned with the vendor layer matching
+  semantics; no hit falls back to default with a `fallback_reason`.
 - **GUI consumption**: `PromptListEvent` gains `groups` (additive)
   carrying the tool → variant grouping rendered as the desktop
   two-level menu; the TUI `/prompt list` still uses the flat
@@ -140,8 +150,9 @@ manages prompt layers while the session is running, no restart needed:
                    # (answered by EventMsg::PromptSwitched; the next request uses the new wording)
 ```
 
-- available layers = the 9 built-in vendor layers + the user-directory
-  layers (default / self-made), deduplicated in dictionary order;
+- available layers = the 11 built-in vendor layers + two-level catalog
+  variant ids + the user-directory layers (default / self-made),
+  deduplicated in dictionary order;
 - the "effective layer" is resolved from the current model spec via the
   matching chain; embedded layers are not recorded, only user layers
   are reported;
@@ -174,7 +185,7 @@ manages prompt layers while the session is running, no restart needed:
 | orchestration | `goal.verifier` | goal-mode verifier system prompt |
 | orchestration | `discussion.judge` | discussion judge system prompt |
 | orchestration | `discussion.participant` | discussion participant user prompt format (`{{ topic }}` and other variables) |
-| subagent | `subagent.explorer` | explorer fallback spec prompt |
+| subagent | `subagent.<role>` | subagent role prompts, keyed by role: `subagent.explorer` (hardcoded explorer fallback) plus curated vendor-layer roles (claude: explorer/planner/general-purpose; step: worker/scout↔explorer/reviewer/planner). Since v1.13 the role prompt resolves through the matching chain against the **subagent's actual model** at spawn time — definitions with an empty `system_prompt` (including the built-in explorer) switch with the model; explicitly written user wording wins and does not participate in matching |
 
 Keys with `{{ var }}` are rendered by minijinja (see
 `zhuye_prompt::template`). The `FINAL ANSWER: <answer>` closing

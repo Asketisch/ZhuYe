@@ -368,6 +368,40 @@ impl SubAgentFactory {
         *self.parent_config.lock() = Some(config);
     }
 
+    /// 角色提示词按子代理模型解析(v1.13)。
+    ///
+    /// `spec.system_prompt` 非空(用户在 `.zhuye/subagents/*.md` 或 TOML
+    /// 显式定义)时原文不动 —— 用户内容优先;为空(硬编码 explorer /
+    /// 未写正文的定义)时从提示词库按 `child_model` 解析
+    /// `subagent.<role>` section。与主线程 system prompt / 工具描述走
+    /// 同一条匹配链(default → 厂商层 → 目录变体,Auto 时按模型智能
+    /// 匹配,Manual 固定方案,Default 落 default 层),选择策略继承父
+    /// 会话。修复原因:此前 bootstrap 用 `resolve("")` 把 default 层
+    /// 文案在启动时焊死进 spec —— 换模型后 explorer 角色提示词不跟随,
+    /// 与「提示词按模型匹配」的整体语义脱节。
+    fn resolve_role_prompt(&self, spec: &SubAgentSpec, child_model: &str) -> String {
+        if !spec.system_prompt.trim().is_empty() {
+            return spec.system_prompt.clone();
+        }
+        let (library, selection) = match self.parent_config.lock().as_ref() {
+            Some(parent) => (
+                parent.prompt_library.read().clone(),
+                parent.current_prompt_selection(),
+            ),
+            // 无父配置(测试 / 独立构造的 factory):仅内嵌默认层。
+            None => (
+                Arc::new(zhuye_prompt::PromptLibrary::embedded()),
+                zhuye_protocol::PromptSelection::default(),
+            ),
+        };
+        let key = format!("subagent.{}", spec.role);
+        library
+            .resolve_selection(child_model, &selection)
+            .set
+            .get_or(&key, SUBAGENT_PROMPT_FALLBACK)
+            .to_string()
+    }
+
     /// v1.4 A1:替换父级 cancel 令牌。`SubAgentFactory::new` 的 cancel 参数
     /// 供测试 / 旧调用方传独立令牌;生产装配(bootstrap_m5)随后用本方法
     /// 把**主会话**的 Ctrl-C 令牌覆盖进来,使 spawn 派生的 child_token
@@ -720,6 +754,10 @@ impl SubAgentFactory {
             .model
             .clone()
             .unwrap_or_else(|| self.default_model.lock().clone());
+        // 角色提示词按子代理实际模型解析(v1.13:`subagent.<role>` 随模型
+        // 智能切换,与主线程 system prompt / 工具描述同一匹配链)。在
+        // `child_model` 被 `AgentConfig::new` 消耗前计算。
+        let role_prompt = self.resolve_role_prompt(&spec, &child_model);
         let history = zhuye_core::resume::repair_orphan_tool_calls(parent_tail);
         // 修复原因:子会话记录器使用 child_thread_id 作文件名,若引擎
         // 再随机分配会话号,工具执行账本和历史回放会指向不同会话。
@@ -844,7 +882,8 @@ impl SubAgentFactory {
         // 子 agent 以单条 User 消息接收 system prompt + role 标签 + user prompt;
         // 筛选出的父级历史由 preload 前置。
         let combined_user_input = build_spawn_user_input(
-            &spec,
+            &role_prompt,
+            &spec.name,
             &user_prompt,
             self.coordinator_mode.load(Ordering::SeqCst),
             self.coordinator_footer.lock().clone(),
@@ -1012,17 +1051,24 @@ impl SubAgentFactory {
     }
 }
 
+/// 角色提示词兜底句:提示词库缺失 `subagent.<role>` section 时使用
+/// (库被用户裁剪 / default.md 缺该节)。正常路径不会走到 —— 内嵌
+/// default.md 恒含 `subagent.explorer`。
+const SUBAGENT_PROMPT_FALLBACK: &str =
+    "You are a subagent. Complete the delegated task and return a concise summary.";
+
 /// 构造 spawn 时发给子 agent 的合并 user input。
 /// coordinator 启用且 footer 非空时附加 `[Coordinator Principle]` 段。
 pub(crate) fn build_spawn_user_input(
-    spec: &SubAgentSpec,
+    system_prompt: &str,
+    role_name: &str,
     user_prompt: &str,
     coordinator_enabled: bool,
     footer: Option<String>,
 ) -> String {
     let mut combined = format!(
         "{}\n\n[Subagent role: {}]\n\n{}",
-        spec.system_prompt, spec.name, user_prompt
+        system_prompt, role_name, user_prompt
     );
     if coordinator_enabled {
         if let Some(footer) = footer {

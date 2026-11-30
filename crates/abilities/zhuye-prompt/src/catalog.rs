@@ -61,6 +61,14 @@ pub const EMBEDDED_TOOL_PROMPTS: &[(&str, &str)] = &[
     ("qwen3.6-plus", include_str!("../prompts/tools/qwen/qwen3.6-plus.md")),
     ("qwen3.8-max", include_str!("../prompts/tools/qwen/qwen3.8-max.md")),
     ("qwen4.0-max", include_str!("../prompts/tools/qwen/qwen4.0-max.md")),
+    // ── gemini-cli(v1.13,归档仓库供给;gemini-3 同时服务 3-flash/3-pro)──
+    ("gemini-2.5-pro", include_str!("../prompts/tools/gemini-cli/gemini-2.5-pro.md")),
+    ("gemini-3", include_str!("../prompts/tools/gemini-cli/gemini-3.md")),
+    // ── deepseek(v1.13)──
+    ("deepseek-v4-flash", include_str!("../prompts/tools/deepseek/deepseek-v4-flash.md")),
+    ("deepseek-v4-pro", include_str!("../prompts/tools/deepseek/deepseek-v4-pro.md")),
+    // ── codex 补充(v1.13,官方仓库 models.json 供给)──
+    ("codex-gpt-5.5", include_str!("../prompts/tools/codex/codex-gpt-5.5.md")),
 ];
 
 /// 一个工具(一级菜单项)及其模型变体(二级菜单项)。
@@ -280,12 +288,28 @@ mod tests {
     #[test]
     fn catalog_parses_with_expected_shape() {
         let groups = tool_catalog();
-        assert_eq!(groups.len(), 9, "9 个工具组,实际: {groups:?}");
+        assert_eq!(groups.len(), 11, "11 个工具组,实际: {groups:?}");
         let claude = groups.iter().find(|g| g.id == "claude-code").unwrap();
         assert_eq!(claude.label, "Claude Code");
         assert_eq!(claude.variants.len(), 13);
         assert_eq!(claude.variants[0].id, "claude-code-opus-4.6");
         assert_eq!(claude.variants[0].label, "Opus 4.6");
+        // v1.13:gemini-cli 组由回引叶项升级为 2 个实体变体。
+        let gemini = groups.iter().find(|g| g.id == "gemini-cli").unwrap();
+        assert_eq!(gemini.family_layer, "gemini");
+        assert_eq!(gemini.variants.len(), 2);
+        assert_eq!(gemini.variants[0].id, "gemini-2.5-pro");
+        assert_eq!(gemini.variants[1].id, "gemini-3");
+        // deepseek 组:v4-flash + v4-pro(catch-all)。
+        let deepseek = groups.iter().find(|g| g.id == "deepseek").unwrap();
+        assert_eq!(deepseek.variants.len(), 2);
+        assert_eq!(deepseek.variants[0].id, "deepseek-v4-flash");
+        // v1.13 新增单文件组:恰一个回引叶项。
+        for leaf in ["step", "mimo"] {
+            let group = groups.iter().find(|g| g.id == leaf).unwrap();
+            assert_eq!(group.variants.len(), 1, "{leaf}");
+            assert_eq!(group.variants[0].id, leaf);
+        }
         // 叶项组恰一个回引变体。
         let glm = groups.iter().find(|g| g.id == "glm").unwrap();
         assert_eq!(glm.variants.len(), 1);
@@ -353,11 +377,30 @@ mod tests {
         // 叶项:gemini / glm / kimi 家族命中回引变体。
         assert_eq!(
             auto_profile("gemini/gemini-3-pro").as_deref(),
-            Some("gemini")
+            Some("gemini-3")
+        );
+        // v1.13:gemini-2.5 家族命中 2.5-pro;glm/grok/minimax 不变。
+        assert_eq!(
+            auto_profile("gemini/gemini-2.5-flash").as_deref(),
+            Some("gemini-2.5-pro")
         );
         assert_eq!(auto_profile("zhipu/glm-5").as_deref(), Some("glm"));
         assert_eq!(auto_profile("moonshot/kimi-k3").as_deref(), Some("kimi-3"));
         assert_eq!(auto_profile("qwen3.8-max").as_deref(), Some("qwen3.8-max"));
+        // v1.13:deepseek 家族 —— v4 型号精确/前缀命中,旧名 deepseek-chat
+        // 与裸 deepseek 走 v4-pro 的精确名单/catch-all。
+        assert_eq!(
+            auto_profile("deepseek/deepseek-v4-flash").as_deref(),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(
+            auto_profile("deepseek/deepseek-chat").as_deref(),
+            Some("deepseek-v4-pro")
+        );
+        // v1.13 新增单文件组:step- / mimo 家族前缀命中回引叶项。
+        assert_eq!(auto_profile("step/step-3").as_deref(), Some("step"));
+        assert_eq!(auto_profile("stepfun/step-4").as_deref(), Some("step"));
+        assert_eq!(auto_profile("mimo/mimo-v2").as_deref(), Some("mimo"));
         // 全无命中:未知模型回落 None。
         assert_eq!(auto_profile("mystery/unknown-model"), None);
         assert_eq!(auto_profile("stub/test"), None);

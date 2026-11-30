@@ -872,8 +872,13 @@ fn coordinator_mode_shared_via_arc() {
 #[test]
 fn build_spawn_user_input_appends_coordinator_principle() {
     let spec = dummy_spec("architect");
-    let out =
-        super::build_spawn_user_input(&spec, "do the thing", true, Some("stay independent".into()));
+    let out = super::build_spawn_user_input(
+        &spec.system_prompt,
+        &spec.name,
+        "do the thing",
+        true,
+        Some("stay independent".into()),
+    );
     assert!(out.contains("[Coordinator Principle]"));
     assert!(out.contains("stay independent"));
     assert!(out.contains("[Subagent role:"));
@@ -883,8 +888,42 @@ fn build_spawn_user_input_appends_coordinator_principle() {
 #[test]
 fn build_spawn_user_input_skips_footer_when_disabled() {
     let spec = dummy_spec("architect");
-    let out = super::build_spawn_user_input(&spec, "task", false, Some("ignored".into()));
+    let out = super::build_spawn_user_input(&spec.system_prompt, &spec.name, "task", false, None);
     assert!(!out.contains("[Coordinator Principle]"));
+}
+
+/// v1.13:角色提示词按子代理模型智能切换 —— Auto 选择下 claude 模型
+/// 命中 claude 厂商层的策展文案,未知模型回落 default 层;用户显式
+/// system_prompt 原文不动。
+#[test]
+fn resolve_role_prompt_switches_with_child_model() {
+    use zhuye_protocol::PromptSelection;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut cfg = AgentConfig::new("mock/main", workspace.path());
+    *cfg.prompt_selection.write() = Some(PromptSelection::Auto);
+    let factory = dummy_factory();
+    factory.set_parent_config(cfg);
+    let spec = dummy_spec("explorer");
+    // claude 模型:Auto 命中目录变体(claude-code-sonnet-5.5)→ 叠加
+    // claude 家族层 → 厂商层策展的探索文案(default 层的英文短句被压过)。
+    let claude = factory.resolve_role_prompt(&spec, "claude/claude-sonnet-5-5");
+    assert!(
+        claude.contains("只读搜索子代理"),
+        "claude 模型应命中厂商层文案,实际: {claude}"
+    );
+    // 全无命中的模型:回落 default 层的 `subagent.explorer`。
+    let unknown = factory.resolve_role_prompt(&spec, "mystery/unknown-model");
+    assert!(
+        unknown.contains("You are an explorer subagent"),
+        "未知模型应回落 default 层,实际: {unknown}"
+    );
+    // 用户显式定义的 system_prompt 原文不动(用户内容优先于模型匹配)。
+    let mut custom = dummy_spec("explorer");
+    custom.system_prompt = "custom role text".into();
+    assert_eq!(
+        factory.resolve_role_prompt(&custom, "claude/claude-sonnet-5-5"),
+        "custom role text"
+    );
 }
 
 // ── v1.1.0 复审 ────────────────────────────────────────────────

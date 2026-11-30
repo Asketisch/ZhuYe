@@ -21,20 +21,22 @@ deepseek)时,可以加载各自调优过的提示词版本,让每个模型发挥
 ├── grok.md
 ├── glm.md
 ├── minimax.md
+├── step.md                  # v1.13 整合(StepFun)
+├── mimo.md                  # v1.13 整合(Xiaomi MiMo)
 └── claude-sonnet-4-5.md     # 精确层:model 段完全一致时叠加
 ```
 
 每个文件用 `## key` 分节,一节一条提示词。**只需写出要覆盖的 key**,缺失的
 key 落回编译期内嵌默认(开箱即用,渐进调优)。
 
-### 内置厂商层(v1.6.1 整合)
+### 内置厂商层(v1.6.1 整合;v1.13 起 11 家)
 
-编译期内嵌了 9 个厂商层的真实覆盖文案,提炼自各厂商官方 agent system
+编译期内嵌了 11 个厂商层的真实覆盖文案,提炼自各厂商官方 agent system
 prompt(来源与许可见各 `prompts/<vendor>.md` 文件头注释):
 
 | 厂商层 | 来源 | 说明 |
 |--------|------|------|
-| claude | Claude Sonnet 5.5(leaks) | Harness/上下文管理/子代理(Explore/Plan)文案 |
+| claude | Claude Sonnet 5.5(leaks) | Harness/上下文管理/子代理(Explore/Plan/general-purpose)文案 |
 | gpt | GPT-5.6(leaks) | 编辑约束/自治边界/破坏性操作守则 |
 | gemini | Gemini CLI(leaks) | 上下文效率/工具并行与确认协议 |
 | kimi | Kimi K3(leaks) | 沟通/搜索与时效信息守则 |
@@ -43,25 +45,31 @@ prompt(来源与许可见各 `prompts/<vendor>.md` 文件头注释):
 | glm | Z.ai Code(tools 仓库) | 工作规则/UI 与代码风格;GLM 模型本身无 system prompt |
 | minimax | MiniMax M2.5(leaks) | 先规划再动手/Web 项目验证/交付清单 |
 | deepseek | (无正文来源) | 源只有工具 JSON 框架,层为空,全部落回 default |
+| step | Step Code 官方仓库(MIT) | 优先级次序/破坏性操作/工作流纪律 + 子代理角色(worker/scout/reviewer/planner)文案 |
+| mimo | MiMo Code 官方仓库(MIT) | 探索性问答给建议而非既定方案/审慎行动/工具卫生/收尾摘要 |
 
 内嵌厂商层跟随匹配链自动生效:`anthropic/claude-*`、`claude-*`(无前缀)
 都命中 `claude.md`;`moonshot/kimi-*`、`kimi-*` 都命中 `kimi.md`;以此类推。
 用户目录同名文件可整体覆盖任一厂商层。
 
-### 工具×模型两级目录(v1.7)
+### 工具×模型两级目录(v1.7;v1.13 起 11 组 31 变体)
 
 v1.7 起在厂商层之上引入**两级目录**(`sources.json` 的 `tools` 段 +
 `src/catalog.rs`):一级是**工具**(Claude Code / Codex / Kimi / Qwen /
-Gemini CLI / DeepSeek / GLM / Grok / MiniMax),二级是该工具针对各**模型**
-的策展变体。来源与厂商层同仓(`asgeirtj/system_prompts_leaks`),但用
-**独立的 `tools_collection` 基准 revision** 固定,漂移检测互不干扰。
+Gemini CLI / DeepSeek / GLM / Grok / MiniMax / Step / MiMo),二级是该工具
+针对各**模型**的策展变体。v1.7 内容来源为 `asgeirtj/system_prompts_leaks`
+(独立的 `tools_collection` 基准 revision);v1.13 起新增内容经用户归档
+仓库 `Asketisch/PromptsOfHarness`(CI 每日从官方产品仓库全量抽取)供给,
+登记在 `archive_collection` + `archive_files` 段,漂移检测互不干扰。
 
 ```text
 crates/abilities/zhuye-prompt/prompts/tools/
 ├── claude-code/   # 13 个模型档:opus-4.6 … fable-5.2
-├── codex/         # 8 个模型/人格档:gpt-5.6, gpt-6-[astra|luna|sol], …
+├── codex/         # 9 个模型/人格档:gpt-5.5, gpt-5.6, gpt-6-[astra|luna|sol], …
 ├── kimi/          # kimi-2.6, kimi-3
-└── qwen/          # qwen3.6-plus, qwen3.8-max, qwen4.0-max
+├── qwen/          # qwen3.6-plus, qwen3.8-max, qwen4.0-max
+├── gemini-cli/    # v1.13:gemini-2.5-pro, gemini-3(3-flash/3-pro 同文)
+└── deepseek/      # v1.13:deepseek-v4-flash, deepseek-v4-pro
 ```
 
 要点:
@@ -73,8 +81,8 @@ crates/abilities/zhuye-prompt/prompts/tools/
   会话残留(Session context / CLAUDE.md / memory)与产品专属段
   (Chrome 自动化 / artifacts / MCP 清单);不含 `tool.*` / `subagent.*`
   section —— 工具描述与子代理文案仍由厂商层与 default 层提供。
-- **单文件工具**(gemini-cli / deepseek / glm / grok / minimax)以
-  `profile_ref` 回引既有厂商层,不新增文件;GUI 渲染为一级叶项。
+- **单文件工具**(glm / grok / minimax / step / mimo)以 `profile_ref`
+  回引既有厂商层,不新增文件;GUI 渲染为一级叶项。
 - **解析叠加**:Manual 选中变体后按 `default → family_layer(厂商层)
   → 变体` 三级叠加,用户目录同名层逐级覆盖内嵌文案
   (`~/.zhuye/prompts/claude-code-opus-4.6.md` 即覆盖该变体)。
@@ -82,8 +90,9 @@ crates/abilities/zhuye-prompt/prompts/tools/
   `models` 命中 > 最长 `model_prefixes` 命中,同级 `evaluation:passed`
   优先,再按清单顺序;归一化后 `claude-opus-4-8` ≡ `claude-opus-4.8`。
   各家族带 catch-all 前缀(如 `claude-*` → sonnet-5.5、`gpt-/o1/o3/o4/
-  chatgpt-*` → codex gpt-5.6),与厂商层匹配语义对齐;全无命中回落
-  default 并带 `fallback_reason`。
+  chatgpt-*` → codex gpt-5.6、`deepseek-*` → v4-pro、`gemini-*` →
+  gemini-3),与厂商层匹配语义对齐;全无命中回落 default 并带
+  `fallback_reason`。
 - **GUI 消费**:`PromptListEvent` 新增 `groups`(additive)承载
   工具 → 变体分组,桌面端两级菜单渲染;TUI `/prompt list` 仍用平铺
   `available`(含变体 id,`/prompt use <id>` 可直接选)。
@@ -117,7 +126,8 @@ TUI/GUI(`/prompt` 命令,协议级 `Op::PromptCommand`)可在会话运行中
                    # (应答 EventMsg::PromptSwitched;下一请求即用新文案)
 ```
 
-- 可用层 = 内置 9 个厂商层 + 用户目录层(default / 自建层),字典序去重;
+- 可用层 = 内置 11 个厂商层 + 两级目录变体 id + 用户目录层(default / 自建层),
+  字典序去重;
 - 「生效层」按当前 model spec 经匹配链解析,内嵌层不记录、只报用户层;
 - headless 同样支持:`zhuye exec "/prompt reload"`(JSONL 输出
   `prompt_switched` 事件);
@@ -147,7 +157,7 @@ TUI/GUI(`/prompt` 命令,协议级 `Op::PromptCommand`)可在会话运行中
 | 编排 | `goal.verifier` | 目标模式校验器 system prompt |
 | 编排 | `discussion.judge` | 讨论裁判 system prompt |
 | 编排 | `discussion.participant` | 讨论参与者 user prompt 格式(`{{ topic }}` 等变量) |
-| 子代理 | `subagent.explorer` | explorer 兜底 spec prompt |
+| 子代理 | `subagent.<role>` | 子代理角色提示词,按角色名取用:`subagent.explorer`(硬编码 explorer 兜底)及厂商层策展角色(claude: explorer/planner/general-purpose;step: worker/scout↔explorer/reviewer/planner)。v1.13 起 spawn 时按**子代理实际模型**经匹配链解析 —— `system_prompt` 为空的定义(含内置 explorer)自动随模型切换;用户显式写的正文优先,不参与匹配 |
 
 带 `{{ var }}` 的 key 经 minijinja 渲染(见 `zhuye_prompt::template`)。
 `FINAL ANSWER: <answer>` 收口模板是**格式契约**(测试与展示层剥标记依赖),

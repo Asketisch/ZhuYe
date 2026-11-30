@@ -184,7 +184,10 @@ side-channel 让用户发起的并发 agent 与主轮次并行互不干扰(由 `
   消息;
 - **BM25 相关性排序**(`zhuye-bm25`)—— 本地检索排序,不依赖模型;
 - **提示词库外置**(`zhuye-prompt`)—— 提示词按模型匹配外置,见
-  [docs/prompts.md](prompts.md)。
+  [docs/prompts.md](prompts.md);除主 agent system prompt 与工具描述外,
+  **子代理角色提示词**(`subagent.<role>`,硬编码 explorer 及未写正文的
+  自定义角色)同样在选择模型时智能切换 —— spawn 时按子代理实际模型
+  经同一匹配链解析,11 家厂商层 + 工具×模型变体目录供给文案。
 
 ## 个性化:Persona / 用户偏好(默认)
 

@@ -45,6 +45,9 @@ const EMBEDDED_PROVIDER_PROMPTS: &[(&str, &str)] = &[
     ("grok", include_str!("../prompts/grok.md")),
     ("glm", include_str!("../prompts/glm.md")),
     ("minimax", include_str!("../prompts/minimax.md")),
+    // v1.13:经归档仓库(PromptsOfHarness)新整合的两家官方来源。
+    ("step", include_str!("../prompts/step.md")),
+    ("mimo", include_str!("../prompts/mimo.md")),
 ];
 
 /// 「智能匹配模型」:在两级目录(sources.json `tools` 段)中按模型 spec
@@ -82,6 +85,10 @@ fn provider_hint(model: &str) -> Option<&'static str> {
         ("grok", "grok"),
         ("glm", "glm"),
         ("minimax", "minimax"),
+        // v1.13:新整合厂商。`step-` 带横杠避免误吞英文词 "step…" 开头的
+        // 模型名;mimo 直接用家族名。
+        ("step-", "step"),
+        ("mimo", "mimo"),
     ];
     hints
         .iter()
@@ -697,6 +704,11 @@ mod tests {
             ("glm-5", "交互式 CLI 编码工具"),
             ("minimax/minimax-m2.5", "编码、写作与设计"),
             ("minimax-m2.5", "编码、写作与设计"),
+            // v1.13 新整合厂商(归档仓库供给)。
+            ("step/step-3", "正确性第一"),
+            ("step-3", "正确性第一"),
+            ("mimo/mimo-v2", "探索性问题"),
+            ("mimo-v2", "探索性问题"),
         ];
         for (spec, marker) in cases {
             let set = lib.resolve(spec);
@@ -795,8 +807,10 @@ mod tests {
             "grok",
             "kimi",
             "minimax",
+            "mimo",
             "my-custom",
             "qwen",
+            "step",
         ] {
             assert!(
                 layers.iter().any(|l| l == vendor),

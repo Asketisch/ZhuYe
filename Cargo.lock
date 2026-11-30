@@ -8731,6 +8731,7 @@ dependencies = [
  "zhuye-core",
  "zhuye-hooks",
  "zhuye-llm",
+ "zhuye-prompt",
  "zhuye-protocol",
  "zhuye-recovery",
  "zhuye-rollout",
