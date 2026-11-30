@@ -282,17 +282,22 @@ impl zhuye_hooks::Hook for WasmHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
-        // matcher:仅对携带工具名的事件生效(与 ShellHook 同语义)。
+        // matcher:仅对携带工具名的三类事件生效(与 ShellHook::matcher_allows 完全同语义)。
+        // 修复原因/依据:
+        // 1) 此前漏匹配 PostToolUseFailure 的 tool 字段;
+        // 2) 此前用 `tool.is_some_and(...)` 判定,导致非工具事件(Stop / UserPromptSubmit 等)
+        //    在 hooks.json 声明 `"matcher": "*"` 时因 tool=None 直接返回 Allow 跳过组件调用。
         let tool = match event {
-            HookEvent::PreToolUse { tool, .. } => Some(tool.as_str()),
-            HookEvent::PostToolUse { tool, .. } => Some(tool.as_str()),
+            HookEvent::PreToolUse { tool, .. }
+            | HookEvent::PostToolUse { tool, .. }
+            | HookEvent::PostToolUseFailure { tool, .. } => Some(tool.as_str()),
             _ => None,
         };
-        if let Some(pattern) = self.matcher.as_deref() {
-            let allowed = tool.is_some_and(|t| zhuye_hooks::shell::wildcard_match(pattern, t));
-            if !allowed {
-                return Ok(HookDecision::Allow);
-            }
+        if let Some(pattern) = self.matcher.as_deref()
+            && let Some(t) = tool
+            && !zhuye_hooks::shell::wildcard_match(pattern, t)
+        {
+            return Ok(HookDecision::Allow);
         }
         let event_json = serde_json::to_string(event)
             .map_err(|e| HookError::Other(format!("wasm hook: 事件序列化失败: {e}")))?;

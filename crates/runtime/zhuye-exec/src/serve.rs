@@ -27,8 +27,8 @@ use zhuye_tools::remote::{RemoteBridge, RemoteTool};
 use zhuye_tools::{ToolRegistry, ToolSource};
 
 use crate::headless::{
-    HeadlessArgs, bootstrap_common, bootstrap_normal, bootstrap_resumed, expand_plugin_command,
-    expand_prompt_slash, resolve_resume_thread_id,
+    HeadlessArgs, bootstrap_common, bootstrap_normal, bootstrap_resumed, expand_prompt_slash,
+    resolve_resume_thread_id,
 };
 
 /// 单次远程工具执行等待回执的默认上限。
@@ -311,8 +311,11 @@ where
                     _ => None,
                 };
                 if let Some(text) = prompt_text {
-                    if let Some(prompt_sub) = expand_prompt_slash(&text) {
+                    if let Some(mut prompt_sub) = expand_prompt_slash(&text) {
                         let sub_id = sub.id.clone();
+                        // 修复原因/依据:expand_prompt_slash 内部用新 UUID 构造 Submission,
+                        // 写回客户端原始 sub.id 以保证 PromptList/PromptSwitched 事件 id 与请求一致。
+                        prompt_sub.id = sub_id.clone();
                         let mut handle = thread.submit(prompt_sub).await;
                         let sink5 = sink.clone();
                         let activity5 = activity.clone();
@@ -389,8 +392,14 @@ where
 /// serve 侧的插件命令展开:仅处理「单条 Text 的 UserInput」—— SDK 组合
 /// 输入(多 item / 非 Text)不做命令替换。命中但展开失败时 warn +
 /// 原样转发(不中断已建立的 serve 会话)。
+///
+/// 修复原因/依据:此前直接返回 `expand_plugin_command` 新建的 `Submission`,
+/// 会把客户端传入的 `sub.id` 替换成随机新 UUID 并丢弃 `thread_settings`,
+/// 导致 `turn_started` / `submission_closed` 的事件 id 与请求失配(SDK `prompt()`
+/// 监听原 `sub.id` 会永久挂起),且回合级模型/权限覆盖丢失。此处只原位替换文本与
+/// `source_command`,完整保留 `sub.id` 与 `thread_settings`。
 async fn expand_plugin_submission(
-    sub: Submission,
+    mut sub: Submission,
     plugin_runtime: &SharedPluginRuntime,
 ) -> Submission {
     let text = match &sub.op {
@@ -400,9 +409,26 @@ async fn expand_plugin_submission(
         },
         _ => return sub,
     };
-    match expand_plugin_command(plugin_runtime, text).await {
-        Ok(expanded) => expanded,
-        Err(e) => {
+    let registry = {
+        let guard = plugin_runtime.lock().await;
+        match guard.as_ref() {
+            Some(rt) => rt.commands(),
+            None => return sub,
+        }
+    };
+    match zhuye_plugin::expand_user_input(&text, &registry) {
+        None => sub,
+        Some(Ok(expanded)) => {
+            tracing::info!(command = %expanded.name, "serve: plugin command expanded");
+            if let Op::UserInput { items, .. } = &mut sub.op
+                && let Some(UserInputItem::Text { text: slot }) = items.first_mut()
+            {
+                *slot = expanded.body;
+            }
+            sub.source_command = Some(expanded.name);
+            sub
+        }
+        Some(Err(e)) => {
             tracing::warn!(error = %e, "serve: 插件命令展开失败,原样转发");
             sub
         }

@@ -413,3 +413,96 @@ def test_提示词与agent定义遵循数据目录(serve_session, mock_script, s
             events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "测试代理"}]})
         text = "\n".join(_request_echo_payload(events)["system"])
         assert ("only-data-a-agent" in text) is should_find
+
+
+def test_工作区与用户级斜杠命令共存且serve保留submission_id(serve_session, mock_script, sandbox) -> None:
+    """回归:工作区 `.zhuye/commands` 不得被后扫描的 `$ZHUYE_HOME/commands` 覆盖,
+    同名命令以工作区优先;且 serve 展开斜杠命令与 `/prompt` 时保留客户端原始 submission id。"""
+    require_binary()
+    ws_cmds = sandbox.cwd / ".zhuye" / "commands"
+    ws_cmds.mkdir(parents=True, exist_ok=True)
+    (ws_cmds / "ws_cmd.md").write_text("WS_CMD_MARKER:$ARGUMENTS\n", encoding="utf-8")
+    (ws_cmds / "shared_cmd.md").write_text("WS_SHARED_PRIORITY\n", encoding="utf-8")
+
+    home_cmds = sandbox.home / ".zhuye" / "commands"
+    home_cmds.mkdir(parents=True, exist_ok=True)
+    (home_cmds / "home_cmd.md").write_text("HOME_CMD_MARKER:$1\n", encoding="utf-8")
+    (home_cmds / "shared_cmd.md").write_text("HOME_SHARED_SHADOWED\n", encoding="utf-8")
+
+    script = mock_script([
+        '{"type":"request_echo"}',
+        '{"type":"request_echo"}',
+        '{"type":"request_echo"}',
+    ])
+    with serve_session(env=sandbox.mock_env(script)) as s:
+        s.send({"type": "user_input", "items": [{"type": "text", "text": "/ws_cmd alpha-arg"}]}, sub_id="sub-ws-cmd-1")
+        ev_ws = s.collect("sub-ws-cmd-1")
+
+        s.send({"type": "user_input", "items": [{"type": "text", "text": "/home_cmd beta-arg"}]}, sub_id="sub-home-cmd-2")
+        ev_home = s.collect("sub-home-cmd-2")
+
+        s.send({"type": "user_input", "items": [{"type": "text", "text": "/shared_cmd"}]}, sub_id="sub-shared-cmd-3")
+        ev_shared = s.collect("sub-shared-cmd-3")
+
+        s.send({"type": "user_input", "items": [{"type": "text", "text": "/prompt"}]}, sub_id="sub-prompt-slash-4")
+        ev_prompt = s.collect("sub-prompt-slash-4")
+
+    assert all(e.get("id") in ("", "sub-ws-cmd-1") for e in ev_ws)
+    assert "WS_CMD_MARKER:alpha-arg" in json.dumps(_request_echo_payload(ev_ws)["messages"], ensure_ascii=False)
+    assert "HOME_CMD_MARKER:beta-arg" in json.dumps(_request_echo_payload(ev_home)["messages"], ensure_ascii=False)
+    shared_msgs = json.dumps(_request_echo_payload(ev_shared)["messages"], ensure_ascii=False)
+    assert "WS_SHARED_PRIORITY" in shared_msgs and "HOME_SHARED_SHADOWED" not in shared_msgs
+    prompt_list_evts = [e for e in ev_prompt if (e.get("msg") or {}).get("type") == "prompt_list"]
+    assert prompt_list_evts and prompt_list_evts[0].get("id") == "sub-prompt-slash-4"
+
+
+def test_PostToolUseFailure对Io错误正常派发且遵守matcher(serve_session, mock_script, sandbox) -> None:
+    """回归:`ToolError::Io` 在外部命令式 `PostToolUseFailure` 钩子中正常序列化并传入 stdin,
+    且 `matcher` 按工具名过滤不相关工具的失败。"""
+    require_binary()
+    plug_dir = sandbox.cwd / "postfail-plug"
+    plug_dir.mkdir(parents=True, exist_ok=True)
+    capture_path = sandbox.cwd / "captured-postfail.jsonl"
+    hooks_json = {
+        "hooks": {
+            "PostToolUseFailure": [
+                {
+                    "matcher": "read",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "timeout": 10,
+                            "command": f"cat >> '{capture_path}'; printf '\\n' >> '{capture_path}'",
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    (plug_dir / "hooks.json").write_text(json.dumps(hooks_json), encoding="utf-8")
+    (plug_dir / "plugin.toml").write_text(
+        'name = "postfail"\nversion = "0.1.0"\ndescription = "postfail test"\nhooks = "./hooks.json"\n',
+        encoding="utf-8",
+    )
+    res = run_cli(sandbox, "plugin", "install", str(plug_dir))
+    assert res.returncode == 0, res.stderr
+
+    script = mock_script([
+        # 1) write 写受保护目录 .git/config 失败(PermissionDenied),但工具名不为 read → matcher 应跳过
+        '{"type":"tool_call","name":"write","args":{"path":".git/config","content":"x"}}',
+        # 2) read 读不存在文件失败(ToolError::Io)且工具名命中 read → 应触发并写入 JSON
+        '{"type":"tool_call","name":"read","args":{"path":"missing_io_target.txt"}}',
+        '{"type":"text","text":"done"}',
+    ])
+    with serve_session(args=["--plugin", "postfail@inline"], env=sandbox.mock_env(script)) as s:
+        s.wait_global(lambda e: (e.get("msg") or {}).get("type") == "plugin_loaded", timeout=10.0)
+        s.submit({"type": "user_input", "items": [{"type": "text", "text": "触发失败钩子"}]})
+
+    assert capture_path.is_file(), "PostToolUseFailure(read/Io) 应触发并写入捕获文件"
+    lines = [json.loads(line) for line in capture_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1, f"matcher='read' 应只捕获 read 一次失败,实际: {lines}"
+    evt = lines[0]
+    assert evt["kind"] == "post_tool_use_failure"
+    assert evt["tool"] == "read"
+    assert evt["error"]["type"] == "io"
+    assert isinstance(evt["error"].get("message"), str) and len(evt["error"]["message"]) > 0

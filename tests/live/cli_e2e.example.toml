@@ -6,8 +6,8 @@
 #   # 真模型模式(需要下面的端点可达)
 #   ZHUYE_LIVE=1 bash tests/live/cli_e2e.sh
 #
-#   # 自检模式(mock provider,离线、不发网络请求):不需要填端点
-#   ZHUYE_E2E_MOCK=1 bash tests/live/cli_e2e.sh
+#   # 本地模型数据网关模式(真实 Rust Provider + HTTP/SSE wire + 确定性响应数据,离线零 token)
+#   ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
 #
 # 所有顶层字段可用环境变量按字段名覆盖(前缀 ZHUYE_E2E_,见 cli_e2e.sh
 # 头部说明),环境变量优先于本文件。
@@ -263,7 +263,148 @@ session_total_tokens = 1
 [scenarios.skills_resource]
 # read_skill_resource 三态:list / 文件读取 / 路径逃逸拒绝。
 
-# ── plugins 组(插件能力真实调用;确定性,自检与真模型都跑)────────────────
+# ── plugins 组(插件能力真实调用;确定性,双轨覆盖)──────────────────────────
 [scenarios.plugin_agent_and_skill]
 # 插件 agents(call_suite_reviewer)/ skills(load_skill)真实调用 +
 # plugin_loaded 计数(skill_count / command_count)。
+
+[scenarios.plugin_demo_wasm_and_slash]
+# plugin-demo 真 WASM 钩子(zhuye-demo-hook.wasm)执行阻断/注入 +
+# 插件斜杠命令(/demo:hello)与用户斜杠命令(/greet)展开。
+
+[scenarios.plugin_gated_and_verify_hooks]
+# 门控插件开关:checkpoint-hooks / verify-hooks / autopilot / kms disabled_plugins 门控。
+
+[scenarios.plugin_kms_and_shell]
+# kms 与 shell 插件真实 MCP server 二进制端到端读写与持久会话状态保持。
+
+[scenarios.plugin_git_tools]
+# git-tools 插件真实 MCP server 二进制端到端(status / commit / log / diff)。
+
+[scenarios.plugin_computer_use_and_browser]
+# computer-use 与 browser 插件真实 MCP server 握手、Prompt 强制审批下限与无环境优雅降级
+# (支持 ZHUYE_E2E_REAL_GUI=1 / ZHUYE_E2E_REAL_BROWSER=1 真环境扩展)。
+
+# ── 新增内置工具组(tools)─────────────────────────────────────────────────
+[scenarios.tools_fs_and_search]
+# 文件系统与搜索工具全集:ls / glob / grep / find_symbol / multi_edit / apply_patch / delete_file。
+
+[scenarios.tools_ast_and_notebook]
+# Tree-sitter AST 结构搜索改写(search/rewrite)与 Jupyter Notebook 单元格编辑。
+
+[scenarios.tools_git_worktree_and_checkpoint]
+# Git worktree 创建列出移除 + checkpoint 快照回滚与 git_rollback 工作树恢复。
+
+[scenarios.tools_multimodal_and_meta]
+# 多模态与元工具:image_view / pdf_read / sleep / echo / preference / list_agents。
+
+[scenarios.tools_web_and_spill]
+# 本地 HTTP WebFetch/WebSearch + 超大工具输出落盘信封与 spill_read 分页回读。
+
+[scenarios.tools_human_input_and_defer]
+# 人工确认与延迟工具:confirm / select + tool_search 按需激活延迟工具。
+
+# ── 新增规划与交互扩展 ───────────────────────────────────────────────────
+[scenarios.plan_draft_and_dynamic_enter]
+# PlanWrite 触发 plan_draft_updated + 普通模式 EnterPlanMode 动态切入规划态。
+
+[scenarios.full_auto_bubble]
+# --full-auto(Bubble 档):中低风险自动放行并发 permission_bubble,高危命令强制人工审批。
+
+[scenarios.steer_attachment_and_shutdown]
+# Op::Steer(priority=attachment) 包裹 <system-reminder> 注入 + Op::Shutdown 优雅关机。
+
+# ── 新增压缩、目标、记忆扩展 ─────────────────────────────────────────────
+[scenarios.compact_instructions_and_file_recovery]
+# Op::Compact 自定义 instructions 透传摘要提示词 + 压缩后活跃文件自动恢复重读。
+
+[scenarios.goal_blocked_and_exit]
+# 目标模式自检判定 blocked 触发 goal_progress(blocked) 并终止自动续跑。
+
+[scenarios.goal_queue_multi]
+# goal-queue 多目标队列按序自动出队推进至队列清空。
+
+[scenarios.memory_topics_and_consolidate]
+# 记忆多主题写入(architecture/debugging)与 consolidate 去重归并。
+
+[scenarios.memory_sqlite_fts5]
+# SQLite FTS5 记忆后端索引召回与作用域隔离。
+
+[scenarios.session_notes_and_recall]
+# 会话笔记异步提取落盘与跨轮 recall_notes 检索。
+
+# ── 新增多代理编排与定时组(orchestration / schedule)─────────────────────
+[scenarios.subagent_async_and_resume]
+# 异步子代理后台通知回灌 + resume=session_id 多轮续跑。
+
+[scenarios.subagent_nested_and_cancel]
+# 嵌套子代理 max_depth 硬上限拦截 + Op::CancelSubagent 定向取消在途子代理。
+
+[scenarios.subagent_approval_and_sandbox]
+# 子代理向父会话冒泡工具审批/提问 + 子代理路径越界硬拒。
+
+[scenarios.coordinator_worktree]
+# 协调者模式(Coordinator)派生隔离 git worktree 并行子代理执行。
+
+[scenarios.side_channel_lifecycle]
+# Side-Channel 旁路并发查询:Start / Query / Result / Cancel 全生命周期。
+
+[scenarios.task_team_and_todos]
+# 结构化任务与团队工具族(Task*/Team*/SendMessage)及 TodoWrite/TodoRead 清单。
+
+[scenarios.discussion_and_pipeline]
+# 多代理讨论(zhuye discussion run)与 DAG 流水线(zhuye pipeline run)。
+
+[scenarios.cron_schedule_and_fire]
+# Cron 定时任务创建列出持久化、分钟触发自动起回合与删除。
+
+[scenarios.autopilot_fire_and_settle]
+# Autopilot 空闲续航触发自主回合与 SETTLED 自决收口。
+
+# ── 新增外部协议集成组(mcp_lsp)──────────────────────────────────────────
+[scenarios.mcp_stdio_full]
+# Stdio MCP 全能力:Tools + Resources(list/read/templates) + Prompts(list/get)。
+
+[scenarios.mcp_dynamic_and_elicitation]
+# 运行中动态增删重载 MCP(AddMcp/RemoveMcp/ReloadMcp) + Elicitation 交互回路。
+
+[scenarios.mcp_http_and_oauth]
+# Streamable HTTP MCP 挂载调用 + OAuth 2.0 PKCE 授权交换与 Bearer 注入。
+
+[scenarios.lsp_navigation_and_gate]
+# LSP 代码导航(definition/references/hover/symbols/diagnostics)与写操作审批门控。
+
+# ── 新增可靠性、安全治理与钩子扩展组(reliability / guard / hooks)────────
+[scenarios.routing_failover_and_fallback]
+# HTTP 429/502 指数退避重试冷却 + 主备模型组自动降级(model_fallback)。
+
+[scenarios.routing_complexity_and_dialects]
+# 复杂度启发式路由 + Anthropic/Google Gemini 原生流式方言 + OpenAI Responses API。
+
+[scenarios.stream_anchor_recovery]
+# SSE 半截断流锚点续传与 max_tokens 截断自动续写拼接。
+
+[scenarios.strict_journal_and_governance]
+# strict_tool_journal 崩溃未决工具恢复对账 + disallowed_tools 剥离 + 策略规则热更新。
+
+[scenarios.config_hot_reload_and_telemetry]
+# config.toml 热重载触发 config_reloaded + OTLP HTTP spans/metrics 导出与预算告警。
+
+[scenarios.guard_injection_and_sanitize]
+# PromptGuard 输入注入拦截/复核 + PII Enforce 掩码脱敏 + API 密钥红线擦除。
+
+[scenarios.hooks_ask_posttool_and_search_budget]
+# PreToolUse(ask->HookApproval) + PostToolUse/PostToolUseFailure 载荷 + search_budget 限额。
+
+# ── 新增 CLI 全子命令组(cli)─────────────────────────────────────────────
+[scenarios.cli_exec_headless]
+# zhuye exec 单轮 JSONL / --image / --full-auto / --auto-root / --plan-mode(122/0) / 恢复三选一。
+
+[scenarios.cli_session_and_traces]
+# zhuye session(ls/show/rename/search/export/stats/fork/rm) + zhuye traces(ls/show)。
+
+[scenarios.cli_config_secrets_and_doctor]
+# zhuye login + config + secrets + models(list/pick) + doctor(--check-network/--dump-config)。
+
+[scenarios.cli_ecosystem_and_ops]
+# version / update / init / mcp / lsp / hooks / preference / plugin / skill / task / discussion / workspace / security。

@@ -96,7 +96,7 @@ def _all_cache_warming(s: lib.Session) -> list[dict]:
     return out
 
 
-def _mock_cache_warming(params: dict) -> list[dict]:
+def _gateway_cache_warming(params: dict) -> list[dict]:
     return [_text("已记住。")]
 
 
@@ -106,7 +106,7 @@ CACHE_WARMING = lib.Scenario(
     _run_cache_warming,
     effort="low",
     defaults={},
-    mock_script=_mock_cache_warming,
+    gateway_script=_gateway_cache_warming,
 )
 
 
@@ -163,7 +163,6 @@ CACHE_HIT = lib.Scenario(
     "cache_hit",
     "真模型前缀缓存命中:第 2 轮起 cached_tokens > 0",
     _run_cache_hit,
-    needs_model=True,
     effort="low",
     defaults={"rounds": 3},
     gateway_script=_gateway_cache_hit,
@@ -201,16 +200,8 @@ CACHE_WRITE = lib.Scenario(
     "cache_write",
     "缓存写入分段(cache_write_tokens)的上报与口径",
     _run_cache_write,
-    needs_model=True,
     effort="low",
     defaults={},
     gateway_script=_gateway_cache_write,
     gateway_dialect="anthropic",
 )
-
-
-def _mock_cache_write(params: dict) -> list[dict]:
-    return [_text("好的。")]
-
-
-CACHE_WRITE.mock_script = _mock_cache_write

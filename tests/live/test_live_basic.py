@@ -90,3 +90,19 @@ def test_L4_多轮上下文(live_session) -> None:
     assert_no_error(second)
     assert_turn_shape(second)
     assert turn_status(second) == "success"
+
+
+def test_L5_上下文组成快照形状(live_session) -> None:
+    """单轮模型请求组装后发出 `context_composition`,包含非空类别与非负 token 计量。"""
+    events = submit_with_retry(
+        live_session,
+        {"type": "user_input", "items": [{"type": "text", "text": "简短回答 OK"}]},
+    )
+    assert_no_error(events)
+    comp = first_event(events, "context_composition")
+    assert comp is not None, "应发出 context_composition 诊断事件"
+    categories = comp["msg"].get("categories") or []
+    assert isinstance(categories, list) and len(categories) >= 2, categories
+    ids = {c.get("id") for c in categories}
+    assert "system_prompt" in ids and "messages" in ids, ids
+    assert all(isinstance(c.get("tokens"), int) and c["tokens"] >= 0 for c in categories), categories

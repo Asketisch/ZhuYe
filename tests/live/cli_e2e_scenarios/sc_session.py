@@ -64,12 +64,11 @@ def _run_resume(cx: lib.Ctx) -> None:
 
 
 def _mock_resume(params: dict) -> list[dict]:
-    # 每个 serve 进程各自从头读脚本(mock 客户端按进程加载),所以第 1 行
-    # 放 request_echo:首会话与续作会话的第一句模型调用都能回显
-    # 「模型实际看到的 messages」—— 续作会话那份含历史。
+    # 两个 serve 进程共享同一个网关实例:首会话消耗第 1 行,续作会话消耗第 2 行,
+    # 第 2 次 request_echo 直接在真实 HTTP wire 上回显恢复后的历史 messages。
     return [
         {"type": "request_echo"},
-        _text("暗号是青鸟。"),
+        {"type": "request_echo"},
     ]
 
 
@@ -79,7 +78,7 @@ RESUME = lib.Scenario(
     _run_resume,
     effort="low",
     defaults={},
-    mock_script=_mock_resume,
+    gateway_script=_mock_resume,
 )
 
 
@@ -133,7 +132,7 @@ REWIND = lib.Scenario(
     _run_rewind,
     effort="low",
     defaults={},
-    mock_script=_mock_rewind,
+    gateway_script=_mock_rewind,
 )
 
 
@@ -178,7 +177,7 @@ MAX_ITERATIONS = lib.Scenario(
     _run_max_iterations,
     effort="low",
     defaults={"max_iterations": 3},
-    mock_script=_mock_max_iterations,
+    gateway_script=_mock_max_iterations,
 )
 
 
@@ -211,5 +210,5 @@ TOKEN_BUDGET = lib.Scenario(
     _run_token_budget,
     effort="low",
     defaults={"session_total_tokens": 1},
-    mock_script=_mock_token_budget,
+    gateway_script=_mock_token_budget,
 )

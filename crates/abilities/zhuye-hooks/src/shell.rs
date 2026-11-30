@@ -337,10 +337,13 @@ impl Hook for ShellHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
-        // matcher:仅对携带工具名的事件生效。
+        // matcher:仅对携带工具名的三类事件(PreToolUse / PostToolUse / PostToolUseFailure)生效。
+        // 修复原因/依据:此前漏匹配 PostToolUseFailure 的 tool 字段,导致配了精确工具名
+        // matcher 的失败后置钩子退化为 tool=None 无条件放行,误收不相关工具的失败事件。
         let tool = match event {
-            HookEvent::PreToolUse { tool, .. } => Some(tool.as_str()),
-            HookEvent::PostToolUse { tool, .. } => Some(tool.as_str()),
+            HookEvent::PreToolUse { tool, .. }
+            | HookEvent::PostToolUse { tool, .. }
+            | HookEvent::PostToolUseFailure { tool, .. } => Some(tool.as_str()),
             _ => None,
         };
         if !self.matcher_allows(tool) {
@@ -677,5 +680,49 @@ mod tests {
             "hook 子进程读到了应被剔除的 secret: {rendered}"
         );
         unsafe { std::env::remove_var("ZHUYE_TEST_HOOK_SECRET") };
+    }
+
+    /// 回归:`PostToolUseFailure` 携带 `ToolError::Io` 时能正常序列化并喂给子进程 stdin,
+    /// 且 `matcher` 对 `PostToolUseFailure` 按工具名过滤。
+    #[tokio::test]
+    async fn post_tool_use_failure_io_serializes_and_matcher_filters_by_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("post-fail.json");
+        let cmd = format!("cat > '{}'", out_path.display());
+        let hook = ShellHook::new(
+            "post_fail_read",
+            HookEventKind::PostToolUseFailure,
+            Some("read".into()),
+            cmd,
+            Duration::from_secs(10),
+        );
+
+        // 1) 工具名不匹配(`write` != `read`)→ 直接跳过,不派生子进程写文件。
+        let unmatched = HookEvent::PostToolUseFailure {
+            tool: "write".into(),
+            error: zhuye_protocol::ToolError::Io("permission denied".into()),
+            elapsed_ms: 3,
+        };
+        let d1 = hook.handle(&unmatched).await.expect("unmatched allow");
+        assert!(matches!(d1, HookDecision::Allow));
+        assert!(
+            !out_path.exists(),
+            "不匹配 matcher 的工具失败不应触发子进程"
+        );
+
+        // 2) 工具名匹配(`read`)且携带纯字符串变体 `ToolError::Io` → 正常序列化落盘。
+        let matched = HookEvent::PostToolUseFailure {
+            tool: "read".into(),
+            error: zhuye_protocol::ToolError::Io("no such file: missing.txt".into()),
+            elapsed_ms: 7,
+        };
+        let d2 = hook.handle(&matched).await.expect("matched io serialize");
+        assert!(matches!(d2, HookDecision::Allow));
+        let raw = std::fs::read_to_string(&out_path).expect("stdin JSON 应写入文件");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("合法 JSON");
+        assert_eq!(parsed["kind"], "post_tool_use_failure");
+        assert_eq!(parsed["tool"], "read");
+        assert_eq!(parsed["error"]["type"], "io");
+        assert_eq!(parsed["error"]["message"], "no such file: missing.txt");
     }
 }

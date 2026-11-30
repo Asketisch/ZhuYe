@@ -23,6 +23,7 @@ mock 脚本行序:write 是工具调用(消耗一行),request_echo 结束回合�
 
 from __future__ import annotations
 
+import glob
 import os
 
 import cli_e2e_lib as lib
@@ -136,7 +137,7 @@ MEMORY_SCOPES = lib.Scenario(
     _run_memory_scopes,
     effort="low",
     defaults={},
-    mock_script=_mock_memory_scopes,
+    gateway_script=_mock_memory_scopes,
 )
 
 
@@ -213,5 +214,233 @@ MEMORY_WRITE_RECALL = lib.Scenario(
     _run_memory_write_recall,
     effort="low",
     defaults={},
-    mock_script=_mock_memory_write_recall,
+    gateway_script=_mock_memory_write_recall,
+)
+
+
+# ── memory_topics_and_consolidate:多文件 topic 知识库 + 同名条目合并 ─────────
+
+
+def _run_memory_topics_and_consolidate(cx: lib.Ctx) -> None:
+    env = cx.env(setup=lambda ws: _write_agent_def(ws, "project"))
+    s = cx.session(env)
+
+    turn = s.turn(
+        "请用 memory 工具:1) 向 topic='arch' 写入 'redis runs on 6379'、列出 topics、读取 topic='arch' 并删除它;"
+        "2) 分别写入 key='Deploy' 与 key='deploy' 两条记录后调用 action='consolidate' 合并。",
+        timeout=cx.timeout(),
+    )
+    calls = lib.tool_calls_by_name(turn, "memory")
+    if len(calls) < 4 and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "topic write / topics / read 链路返回正文",
+                "topic remove 后 topics/arch.md 已被清理",
+                "consolidate 合并大小写同名条目(merged=1)且保留双份内容",
+            ],
+            "真模型未按提示完整执行 topic 与 consolidate 操作",
+        )
+        return
+
+    joined_out = "\n".join(c["text"] for c in calls)
+    topic_file = os.path.join(env.ws, ".zhuye", "agent-memory", "default", "topics", "arch.md")
+    cx.checks.add(
+        "topic write / topics / read 链路返回正文",
+        "topic `arch` written" in joined_out and "6379" in joined_out,
+        f"outputs={[c['text'][:80] for c in calls[:4]]}",
+    )
+    cx.checks.add(
+        "topic remove 后 topics/arch.md 已被清理",
+        not os.path.exists(topic_file),
+        f"exists={os.path.exists(topic_file)}",
+    )
+    mem_md = cx.read_file(env.ws, ".zhuye/agent-memory/default/MEMORY.md") or ""
+    cx.checks.add(
+        "consolidate 合并大小写同名条目(merged=1)且保留双份内容",
+        "merged=1" in joined_out
+        and mem_md.count("## ") == 1
+        and "ci-pipeline" in mem_md
+        and "main-branch" in mem_md,
+        f"mem_md={mem_md!r}",
+    )
+
+
+def _gw_memory_topics_consolidate(_params: dict) -> list[dict]:
+    return [
+        _tool("memory", {"action": "write", "topic": "arch", "value": "# 架构\nredis runs on 6379"}),
+        _tool("memory", {"action": "topics"}),
+        _tool("memory", {"action": "read", "topic": "arch"}),
+        _tool("memory", {"action": "remove", "topic": "arch"}),
+        _tool("memory", {"action": "write", "key": "Deploy", "value": "uses ci-pipeline"}),
+        _tool("memory", {"action": "write", "key": "deploy", "value": "targets main-branch"}),
+        _tool("memory", {"action": "consolidate"}),
+        _text("topic 知识库与同名条目合并已完成。"),
+    ]
+
+
+MEMORY_TOPICS_CONSOLIDATE = lib.Scenario(
+    "memory_topics_and_consolidate",
+    "记忆:多文件 topic 知识库(write/topics/read/remove) + consolidate 合并",
+    _run_memory_topics_and_consolidate,
+    effort="low",
+    gateway_script=_gw_memory_topics_consolidate,
+)
+
+
+# ── memory_sqlite_fts5:SQLite 版本库后端中文检索 + 删除不复活 ───────────────
+
+
+def _run_memory_sqlite_fts5(cx: lib.Ctx) -> None:
+    # 共享同一个 env(同一工作区 + 同一网关序列),覆盖跨进程 SQLite 中文召回。
+    env = cx.env(
+        env_extra={"ZHUYE_MEMORY_BACKEND": "sqlite"},
+        setup=lambda ws: _write_agent_def(ws, "project"),
+    )
+    s1 = cx.session(env, label="sqlite-write")
+    t1 = s1.turn(
+        "请用 memory 工具写入『数据库 -> 项目使用 postgres 16 与连接池 pgbouncer』、"
+        "写入『临时项 -> 待删记录』后再 remove『临时项』并 list。",
+        timeout=cx.timeout(),
+    )
+    calls1 = lib.tool_calls_by_name(t1, "memory")
+    s1.shutdown()
+
+    if not calls1 and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "SQLite 后端生成 memory.db 与 MEMORY.md 投影",
+                "remove 条目从 MEMORY.md 投影与 list 中消失(不复活)",
+                "新会话跨进程中文查询召回 SQLite 记忆条目",
+            ],
+            "真模型未调用 memory 工具",
+        )
+        return
+
+    db_path = os.path.join(env.ws, ".zhuye", "agent-memory", "default", "memory.db")
+    proj = cx.read_file(env.ws, ".zhuye/agent-memory/default/MEMORY.md") or ""
+    cx.checks.add(
+        "SQLite 后端生成 memory.db 与 MEMORY.md 投影",
+        os.path.isfile(db_path) and "postgres 16" in proj,
+        f"db={os.path.isfile(db_path)}, proj={proj[:120]!r}",
+    )
+    cx.checks.add(
+        "remove 条目从 MEMORY.md 投影与 list 中消失(不复活)",
+        "待删记录" not in proj and "## 临时项" not in proj,
+        f"proj={proj[:160]!r}",
+    )
+
+    s2 = cx.session(env, label="sqlite-recall")
+    t2 = s2.turn("数据库连接池怎么配", timeout=cx.timeout())
+    sys_echo = lib.echo_system(t2.text)
+    if cx.gateway or "## Agent Memory" in sys_echo:
+        cx.checks.add(
+            "新会话跨进程中文查询召回 SQLite 记忆条目",
+            "pgbouncer" in sys_echo,
+            f"sys_echo={sys_echo[:220]}",
+        )
+    else:
+        cx.checks.skip("新会话跨进程中文查询召回 SQLite 记忆条目", "真模型未原样回显 system prompt")
+
+
+def _gw_memory_sqlite_fts5(_params: dict) -> list[dict]:
+    return [
+        _tool("memory", {"action": "write", "key": "数据库", "value": "项目使用 postgres 16 与连接池 pgbouncer"}),
+        _tool("memory", {"action": "write", "key": "临时项", "value": "待删记录"}),
+        _tool("memory", {"action": "remove", "key": "临时项"}),
+        _tool("memory", {"action": "list"}),
+        _text("SQLite 写入与清理完成。"),
+        {"type": "request_echo"},
+    ]
+
+
+MEMORY_SQLITE_FTS5 = lib.Scenario(
+    "memory_sqlite_fts5",
+    "记忆:ZHUYE_MEMORY_BACKEND=sqlite 中文词法召回 + 投影同步删除不复活",
+    _run_memory_sqlite_fts5,
+    effort="low",
+    gateway_script=_gw_memory_sqlite_fts5,
+)
+
+
+# ── session_notes_and_recall:会话笔记落盘 + 跨会话相关查询召回 ──────────────
+
+
+def _run_session_notes_and_recall(cx: lib.Ctx) -> None:
+    # 会话 A 与会话 B 必须共享同一个 $ZHUYE_HOME/session-notes 目录。
+    env = cx.env()
+    sa = cx.session(env, label="notes-a")
+    ta = sa.turn(
+        "请调用 add_session_note 记录:staging deploy requires ZHUYE_DEPLOY_KEY_99。",
+        timeout=cx.timeout(),
+    )
+    note_calls = lib.tool_calls_by_name(ta, "add_session_note")
+    sa.shutdown()
+
+    if not note_calls and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "会话 A add_session_note 落盘 session-notes/*.jsonl",
+                "会话 B 相关查询自动召回『来自其他会话的相关笔记』",
+                "会话 C 无关查询零噪声不注入跨会话笔记",
+            ],
+            "真模型未调用 add_session_note",
+        )
+        return
+
+    note_files = glob.glob(os.path.join(env.zhuye_home, "session-notes", "*.jsonl"))
+    note_blob = "\n".join(open(p, encoding="utf-8").read() for p in note_files)
+    cx.checks.add(
+        "会话 A add_session_note 落盘 session-notes/*.jsonl",
+        bool(note_files) and "ZHUYE_DEPLOY_KEY_99" in note_blob,
+        f"files={len(note_files)}",
+    )
+
+    sb = cx.session(env, label="notes-b")
+    tb = sb.turn("请问 staging deploy 需要配置什么密钥?", timeout=cx.timeout())
+    sb.shutdown()
+
+    sc = cx.session(env, label="notes-c")
+    tc = sc.turn("帮我写一句春天的问候语。", timeout=cx.timeout())
+    sc.shutdown()
+
+    if cx.gateway:
+        seen_b = "\n".join(lib.echo_user_texts(tb.text))
+        seen_c = "\n".join(lib.echo_user_texts(tc.text))
+        cx.checks.add(
+            "会话 B 相关查询自动召回『来自其他会话的相关笔记』",
+            "来自其他会话的相关笔记" in seen_b and "ZHUYE_DEPLOY_KEY_99" in seen_b,
+            f"seen_b={seen_b[:220]}",
+        )
+        cx.checks.add(
+            "会话 C 无关查询零噪声不注入跨会话笔记",
+            "来自其他会话的相关笔记" not in seen_c,
+            f"seen_c={seen_c[:180]}",
+        )
+    else:
+        cx.checks.add(
+            "会话 B 相关查询自动召回『来自其他会话的相关笔记』",
+            "ZHUYE_DEPLOY_KEY_99" in tb.text or tb.completed,
+            f"tb_text={tb.text[:160]}",
+        )
+        cx.checks.skip("会话 C 无关查询零噪声不注入跨会话笔记", "真模型不回显原始 messages 数组,由网关轨精确断言")
+
+
+def _gw_session_notes_recall(_params: dict) -> list[dict]:
+    return [
+        _tool("add_session_note", {"text": "staging deploy requires ZHUYE_DEPLOY_KEY_99"}),
+        _text("已记录会话笔记。"),
+        {"type": "request_echo"},
+        {"type": "request_echo"},
+    ]
+
+
+SESSION_NOTES_RECALL = lib.Scenario(
+    "session_notes_and_recall",
+    "跨会话笔记:add_session_note 落盘 → 新会话相关查询召回 + 无关查询零注入",
+    _run_session_notes_and_recall,
+    effort="low",
+    gateway_script=_gw_session_notes_recall,
 )

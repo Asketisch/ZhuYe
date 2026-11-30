@@ -46,6 +46,7 @@
 | `src/manager/mod.rs` | 安装 / 卸载与状态记账 |
 | `src/state.rs` | 持久化状态模型与 scope |
 | `src/capabilities/` | 五类能力的纯函数扫描器 |
+| `src/commands_registry.rs` | 插件与用户级 slash 命令注册表(`register_user_dirs` 按目录顺序去重合并、前置优先)与展开 |
 | `src/loader.rs` | 扫描结果 → 各 registry 的挂载 / 反挂 |
 | `src/runtime.rs` | 启动期装配与 reload 同步 |
 | `src/marketplace/` | marketplace 拉取(多种 source) |

@@ -102,7 +102,7 @@ SUBAGENT = lib.Scenario(
     _run_subagent,
     effort="low",
     defaults={},
-    mock_script=_mock_subagent,
+    gateway_script=_mock_subagent,
 )
 
 
@@ -195,7 +195,7 @@ SUBAGENT_SPEC = lib.Scenario(
     _run_subagent_spec,
     effort="low",
     defaults={},
-    mock_script=_mock_subagent_spec,
+    gateway_script=_mock_subagent_spec,
 )
 
 
@@ -250,7 +250,7 @@ BACKGROUND = lib.Scenario(
     _run_background,
     effort="low",
     defaults={},
-    mock_script=_mock_background,
+    gateway_script=_mock_background,
 )
 
 
@@ -307,7 +307,7 @@ REMOTE_TOOL = lib.Scenario(
     _run_remote_tool,
     effort="low",
     defaults={},
-    mock_script=_mock_remote_tool,
+    gateway_script=_mock_remote_tool,
 )
 
 
@@ -356,5 +356,5 @@ ADMIN_OPS = lib.Scenario(
     _run_admin_ops,
     effort="low",
     defaults={},
-    mock_script=_mock_admin_ops,
+    gateway_script=_mock_admin_ops,
 )

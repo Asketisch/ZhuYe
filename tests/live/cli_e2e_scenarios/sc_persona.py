@@ -129,7 +129,7 @@ PERSONA_AGENTS_MD = lib.Scenario(
     _run_persona_agents_md,
     effort="low",
     defaults={},
-    mock_script=_mock_persona_agents_md,
+    gateway_script=_mock_persona_agents_md,
 )
 
 
@@ -224,5 +224,5 @@ PERSONA_PROFILE = lib.Scenario(
     _run_persona_profile,
     effort="low",
     defaults={},
-    mock_script=_mock_persona_profile,
+    gateway_script=_mock_persona_profile,
 )

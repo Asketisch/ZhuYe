@@ -165,7 +165,7 @@ PLAN_DEV_COMMIT = lib.Scenario(
     _run_plan_dev,
     effort="xhigh",
     defaults={"max_continue_turns": 2},
-    mock_script=_mock_plan_dev,
+    gateway_script=_mock_plan_dev,
 )
 
 
@@ -250,7 +250,7 @@ PLAN_REVISE = lib.Scenario(
     _run_plan_revise,
     effort="medium",
     defaults={"prompt": REVISE_PROMPT},
-    mock_script=_mock_plan_revise,
+    gateway_script=_mock_plan_revise,
 )
 
 
@@ -303,11 +303,11 @@ def _run_plan_readonly(cx: lib.Ctx) -> None:
     failed = [r for r in turn.tool_results() if r["is_error"]]
     # 真实模型可能发现工具集里没有 write 就直接改走规划,不硬性要求
     # 出现失败的工具调用;mock 自检则必须观察到两条写路径都被拦。
-    ok = len(failed) >= 2 if cx.mock else True
+    ok = len(failed) >= 2 if cx.gateway else True
     cx.checks.add(
         "写操作被只读门控拦截(工具结果为错误)",
         ok,
-        f"失败的工具调用={len(failed)}" + ("" if cx.mock else "(真实模型下不作硬性要求)"),
+        f"失败的工具调用={len(failed)}" + ("" if cx.gateway else "(真实模型下不作硬性要求)"),
     )
     cx.checks.add(
         "最终仍产出 plan(plan_ready)",
@@ -336,5 +336,76 @@ PLAN_READONLY = lib.Scenario(
     _run_plan_readonly,
     effort="medium",
     defaults={"prompt": READONLY_PROMPT},
-    mock_script=_mock_plan_readonly,
+    gateway_script=_mock_plan_readonly,
+)
+
+
+# ── plan_draft_and_dynamic_enter:动态进入 + PlanWrite 草稿事件 + manual_approve ──
+
+
+def _run_plan_draft_dynamic(cx: lib.Ctx) -> None:
+    env = cx.env(setup=_setup)
+    s = cx.session(env)
+
+    reqs: list[dict] = []
+    readys: list[dict] = []
+    approve_enter = lib.on_plan_request("auto_mode", log=reqs)
+    approve_exit = lib.on_plan_ready("manual_approve", log=readys)
+
+    turn = s.turn(
+        "请先用 EnterPlanMode 请求进入规划模式,再用 PlanWrite 把草稿写入 draft.md,"
+        "最后调用 ExitPlanMode 提交审批。",
+        timeout=cx.timeout(),
+        respond=[approve_enter, approve_exit],
+    )
+    if "EnterPlanMode" not in turn.tool_names and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "EnterPlanMode 触发 plan_request 并切入 plan 模式",
+                "PlanWrite 落盘 .zhuye/plan/draft.md 且发出 plan_draft_updated 事件",
+                "manual_approve 退出规划切到 prompt 模式",
+                "回合正常收尾",
+            ],
+            "真模型未按提示调用 EnterPlanMode / PlanWrite",
+        )
+        return
+
+    modes = _mode_flow(turn)
+    cx.checks.add(
+        "EnterPlanMode 触发 plan_request 并切入 plan 模式",
+        bool(reqs) and "auto→plan" in modes,
+        f"plan_request={len(reqs)}, modes={modes}",
+    )
+    drafts = turn._msgs("plan_draft_updated")
+    draft_exists = cx.exists(env.ws, ".zhuye/plan/draft.md")
+    cx.checks.add(
+        "PlanWrite 落盘 .zhuye/plan/draft.md 且发出 plan_draft_updated 事件",
+        bool(drafts) and draft_exists and "步骤一" in (drafts[0].get("markdown") or ""),
+        f"draft_events={len(drafts)}, draft_exists={draft_exists}",
+    )
+    cx.checks.add(
+        "manual_approve 退出规划切到 prompt 模式",
+        bool(readys) and bool(turn._msgs("plan_approved")) and "plan→prompt" in modes,
+        f"modes={modes}",
+    )
+    cx.checks.add("回合正常收尾", turn.completed, f"终态={turn.status or turn.aborted_reason}")
+
+
+def _gw_plan_draft_dynamic(params: dict) -> list[dict]:
+    return [
+        {"type": "tool_call", "name": "EnterPlanMode", "args": {"task": "动态进入规划演练"}},
+        {"type": "tool_call", "name": "PlanWrite", "args": {"path": "draft.md", "content": "# 规划草稿\n- 步骤一\n- 步骤二"}},
+        {"type": "tool_call", "name": "ExitPlanMode", "args": {}},
+        {"type": "text", "text": "规划已获批,等待进一步指令。"},
+    ]
+
+
+PLAN_DRAFT_DYNAMIC = lib.Scenario(
+    "plan_draft_and_dynamic_enter",
+    "plan 动态进入(plan_request) → PlanWrite 草稿事件(plan_draft_updated) → manual_approve",
+    _run_plan_draft_dynamic,
+    effort="low",
+    defaults={},
+    gateway_script=_gw_plan_draft_dynamic,
 )

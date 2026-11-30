@@ -521,8 +521,16 @@ pub struct ToolOutput {
 /// 工具执行错误。放在 protocol(而非 `zhuye-tools`)中,以便
 /// `zhuye-hooks` 能在 `HookEvent::PostToolUseFailure` 中携带它,
 /// 避免出现 `tools ↔ hooks` 循环依赖。
+///
+/// 修复原因/依据:serde 内部标签枚举(`#[serde(tag = "type")]`)在运行时拒绝序列化
+/// 纯字符串 newtype 变体(`Execution(String)` / `Io(String)`),导致外部命令钩子
+/// (`ShellHook`)与 WASM 钩子(`WasmHook`)在收到最常见的文件不存在/命令执行失败等
+/// `PostToolUseFailure` 事件时,在 `serde_json::to_string(event)` 阶段直接报错跳过、
+/// 钩子静默失效。此处通过私有线格式代理 [`ToolErrorWire`] 把两个字符串 newtype 变体
+/// 映射为 `{ "type": "execution" | "io", "message": "..." }`,其余 7 个结构体/单元
+/// 变体的线格式逐字节不变,Rust 侧枚举签名亦零破坏。
 #[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(from = "ToolErrorWire", into = "ToolErrorWire")]
 pub enum ToolError {
     /// 参数非法:缺失必填项、类型错误或取值越界。
     #[error("invalid arguments: {message}")]
@@ -573,14 +581,57 @@ pub enum ToolError {
     },
 }
 
+/// [`ToolError`] 的内部标签 JSON 线格式代理,使纯字符串 newtype 变体可正常往返序列化。
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolErrorWire {
+    InvalidArgs { message: String },
+    Execution { message: String },
+    PermissionDenied { reason: String },
+    Timeout { elapsed_ms: u64 },
+    Cancelled,
+    PathEscape { path: std::path::PathBuf },
+    Io { message: String },
+    HookDenied { reason: String },
+    SandboxUnavailable { reason: String },
+}
+
+impl From<ToolError> for ToolErrorWire {
+    fn from(err: ToolError) -> Self {
+        match err {
+            ToolError::InvalidArgs { message } => Self::InvalidArgs { message },
+            ToolError::Execution(message) => Self::Execution { message },
+            ToolError::PermissionDenied { reason } => Self::PermissionDenied { reason },
+            ToolError::Timeout { elapsed_ms } => Self::Timeout { elapsed_ms },
+            ToolError::Cancelled => Self::Cancelled,
+            ToolError::PathEscape { path } => Self::PathEscape { path },
+            ToolError::Io(message) => Self::Io { message },
+            ToolError::HookDenied { reason } => Self::HookDenied { reason },
+            ToolError::SandboxUnavailable { reason } => Self::SandboxUnavailable { reason },
+        }
+    }
+}
+
+impl From<ToolErrorWire> for ToolError {
+    fn from(wire: ToolErrorWire) -> Self {
+        match wire {
+            ToolErrorWire::InvalidArgs { message } => Self::InvalidArgs { message },
+            ToolErrorWire::Execution { message } => Self::Execution(message),
+            ToolErrorWire::PermissionDenied { reason } => Self::PermissionDenied { reason },
+            ToolErrorWire::Timeout { elapsed_ms } => Self::Timeout { elapsed_ms },
+            ToolErrorWire::Cancelled => Self::Cancelled,
+            ToolErrorWire::PathEscape { path } => Self::PathEscape { path },
+            ToolErrorWire::Io { message } => Self::Io(message),
+            ToolErrorWire::HookDenied { reason } => Self::HookDenied { reason },
+            ToolErrorWire::SandboxUnavailable { reason } => Self::SandboxUnavailable { reason },
+        }
+    }
+}
+
 impl ToolError {
     /// 错误类别(snake_case,与 serde tagged 形态的 `type` 字段同名)。
     ///
-    /// 消费方(前端 / 宿主)用它区分 io / 路径越界 / 权限拒绝等类别。
-    /// 注意:不能直接 `serde_json::to_value(self)` 取 tagged 形态 ——
-    /// `Execution(String)` / `Io(String)` 这类纯字符串 newtype 变体在
-    /// 内部 tagged 枚举下不可序列化(serde 限制),结构化消费面一律走
-    /// 本方法。
+    /// 消费方(前端 / 宿主)用它零分配区分 io / 路径越界 / 权限拒绝等类别。
     pub fn kind(&self) -> &'static str {
         match self {
             ToolError::InvalidArgs { .. } => "invalid_args",
@@ -843,5 +894,43 @@ mod tests {
         // `#[serde(transparent)]` 直接输出 UUID 字符串,无额外包装。
         let back: PlanId = serde_json::from_str(&j).unwrap();
         assert_eq!(back, a);
+    }
+
+    #[test]
+    fn tool_error_all_variants_serde_roundtrip_and_match_kind() {
+        // 回归:全部 9 个变体(含纯字符串 newtype Execution / Io)均须支持内部标签 JSON 往返,
+        // 且序列化出的 `type` 字段与 `ToolError::kind()` 完全一致。
+        let cases = vec![
+            ToolError::InvalidArgs {
+                message: "缺少 path".into(),
+            },
+            ToolError::Execution("子进程退出码 1".into()),
+            ToolError::PermissionDenied {
+                reason: "只读目录".into(),
+            },
+            ToolError::Timeout { elapsed_ms: 1500 },
+            ToolError::Cancelled,
+            ToolError::PathEscape {
+                path: std::path::PathBuf::from("/etc/passwd"),
+            },
+            ToolError::Io("文件不存在".into()),
+            ToolError::HookDenied {
+                reason: "预算超限".into(),
+            },
+            ToolError::SandboxUnavailable {
+                reason: "无后端".into(),
+            },
+        ];
+        for err in cases {
+            let val = serde_json::to_value(&err).expect("ToolError 序列化不应失败");
+            assert_eq!(
+                val.get("type").and_then(|v| v.as_str()),
+                Some(err.kind()),
+                "type 标签须与 kind() 对齐: {err:?}"
+            );
+            let back: ToolError = serde_json::from_value(val).expect("ToolError 反序列化不应失败");
+            assert_eq!(back.kind(), err.kind());
+            assert_eq!(back.to_string(), err.to_string());
+        }
     }
 }

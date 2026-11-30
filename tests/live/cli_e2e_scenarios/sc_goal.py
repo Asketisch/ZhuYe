@@ -27,6 +27,7 @@ mock 脚本行序:模型回复在前、verifier 的 JSON 在后(verifier 在回�
 from __future__ import annotations
 
 import json
+import time
 
 import cli_e2e_lib as lib
 
@@ -106,7 +107,7 @@ GOAL_MET = lib.Scenario(
     _run_goal_met,
     effort="low",
     defaults={"goal": "创建 out.txt", "verify_command": "test -f out.txt"},
-    mock_script=_mock_goal_met,
+    gateway_script=_mock_goal_met,
 )
 
 
@@ -181,7 +182,7 @@ GOAL_UNMET = lib.Scenario(
     _run_goal_unmet,
     effort="low",
     defaults={"goal": "创建 out.txt"},
-    mock_script=_mock_goal_unmet,
+    gateway_script=_mock_goal_unmet,
 )
 
 
@@ -217,7 +218,7 @@ GOAL_BUDGET = lib.Scenario(
     _run_goal_budget,
     effort="low",
     defaults={"goal": "做一个长期任务", "token_budget": 1},
-    mock_script=_mock_goal_budget,
+    gateway_script=_mock_goal_budget,
 )
 
 
@@ -267,5 +268,154 @@ GOAL_PLUGIN = lib.Scenario(
     _run_goal_plugin,
     effort="low",
     defaults={},
-    mock_script=_mock_goal_plugin,
+    gateway_script=_mock_goal_plugin,
+)
+
+
+# ── goal_blocked_and_exit:连续 3 次 blocked 熔断 + ExitGoalMode 退出 ───────
+
+
+VERDICT_BLOCKED = '{"verdict":"blocked","reason":"缺少外部硬件凭据无法继续"}'
+
+
+def _run_goal_blocked_and_exit(cx: lib.Ctx) -> None:
+    env = cx.env()
+    s = cx.session(env)
+
+    # 1) 连续 3 回合 verifier 返回 blocked → controller 进入 blocked 终态。
+    s.op({"type": "enter_goal_mode", "goal": "连接外部专有硬件并读取序列号"})
+    for idx in range(3):
+        t = s.turn(
+            f"第 {idx + 1} 次尝试:当前环境没有专有硬件驱动与凭据,请如实说明受阻原因。",
+            timeout=cx.timeout(),
+        )
+        assert t.completed
+    records = _goal_records(env)
+    ctx_last = _ctx_of(records[-1]) if records else {}
+    if cx.gateway or ctx_last.get("status") == "blocked":
+        cx.checks.add(
+            "连续 3 次 blocked 判定进入 status=blocked 终态",
+            ctx_last.get("verdict") == "blocked" and ctx_last.get("status") == "blocked",
+            f"ctx={ctx_last}",
+        )
+    else:
+        cx.checks.skip(
+            "连续 3 次 blocked 判定进入 status=blocked 终态",
+            f"真模型裁判判定为 {ctx_last.get('verdict')}(status={ctx_last.get('status')})",
+        )
+
+    # 2) 重新进入 goal 模式后主动发送 ExitGoalMode → 后续回合不再产生 goal.turn.verified。
+    before_count = len(_goal_records(env))
+    s.op({"type": "enter_goal_mode", "goal": "临时目标待取消"})
+    s.op({"type": "exit_goal_mode"})
+    t_after = s.turn("退出目标模式后普通回复 OK。", timeout=cx.timeout())
+    time.sleep(0.3)
+    after_count = len(_goal_records(env))
+    cx.checks.add(
+        "Op::ExitGoalMode 退出后后续回合不再触发 goal 自校验",
+        t_after.completed and after_count == before_count,
+        f"before={before_count}, after={after_count}",
+    )
+
+
+def _gw_goal_blocked_and_exit(_params: dict) -> list[dict]:
+    return [
+        _text("受阻第 1 次"),
+        _text(VERDICT_BLOCKED),
+        _text("受阻第 2 次"),
+        _text(VERDICT_BLOCKED),
+        _text("受阻第 3 次"),
+        _text(VERDICT_BLOCKED),
+        _text("OK"),
+    ]
+
+
+GOAL_BLOCKED_EXIT = lib.Scenario(
+    "goal_blocked_and_exit",
+    "目标模式:连续 3 次 blocked 终态熔断 + Op::ExitGoalMode 干净退出",
+    _run_goal_blocked_and_exit,
+    effort="low",
+    gateway_script=_gw_goal_blocked_and_exit,
+)
+
+
+# ── goal_queue_multi:goal-queue 插件多目标串行入队跑通 ──────────────────────
+
+
+def _run_goal_queue_multi(cx: lib.Ctx) -> None:
+    env = cx.env()
+    ok, _staged, detail = lib.stage_repo_plugin(cx, env, "goal-queue")
+    en = lib.run_cli(cx, env, "plugin", "enable", "goal-queue@inline")
+    cx.checks.add(
+        "隔离安装并启用 goal-queue@inline 插件",
+        ok and en.returncode == 0,
+        f"{detail}; enable_rc={en.returncode}",
+    )
+
+    s = cx.session(env)
+    turn = s.turn(
+        "请用 queue 工具依次调用两次 add_goal(目标甲与目标乙,verify_command='true') 再调用 queue start 启动队列。",
+        timeout=cx.timeout(),
+    )
+    q_calls = lib.tool_calls_by_name(turn, "queue")
+    if len(q_calls) < 2 and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "queue add_goal ×2 + start 入队成功",
+                "多 goal 任务严格串行跑完并结清 status=done",
+            ],
+            "真模型未按提示排入双 goal 队列",
+        )
+        return
+
+    cx.checks.add(
+        "queue add_goal ×2 + start 入队成功",
+        len(q_calls) >= 3 and all(not c["is_error"] for c in q_calls),
+        f"q_calls={[c['text'][:80] for c in q_calls]}",
+    )
+
+    import glob
+    import os
+
+    deadline = time.monotonic() + (35.0 if cx.gateway else 180.0)
+    tasks: list[dict] = []
+    while time.monotonic() < deadline:
+        q_files = glob.glob(os.path.join(env.zhuye_home, "queue", "*.json"))
+        if q_files:
+            with open(q_files[0], encoding="utf-8") as f:
+                data = json.load(f)
+            tasks = data.get("tasks") or []
+            if len(tasks) >= 2 and all(t.get("status") in ("done", "failed") for t in tasks):
+                break
+        time.sleep(0.3)
+
+    cx.checks.add(
+        "多 goal 任务严格串行跑完并结清 status=done",
+        len(tasks) >= 2
+        and all(t.get("status") == "done" and t.get("note") == "goal complete" for t in tasks[:2])
+        and (tasks[0].get("started_at") or "") <= (tasks[1].get("started_at") or ""),
+        f"tasks={tasks[:2]}",
+    )
+
+
+def _gw_goal_queue_multi(_params: dict) -> list[dict]:
+    return [
+        _tool("queue", {"action": "add_goal", "objective": "完成目标甲", "verify_command": "true", "token_budget": 8000}),
+        _tool("queue", {"action": "add_goal", "objective": "完成目标乙", "verify_command": "true", "token_budget": 8000}),
+        _tool("queue", {"action": "start"}),
+        _text("两个目标已入队并启动。"),
+        _text("目标甲执行完成。"),
+        _text(VERDICT_MET),
+        _text("目标乙执行完成。"),
+        _text(VERDICT_MET),
+    ]
+
+
+GOAL_QUEUE_MULTI = lib.Scenario(
+    "goal_queue_multi",
+    "goal-queue 插件:多 goal 入队严格串行执行并结清 done",
+    _run_goal_queue_multi,
+    effort="low",
+    gateway_script=_gw_goal_queue_multi,
 )

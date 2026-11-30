@@ -29,6 +29,7 @@ mock_only —— 仅在自检模式运行。
 from __future__ import annotations
 
 import json
+import os
 
 import cli_e2e_lib as lib
 
@@ -73,7 +74,7 @@ def _run_compact_auto(cx: lib.Ctx) -> None:
     rounds = int(cx.p("rounds", 30))
     file_chars = int(cx.p("file_chars", 420))
     env = cx.env(
-        model_windows={"mock/mock-1": window},
+        model_windows={"e2e/gateway-1": window},
         setup=_data_file("data.txt", file_chars),
     )
     s = cx.session(env)
@@ -109,10 +110,10 @@ COMPACT_AUTO = lib.Scenario(
     "compact_auto",
     "阈值触发的自动压缩(microcompact/smart_prune 落地)",
     _run_compact_auto,
-    mock_only=True,
+    gateway_only=True,
     effort="low",
     defaults={"window": 4500, "rounds": 30, "file_chars": 420},
-    mock_script=_mock_compact_auto,
+    gateway_script=_mock_compact_auto,
 )
 
 
@@ -137,7 +138,7 @@ def _run_compact_manual(cx: lib.Ctx) -> None:
     rounds = int(cx.p("rounds", 120))
     user_chars = int(cx.p("user_chars", 20800))
     file_chars = int(cx.p("file_chars", 420))
-    env = cx.env(model_windows={"mock/mock-1": window},
+    env = cx.env(model_windows={"e2e/gateway-1": window},
                  setup=_data_file("data.txt", file_chars))
     s = cx.session(env)
 
@@ -193,10 +194,10 @@ COMPACT_MANUAL = lib.Scenario(
     "compact_manual",
     "Op::Compact 强制压缩:受理回执 + 下一回合无视阈值执行压缩",
     _run_compact_manual,
-    mock_only=True,
+    gateway_only=True,
     effort="low",
     defaults={"window": 8000, "rounds": 120, "user_chars": 20800, "file_chars": 420},
-    mock_script=_mock_compact_manual,
+    gateway_script=_mock_compact_manual,
 )
 
 
@@ -206,7 +207,7 @@ COMPACT_MANUAL = lib.Scenario(
 def _run_compact_summarize(cx: lib.Ctx) -> None:
     window = int(cx.p("window", 4500))
     big_chars = int(cx.p("big_chars", 17000))
-    env = cx.env(model_windows={"mock/mock-1": window})
+    env = cx.env(model_windows={"e2e/gateway-1": window})
     s = cx.session(env)
     big = "history: " + _ascii(big_chars)
     turn = s.turn(big + "\n读到后请说 OK。", timeout=cx.timeout())
@@ -236,10 +237,10 @@ COMPACT_SUMMARIZE = lib.Scenario(
     "compact_summarize",
     "单条超大历史走 LLM 摘要压缩",
     _run_compact_summarize,
-    mock_only=True,
+    gateway_only=True,
     effort="low",
     defaults={"window": 4500, "big_chars": 17000},
-    mock_script=_mock_compact_summarize,
+    gateway_script=_mock_compact_summarize,
 )
 
 
@@ -250,7 +251,7 @@ def _run_compact_refill_guard(cx: lib.Ctx) -> None:
     window = int(cx.p("window", 4500))
     file_chars = int(cx.p("file_chars", 420))
     user_chars = int(cx.p("user_chars", 9800))
-    env = cx.env(model_windows={"mock/mock-1": window},
+    env = cx.env(model_windows={"e2e/gateway-1": window},
                  setup=_data_file("small.txt", file_chars))
     s = cx.session(env)
 
@@ -289,10 +290,10 @@ COMPACT_REFILL_GUARD = lib.Scenario(
     "compact_refill_guard",
     "rapid-refill 熔断:压缩后又秒填满 → 熔断收口而非死循环",
     _run_compact_refill_guard,
-    mock_only=True,
+    gateway_only=True,
     effort="low",
     defaults={"window": 4500, "file_chars": 420, "user_chars": 9800, "rounds": 40},
-    mock_script=_mock_compact_refill_guard,
+    gateway_script=_mock_compact_refill_guard,
 )
 
 
@@ -301,7 +302,7 @@ COMPACT_REFILL_GUARD = lib.Scenario(
 
 def _run_compact_window_full(cx: lib.Ctx) -> None:
     window = int(cx.p("window", 4500))
-    env = cx.env(model_windows={"mock/mock-1": window})
+    env = cx.env(model_windows={"e2e/gateway-1": window})
     s = cx.session(env)
     huge = "history: " + _ascii(int(cx.p("huge_chars", 20000)))
     turn = s.turn(huge, timeout=cx.timeout())
@@ -324,8 +325,94 @@ COMPACT_WINDOW_FULL = lib.Scenario(
     "compact_window_full",
     "上下文占满单条不可压消息:收口码,绝不循环",
     _run_compact_window_full,
-    mock_only=True,
+    gateway_only=True,
     effort="low",
     defaults={"window": 4500, "huge_chars": 20000},
-    mock_script=_mock_compact_window_full,
+    gateway_script=_mock_compact_window_full,
+)
+
+
+# ── compact_instructions_and_file_recovery:附加指示摘要 + 压缩后活跃文件自动恢复 ──
+
+
+def _run_compact_instructions_recovery(cx: lib.Ctx) -> None:
+    window = int(cx.p("window", 4500))
+    user_chars = int(cx.p("user_chars", 11500))
+    target_abs: list[str] = []
+
+    def router(request: dict, _req_no: int):
+        blob = json.dumps(request.get("messages") or [], ensure_ascii=False)
+        # 全量与增量两套摘要模板均以「你是一个专业的对话摘要助手」开头
+        if "你是一个专业的对话摘要助手" in blob:
+            return [_text("<summary>已按附加指示重点保留 handle_v2 接口变更摘要。</summary>")]
+        if "TURN1_WRITE_TRACKED" in blob and "TURN2_AFTER_COMPACT" not in blob:
+            if "written" in blob or "bytes" in blob or "tracked_api.rs" in blob and '"role": "tool"' in blob:
+                return [_text("首轮写入完成。")]
+            return [{
+                "type": "tool_call",
+                "name": "write",
+                "args": {
+                    "path": target_abs[0],
+                    "content": "pub fn handle_v2() -> i32 { 42 }\n",
+                },
+            }]
+        return [{"type": "request_echo"}]
+
+    env = cx.env(
+        model_windows={"e2e/gateway-1": window},
+        router_override=router,
+    )
+    tracked_path = os.path.abspath(os.path.join(env.ws, "tracked_api.rs"))
+    target_abs.append(tracked_path)
+    s = cx.session(env)
+
+    # 回合 1:保持在自动压缩阈值(3825)之下、高于 target(2868),并用绝对路径写入活跃文件。
+    # 修复原因/依据:ActiveFileRecovery 只对绝对路径做磁盘重读恢复(相对路径记为 non-absolute);
+    # 传入工作区内绝对路径并在压缩前更新磁盘内容为 99,可精确证明压缩后重读了最新磁盘状态。
+    t1 = s.turn("TURN1_WRITE_TRACKED: " + _ascii(user_chars), timeout=cx.timeout())
+    cx.checks.add("压缩前首轮写入活跃文件成功", t1.completed and os.path.isfile(tracked_path), tracked_path)
+
+    # 在盘上把返回值改为 99,再投递带 instructions 的手动压缩。
+    with open(tracked_path, "w", encoding="utf-8") as f:
+        f.write("pub fn handle_v2() -> i32 { 99 }\n")
+
+    focus_note = "重点保留 handle_v2 接口变更与返回类型"
+    s.op({"type": "compact", "instructions": focus_note})
+    s.wait(
+        lambda e: lib.etype(e) == "context_compacted" and lib._msg(e).get("strategy") == "noop",
+        15,
+        what="compact noop receipt",
+    )
+
+    t2 = s.turn("TURN2_AFTER_COMPACT:继续检查接口。", timeout=cx.timeout())
+    comp = t2.compactions
+    cx.checks.add(
+        "带 instructions 的手动压缩走 LLM 摘要策略",
+        any(c.get("strategy") == "ll_m_summarize" for c in comp),
+        f"compactions={comp}",
+    )
+
+    gw_reqs = [json.dumps(r, ensure_ascii=False) for r in (env.gateway.requests if env.gateway else [])]
+    sum_reqs = [r for r in gw_reqs if "你是一个专业的对话摘要助手" in r]
+    cx.checks.add(
+        "摘要器请求体注入用户附加指示(instructions)",
+        bool(sum_reqs) and any("## 用户附加指示" in r and focus_note in r for r in sum_reqs),
+        f"sum_req_count={len(sum_reqs)}",
+    )
+
+    post_compact_blob = t2.text
+    cx.checks.add(
+        "压缩后下一模型请求自动重读活跃文件最新磁盘内容(ActiveFileRecovery)",
+        "pub fn handle_v2() -> i32 { 99 }" in post_compact_blob,
+        f"echo_tail={post_compact_blob[-260:]}",
+    )
+
+
+COMPACT_INSTRUCTIONS_RECOVERY = lib.Scenario(
+    "compact_instructions_and_file_recovery",
+    "压缩增强:Op::Compact(instructions) 注入摘要提示 + 压缩后 ActiveFileRecovery 自动重读活跃文件",
+    _run_compact_instructions_recovery,
+    gateway_only=True,
+    effort="low",
+    defaults={"window": 4500, "user_chars": 11500},
 )

@@ -11,20 +11,17 @@
   的同步原语;
 - 检查报告:`Checks` 收集结构化检查项(pass / fail / skip),由套件入口
   逐项折成 tcase;
-- mock 自检:`ZHUYE_E2E_MOCK=1` 时用内置 mock provider(`ZHUYE_MODEL=mock`
-  + `ZHUYE_MOCK_SCRIPT`)脚本化模型回复,不依赖任何端点即可验证场景的
-  协议机制。mock 的 `request_echo` 回复会把引擎实际发给模型的
-  tools / system / messages 回显成 JSON,自检据此做字段级断言。
-- 网关模式:`ZHUYE_E2E_GATEWAY=1`(执行器 `--gateway`)时用能力覆盖层的
-  共享假 provider(`tests/functional/gateway.py` 的 `ScriptedGateway`)
-  在本进程内起一个本地 HTTP 服务,把同一份场景脚本按 OpenAI / Anthropic
-  真实 wire 回放 —— 模型调用走完整的 HTTP + SSE 路径(reqwest / 流解析 /
-  usage 采集),同样零 token、零外网。相比 mock 自检多了「真实 wire」
-  这一层,且 usage(含缓存分段)可配置,`needs_model` 的缓存场景也能跑。
+- 双轨模型来源:
+  1) 真模型模式(`ZHUYE_LIVE=1`):直接连接 `cli_e2e.toml` 中的真实端点;
+  2) 网关模式(`ZHUYE_E2E_GATEWAY=1` / 执行器 `--gateway`):使用共享假
+     provider(`tests/functional/gateway.py` 的 `ScriptedGateway`)在本地
+     起 HTTP 服务,按 OpenAI / Anthropic / Google 真实 wire 回放预置的
+     「模型响应数据」—— zhuye 走完整真实的 Provider + reqwest + SSE 解析
+     与缓存/路由链路,零 token、零外网,纳入 CI `e2e-gateway` 门禁。
 
 协议要点(与 zhuye-protocol 对齐):
 - Submission: `{"id": <客户端生成>, "op": {"type": <snake_case>, ...}}`
-- Event:     `{"id": <关联 submission id>, "msg": {"type": ..., ...}}`
+- Event:      `{"id": <关联 submission id>, "msg": {"type": ..., ...}}`
 - 生命周期事件的 id 为空串;turn 的事件带触发它的 UserInput 的 id
   (plan 审批后自动开始的开发回合沿用被审批那条输入的 id,所以终态
   判定按 turn_id 配对,不按 submission id)。
@@ -36,10 +33,14 @@ import glob
 import json
 import os
 import queue
+import shutil
+import stat
 import subprocess
 import threading
 import time
 import tomllib
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 # 结构性错误码:出现即视为该回合「被引擎收口」,等待循环提前结束。
 FATAL_CODES = frozenset(
@@ -111,24 +112,25 @@ def engine_config_toml(
     *,
     window: int | None = None,
     plugins: list[str] | None = None,
+    disabled_plugins: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
     extra_toml: str = "",
     model_windows: dict | None = None,
     max_iterations: int | None = None,
     endpoint_override: dict | None = None,
+    credentials: list[dict] | None = None,
+    responses_api: bool = False,
+    extra_groups: list[dict] | None = None,
 ) -> str:
     """生成隔离 HOME 里的引擎配置。
 
     最小独立面(不继承真实 ~/.zhuye 的插件 / MCP / hooks),演练结果只
     取决于本配置 + 引擎默认。`extra_toml` 追加在末尾(场景专属片段,
-    如 `[compact]` / `[token_budget]` / `[cache_warming]`)。
+    如 `[compact]` / `[token_budget]` / `[cache_warming]` / `[routing]`)。
     `model_windows` 在 `[context_windows.entries]` 里追加指定模型
-    (spec → token 数)的窗口覆盖 —— 压缩场景给 `mock/mock-1` 设小窗口
-    用真实模型路径之外的确定性触发。
+    (spec → token 数)的窗口覆盖。
     """
-    import json as _json
-
-    q = _json.dumps
-    # 网关模式:端点三件套(base_url / endpoint / api_key)指向本地假 provider。
+    q = json.dumps
     endpoint = {**scalars_, **(endpoint_override or {})}
     scalars_ = {**scalars_, **endpoint}
     model = scalars_.get("MODEL", "")
@@ -136,11 +138,13 @@ def engine_config_toml(
         int(scalars_["CONTEXT_WINDOW"]) if scalars_.get("CONTEXT_WINDOW", "").isdigit() else None
     )
     plugins = plugins if plugins is not None else []
+    disabled_plugins = disabled_plugins if disabled_plugins is not None else []
     lines = [
         "# 由 cli_e2e 套件生成 —— CLI 端到端演练的独立引擎配置。",
         "[active]",
         'group = "e2e"',
         *([f"max_iterations = {int(max_iterations)}"] if max_iterations else []),
+        *(["disallowed_tools = [" + ", ".join(q(t) for t in disallowed_tools) + "]"] if disallowed_tools else []),
         "",
         "[[model_group]]",
         'id = "e2e"',
@@ -149,10 +153,36 @@ def engine_config_toml(
         f"base_url = {q(scalars_.get('BASE_URL', ''))}",
         "timeout_secs = 60",
         f"model = {q(model)}",
-        "responses_api = false",
-        "credentials = []",
-        "",
+        f"responses_api = {'true' if responses_api else 'false'}",
     ]
+    if credentials:
+        lines.append("")
+        for cred in credentials:
+            lines += [
+                "[[model_group.credentials]]",
+                f"label = {q(cred['label'])}",
+                f"api_key = {q(cred.get('api_key', ''))}",
+                f"base_url = {q(cred.get('base_url', scalars_.get('BASE_URL', '')))}",
+                *([f"model = {q(cred['model'])}"] if "model" in cred else []),
+                "",
+            ]
+    else:
+        lines += ["credentials = []", ""]
+
+    for grp in extra_groups or []:
+        lines += [
+            "[[model_group]]",
+            f"id = {q(grp['id'])}",
+            f"endpoint = {q(grp.get('endpoint', 'openai'))}",
+            f"api_key = {q(grp.get('api_key', ''))}",
+            f"base_url = {q(grp['base_url'])}",
+            f"timeout_secs = {int(grp.get('timeout_secs', 60))}",
+            f"model = {q(grp.get('model', 'fallback-1'))}",
+            f"responses_api = {'true' if grp.get('responses_api') else 'false'}",
+            "credentials = []",
+            "",
+        ]
+
     entries = {}
     if window is not None and model:
         entries[model] = int(window)
@@ -171,7 +201,7 @@ def engine_config_toml(
         "",
         "[plugins]",
         "enabled_plugins = [" + ", ".join(q(p) for p in plugins) + "]",
-        "disabled_plugins = []",
+        "disabled_plugins = [" + ", ".join(q(p) for p in disabled_plugins) + "]",
         "",
     ]
     if extra_toml:
@@ -182,12 +212,12 @@ def engine_config_toml(
 class Env:
     """单个场景的隔离环境:假 HOME + 引擎配置 + 工作区 + 进程环境变量。
 
-    `gateway` 非空表示网关模式:指向本场景的本地假 provider
+    `gateway` 非空表示网关模式:指向本环境的本地假 provider
     (`ScriptedGateway`),由 `Ctx.close_all` 统一关闭。
     """
 
     def __init__(self, work: str, home: str, ws: str, proc_env: dict, serve_args: list[str],
-                 gateway=None):
+                 gateway=None, extra_gateways: list | None = None):
         self.work = work
         self.home = home
         self.ws = ws
@@ -195,6 +225,7 @@ class Env:
         self.proc_env = proc_env
         self.serve_args = serve_args
         self.gateway = gateway
+        self.extra_gateways = list(extra_gateways or [])
 
     # 观测面:rollout / span 日志 / model-io trace(都在假 HOME 下)。
     def rollout_files(self, session_id: str) -> list[str]:
@@ -264,21 +295,27 @@ def make_env(
     *,
     window: int | None = None,
     plugins: list[str] | None = None,
+    disabled_plugins: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
     extra_toml: str = "",
     env_extra: dict | None = None,
     serve_args: list[str] | None = None,
-    mock_script: list[dict] | None = None,
     model_windows: dict | None = None,
     max_iterations: int | None = None,
     gateway_script: list[dict] | None = None,
+    gateway_router=None,
     gateway_dialect: str = "openai",
     gateway_usage: dict | None = None,
     gateway_model: str = "gateway-1",
+    credentials: list[dict] | None = None,
+    responses_api: bool = False,
+    extra_groups: list[dict] | None = None,
+    extra_gateways: list | None = None,
 ) -> Env:
     """在 `work` 下生成隔离环境并返回。
 
-    `gateway_script` 非空即网关模式:先起本地假 provider,再把引擎配置的
-    端点指向它(优先于 mock_script)。
+    `gateway_script` 或 `gateway_router` 非空即网关模式:先起本地假 provider,
+    再把引擎配置的端点指向它。
     """
     home = os.path.join(work, "home")
     ws = os.path.join(work, "ws")
@@ -288,22 +325,40 @@ def make_env(
     scalars_ = cfg["_scalars"]
     gateway = None
     endpoint_override = None
-    if gateway_script is not None:
+    if gateway_script is not None or gateway_router is not None:
         from gateway import ScriptedGateway  # tests/functional(由调用方加入 sys.path)
 
-        gateway = ScriptedGateway(dialect=gateway_dialect, script=gateway_script,
-                                  usage=gateway_usage)
+        gateway = ScriptedGateway(
+            dialect=gateway_dialect,
+            script=gateway_script or [],
+            usage=gateway_usage,
+            router=gateway_router,
+        )
         endpoint_override = {
             "BASE_URL": gateway.base_url,
             "ENDPOINT": gateway_dialect,
             "API_KEY": "",
             "MODEL": gateway_model,
         }
+        if credentials:
+            credentials = [
+                {**c, "base_url": c.get("base_url") or gateway.base_url}
+                for c in credentials
+            ]
     with open(os.path.join(zhuye_home, "config.toml"), "w", encoding="utf-8") as f:
         f.write(engine_config_toml(
-            scalars_, window=window, plugins=plugins, extra_toml=extra_toml,
-            model_windows=model_windows, max_iterations=max_iterations,
+            scalars_,
+            window=window,
+            plugins=plugins,
+            disabled_plugins=disabled_plugins,
+            disallowed_tools=disallowed_tools,
+            extra_toml=extra_toml,
+            model_windows=model_windows,
+            max_iterations=max_iterations,
             endpoint_override=endpoint_override,
+            credentials=credentials,
+            responses_api=responses_api,
+            extra_groups=extra_groups,
         ))
     with open(os.path.join(home, ".gitconfig"), "w", encoding="utf-8") as f:
         f.write(
@@ -322,19 +377,14 @@ def make_env(
             del proc_env[name]
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_API_KEY"):
         proc_env.pop(key, None)
-    if env_extra:
-        proc_env.update(env_extra)
-    if mock_script is not None:
-        script_path = os.path.join(work, "mock-script.jsonl")
-        with open(script_path, "w", encoding="utf-8") as f:
-            for reply in mock_script:
-                f.write(json.dumps(reply, ensure_ascii=False) + "\n")
-        proc_env["ZHUYE_MODEL"] = "mock"
-        proc_env["ZHUYE_MOCK_SCRIPT"] = script_path
     if gateway is not None:
-        # 组 id 前缀 = 模型 spec 前缀;默认模型取网关模型名。
+        # 组 id 前缀 = 模型 spec 前缀;关闭后台 models.dev 网络刷新保证离线零外网。
         proc_env["ZHUYE_MODEL"] = f"e2e/{gateway_model}"
-    return Env(work, home, ws, proc_env, list(serve_args or []), gateway)
+        proc_env["ZHUYE_MODELS_DEV_REFRESH"] = "0"
+    if env_extra:
+        # env_extra 放在最后,允许场景显式覆盖 ZHUYE_MODEL 等变量。
+        proc_env.update(env_extra)
+    return Env(work, home, ws, proc_env, list(serve_args or []), gateway, extra_gateways)
 
 
 # ── 检查报告 ────────────────────────────────────────────────────────────────
@@ -401,7 +451,7 @@ def tool_calls_by_name(events, tool_name: str) -> list[dict]:
     """按工具名取**成对**工具调用(begin / end 经 call_id 配对)。
 
     返回 [{"call_id", "args", "end", "text", "is_error"}]:"args" 是
-    begin 上的模型参数,"end" 是 tool_call_end 的 msg,"text" 是输出全文。
+    模型参数,"end" 是 tool_call_end 的 msg,"text" 是输出全文。
     wire 上 `tool_call_end` **不带 tool_name**(end 只按 call_id 关联)——
     直接滤 end 事件会全部落空,必须经 begin 配对。
     """
@@ -418,9 +468,6 @@ def tool_calls_by_name(events, tool_name: str) -> list[dict]:
             begin = begins.get(m.get("call_id"))
             if begin is None or begin.get("tool_name") != tool_name:
                 continue
-            # args:mock 走 begin(聚合后参数);真实 wire 上 begin.args 为
-            # null、参数经 tool_call_args_delta 流式下发,end.args 才是完整
-            # 原始参数 —— 两级取。
             out.append({
                 "call_id": m.get("call_id"),
                 "args": begin.get("args") if begin.get("args") is not None else m.get("args"),
@@ -475,6 +522,9 @@ class Turn:
             m = _msg(evt)
             t = m.get("type")
             if t == "tool_call_end" and final_only:
+                buf = []
+            elif t == "agent_message_reset":
+                # 流锚点恢复:丢弃重试前的半成品缓冲,避免两次输出拼接。
                 buf = []
             elif t == "agent_message_delta":
                 buf.append(m.get("delta") or "")
@@ -547,6 +597,7 @@ class Session:
         stderr_path: str | None = None,
         resume: str | None = None,
         label: str = "main",
+        extra_args: list[str] | None = None,
     ):
         self.bin = bin
         self.env = env
@@ -554,6 +605,7 @@ class Session:
         self.stderr_path = stderr_path
         self.resume = resume
         self.label = label
+        self.extra_args = list(extra_args or [])
         self.proc: subprocess.Popen | None = None
         self.events: list[dict] = []
         self.session_id: str | None = None
@@ -571,7 +623,7 @@ class Session:
         self.close()
 
     def start(self) -> "Session":
-        args = [self.bin, "serve", *self.env.serve_args]
+        args = [self.bin, "serve", *self.env.serve_args, *self.extra_args]
         if self.resume:
             args += ["--resume", self.resume]
         if self.events_path:
@@ -625,9 +677,16 @@ class Session:
         self._seq += 1
         return f"e2e-{prefix}-{self._seq}"
 
-    def user_input(self, text: str, sub_id: str | None = None) -> str:
+    def user_input(self, text: str, sub_id: str | None = None, *, items: list[dict] | None = None,
+                   thread_settings: dict | None = None) -> str:
         sub_id = sub_id or self._new_id("input")
-        self.send(sub_id, {"type": "user_input", "items": [{"type": "text", "text": text}]})
+        payload: dict = {
+            "type": "user_input",
+            "items": items if items is not None else [{"type": "text", "text": text}],
+        }
+        if thread_settings:
+            payload["thread_settings"] = thread_settings
+        self.send(sub_id, payload)
         return sub_id
 
     def set_effort(self, effort: str) -> None:
@@ -658,7 +717,7 @@ class Session:
         what: str = "条件",
     ) -> dict:
         """等到 `pred(evt)` 为真并返回该事件;`respond` 里的处理器先于
-        pred 消化需要即时应答的事件(审批 / 提问 / 远程工具请求)。
+        pred 消化需要即时应答的事件(审批 / 提问 / 远程工具请求 / MCP elicitation)。
         处理器签名 `(session, evt) -> bool`(True = 已消费)。
 
         未被处理器消费的 `approval_request` 会被**兜底批准**:真模型
@@ -688,6 +747,24 @@ class Session:
                 self._auto_approve(evt)
             if pred(evt):
                 return evt
+
+    def wait_or_seen(
+        self,
+        pred,
+        timeout: float = 30.0,
+        respond=None,
+        what: str = "条件",
+    ) -> dict:
+        """若历史事件流中已存在满足 `pred` 的事件则立即返回,否则继续等待。
+
+        修复原因/依据:插件挂载(`plugin_loaded`)与 MCP/LSP 启动事件常在握手
+        `session_configured` 之前到达并已被 `start()` 收入 `self.events`,若直接
+        调用只读新队列的 `wait()`,会白等完整超时窗口。
+        """
+        for evt in self.events:
+            if pred(evt):
+                return evt
+        return self.wait(pred, timeout, respond=respond, what=what)
 
     def _auto_approve(self, evt: dict) -> None:
         """兜底批准:真模型调了任何需审批的工具都不至于挂住回合。"""
@@ -721,6 +798,7 @@ class Session:
         text: str | None = None,
         *,
         items: list[dict] | None = None,
+        thread_settings: dict | None = None,
         timeout: float | None = None,
         respond=None,
         sub_id: str | None = None,
@@ -737,7 +815,10 @@ class Session:
         sub_id = sub_id or self._new_id("turn")
         start = len(self.events)
         payload_items = items if items is not None else [{"type": "text", "text": text or ""}]
-        self.send(sub_id, {"type": "user_input", "items": payload_items})
+        op_payload: dict = {"type": "user_input", "items": payload_items}
+        if thread_settings:
+            op_payload["thread_settings"] = thread_settings
+        self.send(sub_id, op_payload)
         started = self.wait(
             lambda e: etype(e) == "turn_started", timeout, respond, what="turn_started"
         )
@@ -759,7 +840,7 @@ class Session:
         return Turn(self.events[start:end], sub_id, terminal)
 
     def wait_turn_end(self, timeout: float | None = None, respond=None, since: int | None = None) -> Turn:
-        """等待一个不是由本客户端 UserInput 触发的回合结束(插件自动
+        """等待一个不是由本客户端 UserInput 触发的回合结束(cron / autopilot / 队列自动
         续作等),返回从 `since`(默认当前)起的回合切片。"""
         timeout = self._timeout(timeout)
         start = len(self.events) if since is None else since
@@ -787,6 +868,22 @@ class Session:
             return None
         finally:
             self.close()
+
+    def kill(self) -> None:
+        """强杀 serve 进程(模拟崩溃恢复场景)。"""
+        proc = self.proc
+        if not proc:
+            return
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        for handle in (self._events_file, self._stderr_file):
+            if handle:
+                handle.close()
+        self._events_file = self._stderr_file = None
+        self.proc = None
 
     def close(self) -> None:
         proc = self.proc
@@ -816,27 +913,18 @@ class Session:
 
 
 class Scenario:
-    """一个端到端场景的注册信息。
+    """一个端到端场景的注册信息(双轨:真模型 ZHUYE_LIVE=1 + 本地模型数据网关 ZHUYE_E2E_GATEWAY=1)。
 
     - `run(cx)`:场景主体,经 `cx.session()` 起会话、发 Op、收事件、
       `cx.checks.add/skip` 登记检查项;
-    - `needs_model=True`:本质依赖真实模型(缓存分段上报 / 可中断的
-      长输出等),mock 自检模式下整场景 SKIP;
-    - `mock_only=True`:镜像约束 —— 依赖 mock 专属的确定性构造(给
-      `mock/mock-1` 配小窗口等),真实模型模式下整场景 SKIP;
+    - `gateway_only=True`:场景依赖本地网关确定性构造(小窗口压缩阈值 /
+      HTTP 429 / SSE 半截断流 / 特定方言帧),真模型模式下自动 SKIP;
     - `effort`:默认思考强度(toml 的 `[scenarios.<name>] effort` 可覆盖);
     - `defaults`:可被 toml `[scenarios.<name>]` 覆盖的参数默认值;
-    - `mock_script(params)`:mock 自检用的脚本化模型回复(每次模型调用
-      一行);`needs_model=False` 的场景必须提供,否则自检跳过该场景。
-
-    网关模式相关(`gateway_*` 都可选;缺省回落到 mock 的同名钩子 ——
-    两套脚本词汇表一致,多数场景无需单独写):
-
-    - `gateway_script(params)`:喂给本地假 provider 的脚本;缺省用
-      `mock_script`;
-    - `gateway_dialect`:"openai"(默认)或 "anthropic";
-    - `gateway_usage`:网关级 usage 覆盖(如 `{"cached": 40}` 让每轮都
-      上报缓存命中)—— `needs_model` 的缓存场景靠它在网关模式下可跑。
+    - `gateway_script(params)`:喂给本地假 provider 的预置模型响应数据列表;
+    - `gateway_router`:可选动态请求路由函数 `(request, req_no) -> list[dict] | None`;
+    - `gateway_dialect`:"openai"(默认)、"anthropic" 或 "google";
+    - `gateway_usage`:网关级 usage 覆盖(如 `{"cached": 40}`)。
     """
 
     def __init__(
@@ -845,120 +933,159 @@ class Scenario:
         title: str,
         run,
         *,
-        needs_model: bool = False,
-        mock_only: bool = False,
+        gateway_only: bool = False,
         effort: str | None = None,
         defaults: dict | None = None,
-        mock_script=None,
         gateway_script=None,
+        gateway_router=None,
         gateway_dialect: str = "openai",
         gateway_usage: dict | None = None,
     ):
         self.name = name
         self.title = title
         self.run = run
-        self.needs_model = needs_model
-        self.mock_only = mock_only
+        self.gateway_only = gateway_only
         self.effort = effort
         self.defaults = defaults or {}
-        self.mock_script = mock_script
         self.gateway_script = gateway_script
+        self.gateway_router = gateway_router
         self.gateway_dialect = gateway_dialect
         self.gateway_usage = gateway_usage
-
-    def script_for(self, mode: str, params: dict) -> list[dict] | None:
-        """取某模式下的脚本:mode = "mock" | "gateway"。None = 该模式无脚本。"""
-        if mode == "gateway":
-            hook = self.gateway_script or self.mock_script
-        else:
-            hook = self.mock_script
-        return hook(params) if hook else None
 
 
 class Ctx:
     """单个场景的执行上下文:参数、检查表、会话生命周期、观测面。"""
 
-    def __init__(self, scenario: Scenario, cfg: dict, params: dict, work: str, bin: str,
-                 mock: bool, gateway: bool = False):
+    def __init__(
+        self,
+        scenario: Scenario,
+        cfg: dict,
+        params: dict,
+        work: str,
+        bin: str,
+        gateway: bool = False,
+    ):
         self.scenario = scenario
         self.cfg = cfg
         self.params = params
         self.work = work
         self.bin = bin
-        self.mock = mock
-        # 网关模式:mock 的超集语义 —— 场景里的 `cx.mock` 判断(脚本化 /
-        # 确定性构造)对网关同样成立,故 gateway 时 mock 也为 True。
         self.gateway = gateway
         self.checks = Checks()
         self.sessions: list[Session] = []
         self.envs: list[Env] = []
         self.metrics: dict = {}
+        self._env_seq = 0
         os.makedirs(work, exist_ok=True)
 
     def p(self, key: str, default=None):
         return self.params.get(key, default)
 
     def timeout(self, default: float = 600.0) -> float:
-        """阶段超时:场景参数 `phase_timeout` > 全局 run.phase_timeout。"""
+        """阶段超时:网关模式下默认收紧预算;场景参数 `phase_timeout` 优先。"""
         value = self.params.get("phase_timeout")
         if value:
             return float(value)
+        if self.gateway:
+            return 90.0
         return float(self.cfg["_scalars"].get("PHASE_TIMEOUT") or default)
 
     def effort(self) -> str:
         return str(self.params.get("effort") or self.scenario.effort or self.cfg["_scalars"]["EFFORT"])
 
-    def env(self, *, extra_toml: str = "", env_extra: dict | None = None,
-            serve_args: list[str] | None = None, window: int | None = None,
-            plugins: list[str] | None = None, setup=None,
-            model_windows: dict | None = None,
-            max_iterations: int | None = None) -> Env:
-        """生成本场景的隔离环境(`setup(ws)` 可布置工作区夹具)。"""
-        script = None
+    def env(
+        self,
+        *,
+        extra_toml: str = "",
+        env_extra: dict | None = None,
+        serve_args: list[str] | None = None,
+        window: int | None = None,
+        plugins: list[str] | None = None,
+        disabled_plugins: list[str] | None = None,
+        disallowed_tools: list[str] | None = None,
+        setup=None,
+        model_windows: dict | None = None,
+        max_iterations: int | None = None,
+        script_override: list[dict] | None = None,
+        router_override=None,
+        dialect_override: str | None = None,
+        usage_override: dict | None = None,
+        credentials: list[dict] | None = None,
+        responses_api: bool = False,
+        extra_groups: list[dict] | None = None,
+        extra_gateways: list | None = None,
+    ) -> Env:
+        """生成本场景的隔离环境(`setup(ws)` 可布置工作区夹具)。
+
+        同一场景多次调用 `cx.env()` 时自动分配独立子目录,避免多个会话环境互相覆盖。
+        """
+        self._env_seq += 1
+        env_root = self.work if self._env_seq == 1 else os.path.join(self.work, f"env-{self._env_seq}")
+        os.makedirs(env_root, exist_ok=True)
         gateway_script = None
+        gateway_router = None
         if self.gateway:
-            gateway_script = self.scenario.script_for("gateway", self.params) or []
-        elif self.mock:
-            script = self.scenario.mock_script(self.params) if self.scenario.mock_script else []
+            if script_override is not None:
+                gateway_script = script_override
+            elif self.scenario.gateway_script is not None:
+                gateway_script = self.scenario.gateway_script(self.params)
+            else:
+                gateway_script = []
+            gateway_router = router_override or (
+                self.scenario.gateway_router(self.params)
+                if callable(self.scenario.gateway_router)
+                else None
+            )
         env = make_env(
-            self.work,
+            env_root,
             self.cfg,
             window=window,
             plugins=plugins,
+            disabled_plugins=disabled_plugins,
+            disallowed_tools=disallowed_tools,
             extra_toml=extra_toml,
             env_extra=env_extra,
             serve_args=serve_args,
-            mock_script=script,
-            model_windows=self._model_windows(model_windows),
+            model_windows=model_windows,
             max_iterations=max_iterations,
             gateway_script=gateway_script,
-            gateway_dialect=self.scenario.gateway_dialect,
-            gateway_usage=self.scenario.gateway_usage,
+            gateway_router=gateway_router,
+            gateway_dialect=dialect_override or self.scenario.gateway_dialect,
+            gateway_usage=usage_override if usage_override is not None else self.scenario.gateway_usage,
+            credentials=credentials,
+            responses_api=responses_api,
+            extra_groups=extra_groups,
+            extra_gateways=extra_gateways,
         )
         self.envs.append(env)
         if setup:
             setup(env.ws)
         return env
 
-    def _model_windows(self, model_windows: dict | None) -> dict | None:
-        """窗口覆盖的模型 spec 重映射。
-
-        compact 场景把小窗口钉在 `mock/mock-1` 上(mock 专属的确定性
-        构造);网关模式下模型 spec 是 `e2e/<gateway_model>`,把该键
-        重映射过去 —— 同一份场景脚本在两种模式下走同一条压缩触发路径。
-        """
-        if not model_windows or not self.gateway:
-            return model_windows
-        return {("e2e/gateway-1" if spec == "mock/mock-1" else spec): w
-                for spec, w in model_windows.items()}
-
-    def session(self, env: Env, *, resume: str | None = None, label: str = "main") -> Session:
-        path = os.path.join(self.work, f"events-{label}.jsonl")
-        err = os.path.join(self.work, f"serve-{label}.stderr.log")
-        s = Session(self.bin, env, events_path=path, stderr_path=err, resume=resume, label=label)
+    def session(
+        self,
+        env: Env,
+        *,
+        resume: str | None = None,
+        label: str = "main",
+        extra_args: list[str] | None = None,
+        set_effort: bool = True,
+    ) -> Session:
+        path = os.path.join(env.work, f"events-{label}.jsonl")
+        err = os.path.join(env.work, f"serve-{label}.stderr.log")
+        s = Session(
+            self.bin,
+            env,
+            events_path=path,
+            stderr_path=err,
+            resume=resume,
+            label=label,
+            extra_args=extra_args,
+        )
         self.sessions.append(s)
         s.start()
-        s.set_effort(self.effort())
+        if set_effort:
+            s.set_effort(self.effort())
         return s
 
     def close_all(self) -> None:
@@ -969,20 +1096,16 @@ class Ctx:
                 pass
         self.sessions = []
         for env in self.envs:
-            if env.gateway is not None:
-                try:
-                    env.gateway.close()
-                except Exception:
-                    pass
+            for gw in [env.gateway, *env.extra_gateways]:
+                if gw is not None:
+                    try:
+                        gw.close()
+                    except Exception:
+                        pass
         self.envs = []
 
     def wait_for_span(self, env: Env, event: str, at_least: int, timeout: float = 120.0) -> list[dict]:
-        """等 span 日志里 `event` 的记录数达到 `at_least`。
-
-        turn 之后的异步处理(goal 自校验)没有 wire 事件,它的遥测记录
-        才是「处理完成、可以安全发下一条输入」的信号 —— 续作文本入队
-        发生在该记录之前。
-        """
+        """等 span 日志里 `event` 的记录数达到 `at_least`。"""
         deadline = time.monotonic() + timeout
         while True:
             records = env.span_events(event)
@@ -1010,10 +1133,80 @@ class Ctx:
         return os.path.exists(os.path.join(ws, rel))
 
 
-# ── 常用自动应答器 ──────────────────────────────────────────────────────────
+# ── 二进制与插件隔离装配助手 ──────────────────────────────────────────────────
 
-# 处理器签名统一为 `(session, evt) -> bool`(True = 已消费,交给等待
-# 条件之前先消化);`log` 列表记录被应答的事件原文,供场景做断言。
+
+def find_helper_bin(cx: Ctx, name: str) -> str:
+    """按优先级查找辅助可执行产物(插件服务 / mock_mcp_server 等)。"""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(cx.bin)), name),
+        os.path.join(REPO_ROOT, "target", "release", name),
+        os.path.join(REPO_ROOT, "target", "debug", name),
+    ]
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    raise FileNotFoundError(f"未找到可执行二进制 {name}(已检查 {candidates})")
+
+
+def stage_repo_plugin(
+    cx: Ctx,
+    env: Env,
+    plugin_dir_name: str,
+    bins: list[str] | None = None,
+    *,
+    scope: str = "user",
+) -> tuple[bool, str, str]:
+    """把仓库 `plugins/<plugin_dir_name>` 复制到场景隔离目录并注入二进制后安装。
+
+    修复原因/依据:不能向工作树 `plugins/<name>/bin/` 直接写文件 —— 一来会制造
+    git 未跟踪脏文件,二来 macOS 上对已执行过的 ad-hoc 签名二进制做原地 cp
+    覆写会导致内核签名缓存失效、后续启动直接 SIGKILL。此处统一拷入 `env.work`
+    下的独立副本并以临时文件 + `os.replace` 原子落位。
+    """
+    src_dir = os.path.join(REPO_ROOT, "plugins", plugin_dir_name)
+    staged_dir = os.path.join(env.work, f"staged-{plugin_dir_name}")
+    if os.path.exists(staged_dir):
+        shutil.rmtree(staged_dir)
+    shutil.copytree(src_dir, staged_dir)
+    if bins:
+        bin_dir = os.path.join(staged_dir, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        for bin_name in bins:
+            src_bin = find_helper_bin(cx, bin_name)
+            tmp_dst = os.path.join(bin_dir, f".{bin_name}.tmp")
+            dst_bin = os.path.join(bin_dir, bin_name)
+            shutil.copy2(src_bin, tmp_dst)
+            os.chmod(tmp_dst, os.stat(tmp_dst).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            os.replace(tmp_dst, dst_bin)
+    proc = run_cli(cx, env, "plugin", "install", staged_dir, "--scope", scope, timeout=120.0)
+    detail = f"rc={proc.returncode}, stdout={proc.stdout[:160]}, stderr={proc.stderr[:200]}"
+    return proc.returncode == 0, staged_dir, detail
+
+
+def run_cli(
+    cx: Ctx,
+    env: Env,
+    *args: str,
+    cwd: str | None = None,
+    stdin_text: str | None = None,
+    extra_env: dict | None = None,
+    timeout: float = 90.0,
+) -> subprocess.CompletedProcess:
+    """在场景隔离环境(HOME / ZHUYE_HOME)下运行 `zhuye <子命令>`。"""
+    merged_env = {**env.proc_env, **(extra_env or {})}
+    return subprocess.run(
+        [cx.bin, *args],
+        cwd=cwd or env.ws,
+        env=merged_env,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+# ── 常用自动应答器 ──────────────────────────────────────────────────────────
 
 
 def _text_output(text: str, is_error: bool = False) -> dict:
@@ -1026,12 +1219,7 @@ def _text_output(text: str, is_error: bool = False) -> dict:
 
 
 def on_approval(decision: str = "approve", reason: str = "e2e 拒绝", log: list | None = None):
-    """approval_request → ToolApproval。
-
-    `ReviewDecision` 是 externally tagged 的 snake_case 枚举:无载荷变体
-    直接是字符串("approve" / "approve_for_session"),带载荷变体是对象
-    ({"deny":{"reason":...}} / {"reject_for_session":{"reason":...}})。
-    """
+    """approval_request → ToolApproval / HookApproval。"""
     seen: set[str] = set()
 
     def handler(s: Session, evt: dict) -> bool:
@@ -1059,13 +1247,40 @@ def on_approval(decision: str = "approve", reason: str = "e2e 拒绝", log: list
 
 
 def on_plan_ready(choice: str = "auto_mode", log: list | None = None):
-    """plan_ready → PlanApproval。choice = auto_mode / manual_approve / revise。"""
+    """plan_ready → PlanApproval(按 plan_id 去重,避免双路送达重复记录)。"""
+    seen: set[str] = set()
 
     def handler(s: Session, evt: dict) -> bool:
         if etype(evt) != "plan_ready":
             return False
         m = _msg(evt)
-        s.send(s._new_id("plan"), {"type": "plan_approval", "id": m.get("plan_id"), "choice": choice})
+        pid = str(m.get("plan_id") or "")
+        if pid and pid in seen:
+            return True
+        if pid:
+            seen.add(pid)
+        s.send(s._new_id("plan"), {"type": "plan_approval", "id": pid, "choice": choice})
+        if log is not None:
+            log.append(m)
+        return True
+
+    return handler
+
+
+def on_plan_request(choice: str = "auto_mode", log: list | None = None):
+    """plan_request(请求进入规划模式)→ PlanApproval(按 plan_id 去重)。"""
+    seen: set[str] = set()
+
+    def handler(s: Session, evt: dict) -> bool:
+        if etype(evt) != "plan_request":
+            return False
+        m = _msg(evt)
+        pid = str(m.get("plan_id") or "")
+        if pid and pid in seen:
+            return True
+        if pid:
+            seen.add(pid)
+        s.send(s._new_id("plan-req"), {"type": "plan_approval", "id": pid, "choice": choice})
         if log is not None:
             log.append(m)
         return True
@@ -1074,11 +1289,7 @@ def on_plan_ready(choice: str = "auto_mode", log: list | None = None):
 
 
 def on_question(answer, log: list | None = None):
-    """ask_user_question → AskUserQuestionResponse。
-
-    `answer(event) -> list[dict]`:每个问题一个 Answer 槽,如
-    `{"selected": [0]}` 或 `{"custom": "自由文本"}`。
-    """
+    """ask_user_question → AskUserQuestionResponse。"""
 
     def handler(s: Session, evt: dict) -> bool:
         if etype(evt) != "ask_user_question":
@@ -1096,10 +1307,10 @@ def on_question(answer, log: list | None = None):
 
 
 def on_input(text: str, log: list | None = None):
-    """ask_user_input(自由文本提问)→ AskUserInputResponse。"""
+    """ask_user(自由文本提问,wire type 为 ask_user)→ AskUserInputResponse。"""
 
     def handler(s: Session, evt: dict) -> bool:
-        if etype(evt) != "ask_user_input":
+        if etype(evt) not in ("ask_user", "ask_user_input"):
             return False
         m = _msg(evt)
         s.send(s._new_id("input"), {"type": "ask_user_input_response", "id": m.get("request_id"), "text": text})
@@ -1110,12 +1321,31 @@ def on_input(text: str, log: list | None = None):
     return handler
 
 
-def on_remote_tool(reply, log: list | None = None):
-    """tool_execution_request → ToolExecutionResponse。
+def on_elicitation(action: str = "accept", content: dict | None = None, log: list | None = None):
+    """mcp_elicitation → McpElicitationResponse。"""
+    seen: set[str] = set()
 
-    `reply(event) -> dict`:返回 ToolOutput(content / is_error / metadata / elapsed_ms);
-    也可直接传字符串(按纯文本成功输出)。
-    """
+    def handler(s: Session, evt: dict) -> bool:
+        if etype(evt) != "mcp_elicitation":
+            return False
+        m = _msg(evt)
+        req_id = m.get("request_id")
+        if not req_id or req_id in seen:
+            return True
+        seen.add(req_id)
+        payload: dict = {"type": "mcp_elicitation_response", "id": req_id, "action": action}
+        if action == "accept" and content is not None:
+            payload["content"] = content
+        s.send(s._new_id("elicitation"), payload)
+        if log is not None:
+            log.append(m)
+        return True
+
+    return handler
+
+
+def on_remote_tool(reply, log: list | None = None):
+    """tool_execution_request → ToolExecutionResponse。"""
 
     def handler(s: Session, evt: dict) -> bool:
         if etype(evt) != "tool_execution_request":
@@ -1131,13 +1361,7 @@ def on_remote_tool(reply, log: list | None = None):
 
 
 def skip_all(cx, names: list[str], reason: str) -> None:
-    """把一组检查项标为 skip。
-
-    真模型自由发挥:未必按提示词调用指定工具(如该用
-    `bash(run_in_background)` 却去查 `background_status`)。这种
-    「模型没按预期走」判**跳过**而非失败 —— 协议面本身没问题,
-    缺的是模型配合(确定性自检由 mock 模式覆盖)。
-    """
+    """把一组检查项标为 skip(真模型自由发挥未调用指定工具时使用)。"""
     for name in names:
         cx.checks.skip(name, reason)
 
@@ -1145,12 +1369,9 @@ def skip_all(cx, names: list[str], reason: str) -> None:
 def last_json(text: str) -> dict | None:
     """取文本里最后一个**顶层**完整 JSON 对象(request_echo 解析用)。
 
-    用 `JSONDecoder.raw_decode` 逐 `{` 起点试解,取「解码**结束位置**最
-    靠后」的候选 —— 等价于最后一个顶层对象(嵌套对象的 end 必然早于其
-    外层;两段 echo 背靠背拼接时后者 end 更靠后)。朴素括号配平会被
-    字符串内容里的花括号打断(网关真实 wire 的 system 正文 / 工具回执
-    常含 JSON 片段),按「最后开始」选又会误选 echo 内 `tools` 数组里的
-    嵌套对象(live 场景网关模式实测,两种错误各暴露一次)。
+    修复原因/依据:朴素括号配平会被字符串内容里的花括号打断(真实 wire 的
+    system 正文 / 工具回执常含 JSON 片段),按「最后开始」选又会误选 echo 内
+    `tools` 数组里的嵌套对象;用 `raw_decode` 取结束位置最靠后的候选即可无歧义命中。
     """
     decoder = json.JSONDecoder()
     best: dict | None = None
@@ -1169,13 +1390,7 @@ def last_json(text: str) -> dict | None:
 
 
 def _wire_content_text(content) -> str:
-    """wire 消息 content → 纯文本。
-
-    mock 的 request_echo 回显 `{"role","text"}` 紧凑格式;网关(真实
-    wire)回显 OpenAI / Anthropic 线格式 —— `content` 可能是字符串,
-    也可能是分块数组(`{"type":"text","text":...}` / Anthropic 的
-    `{"type":"text","text":...}`),tool 角色则可能是分块结果。
-    """
+    """wire 消息 content → 纯文本(兼容 OpenAI / Anthropic / Google 请求体结构)。"""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -1184,7 +1399,6 @@ def _wire_content_text(content) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, dict):
-                # Anthropic tool_result 块 / OpenAI text 块。
                 inner = block.get("text")
                 if isinstance(inner, list):
                     inner = " ".join(str(x.get("text", "")) for x in inner if isinstance(x, dict))
@@ -1195,45 +1409,65 @@ def _wire_content_text(content) -> str:
     return ""
 
 
-def echo_user_texts(text: str) -> list[str]:
-    """从 request_echo 回复里取出模型看到的全部 user 消息文本。
+def echo_system(echo: str) -> str:
+    """从 request_echo 回复里取出模型看到的完整 system 文本。"""
+    data = last_json(echo) or {}
+    blocks = data.get("system")
+    if not blocks:
+        sys_inst = data.get("systemInstruction")
+        if isinstance(sys_inst, dict):
+            blocks = sys_inst.get("parts")
+    if not blocks:
+        blocks = [
+            _wire_content_text(m.get("content"))
+            for m in data.get("messages") or []
+            if m.get("role") == "system"
+        ]
+    parts = []
+    for b in blocks or []:
+        if isinstance(b, str):
+            parts.append(b)
+        elif isinstance(b, dict):
+            parts.append(str(b.get("text") or ""))
+        elif isinstance(b, list):
+            parts.append(_wire_content_text(b))
+    return "\n".join(p for p in parts if p)
 
-    兼容 mock 紧凑格式(`text` 字段)与网关真实 wire 格式(`content`
-    字符串 / 分块数组)。
-    """
+
+def echo_user_texts(text: str) -> list[str]:
+    """从 request_echo 回复里取出模型看到的全部 user 消息文本。"""
     data = last_json(text)
     if not data:
         return []
     out = []
     for m in data.get("messages") or []:
         if m.get("role") == "user":
-            out.append(m.get("text") if "text" in m else _wire_content_text(m.get("content")))
+            out.append(_wire_content_text(m.get("content")))
+    for c in data.get("contents") or []:
+        if c.get("role") == "user":
+            out.append(_wire_content_text(c.get("parts")))
     return out
 
 
 def echo_tools(text: str) -> list[str]:
-    """从 request_echo 回复里取出模型可见的工具名。
-
-    mock:字符串数组;网关 OpenAI:`[{"type":"function","function":{"name"}}]`;
-    网关 Anthropic:`[{"name", ...}]`。
-    """
+    """从 request_echo 回复里取出模型可见的工具名。"""
     data = last_json(text)
     out = []
     for item in (data or {}).get("tools") or []:
         if isinstance(item, str):
             out.append(item)
         elif isinstance(item, dict):
-            fn = item.get("function")
-            out.append(str((fn or {}).get("name") or item.get("name") or ""))
+            if "functionDeclarations" in item:
+                for decl in item.get("functionDeclarations") or []:
+                    out.append(str(decl.get("name") or ""))
+            else:
+                fn = item.get("function")
+                out.append(str((fn or {}).get("name") or item.get("name") or ""))
     return out
 
 
 def echo_text(turn) -> str:
-    """回合内全部助手文本(含 request_echo 回显、跨多次模型调用拼接)。
-
-    与 `Turn.text` 同源,单独抽成函数是因为 `Turn` 只在 `turn()` 返回值
-    里有,场景常需要「把某个 turn 的文本拿去解析回显」。
-    """
+    """回合内全部助手文本(含 request_echo 回显、跨多次模型调用拼接)。"""
     return turn.text
 
 
@@ -1242,16 +1476,9 @@ def echo_messages(text: str) -> list[dict]:
     data = last_json(text)
     out = []
     for m in (data or {}).get("messages") or []:
-        content = m.get("content")
-        if isinstance(content, list):
-            text_parts = "".join(
-                b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text"
-            )
-        else:
-            text_parts = str(content or "")
         out.append({
             "role": m.get("role") or "",
-            "text": m.get("text") if isinstance(m.get("text"), str) else text_parts,
+            "text": _wire_content_text(m.get("content")),
         })
     return out
 

@@ -43,6 +43,7 @@
 | 集成链路参数面 | MCP 生命周期与调用、workspace skill 激活、session notes 落盘、bubble 自动放行、配置热重载、plugin marketplace 全链路 | `functional/orchestration/test_orchestration.py` O11–O16 |
 | 嵌入 Python / TS | 真二进制握手、注册工具、并发、审批、打断、进程崩溃;SDK 逻辑和类型 | `tests/sdk-python/`;`tests/sdk-ts/`;`sdks/*/tests/` |
 | 原生 Python 集成 | wheel 构建和导入、多轮及工具回合、用量、等待期间释放 GIL | `tests/native-python/` |
+| 双轨全量端到端场景演练 | 19 组 87 场景覆盖全部内置工具、五大编排原语+Side-Channel、MCP/LSP/OAuth、自带插件真二进制、多方言路由与流恢复、安全脱敏治理及 `zhuye exec` + 21 个顶层 CLI 子命令 | `tests/live/cli_e2e.sh`(`ZHUYE_E2E_GATEWAY=1` 进 CI `e2e-gateway`;`ZHUYE_LIVE=1` 真模型演练) |
 
 ## 运行与边界
 

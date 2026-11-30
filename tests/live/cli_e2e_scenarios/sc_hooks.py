@@ -169,7 +169,7 @@ PRETOOLUSE_DENY = lib.Scenario(
     _run_pretooluse_deny,
     effort="low",
     defaults={},
-    mock_script=_mock_pretooluse_deny,
+    gateway_script=_mock_pretooluse_deny,
 )
 
 
@@ -206,9 +206,9 @@ def _run_stop_veto(cx: lib.Ctx) -> None:
     # 等插件挂载完成(线程创建先于插件 mount,首轮 Stop 可能赶在 hook
     # 注册前派发 —— 与 prompt_gate 同款竞态)。
     try:
-        s.wait(lambda e: lib.etype(e) == "plugin_loaded"
-               and "stopgate" in str(lib._msg(e).get("plugin") or ""), 30,
-               what="plugin_loaded(stopgate)")
+        s.wait_or_seen(lambda e: lib.etype(e) == "plugin_loaded"
+                       and "stopgate" in str(lib._msg(e).get("plugin") or ""), 15,
+                       what="plugin_loaded(stopgate)")
     except lib.WaitTimeout:
         pass
 
@@ -254,7 +254,7 @@ STOP_VETO = lib.Scenario(
     _run_stop_veto,
     effort="low",
     defaults={},
-    mock_script=_mock_stop_veto,
+    gateway_script=_mock_stop_veto,
 )
 
 
@@ -278,9 +278,9 @@ def _run_prompt_gate(cx: lib.Ctx) -> None:
     # 回合正常跑完)。等 plugin_loaded 事件(挂载完成的确定性信号)再发
     # 测试 prompt。
     try:
-        s_deny.wait(lambda e: lib.etype(e) == "plugin_loaded"
-                    and "promptgate" in str(lib._msg(e).get("plugin") or ""), 30,
-                    what="plugin_loaded(promptgate)")
+        s_deny.wait_or_seen(lambda e: lib.etype(e) == "plugin_loaded"
+                            and "promptgate" in str(lib._msg(e).get("plugin") or ""), 15,
+                            what="plugin_loaded(promptgate)")
     except lib.WaitTimeout:
         pass
     sub_id = s_deny.user_input("帮我写个爬虫。")
@@ -313,7 +313,7 @@ def _run_prompt_gate(cx: lib.Ctx) -> None:
                       f"请求数={len(env_deny.gateway.requests)}")
     else:
         cx.checks.skip("deny 路径零模型调用(gateway.requests 为空)",
-                       "mock 模式无请求计数观测口(网关模式覆盖)")
+                       "真实模型端点无本地请求计数观测口(网关模式覆盖)")
 
     # 会话 B:inject —— 注入文本进本轮 user 输入。
     env_inject = cx.env(plugins=["promptinject@inline"])
@@ -327,9 +327,9 @@ def _run_prompt_gate(cx: lib.Ctx) -> None:
     s_inject = cx.session(env_inject)
     # 同 deny 会话:等挂载完成再发测试 prompt(否则注入赶不上首轮)。
     try:
-        s_inject.wait(lambda e: lib.etype(e) == "plugin_loaded"
-                      and "promptinject" in str(lib._msg(e).get("plugin") or ""), 30,
-                      what="plugin_loaded(promptinject)")
+        s_inject.wait_or_seen(lambda e: lib.etype(e) == "plugin_loaded"
+                              and "promptinject" in str(lib._msg(e).get("plugin") or ""), 15,
+                              what="plugin_loaded(promptinject)")
     except lib.WaitTimeout:
         pass
     turn = s_inject.turn("回显你看到的用户输入。", timeout=cx.timeout())
@@ -361,7 +361,7 @@ PROMPT_GATE = lib.Scenario(
     _run_prompt_gate,
     effort="low",
     defaults={},
-    mock_script=_mock_prompt_gate,
+    gateway_script=_mock_prompt_gate,
 )
 
 
@@ -437,5 +437,131 @@ FAILCLOSED = lib.Scenario(
     _run_failclosed,
     effort="low",
     defaults={},
-    mock_script=_mock_failclosed,
+    gateway_script=_mock_failclosed,
+)
+
+
+# ── hooks_ask_posttool_and_search_budget:PreToolUse ask + PostToolUse/Failure + 搜索预算 ──
+
+
+def _run_ask_posttool_and_search_budget(cx: lib.Ctx) -> None:
+    def setup(ws: str) -> None:
+        with open(os.path.join(ws, "sample.txt"), "w", encoding="utf-8") as f:
+            f.write("needle_line_1\n")
+
+    extra_toml = (
+        "[hooks]\n"
+        'enabled = ["search_budget"]\n'
+        "[hooks.search_budget]\n"
+        "max_calls = 2\n"
+    )
+    env = cx.env(
+        plugins=["askpost@inline"],
+        extra_toml=extra_toml,
+        env_extra={"ZHUYE_APPROVALS": "1"},
+        setup=setup,
+    )
+    ask_json = json.dumps({"decision": "ask", "reason": "请确认本次 echo 调用"})
+    post_ok_file = os.path.join(env.work, "post-ok-stdin.json")
+    post_fail_file = os.path.join(env.work, "post-fail-stdin.json")
+    # 直接用 read 读不存在文件触发最常见的 ToolError::Io 变体,核验 PostToolUseFailure
+    # 序列化与 matcher="read" 精确过滤(read 占 1 次搜索预算,首次 grep 占第 2 次,第二次 grep 触发超限)。
+    _install_plugin(cx, env, "askpost", {"hooks": {
+        "PreToolUse": [{
+            "matcher": "echo",
+            "hooks": [{"type": "command", "timeout": 10, "command": f"printf '%s' {shlex.quote(ask_json)}"}],
+        }],
+        "PostToolUse": [{
+            "matcher": "echo",
+            "hooks": [{"type": "command", "timeout": 10, "command": f"cat > {shlex.quote(post_ok_file)}"}],
+        }],
+        "PostToolUseFailure": [{
+            "matcher": "read",
+            "hooks": [{"type": "command", "timeout": 10, "command": f"cat > {shlex.quote(post_fail_file)}"}],
+        }],
+    }})
+
+    s = cx.session(env)
+    s.wait_or_seen(
+        lambda e: lib.etype(e) == "plugin_loaded" and "askpost" in str(lib._msg(e).get("plugin") or ""),
+        15,
+        what="plugin_loaded(askpost)",
+    )
+
+    approvals: list[dict] = []
+    turn = s.turn(
+        "请依次执行:1) 调用 echo(text='hook-probe'); "
+        "2) 调用 read(path='missing_postfail.txt'); "
+        "3) 连续调用两次 grep(pattern='needle') 搜索工作区。",
+        timeout=cx.timeout(),
+        respond=[lib.on_approval("approve", log=approvals)],
+    )
+    echo_calls = lib.tool_calls_by_name(turn, "echo")
+    read_calls = lib.tool_calls_by_name(turn, "read")
+    grep_calls = lib.tool_calls_by_name(turn, "grep")
+
+    if not echo_calls and not grep_calls and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "PreToolUse decision=ask 升级为 hook 类型审批并经 Op::HookApproval 放行",
+                "PostToolUse 与 PostToolUseFailure(ToolError::Io) 携带完整负载触发",
+                "内置 search_budget(max_calls=2) 放行首次 grep 并拦截超额搜索",
+            ],
+            "真模型未按序触发 echo/read/grep",
+        )
+        return
+
+    hook_approvals = [a for a in approvals if (a.get("kind") or {}).get("type") == "hook"]
+    cx.checks.add(
+        "PreToolUse decision=ask 升级为 hook 类型审批并经 Op::HookApproval 放行",
+        bool(hook_approvals) and bool(echo_calls) and not echo_calls[0]["is_error"],
+        f"hook_approvals={hook_approvals[:1]}, echo={echo_calls[:1]}",
+    )
+
+    post_ok = _read_json_file(post_ok_file) or {}
+    post_fail = _read_json_file(post_fail_file) or {}
+    if (echo_calls and read_calls) or cx.gateway:
+        cx.checks.add(
+            "PostToolUse 与 PostToolUseFailure(ToolError::Io) 携带完整负载触发",
+            post_ok.get("kind") == "post_tool_use"
+            and post_ok.get("tool") == "echo"
+            and "hook-probe" in json.dumps(post_ok.get("result") or {}, ensure_ascii=False)
+            and post_fail.get("kind") == "post_tool_use_failure"
+            and post_fail.get("tool") == "read"
+            and (post_fail.get("error") or {}).get("type") == "io",
+            f"post_ok={str(post_ok)[:140]}, post_fail={str(post_fail)[:140]}",
+        )
+    else:
+        cx.checks.skip("PostToolUse 与 PostToolUseFailure(ToolError::Io) 携带完整负载触发", "真模型未同时调用 echo 与失败 read")
+
+    if len(grep_calls) >= 2 or cx.gateway:
+        cx.checks.add(
+            "内置 search_budget(max_calls=2) 放行首次 grep 并拦截超额搜索",
+            len(grep_calls) >= 2
+            and not grep_calls[0]["is_error"]
+            and grep_calls[1]["is_error"]
+            and "budget" in grep_calls[1]["text"].lower(),
+            f"grep0={grep_calls[0]['is_error'] if grep_calls else None}, grep1={grep_calls[1]['text'][:120] if len(grep_calls) > 1 else None}",
+        )
+    else:
+        cx.checks.skip("内置 search_budget(max_calls=2) 放行首次 grep 并拦截超额搜索", "真模型未连续调用两次 grep")
+
+
+def _gw_ask_posttool_search_budget(_params: dict) -> list[dict]:
+    return [
+        _tool("echo", {"text": "hook-probe"}),
+        _tool("read", {"path": "missing_postfail.txt"}),
+        _tool("grep", {"pattern": "needle"}),
+        _tool("grep", {"pattern": "needle"}),
+        _text("已完成钩子与预算探针。"),
+    ]
+
+
+ASK_POSTTOOL_SEARCH_BUDGET = lib.Scenario(
+    "hooks_ask_posttool_and_search_budget",
+    "钩子扩展:PreToolUse(ask->HookApproval) + PostToolUse/Failure + search_budget 限额拦截",
+    _run_ask_posttool_and_search_budget,
+    effort="low",
+    gateway_script=_gw_ask_posttool_search_budget,
 )

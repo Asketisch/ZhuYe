@@ -222,8 +222,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest
-      - name: build zhuye binary (release)
-        run: cargo build --release -p zhuye-cli
+      - name: build zhuye and plugin binaries (release)
+        run: |
+          cargo build --release -p zhuye-cli -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins
+          cargo build -p zhuye-mcp -p zhuye-lsp -p zhuye-eval
       - run: ./tests/run_all.sh e2e-gateway
 
   nightly-quality:

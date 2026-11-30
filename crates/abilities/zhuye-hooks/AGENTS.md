@@ -23,7 +23,7 @@
 - **方向固定**:事件序列化为 JSON 写进子进程 **stdin**,进程以 shell 执行,决策经 **stdout** JSON 回传。
 - **fail-closed**:命令超时或非零退出 → 判为 `Deny`(原因取 stderr / stdout 摘要)。外部守卫不可用时宁可拒绝执行,**不得改成放行**。
 - **env 卫生**:默认剔除名称命中 `SECRET_ENV_PATTERNS` 的环境变量再传给子进程;hook 可在 `hooks.json` 的 `env` 字段显式列名放行(白名单优先于剔除)。
-- **matcher**:仅对携带工具名的事件(`PreToolUse` / `PostToolUse`)生效,支持通配与精确名(大小写不敏感);不匹配则直接 Allow,不启动子进程。**不携带工具名的事件(`UserPromptSubmit` / `Stop` / `Session*` / `*Compact`)不受 matcher 约束** —— 配了 matcher(哪怕 `"*"`)也必须执行(修复:此前 `tool=None` 直接跳过,导致类事件 hook 静默失效;回归用例 `shell.rs::matcher_does_not_skip_non_tool_events`)。
+- **matcher**:仅对携带工具名的事件(`PreToolUse` / `PostToolUse` / `PostToolUseFailure`)生效,支持通配与精确名(大小写不敏感);不匹配则直接 Allow,不启动子进程。**不携带工具名的事件(`UserPromptSubmit` / `Stop` / `Session*` / `*Compact`)不受 matcher 约束** —— 配了 matcher(哪怕 `"*"`)也必须执行(修复:此前 `tool=None` 直接跳过,导致类事件 hook 静默失效;回归用例 `shell.rs::matcher_does_not_skip_non_tool_events`;`WasmHook` 遵守完全同一语义)。
 
 ### 3. 内置 hook 与启用语义
 

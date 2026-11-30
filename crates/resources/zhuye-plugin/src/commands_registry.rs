@@ -6,7 +6,7 @@
 //! 替换参数)。注册表由 `loader::register` / `unregister` 维护,展开由
 //! exec / serve / 门面调用方在 submit 前触发。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use parking_lot::RwLock;
@@ -56,18 +56,42 @@ impl CommandRegistry {
             .cloned()
     }
 
-    /// 用户级 slash 命令目录发现(B4):`<dir>/**.md` 递归扫描(与
-    /// plugin commands 同款),命令名为**文件 stem** —— 输入 `/review`
-    /// 直达;plugin 命令名恒带 `<plugin>:` 前缀,与裸名天然不冲突。
+    /// 用户级 slash 命令单目录发现(B4):等价于 `register_user_dirs(&[dir])`。
     /// 键 [`USER_COMMANDS_KEY`] 整体替换(重复调用幂等);返回挂载数。
     /// 目录不存在 → 0(用户没有自定义命令是常态,不算错)。
     pub fn register_user_dir(&self, dir: &Path) -> usize {
-        let mut cmds = Vec::new();
-        scan_user_dir(dir, &mut cmds);
-        let n = cmds.len();
+        self.register_user_dirs(&[dir])
+    }
+
+    /// 按优先级顺序扫描并合并多个用户级 slash 命令目录(如 `[<ws>/.zhuye/commands, ~/.zhuye/commands]`)。
+    ///
+    /// 修复原因/依据:此前 `PluginRuntime::register_user_commands` 对每个目录逐次调用
+    /// `register_user_dir`,而后者对固定键 `USER_COMMANDS_KEY` 直接 `.insert(...)` 整体覆盖,
+    /// 导致后扫描的 `~/.zhuye/commands`(即便目录不存在或为空)把工作区 `.zhuye/commands`
+    /// 已扫出的命令全部抹掉。现改为一次遍历全部目录、按传入顺序保留首个同名命令(工作区优先于
+    /// 用户目录,对齐 `default_skill_dirs`),再单次原子替换 `USER_COMMANDS_KEY`,兼顾多目录共存与重载幂等。
+    pub fn register_user_dirs<P: AsRef<Path>>(&self, dirs: &[P]) -> usize {
+        let mut merged = Vec::new();
+        let mut seen_names = HashSet::new();
+        for dir in dirs {
+            let mut dir_cmds = Vec::new();
+            scan_user_dir(dir.as_ref(), &mut dir_cmds);
+            // 单目录内按 (命令名, 路径) 排序,消除文件系统 read_dir 顺序不确定性。
+            dir_cmds.sort_by(|a, b| {
+                a.name
+                    .cmp(&b.name)
+                    .then_with(|| a.file_path.cmp(&b.file_path))
+            });
+            for cmd in dir_cmds {
+                if seen_names.insert(cmd.name.clone()) {
+                    merged.push(cmd);
+                }
+            }
+        }
+        let n = merged.len();
         self.entries
             .write()
-            .insert(USER_COMMANDS_KEY.to_string(), cmds);
+            .insert(USER_COMMANDS_KEY.to_string(), merged);
         n
     }
 
@@ -382,5 +406,38 @@ mod tests {
         // 目录不存在 → 0(常态,不算错)。
         let r2 = CommandRegistry::default();
         assert_eq!(r2.register_user_dir(&dir.path().join("missing")), 0);
+    }
+
+    /// 回归:多目录合并(`[<ws>/.zhuye/commands, ~/.zhuye/commands]`)——
+    /// 后置空/缺失目录不得抹掉前置工作区命令,且同名命令以前置工作区目录为准。
+    #[test]
+    fn register_user_dirs_merges_multiple_dirs_and_respects_priority() {
+        let ws_dir = tempfile::tempdir().expect("ws tempdir");
+        let home_dir = tempfile::tempdir().expect("home tempdir");
+        std::fs::write(ws_dir.path().join("ws_only.md"), "WS_ONLY_BODY\n").unwrap();
+        std::fs::write(ws_dir.path().join("shared.md"), "WS_SHARED_WINS\n").unwrap();
+
+        let r = CommandRegistry::default();
+        // 场景 A:后置用户目录尚不存在时,工作区命令不得被空覆盖抹掉。
+        let missing_home = home_dir.path().join("not_created_yet");
+        let n1 = r.register_user_dirs(&[ws_dir.path().to_path_buf(), missing_home]);
+        assert_eq!(n1, 2);
+        assert!(r.lookup("ws_only").is_some());
+        assert!(r.lookup("shared").is_some());
+
+        // 场景 B:两目录均有命令且含同名 `shared` —— 工作区优先,非重名共存。
+        std::fs::write(home_dir.path().join("home_only.md"), "HOME_ONLY_BODY\n").unwrap();
+        std::fs::write(home_dir.path().join("shared.md"), "HOME_SHARED_LOSES\n").unwrap();
+        let n2 = r.register_user_dirs(&[ws_dir.path(), home_dir.path()]);
+        assert_eq!(n2, 3, "ws_only + shared + home_only 去重后共 3 条");
+        assert!(r.lookup("ws_only").is_some());
+        assert!(r.lookup("home_only").is_some());
+        let expanded = expand_user_input("/shared", &r)
+            .expect("命中 /shared")
+            .expect("读取成功");
+        assert_eq!(expanded.body, "WS_SHARED_WINS\n");
+
+        // 幂等:重复注册数量不变。
+        assert_eq!(r.register_user_dirs(&[ws_dir.path(), home_dir.path()]), 3);
     }
 }

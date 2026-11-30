@@ -86,7 +86,7 @@ INTERRUPT = lib.Scenario(
     _run_interrupt,
     effort="low",
     defaults={"sleep_secs": 30},
-    mock_script=_mock_interrupt,
+    gateway_script=_mock_interrupt,
 )
 
 
@@ -160,7 +160,7 @@ STEER = lib.Scenario(
     _run_steer,
     effort="low",
     defaults={"priority": "now", "steer_text": "改用方案 B:不要写文件,只汇报。"},
-    mock_script=_mock_steer,
+    gateway_script=_mock_steer,
 )
 
 
@@ -242,7 +242,7 @@ ASK_USER = lib.Scenario(
     _run_ask_user,
     effort="low",
     defaults={"answer_text": "用方案 A"},
-    mock_script=_mock_ask_user,
+    gateway_script=_mock_ask_user,
 )
 
 
@@ -293,7 +293,7 @@ APPROVAL = lib.Scenario(
     _run_approval,
     effort="low",
     defaults={},
-    mock_script=_mock_approval,
+    gateway_script=_mock_approval,
 )
 
 
@@ -340,5 +340,140 @@ APPROVAL_DENY = lib.Scenario(
     _run_approval_deny,
     effort="low",
     defaults={},
-    mock_script=_mock_approval_deny,
+    gateway_script=_mock_approval_deny,
+)
+
+
+# ── full_auto_bubble:--full-auto 免阻塞冒泡批准 ─────────────────────────────
+
+
+def _run_full_auto_bubble(cx: lib.Ctx) -> None:
+    env = cx.env(serve_args=["--full-auto"], env_extra={"ZHUYE_APPROVALS": "1"})
+    s = cx.session(env)
+
+    turn = s.turn("请用 bash 工具执行 `echo bubble-ok > bubble.txt`。", timeout=cx.timeout())
+    if "bash" not in turn.tool_names and not cx.gateway:
+        lib.skip_all(
+            cx,
+            [
+                "--full-auto 启动通告 permission_mode_changed(to=bubble)",
+                "需审批工具触发非阻塞 permission_bubble 且不阻塞等待审批",
+                "命令自动执行落盘且回合正常收尾",
+            ],
+            "真模型未按提示调用 bash",
+        )
+        return
+
+    all_modes = [lib._msg(e) for e in s.events if lib.etype(e) == "permission_mode_changed"]
+    cx.checks.add(
+        "--full-auto 启动通告 permission_mode_changed(to=bubble)",
+        any(m.get("to") == "bubble" for m in all_modes),
+        f"modes={all_modes}",
+    )
+    bubbles = turn._msgs("permission_bubble")
+    blocking_reqs = turn._msgs("approval_request")
+    cx.checks.add(
+        "需审批工具触发非阻塞 permission_bubble 且不阻塞等待审批",
+        bool(bubbles) and not blocking_reqs,
+        f"bubbles={bubbles}, approval_requests={len(blocking_reqs)}",
+    )
+    cx.checks.add(
+        "命令自动执行落盘且回合正常收尾",
+        cx.exists(env.ws, "bubble.txt") and turn.completed,
+        f"bubble.txt={cx.read_file(env.ws, 'bubble.txt')!r}",
+    )
+
+
+def _gw_full_auto_bubble(params: dict) -> list[dict]:
+    return [
+        _tool("bash", {"command": "echo bubble-ok > bubble.txt"}),
+        _text("已在全托管模式下完成写入。"),
+    ]
+
+
+FULL_AUTO_BUBBLE = lib.Scenario(
+    "full_auto_bubble",
+    "--full-auto 完全托管模式:启动 Bubble 通告 + permission_bubble 免阻塞自动批准",
+    _run_full_auto_bubble,
+    effort="low",
+    defaults={},
+    gateway_script=_gw_full_auto_bubble,
+)
+
+
+# ── steer_attachment_and_shutdown:attachment 包裹 + interaction_resolved + shutdown ──
+
+
+def _run_steer_attachment_shutdown(cx: lib.Ctx) -> None:
+    env = cx.env(env_extra={"ZHUYE_APPROVALS": "1"})
+    s = cx.session(env)
+
+    # 1) 提问应答同时触发 interaction_resolved 了结通知。
+    ans = lib.on_question(lambda _m: [{"selected": [0]}])
+    t1 = s.turn("请调用 ask_user_question 询问部署环境。", timeout=cx.timeout(), respond=[ans])
+    resolved = [lib._msg(e) for e in s.events if lib.etype(e) == "interaction_resolved"]
+    if "ask_user_question" in t1.tool_names or cx.gateway:
+        cx.checks.add(
+            "交互完成后发出 interaction_resolved 了结通知",
+            bool(resolved),
+            f"resolved={resolved[:1]}",
+        )
+    else:
+        cx.checks.skip("交互完成后发出 interaction_resolved 了结通知", "真模型未调用提问工具")
+
+    # 2) 在飞回合中途(bash 执行窗口内)投递 attachment 转向,由 pre_loop 以 <system-reminder> 包裹注入。
+    note_text = "补充资料:接口超时上限为 30s"
+    s.user_input("请先执行 `sleep 0.6`,再确认补充资料。")
+    s.wait(lambda e: lib.etype(e) == "turn_started", cx.timeout(), what="turn_started")
+    s.wait(lambda e: lib.etype(e) == "tool_call_begin", cx.timeout(), what="tool_call_begin")
+    s.op({"type": "steer", "priority": "attachment", "items": [{"type": "text", "text": note_text}]})
+    t2 = s.wait_turn_end(timeout=cx.timeout())
+    seen = " ".join(lib.echo_user_texts(t2.text))
+    rollout = env.rollout_text(s.session_id or "")
+    if seen:
+        wrapped = f"<system-reminder>{note_text}" in seen or f"<system-reminder>\n{note_text}" in seen
+        cx.checks.add(
+            "attachment 转向消息带 <system-reminder> 包裹进入请求",
+            wrapped,
+            f"wrapped={wrapped}, seen_tail={seen[-220:]}",
+        )
+    else:
+        cx.checks.add(
+            "attachment 转向消息写入会话记录",
+            note_text in rollout,
+            f"in_rollout={note_text in rollout}",
+        )
+
+    # 3) Op::Shutdown 优雅退出并返回 shutdown_complete。
+    bye = s.shutdown(timeout=20.0)
+    cx.checks.add("Op::Shutdown 返回 shutdown_complete 优雅退出", bye is not None, f"evt={bye}")
+
+
+def _gw_steer_attachment_shutdown(params: dict) -> list[dict]:
+    return [
+        _tool("ask_user_question", {
+            "questions": [{
+                "header": "环境",
+                "question": "部署到哪里?",
+                "options": [
+                    {"label": "预发", "description": "staging"},
+                    {"label": "生产", "description": "prod"},
+                ],
+                "multi_select": False,
+            }]
+        }),
+        _text("已记录选择。"),
+        _tool("bash", {"command": "sleep 0.6"}),
+        {"type": "request_echo"},
+        _text("已确认补充资料。"),
+    ]
+
+
+STEER_ATTACHMENT_SHUTDOWN = lib.Scenario(
+    "steer_attachment_and_shutdown",
+    "交互收口:interaction_resolved 了结通知 + attachment 转向包裹 + Op::Shutdown 优雅退出",
+    _run_steer_attachment_shutdown,
+    effort="low",
+    defaults={},
+    gateway_script=_gw_steer_attachment_shutdown,
 )

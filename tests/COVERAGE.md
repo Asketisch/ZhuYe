@@ -15,8 +15,8 @@
 | SDK 单测 | `sdks/*/tests/` | SDK 纯逻辑(mock serve),随包发布 | ✅ | Python 28 / TS 40 条 |
 | 原生 Python 绑定 | `tests/native-python/` | 安装实际构建的 PyO3 wheel,验证 Python 接口 | ✅ | 2 条 |
 | crate 单测 | `crates/**/tests/` | 内部单元与集成 | — | 既有 |
-| **实模型演练层**(可选) | `tests/live/` | **真实模型**下的引擎行为(协议形状) | ❌ | 14 条 pytest + 43 场景(cli_e2e 套件,真模型本地跑;网关模式进 CI) |
-| **网关门禁**(真实调用路径) | `tests/e2e_gateway/` | 真实 LLM 调用路径走本地假 provider(真实 wire、零 token):cli_e2e / 实模型层 / 评测流水线 | ❌ | 43 场景 203 项 + 14 条 + 36 结果 |
+| **实模型演练层**(可选) | `tests/live/` | **真实模型**下的引擎行为(协议形状 + 全量端到端场景) | ❌ | 16 条 pytest + 87 场景(cli_e2e 双轨套件:真模型本地跑,网关模式进 CI) |
+| **网关门禁**(真实调用路径) | `tests/e2e_gateway/` | 真实 LLM 调用路径走本地假 provider(真实 HTTP/SSE wire、零 token):cli_e2e / 实模型层 / 评测流水线 | ❌ | 87 场景 377 项 + 16 条 + 36 结果 |
 
 **新增能力断言只落能力覆盖层一处** —— 不要在 SDK 测试里重复写协议/能力断言。
 理由:SDK 自身的 bug 会把 Rust 的 bug 遮住(见 §6 已修复项 D1)。
@@ -84,7 +84,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | plan 只读边界×进入路径 | `test_plan_readonly.py` 5 条:五种进入路径(--plan-mode / 工具 EnterPlanMode / op enter / set / cycle×2)× 动作阶梯(写/edit/delete/危险bash/子代理被拒,read/安全bash/PlanWrite 放行),拒绝文案 `Denied by hook`,退出批准后写恢复 | — | — | ✅(plan_mode_gate 25 条含路径穿越/别名绕过) | — |
 | plan 持久化与恢复 | `persistence/test_plan_persistence.py` 6 条:跨周期 plan_ready/plan_rejected 记录落盘带 at 且快照一一对应(F1)、多次打回快照累积与内容一致(F2)、跨进程 --resume 续周期+历史可见(F3)、resume 模式仅来自旗标(写成功/被拒双态,F4)、修订循环中强杀→resume 历史成对(F5) | — | — | ✅(recorder serde + resume 单测) | — |
 | plan 跨功能组合 | `runtime/test_plan_cross_feature.py` 6 条:plan+goal 正交(达成/未达成续作注入,G1)、执行期远程工具配对(G2)、plan 期拒子代理/执行期放行带进度事件(G3)、执行期逐工具审批(G4)、exec --plan-mode headless 自动应答(产出即打断、退出码非 122,G5) | — | — | ✅(goal controller 单测) | — |
-| 真实 LLM 调用路径的网关门禁 | `tests/e2e_gateway/run.sh` 三段全绿:cli_e2e 43 场景 203 项(真实 HTTP/SSE wire,含原本 needs_model 的 cache_hit/cache_write 与钩子/技能/插件/记忆/个性化能力场景)、实模型演练层 14 条协议形状断言(网关后端下工具类断言为硬断言,零 skip)、评测流水线 18 用例 × 2 侧(真实 wire + 压缩摘要路径真实执行) | — | — | ✅(`openai_wiremock` 同形解析) | live 真模型层 / 实测基线 |
+| 真实 LLM 调用路径的网关门禁 | `tests/e2e_gateway/run.sh` 三段全绿:cli_e2e 19 组 87 场景(真实 HTTP/SSE wire,移除进程内 mock,覆盖全部内置工具 / 五大编排原语+Side-Channel / MCP+LSP+OAuth / 全部一等插件真二进制 / 多方言路由与流恢复 / 安全脱敏治理 / `zhuye exec` 与全部 21 个顶层 CLI 子命令)、实模型演练层 16 条协议形状断言(含 `context_breakdown` 与 `tool_call_delta` 分片归属,网关后端下零 skip)、评测流水线 18 用例 × 2 侧(真实 wire + 压缩摘要路径真实执行) | `sc_cli.py`(21 个顶层子命令与恢复三选一) | — | ✅(`openai_wiremock` 同形解析) | live 真模型层(`ZHUYE_LIVE=1`) / 实测基线 |
 | plan 状态机 wire 等价复跑 | `protocol/test_plan_lifecycle_wire.py` 7 条:三次打回+修订请求含改写文本与反馈(W1)、两周期重入(W2)、挂起打断(W3)各 × openai/anthropic 双真实 SSE 方言(修订请求体经 `gateway.requests` 断言);W4 修订中途 HTTP 429 切凭证后 plan 照常产出,凭证序列与 failover 后上下文逐条断言 | — | — | ✅(wiremock 同形解析) | — |
 | 长会话摘要压缩及恢复 | 本地网关记录摘要请求、落盘摘要、重启后增量摘要和模型请求 | — | — | ✅(压缩策略及回放单测) | — |
 | 读取、审批、修改和验证 | 场景测试(批准后真实修改与命令验证;拒绝时文件不变且理由回流) | — | — | 工具权限及审批单测 | — |
@@ -659,6 +659,15 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 
 ### 已修复或经复核排除
 
+- **用户级自定义斜杠命令目录合并与 `serve` 提交 ID 保持**:
+  `CommandRegistry::register_user_dirs` 按 `[workspace/.zhuye/commands, $ZHUYE_HOME/commands]`
+  顺序扫描合并且同名以工作区优先,后置空目录不再抹掉工作区命令;`serve` 展开插件/用户斜杠命令及
+  `/prompt` 时原位保留客户端 `Submission.id` 与 `thread_settings`(单元 + `test_bugfixes.py` + `sc_plugins.py` 回归)。
+- **`PostToolUseFailure` 纯字符串错误变体序列化与 `matcher` 过滤**:
+  `ToolError` 通过线格式代理支持 `Io(String)` / `Execution(String)` 的内部标签 JSON
+  往返(`{"type":"io"|"execution","message":"..."}`),且 `ShellHook` 与 `WasmHook`
+  的 `matcher` 同步覆盖 `PostToolUseFailure` 工具名过滤(单元 + `test_bugfixes.py` + `sc_hooks.py` 回归)。
+
 - **场景计数文档漂移**(2026-11-29 复核):`tests/AGENTS.md` 等处
   「28 场景/七组」已同步为现值(43 场景/十三组,含 persona / memory /
   hooks / skills / plugins 五组),与注册表 `cli_e2e_scenarios/__init__.py`
@@ -803,7 +812,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/persistence/test_persistence.py` | 19 条(P 组) |
 | `functional/orchestration/test_orchestration.py` | 10 条(O 组) |
 | `functional/cli/test_cli.py` | 13 条(C 组) |
-| `functional/runtime/test_bugfixes.py` | 20 条(缺陷修复回归) |
+| `functional/runtime/test_bugfixes.py` | 22 条(缺陷修复回归,含斜杠命令双目录优先级+submission_id 保持与 PostToolUseFailure Io 序列化) |
 | `functional/cli/test_agents_md.py` | 4 条(v1.11 基建#9:AGENTS.md 默认读取) |
 | `functional/runtime/test_full_auto.py` | 5 条(v1.11 基建#11:显式完全托管模式) |
 | `functional/orchestration/test_goal_queue.py` | 2 条(v1.11 基建#6:队列多 goal) |
@@ -843,12 +852,12 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
 | **能力覆盖层合计** | **520 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
-| `live/test_live_basic.py` | 4 条(L1–L4) |
-| `live/test_live_tools.py` | 3 条(T1–T3) |
+| `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
+| `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |
 | `live/test_live_provider_matrix.py` | 4 条(M1–M4) |
-| `live/cli_e2e_scenarios/` | 43 场景(203 项检查;mock 自检 / 网关双模式实测) |
-| **实模型演练层合计** | **14 条**(默认 SKIP,需 `ZHUYE_LIVE=1`;cli_e2e 43 场景另计) |
+| `live/cli_e2e_scenarios/` | 19 组 87 场景(377 项检查;双轨架构:`ZHUYE_LIVE=1` 真模型 / `ZHUYE_E2E_GATEWAY=1` 本地模型数据网关) |
+| **实模型演练层合计** | **16 条**(默认 SKIP,需 `ZHUYE_LIVE=1`;cli_e2e 87 场景另计) |
 | `sdk-python/test_sdk_real_bin.py` | 19 条(K 组) |
 | `sdk-ts/real-bin.test.mjs` | 19 条(K 组;K10 编号与 Python 侧历史含义不同) |
 | `native-python/test_native.py` | 2 条(真实 wheel、同步调用及线程行为) |

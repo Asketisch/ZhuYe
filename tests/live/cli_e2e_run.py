@@ -4,8 +4,9 @@
 一个场景一个进程:崩溃 / 超时 / serve 异常都被隔离在本进程内,结果经
 `--result` JSON 交付,套件入口把每个检查项折成一条 tcase。
 
-三种模式:`--mock`(进程内 mock provider)/ `--gateway`(本地假 provider,
-真实 HTTP/SSE wire;见 cli_e2e_lib 模块文档)/ 都不带(真模型)。
+双轨模式:
+- `--gateway`:本地 HTTP/SSE 假网关回放预置模型响应数据(真实 Provider 链路,零 token);
+- 不带 `--gateway`:连接 cli_e2e.toml 中的真实大模型服务运行。
 
 退出码:0 = PASS;2 = SKIP(环境性跳过或当前模式下场景不适用);
 1 = FAIL。结果 JSON 形状:
@@ -25,6 +26,8 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# 共享网关设施位于 tests/functional/gateway.py。
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "functional"))
 
 import cli_e2e_lib as lib  # noqa: E402
 from cli_e2e_scenarios import SCENARIOS  # noqa: E402
@@ -37,12 +40,12 @@ def main() -> int:
     ap.add_argument("--work", required=True, help="本场景的临时工作根(隔离 HOME / 工作区落此)")
     ap.add_argument("--toml", required=True, help="测试配置 cli_e2e.toml")
     ap.add_argument("--result", required=True, help="结果 JSON 输出路径")
-    ap.add_argument("--mock", action="store_true", help="mock 自检模式(脚本化模型回复,不发网络请求)")
-    ap.add_argument("--gateway", action="store_true",
-                    help="网关模式(本地假 provider 按真实 HTTP/SSE wire 回放脚本,零 token)")
+    ap.add_argument(
+        "--gateway",
+        action="store_true",
+        help="网关模式(本地假 provider 按真实 HTTP/SSE wire 回放模型响应数据,零 token)",
+    )
     args = ap.parse_args()
-    if args.mock and args.gateway:
-        ap.error("--mock 与 --gateway 互斥")
 
     if args.scenario not in SCENARIOS:
         print(f"未知场景:{args.scenario}(可用:{', '.join(sorted(SCENARIOS))})", file=sys.stderr)
@@ -61,43 +64,18 @@ def main() -> int:
         "session_id": None,
         "work": args.work,
     }
-    if args.gateway:
-        # 网关模式:脚本词汇表与 mock 一致,场景脚本直接喂本地假 provider;
-        # 无脚本的场景(真模型自由发挥型)与 mock 专属构造型都不适用。
-        if not scenario.script_for("gateway", params):
-            result["status"] = "SKIP"
-            result["checks"] = [
-                {"name": "网关模式适用性", "status": "skip",
-                 "detail": "场景未提供脚本(真模型自由发挥型),网关模式不适用"}
-            ]
-            return finish(result, args.result)
-    if args.mock and scenario.needs_model:
+    if not args.gateway and scenario.gateway_only:
         result["status"] = "SKIP"
         result["checks"] = [
-            {"name": "mock 自检适用性", "status": "skip", "detail": "场景本质依赖真实模型,mock 模式不适用"}
-        ]
-        return finish(result, args.result)
-    # mock_only = 依赖确定性脚本构造;网关模式有同一份脚本,同样可跑。
-    if not args.mock and not args.gateway and scenario.mock_only:
-        result["status"] = "SKIP"
-        result["checks"] = [
-            {"name": "真实模式适用性", "status": "skip",
-             "detail": "场景依赖 mock 专属的确定性构造(小窗口/脚本时序),仅自检模式运行"}
-        ]
-        return finish(result, args.result)
-    if args.mock and not scenario.mock_script:
-        result["status"] = "SKIP"
-        result["checks"] = [
-            {"name": "mock 自检脚本", "status": "skip", "detail": "场景未提供 mock 脚本,自检跳过"}
+            {
+                "name": "真实模型适用性",
+                "status": "skip",
+                "detail": "场景依赖本地网关确定性构造(小窗口阈值/HTTP 429/流内断连/特定方言),仅在网关模式运行",
+            }
         ]
         return finish(result, args.result)
 
-    # 网关模式复用能力覆盖层的共享假 provider。
-    if args.gateway:
-        import sys as _sys
-        _sys.path.insert(0, os.path.join(os.path.dirname(HERE), "functional"))
-    cx = lib.Ctx(scenario, cfg, params, args.work, args.bin,
-                 mock=args.mock or args.gateway, gateway=args.gateway)
+    cx = lib.Ctx(scenario, cfg, params, args.work, args.bin, gateway=args.gateway)
     try:
         scenario.run(cx)
     except lib.WaitTimeout as e:
@@ -107,10 +85,8 @@ def main() -> int:
     except Exception:
         cx.checks.add("场景执行无未捕获异常", False, traceback.format_exc(limit=8))
     finally:
-        cx.close_all()
-        for s in cx.sessions:
-            pass
         result["session_id"] = next((s.session_id for s in cx.sessions if s.session_id), None)
+        cx.close_all()
     result["checks"] = cx.checks.items
     result["metrics"] = cx.metrics
     result["status"] = cx.checks.status

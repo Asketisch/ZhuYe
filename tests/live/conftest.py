@@ -114,6 +114,12 @@ def gateway_script_for(prompt: str) -> list[dict]:
     if "echo live-probe" in prompt:
         # T3:工具输出流式回传(bash 执行 echo)。
         return [_tool_call("bash", {"command": "echo live-probe"}), _text("已执行 echo。")]
+    if "streamed-args-probe" in prompt:
+        # T4:工具参数分片流式下发(tool_call_delta -> tool_call_args_delta)。
+        return [
+            {"type": "tool_call_delta", "name": "echo", "chunks": ['{"text":', '"streamed-args-probe"}']},
+            _text("参数分片工具已完成。"),
+        ]
     if "read" in prompt and "probe.txt" in prompt:
         # T1:读真实存在的文件。
         return [_tool_call("read", {"path": "probe.txt"}), _text("已读取 probe.txt。")]

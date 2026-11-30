@@ -140,7 +140,7 @@ ACTIVATE = lib.Scenario(
     _run_activate,
     effort="low",
     defaults={},
-    mock_script=_mock_activate,
+    gateway_script=_mock_activate,
 )
 
 
@@ -210,5 +210,5 @@ RESOURCE = lib.Scenario(
     _run_resource,
     effort="low",
     defaults={},
-    mock_script=_mock_resource,
+    gateway_script=_mock_resource,
 )

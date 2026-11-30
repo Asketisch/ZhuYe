@@ -230,81 +230,77 @@ scripts/free_model_practice.sh --models cohere/north-mini-code:free --out report
 | **prompt 可能被上游记录** | Kilo 模型卡明示 | **只用合成数据**,不要喂真实仓库内容 / 凭据 |
 | **`context_window` 可能不披露** | OpenCode 原生车道只给 id | 用 `[context_windows]` 段显式声明 |
 
-## `cli_e2e` —— CLI headless 链路的场景套件(本地专用)
+## `cli_e2e` —— 全量端到端场景套件(双轨架构:真模型 + 本地模型数据网关)
 
-与上面的 pytest 用例**同层不同车道**:pytest 用例打的是「模型 + 协议
-形状」,而 `cli_e2e` 打的是**完整 agent 会话**(真实模型自己决定调什么
-工具、走几步、怎么收尾),断言的是协议事件形状 + 产物存在性。
+与上面的 pytest 用例(16 条协议形状断言)**同层双车道**:pytest 用例打的是「模型 + 协议形状」,而 `cli_e2e` 覆盖**全部会话能力、内置与外部工具、多代理编排、插件生态、多方言路由治理与全部 21 个顶层 CLI 子命令**(共 **19 组、87 个场景**)。
 
-**定位:真模型模式本地专用(不进 CI)** —— 真模型场景依赖本机可达的端点,
-CI 环境没有;默认跳过(`ZHUYE_LIVE=1` / 自检模式 `ZHUYE_E2E_MOCK=1`
-双保险)。**但网关模式进 CI**:见下。
+套件已彻底移除进程内 `MockClient`(`ZHUYE_E2E_MOCK`),统一收敛为**双轨真实 Wire 架构**:
 
-### 三种跑法
+### 两种运行轨道
 
 ```bash
-# 真模型:走 cli_e2e.toml 里的端点(本地专用,需外网与额度)
+# 轨道一 · 真模型:走 cli_e2e.toml 里的真实外部端点(本地/准发布演练,需网络与额度)
+# 注:标记为 gateway_only=True 的纯基础设施故障注入场景(小窗口压缩阈值/429/SSE断流等)自动 SKIP
 ZHUYE_LIVE=1 bash tests/live/cli_e2e.sh
 
-# 自检:内置 mock provider(进程内),离线、不发网络请求 —— 验证场景脚本本身
-ZHUYE_E2E_MOCK=1 bash tests/live/cli_e2e.sh
-
-# 网关:本地假 provider 按真实 HTTP/SSE wire 回放同一份脚本,零 token、可进 CI
+# 轨道二 · 本地模型数据网关:真实 Rust Provider + reqwest HTTP/SSE wire + ScriptedGateway 预置响应数据
+# 零外网、零 token、100% 确定性,直接作为 CI 强制门禁运行全部 87 个场景
 ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
-# CI 门禁入口(三段:cli_e2e + 实模型层 pytest + 评测流水线):
+
+# CI 完整网关门禁入口(三段:cli_e2e 87 场景 + 实模型层 pytest 16 条 + 评测流水线 18×2):
 ./tests/run_all.sh e2e-gateway
 ```
 
-### 三种模型来源的分工
+可选宿主真环境增强开关(默认不启用,无 GUI / 浏览器环境下走真实插件二进制握手 + 审批门下限 + 优雅降级断言):
+- `ZHUYE_E2E_REAL_GUI=1`:在具备桌面截屏权限的宿主机上执行 `computer-use` 真实截屏;
+- `ZHUYE_E2E_REAL_BROWSER=1`:在已构建上游浏览器驱动的环境下执行真实页面导航与快照。
 
-| 模式 | 模型来源 | wire | usage 缓存分段 | 覆盖 |
+### 双轨模型来源的分工
+
+| 轨道 | 模型来源 | HTTP/SSE Wire | usage 缓存分段 | 覆盖定位 |
 |---|---|---|---|---|
-| 自检(mock) | 进程内 `MockClient` | 无 | 恒 0 | 引擎状态机 |
-| 网关 | `tests/functional/gateway.py` 的 `ScriptedGateway` | 真 HTTP | 可配置 | 状态机 + wire + 缓存 + 压缩摘要 |
-| 真模型 | 真实 provider | 真 HTTP | 取决于上游 | 上游真实行为 |
-
-网关模式比自检多覆盖到的:真实 HTTP/SSE 线缆(reqwest / 流解析 / usage
-采集)、缓存命中与写入分段上报、压缩摘要路径(摘要调用由 router 单独
-应答,不消耗主流程脚本行)、限流故障转移。`cache_hit` / `cache_write`
-两个原本「需真模型」的场景因此也能离线跑通。
+| **网关(`ZHUYE_E2E_GATEWAY=1`)** | `tests/functional/gateway.py` (`ScriptedGateway`) | 真实 `reqwest` + OpenAI/Anthropic/Google/Responses SSE | 可精确注入 | CI 强制门禁:全状态机 + 真 Wire + 多方言 + 故障注入 + 压缩摘要 |
+| **真模型(`ZHUYE_LIVE=1`)** | 真实外部 LLM provider(`cli_e2e.toml`) | 真实 `reqwest` | 取决于上游 | 本地/夜间演练:真实推理、工具选择质量与上游真实行为 |
 
 ### 文件布局
 
 | 文件 | 职责 |
 |---|---|
 | `cli_e2e.sh` | 套件入口:逐场景起独立进程,每个检查项折成一条 tcase |
-| `cli_e2e_run.py` | 单场景执行器(一场景一进程,崩溃/超时互不牵连) |
-| `cli_e2e_lib.py` | 共享库:配置解析、隔离环境、`serve` 会话驱动、检查报告 |
-| `cli_e2e_scenarios/` | 场景模块(按域分文件)+ 注册表 `__init__.py` |
-| `cli_e2e.example.toml` | 配置模板(全中文注释);真实 `cli_e2e.toml` 已 gitignore |
+| `cli_e2e_run.py` | 单场景执行器(一场景一进程,崩溃/超时互不牵连;`gateway_only` 在真模型轨自动 SKIP) |
+| `cli_e2e_lib.py` | 共享库:配置解析、隔离环境、多方言/多凭据网关装配、`serve`/`run_cli` 驱动、隔离插件暂存(`stage_repo_plugin`) |
+| `cli_e2e_scenarios/` | 19 个按域拆分的场景模块(`sc_*.py`) + 注册表 `__init__.py`(共 87 个场景) |
+| `cli_e2e.example.toml` | 配置模板(全中文注释,收录全部 87 个场景配置段);真实 `cli_e2e.toml` 已 gitignore |
 
-### 场景分组
+### 场景分组(19 组 · 87 场景)
 
-| 组 | 场景 | 覆盖 |
-|---|---|---|
-| plan | `plan_dev_commit` / `plan_revise` / `plan_readonly` | 出 plan、打回修订、只读门控(打回后仍停在 plan 模式);含沙箱 `.git` 归属快照回归点 |
-| goal | `goal_met` / `goal_unmet` / `goal_budget` / `goal_plugin` | 目标模式自校验闭环、续作注入、预算熔断、goal-queue 插件 |
-| compact | `compact_auto` / `compact_manual` / `compact_summarize` / `compact_refill_guard` / `compact_window_full` | 阈值自动压缩、手动强制、LLM 摘要、**rapid-refill 熔断**(sess_77cd626f 事故形态)、窗口占满收口 |
-| cache | `cache_warming` / `cache_hit` / `cache_write` | 空闲期保温、缓存命中读取、缓存写入分段 |
-| interact | `interrupt` / `steer` / `ask_user` / `approval` / `approval_deny` | 中断、转向、提问、审批放行与拒绝 |
-| session | `resume` / `rewind` / `max_iterations` / `token_budget` | 续作回放、回退截断、迭代上限、token 预算 |
-| ext | `subagent` / `subagent_spec_file` / `background` / `remote_tool` / `admin_ops` | 子代理、文件式 spec(结果回流 + 子会话 parent_session_id + 父 rollout fork)、后台任务、客户端远程工具、管理面 Op |
-| guard | `sandbox_escape_blocked` / `hooks_read_before_edit` / `permission_policy` | OS 沙箱越界拦截、`read_before_edit` hook(未读先写被拒)、回合级审批策略(deny / full_access) |
-| persona | `persona_agents_md` / `persona_profile_and_prefs` | AGENTS.md 双级注入(顺序 / Source);persona.toml 注入 + 偏好审批门(observe pending → CLI accept → 下一 turn 注入) |
-| memory | `memory_scopes_inject` / `memory_write_recall_roundtrip` | project+user 双作用域注入 + `memory_access` 读审计;write 落盘/写审计 → 下一 turn 检索注入 |
-| hooks | `hooks_pretooluse_deny` / `hooks_stop_veto` / `hooks_prompt_gate` / `hooks_failclosed` | 插件 hook 真实决策:PreToolUse deny(metadata.hook=deny / 无副作用 / stdin 字段)、Stop 否决+inject 续作(attempt 0→1)、UserPromptSubmit deny(prompt_rejected)/ inject、非零退出/超时 fail-closed |
-| skills | `skills_activate_toolset` / `skills_resource` | 技能索引渐进披露 + load_skill 回执 JSON + `(active)`;`read_skill_resource` 三态(list / 文件 / 逃逸拒绝) |
-| plugins | `plugin_agent_and_skill` | 插件 agents(`call_suite_reviewer`)/ skills(load_skill)真实调用 + `plugin_loaded` 计数 |
+| 组 | 模块 | 场景数 | 覆盖范围 |
+|---|---|---|---|
+| plan | `sc_plan.py` | 4 | 出 plan → 批准开发提交、打回修订、只读门控、`PlanWrite` 草稿事件与 `EnterPlanMode` 动态进入 |
+| tools | `sc_tools.py` | 6 | `ls`/`glob`/`grep`/`find_symbol`/`multi_edit`/`apply_patch`/`delete_file`、AST 搜索改写 + Notebook、Git worktree + checkpoint/rollback、`image_view`/`pdf_read`/`sleep`/`echo`/`preference`/`list_agents`、本地 HTTP `web_fetch`/`web_search` + 结果预算 `spill_read`、`confirm`/`select` + `tool_search` 延迟激活 |
+| compact | `sc_compact.py` | 6 | 阈值自动压缩、手动强制、LLM 摘要、rapid-refill 熔断、窗口占满收口、自定义 `instructions` 与压缩后活跃文件自动重读恢复 |
+| goal | `sc_goal.py` | 6 | 自校验闭环、未达成续作注入、token 预算熔断、`goal-queue` 插件、`blocked` 终态阻断退出、多目标队列串行推进 |
+| orchestration | `sc_orchestration.py` | 7 | 异步子代理通知与 `resume` 续派、嵌套深度上限与 `CancelSubagent`、子代理审批/提问冒泡与越界硬拒、协调者 worktree 隔离、Side-Channel 生命周期、`Task*`/`Team*`/`SendMessage`/`Todo*`、`zhuye discussion run` 与 `zhuye pipeline run` |
+| schedule | `sc_schedule.py` | 2 | Cron 创建列出持久化与分钟触发自动起回合、Autopilot 空闲续航触发与 `SETTLED` 收口 |
+| cache | `sc_cache.py` | 3 | 空闲期保温、缓存命中读取(`cached_tokens`)、缓存写入分段(`cache_write_tokens`) |
+| interact | `sc_interact.py` | 7 | 中断、转向(`now`/`attachment`)、结构化与自由提问、工具审批放行/拒绝、`--full-auto` 气泡通知与高危强审、`Op::Shutdown` 优雅关机 |
+| session | `sc_session.py` | 4 | 续作回放、回退截断、迭代上限、会话级 token 预算 |
+| ext | `sc_ext.py` | 5 | 子代理、文件式子代理 spec、后台 bash 任务、客户端远程工具、管理面查询 Op |
+| guard | `sc_guard.py` | 4 | OS 沙箱越界拦截、`read_before_edit` 门控、回合级审批策略、PromptGuard 输入注入拦截/复核 + PII Enforce 掩码 + API 密钥擦除 |
+| reliability | `sc_reliability.py` | 5 | 429/502 退避重试与主备组 `model_fallback`、复杂度路由 + Anthropic/Google 原生方言 + OpenAI Responses API、SSE 半截断锚点恢复与 `max_tokens` 续写、`strict_tool_journal` 崩溃对账 + `disallowed_tools` + 策略热更新、`config.toml` 热重载 + OTLP spans/metrics 上报 |
+| persona | `sc_persona.py` | 2 | 双级 `AGENTS.md` 注入顺序与来源标注、`persona.toml` 注入与偏好审批门闭环 |
+| memory | `sc_memory.py` | 5 | 双作用域注入与读审计、写读回流、多主题写入与 `consolidate` 合并、SQLite FTS5 中文检索召回、会话笔记异步提取与跨轮 `recall_notes` |
+| hooks | `sc_hooks.py` | 5 | `PreToolUse` deny、`Stop` 否决续作、`UserPromptSubmit` 门控、非零退出/超时 fail-closed、`PreToolUse(ask->HookApproval)` + `PostToolUse`/`PostToolUseFailure` 载荷 + `search_budget` |
+| skills | `sc_skills.py` | 2 | 技能索引渐进披露与激活、`read_skill_resource` 三态与逃逸拦截 |
+| mcp_lsp | `sc_mcp_lsp.py` | 4 | Stdio MCP(Tools/Resources/Prompts)、动态 `AddMcp`/`RemoveMcp`/`ReloadMcp` + Elicitation、Streamable HTTP + OAuth 2.0 PKCE、LSP 代码导航五操作与写门控 |
+| plugins | `sc_plugins.py` | 6 | 插件 agents+skills、`plugin-demo` 真 WASM 钩子 + 斜杠命令、门控插件开关、`kms` + `shell` 真二进制、`git-tools` 真二进制、`computer-use` + `browser` 真二进制握手与降级 |
+| cli | `sc_cli.py` | 4 | `zhuye exec` 全模式(`--image`/`--full-auto`/`--auto-root`/`--plan-mode` 122&0/恢复三选一)与全部 21 个顶层 CLI 子命令 |
 
-### 两条约束
+### 三条约束
 
-1. **断言协议形状与产物,不断言模型文本** —— 模型自由发挥,文本断言不可靠;
-   能力型场景(persona / memory / hooks / skills / plugins)在 mock 自检与
-   网关后端下均为**硬断言**(路由 / 插件 hook / 预置文件保证确定性),
-   真模型模式下按「模型未按提示走」降级为 skip;
-2. **每个场景一个隔离环境** —— 假 HOME(ZHUYE_HOME)+ 独立引擎配置 +
-   独立工作区,rollout / traces / session notes 全落临时目录,
-   不读、不写真实 `~/.zhuye`。
+1. **字段级断言协议形状与副作用产物,不断言自由文本** —— 网关轨下全部检查均为确定性硬断言;真模型轨下对依赖特定工具调用顺序的检查按实际触发情况校验或显式 skip;
+2. **每个场景完全隔离** —— 独立假 `HOME`(`ZHUYE_HOME`)+ 独立配置 + 独立工作区,绝不触碰真实 `~/.zhuye`;
+3. **插件工作树零污染** —— 仓库自带插件一律经 `stage_repo_plugin` 拷入场景临时目录注入二进制后再安装,禁止向工作树 `plugins/*/bin/` 直接写文件(同时规避 macOS ad-hoc 签名缓存覆写 `SIGKILL`)。
 
 ## 排障
 

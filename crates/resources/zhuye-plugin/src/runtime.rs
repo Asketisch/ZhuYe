@@ -110,12 +110,10 @@ impl PluginRuntime {
     }
 
     /// 挂载用户级 slash 命令目录(B4):`<ws>/.zhuye/commands` 与
-    /// `~/.zhuye/commands`。与 plugin 命令同表共存(裸名 vs 前缀名),
-    /// 返回挂载的命令总数。
+    /// `~/.zhuye/commands`。按目录切片顺序合并(前者同名优先),与 plugin 命令
+    /// 同表共存(裸名 vs 前缀名),返回去重后实际挂载的命令总数。
     pub fn register_user_commands(&self, dirs: &[std::path::PathBuf]) -> usize {
-        dirs.iter()
-            .map(|d| self.registries.commands.register_user_dir(d))
-            .sum()
+        self.registries.commands.register_user_dirs(dirs)
     }
 
     async fn enable_one(&mut self, id_str: &str) -> Result<(), String> {

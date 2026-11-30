@@ -106,3 +106,30 @@ def test_T3_工具输出流式回传(live_session, live_matrix) -> None:
         pytest.skip("本轮模型没有发起工具调用")
     # 输出可能一次性给完(不分片)—— 断言「有工具结果」而非「必须分片」。
     assert all_events(events, "tool_call_end"), "工具调用应有 tool_call_end"
+
+
+def test_T4_工具参数分片与call_id一致(live_session, live_matrix) -> None:
+    """若出现 `tool_call_args_delta`,其 `call_id` 必须与本轮 `tool_call_begin` 一致。"""
+    _requires_tools(live_matrix)
+    events = submit_with_retry(
+        live_session,
+        {
+            "type": "user_input",
+            "items": [
+                {
+                    "type": "text",
+                    "text": "请调用 echo 工具并传入 text='streamed-args-probe'。",
+                }
+            ],
+        },
+    )
+    begins = all_events(events, "tool_call_begin")
+    if not begins and not _gateway_backend():
+        pytest.skip("本轮模型未发起工具调用")
+    begin_ids = {b["msg"]["call_id"] for b in begins}
+    arg_deltas = all_events(events, "tool_call_args_delta")
+    if _gateway_backend():
+        assert len(arg_deltas) >= 2, f"网关分片脚本应产生多段 tool_call_args_delta:{arg_deltas}"
+    for d in arg_deltas:
+        assert d["msg"].get("call_id") in begin_ids, (d, begin_ids)
+    assert_turn_shape(events)

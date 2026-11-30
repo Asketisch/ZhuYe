@@ -4,8 +4,8 @@
 # ## 定位:「真调用 LLM 的脚本」也能零成本进 CI
 #
 # 仓库里真正向模型发请求的有三处:
-#   - tests/live/cli_e2e.sh  —— CLI agent 端到端演练套件(43 场景);
-#   - tests/live/           —— 实模型演练层 pytest(14 条);
+#   - tests/live/cli_e2e.sh  —— CLI agent 全量端到端场景套件(87 场景);
+#   - tests/live/           —— 实模型演练层 pytest(16 条);
 #   - tests/eval/run.py     —— 质量评测流水线(18 个固定用例 × 2 侧)。
 #
 # 它们原本都要真模型:要么依赖外网与免费额度(实模型层),要么要凭据
@@ -58,14 +58,29 @@ if [ -z "${ZHUYE_BIN:-}" ]; then
     export ZHUYE_BIN="$BIN"
 fi
 
-# 评测流水线的评分器(网关自检同样要走评分与门禁判定)。
+# 评测流水线的评分器与集成插件二进制(网关门禁包含一等插件与 MCP 场景,缺产物直接失败)。
+BIN_DIR="$(dirname "$ZHUYE_BIN")"
+for srv in zhuye-kms-server zhuye-computer-use-server zhuye-browser-server zhuye-shell-server zhuye-git-tools-server zhuye-cp-hook; do
+    if [ ! -x "$BIN_DIR/$srv" ]; then
+        echo "  [FAIL] 缺少插件服务二进制:$BIN_DIR/$srv(先执行 cargo build --release -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins)" >&2
+        exit 1
+    fi
+done
+if [ ! -x "$ROOT/target/debug/mock_mcp_server" ] && [ ! -x "$BIN_DIR/mock_mcp_server" ]; then
+    echo "  [BUILD] 构建 mock_mcp_server …"
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-mcp --quiet || exit 2
+fi
+if [ ! -x "$ROOT/target/debug/mock_lsp_server" ] && [ ! -x "$BIN_DIR/mock_lsp_server" ]; then
+    echo "  [BUILD] 构建 mock_lsp_server …"
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-lsp --bin mock_lsp_server --quiet || exit 2
+fi
 SCORER="$ROOT/target/debug/zhuye-eval-score"
 if [ ! -x "$SCORER" ]; then
     echo "  [BUILD] 构建 zhuye-eval-score …"
     cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-eval --bin zhuye-eval-score --quiet || exit 2
 fi
 
-# ── 1. CLI agent 端到端演练(43 场景,真实 wire)───────────────────────────
+# ── 1. CLI agent 端到端演练(87 场景,真实 wire)───────────────────────────
 echo
 echo "  [1/3] cli_e2e 场景套件(网关后端)"
 if ZHUYE_E2E_GATEWAY=1 bash "$HERE/../live/cli_e2e.sh"; then
@@ -75,7 +90,7 @@ else
     RC=1
 fi
 
-# ── 2. 实模型演练层 pytest(14 条协议形状断言)─────────────────────────────
+# ── 2. 实模型演练层 pytest(16 条协议形状断言)─────────────────────────────
 echo
 echo "  [2/3] 实模型演练层(网关后端)"
 if HOME="$(mktemp -d)" ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 ZHUYE_BIN="$ZHUYE_BIN" \
