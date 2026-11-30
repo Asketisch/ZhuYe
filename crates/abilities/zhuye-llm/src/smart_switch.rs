@@ -19,13 +19,12 @@
 //! 不误伤(见 `QuotaTracker::poll_via_api_all`)。
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::billing::cooldown::CooldownReason;
 use crate::billing::quota::SharedQuotaTracker;
 use crate::providers::quota::QuotaSnapshot;
-use crate::registry::{ModelRegistry, SharedModelRegistry};
+use crate::registry::SharedModelRegistry;
 
 /// 轮询周期:默认 5 分钟(插件默认开启;余额 API 的请求压力可控)。
 pub const SMART_SWITCH_POLL_SECS: u64 = 300;
@@ -151,7 +150,9 @@ impl SmartSwitchController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use crate::billing::quota::QuotaTracker;
+    use crate::registry::ModelRegistry;
     use crate::providers::quota::{QuotaError, QuotaProvider};
     use crate::registry::CredentialPool;
     use async_trait::async_trait;
