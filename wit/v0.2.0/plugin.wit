@@ -1,0 +1,24 @@
+package zhuye:plugin@0.2.0;
+
+/// 宿主向插件暴露的受控上下文能力(无文件系统、无网络、有界内存 KV)。
+interface host-context {
+    /// 获取当前插件合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串。
+    get-config: func() -> string;
+    /// 读取本插件实例在当前会话期内的内存 KV 状态。
+    state-get: func(key: string) -> option<string>;
+    /// 写入本插件实例在当前会话期内的内存 KV(受宿主键数与总字节上限约束)。
+    state-set: func(key: string, value: string) -> result<_, string>;
+    /// 删除指定状态键,若原本存在则返回 true。
+    state-delete: func(key: string) -> bool;
+}
+
+world zhuye-hook {
+    import host-context;
+    export handle: func(event: string) -> result<string, string>;
+}
+
+world zhuye-tool {
+    import host-context;
+    export describe: func() -> string;
+    export invoke: func(args: string) -> result<string, string>;
+}

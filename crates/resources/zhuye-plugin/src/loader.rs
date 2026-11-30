@@ -86,7 +86,22 @@ pub async fn register(
     registries: &LoaderRegistries,
     loaded: &LoadedPlugin,
 ) -> Result<(), Vec<RegisterError>> {
+    register_with_config(registries, loaded, None).await
+}
+
+/// 把 `LoadedPlugin` 挂到主程序各 registry,并把已解析校验的插件配置透传给
+/// `ShellHook` (`ZHUYE_PLUGIN_CONFIG_JSON`) 与 `@0.2.0` `WasmHook` / `WasmTool` (`host-context`)。
+pub async fn register_with_config(
+    registries: &LoaderRegistries,
+    loaded: &LoadedPlugin,
+    plugin_config: Option<&serde_json::Value>,
+) -> Result<(), Vec<RegisterError>> {
     let mut errors = Vec::new();
+    let config_json = plugin_config
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    #[cfg(feature = "wasm")]
+    let shared_kv = zhuye_wasm::PluginKvStore::new();
 
     // 1. Skills —— 完整解析(B5):经 `parse_skill_file` 读 frontmatter
     // 全字段(triggers/tools/when_paths/body),不再一律手工降级 ——
@@ -256,6 +271,9 @@ pub async fn register(
                 hook.matcher.clone(),
             ) {
                 Ok(mut wh) => {
+                    wh = wh
+                        .with_config_json(config_json.clone())
+                        .with_kv_store(shared_kv.clone());
                     if let Some(t) = hook.command.get("timeout").and_then(|v| v.as_u64()) {
                         wh = wh.with_deadline(std::time::Duration::from_secs(t));
                     }
@@ -332,7 +350,8 @@ pub async fn register(
             command,
             timeout,
         )
-        .with_env_allowlist(env_allowlist);
+        .with_env_allowlist(env_allowlist)
+        .with_plugin_config_json(config_json.clone());
         registries.hooks.register(shell);
         registered_hooks += 1;
     }
@@ -350,7 +369,15 @@ pub async fn register(
     // 注册 —— 卸载走精确反注册(B1 粒度化)。
     for wt in &loaded.wasm_tools {
         #[cfg(feature = "wasm")]
-        match register_wasm_tool(registries, loaded.plugin_id.as_str(), wt).await {
+        match register_wasm_tool(
+            registries,
+            loaded.plugin_id.as_str(),
+            wt,
+            &config_json,
+            shared_kv.clone(),
+        )
+        .await
+        {
             Ok(()) => {}
             Err(e) => errors.push(RegisterError {
                 capability: "wasm_tools",
@@ -389,6 +416,8 @@ async fn register_wasm_tool(
     registries: &LoaderRegistries,
     plugin_id: &str,
     wt: &crate::capabilities::WasmToolLoaded,
+    config_json: &str,
+    shared_kv: zhuye_wasm::PluginKvStore,
 ) -> Result<(), String> {
     // 产物缺失 → 仅 warn 后跳过,不影响其余能力(plugin.toml 声明的
     // 容错语义,与 wasm hook 同款);组件损坏 / 契约不符才报错。
@@ -401,7 +430,7 @@ async fn register_wasm_tool(
         );
         return Ok(());
     }
-    let mut tool = zhuye_wasm::WasmTool::from_file(&wt.path)
+    let mut tool = zhuye_wasm::WasmTool::from_file_with_context(&wt.path, config_json, shared_kv)
         .await
         .map_err(|e| e.to_string())?;
     // 同名占用检查(防覆盖内置 / 其他来源工具;同插件重复启用由

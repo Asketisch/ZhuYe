@@ -214,6 +214,8 @@ impl HookEngine {
         let mut ask_reason: Option<String> = None;
         let mut modified: Option<serde_json::Value> = None;
         let mut injected: Vec<SystemMessage> = Vec::new();
+        let mut switched_model: Option<HookDecision> = None;
+        let mut cooldowns: Vec<HookDecision> = Vec::new();
 
         for d in flat {
             match d {
@@ -232,6 +234,12 @@ impl HookEngine {
                 }
                 HookDecision::InjectMessage(m) => {
                     injected.push(m);
+                }
+                HookDecision::SwitchModel { .. } => {
+                    switched_model = Some(d);
+                }
+                HookDecision::CooldownCredential { .. } => {
+                    cooldowns.push(d);
                 }
                 // PermissionOverride 由需要它的调用方各自收集;在 M3 阶段
                 // 不参与 merge 流程。
@@ -272,11 +280,15 @@ impl HookEngine {
             };
         }
 
-        // 优先级 3:按确定性顺序合并副作用。
+        // 优先级 3:按确定性顺序合并副作用(SwitchModel > ModifyArgs > CooldownCredential > InjectMessage)。
         let mut parts: Vec<HookDecision> = Vec::new();
+        if let Some(sw) = switched_model {
+            parts.push(sw);
+        }
         if let Some(v) = modified {
             parts.push(HookDecision::ModifyArgs(v));
         }
+        parts.extend(cooldowns);
         for m in injected {
             parts.push(HookDecision::InjectMessage(m));
         }
@@ -622,5 +634,54 @@ mod tests {
     fn hook_summaries_empty() {
         let engine = HookEngine::new();
         assert!(engine.hook_summaries().is_empty());
+    }
+
+    /// `merge` 对 `SwitchModel`(后者胜)与 `CooldownCredential`(全保留)及 `Deny` 优先级的合成行为。
+    #[test]
+    fn merge_preserves_switch_model_and_cooldown_and_respects_deny() {
+        let merged = HookEngine::merge(vec![
+            HookDecision::SwitchModel {
+                model_spec: "stub/a".into(),
+                effort: None,
+                reason: "r1".into(),
+            },
+            HookDecision::CooldownCredential {
+                provider: "stub".into(),
+                label: "p1".into(),
+                duration_ms: 1_000,
+                reason: "quota".into(),
+                quota_notice: None,
+            },
+            HookDecision::SwitchModel {
+                model_spec: "stub/b".into(),
+                effort: Some(zhuye_protocol::ReasoningEffortMirror::Max),
+                reason: "r2".into(),
+            },
+            HookDecision::InjectMessage(SystemMessage {
+                content: "note".into(),
+            }),
+        ]);
+        let resolved = merged.resolve();
+        assert_eq!(
+            resolved
+                .switched_model
+                .as_ref()
+                .map(|s| s.model_spec.as_str()),
+            Some("stub/b")
+        );
+        assert_eq!(resolved.cooldowns.len(), 1);
+        assert_eq!(resolved.injected.len(), 1);
+
+        let denied = HookEngine::merge(vec![
+            HookDecision::SwitchModel {
+                model_spec: "stub/b".into(),
+                effort: None,
+                reason: "r2".into(),
+            },
+            HookDecision::Deny {
+                reason: "policy stop".into(),
+            },
+        ]);
+        assert!(matches!(denied, HookDecision::Deny { .. }));
     }
 }

@@ -1,0 +1,81 @@
+//! Plugin v2 轨道一:进程内 `RuntimePlugin` 与 `PromptSectionContributor` 抽象。
+//!
+//! 与只能挂外部脚本/WASM 的声明式清单相比,`RuntimePlugin` 允许具备完整 Rust 类型系统、
+//! 后台协程与状态机的内建插件以统一契约挂载到 `PluginRuntime`,并支持通过 config 的
+//! `[plugins].disabled_plugins` / `[plugins.config.<name>]` 进行启停与热重载:
+//! - 注册 `HookEngine` 钩子(如模型生命周期 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall`)
+//! - 注册 `ToolRegistry` 工具(按 [`PluginToolTrust`] 区分内置基线与外部降权基线)
+//! - 注册 [`PromptSectionContributor`] 动态系统提示词段贡献器(供阶段四使用)
+//! - 托管随插件卸载自动 `cancel()` 的后台 `tokio::task::JoinHandle<()>`
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
+/// 工具注册信任级别:决定挂入 `ToolRegistry` 时采用哪条 `ToolSource` 安全基线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginToolTrust {
+    /// 与核心内置工具同级别(保留原生 `ToolSource::Builtin` 与权限判定)。
+    Builtin,
+    /// 运行时内建非内置工具(`ToolSource::Runtime`)。
+    Runtime,
+    /// 外部第三方插件工具(`ToolSource::Plugin`,强制 `Prompt` 最低审批门限)。
+    ExternalPlugin,
+}
+
+/// 系统提示词段贡献器(Plugin v2 预留槽,供后续阶段 persona / memory 插件向 pre_loop 提供动态段)。
+pub trait PromptSectionContributor: Send + Sync {
+    /// 唯一提示词段落标识(便于缓存失效键生成与热卸载清理)。
+    fn section_id(&self) -> &str;
+    /// 根据工作区与当前模型 spec 渲染本段提示词;返回 `None` 表示当前无需注入。
+    fn render_section(&self, workspace: &Path, model_spec: &str) -> Option<String>;
+}
+
+/// 传入 [`RuntimePlugin::mount`] 的运行时上下文快照。
+pub struct PluginMountContext {
+    /// 规范化后的插件名/id(例如 `"model-routing"`)。
+    pub plugin_id: String,
+    /// 经过默认值/schema 校验后的插件配置 JSON(来自 `[plugins.config.<name>]` 与兼容桥接)。
+    pub config: serde_json::Value,
+    /// 当前会话工作区根目录。
+    pub workspace: PathBuf,
+    /// 当前会话线程 id。
+    pub session_id: zhuye_protocol::ThreadId,
+    /// 共享模型注册表与凭据池。
+    pub model_registry: zhuye_llm::SharedModelRegistry,
+    /// 可选协议事件发送通道(如无头模式下的事件流)。
+    pub event_tx: Option<tokio::sync::mpsc::Sender<zhuye_protocol::Event>>,
+    /// 插件实例专属取消令牌:disable / 热重载卸载 / 会话结束时由宿主触发 `cancel()`。
+    pub cancel: CancellationToken,
+}
+
+/// 插件挂载后向宿主交回的实体集合(卸载时由 `PluginRuntime` 自动反注册并取消协程)。
+#[derive(Default)]
+pub struct PluginContributions {
+    pub hooks: Vec<Arc<dyn zhuye_hooks::Hook>>,
+    pub tools: Vec<(PluginToolTrust, Arc<dyn zhuye_tools::Tool>)>,
+    pub prompt_sections: Vec<Arc<dyn PromptSectionContributor>>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// 进程内有状态插件统一接口。
+#[async_trait::async_trait]
+pub trait RuntimePlugin: Send + Sync {
+    /// 插件唯一名称(例如 `"model-routing"`),需与 `BUNDLED_PLUGIN_DEFAULTS` 及 `plugins/<name>/plugin.toml` 对齐。
+    fn name(&self) -> &str;
+
+    /// 默认开启状态(当 `enabled_plugins` 与 `disabled_plugins` 均未显式提及该插件时使用)。
+    fn default_enabled(&self) -> bool {
+        false
+    }
+
+    /// 可选实例配置指纹:除 `[plugins.config.<name>]` 变更外,当运行时桥接了外部配置(如 `[routing]`)
+    /// 并构造了新插件实例时,宿主持此指纹变化即可判定需要热重挂。
+    fn config_fingerprint(&self) -> u64 {
+        0
+    }
+
+    /// 挂载插件并产出其全部钩子、工具、提示词段与后台任务句柄。
+    async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String>;
+}

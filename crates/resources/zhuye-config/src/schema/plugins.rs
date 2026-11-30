@@ -58,6 +58,10 @@ pub struct PluginsSection {
     pub disabled_plugins: Vec<String>,
     #[serde(default)]
     pub marketplaces: HashMap<String, PluginMarketplaceConfig>,
+    /// 插件专属配置表(TOML `[plugins.config.<plugin_name>]`),经 `user_config` schema
+    /// 补全默认值与校验后注入 `RuntimePlugin` / `ShellHook` / WASM `@0.2.0` `host-context`。
+    #[serde(default)]
+    pub config: HashMap<String, serde_json::Value>,
 }
 
 impl PluginsSection {

@@ -48,6 +48,7 @@ zhuye-lsp       = { workspace = true }
 zhuye-ast       = { workspace = true }
 zhuye-task      = { workspace = true }
 zhuye-plugin    = { workspace = true }
+zhuye-model-routing = { workspace = true }
 zhuye-permissions = { workspace = true }
 zhuye-stream      = { workspace = true }
 anyhow              = { workspace = true }

@@ -9,7 +9,7 @@ use zhuye_config::ConfigWatcher;
 use zhuye_core::AgentConfig;
 use zhuye_llm::ModelRegistry;
 use zhuye_mcp::{McpConnectionManager, McpServerConfig};
-use zhuye_plugin::runtime::{SharedPluginRuntime, reload_plugins};
+use zhuye_plugin::runtime::{PluginReloadOptions, SharedPluginRuntime, reload_plugins_v2};
 use zhuye_subagent::SubAgentFactory;
 use zhuye_tools::ToolRegistry;
 
@@ -238,10 +238,39 @@ pub async fn handle_reload(
         }
     }
 
-    // v1.0.0-rc2: `[plugins]` 段变更 → 同步 enabled_plugins 挂载。
-    if sections_changed.iter().any(|s| s == "plugins") {
+    // Plugin v2: `[plugins]` 或 `[routing]` 段变更 → 同步磁盘插件、`disabled_plugins`、
+    // `[plugins.config.<name>]` 以及内置 `RuntimePlugin`(`model-routing`)。
+    if sections_changed
+        .iter()
+        .any(|s| s == "plugins" || s == "routing")
+    {
         if let Some(rt) = plugin_runtime {
-            reload_plugins(rt, &new_cfg.plugins.enabled_plugins).await;
+            let routing_changed = sections_changed.iter().any(|s| s == "routing");
+            let updated_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>> =
+                if routing_changed {
+                    vec![Arc::new(
+                        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+                            &new_cfg,
+                            Some(&agent_cfg.current_model()),
+                            agent_cfg.quota_tracker.clone(),
+                        ),
+                    )]
+                } else {
+                    Vec::new()
+                };
+            reload_plugins_v2(
+                rt,
+                PluginReloadOptions {
+                    enabled_plugins: new_cfg.plugins.enabled_plugins.clone(),
+                    disabled_plugins: new_cfg.plugins.disabled_plugins.clone(),
+                    plugin_configs: new_cfg.plugins.config.clone(),
+                    updated_runtime_plugins,
+                },
+            )
+            .await;
+            if routing_changed {
+                tracing::info!("config reload: model-routing plugin resynced from [routing]");
+            }
         }
     }
 
@@ -277,15 +306,12 @@ pub async fn handle_reload(
         tracing::info!(max_iter, "config reload: active.max_iterations updated");
     }
 
-    // v1.11 桌面#3:`[routing]` 段变更 → 重建复杂度路由映射(effort → 模型;
-    // 下一轮 model_call 生效,空表 = 关闭映射)。
+    // (`model-routing` 插件已在上方通过 `reload_plugins_v2` 完成热重挂;这里保留日志以维持可观测性。)
     if sections_changed.iter().any(|s| s == "routing") {
-        let routes = new_cfg.effort_model_routes();
-        let n = routes.len();
-        agent_cfg.set_effort_model_routes(routes);
+        let n = new_cfg.effort_model_routes().len();
         tracing::info!(
             routes = n,
-            "config reload: routing.complexity routes updated"
+            "config reload: routing.complexity routes applied via model-routing plugin"
         );
     }
 

@@ -26,7 +26,8 @@ zhuye-recovery   = { workspace = true }
 zhuye-notes      = { workspace = true }
 zhuye-task       = { workspace = true }
 zhuye-mcp        = { workspace = true }
-zhuye-plugin     = { workspace = true }
+zhuye-plugin        = { workspace = true }
+zhuye-model-routing = { workspace = true }
 # v1.x:cron / autopilot 进 facade(SDK 消费者免直依赖 integrations 层)。
 zhuye-stream     = { workspace = true }
 # WP13:build()/build_async() 的 [sandbox] 装配(OsSandbox::resolve)。

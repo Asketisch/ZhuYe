@@ -60,6 +60,8 @@ members = [
     # kms:本地知识库 wiki,plugins/kms 的能力本体(plugins/* 能力核心
     # 不进 SDK facade,与 computer-use/shell/git-tools 同款归位)。
     "crates/integrations/zhuye-kms",
+    # model-routing:自动切换模型插件本体(TierRouter / complexity / fallbacks / quota / models.dev)。
+    "crates/integrations/zhuye-model-routing",
 
     # ── runtime ── 运行时与入口
     # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),
@@ -144,10 +146,11 @@ zhuye-goal        = { path = "crates/orchestration/zhuye-goal" }
 # ── integrations ── 外部协议/平台集成
 # 注:zhuye-computer-use 不在此表 —— 它是被独立插件二进制消费的叶子 crate,
 # 无 workspace 内依赖方(v0.2 起 browser 也不再依赖它,层内依赖例外已清零)。
-zhuye-mcp         = { path = "crates/integrations/zhuye-mcp" }
-zhuye-lsp         = { path = "crates/integrations/zhuye-lsp" }
-zhuye-integration = { path = "crates/integrations/zhuye-integration" }
-zhuye-stream      = { path = "crates/integrations/zhuye-stream" }
+zhuye-mcp           = { path = "crates/integrations/zhuye-mcp" }
+zhuye-lsp           = { path = "crates/integrations/zhuye-lsp" }
+zhuye-integration   = { path = "crates/integrations/zhuye-integration" }
+zhuye-stream        = { path = "crates/integrations/zhuye-stream" }
+zhuye-model-routing = { path = "crates/integrations/zhuye-model-routing" }
 
 # ── runtime ── 运行时与入口
 zhuye-core = { path = "crates/runtime/zhuye-core" }

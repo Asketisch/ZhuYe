@@ -410,6 +410,36 @@ fn plugins_partial_eq_detects_changes() {
 }
 
 #[test]
+fn plugins_section_parses_per_plugin_config_table() {
+    let toml = r#"
+        [plugins]
+        disabled_plugins = ["model-routing@inline"]
+
+        [plugins.config.model-routing]
+        auto_tier = true
+        hysteresis = 3
+        fallbacks = ["anthropic/claude-sonnet-4", "openai/gpt-4o"]
+
+        [plugins.config.model-routing.tiers]
+        cheap = "openai/gpt-4o-mini"
+        flagship = "anthropic/claude-opus-4"
+    "#;
+    let cfg: ZhuyeConfig = toml::from_str(toml).unwrap();
+    assert!(cfg.plugins.is_disabled("model-routing"));
+    let mr = cfg
+        .plugins
+        .config
+        .get("model-routing")
+        .expect("应解析 plugins.config.model-routing");
+    assert_eq!(mr["auto_tier"], serde_json::json!(true));
+    assert_eq!(mr["hysteresis"], serde_json::json!(3));
+    assert_eq!(
+        mr["tiers"]["flagship"],
+        serde_json::json!("anthropic/claude-opus-4")
+    );
+}
+
+#[test]
 fn plugins_partial_eq_unchanged_when_only_other_section_changes() {
     let mut a = ZhuyeConfig::default();
     a.plugins.enabled_plugins.push("foo@bar".into());

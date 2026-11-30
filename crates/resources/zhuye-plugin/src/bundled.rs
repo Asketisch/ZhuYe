@@ -34,6 +34,9 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     // deferred_call 工具(MCP 工具按需加载:目录公告 + 转发调用)——
     // 默认关:改变大 MCP 集的 tools 段下发形态,显式 opt-in。
     ("tool-defer", false),
+    // 自动切换模型路由插件(TierRouter 分级、effort 映射、跨模型 fallbacks、
+    // 配额探测与 models.dev 后台刷新)—— 默认开;禁用后完全回归核心单模型调用。
+    ("model-routing", true),
 ];
 
 /// 查 bundled 插件的默认开关;未登记的名字一律默认关(保守)。

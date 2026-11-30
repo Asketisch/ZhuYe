@@ -14,6 +14,7 @@ zhuye-mcp      = { workspace = true }
 zhuye-skills   = { workspace = true }
 zhuye-wasm     = { workspace = true, optional = true }
 zhuye-subagent = { workspace = true }
+zhuye-llm      = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 serde_yaml         = { workspace = true }
@@ -25,14 +26,13 @@ chrono             = { workspace = true }
 regex              = { workspace = true }
 parking_lot        = { workspace = true }
 tokio              = { workspace = true }
+tokio-util         = { workspace = true }
 reqwest            = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
 tokio         = { workspace = true }
-tokio-util    = { workspace = true }
 wiremock      = { workspace = true }
-zhuye-llm   = { workspace = true }
 zhuye-protocol = { workspace = true }
 
 [lints]

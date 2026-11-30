@@ -78,6 +78,8 @@ pub struct ShellHook {
     timeout: Duration,
     /// 0.12:显式放行的环境变量名(优先于 secret 剔除)。
     env_allowlist: Vec<String>,
+    /// Plugin v2:合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串(透传给 `ZHUYE_PLUGIN_CONFIG_JSON`)。
+    plugin_config_json: Option<String>,
 }
 
 impl ShellHook {
@@ -95,7 +97,18 @@ impl ShellHook {
             command: command.into(),
             timeout,
             env_allowlist: Vec::new(),
+            plugin_config_json: None,
         }
+    }
+
+    /// Plugin v2:注入插件合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置,
+    /// 子进程执行时通过 `ZHUYE_PLUGIN_CONFIG_JSON` 环境变量读取。
+    pub fn with_plugin_config_json(mut self, json: impl Into<String>) -> Self {
+        let s = json.into();
+        if !s.is_empty() {
+            self.plugin_config_json = Some(s);
+        }
+        self
     }
 
     /// 0.12:设置显式放行的环境变量名(来自 hooks.json 的 `env` 段)。
@@ -136,6 +149,11 @@ impl ShellHook {
             "taskcreated" => Some(HookEventKind::TaskCreated),
             "taskcompleted" => Some(HookEventKind::TaskCompleted),
             "taskupdated" => Some(HookEventKind::TaskUpdated),
+            "beforemodelcall" | "before_model_call" => Some(HookEventKind::BeforeModelCall),
+            "onmodelpoolexhausted" | "on_model_pool_exhausted" => {
+                Some(HookEventKind::OnModelPoolExhausted)
+            }
+            "aftermodelcall" | "after_model_call" => Some(HookEventKind::AfterModelCall),
             _ => None,
         }
     }
@@ -177,6 +195,9 @@ impl ShellHook {
         command.env_clear();
         for (k, v) in self.sanitized_env() {
             command.env(k, v);
+        }
+        if let Some(cfg_json) = &self.plugin_config_json {
+            command.env("ZHUYE_PLUGIN_CONFIG_JSON", cfg_json);
         }
 
         let mut child = match command.spawn() {
@@ -306,6 +327,62 @@ impl ShellHook {
                             reason
                         },
                     }),
+                    "switch_model" => {
+                        let model_spec = v
+                            .get("model_spec")
+                            .and_then(|s| s.as_str())
+                            .map_or("", str::trim);
+                        if model_spec.is_empty() {
+                            tracing::warn!(
+                                hook = %self.name,
+                                "shell hook returned switch_model without non-empty model_spec; treating as allow"
+                            );
+                            HookDecision::Allow
+                        } else {
+                            let effort = v.get("effort").and_then(|e| {
+                                serde_json::from_value::<zhuye_protocol::ReasoningEffortMirror>(
+                                    e.clone(),
+                                )
+                                .ok()
+                            });
+                            HookDecision::SwitchModel {
+                                model_spec: model_spec.to_string(),
+                                effort,
+                                reason,
+                            }
+                        }
+                    }
+                    "cooldown_credential" => {
+                        let provider = v
+                            .get("provider")
+                            .and_then(|s| s.as_str())
+                            .map_or("", str::trim);
+                        let label = v
+                            .get("label")
+                            .and_then(|s| s.as_str())
+                            .map_or("", str::trim);
+                        let duration_ms =
+                            v.get("duration_ms").and_then(|n| n.as_u64()).unwrap_or(0);
+                        if provider.is_empty() || label.is_empty() || duration_ms == 0 {
+                            tracing::warn!(
+                                hook = %self.name,
+                                "shell hook returned incomplete cooldown_credential; treating as allow"
+                            );
+                            HookDecision::Allow
+                        } else {
+                            let quota_notice = v.get("quota_notice").and_then(|q| {
+                                serde_json::from_value::<crate::QuotaExhaustedNotice>(q.clone())
+                                    .ok()
+                            });
+                            HookDecision::CooldownCredential {
+                                provider: provider.to_string(),
+                                label: label.to_string(),
+                                duration_ms,
+                                reason,
+                                quota_notice,
+                            }
+                        }
+                    }
                     // allow / ok / 未知值 → 放行(保守:hook 未表达拒绝)。
                     _ => HookDecision::Allow,
                 }
@@ -756,5 +833,103 @@ mod tests {
         assert_eq!(parsed["tool"], "read");
         assert_eq!(parsed["error"]["type"], "execution");
         assert_eq!(parsed["error"]["message"], "exit 2");
+    }
+
+    /// Plugin v2:验证 ShellHook 解析模型三事件、注入 `ZHUYE_PLUGIN_CONFIG_JSON` 以及解析 `switch_model` / `cooldown_credential`。
+    #[tokio::test]
+    async fn shell_hook_supports_model_events_config_env_and_switch_decision() {
+        assert_eq!(
+            ShellHook::parse_kind("before_model_call"),
+            Some(HookEventKind::BeforeModelCall)
+        );
+        assert_eq!(
+            ShellHook::parse_kind("OnModelPoolExhausted"),
+            Some(HookEventKind::OnModelPoolExhausted)
+        );
+        assert_eq!(
+            ShellHook::parse_kind("after_model_call"),
+            Some(HookEventKind::AfterModelCall)
+        );
+
+        let ctx = crate::HookContext {
+            session_id: zhuye_protocol::ThreadId::new(),
+            turn_id: zhuye_protocol::TurnId::new(),
+            workspace: std::path::PathBuf::from("/tmp"),
+            permission_mode: zhuye_protocol::PermissionMode::Auto,
+            approval_policy: None,
+        };
+        let hook = ShellHook::new(
+            "ext-router",
+            HookEventKind::BeforeModelCall,
+            None,
+            r#"cfg=$(printf '%s' "$ZHUYE_PLUGIN_CONFIG_JSON" | tr -d '"'); printf '{"decision":"switch_model","model_spec":"anthropic/claude-opus-4","effort":"high","reason":"cfg=%s"}' "$cfg""#,
+            Duration::from_secs(5),
+        )
+        .with_plugin_config_json(r#"{"tier":"flagship"}"#);
+
+        let decision = hook
+            .handle(&HookEvent::BeforeModelCall {
+                model_spec: "openai/gpt-5".into(),
+                effort: zhuye_protocol::ReasoningEffortMirror::Medium,
+                iteration: 0,
+                prompt_chars: 120,
+                last_user_text: "hello".into(),
+                needs_tools: false,
+                recent_failures: 0,
+                ctx: ctx.clone(),
+            })
+            .await
+            .expect("shell hook 应执行成功");
+
+        match decision {
+            HookDecision::SwitchModel {
+                model_spec,
+                effort,
+                reason,
+            } => {
+                assert_eq!(model_spec, "anthropic/claude-opus-4");
+                assert_eq!(effort, Some(zhuye_protocol::ReasoningEffortMirror::High));
+                assert_eq!(reason, "cfg={tier:flagship}");
+            }
+            other => panic!("期望 SwitchModel,实际 {other:?}"),
+        }
+
+        let cooldown_hook = ShellHook::new(
+            "ext-quota",
+            HookEventKind::AfterModelCall,
+            None,
+            r#"printf '{"decision":"cooldown_credential","provider":"openai","label":"k1","duration_ms":30000,"reason":"quota_hit","quota_notice":{"used_tokens":100,"max_tokens":100,"window_ends_secs":60}}'"#,
+            Duration::from_secs(5),
+        );
+        let cd = cooldown_hook
+            .handle(&HookEvent::AfterModelCall {
+                model_spec: "openai/gpt-5".into(),
+                provider: "openai".into(),
+                credential_label: "k1".into(),
+                usage: zhuye_protocol::TokenUsage::default(),
+                truncated: false,
+                has_tool_calls: false,
+                elapsed_ms: 100,
+                ctx,
+            })
+            .await
+            .expect("cooldown shell hook 应执行成功");
+
+        match cd {
+            HookDecision::CooldownCredential {
+                provider,
+                label,
+                duration_ms,
+                reason,
+                quota_notice,
+            } => {
+                assert_eq!(provider, "openai");
+                assert_eq!(label, "k1");
+                assert_eq!(duration_ms, 30_000);
+                assert_eq!(reason, "quota_hit");
+                assert_eq!(quota_notice.as_ref().map(|q| q.max_tokens), Some(100));
+            }
+            other => panic!("期望 CooldownCredential,实际 {other:?}"),
+        }
     }
 }

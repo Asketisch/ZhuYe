@@ -25,7 +25,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zhuye_core::{AgentConfig, AgentThread};
 use zhuye_hooks::Hook;
-use zhuye_plugin::runtime::{SharedPluginRuntime, bootstrap_plugins, empty_plugin_runtime};
+use zhuye_plugin::runtime::{
+    PluginBootstrapOptions, SharedPluginRuntime, bootstrap_plugins_v2, empty_plugin_runtime,
+};
 use zhuye_protocol::{Event, Submission, ThreadId};
 use zhuye_telemetry::TelemetrySink;
 use zhuye_tools::{Tool, ToolRegistry};
@@ -443,6 +445,23 @@ impl ZhuyeBuilder {
         for h in &self.extra_hooks {
             hook_engine.register_dyn(Arc::clone(h));
         }
+        // Plugin v2:同步 build() 路径按 model-routing 门控决定是否挂载路由钩子(默认开)。
+        if zhuye_plugin::bundled_plugin_enabled(
+            "model-routing",
+            self.plugins
+                .as_deref()
+                .unwrap_or(&app_cfg.plugins.enabled_plugins),
+            &app_cfg.plugins.disabled_plugins,
+        ) {
+            hook_engine.register(zhuye_model_routing::ModelRoutingHook::new(
+                zhuye_model_routing::ModelRoutingConfig::from_zhuye_config(
+                    &app_cfg,
+                    Some(&self.model),
+                ),
+                Some(Arc::clone(&registry)),
+                None,
+            ));
+        }
         // B6:追加 skills 目录(m4.skills 追加扫描,同名以既有为准)。
         if !self.skills_dirs.is_empty()
             && let Some(m4) = cfg.m4.as_ref()
@@ -622,6 +641,7 @@ impl ZhuyeBuilder {
             &app_cfg,
             self.rollout_base.as_deref(),
         );
+        let model_registry_for_plugins = Arc::clone(&registry);
         let thread = Arc::new(AgentThread::new(
             cfg,
             registry,
@@ -641,19 +661,33 @@ impl ZhuyeBuilder {
             tracing::info!("plan_mode=true: registered PlanModeGate + read_before_edit hooks");
         }
 
-        // 插件挂载:显式列表优先,否则读 config。HOME 缺失等场景
-        // bootstrap_plugins 返回空句柄,不阻塞启动。
+        // 插件挂载(Plugin v2):显式列表优先,否则读 config,并挂载内置 `model-routing` RuntimePlugin。
+        let workspace_for_plugins = self.workspace.clone();
         let enabled = self
             .plugins
             .unwrap_or_else(|| app_cfg.plugins.enabled_plugins.clone());
-        let plugin_runtime = bootstrap_plugins(
+        let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
+            Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+                &app_cfg,
+                Some(&self.model),
+                None,
+            ));
+        let plugin_runtime = bootstrap_plugins_v2(
             tools,
             hook_engine,
             mcp,
             skills_for_plugins,
             factory,
-            &enabled,
-            None,
+            PluginBootstrapOptions {
+                workspace: workspace_for_plugins,
+                session_id: thread_id,
+                model_registry: model_registry_for_plugins,
+                enabled_plugins: enabled,
+                disabled_plugins: app_cfg.plugins.disabled_plugins.clone(),
+                plugin_configs: app_cfg.plugins.config.clone(),
+                event_tx: None,
+                runtime_plugins: vec![model_routing_plugin],
+            },
         )
         .await;
 

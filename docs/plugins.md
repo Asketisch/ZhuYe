@@ -32,7 +32,7 @@
 
 ## 仓库内置插件
 
-仓库自带 11 个插件,集中在 [`plugins/`](../plugins/) 目录(约定见其
+仓库自带 12 个插件,集中在 [`plugins/`](../plugins/) 目录(约定见其
 README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全名;
 本地安装时 marketplace 固定为 `inline`:
 
@@ -48,20 +48,19 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
+| [`model-routing/`](../plugins/model-routing/) | `model-routing` | `model-routing@inline` | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
 
-### 门控型插件
+### 门控型与进程内 RuntimePlugin 插件
 
-goal-queue / web-search / notebook / verify-hooks / lsp 是**门控型**插件:
-能力本体留在引擎 crate(保持原工具名 / 审批 / 行为,外部用法零影响),
-注册与否由插件启用状态决定,判定单一事实源是 `zhuye-plugin` 的
-`bundled_plugin_enabled`(默认开关表 `BUNDLED_PLUGIN_DEFAULTS`)。
+goal-queue / web-search / notebook / verify-hooks / lsp 是**门控型**插件;
+`model-routing` 是 Plugin v2 首款**进程内有状态 `RuntimePlugin`**:
 
-- **默认开**(web-search / notebook):空配置下与插件化之前完全一致;
+- **默认开**(web-search / notebook / model-routing):空配置下开箱即用;
   关闭走 `zhuye plugin disable <id>@inline` 或 config
-  `[plugins].disabled_plugins`(工具不进注册表,`tool_search` 搜不到);
+  `[plugins].disabled_plugins`(其中 `model-routing` 禁用后同步撤下切模钩子并取消 `models.dev` 后台刷新协程,且支持运行中配置热重载);
 - **默认关**(goal-queue / verify-hooks / lsp):enable 后等价于原有
   config 路径显式启用(lsp 的激活另需 `[lsp_servers]` 定义);
-- 判定不热重载,变更后重启会话生效。
+- 纯工具门控型插件不热重载,进程内 `RuntimePlugin` 与磁盘声明式插件支持在 `[plugins]` / `[plugins.config.<name>]` 变更时热重载。
 
 ⚠️ 注意 `plugin-demo` 的目录名是 `plugin-demo`,但 manifest 的
 `name = "demo"` —— **目录名与清单名可以不同,插件 id 以清单

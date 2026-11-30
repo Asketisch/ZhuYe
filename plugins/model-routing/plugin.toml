@@ -1,0 +1,33 @@
+name = "model-routing"
+version = "0.1.0"
+description = "自动切换模型插件：TierRouter 启发式分级、effort 档位路由、跨模型 fallbacks 降级、配额冷却与 models.dev 后台刷新"
+commands = "./commands"
+
+[author]
+name = "ZhuYe"
+
+[user_config.auto_tier]
+type = "boolean"
+title = "启用启发式自动分级"
+description = "开启后按任务复杂度（TierRouter + 迟滞计数）自动在 cheap / standard / flagship 间切换"
+default = true
+
+[user_config.hysteresis]
+type = "number"
+title = "降档迟滞轮数"
+description = "连续多少轮简单任务才从高档降回低档，以保护 prompt cache 命中率"
+default = 2
+min = 1
+max = 20
+
+[user_config.quota_tracking]
+type = "boolean"
+title = "启用配额统计与耗尽冷却"
+description = "统计每凭据窗口用量并在耗尽时通过 CooldownCredential 触发平滑切凭据"
+default = true
+
+[user_config.models_dev_refresh]
+type = "boolean"
+title = "启用 models.dev 后台刷新"
+description = "按 24h TTL 后台刷新社区模型能力目录（mock 模型或 ZHUYE_MODELS_DEV_REFRESH=0 时跳过）"
+default = true

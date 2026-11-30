@@ -21,7 +21,10 @@ pub mod shell;
 
 pub use abort::HookAbortSignal;
 pub use bash_classify::{BashCommandClass, classify_command};
-pub use decision::{HookDecision, ResolvedDecision, SystemMessage};
+pub use decision::{
+    CooldownDirective, HookDecision, ModelSwitchDirective, QuotaExhaustedNotice, ResolvedDecision,
+    SystemMessage,
+};
 pub use engine::HookEngine;
 pub use event::{HookContext, HookEvent, HookEventKind, StopReason};
 pub use extended::{

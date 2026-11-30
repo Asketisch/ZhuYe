@@ -17,7 +17,9 @@
 //!   工具同基线 —— 组件声明 `Auto` 不会生效。
 //! - **沙箱边界**:组件默认无 FS / 无网络 / 无环境变量(空 store)。
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -49,6 +51,95 @@ wasmtime::component::bindgen!({
     path: "../../../wit",
     world: "zhuye:plugin/zhuye-tool@0.1.0",
 });
+
+mod wit_v2_hook {
+    wasmtime::component::bindgen!({
+        path: "../../../wit/v0.2.0",
+        world: "zhuye:plugin/zhuye-hook@0.2.0",
+    });
+}
+
+mod wit_v2_tool {
+    wasmtime::component::bindgen!({
+        path: "../../../wit/v0.2.0",
+        world: "zhuye:plugin/zhuye-tool@0.2.0",
+    });
+}
+
+/// 单个 WASM 插件实例的会话期 KV 键数上限(防恶意组件撑爆宿主内存)。
+pub const MAX_KV_KEYS: usize = 64;
+/// 单个 WASM 插件实例的会话期 KV 总字节上限(key + value <= 64 KiB)。
+pub const MAX_KV_TOTAL_BYTES: usize = 64 * 1024;
+
+/// WASM 插件跨调用有界内存 KV 存储(供 `zhuye:plugin@0.2.0/host-context` 使用)。
+///
+/// 同一个插件下的 Hook 与 Tool 可共享同一个 `PluginKvStore` 实例,实现跨轮状态累计
+/// (例如迟滞计数器、限流滑窗)的同时保留严格内存上限与零持久化隔离。
+#[derive(Debug, Clone, Default)]
+pub struct PluginKvStore {
+    inner: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl PluginKvStore {
+    /// 创建一个空的有界 KV 存储实例。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 读取键对应的字符串值。
+    pub fn get(&self, key: &str) -> Option<String> {
+        let guard = self.inner.lock().ok()?;
+        guard.get(key).cloned()
+    }
+
+    /// 写入键值,超出 [`MAX_KV_KEYS`] 或 [`MAX_KV_TOTAL_BYTES`] 时返回错误而不破坏已有数据。
+    pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "kv store mutex poisoned".to_string())?;
+        let new_keys = guard.len() + usize::from(!guard.contains_key(key));
+        if new_keys > MAX_KV_KEYS {
+            return Err(format!("kv key limit exceeded (max {MAX_KV_KEYS})"));
+        }
+        let prev_bytes = guard
+            .get(key)
+            .map_or(0, |old| key.len().saturating_add(old.len()));
+        let curr_bytes: usize = guard
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
+        let next_bytes = curr_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        if next_bytes > MAX_KV_TOTAL_BYTES {
+            return Err(format!(
+                "kv byte limit exceeded (max {MAX_KV_TOTAL_BYTES} bytes)"
+            ));
+        }
+        guard.insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    /// 删除指定键,若原本存在则返回 `true`。
+    pub fn delete(&self, key: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        guard.remove(key).is_some()
+    }
+
+    /// 返回当前键数量(便于调试与测试断言)。
+    pub fn len(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.len())
+    }
+
+    /// 判断 KV 存储是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 // 两个 world 均无 import(纯计算沙箱):linker 无需额外 define。
 // 生成类型:zhuye_hook::ZhuyeHookWorld / zhuye_tool::ZhuyeToolWorld
@@ -83,6 +174,8 @@ pub fn shared_engine() -> &'static WasmEngine {
 struct HostState {
     wasi: WasiCtx,
     table: wasmtime::component::ResourceTable,
+    config_json: Arc<String>,
+    kv_store: PluginKvStore,
 }
 
 impl wasmtime_wasi::WasiView for HostState {
@@ -94,11 +187,38 @@ impl wasmtime_wasi::WasiView for HostState {
     }
 }
 
+macro_rules! impl_v2_host_context {
+    ($mod_path:ident) => {
+        impl $mod_path::zhuye::plugin::host_context::Host for HostState {
+            fn get_config(&mut self) -> String {
+                self.config_json.as_ref().clone()
+            }
+
+            fn state_get(&mut self, key: String) -> Option<String> {
+                self.kv_store.get(&key)
+            }
+
+            fn state_set(&mut self, key: String, value: String) -> Result<(), String> {
+                self.kv_store.set(&key, &value)
+            }
+
+            fn state_delete(&mut self, key: String) -> bool {
+                self.kv_store.delete(&key)
+            }
+        }
+    };
+}
+
+impl_v2_host_context!(wit_v2_hook);
+impl_v2_host_context!(wit_v2_tool);
+
 impl HostState {
-    fn new() -> Self {
+    fn with_context(config_json: Arc<String>, kv_store: PluginKvStore) -> Self {
         Self {
             wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),
             table: wasmtime::component::ResourceTable::new(),
+            config_json,
+            kv_store,
         }
     }
 }
@@ -138,6 +258,10 @@ pub struct WasmHook {
     /// 工具名 matcher(hooks.json 的 `matcher`,与 ShellHook 同语义)。
     matcher: Option<String>,
     deadline: Duration,
+    /// 合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串(透传给 `host-context::get-config`)。
+    config_json: Arc<String>,
+    /// 插件实例共享的会话期内存 KV(透传给 `host-context::state-*`)。
+    kv_store: PluginKvStore,
 }
 
 impl WasmHook {
@@ -157,12 +281,29 @@ impl WasmHook {
             kind,
             matcher,
             deadline: DEFAULT_CALL_DEADLINE,
+            config_json: Arc::new("{}".to_string()),
+            kv_store: PluginKvStore::new(),
         })
     }
 
     /// 自定义 deadline(测试用;生产默认 [`DEFAULT_CALL_DEADLINE`])。
     pub fn with_deadline(mut self, d: Duration) -> Self {
         self.deadline = d;
+        self
+    }
+
+    /// 注入插件配置 JSON(供 `zhuye:plugin@0.2.0/host-context::get-config` 读取)。
+    pub fn with_config_json(mut self, config_json: impl Into<String>) -> Self {
+        let s = config_json.into();
+        if !s.is_empty() {
+            self.config_json = Arc::new(s);
+        }
+        self
+    }
+
+    /// 注入共享的插件有界内存 KV 实例(供 `zhuye:plugin@0.2.0/host-context::state-*` 跨轮读写)。
+    pub fn with_kv_store(mut self, kv_store: PluginKvStore) -> Self {
+        self.kv_store = kv_store;
         self
     }
 }
@@ -252,6 +393,57 @@ fn decision_from_json(json: &str, hook_name: &str) -> HookDecision {
                 reason: "wasm hook: modify_args 缺 args 对象".into(),
             },
         },
+        "switch_model" => {
+            let model_spec = v
+                .get("model_spec")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            if model_spec.is_empty() {
+                tracing::warn!(
+                    hook = hook_name,
+                    "wasm hook returned switch_model without non-empty model_spec; treating as allow"
+                );
+                HookDecision::Allow
+            } else {
+                let effort = v.get("effort").and_then(|e| {
+                    serde_json::from_value::<zhuye_protocol::ReasoningEffortMirror>(e.clone()).ok()
+                });
+                HookDecision::SwitchModel {
+                    model_spec: model_spec.to_string(),
+                    effort,
+                    reason: reason(),
+                }
+            }
+        }
+        "cooldown_credential" => {
+            let provider = v
+                .get("provider")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            let label = v
+                .get("label")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            let duration_ms = v.get("duration_ms").and_then(|n| n.as_u64()).unwrap_or(0);
+            if provider.is_empty() || label.is_empty() || duration_ms == 0 {
+                tracing::warn!(
+                    hook = hook_name,
+                    "wasm hook returned incomplete cooldown_credential; treating as allow"
+                );
+                HookDecision::Allow
+            } else {
+                let quota_notice = v.get("quota_notice").and_then(|q| {
+                    serde_json::from_value::<zhuye_hooks::QuotaExhaustedNotice>(q.clone()).ok()
+                });
+                HookDecision::CooldownCredential {
+                    provider: provider.to_string(),
+                    label: label.to_string(),
+                    duration_ms,
+                    reason: reason(),
+                    quota_notice,
+                }
+            }
+        }
         "allow" | "ok" => HookDecision::Allow,
         other => {
             tracing::warn!(
@@ -305,18 +497,29 @@ impl zhuye_hooks::Hook for WasmHook {
         // 避免阻塞 tokio worker;epoch deadline 保证最长阻塞时长
         // (超时 trap → fail-closed)。
         let component = self.component.clone();
+        let config_json = Arc::clone(&self.config_json);
+        let kv_store = self.kv_store.clone();
         let deadline_ticks = self.deadline.as_millis() as u64 / EPOCH_TICK_MS;
         let call_result = tokio::task::spawn_blocking(move || {
             let engine = shared_engine();
-            let mut store = Store::new(engine, HostState::new());
+            let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
             store.set_epoch_deadline(deadline_ticks);
             let mut linker: Linker<HostState> = Linker::new(engine);
             // wasi:io/poll 隐式 imports(wasip2 规范)由 wasmtime-wasi
-            // 提供(sync 实现);组件导出是同步纯 CPU 函数,不实际调用
-            // wasi,import 满足声明即可。
+            // 提供(sync 实现);同时链接 @0.2.0 host-context 供有状态组件使用。
             wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-            let world = ZhuyeHook::instantiate(&mut store, &component, &linker)?;
-            world.call_handle(&mut store, &event_json)
+            wit_v2_hook::ZhuyeHook::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
+                &mut linker,
+                |state| state,
+            )?;
+            if let Ok(world) = wit_v2_hook::ZhuyeHook::instantiate(&mut store, &component, &linker)
+            {
+                world.call_handle(&mut store, &event_json)
+            } else {
+                // 向后兼容 @0.1.0 无状态纯计算组件。
+                let world = ZhuyeHook::instantiate(&mut store, &component, &linker)?;
+                world.call_handle(&mut store, &event_json)
+            }
         })
         .await
         .map_err(|e| HookError::Other(format!("wasm hook: blocking join: {e}")))?;
@@ -356,6 +559,10 @@ pub struct WasmTool {
     pub description: String,
     parameters: serde_json::Value,
     deadline: Duration,
+    /// 合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串(透传给 `host-context::get-config`)。
+    config_json: Arc<String>,
+    /// 插件实例共享的会话期内存 KV(透传给 `host-context::state-*`)。
+    kv_store: PluginKvStore,
 }
 
 impl WasmTool {
@@ -363,24 +570,54 @@ impl WasmTool {
     /// 失败(非 zhuye-tool 世界 / describe 非法)即返回错误 —— 挂载期
     /// 显式报错,不注册半成品工具。
     pub async fn from_file(path: &Path) -> Result<Self, WasmError> {
+        Self::from_file_with_context(path, "{}", PluginKvStore::new()).await
+    }
+
+    /// 从 `.wasm` 文件构造并预先绑定配置 JSON 与共享 KV(确保 `@0.2.0` 组件在 `describe()` 期也可访问 `host-context`)。
+    pub async fn from_file_with_context(
+        path: &Path,
+        config_json: impl Into<String>,
+        kv_store: PluginKvStore,
+    ) -> Result<Self, WasmError> {
         let component = load_component(path)?;
+        let raw_cfg = config_json.into();
+        let config_json = Arc::new(if raw_cfg.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            raw_cfg
+        });
         let engine = shared_engine();
-        let mut store = Store::new(engine, HostState::new());
+        let mut store = Store::new(
+            engine,
+            HostState::with_context(Arc::clone(&config_json), kv_store.clone()),
+        );
         // epoch_interruption 开启时 deadline 缺省 0(视为已耗尽),必须
         // 在 instantiate **之前**设好 —— 带 start / 初始化代码的组件
         // (tinygo 等)在实例化期执行 guest 代码,顺序颠倒会在挂载期 trap。
         store.set_epoch_deadline(DEFAULT_CALL_DEADLINE.as_millis() as u64 / EPOCH_TICK_MS);
         let mut linker: Linker<HostState> = Linker::new(engine);
         // wasi:io/poll@0.2.12 等隐式 imports 由 wasmtime-wasi(p2)提供;
-        // p2 实现是 async 注册,实例化走 async 路径。样例/社区组件的
-        // 导出是同步函数且不实际调用 wasi —— import 满足声明即可。
+        // 同步链接 @0.2.0 host-context,同时兼容 @0.1.0 无状态组件。
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| WasmError::Call(format!("wasi linker: {e}")))?;
-        let world = ZhuyeTool::instantiate(&mut store, &component, &linker)
-            .map_err(WasmError::Component)?;
-        let desc = world
-            .call_describe(&mut store)
-            .map_err(|e| WasmError::Call(format!("describe: {e}")))?;
+        wit_v2_tool::ZhuyeTool::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
+            &mut linker,
+            |state| state,
+        )
+        .map_err(|e| WasmError::Call(format!("host-context linker: {e}")))?;
+        let desc = if let Ok(world) =
+            wit_v2_tool::ZhuyeTool::instantiate(&mut store, &component, &linker)
+        {
+            world
+                .call_describe(&mut store)
+                .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+        } else {
+            let world = ZhuyeTool::instantiate(&mut store, &component, &linker)
+                .map_err(WasmError::Component)?;
+            world
+                .call_describe(&mut store)
+                .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+        };
         let v: serde_json::Value = serde_json::from_str(&desc)
             .map_err(|e| WasmError::Json(format!("describe 非法 JSON: {e}")))?;
         let name = v
@@ -413,7 +650,24 @@ impl WasmTool {
             description,
             parameters,
             deadline: DEFAULT_CALL_DEADLINE,
+            config_json,
+            kv_store,
         })
+    }
+
+    /// 注入插件配置 JSON(供 `@0.2.0` 组件读取)。
+    pub fn with_config_json(mut self, config_json: impl Into<String>) -> Self {
+        let s = config_json.into();
+        if !s.is_empty() {
+            self.config_json = Arc::new(s);
+        }
+        self
+    }
+
+    /// 注入共享的有界内存 KV 存储(供 `@0.2.0` 组件读写)。
+    pub fn with_kv_store(mut self, kv_store: PluginKvStore) -> Self {
+        self.kv_store = kv_store;
+        self
     }
 
     /// 自定义 deadline(测试用)。
@@ -502,17 +756,28 @@ impl zhuye_tools::Tool for WasmTool {
         let args_json = serde_json::to_string(&args)
             .map_err(|e| zhuye_protocol::ToolError::Execution(e.to_string()))?;
         let component = self.component.clone();
+        let config_json = Arc::clone(&self.config_json);
+        let kv_store = self.kv_store.clone();
         let deadline_ticks = self.deadline.as_millis() as u64 / EPOCH_TICK_MS;
         let started = std::time::Instant::now();
         let call_result = tokio::task::spawn_blocking(move || {
             let engine = shared_engine();
-            let mut store = Store::new(engine, HostState::new());
+            let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
             store.set_epoch_deadline(deadline_ticks);
             let mut linker: Linker<HostState> = Linker::new(engine);
-            // wasi:io/poll 隐式 imports(同 hook 路径)。
+            // wasi:io/poll 隐式 imports(同 hook 路径),并链接 @0.2.0 host-context。
             wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-            let world = ZhuyeTool::instantiate(&mut store, &component, &linker)?;
-            world.call_invoke(&mut store, &args_json)
+            wit_v2_tool::ZhuyeTool::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
+                &mut linker,
+                |state| state,
+            )?;
+            if let Ok(world) = wit_v2_tool::ZhuyeTool::instantiate(&mut store, &component, &linker)
+            {
+                world.call_invoke(&mut store, &args_json)
+            } else {
+                let world = ZhuyeTool::instantiate(&mut store, &component, &linker)?;
+                world.call_invoke(&mut store, &args_json)
+            }
         })
         .await
         .map_err(|e| {
@@ -763,5 +1028,113 @@ mod contract_tests {
             let text = serde_json::to_string(&out.content).unwrap();
             assert!(text.contains("hello-wasm"), "echo 回显: {text}");
         });
+    }
+
+    /// 验证 `PluginKvStore` 的跨调用读写、覆盖计费、64 键上限与 64 KiB 容量上限。
+    #[test]
+    fn plugin_kv_store_enforces_keys_and_byte_limits() {
+        let kv = PluginKvStore::new();
+        assert!(kv.is_empty());
+
+        kv.set("k1", "v1").expect("初次写入应成功");
+        assert_eq!(kv.get("k1").as_deref(), Some("v1"));
+        assert_eq!(kv.len(), 1);
+
+        // 覆盖已有键不应触发键数上涨。
+        kv.set("k1", "v2").expect("覆盖写入应成功");
+        assert_eq!(kv.get("k1").as_deref(), Some("v2"));
+        assert_eq!(kv.len(), 1);
+
+        // 验证 64 键上限。
+        for idx in 1..MAX_KV_KEYS {
+            kv.set(&format!("key_{idx}"), "x").expect("上限内应成功");
+        }
+        assert_eq!(kv.len(), MAX_KV_KEYS);
+        assert!(kv.set("overflow_key", "x").is_err(), "第 65 个键应被拒绝");
+
+        assert!(kv.delete("key_1"));
+        assert!(!kv.delete("key_1"));
+
+        // 验证 64 KiB 总字节上限且失败时不破坏原值。
+        let kv_bytes = PluginKvStore::new();
+        let big = "a".repeat(MAX_KV_TOTAL_BYTES - 10);
+        kv_bytes.set("big", &big).expect("未超总字节上限");
+        assert!(
+            kv_bytes.set("too_much", "12345678901").is_err(),
+            "超出 64 KiB 应报错"
+        );
+        // 更新已有大键为更小值应释放配额并允许写入新键。
+        kv_bytes.set("big", "small").expect("缩小原有键值应成功");
+        kv_bytes.set("after", "ok").expect("释放后写入新键应成功");
+        assert_eq!(kv_bytes.get("after").as_deref(), Some("ok"));
+    }
+
+    /// 验证 `HostState` 为 `@0.2.0` 钩子与工具世界提供配置读取和共享有界状态访问。
+    #[test]
+    fn v2_host_context_shares_kv_and_config_across_worlds() {
+        let shared_kv = PluginKvStore::new();
+        let cfg = Arc::new(r#"{"hysteresis":2}"#.to_string());
+        let mut hook_host = HostState::with_context(Arc::clone(&cfg), shared_kv.clone());
+        let mut tool_host = HostState::with_context(cfg, shared_kv);
+
+        use wit_v2_hook::zhuye::plugin::host_context::Host as HookHost;
+        use wit_v2_tool::zhuye::plugin::host_context::Host as ToolHost;
+
+        assert_eq!(HookHost::get_config(&mut hook_host), r#"{"hysteresis":2}"#);
+        HookHost::state_set(&mut hook_host, "streak".into(), "3".into())
+            .expect("hook 写状态应成功");
+        assert_eq!(
+            ToolHost::state_get(&mut tool_host, "streak".into()).as_deref(),
+            Some("3")
+        );
+        assert!(ToolHost::state_delete(&mut tool_host, "streak".into()));
+        assert_eq!(HookHost::state_get(&mut hook_host, "streak".into()), None);
+    }
+
+    /// 验证 `decision_from_json` 对 `switch_model` / `cooldown_credential` 的解析与非法字段保护。
+    #[test]
+    fn 决策解析_切模与冷却动作() {
+        let sw = decision_from_json(
+            r#"{"action":"switch_model","model_spec":"anthropic/claude-opus-4","effort":"xhigh","reason":"complex"}"#,
+            "h",
+        );
+        match sw {
+            HookDecision::SwitchModel {
+                model_spec,
+                effort,
+                reason,
+            } => {
+                assert_eq!(model_spec, "anthropic/claude-opus-4");
+                assert_eq!(effort, Some(zhuye_protocol::ReasoningEffortMirror::XHigh));
+                assert_eq!(reason, "complex");
+            }
+            other => panic!("期望 SwitchModel,实际 {other:?}"),
+        }
+
+        // 缺 model_spec 退化为 Allow,避免阻断主循环。
+        assert!(matches!(
+            decision_from_json(r#"{"decision":"switch_model","model_spec":"  "}"#, "h"),
+            HookDecision::Allow
+        ));
+
+        let cd = decision_from_json(
+            r#"{"decision":"cooldown_credential","provider":"openai","label":"k1","duration_ms":60000,"reason":"quota","quota_notice":{"used_tokens":500,"max_tokens":500,"window_ends_secs":120}}"#,
+            "h",
+        );
+        match cd {
+            HookDecision::CooldownCredential {
+                provider,
+                label,
+                duration_ms,
+                quota_notice,
+                ..
+            } => {
+                assert_eq!(provider, "openai");
+                assert_eq!(label, "k1");
+                assert_eq!(duration_ms, 60_000);
+                assert_eq!(quota_notice.map(|q| q.window_ends_secs), Some(120));
+            }
+            other => panic!("期望 CooldownCredential,实际 {other:?}"),
+        }
     }
 }

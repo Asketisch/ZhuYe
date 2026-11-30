@@ -17,6 +17,7 @@
 pub mod bundled;
 pub mod capabilities;
 pub mod commands_registry;
+pub mod config_resolver;
 pub mod dependency;
 pub mod errors;
 pub mod identifier;
@@ -24,6 +25,7 @@ pub mod loader;
 pub mod manager;
 pub mod manifest;
 pub mod marketplace;
+pub mod native;
 pub mod runtime;
 pub mod state;
 
@@ -42,6 +44,7 @@ pub use capabilities::{
     skills::LoadedSkill,
 };
 pub use commands_registry::{CommandRegistry, ExpandError, expand_command, expand_user_input};
+pub use config_resolver::{redact_sensitive_config, resolve_plugin_config};
 pub use dependency::{DepResolver, ResolvedDep};
 pub use errors::{PluginError, Result};
 pub use identifier::{MarketplaceName, PluginId, RESERVED_MARKETPLACE_NAMES};
@@ -51,8 +54,14 @@ pub use manifest::{
     PluginDependency, PluginManifest, PluginMarketplaceEntry, PluginRepository, UserConfigOption,
     UserConfigType,
 };
+pub use native::{
+    PluginContributions, PluginMountContext, PluginToolTrust, PromptSectionContributor,
+    RuntimePlugin,
+};
 pub use runtime::{
-    PluginRuntime, SharedPluginRuntime, bootstrap_plugins, empty_plugin_runtime, reload_plugins,
+    PluginBootstrapOptions, PluginReloadOptions, PluginRuntime, SharedPluginRuntime,
+    bootstrap_plugins, bootstrap_plugins_v2, empty_plugin_runtime, reload_plugins,
+    reload_plugins_v2,
 };
 pub use state::{
     InstallationEntry, InstalledPluginsFile, KnownMarketplace, KnownMarketplacesFile, PluginScope,

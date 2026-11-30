@@ -176,8 +176,8 @@ pub struct AgentConfig {
     /// 本槽(`Arc` → 跨 `AgentConfig` 的 clone 共享,跨回合存活)由
     /// `tool_exec` 写、`pre_loop` 读并注入进 core prompt。
     pub todos_slot: Arc<RwLock<Option<String>>>,
-    /// v1.x 功能 7:token plan 配额追踪器。`None` = 无 credential 声明配额
-    /// (向后兼容);`Some` = `model_call` 累计 usage,耗尽触发 cooldown 切换。
+    /// 配额追踪器载体(主要供 `CacheWarmingScheduler` 与 `model-routing` 插件读取;
+    /// 核心 `model_call` 不再直接消费)。
     pub quota_tracker: Option<SharedQuotaTracker>,
     /// 工具级环境变量(从 `config.toml` 的 `[web_search]` 等段注入)。
     /// `shared_tool_context()` 把它 clone 到每个 `ToolContext.env`,

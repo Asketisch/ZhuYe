@@ -241,8 +241,9 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 - **输入守恒** —— 每个进入引擎的 turn 终态显式落盘
   (`InputDisposition`),崩溃窗口在 resume 时显式告知,**永不自动重放**;
 - **TTFT 拆解** —— telemetry 记录 prepare / first_byte 毫秒;
-- **models.dev 目录后台刷新** —— exec/serve 启动按 24h TTL 后台刷新
-  (mock / `ZHUYE_MODELS_DEV_REFRESH=0` 跳过)。
+- **models.dev 目录后台刷新**(默认启用 `model-routing` 插件)—— 通过进程内 `RuntimePlugin` 按 24h TTL 后台刷新
+  (mock / `ZHUYE_MODELS_DEV_REFRESH=0` / 禁用 `model-routing` 插件时跳过)。
+- **自动切换模型插件(`model-routing`,默认启用)** —— 封装启发式分级与迟滞防抖(`TierRouter`)、`effort` 映射、`fallbacks` 跨模型降级与 `QuotaTracker` 配额冷却,支持 `[plugins.config.model-routing]` 配置并兼容存量 `[routing.main]`,可在 `[plugins].disabled_plugins` 热禁用以回归纯核心单模型直连。
 
 ## 安全闸门(默认)
 
@@ -250,8 +251,7 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 
 - **权限模式**(`zhuye-permissions`)—— 决定哪些操作要问、哪些直接放行、
   哪些直接禁止;`bash` 默认 Prompt 权限,`web_search` 默认 Auto;
-- **hooks**(`zhuye-hooks`)—— 12 类事件、7 种决策,能在工具执行前后改参数、
-  拦调用、插话、否决 turn 完成;
+- **hooks**(`zhuye-hooks`)—— 15 类事件、9 种决策,能在工具执行前后以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、拦调用、插话、否决 turn 完成;
 - **OS 沙箱**(`zhuye-sandbox`)—— macOS 用 Seatbelt、Linux 用 Landlock
   限写和 seccomp 限网;Linux 沙箱启用时,限制无法安装即失败关闭。
   macOS 断网仍放行本机与 Unix socket;Linux 默认阻止创建和连接套接字。

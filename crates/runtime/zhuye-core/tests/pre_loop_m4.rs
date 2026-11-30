@@ -1818,7 +1818,18 @@ async fn fallback_model_uses_session_system_prompt_and_tool_description() {
     let cfg = AgentConfig::new("unavailable/primary", Path::new("."))
         .with_m4(m4)
         .with_policy(Arc::new(policy));
-    let thread = build_thread_with_config(cfg, registry);
+    let thread = build_thread_with_config(cfg, registry.clone());
+    // Plugin v2:跨模型 fallback 由 `model-routing` 插件通过 `OnModelPoolExhausted` 钩子承载。
+    thread
+        .hook_engine()
+        .register(zhuye_model_routing::ModelRoutingHook::new(
+            zhuye_model_routing::ModelRoutingConfig {
+                fallbacks: vec!["stub/m1".into()],
+                ..Default::default()
+            },
+            Some(registry),
+            None,
+        ));
     *thread.config().prompt_selection.write() = Some(zhuye_protocol::PromptSelection::Manual {
         profile: "team-profile".into(),
     });
@@ -2723,5 +2734,57 @@ async fn m4_underestimate_does_not_arm_rapid_refill() {
             .count()
             >= 2,
         "第一次弱压缩不得挡住下一次升级: {strategies:?}"
+    );
+}
+
+#[tokio::test]
+async fn unhooked_core_does_not_fallback_when_model_routing_plugin_absent() {
+    let client = Arc::new(StubClient::new(vec![
+        ChatEvent::MessageStart {
+            id: "fallback".into(),
+            model: "m1".into(),
+        },
+        ChatEvent::ContentDelta("should-not-reach".into()),
+        ChatEvent::MessageStop,
+    ]));
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let policy = zhuye_llm::RoutingPolicy {
+        main: zhuye_llm::SpecSlot {
+            primary: "unavailable/primary".into(),
+            fallbacks: vec!["stub/m1".into()],
+            weights: vec![1],
+        },
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let cfg = AgentConfig::new("unavailable/primary", Path::new(".")).with_policy(Arc::new(policy));
+    let thread = build_thread_with_config(cfg, registry);
+
+    let mut handle = thread.submit(make_sub("no-plugin")).await;
+    let mut saw_exhausted = false;
+    while let Some(ev) = handle.next().await {
+        if let EventMsg::Error(err) = ev.msg
+            && err.code == "ALL_CREDENTIALS_EXHAUSTED"
+        {
+            saw_exhausted = true;
+        }
+    }
+    assert!(
+        saw_exhausted,
+        "未挂载 model-routing 插件时,核心层不应私自切到 policy.main.fallbacks"
+    );
+    assert!(
+        client.last_request.lock().is_none(),
+        "未挂载路由插件时不应对备用池发起请求"
     );
 }

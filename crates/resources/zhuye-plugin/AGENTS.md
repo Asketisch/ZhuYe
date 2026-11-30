@@ -4,8 +4,8 @@
 
 ## 本 crate 是什么
 
-插件全生命周期:manifest 解析与校验、安装与卸载、状态记账、能力扫描与挂载、marketplace 拉取。
-运行时装配入口在 `src/runtime.rs`(`bootstrap_plugins` 启动期挂载、`reload_plugins` 配置变更时 diff 同步挂卸),exec / serve / 门面 Builder / Python 绑定共用这一套入口。
+插件全生命周期:manifest 解析与校验、安装与卸载、状态记账、能力扫描与挂载、marketplace 拉取、以及 Plugin v2 双轨运行时托管(`RuntimePlugin` 进程内有状态插件、`user_config` 默认值与约束解析、`PromptSectionContributor` 预留槽)。
+运行时装配入口在 `src/runtime.rs`(`bootstrap_plugins_v2` / 兼容旧 `bootstrap_plugins` 启动期挂载,`reload_plugins_v2` / `reload_plugins` 配置变更与禁启用 diff 热重载),exec / serve / 门面 Builder / Python 绑定共用这一套入口。
 
 ## 本地契约
 
@@ -14,7 +14,8 @@
 - manifest 字段与嵌套结构(`PluginManifest`、`PluginDependency`、`McpServerSpec`、`SkillSpec`、`WasmToolSpec`、`UserConfigOption`)都在 `src/manifest.rs` 定义;新增字段在此加,并同步 `docs/plugin-dev-guide.md`。
 - **未知字段当前不校验**:本 crate 没有启用 `deny_unknown_fields`,顶层未知键被 serde 静默丢弃;嵌套对象(`userConfig` / `mcpServers` 等)同样没有该属性,键名写错一样不会报错,只会**静默失效**。(manifest 模块头声称「嵌套保持 strict、错拼会被 `ManifestParse` 捕获」,与实现不一致 —— 写文档时不要把它写成「设计如此」。)
 - 依赖声明 `dependencies` 支持三种字面量形态,版本后缀会被剥离;解析与环检测由 `dependency.rs` 负责。
-- `user_config` 字段**已定义、当前无消费方** —— 全仓没有读它的代码,插件拿不到用户填的值;接线前先确认设计意图(见 [docs/plugin-dev-guide.md](../../../docs/plugin-dev-guide.md))。
+- `user_config` 已由 `src/config_resolver.rs` 打通:`resolve_plugin_config` 按清单声明为 `[plugins.config.<name>]` 注入 `default`、校验 `required`/`type`/`min`/`max`/`multiple` 并透过 `loader::register_with_config` 传给 `ShellHook`(`ZHUYE_PLUGIN_CONFIG_JSON`)、WASM `@0.2.0`(`host-context::get-config`)与 `RuntimePlugin::mount`。
+- 进程内有状态插件统一接口在 `src/native.rs`(`RuntimePlugin`、`PluginMountContext`、`PluginContributions`、`PluginToolTrust`、`PromptSectionContributor`),不依赖缓存目录复制安装即可受 `disabled_plugins` / `[plugins.config.<name>]` 热插拔管控。
 
 ### 2. 安装模型 = 缓存复制,不是链接也不是增量同步
 
@@ -42,13 +43,15 @@
 |---|---|
 | `src/manifest.rs` | manifest schema 唯一权威 |
 | `src/identifier.rs` | `PluginId` / `MarketplaceName` 标识符 |
-| `src/bundled.rs` | 门控型 bundled 插件判定与工具门构造(单一事实源) |
+| `src/bundled.rs` | 门控型 / 默认开关 bundled 插件判定与工具门构造(单一事实源,含 `model-routing` 默认开) |
+| `src/config_resolver.rs` | `user_config` 默认值注入、类型/范围校验与敏感字段脱敏 |
+| `src/native.rs` | 轨道一 `RuntimePlugin` / `PromptSectionContributor` / `PluginToolTrust` 契约 |
 | `src/manager/mod.rs` | 安装 / 卸载与状态记账 |
 | `src/state.rs` | 持久化状态模型与 scope |
 | `src/capabilities/` | 五类能力的纯函数扫描器 |
 | `src/commands_registry.rs` | 插件与用户级 slash 命令注册表(`register_user_dirs` 按目录顺序去重合并、前置优先)与展开 |
-| `src/loader.rs` | 扫描结果 → 各 registry 的挂载 / 反挂 |
-| `src/runtime.rs` | 启动期装配与 reload 同步 |
+| `src/loader.rs` | 扫描结果 → 各 registry 的挂载 / 反挂(`register_with_config` 注入配置与共享 KV) |
+| `src/runtime.rs` | 启动期装配(`bootstrap_plugins_v2`)、热重挂(`reload_plugins_v2`)与后台协程取消 |
 | `src/marketplace/` | marketplace 拉取(多种 source) |
 
 ## 禁止事项

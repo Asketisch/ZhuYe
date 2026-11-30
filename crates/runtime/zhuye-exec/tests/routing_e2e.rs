@@ -361,7 +361,18 @@ async fn fallback_spec_takes_over_when_pool_exhausted() {
         .with_policy(policy)
         .with_initial_permission_mode(zhuye_protocol::PermissionMode::Auto);
     let tools = Arc::new(ToolRegistry::default());
-    let thread = AgentThread::new(cfg, registry, tools, None, None);
+    let thread = AgentThread::new(cfg, registry.clone(), tools, None, None);
+    // Plugin v2:挂载 `model-routing` 钩子以承担跨模型 fallback。
+    thread
+        .hook_engine()
+        .register(zhuye_model_routing::ModelRoutingHook::new(
+            zhuye_model_routing::ModelRoutingConfig {
+                fallbacks: vec!["backup/gpt-4o-mini".to_string()],
+                ..Default::default()
+            },
+            Some(registry),
+            None,
+        ));
     let mut handle = thread.submit(make_sub("hi")).await;
 
     let mut saw_spec_fallback = false;
@@ -389,4 +400,76 @@ async fn fallback_spec_takes_over_when_pool_exhausted() {
         "应切到 fallback spec"
     );
     assert!(saw_turn_complete, "fallback 接管后本轮仍应正常收尾");
+}
+
+/// Plugin v2 对照回归:未挂载(禁用)`model-routing` 插件时,即使 `policy` 保留了 `fallbacks`,
+/// 主循环也不再私自切模型,而是如实以 `ALL_CREDENTIALS_EXHAUSTED` 收尾。
+#[tokio::test]
+async fn fallback_spec_stays_off_when_model_routing_disabled() {
+    let registry = Arc::new(ModelRegistry::new());
+    let count_a = Arc::new(Mutex::new(0u32));
+    let c_a: Arc<dyn ModelClient> = Arc::new(AlwaysRateLimitedClient {
+        call_count: count_a,
+    });
+    registry.register_pool(
+        "openai",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: c_a,
+                label: "primary".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let count_b = Arc::new(Mutex::new(0u32));
+    let c_b: Arc<dyn ModelClient> = Arc::new(FlakyClient {
+        call_count: Arc::clone(&count_b),
+        first_error: None,
+    });
+    registry.register_pool(
+        "backup",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: c_b,
+                label: "backup".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let policy = Arc::new(zhuye_llm::RoutingPolicy {
+        main: zhuye_llm::SpecSlot {
+            primary: "openai/gpt-4o".to_string(),
+            fallbacks: vec!["backup/gpt-4o-mini".to_string()],
+            weights: vec![1],
+        },
+        ..Default::default()
+    });
+
+    let cfg = AgentConfig::new("openai/gpt-4o", Path::new("."))
+        .with_policy(policy)
+        .with_initial_permission_mode(zhuye_protocol::PermissionMode::Auto);
+    let tools = Arc::new(ToolRegistry::default());
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+    let mut handle = thread.submit(make_sub("hi")).await;
+
+    let mut saw_spec_fallback = false;
+    let mut saw_exhausted = false;
+    while let Some(ev) = handle.next().await {
+        match ev.msg {
+            EventMsg::Routing(ref r) if r.kind == RoutingEventKind::SpecFallback => {
+                saw_spec_fallback = true;
+            }
+            EventMsg::Error(ref e) if e.code == "ALL_CREDENTIALS_EXHAUSTED" => {
+                saw_exhausted = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_spec_fallback,
+        "禁用 model-routing 时不得发出 SpecFallback"
+    );
+    assert!(saw_exhausted, "应直接上报 ALL_CREDENTIALS_EXHAUSTED");
+    assert_eq!(*count_b.lock(), 0, "禁用插件时备用池不应收到请求");
 }

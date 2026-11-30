@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::sleep;
+use zhuye_hooks::{HookContext, HookEvent};
 use zhuye_llm::{AssistantContent, ChatMessage, ChatRequest, CooldownReason, LlmError, Role};
 use zhuye_protocol::{
     CompositionCategory, CompositionCategoryId, ContentBlock, ContextCompositionEvent, ErrorEvent,
-    Event, EventMsg, RolloutRecord, RoutingEvent, RoutingEventKind, StreamErrorEvent,
-    TokenCountEvent, TokenUsage, TriedCredential,
+    Event, EventMsg, QuotaExhaustedEvent, RolloutRecord, RoutingEvent, RoutingEventKind,
+    StreamErrorEvent, TokenCountEvent, TokenUsage, TriedCredential,
 };
 
 use super::nudge::MAX_AUTO_CONTINUATIONS;
@@ -97,62 +98,19 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     let model = ctx.model.read().clone();
     let initial_spec = ctx.policy.resolve(Role::Main).primary.clone();
-    // R3:spec 在 fallback 链上会变(切模型),故为可变绑定。
     let mut spec = if initial_spec.is_empty() {
         model.clone()
     } else {
         initial_spec
     };
-    // v1.11 桌面#3:复杂度分级路由 —— 当前 effort 档位在
-    // `[routing.main.complexity]` 配置了映射模型时覆盖 initial spec
-    // (「简单任务用快模型、复杂任务用旗舰模型」)。覆盖发生在 fallback
-    // 链构建**之前**:链首即映射 spec,policy 的 fallbacks 仍作可用性兜底。
-    // 缓存提示:换模型 = provider prompt cache 全失效(config schema 文档
-    // 与 GUI 设置页均有说明)。
-    let current_effort = *ctx.effort.read();
-    if let Some(routed) = ctx.cfg.effort_model_route(current_effort) {
-        if routed != spec {
-            tracing::info!(
-                effort = ?current_effort,
-                %routed,
-                previous = %spec,
-                "complexity routing: effort tier mapped to a different model"
-            );
-            spec = routed;
-        }
-    }
-
-    // R3:跨模型 fallback 链 —— primary 之后的 fallback spec 依次接管。
-    //
-    // 池内 credential 全不可用(全冷却 / 全被 exclude)时切到下一个 spec;
-    // 切 spec 会换模型(provider 相同则只是换模型名),因此请求体的 model
-    // 与工具描述覆盖都要跟着换。
-    //
-    // ⚠️ `SpecSlot.fallbacks` 在 v1.0 之前是「只解析不消费」的死字段
-    // (`policy.rs` 的文档承诺过,但 `zhuye-core` 从未读过它)—— 本次接通。
-    let spec_chain: Vec<String> = {
-        let slot = ctx.policy.resolve(Role::Main);
-        let mut chain: Vec<String> = Vec::with_capacity(1 + slot.fallbacks.len());
-        chain.push(spec.clone());
-        for fb in &slot.fallbacks {
-            let fb = fb.trim();
-            if fb.is_empty() || fb == spec {
-                continue;
-            }
-            if !chain.iter().any(|s| s == fb) {
-                chain.push(fb.to_string());
-            }
-        }
-        chain
-    };
-    // 当前 spec 在链上的位置(切 spec 时 +1)。
-    let mut spec_index: usize = 0;
+    let mut current_effort = *ctx.effort.read();
 
     let mut messages = if !state.messages.messages.is_empty() {
         state.messages.messages.clone()
     } else {
         ctx.messages.clone()
     };
+    let last_user_text = extract_last_user_text(&messages);
     if !state.ephemeral_text.trim().is_empty() {
         messages.push(ChatMessage::User(zhuye_llm::UserContent {
             blocks: vec![zhuye_llm::ContentBlock::Text {
@@ -164,6 +122,88 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }));
     }
     messages.extend(recovery_meta_to_messages(&state.recovery_meta));
+
+    // Plugin v2:模型调用前钩子(effort 复杂度映射 / TierRouter 自动分级选模 / 外部选模均由此接入,
+    // 核心层自身不再硬编码切模策略)。
+    let needs_tools = !state.force_final_answer
+        && (!state.effective_tools.is_empty() || !ctx.tools_queue.registry().list().is_empty());
+    let prompt_chars = estimate_prompt_chars(&messages);
+    let before_decision = ctx
+        .hook_engine
+        .dispatch(&HookEvent::BeforeModelCall {
+            model_spec: spec.clone(),
+            effort: current_effort,
+            iteration: state.iteration.saturating_sub(1),
+            prompt_chars,
+            last_user_text,
+            needs_tools,
+            recent_failures: 0,
+            ctx: build_hook_ctx(ctx),
+        })
+        .await
+        .resolve();
+    if let Some(reason) = before_decision.deny_reason {
+        tracing::warn!(%spec, %reason, "model_call denied by BeforeModelCall hook");
+        failed(
+            Vec::new(),
+            ctx,
+            state,
+            &FailedCall {
+                code: "HOOK_DENIED",
+                model: &spec,
+                provider: None,
+                attempt: 0,
+                started: std::time::Instant::now(),
+            },
+        )
+        .await;
+        return None;
+    }
+    if let Some(sw) = before_decision.switched_model {
+        let next_spec = sw.model_spec.trim();
+        if !next_spec.is_empty() && next_spec != spec {
+            let previous = spec.clone();
+            spec = next_spec.to_string();
+            ctx.cfg.bump_cache_generation();
+            tracing::info!(
+                from = %previous,
+                to = %spec,
+                reason = %sw.reason,
+                "model_call: switched model via BeforeModelCall hook"
+            );
+            let _ = ctx
+                .event_tx
+                .send(Event::new(
+                    ctx.sub_id.clone(),
+                    EventMsg::Routing(RoutingEvent {
+                        kind: RoutingEventKind::Switched,
+                        role: "main".into(),
+                        from_credential: Some(previous),
+                        to_credential: Some(spec.clone()),
+                        reason: sw.reason,
+                        cooldown_until_ms: None,
+                    }),
+                ))
+                .await;
+        }
+        if let Some(new_effort) = sw.effort {
+            *ctx.effort.write() = new_effort;
+            current_effort = new_effort;
+        }
+    }
+    for msg in before_decision.injected {
+        if !msg.content.trim().is_empty() {
+            messages.push(ChatMessage::User(zhuye_llm::UserContent {
+                blocks: vec![zhuye_llm::ContentBlock::Text {
+                    text: format!("<system-reminder>\n{}\n</system-reminder>", msg.content),
+                }],
+            }));
+        }
+    }
+
+    // 记录本次 model_call 已尝试过的全部 model_spec,防止 OnModelPoolExhausted 插件切换成环。
+    let mut tried_specs: Vec<String> = vec![spec.clone()];
+    let mut last_error_code: Option<String> = None;
     let plan_mode = *ctx.cfg.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
     let mut tools: Vec<zhuye_llm::ToolSpec> = if state.force_final_answer {
         // v1.x 修复:Plan 模式下保留 ExitPlanMode。最后一轮清空全部工具会
@@ -354,7 +394,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         tools,
         system,
         thinking: Some(zhuye_llm::ThinkingConfig::OpenAIReasoning {
-            effort: (*ctx.effort.read()).into(),
+            effort: current_effort.into(),
         }),
         ..Default::default()
     };
@@ -444,43 +484,31 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         let next_client = match ctx.registry.next_for(&spec, &exclude) {
             Some(nc) => nc,
             None => {
-                // 当前 spec 的池已无可用 credential —— 切到下一个 fallback spec
-                // (跨模型降级);链尾才真正耗尽。
-                if spec_index + 1 < spec_chain.len() {
-                    spec_index += 1;
-                    let previous_spec = spec.clone();
-                    spec = spec_chain[spec_index].clone();
-                    // 换模型 → 请求体的 model 与工具描述覆盖都要跟着换。
-                    request.model = spec
-                        .split_once('/')
-                        .map_or(spec.as_str(), |(_, m)| m)
-                        .to_string();
-                    resolve_for_request(&spec, &mut request.tools, &mut request.system);
-                    // 排除集按 client 指针比对,跨 provider 池不复用 —— 清空后
-                    // 新池的全池重新参与派位。
-                    exclude.clear();
-                    tracing::info!(
-                        from = %previous_spec,
-                        to = %spec,
-                        "model_call: credential pool exhausted; switching to fallback spec"
-                    );
-                    let _ = ctx
-                        .event_tx
-                        .send(Event::new(
-                            ctx.sub_id.clone(),
-                            EventMsg::Routing(RoutingEvent {
-                                kind: RoutingEventKind::SpecFallback,
-                                role: "main".into(),
-                                from_credential: Some(previous_spec),
-                                to_credential: Some(spec.clone()),
-                                reason: "all_credentials_exhausted".into(),
-                                cooldown_until_ms: None,
-                            }),
-                        ))
-                        .await;
+                // 当前 spec 的池已无可用凭据 —— 派发 `OnModelPoolExhausted` 钩子询问
+                // 路由插件(如 `model-routing` 的 fallbacks)是否切换到下一个备选模型。
+                if let Some(sw) = dispatch_pool_exhausted(
+                    ctx,
+                    &spec,
+                    attempt,
+                    &tried_specs,
+                    last_error_code.clone(),
+                )
+                .await
+                {
+                    apply_pool_fallback_switch(
+                        ctx,
+                        &mut spec,
+                        &mut tried_specs,
+                        &mut request,
+                        &mut exclude,
+                        &resolve_for_request,
+                        sw,
+                    )
+                    .await;
+                    last_error_code = None;
                     continue;
                 }
-                // 无可用 client —— provider 未知(这正是耗尽的表现),
+                // 无可用 client 且无插件切换 —— provider 未知(这正是耗尽的表现),
                 // span 的 provider 字段留空。
                 failed(
                     tried.clone(),
@@ -598,6 +626,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             Err(zhuye_llm::task_budget::BudgetedCallError::Model(e)) => {
                 let action = classify_action(&e, default_cooldown_rate_limited);
                 let outcome = outcome_code(&e).to_string();
+                last_error_code = Some(outcome.clone());
                 // v1.10:单凭证且无 fallback 模型时,RetrySame 不把当前
                 // 凭证排除出候选 —— 排除等于直接 ALL_CREDENTIALS_EXHAUSTED,
                 // 「默认自动重试 10 次」在单凭证配置下永远不可达。
@@ -635,46 +664,75 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     }
                     RetryAction::RetrySame { delay_ms } => {
                         let backoff = retry_backoff_ms(delay_ms, attempt);
-                        let ca = per_cred_attempts.entry(cred_ptr).or_insert(0);
-                        if !has_alternative_credential(
-                            ctx,
-                            &spec,
-                            &exclude,
-                            &client,
-                            spec_index,
-                            spec_chain.len(),
-                        ) {
-                            // 单凭证无备选:重置 per-cred 计数,指数退避后
-                            // 同凭证重试(不 exclude),烧满 max_attempts 才放弃。
-                            *ca = 0;
+                        let exhausted_same_cred = per_cred_attempts
+                            .get(&cred_ptr)
+                            .copied()
+                            .is_some_and(|ca| ca >= 2);
+                        let same_pool_alt =
+                            has_same_pool_alternative(ctx, &spec, &exclude, &client);
+                        if same_pool_alt {
+                            if retry_cancelled(&ctx.cancel, backoff).await {
+                                return None;
+                            }
+                            if exhausted_same_cred {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::new(
+                                        ctx.sub_id.clone(),
+                                        EventMsg::Routing(RoutingEvent {
+                                            kind: RoutingEventKind::Switched,
+                                            role: "main".into(),
+                                            from_credential: Some(label.clone()),
+                                            to_credential: None,
+                                            reason: "retry_same_exhausted".into(),
+                                            cooldown_until_ms: None,
+                                        }),
+                                    ))
+                                    .await;
+                            }
+                        } else if exhausted_same_cred {
+                            if retry_cancelled(&ctx.cancel, backoff).await {
+                                return None;
+                            }
+                            if let Some(sw) = dispatch_pool_exhausted(
+                                ctx,
+                                &spec,
+                                attempt,
+                                &tried_specs,
+                                Some(outcome.clone()),
+                            )
+                            .await
+                            {
+                                tried.push(TriedCredential {
+                                    label: label.clone(),
+                                    outcome: outcome.clone(),
+                                });
+                                apply_pool_fallback_switch(
+                                    ctx,
+                                    &mut spec,
+                                    &mut tried_specs,
+                                    &mut request,
+                                    &mut exclude,
+                                    &resolve_for_request,
+                                    sw,
+                                )
+                                .await;
+                                last_error_code = None;
+                                continue;
+                            }
+                            // 单凭证且无可用跨模型 fallback:重置计数继续同凭证退避重试,
+                            // 直到烧满 max_attempts。
+                            if let Some(ca) = per_cred_attempts.get_mut(&cred_ptr) {
+                                *ca = 0;
+                            }
+                            keep_client_for_retry = true;
+                        } else {
+                            // 单凭证首次瞬时失败:保留当前凭据与计数等待下次确认,避免
+                            // 一次瞬时抖动即丢弃或跨模型破缓存。
                             keep_client_for_retry = true;
                             if retry_cancelled(&ctx.cancel, backoff).await {
                                 return None;
                             }
-                        } else if *ca >= 2 {
-                            // 同一凭证的 RetrySame 已重试上限:强制 failover。
-                            // 下方循环尾会无条件把该 client push 进 `exclude`,
-                            // 故 `next_for` 会选另一个凭证。退避防持久瞬时错误
-                            // (SseParse / Http)下无延迟空转刷爆事件流。
-                            if retry_cancelled(&ctx.cancel, backoff).await {
-                                return None;
-                            }
-                            let _ = ctx
-                                .event_tx
-                                .send(Event::new(
-                                    ctx.sub_id.clone(),
-                                    EventMsg::Routing(RoutingEvent {
-                                        kind: RoutingEventKind::Switched,
-                                        role: "main".into(),
-                                        from_credential: Some(label.clone()),
-                                        to_credential: None,
-                                        reason: "retry_same_exhausted".into(),
-                                        cooldown_until_ms: None,
-                                    }),
-                                ))
-                                .await;
-                        } else if retry_cancelled(&ctx.cancel, backoff).await {
-                            return None;
                         }
                     }
                     RetryAction::GiveUp => {
@@ -787,76 +845,93 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             Ok((tb, tc, usg, prov, lbl, trunc, think)) => {
                 break (tb, tc, usg, prov, lbl, trunc, think, client.clone());
             }
-            Err(action) => match action {
-                RetryAction::RetrySame { delay_ms } => {
-                    // v1.5 review:同凭证 RetrySame 上限 —— 与 stream 初始化
-                    // 错误分支的意图对齐:同一凭证最多尝试 2 次,超限强制
-                    // failover(exclude 后 next_for 换池中下一个凭证)。
-                    // 此前 mid-stream 错误路径没有上限检查,持久 SSE 解析 /
-                    // 网络错误会把 max_attempts 全部烧在一个死凭证上,从不
-                    // 尝试其他凭证。
-                    //
-                    // v1.10 例外:单凭证且无 fallback 模型时,failover 无处
-                    // 可去 —— 保持上限只会让「默认自动重试 10 次」退化为
-                    // 「2 次即 ALL_CREDENTIALS_EXHAUSTED」。此时重置计数,
-                    // 同凭证指数退避后继续重试,烧满 max_attempts 才放弃。
-                    let backoff = retry_backoff_ms(delay_ms, attempt);
-                    let ca = per_cred_attempts.entry(cred_ptr).or_insert(0);
-                    if *ca >= 2
-                        && !has_alternative_credential(
-                            ctx,
-                            &spec,
-                            &exclude,
-                            &client,
-                            spec_index,
-                            spec_chain.len(),
-                        )
-                    {
-                        *ca = 0;
+            Err(action) => {
+                last_error_code = Some(match &action {
+                    RetryAction::RetrySame { .. } => "retry_same".to_string(),
+                    RetryAction::Failover => "failover".to_string(),
+                    RetryAction::CooldownAndFailover { .. } => "cooldown_and_failover".to_string(),
+                    RetryAction::GiveUp => "give_up".to_string(),
+                });
+                match action {
+                    RetryAction::RetrySame { delay_ms } => {
+                        let backoff = retry_backoff_ms(delay_ms, attempt);
+                        let exhausted_same_cred = per_cred_attempts
+                            .get(&cred_ptr)
+                            .copied()
+                            .is_some_and(|ca| ca >= 2);
+                        let same_pool_alt =
+                            has_same_pool_alternative(ctx, &spec, &exclude, &client);
+                        if exhausted_same_cred {
+                            if same_pool_alt {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::new(
+                                        ctx.sub_id.clone(),
+                                        EventMsg::Routing(RoutingEvent {
+                                            kind: RoutingEventKind::Switched,
+                                            role: "main".into(),
+                                            from_credential: Some(label.clone()),
+                                            to_credential: None,
+                                            reason: "retry_same_exhausted".into(),
+                                            cooldown_until_ms: None,
+                                        }),
+                                    ))
+                                    .await;
+                                exclude.push(client.clone());
+                                continue;
+                            }
+                            if let Some(sw) = dispatch_pool_exhausted(
+                                ctx,
+                                &spec,
+                                attempt,
+                                &tried_specs,
+                                Some("retry_same_exhausted".into()),
+                            )
+                            .await
+                            {
+                                apply_pool_fallback_switch(
+                                    ctx,
+                                    &mut spec,
+                                    &mut tried_specs,
+                                    &mut request,
+                                    &mut exclude,
+                                    &resolve_for_request,
+                                    sw,
+                                )
+                                .await;
+                                last_error_code = None;
+                                continue;
+                            }
+                            if let Some(ca) = per_cred_attempts.get_mut(&cred_ptr) {
+                                *ca = 0;
+                            }
+                        }
+                        if retry_cancelled(&ctx.cancel, backoff).await {
+                            return None;
+                        }
+                        continue;
                     }
-                    if *ca >= 2 {
-                        let _ = ctx
-                            .event_tx
-                            .send(Event::new(
-                                ctx.sub_id.clone(),
-                                EventMsg::Routing(RoutingEvent {
-                                    kind: RoutingEventKind::Switched,
-                                    role: "main".into(),
-                                    from_credential: Some(label.clone()),
-                                    to_credential: None,
-                                    reason: "retry_same_exhausted".into(),
-                                    cooldown_until_ms: None,
-                                }),
-                            ))
-                            .await;
+                    RetryAction::Failover => {
                         exclude.push(client.clone());
                         continue;
                     }
-                    if retry_cancelled(&ctx.cancel, backoff).await {
+                    RetryAction::CooldownAndFailover { .. } => continue,
+                    RetryAction::GiveUp => {
+                        // v1.x:mid-stream 错误彻底放弃时补一条 failed span
+                        // (错误详情已由 process_stream_events 发 StreamError
+                        // 事件,这里只记 span 骨架)。
+                        record_failed_model_call(
+                            ctx,
+                            &spec,
+                            Some(&provider_name),
+                            attempt,
+                            "stream error (give up)",
+                            llm_call_started,
+                        );
                         return None;
                     }
-                    continue;
                 }
-                RetryAction::Failover => {
-                    exclude.push(client.clone());
-                    continue;
-                }
-                RetryAction::CooldownAndFailover { .. } => continue,
-                RetryAction::GiveUp => {
-                    // v1.x:mid-stream 错误彻底放弃时补一条 failed span
-                    // (错误详情已由 process_stream_events 发 StreamError
-                    // 事件,这里只记 span 骨架)。
-                    record_failed_model_call(
-                        ctx,
-                        &spec,
-                        Some(&provider_name),
-                        attempt,
-                        "stream error (give up)",
-                        llm_call_started,
-                    );
-                    return None;
-                }
-            },
+            }
         }
     };
 
@@ -881,7 +956,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         let raw_finish_reason = "stop";
         tracing::warn!(
             provider = %success_provider,
-            model = %model,
+            model = %spec,
             input_tokens = usage.input_tokens,
             "模型正常结束但产出为空,判为可疑空结果并终止当前 turn"
         );
@@ -974,48 +1049,49 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             .saturating_add(usage.cache_write_tokens);
         su.total_tokens = su.total_tokens.saturating_add(usage.total_tokens);
     }
-    if let Some(tracker) = &ctx.quota_tracker {
-        let pool_name = spec.split_once('/').map_or(spec.as_str(), |(p, _)| p);
-        tracker.record_usage(pool_name, &success_label, usage.total_tokens as u64);
-        let api_snapshot = tracker.check_via_api(pool_name, &success_label).await;
-        let exhausted = match &api_snapshot {
-            Some(s) => s.is_exhausted(),
-            None => tracker.is_exhausted(pool_name, &success_label),
+    // Plugin v2:模型单次流式调用完成钩子(配额统计/耗尽冷却与观测插件均由钩子执行)。
+    let after_decision = ctx
+        .hook_engine
+        .dispatch(&HookEvent::AfterModelCall {
+            model_spec: spec.clone(),
+            provider: success_provider.clone(),
+            credential_label: success_label.clone(),
+            usage: usage.clone(),
+            truncated,
+            has_tool_calls: !tool_calls.is_empty(),
+            elapsed_ms: llm_call_started.elapsed().as_millis() as u64,
+            ctx: build_hook_ctx(ctx),
+        })
+        .await
+        .resolve();
+    for cd in after_decision.cooldowns {
+        let dur = Duration::from_millis(cd.duration_ms);
+        let reason = match &cd.quota_notice {
+            Some(q) => CooldownReason::QuotaExhausted {
+                window_ends_secs: q.window_ends_secs,
+            },
+            None => CooldownReason::Overloaded,
         };
-        if exhausted {
-            let remaining = match &api_snapshot {
-                Some(s) if s.resets_at.is_some() => {
-                    let now = chrono::Utc::now();
-                    let until = s.resets_at.unwrap();
-                    std::time::Duration::from_secs((until - now).num_seconds().max(1) as u64)
-                }
-                _ => tracker.remaining_window(pool_name, &success_label),
-            };
-            let window_ends_secs = remaining.as_secs();
-            ctx.registry.mark_cooldown(
-                pool_name,
-                &success_label,
-                remaining,
-                zhuye_llm::CooldownReason::QuotaExhausted { window_ends_secs },
-            );
-            let used = tracker.used_tokens(pool_name, &success_label).unwrap_or(0);
+        ctx.registry
+            .mark_cooldown(&cd.provider, &cd.label, dur, reason);
+        if let Some(q) = cd.quota_notice {
             tracing::info!(
-                provider = %pool_name,
-                label = %success_label,
-                used, window_ends_secs,
-                via_api = api_snapshot.is_some(),
-                "token plan quota exhausted; switching to next credential"
+                provider = %cd.provider,
+                label = %cd.label,
+                used = q.used_tokens,
+                window_ends_secs = q.window_ends_secs,
+                "after_model_call hook: token plan quota exhausted; switching to next credential"
             );
             let _ = ctx
                 .event_tx
-                .send(zhuye_protocol::Event::new(
+                .send(Event::new(
                     zhuye_protocol::EVENT_ID_NONE,
-                    zhuye_protocol::EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
-                        provider: pool_name.to_string(),
-                        label: success_label.clone(),
-                        used_tokens: used,
-                        max_tokens: 0,
-                        window_ends_secs,
+                    EventMsg::QuotaExhausted(QuotaExhaustedEvent {
+                        provider: cd.provider,
+                        label: cd.label,
+                        used_tokens: q.used_tokens,
+                        max_tokens: q.max_tokens,
+                        window_ends_secs: q.window_ends_secs,
                     }),
                 ))
                 .await;
@@ -1033,7 +1109,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         state.budget_exceeded = true;
         return None;
     }
-    let bare_model = model.split_once('/').map_or(model.as_str(), |(_, m)| m);
+    let bare_model = spec.split_once('/').map_or(spec.as_str(), |(_, m)| m);
     let cost_usd = zhuye_llm::providers::price(bare_model, &usage);
     let _ = ctx
         .event_tx
@@ -1048,9 +1124,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 cost_usd,
                 provider: Some(success_provider.clone()),
                 credential_label: Some(success_label.clone()),
-                // v1.x 模型级统计:完整 model spec,供 TUI / GUI 实时按模型
-                // 展示用量。
-                model: Some(model.clone()),
+                // v1.x 模型级统计:使用实际命中的 `spec`,确保 BeforeModelCall/OnModelPoolExhausted
+                // 切模后用量账本与 TokenCount 归属到真实消费模型。
+                model: Some(spec.clone()),
                 // v1.x:本条是**单次调用**的快照(回合累计由回合收尾处
                 // 另发一条 `turn_total = true` 的事件)。
                 turn_total: false,
@@ -1070,7 +1146,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 turn_id: ctx.turn_id,
                 usage: usage.clone(),
                 cost_usd,
-                model: Some(model.clone()),
+                model: Some(spec.clone()),
                 provider: Some(success_provider.clone()),
                 at: chrono::Utc::now(),
             })
@@ -1109,7 +1185,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         // `[telemetry].record_tool_schemas = true` 时额外记完整 schema
         // (name + description + parameters JSON Schema)。
         let mut req_record = serde_json::json!({
-            "model": model,
+            "model": spec,
             "attempt": attempt,
             "provider": success_provider,
             "credential_label": success_label,
@@ -1325,26 +1401,169 @@ async fn retry_cancelled(cancel: &tokio_util::sync::CancellationToken, delay_ms:
     }
 }
 
-/// v1.10:判断排除当前凭证后是否还有可用候选 —— 同 spec 池内还有其他
-/// 凭证,或 spec 链还有 fallback 模型可切。
-///
-/// 两者都没有(单凭证 + 单模型,最常见的个人配置)时,per-credential
-/// 重试上限失去意义:failover 无处可去,保持上限只会把「自动重试烧满
-/// max_attempts」退化成「两次瞬时错误即整体失败」。调用方据此放宽
-/// 同凭证重试。
-fn has_alternative_credential(
+fn build_hook_ctx(ctx: &NodeContext) -> HookContext {
+    HookContext {
+        session_id: ctx.session_id,
+        turn_id: ctx.turn_id,
+        workspace: ctx.cfg.current_workspace(),
+        permission_mode: ctx.cfg.permission_mode(),
+        approval_policy: None,
+    }
+}
+
+fn extract_last_user_text(messages: &[ChatMessage]) -> String {
+    for msg in messages.iter().rev() {
+        if let ChatMessage::User(uc) = msg {
+            let mut text = String::new();
+            for block in &uc.blocks {
+                if let zhuye_llm::ContentBlock::Text { text: t } = block {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(t);
+                }
+            }
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("<system-reminder>") {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+fn estimate_prompt_chars(messages: &[ChatMessage]) -> usize {
+    fn blocks_chars(blocks: &[zhuye_llm::ContentBlock]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match b {
+                zhuye_llm::ContentBlock::Text { text } => text.chars().count(),
+                zhuye_llm::ContentBlock::Image { data, .. } => data.len(),
+            })
+            .sum()
+    }
+
+    messages
+        .iter()
+        .map(|m| match m {
+            ChatMessage::User(uc) => blocks_chars(&uc.blocks),
+            ChatMessage::Assistant(ac) => {
+                ac.text.as_ref().map_or(0, |t| t.chars().count())
+                    + ac.thinking.as_ref().map_or(0, |t| t.chars().count())
+                    + ac.tool_calls
+                        .iter()
+                        .map(|tc| tc.name.len() + tc.arguments.to_string().len())
+                        .sum::<usize>()
+            }
+            ChatMessage::Tool(tr) => blocks_chars(&tr.content),
+            ChatMessage::System(s) => s.chars().count(),
+        })
+        .sum()
+}
+
+struct PoolFallbackSwitch {
+    new_spec: String,
+    new_effort: Option<zhuye_protocol::ReasoningEffortMirror>,
+    reason: String,
+}
+
+async fn dispatch_pool_exhausted(
+    ctx: &NodeContext,
+    current_spec: &str,
+    attempt: u32,
+    tried_specs: &[String],
+    last_error_code: Option<String>,
+) -> Option<PoolFallbackSwitch> {
+    let resolved = ctx
+        .hook_engine
+        .dispatch(&HookEvent::OnModelPoolExhausted {
+            current_spec: current_spec.to_string(),
+            role: "main".to_string(),
+            attempt,
+            tried_specs: tried_specs.to_vec(),
+            last_error_code,
+            ctx: build_hook_ctx(ctx),
+        })
+        .await
+        .resolve();
+    let sw = resolved.switched_model?;
+    let next_spec = sw.model_spec.trim().to_string();
+    if next_spec.is_empty() || tried_specs.iter().any(|s| s == &next_spec) {
+        return None;
+    }
+    Some(PoolFallbackSwitch {
+        new_spec: next_spec,
+        new_effort: sw.effort,
+        reason: if sw.reason.trim().is_empty() {
+            "all_credentials_exhausted".to_string()
+        } else {
+            sw.reason
+        },
+    })
+}
+
+async fn apply_pool_fallback_switch<F>(
+    ctx: &NodeContext,
+    spec: &mut String,
+    tried_specs: &mut Vec<String>,
+    request: &mut ChatRequest,
+    exclude: &mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
+    resolve_for_request: &F,
+    sw: PoolFallbackSwitch,
+) where
+    F: Fn(&str, &mut Vec<zhuye_llm::ToolSpec>, &mut zhuye_llm::SystemBlocks),
+{
+    let previous_spec = spec.clone();
+    *spec = sw.new_spec;
+    tried_specs.push(spec.clone());
+    request.model = spec
+        .split_once('/')
+        .map_or(spec.as_str(), |(_, m)| m)
+        .to_string();
+    if let Some(new_effort) = sw.new_effort {
+        *ctx.effort.write() = new_effort;
+        request.thinking = Some(zhuye_llm::ThinkingConfig::OpenAIReasoning {
+            effort: new_effort.into(),
+        });
+    }
+    resolve_for_request(spec, &mut request.tools, &mut request.system);
+    request.fold_system_messages();
+    if let Some(caps) = ctx.registry.resolve(spec).map(|c| c.capabilities())
+        && caps.prompt_caching
+    {
+        let _ = zhuye_prompt::inject_cache_control(request, &caps);
+    }
+    // 排除集按 client 指针比对,跨池不复用 —— 清空后新池全池重新参与派位。
+    exclude.clear();
+    tracing::info!(
+        from = %previous_spec,
+        to = %spec,
+        reason = %sw.reason,
+        "model_call: credential pool exhausted; switching via OnModelPoolExhausted hook"
+    );
+    let _ = ctx
+        .event_tx
+        .send(Event::new(
+            ctx.sub_id.clone(),
+            EventMsg::Routing(RoutingEvent {
+                kind: RoutingEventKind::SpecFallback,
+                role: "main".into(),
+                from_credential: Some(previous_spec),
+                to_credential: Some(spec.clone()),
+                reason: sw.reason,
+                cooldown_until_ms: None,
+            }),
+        ))
+        .await;
+}
+
+/// 判断排除当前凭据后同 `spec` 池内是否还有其他可用凭据。
+fn has_same_pool_alternative(
     ctx: &NodeContext,
     spec: &str,
     exclude: &[Arc<dyn zhuye_llm::ModelClient>],
     current: &Arc<dyn zhuye_llm::ModelClient>,
-    spec_index: usize,
-    spec_chain_len: usize,
 ) -> bool {
-    // spec 链还有 fallback 模型 → 排除当前凭证后循环可跨模型降级。
-    if spec_index + 1 < spec_chain_len {
-        return true;
-    }
-    // 探测:把当前凭证也加进排除集后池内是否还有别的凭证。
     let mut probe = exclude.to_vec();
     probe.push(current.clone());
     ctx.registry.next_for(spec, &probe).is_some()

@@ -44,8 +44,52 @@ pub enum HookDecision {
     /// (`ApprovalKind::Hook`)。`reason` 作为决策预览显示在模态框中。
     /// M6。
     Ask { reason: String },
+    /// 切换本次(或池耗尽降级后)使用的模型 spec 及可选思考强度(仅 BeforeModelCall / OnModelPoolExhausted 消费)。
+    SwitchModel {
+        model_spec: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<zhuye_protocol::ReasoningEffortMirror>,
+        #[serde(default)]
+        reason: String,
+    },
+    /// 将指定 provider 凭据池下的某个凭据置入冷却(主要供 AfterModelCall 配合配额监控或外部限流器使用)。
+    CooldownCredential {
+        provider: String,
+        label: String,
+        duration_ms: u64,
+        #[serde(default)]
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_notice: Option<QuotaExhaustedNotice>,
+    },
     /// 单次 hook 调用返回的多重决策。
     Combined(Vec<HookDecision>),
+}
+
+/// 配额耗尽事件的附加元数据(供 `AfterModelCall` 触发 `QuotaExhausted` 协议事件)。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QuotaExhaustedNotice {
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+    pub window_ends_secs: u64,
+}
+
+/// 从 `HookDecision::SwitchModel` 提取的切模指令。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelSwitchDirective {
+    pub model_spec: String,
+    pub effort: Option<zhuye_protocol::ReasoningEffortMirror>,
+    pub reason: String,
+}
+
+/// 从 `HookDecision::CooldownCredential` 提取的凭据冷却指令。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CooldownDirective {
+    pub provider: String,
+    pub label: String,
+    pub duration_ms: u64,
+    pub reason: String,
+    pub quota_notice: Option<QuotaExhaustedNotice>,
 }
 
 impl HookDecision {
@@ -77,6 +121,10 @@ pub struct ResolvedDecision {
     pub injected: Vec<SystemMessage>,
     /// 若任一叶子为 `PermissionOverride` 则 `Some`。
     pub permission_override: Option<PermissionMode>,
+    /// 切模指令;多个 `SwitchModel` 时后者覆盖前者(与 `merge` 语义一致)。
+    pub switched_model: Option<ModelSwitchDirective>,
+    /// 所有 `CooldownCredential` 叶子的凭据冷却指令(按出现序)。
+    pub cooldowns: Vec<CooldownDirective>,
 }
 
 impl ResolvedDecision {
@@ -126,6 +174,32 @@ impl HookDecision {
             }
             HookDecision::PermissionOverride(m) => {
                 out.permission_override = Some(*m);
+            }
+            HookDecision::SwitchModel {
+                model_spec,
+                effort,
+                reason,
+            } => {
+                out.switched_model = Some(ModelSwitchDirective {
+                    model_spec: model_spec.clone(),
+                    effort: *effort,
+                    reason: reason.clone(),
+                });
+            }
+            HookDecision::CooldownCredential {
+                provider,
+                label,
+                duration_ms,
+                reason,
+                quota_notice,
+            } => {
+                out.cooldowns.push(CooldownDirective {
+                    provider: provider.clone(),
+                    label: label.clone(),
+                    duration_ms: *duration_ms,
+                    reason: reason.clone(),
+                    quota_notice: quota_notice.clone(),
+                });
             }
             HookDecision::Allow => {}
         }
@@ -251,5 +325,50 @@ mod tests {
         ]);
         let r = d.resolve();
         assert_eq!(r.modified_args, Some(serde_json::json!({"a": 2})));
+    }
+
+    /// `SwitchModel` 后者覆盖前者,`CooldownCredential` 全部按序保留,`Deny` 仍压制二者。
+    #[test]
+    fn resolve_switch_model_and_cooldown_semantics() {
+        let d = HookDecision::Combined(vec![
+            HookDecision::SwitchModel {
+                model_spec: "openai/gpt-4o-mini".into(),
+                effort: Some(zhuye_protocol::ReasoningEffortMirror::Low),
+                reason: "first".into(),
+            },
+            HookDecision::CooldownCredential {
+                provider: "openai".into(),
+                label: "k1".into(),
+                duration_ms: 5_000,
+                reason: "quota".into(),
+                quota_notice: Some(QuotaExhaustedNotice {
+                    used_tokens: 100,
+                    max_tokens: 100,
+                    window_ends_secs: 60,
+                }),
+            },
+            HookDecision::SwitchModel {
+                model_spec: "anthropic/claude-opus-4".into(),
+                effort: Some(zhuye_protocol::ReasoningEffortMirror::High),
+                reason: "escalate".into(),
+            },
+            HookDecision::CooldownCredential {
+                provider: "anthropic".into(),
+                label: "k2".into(),
+                duration_ms: 10_000,
+                reason: "rate_limit".into(),
+                quota_notice: None,
+            },
+        ]);
+        let r = d.resolve();
+        assert!(r.deny_reason.is_none());
+        let sw = r.switched_model.expect("应保留最后一条 SwitchModel");
+        assert_eq!(sw.model_spec, "anthropic/claude-opus-4");
+        assert_eq!(sw.effort, Some(zhuye_protocol::ReasoningEffortMirror::High));
+        assert_eq!(sw.reason, "escalate");
+        assert_eq!(r.cooldowns.len(), 2);
+        assert_eq!(r.cooldowns[0].label, "k1");
+        assert!(r.cooldowns[0].quota_notice.is_some());
+        assert_eq!(r.cooldowns[1].label, "k2");
     }
 }

@@ -20,7 +20,7 @@ use zhuye_core::{AgentConfig, AgentThread};
 use zhuye_hooks::builtins::{PlanModeGate, build_read_before_edit};
 use zhuye_llm::ModelRegistry;
 use zhuye_mcp::McpConnectionManager;
-use zhuye_plugin::runtime::{SharedPluginRuntime, bootstrap_plugins};
+use zhuye_plugin::runtime::{PluginBootstrapOptions, SharedPluginRuntime, bootstrap_plugins_v2};
 use zhuye_protocol::{Event, EventMsg, Submission, ThreadId};
 use zhuye_task::coordinator::CoordinatorConfig;
 use zhuye_tools::{Sanitizer, ToolRegistry, ToolSource};
@@ -229,33 +229,7 @@ pub struct HeadlessSession {
     pub unsettled_inputs: usize,
     /// 运行时插件状态 —— exec / serve 用它在 submit 前展开
     /// `/plugin:ns:name args` 形式的 slash 命令(`expand_user_input`)。
-    /// `HOME` 缺失或 plugins 目录不存在时 `Option` 内为 `None`。
     pub plugin_runtime: SharedPluginRuntime,
-}
-
-/// v1.x:models.dev 社区目录后台刷新(24h TTL,失败仅 debug 日志)。
-/// 审计改进:此前 `refresh_if_stale` 在框架内无任何调用方 —— 长期运行
-/// 的 exec/serve 会一直用内嵌快照或陈旧磁盘缓存。刷新在 detached task
-/// 里跑,**不阻塞启动**;双门控:
-/// - 模型为 mock(`ZHUYE_MODEL=mock` / spec 前缀 `mock/`)→ 跳过,
-///   离线测试零网络;
-/// - env `ZHUYE_MODELS_DEV_REFRESH=0` → 跳过(嵌入方总开关)。
-fn spawn_models_dev_refresh(model_spec: &str) {
-    let provider = model_spec.split_once('/').map_or(model_spec, |(p, _)| p);
-    let is_mock = provider == "mock" || model_spec.starts_with("mock");
-    if is_mock || std::env::var("ZHUYE_MODELS_DEV_REFRESH").as_deref() == Ok("0") {
-        return;
-    }
-    tokio::spawn(async move {
-        match zhuye_llm::refresh_if_stale().await {
-            Ok(true) => tracing::debug!("models.dev 目录已按 TTL 后台刷新"),
-            Ok(false) => {}
-            Err(e) => tracing::debug!(
-                error = %e,
-                "models.dev 目录后台刷新失败(离线可用,沿用快照/磁盘缓存)"
-            ),
-        }
-    });
 }
 
 /// 装配公共前半段:config → tracing → 工具注册表 → task manager →
@@ -981,9 +955,6 @@ pub async fn bootstrap_normal(
         }
     }
 
-    // v1.x:models.dev 目录后台刷新(mock / 显式关闭时跳过;detached,
-    // 不阻塞启动)。
-    spawn_models_dev_refresh(&model);
     let mut cfg = AgentConfig::new(model.clone(), workspace.clone())
         .with_sandbox_default(sandbox_default)
         .with_sandbox_writable(sandbox_writable.clone())
@@ -993,7 +964,7 @@ pub async fn bootstrap_normal(
         .with_policy(policy)
         .with_token_budget(token_budget)
         .with_max_iterations(max_iterations)
-        .with_quota_tracker(quota_tracker)
+        .with_quota_tracker(quota_tracker.clone())
         .with_tool_env(tool_env)
         .with_telemetry(telemetry_sink.clone())
         .with_cancel(cancel.clone())
@@ -1006,9 +977,6 @@ pub async fn bootstrap_normal(
         // v1.10 功能4:`[model].reasoning_effort` 作为会话初始思考强度
         // (运行时仍可经 `Op::SetEffort` 覆盖;发 wire 前按模型族钳制)。
         .with_initial_effort(initial_cfg.resolve_reasoning_effort())
-        // v1.11 桌面#3:复杂度分级路由 —— `[routing.main.complexity]` 的
-        // effort → 模型映射(空表 = 不启用;热重载 routing 段可更新)。
-        .with_effort_model_routes(initial_cfg.effort_model_routes())
         // v1.11 基建#11 / v1.x plan-mode:初始权限模式选择(纯函数见
         // `initial_permission_mode`,含 full_auto → Bubble 的安全基线注释)。
         .with_initial_permission_mode(initial_permission_mode(args.full_auto, args.plan_mode))
@@ -1203,14 +1171,28 @@ pub async fn bootstrap_normal(
     )));
 
     let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
-    let plugin_runtime = bootstrap_plugins(
+    let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
+        Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+            &initial_cfg,
+            Some(&model),
+            quota_tracker,
+        ));
+    let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
         thread.hook_engine(),
         mcp_for_plugins,
         skills_for_plugins,
         factory.clone(),
-        &enabled_plugins,
-        Some(reload_tx.clone()),
+        PluginBootstrapOptions {
+            workspace: workspace.clone(),
+            session_id: thread_id,
+            model_registry: registry.clone(),
+            enabled_plugins: enabled_plugins.clone(),
+            disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
+            plugin_configs: initial_cfg.plugins.config.clone(),
+            event_tx: Some(reload_tx.clone()),
+            runtime_plugins: vec![model_routing_plugin],
+        },
     )
     .await;
     // B4:用户级 slash 命令目录(workspace + 用户级),与 plugin 命令
@@ -1372,8 +1354,10 @@ pub async fn bootstrap_resumed(
     );
     factory.set_telemetry(telemetry_sink.clone());
     factory.set_cancel(cancel.clone());
-    // v1.x:models.dev 目录后台刷新(resume 路径与 normal 同口径)。
-    spawn_models_dev_refresh(&model);
+    let quota_tracker = build_quota_tracker(&initial_cfg);
+    if let Some(t) = &quota_tracker {
+        t.load_state();
+    }
     let cfg = AgentConfig::new(model.clone(), workspace.clone())
         .with_sandbox_default(sandbox_default)
         .with_sandbox_writable(sandbox_writable.clone())
@@ -1381,6 +1365,7 @@ pub async fn bootstrap_resumed(
         .with_m4(m4)
         .with_approval_context(factory.approval_context())
         .with_policy(Arc::new(initial_cfg.routing_policy_with(&model)))
+        .with_quota_tracker(quota_tracker.clone())
         .with_telemetry(telemetry_sink.clone())
         .with_cancel(cancel.clone())
         // 回填 session_id:submission_loop 每轮 `rec.replay(cfg.session_id)`
@@ -1590,14 +1575,28 @@ pub async fn bootstrap_resumed(
         let (tx, _rx) = tokio::sync::mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
         Arc::new(McpConnectionManager::new(tx))
     });
-    let plugin_runtime = bootstrap_plugins(
+    let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
+        Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+            &initial_cfg,
+            Some(&model),
+            quota_tracker,
+        ));
+    let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
         hook_engine.clone(),
         mcp_for_plugins,
         skills_for_plugins,
         factory.clone(),
-        &resolve_enabled_plugins(args, &initial_cfg),
-        None,
+        PluginBootstrapOptions {
+            workspace: workspace.clone(),
+            session_id: thread_id,
+            model_registry: registry.clone(),
+            enabled_plugins: resolve_enabled_plugins(args, &initial_cfg),
+            disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
+            plugin_configs: initial_cfg.plugins.config.clone(),
+            event_tx: None,
+            runtime_plugins: vec![model_routing_plugin],
+        },
     )
     .await;
     // B4:resume 路径同样挂用户级命令目录(见 bootstrap_normal 注释)。

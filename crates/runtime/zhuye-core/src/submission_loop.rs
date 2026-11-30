@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zhuye_hooks::{HookContext, HookEngine, HookEvent};
-use zhuye_llm::{ChatMessage, SharedModelRegistry, SharedQuotaTracker};
+use zhuye_llm::{ChatMessage, SharedModelRegistry};
 use zhuye_protocol::{
     AbortReason, ContextCompactedEvent, ContextCompactedStrategy, ErrorEvent, Event, EventMsg,
     ExtensionsRescannedEvent, GuardStatsEvent, MessageRole, PermissionMode,
@@ -167,10 +167,6 @@ pub struct NodeContext {
     pub todos_slot: Arc<parking_lot::RwLock<Option<String>>>,
     /// 在同一会话中串行持久化待办更新与压缩快照。
     pub todo_persistence: Arc<tokio::sync::Mutex<()>>,
-    /// v1.x 功能 7:token plan 配额追踪器。`None` = 不追踪(无 credential
-    /// 声明配额);`Some` = `model_call` 在 LLM 调用成功后累计 usage,
-    /// 耗尽时对该 credential 触发 cooldown,`next_for` 顺位切到下一个 plan。
-    pub quota_tracker: Option<SharedQuotaTracker>,
     /// v1.x Plan mode:共享的 `PlanApprovalGate`,供 `tool_exec` 在
     /// LLM 调用 `EnterPlanModeTool` / `ExitPlanModeTool` 后直接注册
     /// waiter 并通过 `dispatch_plan_request` / `dispatch_plan_ready`
@@ -894,7 +890,6 @@ pub async fn submission_loop(
                     goal: cfg.goal.clone(),
                     todos_slot: todos_slot.clone(),
                     todo_persistence: todo_persistence.clone(),
-                    quota_tracker: cfg.quota_tracker.clone(),
                     // v1.x Plan mode:把 submission_loop 拥有的共享
                     // `PlanApprovalGate` 与 session subscriber list clone
                     // 进去,让 `tool_exec` 在 LLM 调 EnterPlanMode /

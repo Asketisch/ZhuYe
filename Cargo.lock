@@ -7904,6 +7904,7 @@ dependencies = [
  "zhuye-llm",
  "zhuye-mcp",
  "zhuye-memory",
+ "zhuye-model-routing",
  "zhuye-notes",
  "zhuye-plugin",
  "zhuye-prompt",
@@ -8143,6 +8144,7 @@ dependencies = [
  "zhuye-hooks",
  "zhuye-llm",
  "zhuye-memory",
+ "zhuye-model-routing",
  "zhuye-notes",
  "zhuye-permissions",
  "zhuye-prompt",
@@ -8223,6 +8225,7 @@ dependencies = [
  "zhuye-lsp",
  "zhuye-mcp",
  "zhuye-memory",
+ "zhuye-model-routing",
  "zhuye-notes",
  "zhuye-permissions",
  "zhuye-plugin",
@@ -8436,6 +8439,29 @@ dependencies = [
  "zhuye-bm25",
  "zhuye-fs",
  "zhuye-protocol",
+]
+
+[[package]]
+name = "zhuye-model-routing"
+version = "0.1.18"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "tracing",
+ "zhuye-config",
+ "zhuye-hooks",
+ "zhuye-llm",
+ "zhuye-mcp",
+ "zhuye-plugin",
+ "zhuye-protocol",
+ "zhuye-tools",
 ]
 
 [[package]]

@@ -39,6 +39,13 @@ pub enum HookEventKind {
     TaskCompleted,
     /// `TaskUpdate` 改了除 status→completed 之外的字段时触发。
     TaskUpdated,
+    // ── Plugin v2:模型调用生命周期事件 ──
+    /// 模型流式调用发起前触发:允许路由插件动态切换 `model_spec` / `effort` 或拒绝调用。
+    BeforeModelCall,
+    /// 当前 `model_spec` 的凭据池全部耗尽/冷却时触发:允许路由插件返回跨模型降级 `SwitchModel`。
+    OnModelPoolExhausted,
+    /// 模型单次流式调用成功收尾后触发:允许配额/观测插件记账或通过 `CooldownCredential` 冷却凭据。
+    AfterModelCall,
 }
 
 /// 触发 stop 的原因。
@@ -138,6 +145,39 @@ pub enum HookEvent {
         task: serde_json::Value,
         changed_fields: Vec<String>,
     },
+    // ── Plugin v2:模型调用生命周期事件 ──
+    /// 模型流式调用发起前触发:允许路由插件动态切换 `model_spec` / `effort` 或拒绝调用。
+    BeforeModelCall {
+        model_spec: String,
+        effort: zhuye_protocol::ReasoningEffortMirror,
+        iteration: u32,
+        prompt_chars: usize,
+        last_user_text: String,
+        needs_tools: bool,
+        recent_failures: u32,
+        ctx: HookContext,
+    },
+    /// 当前 `model_spec` 的凭据池全部耗尽/冷却时触发:允许路由插件返回跨模型降级 `SwitchModel`。
+    OnModelPoolExhausted {
+        current_spec: String,
+        role: String,
+        attempt: u32,
+        /// 本次 `model_call` 已经尝试过的 spec 列表(防止插件切换成环)。
+        tried_specs: Vec<String>,
+        last_error_code: Option<String>,
+        ctx: HookContext,
+    },
+    /// 模型单次流式调用成功收尾后触发:允许配额/成本/观测插件记账或冷却凭据。
+    AfterModelCall {
+        model_spec: String,
+        provider: String,
+        credential_label: String,
+        usage: zhuye_protocol::TokenUsage,
+        truncated: bool,
+        has_tool_calls: bool,
+        elapsed_ms: u64,
+        ctx: HookContext,
+    },
 }
 
 impl HookEvent {
@@ -156,6 +196,9 @@ impl HookEvent {
             HookEvent::TaskCreated { .. } => HookEventKind::TaskCreated,
             HookEvent::TaskCompleted { .. } => HookEventKind::TaskCompleted,
             HookEvent::TaskUpdated { .. } => HookEventKind::TaskUpdated,
+            HookEvent::BeforeModelCall { .. } => HookEventKind::BeforeModelCall,
+            HookEvent::OnModelPoolExhausted { .. } => HookEventKind::OnModelPoolExhausted,
+            HookEvent::AfterModelCall { .. } => HookEventKind::AfterModelCall,
         }
     }
 }
@@ -219,5 +262,67 @@ mod tests {
         };
         let back: HookContext = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.workspace, PathBuf::from("/tmp"));
+    }
+
+    /// 模型生命周期三事件的 `kind()` 与 JSON 往返序列化校验。
+    #[test]
+    fn model_lifecycle_events_serde_roundtrip() {
+        let ctx = HookContext {
+            session_id: ThreadId::new(),
+            turn_id: TurnId::new(),
+            workspace: PathBuf::from("/tmp/ws"),
+            permission_mode: PermissionMode::Auto,
+            approval_policy: None,
+        };
+        let events = vec![
+            (
+                HookEvent::BeforeModelCall {
+                    model_spec: "openai/gpt-5".into(),
+                    effort: zhuye_protocol::ReasoningEffortMirror::High,
+                    iteration: 1,
+                    prompt_chars: 1200,
+                    last_user_text: "重构架构".into(),
+                    needs_tools: true,
+                    recent_failures: 0,
+                    ctx: ctx.clone(),
+                },
+                HookEventKind::BeforeModelCall,
+            ),
+            (
+                HookEvent::OnModelPoolExhausted {
+                    current_spec: "openai/gpt-5".into(),
+                    role: "main".into(),
+                    attempt: 2,
+                    tried_specs: vec!["openai/gpt-5".into()],
+                    last_error_code: Some("rate_limited".into()),
+                    ctx: ctx.clone(),
+                },
+                HookEventKind::OnModelPoolExhausted,
+            ),
+            (
+                HookEvent::AfterModelCall {
+                    model_spec: "anthropic/claude-sonnet-4".into(),
+                    provider: "anthropic".into(),
+                    credential_label: "primary".into(),
+                    usage: zhuye_protocol::TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        cached_tokens: 20,
+                        ..Default::default()
+                    },
+                    truncated: false,
+                    has_tool_calls: true,
+                    elapsed_ms: 420,
+                    ctx,
+                },
+                HookEventKind::AfterModelCall,
+            ),
+        ];
+        for (ev, expected_kind) in events {
+            assert_eq!(ev.kind(), expected_kind);
+            let json = serde_json::to_string(&ev).expect("应可序列化");
+            let back: HookEvent = serde_json::from_str(&json).expect("应可反序列化");
+            assert_eq!(back.kind(), expected_kind);
+        }
     }
 }

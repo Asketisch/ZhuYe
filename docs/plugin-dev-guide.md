@@ -185,7 +185,11 @@ tools: [bash]
 | `deny`(别名 `block`) | 拒绝,`reason` 展示给用户 |
 | `ask` | 转人工确认,`reason` 作为提问 |
 | `inject`(别名 `message`) | 注入系统提醒(`reason` 即内容) |
+| `switch_model` | 模型生命周期切模(`BeforeModelCall` / `OnModelPoolExhausted`),附 `model_spec` / 可选 `effort` / `reason` |
+| `cooldown_credential` | 将凭据置入冷却(`AfterModelCall`),附 `provider` / `label` / `duration_ms` / 可选 `quota_notice` |
 
+- **插件配置透传**:manifest 声明 `[user_config.<key>]` 且用户在 `[plugins.config.<name>]` 填值后,宿主自动填充 `default` 并做类型/边界校验,结果序列化注入环境变量 `ZHUYE_PLUGIN_CONFIG_JSON`。
+- **模型生命周期事件名**:`hooks.json` 还支持 `before_model_call`、`on_model_pool_exhausted`、`after_model_call`。
 - **fail-closed**:超时 / 非零退出 → Deny(守卫不可用宁可拒绝)。
 - `matcher` 仅对 `PreToolUse` / `PostToolUse` 生效,支持 `*` / `?` 通配。
 - **环境变量卫生**:默认剔除名称含 secret 模式的 env
@@ -221,14 +225,14 @@ WASM 是面向社区的**进程内插件形态**:任何语言按一份契约产�
 
 ### 4.1 两种世界
 
-`wit/plugin.wit`(`package zhuye:plugin@0.1.0`)定义两个世界,组件按需
-实现其一:
+`wit/plugin.wit`(`package zhuye:plugin@0.1.0`)与 `wit/v0.2.0/plugin.wit`(`package zhuye:plugin@0.2.0`)共同定义以下两个世界,宿主自适应实例化(推荐新组件使用 `@0.2.0`):
 
 - **`zhuye-hook`**:`handle(event) -> result<string, string>` —— 事件
   JSON 进,决策 JSON 出(`decision` 协议与 shell hook 完全一致,§3.4);
 - **`zhuye-tool`**:`describe() -> string`(返回工具声明 JSON)+ 
   `invoke(args) -> result<string, string>`(返回协议层 ToolOutput 完整
   wire 形态:`content` / `is_error` / `metadata` / `elapsed_ms` 缺一不可)。
+- **`@0.2.0` 有状态 `host-context`**:额外导入 `get-config()`(读取 `[plugins.config.<name>]` 校验后配置 JSON)与 `state-get` / `state-set` / `state-delete`(跨轮有界内存 KV,上限 64 键 / 64 KiB,同一插件下 Hook 与 Tool 共享),同时保持无 FS / 无网络 / 无环境变量的纯沙箱边界。`@0.1.0` 无状态组件完全向后兼容。
 
 ABI 刻意选 **JSON 字符串**:动态语言作者无需生成强类型绑定。
 

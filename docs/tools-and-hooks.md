@@ -145,7 +145,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 
 ## §4 Hook 事件与决策协议
 
-### §4.1 事件(12 类,`zhuye-hooks/src/event.rs`)
+### §4.1 事件(15 类,`zhuye-hooks/src/event.rs`)
 
 | 事件 | 触发点 | hook 可否决 |
 |---|---|---|
@@ -159,6 +159,9 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 | `PreCompact` | 压缩执行前 | 是(Deny 跳过本轮压缩) |
 | `PostCompact` | 压缩完成后,v1.6 | 否(审计 / 恢复钩子) |
 | `TaskCreated` / `TaskUpdated` / `TaskCompleted` | 任务板生命周期 | 否 |
+| `BeforeModelCall` | 模型流式调用前(Plugin v2) | 是(Deny / SwitchModel / InjectMessage) |
+| `OnModelPoolExhausted` | 当前 model_spec 凭据池全部耗尽时(Plugin v2) | 切模(SwitchModel) |
+| `AfterModelCall` | 单次模型流式调用成功后(Plugin v2) | 冷却(CooldownCredential) |
 
 `HookEvent` 不携带完整 `ToolContext`(避免 tools↔hooks 循环依赖),
 需要上下文的事件提供精简 `HookContext { session_id, turn_id, workspace,
@@ -166,17 +169,16 @@ permission_mode, approval_policy }`(`approval_policy` 为本回合的审批策�
 覆盖,`None` = 未覆盖;`PlanModeGate` 用它实现「完全访问下 Plan 模式放开
 bash」)。
 
-### §4.2 决策(7 种,`decision.rs`)
+### §4.2 决策(9 种,`decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
 `InjectMessage(SystemMessage)` / `PermissionOverride(PermissionMode)` /
-`Ask { reason }`(转人工审批模态)/ `Combined(Vec)`(单 hook 返回多重
-决策)。
+`Ask { reason }`(转人工审批模态)/ `SwitchModel { model_spec, effort, reason }`(模型生命周期切换)/ `CooldownCredential { provider, label, duration_ms, reason, quota_notice }`(冷却凭据与可选配额事件)/ `Combined(Vec)`(单 hook 返回多重决策)。
 
 ### §4.3 规范化与合并优先级
 
 `Combined` 由 `HookDecision::resolve()` 递归展平,按优先级归类叶子:
-**Deny > Ask > ModifyArgs(后者胜) > InjectMessage(全部收集)**。
+**Deny > Ask > SwitchModel(后者胜) > ModifyArgs(后者胜) > CooldownCredential(全部收集) > InjectMessage(全部收集)**。
 `Allow` 不参与优先级,只表示"无动作"。
 
 展平按叶子**出现顺序** DFS 归类(栈式遍历会反转顺序,导致

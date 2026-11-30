@@ -192,6 +192,32 @@ mode = "observe"
 
 [dynamic_context]
 enabled = false
+
+## Plugin v2 插件配置([plugins.config.<name>])
+
+所有插件(包括内置进程内 `RuntimePlugin` 与外部目录 / WASM `@0.2.0` 插件)
+统一在 `[plugins.config.<plugin_name>]` 配置参数,由宿主结合 manifest
+`[user_config]` 默认值与校验规则注入;禁用任何默认开插件写入 `[plugins].disabled_plugins`:
+
+```toml
+[plugins]
+disabled_plugins = [] # 例如 ["model-routing"] 彻底关闭自动切模与 models.dev 刷新
+
+[plugins.config.model-routing]
+auto_tier = true
+hysteresis = 2
+fallbacks = ["anthropic/claude-sonnet-4"]
+quota_tracking = true
+models_dev_refresh = true
+
+[plugins.config.model-routing.tiers]
+cheap = "openai/gpt-4o-mini"
+standard = "openai/gpt-5"
+flagship = "anthropic/claude-opus-4"
+```
+
+存量 `[routing.main]` (`fallbacks` / `complexity`) 会自动桥接为 `model-routing`
+基底,显式 `[plugins.config.model-routing]` 字段优先覆盖。
 ```
 
 ## 从旧配置迁移（v1 → v2）

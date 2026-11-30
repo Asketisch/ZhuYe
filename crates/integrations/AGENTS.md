@@ -21,6 +21,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 | `zhuye-shell` | 常驻 shell 会话池:启动进程 / 增量读 / 写 stdin / kill | 常驻 shell |
 | `zhuye-git-tools` | git 工作流 MCP server 协议层:分支摘要 / checkpoint 快照 | git 工作流 |
 | `zhuye-kms` | 本地知识库 wiki(grep 检索 + dream 固化),`plugins/kms` 的能力本体 | [zhuye-kms/](zhuye-kms/AGENTS.md) |
+| `zhuye-model-routing` | 自动切换模型插件(`plugins/model-routing` 本体):`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、`QuotaTracker` 冷却与 `models.dev` 后台刷新 | `plugins/model-routing/` + `RuntimePlugin` |
 
 ## 本层本地契约
 

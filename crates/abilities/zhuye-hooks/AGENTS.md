@@ -12,9 +12,9 @@
 ### 1. 事件与决策是对外协议,按 additive 规则演进
 
 - `src/event.rs` 定义事件种类(`HookEventKind`),`src/decision.rs` 定义决策种类(`HookDecision`)。
-- 两者都是**对外可观察**的:shell hook 以 JSON 形式收事件、回决策,插件 hook 也走同一套;因此**既有变体的语义不可改动**,新增只能是 additive。
+- 两者都是**对外可观察**的:shell hook 以 JSON 形式收事件、回决策,插件 hook 与 Plugin v2 `RuntimePlugin` 也走同一套;因此**既有变体的语义不可改动**,新增只能是 additive(v2 新增模型生命周期三事件 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 与两类决策 `SwitchModel` / `CooldownCredential`)。
 - 新增变体时同步:`docs/tools-and-hooks.md` §4.1(事件表)与 §4.2(决策表)、以及双 SDK 遇到未知变体时的降级路径(未知变体要能降级不崩)。
-- 同一事件下多个 hook 返回的决策由 `HookEngine::merge` 按文档 §4.3 的优先级合并;`HookDecision::Combined` 只展平一层。
+- 同一事件下多个 hook 返回的决策由 `HookEngine::merge` 按文档 §4.3 的优先级合并(**Deny > Ask > SwitchModel(后者胜) > ModifyArgs > CooldownCredential(全部收集) > InjectMessage(全部收集)**);`HookDecision::Combined` 只展平一层。
 
 ### 2. shell hook 的执行协议以本 crate 为准
 
