@@ -161,16 +161,34 @@ def tracked_files() -> list[Path]:
 
 def commit_messages() -> list[tuple[str, str]]:
     """全部可达提交的 (短 sha, 完整提交信息)。"""
+    # 扫描范围用 --branches/--tags/--remotes 而非 --all:--all 连本地工具的
+    # 会话检查点引用(如 refs/codex/turn-diffs/*)也扫,那些引用钉着改写前的
+    # 旧历史对象,会让历史清理后的门禁永远红;而它们不是可发布的项目历史。
     out = subprocess.check_output(
-        ["git", "-C", str(ROOT), "log", "--all", "--format=%H%x00%B%x00"], text=False
+        [
+            "git", "-C", str(ROOT), "log",
+            "--branches", "--tags", "--remotes",
+            "--format=%H%x00%B%x00",
+        ],
+        text=False,
     )
-    chunks = out.split(b"\0")
+    # 修复字条:此前按单个 \0 切分后步进 3 取 (hash, body) 对 —— 但 git 在
+    # 每条记录末尾还有 \n 分隔符,块序列实为 [hash, body, "\nhash", body,
+    # ...],步进 3 从第二条起 hash/body 全部错位,约 2/3 的提交信息从未被
+    # 扫描(历史提交信息里的品牌名残留因此长期漏报)。改为按记录终止符
+    # "\0\n" 整体切分,记录内按首个 \0 拆 hash 与 body。
     pairs: list[tuple[str, str]] = []
-    for i in range(0, len(chunks) - 2, 3):
-        sha = chunks[i].decode("utf-8", "replace").strip()
-        body = chunks[i + 1].decode("utf-8", "replace")
+    for record in out.split(b"\0\n"):
+        if not record:
+            continue
+        sha, _, body = record.partition(b"\0")
         if sha:
-            pairs.append((sha[:12], body))
+            pairs.append(
+                (
+                    sha.decode("utf-8", "replace").strip()[:12],
+                    body.decode("utf-8", "replace"),
+                )
+            )
     return pairs
 
 
