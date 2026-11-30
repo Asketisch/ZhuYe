@@ -899,7 +899,7 @@ fn build_spawn_user_input_skips_footer_when_disabled() {
 fn resolve_role_prompt_switches_with_child_model() {
     use zhuye_protocol::PromptSelection;
     let workspace = tempfile::tempdir().expect("tempdir");
-    let mut cfg = AgentConfig::new("mock/main", workspace.path());
+    let cfg = AgentConfig::new("mock/main", workspace.path());
     *cfg.prompt_selection.write() = Some(PromptSelection::Auto);
     let factory = dummy_factory();
     factory.set_parent_config(cfg);

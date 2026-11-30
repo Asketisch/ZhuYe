@@ -29,6 +29,12 @@ fn read_buffer(
 /// `com.apple.provenance` 等系统管理属性用户进程无权写入（`cp -p` /
 /// `rsync -X` 同样报 EPERM），不值得为保留一条系统属性让整次写入失败。
 /// 其余错误照常上抛。
+///
+/// 修复字条：本函数只有 macOS 调用方（上方 copy_metadata 的降级分支与
+/// macOS 专属用例），Linux 的 copy_metadata 自带内联复制不经过它。不加
+/// cfg 门控时它在 Linux 下是死代码，被全局 `-D warnings` 判成编译错误，
+/// 曾致 2026-11-30 起 CI 全红（macOS 本地编译不可见）。
+#[cfg(target_os = "macos")]
 pub(super) fn copy_xattrs_individually(source: &File, destination: &File) -> io::Result<()> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
