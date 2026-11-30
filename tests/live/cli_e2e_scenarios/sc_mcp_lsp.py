@@ -21,6 +21,7 @@ import os
 import stat
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cli_e2e_lib as lib
@@ -230,7 +231,7 @@ def _run_mcp_dynamic_and_elicitation(cx: lib.Ctx) -> None:
         ] if cx.gateway else None,
     )
     s1 = cx.session(env1, label="mcp-dyn")
-    s1.wait_or_seen(
+    fsx_started = s1.wait_or_seen(
         lambda e: lib.etype(e) == "mcp_server_started" and lib._msg(e).get("server") == "fsx",
         20,
         what="mcp_server_started(fsx)",
@@ -240,6 +241,12 @@ def _run_mcp_dynamic_and_elicitation(cx: lib.Ctx) -> None:
         20,
         what="mcp_server_started(elicit)",
     )
+    # 修复原因/依据:tools/list_changed 是服务端异步通知触发二次 list_all_tools 后再写入
+    # 注册表的;若 mcp_server_started(fsx) 在二次拉取完成前发出(尚列着旧工具),此处短等
+    # 让 on_tool_list_changed 的 ToolsChanged 在首轮工具执行前落定。
+    fsx_names = (lib._msg(fsx_started) or {}).get("tool_names") or []
+    if "mcp__fsx__extra" not in fsx_names:
+        time.sleep(0.2)
 
     elic_log: list[dict] = []
     t1 = s1.turn(

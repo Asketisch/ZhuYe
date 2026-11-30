@@ -278,13 +278,16 @@ impl McpConnectionManager {
             .iter()
             .map(|t| tool_descriptor_from_rmcp(&name, t))
             .collect::<Vec<_>>();
-        // 刷新可能发生在本次列表应答之后(通知先到):快照版本更新时以快照为准。
+        // 刷新可能发生在本次列表应答期间或之后(通知先到):在单次写锁内完成版本判定与写入,
+        // 避免先读后写期间释放锁导致旧清单反过来覆写 on_tool_list_changed 已写入的新快照。
         {
-            let snapshots = self.tool_snapshots.read().await;
+            let mut snapshots = self.tool_snapshots.write().await;
             if let Some((version, descriptors)) = snapshots.get(&name)
                 && *version > base_version
             {
                 tool_descriptors = descriptors.clone();
+            } else {
+                snapshots.insert(name.clone(), (base_version, tool_descriptors.clone()));
             }
         }
         let (status_tx, _status_rx) = watch::channel(McpServerStatus::Started);
@@ -302,12 +305,6 @@ impl McpConnectionManager {
             transport_kind,
             startup_config: cfg,
         };
-        // 记录当前生效的工具快照(运行期刷新会覆盖它)。
-        {
-            let mut snapshots = self.tool_snapshots.write().await;
-            let version = snapshots.get(&name).map_or(0, |(version, _)| *version);
-            snapshots.insert(name.clone(), (version, tool_descriptors.clone()));
-        }
         // 插 map。
         {
             let mut handles = self.handles.write().await;
