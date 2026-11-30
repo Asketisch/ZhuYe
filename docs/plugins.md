@@ -45,6 +45,7 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 | [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | 目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(门控型,默认关) |
 | [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + 洞见固化(dream)(需先构建二进制) |
 | [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
+| [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | v1.12 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开**;关闭仅停主动轮询,请求级耗尽切换(zhuye-core)不受影响 |
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
@@ -56,7 +57,7 @@ goal-queue / web-search / notebook / verify-hooks / lsp 是**门控型**插件:
 注册与否由插件启用状态决定,判定单一事实源是 `zhuye-plugin` 的
 `bundled_plugin_enabled`(默认开关表 `BUNDLED_PLUGIN_DEFAULTS`)。
 
-- **默认开**(web-search / notebook):空配置下与插件化之前完全一致;
+- **默认开**(web-search / notebook / smart-switch):空配置下与插件化之前完全一致(smart-switch 在无 quota 声明时零开销);
   关闭走 `zhuye plugin disable <id>@inline` 或 config
   `[plugins].disabled_plugins`(工具不进注册表,`tool_search` 搜不到);
 - **默认关**(goal-queue / verify-hooks / lsp):enable 后等价于原有
