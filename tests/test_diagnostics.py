@@ -17,7 +17,10 @@ class DiagnosticsTest(unittest.TestCase):
             root = Path(tmp)
             suite = root / "suite"
             suite.mkdir()
-            for name in ("conftest.py", "wire.py"):
+            # 拷贝闭包须与 conftest.py 的本地导入一致(conftest 还依赖
+            # gateway.py)—— 缺文件时 conftest 加载即 ImportError,pytest
+            # exit 4 且零输出,证据目录为空(曾致 CI 的 runner registry 红)。
+            for name in ("conftest.py", "wire.py", "gateway.py"):
                 shutil.copy2(ROOT / "tests/functional" / name, suite / name)
             (suite / "test_failure.py").write_text(
                 'def test_failure(sandbox):\n'

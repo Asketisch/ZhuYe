@@ -1,8 +1,9 @@
 """能力覆盖层的 pytest fixture(唯一职责:提供隔离环境与被测对象)。
 
-共享设施在 `wire.py`(唯一命名模块)—— 不用 `from conftest import ...` 的写法:
-两个测试层各有一个 conftest.py,同名导入在一次性收集整个 tests/ 时会按
-sys.path 顺序解析到错误的那一份。
+共享设施在 `wire.py` 与 `gateway.py`(脚本化假 LLM 网关)两个命名模块 ——
+不用 `from conftest import ...` 的写法:两个测试层各有一个 conftest.py,
+同名导入在一次性收集整个 tests/ 时会按 sys.path 顺序解析到错误的那一份。
+把本层设施拷进临时套件时,拷贝闭包必须覆盖 conftest.py 的全部本地导入。
 
 用例按被测能力分入六个子目录(protocol / tools / orchestration /
 persistence / cli / runtime)。子目录里的用例 `from wire import ...` 靠
