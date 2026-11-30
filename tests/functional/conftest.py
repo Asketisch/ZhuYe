@@ -143,7 +143,7 @@ def fake_llm(sandbox: Sandbox) -> Iterator[Callable[..., tuple[ScriptedGateway, 
         group_id: str = "stub",
         credentials: list[dict[str, str]] | None = None,
         pin: str | None = None,
-        extra_config: str = "",
+        extra_config: str | Callable[[ScriptedGateway], str] = "",
         **gateway_kwargs: Any,
     ) -> tuple[ScriptedGateway, str]:
         """gateway_kwargs 透传给 ScriptedGateway(如网关级 usage 覆盖)。"""
@@ -161,9 +161,11 @@ def fake_llm(sandbox: Sandbox) -> Iterator[Callable[..., tuple[ScriptedGateway, 
                 )
         else:
             config += f'api_key = ""\nbase_url = "{gateway.base_url}"\n'
-        # extra_config 落在 [active] 之前,追加自有表(如 [routing])不会被吞。
+        # extra_config 落在 [active] 之前,追加自有表(如 [routing])不会被吞;
+        # 支持 callable(gateway) -> str —— 跨组用例要在追加的第二个
+        # [[model_group]] 里引用本网关 base_url。
         if extra_config:
-            config += extra_config
+            config += extra_config(gateway) if callable(extra_config) else extra_config
         config += f'\n[active]\ngroup = "{group_id}"\n'
         if pin:
             config += f'credential = "{pin}"\n'

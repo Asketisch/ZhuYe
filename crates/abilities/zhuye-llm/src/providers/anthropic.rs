@@ -332,6 +332,15 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
     match status {
         401 => LlmError::Auth,
         429 => {
+            // v1.12 智能切换:429 + 耗尽文案(如 usage_limit_reached)按耗尽
+            // 处理 —— RateLimited 会丢掉 body,下游 classify_action 无从
+            // 识别「用完了」。映射为 Provider{429} 交统一耗尽分类。
+            if crate::billing::exhaustion::classify_exhaustion(429, body).is_some() {
+                return LlmError::Provider {
+                    status: 429,
+                    message: body.to_string(),
+                };
+            }
             let retry_after_ms = parse_retry_after_ms(headers).unwrap_or(1000);
             LlmError::RateLimited { retry_after_ms }
         }

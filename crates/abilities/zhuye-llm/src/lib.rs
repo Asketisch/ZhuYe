@@ -40,6 +40,7 @@ pub mod task_budget;
 pub use billing::accounts;
 pub use billing::cooldown;
 pub use billing::credential;
+pub use billing::exhaustion::{ExhaustionKind, classify_exhaustion};
 pub use billing::quota;
 pub use billing::spend;
 pub use cache_warming::{
