@@ -749,3 +749,64 @@ async fn full_auto_and_plan_mode_are_mutually_exclusive() {
         "错误信息应说明互斥,实得: {err}"
     );
 }
+
+/// 仅模型/端点无关段(或空 diff)重载时不得重建 ModelRegistry 中的客户端实例,
+/// 避免打断在飞 MockClient 脚本游标或丢弃连接池。
+#[tokio::test]
+async fn handle_reload_preserves_registry_client_when_model_sections_unchanged() {
+    use std::sync::Arc;
+    use zhuye_llm::{CredentialPool, MockClient, MockReply, PoolEntry};
+
+    let registry = Arc::new(ModelRegistry::new());
+    let original = Arc::new(MockClient::with_script(vec![
+        MockReply::Text {
+            text: "first".into(),
+        },
+        MockReply::Text {
+            text: "second".into(),
+        },
+    ]));
+    registry.register_pool(
+        "mock",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: original.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let (tx, _rx) = mpsc::channel::<Event>(4);
+    let old_cfg = zhuye_config::ZhuyeConfig::default();
+    let mut new_cfg = old_cfg.clone();
+    new_cfg.compact.trigger_tokens = Some(12_345);
+    let path = std::path::PathBuf::from("/tmp/test-preserve-registry.toml");
+    let agent_cfg = AgentConfig::new("mock/mock-1", "/tmp");
+
+    handle_reload(
+        &old_cfg,
+        &new_cfg,
+        &registry,
+        &agent_cfg,
+        None,
+        None,
+        &path,
+        &tx,
+        None,
+        &ToolRegistry::default(),
+        None,
+        None,
+    )
+    .await
+    .expect("handle_reload ok");
+
+    let current = registry
+        .next_for("mock", &[])
+        .expect("mock 池应仍在 registry 中")
+        .client;
+    assert!(
+        Arc::ptr_eq(&current, &(original as Arc<dyn zhuye_llm::ModelClient>)),
+        "非模型配置重载不应替换现有 ModelClient 实例"
+    );
+}

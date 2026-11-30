@@ -23,8 +23,6 @@
 //! 内容 hash 不同才推 watch channel —— 避免无变更时的无意义广播。
 //! 生产用 `ConfigWatcher::spawn`(60s),测试用 `spawn_with_poll` 短间隔。
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -125,8 +123,6 @@ async fn run_debounce_loop(
         }
     });
 
-    // 初始 hash 用于 polling 兜底的去重(避免无变更时无意义广播)。
-    let mut last_hash = hash_config(&cfg_tx.borrow());
     // 后台 polling 兜底 FSEvents 漏事件;`Skip` 行为避免 load 阻塞时堆积。
     let mut poll = tokio::time::interval(poll_interval);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -145,28 +141,33 @@ async fn run_debounce_loop(
                 }
                 tokio::time::sleep(DEBOUNCE).await;
                 while async_rx.try_recv().is_ok() {}
-                try_reload(&path, &cfg_tx, &mut last_hash, "fs").await;
+                try_reload(&path, &cfg_tx, "fs").await;
             }
-            // polling 兜底:周期 reload;hash 变了才广播。
+            // polling 兜底:周期 reload;结构变化才广播。
             _ = poll.tick() => {
-                try_reload(&path, &cfg_tx, &mut last_hash, "poll").await;
+                try_reload(&path, &cfg_tx, "poll").await;
             }
         }
     }
 }
 
 /// 尝试 reload 配置并在内容变化时广播。`source` 仅用于 log 区分 fs/poll 路径。
-async fn try_reload(
-    path: &Path,
-    cfg_tx: &watch::Sender<ZhuyeConfig>,
-    last_hash: &mut u64,
-    source: &str,
-) {
+async fn try_reload(path: &Path, cfg_tx: &watch::Sender<ZhuyeConfig>, source: &str) {
     match crate::load::load_from_file(path) {
         Ok(new_cfg) => {
-            let h = hash_config(&new_cfg);
-            if h != *last_hash {
-                *last_hash = h;
+            // 修复原因/依据:此前用 `format!("{cfg:?}")` 算 hash 去重。`ZhuyeConfig`
+            // 含 `HashMap` 字段(如 `[mcp_servers.<name>.env]`),每次重新解析都会分配
+            // 新随机 seed 的 `HashMap`,2 个以上 key 时约 50% 概率输出不同遍历序;
+            // `.zhuye/` 目录内任何运行时文件变动都会经父目录 watcher 触发 `try_reload`,
+            // 导致等价配置被误判变化并广播空 diff reload,进而重建 ModelRegistry 里的
+            // `MockClient`(脚本游标归零、单轮重复执行工具调用)。改为直接用
+            // `PartialEq` 对比结构相等性(并在作用域结束立即释放 borrow Ref 再 send),
+            // 彻底消除哈希随机序引起的虚假热重载。
+            let changed = {
+                let prev = cfg_tx.borrow();
+                *prev != new_cfg
+            };
+            if changed {
                 tracing::info!(path = %path.display(), "config reloaded ({source})");
                 // 发送失败 = 所有 receiver 都 drop 了,主 loop 会在下次 fs/poll 退出。
                 let _ = cfg_tx.send(new_cfg);
@@ -182,15 +183,6 @@ async fn try_reload(
             );
         }
     }
-}
-
-/// 对配置做内容 hash,用于 polling 兜底的去重。
-/// 仅在同一进程内比较,因此 `DefaultHasher` 的非稳定 seed 无影响。
-fn hash_config(cfg: &ZhuyeConfig) -> u64 {
-    let mut h = DefaultHasher::new();
-    // `ZhuyeConfig` 已派生 `Debug`,`{:?}` 输出包含所有字段,跨字段差异会反映在 hash 上。
-    format!("{cfg:?}").hash(&mut h);
-    h.finish()
 }
 
 /// 用于测试:只探测一个事件(无需真 watcher)。
@@ -372,11 +364,39 @@ mod tests {
         assert_eq!(rx.borrow().active.group.as_deref(), Some("openai"));
         let _ = rx.borrow_and_update();
 
-        // 再等几个 poll tick(文件未改),`changed()` 应一直等待(hash dedup 生效)。
+        // 再等几个 poll tick(文件未改),`changed()` 应一直等待(结构相等去重生效)。
         let no_change = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
         assert!(
             no_change.is_err(),
-            "polling should NOT re-send unchanged config (hash dedup broken)"
+            "polling should NOT re-send unchanged config (equality dedup broken)"
         );
+    }
+
+    /// 含多键 HashMap 的未修改配置反复 `try_reload` 不得产生虚假变更通知。
+    ///
+    /// 回归保护:`[mcp_servers.<name>.env]` 含 >=2 个 key 时,每次 `load_from_file`
+    /// 都会新建不同随机 seed 的 `HashMap`;此前用 `format!("{cfg:?}")` 算 hash,
+    /// 等价配置有 50%+ 概率被误判为变化。
+    #[tokio::test(flavor = "current_thread")]
+    async fn unchanged_config_with_hashmap_fields_never_false_triggers_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[mcp_servers.res]\ncommand = \"mock_mcp_server\"\n\n[mcp_servers.res.env]\nK1 = \"v1\"\nK2 = \"v2\"\nK3 = \"v3\"\nK4 = \"v4\"\n",
+        )
+        .unwrap();
+
+        let initial = crate::load::load_from_file(&path).unwrap();
+        let (cfg_tx, mut rx) = watch::channel(initial);
+        let _ = rx.borrow_and_update();
+
+        for i in 0..20 {
+            try_reload(&path, &cfg_tx, "test").await;
+            assert!(
+                !rx.has_changed().unwrap(),
+                "第 {i} 次 reload 等价配置不应触发变更通知"
+            );
+        }
     }
 }

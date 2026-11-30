@@ -114,7 +114,16 @@ pub async fn handle_reload(
     plugin_runtime: Option<&SharedPluginRuntime>,
     hook_engine: Option<&Arc<zhuye_hooks::HookEngine>>,
 ) -> Result<(), String> {
-    if let Err(e) = new_cfg.apply_to_registry(registry) {
+    // 修复原因/依据:仅在模型/端点/发现/窗口覆盖相关配置段确实变化时才重建
+    // ModelRegistry 池。若只是 `[mcp_servers]` / `[hooks]` 等无关段变更(或
+    // `old_cfg == new_cfg` 空重载),无条件 `apply_to_registry` 会重建所有连接池
+    // 并在 mock 模式下用 `MockClient::from_env()` 顶掉在飞会话的脚本游标。
+    let registry_cfg_changed = old_cfg.model_group != new_cfg.model_group
+        || old_cfg.active != new_cfg.active
+        || old_cfg.model != new_cfg.model
+        || old_cfg.context_windows != new_cfg.context_windows
+        || old_cfg.model_discovery != new_cfg.model_discovery;
+    if registry_cfg_changed && let Err(e) = new_cfg.apply_to_registry(registry) {
         return Err(format!("apply_to_registry failed: {e}"));
     }
     let sections_changed = diff_sections(old_cfg, new_cfg);
