@@ -36,8 +36,8 @@ pub trait ModelClient: Send + Sync {
     }
 
     /// v1.0.0-rc2: 强类型 provider 标识。默认 `Custom` —— 让 plugin /
-    /// test stub 无需 override 即可编译。3 个内置 client 各自 override
-    /// 为 `Anthropic` / `OpenAI` / `Ollama`。
+    /// test stub 无需 override 即可编译。内置 client 各自 override
+    /// 为 `Anthropic` / `OpenAI` / `Ollama` / `Google`。
     fn provider_kind(&self) -> ProviderKind {
         ProviderKind::Custom
     }

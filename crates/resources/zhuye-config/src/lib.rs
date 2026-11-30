@@ -20,7 +20,7 @@
 //!
 //! [[model_group]]        # 模型组数组
 //! id = "anthropic"       # 组 id = 模型 spec 前缀
-//! endpoint = "anthropic" # 线格式:openai | anthropic | ollama
+//! endpoint = "anthropic" # 线格式:openai | anthropic | ollama | google
 //! api_key = "sk-ant-..." # 也可由 ANTHROPIC_API_KEY env 提供(仅固定 id 组)
 //! base_url = "https://api.anthropic.com"   # 可选:自定义 endpoint
 //! model = "claude-3-5-sonnet-latest"       # 可选:默认模型

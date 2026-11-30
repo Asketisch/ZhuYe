@@ -30,7 +30,7 @@ id = "openai"                       # group id = model spec prefix (<id>/<model>
                                    # name `mock` — violating groups are skipped with a
                                    # warning instead of breaking the rest of the config
 label = "OpenAI"                    # display name (defaults to the id)
-endpoint = "openai"                 # wire format: openai | anthropic | ollama
+endpoint = "openai"                 # wire format: openai | anthropic | ollama | google
 api_key = ""                        # endpoints without auth can stay empty
 base_url = "https://api.kilo.ai/api/gateway"
 model = "free"                      # free model: one is picked from the catalog at runtime
@@ -58,8 +58,12 @@ reasoning_effort = "high"           # thinking effort: low|medium|high|max|ultra
 
 Groups with `endpoint = "anthropic"` also support keyless local gateways
 (`api_key = ""` plus an explicit `base_url`, e.g. LM Studio). Groups with
-`endpoint = "ollama"` additionally accept the local-inference-only fields
-`keep_alive_secs` / `num_ctx` / `num_gpu`.
+`endpoint = "google"` speak the Google AI (Gemini) wire format
+(`streamGenerateContent`): the official endpoint authenticates via
+`x-goog-api-key`, third-party Gemini-compatible gateways (explicit
+`base_url`) via Bearer. Groups with `endpoint = "ollama"` additionally
+accept the local-inference-only fields `keep_alive_secs` / `num_ctx` /
+`num_gpu`.
 
 ## Persona / user preferences (`[active].persona`)
 
@@ -195,9 +199,10 @@ Model-name prefixes are stripped only for group ids declared in the config
 plus `mock` — real model names (e.g. `spark-2/qwen3.8-27b-nvfp4`) are kept
 verbatim.
 
-Env fallbacks are kept for the three fixed group ids only: `ANTHROPIC_API_KEY`
-for `anthropic`, `OPENAI_API_KEY` for `openai`, and `OLLAMA_HOST` +
-`OLLAMA_API_KEY` for `ollama`. Other groups never read env — a third-party
+Env fallbacks are kept for the fixed group ids only: `ANTHROPIC_API_KEY`
+for `anthropic`, `OPENAI_API_KEY` for `openai`, `OLLAMA_HOST` +
+`OLLAMA_API_KEY` for `ollama`, and `GEMINI_API_KEY` (falling back to
+`GOOGLE_API_KEY`) for `google`. Other groups never read env — a third-party
 gateway swallowing `OPENAI_API_KEY` is harder to diagnose than a missing key.
 
 Hot reload, cooldown failover, `model = "free"` catalog discovery and
@@ -237,6 +242,7 @@ mounting); restart the session after changing it.
 |------|--------|
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | credential fallback (only for the `openai` / `anthropic` groups) |
 | `OLLAMA_HOST` / `OLLAMA_API_KEY` | credential fallback (only for the `ollama` group) |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | credential fallback (only for the `google` group; the former wins) |
 | `ZHUYE_MODEL` | overrides the model spec; `=mock` for offline runs |
 | `ZHUYE_PROVIDER` | overrides the active model group id |
 | `ZHUYE_HOME` | data directory, defaults to `~/.zhuye` |

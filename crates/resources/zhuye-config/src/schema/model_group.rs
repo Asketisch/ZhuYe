@@ -48,8 +48,9 @@ pub struct ModelGroupSection {
     #[serde(default)]
     pub label: Option<String>,
     /// 线格式:`"openai"`(Chat Completions,`responses_api = true` 时
-    /// `/v1/responses`)、`"anthropic"`(Messages)或 `"ollama"`(本地
-    /// 推理)。未知值 builder 跳过该组并 warn(与「坏值宽松吞掉」的
+    /// `/v1/responses`)、`"anthropic"`(Messages)、`"ollama"`(本地
+    /// 推理)或 `"google"`(Google AI / Gemini `streamGenerateContent`)。
+    /// 未知值 builder 跳过该组并 warn(与「坏值宽松吞掉」的
     /// 既有口径一致)。
     #[serde(default)]
     pub endpoint: String,
@@ -57,7 +58,8 @@ pub struct ModelGroupSection {
     ///
     /// 特殊组的 env 兜底:组 `anthropic` 回退 `ANTHROPIC_API_KEY`,组
     /// `openai` 回退 `OPENAI_API_KEY`,组 `ollama` 回退 `OLLAMA_HOST` /
-    /// `OLLAMA_API_KEY`。
+    /// `OLLAMA_API_KEY`,组 `google` 回退 `GEMINI_API_KEY` /
+    /// `GOOGLE_API_KEY`。
     #[serde(default)]
     pub api_key: Option<String>,
     /// 组端点 base_url。

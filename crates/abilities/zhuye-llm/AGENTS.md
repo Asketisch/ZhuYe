@@ -13,9 +13,9 @@
 
 - provider 实现放在 `providers/` 下,各自实现 `client.rs` 的 `ModelClient` trait;`providers/mod.rs` 只放 provider 之间共享的 helper(版本段端点拼接、SSE 响应校验)。
 - provider 对外声明的能力走 `capabilities.rs` 的 `Capabilities` 标志位(`tool_use` / `prompt_caching` / `extended_thinking` / `vision` / `json_mode` / `system_blocks`)。**`zhuye-core` 据此决定是否注入 cache breakpoint、是否启用 extended thinking、是否发送多块 system prompt** —— 标志填错,行为会在上层静默走偏。
-- provider 身份用强类型的 `ProviderKind` 表达(`Anthropic` / `OpenAI` / `Ollama` / `Custom`),不要退回字符串比较。
+- provider 身份用强类型的 `ProviderKind` 表达(`Anthropic` / `OpenAI` / `Ollama` / `Google` / `Custom`),不要退回字符串比较。
 - 多凭据场景走 `registry.rs` 的 `ModelRegistry`(name → `CredentialPool`,加权轮询 + cooldown 过滤),单凭据元数据在 `billing/credential.rs`,冷却状态在 `billing/cooldown.rs`(计费族五模块由 `billing/mod.rs` 统一声明)。
-- 端点有模型清单 API 的 provider 必须实现 `ModelClient::list_models`(trait 默认 `Ok(None)` = 诚实降级「无清单端点」):openai / responses / ollama / anthropic 均已实现(anthropic 走 `GET {base}/v1/models`,认证头与 chat 同规则)。**404/405 返回 `Ok(None)`、其余状态如实报错**;清单发现(`zhuye-config::discovery`)依赖本能力做 `model = "free"` 解析与 `zhuye models list`,GUI 侧展示清单另有直连实现,新增/改动时两侧口径要保持一致。
+- 端点有模型清单 API 的 provider 必须实现 `ModelClient::list_models`(trait 默认 `Ok(None)` = 诚实降级「无清单端点」):openai / responses / ollama / anthropic / google 均已实现(anthropic 走 `GET {base}/v1/models`,google 走 `GET {base}/v1beta/models`,认证头与 chat 同规则)。**404/405 返回 `Ok(None)`、其余状态如实报错**;清单发现(`zhuye-config::discovery`)依赖本能力做 `model = "free"` 解析与 `zhuye models list`,GUI 侧展示清单另有直连实现,新增/改动时两侧口径要保持一致。
 
 ### 2. 内联 System 消息折叠是发 wire 前的硬步骤
 
@@ -57,8 +57,31 @@
 
 - **协议不变式**:`ChatEvent::Usage.input_tokens` 是「本次 prompt 的全部输入」,`cached_tokens`(cache_read)与 `cache_write_tokens`(cache_creation)都是它的**子集**,不是并列项。引擎内所有消费者(计价、缓存命中率、上下文占用、压缩触发)都按这个不变式写。
 - **Anthropic 线缆相反**:它的 `usage.input_tokens` 只报「既未从缓存读出、也未为缓存写入」的部分,**不含**两个缓存分段。原样透传会让 `cached > input`,后果是缓存命中率算出 > 100%(真实案例 1052%)、`pricing::price` 的 `non_cached` 饱和到 0(新鲜输入按缓存价计费)、`total_tokens` 与上下文占用系统性低报、压缩几乎永不触发。
-- **适配层义务**:Anthropic 适配器在发射 `ChatEvent::Usage` 前调用 `zhuye_protocol::TokenUsage::fold_cache_segments(raw_input, cached, cache_write)` 折入(见 `src/providers/anthropic.rs`);OpenAI 兼容 / Responses 的 `prompt_tokens` 本就含 cached,无需折入;Ollama / mock 无缓存段。
+- **适配层义务**:Anthropic 适配器在发射 `ChatEvent::Usage` 前调用 `zhuye_protocol::TokenUsage::fold_cache_segments(raw_input, cached, cache_write)` 折入(见 `src/providers/anthropic.rs`);OpenAI 兼容 / Responses 的 `prompt_tokens` 本就含 cached,无需折入;Google(Gemini)的 `promptTokenCount` 同口径含 `cachedContentTokenCount`,无需折入;Ollama / mock 无缓存段。
 - **新增 provider 的同步点**:线缆的 `input_tokens` 若**不含**缓存分段,必须在发射前折入,并补一条断言「`cached ≤ input`」的回归测试。
+
+### 7. Google(Gemini)线格式的三个非显然差异
+
+`src/providers/google.rs` 与 OpenAI / Anthropic 的关键差异,改它之前先知道:
+
+- **functionResponse 按「工具名」而非 call_id 配对** —— 线缆上没有 call_id
+  概念;`From<ChatRequest>` 扫描更早的 assistant `tool_calls` 建 call_id →
+  工具名映射再发 `functionResponse`,流侧的 `ToolUseStart.id` 是适配层
+  合成的(`call_<序号>`,只在回合内唯一),永不上 wire;
+- **工具参数整块到达** —— `functionCall.args` 是完整 JSON 对象,没有增量
+  分片,适配层发 `ToolUseStart` + 一次性 `ToolUseDelta`(全量),下游聚合
+  路径与 OpenAI 分片形态共用,无需特判;
+- **SSE 无终态哨兵** —— 没有 `[DONE]` 帧,靠 `finishReason`(STOP /
+  MAX_TOKENS…)判定收尾;`MAX_TOKENS` → `MessageStopTruncated`(引擎自动
+  续接截断回合),SAFETY 等其余 reason 一律 plain stop(内容策略拦截,
+  续接也无产出)。
+
+认证分派:官方端点 `x-goog-api-key`,第三方 Gemini 兼容网关(显式
+`base_url`)Bearer,空 key 两个头都不发 —— 与 Anthropic 的 is_official
+分派同型。显式 thinking(`ThinkingConfig::Enabled`)映射
+`thinkingConfig.thinkingBudget`,且因 API 要求
+`thinkingBudget < maxOutputTokens`,`warming_replayable` 对它返回 false
+(与 Anthropic 同型约束)。
 
 ## 核心文件导航
 

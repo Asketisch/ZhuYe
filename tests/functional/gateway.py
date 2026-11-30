@@ -11,9 +11,10 @@
 - **原始帧逃生舱**:`status`(HTTP 状态码 + Retry-After)、`raw`
   (任意响应体原样回放)、`in_stream_error`(200 SSE + 流内 error 帧)
   覆盖语义级表达不了的场景(故障转移、交错分片、非 SSE 响应等);
-- **双方言**:`dialect="openai"`(Chat Completions SSE,`[DONE]` 收尾)
-  与 `"anthropic"`(Messages SSE),由用例写入的
-  `[[model_group]].endpoint` 决定走哪条;
+- **三方言**:`dialect="openai"`(Chat Completions SSE,`[DONE]` 收尾)、
+  `"anthropic"`(Messages SSE,类型化事件)与 `"google"`(Gemini
+  `streamGenerateContent` SSE,无哨兵帧靠 `finishReason` 收尾),由用例
+  写入的 `[[model_group]].endpoint` 决定走哪条;
 - **请求记录**:`gateway.requests`(解析后的请求体)与
   `gateway.request_meta`(path / Authorization)供「引擎实际发给模型
   什么」的字段级断言(第二轮上下文 / 工具序列化 / 认证头);
@@ -89,8 +90,8 @@ class ScriptedGateway:
         usage: dict[str, int] | None = None,
         router: Callable[[dict[str, Any], int], list[dict[str, Any]] | None] | None = None,
     ) -> None:
-        if dialect not in ("openai", "anthropic"):
-            raise ValueError(f"不支持的方言:{dialect!r}(仅 openai / anthropic)")
+        if dialect not in ("openai", "anthropic", "google"):
+            raise ValueError(f"不支持的方言:{dialect!r}(仅 openai / anthropic / google)")
         self.dialect = dialect
         # 请求路由钩子:`(请求体, 第几次调用) -> 脚本列表 | None`。
         # **仅当脚本队列已空时**调用:返回列表则整段入队(按请求内容
@@ -155,6 +156,8 @@ class ScriptedGateway:
                 "authorization": handler.headers.get("authorization"),
                 # anthropic 官方 API 用 x-api-key(自定义 base_url 才走 Bearer)。
                 "x_api_key": handler.headers.get("x-api-key"),
+                # google 官方 API 用 x-goog-api-key(自定义 base_url 才走 Bearer)。
+                "x_goog_api_key": handler.headers.get("x-goog-api-key"),
             })
             req_no = len(self.requests)
             if self.router is not None and self._repeating is None and not self._queue:
@@ -195,8 +198,12 @@ class ScriptedGateway:
 
     def _handle_get(self, handler: BaseHTTPRequestHandler) -> None:
         # 模型清单探测(list_models)一律回空清单:假网关不做动态模型目录,
-        # 显式模型名 + 脚本回复是唯一受支持的用法。
-        payload = json.dumps({"object": "list", "data": []}).encode()
+        # 显式模型名 + 脚本回复是唯一受支持的用法。形状按方言给
+        # (openai `{"object":"list","data":[]}` / google `{"models":[]}`),
+        # 解析器对空清单的判定路径各自可走通。
+        payload = json.dumps(
+            {"models": []} if self.dialect == "google" else {"object": "list", "data": []}
+        ).encode()
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(payload)))
@@ -250,7 +257,8 @@ class ScriptedGateway:
             return int(entry.get("status", 200)), entry.get("content_type", "text/event-stream"), payload, []
         if etype == "in_stream_error":
             return 200, "text/event-stream", self._in_stream_error_sse(entry), []
-        renderer = self._openai_sse if self.dialect == "openai" else self._anthropic_sse
+        renderer = {"openai": self._openai_sse, "anthropic": self._anthropic_sse,
+                    "google": self._google_sse}[self.dialect]
         return 200, "text/event-stream", renderer(entry, request, req_no), []
 
     def _usage_for(self, entry: dict[str, Any]) -> dict[str, int]:
@@ -267,6 +275,9 @@ class ScriptedGateway:
         message = entry.get("message", f"fake gateway HTTP {code}")
         if self.dialect == "anthropic":
             return {"type": "error", "error": {"type": "api_error", "message": message}}
+        if self.dialect == "google":
+            # Google 的错误体带数值 code 与 SCREAMING status。
+            return {"error": {"code": code, "message": message, "status": "INVALID_ARGUMENT"}}
         return {"error": {"message": message}}
 
     def _in_stream_error_sse(self, entry: dict[str, Any]) -> bytes:
@@ -277,6 +288,13 @@ class ScriptedGateway:
                 "message": entry.get("message", "fake gateway 流内错误"),
             }}
             return ("event: error\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n").encode()
+        if self.dialect == "google":
+            data = {"error": {
+                "code": entry.get("code", 429),
+                "message": entry.get("message", "fake gateway 流内错误"),
+                "status": entry.get("status", "RESOURCE_EXHAUSTED"),
+            }}
+            return ("data: " + json.dumps(data, ensure_ascii=False) + "\n\n").encode()
         data = {"error": {
             "code": entry.get("code", "rate_limit_exceeded"),
             "message": entry.get("message", "fake gateway 流内错误"),
@@ -443,6 +461,73 @@ class ScriptedGateway:
             payload["cache_creation_input_tokens"] = usage["cache_write"]
         return payload
 
+    # ── google(Gemini streamGenerateContent)方言 ──────────────────────
+
+    def _google_frame(
+        self, parts: list[dict[str, Any]], req_no: int,
+        finish: str | None = None, usage: dict[str, int] | None = None,
+    ) -> str:
+        """单帧 Gemini 流式响应。usageMetadata 语义:promptTokenCount 为
+        全部输入(cachedContentTokenCount 是其子集,适配层无需折入);
+        cache_write 无 wire 对应字段(Gemini 无显式 cache-write 计费段),
+        脚本给的 cache_write 覆盖在该方言下被忽略。"""
+        cand: dict[str, Any] = {"content": {"parts": parts, "role": "model"}, "index": 0}
+        if finish is not None:
+            cand["finishReason"] = finish
+        frame: dict[str, Any] = {
+            "candidates": [cand],
+            "modelVersion": "gemini-fake",
+            "responseId": f"resp-fake-{req_no}",
+        }
+        if usage is not None:
+            meta: dict[str, Any] = {
+                "promptTokenCount": usage["input"],
+                "candidatesTokenCount": usage["output"],
+                "totalTokenCount": usage["input"] + usage["output"],
+            }
+            if usage.get("cached"):
+                meta["cachedContentTokenCount"] = usage["cached"]
+            frame["usageMetadata"] = meta
+        return "data: " + json.dumps(frame, ensure_ascii=False) + "\n\n"
+
+    def _google_sse(
+        self, entry: dict[str, Any], request: dict[str, Any], req_no: int,
+    ) -> bytes:
+        usage = self._usage_for(entry)
+        frames: list[str] = []
+        etype = entry["type"]
+        if etype in ("text", "request_echo"):
+            # text 拆两片(锻炼聚合);request_echo 回显引擎请求体。
+            text = entry.get("text") or json.dumps(request, ensure_ascii=False)
+            for part in self._split_deltas(text):
+                frames.append(self._google_frame([{"text": part}], req_no))
+        elif etype == "agent_message":
+            # 整段消息形态:单片送全量(非流式形态)。
+            frames.append(self._google_frame([{"text": entry["text"]}], req_no))
+        elif etype in ("tool_call", "tool_batch"):
+            # 原生工具调用:functionCall part 的 args 整块到达(无分片),
+            # 一个 content 帧可携带多个 functionCall part(parallel calls)。
+            calls = [entry] if etype == "tool_call" else entry["calls"]
+            parts = [{"functionCall": {"name": call["name"],
+                                       "args": call.get("args", {})}}
+                     for call in calls]
+            frames.append(self._google_frame(parts, req_no))
+        elif etype == "tool_call_delta":
+            # Gemini 线格式没有参数分片(functionCall.args 是完整 JSON 对象);
+            # 分片语义按「逐段拼接成完整参数」降级 —— 同一脚本跨方言可用,
+            # 但分片聚合路径在 google 方言下锻炼不到(由 openai / anthropic
+            # 方言与 wiremock 用例覆盖)。
+            whole = "".join(entry.get("chunks", []))
+            args = json.loads(whole) if whole else {}
+            frames.append(self._google_frame(
+                [{"functionCall": {"name": entry["name"], "args": args}}], req_no))
+        else:  # _normalize 已挡住未知类型;此处仅为类型收敛
+            raise ValueError(f"google 方言未实现条目类型:{etype}")
+        # 终态帧:finishReason STOP(Gemini 无 [DONE] 哨兵,靠它收尾;工具
+        # 调用也走 STOP,不像 OpenAI 有独立 tool_calls reason)+ usage。
+        frames.append(self._google_frame([], req_no, finish="STOP", usage=usage))
+        return "".join(frames).encode()
+
     # ── 公共助手 ────────────────────────────────────────────────────────
 
     @staticmethod
@@ -463,7 +548,7 @@ def _main() -> None:
     然后把输出的 base_url 填进 `[[model_group]].base_url`。Ctrl-C 退出。
     """
     parser = argparse.ArgumentParser(description="脚本化假 LLM provider(standalone)")
-    parser.add_argument("--dialect", choices=("openai", "anthropic"), default="openai",
+    parser.add_argument("--dialect", choices=("openai", "anthropic", "google"), default="openai",
                         help="wire 方言(默认 openai Chat Completions)")
     parser.add_argument("--script", type=Path, default=None,
                         help="JSONL 脚本文件(每行一条响应,与 ZHUYE_MOCK_SCRIPT 格式互通)")

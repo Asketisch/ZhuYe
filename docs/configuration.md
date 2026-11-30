@@ -19,7 +19,7 @@ id = "openai"                       # 组 id = 模型 spec 前缀(<id>/<model>),
                                    # 不得与保留名 mock 冲突 —— 违例时跳过
                                    # 该组并 warn,不阻断其余配置
 label = "OpenAI"                    # 展示名(缺省用 id)
-endpoint = "openai"                 # 线格式:openai | anthropic | ollama
+endpoint = "openai"                 # 线格式:openai | anthropic | ollama | google
 api_key = ""                        # 免 key 的端点可以留空
 base_url = "https://api.kilo.ai/api/gateway"
 model = "free"                      # 免费模型：运行时从清单里挑一个
@@ -49,8 +49,11 @@ reasoning_effort = "high"           # 思考强度:low|medium|high|max|ultra。
 ```
 
 `endpoint = "anthropic"` 的组同样支持免 key 本地网关（`api_key = ""` + 显式
-`base_url`，如 LM Studio）；`endpoint = "ollama"` 的组还支持
-`keep_alive_secs` / `num_ctx` / `num_gpu` 三个本地推理专属字段。
+`base_url`，如 LM Studio）；`endpoint = "google"` 的组走 Google AI
+（Gemini）线格式（`streamGenerateContent`），官方端点用 `x-goog-api-key`
+认证，第三方 Gemini 兼容网关（显式 `base_url`）用 Bearer；
+`endpoint = "ollama"` 的组还支持 `keep_alive_secs` / `num_ctx` /
+`num_gpu` 三个本地推理专属字段。
 
 ## Persona / 用户偏好([active].persona)
 
@@ -227,8 +230,9 @@ v1 的固定接入段 `[anthropic]` / `[openai]` / `[ollama]` **仍可读入** �
 模型名上的前缀只剥「配置里声明过的组 id」与 `mock` —— 用户真实模型名
 （如 `spark-2/qwen3.8-27b-nvfp4`）原样保留。
 
-组 id 为 `anthropic` / `openai` / `ollama` 时保留 env 兜底：
-`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OLLAMA_HOST` + `OLLAMA_API_KEY`。
+组 id 为 `anthropic` / `openai` / `ollama` / `google` 时保留 env 兜底：
+`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OLLAMA_HOST` + `OLLAMA_API_KEY` /
+`GEMINI_API_KEY`（缺省回落 `GOOGLE_API_KEY`）。
 其余组一律不读 env（第三方网关误吞 `OPENAI_API_KEY` 比缺 key 更难诊断）。
 
 热重载、冷却 failover、`model = "free"` 清单发现、
@@ -267,6 +271,7 @@ disallowed_tools  = ["web_search"]        # 工具黑名单:LLM 可见工具集�
 |------|--------|
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 凭据兜底（仅 `openai` / `anthropic` 组） |
 | `OLLAMA_HOST` / `OLLAMA_API_KEY` | 凭据兜底（仅 `ollama` 组） |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | 凭据兜底（仅 `google` 组，前者优先） |
 | `ZHUYE_MODEL` | 覆盖模型规格，`=mock` 供离线运行 |
 | `ZHUYE_PROVIDER` | 覆盖活跃模型组 id |
 | `ZHUYE_HOME` | 数据目录，默认 `~/.zhuye` |

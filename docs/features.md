@@ -137,8 +137,8 @@ LLM 不可见)→ 执行期审批(权限规则 / floor);三层正交,不要混�
 
 ## 多 LLM provider(默认)
 
-原生实现 **Anthropic、OpenAI、Ollama** 三个 provider,外加离线 `mock`(不配
-key 也能跑)与 OpenAI Responses 实现。OpenAI 兼容接口可以服务其他厂商
+原生实现 **Anthropic、OpenAI、Ollama、Google AI(Gemini)** 四个 provider,
+外加离线 `mock`(不配 key 也能跑)与 OpenAI Responses 实现。OpenAI 兼容接口可以服务其他厂商
 (通过 `base_url` 指向任意兼容网关),不必为每家写独立原生客户端。每家模型
 的提示词按「默认 → 厂商 → 具体模型」分层叠好,换模型自动换用适合它的那套
 文案;还能配一条 fallback 候选链,某个 provider 挂了自动切下一个。

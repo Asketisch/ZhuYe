@@ -51,8 +51,10 @@ provider 验证流水线可用 —— **不衡量模型能力**,真实基线必�
   (`ZHUYE_MOCK_SCRIPT`)一致(text / agent_message / tool_call /
   tool_batch / tool_call_delta / request_echo),另有 wire 级逃生舱
   (status / raw / in_stream_error)覆盖 HTTP 状态码、流内错误帧、
-  非 SSE 响应等场景;双方言(openai / anthropic)由
-  `[[model_group]].endpoint` 决定。
+  非 SSE 响应等场景;三方言(openai / anthropic / google)由
+  `[[model_group]].endpoint` 决定 —— google 方言下 `tool_call_delta`
+  按原生 wire 语义降级为整块参数(Gemini 无参数分片),分片聚合路径
+  由 openai / anthropic 方言覆盖。
 - 同一 JSONL 脚本文件既能喂进程内 mock 也能喂网关(`--script`),
   也可 standalone 运行(`python3 tests/functional/gateway.py`)供手动
   演练;`gateway.requests` / `request_meta` 记录收到的请求供

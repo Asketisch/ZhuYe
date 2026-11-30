@@ -781,7 +781,7 @@ mod tests {
         assert!(r.get("missing").is_none());
     }
 
-    /// v1.0.0-rc2: 3 个内置 client 各自 override `provider_kind()`。
+    /// v1.0.0-rc2: 内置 client 各自 override `provider_kind()`。
     /// 通过 `registry.next_for` 拿到 `NextClient`,再调其
     /// `client.provider_kind()` 验 enum 正确。
     #[test]

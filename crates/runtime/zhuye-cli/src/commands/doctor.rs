@@ -200,7 +200,7 @@ fn probe_provider_network(cfg: &zhuye_config::ZhuyeConfig, provider: &str) {
 
 /// 从 config + 模型组推导 base_url,缺省走**该组端点**的厂商默认地址。
 ///
-/// 组 id 不再决定厂商 —— 组自带 `endpoint`(openai / anthropic / ollama),
+/// 组 id 不再决定厂商 —— 组自带 `endpoint`(openai / anthropic / ollama / google),
 ///默认地址按 endpoint 走;组未声明 endpoint 时按 id 兜底。
 fn active_base_url(cfg: &zhuye_config::ZhuyeConfig, group_id: &str) -> Option<String> {
     let group = cfg.model_group.iter().find(|g| g.id.trim() == group_id);
@@ -213,6 +213,8 @@ fn active_base_url(cfg: &zhuye_config::ZhuyeConfig, group_id: &str) -> Option<St
         "anthropic" => "https://api.anthropic.com".to_string(),
         "openai" => "https://api.openai.com".to_string(),
         "ollama" => "http://127.0.0.1:11434".to_string(),
+        // Google AI 官方裸域(与 GoogleClient::DEFAULT_BASE_URL 同口径)。
+        "google" => "https://generativelanguage.googleapis.com".to_string(),
         other => other.to_string(),
     }))
 }

@@ -17,7 +17,8 @@ use zhuye_config::{ZhuyeConfig, default_config_path, load_default};
 
 /// v0.4: `zhuye login` 子命令的实际实现。
 ///
-/// `provider`: `"anthropic"` / `"openai"` / `"ollama"`(默认 `"anthropic"`)。
+/// `provider`: `"anthropic"` / `"openai"` / `"ollama"` / `"google"`
+/// (默认 `"anthropic"`)。
 /// `api_key`: 显式传入的 key;`None` 时从 stdin 读。
 /// `force`: 跳过长度 < 8 的告警(脚本自动化场景)。
 ///
@@ -26,7 +27,9 @@ use zhuye_config::{ZhuyeConfig, default_config_path, load_default};
 /// - `Err(...)` —— 用户错误(`""`、未知 provider、HOME 未设、IO 失败等)
 pub fn run(provider: &str, api_key: Option<String>, force: bool) -> anyhow::Result<()> {
     let provider = normalize_provider(provider).ok_or_else(|| {
-        anyhow!("unknown provider '{provider}'; expected one of: anthropic | openai | ollama")
+        anyhow!(
+            "unknown provider '{provider}'; expected one of: anthropic | openai | ollama | google"
+        )
     })?;
 
     // 1. 解析或交互读 key。
@@ -72,9 +75,14 @@ pub fn run(provider: &str, api_key: Option<String>, force: bool) -> anyhow::Resu
 fn normalize_provider(p: &str) -> Option<String> {
     let p = p.trim().to_lowercase();
     match p.as_str() {
-        "anthropic" | "openai" | "ollama" | "local" => {
-            // `local` 是 ollama 的常见别名。
-            let canon = if p == "local" { "ollama" } else { &p };
+        "anthropic" | "openai" | "ollama" | "google" | "gemini" | "local" => {
+            // `local` 是 ollama 的常见别名;`gemini` 是 google 的常见别名
+            // (AI Studio / 公开文档口径)。
+            let canon = match p.as_str() {
+                "local" => "ollama",
+                "gemini" => "google",
+                _ => p.as_str(),
+            };
             Some(canon.to_string())
         }
         _ => None,
@@ -237,6 +245,8 @@ mod tests {
         assert_eq!(normalize_provider("OPENAI").as_deref(), Some("openai"));
         assert_eq!(normalize_provider("ollama").as_deref(), Some("ollama"));
         assert_eq!(normalize_provider("local").as_deref(), Some("ollama"));
+        assert_eq!(normalize_provider("google").as_deref(), Some("google"));
+        assert_eq!(normalize_provider("Gemini").as_deref(), Some("google"));
         assert_eq!(normalize_provider("unknown").as_deref(), None);
     }
 

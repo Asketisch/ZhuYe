@@ -500,13 +500,15 @@ impl RoutingPolicyExt for zhuye_llm::RoutingPolicy {
 /// 固定组名的别名归一(v1 的 provider 别名仍然好用)。
 ///
 /// 只用于**已知组名**的判定 —— 别名映射到 `anthropic` / `openai` /
-/// `ollama` / `mock`,而这些名字是否是真正的组由调用方用
+/// `ollama` / `google` / `mock`,而这些名字是否是真正的组由调用方用
 /// [`ZhuyeConfig::group_id_exists`] 复核。
 fn canonical_group(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "anthropic" | "claude" => Some("anthropic"),
         "openai" | "gpt" => Some("openai"),
         "ollama" | "local" => Some("ollama"),
+        // Google AI(Gemini):`gemini` 是 AI Studio / 公开文档的常见别名。
+        "google" | "gemini" => Some("google"),
         // 离线 mock 组(e2e / SDK 集成测试用)。
         "mock" | "fake" => Some("mock"),
         _ => None,

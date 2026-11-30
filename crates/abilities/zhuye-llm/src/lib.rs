@@ -2,8 +2,9 @@
 //! 多 Provider 路由(`ModelRegistry` credential pool / `Credential` /
 //! `RoutingPolicy` / `CooldownEntry`)。
 //!
-//! v0.3.1 内置三个 provider:OpenAI(Chat Completions)、Anthropic
-//! (Messages)、Ollama(原生 `/api/chat` NDJSON 流)。
+//! 内置 provider:OpenAI(Chat Completions)、Anthropic(Messages)、
+//! Ollama(原生 `/api/chat` NDJSON 流)、OpenAI Responses、
+//! Google AI(Gemini `streamGenerateContent`)。
 //! Responses API / MCP 推迟至 v1+ 引入。
 //!
 //! v1.0: 新增 `Credential` / `CredentialPool` / `RoutingPolicy` /
@@ -61,11 +62,11 @@ pub use models_dev::{
 pub use policy::{Role, RoutingPolicy, SpecSlot};
 pub use providers::{
     AnthropicClient, AnthropicConfig, DEFAULT_MOCK_MODEL, DEFAULT_MOCK_REPLY, ENV_MOCK_SCRIPT,
-    KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply, ModelPricing, OllamaClient,
-    OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig,
-    QuotaError, QuotaProvider, QuotaSnapshot, RateCard, ZenmuxQuotaProvider, ZhipuQuotaProvider,
-    context_window_for, context_window_override_for, cumulative_cost_usd, is_priced,
-    normalize_model_spec, price, pricing_for, pricing_table, rate_card, rate_cards,
+    GoogleClient, GoogleConfig, KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply,
+    ModelPricing, OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
+    OpenAIResponsesConfig, QuotaError, QuotaProvider, QuotaSnapshot, RateCard, ZenmuxQuotaProvider,
+    ZhipuQuotaProvider, context_window_for, context_window_override_for, cumulative_cost_usd,
+    is_priced, normalize_model_spec, price, pricing_for, pricing_table, rate_card, rate_cards,
     set_context_window_overrides,
 };
 pub use quota::{CredentialKey, QuotaConfig, QuotaSource, QuotaTracker, SharedQuotaTracker};

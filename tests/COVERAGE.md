@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 516 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 518 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -76,6 +76,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | Anthropic 流内错误和提前断流 | 本地网关模拟过载、限流及终态前断流,断言凭证切换和后续对话 | — | — | ✅ | — |
 | 真实 HTTP 限流后凭证切换及下一轮 | 场景测试(本地网关返回 429、备用凭证及后续上下文) | — | — | 路由策略与 provider 单测 | 可选实模型演练 |
 | OpenAI Chat Completions 全引擎语义网关 | 共享 `gateway.py` 脚本队列(`test_fake_llm_gateway.py` 6 条):两轮文本与第二轮 payload(裸 host:port 补 `/v1`、空 key 免 Authorization 头)、工具调用全链路回执配对、参数分片逐段转发聚合、HTTP 429 切备用凭证、双凭证烧尽 `ALL_CREDENTIALS_EXHAUSTED` 收场、anthropic 方言 Bearer + `/v1/messages` 往返冒烟 | — | — | ✅(`openai_wiremock` / `anthropic_wiremock` 覆盖同形解析) | — |
+| Google AI(Gemini)provider(`endpoint = "google"`) | 共享 `gateway.py` google 方言(`test_google_provider_wire.py` 2 条):模型名走 URL path(`?alt=sse`)不在 body、空 key 双认证头全不发 / 自定义 base_url 走 Bearer、systemInstruction.parts 顶层 system、contents 仅 user/model 两种 role、工具调用全链路 functionResponse 按**工具名**配对 | ✅(`zhuye login google`/`gemini` 别名断言随 login 单测;`endpoint` 参数面随能力层) | — | ✅(`google.rs` 26 条单元 + `google_wiremock.rs` 11 条:SSE 逐帧解析 / usage cached⊆input / MAX_TOKENS 截断 / 流内错误帧 / 清单剥 `models/` 前缀;zhuye-config builder 分派 3 条) | — |
 | plan 生命周期与多次修订(场景①) | `test_plan_lifecycle.py` 15 条:进入→批准→执行补齐续跑断言(A1)、同回合连续 3 次打回(id 配对/期间只读/最终执行,A2)、跨回合打回反馈轮(A3)、改写文本+反馈进入修订请求与 plan 期工具表裁剪(A4)、manual_approve→prompt 只读语义(A5)、进入方向三选择(A6)、非 plan 模式直接提交合法(A7)、markdown 回退链 args 环+fallback(A8)、规划期结构化澄清(A9)、PlanWrite 路径校验(A10)、草稿事件不阻塞(A11)、幂等回执(A12) | — | — | ✅(`plan_approval_signal.rs` 6 条 + plan_mode_gate 25 条) | — |
 | plan 重入与长会话(场景②) | `test_plan_reentry.py` 12 条:执行完成→再入 plan→新 plan 获批执行且非陈旧快照(B1)、三周期含打回+rollout 模式轨迹(B2)、四种重入路径等价(B3)、周期间手动强制压缩后重入(before_tokens=u32::MAX + smart_prune 实测钉住,B4)、周期间 rewind(对话回退/模式/快照不动,B6)、执行中打断→再入不重放(B7)、周期间 set_effort/模型覆盖(B8)、调研触顶 max_iterations 终态(B9)、草稿未提交 check_stop 注入 nudge 后放行(B10) | — | — | ✅(compact 策略与 resume 单测) | live `plan_*` / `compact_*` 场景 |
 | plan 审批挂起期并发 | `test_plan_pending_approval.py` 11 条:挂起期 interrupt 可重提(C1)、切模式作废挂起审批且不悬挂(C2)、shutdown 干净收场(C3)、迟到/重复/未知 id 回执幂等丢弃(C4)、旧 plan_id 批准不得命中新 plan(C5)、挂起期并发新回合互不污染(C6)、compact/rewind 注入后批准续跑(C7)、强杀→resume 审批不重发历史成对(C8) | — | — | ✅(`plan_approval_signal.rs` cancel/shutdown 分支) | — |

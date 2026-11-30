@@ -158,6 +158,66 @@ fn apply_to_registry_feeds_merged_context_window_overrides() {
     assert_eq!(merged2.get("zz-merge-model"), Some(&262_144));
 }
 
+// ── Google AI(Gemini)端点 ──────────────────────────────────────
+
+/// endpoint = "google" 的组构造出 GoogleClient 池(provider_kind / 名字
+/// 双确认,防止分派错槽)。
+#[test]
+fn registry_registers_google_group() {
+    let cfg = ZhuyeConfig {
+        model_group: vec![ModelGroupSection {
+            id: "google".into(),
+            endpoint: "google".into(),
+            api_key: Some("AIza-test".into()),
+            base_url: Some("https://example.test".into()),
+            model: Some("gemini-2.5-flash".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let r = ModelRegistry::new();
+    cfg.apply_to_registry_with_env(&r, None, None).unwrap();
+    assert_eq!(r.list(), vec!["google".to_string()]);
+    // 池条目客户端是 GoogleClient(name = "google")。
+    let client = r.get("google").expect("google 池应存在");
+    assert_eq!(client.name(), "google");
+    assert_eq!(client.provider_kind(), zhuye_llm::ProviderKind::Google);
+}
+
+/// endpoint 大小写不敏感(GOOGLE / Google 同样分派)。
+#[test]
+fn google_endpoint_case_insensitive() {
+    let cfg = ZhuyeConfig {
+        model_group: vec![ModelGroupSection {
+            id: "google".into(),
+            endpoint: "GOOGLE".into(),
+            api_key: Some("AIza-test".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let r = ModelRegistry::new();
+    cfg.apply_to_registry_with_env(&r, None, None).unwrap();
+    assert_eq!(r.list(), vec!["google".to_string()]);
+}
+
+/// 未知 endpoint 依旧跳过(google 加入合法集不放宽未知值口径)。
+#[test]
+fn unknown_endpoint_still_skipped_after_google_added() {
+    let cfg = ZhuyeConfig {
+        model_group: vec![ModelGroupSection {
+            id: "weird".into(),
+            endpoint: "grpc".into(),
+            api_key: Some("k".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let r = ModelRegistry::new();
+    cfg.apply_to_registry_with_env(&r, None, None).unwrap();
+    assert!(r.list().is_empty(), "未知 endpoint 的组不应注册:{r:?}");
+}
+
 // ── Ollama 端点 ─────────────────────────────────────────────────
 
 #[test]
@@ -404,7 +464,12 @@ fn canonical_group_round_trip_includes_ollama() {
         ("Ollama", Some("ollama")),
         ("local", Some("ollama")),
         ("LOCAL", Some("ollama")),
-        ("gemini", None),
+        // Google AI(Gemini)接入后的别名归一。
+        ("google", Some("google")),
+        ("Google", Some("google")),
+        ("gemini", Some("google")),
+        ("GEMINI", Some("google")),
+        ("mnx", None),
     ] {
         assert_eq!(canonical_group(raw), want, "raw={raw}");
     }
@@ -525,9 +590,11 @@ fn active_group_explicit_in_toml() {
 /// `[active].group` 指向**不存在的组** → 继续往下兜底(首个有凭据的组)。
 #[test]
 fn active_group_unknown_id_falls_through() {
+    // `gemini` 已是 google 的合法别名(不再 fallthrough);真未知串
+    // (`mnx`)才会落到后备选择。
     let cfg = ZhuyeConfig {
         active: ActiveSection {
-            group: Some("gemini".into()),
+            group: Some("mnx".into()),
             ..Default::default()
         },
         model_group: vec![ModelGroupSection {
@@ -594,9 +661,11 @@ fn active_group_canonicalizes_aliases() {
 
 #[test]
 fn active_group_unknown_string_returns_none() {
+    // `gemini` 已是 google 的别名(会归一到 google 组),未接入别名的
+    // 真未知串才走 fallthrough。
     let cfg = ZhuyeConfig {
         active: ActiveSection {
-            group: Some("gemini".into()),
+            group: Some("mnx".into()),
             ..Default::default()
         },
         ..Default::default()
@@ -631,7 +700,9 @@ fn canonical_group_round_trip() {
         ("Claude", Some("anthropic")),
         ("openai", Some("openai")),
         ("GPT", Some("openai")),
-        ("gemini", None),
+        ("google", Some("google")),
+        ("gemini", Some("google")),
+        ("mnx", None),
         ("", None),
     ] {
         assert_eq!(canonical_group(raw), want, "raw={raw}");

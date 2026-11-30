@@ -115,9 +115,9 @@ github / git / url / file / directory)、`ls`、`refresh`、`discover`
   `~/.zhuye/config.toml`(改完热重载,见
   [configuration.md](configuration.md))。
 - **session** / **traces**:持久化会话管理与本地 LLM 调用记录查看。
-- **login**:配置 provider 凭据(`anthropic` / `openai` / `ollama`,
-  `local` 是 `ollama` 别名);`--api-key` 直传、`--force` 跳过 key
-  过短告警。
+- **login**:配置 provider 凭据(`anthropic` / `openai` / `ollama` /
+  `google`,`local` 是 `ollama` 别名、`gemini` 是 `google` 别名);
+  `--api-key` 直传、`--force` 跳过 key 过短告警。
 - **models**:模型清单实时取自 provider 接口。
 - **secrets**:`set`(明文从 stdin 读,argv 不落密钥)/ `get` /
   `list` / `delete --yes`;AES-256-GCM + machine key。

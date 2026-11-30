@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 pub mod context_window;
+pub mod google;
 pub mod mock;
 pub mod ollama;
 pub mod openai;
@@ -135,6 +136,7 @@ pub use self::context_window::{
     context_window_for, context_window_override_for, normalize_model_spec,
     set_context_window_overrides,
 };
+pub use self::google::{GoogleClient, GoogleConfig};
 pub use self::mock::{
     DEFAULT_MOCK_MODEL, DEFAULT_MOCK_REPLY, ENV_MOCK_SCRIPT, MockClient, MockReply,
 };

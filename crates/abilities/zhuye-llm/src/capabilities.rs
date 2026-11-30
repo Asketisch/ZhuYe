@@ -26,12 +26,15 @@ pub struct Capabilities {
 /// TUI / tracing 可在不 unwrap 字符串的前提下做 provider 级分支。
 ///
 /// `Custom` 是默认值 —— plugin / test stub / 未来扩展走这个变体;
-/// 3 个内置 client 各自 override 为 `Anthropic` / `OpenAI` / `Ollama`。
+/// 内置 client 各自 override 为 `Anthropic` / `OpenAI` / `Ollama` /
+/// `Google`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
     Anthropic,
     OpenAI,
     Ollama,
+    /// Google AI(Gemini)—— `streamGenerateContent` 线格式。
+    Google,
     /// 默认值 —— plugin / test stub / 未来扩展走这个。
     #[default]
     Custom,

@@ -5,7 +5,7 @@
 //!
 //! ## env 兜底
 //!
-//! 仅对三个**固定 id** 的组保留 v1 的 env 兜底(其余组一律不碰 env ——
+//! 仅对四个**固定 id** 的组保留 v1 的 env 兜底(其余组一律不碰 env ——
 //! 第三方网关误吞 `OPENAI_API_KEY` 比缺 key 更难诊断):
 //!
 //! | 组 id | 兜底 env | 兜底字段 |
@@ -13,13 +13,15 @@
 //! | `anthropic` | `ANTHROPIC_API_KEY` | `api_key` |
 //! | `openai` | `OPENAI_API_KEY` | `api_key` |
 //! | `ollama` | `OLLAMA_HOST` / `OLLAMA_API_KEY` | `base_url` / `api_key` |
+//! | `google` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `api_key` |
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use zhuye_llm::{
-    AnthropicClient, AnthropicConfig, CredentialPool, ModelClient, OllamaClient, OllamaConfig,
-    OpenAIClient, OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig, PoolEntry,
+    AnthropicClient, AnthropicConfig, CredentialPool, GoogleClient, GoogleConfig, ModelClient,
+    OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
+    OpenAIResponsesConfig, PoolEntry,
 };
 
 use crate::error::ConfigError;
@@ -43,6 +45,11 @@ pub(crate) const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 /// 或 `OLLAMA_API_KEY` 带 Bearer。
 pub(crate) const ENV_OLLAMA_HOST: &str = "OLLAMA_HOST";
 pub(crate) const ENV_OLLAMA_API_KEY: &str = "OLLAMA_API_KEY";
+/// Google AI 组的凭据兜底。Google 官方 SDK 与文档用 `GEMINI_API_KEY`
+/// (AI Studio 签发),`GOOGLE_API_KEY` 是 Vertex / 老文档的常见别名 ——
+/// 两个都认,`GEMINI_API_KEY` 优先。
+pub(crate) const ENV_GEMINI_API_KEY: &str = "GEMINI_API_KEY";
+pub(crate) const ENV_GOOGLE_API_KEY: &str = "GOOGLE_API_KEY";
 
 /// 组级 `api_key` 解析:组内显式值优先,再走固定 id 组的 env 兜底。
 pub(crate) fn group_api_key(group: &ModelGroupSection) -> String {
@@ -55,6 +62,10 @@ pub(crate) fn group_api_key(group: &ModelGroupSection) -> String {
         "anthropic" => std::env::var(ENV_ANTHROPIC_API_KEY).unwrap_or_default(),
         "openai" => std::env::var(ENV_OPENAI_API_KEY).unwrap_or_default(),
         "ollama" => std::env::var(ENV_OLLAMA_API_KEY).unwrap_or_default(),
+        "google" => [ENV_GEMINI_API_KEY, ENV_GOOGLE_API_KEY]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -100,6 +111,13 @@ fn env_fallback_key(group: &ModelGroupSection) -> Option<String> {
         "anthropic" => ENV_ANTHROPIC_API_KEY,
         "openai" => ENV_OPENAI_API_KEY,
         "ollama" => ENV_OLLAMA_API_KEY,
+        // GEMINI_API_KEY 优先,缺时回落 GOOGLE_API_KEY(与 group_api_key
+        // 的双 env 口径一致)。
+        "google" => {
+            return [ENV_GEMINI_API_KEY, ENV_GOOGLE_API_KEY]
+                .iter()
+                .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+        }
         _ => return None,
     };
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -126,17 +144,21 @@ fn effective_weight(weight: u32) -> u32 {
 /// 「用户没配这个组」,不注册。`endpoint = "ollama"` 是例外 —— 声明了组
 /// 就算接入(本地 `ollama serve` 不需要 key)。
 ///
-/// `endpoint` 分派 `openai`(含 `responses_api`)/ `anthropic` / `ollama`;
-/// 未知值 warn 后返回 `None` 跳过(坏值宽松吞掉,不让整份 config 失效)。
+/// `endpoint` 分派 `openai`(含 `responses_api`)/ `anthropic` / `ollama` /
+/// `google`;未知值 warn 后返回 `None` 跳过(坏值宽松吞掉,不让整份
+/// config 失效)。
 pub(crate) fn build_group_pool(
     group: &ModelGroupSection,
 ) -> Result<Option<CredentialPool>, ConfigError> {
     let endpoint = group.endpoint.trim().to_ascii_lowercase();
-    if !matches!(endpoint.as_str(), "openai" | "anthropic" | "ollama") {
+    if !matches!(
+        endpoint.as_str(),
+        "openai" | "anthropic" | "ollama" | "google"
+    ) {
         tracing::warn!(
             group = %group.id,
             endpoint = %endpoint,
-            "模型组 endpoint 未知(可选 openai | anthropic | ollama),跳过该组"
+            "模型组 endpoint 未知(可选 openai | anthropic | ollama | google),跳过该组"
         );
         return Ok(None);
     }
@@ -180,6 +202,13 @@ pub(crate) fn build_group_pool(
             &default_model,
         )?,
         "anthropic" => build_anthropic_entries(
+            &cred_configs,
+            base_url.as_deref(),
+            default_timeout,
+            group.temperature,
+            group.max_tokens,
+        )?,
+        "google" => build_google_entries(
             &cred_configs,
             base_url.as_deref(),
             default_timeout,
@@ -281,6 +310,39 @@ fn build_openai_entries(
         };
         entries.push(PoolEntry {
             client,
+            label: effective_label(&cfg.label),
+            weight: effective_weight(cfg.weight),
+        });
+    }
+    Ok(entries)
+}
+
+/// 把一批凭据条目逐个构造为 `GoogleClient`(Google AI / Gemini 线格式)
+/// 并组装 `PoolEntry`。
+fn build_google_entries(
+    cred_configs: &[CredentialConfig],
+    default_base_url: Option<&str>,
+    timeout: Duration,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) -> Result<Vec<PoolEntry>, ConfigError> {
+    let mut entries = Vec::with_capacity(cred_configs.len());
+    for cfg in cred_configs {
+        let client_cfg = GoogleConfig {
+            api_key: cfg.api_key.clone(),
+            base_url: cfg
+                .base_url
+                .clone()
+                .or_else(|| default_base_url.map(str::to_string)),
+            timeout,
+            // 组级采样参数默认值(请求侧显式值优先)。
+            temperature,
+            max_tokens,
+        };
+        let client =
+            GoogleClient::new(client_cfg).map_err(|e| ConfigError::Build(e.to_string()))?;
+        entries.push(PoolEntry {
+            client: Arc::new(client),
             label: effective_label(&cfg.label),
             weight: effective_weight(cfg.weight),
         });

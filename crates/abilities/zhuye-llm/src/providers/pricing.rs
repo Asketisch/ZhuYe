@@ -102,6 +102,24 @@ const PRICING_TABLE: &[ModelPricing] = &[
         cache_read_factor: 0.5,
         cache_write_factor: 0.0,
     },
+    // ── Google AI Gemini 系列(2026-Q2)───────────────────────────
+    // Gemini 的 `promptTokenCount` 本就含 cached 段(契约 6 无需折入),
+    // 缓存读折扣段对齐公开牌价的 0.25×(2.5 系);无显式 cache-write
+    // 计费段(context caching 按存储时长计费,不在 token usage 里)→ 0。
+    ModelPricing {
+        canonical_id: "gemini-2.5-pro",
+        input_price: 1.25,
+        output_factor: 8.0,      // $10 / Mtok 输出
+        cache_read_factor: 0.25, // implicit / context caching 命中段
+        cache_write_factor: 0.0,
+    },
+    ModelPricing {
+        canonical_id: "gemini-2.5-flash",
+        input_price: 0.30,
+        output_factor: 8.33, // ≈ $2.50 / Mtok 输出
+        cache_read_factor: 0.25,
+        cache_write_factor: 0.0,
+    },
     // ── Ollama（本地，v0.3.1）───────────────────────────────────────
     // 本地推理不按 token 计费 —— `input_price: 0.0` 让 `price()` 返回
     // `Some(0.0)` 而不是 `None`，TUI 显示 "$0.00" 而不是 "—"，与

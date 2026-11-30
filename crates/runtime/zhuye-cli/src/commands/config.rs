@@ -109,6 +109,11 @@ fn allowed_keys() -> Vec<&'static str> {
         "ollama.num_ctx",
         "ollama.num_gpu",
         "ollama.timeout_secs",
+        // Google AI(Gemini)组的配置键(组 id = google,endpoint = google)。
+        "google.api_key",
+        "google.base_url",
+        "google.model",
+        "google.timeout_secs",
         "compact.trigger_tokens",
         "compact.trigger_ratio",
         "hooks.enabled",
@@ -152,6 +157,13 @@ fn apply_set(cfg: &mut ZhuyeConfig, key: &str, value: &str) -> Result<(), String
         "ollama.num_gpu" => group_mut(cfg, "ollama").num_gpu = Some(parse_u32(value, key)?),
         "ollama.timeout_secs" => {
             group_mut(cfg, "ollama").timeout_secs = Some(parse_u64(value, key)?)
+        }
+        // group_mut 缺组时按 id 建组,endpoint = "google" 正好落对线格式。
+        "google.api_key" => group_mut(cfg, "google").api_key = Some(value.to_string()),
+        "google.base_url" => group_mut(cfg, "google").base_url = Some(value.to_string()),
+        "google.model" => group_mut(cfg, "google").model = Some(value.to_string()),
+        "google.timeout_secs" => {
+            group_mut(cfg, "google").timeout_secs = Some(parse_u64(value, key)?)
         }
         "compact.trigger_tokens" => {
             cfg.compact = CompactSection {
@@ -298,6 +310,15 @@ fn current_value_of(cfg: &ZhuyeConfig, key: &str) -> String {
         "openai.timeout_secs" => group(cfg, "openai")
             .timeout_secs
             .map_or_else(|| Default::default(), |v| v.to_string()),
+        "google.api_key" => group(cfg, "google")
+            .api_key
+            .as_deref()
+            .map_or_else(|| Default::default(), redact_key),
+        "google.base_url" => group(cfg, "google").base_url.unwrap_or_default(),
+        "google.model" => group(cfg, "google").model.unwrap_or_default(),
+        "google.timeout_secs" => group(cfg, "google")
+            .timeout_secs
+            .map_or_else(|| Default::default(), |v| v.to_string()),
         "ollama.base_url" => group(cfg, "ollama").base_url.unwrap_or_default(),
         "ollama.api_key" => group(cfg, "ollama")
             .api_key
@@ -442,6 +463,27 @@ model = "claude-3-5-sonnet-latest"
         assert!(out.contains("api_key = \"sk-…890\""), "got: {out}");
         assert!(out.contains("model = \"claude-3-5-sonnet-latest\""));
         assert!(!out.contains("sk-secret-1234567890"));
+    }
+
+    /// `zhuye config set google.*` 自动建组:group_mut 缺组时按 id 建组,
+    /// `endpoint = id` 正好落成 `endpoint = "google"` 的合法线格式组。
+    #[test]
+    fn set_google_key_creates_google_group_with_matching_endpoint() {
+        let mut cfg = ZhuyeConfig::default();
+        apply_set(&mut cfg, "google.api_key", "AIza-test-1234").unwrap();
+        apply_set(&mut cfg, "google.model", "gemini-2.5-flash").unwrap();
+        let g = cfg
+            .model_group
+            .iter()
+            .find(|g| g.id == "google")
+            .expect("google 组应被自动创建");
+        assert_eq!(g.endpoint, "google", "新组 endpoint 应与 id 同名");
+        assert_eq!(g.api_key.as_deref(), Some("AIza-test-1234"));
+        assert_eq!(g.model.as_deref(), Some("gemini-2.5-flash"));
+        // 白名单 / 读取分支同样认这批键。
+        assert!(allowed_keys().contains(&"google.api_key"));
+        assert_eq!(current_value_of(&cfg, "google.model"), "gemini-2.5-flash");
+        assert_eq!(current_value_of(&cfg, "google.api_key"), "AIz…234");
     }
 
     /// set 写入并能 read 回(落到同名 id 的模型组)。
