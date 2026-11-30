@@ -32,6 +32,8 @@ pub mod registry;
 pub mod request;
 /// F43:动态选模(回合分类 + 迟滞 + 角色绑定 + 能力槽位)。
 pub mod routing;
+/// v1.12 智能切换编排器(smart-switch 门控型 bundled 插件的能力本体)。
+pub mod smart_switch;
 /// v1.x:strict schema 折叠(不支持约束写进 description,双保险)。
 pub mod schema_fold;
 /// 任务树共享预算的原子预留与结算。
@@ -85,3 +87,6 @@ pub use request::{
     ThinkingConfig, ToolCallRequest, ToolResult, ToolSpec, UserContent,
 };
 pub use schema_fold::{FoldedSchema, fold_to_strict, notes_to_description};
+pub use smart_switch::{
+    SMART_SWITCH_POLL_SECS, SmartSwitchController, cooldown_from_snapshot,
+};

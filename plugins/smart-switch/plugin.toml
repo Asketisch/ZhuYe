@@ -1,0 +1,18 @@
+# smart-switch 门控插件 —— 模型组额度耗尽的智能切换编排器。
+#
+# 形态:门控型(web-search / goal-queue 先例)—— 能力本体留在引擎
+# crate(zhuye-llm::smart_switch),装配与否由本插件的启用状态决定。
+# **默认开启**(BUNDLED_PLUGIN_DEFAULTS 表):对声明了 `check_via` 的
+# 凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值/窗口
+# 重置后解除冷却,并以 `Routing{group_drained}` 事件广播「整组耗尽」。
+#
+# 关闭:
+# - 插件级:zhuye plugin disable smart-switch@inline
+#   → 等价于把 "smart-switch@inline" 写进 ~/.zhuye/config.toml 的
+#     [plugins].disabled_plugins(显式禁用不热重载,需重启会话)。
+#
+# 请求级的耗尽切换(错误体耗尽分类 → 长冷却 → spec 链切 fallback 组)
+# 不受本插件门控 —— 那是 zhuye-core model_call 的常驻行为;本插件只
+# 门控**主动轮询**面(不装 = 只被动响应请求失败,不主动查余额)。
+name = "smart-switch"
+version = "0.1.0"

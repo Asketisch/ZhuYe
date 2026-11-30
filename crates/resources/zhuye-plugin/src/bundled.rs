@@ -34,6 +34,11 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     // deferred_call 工具(MCP 工具按需加载:目录公告 + 转发调用)——
     // 默认关:改变大 MCP 集的 tools 段下发形态,显式 opt-in。
     ("tool-defer", false),
+    // v1.12 智能切换(smart-switch):余额/套餐主动轮询 + 提前冷却 +
+    // 恢复解除 + GroupDrained 组级信号。默认开 —— 无 quota 声明时
+    // 零开销(轮询只覆盖声明了 check_via 的凭据);周期 5 分钟,
+    // 余额 API 压力可控。能力本体在 zhuye-llm::smart_switch。
+    ("smart-switch", true),
 ];
 
 /// 查 bundled 插件的默认开关;未登记的名字一律默认关(保守)。
@@ -90,6 +95,8 @@ mod tests {
         assert!(!bundled_plugin_default_on("lsp"));
         assert!(!bundled_plugin_default_on("goal-queue"));
         assert!(!bundled_plugin_default_on("tool-defer"));
+        // v1.12 smart-switch 默认开。
+        assert!(bundled_plugin_default_on("smart-switch"));
         // 未登记名字保守关。
         assert!(!bundled_plugin_default_on("unknown-plugin"));
     }
