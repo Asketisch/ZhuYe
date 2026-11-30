@@ -180,6 +180,12 @@ pub struct ToolContext {
     /// 子代理线程用自己的表,孙代理的完成不会误唤醒父回合。
     pub pending_subagents:
         Option<Arc<crate::interaction::pending_subagent::PendingSubagentRegistry>>,
+    /// 本线程是否处于子代理作用域(subagent / discussion worker / task worker
+    /// 等被父会话派生的线程)。写类工具用它收紧越界写语义:子代理的文件
+    /// 系统沙箱是硬边界 —— 父级的权限放行只扩大审批面,不扩大子代理沙箱,
+    /// 越界写保持 `PathEscape` 硬拒、不走强制审批(强制询问会被父级权限
+    /// 规则短路直通,给子代理留下逃逸向量)。`false`(默认)= 主线程。
+    pub subagent_scope: bool,
 }
 
 /// v1.4 C1:工具 → 引擎事件通道的转发器。`tool_exec` 在每批执行前构造
@@ -410,6 +416,7 @@ impl Default for ToolContext {
             command_origin: None,
             loop_guard: None,
             pending_subagents: None,
+            subagent_scope: false,
         }
     }
 }

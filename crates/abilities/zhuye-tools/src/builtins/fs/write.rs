@@ -493,6 +493,47 @@ mod tests {
         cleanup_probe(&probe);
     }
 
+    /// 子代理作用域(`subagent_scope = true`):越界写保持 `PathEscape`
+    /// 硬拒,**即使挂着审批门也不询问** —— 强制询问会被父级权限规则
+    /// (如 `tool = "write" action = "allow"`)短路直通,等于给子代理
+    /// 开了逃逸向量。不变式:父级允许只扩大审批面,不扩大子代理沙箱。
+    #[tokio::test]
+    async fn subagent_scope_outside_write_hard_rejects_even_with_gate() {
+        use std::sync::Arc;
+
+        let ws = tmp_workspace();
+        let probe = outside_roots_dir("subagent");
+
+        // 门挂着但绝不放行:若实现错误地走了强制询问,execute 会等审批
+        // 回执永不返回 —— 用超时把「错误实现」转成快速失败,而不是挂死。
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<zhuye_protocol::Event>(1);
+        let gate = Arc::new(crate::approval::ApprovalGate::new(
+            tx,
+            "write-gate-subagent",
+        ));
+        let mut tctx = make_ctx(&ws);
+        tctx.approval = Some(gate);
+        tctx.subagent_scope = true;
+        let target = probe.join("pwned.txt");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            WriteTool.execute(
+                tctx,
+                serde_json::json!({"path": target.to_string_lossy(), "content": "pwned"}),
+            ),
+        )
+        .await
+        .expect("子代理越界写不得等待审批,应在工具层立即硬拒");
+        let err = outcome.unwrap_err();
+        assert!(
+            matches!(err, ToolError::PathEscape { .. }),
+            "子代理越界写必须 PathEscape 硬拒,得到: {err:?}"
+        );
+        assert!(rx.try_recv().is_err(), "子代理越界写不得触发任何审批请求");
+        assert!(!target.exists(), "硬拒的越界写不得落盘");
+        cleanup_probe(&probe);
+    }
+
     /// 指向写根之外**已存在**文件的 symlink 必须被拒。
     /// component-walk 对每个现存 component 做 canonicalize,所以这条
     /// symlink 会被解析到真实路径,被最终校验拦下。

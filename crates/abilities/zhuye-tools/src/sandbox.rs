@@ -311,6 +311,22 @@ pub(crate) async fn resolve_writable_path_with_approval(
     match classify_writable_path(&ctx.workspace_path(), &ctx.os_sandbox_writable, path)? {
         WritablePathDecision::Allow(resolved) => Ok(resolved),
         WritablePathDecision::AskApproval(resolved) => {
+            // 修复字条:子代理作用域内越界写保持 PathEscape 硬拒,不走强制
+            // 审批 —— ask_tool_forced 对权限规则短路放行(RuleMatch::Allow
+            // → Approve),父级配置里的 `tool = "write" action = "allow"` 会
+            // 把强制询问静默直通,写入直达子代理沙箱外的真实文件系统
+            // (曾致 CI 的 test_子代理继承父级放行但仍受沙箱边界限制 失败,
+            // 写入实际打到 /etc/hosts)。不变式:父级允许只扩大审批面,
+            // 不扩大子代理的文件系统沙箱。
+            if ctx.subagent_scope {
+                warn!(
+                    path = %resolved.display(),
+                    "write: subagent scope rejects path outside writable roots (hard boundary)"
+                );
+                return Err(ToolError::PathEscape {
+                    path: path.to_path_buf(),
+                });
+            }
             let Some(gate) = ctx.approval.as_ref() else {
                 return Err(ToolError::PathEscape {
                     path: path.to_path_buf(),

@@ -83,6 +83,11 @@ pub struct AgentConfig {
     pub approvals: bool,
     /// 会话及子代理共享的审批 waiter / session allow 状态。
     pub approval_context: ApprovalContext,
+    /// 本线程是否处于子代理作用域(由子代理 factory 在构造子 cfg 时置位)。
+    /// 经 `shared_tool_context()` 传入每个 `ToolContext`,写类工具据此对
+    /// 越界写保持 `PathEscape` 硬拒 —— 父级的权限放行只扩大审批面,不扩大
+    /// 子代理的文件系统沙箱。主线程(`AgentConfig::new` 默认)恒为 `false`。
+    pub subagent_scope: bool,
     /// v1.0 多 Provider 路由:角色 → spec slot 的路由策略。
     ///
     /// `model_call` 入口用 `policy.resolve(Role::Main)` 拿到 spec,失败
@@ -391,6 +396,7 @@ impl AgentConfig {
             recovered_tool_executions: Arc::new(parking_lot::Mutex::new(Vec::new())),
             approvals: false,
             approval_context: ApprovalContext::default(),
+            subagent_scope: false,
             policy: Arc::new(RoutingPolicy::default()),
             effort: Arc::new(RwLock::new(ReasoningEffortMirror::Low)),
             permission_resolver: None,
@@ -582,6 +588,9 @@ impl AgentConfig {
         // 每线程一份,所以这里注入的是**本线程**的表 —— 嵌套场景下子代理
         // 用自己的表,不会把孙代理的完成误记到父会话。
         ctx.pending_subagents = Some(Arc::clone(&self.pending_subagents));
+        // 子代理作用域标记:写类工具对越界写按硬边界处理(见 ToolContext
+        // .subagent_scope 文档)。主线程恒为 false,零行为变化。
+        ctx.subagent_scope = self.subagent_scope;
         ctx
     }
 

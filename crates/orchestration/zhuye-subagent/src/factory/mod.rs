@@ -765,6 +765,10 @@ impl SubAgentFactory {
             .with_session_id(child_thread_id)
             .with_preload_messages(history)
             .with_approval_context(self.approval_context.clone());
+        // 子代理的文件系统沙箱是硬边界:写类工具对越界写保持 PathEscape
+        // 硬拒,不走强制审批(ask_tool_forced 会被父级权限规则短路直通,
+        // 让子代理模型输出逃逸出写根)。主线程的「越界写经审批」语义不变。
+        cfg.subagent_scope = true;
         let budget_slot = Arc::new(parking_lot::RwLock::new(task_budget));
         cfg.inherited_task_budget_slot = Some(budget_slot.clone());
         if let Some(parent) = self.parent_config.lock().clone() {
