@@ -42,6 +42,13 @@ timeout_secs = 300                  # HTTP timeout: connect + **read-idle** two-
                                     # short; only a connection with no bytes for that
                                     # long is dropped
 
+[routing]
+max_attempts = 10                   # total attempt ceiling for one model call
+                                    # (default 10 = 1 initial + up to 9 automatic
+                                    # retries). Transient errors (network /
+                                    # SSE disconnect / 5xx / 429) retry inside
+                                    # the engine until the budget burns out
+
 [model]
 context_window = 128000             # max context length of the model (tokens); the
                                     # adaptive output budget and compaction
@@ -100,6 +107,100 @@ The injection side re-reads the files every turn (cross-process CLI changes
 are visible immediately) and participates in prompt-snapshot freshness
 checks, so session-written memory / accepted preferences are never masked by
 the bytes frozen at the first call.
+
+## Prompt cache warming (`[cache_warming]`)
+
+During idle periods / within a turn, a cheap replay refreshes the provider
+prompt cache TTL (off by default — warming is the engine spending money on its
+own initiative, so it must be opted into). All fields are optional and fall
+back to engine defaults:
+
+```toml
+[cache_warming]
+enabled = true                   # default false
+min_expected_savings_usd = 0.05  # skip warming when expected savings (USD) is below this
+idle_probability = 0.15          # idle continuation probability (always 1.0 within a turn)
+ttl_secs = 300                   # cache TTL override; defaults to the minimum
+                                 # TTL across the request's breakpoints
+                                 # (default config = 1h, ZHUYE_CACHE_TTL adjustable)
+min_context_tokens = 1024        # skip warming below this size
+refresh_margin_secs = 10         # trigger at TTL - margin (≈ 90% of TTL)
+max_idle_window_secs = 1800      # longest idle warming window (30 minutes)
+max_turn_window_secs = 3600      # longest in-turn warming window (60 minutes)
+# force = true                   # test escape hatch: skip pricing/hit-observation
+                                 # gating (with the mock provider; do not enable in production)
+```
+
+Semantics: the decision consumes the **real hit receipt** of the previous
+request (skipped automatically when the provider has no cache behavior); the
+state is visible via the `cache_warming` event (`warm_cached_tokens` can be
+checked against later `token_count.cached_tokens` to verify the benefit);
+warming spend counts toward the quota window and telemetry (synthetic marker)
+but not the session token budget, and is not written to rollout. Requests with
+explicit Anthropic thinking (`budget_tokens`) cannot be replayed for warming
+(the API requires `max_tokens > budget_tokens`). Hot reload: editing this
+section takes effect immediately (disabling cancels in-flight warming).
+
+## Tool result budget ([tool_results])
+
+The host event keeps the tool's raw result; the text entering the model and
+the session record is capped at 12 KiB, with the overflow saved to the
+workspace spill directory by default and a `read` path provided. The config
+can set a lower inline threshold and preview size; with `persist = false` the
+full text is not saved — head and tail are kept and the middle truncated.
+
+```toml
+[tool_results]
+max_inline_bytes = 8000
+preview_chars = 2000
+persist = true
+```
+
+## Tool execution journaling ([tool_journal])
+
+By default tool execution start and terminal states are written to the
+session record best-effort. Set `strict = true` to require tools that are not
+explicitly read-only to persist a successful start record before executing; a
+missing recorder or a failed write rejects execution. A record is only
+guaranteed flushed from the process buffer after a successful write, not
+durable against power loss. On recovery, unresolved executions are reported
+via the `tool_execution_uncertain` event and never retried automatically.
+Side channels do not write session records by design, so strict mode rejects
+their non-read-only tools.
+
+```toml
+[tool_journal]
+strict = true
+```
+
+## Plugin v2 plugin configuration ([plugins.config.<name>])
+
+All plugins (including built-in in-process `RuntimePlugin`s and external
+directory / WASM `@0.2.0` plugins) take parameters in
+`[plugins.config.<plugin_name>]`, injected by the host combining the manifest
+`[user_config]` defaults and validation rules; disable any default-on plugin
+via `[plugins].disabled_plugins`:
+
+```toml
+[plugins]
+disabled_plugins = [] # e.g. ["model-routing"] to turn off auto model switching and models.dev refresh entirely
+
+[plugins.config.model-routing]
+auto_tier = true
+hysteresis = 2
+fallbacks = ["anthropic/claude-sonnet-4"]
+quota_tracking = true
+models_dev_refresh = true
+
+[plugins.config.model-routing.tiers]
+cheap = "openai/gpt-4o-mini"
+standard = "openai/gpt-5"
+flagship = "anthropic/claude-opus-4"
+```
+
+The legacy `[routing.main]` (`fallbacks` / `complexity`) is bridged
+automatically as the `model-routing` base; explicit
+`[plugins.config.model-routing]` fields take precedence.
 
 ## Migrating from v1 configs
 
@@ -248,6 +349,7 @@ mounting); restart the session after changing it.
 | `ZHUYE_HOME` | data directory, defaults to `~/.zhuye` |
 | `ZHUYE_BIN` | where the SDKs find the `zhuye` binary (resolution order: `options.bin` → `ZHUYE_BIN` → bundled binary → PATH, see [sdk.md](sdk.md)) |
 | `ZHUYE_MEMORY_BACKEND` | memory backend: default `markdown` (MEMORY.md file + BM25 section search); `=sqlite` enables the entry version store (`memory.db` + FTS5, MEMORY.md degrades to an editable projection; first open auto-imports existing content idempotently). In sqlite mode, compaction solidification and background file tidy are disabled for now (automatic writes pending M5b via the persistent queue); new notes carry workspace ownership, and legacy unowned notes stop participating in cross-project recall |
+| `ZHUYE_MODELS_DEV_REFRESH` | models.dev community catalog background refresh switch: on by default (exec/serve refresh it in the background on a 24h TTL at startup, detached); `=0` disables. Mock models always skip it (offline, zero network) |
 | `RUST_LOG` | log filter, default `warn,zhuye=info` |
 
 Other environment variables are scattered across crates; search the

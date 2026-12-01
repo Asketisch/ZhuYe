@@ -192,6 +192,7 @@ mode = "observe"
 
 [dynamic_context]
 enabled = false
+```
 
 ## Plugin v2 插件配置([plugins.config.<name>])
 
@@ -218,7 +219,6 @@ flagship = "anthropic/claude-opus-4"
 
 存量 `[routing.main]` (`fallbacks` / `complexity`) 会自动桥接为 `model-routing`
 基底,显式 `[plugins.config.model-routing]` 字段优先覆盖。
-```
 
 ## 从旧配置迁移（v1 → v2）
 

@@ -80,6 +80,9 @@ texts = [pathlib.Path(p).read_text(encoding="utf-8") for p in sys.argv[1:]]
 op_rs, py_readme, ts_readme, py_proto, ts_proto = texts
 
 # 提取 `pub enum Op { ... }` 枚举体(到列 0 的收尾 }),取行首大写标识符;
+# 变体名后允许 `{`(struct 变体)/ `,` / `(`(tuple 变体,如
+# McpElicitationResponse(McpElicitationResponse))/ 行尾 —— 只认 `{|,}`
+# 会漏掉 tuple 变体,门禁就校不到它(修复:2026-12 审查发现 27/28 偏差)。
 # 同文件的 PlanApprovalChoice / UserInputItem 定义在枚举之外,不会被扫到。
 body = op_rs.split("pub enum Op", 1)[1]
 lines, closed = [], False
@@ -92,7 +95,7 @@ for ln in body.splitlines():
     lines.append(ln)
 if not closed:
     sys.exit("FAIL: 未能解析 op.rs 中 `pub enum Op` 的边界")
-variants = re.findall(r"^    ([A-Z][A-Za-z0-9]+)\s*(?:\{|,|$)", "\n".join(lines), re.M)
+variants = re.findall(r"^    ([A-Z][A-Za-z0-9]+)\s*(?:\{|,|\(|$)", "\n".join(lines), re.M)
 if not variants:
     sys.exit("FAIL: 未从 op.rs 提取到任何 Op 变体")
 

@@ -353,7 +353,7 @@ policy details.
   call).
 - **Decision fail-closed**: component returns `Err` / invalid JSON /
   unknown `decision` → Deny.
-- **Pinned toolchain matrix**: host wasmtime 30.0.1 ↔ guest wit-bindgen
+- **Pinned toolchain matrix**: host wasmtime 36.0.22 ↔ guest wit-bindgen
   0.40. The component model's WASI interface minor versions must match
   exactly; upgrades require host and component together (see
   `wit/README.md`).
@@ -371,7 +371,9 @@ Check in order:
    full `name@marketplace` name;
 3. search stderr for `plugin`-related warnings (a single capability
    failure does not block the others);
-4. `name` in `plugin.toml` must equal the directory name; declared paths
+4. the `<name>` part of the plugin id comes from the manifest's `name`
+   field; the directory name may differ (precedent: `plugins/plugin-demo/`
+   has manifest `name = "demo"`, enable with `demo@inline`); declared paths
    must exist (reserved paths warn without blocking);
 5. WASM: the artifact of `scripts/build_plugin_demo_wasm.sh` lives in
    `plugins/plugin-demo/bin/`; a load failure reports an explicit
@@ -471,8 +473,10 @@ For the Rust part of a plugin repo:
 - **Pinned WASM toolchain matrix** (wasmtime ↔ wit-bindgen, see
   `wit/README.md`): host upgrades are declared in sync; build your
   components against the pinned versions.
-- **`user_config`**: the field is defined but not consumed at runtime —
-  declaring it does not change behavior; do not depend on it.
+- **`user_config`**: declared config is injected by the host via
+  `[plugins.config.<name>]` (ShellHook through the `ZHUYE_PLUGIN_CONFIG_JSON`
+  env var; `@0.2.0` WASM components through `get-config()`), with field
+  type / bounds validated by the host; unset keys fall back to `default`.
 
 ---
 

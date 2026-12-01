@@ -92,7 +92,7 @@ marketplace 的实际状态由 CLI 读写 `~/.zhuye/plugins/marketplaces.json`
 维护,以 `zhuye plugin marketplace ...` 为准。详见
 [`plugins.md`](plugins.md) 的状态模型章节。
 
-## 5. ⚠️ 危险行为:directory 源
+## 4. ⚠️ 危险行为:directory 源
 
 `--from directory --path <dir>` 注册时**不复制**目录,`<dir>` 本身被直接
 记为安装位置(install location)。执行 `zhuye plugin marketplace remove`
@@ -101,7 +101,7 @@ marketplace 的实际状态由 CLI 读写 `~/.zhuye/plugins/marketplaces.json`
 连同其中所有内容都会被删除**。本地目录实验请用 `file` 源(单 JSON)或
 先 `cp -r` 一份副本再注册 `directory` 源。
 
-## 4. 错误
+## 5. 错误
 
 拉取与解析相关的 `PluginError` 变体见
 [`plugins.md` 错误速查表](plugins.md#排障)。

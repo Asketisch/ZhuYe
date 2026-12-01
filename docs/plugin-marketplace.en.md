@@ -104,7 +104,7 @@ marketplace state is maintained by the CLI reading/writing
 is the source of truth. See the state-model section in
 [`plugins.md`](plugins.md) for details.
 
-## 5. ⚠️ Dangerous behavior: the directory source
+## 4. ⚠️ Dangerous behavior: the directory source
 
 When registering with `--from directory --path <dir>`, the directory is
 **not copied**; `<dir>` itself is directly recorded as the install
@@ -115,7 +115,7 @@ source directory, along with everything in it, gets deleted**. For local
 directory experiments use the `file` source (single JSON) or `cp -r` a
 copy first and register the `directory` source on the copy.
 
-## 4. Errors
+## 5. Errors
 
 See the [`plugins.md` error quick reference table](plugins.md#排障) for
 `PluginError` variants related to fetching and parsing.

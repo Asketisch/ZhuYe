@@ -319,7 +319,7 @@ name = "my_tool"
   `Prompt`(调用前需用户批准)。
 - **决策 fail-closed**:组件返回 `Err` / 非法 JSON / 未知 `decision`
   → Deny。
-- **工具链矩阵锁定**:宿主 wasmtime 30.0.1 ↔ guest wit-bindgen 0.40。
+- **工具链矩阵锁定**:宿主 wasmtime 36.0.22 ↔ guest wit-bindgen 0.40。
   组件模型的 WASI 接口小版本要求精确匹配,升级必须宿主与组件同步
   (见 `wit/README.md`)。
 
@@ -335,8 +335,9 @@ name = "my_tool"
 2. `~/.zhuye/config.toml` 的 `[plugins].enabled_plugins` 是否含
    `name@marketplace` 全名;
 3. stderr 找 `plugin` 相关 warn(单类能力失败不阻断其他类);
-4. `plugin.toml` 的 `name` 必须 = 目录名;路径声明必须存在
-   (预留路径 warn 不阻断);
+4. 插件 id 的 `<name>` 部分取 manifest 的 `name` 字段,目录名可以不同
+   (先例:`plugins/plugin-demo/` 的 manifest `name = "demo"`,启用写
+   `demo@inline`);路径声明必须存在(预留路径 warn 不阻断);
 5. WASM:`scripts/build_plugin_demo_wasm.sh` 的产物在
    `plugins/plugin-demo/bin/`;加载失败会以 RegisterError 显式报错。
 
@@ -423,8 +424,9 @@ zhuye plugin enable my-formatter@my-tools
   静默忽略;你的插件在新旧版本上都安全。
 - **WASM 工具链矩阵锁定**(wasmtime ↔ wit-bindgen,见 `wit/README.md`):
   宿主升级会同步声明,组件按锁定版本构建即可。
-- **`user_config`** 字段已定义、运行时尚未消费 —— 声明不影响行为,
-  请勿依赖。
+- **`user_config`** 声明的配置经 `[plugins.config.<name>]` 注入宿主
+  (ShellHook 走 `ZHUYE_PLUGIN_CONFIG_JSON` 环境变量,`@0.2.0` WASM 组件
+  走 `get-config()`),字段类型 / 边界由宿主校验;未填值时回落 `default`。
 
 ---
 

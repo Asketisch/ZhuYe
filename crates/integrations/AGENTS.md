@@ -1,4 +1,4 @@
-**何时读我:** 当你要改动 MCP 客户端、LSP 客户端、流式会话后端(定时 / 自动驾驶 / 队列)、Computer Use、浏览器控制、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki 或安全扫描/通知时读本篇 —— 本层 9 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` 已有独立篇(见速览表链接),其余 6 个 crate 的本地契约以本篇为准。
+**何时读我:** 当你要改动 MCP 客户端、LSP 客户端、流式会话后端(定时 / 自动驾驶 / 队列)、Computer Use、浏览器控制、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki 或安全扫描/通知时读本篇 —— 本层 10 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` 已有独立篇(见速览表链接),其余 7 个 crate 的本地契约以本篇为准。
 
 # crates/integrations/ —— 外部系统接入层
 
@@ -8,7 +8,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 ## crate 职责速览表
 
-本层 9 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` 有独立篇(见链接),其余 6 个 crate **没有独立篇**,下表只定位,细则见后续小节。
+本层 10 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` 有独立篇(见链接),其余 7 个 crate **没有独立篇**,下表只定位,细则见后续小节。
 
 | crate | 一句话职责 | 本地契约在哪 |
 |---|---|---|
@@ -113,7 +113,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 - 本地 Markdown 知识库 wiki:grep 检索(`search`)+ dream 固化(`dream`);数据落 `~/.zhuye/kms/`。
 - 交付形态是独立二进制 `zhuye-kms-server`(MCP stdio),由 `plugins/kms` 挂载;不进 SDK facade(与其他 plugins/* 能力本体同款)。
-- 自 abilities 层归位而来(2026-11):crate 定位与 computer-use / shell / git-tools / import 一致 —— integrations 层的能力本体 crate。
+- 自 abilities 层归位而来(2026-11):crate 定位与 computer-use / shell / git-tools 一致 —— integrations 层的能力本体 crate。
 
 ## 层内依赖约定
 
@@ -126,7 +126,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 - wire 变体只在 `crates/protocol/zhuye-protocol` 定义;本层不得自定义协议变体,需要新能力先在协议层加变体。
 - 对外暴露的能力走 `Tool` trait 并注册进工具注册表,不要绕过注册表直接调用。
-- `zhuye-computer-use` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` 是 `plugins/*` 的能力本体:按插件形态挂载,不进 SDK facade。
+- `zhuye-computer-use` / `zhuye-browser` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` / `zhuye-model-routing` 是 `plugins/*` 的能力本体:按插件形态挂载,不进 SDK facade。
 - `zhuye-stream` 的 `cron` / `autopilot` / `queue` 属引擎内建能力(由 `zhuye` 门面再导出),与插件形态分开处理。
 
 ## 本层通用规则

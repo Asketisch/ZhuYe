@@ -11,7 +11,7 @@ hover,tree-sitter 之外的结构化代码导航)+ `LspConnectionManager`
 **config 语义不变**:
 
 - **激活**:`~/.zhuye/config.toml` 配置 `[lsp_servers.<name>]`
-  (command / args / languages 等;`zhuye lsp add` 可代写)→ 启动时
+  (command / args / languages 等,手工编辑 config)→ 启动时
   拉起 server 并注册 `lsp` 工具。**没有 server 定义时插件启用也无事
   可做**(插件不携带 server 定义)。
 - **粗粒度开关(新增)**:`zhuye plugin disable lsp@inline`,或 config
@@ -26,4 +26,5 @@ hover,tree-sitter 之外的结构化代码导航)+ `LspConnectionManager`
 
 ## CLI
 
-`zhuye lsp add / list / remove` 只读写 `[lsp_servers]` 段,参数面不变。
+`zhuye lsp list / status <name>` 只读 `[lsp_servers]` 段与运行状态
+(add / remove 需直接编辑 config 的 `[lsp_servers]` 段)。

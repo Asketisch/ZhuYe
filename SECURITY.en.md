@@ -14,12 +14,13 @@ The table below lists the ZhuYe versions currently receiving security updates.
 
 | Version | Supported |
 |---------|-----------|
-| 0.0.1   | ✅ Yes    |
-| < 0.0.1 | ❌ No     |
+| 0.1.x   | ✅ Yes    |
+| < 0.1   | ❌ No     |
 
-> All internal versions prior to 0.0.1 (internal codenames 0.1.x through
-> 1.3) were never publicly released and are outside the scope of public
-> support. Please upgrade to 0.0.1 or later.
+> Only the latest 0.1.x release line continuously receives security
+> updates. Earlier internal versions were never publicly released and are
+> outside the scope of public support. Please upgrade to the latest
+> release.
 
 ---
 

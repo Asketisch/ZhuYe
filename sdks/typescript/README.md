@@ -211,7 +211,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 
 `submit(op)` 发任意协议 Op 并返回事件 `AsyncIterable`(非 turn Op 以
 `submission_closed` 收尾;可 `{ submissionId }` 显式指定 id)。Op 全集
-(27 种,与 Rust 协议一一对应,类型见 `zhuye` 包内 `Op`):
+(28 种,与 Rust 协议一一对应,类型见 `zhuye` 包内 `Op`):
 
 | 类别 | Op | 关键字段 |
 |---|---|---|

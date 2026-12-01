@@ -39,12 +39,15 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 
 ## §2 内置工具契约
 
-核心内置工具共 27 个(`BUILTIN_TOOL_COUNT` = 25 无条件 + 2 门控插件工具,门控
-关闭时为 `UNGATED_BUILTIN_TOOL_COUNT` = 25),`register_builtin_tools` 统一注册,
+核心内置工具共 28 个(`BUILTIN_TOOL_COUNT` = 25 无条件 + 3 门控插件工具),
+`register_builtin_tools` 统一注册,
 实现在 `crates/abilities/zhuye-tools/src/builtins/`(`ast` 由调用方注入,
-`memory` / `preference` 在 `zhuye-exec`,见下)。核心注册清单 = 25 个无条件 + 2 个门控
-插件工具(`web_search` / `notebook_edit`,默认开,可经
-`[plugins].disabled_plugins` 整体禁用 —— 见 features.md「三层工具管控」)
+`memory` / `preference` 在 `zhuye-exec`,见下)。`UNGATED_BUILTIN_TOOL_COUNT`
+= 25 是**无条件注册的工具数**(不含门控项;门控全关时注册表中的内置工具
+即这 25 个)。核心注册清单 = 25 个无条件 + 3 个门控
+插件工具(`web_search` / `notebook_edit` 默认开,`deferred_call` 默认关,
+可经 `[plugins]` 的 enabled / disabled 列表整体控制 —— 见
+features.md「三层工具管控」)
 —— 编排 / cron / 插件 / MCP / SDK 远程工具还会再注册,不是运行时可见
 工具的全集。
 名字分两派:**计划 / worktree 一族是 PascalCase**,其余是 snake_case。
@@ -59,6 +62,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 | `glob` | 按 pattern 列文件,按 mtime 倒序 |
 | `grep` | 正则搜索;`rank=bm25` 时按 BM25 相关性重排 |
 | `notebook_edit` | `.ipynb` 单元的增删改查(门控:notebook 插件,默认开) |
+| `deferred_call` | MCP 工具的门控转发入口(门控:tool-defer 插件,默认关);queue 派发前展开成真实工具调用,审批 / hook / 权限 floor 按真实工具走 |
 | `memory` | 持久记忆读写:list / read / write / remove(`## <key>` 条目块,project / user 双 scope;写 Prompt、读 Auto)。存 `MEMORY.md`,与 pre_loop 注入同源 |
 | `preference` | 用户偏好观察与列举(`observe` / `list`,写 Prompt、读 Auto):`observe` 把偏好记为 `pending` 落 `$ZHUYE_HOME/preferences.json`,**不注入**;用户 `zhuye preference accept` 确认后才进 system prompt(`zhuye-exec` 注册,与 `memory` 同层) |
 | `image_view` | 把本地图片作为多模态内容块返回 |

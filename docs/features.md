@@ -28,7 +28,7 @@
 
 ## 核心内置工具(默认)
 
-引擎自带 **25 个无条件核心内置工具 + 2 个门控插件工具**(`zhuye-tools`
+引擎自带 **25 个无条件核心内置工具 + 3 个门控插件工具**(`zhuye-tools`
 的单一注册清单,exec / serve / lib 门面三条路径共用):
 
 无条件注册(25):
@@ -40,12 +40,14 @@
 `image_view`、`brief`、`get_context_remaining`、
 `checkpoint`、`rewind`。
 
-门控插件工具(默认开,可整体禁用,见下方「三层工具管控」):
+门控插件工具(默认开关见下,可整体禁用,见下方「三层工具管控」):
 
 - `web_search` —— `web-search` 插件(Brave Search API;`[web_search]` 段配
-  key,审批 Auto);
+  key,审批 Auto;默认开);
 - `notebook_edit` —— `notebook` 插件(Jupyter cell 级编辑,与
-  read_before_edit hook 联动)。
+  read_before_edit hook 联动;默认开);
+- `deferred_call` —— `tool-defer` 插件(MCP 工具的目录公告 + 按需转发,
+  queue 在派发前展开成真实调用;默认关)。
 
 注意:这是**核心注册清单,不是全集** —— 编排、cron、插件可再注册其他工具。
 发给 LLM 的工具 schema 会经 PreLoop 裁剪(见 architecture.md §5),未注册

@@ -43,10 +43,10 @@ workspace 共 **46 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 | 层 | Crate | 职责 |
 |----|-------|------|
 | `protocol/` | `zhuye-protocol` | `Submission` / `Op` / `Event` / `EventMsg` / `Item` 基础类型 + `RolloutRecorder` trait。所有层的公共契约 |
-| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `kms`, `eval` | 能力原语:`ModelClient` trait + providers、`Tool` trait + 内置工具、BM25 相关性排序、`HookEngine`、skills 目录、跨会话记忆、Agent 定义、提示词库、压缩 escalation、断点恢复、会话笔记、输出脱敏、密钥管理、评测体系 |
+| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | 能力原语:`ModelClient` trait + providers、`Tool` trait + 内置工具、BM25 相关性排序、`HookEngine`、skills 目录、跨会话记忆、Agent 定义、提示词库、压缩 escalation、断点恢复、会话笔记、输出脱敏、评测体系 |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | 配置热重载、权限规则、插件 lifecycle、JSONL 持久化、可观测性遥测、OS 沙箱(macOS Seatbelt / Linux Landlock 与 seccomp)、审计日志、密钥加密存储、共享文件原语(原子写)、git 能力族(checkpoint/branch/指令解析)、tree-sitter AST 搜索、WASM 组件插件宿主 |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | 多 agent 编排:子代理工厂(并发在途 ≤16)、角色讨论、任务/团队/squad 委派、DAG 流水线、目标模式 |
-| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `shell`, `git-tools` | MCP 客户端(stdio / streamable-http)、LSP、外部集成、流式会话后端(含 cron / autopilot / 队列)、Computer Use(截屏/键鼠,`real` feature 门控)、常驻 shell 会话池、git 工作流 MCP server |
+| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing` | MCP 客户端(stdio / streamable-http)、LSP、外部集成、流式会话后端(含 cron / autopilot / 队列)、Computer Use(截屏/键鼠,`real` feature 门控)、浏览器控制 shim(代理 agent-browser MCP)、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体 |
 | `runtime/` | `core`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph`(core)、headless + serve(exec)、CLI 入口(cli)、库门面 + Builder(zhuye)、PyO3 绑定(py) |
 
 分层规则:依赖只允许从上往下流动。`protocol` 在最底,任何层都可以依赖它;
@@ -203,15 +203,16 @@ max-iteration 安全阀兜底防止无限续跑。
 ### 工具面裁剪(发给 LLM 的 schema)
 
 发给 LLM 的工具 schema 由 `ToolRegistry::list_specs()` 产出后再经 PreLoop
-过滤 —— 未注册或被裁剪的工具**根本不进 prompt**。核心内置工具共 **27 个**
-= 25 无条件 + 2 门控插件工具(`web_search` / `notebook_edit`,默认开,可经
-`[plugins].disabled_plugins` 整体禁用,禁用后不进注册表)
+过滤 —— 未注册或被裁剪的工具**根本不进 prompt**。核心内置工具共 **28 个**
+(`BUILTIN_TOOL_COUNT`)= 25 无条件 + 3 门控插件工具(`web_search` /
+`notebook_edit` 默认开,`deferred_call` 默认关;可经 `[plugins]` 的
+enabled / disabled 列表控制,禁用后不进注册表)
 (`builtin_tools.rs`,三条路径 exec / serve / lib facade 共用这一份注册
 清单):`echo`、`bash`、`background_status`、`read`、`write`、`edit`、
 `delete_file`、`grep`、`glob`、`EnterPlanMode`、`ExitPlanMode`、
 `PlanWrite`、`EnterWorktree`、`ExitWorktree`、`ast`、`web_fetch`、
 `web_search`、`ask_user_question`、`ask_user`、`request_human_input`、
-`tool_search`、`image_view`、`notebook_edit`、`brief`、
+`tool_search`、`image_view`、`notebook_edit`、`deferred_call`、`brief`、
 `get_context_remaining`、`checkpoint`、`rewind`。注意:这是核心注册
 清单,**不是全集** —— 编排、cron、插件可再注册其他工具。
 
@@ -237,7 +238,7 @@ max-iteration 安全阀兜底防止无限续跑。
   改动既有变体。wire 稳定性是所有客户端共同的前提。
 - **StateGraph 用 enum + match 手写转移**:4 节点固定结构,不引入 petgraph ——
   控制流显式、可审计,这是框架相对黑盒 agent 循环的核心差异之一。
-- **`ToolError` 定义在 `protocol` 层**(`item.rs:515`):打破
+- **`ToolError` 定义在 `protocol` 层**(`item.rs`):打破
   `tools ↔ hooks` 循环依赖(让 `HookEvent::PostToolUseFailure` 能携带它),
   错误类型下沉到公共契约层。
 - **错误处理**:`thiserror` / `anyhow` 是约定而非排他规则 —— 库 crate 用

@@ -102,7 +102,7 @@ Integration details: [docs/sdk.md](docs/sdk.md).
 - **Embedded in a product, not a product itself** — library facade, headless CLI, long-running serve: three usage modes, one engine.
 - **Host-language tools** — Python / TS functions become LLM-callable tools on registration, executed back through the serve protocol.
 - **Multi-agent as a primitive** — sub-agents, role discussions, tasks/teams, DAG pipelines, goal mode, each in its own crate.
-- **Gates on dangerous operations** — permission modes + hooks (12 event types / 7 decision kinds) + OS-level sandbox (macOS Seatbelt / Linux Landlock).
+- **Gates on dangerous operations** — permission modes + hooks (15 event types / 9 decision kinds) + OS-level sandbox (macOS Seatbelt / Linux Landlock).
 - **Frozen protocol, evolvable SDKs** — Protocol v0 extends additively; both SDKs degrade gracefully on unknown variants instead of crashing.
 - **Sessions archived and resumable** — JSONL rollout; `--resume` continues by ID / most recent session / ordinal.
 
@@ -118,6 +118,7 @@ Integration details: [docs/sdk.md](docs/sdk.md).
 | [docs/plugin-dev-guide.md](docs/plugin-dev-guide.md) | Plugin development guide |
 | [docs/configuration.md](docs/configuration.md) | Configuration & environment variables |
 | [docs/development.md](docs/development.md) | Development and release process |
+| [docs/eval-baseline.md](docs/eval-baseline.md) | Real-task evaluation baseline and before/after comparison |
 | [SECURITY.md](SECURITY.md) | Security policy |
 
 ## License

@@ -103,7 +103,7 @@ agent.close()
 - **嵌入产品,不是产品本身** —— 库门面、headless CLI、常驻 serve 三种用法,一套引擎。
 - **宿主语言工具** —— Python / TS 函数注册即成 LLM 可调用的工具,经 serve 协议回程执行。
 - **多 agent 是原语** —— 子代理、角色讨论、任务/团队、DAG 流水线、目标模式,均有独立 crate。
-- **危险操作有闸门** —— 权限模式 + hooks(12 类事件 / 7 种决策)+ 系统级沙箱(macOS Seatbelt / Linux Landlock)。
+- **危险操作有闸门** —— 权限模式 + hooks(15 类事件 / 9 种决策)+ 系统级沙箱(macOS Seatbelt / Linux Landlock)。
 - **协议冻结,SDK 可演进** —— Protocol v0 additive 扩展;双 SDK 对未知变体降级不崩。
 - **会话留档可恢复** —— JSONL rollout,`--resume` 按 ID / 最近会话 / 序号续跑。
 

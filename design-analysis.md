@@ -102,7 +102,8 @@ InMemory 等，`m4_bootstrap.rs:1-15`），做到"库 = 精简默认、exec = �
   `event_msg/mod.rs:89-91`）、`RolloutRecord`（19 变体，`recorder.rs:110-112`）
   统一 `#[serde(tag = "type", rename_all = "snake_case")]`。
 - 冻结策略写进**每个变体的 doc**：`op.rs:13-17` 记录了 v0 6 个变体 → v1.x
-  逐步追加到 9 个的完整演化史；`sdks/PROTOCOL.md:13,32-36` 明确规定
+  逐步 additive 扩展（注释记载演化史至 9 个，此后仍按同规则持续追加至
+  28 个）的演化史；`sdks/PROTOCOL.md:13,32-36` 明确规定
   "Op/EventMsg 只增不改；改动既有变体字段属 breaking，禁止"。
 - 新增字段一律 `#[serde(default)]` 实现**双向兼容**：如 `Event.seq`
   旧 producer 无字段 → 解析为 0（`event.rs:31`，roundtrip 测试
@@ -276,7 +277,8 @@ CheckStop`。转移表 `GraphNode::next(has_tool_calls)` **仅 6 行 match**
 
 ### 5.3 Hook 系统
 
-- **事件/决策模型**：12 类事件、7 种决策形态含 `Combined`；`resolve()`
+- **事件/决策模型**：15 类事件、7 种决策形态含 `Combined`（基线时点；v0.1.18
+  起决策扩至 9 种，新增 `SwitchModel` / `CooldownCredential`）；`resolve()`
   按叶子出现序 DFS 展开，注释记录"顶层 match 把 Combined 当 no-op、Deny
   被静默丢弃、Stop 否决失效"的实事故（`decision.rs:63-67`）。
 - **引擎合并语义**：dispatch 锁内抓快照、**锁外 await** 避免跨 await 持锁

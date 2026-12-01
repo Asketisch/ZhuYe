@@ -36,7 +36,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | 能力域 | 能力覆盖层 | CLI 参数面 | SDK 绑定层 | crate 单测 | 实模型层 |
 |---|---|---|---|---|---|
 | 基础通信(握手/单轮/多轮/事件流/终态/工具参数增量/整段消息) | D1–D5、D9–D10、D13 | cli_core | K1–K2、K5 | ✅(build/build_async 对齐断言) | L1–L4 |
-| EventMsg 全变体线格式 | —(逐场景事件断言见能力层) | — | 双 SDK 共用最小及可选字段样本,验证透传和未知字段 | ✅(`tests/contracts/events.json` 55 变体 + 完整字段样本 + serde roundtrip) | — |
+| EventMsg 全变体线格式 | —(逐场景事件断言见能力层) | — | 双 SDK 共用最小及可选字段样本,验证透传和未知字段 | ✅(`tests/contracts/events.json` 62 变体 + 完整字段样本 + serde roundtrip) | — |
 | Prompt cache 保温(排程/重放/观测门控/零污染/脚本行不消耗) | `tests/functional/runtime/test_cache_warming.py`(默认关闭零行为、scheduled/executed 字段级、`no_cache_hits` 决策跳过、rollout 零新增、第二轮脚本行不被偷) | — | 双 SDK `CacheWarming` 类型 + README 事件表 | ✅(zhuye-llm `evaluate` 表驱动 + mock `warm_replay` 旁路;zhuye-core 调度器 8 条:重放形状/取消/代际 stale/关闭 no-op/scheduled 事件/不可重放/事件字段/父令牌级联) | — |
 | 流锚点恢复(可重试流错误 + 可见增量 → 丢弃留痕 + 4 恢复事件 + 瞬态分类) | mock 流错误场景隐含覆盖(v1.10 重试);wire 层 `tests/sse_timeline.rs`(时间线吐帧 / 中途断流 TCP) | — | `StreamRecovery` 类型 + README 事件表 | ✅(`stream.rs` recovery_tests:事件序 / discarded 字符数 / 瞬态分类;协议 serde roundtrip) | — |
 | 压缩 rapid-refill 熔断(窗口 3 步 / 连续 3 次 → `compact_rapid_refill`) | — | — | — | ✅(`zhuye-compact/src/refill.rs` 表驱动 5 条:窗口/升级/清零/同步号) | — |

@@ -37,7 +37,7 @@ installed does not mean active; you must enable.
 
 ## Plugins bundled in the repo
 
-The repo ships 11 plugins, all under the [`plugins/`](../plugins/)
+The repo ships 12 plugins, all under the [`plugins/`](../plugins/)
 directory (conventions in its README). The "id" column below is the full
 `name@marketplace` name used for enabling / uninstalling; for local
 installs the marketplace is always `inline`:
@@ -46,6 +46,7 @@ installs the marketplace is always `inline`:
 |---|---|---|---|
 | [`plugin-demo/`](../plugins/plugin-demo/) | `demo` | `demo@inline` | Full-capability demo: one minimal runnable sample for each of the six capability types |
 | [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | Screen / mouse / keyboard control (xcap + enigo; build the binary first; on macOS grant Screen Recording and Accessibility permissions) |
+| [`browser/`](../plugins/browser/) | `browser` | `browser@inline` | Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; build the binary first — see [plugins/browser/](../plugins/browser/)) |
 | [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (build the binary first) |
 | [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | Resident shell session pool: launch background processes, read output incrementally, write to stdin, kill — good for REPL / dev servers (build the binary first) |
 | [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (gated form, off by default) |
@@ -54,24 +55,26 @@ installs the marketplace is always `inline`:
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | **Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. Gated |
+| [`model-routing/`](../plugins/model-routing/) | `model-routing` | `model-routing@inline` | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default, hot-reloadable**) |
 
-### Gated plugins
+### Gated and in-process RuntimePlugin plugins
 
 goal-queue / web-search / notebook / verify-hooks / lsp are **gated**
-plugins: the capability body stays in an engine crate (keeping the original
-tool name / approval / behavior — zero external-usage impact), and whether
-it registers is decided by the plugin's enable state. The single source of
-truth is `zhuye-plugin`'s `bundled_plugin_enabled` (default table
-`BUNDLED_PLUGIN_DEFAULTS`).
+plugins; `model-routing` is Plugin v2's first **in-process stateful
+`RuntimePlugin`**:
 
-- **On by default** (web-search / notebook): with empty config, behavior is
-  identical to before pluginization; turn off via `zhuye plugin disable
-  <id>@inline` or config `[plugins].disabled_plugins` (the tool leaves the
-  registry and `tool_search` cannot find it);
+- **On by default** (web-search / notebook / model-routing): with empty
+  config, behavior is identical to before pluginization; turn off via
+  `zhuye plugin disable <id>@inline` or config `[plugins].disabled_plugins`
+  (disabling `model-routing` also tears down its model-switch hooks and
+  cancels the `models.dev` background refresh task, with hot reload of the
+  running config supported);
 - **Off by default** (goal-queue / verify-hooks / lsp): enabling is
   equivalent to the original explicit config path (lsp additionally needs
   `[lsp_servers]` definitions);
-- the judgment is not hot-reloaded; restart the session after changing it.
+- pure tool-gated plugins are not hot-reloaded; the in-process
+  `RuntimePlugin` and disk-declared plugins hot-reload on
+  `[plugins]` / `[plugins.config.<name>]` changes.
 
 ⚠️ Note that `plugin-demo`'s directory name is `plugin-demo`, but its
 manifest says `name = "demo"` — **the directory name and the manifest name

@@ -208,7 +208,7 @@ event = agent.next_global_event(timeout_secs=5)   # 阻塞读一条;超时抛 qu
 ### 会话控制 Op(submit_op)
 
 `submit_op(op)` 发任意协议 Op 并返回事件迭代器(非 turn Op 以
-`submission_closed` 收尾)。Op 全集(27 种,与 Rust 协议一一对应,
+`submission_closed` 收尾)。Op 全集(28 种,与 Rust 协议一一对应,
 类型见 `zhuye.Op`):
 
 | 类别 | Op | 关键字段 |

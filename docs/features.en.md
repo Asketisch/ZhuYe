@@ -32,7 +32,7 @@ all go through the same `ToolExecutionQueue`.
 
 ## Core Built-in Tools (default)
 
-The engine ships with **25 unconditional core built-in tools plus 2 gated plugin tools** (a single
+The engine ships with **25 unconditional core built-in tools plus 3 gated plugin tools** (a single
 registration list in `zhuye-tools`, shared by the exec / serve / lib facade paths):
 
 Unconditional (25):
@@ -42,12 +42,15 @@ Unconditional (25):
 `ask_user_question`, `ask_user`, `request_human_input`, `tool_search`, `image_view`,
 `brief`, `get_context_remaining`, `checkpoint`, `rewind`.
 
-Gated plugin tools (on by default; can be disabled wholesale — see "Three-Layer Tool Control" below):
+Gated plugin tools (default state noted below; can be disabled wholesale — see "Three-Layer Tool
+Control" below):
 
 - `web_search` — the `web-search` plugin (Brave Search API; key via the `[web_search]` section,
-  Auto approval);
+  Auto approval; on by default);
 - `notebook_edit` — the `notebook` plugin (Jupyter cell-level editing, integrated with the
-  read_before_edit hook).
+  read_before_edit hook; on by default);
+- `deferred_call` — the `tool-defer` plugin (directory announcement + on-demand forwarding for MCP
+  tools; the queue expands it into the real call before dispatch; off by default).
 
 Note: this is the **core registration list, not the full set** — orchestration, cron, and plugins can
 register more tools. The tool schema sent to the LLM is trimmed by PreLoop (see architecture.md §5);
@@ -69,7 +72,36 @@ The gated-plugin enable judgment and default table live in `zhuye-plugin`
 enable > default). The judgment is **not hot-reloaded** — restart the session
 after changing it.
 
-## Form-Judgment Conclusions (not pluginized)
+## Form Judgment (main loop vs plugin)
+
+The full rubric referenced by item 1 of the root [AGENTS.md](../AGENTS.md) development checklist
+lives in this section: **before implementing any feature work** (new capability, extension /
+behavior change of an existing capability, or a bug fix that introduces new behavior), you must
+answer two questions first and record the answers in the commit message or PR description:
+
+- **Question 1: is it part of the main loop?** Is the capability an engine mechanism required by
+  the Submission consumption → StateGraph (PreLoop → ModelCall → ToolExec → CheckStop) flow
+  (protocol Op/EventMsg/Item, state transitions, approval and permissions, persistence replay,
+  context governance, ToolExecutionQueue)? The only two exceptions allowed to be built-in outside
+  the main loop are: primitives required by the SDK facade, and performance-critical generic tools
+  (precedent: multi-agent orchestration, see "Five Orchestration Primitives" below);
+- **Question 2: can it live in a plugin?** Plugin capability slots: commands / sub-agents /
+  hooks / skills / MCP servers / WASM tools (manifest authority in
+  `crates/resources/zhuye-plugin/src/manifest.rs`; see
+  [plugin-dev-guide.md](plugin-dev-guide.md) for the dev guide).
+
+Decision matrix:
+
+| Q1 (main loop?) | Q2 (slot can carry it?) | Form |
+|---|---|---|
+| Yes (or one of the two built-in exceptions) | — | Built-in, rationale in the commit / PR |
+| No | Yes | **Must be a plugin** (external integration / domain-specific / toggleable / third-party customizable); precedent: `zhuye-computer-use` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` mounted as `plugins/*` capability cores, not in the SDK facade |
+| No | Yes, but the original tool name / approval / default behavior must be preserved (zero impact on external usage) | **Gated plugin**: capability core stays in an engine crate, registration gated by the plugin's enabled state (single source of truth `zhuye-plugin::bundled_plugin_enabled`, default table `BUNDLED_PLUGIN_DEFAULTS`); precedent: `goal-queue`, `web-search`, `notebook`, `verify-hooks`, `lsp` |
+| No | No (needs engine-internal state) | goal-queue-style engine-side special assembly, or extend the plugin system first; the rationale must be stated |
+
+When in doubt, build a plugin first.
+
+Tool-batch ordering, execution journaling, turn scheduling, task-tree budgets
 
 Tool-batch ordering, execution journaling, turn scheduling, task-tree budgets
 and context provenance are general execution guarantees that must coordinate
@@ -110,12 +142,13 @@ capabilities **kept built-in** and why:
 
 ## Multiple LLM Providers (default)
 
-Native implementations for the **Anthropic, OpenAI, and Ollama** providers, plus an offline `mock` (runs
-without a key) and an OpenAI Responses implementation. The OpenAI-compatible interface can serve other
-vendors (point `base_url` at any compatible gateway), so you do not have to write a separate native
-client for each one. Each model's prompts are layered as "default → vendor → specific model"; switching
-models automatically switches to the copy suited to it; you can also configure a fallback candidate
-chain, so if one provider goes down it automatically switches to the next.
+Native implementations for the **Anthropic, OpenAI, Ollama, and Google AI (Gemini)** providers, plus an
+offline `mock` (runs without a key) and an OpenAI Responses implementation. The OpenAI-compatible
+interface can serve other vendors (point `base_url` at any compatible gateway), so you do not have to
+write a separate native client for each one. Each model's prompts are layered as
+"default → vendor → specific model"; switching models automatically switches to the copy suited to it;
+you can also configure a fallback candidate chain, so if one provider goes down it automatically
+switches to the next.
 
 ## Five Orchestration Primitives (default)
 
@@ -165,7 +198,81 @@ the model write experience into cross-session memory, isolated by scope;
 - **BM25 relevance ranking** (`zhuye-bm25`) — local retrieval ranking,
 no model dependency;
 - **External prompt library** (`zhuye-prompt`) — prompts externalized
-and matched per model, see [docs/prompts.md](prompts.md).
+and matched per model, see [docs/prompts.md](prompts.md); besides the main agent system prompt and
+tool descriptions, **sub-agent role prompts** (`subagent.<role>`, hard-coded explorer and custom
+roles without dedicated copy) switch intelligently with the selected model too — resolved at spawn
+time through the same matching chain based on the sub-agent's actual model, with 11 vendor layers +
+the tool×model variant directory supplying copy.
+
+## Personalization: Persona / User Preferences (default)
+
+F19 wiring of `zhuye-memory`: two complementary "user statement → system prompt" channels, both
+injected into the core prompt (assembled in pre_loop, inserted before `## Plan Mode` /
+`## Agent Memory`; explicit user statements come first to express authority order):
+
+- **Persona profile** (explicit statement written by the user for the agent):
+  `<workspace>/.zhuye/persona.toml` or `$ZHUYE_HOME/persona.toml` (workspace wins; local overrides
+  global), fields `name` / `voice` / `principles` / `soul`, rendered as the `## Persona` section;
+- **User preferences** (learned by the agent from usage, with an approval gate): preferences the
+  model records via the `preference` tool into `$ZHUYE_HOME/preferences.json` default to `pending`
+  and are **not injected** — preventing a one-off behavior from being taken as a long-term
+  preference; after the user confirms with `zhuye preference accept <key>` it becomes `active` and
+  from the **next turn** renders as the `## 用户偏好 (learned from usage, confirmed)` section.
+  `reject` stops learning that key; a changed preference value falls back to pending (the old
+  confirmation no longer applies). accept / reject / forget are CLI-only — the model can never
+  confirm its own approval gate.
+
+The switch `[active].persona` (on by default; explicit `false` turns it off): when neither file
+exists / the preference store is empty, nothing changes. Injected text participates in the prompt
+snapshot freshness check — memories written during a session / preferences accepted via CLI are not
+clobbered by the frozen bytes of the first call; on content change the next turn re-renders once
+with the new values and then freezes. AGENTS.md (project rules, injected as a user message on the
+first turn by `AgentsMdHook`) and memory injection are two other independent channels; none replaces
+another.
+
+## Prompt Cache Warming (requires configuration)
+
+During idle periods / within a turn, a cheap replay request (`max_tokens=1`) refreshes the provider
+prompt cache TTL so the first real message after an interactive gap (reading output, running
+verification) hits the cache. The decision is a pure function (`zhuye-llm::cache_warming`):
+expected savings `= continuation probability × miss cost − warming cost ≥ threshold` before sending,
+with ZhuYe using **real hit receipts** (`cached_tokens` observation) for gating and cost refinement.
+Off by default — warming is the engine spending money on its own initiative;
+`[cache_warming] enabled = true` opts in explicitly. Scheduling lives in
+`zhuye-core::cache_warming`: same-credential replay, generation invalidation (rewind / compact /
+model / effort / tools / prompt switch — any change discards), zero-pollution invariant (no rollout
+writes, not in session_usage, no TokenCount, does not feed CacheBreakDetector). Status is visible
+via the `cache_warming` event; `warm_cached_tokens` can be checked against later
+`token_count.cached_tokens` to verify the benefit. See the `[cache_warming]` section of
+[docs/configuration.md](configuration.md).
+
+## Reliability and Observability Enhancements (v1.x)
+
+- **Stream anchor recovery** — on retryable stream errors (disconnect / network / 5xx) with
+  visible deltas already received, restart from a safe anchor instead of redoing the whole span;
+  the discarded tail is recorded as `StreamRecoveryDiscarded` (not replayed on resume), and the
+  recovery is observable via four `stream_recovery_*` events;
+- **Compaction rapid-refill breaker** — an anchor is registered only when the calibrated watermark
+  drops below the trigger threshold. "Compact → instantly full" three times in a row trips the
+  breaker (`compact_rapid_refill`); earlier attempts within the window are skipped with a
+  convergence reminder injected;
+- **Empty-result guard** — a normal end that the provider itself attests produced zero output is
+  treated as suspicious (`suspicious_empty_model_result`), details persist the original attribution;
+- **Tool result budget** — the host receives raw output; when the model context would overflow, it
+  is truncated per config or spilled to a workspace file for read-back;
+- **stop_turn cascade** — a tool can request the current turn to wrap up after settling;
+- **Input conservation** — the terminal disposition of every turn entering the engine is persisted
+  explicitly (`InputDisposition`); a crash window is reported explicitly on resume and **never
+  auto-replayed**;
+- **TTFT breakdown** — telemetry records prepare / first_byte milliseconds;
+- **models.dev catalog background refresh** (`model-routing` plugin on by default) — refreshed in
+  the background via an in-process `RuntimePlugin` on a 24h TTL (skipped for mock /
+  `ZHUYE_MODELS_DEV_REFRESH=0` / when the `model-routing` plugin is disabled);
+- **Model auto-routing plugin (`model-routing`, on by default)** — packages heuristic tiering with
+  hysteresis (`TierRouter`), `effort` mapping, `fallbacks` cross-model downgrade and `QuotaTracker`
+  quota cooldown; configurable via `[plugins.config.model-routing]` with legacy `[routing.main]`
+  compatibility, and hot-disableable via `[plugins].disabled_plugins` to return to the plain core
+  single-model direct connection.
 
 ## Security Gates (default)
 
@@ -174,16 +281,9 @@ Three layers of gates stacked, all active by default:
 - **Permission modes** (`zhuye-permissions`) — decide which operations
 to ask about, which to let through, and which to forbid outright; `bash` defaults to Prompt permission,
 `web_search` defaults to Auto;
-- **Hooks** (`zhuye-hooks`) — 12 event types, 7 decision kinds; can
-modify arguments before/after tool execution, block calls, interject, and veto turn completion;
-- **MCP client** (`zhuye-mcp`) — stdio and streamable-http transports;
-  the http transport supports client-side OAuth
-  (`[mcp_servers.<name>.oauth]`: static token / `token_env` / client
-  credentials / refresh token, with the token endpoint discovered from the
-  protected-resource metadata when unset), reports "authorization required"
-  explicitly when a server demands auth without usable credentials, and
-  keeps the tool registry in sync when a server changes its tool list
-  (`notifications/tools/list_changed`).
+- **Hooks** (`zhuye-hooks`) — 15 event types, 9 decision kinds; can
+modify arguments before/after tool execution and around model calls, switch models, cool down
+credentials, block calls, interject, and veto turn completion;
 - **OS sandbox** (`zhuye-sandbox`) — Seatbelt on macOS; Landlock for
 filesystem writes and seccomp for networking on Linux. When Linux sandboxing is
 enabled, installation failures fail closed. macOS
@@ -199,6 +299,13 @@ provide un-bypassable audit records and at-rest key protection. Note: auditing c
 ## Integrations (requires configuration)
 
 - **MCP client** (`zhuye-mcp`) — stdio / streamable-http transports;
+  the http transport supports client-side OAuth
+  (`[mcp_servers.<name>.oauth]`: static token / `token_env` / client
+  credentials / refresh token, with the token endpoint discovered from the
+  protected-resource metadata when unset), reports "authorization required"
+  explicitly when a server demands auth without usable credentials, and
+  keeps the tool registry in sync when a server changes its tool list
+  (`notifications/tools/list_changed`);
 - **LSP** (`zhuye-lsp`) — language server integration; activation is driven by
   `[lsp_servers]` config (semantics unchanged), with the `lsp` gated plugin
   carrying a **coarse switch** (explicit disable turns it fully off — see

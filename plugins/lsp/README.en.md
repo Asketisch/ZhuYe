@@ -12,8 +12,8 @@ Per the "form judgment" iron rule, LSP is external-system integration
 `[lsp_servers]`. Pluginization keeps **config semantics unchanged**:
 
 - **Activate**: configure `[lsp_servers.<name>]` in
-  `~/.zhuye/config.toml` (command / args / languages; `zhuye lsp add`
-  can write it) → servers start and the `lsp` tool registers. **With no
+  `~/.zhuye/config.toml` (command / args / languages; edit the config
+  by hand) → servers start and the `lsp` tool registers. **With no
   server definitions, enabling the plugin does nothing** (the plugin
   carries no server definitions).
 - **Coarse switch (new)**: `zhuye plugin disable lsp@inline`, or config
@@ -29,5 +29,6 @@ Per the "form judgment" iron rule, LSP is external-system integration
 
 ## CLI
 
-`zhuye lsp add / list / remove` only read/write the `[lsp_servers]`
-section; the CLI surface is unchanged.
+`zhuye lsp list / status <name>` read the `[lsp_servers]` section and
+runtime state (adding / removing servers means editing the config's
+`[lsp_servers]` section directly).

@@ -79,7 +79,7 @@ let result: DiscussionResult = orch.run(
 CLI 等价(`try_build_llm_orchestrator` 自动接管 wiring):
 
 ```bash
-zhuye discussion run -c crates/zhuye-discussion/examples/discussion.toml
+zhuye discussion run -c crates/orchestration/zhuye-discussion/examples/discussion.toml
 ```
 
 CLI 检测 provider(`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `~/.zhuye/config.toml`)可用时跑真 LLM,不可用时降级 `run_noop`(offline / CI 友好)。
@@ -113,22 +113,17 @@ cli           — `zhuye discussion run` CLI 入口(DiscussionToml + try_build_l
 - **v0.2.3 LLM wiring**:`prompt_for_closure` 接 `SubAgentFactory::spawn` + `SpawnedChild::collect_result`;LLM 通过 `send_message` / `finish_discussion` 工具调用表达意图,`collect_result` 拿到的 assistant 文本丢弃(避免 transcript 双写)
 - **v0.2.3 round 标记**:runtime 每轮 `store(round, SeqCst)` 到共享 `Arc<AtomicU32>`,`SendMessageTool` / `FinishDiscussionTool` 在 `execute()` 时 `load` 后写入 `DiscussionMessage.round`,保证 transcript 消息带正确轮次(跨轮共识检测 `consensus_window > 1` 依赖此)
 - **v0.2.3 AgentTurn emit**:`OrchestratorEvent::AgentTurn { agent, round }` 在每次 spawn+drain 后 emit,顺序模式直接转发,并发模式经 `Arc<Mutex<Vec>>` bridge 汇总
-- 协议不暴露讨论状态(`EventMsg::Collab*` 12 个 v0 不实现);状态全在 crate 内消化,唯一外部可见的是 `RolloutRecord::DiscussionTranscript` 持久化
+- 讨论过程经协议事件 `EventMsg::CollabStarted` / `CollabMessage` / `CollabFinished`(3 个 additive 变体)对外可观察;transcript 全量持久化为 `RolloutRecord::DiscussionTranscript`
 
-## 已知限制(留 v0.2.4 / v0.3.x / v1 解决)
+## 已知限制
 
-- **`SubAgentFactory::MAX_DEPTH = 3`** 限制**累计 spawn 数**(非并发 in-flight):
-  - `Sequential` 模式任意 round OK(depth 永远 = 1)。
-  - `Concurrent` 模式 N participant → 第 1 轮 depth 直接到 N;`discussion.toml` 示例 3 agent 可用 ~1 轮。
-  - v0.3.x 计划:在 `SpawnedChild::collect_result` 末尾 `fetch_sub(1)` 自减,使 depth 等价于「并发 in-flight 上限」。
-- **`DiscussionMessage::token_usage` 字段当前始终为 `Default::default()`**:M9 留作 billing reservation;v0.2.4 计划在 `SpawnedChild` 新增 `collect_result_with_usage()` + `build_context` 把 token 注入 `send_message` 工具调用上下文。
-- `zhuye discussion ls` 当前 stub;v0.2.4 接 `zhuye-rollout::list_sessions`
-- TUI 不可见:协议不暴露;v0.2.4 加 `EventMsg::Collab*` 三 variant
-- `RolloutRecord::DiscussionTranscript` 不写 per-agent 单独 transcript;v0.2.4 加 `Vec<ThreadId> agents` 字段
+- **`SubAgentFactory::MAX_DEPTH = 16`** 限制**并发在途**子代理数(终态回收后槽位自动释放;`Sequential` 模式任意 round OK,`Concurrent` 模式同轮参与者在途数不得超过 16)。计数器跨父 / 子 / 孙工厂共享(嵌套共用同一预算)。
+- **`DiscussionMessage::token_usage` 字段当前始终为 `Default::default()`**:M9 留作 billing reservation;token 归集尚未接入讨论链路。
+- TUI 无专属视图:协议只提供上述 3 个 Collab 事件,交互界面按事件自行渲染。
 
 ## 公开入口
 
-`zhuye` lib 顶层 re-export(v0.2.3 起扩到 12 个):
+`zhuye` lib 顶层 re-export(13 个):
 - 核心 facade (M9):`DiscussionConfig` / `DiscussionId` / `DiscussionOrchestrator` / `DiscussionResult`
 - 高级 API (v0.2.3):`AgentId` / `AgentSection` / `DiscussionMode` / `MessageBus` / `MessageId` / `MessageKind` / `OrchestratorEvent` / `build_context` / `prompt_for_closure`
 - 关联:`SubAgentFactory` / `SubAgentSpec` / `DataTransferConfig`(M5 re-export)

@@ -46,12 +46,18 @@ gating.
 
 ## §2 Built-in tool contracts
 
-There are 27 core built-in tools (`BUILTIN_TOOL_COUNT`), registered
+There are 28 core built-in tools (`BUILTIN_TOOL_COUNT` = 25 unconditional +
+3 gated plugin tools; `UNGATED_BUILTIN_TOOL_COUNT` = 25 is the count of
+**unconditionally registered** tools — with every gate off, the registry holds
+exactly these 25), registered
 uniformly by `register_builtin_tools`, implemented in
 `crates/abilities/zhuye-tools/src/builtins/` (`ast` is injected by the
-caller; `memory` lives in `zhuye-exec`, see below). 27 is the core
-registration list — orchestration / cron / plugin / MCP / SDK remote
-tools get registered on top; it is not the full set of
+caller; `memory` / `preference` live in `zhuye-exec`, see below). The core
+registration list = 25 unconditional + 3 gated plugin tools (`web_search` /
+`notebook_edit` on by default, `deferred_call` off by default; controllable
+wholesale via the `[plugins]` enabled / disabled lists — see features.md
+"Three-Layer Tool Control") — orchestration / cron / plugin / MCP / SDK
+remote tools get registered on top; it is not the full set of
 runtime-visible tools. The names come in two camps: **the plan /
 worktree family is PascalCase**, everything else is snake_case.
 
@@ -64,7 +70,8 @@ worktree family is PascalCase**, everything else is snake_case.
 | `delete_file` | delete a file (does not delete directories) |
 | `glob` | list files by pattern, sorted by mtime descending |
 | `grep` | regex search; with `rank=bm25` re-ranks by BM25 relevance |
-| `notebook_edit` | CRUD on `.ipynb` cells |
+| `notebook_edit` | CRUD on `.ipynb` cells (gated: notebook plugin, on by default) |
+| `deferred_call` | gated forwarding entry for MCP tools (gated: tool-defer plugin, off by default); the queue expands it into the real tool call before dispatch, with approval / hooks / permission floor applied to the real tool |
 | `memory` | persistent memory read/write: list / read / write / remove (`## <key>` entry blocks, project / user dual scope; write is Prompt, read is Auto). Stored in `MEMORY.md`, same source as the pre_loop injection |
 | `image_view` | return a local image as a multimodal content block |
 | `echo` | echo the input back verbatim (pure function, concurrency-safe) |
@@ -168,7 +175,7 @@ standalone tool.
 
 ## §4 Hook events and the decision protocol
 
-### §4.1 Events (12 kinds, `zhuye-hooks/src/event.rs`)
+### §4.1 Events (15 kinds, `zhuye-hooks/src/event.rs`)
 
 | Event | Trigger point | Can the hook veto |
 |---|---|---|
@@ -182,23 +189,33 @@ standalone tool.
 | `PreCompact` | before compaction runs | yes (Deny skips this round of compaction) |
 | `PostCompact` | after compaction completes, v1.6 | no (audit / recovery hooks) |
 | `TaskCreated` / `TaskUpdated` / `TaskCompleted` | task board lifecycle | no |
+| `BeforeModelCall` | before the streaming model call (Plugin v2) | yes (Deny / SwitchModel / InjectMessage) |
+| `OnModelPoolExhausted` | when the current model_spec's credential pool is fully exhausted (Plugin v2) | switch (SwitchModel) |
+| `AfterModelCall` | after a single streaming model call succeeds (Plugin v2) | cool down (CooldownCredential) |
 
 `HookEvent` does not carry the full `ToolContext` (to avoid a
 tools↔hooks circular dependency); events that need context get a
-slimmed `HookContext { session_id, turn_id, workspace, permission_mode }`.
+slimmed `HookContext { session_id, turn_id, workspace,
+permission_mode, approval_policy }` (`approval_policy` is this turn's
+approval-policy override, `None` = not overridden; `PlanModeGate` uses
+it to implement "Plan mode opens up bash under full access").
 
-### §4.2 Decisions (7 kinds, `decision.rs`)
+### §4.2 Decisions (9 kinds, `decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
 `InjectMessage(SystemMessage)` / `PermissionOverride(PermissionMode)` /
 `Ask { reason }` (routes to the human-approval modality) /
+`SwitchModel { model_spec, effort, reason }` (model-lifecycle switch) /
+`CooldownCredential { provider, label, duration_ms, reason, quota_notice }` (cool
+down a credential, with an optional quota event) /
 `Combined(Vec)` (one hook returning multiple decisions).
 
 ### §4.3 Normalization and merge priority
 
 `Combined` is flattened recursively by `HookDecision::resolve()`,
-classifying leaves by priority: **Deny > Ask > ModifyArgs (the later
-one wins) > InjectMessage (all collected)**. `Allow` does not
+classifying leaves by priority: **Deny > Ask > SwitchModel (the later
+one wins) > ModifyArgs (the later one wins) > CooldownCredential (all
+collected) > InjectMessage (all collected)**. `Allow` does not
 participate in the priority; it only means "no action".
 
 Flattening classifies by **occurrence order** of leaves via DFS (a

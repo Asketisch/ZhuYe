@@ -48,10 +48,10 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 | Layer | Crates | Responsibilities |
 |----|-------|------|
 | `protocol/` | `zhuye-protocol` | Base types `Submission` / `Op` / `Event` / `EventMsg` / `Item` + the `RolloutRecorder` trait. The common contract of all layers |
-| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `kms`, `eval` | Capability primitives: `ModelClient` trait + providers, `Tool` trait + built-in tools, BM25 relevance ranking, `HookEngine`, skills directory, cross-session memory, agent definitions, prompt library, compaction escalation, checkpoint recovery, session notes, output sanitization, key management, evaluation system |
+| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers, `Tool` trait + built-in tools, BM25 relevance ranking, `HookEngine`, skills directory, cross-session memory, agent definitions, prompt library, compaction escalation, checkpoint recovery, session notes, output sanitization, evaluation system |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle, JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock and seccomp), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines, goal mode |
-| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `import`, `computer-use`, `shell`, `git-tools` | MCP client (stdio / streamable-http), LSP, external integrations, streaming session backend (including cron / autopilot / queue), external harness session import, Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), resident shell session pool, git workflow MCP server |
+| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing` | MCP client (stdio / streamable-http), LSP, external integrations, streaming session backend (including cron / autopilot / queue), Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), browser control shim (proxying the agent-browser MCP), resident shell session pool, git workflow MCP server, local knowledge-base wiki, model auto-routing plugin core |
 | `runtime/` | `core`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
 
 Layering rule: dependencies may only flow from top to bottom. `protocol` sits at the bottom; any layer
@@ -217,12 +217,15 @@ distributed to the individual nodes. Tool surface trimming is covered in the nex
 ### Tool Surface Trimming (the schema sent to the LLM)
 
 The tool schema sent to the LLM is produced by `ToolRegistry::list_specs()` and then filtered by PreLoop
-— unregistered or trimmed tools **never enter the prompt at all**. The core built-in tools number **27**
-(`builtin_tools.rs`; the three paths exec / serve / lib facade share this one registration list): `echo`,
-`bash`, `background_status`, `read`, `write`, `edit`, `delete_file`, `grep`, `glob`, `EnterPlanMode`,
-`ExitPlanMode`, `PlanWrite`, `EnterWorktree`, `ExitWorktree`, `ast`, `web_fetch`, `web_search`,
-`ask_user_question`, `ask_user`, `request_human_input`, `tool_search`, `image_view`, `notebook_edit`,
-`brief`, `get_context_remaining`, `checkpoint`, `rewind`. Note: this is the core registration list, **not
+— unregistered or trimmed tools **never enter the prompt at all**. The core built-in tools number **28**
+(`BUILTIN_TOOL_COUNT`) = 25 unconditional + 3 gated plugin tools (`web_search` / `notebook_edit`
+default on, `deferred_call` default off; controlled via the `[plugins]` enabled / disabled lists —
+disabled tools do not enter the registry) (`builtin_tools.rs`; the three paths exec / serve / lib
+facade share this one registration list): `echo`, `bash`, `background_status`, `read`, `write`, `edit`,
+`delete_file`, `grep`, `glob`, `EnterPlanMode`, `ExitPlanMode`, `PlanWrite`, `EnterWorktree`,
+`ExitWorktree`, `ast`, `web_fetch`, `web_search`, `ask_user_question`, `ask_user`,
+`request_human_input`, `tool_search`, `image_view`, `notebook_edit`, `deferred_call`, `brief`,
+`get_context_remaining`, `checkpoint`, `rewind`. Note: this is the core registration list, **not
 the full set** — orchestration, cron, and plugins can register more tools.
 
 Trimming has three entry points, divided by "who it faces":
@@ -251,7 +254,7 @@ clients.
 structure, no petgraph — the control flow is explicit and auditable, one of the core differences between
 this framework and black-box agent loops.
 - **`ToolError` is defined in the `protocol` layer**
-(`item.rs:515`): it breaks the `tools ↔ hooks` circular dependency (allowing
+(`item.rs`): it breaks the `tools ↔ hooks` circular dependency (allowing
 `HookEvent::PostToolUseFailure` to carry it), sinking the error type down into the common contract layer.
 - **Error handling**: `thiserror` / `anyhow` are a convention, not an
 exclusive rule — library crates use `thiserror` (explicit error types), the application layer (exec/cli)

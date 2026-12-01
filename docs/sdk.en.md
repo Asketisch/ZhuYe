@@ -208,12 +208,12 @@ serve wire format: one `Submission` per stdin line, one `Event` per
 stdout line, stderr is logging (does not pollute the event stream).
 Type discriminators are snake_case.
 
-- **Op (client → serve)**: 27 kinds — the core ones include
+- **Op (client → serve)**: 28 kinds — the core ones include
   `user_input`, `compact`, `interrupt`, `rewind`, `shutdown`,
   `tool_approval`, `steer`, `register_tools`,
   `tool_execution_response`, plus the plan / goal / permission /
   side-channel / guard-stats interaction families.
-- **EventMsg (serve → client)**: 49 kinds — turn lifecycle
+- **EventMsg (serve → client)**: 62 kinds — turn lifecycle
   (`turn_started` / `turn_complete` / `turn_aborted`), incremental
   streams (`agent_message_delta` / `thinking_delta`), tool calls
   (`tool_call_begin` / `tool_call_args_delta` / `tool_call_end` /

@@ -36,7 +36,10 @@ STALE_PHRASES: list[tuple[str, str]] = [
     # 协议变体计数的旧快照(演进后漂移)
     (r"EventMsg[^\n]{0,12}49\s*种", "EventMsg 变体数已演进,旧计数 49 已作废"),
     (r"events\.json`\s*50\s*变体", "events.json 变体数已演进,旧计数 50 已作废"),
-    (r"Op[^\n]{0,12}(?:2[0-6]|2[8-9]|3\d)\s*种", "Op 变体数以源码 discriminant 为准(当前 27),旧计数已作废"),
+    # 放行数必须与 check_docs 的源码解析一致:27 是 check_docs 漏检 tuple
+    # 变体(McpElicitationResponse(...))时代的错误口径,2026-12 修复后全集
+    # 为 28(正则拦 20-27 与 29+,只放行 28);变体数再演进时同步改放行数。
+    (r"Op[^\n]{0,12}(?:2[0-7]|29|3\d)\s*种", "Op 变体数以源码 discriminant 为准(当前 28),旧计数已作废"),
     # workspace crate 计数的旧快照
     (r"(?:共|has)\s*\*{0,2}45\s*(?:个 crate|crates)\*{0,2}", "workspace crate 计数已演进(46),旧计数 45 已作废"),
     # serve 握手旧语义
