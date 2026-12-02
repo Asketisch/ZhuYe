@@ -359,3 +359,61 @@ def test_repeat条目校验(sandbox) -> None:
         ScriptedGateway(script=[{"type": "repeat"}])
     with pytest.raises(ValueError, match="repeat 条目必须带合法 reply"):
         ScriptedGateway(script=[{"type": "repeat", "reply": {"type": "end_repeat"}}])
+
+
+def test_多次工具调用保持模型请求前缀稳定(sandbox, serve_session, fake_llm) -> None:
+    """同一回合中工具和系统提示词稳定，历史仅在尾部增长。"""
+    gateway, model = fake_llm("openai", script=[
+        {"type": "tool_call", "name": "gateway_lookup", "args": {"key": "alpha"}},
+        {"type": "tool_call", "name": "gateway_lookup", "args": {"key": "alpha"}},
+        {"type": "text", "text": "已完成"},
+    ])
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        session.send({"type": "register_tools", "tools": [_TOOL]})
+        submission = session.send({"type": "user_input", "items": [{"type": "text", "text": "连续查询"}]})
+        handled = set()
+        for result in ("结果一", "结果二"):
+            event = session.wait_global(
+                lambda e: e["msg"].get("type") == "tool_execution_request"
+                and e["msg"].get("tool") == "gateway_lookup"
+                and e["msg"].get("call_id") not in handled,
+                timeout=10,
+            )
+            call_id = event["msg"]["call_id"]
+            handled.add(call_id)
+            assert event["msg"]["args"] == {"key": "alpha"}
+            session.send({"type": "tool_execution_response", "call_id": call_id, "output": {
+                "content": [{"type": "text", "text": result}],
+                "is_error": False, "metadata": {}, "elapsed_ms": 0,
+            }})
+        events = session.collect(submission, timeout=30)
+        assert first_event(events, "turn_complete")["msg"]["status"] == "success"
+    assert len(gateway.requests) == 3
+    first, second, third = gateway.requests
+    assert first["messages"][0]["role"] == "system"
+    assert first["messages"][0] == second["messages"][0] == third["messages"][0]
+    assert first["tools"] == second["tools"] == third["tools"]
+    assert second["messages"][:len(first["messages"])] == first["messages"]
+    assert third["messages"][:len(second["messages"])] == second["messages"]
+
+
+def test_兼容网关缓存分段上报到真实事件(sandbox, serve_session, fake_llm) -> None:
+    """兼容字段中的缓存读取和写入量必须按输入子集口径上报。"""
+    chunks = [
+        {"id": "cache-probe", "model": "stub-1", "choices": [{"index": 0, "delta": {"content": "完成"}, "finish_reason": None}]},
+        {"id": "cache-probe", "model": "stub-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"id": "cache-probe", "model": "stub-1", "choices": [], "usage": {
+            "prompt_tokens": 120, "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 40},
+            "prompt_cache_hit_tokens": 500,
+        }},
+    ]
+    body = "".join("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n" for chunk in chunks)
+    body += "data: [DONE]\n\n"
+    _, model = fake_llm("openai", script=[{"type": "raw", "body": body}])
+    with serve_session(env=_serve_env(sandbox, model)) as session:
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "统计缓存"}]})
+    assert first_event(events, "turn_complete")["msg"]["status"] == "success"
+    usage = _token_counts(events)[-1]
+    assert (usage["input_tokens"], usage["output_tokens"], usage["cached_tokens"],
+            usage["cache_write_tokens"]) == (660, 20, 500, 40)

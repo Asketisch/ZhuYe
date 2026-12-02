@@ -828,7 +828,10 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     let core = compose_prompt_core(&prompt_context, &prompt_set);
     state.prompt_core = Some(prompt_context);
     let ephemeral_skills = m4.skills.render_for_system_prompt();
-    let reminder = format!("Iteration {}/{}", state.iteration, ctx.max_iterations);
+    // 保持 ephemeral system block 内仅携带静态轮次上限，禁止放入逐迭代递增的
+    // `state.iteration` —— 每步改写 `system` 会使所有 LLM 前缀缓存完全失效；
+    // 临近上限时的当前步数收口提醒由 `tool_exec` 经 append-only 尾部 User 消息注入（nudge.rs）。
+    let reminder = format!("Max iterations per turn: {}", ctx.max_iterations);
     let mut effective = m4.skills.active_tool_names();
     // v1.x:外部工具(MCP / LSP / plugin / serve 远程)注册即对 LLM 可见 ——
     // 用户显式接入的工具不应被 skills catalog 的 always_on 白名单挡住

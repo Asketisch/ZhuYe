@@ -9,6 +9,8 @@
 
 ## 本地契约
 
+- OpenAI 兼容流支持多种缓存读取/写入字段,缓存分段必须按 `TokenUsage` 的输入子集口径汇总。
+
 ### 1. provider 的注册机制
 
 - provider 实现放在 `providers/` 下,各自实现 `client.rs` 的 `ModelClient` trait;`providers/mod.rs` 只放 provider 之间共享的 helper(版本段端点拼接、SSE 响应校验)。

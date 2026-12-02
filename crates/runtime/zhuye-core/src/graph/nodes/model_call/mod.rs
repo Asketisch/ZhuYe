@@ -367,12 +367,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 }
             }
             system = blocks;
-            // v1.x 修复:ephemeral 块是**逐调用可变层**(Active Tools /
-            // skills 目录与 (active) 标记 / Iteration 计数),快照只应定格
-            // 稳定 core —— 回放时用本轮新渲染的 ephemeral 覆盖快照里的
-            // 旧 ephemeral。否则技能激活后的 (active) 标记 / 工具集变化 /
-            // turn 内迭代的 Iteration 计数全被冻结在首次调用的字节上
-            // (live 场景 skills_activate_toolset 实测暴露)。
+            // v1.x 修复:ephemeral 块包含工具列表与 skills `(active)` 标记等，
+            // 回放时用本轮新渲染的 ephemeral 覆盖快照里的旧 ephemeral（若工具集或
+            // 激活技能未变化，其字节与上一轮一致，不破坏前缀缓存；Iteration
+            // 只在 ephemeral 保留静态上限）。
             let current_ephemeral: Vec<zhuye_llm::SystemBlock> = base_system
                 .0
                 .iter()

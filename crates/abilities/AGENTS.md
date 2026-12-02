@@ -32,6 +32,7 @@ Unix 前后台 shell 共用 `zhuye-tools::child_process` 管理独立进程组�
 
 - 叶 crate 不依赖任何其他能力 crate:`zhuye-bm25`(仅 `rankfns`)、`zhuye-sanitize`(仅 `regex` / `serde` / `sha2` / `once_cell` 等基础依赖)。
 - `zhuye-bm25` 被 `zhuye-tools`、`zhuye-memory`、`zhuye-notes` 三方共用 —— **检索能力全层只此一份**。
+- 模型工具规范按名称稳定排序;兼容 provider 的缓存读取与写入用量统一为输入 token 的子集。
 - grep 的 BM25 模式按每文件语料计算分数,跨文件保留最高分的有限结果,不能在排序前按遍历顺序截断。
 - grep / glob 的目录遍历在线程池执行,并检查取消令牌,避免阻塞异步运行时。
 - grep 两种模式逐行扫描,单行超过 32 MiB 时显式报错;BM25 两遍扫描统计和评分。

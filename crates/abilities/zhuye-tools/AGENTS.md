@@ -49,6 +49,8 @@ Unix 前后台命令共用 `child_process::GroupedChild`：取消、超时或执
 按字节截断必须走 `zhuye_protocol::truncate_str` / `truncate_string_in_place` 做 char 边界对齐 —— CJK 一个汉字 3 字节,直接 `String::truncate` / byte-slice 会在非边界处 panic。
 **改动任一工具的输出上限时,`docs/tools-and-hooks.md` §2 的上限表必须同步**;两者是同一份口径的两个落点。
 
+- `ToolRegistry::list_specs` 按工具名稳定排序,避免不同注册顺序导致模型请求前缀漂移。
+
 ## 核心文件导航
 
 | 文件 | 一句话职责 |
