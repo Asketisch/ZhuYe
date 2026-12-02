@@ -24,5 +24,6 @@ examples 和 e2e 都走 `ZHUYE_MODEL=mock` 离线模型，不需要 API key。
 |------|------|
 | [AGENTS.md](../AGENTS.md) | 项目概览、开发流程检查表、验证矩阵、约定 |
 | [tests/COVERAGE.md](../tests/COVERAGE.md) | 「能力 × 覆盖层」映射矩阵 |
+| [tests/live/README.md](../tests/live/README.md) | 免费模型配置、模型发现与实模型演练说明 |
 | [docs/release.md](release.md) | SDK 发版流程（PyPI / npm） |
 | [scripts/](../scripts/) | bench / full_link / discussion_smoke 等辅助脚本 |

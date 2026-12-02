@@ -64,15 +64,17 @@ cat > "$ISO_HOME/.zhuye/config.toml" <<EOF
 enabled = []
 
 [active]
-provider = "openai"
+group = "openai"
 
-[openai]
+[[model_group]]
+id = "openai"
+endpoint = "openai"
 api_key = "$API_KEY"
 base_url = "$BASE_URL"
 timeout_secs = 300
 model = "free"
 
-[[openai.credentials]]
+[[model_group.credentials]]
 label = "practice"
 api_key = "$API_KEY"
 base_url = "$BASE_URL"

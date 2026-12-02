@@ -26,5 +26,6 @@ API key needed.
 |------|------|
 | [AGENTS.md](../AGENTS.md) | project overview, dev-flow checklist, verification matrix, conventions |
 | [tests/COVERAGE.md](../tests/COVERAGE.md) | "capability × coverage layer" mapping matrix |
+| [tests/live/README.md](../tests/live/README.md) | free-model configuration, model discovery, and live practice guide |
 | [docs/release.md](release.md) | SDK release process (PyPI / npm) |
 | [scripts/](../scripts/) | bench / full_link / discussion_smoke and other helper scripts |
