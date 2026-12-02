@@ -2725,3 +2725,108 @@ async fn m4_underestimate_does_not_arm_rapid_refill() {
         "第一次弱压缩不得挡住下一次升级: {strategies:?}"
     );
 }
+
+/// 同回合多轮工具调用时，`request.system`（含 `## Reminder` 与工具表）及 `request.tools`
+/// 必须保持逐字节稳定，且 `messages` 按前缀追加增长，避免每轮 iteration 递增破坏提示词前缀缓存。
+#[tokio::test]
+async fn m4_multi_iteration_keeps_system_and_tools_prefix_stable() {
+    let registry = Arc::new(ModelRegistry::new());
+    // Vec 从尾部 pop：依次响应 iter1(echo) -> iter2(echo) -> iter3(最终文本)。
+    let stub = Arc::new(SeqStubClient::new(vec![
+        vec![
+            ChatEvent::MessageStart {
+                id: "m3".into(),
+                model: "stub-1".into(),
+            },
+            ChatEvent::ContentDelta("done".into()),
+            ChatEvent::MessageStop,
+        ],
+        vec![
+            ChatEvent::MessageStart {
+                id: "m2".into(),
+                model: "stub-1".into(),
+            },
+            ChatEvent::ToolUseStart {
+                id: "tc2".into(),
+                name: "echo".into(),
+                input_json: String::new(),
+            },
+            ChatEvent::ToolUseDelta("{\"text\":\"step2\"}".into()),
+            ChatEvent::MessageStop,
+        ],
+        vec![
+            ChatEvent::MessageStart {
+                id: "m1".into(),
+                model: "stub-1".into(),
+            },
+            ChatEvent::ToolUseStart {
+                id: "tc1".into(),
+                name: "echo".into(),
+                input_json: String::new(),
+            },
+            ChatEvent::ToolUseDelta("{\"text\":\"step1\"}".into()),
+            ChatEvent::MessageStop,
+        ],
+    ]));
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let m4 = make_m4_deps("tester", "You are a tester.");
+    let thread = build_thread(registry, m4);
+    let mut handle = thread.submit(make_sub("run two echo steps")).await;
+    while let Some(ev) = handle.next().await {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+
+    let requests = stub.requests.lock();
+    assert_eq!(requests.len(), 3, "应发生 3 次模型调用");
+
+    let sys0 = serde_json::to_value(&requests[0].system).expect("serialize system 0");
+    let sys1 = serde_json::to_value(&requests[1].system).expect("serialize system 1");
+    let sys2 = serde_json::to_value(&requests[2].system).expect("serialize system 2");
+    assert_eq!(sys0, sys1, "第 2 轮 iter system 不得发生漂移");
+    assert_eq!(sys1, sys2, "第 3 轮 iter system 不得发生漂移");
+
+    let tools0 = serde_json::to_value(&requests[0].tools).expect("serialize tools 0");
+    let tools1 = serde_json::to_value(&requests[1].tools).expect("serialize tools 1");
+    let tools2 = serde_json::to_value(&requests[2].tools).expect("serialize tools 2");
+    assert_eq!(tools0, tools1, "第 2 轮 iter tools 顺序与内容应保持一致");
+    assert_eq!(tools1, tools2, "第 3 轮 iter tools 顺序与内容应保持一致");
+
+    let msg0 = serde_json::to_value(&requests[0].messages)
+        .expect("serialize messages 0")
+        .as_array()
+        .cloned()
+        .expect("messages array");
+    let msg1 = serde_json::to_value(&requests[1].messages)
+        .expect("serialize messages 1")
+        .as_array()
+        .cloned()
+        .expect("messages array");
+    let msg2 = serde_json::to_value(&requests[2].messages)
+        .expect("serialize messages 2")
+        .as_array()
+        .cloned()
+        .expect("messages array");
+    assert!(msg1.len() > msg0.len() && msg2.len() > msg1.len());
+    assert_eq!(
+        &msg1[..msg0.len()],
+        &msg0[..],
+        "iter 2 messages 前缀应与 iter 1 严格一致"
+    );
+    assert_eq!(
+        &msg2[..msg1.len()],
+        &msg1[..],
+        "iter 3 messages 前缀应与 iter 2 严格一致"
+    );
+}

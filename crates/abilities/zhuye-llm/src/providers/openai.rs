@@ -613,7 +613,7 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
 
     if let Some(usage) = v.get("usage") {
         if usage.is_object() {
-            let input = usage
+            let raw_input = usage
                 .get("prompt_tokens")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0) as u32;
@@ -621,18 +621,57 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
                 .get("completion_tokens")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0) as u32;
+            // 优先读 OpenAI 规范的 `prompt_tokens_details.cached_tokens`，为 0/缺失时
+            // 按兼容方言依次兜底（Moonshot 顶层 `cached_tokens` / DeepSeek `prompt_cache_hit_tokens` /
+            // 中继透传的 Anthropic `cache_read_input_tokens`）。
             let cached = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(|x| x.as_u64())
+                .filter(|&v| v > 0)
+                .or_else(|| {
+                    usage
+                        .get("cached_tokens")
+                        .and_then(|x| x.as_u64())
+                        .filter(|&v| v > 0)
+                })
+                .or_else(|| {
+                    usage
+                        .get("prompt_cache_hit_tokens")
+                        .and_then(|x| x.as_u64())
+                        .filter(|&v| v > 0)
+                })
+                .or_else(|| {
+                    usage
+                        .get("cache_read_input_tokens")
+                        .and_then(|x| x.as_u64())
+                        .filter(|&v| v > 0)
+                })
                 .unwrap_or(0) as u32;
+            let cache_write = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens"))
+                .and_then(|x| x.as_u64())
+                .filter(|&v| v > 0)
+                .or_else(|| {
+                    usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(|x| x.as_u64())
+                        .filter(|&v| v > 0)
+                })
+                .unwrap_or(0) as u32;
+            // 若兼容中继未将缓存分段折入 `prompt_tokens`（出现 `cached + cache_write > input`），
+            // 自动折叠对齐「cached/cache_write 是 input_tokens 子集」的不变式。
+            let input = if cached.saturating_add(cache_write) > raw_input {
+                zhuye_protocol::TokenUsage::fold_cache_segments(raw_input, cached, cache_write)
+            } else {
+                raw_input
+            };
             out.push(ChatEvent::Usage {
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
-                // M8: OpenAI Chat Completions 没有 `cache_creation_input_tokens`
-                // (auto-prompt-cache 的命中全部走 `cached_tokens`)。
-                cache_write_tokens: 0,
+                cache_write_tokens: cache_write,
             });
         }
     }
@@ -1416,6 +1455,26 @@ mod tests {
                 output_tokens: 5,
                 cached_tokens: 3,
                 cache_write_tokens: 0,
+            }]
+        ));
+
+        // 兼容网关：cache_write_tokens 与其它方言 cached 字段及未折入分段保护。
+        let relay_usage = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 40},
+                "prompt_cache_hit_tokens": 500
+            }
+        });
+        let evs = parse_chunk(&relay_usage);
+        assert!(matches!(
+            evs.as_slice(),
+            [ChatEvent::Usage {
+                input_tokens: 660,
+                output_tokens: 20,
+                cached_tokens: 500,
+                cache_write_tokens: 40,
             }]
         ));
     }

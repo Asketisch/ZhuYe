@@ -475,7 +475,8 @@ impl ToolRegistry {
 
     /// 为每个已注册工具构建一个 `ToolSpec`(M2 把这些传给 `ChatRequest.tools`)。
     pub fn list_specs(&self) -> Vec<ToolSpec> {
-        self.tools
+        let mut specs: Vec<ToolSpec> = self
+            .tools
             .read()
             .values()
             .map(|(_, t)| ToolSpec::Function {
@@ -484,7 +485,11 @@ impl ToolRegistry {
                 parameters: t.parameters_schema(),
                 required_permission: t.required_permission(),
             })
-            .collect()
+            .collect();
+        // 按工具名确定性排序，避免 HashMap 遍历随机序在重启或恢复会话后
+        // 打乱请求 tools 与 system `## Active Tools` 前缀，导致 LLM 缓存失效。
+        specs.sort_by(|a, b| a.name().cmp(b.name()));
+        specs
     }
 }
 
@@ -1189,5 +1194,21 @@ mod tests {
             Some(stats.snapshot()),
             "registry 快照与共享实例一致"
         );
+    }
+
+    #[test]
+    fn list_specs_returns_deterministic_sorted_order_across_registries() {
+        let r1 = ToolRegistry::default();
+        let r2 = ToolRegistry::default();
+        for name in ["zeta", "alpha", "mid", "beta"] {
+            r1.register(Arc::new(DescTool(name, "tool")));
+        }
+        for name in ["beta", "mid", "alpha", "zeta"] {
+            r2.register(Arc::new(DescTool(name, "tool")));
+        }
+        let n1: Vec<String> = r1.list_specs().into_iter().map(|s| s.name().to_string()).collect();
+        let n2: Vec<String> = r2.list_specs().into_iter().map(|s| s.name().to_string()).collect();
+        assert_eq!(n1, vec!["alpha", "beta", "mid", "zeta"]);
+        assert_eq!(n1, n2, "不同 HashMap 注册顺序必须产出完全一致的工具序");
     }
 }
