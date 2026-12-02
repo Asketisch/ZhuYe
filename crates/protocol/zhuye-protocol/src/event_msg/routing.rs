@@ -48,4 +48,12 @@ pub enum RoutingEventKind {
     /// 新增变体是 Protocol v0 允许的向后兼容扩展 —— 既有变体语义不变,
     /// SDK 遇到未知变体须能降级不崩。
     SpecFallback,
+    /// v1.12 智能切换:某模型组的**全部凭据**均处于冷却/耗尽状态(smart-switch
+    /// 编排器轮询或请求期冷却登记后汇总)。`from_credential` 装组 id
+    /// (= 池名),`to_credential` 留空(下一个可用组由宿主/路由链决定)。
+    ///
+    /// 与 [`Self::SpecFallback`] 的区别:后者是请求期同回合内已完成的
+    /// spec 切换,本变体是编排器的**前瞻信号** —— 宿主可据此把
+    /// `[active].group` 持久化迁移到备用组、更新组列表的耗尽标记。
+    GroupDrained,
 }

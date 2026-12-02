@@ -21,8 +21,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 
 use zhuye_core::AgentThread;
+use zhuye_llm::SMART_SWITCH_POLL_SECS;
 use zhuye_plugin::runtime::SharedPluginRuntime;
-use zhuye_protocol::{EVENT_ID_NONE, ErrorEvent, Event, EventMsg, Op, Submission, UserInputItem};
+use zhuye_protocol::{
+    EVENT_ID_NONE, ErrorEvent, Event, EventMsg, Op, RoutingEvent, RoutingEventKind, Submission,
+    UserInputItem,
+};
 use zhuye_tools::remote::{RemoteBridge, RemoteTool};
 use zhuye_tools::{ToolRegistry, ToolSource};
 
@@ -98,6 +102,48 @@ impl From<&ServeArgs> for HeadlessArgs {
     }
 }
 
+/// v1.12 智能切换:smart-switch 编排器的常驻轮询任务。
+///
+/// 周期 [`zhuye_llm::SMART_SWITCH_POLL_SECS`](默认 5 分钟;interval 首
+/// tick 立即触发 = 启动即做一轮预判)。每轮:
+/// - `poll_once` → 耗尽凭据提前冷却 / 恢复凭据解除冷却;
+/// - 与上一轮对比 `drained_groups`,新出现的整组耗尽 → 发
+///   `Routing{group_drained}`(from_credential 装组 id)。
+///
+/// 退出条件:sink 关闭(serve 收尾)。
+fn spawn_smart_switch_polling(
+    controller: Arc<zhuye_llm::SmartSwitchController>,
+    sink: mpsc::Sender<Event>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(SMART_SWITCH_POLL_SECS));
+        let mut known_drained: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            interval.tick().await;
+            let results = controller.poll_once().await;
+            tracing::debug!(polled = results.len(), "smart-switch: poll round done");
+            for group in controller.drained_groups() {
+                if known_drained.insert(group.clone()) {
+                    let ev = Event::new(
+                        EVENT_ID_NONE,
+                        EventMsg::Routing(RoutingEvent {
+                            kind: RoutingEventKind::GroupDrained,
+                            role: "main".into(),
+                            from_credential: Some(group),
+                            to_credential: None,
+                            reason: "all_credentials_drained".into(),
+                            cooldown_until_ms: None,
+                        }),
+                    );
+                    if sink.send(ev).await.is_err() {
+                        return; // serve 收尾,sink 关闭。
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// 入口:构造 tokio runtime 并阻塞跑 [`serve_main`]。
 pub fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -129,6 +175,13 @@ async fn serve_main(args: ServeArgs) -> anyhow::Result<()> {
         }
         tracing::debug!("serve: writer task exited");
     });
+
+    // v1.12 智能切换:门控装配的编排器 → 主动轮询任务(GroupDrained
+    // 事件与 turn 事件同走 stdout drainer;`smart_switch` 为 None =
+    // 插件关闭 / 无 quota 声明,零开销)。
+    if let Some(controller) = session.smart_switch.clone() {
+        spawn_smart_switch_polling(controller, sink.clone());
+    }
 
     let stdin = tokio::io::stdin();
     serve_session(

@@ -102,7 +102,8 @@
 | `src/routing.rs` | 每轮动态选模 |
 | `src/providers/` | 各 provider 实现与共享 helper |
 | `src/providers/mock.rs` | 离线 mock provider 契约 |
-| `src/billing/` | 计费族:`accounts` / `quota` / `spend` / `cooldown` / `credential`(配额追踪与成本护栏、凭据元数据与冷却),`billing/mod.rs` 统一声明 |
+| `src/billing/` | 计费族:`accounts` / `quota` / `spend` / `cooldown` / `credential` / `exhaustion`(配额追踪与成本护栏、凭据元数据与冷却、额度耗尽错误分类),`billing/mod.rs` 统一声明 |
+| `src/smart_switch.rs` | v1.12 智能切换编排器(smart-switch 门控插件能力本体):余额轮询提前冷却 / 恢复解除 / 整组耗尽汇总 |
 
 ### 模型元数据级联(谁能给谁补缺)
 

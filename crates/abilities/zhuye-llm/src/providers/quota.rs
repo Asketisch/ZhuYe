@@ -41,13 +41,22 @@ pub struct QuotaSnapshot {
     pub remaining_tokens: Option<u64>,
     /// 厂商返回的窗口上限 token 绝对值(部分厂商给 limit + remaining)。
     pub max_tokens: Option<u64>,
+    /// v1.12 智能切换:钱包余额(按量付费厂商,单位随 [`Self::currency`])。
+    /// `None` = 套餐窗口类厂商(用 utilization / remaining_tokens 判定)。
+    pub balance: Option<f64>,
+    /// 钱包余额币种(如 `"CNY"` / `"USD"`);`balance` 存在时应有值。
+    pub currency: Option<String>,
 }
 
 impl QuotaSnapshot {
-    /// 该窗口是否已耗尽。优先用 `remaining_tokens == 0`,否则 `utilization >= 100`。
+    /// 该窗口是否已耗尽。判定优先级:钱包 `balance <= 0` →
+    /// `remaining_tokens == 0` → `utilization >= 100`。
     pub fn is_exhausted(&self) -> bool {
         if !self.success {
             return false; // 查询失败不判耗尽,交给本地统计兜底。
+        }
+        if let Some(b) = self.balance {
+            return b <= 0.0;
         }
         if let Some(rem) = self.remaining_tokens {
             return rem == 0;
@@ -77,13 +86,13 @@ pub trait QuotaProvider: Send + Sync {
 // ── 辅助函数(对齐 cc-switch) ────────────────────────────────────
 
 /// 解析 JSON 值为 f64,兼容数字和字符串格式。
-fn parse_f64(v: &Value) -> Option<f64> {
+pub(crate) fn parse_f64(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
 /// 从 JSON 值提取重置时间,兼容 ISO 字符串 / 秒 / 毫秒。
-fn extract_reset_time(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn extract_reset_time(v: &Value) -> Option<DateTime<Utc>> {
     if let Some(s) = v.as_str() {
         return DateTime::parse_from_rfc3339(s)
             .ok()
@@ -100,7 +109,7 @@ fn extract_reset_time(v: &Value) -> Option<DateTime<Utc>> {
 }
 
 /// 构造一个「确定性失败」快照(鉴权/解析错误,credential 不可用)。
-fn failed_snapshot(msg: impl Into<String>) -> QuotaSnapshot {
+pub(crate) fn failed_snapshot(msg: impl Into<String>) -> QuotaSnapshot {
     QuotaSnapshot {
         success: false,
         error: Some(msg.into()),
@@ -108,11 +117,13 @@ fn failed_snapshot(msg: impl Into<String>) -> QuotaSnapshot {
         resets_at: None,
         remaining_tokens: None,
         max_tokens: None,
+        balance: None,
+        currency: None,
     }
 }
 
 /// 构造 HTTP client(复用 zhuye-llm 既有 reqwest 配置)。
-fn http_client() -> reqwest::Client {
+pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
@@ -120,7 +131,7 @@ fn http_client() -> reqwest::Client {
 }
 
 /// 通用:发送 GET 请求,返回 (status, body_bytes)。网络/读体错误转 `QuotaError`。
-async fn fetch_get(
+pub(crate) async fn fetch_get(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<(reqwest::StatusCode, Vec<u8>), QuotaError> {
@@ -196,6 +207,8 @@ impl QuotaProvider for KimiQuotaProvider {
                         resets_at,
                         remaining_tokens: Some(remaining as u64),
                         max_tokens: Some(limit as u64),
+                        balance: None,
+                        currency: None,
                     });
                 }
             }
@@ -296,6 +309,8 @@ impl QuotaProvider for ZhipuQuotaProvider {
                     resets_at: resets,
                     remaining_tokens: None, // 智谱只给百分比,无绝对值
                     max_tokens: None,
+                    balance: None,
+                    currency: None,
                 });
             }
         }
@@ -392,6 +407,8 @@ impl QuotaProvider for MinimaxQuotaProvider {
                         resets_at,
                         remaining_tokens: None,
                         max_tokens: None,
+                        balance: None,
+                        currency: None,
                     });
                 }
             }
@@ -460,6 +477,8 @@ impl QuotaProvider for ZenmuxQuotaProvider {
                 resets_at,
                 remaining_tokens: None,
                 max_tokens: None,
+                balance: None,
+                currency: None,
             });
         }
         Ok(failed_snapshot("No quota_5_hour in ZenMux response"))
@@ -479,6 +498,8 @@ mod tests {
             resets_at: None,
             remaining_tokens: Some(0),
             max_tokens: Some(1000),
+            balance: None,
+            currency: None,
         };
         assert!(s.is_exhausted());
     }
@@ -492,6 +513,8 @@ mod tests {
             resets_at: None,
             remaining_tokens: None,
             max_tokens: None,
+            balance: None,
+            currency: None,
         };
         assert!(s.is_exhausted());
     }
@@ -506,8 +529,29 @@ mod tests {
             resets_at: None,
             remaining_tokens: None,
             max_tokens: None,
+            balance: None,
+            currency: None,
         };
         assert!(!s.is_exhausted());
+    }
+
+    /// v1.12 智能切换:钱包余额判定 —— `balance <= 0` 耗尽,正余额不耗尽,
+    /// 且余额判定优先于 utilization / remaining_tokens。
+    #[test]
+    fn snapshot_wallet_balance_exhaustion() {
+        let wallet = |balance: Option<f64>| QuotaSnapshot {
+            success: true,
+            error: None,
+            utilization: Some(100.0), // 即使窗口标记满,余额判定优先
+            resets_at: None,
+            remaining_tokens: Some(0),
+            max_tokens: None,
+            balance,
+            currency: Some("USD".into()),
+        };
+        assert!(wallet(Some(0.0)).is_exhausted());
+        assert!(wallet(Some(-0.5)).is_exhausted());
+        assert!(!wallet(Some(12.34)).is_exhausted());
     }
 
     #[test]

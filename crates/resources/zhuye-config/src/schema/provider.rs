@@ -57,6 +57,13 @@ pub struct QuotaConfig {
 }
 
 /// 厂商 quota API 路由。
+///
+/// v1.12 智能切换扩容:除套餐窗口类(Kimi / Zhipu / Minimax / Zenmux)
+/// 外,新增钱包余额类九家(DeepSeek / Moonshot / SiliconFlow / StepFun /
+/// OpenRouter / Novita / 智谱账户余额 / AiHubMix / new-api 中转站)——
+/// 查询账户剩余金额,`balance <= 0` 判耗尽。新增变体是 Protocol v0
+/// 允许的向后兼容扩展;旧版本读到新变体会反序列化失败,消费方(桌面端)
+/// 需同步升级指针。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaSource {
@@ -67,6 +74,18 @@ pub enum QuotaSource {
     Volcengine,
     AnthropicUsage,
     OpenAIUsage,
+    // ── v1.12 钱包余额类 ──
+    Deepseek,
+    Moonshot,
+    Siliconflow,
+    Stepfun,
+    Openrouter,
+    Novita,
+    /// 智谱账户余额(区别于套餐窗口的 [`QuotaSource::Zhipu`])。
+    ZhipuBalance,
+    Aihubmix,
+    /// new-api / one-api 中转站(base_url 为站点地址)。
+    Newapi,
 }
 
 impl CredentialConfig {

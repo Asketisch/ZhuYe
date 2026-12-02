@@ -32,7 +32,7 @@
 
 ## 仓库内置插件
 
-仓库自带 12 个插件,集中在 [`plugins/`](../plugins/) 目录(约定见其
+仓库自带 13 个插件,集中在 [`plugins/`](../plugins/) 目录(约定见其
 README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全名;
 本地安装时 marketplace 固定为 `inline`:
 
@@ -46,6 +46,7 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 | [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | 目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(门控型,默认关) |
 | [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + 洞见固化(dream)(需先构建二进制) |
 | [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
+| [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | v1.12 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开**;关闭仅停主动轮询,请求级耗尽切换(zhuye-core)不受影响 |
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
@@ -53,10 +54,10 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 
 ### 门控型与进程内 RuntimePlugin 插件
 
-goal-queue / web-search / notebook / verify-hooks / lsp 是**门控型**插件;
+goal-queue / web-search / notebook / verify-hooks / lsp / smart-switch 是**门控型**插件;
 `model-routing` 是 Plugin v2 首款**进程内有状态 `RuntimePlugin`**:
 
-- **默认开**(web-search / notebook / model-routing):空配置下开箱即用;
+- **默认开**(web-search / notebook / smart-switch / model-routing):空配置下开箱即用(smart-switch 在无 quota 声明时零开销);
   关闭走 `zhuye plugin disable <id>@inline` 或 config
   `[plugins].disabled_plugins`(其中 `model-routing` 禁用后同步撤下切模钩子并取消 `models.dev` 后台刷新协程,且支持运行中配置热重载);
 - **默认关**(goal-queue / verify-hooks / lsp):enable 后等价于原有

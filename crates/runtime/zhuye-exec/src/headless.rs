@@ -82,6 +82,10 @@ pub fn resolve_enabled_plugins(
 /// 后,headless 装配 `goal` / `queue` 工具并启动队列 driver。
 pub const GOAL_QUEUE_PLUGIN: &str = "goal-queue";
 
+/// v1.12 智能切换的交付插件名。门控判定与 goal-queue 同一套
+/// `bundled_plugin_enabled` 语义(默认开;`disabled_plugins` 显式禁用)。
+pub const SMART_SWITCH_PLUGIN: &str = "smart-switch";
+
 /// enabled 列表里的条目形如 `goal-queue@inline` / `goal-queue@user`,
 /// 取 `@` 前的名字比对。判定委托 `zhuye_plugin::bundled_plugin_enabled`
 /// (goal-queue 在 bundled 默认表中登记为默认关,显式启用才开;
@@ -230,6 +234,11 @@ pub struct HeadlessSession {
     /// 运行时插件状态 —— exec / serve 用它在 submit 前展开
     /// `/plugin:ns:name args` 形式的 slash 命令(`expand_user_input`)。
     pub plugin_runtime: SharedPluginRuntime,
+    /// v1.12 智能切换编排器(smart-switch 门控插件启用且声明了 quota
+    /// 时 `Some`)。serve_main 据此启动主动轮询任务(GroupDrained 事件
+    /// 要走 stdout drainer,故装配在 serve 层而非 bootstrap);exec
+    /// 一次性运行不轮询,读快照走 `tracker.check_via_api`。
+    pub smart_switch: Option<Arc<zhuye_llm::SmartSwitchController>>,
 }
 
 /// 装配公共前半段:config → tracing → 工具注册表 → task manager →
@@ -945,6 +954,18 @@ pub async fn bootstrap_normal(
     if let Some(t) = &quota_tracker {
         t.load_state();
     }
+    // v1.12 智能切换:smart-switch 门控装配(goal-queue 同款判定;
+    // 主动轮询任务由 serve_main 在拿到事件 sink 后启动)。
+    let smart_switch = quota_tracker.as_ref().and_then(|t| {
+        let enabled = resolve_enabled_plugins(args, &initial_cfg);
+        let disabled = initial_cfg.plugins.disabled_plugins.clone();
+        zhuye_plugin::bundled_plugin_enabled(SMART_SWITCH_PLUGIN, &enabled, &disabled).then(|| {
+            Arc::new(zhuye_llm::SmartSwitchController::new(
+                registry.clone(),
+                t.clone(),
+            ))
+        })
+    });
     // web_search 工具级 env:`[web_search].api_key` → BRAVE_API_KEY。
     let mut tool_env = std::collections::HashMap::new();
     if let Some(ws) = &initial_cfg.web_search {
@@ -1276,6 +1297,7 @@ pub async fn bootstrap_normal(
         prior_messages: 0,
         plugin_runtime,
         unsettled_inputs: 0,
+        smart_switch,
     })
 }
 
@@ -1652,6 +1674,9 @@ pub async fn bootstrap_resumed(
         prior_messages: bundle.initial_messages.len(),
         unsettled_inputs: bundle.unsettled_inputs.len(),
         plugin_runtime,
+        // resume 分支暂无 quota tracker 装配,smart-switch 随之缺省
+        // (与 goal-queue 的 resume 缺省口径一致)。
+        smart_switch: None,
     })
 }
 

@@ -358,6 +358,17 @@ impl ModelRegistry {
         }
     }
 
+    /// v1.12 智能切换:读某池当前的冷却条目 `(label, entry)` 快照。
+    /// 供编排器判定「恢复解除冷却」(只清 QuotaExhausted 原因的条目,
+    /// 不碰 Auth / 5xx 冷却)与「整组耗尽」汇总。
+    pub fn cooldown_entries(&self, provider: &str) -> Vec<(String, CooldownEntry)> {
+        let cd_map = self.cooldowns.read();
+        match cd_map.get(provider) {
+            Some(inner) => inner.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// 列出某 provider 池内的**全部** client —— 不按 cooldown 过滤,
     /// 也**不**动轮询游标。
     ///

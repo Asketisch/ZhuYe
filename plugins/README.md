@@ -30,6 +30,7 @@ zhuye plugin enable <清单名>@inline
 | [`goal-queue/`](goal-queue/) | `goal-queue` | 目标模式(goal 工具)+ FIFO 队列模式(queue 工具;门控型,默认关) |
 | [`kms/`](kms/) | `kms` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(需先构建二进制) |
 | [`web-search/`](web-search/) | `web-search` | `web_search` 工具(Brave API;门控型,**默认开**) |
+| [`smart-switch/`](smart-switch/) | `smart-switch` | 智能切换编排器:余额/套餐主动轮询 + 提前冷却 + 恢复解除 + `GroupDrained` 组级信号(门控型,**默认开**) |
 | [`notebook/`](notebook/) | `notebook` | `notebook_edit` 工具(Jupyter cell 编辑;门控型,**默认开**) |
 | [`verify-hooks/`](verify-hooks/) | `verify-hooks` | verification / test_runner 校验双 hook 的插件启用路径(门控型,默认关,双路径) |
 | [`lsp/`](lsp/) | `lsp` | LSP 集成粗粒度开关与文档(门控型;激活由 `[lsp_servers]` 配置驱动) |

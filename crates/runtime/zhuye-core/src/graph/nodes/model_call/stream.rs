@@ -433,6 +433,29 @@ pub async fn process_stream_events(
             if let RetryAction::CooldownAndFailover { cooldown } = action {
                 ctx.registry
                     .mark_cooldown(pool_name, label, cooldown, build_cooldown_reason(&e));
+            } else if let RetryAction::QuotaExhausted { cooldown } = action {
+                // v1.12 智能切换:流中耗尽(有可见输出后)同 process_midstream_error
+                // 的耗尽分支 —— QuotaExhausted 冷却 + 广播 QuotaExhausted 事件。
+                let window_ends_secs = cooldown.as_secs();
+                ctx.registry.mark_cooldown(
+                    pool_name,
+                    label,
+                    cooldown,
+                    zhuye_llm::CooldownReason::QuotaExhausted { window_ends_secs },
+                );
+                let _ = ctx
+                    .event_tx
+                    .send(Event::new(
+                        ctx.sub_id.clone(),
+                        EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
+                            provider: pool_name.to_string(),
+                            label: label.to_string(),
+                            used_tokens: 0,
+                            max_tokens: 0,
+                            window_ends_secs,
+                        }),
+                    ))
+                    .await;
             }
             tried.push(TriedCredential {
                 label: label.to_string(),
@@ -534,7 +557,8 @@ fn action_retry_in_ms(action: &RetryAction, attempt: u32) -> u64 {
     match action {
         RetryAction::RetrySame { delay_ms } => retry_backoff_ms(*delay_ms, attempt),
         RetryAction::Failover => 0,
-        RetryAction::CooldownAndFailover { cooldown } => cooldown.as_millis() as u64,
+        RetryAction::CooldownAndFailover { cooldown }
+        | RetryAction::QuotaExhausted { cooldown } => cooldown.as_millis() as u64,
         RetryAction::GiveUp => 0,
     }
 }
@@ -562,6 +586,52 @@ async fn process_midstream_error(
             let reason = build_cooldown_reason(e);
             ctx.registry
                 .mark_cooldown(pool_name, label, cooldown, reason);
+            let _ = ctx
+                .event_tx
+                .send(Event::new(
+                    ctx.sub_id.clone(),
+                    EventMsg::StreamError(StreamErrorEvent {
+                        code: error_code(e).into(),
+                        message: e.to_string(),
+                        retry_in_ms: cooldown.as_millis() as u64,
+                        provider: Some(provider_name.to_string()),
+                        credential_label: Some(label.to_string()),
+                        tried: Some({
+                            let mut t = tried.clone();
+                            t.push(TriedCredential {
+                                label: label.to_string(),
+                                outcome: outcome.clone(),
+                            });
+                            t
+                        }),
+                    }),
+                ))
+                .await;
+        }
+        RetryAction::QuotaExhausted { cooldown } => {
+            // v1.12 智能切换:流中额度耗尽 —— QuotaExhausted 冷却 +
+            // 广播 QuotaExhausted 事件(与 model_call 初始化错误分支的
+            // 耗尽路径同一事件契约),再发 StreamError 告知等待时长。
+            let window_ends_secs = cooldown.as_secs();
+            ctx.registry.mark_cooldown(
+                pool_name,
+                label,
+                cooldown,
+                zhuye_llm::CooldownReason::QuotaExhausted { window_ends_secs },
+            );
+            let _ = ctx
+                .event_tx
+                .send(Event::new(
+                    ctx.sub_id.clone(),
+                    EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
+                        provider: pool_name.to_string(),
+                        label: label.to_string(),
+                        used_tokens: 0,
+                        max_tokens: 0,
+                        window_ends_secs,
+                    }),
+                ))
+                .await;
             let _ = ctx
                 .event_tx
                 .send(Event::new(

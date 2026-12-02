@@ -37,7 +37,7 @@ installed does not mean active; you must enable.
 
 ## Plugins bundled in the repo
 
-The repo ships 12 plugins, all under the [`plugins/`](../plugins/)
+The repo ships 13 plugins, all under the [`plugins/`](../plugins/)
 directory (conventions in its README). The "id" column below is the full
 `name@marketplace` name used for enabling / uninstalling; for local
 installs the marketplace is always `inline`:
@@ -52,6 +52,7 @@ installs the marketplace is always `inline`:
 | [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (gated form, off by default) |
 | [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (build the binary first) |
 | [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | The `web_search` tool (Brave API). **Gated, on by default**; disable removes the tool from the registry (unlike `[active].disallowed_tools`, which only hides it) |
+| [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | v1.12 smart-switch orchestrator: periodically polls balance/plan APIs for credentials declaring `check_via` (default 5 min), proactively cools down exhausted credentials, clears cooldown on top-up recovery, and emits `Routing{group_drained}` when a group drains. **Gated, on by default**; disabling only stops active polling without affecting per-request exhaustion failover (`zhuye-core`) |
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | **Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. Gated |
@@ -59,12 +60,12 @@ installs the marketplace is always `inline`:
 
 ### Gated and in-process RuntimePlugin plugins
 
-goal-queue / web-search / notebook / verify-hooks / lsp are **gated**
+goal-queue / web-search / notebook / verify-hooks / lsp / smart-switch are **gated**
 plugins; `model-routing` is Plugin v2's first **in-process stateful
 `RuntimePlugin`**:
 
-- **On by default** (web-search / notebook / model-routing): with empty
-  config, behavior is identical to before pluginization; turn off via
+- **On by default** (web-search / notebook / smart-switch / model-routing): with empty
+  config, behavior is identical to before pluginization (smart-switch has zero overhead when no quota is declared); turn off via
   `zhuye plugin disable <id>@inline` or config `[plugins].disabled_plugins`
   (disabling `model-routing` also tears down its model-switch hooks and
   cancels the `models.dev` background refresh task, with hot reload of the

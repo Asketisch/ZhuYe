@@ -34,12 +34,15 @@ pub mod request;
 pub mod routing;
 /// v1.x:strict schema 折叠(不支持约束写进 description,双保险)。
 pub mod schema_fold;
+/// v1.12 智能切换编排器(smart-switch 门控型 bundled 插件的能力本体)。
+pub mod smart_switch;
 /// 任务树共享预算的原子预留与结算。
 pub mod task_budget;
 
 pub use billing::accounts;
 pub use billing::cooldown;
 pub use billing::credential;
+pub use billing::exhaustion::{ExhaustionKind, classify_exhaustion};
 pub use billing::quota;
 pub use billing::spend;
 pub use cache_warming::{
@@ -61,13 +64,16 @@ pub use models_dev::{
 };
 pub use policy::{Role, RoutingPolicy, SpecSlot};
 pub use providers::{
-    AnthropicClient, AnthropicConfig, DEFAULT_MOCK_MODEL, DEFAULT_MOCK_REPLY, ENV_MOCK_SCRIPT,
-    GoogleClient, GoogleConfig, KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply,
-    ModelPricing, OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
-    OpenAIResponsesConfig, QuotaError, QuotaProvider, QuotaSnapshot, RateCard, ZenmuxQuotaProvider,
+    AihubmixQuotaProvider, AnthropicClient, AnthropicConfig, DEFAULT_MOCK_MODEL,
+    DEFAULT_MOCK_REPLY, DeepseekQuotaProvider, ENV_MOCK_SCRIPT, GoogleClient, GoogleConfig,
+    KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply, ModelPricing,
+    MoonshotQuotaProvider, NewapiQuotaProvider, NovitaQuotaProvider, OllamaClient, OllamaConfig,
+    OpenAIClient, OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig,
+    OpenrouterQuotaProvider, QuotaError, QuotaProvider, QuotaSnapshot, RateCard,
+    SiliconflowQuotaProvider, StepfunQuotaProvider, ZenmuxQuotaProvider, ZhipuBalanceQuotaProvider,
     ZhipuQuotaProvider, context_window_for, context_window_override_for, cumulative_cost_usd,
-    is_priced, normalize_model_spec, price, pricing_for, pricing_table, rate_card, rate_cards,
-    set_context_window_overrides,
+    detect_wallet_provider, is_priced, normalize_model_spec, price, pricing_for, pricing_table,
+    rate_card, rate_cards, set_context_window_overrides,
 };
 pub use quota::{CredentialKey, QuotaConfig, QuotaSource, QuotaTracker, SharedQuotaTracker};
 pub use reasoning_effort::{
@@ -81,3 +87,4 @@ pub use request::{
     ThinkingConfig, ToolCallRequest, ToolResult, ToolSpec, UserContent,
 };
 pub use schema_fold::{FoldedSchema, fold_to_strict, notes_to_description};
+pub use smart_switch::{SMART_SWITCH_POLL_SECS, SmartSwitchController, cooldown_from_snapshot};

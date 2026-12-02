@@ -17,6 +17,12 @@ pub(crate) enum RetryAction {
     Failover,
     /// 把当前 credential 标 cooldown + 切下一个。
     CooldownAndFailover { cooldown: Duration },
+    /// v1.12 智能切换:错误体分类出的额度/余额耗尽(402 /
+    /// `insufficient_quota` / `RESOURCE_EXHAUSTED` 等)—— 按
+    /// `CooldownReason::QuotaExhausted` 长冷却 + 广播 QuotaExhausted
+    /// 事件 + 切下一个 credential。与 `CooldownAndFailover` 的差别
+    /// 在冷却原因与事件契约(宿主余额 UI / 智能切换依赖此信号)。
+    QuotaExhausted { cooldown: Duration },
     /// 不可重试(`Auth` 自身也走 CooldownAndFailover,这条留给
     /// `Cancelled` / `ContextLengthExceeded` / 4xx 客户端错误)。
     GiveUp,
@@ -38,6 +44,11 @@ pub(crate) fn retry_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
 /// 重试退避封顶:10s。
 const RETRY_BACKOFF_CAP_MS: u64 = 10_000;
 
+/// 耗尽类错误的默认冷却:1 小时(与 Auth 同级)。错误体不携带窗口
+/// 重置时间,取 registry 指数退避的同一封顶 —— 充值/窗口重置前不至于
+/// 高频重试打爆已耗尽的凭据,充值后最多 1h 自愈。
+const EXHAUSTION_COOLDOWN: Duration = Duration::from_secs(3600);
+
 pub(crate) fn classify_action(
     e: &LlmError,
     default_cooldown_rate_limited: Duration,
@@ -58,10 +69,30 @@ pub(crate) fn classify_action(
         },
         LlmError::Http(_) => RetryAction::RetrySame { delay_ms: 1000 },
         LlmError::SseParse(_) | LlmError::Internal(_) => RetryAction::RetrySame { delay_ms: 500 },
-        LlmError::Provider { .. } => RetryAction::GiveUp, // 任意未匹配的 4xx(包含 400..=499)
-        LlmError::ContextLengthExceeded { .. }
-        | LlmError::InvalidRequest { .. }
-        | LlmError::Cancelled => RetryAction::GiveUp,
+        // v1.12 智能切换:4xx(含 provider 把耗尽 429 重映射为 Provider
+        // 的场景)先过耗尽分类 —— 余额/配额类错误不是「请求写错了」,
+        // 是「这个凭据用完了」,长冷却 + failover 而非终止回合。
+        // 覆盖面:DeepSeek 402、聚合站 400 额度不足、provider 重映射的
+        // 429(insufficient_quota / RESOURCE_EXHAUSTED / usage_limit)。
+        LlmError::Provider { status, message } => {
+            match zhuye_llm::classify_exhaustion(*status, message) {
+                Some(_) => RetryAction::QuotaExhausted {
+                    cooldown: EXHAUSTION_COOLDOWN,
+                },
+                None => RetryAction::GiveUp,
+            }
+        }
+        // 400 请求体错误同样可能承载计费文案(部分厂商把余额类错误归
+        // 400,如 GLM 1113 / 聚合站 额度不足),先过耗尽分类再兜底 GiveUp。
+        LlmError::InvalidRequest { message } => {
+            match zhuye_llm::classify_exhaustion(400, message) {
+                Some(_) => RetryAction::QuotaExhausted {
+                    cooldown: EXHAUSTION_COOLDOWN,
+                },
+                None => RetryAction::GiveUp,
+            }
+        }
+        LlmError::ContextLengthExceeded { .. } | LlmError::Cancelled => RetryAction::GiveUp,
     }
 }
 
@@ -87,6 +118,18 @@ pub(crate) fn outcome_code(e: &LlmError) -> &'static str {
         LlmError::RateLimited { .. } => "rate_limited",
         LlmError::Overloaded { .. } => "overloaded",
         LlmError::Provider { status, .. } if *status >= 500 => "provider_5xx",
+        // v1.12 智能切换:4xx / 400 请求体命中耗尽词表 → 专码,
+        // Routing/TriedCredential 的 reason 由此区分「耗尽」与「请求错」。
+        LlmError::Provider { status, message }
+            if zhuye_llm::classify_exhaustion(*status, message).is_some() =>
+        {
+            "quota_exhausted"
+        }
+        LlmError::InvalidRequest { message }
+            if zhuye_llm::classify_exhaustion(400, message).is_some() =>
+        {
+            "quota_exhausted"
+        }
         LlmError::Http(_) => "network",
         LlmError::SseParse(_) => "sse_parse",
         LlmError::Internal(_) => "internal",
@@ -165,5 +208,123 @@ mod tests {
         assert_eq!(retry_backoff_ms(500, 20), 10_000);
         // 饱和保护:大基数 × 大位移不回绕。
         assert_eq!(retry_backoff_ms(u64::MAX, 20), 10_000);
+    }
+
+    // ── v1.12 智能切换:耗尽分类 ────────────────────────────────────────
+
+    /// 4xx 余额/配额类错误 → QuotaExhausted(长冷却 + failover),不再
+    /// GiveUp 终止回合。
+    #[test]
+    fn exhaustion_4xx_classifies_quota_exhausted() {
+        // DeepSeek 402 insufficient_balance。
+        assert_eq!(
+            classify_action(
+                &LlmError::Provider {
+                    status: 402,
+                    message: r#"{"error":{"code":"insufficient_balance"}}"#.into()
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::QuotaExhausted {
+                cooldown: EXHAUSTION_COOLDOWN
+            }
+        );
+        // 聚合站 400 中文额度文案(InvalidRequest 承载)。
+        assert_eq!(
+            classify_action(
+                &LlmError::InvalidRequest {
+                    message: "套餐额度已用完".into()
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::QuotaExhausted {
+                cooldown: EXHAUSTION_COOLDOWN
+            }
+        );
+        // provider 重映射的 429 耗尽(OpenAI insufficient_quota)。
+        assert_eq!(
+            classify_action(
+                &LlmError::Provider {
+                    status: 429,
+                    message: "You exceeded your current quota".into()
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::QuotaExhausted {
+                cooldown: EXHAUSTION_COOLDOWN
+            }
+        );
+    }
+
+    /// 非 4xx 请求错误维持 GiveUp(请求写错重试无益)。
+    #[test]
+    fn plain_4xx_still_gives_up() {
+        assert_eq!(
+            classify_action(
+                &LlmError::Provider {
+                    status: 400,
+                    message: "invalid parameter: temperature".into()
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::GiveUp
+        );
+        assert_eq!(
+            classify_action(
+                &LlmError::InvalidRequest {
+                    message: "model not found".into()
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::GiveUp
+        );
+        // 5xx 维持 CooldownAndFailover(60s 短冷却),不走耗尽。
+        assert_eq!(
+            classify_action(
+                &LlmError::Provider {
+                    status: 500,
+                    message: "余额不足".into()
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::CooldownAndFailover {
+                cooldown: Duration::from_secs(60)
+            }
+        );
+    }
+
+    /// 真正的 RateLimited(带 Retry-After、无耗尽文案)维持短冷却语义。
+    #[test]
+    fn rate_limited_path_unchanged() {
+        assert_eq!(
+            classify_action(
+                &LlmError::RateLimited {
+                    retry_after_ms: 5_000
+                },
+                Duration::from_secs(60)
+            ),
+            RetryAction::CooldownAndFailover {
+                cooldown: Duration::from_secs(60)
+            }
+        );
+    }
+
+    /// 耗尽错误的 outcome 码带 quota_exhausted 专码(事件 reason 用)。
+    #[test]
+    fn exhaustion_outcome_code() {
+        assert_eq!(
+            outcome_code(&LlmError::Provider {
+                status: 402,
+                message: "Insufficient Balance".into()
+            }),
+            "quota_exhausted"
+        );
+        assert_eq!(
+            outcome_code(&LlmError::Provider {
+                status: 400,
+                message: "invalid parameter".into()
+            }),
+            "provider_4xx"
+        );
     }
 }

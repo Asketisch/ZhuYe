@@ -662,6 +662,49 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                             ))
                             .await;
                     }
+                    RetryAction::QuotaExhausted { cooldown } => {
+                        // v1.12 智能切换:错误体分类出的额度耗尽。与
+                        // quota_tracker 判定的窗口耗尽(成功调用后检查,
+                        // 下方 AfterModelCall 钩子处)共用同一套事件契约 ——
+                        // 凭据按 QuotaExhausted 长冷却 + 广播 QuotaExhausted
+                        // 事件,宿主余额 UI / 智能切换依赖此信号。
+                        // used/max 未知(错误体不带统计),填 0。
+                        let window_ends_secs = cooldown.as_secs();
+                        ctx.registry.mark_cooldown(
+                            &pool_name,
+                            &label,
+                            cooldown,
+                            CooldownReason::QuotaExhausted { window_ends_secs },
+                        );
+                        let _ = ctx
+                            .event_tx
+                            .send(Event::new(
+                                ctx.sub_id.clone(),
+                                EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
+                                    provider: pool_name.clone(),
+                                    label: label.clone(),
+                                    used_tokens: 0,
+                                    max_tokens: 0,
+                                    window_ends_secs,
+                                }),
+                            ))
+                            .await;
+                        let cooldown_until_ms = Some(cooldown.as_millis() as u64);
+                        let _ = ctx
+                            .event_tx
+                            .send(Event::new(
+                                ctx.sub_id.clone(),
+                                EventMsg::Routing(RoutingEvent {
+                                    kind: RoutingEventKind::CooldownStarted,
+                                    role: "main".into(),
+                                    from_credential: Some(label.clone()),
+                                    to_credential: None,
+                                    reason: outcome.clone(),
+                                    cooldown_until_ms,
+                                }),
+                            ))
+                            .await;
+                    }
                     RetryAction::RetrySame { delay_ms } => {
                         let backoff = retry_backoff_ms(delay_ms, attempt);
                         let exhausted_same_cred = per_cred_attempts
@@ -780,7 +823,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                             code: error_code(&e).into(),
                             message: e.to_string(),
                             retry_in_ms: match action {
-                                RetryAction::CooldownAndFailover { cooldown } => {
+                                RetryAction::CooldownAndFailover { cooldown }
+                                | RetryAction::QuotaExhausted { cooldown } => {
                                     cooldown.as_millis() as u64
                                 }
                                 // 与实际 sleep 同公式(指数退避),UI 展示
@@ -813,7 +857,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                                 to_credential: None,
                                 reason: outcome,
                                 cooldown_until_ms: match action {
-                                    RetryAction::CooldownAndFailover { cooldown } => {
+                                    RetryAction::CooldownAndFailover { cooldown }
+                                    | RetryAction::QuotaExhausted { cooldown } => {
                                         Some(cooldown.as_millis() as u64)
                                     }
                                     _ => None,
@@ -850,6 +895,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     RetryAction::RetrySame { .. } => "retry_same".to_string(),
                     RetryAction::Failover => "failover".to_string(),
                     RetryAction::CooldownAndFailover { .. } => "cooldown_and_failover".to_string(),
+                    RetryAction::QuotaExhausted { .. } => "quota_exhausted".to_string(),
                     RetryAction::GiveUp => "give_up".to_string(),
                 });
                 match action {
@@ -915,7 +961,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                         exclude.push(client.clone());
                         continue;
                     }
-                    RetryAction::CooldownAndFailover { .. } => continue,
+                    // 冷却类动作已由上方分支登记冷却(next_for 的冷却过滤
+                    // 会跳过该凭据),无需再 exclude —— 直接进入下一轮派位。
+                    RetryAction::CooldownAndFailover { .. }
+                    | RetryAction::QuotaExhausted { .. } => continue,
                     RetryAction::GiveUp => {
                         // v1.x:mid-stream 错误彻底放弃时补一条 failed span
                         // (错误详情已由 process_stream_events 发 StreamError

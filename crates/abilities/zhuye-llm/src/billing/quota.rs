@@ -91,6 +91,16 @@ pub enum QuotaSource {
     Volcengine,
     AnthropicUsage,
     OpenAIUsage,
+    // ── v1.12 智能切换:钱包余额类 ──
+    Deepseek,
+    Moonshot,
+    Siliconflow,
+    Stepfun,
+    Openrouter,
+    Novita,
+    ZhipuBalance,
+    Aihubmix,
+    Newapi,
 }
 
 /// 共享句柄类型(供 `AgentConfig` / `NodeContext` 持有)。
@@ -181,6 +191,50 @@ impl QuotaTracker {
         })
     }
 
+    /// v1.12 智能切换:列出全部「注册了厂商适配器」的凭据四元组
+    /// `(provider, label, base_url, api_key)` —— 主动轮询的枚举面。
+    pub fn api_backed_credentials(&self) -> Vec<(String, String, String, String)> {
+        let providers = self.providers.read();
+        let creds = self.credentials.read();
+        providers
+            .keys()
+            .filter_map(|key| {
+                creds.get(key).map(|(base_url, api_key)| {
+                    (
+                        key.provider.clone(),
+                        key.label.clone(),
+                        base_url.clone(),
+                        api_key.clone(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// v1.12 智能切换:对所有注册了厂商适配器的凭据并发做一轮配额查询。
+    /// 返回 `(provider, label, snapshot)` 成功快照全集;单条网络失败
+    /// (瞬时)静默跳过 —— 与 [`Self::check_via_api`] 同语义。
+    pub async fn poll_via_api_all(&self) -> Vec<(String, String, QuotaSnapshot)> {
+        let entries = self.api_backed_credentials();
+        let queries = entries.into_iter().map(|(provider, label, base_url, api_key)| async move {
+            let key = CredentialKey {
+                provider: provider.clone(),
+                label: label.clone(),
+            };
+            let p = self.providers.read().get(&key).cloned()?;
+            match p.query(&base_url, &api_key).await {
+                Ok(s) => Some((provider, label, s)),
+                Err(e) => {
+                    tracing::debug!(provider = %provider, label = %label, error = %e, "smart-switch poll query failed; skipped");
+                    None
+                }
+            }
+        });
+        let results: Vec<Option<(String, String, QuotaSnapshot)>> =
+            futures::future::join_all(queries).await;
+        results.into_iter().flatten().collect()
+    }
+
     /// 累计一次 LLM 调用的 token 用量。若窗口已过期则先重置再累加。
     /// 未注册配额的 credential 是 no-op(向后兼容)。
     pub fn record_usage(&self, provider: &str, label: &str, tokens: u64) {
@@ -235,6 +289,12 @@ impl QuotaTracker {
         let now = Instant::now();
         // 窗口已过期 → 已重置,不算耗尽。
         if now.duration_since(win.window_start) >= Duration::from_secs(cfg.window_secs) {
+            return false;
+        }
+        // max_tokens = 0 = 不设本地窗口上限(v1.12 钱包类 check_via 凭据:
+        // 判定完全走厂商 API 的 balance;本地统计仅记账 —— 否则 API 瞬时
+        // 失败回退本地时 `used >= 0` 恒真,凭据会被误判耗尽)。
+        if cfg.max_tokens == 0 {
             return false;
         }
         win.used_tokens >= cfg.max_tokens
@@ -406,6 +466,19 @@ mod tests {
         assert_eq!(t.used_tokens("anthropic", "plan-a"), Some(1000));
     }
 
+    /// v1.12 智能切换:max_tokens = 0 = 不设本地窗口上限(钱包类凭据
+    /// 判定完全走厂商 API;本地统计仅记账,API 瞬时失败回退时不误判)。
+    #[test]
+    fn zero_max_tokens_means_no_local_exhaustion() {
+        let t = QuotaTracker::new();
+        t.register("deepseek", "wallet", cfg(86400, 0));
+        t.record_usage("deepseek", "wallet", 5_000_000);
+        assert!(
+            !t.is_exhausted("deepseek", "wallet"),
+            "max_tokens=0 时本地统计永不判耗尽"
+        );
+    }
+
     #[test]
     fn saturating_add_prevents_overflow() {
         let t = QuotaTracker::new();
@@ -522,6 +595,8 @@ mod tests {
                     resets_at: Some(Utc::now() + chrono::Duration::hours(3)),
                     remaining_tokens: None,
                     max_tokens: None,
+                    balance: None,
+                    currency: None,
                 }),
             }),
         );

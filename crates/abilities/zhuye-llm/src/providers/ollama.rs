@@ -250,9 +250,20 @@ fn classify_status(status: u16, body: &str) -> LlmError {
         400 => LlmError::InvalidRequest {
             message: body.to_string(),
         },
-        429 => LlmError::RateLimited {
-            retry_after_ms: 1000,
-        },
+        429 => {
+            // v1.12 智能切换:429 + 耗尽文案按耗尽处理 —— RateLimited 会
+            // 丢掉 body,下游 classify_action 无从识别「用完了」。映射为
+            // Provider{429} 交统一耗尽分类。
+            if crate::billing::exhaustion::classify_exhaustion(429, body).is_some() {
+                return LlmError::Provider {
+                    status: 429,
+                    message: body.to_string(),
+                };
+            }
+            LlmError::RateLimited {
+                retry_after_ms: 1000,
+            }
+        }
         500..=599 => LlmError::Provider {
             status,
             message: body.to_string(),

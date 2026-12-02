@@ -43,7 +43,7 @@
 |---|---|
 | `src/manifest.rs` | manifest schema 唯一权威 |
 | `src/identifier.rs` | `PluginId` / `MarketplaceName` 标识符 |
-| `src/bundled.rs` | 门控型 / 默认开关 bundled 插件判定与工具门构造(单一事实源,含 `model-routing` 默认开) |
+| `src/bundled.rs` | 门控型 / 默认开关 bundled 插件判定与工具门构造(单一事实源,含 `model-routing` / `smart-switch` 默认开) |
 | `src/config_resolver.rs` | `user_config` 默认值注入、类型/范围校验与敏感字段脱敏 |
 | `src/native.rs` | 轨道一 `RuntimePlugin` / `PromptSectionContributor` / `PluginToolTrust` 契约 |
 | `src/manager/mod.rs` | 安装 / 卸载与状态记账 |

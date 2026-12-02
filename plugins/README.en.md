@@ -28,14 +28,17 @@ install / enable / marketplace / troubleshooting see
 |---|---|---|
 | [`plugin-demo/`](plugin-demo/) | `demo` | Full-capability demo: one minimal runnable sample for each of the six capability types (commands / sub-agents / skills / hooks / MCP / WASM) |
 | [`computer-use/`](computer-use/) | `computer-use` | Screen / mouse / keyboard control (xcap + enigo; build the binary first) |
+| [`browser/`](browser/) | `browser` | Controlled browser (shim attaches the local browser + proxies agent-browser MCP, optional pinned submodule bundle; build the binary first) |
 | [`git-tools/`](git-tools/) | `git-tools` | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (build the binary first) |
 | [`shell/`](shell/) | `shell` | Resident shell session pool: launch processes / read output incrementally / write stdin / kill (build the binary first) |
 | [`goal-queue/`](goal-queue/) | `goal-queue` | Goal mode (the goal tool) + FIFO queue mode (the queue tool; gated form, off by default) |
 | [`kms/`](kms/) | `kms` | Local Markdown knowledge base: multi-wiki pagination + grep search + dream consolidation (build the binary first) |
 | [`web-search/`](web-search/) | `web-search` | The `web_search` tool (Brave API; gated form, **on by default**) |
+| [`smart-switch/`](smart-switch/) | `smart-switch` | Smart-switch orchestrator: active balance/plan polling + proactive cooldown + top-up recovery + `GroupDrained` group signal (gated form, **on by default**) |
 | [`notebook/`](notebook/) | `notebook` | The `notebook_edit` tool (Jupyter cell editing; gated form, **on by default**) |
 | [`verify-hooks/`](verify-hooks/) | `verify-hooks` | Plugin enable path for the verification / test_runner hook pair (gated, off by default, dual path) |
 | [`lsp/`](lsp/) | `lsp` | LSP integration coarse switch and docs (gated; activation is driven by `[lsp_servers]` config) |
+| [`model-routing/`](model-routing/) | `model-routing` | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default**) |
 
 ⚠️ **The directory name and the manifest name need not be the same**:
 the manifest's `name` is required and is used to form the plugin id

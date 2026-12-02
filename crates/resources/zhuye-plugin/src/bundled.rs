@@ -37,6 +37,11 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     // 自动切换模型路由插件(TierRouter 分级、effort 映射、跨模型 fallbacks、
     // 配额探测与 models.dev 后台刷新)—— 默认开;禁用后完全回归核心单模型调用。
     ("model-routing", true),
+    // v1.12 智能切换(smart-switch):余额/套餐主动轮询 + 提前冷却 +
+    // 恢复解除 + GroupDrained 组级信号。默认开 —— 无 quota 声明时
+    // 零开销(轮询只覆盖声明了 check_via 的凭据);周期 5 分钟,
+    // 余额 API 压力可控。能力本体在 zhuye-llm::smart_switch。
+    ("smart-switch", true),
 ];
 
 /// 查 bundled 插件的默认开关;未登记的名字一律默认关(保守)。
@@ -84,7 +89,7 @@ pub fn bundled_tool_gates(
 mod tests {
     use super::*;
 
-    /// 默认开关表口径:web-search / notebook 开,其余关。
+    /// 默认开关表口径:web-search / notebook / model-routing / smart-switch 开,其余关。
     #[test]
     fn defaults_table_matches_plan() {
         assert!(bundled_plugin_default_on("web-search"));
@@ -93,6 +98,9 @@ mod tests {
         assert!(!bundled_plugin_default_on("lsp"));
         assert!(!bundled_plugin_default_on("goal-queue"));
         assert!(!bundled_plugin_default_on("tool-defer"));
+        assert!(bundled_plugin_default_on("model-routing"));
+        // v1.12 smart-switch 默认开。
+        assert!(bundled_plugin_default_on("smart-switch"));
         // 未登记名字保守关。
         assert!(!bundled_plugin_default_on("unknown-plugin"));
     }

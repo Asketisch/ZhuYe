@@ -119,7 +119,10 @@ pub(crate) fn build_quota_tracker(cfg: &zhuye_config::ZhuyeConfig) -> Option<Sha
     use std::sync::Arc as StdArc;
     use zhuye_config::QuotaSource;
     use zhuye_llm::{
-        KimiQuotaProvider, MinimaxQuotaProvider, ZenmuxQuotaProvider, ZhipuQuotaProvider,
+        AihubmixQuotaProvider, DeepseekQuotaProvider, KimiQuotaProvider, MinimaxQuotaProvider,
+        MoonshotQuotaProvider, NewapiQuotaProvider, NovitaQuotaProvider, OpenrouterQuotaProvider,
+        SiliconflowQuotaProvider, StepfunQuotaProvider, ZenmuxQuotaProvider,
+        ZhipuBalanceQuotaProvider, ZhipuQuotaProvider,
     };
 
     let tracker = Arc::new(zhuye_llm::QuotaTracker::new());
@@ -141,6 +144,34 @@ pub(crate) fn build_quota_tracker(cfg: &zhuye_config::ZhuyeConfig) -> Option<Sha
             QuotaSource::Zenmux => {
                 Some(StdArc::new(ZenmuxQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
             }
+            // v1.12 智能切换:钱包余额类九家。
+            QuotaSource::Deepseek => {
+                Some(StdArc::new(DeepseekQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Moonshot => {
+                Some(StdArc::new(MoonshotQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Siliconflow => {
+                Some(StdArc::new(SiliconflowQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Stepfun => {
+                Some(StdArc::new(StepfunQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Openrouter => {
+                Some(StdArc::new(OpenrouterQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Novita => {
+                Some(StdArc::new(NovitaQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::ZhipuBalance => {
+                Some(StdArc::new(ZhipuBalanceQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Aihubmix => {
+                Some(StdArc::new(AihubmixQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
+            QuotaSource::Newapi => {
+                Some(StdArc::new(NewapiQuotaProvider) as Arc<dyn zhuye_llm::QuotaProvider>)
+            }
             // 火山需 AK/SK 签名;Anthropic/OpenAI 需 OAuth 凭据,
             // zhuye-agent 用 API Key 不适用,留 TODO(回退本地统计)。
             QuotaSource::Volcengine | QuotaSource::AnthropicUsage | QuotaSource::OpenAIUsage => {
@@ -161,6 +192,15 @@ pub(crate) fn build_quota_tracker(cfg: &zhuye_config::ZhuyeConfig) -> Option<Sha
                     QuotaSource::Volcengine => zhuye_llm::QuotaSource::Volcengine,
                     QuotaSource::AnthropicUsage => zhuye_llm::QuotaSource::AnthropicUsage,
                     QuotaSource::OpenAIUsage => zhuye_llm::QuotaSource::OpenAIUsage,
+                    QuotaSource::Deepseek => zhuye_llm::QuotaSource::Deepseek,
+                    QuotaSource::Moonshot => zhuye_llm::QuotaSource::Moonshot,
+                    QuotaSource::Siliconflow => zhuye_llm::QuotaSource::Siliconflow,
+                    QuotaSource::Stepfun => zhuye_llm::QuotaSource::Stepfun,
+                    QuotaSource::Openrouter => zhuye_llm::QuotaSource::Openrouter,
+                    QuotaSource::Novita => zhuye_llm::QuotaSource::Novita,
+                    QuotaSource::ZhipuBalance => zhuye_llm::QuotaSource::ZhipuBalance,
+                    QuotaSource::Aihubmix => zhuye_llm::QuotaSource::Aihubmix,
+                    QuotaSource::Newapi => zhuye_llm::QuotaSource::Newapi,
                 });
                 let rt = zhuye_llm::QuotaConfig {
                     window_secs: q.window_secs,

@@ -8,9 +8,11 @@
 //! - [`quota`]：token plan 的本地配额窗口追踪。
 //! - [`cooldown`]：credential 的冷却状态与指数退避。
 //! - [`spend`]：USD 预算账本与成本归因（F44 / F55）。
+//! - [`exhaustion`]：额度/余额耗尽错误分类（v1.12 智能切换的判定底座）。
 
 pub mod accounts;
 pub mod cooldown;
 pub mod credential;
+pub mod exhaustion;
 pub mod quota;
 pub mod spend;

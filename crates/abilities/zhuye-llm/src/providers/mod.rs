@@ -8,6 +8,7 @@ pub mod ollama;
 pub mod openai;
 pub mod pricing;
 pub mod quota;
+pub mod quota_wallet;
 pub mod responses;
 
 use std::time::Duration;
@@ -149,5 +150,10 @@ pub use self::pricing::{
 pub use self::quota::{
     KimiQuotaProvider, MinimaxQuotaProvider, QuotaError, QuotaProvider, QuotaSnapshot,
     ZenmuxQuotaProvider, ZhipuQuotaProvider,
+};
+pub use self::quota_wallet::{
+    AihubmixQuotaProvider, DeepseekQuotaProvider, MoonshotQuotaProvider, NewapiQuotaProvider,
+    NovitaQuotaProvider, OpenrouterQuotaProvider, SiliconflowQuotaProvider, StepfunQuotaProvider,
+    ZhipuBalanceQuotaProvider, detect_wallet_provider,
 };
 pub use self::responses::{OpenAIResponsesClient, OpenAIResponsesConfig};

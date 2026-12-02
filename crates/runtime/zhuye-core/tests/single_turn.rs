@@ -429,6 +429,97 @@ async fn retries_on_rate_limit_then_succeeds() {
     );
 }
 
+/// v1.12 智能切换:A 组凭据 402 余额耗尽 → QuotaExhausted 冷却 + 事件,
+/// spec 链自动切到 fallback spec(B 组)成功收尾 —— 4xx 余额错误不再
+/// GiveUp 终止回合(改前行为:整回合 PROVIDER_ERROR 失败)。
+#[tokio::test]
+async fn quota_exhaustion_fails_over_to_fallback_spec() {
+    let registry = Arc::new(ModelRegistry::new());
+    // A 组凭据:恒返回 402 余额不足(DeepSeek 风格错误体)。
+    let drained = Arc::new(StubClient::with_sync_error(LlmError::Provider {
+        status: 402,
+        message: r#"{"error":{"code":"insufficient_balance","message":"Insufficient Balance"}}"#
+            .into(),
+    }));
+    // B 组凭据:正常应答。
+    let healthy = Arc::new(StubClient::new(vec![
+        ChatEvent::MessageStart {
+            id: "m1".into(),
+            model: "stub-b".into(),
+        },
+        ChatEvent::ContentDelta("ok".into()),
+        ChatEvent::MessageStop,
+    ]));
+    registry.register_pool(
+        "group-a",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: drained,
+                label: "a-key".into(),
+                weight: 1,
+            }],
+        },
+    );
+    registry.register_pool(
+        "group-b",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: healthy,
+                label: "b-key".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let policy = RoutingPolicy {
+        main: SpecSlot {
+            primary: "group-a/m1".into(),
+            fallbacks: vec!["group-b/m2".into()],
+            weights: vec![1],
+        },
+        ..RoutingPolicy::default()
+    };
+
+    let thread = build_thread_with_policy(registry.clone(), policy);
+    // Plugin v2:跨模型 fallback 由 `model-routing` 插件通过 `OnModelPoolExhausted`
+    // 钩子承载(核心层不再私自读 policy.main.fallbacks),测试显式挂载该钩子。
+    thread
+        .hook_engine()
+        .register(zhuye_model_routing::ModelRoutingHook::new(
+            zhuye_model_routing::ModelRoutingConfig {
+                fallbacks: vec!["group-b/m2".into()],
+                ..Default::default()
+            },
+            Some(registry),
+            None,
+        ));
+    let mut handle = thread.submit(make_sub("hi")).await;
+
+    let mut saw_quota_event = false;
+    let mut saw_spec_fallback = false;
+    let mut saw_completion = false;
+    while let Some(ev) = handle.next().await {
+        match ev.msg {
+            EventMsg::QuotaExhausted(ref q) if q.provider == "group-a" => {
+                saw_quota_event = true;
+            }
+            EventMsg::Routing(ref r) if matches!(r.kind, RoutingEventKind::SpecFallback) => {
+                saw_spec_fallback = true;
+            }
+            EventMsg::TurnComplete(_) => saw_completion = true,
+            _ => {}
+        }
+    }
+    assert!(saw_quota_event, "expected QuotaExhausted event on 402 body");
+    assert!(
+        saw_spec_fallback,
+        "expected SpecFallback routing event to group-b spec"
+    );
+    assert!(
+        saw_completion,
+        "expected successful completion on fallback spec"
+    );
+}
+
 #[tokio::test]
 async fn multi_turn_emits_session_configured_only_once() {
     let registry = Arc::new(ModelRegistry::new());
@@ -978,7 +1069,7 @@ async fn thinking_delta_is_forwarded_as_event() {
 
 // ── v1.5 review:重试上限(failover cap)语义回归 ─────────────────
 
-use zhuye_llm::RoutingPolicy;
+use zhuye_llm::{RoutingPolicy, SpecSlot};
 
 /// 自定义 `RoutingPolicy` 的线程构造(`build_thread` 用默认策略)。
 fn build_thread_with_policy(registry: Arc<ModelRegistry>, policy: RoutingPolicy) -> AgentThread {
