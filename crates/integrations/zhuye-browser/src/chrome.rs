@@ -44,8 +44,8 @@ pub fn discover_executable() -> Option<PathBuf> {
         "chromium-browser",
         "microsoft-edge",
     ] {
-        if which_ok(name) {
-            return Some(PathBuf::from(name));
+        if let Some(found) = find_in_path(name) {
+            return Some(found);
         }
     }
     None
@@ -101,17 +101,49 @@ fn platform_candidates() -> Vec<PathBuf> {
     .collect()
 }
 
-fn which_ok(name: &str) -> bool {
-    std::env::var("PATH").is_ok_and(|paths| {
-        paths
-            .split(std::path::MAIN_SEPARATOR_STR)
-            .any(|dir| !dir.is_empty() && Path::new(dir).join(name).exists())
-    })
+/// 在给定的 `PATH` 列表串中按平台分隔符查找可执行文件。
+///
+/// 修复原因:此前按 `std::path::MAIN_SEPARATOR_STR` (`/` 或 `\`) 拆分 `PATH`,
+/// 导致含路径分隔符的目录被拆碎、`PATH` 兜底探测恒败。
+/// 改用 `std::env::split_paths` 按平台列表分隔符(`:` / `;`)解析。
+pub(crate) fn find_in_path_list(name: &str, path_env: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_env)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// 在当前进程 `PATH` 环境变量中查找指定可执行文件。
+pub(crate) fn find_in_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| find_in_path_list(name, &paths))
 }
 
 /// 隔离 profile 目录(`$ZHUYE_HOME/browser-profile`)。
 pub fn profile_dir() -> PathBuf {
     zhuye_config::paths::data_path_or_relative(&["browser-profile"])
+}
+
+/// 启动前清理残留的死 `DevToolsActivePort` 文件。
+///
+/// 修复原因:浏览器异常退出后 profile 目录可能残留旧 `DevToolsActivePort`,
+/// 若不在 `spawn` 前清理, `wait_devtools_active_port` 会在新进程写出新端口前
+/// 立刻读到旧文件而误判启动成功。
+fn remove_stale_port_file(data_dir: &Path) -> Result<(), BrowserError> {
+    let port_file = data_dir.join("DevToolsActivePort");
+    if !port_file.exists() {
+        return Ok(());
+    }
+    let still_alive = read_active_port(data_dir)
+        .ok()
+        .is_some_and(|(port, _)| instance_alive(port));
+    if still_alive {
+        return Err(BrowserError::other(
+            "目标 profile 已有存活浏览器实例,请先 attach 或关闭后再启动",
+        ));
+    }
+    std::fs::remove_file(&port_file)
+        .map_err(|e| BrowserError::other(format!("清理残留 DevToolsActivePort 失败: {e}")))?;
+    Ok(())
 }
 
 /// 启动浏览器(headless 或有头)并等 `DevToolsActivePort` 就绪。
@@ -125,6 +157,7 @@ pub fn launch(
 ) -> Result<BrowserProcess, BrowserError> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| BrowserError::other(format!("profile 目录创建失败: {e}")))?;
+    remove_stale_port_file(data_dir)?;
     let mut args: Vec<String> = vec![
         format!("--user-data-dir={}", data_dir.display()),
         "--remote-debugging-port=0".into(),
@@ -303,5 +336,43 @@ mod tests {
         .unwrap();
         let (port, path) = read_active_port(dir.path()).unwrap();
         assert_eq!((port, path.as_str()), (9333, "/devtools/browser/x"));
+    }
+
+    #[test]
+    fn find_in_path_list_splits_platform_paths() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let target = dir_b.path().join("chromium");
+        std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+        let joined = std::env::join_paths([dir_a.path(), dir_b.path()]).unwrap();
+        assert_eq!(find_in_path_list("chromium", &joined), Some(target));
+        assert_eq!(find_in_path_list("missing-bin", &joined), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_clears_stale_devtools_active_port_before_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        // 借用 bind(0) 后立刻释放以获得确定不可达的回环端口。
+        let dead_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let port_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(
+            &port_file,
+            format!("{dead_port}\n/devtools/browser/stale\n"),
+        )
+        .unwrap();
+
+        // /bin/sh 传入浏览器参数后直接退出,不会写新端口文件,不应误用旧端口成功。
+        let Err(err) = launch(Path::new("/bin/sh"), dir.path(), true) else {
+            panic!("残留死端口不应让未写新端口文件的启动返回 Ok");
+        };
+        assert!(
+            err.to_string().contains("启动即退出"),
+            "残留死端口应已被清理并报退出错误: {err}"
+        );
+        assert!(!port_file.exists(), "残留 DevToolsActivePort 应已被移除");
     }
 }

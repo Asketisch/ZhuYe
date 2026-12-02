@@ -62,32 +62,40 @@ pub fn upstream_session_name() -> String {
 /// 顺序:env 覆盖 → 本二进制同目录(插件 `bin/` 随包捆绑,构建脚本从
 /// submodule 产出)→ PATH(brew/npm 安装兜底)。找不到返回 None。
 pub fn locate_upstream_binary() -> Option<PathBuf> {
+    let custom = std::env::var_os(AGENT_BROWSER_ENV);
+    let self_exe = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
+    locate_upstream_binary_with(custom.as_deref(), self_exe.as_deref(), path_env.as_deref())
+}
+
+/// 纯函数版上游二进制探测(便于单测在不改全局环境变量下覆盖三条路径)。
+///
+/// 修复原因:此前 PATH 探测按 `std::path::MAIN_SEPARATOR_STR` 拆分,
+/// 复用 [`chrome::find_in_path_list`] 后改为 `std::env::split_paths`,
+/// 消除平台分隔符错误与重复实现。
+fn locate_upstream_binary_with(
+    custom_env: Option<&std::ffi::OsStr>,
+    self_exe: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-    if let Ok(custom) = std::env::var(AGENT_BROWSER_ENV) {
+    if let Some(custom) = custom_env {
         let path = PathBuf::from(custom);
         // env 指向的路径不存在 → 视为配置错误,直接放弃探测(与浏览器
         // env 覆盖同一口径:显式配置错了就该报错,不静默换路)。
-        return path.exists().then_some(path);
+        return path.is_file().then_some(path);
     }
+    let name = format!("{UPSTREAM_BIN}{exe_suffix}");
     // 与本 shim 同目录(插件 bin/ 捆绑布局)。current_exe 在三个平台均可靠;
     // 开发期 `cargo run` 时同目录是 target/(只有装进插件目录才捆绑上游),
     // 找不到自然落到 PATH 兜底。
-    if let Ok(self_exe) = std::env::current_exe() {
-        if let Some(dir) = self_exe.parent() {
-            let sibling = dir.join(format!("{UPSTREAM_BIN}{exe_suffix}"));
-            if sibling.exists() {
-                return Some(sibling);
-            }
+    if let Some(dir) = self_exe.and_then(Path::parent) {
+        let sibling = dir.join(&name);
+        if sibling.is_file() {
+            return Some(sibling);
         }
     }
-    // PATH 探测。
-    let name = format!("{UPSTREAM_BIN}{exe_suffix}");
-    let on_path = std::env::var("PATH").is_ok_and(|paths| {
-        paths
-            .split(std::path::MAIN_SEPARATOR_STR)
-            .any(|dir| !dir.is_empty() && Path::new(dir).join(&name).exists())
-    });
-    on_path.then_some(PathBuf::from(name))
+    path_env.and_then(|paths| chrome::find_in_path_list(&name, paths))
 }
 
 /// 组装上游 MCP 子进程命令:attach 端点与 session 都走 env,argv 只带
@@ -391,6 +399,59 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("resources/list")
+        );
+    }
+
+    #[test]
+    fn locate_upstream_binary_resolves_env_sibling_and_path() {
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let bin_name = format!("{UPSTREAM_BIN}{exe_suffix}");
+
+        let dir_sibling = tempfile::tempdir().unwrap();
+        let sibling_bin = dir_sibling.path().join(&bin_name);
+        std::fs::write(&sibling_bin, b"sibling").unwrap();
+        let fake_self = dir_sibling.path().join("zhuye-browser-server");
+
+        let dir_path = tempfile::tempdir().unwrap();
+        let path_bin = dir_path.path().join(&bin_name);
+        std::fs::write(&path_bin, b"from-path").unwrap();
+        let joined_path = std::env::join_paths([dir_path.path()]).unwrap();
+
+        let dir_custom = tempfile::tempdir().unwrap();
+        let custom_bin = dir_custom.path().join("custom-browser");
+        std::fs::write(&custom_bin, b"custom").unwrap();
+
+        // 1) 显式 env 优先级最高;指向不存在文件时不静默回退到 sibling/PATH。
+        assert_eq!(
+            locate_upstream_binary_with(
+                Some(custom_bin.as_os_str()),
+                Some(&fake_self),
+                Some(&joined_path),
+            ),
+            Some(custom_bin)
+        );
+        let missing = dir_custom.path().join("missing");
+        assert_eq!(
+            locate_upstream_binary_with(
+                Some(missing.as_os_str()),
+                Some(&fake_self),
+                Some(&joined_path),
+            ),
+            None
+        );
+
+        // 2) 无 env 时优先取同目录捆绑。
+        assert_eq!(
+            locate_upstream_binary_with(None, Some(&fake_self), Some(&joined_path)),
+            Some(sibling_bin)
+        );
+
+        // 3) 同目录缺失时走 PATH 兜底。
+        let dir_empty = tempfile::tempdir().unwrap();
+        let empty_self = dir_empty.path().join("zhuye-browser-server");
+        assert_eq!(
+            locate_upstream_binary_with(None, Some(&empty_self), Some(&joined_path)),
+            Some(path_bin)
         );
     }
 }
