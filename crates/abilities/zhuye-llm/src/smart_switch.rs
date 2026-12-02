@@ -150,12 +150,12 @@ impl SmartSwitchController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::billing::quota::QuotaTracker;
-    use crate::registry::ModelRegistry;
     use crate::providers::quota::{QuotaError, QuotaProvider};
     use crate::registry::CredentialPool;
+    use crate::registry::ModelRegistry;
     use async_trait::async_trait;
+    use std::sync::Arc;
     use std::sync::Mutex;
 
     /// 可编程快照的 mock provider(query 结果从槽位读,测试间可改)。
@@ -216,11 +216,15 @@ mod tests {
             snapshot: Mutex::new(Ok(wallet_snap(0.0))),
         });
         let provider: Arc<dyn QuotaProvider> = mock.clone();
-        tracker.register("ds", "key-1", crate::billing::quota::QuotaConfig {
-            window_secs: 3600,
-            max_tokens: 0,
-            check_via: Some(crate::billing::quota::QuotaSource::Deepseek),
-        });
+        tracker.register(
+            "ds",
+            "key-1",
+            crate::billing::quota::QuotaConfig {
+                window_secs: 3600,
+                max_tokens: 0,
+                check_via: Some(crate::billing::quota::QuotaSource::Deepseek),
+            },
+        );
         tracker.register_credential("ds", "key-1", "https://api.deepseek.com", "sk");
         tracker.register_provider("ds", "key-1", provider.clone());
 
@@ -237,7 +241,11 @@ mod tests {
                 _cancel: tokio_util::sync::CancellationToken,
             ) -> Result<
                 std::pin::Pin<
-                    Box<dyn futures::Stream<Item = Result<crate::event::ChatEvent, crate::error::LlmError>> + Send>,
+                    Box<
+                        dyn futures::Stream<
+                                Item = Result<crate::event::ChatEvent, crate::error::LlmError>,
+                            > + Send,
+                    >,
                 >,
                 crate::error::LlmError,
             > {
@@ -255,13 +263,20 @@ mod tests {
         // 轮询:余额 0 → 提前冷却。
         let results = controller.poll_once().await;
         assert_eq!(results.len(), 1);
-        assert!(registry.healthy_clients("ds/any").is_empty(), "耗尽后应无健康凭据");
+        assert!(
+            registry.healthy_clients("ds/any").is_empty(),
+            "耗尽后应无健康凭据"
+        );
         assert!(controller.drained_groups().contains(&"ds".to_string()));
 
         // 充值恢复 → 解除冷却,凭据回归轮换。
         *mock.snapshot.lock().unwrap() = Ok(wallet_snap(25.0));
         controller.poll_once().await;
-        assert_eq!(registry.healthy_clients("ds/any").len(), 1, "恢复后应回归可用");
+        assert_eq!(
+            registry.healthy_clients("ds/any").len(),
+            1,
+            "恢复后应回归可用"
+        );
         assert!(!controller.drained_groups().contains(&"ds".to_string()));
     }
 
@@ -270,20 +285,30 @@ mod tests {
     async fn drained_groups_requires_all_credentials_cooled() {
         let registry = Arc::new(ModelRegistry::new());
         let tracker = Arc::new(QuotaTracker::new());
-        let exhausted: Arc<dyn QuotaProvider> =
-            Arc::new(MockProvider { snapshot: Mutex::new(Ok(plan_snap(100.0))) });
-        let fine: Arc<dyn QuotaProvider> =
-            Arc::new(MockProvider { snapshot: Mutex::new(Ok(plan_snap(10.0))) });
-        tracker.register("grp", "a", crate::billing::quota::QuotaConfig {
-            window_secs: 3600,
-            max_tokens: 1000,
-            check_via: Some(crate::billing::quota::QuotaSource::Kimi),
+        let exhausted: Arc<dyn QuotaProvider> = Arc::new(MockProvider {
+            snapshot: Mutex::new(Ok(plan_snap(100.0))),
         });
-        tracker.register("grp", "b", crate::billing::quota::QuotaConfig {
-            window_secs: 3600,
-            max_tokens: 1000,
-            check_via: Some(crate::billing::quota::QuotaSource::Kimi),
+        let fine: Arc<dyn QuotaProvider> = Arc::new(MockProvider {
+            snapshot: Mutex::new(Ok(plan_snap(10.0))),
         });
+        tracker.register(
+            "grp",
+            "a",
+            crate::billing::quota::QuotaConfig {
+                window_secs: 3600,
+                max_tokens: 1000,
+                check_via: Some(crate::billing::quota::QuotaSource::Kimi),
+            },
+        );
+        tracker.register(
+            "grp",
+            "b",
+            crate::billing::quota::QuotaConfig {
+                window_secs: 3600,
+                max_tokens: 1000,
+                check_via: Some(crate::billing::quota::QuotaSource::Kimi),
+            },
+        );
         tracker.register_credential("grp", "a", "https://api.kimi.com", "sk-a");
         tracker.register_credential("grp", "b", "https://api.kimi.com", "sk-b");
         tracker.register_provider("grp", "a", exhausted);
@@ -301,7 +326,11 @@ mod tests {
                 _cancel: tokio_util::sync::CancellationToken,
             ) -> Result<
                 std::pin::Pin<
-                    Box<dyn futures::Stream<Item = Result<crate::event::ChatEvent, crate::error::LlmError>> + Send>,
+                    Box<
+                        dyn futures::Stream<
+                                Item = Result<crate::event::ChatEvent, crate::error::LlmError>,
+                            > + Send,
+                    >,
                 >,
                 crate::error::LlmError,
             > {
@@ -338,7 +367,11 @@ mod tests {
 
         let mut s = plan_snap(100.0);
         s.resets_at = Some(chrono::Utc::now() - chrono::Duration::minutes(1)); // 过去时刻
-        assert_eq!(cooldown_from_snapshot(&s), Duration::from_secs(60), "下限 60s");
+        assert_eq!(
+            cooldown_from_snapshot(&s),
+            Duration::from_secs(60),
+            "下限 60s"
+        );
 
         assert_eq!(
             cooldown_from_snapshot(&wallet_snap(0.0)),

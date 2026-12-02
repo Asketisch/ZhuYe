@@ -152,8 +152,8 @@ pub use self::quota::{
     ZenmuxQuotaProvider, ZhipuQuotaProvider,
 };
 pub use self::quota_wallet::{
-    detect_wallet_provider, AihubmixQuotaProvider, DeepseekQuotaProvider, MoonshotQuotaProvider,
-    NewapiQuotaProvider, NovitaQuotaProvider, OpenrouterQuotaProvider, SiliconflowQuotaProvider,
-    StepfunQuotaProvider, ZhipuBalanceQuotaProvider,
+    AihubmixQuotaProvider, DeepseekQuotaProvider, MoonshotQuotaProvider, NewapiQuotaProvider,
+    NovitaQuotaProvider, OpenrouterQuotaProvider, SiliconflowQuotaProvider, StepfunQuotaProvider,
+    ZhipuBalanceQuotaProvider, detect_wallet_provider,
 };
 pub use self::responses::{OpenAIResponsesClient, OpenAIResponsesConfig};

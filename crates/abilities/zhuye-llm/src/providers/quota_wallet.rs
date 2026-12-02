@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::quota::{
-    failed_snapshot, fetch_get, parse_f64, QuotaError, QuotaProvider, QuotaSnapshot,
+    QuotaError, QuotaProvider, QuotaSnapshot, failed_snapshot, fetch_get, parse_f64,
 };
 
 // ── 通用辅助 ─────────────────────────────────────────────────────
@@ -97,7 +97,9 @@ impl QuotaProvider for DeepseekQuotaProvider {
         }
         match fallback {
             Some(snap) => Ok(snap),
-            None => Ok(failed_snapshot("No usable balance entry in DeepSeek response")),
+            None => Ok(failed_snapshot(
+                "No usable balance entry in DeepSeek response",
+            )),
         }
     }
 }
@@ -130,7 +132,11 @@ impl QuotaProvider for MoonshotQuotaProvider {
         let Some(available) = num_in(&v, "data", "available_balance") else {
             return Ok(failed_snapshot("No available_balance in Moonshot response"));
         };
-        let currency = if host == "api.moonshot.ai" { "USD" } else { "CNY" };
+        let currency = if host == "api.moonshot.ai" {
+            "USD"
+        } else {
+            "CNY"
+        };
         Ok(wallet_snapshot(available, currency))
     }
 }
@@ -163,7 +169,11 @@ impl QuotaProvider for SiliconflowQuotaProvider {
         let Some(total) = num_in(&v, "data", "totalBalance") else {
             return Ok(failed_snapshot("No totalBalance in SiliconFlow response"));
         };
-        let currency = if host == "api.siliconflow.com" { "USD" } else { "CNY" };
+        let currency = if host == "api.siliconflow.com" {
+            "USD"
+        } else {
+            "CNY"
+        };
         Ok(wallet_snapshot(total, currency))
     }
 }
@@ -196,7 +206,11 @@ impl QuotaProvider for StepfunQuotaProvider {
         let Some(balance) = num_field(&v, "balance") else {
             return Ok(failed_snapshot("No balance in StepFun response"));
         };
-        let currency = if host == "api.stepfun.ai" { "USD" } else { "CNY" };
+        let currency = if host == "api.stepfun.ai" {
+            "USD"
+        } else {
+            "CNY"
+        };
         Ok(wallet_snapshot(balance, currency))
     }
 }
@@ -288,15 +302,24 @@ impl QuotaProvider for ZhipuBalanceQuotaProvider {
             Err(e) => return Ok(failed_snapshot(format!("Failed to parse response: {e}"))),
         };
         if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
-            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("Unknown error");
+            let msg = v
+                .get("msg")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Unknown error");
             return Ok(failed_snapshot(format!("API error: {msg}")));
         }
-        let available = num_in(&v, "data", "availableBalance")
-            .or_else(|| num_in(&v, "data", "balance"));
+        let available =
+            num_in(&v, "data", "availableBalance").or_else(|| num_in(&v, "data", "balance"));
         let Some(available) = available else {
-            return Ok(failed_snapshot("No balance field in Zhipu account response"));
+            return Ok(failed_snapshot(
+                "No balance field in Zhipu account response",
+            ));
         };
-        let currency = if host.contains("bigmodel.cn") { "CNY" } else { "USD" };
+        let currency = if host.contains("bigmodel.cn") {
+            "CNY"
+        } else {
+            "USD"
+        };
         Ok(wallet_snapshot(available, currency))
     }
 }
@@ -349,7 +372,9 @@ impl QuotaProvider for NewapiQuotaProvider {
     async fn query(&self, base_url: &str, api_key: &str) -> Result<QuotaSnapshot, QuotaError> {
         let site = base_url.trim().trim_end_matches('/');
         if site.is_empty() {
-            return Ok(failed_snapshot("base_url is empty for new-api balance query"));
+            return Ok(failed_snapshot(
+                "base_url is empty for new-api balance query",
+            ));
         }
         let url = format!("{site}/api/usage/token");
         let auth = format!("Bearer {api_key}");

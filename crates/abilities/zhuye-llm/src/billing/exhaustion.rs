@@ -46,7 +46,7 @@ const STRONG_CODES: &[(&str, ExhaustionKind)] = &[
     ("credit_balance_too_low", ExhaustionKind::Wallet), // Anthropic
     ("credit_balance_exhausted", ExhaustionKind::Wallet),
     ("exceeded your current quota", ExhaustionKind::Wallet), // OpenAI 文案
-    ("arrears", ExhaustionKind::Wallet), // 火山方舟欠费
+    ("arrears", ExhaustionKind::Wallet),                     // 火山方舟欠费
     ("欠费", ExhaustionKind::Wallet),
     ("余额不足", ExhaustionKind::Wallet),
     ("余额已用尽", ExhaustionKind::Wallet),
@@ -137,10 +137,7 @@ mod tests {
         );
         // DeepSeek 402 body / Anthropic credit 类。
         assert_eq!(
-            classify_exhaustion(
-                403,
-                r#"{"error":{"code":"credit_balance_too_low"}}"#
-            ),
+            classify_exhaustion(403, r#"{"error":{"code":"credit_balance_too_low"}}"#),
             Some(ExhaustionKind::Wallet)
         );
         // Anthropic 订阅 usage limit。
@@ -163,7 +160,10 @@ mod tests {
     #[test]
     fn plain_rate_limit_is_not_exhaustion() {
         assert_eq!(
-            classify_exhaustion(429, "Number of request tokens has exceeded your per-minute rate limit"),
+            classify_exhaustion(
+                429,
+                "Number of request tokens has exceeded your per-minute rate limit"
+            ),
             None
         );
         assert_eq!(

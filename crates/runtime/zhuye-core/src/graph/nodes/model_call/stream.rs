@@ -557,9 +557,8 @@ fn action_retry_in_ms(action: &RetryAction, attempt: u32) -> u64 {
     match action {
         RetryAction::RetrySame { delay_ms } => retry_backoff_ms(*delay_ms, attempt),
         RetryAction::Failover => 0,
-        RetryAction::CooldownAndFailover { cooldown } | RetryAction::QuotaExhausted { cooldown } => {
-            cooldown.as_millis() as u64
-        }
+        RetryAction::CooldownAndFailover { cooldown }
+        | RetryAction::QuotaExhausted { cooldown } => cooldown.as_millis() as u64,
         RetryAction::GiveUp => 0,
     }
 }
