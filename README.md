@@ -8,74 +8,56 @@
   <b>中文</b> · <a href="README.en.md">English</a>
 </p>
 
+烛夜是一个用 **Rust** 编写的 **AI agent 运行时框架**。把它嵌进你的产品后，agent 就能在你的产品里读写代码、调用工具、调度模型并协作完成复杂任务。
 
-烛夜是一个 AI agent 运行时框架,用 Rust 编写。你把它嵌进自己的产品,agent 就在你的产品里跑起来:读代码、改文件、调工具、调模型、开子代理。
+它不是现成的终端编程助手——装好的产品是房子，烛夜是用来盖房子的框架底盘。
 
-它不是终端里的编程助手——那种产品用现成的就够了。烛夜是造 agent 的底盘:装好的产品是房子,烛夜是盖房子的那套框架。
+## 核心能力
 
-## 核心特性
+| 能力 | 能做什么 | 更多细节 |
+|---|---|---|
+| **一套引擎，三种用法** | 支持作为 Rust 库直接嵌入、通过命令行单轮运行，或经 Python / TypeScript SDK 常驻调用；业务代码里的函数注册后就能直接让模型调用 | [SDK 指南](docs/sdk.md) |
+| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；能按模型自动匹配提示词，并在额度耗尽或任务复杂度变化时自动切换凭据或模型档位（默认启用 `smart-switch`、`model-routing`） | [提示词](docs/prompts.md) · [模型路由](plugins/model-routing/README.md) · [智能切换](plugins/smart-switch/README.md) |
+| **长会话与成本优化** | 接近上下文上限时先本地裁剪、必要时再生成摘要；大段工具输出自动截断或落盘按需读取；支持按需开启提示词缓存保温，按预期收益自动续热 | [特性与边界](docs/features.md) · [配置说明](docs/configuration.md) |
+| **长期记忆与偏好** | 按项目、用户和 agent 隔离存放长期记忆，每轮按当前提问按需召回；agent 学到的用户偏好需经确认后才生效 | [记忆机制](#长期记忆机制) |
+| **多 Agent 编排** | 内置同步/异步子代理、互不干扰的并发侧通道，以及多角色讨论、团队任务、DAG 流水线和目标模式 | [架构详解](docs/architecture.md) |
+| **可组合插件扩展** | 单个插件可打包命令、子代理、技能、Hooks、MCP 服务与 WASM 工具并支持热重载；浏览器、桌面操作、常驻 Shell、本地知识库等可按需挂载 | [插件指南](docs/plugins.md) |
+| **三层安全护栏** | 权限审批 + Hooks 拦截改写（15 类事件、9 种决策）+ 系统级沙箱（macOS Seatbelt / Linux Landlock），配合防提示注入、输出脱敏与审计日志 | [工具与 Hooks](docs/tools-and-hooks.md) · [脱敏说明](docs/sanitize.md) |
+| **断点恢复与稳定协议** | 会话全程以 JSONL 落盘，支持按 ID、最近会话或序号续跑与分叉；对外采用冻结的 Protocol v0（只增不改），SDK 遇新事件自动降级 | [CLI 参考](docs/cli.md) · [协议规范](sdks/PROTOCOL.md) |
 
-- **随模型切换的智能提示词** —— 选择自动模式后,按模型名精确匹配或最长前缀匹配内置变体,未命中回落默认提示词;也可手动选方案并用全局或工作区 Markdown 覆盖。匹配作用于默认主 agent 提示词、内置工具描述和未写正文的子代理角色;自定义 agent 正文保留原样。默认模式使用默认提示词;切换会话方案后会立即失效系统提示词快照并在后续请求应用新方案。[提示词说明](docs/prompts.md) · [匹配实现](crates/abilities/zhuye-prompt/src/catalog.rs)
-- **额度感知与自动切换** —— 配置多个凭据和 fallback 模型后,遇到额度耗尽可冷却凭据、尝试其他凭据或备选模型。默认启用的 `smart-switch` 在常驻 `serve` 新会话中,对配置了受支持 `check_via` 的凭据周期查询余额或套餐,提前冷却耗尽的凭据,恢复后重新加入轮换;整组耗尽时发事件供宿主处理,不会自行持久化切换组。查询失败或未取得额度数据时,保留已有的耗尽冷却。[智能切换](plugins/smart-switch/README.md)
-- **按任务路由模型** —— 默认启用的 `model-routing` 插件支持配置思考档位映射、备选模型链,以及按输入复杂度、工具需求和失败情况启发式升降档;降档迟滞减少频繁切换。自动分级需要配置档位和模型,并支持 `[routing]` / `[subagent_models]` 配置热重载更新已挂载的路由插件。[模型路由](plugins/model-routing/README.md)
-- **按收益决定缓存保温** —— 可显式开启提示词缓存保温:根据真实缓存用量回执、内置模型费率和预期节省判断是否重放,并使用原凭据发送短请求;提示词等前缀发生变更时放弃旧候选,替换会话取消令牌时同步重绑缓存保温的父取消信号。保温会产生额外模型调用与费用,默认关闭。[决策实现](crates/abilities/zhuye-llm/src/cache_warming.rs) · [调度实现](crates/runtime/zhuye-core/src/cache_warming.rs)
-- **可组合的插件扩展** —— 一个声明式插件可组合命令、子代理、技能、hooks、MCP server 和 WASM 工具;也支持进程内有状态插件,挂载工具、hook、提示词段和后台任务。声明式插件与进程内插件支持热重载;插件子代理优先加载 Markdown 正文作为系统提示词(正文为空时回退 frontmatter 描述)。浏览器、常驻 shell、桌面操作等按需接入,WASM 组件需要构建时启用相应 feature。移除目录来源的插件市场时会保留用户原目录。[插件指南](docs/plugins.md)
-- **可检索、可管理的长期记忆** —— 项目和用户记忆按 agent 隔离,默认以 Markdown 条目和主题文件保存;配置 agent 的记忆作用域后,引擎按当前输入和预算选取记忆注入,无主题文件且内容较少时默认后端会全量注入。可显式启用 SQLite 后端,以 FTS5 检索、条目版本和删除墓碑管理记忆;后续读写会先合并检测到的 `MEMORY.md` 人工编辑。偏好单独记录,需用户确认后才注入。[存储装配](crates/abilities/zhuye-memory/src/backend.rs) · [检索注入](crates/runtime/zhuye-core/src/graph/nodes/pre_loop.rs)
-- **长会话的渐进式上下文管理** —— 接近上下文预算时先做本地裁剪,不足时再升级到模型摘要;会话笔记以 JSONL 保存并在后续回合注入;headless 入口还会按输入通过 BM25 召回其他会话的相关笔记。默认 Markdown 后端的跨会话召回不按项目过滤,SQLite 后端则按项目过滤。大工具结果可按预算截断或落盘供后续读取。[能力与边界](docs/features.md)
-- **可嵌入、可编排** —— Rust 库、headless CLI 和 Python / TypeScript SDK 共用引擎;宿主语言函数可注册为模型工具。异步子代理立即返回回执,完成后结果注入当前回合,配置记录器时会尽力写入会话记录,父回合中断时级联取消。用户驱动的侧通道则使用独立会话、取消令牌和并发额度,不写入主会话历史;还提供角色讨论、团队、DAG 流水线和目标模式。[SDK](docs/sdk.md) · [回合收尾实现](crates/runtime/zhuye-core/src/graph/nodes/check_stop.rs) · [侧通道实现](crates/runtime/zhuye-core/src/side_channel/driver.rs)
+## 家族项目
 
-## 长期记忆如何工作
+| 项目 | 简述 | 开源地址 |
+|---|---|---|
+| ZhuYe-CLI | 跑在终端内的ZhuYe Harness | https://github.com/Asketisch/ZhuYe-CLI |
+| ZhuYe-Desktop | 跨平台的桌面端 ZhuYe Harness | https://github.com/Asketisch/ZhuYe-Desktop |
 
-- **按用途分层**:项目记忆位于工作区的 `.zhuye/agent-memory/<agent>/`,适合保存项目约定并纳入版本管理;用户记忆位于烛夜用户数据目录下,适合跨项目使用。两者按 agent 名称区分,`MEMORY.md` 存条目,`topics/` 可存较长的主题内容。
-- **按当前问题召回**:为 agent 配置记忆作用域后,引擎用本轮最近的用户输入检索,默认后端按 BM25 排序相关条目,无匹配的条目优先选择排列靠后的内容;注入上限为 8,000 字符,同一回合内复用检索结果。无主题文件且内容足够小时,默认后端直接注入全部记忆。[检索实现](crates/abilities/zhuye-memory/src/retrieval/sections.rs)
-- **可由 agent 管理**:`memory` 工具支持列出、读取、写入和删除条目与主题,也可整理条目;条目写入支持仅新建和基于预期旧值的乐观锁。读操作请求 `Auto` 权限,写操作请求 `Prompt` 权限,实际审批取决于宿主策略。[工具实现](crates/runtime/zhuye-exec/src/tools/memory.rs)
-- **偏好需要确认**:agent 可以观察并记录偏好候选,用户确认后才会注入后续会话;偏好更新采用跨进程锁和快照校验,避免并发观察覆盖用户的拒绝。可选 SQLite 后端提供 FTS5、版本和删除墓碑,并在检测到投影被修改时合并人工编辑。[偏好工具](crates/runtime/zhuye-exec/src/tools/preference.rs) · [SQLite 后端](crates/abilities/zhuye-memory/src/sqlite/mod.rs)
-- **可观察记忆访问**:配置会话记录器后,非空记忆注入及部分记忆写入会尽力记录访问摘要;会话统计和 Markdown 导出可汇总读写次数。记录为 best-effort,不能视为完整审计日志。[记录实现](crates/runtime/zhuye-core/src/graph/nodes/pre_loop.rs) · [统计实现](crates/resources/zhuye-rollout/src/index/stats.rs)
+## 快速开始与三种用法
 
-## 快速开始
+> 环境要求：从源码构建需要 **Rust 1.89+**（edition 2024）；如果只使用 Python / TypeScript SDK，直接安装对应包即可（内置二进制）。
 
-引擎要求 Rust 1.89(edition 2024)。先编出二进制:
+### 1. 一分钟离线体验
+
+先编译 CLI，并用自带的 `mock` 离线模型跑通一轮（不联网、不耗费额度）：
 
 ```bash
 cargo build -p zhuye-cli
 ZHUYE_MODEL=mock ./target/debug/zhuye exec "hello"
 ```
 
-`ZHUYE_MODEL=mock` 是显式的离线模型——不配 API key 也能跑,且不会被静默替换成别的 provider。想用真模型就设 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`。事件以 JSONL 走 stdout,tracing 日志走 stderr(`zhuye exec | jq` 不被日志污染)。
+连接真实模型时，设置 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`（或在 `~/.zhuye/config.toml` 中配置模型组）即可。事件以纯 JSONL 流输出到 `stdout`，日志输出到 `stderr`（`zhuye exec | jq` 不会被日志污染）。
 
-## 真实模型测试
+### 2. 按场景选择接入方式
 
-两个真实模型脚本解决的问题不同,不能互相替代。它们都会调用真实 provider,请确认成本和配额后再运行。
+| 接入方式 | 适合什么场景 | 安装 / 入口 |
+|---|---|---|
+| **进程内嵌入（Rust）** | 主程序就是 Rust，希望零子进程开销直接驱动引擎 | `zhuye` crate（`Zhuye::builder(...)`） |
+| **Headless 单轮（CLI）** | 脚本、CI 或自动化流水线，跑完一轮就退出并消费 JSONL | `zhuye exec "..."` |
+| **常驻会话（Python / TS SDK）** | 嵌入 Python / Node.js 产品，多轮共享上下文，把本地函数暴露为模型工具 | Python：[`pip install zhuye`](https://pypi.org/project/zhuye/)（零第三方依赖）<br>TS：[`npm install zhuye`](https://www.npmjs.com/package/zhuye)（API 同构） |
 
-**`tests/eval/run_quality.sh`** —— 固定任务集的成对质量评测。它比较基线二进制和候选二进制,用外部产物验收结果,并输出成功率、耗时、token、工具调用和缓存指标:
+### 3. 最小示例
 
-```bash
-export ZHUYE_EVAL_BASELINE=/path/to/baseline-zhuye
-export ZHUYE_EVAL_CANDIDATE=/path/to/candidate-zhuye
-export ZHUYE_EVAL_MODEL=<provider-model-id>
-export ZHUYE_EVAL_BASE_URL=<openai-compatible-endpoint>
-export ZHUYE_EVAL_API_KEY=<api-key>
-export ZHUYE_EVAL_REPETITIONS=3
-bash tests/eval/run_quality.sh
-```
-
-报告写入 `target/eval-quality/report.json`,门禁判定写入 `target/eval-quality/gate.json`。默认是 `observe` 模式,只记录结果,不因样本不足或质量回退改变退出码。
-
-**`tests/live/run.sh`** —— 实模型演练层。它检查真实流式响应下的协议形状、事件序、终态、usage 和工具调用配对,不把模型回答文本当作验收标准:
-
-```bash
-ZHUYE_LIVE=1 \
-ZHUYE_LIVE_BASE_URL=<provider-endpoint> \
-ZHUYE_LIVE_API_KEY=<api-key> \
-ZHUYE_LIVE_MODELS=<model-id-1,model-id-2> \
-bash tests/live/run.sh
-```
-
-不设置 `ZHUYE_LIVE=1` 时会跳过且不发起请求。更多模型发现、重试和预算变量见 [tests/live/README.md](tests/live/README.md)。
-
-## 三种用法
-
-**进程内链接(Rust)** —— 引擎是库,直接连进你的进程:
+**进程内嵌入（Rust）**
 
 ```rust
 use zhuye::{Submission, Zhuye};
@@ -87,13 +69,13 @@ while let Some(event) = stream.next().await {
 }
 ```
 
-**headless 单轮** —— 跑一轮就退,事件 JSONL 流适合脚本与 CI:
+**Headless 单轮（CLI）**
 
 ```bash
 ZHUYE_MODEL=mock ./target/debug/zhuye exec "重构这个模块"
 ```
 
-**常驻会话(Python / TypeScript SDK)** —— `zhuye serve` 提供 stdio JSONL 会话服务,官方 SDK 在其上封装;宿主语言的函数注册个名字就能被模型调用,不用改写成 Rust(推理在 Rust 引擎,业务逻辑留在你的进程):
+**常驻会话与宿主工具（Python SDK，TypeScript 用法同构）**
 
 ```python
 from zhuye import ZhuyeAgent, ToolOutput, ContentBlock
@@ -113,28 +95,66 @@ for ev in agent.submit("北京天气如何?"):
 agent.close()
 ```
 
-## SDK 分发
+更多 SDK 用法与协议细节见 [docs/sdk.md](docs/sdk.md)。
 
-- **Python**(PyPI):[`pip install zhuye`](https://pypi.org/project/zhuye/) —— 纯标准库,零运行时依赖
-- **TypeScript**(npm):[`npm install zhuye`](https://www.npmjs.com/package/zhuye) —— API 同构
+## 长期记忆机制
 
-接入细节见 [docs/sdk.md](docs/sdk.md)。
+| 维度 | 工作方式 |
+|---|---|
+| **分层存储** | **项目记忆**放在工作区 `.zhuye/agent-memory/<agent>/`（可随仓库共享）；**用户记忆**放在烛夜数据目录（跨项目复用）。两者按 agent 隔离，主文件为 `MEMORY.md`，较长主题可拆入 `topics/` |
+| **按需召回** | 配置记忆作用域后，引擎按当前提问筛选最相关的片段注入（上限 8,000 字符）；无主题文件且内容较少时直接全量注入 |
+| **自主维护** | agent 可通过 `memory` 工具读取、写入和整理条目（读默认自动放行，写需审批），也兼容人工直接编辑 `MEMORY.md` |
+| **偏好确认门** | agent 从对话中观察到的用户偏好默认处于待定状态，须由用户执行 `zhuye preference accept <key>` 确认后才会注入后续会话 |
+| **存储与统计** | 默认使用纯 Markdown 文件；可按需启用 SQLite 后端（支持 FTS5 全文检索与版本管理）；开启会话记录器后会尽力汇总读写次数 |
+
+## 测试与评测
+
+| 脚本 | 测什么 | 是否调用真实模型 | 说明与输出 |
+|---|---|---|---|
+| `./tests/run_all.sh functional` | 功能覆盖与双 SDK 绑定 | 否（`mock` 模型，零费用） | CI 必过功能门禁 |
+| `tests/live/run.sh` | 真实流式响应下的协议形状、事件顺序、用量与工具调用配对 | 是（需配凭据与配额） | 不设 `ZHUYE_LIVE=1` 时跳过不发请求；详见 [实模型测试说明](tests/live/README.md) |
+| `tests/eval/run_quality.sh` | 固定任务集上「基线 vs 候选」二进制的成对质量与成本评测 | 是（需配凭据与配额） | 报告写 `target/eval-quality/report.json`，门禁写 `gate.json`（默认 `observe` 只记录不报错） |
+
+**运行实模型协议演练：**
+
+```bash
+ZHUYE_LIVE=1 \
+ZHUYE_LIVE_BASE_URL=<provider-endpoint> \
+ZHUYE_LIVE_API_KEY=<api-key> \
+ZHUYE_LIVE_MODELS=<model-id-1,model-id-2> \
+bash tests/live/run.sh
+```
+
+**运行成对质量评测：**
+
+```bash
+export ZHUYE_EVAL_BASELINE=/path/to/baseline-zhuye
+export ZHUYE_EVAL_CANDIDATE=/path/to/candidate-zhuye
+export ZHUYE_EVAL_MODEL=<provider-model-id>
+export ZHUYE_EVAL_BASE_URL=<openai-compatible-endpoint>
+export ZHUYE_EVAL_API_KEY=<api-key>
+export ZHUYE_EVAL_REPETITIONS=3
+bash tests/eval/run_quality.sh
+```
 
 ## 文档
 
-| 文档 | 内容 |
-|------|------|
-| [docs/architecture.md](docs/architecture.md) | 架构:分层、协议、状态转移、设计决策 |
-| [docs/features.md](docs/features.md) | 特性列表与边界 |
-| [docs/cli.md](docs/cli.md) | CLI 参考:子命令 |
-| [docs/sdk.md](docs/sdk.md) | SDK 与使用说明(Python / TS) |
-| [docs/plugins.md](docs/plugins.md) | 插件使用(manifest、安全模型、WASM) |
-| [docs/plugin-dev-guide.md](docs/plugin-dev-guide.md) | 插件开发指南 |
-| [docs/configuration.md](docs/configuration.md) | 配置与环境变量 |
-| [docs/development.md](docs/development.md) | 开发与发布流程 |
-| [docs/eval-baseline.md](docs/eval-baseline.md) | 真实任务评测基线与前后对比 |
-| [SECURITY.md](SECURITY.md) | 安全说明 |
+| 分类 | 文档 | 内容 |
+|---|---|---|
+| 用法 | [docs/cli.md](docs/cli.md) | CLI 子命令与参数参考 |
+| 用法 | [docs/sdk.md](docs/sdk.md) | Python / TypeScript SDK 接入与自定义工具协议 |
+| 用法 | [docs/configuration.md](docs/configuration.md) | `config.toml` 配置项、热重载与环境变量 |
+| 能力 | [docs/features.md](docs/features.md) | 完整特性清单、默认开关与已知边界 |
+| 能力 | [docs/tools-and-hooks.md](docs/tools-and-hooks.md) | 内置工具、权限审批与 Hooks 规范 |
+| 能力 | [docs/prompts.md](docs/prompts.md) | 按模型自动切换提示词与自定义覆盖 |
+| 能力 | [docs/plugins.md](docs/plugins.md) | 插件使用（内置插件清单、manifest、WASM 沙箱） |
+| 能力 | [docs/plugin-dev-guide.md](docs/plugin-dev-guide.md) | 插件开发指南 |
+| 架构 | [docs/architecture.md](docs/architecture.md) | 架构详解（6 层目录、协议契约、状态转移） |
+| 安全 | [docs/sanitize.md](docs/sanitize.md) | 工具输出中的密钥脱敏规则 |
+| 安全 | [SECURITY.md](SECURITY.md) | 安全策略与漏洞报告流程 |
+| 研发 | [docs/development.md](docs/development.md) | 开发与发布流程 |
+| 研发 | [docs/eval-baseline.md](docs/eval-baseline.md) | 真实任务评测基线与前后对比 |
 
 ## 许可
 
-引擎与 CLI 是 [Apache-2.0](LICENSE),Python SDK 与 TypeScript SDK 各自的包清单为 MIT。仓库:<https://github.com/Asketisch/ZhuYe>。
+本项目（含引擎、CLI 与 Python / TypeScript SDK）均采用 [Apache-2.0](LICENSE) 协议。仓库地址：<https://github.com/Asketisch/ZhuYe>。

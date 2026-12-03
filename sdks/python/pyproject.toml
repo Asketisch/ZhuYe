@@ -3,7 +3,7 @@ name = "zhuye"
 version = "0.1.18"
 description = "ZhuYe Agent SDK for Python: spawn `zhuye serve` and drive it over JSONL stdio."
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 readme = "README.md"
 authors = [{ name = "ZhuYe Contributors" }]
 # 无运行时依赖:仅 stdlib(os / subprocess / threading / json / dataclasses)。

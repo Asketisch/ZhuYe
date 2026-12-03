@@ -402,4 +402,4 @@ npm 页面不解析仓库内相对路径):
 
 ## 许可证
 
-MIT。仓库:<https://github.com/Asketisch/ZhuYe>。
+[Apache-2.0](https://github.com/Asketisch/ZhuYe/blob/main/LICENSE)。仓库:<https://github.com/Asketisch/ZhuYe>。

@@ -475,4 +475,4 @@ relative paths):
 
 ## License
 
-MIT. Repository: <https://github.com/Asketisch/ZhuYe>.
+[Apache-2.0](https://github.com/Asketisch/ZhuYe/blob/main/LICENSE). Repository: <https://github.com/Asketisch/ZhuYe>.

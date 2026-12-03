@@ -235,6 +235,7 @@ jobs:
           cp "binary/zhuye${{ matrix.exe }}" "$PKG_DIR/bin/zhuye${{ matrix.exe }}"
           # artifact 往返不保留可执行位,补齐(npm pack 会记录文件权限)
           chmod +x "$PKG_DIR/bin/zhuye${{ matrix.exe }}"
+          cp LICENSE "$PKG_DIR/LICENSE"
           node -e '
             const fs = require("node:fs");
             const [slug, version, os, cpu] = process.argv.slice(1);
@@ -242,11 +243,11 @@ jobs:
               name: `zhuye-${slug}`,
               version,
               description: `ZhuYe Agent CLI binary for ${os}/${cpu} (zhuye 平台子包,由主包按平台自动安装)`,
-              license: "MIT",
+              license: "Apache-2.0",
               repository: { type: "git", url: "git+https://github.com/Asketisch/ZhuYe.git" },
               os: [os],
               cpu: [cpu],
-              files: ["bin"],
+              files: ["bin", "LICENSE"],
             };
             fs.writeFileSync(process.argv[5], JSON.stringify(pkg, null, 2) + "\n");
           ' "${{ matrix.slug }}" "$VERSION" "${{ matrix.os }}" "${{ matrix.cpu }}" "$PKG_DIR/package.json"
@@ -356,6 +357,8 @@ jobs:
           cp "binary/zhuye${{ matrix.exe }}" "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
           # artifact 往返不保留可执行位,补齐(POSIX 内嵌二进制必须可执行)
           chmod +x "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
+          # Apache-2.0 分发合规:随 wheel 一并携带根 LICENSE
+          cp LICENSE sdks/python/LICENSE
 
       - name: 构建平台 wheel(maturin)
         run: (cd sdks/python && maturin build ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }} -o dist)
@@ -511,7 +514,10 @@ jobs:
 
       - name: 生成发布包预览
         # npm pack 不会自建 --pack-destination 目录,必须先 mkdir。
-        run: (cd sdks/typescript && mkdir -p packing && npm pack --pack-destination packing)
+        # Apache-2.0 分发合规:随 tarball 一并携带根 LICENSE。
+        run: |
+          cp LICENSE sdks/typescript/LICENSE
+          (cd sdks/typescript && mkdir -p packing && npm pack --pack-destination packing)
 
       - name: 发布清单校验(publish --dry-run)
         # 幂等:重跑场景下版本可能已发布 —— publish --dry-run 会真实
