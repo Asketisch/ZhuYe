@@ -392,9 +392,27 @@ mod tests {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // 修复原因/依据:此前阻塞式 accept 无超时,CI 高负载下若 exporter.shutdown() 的 2s 排空
+        // 先超时返回,后续 receiver.join() 会永久挂死整个 cargo test 进程;改为非阻塞轮询带截止
+        // 时间并在 shutdown 前经 spawn_blocking 异步等待接收完成(避免阻塞单线程 tokio 运行时)。
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let receiver = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "10s 内未收到远程导出请求"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("本地测试接收端 accept 失败: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
@@ -456,8 +474,10 @@ mod tests {
             false,
             1,
         );
+        let body = tokio::task::spawn_blocking(move || receiver.join().unwrap())
+            .await
+            .unwrap();
         exporter.shutdown().await;
-        let body = receiver.join().unwrap();
         assert!(!body.contains(token), "远程事件不得包含原始凭据");
         assert!(
             !body.contains(&"x".repeat(300)),

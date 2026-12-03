@@ -135,11 +135,19 @@ impl SqliteMemoryStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // 修复原因/依据:首次开库建表与跨进程写入统一遵循「先投影锁、后 SQLite 写锁」的全局锁序，
+        // 避免另一实例持投影锁写入时，新实例在未持投影锁的情况下执行 init 建表触发 SQLITE_BUSY。
+        let _projection_lock = project::lock_projection(&memory_md)?;
         let mut conn = Connection::open(&db_path).map_err(schema::sql_err)?;
         schema::apply_pragmas(&conn)?;
         init(&conn)?;
-        // 首次导入与跨进程写入共用同一把投影锁。
-        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
+        if let Some(stats) = reconcile_on_open(&mut conn, &memory_md, scope)? {
+            tracing::info!(
+                scope = %scope, agent = %agent, added = stats.added, updated = stats.updated,
+                unchanged = stats.unchanged, skipped_tombstoned = stats.skipped_tombstoned,
+                kept_missing = stats.kept_missing, "memory SQLite 库完成投影对账导入"
+            );
+        }
         let ns = Arc::new(Mutex::new(conn));
         guard.insert((scope, agent.to_string()), ns.clone());
         Ok(ns)
