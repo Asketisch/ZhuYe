@@ -5,6 +5,9 @@
 #
 # 触发:
 #   - `git push --tags v*` → 正式发布;
+#   - push 到 main → 发版演练:gate / 五平台二进制 / wheel / 子包组装 /
+#     dry-run 校验 / 安装冒烟全部照跑,但三个发布步骤都要求 ref 是 v* tag,
+#     演练绝不发布 —— 在打 tag 之前暴露 SDK 侧的构建与打包问题;
 #   - Actions 页手动 dispatch → 默认 dry_run=true,只做构建 + 检查 +
 #     产物上传,绝不发布(改流水线本身时用这条路径验证)。
 #
@@ -25,6 +28,9 @@ name: release-sdks
 
 on:
   push:
+    # branches 与 tags 是「或」关系:main 分支推送(演练)与 v* tag(发布)都触发
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:    # Actions 标签页手动触发(input dry_run 默认 true)
@@ -40,7 +46,9 @@ permissions:
 
 concurrency:
   group: release-sdks-${{ github.ref }}
-  cancel-in-progress: false
+  # tag 发版与手动 dispatch 不受后来推送影响;main 上被更新提交取代的演练
+  # 直接取消,把紧张的 macOS runner 留给真正要发的那一次。
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type != 'tag' }}
 
 # ─────────────────────────────────────────────────────────────────────
 # 平台矩阵:slug 同于 npm 平台子包后缀;wheel-tag 仅作文档注释 ——
@@ -48,10 +56,12 @@ concurrency:
 # ─────────────────────────────────────────────────────────────────────
 env:
   ZHUYE_CLI_PACKAGE: zhuye-cli
+  # 演练(main 推送 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
+  ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
 jobs:
-  # workflow_dispatch 仅允许从 main 触发;tag push(event=push)不受限。
-  # 非 main dispatch 在此失败,经 needs 链(gate → binaries → …)级联
+  # workflow_dispatch 仅允许从 main 触发;tag push 与 main 推送(event=push)
+  # 不受限。非 main dispatch 在此失败,经 needs 链(gate → binaries → …)级联
   # 阻断全部后续 job。
   dispatch-guard:
     if: github.event_name == 'push' || github.ref_name == 'main'
@@ -171,7 +181,7 @@ jobs:
           name: binary-${{ matrix.slug }}
           path: target/${{ matrix.target }}${{ matrix.target != '' && '/' || '' }}release/zhuye${{ matrix.exe }}
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
   # npm 平台子包:zhuye-<slug>,内容 = 二进制 + 动态生成的清单。
@@ -274,7 +284,7 @@ jobs:
           name: npm-platform-${{ matrix.slug }}
           path: sdks/npm-platform/zhuye-${{ matrix.slug }}/**
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
       - name: 发布到 npm(OIDC + provenance)
         # 新包 + provenance 要求显式 access public,否则 EUSAGE 拒绝。
@@ -401,7 +411,7 @@ jobs:
           name: pypi-wheel-${{ matrix.slug }}
           path: sdks/python/dist/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
   # sdist(源码分发,平台无关):保留 PyPI 元数据连续性;不含二进制,
@@ -436,7 +446,7 @@ jobs:
           name: pypi-sdist
           path: sdks/python/dist/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
   # npm 主包:发布前动态注入 optionalDependencies(精确 pin 五个平台
@@ -570,7 +580,7 @@ jobs:
           name: npm-pack
           path: sdks/typescript/packing/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
       - name: 发布到 npm(OIDC + provenance,无 token)
         # 幂等:重跑失败 job 时该版本可能已发布(npm 传播验证曾超窗,

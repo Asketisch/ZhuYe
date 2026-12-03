@@ -65,6 +65,7 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 - 版本四处同步:`Cargo.toml`(workspace package 版本)/ `sdks/python/pyproject.toml` / `sdks/python/zhuye/__init__.py`(`__version__`)/ `sdks/typescript/package.json`。
 - `check_docs` 从 `zhuye-protocol` 源码提取 Op 全集,校验双 SDK README 与类型层收录齐全;解析口径以 [crates/protocol/zhuye-protocol/AGENTS.md](../crates/protocol/zhuye-protocol/AGENTS.md) 为准,本篇不重复。
 - `release_sdk.sh tag` 要求:本地版本已等于目标版本、工作区干净、当前分支是 main;推送 `v*` tag 触发两条流水线(`release.yml` 发 CLI、`release-sdks.yml` 发双 SDK),**公开发布且不可撤回**。
+- 两条发版流水线(`release.yml` / `release-sdks.yml`)在 **main 每次推送**上都会以演练模式完整跑一遍(构建 + 打包 + dry-run 校验 + 安装冒烟):发布步骤一律以 ref 是 `v*` tag 为条件,演练不发布;main 上被更新提交取代的演练会被取消(`concurrency`),tag 发版与手动 dispatch 不受影响。打 tag 前先看 main 当前提交的两条演练是否全绿。
 - `create_tag.sh` 是更前置的一站式脚本(自己做校验 + bump + 提交),`release_sdk.sh tag` 只管「版本已就绪」之后的打 tag 与推送;两者触发同样的两条流水线。**测试阶段只跑 `check` / `bump`,不跑 `tag`,也不跑 `create_tag.sh`。**
 
 ### 基准

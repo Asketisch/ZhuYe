@@ -43,6 +43,26 @@ npm 侧一共发 **6 个包**:主包 `zhuye` + 5 个平台子包
 `optionalDependencies` 按平台锁定。**每个子包都要单独登记 Trusted
 Publisher**,不能只登记主包。
 
+## 发版演练(main 每次推送,不发布)
+
+两条发版流水线在 **main 每次推送**时都会以演练模式完整跑一遍,用的是和 tag
+发版同一个工作流文件,所以演练通过就等于打 tag 后不会卡在构建或打包上:
+
+| workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
+|---|---|---|
+| `release` | 四平台 release 构建 + 分发包打包(DMG / tar.gz / zip)+ artifacts 暂存 | attach to GitHub Release |
+| `release-sdks` | gate、五平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与发布后验证 |
+
+- **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,main 分支上
+  一律跳过。
+- main 上被更新提交取代的演练会被自动取消(`concurrency`),tag 发版与手动
+  dispatch 不受影响;演练产物保留 3 天,tag 发版的保留 30 天。
+- 版本已经发布过的提交(比如刚发完版的 main)演练到 `npm publish --dry-run`
+  会报「cannot publish over」,流水线按幂等口径视为通过。
+
+打 tag 前先确认 main 当前提交的这两条演练已经全绿 —— v0.1.19 的 DMG 打包
+失败就是只在 tag 发版时才暴露的那类问题。
+
 ## 测试阶段(当前状态)
 
 平台侧(PyPI / npm 账号与 Trusted Publishing 登记)**尚未配置**,因此现在
@@ -95,6 +115,7 @@ npm publish                        # 首版手动发布
 ```bash
 ./scripts/release_sdk.sh bump X.Y.Z && git commit -m "build: 版本对齐 X.Y.Z"
 ./scripts/release_sdk.sh check
+git push origin main                # 等 main 上这次提交的 release / release-sdks 演练全绿再打 tag
 ./scripts/release_sdk.sh tag vX.Y.Z    # 有交互确认;脚本会校验 clean tree + 版本一致
 ```
 

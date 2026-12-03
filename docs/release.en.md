@@ -47,6 +47,32 @@ platform via `optionalDependencies`. **Every sub-package must be
 registered as a Trusted Publisher separately** — registering only the
 main package is not enough.
 
+## Release Rehearsal (every push to main, no publish)
+
+Both release pipelines also run on **every push to main** in rehearsal
+mode, using the same workflow files as the real tag release — so a green
+rehearsal means the tag release will not get stuck on building or
+packaging:
+
+| workflow | runs in the rehearsal | tag-only steps |
+|---|---|---|
+| `release` | 4-platform release build + distribution packaging (DMG / tar.gz / zip) + artifact upload | attach to GitHub Release |
+| `release-sdks` | gate, 5-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and the post-publish verification |
+
+- **The rehearsal never publishes**: every publish step requires the ref
+  to be a `v*` tag, so it is always skipped on the `main` branch.
+- A rehearsal on main that is superseded by a newer commit is cancelled
+  automatically (`concurrency`); tag releases and manual dispatches are
+  never affected. Rehearsal artifacts are kept for 3 days, tag release
+  artifacts for 30 days.
+- On a commit whose version is already published (e.g. main right after a
+  release) `npm publish --dry-run` reports "cannot publish over"; the
+  pipeline treats that as a pass (idempotent re-run semantics).
+
+Before pushing a tag, make sure both rehearsals are green for the current
+main commit — the v0.1.19 DMG packaging failure was exactly the kind of
+problem that only surfaced at tag-release time.
+
 ## Testing Phase (Current State)
 
 The platform side (PyPI / npm accounts and Trusted Publishing
@@ -111,6 +137,7 @@ Environment `npm`. **Each of the 5 platform sub-packages
 ```bash
 ./scripts/release_sdk.sh bump X.Y.Z && git commit -m "build: 版本对齐 X.Y.Z"
 ./scripts/release_sdk.sh check
+git push origin main                # wait until the release / release-sdks rehearsals for this commit are green
 ./scripts/release_sdk.sh tag vX.Y.Z    # interactive confirmation; the script verifies clean tree + version consistency
 ```
 

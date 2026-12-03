@@ -1,22 +1,40 @@
 # 烛夜跨平台发布构建。
 #
-# 仅由 `git push --tags v*` 或 Actions 手动触发。在三个 OS 上并行构建
-# 各平台原生分发包(macOS DMG / Linux tar.gz / Windows zip),上传到
-# workflow run,tag 触发时聚合到 GitHub Release。
+# 触发:
+#   - `git push --tags v*` → 在三个 OS 上并行构建各平台原生分发包
+#     (macOS DMG / Linux tar.gz / Windows zip),上传到 workflow run 后
+#     聚合到 GitHub Release;
+#   - push 到 main → 发版演练:同一套矩阵把编译 + 打包完整跑一遍并暂存
+#     artifacts,「attach to release」只在 tag 上执行,演练绝不发布 ——
+#     打包环节的问题(DMG、交叉编译、zip)在打 tag 之前就暴露;
+#   - Actions 手动 dispatch(仅 main)→ 同演练。
 #
 # 本地一次性构建无需此 workflow —— 直接 `scripts/build.sh --dist`。
-# 日常分支推送不会触发。
+# develop / PR 推送不触发。
 
 name: release
 
 on:
   push:
+    # branches 与 tags 是「或」关系:main 分支推送(演练)与 v* tag(发布)都触发
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:    # Actions 标签页手动触发
 
 permissions:
   contents: write       # softprops/action-gh-release 上传资产所需
+
+concurrency:
+  group: release-${{ github.ref }}
+  # tag 发版与手动 dispatch 不受后来推送影响;main 上被更新提交取代的演练
+  # 直接取消,把紧张的 macOS runner 留给真正要发的那一次。
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type != 'tag' }}
+
+env:
+  # 演练(main 推送 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
+  ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────
@@ -97,11 +115,11 @@ jobs:
           name: zhuye-${{ matrix.os }}
           path: artifacts/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
   # Release 上传:仅当所有矩阵 job 成功,且由 tag push 触发时运行。
-  # 手动 dispatch 只暂存 artifacts,不发 Release。
+  # 演练(main 推送 / 手动 dispatch)只暂存 artifacts,不发 Release。
   # ─────────────────────────────────────────────────────────────────────
   release:
     name: attach to release
