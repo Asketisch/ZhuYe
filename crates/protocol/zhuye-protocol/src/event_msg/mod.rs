@@ -15,6 +15,7 @@ pub use crate::question::AskUserQuestionEvent;
 
 mod agent;
 mod approval;
+mod background;
 mod cache;
 mod collab;
 mod compaction;
@@ -38,6 +39,7 @@ pub use agent::{
     TokenCountEvent,
 };
 pub use approval::{ApprovalKind, ApprovalRequestEvent, PermissionBubbleEvent};
+pub use background::{BackgroundTaskEvent, BackgroundTaskStatusMirror};
 pub use cache::{CacheWarmingAction, CacheWarmingEvent, CacheWarmingPhase};
 pub use collab::{CollabFinishedEvent, CollabMessageEvent, CollabStartedEvent};
 pub use compaction::{
@@ -317,6 +319,8 @@ pub enum EventMsg {
     ToolExecutionUncertain(ToolExecutionUncertainEvent),
     /// 任务树预算在当前时点的快照。
     TaskBudgetSnapshot(TaskBudgetSnapshotEvent),
+    /// 后台进程状态变化（启动 / 完成 / 失败 / 被终止），供桌面 UI 与无头订阅方实时跟踪。
+    BackgroundTaskUpdated(BackgroundTaskEvent),
 }
 
 impl EventMsg {
@@ -386,6 +390,7 @@ impl EventMsg {
             EventMsg::StreamRecoveryRetryStarted(_) => "stream_recovery_retry_started",
             EventMsg::ToolExecutionUncertain(_) => "tool_execution_uncertain",
             EventMsg::TaskBudgetSnapshot(_) => "task_budget_snapshot",
+            EventMsg::BackgroundTaskUpdated(_) => "background_task_updated",
         }
     }
 }

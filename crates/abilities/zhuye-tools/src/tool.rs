@@ -5,8 +5,11 @@
 //! 与内建工具的实现保留在本 crate。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -291,10 +294,83 @@ impl ProgressSink {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BackgroundTaskInfo {
     pub id: String,
-    /// running / completed / failed
+    /// 任务命令或负载摘要。
+    pub command: String,
+    /// pending / running / completed / failed / killed
     pub status: String,
+    /// 进程退出码（尚未退出或被中断时可能为 `None`）。
+    pub exit_code: Option<i32>,
+    /// 自启动起累计耗时（毫秒）。
+    pub elapsed_ms: u64,
     /// 完成时的输出(截断后);未完成为 `None`。
     pub result: Option<String>,
+}
+
+/// 后台阻塞等待返回的单条任务快照。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BackgroundWaitEntry {
+    pub id: String,
+    pub command: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: u64,
+    pub result: Option<String>,
+}
+
+/// `TaskSpawner::wait_background` 的等待结果。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BackgroundWaitReport {
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub finished: Vec<BackgroundWaitEntry>,
+    pub still_running: Vec<BackgroundTaskInfo>,
+}
+
+/// 插件层（`BackgroundWatchPlugin`）与核心循环（`submission_loop`）共享的原子策略句柄。
+#[derive(Debug)]
+pub struct BackgroundWatchPolicy {
+    auto_wake_on_finish: AtomicBool,
+    include_failed: AtomicBool,
+    default_wait_timeout_ms: AtomicU64,
+}
+
+impl Default for BackgroundWatchPolicy {
+    fn default() -> Self {
+        Self {
+            auto_wake_on_finish: AtomicBool::new(false),
+            include_failed: AtomicBool::new(true),
+            default_wait_timeout_ms: AtomicU64::new(120_000),
+        }
+    }
+}
+
+impl BackgroundWatchPolicy {
+    /// 从插件配置应用监听策略开关。
+    pub fn apply(&self, auto_wake: bool, include_failed: bool, default_wait_timeout_ms: u64) {
+        self.auto_wake_on_finish.store(auto_wake, Ordering::Release);
+        self.include_failed.store(include_failed, Ordering::Release);
+        self.default_wait_timeout_ms.store(
+            default_wait_timeout_ms.clamp(1_000, 600_000),
+            Ordering::Release,
+        );
+    }
+
+    /// 插件卸载时复位自动唤醒开关，保持最小内核零额外唤醒开销。
+    pub fn reset(&self) {
+        self.auto_wake_on_finish.store(false, Ordering::Release);
+    }
+
+    pub fn auto_wake_on_finish(&self) -> bool {
+        self.auto_wake_on_finish.load(Ordering::Acquire)
+    }
+
+    pub fn include_failed(&self) -> bool {
+        self.include_failed.load(Ordering::Acquire)
+    }
+
+    pub fn default_wait_timeout_ms(&self) -> u64 {
+        self.default_wait_timeout_ms.load(Ordering::Acquire)
+    }
 }
 
 /// 后台 bash 的沙箱上下文 —— 前台 BashTool 消费的同源配置切片。
@@ -347,6 +423,29 @@ pub trait TaskSpawner: Send + Sync + std::fmt::Debug {
 
     /// 全部任务快照。
     fn snapshot(&self) -> Vec<BackgroundTaskInfo>;
+
+    /// 事件驱动阻塞等待后台任务进入终态（零轮询；超时不终止任务）。
+    fn wait_background<'a>(
+        &'a self,
+        _task_id: Option<&'a str>,
+        _wait_all: bool,
+        _timeout_ms: u64,
+        _cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<BackgroundWaitReport, ToolError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(ToolError::Execution(
+                "background_wait is not supported by this TaskSpawner".into(),
+            ))
+        })
+    }
+
+    /// 主动终止指定后台任务（设置不再触发自动唤醒），返回是否命中活跃任务。
+    fn kill_background<'a>(
+        &'a self,
+        _task_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, ToolError>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 impl ToolContext {

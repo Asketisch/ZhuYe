@@ -2,12 +2,42 @@
 //!
 //! 后台 bash/subagent 任务 stub:spawn 后异步完成,结果在 turn 边界注入。
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zhuye_protocol::{
+    BackgroundTaskEvent, BackgroundTaskStatusMirror, EVENT_ID_NONE, Event, EventMsg,
+};
+
+static BG_TASK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn output_tail_preview(text: &str) -> String {
+    const MAX: usize = 400;
+    let trimmed = text.trim();
+    if trimmed.len() <= MAX {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - MAX;
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...{}", &trimmed[start..])
+}
 
 /// 后台任务状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +47,33 @@ pub enum BackgroundTaskStatus {
     Running,
     Completed,
     Failed,
+    Killed,
+}
+
+impl BackgroundTaskStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Killed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+
+    pub fn to_mirror(self) -> BackgroundTaskStatusMirror {
+        match self {
+            Self::Pending => BackgroundTaskStatusMirror::Pending,
+            Self::Running => BackgroundTaskStatusMirror::Running,
+            Self::Completed => BackgroundTaskStatusMirror::Completed,
+            Self::Failed => BackgroundTaskStatusMirror::Failed,
+            Self::Killed => BackgroundTaskStatusMirror::Killed,
+        }
+    }
 }
 
 /// 后台任务记录。
@@ -27,12 +84,43 @@ pub struct BackgroundTask {
     pub payload: String,
     pub status: BackgroundTaskStatus,
     pub result: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub notify_on_finish: bool,
+    #[serde(default)]
+    pub delivered: bool,
 }
 
-/// 后台任务队列 —— submission_loop 在 turn 边界 drain 已完成项。
-#[derive(Debug, Default)]
+fn default_true() -> bool {
+    true
+}
+
+/// 后台任务队列 —— 维护任务状态、watch 完成信号、取消令牌与客户端状态镜像推送。
+#[derive(Debug)]
 pub struct BackgroundTaskQueue {
     tasks: Mutex<Vec<BackgroundTask>>,
+    signal: watch::Sender<u64>,
+    task_cancels: Mutex<HashMap<String, CancellationToken>>,
+    event_tx: Mutex<Option<mpsc::Sender<Event>>>,
+    watch_policy: Mutex<Option<Arc<zhuye_tools::BackgroundWatchPolicy>>>,
+}
+
+impl Default for BackgroundTaskQueue {
+    fn default() -> Self {
+        let (signal, _) = watch::channel(0u64);
+        Self {
+            tasks: Mutex::new(Vec::new()),
+            signal,
+            task_cancels: Mutex::new(HashMap::new()),
+            event_tx: Mutex::new(None),
+            watch_policy: Mutex::new(None),
+        }
+    }
 }
 
 impl BackgroundTaskQueue {
@@ -40,67 +128,449 @@ impl BackgroundTaskQueue {
         Self::default()
     }
 
-    /// 注册 pending 任务。
+    /// 绑定会话扇出事件通道（由 `submission_loop` 安装，供后台进程实时向客户端推送状态变化）。
+    pub fn set_event_tx(&self, tx: mpsc::Sender<Event>) {
+        *self.event_tx.lock() = Some(tx);
+    }
+
+    /// 绑定插件/线程共享的自动唤醒策略句柄。
+    pub fn set_watch_policy(&self, policy: Arc<zhuye_tools::BackgroundWatchPolicy>) {
+        *self.watch_policy.lock() = Some(policy);
+    }
+
+    /// 订阅后台任务状态变更序号（调用方应先 subscribe 再查状态，防止竞态漏唤醒）。
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.signal.subscribe()
+    }
+
+    /// 主动唤醒信号接收端（例如当前回合刚收尾时重检队列）。
+    pub fn notify_signal(&self) {
+        self.signal.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    fn emit_task_event(&self, task: &BackgroundTask) {
+        let Some(tx) = self.event_tx.lock().clone() else {
+            return;
+        };
+        let auto_wake = task.notify_on_finish
+            && self
+                .watch_policy
+                .lock()
+                .as_ref()
+                .is_some_and(|p| p.auto_wake_on_finish());
+        let elapsed_ms = task
+            .finished_at_ms
+            .unwrap_or_else(now_unix_ms)
+            .saturating_sub(task.started_at_ms);
+        let output_preview = task.result.as_deref().map(output_tail_preview);
+        let ev = Event::new(
+            EVENT_ID_NONE,
+            EventMsg::BackgroundTaskUpdated(BackgroundTaskEvent {
+                task_id: task.id.clone(),
+                kind: task.kind.clone(),
+                command: task.payload.clone(),
+                status: task.status.to_mirror(),
+                exit_code: task.exit_code,
+                elapsed_ms,
+                output_preview,
+                auto_wake,
+            }),
+        );
+        let _ = tx.try_send(ev);
+    }
+
+    /// 注册 pending 任务并绑定每任务取消令牌。
+    pub fn register_with_cancel(
+        &self,
+        id: impl Into<String>,
+        kind: impl Into<String>,
+        payload: impl Into<String>,
+        cancel: CancellationToken,
+    ) {
+        let id = id.into();
+        let task = BackgroundTask {
+            id: id.clone(),
+            kind: kind.into(),
+            payload: payload.into(),
+            status: BackgroundTaskStatus::Pending,
+            result: None,
+            exit_code: None,
+            started_at_ms: now_unix_ms(),
+            finished_at_ms: None,
+            notify_on_finish: true,
+            delivered: false,
+        };
+        self.task_cancels.lock().insert(id, cancel);
+        self.tasks.lock().push(task.clone());
+        self.emit_task_event(&task);
+        self.notify_signal();
+    }
+
+    /// 注册 pending 任务（兼容既有无取消令牌调用方）。
     pub fn register(
         &self,
         id: impl Into<String>,
         kind: impl Into<String>,
         payload: impl Into<String>,
     ) {
-        self.tasks.lock().push(BackgroundTask {
-            id: id.into(),
-            kind: kind.into(),
-            payload: payload.into(),
-            status: BackgroundTaskStatus::Pending,
-            result: None,
-        });
+        self.register_with_cancel(id, kind, payload, CancellationToken::new());
     }
 
-    /// v1.5 R2:标记任务进入运行态。
+    /// 标记任务进入运行态。
     pub fn mark_running(&self, id: &str) -> bool {
-        let mut g = self.tasks.lock();
-        if let Some(t) = g.iter_mut().find(|t| t.id == id) {
-            t.status = BackgroundTaskStatus::Running;
-            return true;
+        let updated = {
+            let mut g = self.tasks.lock();
+            if let Some(t) = g.iter_mut().find(|t| t.id == id) {
+                t.status = BackgroundTaskStatus::Running;
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(task) = updated {
+            self.emit_task_event(&task);
+            self.notify_signal();
+            true
+        } else {
+            false
         }
-        false
     }
 
-    /// v1.5 R2:标记任务失败并写入原因。
+    /// 标记任务失败并记录可选退出码与输出详情。
+    pub fn fail_with_code(
+        &self,
+        id: &str,
+        exit_code: Option<i32>,
+        reason: impl Into<String>,
+    ) -> bool {
+        self.task_cancels.lock().remove(id);
+        let updated = {
+            let mut g = self.tasks.lock();
+            if let Some(t) = g.iter_mut().find(|t| t.id == id) {
+                if t.status == BackgroundTaskStatus::Killed {
+                    return false;
+                }
+                t.status = BackgroundTaskStatus::Failed;
+                t.exit_code = exit_code;
+                t.finished_at_ms = Some(now_unix_ms());
+                t.result = Some(reason.into());
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(task) = updated {
+            self.emit_task_event(&task);
+            self.notify_signal();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 标记任务失败并写入原因（兼容既有签名）。
     pub fn fail(&self, id: &str, reason: impl Into<String>) -> bool {
-        let mut g = self.tasks.lock();
-        if let Some(t) = g.iter_mut().find(|t| t.id == id) {
-            t.status = BackgroundTaskStatus::Failed;
-            t.result = Some(reason.into());
-            return true;
-        }
-        false
+        self.fail_with_code(id, None, reason)
     }
 
-    /// v1.5 R2:全部任务快照(状态查询工具用;不移除任何条目)。
+    /// 全部任务快照(状态查询工具用;不移除任何条目)。
     pub fn snapshot(&self) -> Vec<BackgroundTask> {
         self.tasks.lock().clone()
     }
 
-    /// 标记任务完成并写入结果。
-    pub fn complete(&self, id: &str, result: impl Into<String>) -> bool {
-        let mut g = self.tasks.lock();
-        if let Some(t) = g.iter_mut().find(|t| t.id == id) {
-            t.status = BackgroundTaskStatus::Completed;
-            t.result = Some(result.into());
-            return true;
+    /// 标记任务成功完成并记录可选退出码。
+    pub fn complete_with_code(
+        &self,
+        id: &str,
+        exit_code: Option<i32>,
+        result: impl Into<String>,
+    ) -> bool {
+        self.task_cancels.lock().remove(id);
+        let updated = {
+            let mut g = self.tasks.lock();
+            if let Some(t) = g.iter_mut().find(|t| t.id == id) {
+                if t.status == BackgroundTaskStatus::Killed {
+                    return false;
+                }
+                t.status = BackgroundTaskStatus::Completed;
+                t.exit_code = exit_code.or(Some(0));
+                t.finished_at_ms = Some(now_unix_ms());
+                t.result = Some(result.into());
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(task) = updated {
+            self.emit_task_event(&task);
+            self.notify_signal();
+            true
+        } else {
+            false
         }
-        false
     }
 
-    /// 取出已完成任务并从队列移除(供注入 LLM context)。
-    pub fn drain_completed(&self) -> Vec<BackgroundTask> {
+    /// 标记任务完成并写入结果（兼容既有签名）。
+    pub fn complete(&self, id: &str, result: impl Into<String>) -> bool {
+        self.complete_with_code(id, Some(0), result)
+    }
+
+    /// 主动终止指定后台任务（停止子进程并禁止其后触发自动唤醒）。
+    pub fn kill(&self, id: &str) -> bool {
+        if let Some(tok) = self.task_cancels.lock().remove(id) {
+            tok.cancel();
+        }
+        let updated = {
+            let mut g = self.tasks.lock();
+            if let Some(t) = g.iter_mut().find(|t| t.id == id) {
+                if !t.status.is_terminal() {
+                    t.status = BackgroundTaskStatus::Killed;
+                    t.finished_at_ms = Some(now_unix_ms());
+                    t.notify_on_finish = false;
+                    t.delivered = true;
+                    t.result = Some("[killed] 后台任务已被用户主动停止".into());
+                    Some(t.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(task) = updated {
+            self.emit_task_event(&task);
+            self.notify_signal();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_killed_if_not_terminal(&self, id: &str) {
+        self.task_cancels.lock().remove(id);
+        let updated = {
+            let mut g = self.tasks.lock();
+            g.iter_mut().find(|t| t.id == id).and_then(|t| {
+                if !t.status.is_terminal() {
+                    t.status = BackgroundTaskStatus::Killed;
+                    t.finished_at_ms = Some(now_unix_ms());
+                    t.notify_on_finish = false;
+                    t.delivered = true;
+                    t.result = Some("[killed] 后台任务已终止".into());
+                    Some(t.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(task) = updated {
+            self.emit_task_event(&task);
+            self.notify_signal();
+        }
+    }
+
+    /// 是否存在尚未被 `background_wait` / 回合边界消费且允许唤醒的终态任务。
+    pub fn has_undelivered_finished(&self, include_failed: bool) -> bool {
+        self.tasks.lock().iter().any(|t| {
+            !t.delivered
+                && t.notify_on_finish
+                && (t.status == BackgroundTaskStatus::Completed
+                    || (include_failed && t.status == BackgroundTaskStatus::Failed))
+        })
+    }
+
+    /// 排空已进入终态的任务（仅返回未被 `background_wait` 消费且允许投递的结果，含可选 `Failed`）。
+    pub fn drain_undelivered_finished(&self, include_failed: bool) -> Vec<BackgroundTask> {
         let mut g = self.tasks.lock();
-        let (done, rest): (Vec<_>, Vec<_>) = g
-            .drain(..)
-            .partition(|t| t.status == BackgroundTaskStatus::Completed);
-        *g = rest;
-        done
+        let (finished, active): (Vec<_>, Vec<_>) =
+            g.drain(..).partition(|t| t.status.is_terminal());
+        *g = active;
+        finished
+            .into_iter()
+            .filter(|t| {
+                !t.delivered
+                    && t.notify_on_finish
+                    && (t.status == BackgroundTaskStatus::Completed
+                        || (include_failed && t.status == BackgroundTaskStatus::Failed))
+            })
+            .collect()
+    }
+
+    /// 取出已完成及失败任务并从队列移除（供回合边界注入；修复此前遗漏 `Failed` 任务的缺陷）。
+    pub fn drain_completed(&self) -> Vec<BackgroundTask> {
+        self.drain_undelivered_finished(true)
+    }
+
+    fn collect_snapshot_infos(tasks: &[BackgroundTask]) -> Vec<zhuye_tools::BackgroundTaskInfo> {
+        let now = now_unix_ms();
+        tasks
+            .iter()
+            .map(|t| zhuye_tools::BackgroundTaskInfo {
+                id: t.id.clone(),
+                command: t.payload.clone(),
+                status: t.status.as_str().to_string(),
+                exit_code: t.exit_code,
+                elapsed_ms: t
+                    .finished_at_ms
+                    .unwrap_or(now)
+                    .saturating_sub(t.started_at_ms),
+                result: t.result.clone(),
+            })
+            .collect()
+    }
+
+    fn to_wait_entry(task: &BackgroundTask, now: u64) -> zhuye_tools::BackgroundWaitEntry {
+        zhuye_tools::BackgroundWaitEntry {
+            id: task.id.clone(),
+            command: task.payload.clone(),
+            status: task.status.as_str().to_string(),
+            exit_code: task.exit_code,
+            elapsed_ms: task
+                .finished_at_ms
+                .unwrap_or(now)
+                .saturating_sub(task.started_at_ms),
+            result: task.result.clone(),
+        }
+    }
+
+    fn try_take_wait_matches(
+        &self,
+        task_id: Option<&str>,
+        wait_all: bool,
+    ) -> Option<zhuye_tools::BackgroundWaitReport> {
+        let now = now_unix_ms();
+        let mut g = self.tasks.lock();
+        if let Some(want) = task_id {
+            let Some(pos) = g.iter().position(|t| t.id == want) else {
+                // 未找到目标 id 时直接结束等待，避免阻塞到超时。
+                let still_running = Self::collect_snapshot_infos(&g);
+                return Some(zhuye_tools::BackgroundWaitReport {
+                    timed_out: false,
+                    cancelled: false,
+                    finished: Vec::new(),
+                    still_running,
+                });
+            };
+            if !g[pos].status.is_terminal() {
+                return None;
+            }
+            g[pos].delivered = true;
+            g[pos].notify_on_finish = false;
+            let finished = vec![Self::to_wait_entry(&g[pos], now)];
+            let active: Vec<BackgroundTask> = g
+                .iter()
+                .filter(|t| !t.status.is_terminal())
+                .cloned()
+                .collect();
+            return Some(zhuye_tools::BackgroundWaitReport {
+                timed_out: false,
+                cancelled: false,
+                finished,
+                still_running: Self::collect_snapshot_infos(&active),
+            });
+        }
+
+        let has_active = g.iter().any(|t| !t.status.is_terminal());
+        if wait_all {
+            if has_active {
+                return None;
+            }
+            let mut finished = Vec::new();
+            for task in g.iter_mut() {
+                if task.status.is_terminal() && !task.delivered {
+                    task.delivered = true;
+                    task.notify_on_finish = false;
+                    finished.push(Self::to_wait_entry(task, now));
+                }
+            }
+            if finished.is_empty() {
+                finished = g
+                    .iter()
+                    .filter(|t| t.status.is_terminal())
+                    .map(|t| Self::to_wait_entry(t, now))
+                    .collect();
+            }
+            return Some(zhuye_tools::BackgroundWaitReport {
+                timed_out: false,
+                cancelled: false,
+                finished,
+                still_running: Vec::new(),
+            });
+        }
+
+        // `task_id = None, wait_all = false`：只要存在尚未消费的终态任务立即唤醒，若空队列亦不空等。
+        let mut finished = Vec::new();
+        for task in g.iter_mut() {
+            if task.status.is_terminal() && !task.delivered {
+                task.delivered = true;
+                task.notify_on_finish = false;
+                finished.push(Self::to_wait_entry(task, now));
+            }
+        }
+        if !finished.is_empty() || !has_active {
+            let active: Vec<BackgroundTask> = g
+                .iter()
+                .filter(|t| !t.status.is_terminal())
+                .cloned()
+                .collect();
+            return Some(zhuye_tools::BackgroundWaitReport {
+                timed_out: false,
+                cancelled: false,
+                finished,
+                still_running: Self::collect_snapshot_infos(&active),
+            });
+        }
+        None
+    }
+
+    /// 事件驱动阻塞等待后台任务进入终态（使用 `watch` 信号，无轮询、超时不杀进程）。
+    pub async fn wait_for(
+        &self,
+        task_id: Option<&str>,
+        wait_all: bool,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> zhuye_tools::BackgroundWaitReport {
+        let mut rx = self.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let _ = rx.borrow_and_update();
+            if let Some(report) = self.try_take_wait_matches(task_id, wait_all) {
+                return report;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let active: Vec<BackgroundTask> = self.tasks.lock().iter().filter(|t| !t.status.is_terminal()).cloned().collect();
+                    return zhuye_tools::BackgroundWaitReport {
+                        timed_out: false,
+                        cancelled: true,
+                        finished: Vec::new(),
+                        still_running: Self::collect_snapshot_infos(&active),
+                    };
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let active: Vec<BackgroundTask> = self.tasks.lock().iter().filter(|t| !t.status.is_terminal()).cloned().collect();
+                    return zhuye_tools::BackgroundWaitReport {
+                        timed_out: true,
+                        cancelled: false,
+                        finished: Vec::new(),
+                        still_running: Self::collect_snapshot_infos(&active),
+                    };
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        let active: Vec<BackgroundTask> = self.tasks.lock().iter().filter(|t| !t.status.is_terminal()).cloned().collect();
+                        return zhuye_tools::BackgroundWaitReport {
+                            timed_out: false,
+                            cancelled: false,
+                            finished: Vec::new(),
+                            still_running: Self::collect_snapshot_infos(&active),
+                        };
+                    }
+                }
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -176,12 +646,13 @@ pub fn spawn_command(
         seatbelt_profile,
     } = spec;
     let id = format!("bg-{}", uuid_stub_like());
-    queue.register(id.clone(), "bash", display);
+    let task_cancel = session_cancel.child_token();
+    queue.register_with_cancel(id.clone(), "bash", display, task_cancel.clone());
     let id_for_task = id.clone();
     let q = queue;
     let handle = tokio::spawn(async move {
         let id = id_for_task;
-        if session_cancel.is_cancelled() {
+        if session_cancel.is_cancelled() || task_cancel.is_cancelled() {
             q.fail(&id, "[cancelled] 会话已关闭,后台任务未启动");
             if let Some(p) = seatbelt_profile {
                 let _ = std::fs::remove_file(p);
@@ -261,10 +732,14 @@ pub fn spawn_command(
         };
         tokio::select! {
             biased;
-            _ = session_cancel.cancelled() => {
+            _ = task_cancel.cancelled() => {
                 child.terminate();
                 let _ = child.wait().await;
-                q.fail(&id, "[cancelled] 会话关闭,后台任务被终止");
+                if session_cancel.is_cancelled() {
+                    q.fail_with_code(&id, Some(-1), "[cancelled] 会话关闭,后台任务被终止");
+                } else {
+                    q.mark_killed_if_not_terminal(&id);
+                }
             }
             r = collect => {
                 let (out, err, status) = r;
@@ -282,9 +757,9 @@ pub fn spawn_command(
                 }
                 text.push_str(&format!("\n[exit_code: {exit_code}]"));
                 if exit_code == 0 {
-                    q.complete(&id, text);
+                    q.complete_with_code(&id, Some(exit_code), text);
                 } else {
-                    q.fail(&id, text);
+                    q.fail_with_code(&id, Some(exit_code), text);
                 }
             }
         }
@@ -301,12 +776,12 @@ pub fn spawn_command(
 }
 
 fn uuid_stub_like() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_nanos();
-    format!("{:x}", n)
+    let seq = BG_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{seq}", n)
 }
 
 /// spawn 简易后台任务(stub:tokio sleep + 固定结果)。
@@ -450,20 +925,38 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
     }
 
     fn snapshot(&self) -> Vec<zhuye_tools::BackgroundTaskInfo> {
-        self.queue
-            .snapshot()
-            .into_iter()
-            .map(|t| zhuye_tools::BackgroundTaskInfo {
-                id: t.id,
-                status: match t.status {
-                    BackgroundTaskStatus::Pending => "pending".into(),
-                    BackgroundTaskStatus::Running => "running".into(),
-                    BackgroundTaskStatus::Completed => "completed".into(),
-                    BackgroundTaskStatus::Failed => "failed".into(),
-                },
-                result: t.result,
-            })
-            .collect()
+        let tasks = self.queue.snapshot();
+        BackgroundTaskQueue::collect_snapshot_infos(&tasks)
+    }
+
+    fn wait_background<'a>(
+        &'a self,
+        task_id: Option<&'a str>,
+        wait_all: bool,
+        timeout_ms: u64,
+        cancel: &'a CancellationToken,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<zhuye_tools::BackgroundWaitReport, zhuye_protocol::ToolError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let timeout = Duration::from_millis(timeout_ms.clamp(100, 600_000));
+            Ok(self
+                .queue
+                .wait_for(task_id, wait_all, timeout, cancel)
+                .await)
+        })
+    }
+
+    fn kill_background<'a>(
+        &'a self,
+        task_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, zhuye_protocol::ToolError>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.queue.kill(task_id)) })
     }
 }
 
@@ -801,5 +1294,65 @@ mod spawn_command_tests {
         assert!(result.result.unwrap().contains("cancelled"));
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(!escaped.exists());
+    }
+
+    #[tokio::test]
+    async fn wait_for_receives_failed_and_kill_suppresses_wake() {
+        let queue = Arc::new(BackgroundTaskQueue::new());
+        let cancel = CancellationToken::new();
+
+        // 1. Failed 任务（非零退出码）应当通过 wait_for 与 drain_undelivered_finished 返回，不再丢失。
+        let fail_id = spawn_command(
+            queue.clone(),
+            cancel.clone(),
+            std::env::temp_dir(),
+            BackgroundCommand {
+                display: "exit 7".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), "echo fail-out; exit 7".into()],
+                landlock: false,
+                sandbox: zhuye_sandbox::OsSandbox::passthrough(),
+                seatbelt_profile: None,
+            },
+        );
+        let report = queue
+            .wait_for(Some(&fail_id), false, Duration::from_secs(5), &cancel)
+            .await;
+        assert!(!report.timed_out);
+        assert_eq!(report.finished.len(), 1);
+        assert_eq!(report.finished[0].status, "failed");
+        assert_eq!(report.finished[0].exit_code, Some(7));
+        assert!(
+            !queue.has_undelivered_finished(true),
+            "wait_for 已消费的任务不应二次唤醒"
+        );
+
+        // 2. 单独登记并完成 Failed 任务，验证 drain_undelivered_finished 不遗漏 Failed。
+        queue.register("t-fail", "bash", "cargo build");
+        queue.fail_with_code("t-fail", Some(101), "compile error");
+        assert!(queue.has_undelivered_finished(true));
+        let drained = queue.drain_undelivered_finished(true);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].id, "t-fail");
+
+        // 3. kill 终止长任务后标记为 Killed 且不触发自动唤醒。
+        let slow_id = spawn_command(
+            queue.clone(),
+            cancel.clone(),
+            std::env::temp_dir(),
+            BackgroundCommand {
+                display: "sleep 30".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), "sleep 30".into()],
+                landlock: false,
+                sandbox: zhuye_sandbox::OsSandbox::passthrough(),
+                seatbelt_profile: None,
+            },
+        );
+        assert!(queue.kill(&slow_id));
+        assert!(
+            !queue.has_undelivered_finished(true),
+            "主动终止后不应触发自动唤醒"
+        );
     }
 }

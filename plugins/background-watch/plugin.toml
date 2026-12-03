@@ -1,0 +1,40 @@
+# background-watch 进程内 RuntimePlugin —— 事件驱动后台进程等待与自动唤醒插件。
+#
+# 形态：进程内 RuntimePlugin（对标 model-routing）—— 默认启用，支持运行期热插拔与参数调节：
+# - 启用时：挂载 `background_wait` / `background_kill` 内置工具、仅在 `bash` 启动后台任务时
+#   注入防轮询提示的 `PostToolUse` 钩子，并开启空闲期后台任务结束自动唤醒续跑 LLM。
+# - 关闭（[plugins].disabled_plugins = ["background-watch"] 或在扩展中心关闭）：
+#   工具立即从注册表卸载，零提示开销，不触发任何自动唤醒续跑。
+name = "background-watch"
+version = "0.1.0"
+description = "事件驱动后台进程监听：zero-polling background_wait 等待工具、background_kill 终止工具与空闲期自动唤醒续跑"
+keywords = ["background", "watch", "wait", "process", "runtime-plugin"]
+
+[author]
+name = "ZhuYe"
+
+[user_config.auto_wake_on_finish]
+type = "boolean"
+title = "回合空闲期自动唤醒"
+description = "后台命令在回合结束后结束运行（完成或失败）时，自动注入结果并唤醒模型续跑汇报"
+default = true
+
+[user_config.include_failed]
+type = "boolean"
+title = "包含非零退出码失败通知"
+description = "当后台命令以非 0 退出码结束（如编译报错）时同样投递/唤醒模型处理"
+default = true
+
+[user_config.default_wait_timeout_ms]
+type = "number"
+title = "默认等待超时 (ms)"
+description = "模型调用 background_wait 未显式传入 timeout_ms 时的默认等待上限（毫秒）"
+default = 120000
+min = 1000
+max = 600000
+
+[user_config.kill_tool_enabled]
+type = "boolean"
+title = "启用 background_kill 工具"
+description = "允许模型在需要时主动终止已不再需要的后台进程任务"
+default = true

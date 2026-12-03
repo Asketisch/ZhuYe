@@ -288,3 +288,176 @@ async fn background_bash_full_link() {
         "边界注入应消费已完成任务: {queue_after:?}"
     );
 }
+
+#[tokio::test]
+async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            // turn1: 启动延时后台命令 → 收尾等待自动唤醒
+            tool_call_script(
+                "w1",
+                "bash",
+                serde_json::json!({
+                    "cmd": "sleep 0.15 && echo auto-wake-ok",
+                    "run_in_background": true
+                }),
+            ),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+            // turn2 (自动唤醒): 模型汇报结果
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("已自动收到后台任务结果".into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(BashTool::default()));
+    tools.register_with_source(
+        ToolSource::Runtime,
+        Arc::new(zhuye_tools::builtins::BackgroundStatusTool),
+    );
+    tools.register_with_source(
+        ToolSource::Runtime,
+        Arc::new(zhuye_tools::builtins::BackgroundWaitTool::default()),
+    );
+    let thread = AgentThread::new(
+        AgentConfig::new("scripted/m1", Path::new(".")),
+        registry,
+        tools,
+        None,
+        None,
+    );
+    // 模拟 BackgroundWatchPlugin 启用策略
+    thread.background_watch_policy().apply(true, true, 30_000);
+    let mut sess_rx = thread.subscribe_session();
+
+    let mut h1 = thread
+        .submit(sub("wake-t1", user_input("后台运行并完成后告诉我")))
+        .await;
+    let deadline = Duration::from_secs(10);
+    timeout(deadline, async {
+        while let Some(ev) = h1.next().await {
+            if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn1 completes");
+
+    // 无需手动发送第二条消息：等待会话扇出收到 BackgroundTaskUpdated(Completed) + 自动唤醒回合(bg-wake-*) TurnComplete。
+    let mut saw_bg_completed = false;
+    let mut saw_wake_turn_complete = false;
+    timeout(deadline, async {
+        while let Some(ev) = sess_rx.recv().await {
+            match &ev.msg {
+                EventMsg::BackgroundTaskUpdated(bg)
+                    if matches!(
+                        bg.status,
+                        zhuye_protocol::BackgroundTaskStatusMirror::Completed
+                    ) =>
+                {
+                    saw_bg_completed = true;
+                }
+                EventMsg::TurnComplete(_) if ev.id.starts_with("bg-wake-") => {
+                    saw_wake_turn_complete = true;
+                }
+                _ => {}
+            }
+            if saw_bg_completed && saw_wake_turn_complete {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("自动唤醒应在空闲期触发并结束第 2 轮");
+
+    let reqs = client.requests.lock().unwrap().clone();
+    assert!(
+        reqs.len() >= 3,
+        "应包含自动唤醒的第 2 轮模型请求，实际={}",
+        reqs.len()
+    );
+    let last_user_text = reqs
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            zhuye_llm::ChatMessage::User(u) => Some(
+                u.blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        zhuye_llm::ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(last_user_text.contains("auto-wake-ok"));
+
+    // 人工 Op::KillBackgroundTask 终止任务：发出 Killed 事件且不再触发唤醒。
+    let q = thread.background_tasks();
+    let kill_id = zhuye_core::background_tasks::spawn_command(
+        q.clone(),
+        CancellationToken::new(),
+        std::env::temp_dir(),
+        zhuye_core::background_tasks::BackgroundCommand {
+            display: "sleep 30".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), "sleep 30".into()],
+            landlock: false,
+            sandbox: zhuye_sandbox::OsSandbox::passthrough(),
+            seatbelt_profile: None,
+        },
+    );
+    let _ = thread
+        .submit(sub(
+            "kill-op",
+            Op::KillBackgroundTask {
+                task_id: kill_id.clone(),
+            },
+        ))
+        .await;
+    timeout(Duration::from_secs(5), async {
+        while let Some(ev) = sess_rx.recv().await {
+            if let EventMsg::BackgroundTaskUpdated(bg) = &ev.msg
+                && bg.task_id == kill_id
+                && matches!(
+                    bg.status,
+                    zhuye_protocol::BackgroundTaskStatusMirror::Killed
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("应发出 Killed 状态事件");
+    assert!(!q.has_undelivered_finished(true));
+}

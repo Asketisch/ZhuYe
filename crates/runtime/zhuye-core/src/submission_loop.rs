@@ -29,7 +29,7 @@ use zhuye_tools::{
     complete_ask_user_question,
 };
 
-use crate::background_tasks::BackgroundTaskQueue;
+use crate::background_tasks::{BackgroundTask, BackgroundTaskQueue, BackgroundTaskStatus};
 use crate::config::{AgentConfig, M4Deps};
 use crate::graph::StateGraph;
 use crate::graph::state::AgentState;
@@ -210,6 +210,49 @@ pub struct NodeContext {
     pub cfg: AgentConfig,
 }
 
+fn format_background_task_items(tasks: Vec<BackgroundTask>) -> Vec<UserInputItem> {
+    tasks
+        .into_iter()
+        .filter_map(|task| {
+            let body = task.result?;
+            let status_word = match task.status {
+                BackgroundTaskStatus::Failed => "failed",
+                _ => "completed",
+            };
+            let exit_note = task
+                .exit_code
+                .map_or_default(|code| format!(" exit_code={code}"));
+            Some(UserInputItem::Text {
+                text: format!(
+                    "<system-reminder>[background task {} ({}) {}{}]\ncmd: {}\n{}</system-reminder>",
+                    task.id, task.kind, status_word, exit_note, task.payload, body
+                ),
+            })
+        })
+        .collect()
+}
+
+fn build_background_wake_submission(
+    tasks: Vec<BackgroundTask>,
+    workspace: Option<String>,
+) -> Option<Submission> {
+    let items = format_background_task_items(tasks);
+    if items.is_empty() {
+        return None;
+    }
+    Some(Submission {
+        id: format!("bg-wake-{}", uuid::Uuid::new_v4()),
+        op: zhuye_protocol::Op::UserInput {
+            items,
+            thread_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
+        },
+        trace: None,
+        source_command: Some("__background_task__".to_string()),
+        workspace,
+        client_user_message_id: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn submission_loop(
     mut sub_rx: mpsc::Receiver<Submission>,
@@ -222,6 +265,7 @@ pub async fn submission_loop(
     tools: Arc<ToolRegistry>,
     tools_queue: Arc<ToolExecutionQueue>,
     background_tasks: Arc<BackgroundTaskQueue>,
+    bg_watch_policy: Arc<zhuye_tools::BackgroundWatchPolicy>,
 ) {
     // Hook engine 由 `tools_queue` 持有(M6)。此处不构造它;
     // queue 提供 `register_hook` 供调用方扩展。
@@ -336,6 +380,19 @@ pub async fn submission_loop(
             }
         });
     }
+    // 后台进程实时状态转发：将 Running/Completed/Failed/Killed 事件经会话扇出推送至客户端。
+    {
+        let (bg_ev_tx, mut bg_ev_rx) = mpsc::channel::<Event>(64);
+        background_tasks.set_event_tx(bg_ev_tx);
+        let bg_subs = Arc::clone(&session_subs);
+        let bg_seq = Arc::clone(&session_seq);
+        tokio::spawn(async move {
+            while let Some(ev) = bg_ev_rx.recv().await {
+                fan_out_session(&bg_subs, &bg_seq, &ev);
+            }
+        });
+    }
+    let mut bg_watch_rx = background_tasks.subscribe();
     // v1.x:从首条 Submission(通常是首条 UserInput)携带的 `workspace`
     // 字段捕获。GUI 主动注入当前激活工作区;CLI / 测试场景不指定 →
     // 后续 `cfg.current_workspace()` 作为回退。捕获后保持不变,即使
@@ -359,15 +416,50 @@ pub async fn submission_loop(
             if input_closed && !serial_running {
                 break;
             }
-            tokio::select! {
-                done = serial_done_rx.recv(), if serial_running => {
-                    if done.is_some() { serial_running = false; }
+            if !input_closed
+                && !serial_running
+                && active_turns.lock().is_empty()
+                && bg_watch_policy.auto_wake_on_finish()
+                && background_tasks.has_undelivered_finished(bg_watch_policy.include_failed())
+            {
+                let _ = bg_watch_rx.borrow_and_update();
+                let drained =
+                    background_tasks.drain_undelivered_finished(bg_watch_policy.include_failed());
+                if let Some(wake_sub) =
+                    build_background_wake_submission(drained, session_workspace.clone())
+                {
+                    (wake_sub, None)
+                } else {
                     continue;
                 }
-                sub = sub_rx.recv(), if !input_closed => match sub {
-                    Some(sub) => (sub, None),
-                    None => { input_closed = true; continue; }
-                },
+            } else {
+                tokio::select! {
+                    done = serial_done_rx.recv(), if serial_running => {
+                        if done.is_some() { serial_running = false; }
+                        continue;
+                    }
+                    sub = sub_rx.recv(), if !input_closed => match sub {
+                        Some(sub) => (sub, None),
+                        None => { input_closed = true; continue; }
+                    },
+                    changed = bg_watch_rx.changed(), if !input_closed && !serial_running => {
+                        if changed.is_err()
+                            || !active_turns.lock().is_empty()
+                            || !bg_watch_policy.auto_wake_on_finish()
+                        {
+                            continue;
+                        }
+                        let drained = background_tasks
+                            .drain_undelivered_finished(bg_watch_policy.include_failed());
+                        if let Some(wake_sub) =
+                            build_background_wake_submission(drained, session_workspace.clone())
+                        {
+                            (wake_sub, None)
+                        } else {
+                            continue;
+                        }
+                    }
+                }
             }
         };
         // `AgentThread::submit` 会预注册 per-turn 订阅者;调度器等内部
@@ -452,17 +544,10 @@ pub async fn submission_loop(
                         merged_items.extend(msg.items);
                     }
                 }
-                // P2:注入已完成的后台任务结果(作为 system 风格文本块)。
-                for task in background_tasks.drain_completed() {
-                    if let Some(result) = task.result {
-                        merged_items.push(UserInputItem::Text {
-                            text: format!(
-                                "[background task {} ({}) completed]\n{}",
-                                task.id, task.kind, result
-                            ),
-                        });
-                    }
-                }
+                // P2:注入未投递的已完成/失败后台任务结果(作为 system 风格文本块)。
+                merged_items.extend(format_background_task_items(
+                    background_tasks.drain_undelivered_finished(bg_watch_policy.include_failed()),
+                ));
 
                 if !session_emitted {
                     let mut sc = SessionConfiguredEvent::new(
@@ -625,6 +710,7 @@ pub async fn submission_loop(
                         .map(zhuye_llm::task_budget::TaskBudget::new)
                 });
                 let serial_history_clone = serial_history.clone();
+                let background_tasks_turn = background_tasks.clone();
 
                 // 修复原因/依据(L87):此前 `UserPromptSubmit` 与 rollout replay 在 `submission_loop`
                 // 主循环同步 `.await`,缓慢或阻塞的 user-prompt hook 会卡死整个接收循环,导致
@@ -656,28 +742,30 @@ pub async fn submission_loop(
                             ctx: hook_ctx.clone(),
                         };
                         let decision = tokio::select! {
-                            biased;
-                            _ = turn_cancel_clone.cancelled() => {
-                                hook_engine_turn.rollback_prompt_submit(&hook_ctx);
-                                active_turns_clone.lock().remove(&turn_id);
-                                let reason = if session_cancel_clone.is_cancelled() {
-                                    AbortReason::Shutdown
-                                } else {
-                                    AbortReason::UserInterrupt
-                                };
-                                let _ = turn_tx_clone
-                                    .send(Event::new(
-                                        sub_id_clone.clone(),
-                                        EventMsg::TurnAborted(TurnAbortedEvent { turn_id, reason }),
-                                    ))
-                                    .await;
-                                return;
-                            }
-                            d = hook_engine_turn.dispatch(&prompt_event) => d,
-                        };
+                                biased;
+                                _ = turn_cancel_clone.cancelled() => {
+                                    hook_engine_turn.rollback_prompt_submit(&hook_ctx);
+                                    active_turns_clone.lock().remove(&turn_id);
+                        background_tasks_turn.notify_signal();
+                                    let reason = if session_cancel_clone.is_cancelled() {
+                                        AbortReason::Shutdown
+                                    } else {
+                                        AbortReason::UserInterrupt
+                                    };
+                                    let _ = turn_tx_clone
+                                        .send(Event::new(
+                                            sub_id_clone.clone(),
+                                            EventMsg::TurnAborted(TurnAbortedEvent { turn_id, reason }),
+                                        ))
+                                        .await;
+                                    return;
+                                }
+                                d = hook_engine_turn.dispatch(&prompt_event) => d,
+                            };
                         if turn_cancel_clone.is_cancelled() {
                             hook_engine_turn.rollback_prompt_submit(&hook_ctx);
                             active_turns_clone.lock().remove(&turn_id);
+                            background_tasks_turn.notify_signal();
                             let reason = if session_cancel_clone.is_cancelled() {
                                 AbortReason::Shutdown
                             } else {
@@ -695,6 +783,7 @@ pub async fn submission_loop(
                         if let Some(reason) = resolved.deny_reason {
                             tracing::info!(reason = %reason, "UserPromptSubmit denied; rejecting turn");
                             active_turns_clone.lock().remove(&turn_id);
+                            background_tasks_turn.notify_signal();
                             let _ = turn_tx_clone
                                 .send(Event::new(
                                     sub_id_clone.clone(),
@@ -1309,6 +1398,7 @@ pub async fn submission_loop(
                     // 在飞回合表条目。陈旧条目(极端时序下 Interrupt 先到)
                     // 的 remove 是幂等 no-op。
                     active_turns_clone.lock().remove(&turn_id);
+                    background_tasks_turn.notify_signal();
                     // v1.x:输入守恒 ledger —— turn 终态处置显式落盘(与
                     // turn 的 Message 记录配对;缺失即崩溃窗口,resume 对账
                     // 据此告知,**永不自动重放**)。
@@ -1734,6 +1824,12 @@ pub async fn submission_loop(
                 );
                 let _ = turn_tx.send(ev.clone()).await;
                 fan_out_session(&session_subs, &session_seq, &ev);
+            }
+            zhuye_protocol::Op::KillBackgroundTask { task_id } => {
+                let killed = background_tasks.kill(&task_id);
+                if !killed {
+                    tracing::debug!(%task_id, "kill_background_task: unknown or terminal task");
+                }
             }
             zhuye_protocol::Op::ToolApproval { id, decision }
             | zhuye_protocol::Op::HookApproval { id, decision } => {

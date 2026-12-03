@@ -35,6 +35,7 @@ zhuye plugin enable <清单名>@inline
 | [`verify-hooks/`](verify-hooks/) | `verify-hooks` | verification / test_runner 校验双 hook 的插件启用路径(门控型,默认关,双路径) |
 | [`lsp/`](lsp/) | `lsp` | LSP 集成粗粒度开关与文档(门控型;激活由 `[lsp_servers]` 配置驱动) |
 | [`model-routing/`](model-routing/) | `model-routing` | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 档位映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开**) |
+| [`background-watch/`](background-watch/) | `background-watch` | 后台进程完成事件监听插件:事件驱动 `background_wait` / `background_kill` 工具、防轮询提示钩子与空闲期自动唤醒续跑(**进程内 RuntimePlugin,默认开**) |
 
 ⚠️ **目录名与清单名不必相同**:manifest 的 `name` 必填,并用于构成
 插件 id(`name@marketplace` 的 `<name>` 部分)。以 `plugin-demo` 为例,

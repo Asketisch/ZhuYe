@@ -20,5 +20,6 @@
     "token_usage":{"input_tokens":12,"output_tokens":4,"cached_tokens":0,"cache_write_tokens":0,"total_tokens":16}},
   "error": {"type": "error", "code": "example", "message": "诊断", "details": {"field": "value"}},
   "stream_error": {"type": "stream_error", "code": "RATE_LIMITED", "message": "限流", "retry_in_ms": 100,
-    "provider": "openai", "credential_label": "work", "tried": [{"label": "work", "outcome": "rate_limited"}]}
+    "provider": "openai", "credential_label": "work", "tried": [{"label": "work", "outcome": "rate_limited"}]},
+  "background_task_updated": {"type": "background_task_updated", "task_id": "bg-1", "kind": "bash", "command": "cargo build", "status": "completed", "exit_code": 0, "elapsed_ms": 1200, "output_preview": "Finished", "auto_wake": true}
 }

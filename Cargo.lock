@@ -8664,6 +8664,7 @@ version = "0.1.19"
 dependencies = [
  "libc",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
