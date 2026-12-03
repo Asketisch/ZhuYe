@@ -192,7 +192,34 @@ impl MessageBus {
     /// [`BusError::MailboxClosed`];这两种情况下消息**不会**被 append(避免 transcript
     /// 出现"未投递"的消息)。
     pub async fn route(&self, mut msg: DiscussionMessage) -> Result<(), BusError> {
-        // 1. 分配 id(短锁,await 前已 drop)
+        // 1. 先解析 targets 与对应邮箱 sender,校验所有接收方存在且邮箱未关闭。
+        // 修复原因/依据:原实现一边遍历 targets 一边 try_send,遇到末尾 target UnknownAgent/Closed 时
+        // 前面 target 已收到幽灵消息且 transcript 已污染;先全量校验并收集 sender 再分配 id 与投递。
+        let resolved: Vec<(AgentId, mpsc::Sender<DiscussionMessage>)> = {
+            let mailboxes = self.inner.mailboxes.lock();
+            let targets: Vec<AgentId> = if msg.recipients.is_empty() {
+                mailboxes
+                    .keys()
+                    .filter(|a| **a != msg.from)
+                    .cloned()
+                    .collect()
+            } else {
+                msg.recipients.clone()
+            };
+            let mut out = Vec::with_capacity(targets.len());
+            for target in targets {
+                let mb = mailboxes
+                    .get(&target)
+                    .ok_or_else(|| BusError::UnknownAgent(target.clone()))?;
+                if mb.tx.is_closed() {
+                    return Err(BusError::MailboxClosed { agent: target });
+                }
+                out.push((target, mb.tx.clone()));
+            }
+            out
+        };
+
+        // 2. 所有接收方校验通过后再分配 id(短锁,await 前已 drop)
         let id = {
             let mut next = self.inner.next_id.lock();
             let id = MessageId(next.0);
@@ -201,34 +228,12 @@ impl MessageBus {
         };
         msg.id = id;
 
-        // 2. 解析 targets(锁内 short-lived)
-        let targets: Vec<AgentId> = {
-            let mailboxes = self.inner.mailboxes.lock();
-            if msg.recipients.is_empty() {
-                mailboxes
-                    .keys()
-                    .filter(|a| **a != msg.from)
-                    .cloned()
-                    .collect()
-            } else {
-                msg.recipients.clone()
-            }
-        };
-
         // 3. 逐个投递(await 时不持 mailboxes 锁)。
         // review 修复:此前对 bounded mailbox `send().await` —— mailbox 的
         // 唯一消费者是 `read_messages` 工具,LLM 可以选择不调用;长讨论中
         // 邮箱写满后 `route` 永久挂起,整场讨论死锁且无诊断。现降级为
         // `try_send`:满时丢弃投递但**仍记入 transcript**,并记 warn。
-        for target in &targets {
-            // 拿 sender clone(避免 await 期间持锁)
-            let tx = {
-                let mailboxes = self.inner.mailboxes.lock();
-                let mb = mailboxes
-                    .get(target)
-                    .ok_or_else(|| BusError::UnknownAgent(target.clone()))?;
-                mb.tx.clone()
-            };
+        for (target, tx) in resolved {
             if let Err(e) = tx.try_send(msg.clone()) {
                 match e {
                     mpsc::error::TrySendError::Full(_) => {
@@ -242,9 +247,7 @@ impl MessageBus {
                     }
                     mpsc::error::TrySendError::Closed(_) => {
                         // receiver 已 drop 是结构性错误,保留报错语义。
-                        return Err(BusError::MailboxClosed {
-                            agent: target.clone(),
-                        });
+                        return Err(BusError::MailboxClosed { agent: target });
                     }
                 }
             }
@@ -488,5 +491,62 @@ mod tests {
         // bus1 和 bus2 共享 inner(同一 transcript)
         assert_eq!(bus1.discussion_id(), bus2.discussion_id());
         assert_eq!(bus1.agents(), bus2.agents());
+    }
+
+    #[tokio::test]
+    async fn route_is_atomic_when_later_recipient_is_unknown_or_closed() {
+        let did = DiscussionId::new();
+        let bus = MessageBus::new(did, vec![AgentId("a".into()), AgentId("b".into())], 4);
+        let a_id = AgentId("a".into());
+        let b_id = AgentId("b".into());
+
+        // 1. 第二个接收方不存在:第一个接收方 a 不应收到消息,transcript 保持为空。
+        let err = bus
+            .route(DiscussionMessage {
+                id: MessageId(0),
+                discussion_id: did,
+                from: AgentId("sender".into()),
+                kind: MessageKind::Utterance,
+                content: "atomic check".into(),
+                recipients: vec![a_id.clone(), AgentId("missing".into())],
+                round: 0,
+                token_usage: Default::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BusError::UnknownAgent(_)));
+        assert!(
+            bus.with_mailbox_mut(&a_id, |mb| mb.try_recv().ok())
+                .flatten()
+                .is_none(),
+            "a 不应收到幽灵消息"
+        );
+        assert!(bus.transcript().is_empty(), "失败投递不应污染 transcript");
+
+        // 2. b 关闭收件箱后广播:a 也不应收到幽灵消息。
+        bus.with_mailbox_mut(&b_id, |mb| {
+            drop(mb.rx.take());
+        });
+        let err = bus
+            .route(DiscussionMessage {
+                id: MessageId(0),
+                discussion_id: did,
+                from: AgentId("sender".into()),
+                kind: MessageKind::Utterance,
+                content: "closed check".into(),
+                recipients: vec![a_id.clone(), b_id],
+                round: 0,
+                token_usage: Default::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BusError::MailboxClosed { .. }));
+        assert!(
+            bus.with_mailbox_mut(&a_id, |mb| mb.try_recv().ok())
+                .flatten()
+                .is_none(),
+            "a 不应收到幽灵消息"
+        );
+        assert!(bus.transcript().is_empty(), "失败投递不应污染 transcript");
     }
 }

@@ -209,12 +209,16 @@ impl NodeRunner for TeamNodeRunner {
             "TeamNodeRunner: injected team specs"
         );
 
-        // 2. 渲染 prompt。
+        // 2. 渲染 prompt(合并 pipeline 级 inputs 与节点显式 inputs)。
         let upstream: HashMap<String, serde_json::Value> = ctx.inputs.clone();
-        let prompt = template::render(&self.task_template, &ctx.topic, &self.inputs, &upstream)
+        let mut merged_inputs = ctx.pipeline_inputs.clone();
+        for (k, v) in &self.inputs {
+            merged_inputs.insert(k.clone(), v.clone());
+        }
+        let prompt = template::render(&self.task_template, &ctx.topic, &merged_inputs, &upstream)
             .map_err(|e| {
-                PipelineError::node_msg(self.name.clone(), format!("template render failed: {e}"))
-            })?;
+            PipelineError::node_msg(self.name.clone(), format!("template render failed: {e}"))
+        })?;
 
         // 3. 选 role(优先 subagent_role,否则团队 lead)。
         let role = self

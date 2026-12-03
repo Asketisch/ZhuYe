@@ -825,3 +825,69 @@ async fn file_store_rejects_list_paths_outside_task_root() {
     }
     assert!(!dir.path().join("escaped").exists());
 }
+
+/// 回归测试(L106):完成前置任务 A 后,依赖 A 的下游任务 B 自动从 blocked_by 解除阻塞并可认领。
+#[tokio::test]
+async fn completing_upstream_task_unblocks_and_allows_claiming_downstream() {
+    let m = mgr();
+    let list = ListId::from("dep-unblock");
+    let a = m
+        .create_task(
+            &list,
+            "A".into(),
+            "".into(),
+            None,
+            None,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let b = m
+        .create_task(
+            &list,
+            "B".into(),
+            "".into(),
+            None,
+            None,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    m.update_task(
+        &list,
+        b.id,
+        TaskPatch {
+            add_blocked_by: Some(vec![a.id]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // 只能先认领 A。
+    let first = m.claim_next_available(&list, "w@1").await.unwrap().unwrap();
+    assert_eq!(first.id, a.id);
+    // 在 A 未完成前 B 不可认领。
+    assert!(
+        m.claim_next_available(&list, "w@2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 完成 A 后 B 必须解除 blocked_by 并可被认领。
+    m.update_task(
+        &list,
+        a.id,
+        TaskPatch {
+            status: Some(TaskStatus::Completed),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let b_after = m.get_task(&list, b.id, false).await.unwrap();
+    assert!(b_after.blocked_by.is_empty(), "blocked_by 应被清空");
+    let second = m.claim_next_available(&list, "w@2").await.unwrap().unwrap();
+    assert_eq!(second.id, b.id);
+}

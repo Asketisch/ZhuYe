@@ -110,6 +110,9 @@ pub struct GoalState {
     pub turn_count: u32,
     /// 连续 blocked 计数(3-strike 规则)。
     pub consecutive_blocked_turns: u32,
+    /// 最近一次触发 Blocked 的原因(同原因连续出现才累加 3-strike)。
+    #[serde(default)]
+    pub last_blocker_reason: Option<String>,
     pub started_at: DateTime<Utc>,
     /// 每轮校验历史(供 TUI + telemetry)。
     pub turns: Vec<GoalTurnRecord>,
@@ -129,6 +132,7 @@ impl GoalState {
             tokens_used: 0,
             turn_count: 0,
             consecutive_blocked_turns: 0,
+            last_blocker_reason: None,
             started_at: Utc::now(),
             turns: Vec::new(),
         }

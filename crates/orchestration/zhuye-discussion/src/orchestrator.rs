@@ -268,7 +268,8 @@ impl DiscussionOrchestrator {
             self.config.clone(),
             self.bus.clone(),
             self.round_counter.clone(),
-        );
+        )
+        .with_cancel(self.cancel.clone());
         // v1.4 C3:裁判模式 —— config.judge 且工厂在位时,构造 LLM 裁判
         // 闭包(spawn 独立 judge 子代理,禁用工具,max_turns=1)挂到
         // runtime。工厂缺席时 warn 并回退自报共识。
@@ -769,5 +770,40 @@ mod tests {
         // mk_orchestrator 默认 event_sink: None
         let r = orch.run_noop(|_| {}).await;
         assert!(r.is_ok(), "event_sink=None should not panic, got {r:?}");
+    }
+
+    /// 回归(L112):Orchestrator::cancel 在讨论已进入 prompt_for 后仍可打断执行。
+    #[tokio::test]
+    async fn orchestrator_cancel_aborts_running_turn() {
+        let bus = MessageBus::new(DiscussionId::new(), vec![AgentId("a".into())], 8);
+        let cfg = DiscussionConfig {
+            max_rounds: 3,
+            mode: DiscussionMode::Sequential,
+            participants: vec![AgentId("a".into())],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let orch = DiscussionOrchestrator::new(cfg, bus, None, cancel.clone(), None).unwrap();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            c2.cancel();
+        });
+        let res = orch
+            .run(
+                |_a, _r, _s| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Ok(())
+                },
+                |_| {},
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(OrchestratorError::Runtime(RuntimeError::Cancelled))
+            ),
+            "got={res:?}"
+        );
     }
 }

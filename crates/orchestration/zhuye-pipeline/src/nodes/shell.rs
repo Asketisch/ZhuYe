@@ -104,9 +104,9 @@ impl NodeRunner for ShellNodeRunner {
     }
 
     async fn run(&self, ctx: &NodeContext) -> Result<NodeOutcome, PipelineError> {
-        // 1. 渲染命令模板。
+        // 1. 渲染命令模板(支持流水线 `--input key=value` 与上游 outputs)。
         let upstream: HashMap<String, serde_json::Value> = ctx.inputs.clone();
-        let command = template::render(&self.command, &ctx.topic, &HashMap::new(), &upstream)
+        let command = template::render(&self.command, &ctx.topic, &ctx.pipeline_inputs, &upstream)
             .map_err(|e| {
                 PipelineError::node_msg(self.name.clone(), format!("template render failed: {e}"))
             })?;
@@ -176,6 +176,7 @@ mod tests {
         NodeContext {
             name: "test".into(),
             inputs: HashMap::new(),
+            pipeline_inputs: HashMap::new(),
             cancel: CancellationToken::new(),
             factory: Arc::new(SubAgentFactory::new(
                 zhuye_protocol::ThreadId::new(),
@@ -291,5 +292,25 @@ mod tests {
         };
         let r2 = ShellNodeRunner::from_params("n", &minimal).unwrap();
         assert_eq!(r2.timeout, Duration::from_secs(120));
+    }
+
+    /// 顶层 inputs 注入:{{input.env}} 应优先从 pipeline_inputs 渲染。
+    #[tokio::test]
+    async fn shell_runner_renders_pipeline_inputs() {
+        let r = ShellNodeRunner::new("envcheck", "echo env={{input.env}}");
+        let mut ctx = node_ctx();
+        ctx.pipeline_inputs.insert("env".into(), "staging".into());
+        let out = r.run(&ctx).await.unwrap();
+        if assert_untrusted_rejected_on_windows(&out) {
+            return;
+        }
+        assert!(
+            out.outputs["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("env=staging"),
+            "stdout={:?}",
+            out.outputs["stdout"]
+        );
     }
 }

@@ -200,22 +200,24 @@ impl RunJournal {
 
     /// 已开始但未完成/未失败的步骤(崩溃窗口)。
     pub fn in_flight_steps(&self) -> Vec<&str> {
-        let mut started = Vec::new();
-        let mut settled = std::collections::HashSet::new();
+        // 修复原因/依据:原实现用全局 settled 集合过滤历史 started,导致失败后重启且未完成第二次执行的同步骤被误判为已结算。
+        // 改为按时间顺序维护活跃集合:StepStarted 入列,StepCompleted/StepFailed 出列。
+        let mut active: Vec<&str> = Vec::new();
         for r in &self.records {
             match r {
-                JournalRecord::StepStarted { step, .. } => started.push(step.as_str()),
+                JournalRecord::StepStarted { step, .. } => {
+                    if !active.contains(&step.as_str()) {
+                        active.push(step.as_str());
+                    }
+                }
                 JournalRecord::StepCompleted { step, .. }
                 | JournalRecord::StepFailed { step, .. } => {
-                    settled.insert(step.as_str());
+                    active.retain(|s| *s != step.as_str());
                 }
                 _ => {}
             }
         }
-        started
-            .into_iter()
-            .filter(|s| !settled.contains(s))
-            .collect()
+        active
     }
 
     /// 挂起中的审批(`ApprovalPending` 无对应 `ApprovalResolved`)。
@@ -563,5 +565,21 @@ mod tests {
         assert!(j.is_empty());
         let plan = j.recovery_plan(&["a".to_string()], &[]);
         assert_eq!(plan.actions["a"], RecoveryAction::Run);
+    }
+
+    #[test]
+    fn failed_then_restarted_non_idempotent_step_stays_uncertain() {
+        let mut j = RunJournal::new();
+        j.append(started("step1", 1));
+        j.append(JournalRecord::StepFailed {
+            step: "step1".into(),
+            at: 2,
+            error: "timeout".into(),
+        });
+        // 重试再次开始并在未结算时崩溃
+        j.append(started("step1", 3));
+        assert_eq!(j.in_flight_steps(), vec!["step1"]);
+        let plan = j.recovery_plan(&["step1".to_string()], &[]);
+        assert_eq!(plan.actions["step1"], RecoveryAction::Uncertain);
     }
 }

@@ -72,6 +72,7 @@ mod tests {
         NodeContext {
             name: "join".into(),
             inputs,
+            pipeline_inputs: HashMap::new(),
             cancel: CancellationToken::new(),
             factory: Arc::new(dummy_factory()),
             manager: Arc::new(TaskManager::new(

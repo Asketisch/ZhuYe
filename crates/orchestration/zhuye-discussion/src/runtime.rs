@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use thiserror::Error;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::message_bus::MessageBus;
@@ -65,6 +66,8 @@ pub struct DiscussionRuntime {
     /// 纯自报共识的历史行为。裁判故障(回调 Err)时回退自报共识检测,
     /// 不中断讨论。
     pub judge: Option<std::sync::Arc<JudgeCallback>>,
+    /// 协作取消令牌(由 orchestrator 或调用方注入,中断阻塞中的 LLM 回合与并发分支)。
+    pub cancel: CancellationToken,
 }
 
 impl std::fmt::Debug for DiscussionRuntime {
@@ -72,6 +75,7 @@ impl std::fmt::Debug for DiscussionRuntime {
         f.debug_struct("DiscussionRuntime")
             .field("config", &self.config)
             .field("has_judge", &self.judge.is_some())
+            .field("is_cancelled", &self.cancel.is_cancelled())
             .finish()
     }
 }
@@ -87,7 +91,14 @@ impl DiscussionRuntime {
             bus,
             round_counter,
             judge: None,
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// 绑定外部取消令牌(链式),用于在 `prompt_for` 或裁判等待期间及时响应取消。
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// v1.4 C3:挂载裁判回调(链式)。`config.judge = true` 时由
@@ -125,6 +136,9 @@ impl DiscussionRuntime {
         let mut finished_by: Option<AgentId> = None;
 
         'outer: while round < self.config.max_rounds {
+            if self.cancel.is_cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
             // v0.2.3 起:把当前轮次写入共享计数器,comm_tools 在 execute
             // 时读取后写入 `DiscussionMessage.round`,保证 transcript 里
             // 消息的 round 字段反映真实轮次(consensus_window > 1 时
@@ -133,17 +147,28 @@ impl DiscussionRuntime {
             info!(round, mode = "sequential", "discussion round start");
             for agent in self.config.participants.clone() {
                 let snapshot = self.collect_snapshot(&agent);
-                prompt_for(agent.clone(), round, snapshot).await?;
+                // 修复原因/依据:原实现只由 orchestrator 入口检查 cancel,进入 prompt_for 后无 select,
+                // 取消令牌无法打断正在执行的 LLM 回合;在此显式 select 取消信号以即时返回 Cancelled。
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                    res = prompt_for(agent.clone(), round, snapshot) => res?,
+                }
                 on_event(OrchestratorEvent::AgentTurn { agent, round });
                 if self.check_finished(&mut finished_by) {
                     debug!("finish signal seen, exiting outer loop");
+                    // 修复原因/依据:break 前本轮已完成/触发结束,round 为 0-based,不递增会导致 finalize
+                    // 执行 saturating_sub(1) 时在第 1+ 轮少算 1 轮(round=1 被截成 final_round=0)。
+                    round += 1;
                     break 'outer;
                 }
             }
-            if self
-                .run_judge_or_self_consensus(round, &mut last_consensus)
-                .await
-            {
+            let consensus = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                ok = self.run_judge_or_self_consensus(round, &mut last_consensus) => ok,
+            };
+            if consensus {
                 return Ok(DiscussionResult::Consensus {
                     final_round: round,
                     summary: last_consensus.clone(),
@@ -179,6 +204,9 @@ impl DiscussionRuntime {
         let mut finished_by: Option<AgentId> = None;
 
         'outer: while round < self.config.max_rounds {
+            if self.cancel.is_cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
             // v0.2.3 起:并发模式下同样在每轮开始前 store 当前轮次。
             self.round_counter.store(round, Ordering::SeqCst);
             info!(round, mode = "concurrent", "discussion round start");
@@ -201,13 +229,26 @@ impl DiscussionRuntime {
                     Ok(())
                 });
             }
-            // 排空本轮事件;若触发 finish 信号则中止剩余任务。
+            // 排空本轮事件;若触发 finish 信号或 cancel 则中止剩余任务。
             let mut saw_finish = false;
-            while let Some(res) = set.join_next().await {
-                res.map_err(|_| RuntimeError::Cancelled)??;
-                if self.check_finished(&mut finished_by) {
-                    saw_finish = true;
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(RuntimeError::Cancelled);
+                    }
+                    next = set.join_next() => {
+                        let Some(res) = next else {
+                            break;
+                        };
+                        res.map_err(|_| RuntimeError::Cancelled)??;
+                        if self.check_finished(&mut finished_by) {
+                            saw_finish = true;
+                            break;
+                        }
+                    }
                 }
             }
             // 把本轮累积的事件排空到 caller 的 on_event(顺序保持 push 顺序)。
@@ -217,12 +258,15 @@ impl DiscussionRuntime {
             if saw_finish {
                 set.abort_all();
                 while set.join_next().await.is_some() {}
+                round += 1;
                 break 'outer;
             }
-            if self
-                .run_judge_or_self_consensus(round, &mut last_consensus)
-                .await
-            {
+            let consensus = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                ok = self.run_judge_or_self_consensus(round, &mut last_consensus) => ok,
+            };
+            if consensus {
                 return Ok(DiscussionResult::Consensus {
                     final_round: round,
                     summary: last_consensus.clone(),
@@ -1064,5 +1108,93 @@ mod tests {
         assert!(v.agreed);
         assert!(JV::parse("no json").is_err());
         assert!(JV::parse(r#"{"summary":"no agreed"}"#).is_err());
+    }
+
+    /// 回归(L113):第 1 轮(0-based round=1)触发 Finish 时 final_round 应为 1 而非 0。
+    #[tokio::test]
+    async fn finish_in_second_round_reports_final_round_1() {
+        for mode in [DiscussionMode::Sequential, DiscussionMode::Concurrent] {
+            let bus = MessageBus::new(
+                DiscussionId::new(),
+                vec![AgentId("a".into()), AgentId("b".into())],
+                16,
+            );
+            let cfg = DiscussionConfig {
+                max_rounds: 5,
+                mode,
+                participants: vec![AgentId("a".into()), AgentId("b".into())],
+                ..Default::default()
+            };
+            let rt = DiscussionRuntime::with_default_round(cfg, bus.clone());
+            let prompt_for = {
+                let bus = bus.clone();
+                move |agent: AgentId, round: u32, _snap: Vec<DiscussionMessage>| {
+                    let bus = bus.clone();
+                    async move {
+                        if round == 1 && agent == AgentId("a".into()) {
+                            bus.route(DiscussionMessage {
+                                id: Default::default(),
+                                discussion_id: bus.discussion_id(),
+                                from: agent,
+                                kind: MessageKind::Finish,
+                                content: "done on round 1".into(),
+                                recipients: vec![],
+                                round,
+                                token_usage: Default::default(),
+                            })
+                            .await
+                            .unwrap();
+                        }
+                        Ok(())
+                    }
+                }
+            };
+            let res = match mode {
+                DiscussionMode::Sequential => rt.run_sequential(prompt_for, |_| {}).await.unwrap(),
+                DiscussionMode::Concurrent => rt.run_concurrent(prompt_for, |_| {}).await.unwrap(),
+            };
+            match res {
+                DiscussionResult::Finished { final_round, .. } => {
+                    assert_eq!(final_round, 1, "mode={mode:?} 应保留第 1 轮 final_round=1");
+                }
+                other => panic!("expected Finished, got {other:?}"),
+            }
+        }
+    }
+
+    /// 回归(L112):取消令牌在阻塞的 prompt_for / 并发 JoinSet 期间应立即中断并返回 Cancelled。
+    #[tokio::test]
+    async fn runtime_cancel_aborts_blocked_turn_promptly() {
+        for mode in [DiscussionMode::Sequential, DiscussionMode::Concurrent] {
+            let bus = MessageBus::new(DiscussionId::new(), vec![AgentId("a".into())], 8);
+            let cfg = DiscussionConfig {
+                max_rounds: 3,
+                mode,
+                participants: vec![AgentId("a".into())],
+                ..Default::default()
+            };
+            let cancel = CancellationToken::new();
+            let rt = DiscussionRuntime::with_default_round(cfg, bus).with_cancel(cancel.clone());
+            let cancel_bg = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                cancel_bg.cancel();
+            });
+            let started = std::time::Instant::now();
+            let prompt_for = |_a: AgentId, _r: u32, _s: Vec<DiscussionMessage>| async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(())
+            };
+            let res = match mode {
+                DiscussionMode::Sequential => rt.run_sequential(prompt_for, |_| {}).await,
+                DiscussionMode::Concurrent => rt.run_concurrent(prompt_for, |_| {}).await,
+            };
+            assert!(matches!(res, Err(RuntimeError::Cancelled)), "got={res:?}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(300),
+                "mode={mode:?} 取消超时 elapsed={:?}",
+                started.elapsed()
+            );
+        }
     }
 }

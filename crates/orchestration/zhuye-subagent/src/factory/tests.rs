@@ -1229,3 +1229,91 @@ async fn 无状态中心时丢弃子代理仍取消其令牌() {
     assert!(cancel.is_cancelled());
     assert_eq!(factory.depth(), 0);
 }
+
+/// 回归测试(L114):coordinator 模式下仍必须遵守 `spec.allowed_tools` 白名单
+/// (空列表 → 0 个工具,如讨论裁判;指定子集 → 仅保留子集并排除 internal tools)。
+#[tokio::test]
+async fn coordinator_mode_still_enforces_spec_allowed_tools() {
+    struct NoopTool(&'static str);
+    #[async_trait::async_trait]
+    impl zhuye_tools::Tool for NoopTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "noop"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _: zhuye_tools::ToolContext,
+            _: serde_json::Value,
+        ) -> Result<zhuye_protocol::ToolOutput, zhuye_protocol::ToolError> {
+            unreachable!()
+        }
+    }
+
+    let parent_tools = Arc::new(ToolRegistry::default());
+    parent_tools.register(Arc::new(NoopTool("Read")));
+    parent_tools.register(Arc::new(NoopTool("sensitive_tool")));
+    parent_tools.register(Arc::new(NoopTool("TeamCreate")));
+
+    let registry = Arc::new(zhuye_llm::ModelRegistry::new());
+    registry.register_pool(
+        "mock",
+        zhuye_llm::CredentialPool {
+            entries: vec![zhuye_llm::PoolEntry {
+                client: Arc::new(zhuye_llm::MockClient::with_script(vec![
+                    zhuye_llm::MockReply::Text { text: "ok".into() },
+                    zhuye_llm::MockReply::Text { text: "ok2".into() },
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let factory = SubAgentFactory::new(
+        ThreadId::new(),
+        "mock/mock-1",
+        registry,
+        None,
+        parent_tools,
+        CancellationToken::new(),
+        None,
+    );
+    factory.set_coordinator_mode(true, Some("stay safe".into()));
+
+    // 空 allowed_tools(例如讨论裁判):即使 coordinator 开启也不能拿到 sensitive_tool。
+    let empty_spec = dummy_spec("judge");
+    let judge_child = factory
+        .spawn(empty_spec, vec![], "裁决".into())
+        .await
+        .unwrap();
+    let judge_id = judge_child.session_id;
+    let _ = judge_child.collect_result().await.unwrap();
+    let judge_tools = {
+        let sessions = factory.sessions.lock();
+        sessions.get(&judge_id).unwrap().tools.list()
+    };
+    assert!(
+        judge_tools.is_empty(),
+        "empty allowed_tools must stay empty in coordinator mode, got {judge_tools:?}"
+    );
+
+    // 显式白名单含 Read 与 TeamCreate:保留 Read,排除 TeamCreate 与未授权 sensitive_tool。
+    let mut worker_spec = dummy_spec("worker");
+    worker_spec.allowed_tools = vec!["Read".into(), "TeamCreate".into()];
+    let worker_child = factory
+        .spawn(worker_spec, vec![], "工作".into())
+        .await
+        .unwrap();
+    let worker_id = worker_child.session_id;
+    let _ = worker_child.collect_result().await.unwrap();
+    let worker_tools = {
+        let sessions = factory.sessions.lock();
+        sessions.get(&worker_id).unwrap().tools.list()
+    };
+    assert_eq!(worker_tools, vec!["Read".to_string()]);
+}

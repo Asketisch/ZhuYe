@@ -115,13 +115,16 @@ impl Tool for WriteNoteTool {
             if let Some(parent) = path_for_op.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path_for_op)?;
-            f.write_all(&bytes)?;
+            // 暂存区文件可被替换为链接，必须固定父目录并拒绝链接后再追加。
+            let parent = path_for_op
+                .parent()
+                .expect("note 路径必有父目录")
+                .canonicalize()?;
+            let safe_path = parent.join(path_for_op.file_name().expect("note 路径必有文件名"));
+            let mut pinned = zhuye_tools::sandbox::open_append(&safe_path)?;
+            pinned.file.write_all(&bytes)?;
             // append 之后追加换行,便于多次写入分隔。
-            f.write_all(b"\n")?;
+            pinned.file.write_all(b"\n")?;
             Ok(())
         })
         .await
@@ -204,6 +207,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_rejects_symlinks_and_hardlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let scratchpad = dir.path().join("scratchpad");
+        std::fs::create_dir(&scratchpad).unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "preserve").unwrap();
+        symlink(&outside, scratchpad.join("symlink.md")).unwrap();
+        std::fs::hard_link(&outside, scratchpad.join("hardlink.md")).unwrap();
+        let tool = WriteNoteTool::new(Arc::new(scratchpad));
+        for name in ["symlink", "hardlink"] {
+            assert!(
+                tool.execute(
+                    ToolContext::default(),
+                    serde_json::json!({"name": name, "body": "change"})
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "preserve");
     }
 
     #[tokio::test]

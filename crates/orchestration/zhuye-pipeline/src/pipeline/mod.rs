@@ -405,6 +405,7 @@ impl Pipeline {
             let node_ctx = NodeContext {
                 name: label.clone(),
                 inputs: inputs_map,
+                pipeline_inputs: ctx_clone.inputs.clone(),
                 cancel: ctx_clone.cancel.clone(),
                 factory: ctx_clone.factory.clone(),
                 manager: ctx_clone.manager.clone(),
@@ -572,7 +573,7 @@ impl Pipeline {
 
             // loop 回退检查:任一 outcome 带 should_loop + loop_to → 回退。
             let mut loop_back_to: Option<String> = None;
-            for (label, outcome_res) in runnables.iter().zip(outcomes.iter()) {
+            for (_label, outcome_res) in runnables.iter().zip(outcomes.iter()) {
                 if let Ok(o) = outcome_res
                     && o.outputs
                         .get("should_loop")
@@ -583,13 +584,6 @@ impl Pipeline {
                     // 取第一个 loop 请求(同层多 loop 罕见,取首个)。
                     if loop_back_to.is_none() {
                         loop_back_to = Some(target.to_string());
-                        // 标记本节点迭代 +1(loop_to 起的节点也 +1)。
-                        iterations
-                            .lock()
-                            .unwrap()
-                            .entry(label.clone())
-                            .and_modify(|i| *i += 1)
-                            .or_insert(2);
                     }
                 }
             }
@@ -605,17 +599,27 @@ impl Pipeline {
                             "loop_to target '{target}' not found in pipeline"
                         ))
                     })?;
-                // 从 target 到当前层之间所有节点的迭代 +1。
+                if target_level > li {
+                    return Err(PipelineError::Config(format!(
+                        "loop_to target '{target}' (layer {target_level}) cannot jump forward past layer {li}"
+                    )));
+                }
+                // 修复原因/依据(L107):此前在上面先给触发循环节点 +1,下面 `target_level..=li`
+                // 又给包含该节点的所有层节点 +1,导致同一节点每次回退 iteration +2,loop_max=3
+                // 实际仅执行 2 次;现统一按唯一节点名只递增 1 次。
+                let mut bumped = std::collections::HashSet::new();
+                let mut it_guard = iterations.lock().unwrap();
                 for lvl in &levels[target_level..=li] {
                     for l in lvl {
-                        iterations
-                            .lock()
-                            .unwrap()
-                            .entry(l.clone())
-                            .and_modify(|i| *i += 1)
-                            .or_insert(2);
+                        if bumped.insert(l.as_str()) {
+                            it_guard
+                                .entry(l.clone())
+                                .and_modify(|i| *i += 1)
+                                .or_insert(2);
+                        }
                     }
                 }
+                drop(it_guard);
                 li = target_level;
                 continue;
             }

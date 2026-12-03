@@ -49,6 +49,9 @@ pub fn extract_result(events: &[Event], extractor: &ResultExtractor) -> Option<S
                     EventMsg::AgentMessageDelta(d) => acc.push_str(&d.delta),
                     // 全量消息是当前助手消息的权威快照,后续阶段仍可能继续。
                     EventMsg::AgentMessage(m) => acc.clone_from(&m.text),
+                    // 修复原因/依据(L105):流中途触发重试撤回已展示内容时会发 AgentMessageReset,
+                    // 此前忽略该事件导致 reset 前的残片文本与重跑结果拼接污染最终答案。
+                    EventMsg::AgentMessageReset(_) => acc.clear(),
                     // 工具调用开启新阶段,后续最终回复不能混入调用前的说明。
                     EventMsg::ToolCallBegin(_) => acc.clear(),
                     _ => {}
@@ -201,6 +204,24 @@ mod tests {
         let events = vec![evt_delta("hel"), evt_text("lo")];
         let got = extract_result(&events, &ResultExtractor::LastAssistantText);
         assert_eq!(got, Some("lo".into()));
+    }
+
+    /// 回归测试(L105):AgentMessageReset 必须清空先前累积的文本碎片。
+    #[test]
+    fn extract_last_assistant_text_ignores_pre_reset_chunks() {
+        let events = vec![
+            evt_delta("错误前缀"),
+            Event::new(
+                "sub",
+                EventMsg::AgentMessageReset(zhuye_protocol::AgentMessageResetEvent {
+                    reason_code: "mid_stream_retry".into(),
+                    retry_in_ms: 0,
+                }),
+            ),
+            evt_delta("最终正确结果"),
+        ];
+        let got = extract_result(&events, &ResultExtractor::LastAssistantText);
+        assert_eq!(got, Some("最终正确结果".into()));
     }
 
     #[test]

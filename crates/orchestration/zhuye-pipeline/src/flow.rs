@@ -322,17 +322,19 @@ fn detect_uncontrolled_cycle(spec: &FlowSpec) -> Result<(), FlowError> {
         .map(|n| n.name.as_str())
         .collect();
 
-    // DFS 三色标记,记录当前路径;发现回边时检查路径上是否有循环体。
+    // DFS 三色标记:只在非 loop 节点诱导子图 G[V \ loop_nodes] 中查环。
+    // 修复原因/依据:原实现命中首个受控环就提前返回且不弹栈/不置灰→黑,会漏检同一连通分量内的后续无控制环(如受控环后的自环或共享节点分叉环);
+    // 跳过 loop_nodes 后等价于检验"是否存在不含任何 loop 节点的有向环",时间复杂度 O(V+E) 且无漏报。
     let mut color: BTreeMap<&str, u8> = BTreeMap::new(); // 0=未访 1=在栈 2=完成
+    let mut stack = Vec::new();
     for node in spec.nodes.iter().map(|n| n.name.as_str()) {
+        if loop_nodes.contains(node) {
+            continue;
+        }
         if color.get(node).copied().unwrap_or(0) == 0
-            && let Some(path) = dfs_cycle(node, &adjacency, &mut color, &mut Vec::new())
+            && let Some(path) = dfs_cycle(node, &adjacency, &loop_nodes, &mut color, &mut stack)
         {
-            // 环 = 回边起点到终点之间的路径。
-            let controlled = path.iter().any(|n| loop_nodes.contains(n.as_str()));
-            if !controlled {
-                return Err(FlowError::UncontrolledCycle(path.join(" → ")));
-            }
+            return Err(FlowError::UncontrolledCycle(path.join(" → ")));
         }
     }
     Ok(())
@@ -341,6 +343,7 @@ fn detect_uncontrolled_cycle(spec: &FlowSpec) -> Result<(), FlowError> {
 fn dfs_cycle<'a>(
     node: &'a str,
     adjacency: &BTreeMap<&'a str, Vec<&'a str>>,
+    loop_nodes: &BTreeSet<&str>,
     color: &mut BTreeMap<&'a str, u8>,
     stack: &mut Vec<&'a str>,
 ) -> Option<Vec<String>> {
@@ -348,9 +351,12 @@ fn dfs_cycle<'a>(
     stack.push(node);
     if let Some(neighbors) = adjacency.get(node) {
         for next in neighbors {
+            if loop_nodes.contains(next) {
+                continue;
+            }
             match color.get(next).copied().unwrap_or(0) {
                 0 => {
-                    if let Some(path) = dfs_cycle(next, adjacency, color, stack) {
+                    if let Some(path) = dfs_cycle(next, adjacency, loop_nodes, color, stack) {
                         return Some(path);
                     }
                 }
@@ -552,5 +558,37 @@ mod tests {
     fn loop_spec_serializes_with_tag() {
         let json = serde_json::to_string(&LoopSpec::Times { count: 3 }).expect("serialize");
         assert!(json.contains("\"kind\":\"times\""), "{json}");
+    }
+
+    #[test]
+    fn controlled_cycle_followed_by_uncontrolled_self_loop_rejected() {
+        let spec = FlowSpec::new()
+            .add_node(FlowNode::new("start", "agent"))
+            .add_node(FlowNode::new("loop", "agent").with_loop(LoopSpec::While { max: 3 }))
+            .add_node(FlowNode::new("bad", "agent"))
+            .add_edge(FlowEdge::new("start", "loop"))
+            .add_edge(FlowEdge::new("loop", "start"))
+            .add_edge(FlowEdge::new("start", "bad"))
+            .add_edge(FlowEdge::new("bad", "bad"));
+        assert!(matches!(
+            spec.validate(),
+            Err(FlowError::UncontrolledCycle(_))
+        ));
+
+        // 共享顶点分叉场景:受控环 start→loop→mid→start 与无控制环 start→detour→mid→start 并存。
+        let shared = FlowSpec::new()
+            .add_node(FlowNode::new("start", "agent"))
+            .add_node(FlowNode::new("loop", "agent").with_loop(LoopSpec::Times { count: 2 }))
+            .add_node(FlowNode::new("mid", "agent"))
+            .add_node(FlowNode::new("detour", "agent"))
+            .add_edge(FlowEdge::new("start", "loop"))
+            .add_edge(FlowEdge::new("loop", "mid"))
+            .add_edge(FlowEdge::new("mid", "start"))
+            .add_edge(FlowEdge::new("start", "detour"))
+            .add_edge(FlowEdge::new("detour", "mid"));
+        assert!(matches!(
+            shared.validate(),
+            Err(FlowError::UncontrolledCycle(_))
+        ));
     }
 }

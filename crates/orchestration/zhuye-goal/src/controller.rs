@@ -166,16 +166,25 @@ impl GoalController {
                 // LLM 判 met 但命令未通过 → 继续尝试,不重置 blocked 计数。
                 GoalStatus::Active
             }
-        } else if verdict.is_blocked() {
-            state.consecutive_blocked_turns += 1;
+        } else if let GoalVerdict::Blocked { reason } = &verdict {
+            // 修复原因/依据(L109):3-strike 规则约束"相同 blocker 连续 ≥ 3 次才标 Blocked";
+            // 此前仅自增计数器,连续出现 3 个不同阻碍原因也被误判为 Blocked。
+            let norm = reason.trim();
+            if state.last_blocker_reason.as_deref() == Some(norm) {
+                state.consecutive_blocked_turns += 1;
+            } else {
+                state.consecutive_blocked_turns = 1;
+                state.last_blocker_reason = Some(norm.to_string());
+            }
             if state.should_block() {
                 GoalStatus::Blocked
             } else {
                 GoalStatus::Active // 继续尝试(3-strike 未达)
             }
         } else {
-            // unmet → 重置 blocked 计数,继续工作。
+            // unmet → 重置 blocked 计数与上次原因,继续工作。
             state.consecutive_blocked_turns = 0;
+            state.last_blocker_reason = None;
             GoalStatus::Active
         };
 
@@ -321,5 +330,47 @@ mod tests {
         controller.clear();
         assert!(controller.snapshot().is_none());
         assert!(!controller.is_active());
+    }
+
+    /// 回归测试(L109):3 个不同阻碍原因连续出现不应触发 Blocked,只有同一原因连续 3 次才进入 Blocked。
+    #[tokio::test]
+    async fn distinct_blockers_reset_streak_and_only_identical_3x_blocks() {
+        let controller = Arc::new(GoalController::new(
+            "ship",
+            None,
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"blocker-1"}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"blocker-2"}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"blocker-3"}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"blocker-3"}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"blocker-3"}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        ));
+        // 前 3 次原因各不相同 → 每次重置为 1,仍保持 Active。
+        for _ in 0..3 {
+            let outcome = controller.on_turn_end("done", 10).await.unwrap();
+            assert_eq!(outcome.status, GoalStatus::Active);
+            assert_eq!(controller.snapshot().unwrap().consecutive_blocked_turns, 1);
+        }
+        // 第 4 次(同一原因第 2 次)→ 仍 Active,连续计数为 2。
+        let fourth = controller.on_turn_end("done", 10).await.unwrap();
+        assert_eq!(fourth.status, GoalStatus::Active);
+        assert_eq!(controller.snapshot().unwrap().consecutive_blocked_turns, 2);
+        // 第 5 次(同一原因第 3 次)→ 进入 Blocked。
+        let fifth = controller.on_turn_end("done", 10).await.unwrap();
+        assert_eq!(fifth.status, GoalStatus::Blocked);
     }
 }

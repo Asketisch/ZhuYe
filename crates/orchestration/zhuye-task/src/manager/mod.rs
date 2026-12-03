@@ -315,12 +315,39 @@ impl TaskManager {
         self.task_store
             .save_transactional(list, &task, transaction.clone())
             .await?;
+
+        // 修复原因/依据(L106):此前 TaskManager 完成前置任务 A 时仅保存 A 本身并
+        // 触发钩子,从未从下游任务的 `blocked_by` 移除 A,导致下游任务永久不可认领。
+        // 在同一事务锁内扫描同 list 其它任务,原子移除已完成的 `id` 解除阻塞。
+        let mut unblocked_tasks = Vec::new();
+        if let Some((_, TaskStatus::Completed)) = status_change {
+            let all = self.task_store.list(list).await?;
+            let now = SystemTime::now();
+            for mut other in all {
+                if other.id == task.id {
+                    continue;
+                }
+                let before_len = other.blocked_by.len();
+                other.blocked_by.retain(|dep| *dep != task.id);
+                if other.blocked_by.len() != before_len {
+                    other.updated_at = now;
+                    self.task_store
+                        .save_transactional(list, &other, transaction.clone())
+                        .await?;
+                    unblocked_tasks.push(other);
+                }
+            }
+        }
         drop(transaction);
         drop(guard);
 
         // 钩子触发
         if let Some((_, TaskStatus::Completed)) = status_change {
             self.fire_task_completed(&task).await;
+            for unblocked in unblocked_tasks {
+                self.fire_task_updated(&unblocked, &["blocked_by".into()])
+                    .await;
+            }
         } else if !updated_fields.is_empty() {
             self.fire_task_updated(&task, &updated_fields).await;
         }
@@ -363,11 +390,19 @@ impl TaskManager {
         let guard = lock.lock().await;
         let transaction = self.task_store.lock_transaction(list).await?;
 
-        // 在锁内做 find:扫描 list,挑第一个 Pending 且 blocked_by 为空的。
+        // 在锁内做 find:扫描 list,挑第一个 Pending 且不存在未完成前置依赖的任务。
         let tasks = self.task_store.list(list).await?;
-        let candidate = tasks
-            .into_iter()
-            .find(|t| t.status == TaskStatus::Pending && t.blocked_by.is_empty());
+        let completed_or_deleted: std::collections::HashSet<TaskId> = tasks
+            .iter()
+            .filter(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Deleted))
+            .map(|t| t.id)
+            .collect();
+        let candidate = tasks.into_iter().find(|t| {
+            t.status == TaskStatus::Pending
+                && t.blocked_by
+                    .iter()
+                    .all(|dep| completed_or_deleted.contains(dep))
+        });
 
         let mut task = match candidate {
             Some(t) => t,

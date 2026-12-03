@@ -126,6 +126,7 @@ mod tests {
         NodeContext {
             name: "loop".into(),
             inputs,
+            pipeline_inputs: HashMap::new(),
             cancel: CancellationToken::new(),
             factory: Arc::new(dummy_factory()),
             manager: Arc::new(TaskManager::new(

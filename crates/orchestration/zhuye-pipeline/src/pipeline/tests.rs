@@ -643,3 +643,65 @@ fn retry_recovers_after_transient_failures() {
         .expect("node report");
     assert_eq!(node2.status, "failed");
 }
+
+/// 回归(L107):loop_max=3 时应执行完整 3 轮而非因双递增提前终止。
+#[test]
+fn loop_max_3_executes_all_three_rounds() {
+    use crate::nodes::loop_control::{LoopControlRunner, LoopParams};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct CountFailWork {
+        calls: Arc<AtomicU32>,
+    }
+    #[async_trait::async_trait]
+    impl crate::runner::NodeRunner for CountFailWork {
+        fn name(&self) -> &str {
+            "work"
+        }
+        async fn run(
+            &self,
+            _ctx: &crate::runner::NodeContext,
+        ) -> Result<NodeOutcome, crate::error::PipelineError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(NodeOutcome::success(serde_json::json!({"passed": false})))
+        }
+    }
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut p = Pipeline::empty();
+    p.add_node(
+        "work",
+        Arc::new(CountFailWork {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    p.add_node(
+        "check",
+        Arc::new(LoopControlRunner::new(
+            "check",
+            &LoopParams {
+                loop_to: Some("work".into()),
+                loop_max: 3,
+            },
+            1,
+        )),
+    )
+    .unwrap();
+    p.add_edge("work", "check").unwrap();
+
+    let ctx = crate::pipeline::PipelineContext {
+        topic: "loop".into(),
+        inputs: Default::default(),
+        factory: Arc::new(dummy_factory()),
+        manager: Arc::new(dummy_manager()),
+        cancel: CancellationToken::new(),
+        human_gate: None,
+    };
+    let report = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(p.run(ctx))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "loop_max=3 应跑满 3 轮");
+    assert_eq!(report.status, "failed");
+}

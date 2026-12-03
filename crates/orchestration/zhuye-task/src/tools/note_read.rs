@@ -17,6 +17,8 @@ use tracing::warn;
 use zhuye_protocol::{PermissionMode, ToolOutput};
 use zhuye_tools::{Tool, ToolContext, ToolError};
 
+use crate::coordinator::validate_note_name;
+
 /// `ReadNotes` 工具:list 模式下每条 note 摘要最大字符数。
 const SUMMARY_CHARS: usize = 200;
 
@@ -82,35 +84,35 @@ impl Tool for ReadNotesTool {
     }
 
     async fn execute(&self, _ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
-        let name_filter = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let name_filter = match args.get("name") {
+            Some(value) => {
+                let name = value.as_str().ok_or_else(|| ToolError::InvalidArgs {
+                    message: "name must be a string".into(),
+                })?;
+                // schema 不能代替运行时校验：宿主和模型可直接传入参数。
+                validate_note_name(name).map_err(|message| ToolError::InvalidArgs { message })?;
+                Some(name.to_string())
+            }
+            None => None,
+        };
 
         // 全在 spawn_blocking 里做 fs 操作,避免阻塞 tokio runtime。
         let root = self.scratchpad_root.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<ReadOutcome, std::io::Error> {
-            let root = root.as_path();
-            if !root.exists() {
-                return Ok(ReadOutcome::NotFound {
+            let root = match root.canonicalize() {
+                Ok(root) => root,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ReadOutcome::NotFound {
                     reason:
                         "scratchpad directory does not exist (coordinator mode may not be enabled)"
                             .into(),
-                });
-            }
+                }),
+                Err(e) => return Err(e),
+            };
             match name_filter {
                 Some(name) => {
                     let p = root.join(format!("{name}.md"));
-                    match std::fs::read_to_string(&p) {
-                        Ok(mut body) => {
-                            let truncated = body.len() > MAX_FULL_READ_BYTES;
-                            if truncated {
-                                let mut idx = MAX_FULL_READ_BYTES;
-                                while !body.is_char_boundary(idx) && idx > 0 {
-                                    idx -= 1;
-                                }
-                                body.truncate(idx);
-                            }
+                    match read_note(&p) {
+                        Ok((body, truncated)) => {
                             Ok(ReadOutcome::Single {
                                 name,
                                 path: p.display().to_string(),
@@ -128,7 +130,7 @@ impl Tool for ReadNotesTool {
                 }
                 None => {
                     let mut entries: Vec<(String, String, String)> = Vec::new();
-                    for entry in std::fs::read_dir(root)? {
+                    for entry in std::fs::read_dir(&root)? {
                         let entry = entry?;
                         let path = entry.path();
                         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
@@ -138,7 +140,10 @@ impl Tool for ReadNotesTool {
                             continue;
                         }
                         let stem = fname.trim_end_matches(".md").to_string();
-                        let body = std::fs::read_to_string(&path).unwrap_or_default();
+                        // 列表也不能跟随指向暂存区外的符号链接。
+                        let Ok((body, _)) = read_note(&path) else {
+                            continue;
+                        };
                         let summary: String = body.chars().take(SUMMARY_CHARS).collect();
                         entries.push((stem, path.display().to_string(), summary));
                     }
@@ -216,6 +221,32 @@ impl Tool for ReadNotesTool {
     }
 }
 
+fn read_note(path: &std::path::Path) -> std::io::Result<(String, bool)> {
+    use std::io::Read;
+
+    // 固定目录和文件句柄，防止校验与读取之间将文件替换成符号链接。
+    let mut pinned = zhuye_tools::sandbox::open_readonly(path)?;
+    let mut bytes = Vec::new();
+    (&mut pinned.file)
+        .take((MAX_FULL_READ_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > MAX_FULL_READ_BYTES;
+    if truncated {
+        bytes.truncate(MAX_FULL_READ_BYTES);
+    }
+    let body = match String::from_utf8(bytes) {
+        Ok(body) => body,
+        Err(error) if truncated && error.utf8_error().error_len().is_none() => {
+            let end = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(end);
+            String::from_utf8(bytes).expect("截断至已验证的 UTF-8 边界")
+        }
+        Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+    };
+    Ok((body, truncated))
+}
+
 /// `ReadNotes` 内部读结果枚举,避免 spawn_blocking 闭包返回复杂 trait object。
 enum ReadOutcome {
     Single {
@@ -253,6 +284,50 @@ mod tests {
             }
             _ => panic!("expected text block"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_rejects_invalid_names() {
+        let dir = TempDir::new().unwrap();
+        let tool = ReadNotesTool::new(Arc::new(dir.path().to_path_buf()));
+        for name in ["../outside", "/absolute", "bad.name", ""] {
+            let error = tool
+                .execute(ToolContext::default(), serde_json::json!({"name": name}))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArgs { .. }), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_and_list_do_not_follow_note_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("scratchpad");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("outside.md"), "classified-note-value").unwrap();
+        symlink(dir.path().join("outside.md"), root.join("link.md")).unwrap();
+        std::fs::write(root.join("inside.md"), "public").unwrap();
+        let tool = ReadNotesTool::new(Arc::new(root));
+        assert!(
+            tool.execute(ToolContext::default(), serde_json::json!({"name": "link"}))
+                .await
+                .is_err()
+        );
+        let listed = tool
+            .execute(ToolContext::default(), serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed.metadata["count"], 1);
+        assert_eq!(listed.metadata["notes"][0][0], "inside");
+        assert!(
+            !listed
+                .metadata
+                .to_string()
+                .contains("classified-note-value")
+        );
     }
 
     #[tokio::test]

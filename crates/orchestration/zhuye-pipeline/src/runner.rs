@@ -111,6 +111,8 @@ pub struct NodeContext {
     pub name: NodeName,
     /// 上游节点 outputs(label → outputs Value)。
     pub inputs: HashMap<NodeName, Value>,
+    /// 流水线级 CLI/外部 `--input key=value` 映射(`{{input.<key>}}`)。
+    pub pipeline_inputs: HashMap<String, String>,
     /// 整条 pipeline 的取消 token。
     pub cancel: CancellationToken,
     /// 共享 subagent 工厂。`TeamNodeRunner` 通过 `factory.add_spec` +

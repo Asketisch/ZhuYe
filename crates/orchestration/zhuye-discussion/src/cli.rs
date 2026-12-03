@@ -137,19 +137,14 @@ pub async fn run(config_path: &Path, output: Option<&Path>) -> Result<(), CliErr
     );
 
     let result = match try_build_llm_orchestrator(&config, &bus).await {
-        Some((orch, factory, _toolset_usage)) => {
+        Some((orch, factory, toolset_usage)) => {
             tracing::info!(
                 model = %factory.default_model(),
                 participants = config.participants.len(),
                 "discussion: using LLM-backed orchestrator"
             );
-            // v0.2.4:toolset_usage 已经被 try_build_llm_orchestrator 绑进
-            // DiscussionToolSet,这里重建 ctx 时用同一个 map —— llm.rs 的
-            // build_context 校验每个 participant 都覆盖 toolset_usage,漏一个
-            // 就 fail-fast(防 typo)。toolset_usage map 与 comm_tools 共享
-            // 同一组 Arc clone,prompt_for_closure 写回的 token usage 会被
-            // SendMessageTool.execute() 立刻读到。
-            let toolset_usage = build_toolset_usage(&config);
+            // 修复原因/依据:原实现下划线忽略 try_build_llm_orchestrator 返回的 toolset_usage 并重新构造一张空 map,
+            // 导致 SendMessageTool 持有的 Arc<Mutex<Option<TokenUsage>>> 与 prompt_for 写入的实例断开;直接复用同一组 Arc。
             let ctx = build_context(
                 factory,
                 config.topic.clone(),

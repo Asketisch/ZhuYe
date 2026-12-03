@@ -155,10 +155,11 @@ pub struct SubAgentFactory {
     /// 走 `&self`(对齐 `set_default_model` 模式),`Arc<Factory>` clone
     /// 后所有副本都看到同一份 registry。
     subagent_registry: Mutex<Option<Arc<SubagentRegistry>>>,
-    /// v1.1.0 Phase 4:coordinator 模式开关。`true` 时 `spawn` 走
-    /// `build_worker_tool_registry`(从 `parent_tools` 排除 `INTERNAL_WORKER_TOOLS`),
-    /// 替代默认的 `spec.allowed_tools` 过滤。`AtomicBool` 而非 `Mutex<bool>`:
-    /// spawn 热路径只读,reload 偶写,无锁竞争。
+    /// v1.1.0 Phase 4:coordinator 模式开关。`true` 时 `spawn` 在应用
+    /// `spec.allowed_tools` 过滤后的结果基础上再经
+    /// `build_worker_tool_registry` 剔除 `INTERNAL_WORKER_TOOLS`,
+    /// 保证 spec 允许白名单与 coordinator 隔离策略同时生效。
+    /// `AtomicBool` 而非 `Mutex<bool>`:spawn 热路径只读,reload 偶写,无锁竞争。
     coordinator_mode: Arc<AtomicBool>,
     /// v1.1.0 Phase 4:coordinator 模式启用时,spawn 时附加到子 agent
     /// user input 末尾的「Coordinator Principle」reminder 文本。`None`
@@ -416,10 +417,10 @@ impl SubAgentFactory {
     /// 设置 coordinator 模式开关与 footer 文本。仅供
     /// `zhuye-exec::bootstrap_m4` 在 `coord_cfg.enabled` 时调一次。
     ///
-    /// - `enabled = true` → `spawn` 走 `build_worker_tool_registry`,子 agent
-    ///   拿不到 `INTERNAL_WORKER_TOOLS`(`TeamCreate` / `TeamDelete` /
-    ///   `send_message`)。
-    /// - `enabled = false` → 回退原 `spec.allowed_tools` 路径(回归保护)。
+    /// - `enabled = true` → `spawn` 先按 `spec.allowed_tools` 收窄工具集合,再经
+    ///   `build_worker_tool_registry` 剔除 `INTERNAL_WORKER_TOOLS`(`TeamCreate` / `TeamDelete` /
+    ///   `send_message`),确保只读 worker 不会拿到未授权工具或协调者专用工具。
+    /// - `enabled = false` → 只按 `spec.allowed_tools` 过滤。
     /// - `footer = Some(text)` → spawn 时把 `[Coordinator Principle]` 段附加
     ///   到 `combined_user_input` 末尾,提醒 worker 独立综合结果。
     ///
@@ -718,24 +719,14 @@ impl SubAgentFactory {
 
         // 构造仅包含 `allowed_tools` 的过滤后 tool registry。
         //
-        // v1.1.0 Phase 4 改造:coordinator 模式启用时,不走 `spec.allowed_tools`,
-        // 而是走 `zhuye_task::coordinator::build_worker_tool_registry` 从父
-        // registry 排除 `INTERNAL_WORKER_TOOLS`(`TeamCreate` / `TeamDelete` /
-        // `send_message`)。worker 不能自行创建 / 删除团队,
-        // 也不能反向发消息给 coordinator(留 v1.2)。
-        //
-        // 注:`Arc<ToolRegistry>` 共享父级 —— 即便 worker 之后做 reload 触发
-        // 子 registry 重建,父级主 session 的 plugin 加载 / MCP server 启动
-        // 等副作用仍由主 session 持有,worker 只读 filter 视图。
-        // review 修复:role 有专属工具注册表时从它过滤(同名工具多身份),
-        // 否则从共享的 parent_tools 过滤。
+        // 修复原因/依据(L114):此前 `coordinator_mode = true` 时直接无视 `spec.allowed_tools`
+        // 将全部非 internal 工具挂给子代理,导致明确要求无工具的讨论裁判(`allowed_tools: []`)
+        // 在 coordinator 模式下也能看到敏感工具。现先按原有白名单筛选,再在 coordinator
+        // 模式下叠加 `build_worker_tool_registry` 排除 `INTERNAL_WORKER_TOOLS`。
         let role_registry = self.role_tools(&spec.role);
         let tool_source: &ToolRegistry = role_registry.as_deref().unwrap_or(&self.parent_tools);
         let coordinator_mode = self.coordinator_mode.load(Ordering::SeqCst);
-        let child_tools = Arc::new(if coordinator_mode {
-            // coordinator 启用:从父 registry 排除 internal tools。
-            build_worker_tool_registry(tool_source)
-        } else {
+        let filtered = {
             // 修复原因:用 register 复制会抹掉来源标签,使子会话把
             // 外部工具当成内置工具。保留父级已经完成的来源与权限包装。
             let registry = ToolRegistry::default();
@@ -745,6 +736,11 @@ impl SubAgentFactory {
                 }
             }
             registry
+        };
+        let child_tools = Arc::new(if coordinator_mode {
+            build_worker_tool_registry(&filtered)
+        } else {
+            filtered
         });
 
         // 构造子 `AgentConfig` + thread。在 spawn 入口处快照 `default_model` —— reload 写锁不会和这里的读锁竞争(锁粒度 String 几纳秒)。
@@ -1301,6 +1297,12 @@ impl SpawnedChild {
                 match &ev.msg {
                     zhuye_protocol::EventMsg::AgentMessageDelta(d) => {
                         text_buf.push_str(&d.delta);
+                    }
+                    // 修复原因/依据(L105):进度回调转发路径下收到 AgentMessageReset
+                    // 时必须清空未冲刷的 text_buf,并转发 Reset 让父级感知。
+                    zhuye_protocol::EventMsg::AgentMessageReset(_) => {
+                        text_buf.clear();
+                        cb(&ev);
                     }
                     // InteractionResolved 与提问/审批请求配对转发(同步 drain
                     // 路径与上方 async 进度回调同口径):子代理挂起交互了结
