@@ -280,8 +280,8 @@ it('公开类型与 Rust wire 值一致', () => {
   expectTypeOf<PlanApprovalChoice>().toEqualTypeOf<'auto_mode' | 'manual_approve' | 'revise'>();
   expectTypeOf<ReviewDecision>().toEqualTypeOf<'approve' | 'approve_for_session' | { deny: { reason: string } }>();
   expectTypeOf<ToolCallOutputDelta>().toEqualTypeOf<{ type: 'tool_call_output_delta'; call_id: string; delta: string; is_stderr: boolean }>();
-  // v1.10 功能4:思考强度阶梯扩到 max / ultra(变体级 additive,旧值不变)。
-  expectTypeOf<ReasoningEffort>().toEqualTypeOf<'low' | 'medium' | 'high' | 'max' | 'ultra'>();
+  // v1.10+ 思考强度阶梯含 xhigh / max / ultra(变体级 additive,旧值不变)。
+  expectTypeOf<ReasoningEffort>().toEqualTypeOf<'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>();
 });
 
 /**
@@ -735,6 +735,47 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
       ).toBe(true);
     } finally {
       await agent2.close();
+    }
+  }, 20_000);
+
+  it('lineStream 正确拼接跨块切分的多字节 UTF-8 字符不产生乱码', async () => {
+    const { mkdtempSync, writeFileSync, chmodSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'zhuye-utf8-split-'));
+    const bin = join(dir, 'fake-zhuye-utf8');
+    // mock 进程在发送 JSONL 时把 "中文🔥测试" 的多字节 UTF-8 在字节中间强行切两次写出
+    writeFileSync(bin, [
+      '#!/usr/bin/env node',
+      "const readline = require('node:readline');",
+      'process.stdout.write(JSON.stringify({id:"",msg:{type:"session_configured",session_id:"s",model:"mock/m",provider:"mock",approval_policy:"auto",sandbox_policy:"workspace_only"}}) + "\\n");',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  const sub = JSON.parse(line);',
+      '  if (sub.op.type === "shutdown") { process.exit(0); }',
+      '  if (sub.op.type === "user_input") {',
+      '    const payload = Buffer.from(JSON.stringify({id:sub.id,msg:{type:"agent_message_delta",delta:"中文🔥测试"}}) + "\\n", "utf8");',
+      '    const splitA = payload.indexOf(Buffer.from("中文", "utf8")) + 1;',
+      '    const splitB = payload.indexOf(Buffer.from("🔥", "utf8")) + 2;',
+      '    process.stdout.write(payload.subarray(0, splitA));',
+      '    setTimeout(() => {',
+      '      process.stdout.write(payload.subarray(splitA, splitB));',
+      '      setTimeout(() => {',
+      '        process.stdout.write(payload.subarray(splitB));',
+      '        process.stdout.write(JSON.stringify({id:sub.id,msg:{type:"turn_complete",status:"success",usage:{input_tokens:1,output_tokens:1}}}) + "\\n");',
+      '      }, 15);',
+      '    }, 15);',
+      '  }',
+      '});',
+    ].join('\n'));
+    chmodSync(bin, 0o755);
+    const agent3 = await ZhuyeAgent.spawn({ bin });
+    try {
+      const reply = await agent3.prompt('split utf8');
+      expect(reply).toBe('中文🔥测试');
+      expect(reply).not.toContain('\uFFFD');
+    } finally {
+      await agent3.close();
     }
   }, 20_000);
 });

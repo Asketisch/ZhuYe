@@ -5,16 +5,21 @@
 //! const agent = await ZhuyeAgent.spawn();
 //! await agent.registerTool('get_weather', '查询天气', {
 //!   type: 'object', properties: { city: { type: 'string' } }, required: ['city']
-//! }, async ({ city }) => ({ content: [{ type: 'text', text: `晴 26℃` }] }));
+//! }, async ({ city }) => ({
+//!   content: [{ type: 'text', text: `晴 26℃` }],
+//!   is_error: false,
+//!   metadata: {},
+//!   elapsed_ms: 0,
+//! }));
 //! for await (const ev of agent.submit('北京天气如何')) {
 //!   if (ev.msg.type === 'agent_message_delta') process.stdout.write(ev.msg.delta);
 //! }
 //! await agent.close();
 //! ```
-
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 
 import { resolveBundledBinary } from './binary.js';
 import { EventSpool } from './event-spool.js';
@@ -772,7 +777,11 @@ function lineStream(stream: Readable): AsyncIterable<string> {
   // 到 flowing 模式,iter.next() 才有数据。
   stream.resume();
   const iter = stream[Symbol.asyncIterator]();
+  // 修复原因/依据:原实现直接对每个 raw Buffer chunk 调 String(value),多字节 UTF-8 字符
+  // 跨块边界被拆断时会解码成乱码 \uFFFD;使用 StringDecoder('utf8') 有状态拼接跨块字节。
+  const decoder = new StringDecoder('utf8');
   let buffer = '';
+  let ended = false;
   const MAX_LINE = READLINE_LIMIT;
   return {
     [Symbol.asyncIterator](): AsyncIterator<string> {
@@ -791,14 +800,23 @@ function lineStream(stream: Readable): AsyncIterable<string> {
               process.stderr.write(`[zhuye-sdk] line > ${MAX_LINE} bytes, dropping: ${over}\n`);
               continue;
             }
-            const { value, done } = await iter.next();
-            if (done) {
+            if (ended) {
               if (buffer.length === 0) return { value: undefined, done: true };
               const tail = buffer;
               buffer = '';
               return { value: tail, done: false };
             }
-            buffer += String(value);
+            const { value, done } = await iter.next();
+            if (done) {
+              ended = true;
+              buffer += decoder.end();
+              continue;
+            }
+            const decoded =
+              typeof value === 'string'
+                ? value
+                : decoder.write(Buffer.isBuffer(value) ? value : Buffer.from(value));
+            buffer += decoded;
           }
         },
         return: async () => {

@@ -570,16 +570,26 @@ def test_wire_type_annotations() -> None:
         for v in get_args(a)
         if isinstance(v, str)
     }
-    assert effort_vals == {"low", "medium", "high", "max", "ultra"}
+    assert effort_vals == {"low", "medium", "high", "xhigh", "max", "ultra"}
     set_effort_vals = {
         a
         for a in get_args(get_type_hints(protocol.SetEffortOp)["effort"])
         if isinstance(a, str)
     }
-    assert set_effort_vals == {"low", "medium", "high", "max", "ultra"}
+    assert set_effort_vals == {"low", "medium", "high", "xhigh", "max", "ultra"}
     assert set(get_args(get_type_hints(protocol.PlanApprovalOp)["choice"])) == {"auto_mode", "manual_approve", "revise"}
     assert get_type_hints(protocol.TurnAborted)["reason"] == protocol.AbortReason
     assert protocol.ReviewDecisionDeny.__required_keys__ == {"deny"}
+    # L143/L145/L146/L148 协议对齐断言
+    assert protocol.ImageItem.__required_keys__ == {"type", "data", "mime_type"}
+    assert protocol.AskUserInput.__required_keys__ == {"type", "request_id", "prompt"}
+    assert set(get_args(get_type_hints(protocol.AskUserInput)["type"])) == {"ask_user_input"}
+    assert protocol.McpServerFailed.__required_keys__ == {"type", "server", "error", "will_retry"}
+    assert protocol.McpToolInvoked.__required_keys__ == {"type", "server", "tool", "call_id"}
+    assert protocol.LspServerFailed.__required_keys__ == {"type", "server", "error", "will_retry"}
+    assert protocol.ToolOutput.__required_keys__ == {"content", "is_error", "metadata", "elapsed_ms"}
+    assert protocol.ToolOutput.__optional_keys__ == set()
+    assert protocol.QueryGuardStatsOp in get_args(protocol.Op)
 
 
 # ── 修复回归:prompt 去重 / 握手失败定位 / stderr 分发 ───────────────────
@@ -703,3 +713,53 @@ def test_stderr_forward_stream_dispatch_semantics() -> None:
     _os.close(w2)
     t2.join(timeout=5)
     assert any(b"quiet" in c for c in tail2), "静默模式 tail 仍应保留"
+
+
+def test_global_event_queue_clear_closes_file_even_after_eof() -> None:
+    """L150:reader 线程 put(None) 置 _eof=True 后,clear() 仍必须关闭底层临时文件 FD。"""
+    from zhuye.agent import _GlobalEventQueue
+
+    q = _GlobalEventQueue()
+    q.put({"id": "", "msg": {"type": "session_configured"}})
+    q.put(None)
+    assert q._eof is True
+    assert q._file.closed is False
+    q.clear()
+    assert q._file.closed is True
+
+
+def test_prompt_error_cleans_up_sub_listener() -> None:
+    """L149:prompt() 在收到 error 事件抛错后,必须从 _sub_listeners 摘除监听器。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available for mock serve")
+    js = r"""
+console.log(JSON.stringify({
+  id: '',
+  msg: { type: 'session_configured', session_id: 's', model: 'mock/mock-1',
+         provider: 'mock', approval_policy: 'auto', sandbox_policy: 'workspace_only' },
+}));
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let sub;
+  try { sub = JSON.parse(line); } catch { return; }
+  if (sub.op && sub.op.type === 'shutdown') { process.exit(0); }
+  if (sub.op && sub.op.type === 'user_input') {
+    console.log(JSON.stringify({ id: sub.id, msg: { type: 'error', code: 'boom', message: 'fail fast' } }));
+  }
+});
+"""
+    import subprocess
+    proc = subprocess.Popen(
+        [node, "-e", js],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    agent = ZhuyeAgent.from_popen(proc, handshake_timeout_secs=5.0)
+    try:
+        with pytest.raises(RuntimeError, match="fail fast"):
+            agent.prompt("trigger error")
+        with agent._sub_lock:
+            assert agent._sub_listeners == {}, f"监听器未清理: {agent._sub_listeners}"
+    finally:
+        agent.close()

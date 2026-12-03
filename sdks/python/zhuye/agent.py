@@ -12,6 +12,8 @@
         handler=lambda args: ToolOutput(
             content=[ContentBlock(type="text", text=f"{args['city']} 晴")],
             is_error=False,
+            metadata={},
+            elapsed_ms=0,
         ),
     )
     for ev in agent.submit("北京天气如何?"):
@@ -77,11 +79,12 @@ class _GlobalEventQueue:
 
     def clear(self) -> None:
         """关闭临时存储;调用后不再接受新事件。"""
+        # 修复原因/依据:reader 线程在 stdout EOF 时会调 put(None) 把 _eof 设为 True(同时保留文件
+        # 句柄让消费端排空残留事件),原 clear() 在 _eof=True 时提前 return 导致临时文件 FD 泄漏。
         with self._condition:
-            if self._eof:
-                return
             self._eof = True
-            self._file.close()
+            if not self._file.closed:
+                self._file.close()
             self._condition.notify_all()
 
     def put(self, event: Optional[dict[str, Any]]) -> None:
@@ -369,22 +372,28 @@ class ZhuyeAgent:
         协议允许同一轮 delta 与全量混合下发,不去重会产生重复文本
         (当前引擎两种形态互斥,本规则为防御性语义)。
         """
+        # 修复原因/依据:prompt() 在收到 error 事件抛异常或提前退出时,若不主动摘除监听器,
+        # _sub_listeners 会永久泄漏该 submission_id 条目;用 try/finally 确保必然调用 it.close()。
         out: list[str] = []
-        for ev in self.submit(text):
-            msg = ev["msg"]
-            t = msg.get("type")
-            if t == "agent_message_delta":
-                out.append(msg["delta"])
-            elif t == "agent_message":
-                # 全量消息覆盖 delta 缓冲:全量是权威快照。
-                out = [msg["text"]]
-            elif t == "turn_complete":
-                return "".join(out)
-            elif t == "turn_aborted":
-                raise RuntimeError(f"zhuye turn aborted: {msg.get('reason')}")
-            elif t == "error":
-                raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
-        raise RuntimeError("zhuye stream ended before turn_complete")
+        it = self.submit(text)
+        try:
+            for ev in it:
+                msg = ev["msg"]
+                t = msg.get("type")
+                if t == "agent_message_delta":
+                    out.append(msg["delta"])
+                elif t == "agent_message":
+                    # 全量消息覆盖 delta 缓冲:全量是权威快照。
+                    out = [msg["text"]]
+                elif t == "turn_complete":
+                    return "".join(out)
+                elif t == "turn_aborted":
+                    raise RuntimeError(f"zhuye turn aborted: {msg.get('reason')}")
+                elif t == "error":
+                    raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
+            raise RuntimeError("zhuye stream ended before turn_complete")
+        finally:
+            it.close()
 
     def interrupt(self, child_id: Optional[str] = None) -> None:
         self._write_submission(
@@ -675,6 +684,18 @@ class _SubmissionIterator(Iterator[dict[str, Any]]):
 
     def __iter__(self) -> "_SubmissionIterator":
         return self
+
+    def close(self) -> None:
+        """提前结束迭代并从 agent 监听器表中摘除该 submission,防止异常或 early-break 泄漏。"""
+        self._done = True
+        with self._agent._sub_lock:
+            self._agent._sub_listeners.pop(self._sub_id, None)
+
+    def __enter__(self) -> "_SubmissionIterator":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def __next__(self) -> dict[str, Any]:
         if self._done:

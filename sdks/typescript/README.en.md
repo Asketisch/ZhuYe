@@ -357,7 +357,7 @@ Unread global events are stored in a private temporary file and returned in orde
 
 ### Data types (all exported from the package root)
 
-- `ToolOutput`: tool receipt `{content: ContentBlock[], is_error, metadata, elapsed_ms}`.
+- `ToolOutput`: tool receipt `{content: ContentBlock[], is_error, metadata, elapsed_ms}`. Both the type definition and the server require all four fields.
   For a successfully started foreground `bash`, `metadata.network_restriction`
   is `blocked_sockets`, `local_only`, or `unrestricted`; a failed launch does
   not claim installation.

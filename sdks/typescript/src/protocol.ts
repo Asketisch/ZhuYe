@@ -97,8 +97,8 @@ export interface ThreadSettings {
   max_tool_concurrency?: number | null;
 }
 
-// v1.10 功能4:max / ultra 为新增档位(不同模型族上限不同,由引擎按模型钳制)
-export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max' | 'ultra';
+// v1.10+ 思考强度档位:xhigh / max / ultra(不同模型族上限不同,由引擎按模型钳制)
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 
 export type PermissionMode = 'auto' | 'prompt' | 'plan' | 'deny' | 'bubble';
 
@@ -135,12 +135,12 @@ export interface RemoteToolSpec {
   parameters: Record<string, unknown>;
 }
 
-/** v1.3 SDK:远程工具执行结果(回执 wire 格式)。 */
+/** v1.3 SDK:远程工具执行结果(回执 wire 格式;四项全部必填)。 */
 export interface ToolOutput {
   content: ContentBlock[];
   is_error: boolean;
-  metadata?: Record<string, unknown>;
-  elapsed_ms?: number;
+  metadata: Record<string, unknown>;
+  elapsed_ms: number;
 }
 
 export type ContentBlock =
@@ -425,7 +425,7 @@ export interface QuestionOption {
 }
 
 export interface AskUserInput {
-  type: 'ask_user';
+  type: 'ask_user_input';
   request_id: string;
   prompt: string;
   secret?: boolean;
@@ -551,7 +551,7 @@ export interface McpServerStarted {
 export interface McpServerFailed {
   type: 'mcp_server_failed';
   server: string;
-  reason: string;
+  error: string;
   will_retry: boolean;
 }
 
@@ -559,8 +559,7 @@ export interface McpToolInvoked {
   type: 'mcp_tool_invoked';
   server: string;
   tool: string;
-  elapsed_ms: number;
-  is_error: boolean;
+  call_id: string;
 }
 
 export type McpElicitationFieldKind =
@@ -601,7 +600,8 @@ export interface LspServerStarted {
 export interface LspServerFailed {
   type: 'lsp_server_failed';
   server: string;
-  reason: string;
+  error: string;
+  will_retry: boolean;
 }
 
 export interface PlanRequest {

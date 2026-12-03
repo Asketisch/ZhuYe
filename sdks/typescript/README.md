@@ -290,7 +290,7 @@ for await (const e of await agent.submit({
 
 ### 数据类型(均从包根导出)
 
-- `ToolOutput`:工具回执 `{content: ContentBlock[], is_error, metadata, elapsed_ms}`。
+- `ToolOutput`:工具回执 `{content: ContentBlock[], is_error, metadata, elapsed_ms}`。类型与服务端均要求四项全部必填。
 - 前台 `bash` 成功启动后,`metadata.network_restriction` 为 `blocked_sockets`、`local_only` 或 `unrestricted`;启动失败不会声称限制已安装。
 - `ReadMcpResource` 按顺序返回资源正文；二进制资源以含 `uri`、`blob`(base64)及可选 `mimeType` 的 JSON 文本块返回，`metadata.content_descriptors` 描述每项。
 - MCP 连接握手和首次工具列表受 `timeout_ms` 约束；当前启动失败事件的 `will_retry` 为 `false`。

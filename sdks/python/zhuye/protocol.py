@@ -26,14 +26,18 @@ class TextItem(TypedDict):
 
 class ImageItem(TypedDict):
     type: Literal["image"]
+    data: list[int]
+    mime_type: str
 
 
 UserInputItem = Union[TextItem, ImageItem]
 
+ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
+
 
 class ThreadSettings(TypedDict, total=False):
     # 旧字段为兼容保留;服务端不读取,请改用对应的独立 Op。
-    effort: Literal["low", "medium", "high", "max", "ultra"] | None
+    effort: ReasoningEffort | None
     permission_mode: str | None
     model: str | None
     approval_policy: Literal["auto", "prompt", "deny", "auto_approve", "full_access"] | None
@@ -115,8 +119,8 @@ class PlanApprovalOp(TypedDict):
 
 class SetEffortOp(TypedDict):
     type: Literal["set_effort"]
-    # v1.10 功能4:max / ultra 为新增档位(不同模型族上限不同,由引擎按模型钳制)
-    effort: Literal["low", "medium", "high", "max", "ultra"]
+    # v1.10+ 扩展档位:xhigh / max / ultra(不同模型族上限不同,由引擎按模型钳制)
+    effort: ReasoningEffort
 
 
 class Answer(TypedDict, total=False):
@@ -311,6 +315,7 @@ Op = Union[
     ExitGoalModeOp,
     PromptCommandOp,
     RescanExtensionsOp,
+    QueryGuardStatsOp,
     SteerOp,
     QuerySubagentsOp,
     StartSideChannelOp,
@@ -588,7 +593,7 @@ class _AskUserInputOptionalFields(TypedDict, total=False):
 
 
 class AskUserInput(_AskUserInputOptionalFields):
-    type: Literal["ask_user"]
+    type: Literal["ask_user_input"]
     request_id: str
     prompt: str
 
@@ -746,7 +751,7 @@ class McpServerStarted(_McpServerStartedOptionalFields):
 class McpServerFailed(TypedDict):
     type: Literal["mcp_server_failed"]
     server: str
-    reason: str
+    error: str
     will_retry: bool
 
 
@@ -754,8 +759,7 @@ class McpToolInvoked(TypedDict):
     type: Literal["mcp_tool_invoked"]
     server: str
     tool: str
-    elapsed_ms: int
-    is_error: bool
+    call_id: str
 
 
 class McpElicitationFieldKindText(TypedDict):
@@ -829,7 +833,8 @@ class LspServerStarted(TypedDict):
 class LspServerFailed(TypedDict):
     type: Literal["lsp_server_failed"]
     server: str
-    reason: str
+    error: str
+    will_retry: bool
 
 
 class PlanRequest(TypedDict):
@@ -992,8 +997,8 @@ class Event(TypedDict):
     msg: dict[str, Any]
 
 
-class ToolOutput(TypedDict, total=False):
-    """工具回执的 wire 格式(`Op::ToolExecutionResponse.output`)。"""
+class ToolOutput(TypedDict):
+    """工具回执的 wire 格式(`Op::ToolExecutionResponse.output`);四项全部必填。"""
 
     content: list[ContentBlock]
     is_error: bool
