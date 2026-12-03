@@ -21,6 +21,7 @@
 | `build-dmg.sh` / `build-targz.sh` / `build-zip.sh` | 分别打包 macOS DMG / Linux·macOS tar.gz / Windows zip 分发包 |
 
 - `make dist` → `build.sh --dist` → 按平台转调上面三个打包脚本,产物落 `dist/`;`--dist` 强制 release profile(分发要小体积),不带 `--dist` 用 `release-fast` 本地快速迭代。
+- `build-dmg.sh` 对会新生成镜像文件的 `hdiutil create` / `convert` 各带最多 6 次退避重试(3→48s):GitHub 托管 macOS runner 上后台安全扫描会短暂锁住新生成的镜像,报 `Resource busy`(已知偶发,v0.1.19 的 macos-arm64 发版构建曾编译成功后死在这一步)。重试前只卸载**本脚本临时镜像**的残留挂载(按 `hdiutil info` 的 image-path 认,不碰用户自己挂载的同名 DMG)并清掉半成品 —— `convert` 目标已存在会直接报「文件已经存在」;读操作(`verify`)不重试,失败即真问题。
 
 ### 插件打包
 

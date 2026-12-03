@@ -301,6 +301,68 @@ fi
 # ── 2. 创建可读写 DMG ───────────────────────────────────────────────
 mkdir -p "${DIST_DIR}"
 
+# 拆掉由本脚本 RW 镜像挂出来的卷。只按 hdiutil info 的 image-path /
+# image-alias 认本脚本自己的临时镜像,不碰用户自己挂载的同名 DMG。
+# /var 是 /private/var 的软链,hdiutil 回显的可能是解析后的路径,比较前
+# 统一去掉 /private 前缀。
+detach_rw_image() {
+    local dev
+    while read -r dev; do
+        hdiutil detach "${dev}" -force -quiet || true
+    done < <(hdiutil info | awk -v target="${RW_DMG}" '
+        function norm(p) { sub(/^\/private/, "", p); return p }
+        /^=+$/ { by_path = 0; by_alias = 0; next }
+        /^image-path[ \t]+:/ { val = $0; sub(/^[^:]*:[ \t]*/, "", val); by_path = (norm(val) == norm(target)); next }
+        /^image-alias[ \t]+:/ { val = $0; sub(/^[^:]*:[ \t]*/, "", val); by_alias = (norm(val) == norm(target)); next }
+        /^\/dev\// { if (by_path || by_alias) { print $1; by_path = 0; by_alias = 0 } }
+    ')
+}
+
+# 瞬时失败重试壳:retry_transient <标签> <命令...>。修复原因:macOS 后台
+# 服务(XProtect 等)会短暂锁住刚生成的镜像文件,hdiutil 报 "Resource
+# busy";GitHub 托管 macOS runner 上是已知偶发(actions/runner-images#7522)。
+# v0.1.19 的 macos-arm64 发版构建编译成功后即死在这一步,同一脚本的其余
+# 矩阵任务均正常 —— 属瞬时争用而非脚本缺陷,等锁释放后重试即可恢复。
+# 每次重试前拆掉可能残留的挂载,否则镜像仍处于挂载态,重建会继续 busy。
+# 只用于「会新生成镜像文件」的步骤(create / convert);读操作的失败不在
+# 此列,不重试。
+retry_transient() {
+    local label="$1"; shift
+    local attempt wait_s
+    for attempt in 1 2 3 4 5 6; do
+        if "$@"; then
+            [[ "${attempt}" -eq 1 ]] || echo "  (${label}:第 ${attempt} 次尝试成功)"
+            return 0
+        fi
+        [[ "${attempt}" -lt 6 ]] || return 1
+        wait_s=$(( 3 * 2 ** (attempt - 1) ))   # 3 / 6 / 12 / 24 / 48 秒
+        echo "⚠ ${label} 失败(第 ${attempt}/6 次),清理残留挂载后 ${wait_s}s 重试 ..." >&2
+        detach_rw_image
+        sleep "${wait_s}"
+    done
+}
+
+# 两个尝试函数都先删半成品再从头来:convert 的目标已存在会直接报「文件
+# 已经存在」,带着上次的残留重试等于必然失败。
+create_rw_dmg() {
+    rm -f "${RW_DMG}"
+    hdiutil create -srcfolder "${STAGING_DIR}" \
+        -volname "${FINAL_VOL_NAME}" \
+        -fs HFS+ \
+        -format UDRW \
+        -size "${RW_SIZE_MB}M" \
+        -ov \
+        "${RW_DMG}" >/dev/null
+}
+
+convert_rw_dmg() {
+    rm -f "${DMG_PATH}"
+    hdiutil convert "${RW_DMG}" \
+        -format UDZO \
+        -imagekey zlib-level=9 \
+        -o "${DMG_PATH}" >/dev/null
+}
+
 echo "→ Creating read-write DMG ..."
 # UDRW = 读写,后面才能挂载改 .DS_Store;最终再 convert 成 UDZO 压缩格式。
 # -size 必须显式给:srcfolder 装进去后,UDRW 默认大小会等于文件总大小,没余量
@@ -308,13 +370,8 @@ echo "→ Creating read-write DMG ..."
 STAGING_SIZE_KB="$(du -sk "${STAGING_DIR}" | awk '{print $1}')"
 RW_SIZE_MB=$(( (STAGING_SIZE_KB + 20480 + 1023) / 1024 ))
 
-hdiutil create -srcfolder "${STAGING_DIR}" \
-    -volname "${FINAL_VOL_NAME}" \
-    -fs HFS+ \
-    -format UDRW \
-    -size "${RW_SIZE_MB}M" \
-    -ov \
-    "${RW_DMG}" >/dev/null
+retry_transient "创建读写镜像" create_rw_dmg \
+    || { echo "✗ hdiutil create 重试 6 次仍失败" >&2; exit 1; }
 
 # ── 3. 挂载(用 open,通过 Finder/Desktop 协议,绕开 hdiutil attach 在某些
 #       受限环境下的 EPERM)→ AppleScript 设图标布局 → 写入 .DS_Store ──
@@ -385,11 +442,8 @@ done
 
 # ── 4. 转换成只读、UDZO 压缩的最终 DMG(适合分发) ───────────────────
 echo "→ Converting to compressed read-only DMG ..."
-rm -f "${DMG_PATH}"
-hdiutil convert "${RW_DMG}" \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    -o "${DMG_PATH}" >/dev/null
+retry_transient "转换压缩镜像" convert_rw_dmg \
+    || { echo "✗ hdiutil convert 重试 6 次仍失败" >&2; exit 1; }
 
 # ── 5. 校验 ────────────────────────────────────────────────────────
 echo "→ Verifying DMG ..."

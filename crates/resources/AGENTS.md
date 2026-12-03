@@ -52,6 +52,7 @@
 - checkpoint 回退前核对目标树与忽略文件，发现文件或目录冲突时拒绝 reset，避免覆盖快照未保护的数据。
 - CoW 路径判断拒绝父目录段，解析现存祖先和符号链接；根不存在或路径无法解析时拒绝。该快照判断不能代替使用固定句柄安全打开文件；两侧新增同路径也应报告合并冲突。
 - 命令凭据 provider 区分未找到与命令失败，删除链尝试所有来源后报告失败；需要模板的写入预设通过 stdin 传递密钥，不在进程参数中暴露。
+- `zhuye-secrets` 测试模块里凡 spawn 子进程的用例全程持有进程内 `SPAWN_LOCK`(`provider.rs` tests,入口 `spawn_guard()`):Linux 上并发 spawn 会在 clone 瞬间复制 fd 表,「写脚本 → 执行」类用例并行时会偶发 `ETXTBSY`,命令被误判为不可用(v0.1.19 的 Linux CI 曾因此红)。新增 spawn 类用例必须取这把锁,否则与持锁用例之间仍留有竞争窗口。
 - `[provenance].mode` 默认 observe,显式值只接受 off / observe / enforce,会话启动遇到未知值时拒绝加载;`[dynamic_context].enabled` 默认 false,均由会话创建入口读取。
 
 ## 本层通用规则

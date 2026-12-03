@@ -707,6 +707,25 @@ mod tests {
         )
     }
 
+    /// 进程内唯一的「写脚本 → spawn」串行锁。
+    ///
+    /// 修复原因(依据):Linux 上 spawn 在 clone 瞬间复制整个 fd 表,子进程在
+    /// 自己 exec / 退出之前一直持有这份副本。若复制时别的测试线程正好把脚本
+    /// 打开着写(`fs::write`),即使该线程随后已 close,脚本 inode 的写计数也
+    /// 降不到零 —— 它紧接着 exec 自己的脚本会得到 ETXTBSY(`Text file busy`),
+    /// 命令被误判为不可用。2026-12 v0.1.19 的 Linux CI 即因两个「写脚本 →
+    /// 执行」用例并行而偶发失败(macOS 的 posix_spawn 在内核内完成,无此窗口)。
+    /// 本模块所有会 spawn 子进程的测试必须全程持有本锁:写文件期间没有别的
+    /// 线程在 clone,exec 期间也没有仍持有旧副本的子进程,两者不重叠才成立。
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 取 spawn 串行锁;某个用例 panic 后锁被毒化,其余用例照常串行执行。
+    fn spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+        SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn file_provider_roundtrip() {
         let data = Arc::new(Mutex::new(HashMap::new()));
@@ -791,6 +810,7 @@ mod tests {
     #[test]
     fn command_failures_are_not_reported_as_missing_or_deleted() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("command");
         std::fs::write(
@@ -805,24 +825,25 @@ mod tests {
             vec!["{value}".into()],
             vec![],
         );
-        assert!(matches!(
-            provider.get("k"),
-            Err(ProviderError::LookupFailed { .. })
-        ));
-        assert!(matches!(
-            provider.delete("k"),
-            Err(ProviderError::DeleteFailed { .. })
-        ));
-        assert!(matches!(
-            provider.set("k", "synthetic"),
-            Err(ProviderError::StoreFailed { .. })
-        ));
+        // 断言带实际返回值:失败时 CI 日志里能直接看到 provider 给出的变体
+        // (含 OS 错误原文),不必为了看一眼错误再复现。
+        let err = provider.get("k").expect_err("命令失败不得被报告为取到值");
+        assert!(matches!(err, ProviderError::LookupFailed { .. }), "{err:?}");
+        let err = provider
+            .delete("k")
+            .expect_err("命令失败不得被报告为删除成功");
+        assert!(matches!(err, ProviderError::DeleteFailed { .. }), "{err:?}");
+        let err = provider
+            .set("k", "synthetic")
+            .expect_err("命令失败不得被报告为写入成功");
+        assert!(matches!(err, ProviderError::StoreFailed { .. }), "{err:?}");
     }
 
     #[cfg(unix)]
     #[test]
     fn vault_preset_writes_secret_via_stdin_and_updates_existing_item() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("command");
         let data = dir.path();
@@ -907,6 +928,7 @@ mod tests {
 
     #[test]
     fn command_provider_missing_binary_reports_unavailable() {
+        let _guard = spawn_guard();
         let p = CommandProvider::new(
             "definitely-not-installed-xyz",
             vec!["get".into()],
