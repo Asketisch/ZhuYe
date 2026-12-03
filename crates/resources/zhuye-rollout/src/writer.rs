@@ -107,17 +107,36 @@ fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
 }
 
 /// 从已有会话文件按顺序扫描缓存 `SessionMeta` 与最新 `PromptSelectionChanged`。
+///
+/// 修复原因/依据:此前直接对匹配路径调用 `File::open` + `BufReader::lines()`,当路径
+/// 指向 `/dev/full` 或 `/dev/zero` 这类无 EOF / 无换行符的字符设备(如 Linux 下的
+/// `ENOSPC` 故障注入测试)时,`lines()` 会无限读取零字节直至触发 OOM 击杀进程。
+/// 现仅扫描普通文件(`is_file()`)并按当前文件长度设读取上限。
 fn recover_cached_header(
     files: &[PathBuf],
     meta_out: &mut Option<CachedSessionMeta>,
     selection_out: &mut Option<Option<zhuye_protocol::PromptSelection>>,
 ) {
     use std::io::BufRead;
+    let max_scan_bytes = ROTATE_AFTER_BYTES.saturating_mul(2).max(1024 * 1024);
     for path in files {
+        let Ok(path_meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !path_meta.is_file() {
+            continue;
+        }
         let Ok(file) = File::open(path) else {
             continue;
         };
-        let reader = std::io::BufReader::new(file);
+        let Ok(file_meta) = file.metadata() else {
+            continue;
+        };
+        if !file_meta.is_file() {
+            continue;
+        }
+        let cap = file_meta.len().min(max_scan_bytes);
+        let reader = std::io::BufReader::new(file.take(cap));
         for line in reader.lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
@@ -1261,5 +1280,21 @@ mod tests {
             sessions.iter().any(|s| s.session_id == sid),
             "多次轮转后仍应保留 SessionMeta 供索引发现"
         );
+    }
+
+    /// 回归测试:当历史路径指向 `/dev/zero`(与 Linux `/dev/full` 同属无限零字节字符设备)时,
+    /// `recover_cached_header` 必须跳过非普通文件,绝不能无限读取导致 OOM。
+    #[cfg(unix)]
+    #[test]
+    fn recover_cached_header_skips_infinite_device_files() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("infinite.jsonl");
+        std::os::unix::fs::symlink("/dev/zero", &target).unwrap();
+
+        let mut meta = None;
+        let mut selection = None;
+        recover_cached_header(&[target], &mut meta, &mut selection);
+        assert!(meta.is_none());
+        assert!(selection.is_none());
     }
 }
