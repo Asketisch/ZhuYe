@@ -101,6 +101,7 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] ...
 | `rescan_extensions` | `skills: bool`, `commands: bool` | **v1.x 新增(additive)**:运行时重扫扩展目录(skills 按启动目录序替换文件型技能,插件注入与内置包不受影响);不开 turn,应答 `extensions_rescanned` 后 `submission_closed` 收尾。`commands` 位当前恒回 `false`(命令正文实时读盘) |
 | `query_guard_stats` | — | **F01 新增(additive)**:查询 prompt_guard 裁决统计(定义侧拦截/标注 + 输出侧拦截/标注四计数)。不开 turn,应答 `guard_stats` 后 `submission_closed` 收尾;guard 未启用时 `enabled=false` 且计数恒 0 |
 | `mcp_elicitation_response` | `id`, `action`, 可选 `content` | **新增(additive)**:响应 MCP server 发起的用户交互请求(`mcp_elicitation` 事件)。`id` 配对事件的 `request_id`;`action ∈ accept/decline/cancel`;`content` 是表单值对象,键名取事件 `kind.fields[].name`(服务端 schema 属性名,不得改写),`link` 形态可省略。不回执时引擎按 TTL(默认 300s,`ZHUYE_MCP_ELICITATION_TTL_SECS` 可调)以 `cancel` 了结该请求(fail-closed) |
+| `kill_background_task` | `task_id` | **新增(additive)**:主动终止一个正在运行的后台命令/进程任务(如长构建),并禁止该任务终态触发空闲期自动唤醒;未知 task_id 为 noop |
 
 `thread_settings` 支持 `model`、`approval_policy`(`auto` / `prompt` / `deny` / `auto_approve` / `full_access`)、
 `sandbox_policy`(`workspace_only` / `os_sandbox` / `full_access`)和
@@ -151,6 +152,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `tool_call_begin` / `tool_call_end` | `call_id`, `tool_name`, `output`, `is_error` | 内置工具调用 |
 | `tool_execution_uncertain` | `session_id`, `turn_id`, `call_id`, `tool_name` | 恢复时工具执行结果未知,可能已产生副作用,不会自动重试 |
 | `task_budget_snapshot` | `task_id`, `turn_id`, `estimated_tokens`, `actual_tokens`, `reserved_tokens`, `unknown_estimated_tokens`, `unknown_calls`, `estimate_overrun_tokens`, `dispatched_subagents` | 任务树共享预算的时点快照。空闲保温结算后通过全局事件追加原任务和回合的快照。估算含后来取消的预留，同一 `task_id` 的快照不可累加 |
+| `background_task_updated` | `task_id`, `kind`, `command`, `status`, `elapsed_ms`, 可选 `exit_code` / `output_preview` / `auto_wake` | **新增(additive)**:后台进程状态变化(启动 / 完成 / 失败 / 被终止),`status ∈ pending/running/completed/failed/killed`;`exit_code` 在尚未退出或被信号中断时缺席,`output_preview` 是截断的输出尾部摘要,`auto_wake` 表示该终态是否会触发空闲期自动唤醒 LLM 续跑(缺省 false)。老客户端按未知 `type` 忽略即可 |
 | `tool_execution_request` | `call_id`, `tool`, `args` | **远程工具**:请求客户端本地执行(见 §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | 等待 `tool_approval` 回执 |
 | `error` | `code`, `message`, `details?` | 会话级错误。v1.x 新增 code:`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)/ `suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)/ `steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`) |

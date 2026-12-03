@@ -384,16 +384,26 @@ impl BackgroundTaskQueue {
         let mut g = self.tasks.lock();
         let (finished, active): (Vec<_>, Vec<_>) =
             g.drain(..).partition(|t| t.status.is_terminal());
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for task in finished {
+            let deliverable = !task.delivered
+                && task.notify_on_finish
+                && (task.status == BackgroundTaskStatus::Completed
+                    || (include_failed && task.status == BackgroundTaskStatus::Failed));
+            if deliverable {
+                out.push(task);
+            } else if task.status == BackgroundTaskStatus::Failed && !include_failed {
+                // 修复原因:此前无条件 drain 全部终态任务再过滤,include_failed=false
+                // 时 failed 任务被永久丢弃,background_status 查不到原始退出码
+                // (2026-12 v0.1.19 的 T29 回归)。未选中的 failed 任务留在队列,
+                // 与改动前 drain_completed 只取走 Completed 的语义对齐。
+                keep.push(task);
+            }
+        }
         *g = active;
-        finished
-            .into_iter()
-            .filter(|t| {
-                !t.delivered
-                    && t.notify_on_finish
-                    && (t.status == BackgroundTaskStatus::Completed
-                        || (include_failed && t.status == BackgroundTaskStatus::Failed))
-            })
-            .collect()
+        g.extend(keep);
+        out
     }
 
     /// 取出已完成及失败任务并从队列移除（供回合边界注入；修复此前遗漏 `Failed` 任务的缺陷）。
@@ -812,6 +822,31 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].result.as_deref(), Some("hi\n"));
         assert_eq!(q.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_excluded_failed_task_stays_queryable() {
+        let q = Arc::new(BackgroundTaskQueue::new());
+        q.register("ok", "bash", "echo hi");
+        q.complete("ok", "hi\n");
+        q.register("bad", "bash", "exit 1");
+        assert!(q.fail_with_code("bad", Some(1), "boom\n"));
+
+        // include_failed=false:仅成功任务被投递,failed 必须留在队列供 status 查询。
+        let done = q.drain_undelivered_finished(false);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, "ok");
+        assert_eq!(done[0].result.as_deref(), Some("hi\n"));
+        let remaining = q.snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "bad");
+        assert_eq!(remaining[0].status, BackgroundTaskStatus::Failed);
+        assert_eq!(remaining[0].exit_code, Some(1));
+        assert_eq!(remaining[0].result.as_deref(), Some("boom\n"));
+
+        // 同一策略下重复排空不再交付任何任务,failed 仍可查。
+        assert!(q.drain_undelivered_finished(false).is_empty());
+        assert_eq!(q.snapshot().len(), 1);
     }
 
     #[tokio::test]

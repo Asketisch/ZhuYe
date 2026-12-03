@@ -211,7 +211,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 
 `submit(op)` 发任意协议 Op 并返回事件 `AsyncIterable`(非 turn Op 以
 `submission_closed` 收尾;可 `{ submissionId }` 显式指定 id)。Op 全集
-(28 种,与 Rust 协议一一对应,类型见 `zhuye` 包内 `Op`):
+(与 Rust 协议一一对应,类型见 `zhuye` 包内 `Op`):
 
 | 类别 | Op | 关键字段 |
 |---|---|---|
@@ -227,6 +227,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 | 转向 | `steer` | `items`(可选 `priority ∈ 'now'\|'attachment'`,缺省 attachment);回合中途投喂,不打断在飞 turn |
 | 子代理 | `query_subagents` | 可选 `child_id`;应答 `subagent_status` 状态快照 |
 | side-channel | `start_side_channel` / `cancel_side_channel` / `query_side_channels` | 用户驱动的并发 agent:start(`agent`+`prompt`)/ cancel(`id`)/ query(可选 `id`,回 `side_channel_status` 快照) |
+| 后台任务 | `kill_background_task` | **新增(additive)**:`task_id`(如 `bg-...`);主动终止后台命令并禁止后续无意义自动唤醒 |
 | 目标 | `enter_goal_mode` / `exit_goal_mode` | goal + 可选 verify_command / token_budget |
 | 工具 | `register_tools` / `tool_execution_response` | 通常用 `registerTool()` 封装,不必手写 |
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
@@ -317,6 +318,7 @@ for await (const e of await agent.submit({
 | `tool_call_begin` / `tool_call_args_delta` / `tool_call_output_delta` / `tool_call_end` | submission | 内置工具调用四件套;end 带 `is_error` 与最终 output |
 | `tool_execution_uncertain` | submission | 恢复时报告结果未知的工具执行,携带原 session、turn、call 和工具名 |
 | `task_budget_snapshot` | submission 或全局 | 任务树预算时点快照。空闲保温结算后发送全局快照，同一 `task_id` 以最新读数为准 |
+| `background_task_updated` | 全局 | **新增(additive)**:后台进程状态变化(启动 / 完成 / 失败 / 终止)。`task_id` / `kind` / `command` / `status ∈ 'pending'\|'running'\|'completed'\|'failed'\|'killed'` / `elapsed_ms`;可选 `exit_code`、`output_preview`;终态 `auto_wake` 表示是否触发空闲期自动唤醒 LLM 续跑 |
 | `tool_execution_request` | (SDK 内部拦截) | 远程工具请求 → 本地 handler |
 | `approval_request` / `permission_bubble` | 全局 | 需要审批 → `approve()` 回应 |
 | `ask_user_question` / `ask_user_input` | 全局 | 需要用户作答 → `submit()` 回应对应 response Op |
