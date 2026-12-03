@@ -349,7 +349,8 @@ impl EventMsg {
             EventMsg::ApprovalRequest(_) => "approval_request",
             EventMsg::InteractionResolved(_) => "interaction_resolved",
             EventMsg::AskUserQuestion(_) => "ask_user_question",
-            EventMsg::AskUserInput(_) => "ask_user",
+            // 修复原因/依据:serde tag 为 `"ask_user_input"`,保持 discriminant 与 wire 标签一致。
+            EventMsg::AskUserInput(_) => "ask_user_input",
             EventMsg::PermissionBubble(_) => "permission_bubble",
             EventMsg::ContextCompacted(_) => "context_compacted",
             EventMsg::Error(_) => "error",
@@ -1522,5 +1523,13 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ask_user_input_discriminant_matches_wire_tag() {
+        let ev = EventMsg::AskUserInput(AskUserInputEvent::new("r1", "prompt"));
+        assert_eq!(ev.discriminant(), "ask_user_input");
+        let val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(val["type"], ev.discriminant());
     }
 }
