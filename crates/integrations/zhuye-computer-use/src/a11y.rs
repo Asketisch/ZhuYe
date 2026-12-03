@@ -314,33 +314,64 @@ pub fn verify_action(
             }
         }
         VerifyExpectation::ElementDisappears { name } => {
-            let exists = !after.find_by_name(name).is_empty();
-            VerifyResult {
-                passed: !exists,
-                detail: if exists {
-                    format!("元素 {name:?} 仍然存在")
-                } else {
-                    format!("元素 {name:?} 已消失")
+            // 修复原因/依据:原实现只检查 after 缺失而忽略 before,若目标元素动作前本就不存在也会误判通过;
+            // 与 ElementAppears 对称,必须先确认动作前确实存在且动作后已消失。
+            let existed = !before.find_by_name(name).is_empty();
+            let exists_after = !after.find_by_name(name).is_empty();
+            if !existed {
+                VerifyResult {
+                    passed: false,
+                    detail: format!("元素 {name:?} 动作前本就不存在,无法确认已消失"),
+                }
+            } else if exists_after {
+                VerifyResult {
+                    passed: false,
+                    detail: format!("元素 {name:?} 仍然存在"),
+                }
+            } else {
+                VerifyResult {
+                    passed: true,
+                    detail: format!("元素 {name:?} 已消失"),
+                }
+            }
+        }
+        VerifyExpectation::ValueBecomes { reference, value } => {
+            // 修复原因/依据:仅按 ref 在 after 中查找会忽略重拍快照后 ref 重新编号导致的身份漂移;
+            // 需比对 before 与 after 同 ref 元素的 (role, name) 身份一致后再验收 value。
+            let Some(prev) = before.find(reference) else {
+                return VerifyResult {
+                    passed: false,
+                    detail: format!("{reference} 在动作前快照中不存在,无法确认目标身份"),
+                };
+            };
+            match after.find(reference) {
+                Some(el) if el.role != prev.role || el.name != prev.name => VerifyResult {
+                    passed: false,
+                    detail: format!(
+                        "{reference} 身份已从 {}:{} 漂移为 {}:{}",
+                        prev.role.as_str(),
+                        prev.name,
+                        el.role.as_str(),
+                        el.name
+                    ),
+                },
+                Some(el) if el.value.as_deref() == Some(value.as_str()) => VerifyResult {
+                    passed: true,
+                    detail: format!("{reference} 的值已变为 {value:?}"),
+                },
+                Some(el) => VerifyResult {
+                    passed: false,
+                    detail: format!(
+                        "{reference} 的值为 {:?},期望 {value:?}",
+                        el.value.as_deref().unwrap_or("(无)")
+                    ),
+                },
+                None => VerifyResult {
+                    passed: false,
+                    detail: format!("{reference} 不存在于新快照"),
                 },
             }
         }
-        VerifyExpectation::ValueBecomes { reference, value } => match after.find(reference) {
-            Some(el) if el.value.as_deref() == Some(value.as_str()) => VerifyResult {
-                passed: true,
-                detail: format!("{reference} 的值已变为 {value:?}"),
-            },
-            Some(el) => VerifyResult {
-                passed: false,
-                detail: format!(
-                    "{reference} 的值为 {:?},期望 {value:?}",
-                    el.value.as_deref().unwrap_or("(无)")
-                ),
-            },
-            None => VerifyResult {
-                passed: false,
-                detail: format!("{reference} 不存在于新快照"),
-            },
-        },
         VerifyExpectation::TitleContains { text } => {
             let ok = after.title.contains(text.as_str());
             VerifyResult {
@@ -388,28 +419,66 @@ impl SnapshotDiff {
     }
 }
 
-/// 计算两个快照的差异(按名称 + 角色匹配)。
+/// 计算两个快照的差异(按 `role:name` 多重集分组匹配,保留重复元素的增删与值变化)。
 pub fn diff_snapshots(before: &A11ySnapshot, after: &A11ySnapshot) -> SnapshotDiff {
+    // 修复原因/依据:原实现直接 collect 到 BTreeMap<String, &A11yElement>,同 role+name 的多个控件会静默覆盖;
+    // 改为按 key 分组保留序列,先抵消 (role, name, value) 完全一致的实例,再按顺序配对残余值变更/新增/消失。
     let key = |e: &A11yElement| format!("{}:{}", e.role.as_str(), e.name);
-    let before_map: BTreeMap<String, &A11yElement> =
-        before.elements.iter().map(|e| (key(e), e)).collect();
-    let after_map: BTreeMap<String, &A11yElement> =
-        after.elements.iter().map(|e| (key(e), e)).collect();
+    let mut before_groups: BTreeMap<String, Vec<&A11yElement>> = BTreeMap::new();
+    for e in &before.elements {
+        before_groups.entry(key(e)).or_default().push(e);
+    }
+    let mut after_groups: BTreeMap<String, Vec<&A11yElement>> = BTreeMap::new();
+    for e in &after.elements {
+        after_groups.entry(key(e)).or_default().push(e);
+    }
+
+    let all_keys: std::collections::BTreeSet<String> = before_groups
+        .keys()
+        .chain(after_groups.keys())
+        .cloned()
+        .collect();
 
     let mut diff = SnapshotDiff::default();
-    for (k, after_el) in &after_map {
-        match before_map.get(k) {
-            None => diff.appeared.push(k.clone()),
-            Some(before_el) => {
-                if before_el.value != after_el.value {
-                    diff.value_changed
-                        .insert(k.clone(), (before_el.value.clone(), after_el.value.clone()));
-                }
+    for k in all_keys {
+        let b_list = before_groups.get(&k).map_or(&[][..], Vec::as_slice);
+        let a_list = after_groups.get(&k).map_or(&[][..], Vec::as_slice);
+
+        // 先按 value 精确配对抵消未变化的副本,避免增删前排副本时产生误导性的级联 value_changed。
+        let mut a_matched = vec![false; a_list.len()];
+        let mut b_rem: Vec<&A11yElement> = Vec::new();
+        for b_el in b_list {
+            if let Some(pos) = a_list
+                .iter()
+                .enumerate()
+                .position(|(idx, a_el)| !a_matched[idx] && a_el.value == b_el.value)
+            {
+                a_matched[pos] = true;
+            } else {
+                b_rem.push(b_el);
             }
         }
-    }
-    for k in before_map.keys() {
-        if !after_map.contains_key(k) {
+        let a_rem: Vec<&A11yElement> = a_list
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, el)| (!a_matched[idx]).then_some(*el))
+            .collect();
+
+        let single_instance = b_list.len() <= 1 && a_list.len() <= 1;
+        let paired = b_rem.len().min(a_rem.len());
+        for i in 0..paired {
+            let change_key = if single_instance {
+                k.clone()
+            } else {
+                format!("{k}#{i}")
+            };
+            diff.value_changed
+                .insert(change_key, (b_rem[i].value.clone(), a_rem[i].value.clone()));
+        }
+        for _ in paired..a_rem.len() {
+            diff.appeared.push(k.clone());
+        }
+        for _ in paired..b_rem.len() {
             diff.disappeared.push(k.clone());
         }
     }
@@ -747,5 +816,67 @@ mod tests {
         assert!(json.contains("\"kind\":\"click\""), "{json}");
         let back: UiAction = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, a);
+    }
+
+    #[test]
+    fn verify_disappears_rejects_absent_in_before() {
+        let before = snapshot(1, vec![el("@e1", ElementRole::Button, "Other")]);
+        let after = snapshot(2, vec![el("@e1", ElementRole::Button, "Other")]);
+        let res = verify_action(
+            &before,
+            &after,
+            &VerifyExpectation::ElementDisappears {
+                name: "NeverExisted".into(),
+            },
+        );
+        assert!(
+            !res.passed,
+            "动作前本就不存在时不应判为消失: {}",
+            res.detail
+        );
+    }
+
+    #[test]
+    fn verify_value_becomes_rejects_identity_drift() {
+        let mut before_el = el("@e1", ElementRole::TextField, "Email");
+        before_el.value = Some("".into());
+        let mut after_el = el("@e1", ElementRole::TextField, "Search");
+        after_el.value = Some("hello".into());
+        let res = verify_action(
+            &snapshot(1, vec![before_el]),
+            &snapshot(2, vec![after_el]),
+            &VerifyExpectation::ValueBecomes {
+                reference: "@e1".into(),
+                value: "hello".into(),
+            },
+        );
+        assert!(!res.passed, "同 ref 身份漂移时不应误判通过: {}", res.detail);
+    }
+
+    #[test]
+    fn diff_snapshots_preserves_duplicate_role_name_elements() {
+        let before = snapshot(
+            1,
+            vec![
+                el("@e1", ElementRole::Button, "Delete"),
+                el("@e2", ElementRole::Button, "Delete"),
+            ],
+        );
+        let after = snapshot(2, vec![el("@e1", ElementRole::Button, "Delete")]);
+        let diff = diff_snapshots(&before, &after);
+        assert_eq!(diff.disappeared, vec!["button:Delete".to_string()]);
+        assert!(diff.appeared.is_empty());
+
+        // 两个同 role+name 的输入框各自改值时应全部记录
+        let mut b1 = el("@e1", ElementRole::TextField, "");
+        b1.value = Some("a1".into());
+        let mut b2 = el("@e2", ElementRole::TextField, "");
+        b2.value = Some("a2".into());
+        let mut a1 = el("@e1", ElementRole::TextField, "");
+        a1.value = Some("b1".into());
+        let mut a2 = el("@e2", ElementRole::TextField, "");
+        a2.value = Some("b2".into());
+        let diff_vals = diff_snapshots(&snapshot(1, vec![b1, b2]), &snapshot(2, vec![a1, a2]));
+        assert_eq!(diff_vals.value_changed.len(), 2, "{diff_vals:?}");
     }
 }

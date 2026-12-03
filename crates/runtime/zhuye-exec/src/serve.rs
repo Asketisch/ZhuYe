@@ -122,26 +122,43 @@ fn spawn_smart_switch_polling(
             interval.tick().await;
             let results = controller.poll_once().await;
             tracing::debug!(polled = results.len(), "smart-switch: poll round done");
-            for group in controller.drained_groups() {
-                if known_drained.insert(group.clone()) {
-                    let ev = Event::new(
-                        EVENT_ID_NONE,
-                        EventMsg::Routing(RoutingEvent {
-                            kind: RoutingEventKind::GroupDrained,
-                            role: "main".into(),
-                            from_credential: Some(group),
-                            to_credential: None,
-                            reason: "all_credentials_drained".into(),
-                            cooldown_until_ms: None,
-                        }),
-                    );
-                    if sink.send(ev).await.is_err() {
-                        return; // serve 收尾,sink 关闭。
-                    }
+            for group in update_drained_groups(&mut known_drained, controller.drained_groups()) {
+                let ev = Event::new(
+                    EVENT_ID_NONE,
+                    EventMsg::Routing(RoutingEvent {
+                        kind: RoutingEventKind::GroupDrained,
+                        role: "main".into(),
+                        from_credential: Some(group),
+                        to_credential: None,
+                        reason: "all_credentials_drained".into(),
+                        cooldown_until_ms: None,
+                    }),
+                );
+                if sink.send(ev).await.is_err() {
+                    return; // serve 收尾,sink 关闭。
                 }
             }
         }
     });
+}
+
+/// 更新已上报耗尽的组集合,并返回本轮新进入耗尽状态的组列表。
+///
+/// 修复原因/依据(L156):此前 `known_drained` 只 insert 从不清理已恢复组,某组
+/// 凭据恢复后若再次耗尽永远不会重发 `GroupDrained`。先保留仍在 `current_drained`
+/// 中的组,再插入新条目,保证"恢复→再耗尽"能重新告警。
+fn update_drained_groups(
+    known_drained: &mut std::collections::HashSet<String>,
+    current_drained: Vec<String>,
+) -> Vec<String> {
+    known_drained.retain(|g| current_drained.iter().any(|c| c == g));
+    let mut newly_drained = Vec::new();
+    for group in current_drained {
+        if known_drained.insert(group.clone()) {
+            newly_drained.push(group);
+        }
+    }
+    newly_drained
 }
 
 /// 入口:构造 tokio runtime 并阻塞跑 [`serve_main`]。
@@ -592,5 +609,21 @@ mod tests {
         unsafe {
             std::env::remove_var("ZHUYE_REMOTE_TOOL_TIMEOUT_SECS");
         }
+    }
+
+    /// 回归测试(L156):组耗尽上报一次后持续耗尽不重复报,恢复后再耗尽须重新告警。
+    #[test]
+    fn drained_group_recovery_allows_realert() {
+        let mut known = std::collections::HashSet::new();
+        assert_eq!(
+            update_drained_groups(&mut known, vec!["g1".into()]),
+            vec!["g1"]
+        );
+        assert!(update_drained_groups(&mut known, vec!["g1".into()]).is_empty());
+        assert!(update_drained_groups(&mut known, Vec::new()).is_empty());
+        assert_eq!(
+            update_drained_groups(&mut known, vec!["g1".into()]),
+            vec!["g1"]
+        );
     }
 }

@@ -178,20 +178,25 @@ impl Tool for LspTool {
 
     fn is_concurrency_safe(&self) -> bool {
         // Phase B1: 6 个只读 action 全部 concurrency_safe (`LspAction::is_concurrency_safe()`),
-        // 这里只暴露 tool-level 入口;execute 内按 action 决策。
-        // Phase A 整体 `false` 过于保守,LLM 在并发场景下等太久。
-        false
+        // 不修改工作区状态,允许并发调度。
+        true
     }
 
     fn required_permission(&self) -> PermissionMode {
-        // Phase A:整个 lsp tool Prompt(已废,Phase B1 改 per-action Auto)。
-        // 这里仍返回 Prompt 作为 "tool-level fallback";但 execute 内部
-        // 走 `LspAction::required_permission()` per-action 表,只读 action
-        // 全部 Auto,LLM 不会因为 hover 而被反复 confirm。
-        //
-        // Phase B 后续:`rename` / `codeAction` 新增 → tool-level fallback
-        // 仍 `Prompt` 是合理兜底(未知 action 出现时拒绝执行)。
+        // tool-level fallback 仍保留 Prompt(未知/畸形 action 时触发确认),
+        // 具体 action 权限定制见下方 `action_permission`。
         PermissionMode::Prompt
+    }
+
+    fn action_permission(&self, args: &serde_json::Value) -> PermissionMode {
+        // 修复原因/依据:原实现未覆写 action_permission,导致默认回落到 tool-level Prompt,
+        // 只读 action (hover/definition/references 等) 也每次弹窗阻塞用户;现按 LspAction 表分派。
+        if let Some(raw_action) = args.get("action")
+            && let Ok(action) = serde_json::from_value::<LspAction>(raw_action.clone())
+        {
+            return action.required_permission();
+        }
+        self.required_permission()
     }
 
     async fn execute(
@@ -561,11 +566,29 @@ mod tests {
     }
 
     #[test]
-    fn requires_prompt_in_phase_a() {
+    fn requires_prompt_fallback_and_auto_for_readonly_actions() {
         let mgr = Arc::new(LspConnectionManager::new(tokio::sync::mpsc::channel(1).0));
         let tool = LspTool::new(mgr);
         assert_eq!(tool.required_permission(), PermissionMode::Prompt);
-        assert!(!tool.is_concurrency_safe());
+        assert!(tool.is_concurrency_safe());
+        for action in [
+            "definition",
+            "references",
+            "hover",
+            "document_symbol",
+            "completion",
+            "signature_help",
+        ] {
+            assert_eq!(
+                tool.action_permission(&json!({"action": action, "file_path": "a.rs"})),
+                PermissionMode::Auto,
+                "{action} 应走 Auto"
+            );
+        }
+        assert_eq!(
+            tool.action_permission(&json!({"action": "unknown", "file_path": "a.rs"})),
+            PermissionMode::Prompt
+        );
     }
 
     #[test]

@@ -214,7 +214,7 @@ impl Tool for McpToolAdapter {
         let is_error = result.is_error.unwrap_or(false) || invalid_content;
         // 调用完成(无论成功/业务错误)→ emit `McpToolInvoked`,
         // `call_id` 与 `ToolCallEnd.call_id` 一致,供前端配对渲染调用链。
-        // 通道关闭(下游已退出)时静默丢弃。
+        // 通道关闭(下游已退出)或满且超时/取消时不得无限阻塞。
         if let Some(tx) = &self.event_tx {
             let ev = Event::new(
                 EVENT_ID_NONE,
@@ -224,7 +224,7 @@ impl Tool for McpToolAdapter {
                     call_id: ctx.call_id.clone(),
                 }),
             );
-            let _ = tx.send(ev).await;
+            emit_invoked_event(tx, ev, &cancel_token, &inner_cancel).await?;
         }
         let metadata = serde_json::json!({
             "server": self.server_name,
@@ -238,6 +238,33 @@ impl Tool for McpToolAdapter {
             metadata,
             elapsed_ms,
         })
+    }
+}
+
+/// 异步投递 `McpToolInvoked` 事件,防下游通道满时 `send().await` 永久挂起。
+/// 修复原因/依据:原实现直接 `tx.send(ev).await`,若消费端卡住/缓冲区满且此时触发取消或
+/// 关闭,工具本身已完成却永远无法返回;改为先 `try_send`,满时叠加 cancel 与短超时保护。
+async fn emit_invoked_event(
+    tx: &mpsc::Sender<Event>,
+    ev: Event,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    inner_cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), ToolError> {
+    match tx.try_send(ev) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(ev)) => {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => Err(ToolError::Cancelled),
+                _ = inner_cancel.cancelled() => Err(ToolError::Cancelled),
+                res = tokio::time::timeout(Duration::from_millis(200), tx.send(ev)) => {
+                    if res.is_err() {
+                        tracing::warn!("mcp event_tx 队列已满且 200ms 内未消费,丢弃本次 McpToolInvoked 事件以免阻塞工具返回");
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -348,5 +375,31 @@ mod tests {
             }
             other => panic!("expected InvalidArgs, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn emit_invoked_event_does_not_hang_on_full_channel() {
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let inner = tokio_util::sync::CancellationToken::new();
+        let ev = Event::new(
+            EVENT_ID_NONE,
+            EventMsg::McpToolInvoked(McpToolInvokedEvent {
+                server: "s".into(),
+                tool: "t".into(),
+                call_id: "c1".into(),
+            }),
+        );
+        tx.try_send(ev.clone()).unwrap();
+        // 未 cancel 时在有界超时后丢弃事件并正常返回 Ok(())
+        let res = emit_invoked_event(&tx, ev.clone(), &cancel, &inner).await;
+        assert!(res.is_ok(), "full channel timeout must not hang: {res:?}");
+
+        // 触发 cancel 时立即返回 ToolError::Cancelled
+        cancel.cancel();
+        let err = emit_invoked_event(&tx, ev, &cancel, &inner)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Cancelled), "got: {err:?}");
     }
 }

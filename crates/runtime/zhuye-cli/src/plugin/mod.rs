@@ -8,7 +8,7 @@
 //! - `marketplace add/ls/remove`:
 //!   - `add` 走 `MarketplaceFetchRouter` 真 fetch(Git / File / Directory 三种),
 //!     Github / Url 报 `Phase E stub`。
-//!   - `remove` 真删 install_location cache 目录。
+//!   - `remove` 仅清理受管理的缓存，保留目录来源的原始数据。
 //!
 //! ## 模块拆分
 //! - [`marketplace`] — marketplace add / ls / remove / refresh
@@ -33,7 +33,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
-use zhuye_config::{ZhuyeConfig, default_config_path, load_default};
+#[cfg(test)]
+use zhuye_config::load_default;
+use zhuye_config::{ZhuyeConfig, default_config_path};
 use zhuye_plugin::state::PluginScope;
 #[cfg(test)]
 use zhuye_plugin::{InstalledPluginsFile, PluginManifest};
@@ -57,7 +59,7 @@ fn load_manager_and_config() -> anyhow::Result<(PluginManager, ZhuyeConfig)> {
         default_plugins_root().ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))?;
     let mgr = PluginManager::load(&root)
         .with_context(|| format!("failed to load PluginManager at {}", root.display()))?;
-    let cfg = load_default();
+    let cfg = login::load_for_update()?;
     Ok((mgr, cfg))
 }
 
@@ -299,11 +301,11 @@ pub fn uninstall(id_str: &str, scope: PluginScope, yes: bool) -> anyhow::Result<
             return Ok(());
         }
     }
+    let mut cfg = login::load_for_update()?;
     mgr.uninstall(&id, scope)
         .with_context(|| format!("uninstall failed for {id}"))?;
 
     // 同时从 enabled_plugins / disabled_plugins 中清理。
-    let mut cfg = load_default();
     let key = id.to_string();
     let before = cfg.plugins.enabled_plugins.len() + cfg.plugins.disabled_plugins.len();
     cfg.plugins.enabled_plugins.retain(|p| p != &key);

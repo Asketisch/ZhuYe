@@ -329,3 +329,54 @@ async fn pre_compact_deny_skips_compaction() {
     }
     assert!(!saw_compacted, "PreCompact deny 应跳过压缩(无真实压缩事件)");
 }
+
+/// L87 回归:阻塞中的 UserPromptSubmit hook 在触发 Op::Interrupt 后应立即中断收尾。
+#[tokio::test]
+async fn slow_user_prompt_submit_hook_interrupted_by_op_interrupt() {
+    let engine = Arc::new(HookEngine::new());
+    engine.register(ShellHook::new(
+        "slow-submit",
+        HookEventKind::UserPromptSubmit,
+        None,
+        "sleep 5; echo '{\"decision\":\"allow\"}'",
+        std::time::Duration::from_secs(10),
+    ));
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![]),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let compactor = Arc::new(Compactor::new(
+        CompactorConfig {
+            summarize_after: false,
+            ..Default::default()
+        },
+        Arc::new(CannedSummarizer {
+            text: String::new(),
+            fail: true,
+        }),
+    ));
+    let thread = build(client.clone(), make_m4(compactor), Some(engine));
+    let mut h = thread.submit(sub("u-slow", user_input("hello"))).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = thread
+        .submit(sub("u-int", Op::Interrupt { child_id: None }))
+        .await;
+
+    let started = std::time::Instant::now();
+    let mut saw_abort = false;
+    while let Some(ev) = timeout(Duration::from_secs(3), h.next())
+        .await
+        .expect("UserPromptSubmit 应及时被 Interrupt 打断")
+    {
+        if matches!(ev.msg, EventMsg::TurnAborted(_)) {
+            saw_abort = true;
+            break;
+        }
+    }
+    assert!(saw_abort, "Interrupt 后应收到 TurnAborted");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Interrupt 不得等满 5s hook 超时"
+    );
+    assert!(client.requests.lock().unwrap().is_empty());
+}

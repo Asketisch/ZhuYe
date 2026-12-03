@@ -30,6 +30,8 @@
 
 ## 本地契约
 
+- 写入配置的命令仅在文件不存在时使用默认配置；读取或解析失败必须保留原文件。`config show` 默认隐藏凭据，只有 `--reveal` 输出原文。
+
 - **一文件一子命令**：实现文件名 = 子命令名，`pub(crate)` 可见性，只被 main.rs 分发，不向外暴露库接口。
 - **分发逻辑在 `src/main.rs`**：`enum Command` 变体、clap 参数与 dispatch match 都在那里；本目录只放实现函数，子命令之间不互相调用。
 - **新增子命令必须两处登记**：① 本目录新增文件并在 `mod.rs` 声明；② `src/main.rs` 加 `enum Command` 变体与 dispatch 分支。之后按 crate 篇同步 `docs/cli.md` 与 `tests/functional/` 用例。

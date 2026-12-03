@@ -224,10 +224,10 @@ async fn dispatch_tool(
             }
             "shell_kill" => {
                 let id = str_arg(&args, "session_id")?;
-                if pool.remove(&id).await {
-                    Ok("killed".into())
-                } else {
-                    Err(format!("unknown session: {id}"))
+                match pool.remove_with_status(&id).await {
+                    Some(true) => Ok("killed".into()),
+                    Some(false) => Ok("already exited (session removed)".into()),
+                    None => Err(format!("unknown session: {id}")),
                 }
             }
             "shell_list" => {

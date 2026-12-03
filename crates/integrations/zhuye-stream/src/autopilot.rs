@@ -106,6 +106,15 @@ impl Default for AutopilotManager {
     }
 }
 
+/// 进程内互斥 + 跨进程 flock 守卫。
+///
+/// 声明顺序刻意先文件后内存锁:Rust 按字段声明顺序 drop,保证先释放
+/// `history.lock` 文件句柄(同步释放 flock),再释放进程内 Mutex。
+struct HistoryLockGuard<'a> {
+    _file: std::fs::File,
+    _mem: parking_lot::MutexGuard<'a, ()>,
+}
+
 impl AutopilotManager {
     /// 用默认数据目录构造(`<data_dir>/autopilot`,`~/.zhuye/autopilot`)。
     pub fn new() -> Self {
@@ -120,6 +129,29 @@ impl AutopilotManager {
             history_path: root.join("history.json"),
             history_lock: parking_lot::Mutex::new(()),
         }
+    }
+
+    /// 获取 history.json 读改写的双层排他锁(进程内 Mutex + 跨进程 flock)。
+    ///
+    /// 修复原因/依据(L91):此前仅持进程内 `history_lock`,多进程或各自构建
+    /// `AutopilotManager` 实例并发读写同一 `history.json` 时会彼此覆盖丢失运行记录。
+    fn lock_history(&self) -> io::Result<HistoryLockGuard<'_>> {
+        let mem = self.history_lock.lock();
+        if let Some(parent) = self.history_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock_path = self.history_path.with_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(HistoryLockGuard {
+            _file: file,
+            _mem: mem,
+        })
     }
 
     /// 加载配置;文件不存在用默认;坏文件报 `InvalidData`(不静默重置,
@@ -140,19 +172,19 @@ impl AutopilotManager {
 
     /// 加载运行历史(最新在前)。
     pub fn load_history(&self) -> io::Result<Vec<AutopilotRun>> {
-        let _guard = self.history_lock.lock();
+        let _guard = self.lock_history()?;
         read_json_or_default(&self.history_path)
     }
 
     /// 保存运行历史(原子写)。
     pub fn save_history(&self, history: &[AutopilotRun]) -> io::Result<()> {
-        let _guard = self.history_lock.lock();
+        let _guard = self.lock_history()?;
         self.write_history(history)
     }
 
     /// 追加一次新运行(插到头部,截断到 [`HISTORY_CAP`])。
     pub fn add_run(&self, run: AutopilotRun) -> io::Result<()> {
-        let _guard = self.history_lock.lock();
+        let _guard = self.lock_history()?;
         let mut history: Vec<AutopilotRun> = read_json_or_default(&self.history_path)?;
         history.insert(0, run);
         if history.len() > HISTORY_CAP {
@@ -173,7 +205,7 @@ impl AutopilotManager {
         to: AutopilotRunStatus,
         error: Option<String>,
     ) -> io::Result<bool> {
-        let _guard = self.history_lock.lock();
+        let _guard = self.lock_history()?;
         let mut history: Vec<AutopilotRun> = read_json_or_default(&self.history_path)?;
         if let Some(run) = history.iter_mut().find(|r| r.status == from) {
             run.status = to;
@@ -190,7 +222,7 @@ impl AutopilotManager {
         status: AutopilotRunStatus,
         error: Option<String>,
     ) -> io::Result<bool> {
-        let _guard = self.history_lock.lock();
+        let _guard = self.lock_history()?;
         let mut history: Vec<AutopilotRun> = read_json_or_default(&self.history_path)?;
         let Some(run) = history
             .iter_mut()
@@ -238,7 +270,7 @@ impl AutopilotManager {
     /// 然后自行经 `thread.submit()` 注入 turn 并在终态回填 finalize
     /// (比 `fire_if_due` 的裸通道路径多出真实终态回填)。
     pub fn reserve_due_run(&self) -> io::Result<Option<(AutopilotConfig, AutopilotRun)>> {
-        let _guard = self.history_lock.lock();
+        let _guard = self.lock_history()?;
         let config = self.load_config()?;
         if !config.enabled || config.schedule.is_empty() {
             return Ok(None);
@@ -280,24 +312,54 @@ impl AutopilotManager {
     }
 }
 
-/// 真闭环执行:到期则把 `task_template` 注入 `sub_tx` 并记录
-/// `InProgress` 运行。返回触发的运行记录;未到期 / 未启用 → `None`。
+/// 根据配置构造注入协议帧:`agent` 非空时走 `Op::StartSideChannel`,
+/// 否则走主会话默认 `Op::UserInput`。
 ///
-/// 并发保护:同一 manager 串行(内部锁),多调用方共享 `Arc` 时由
-/// 检查到期与占位在同一把锁内完成,避免双发。
-pub async fn fire_if_due(
+/// 修复原因/依据(L92):此前 `AutopilotConfig.agent` 声明了目标 agent 但从未被读取,
+/// 无论怎么填都一律注入默认主会话。改为 `StartSideChannel` 让具名 agent 真正独立运行。
+pub fn submission_for_config(config: &AutopilotConfig) -> (Submission, bool) {
+    match config
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        Some(agent) => (
+            Submission::with_id(
+                uuid::Uuid::new_v4().to_string(),
+                zhuye_protocol::Op::StartSideChannel {
+                    agent: agent.to_string(),
+                    prompt: config.task_template.clone(),
+                },
+            ),
+            true,
+        ),
+        None => (Submission::user_input(config.task_template.clone()), false),
+    }
+}
+
+/// 已投递的一次 autopilot 运行及其提交跟踪信息。
+#[derive(Debug, Clone)]
+pub struct AutopilotFiredRun {
+    pub run: AutopilotRun,
+    pub submission_id: String,
+    pub is_side_channel: bool,
+}
+
+/// 真闭环执行(带提交回执):返回 `(run, submission_id, is_side_channel)`,
+/// 便于 runtime watcher 按 side-channel 或主回合分别精确回填终态。
+pub async fn fire_if_due_tracked(
     manager: &AutopilotManager,
     sub_tx: &Option<tokio::sync::mpsc::Sender<Submission>>,
-) -> io::Result<Option<AutopilotRun>> {
+) -> io::Result<Option<AutopilotFiredRun>> {
     let Some((config, mut run)) = manager.reserve_due_run()? else {
         return Ok(None);
     };
+    let (sub, is_side_channel) = submission_for_config(&config);
+    let submission_id = sub.id.clone();
     if run.status == AutopilotRunStatus::InProgress {
         let sent = match sub_tx {
-            Some(tx) => tx
-                .send(Submission::user_input(config.task_template))
-                .await
-                .is_ok(),
+            Some(tx) => tx.send(sub).await.is_ok(),
             None => false,
         };
         if !sent {
@@ -307,7 +369,23 @@ pub async fn fire_if_due(
             run.error = Some(error);
         }
     }
-    Ok(Some(run))
+    Ok(Some(AutopilotFiredRun {
+        run,
+        submission_id,
+        is_side_channel,
+    }))
+}
+
+/// 真闭环执行:到期则把 `task_template` 注入 `sub_tx` 并记录
+/// `InProgress` 运行。返回触发的运行记录;未到期 / 未启用 → `None`。
+///
+/// 并发保护:同一 manager 串行(内部锁),多调用方共享 `Arc` 时由
+/// 检查到期与占位在同一把锁内完成,避免双发。
+pub async fn fire_if_due(
+    manager: &AutopilotManager,
+    sub_tx: &Option<tokio::sync::mpsc::Sender<Submission>>,
+) -> io::Result<Option<AutopilotRun>> {
+    Ok(fire_if_due_tracked(manager, sub_tx).await?.map(|f| f.run))
 }
 
 /// 便捷构造:绑定 session 的共享 manager + 提交通道,返回可直接交给
@@ -710,5 +788,79 @@ mod tests {
                 .finalize_run("ghost", AutopilotRunStatus::Failed, None)
                 .unwrap()
         );
+    }
+
+    /// 回归测试(L91):独立构造的多个 `AutopilotManager` 实例共享同一目录并发
+    /// 写入时,借助跨进程 flock 不应覆盖丢失彼此记录。
+    #[test]
+    fn separate_manager_instances_serialize_with_file_lock() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let workers: Vec<_> = (0..4)
+            .map(|tid| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let mgr = AutopilotManager::new_with_root(root);
+                    for i in 0..10 {
+                        mgr.add_run(AutopilotRun {
+                            id: format!("inst-{tid}-{i}"),
+                            executed_at_ms: i as u64,
+                            task_id: None,
+                            status: AutopilotRunStatus::Success,
+                            error: None,
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let history = AutopilotManager::new_with_root(root)
+            .load_history()
+            .unwrap();
+        assert_eq!(history.len(), 40);
+    }
+
+    /// 回归测试(L92):配置了 `agent` 时触发 `Op::StartSideChannel`,而非退回主会话。
+    #[tokio::test]
+    async fn fire_if_due_routes_named_agent_to_side_channel() {
+        let dir = TempDir::new().unwrap();
+        let manager = AutopilotManager::new_with_root(dir.path().to_path_buf());
+        manager
+            .save_config(&AutopilotConfig {
+                enabled: true,
+                schedule: "* * * * *".into(),
+                task_template: "审计代码".into(),
+                agent: Some("reviewer".into()),
+                max_concurrent: 1,
+            })
+            .unwrap();
+        manager
+            .add_run(AutopilotRun {
+                id: "seed".into(),
+                executed_at_ms: (Utc::now() - chrono::Duration::hours(2)).timestamp_millis() as u64,
+                task_id: None,
+                status: AutopilotRunStatus::Success,
+                error: None,
+            })
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let fired = fire_if_due_tracked(&manager, &Some(tx))
+            .await
+            .unwrap()
+            .expect("应触发");
+        assert!(fired.is_side_channel);
+        let sub = rx.recv().await.unwrap();
+        assert_eq!(sub.id, fired.submission_id);
+        match sub.op {
+            zhuye_protocol::Op::StartSideChannel { agent, prompt } => {
+                assert_eq!(agent, "reviewer");
+                assert_eq!(prompt, "审计代码");
+            }
+            other => panic!("expected StartSideChannel, got {other:?}"),
+        }
     }
 }

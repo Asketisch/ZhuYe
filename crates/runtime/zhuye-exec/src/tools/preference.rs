@@ -12,14 +12,13 @@
 //! 存储是 `$ZHUYE_HOME/preferences.json`(`PreferenceStore` 的 JSON
 //! 映射)。每次 observe / list 都是「load → 改 → save」小事务,不养
 //! 进程内副本 —— pre_loop 注入侧每 turn 也重读同一份,另一进程的 CLI
-//! accept 在下一 turn 即生效。与 CLI 的并发以最后写入为准:偏好观察是
-//! 幂等累加,丢一次观察可接受,不值得为它上文件锁(配置文件启停那类
-//! 「注释 + 未知字段」保真需求在这里不存在)。
+//! accept 在下一 turn 即生效。观察与 CLI 修改使用同一跨进程锁，避免旧
+//! 快照覆盖用户的拒绝。
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use zhuye_memory::{Preference, load_preferences, save_preferences};
+use zhuye_memory::{Preference, load_preferences, update_preferences};
 use zhuye_protocol::{ContentBlock, PermissionMode, ToolError, ToolOutput};
 use zhuye_tools::{Tool, ToolContext};
 
@@ -110,22 +109,22 @@ impl Tool for PreferenceTool {
             "observe" => {
                 let key = Self::require_str(&args, "key")?;
                 let value = Self::require_str(&args, "value")?;
-                let mut store = load_preferences(&self.path).map_err(Self::map_err)?;
                 let mut pref = Preference::new(key, value);
                 if let Some(evidence) = args.get("evidence").and_then(|v| v.as_str())
                     && !evidence.trim().is_empty()
                 {
                     pref = pref.with_evidence(evidence);
                 }
-                store.observe(pref);
-                // 同 key 同值累加次数;值变化重置 pending —— 语义见
-                // PreferenceStore::observe(偏好变了,旧证据不再适用)。
-                let observations = store.get(key).map_or(1, |p| p.observations);
-                save_preferences(&self.path, &store).map_err(Self::map_err)?;
+                let (observations, current_status) = update_preferences(&self.path, |store| {
+                    store.observe(pref);
+                    let current = store.get(key).expect("观察后偏好条目应存在");
+                    (current.observations, current.status.as_str())
+                })
+                .map_err(Self::map_err)?;
                 (
                     format!(
                         "preference `{key}` = {value} observed ({observations} observation(s), \
-                         status pending)。用户经 `zhuye preference accept {key}` 确认后才会注入 \
+                         status {current_status})。用户经 `zhuye preference accept {key}` 确认后才会注入 \
                          后续会话"
                     ),
                     "observed",

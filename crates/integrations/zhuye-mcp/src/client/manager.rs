@@ -512,10 +512,10 @@ impl McpConnectionManager {
     }
 }
 
-/// 比对 `old_cfg` 与 `new_cfg` 的启动关键字段,判断是否需要 restart。
+/// 比对 `old_cfg` 与 `new_cfg` 的运行期关键字段,判断是否需要重启。
 ///
-/// `timeout` 变化不触发 restart —— 它在下一次 tool call 生效即可,
-/// 没必要重启已经握手成功的 server。
+/// 修复原因/依据:`timeout` 被 `McpToolAdapter` 在工具注册时按值拷贝,`oauth` 决定传输层鉴权;
+/// 此前忽略这两项导致 reload 改配后既不重启也不刷新 adapter 超时或 OAuth 凭据,现纳入比对以触发重建。
 fn entry_unchanged(old: &McpServerConfig, new: &McpServerConfig) -> bool {
     old.transport == new.transport
         && old.command == new.command
@@ -523,6 +523,8 @@ fn entry_unchanged(old: &McpServerConfig, new: &McpServerConfig) -> bool {
         && old.env == new.env
         && old.url == new.url
         && old.headers == new.headers
+        && old.timeout == new.timeout
+        && old.oauth == new.oauth
 }
 
 #[cfg(test)]
@@ -577,12 +579,18 @@ mod tests {
     }
 
     #[test]
-    fn entry_unchanged_ignores_timeout_change() {
-        // timeout 变化不需要 restart。
+    fn entry_unchanged_detects_timeout_and_oauth_changes() {
         let a = make_cfg("fs", "echo");
         let mut b = a.clone();
         b.timeout = Duration::from_secs(60);
-        assert!(entry_unchanged(&a, &b));
+        assert!(!entry_unchanged(&a, &b), "timeout 变化应触发重建");
+
+        let mut c = a.clone();
+        c.oauth = Some(crate::config::McpOAuthConfig {
+            token: Some("tok".into()),
+            ..Default::default()
+        });
+        assert!(!entry_unchanged(&a, &c), "oauth 变化应触发重建");
     }
 
     #[test]

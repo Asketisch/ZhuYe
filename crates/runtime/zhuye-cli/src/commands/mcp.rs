@@ -83,7 +83,7 @@ pub fn add(
         (None, None) => return Err(anyhow!("must specify --command (stdio) or --url (http)")),
     };
 
-    let mut cfg = load_default();
+    let mut cfg = login::load_for_update()?;
     if cfg.mcp_servers.servers.contains_key(name) {
         return Err(anyhow!(
             "server '{name}' already exists; use `zhuye mcp remove {name}` first"
@@ -138,7 +138,7 @@ pub fn add(
 
 /// `zhuye mcp remove <name>` —— 删除 server 配置(仅改 TOML,不在运行进程里 hot-reload)。
 pub fn remove(name: &str) -> anyhow::Result<()> {
-    let mut cfg = load_default();
+    let mut cfg = login::load_for_update()?;
     if cfg.mcp_servers.servers.remove(name).is_none() {
         return Err(anyhow!(
             "server '{name}' not in config; run `zhuye mcp ls` to see configured servers"

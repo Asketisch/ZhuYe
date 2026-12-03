@@ -294,8 +294,12 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     };
     // v1.5 E1:PreCompact hook —— 压缩前最后关口。Deny 跳过本轮压缩
     // (本轮照常执行,阈值下一轮再议);InjectMessage 在压缩后追加
-    // System 提醒。ctx 无 hook_engine 的测试路径跳过 dispatch。
-    let (compact_denied, compact_injected) = {
+    // System 提醒。
+    // 修复原因/依据(L99):此前未判断是否达到触发阈值或已被 rapid-refill 跳过就无条件
+    // 派发 `PreCompact`,导致普通非压缩步每轮都误触发 PreCompact hook。现仅在确实
+    // 将执行压缩时(`force_compact` 或达阈值且未被 rapid-refill 跳过)才派发。
+    let should_attempt_compact = force_compact || (will_trigger && refill_skip_reminder.is_none());
+    let (compact_denied, compact_injected) = if should_attempt_compact {
         let hook_ctx = zhuye_hooks::HookContext {
             session_id: ctx.session_id,
             turn_id: ctx.turn_id,
@@ -321,6 +325,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                 .map(|m| m.content)
                 .collect::<Vec<_>>(),
         )
+    } else {
+        (false, Vec::new())
     };
 
     // v1.x:第三返回值是记忆固化写入摘要(compact 期间 append 进 MEMORY.md
@@ -978,8 +984,9 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     state.system_blocks = zhuye_llm::SystemBlocks(blocks);
 
     // Ephemeral reminder 不再作为 User 消息注入(见上注释),留空以跳过
-    // model_call 里的 trailing User 追加。
+    // model_call 里的 trailing User 追加;但保留本步已渲染 skills 原文给 ContextComposition。
     state.ephemeral_text = String::new();
+    state.rendered_skills_text = ephemeral_skills;
 
     // 5. 保存 effective tools 供 model_call 使用。
     state.effective_tools = tool_specs;
@@ -994,6 +1001,9 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // Phase A 启用:SessionMemory。
     // Phase B 启用:ActiveFiles(post-compact)。
     // Phase C 启用:SubagentRegistry(每轮)。
+    // 修复原因/依据(L99):同 turn 内 PreLoop -> ModelCall -> ToolExec -> PreLoop 回环时
+    // `state` 复用而不新建,不清零会导致 SessionMemory / ActiveFiles / SubagentRegistry 逐轮重复堆叠。
+    state.recovery_meta.clear();
     if let Some(text) = m4.note_store.as_meta_message() {
         state
             .recovery_meta

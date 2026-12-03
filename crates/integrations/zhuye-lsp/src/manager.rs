@@ -237,8 +237,11 @@ impl LspConnectionManager {
                     tracing::warn!(server = name, "LSP 优雅 shutdown 超时,回退强杀");
                 });
         }
-        // 3. cancel peer → 子进程 drop → kill_on_drop 杀进程
+        // 3. cancel client 与 peer(child_cancel) → 子进程 drop → kill_on_drop 杀进程。
+        // 修复原因/依据:stop_server 超时后必须显式触发 peer.cancel(child_cancel),确保即使
+        // 调用方用孤立 token 构造 LspClientInner 也能终止僵死 LSP 子进程。
         entry.client.cancel.cancel();
+        entry.client.peer.cancel.cancel();
         // 4. event(事件)
         let _ = self
             .event_tx
@@ -341,5 +344,82 @@ mod tests {
         assert_eq!(added, vec!["go".to_string(), "rust".to_string()]);
         assert!(diff.removed.is_empty());
         assert!(diff.changed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_server_timeout_kills_unresponsive_child_process() {
+        use crate::config::CompiledFilePattern;
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("lsp.pid");
+        // 假 LSP server:应答 initialize 握手后忽略 shutdown 并长时间 sleep。
+        let script = r#"
+import json, os, sys, time
+pid_path = sys.argv[1]
+with open(pid_path, "w") as f:
+    f.write(str(os.getpid()))
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+req = read_msg()
+resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"capabilities": {}}}).encode("utf-8")
+sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+sys.stdout.buffer.flush()
+time.sleep(30)
+"#;
+        let cfg = LspServerConfig {
+            name: "hung".to_string(),
+            command: "python3".to_string(),
+            args: vec![
+                "-u".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+                pid_file.display().to_string(),
+            ],
+            env: HashMap::new(),
+            patterns: vec![CompiledFilePattern::compile("**/*.rs", "rust").unwrap()],
+            root_uri: None,
+            initialization_options: None,
+            timeout: Duration::from_millis(200),
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let mgr = LspConnectionManager::new(tx);
+        let _handle = mgr.start_server(cfg).await.expect("initialize 应成功");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let stopped = mgr.stop_server("hung").await;
+        assert_eq!(stopped.as_deref(), Some("hung"));
+        // 后台 task 收到 cancel 后 drop Child 触发 kill_on_drop,短时间内进程必须消失。
+        let pid_arg = pid.to_string();
+        let mut alive = true;
+        for _ in 0..40 {
+            let still_running = std::process::Command::new("kill")
+                .args(["-0", &pid_arg])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !still_running {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !alive,
+            "stop_server 超时回退必须杀死僵死 LSP 子进程 pid={pid}"
+        );
     }
 }

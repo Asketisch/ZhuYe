@@ -22,6 +22,7 @@ uuid             = { workspace = true }
 # v1.2 P1-2: Cron 真实调度。driver 用 `tokio::time`(已在 full feature),
 # 5 字段表达式解析手写(自包含,无新外部依赖 —— 对齐项目风格)。
 parking_lot  = { workspace = true }
+fs2          = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

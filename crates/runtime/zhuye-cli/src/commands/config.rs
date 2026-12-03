@@ -1,4 +1,4 @@
-//! `zhuye config ...` —— 读 / 设 / 取消单个 config key;`show` 默认 redact api_key。
+//! `zhuye config ...` —— 读 / 设 / 取消单个 config key;`show` 默认隐藏凭据。
 
 use anyhow::{Context, anyhow};
 use zhuye_config::{
@@ -8,8 +8,7 @@ use zhuye_config::{
 
 use super::login;
 
-/// v0.4: `zhuye config show` —— 打印当前有效配置。`api_key` 默认 redact
-/// 成 `sk-…ake` 形式;`--reveal` 显示全文。
+/// `zhuye config show` 默认隐藏凭据，`--reveal` 显示全文。
 pub fn show(reveal: bool) -> anyhow::Result<()> {
     let cfg = load_default();
     let path = default_config_path();
@@ -34,7 +33,7 @@ pub fn show(reveal: bool) -> anyhow::Result<()> {
 /// v0.4: `zhuye config set <key> <value>` —— 改单个 key,然后整段写回。
 /// `key` 形如 `"anthropic.model"` / `"compact.trigger_tokens"` / `"active.provider"`。
 pub fn set(key: &str, value: &str) -> anyhow::Result<()> {
-    let mut cfg = load_default();
+    let mut cfg = login::load_for_update()?;
     apply_set(&mut cfg, key, value)
         .map_err(|e| anyhow!("{e}; allowed keys: {}", allowed_keys_hint()))?;
     login::write_config_to(
@@ -42,13 +41,18 @@ pub fn set(key: &str, value: &str) -> anyhow::Result<()> {
         &default_config_path().ok_or_else(|| anyhow!("HOME unset"))?,
     )
     .context("write config")?;
-    println!("set {key} = {value}");
+    let displayed = if key.ends_with(".api_key") {
+        "[redacted]"
+    } else {
+        value
+    };
+    println!("set {key} = {displayed}");
     Ok(())
 }
 
 /// v0.4: `zhuye config unset <key>` —— 把 `Option<>` 字段置 None / `String` 字段置空。
 pub fn unset(key: &str) -> anyhow::Result<()> {
-    let mut cfg = load_default();
+    let mut cfg = login::load_for_update()?;
     apply_unset(&mut cfg, key)
         .map_err(|e| anyhow!("{e}; allowed keys: {}", allowed_keys_hint()))?;
     login::write_config_to(
@@ -368,32 +372,50 @@ fn current_value_of(cfg: &ZhuyeConfig, key: &str) -> String {
 
 // ── redact 工具 ────────────────────────────────────────────────────────────
 
-/// 把 `api_key = "sk-..."` 替换为 `api_key = "sk-…est"` 形式。
+/// 按配置键和嵌套结构隐藏凭据；解析失败时不回显原文。
 pub fn redact_toml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("api_key") && trimmed.contains('=') && trimmed.contains('"') {
-            // 解析 `"<value>"` —— 找第一个 `"` 与最后一个 `"`,中间 = value。
-            if let (Some(start), Some(end)) = (trimmed.find('"'), trimmed.rfind('"'))
-                && end > start
-            {
-                let prefix = &trimmed[..start + 1]; // 包括开引号
-                let value = &trimmed[start + 1..end];
-                let suffix = &trimmed[end..]; // 包括闭引号
-                let indent = &line[..line.len() - trimmed.len()];
-                out.push_str(indent);
-                out.push_str(prefix);
-                out.push_str(&redact_key(value));
-                out.push_str(suffix);
-                out.push('\n');
-                continue;
+    let Ok(mut value) = s.parse::<toml::Value>() else {
+        return "# unable to render redacted configuration\n".into();
+    };
+    redact_toml_value(&mut value, false);
+    toml::to_string_pretty(&value)
+        .unwrap_or_else(|_| "# unable to render redacted configuration\n".into())
+}
+
+fn redact_toml_value(value: &mut toml::Value, hide_all: bool) {
+    match value {
+        toml::Value::String(s) if hide_all => *s = "[redacted]".into(),
+        toml::Value::Array(items) => {
+            for item in items {
+                redact_toml_value(item, hide_all);
             }
         }
-        out.push_str(line);
-        out.push('\n');
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                let normalized = key.to_ascii_lowercase().replace('-', "_");
+                // 修复原因：配置中还包含 OAuth、遥测密钥及任意请求头和环境变量，
+                // 逐行识别 api_key 会把这些凭据原样打印到终端。
+                let sensitive = matches!(
+                    normalized.as_str(),
+                    "token" | "password" | "authorization" | "secret"
+                ) || normalized.ends_with("_token")
+                    || normalized.ends_with("_secret")
+                    || normalized.ends_with("_password")
+                    || normalized.ends_with("_key");
+                if !hide_all && normalized == "api_key" {
+                    if let toml::Value::String(s) = value {
+                        *s = redact_key(s);
+                    }
+                } else {
+                    redact_toml_value(
+                        value,
+                        hide_all || sensitive || normalized == "headers" || normalized == "env",
+                    );
+                }
+            }
+        }
+        _ => {}
     }
-    out
 }
 
 /// `sk-abcdefghijk` → `sk-…ijk`(保留前 3 + 后 3 字符);短于 8 的 key 直接 `*`。
@@ -463,6 +485,37 @@ model = "claude-3-5-sonnet-latest"
         assert!(out.contains("api_key = \"sk-…890\""), "got: {out}");
         assert!(out.contains("model = \"claude-3-5-sonnet-latest\""));
         assert!(!out.contains("sk-secret-1234567890"));
+    }
+
+    #[test]
+    fn redact_toml_hides_oauth_secrets_headers_and_environment() {
+        let input = r#"
+[langfuse]
+secret_key = "private-telemetry-value"
+[mcp_servers.demo]
+type = "http"
+url = "https://example.invalid"
+[mcp_servers.demo.oauth]
+token = "private-oauth-value"
+client_secret = "private-client-value"
+token_env = "TOKEN_VARIABLE"
+[mcp_servers.demo.headers]
+Authorization = "private-header-value"
+[mcp_servers.demo.env]
+CUSTOM = "private-env-value"
+"#;
+        let out = redact_toml(input);
+        for secret in [
+            "private-telemetry-value",
+            "private-oauth-value",
+            "private-client-value",
+            "private-header-value",
+            "private-env-value",
+        ] {
+            assert!(!out.contains(secret), "配置展示泄露凭据：{out}");
+        }
+        assert!(out.contains("TOKEN_VARIABLE"));
+        assert!(out.parse::<toml::Value>().is_ok());
     }
 
     /// `zhuye config set google.*` 自动建组:group_mut 缺组时按 id 建组,

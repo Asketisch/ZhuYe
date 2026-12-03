@@ -67,21 +67,10 @@ pub async fn run(
     // runner 闭包:按 runner 类型分发("shell" 直跑命令;team 类节点按
     // label 选预设)。`TeamNodeRunner` 需要 team 文件,实际
     // `factory.add_spec` 在 runner.run 阶段完成,这里只构造 runner 实例。
-    let pipeline = Pipeline::from_toml(&toml_src, |label, runner, params| {
-        let team_name = label;
-        // 4 阶段预设都映射到一个名为 `<label>` 的 team(用户事先
-        // `zhuye task team create` 创好)。
-        let team = match team_index.get(team_name) {
-            Some(t) => t.clone(),
-            None => {
-                eprintln!(
-                    "warn: pipeline node '{label}' requires team '{team_name}' (use `zhuye task team create`)"
-                );
-                return None;
-            }
-        };
-        zhuye_pipeline::nodes::default_runner_for(label, runner, params, |_| Some(team.clone()))
-    })?;
+    // 修复原因/依据(L77):此前在调用 `default_runner_for` 前就急切查 `team_index` 并
+    // return None,导致 `runner = "shell"` 等不依赖 team 的流水线在空 team 环境下被误拒;
+    // 下沉到 `team_for_label` 延迟回调,仅实际使用预设 team 的节点缺 team 时报错。
+    let pipeline = build_pipeline_from_toml(&toml_src, &team_index)?;
 
     let mut pipeline = pipeline;
     if let Some(p) = failure_policy {
@@ -169,6 +158,28 @@ async fn build_factory(_manager: Arc<TaskManager>) -> anyhow::Result<SubAgentFac
         CancellationToken::new(),
         None,
     ))
+}
+
+/// 解析并构建 pipeline;team 索引延迟到具体 node runner 解析时按需查询,
+/// 避免纯 `"shell"` 流水线被空 `team_index` 拦截。
+fn build_pipeline_from_toml(
+    toml_src: &str,
+    team_index: &HashMap<String, TeamFile>,
+) -> anyhow::Result<Pipeline> {
+    Pipeline::from_toml(toml_src, |label, runner, params| {
+        zhuye_pipeline::nodes::default_runner_for(label, runner, params, |team_name| {
+            match team_index.get(team_name) {
+                Some(t) => Some(t.clone()),
+                None => {
+                    eprintln!(
+                        "warn: pipeline node '{label}' requires team '{team_name}' (use `zhuye task team create`)"
+                    );
+                    None
+                }
+            }
+        })
+    })
+    .map_err(Into::into)
 }
 
 /// CLI 自带的 TaskManager —— 走 `~/.zhuye/tasks/` 与 `~/.zhuye/teams/`。
@@ -306,5 +317,20 @@ mod tests {
         assert!(parse_inputs(&["=v".into()]).is_err());
         // 空列表 → 空映射。
         assert!(parse_inputs(&[]).unwrap().is_empty());
+    }
+
+    /// 回归测试(L77):纯 `"shell"` pipeline 在没有任何 team 时仍可构造,
+    /// 仅 preset team 节点缺 team 时报错。
+    #[test]
+    fn build_pipeline_allows_shell_without_teams() {
+        let toml = r#"
+[nodes.build]
+runner = "shell"
+
+[nodes.build.params]
+command = "echo ok"
+"#;
+        let p = build_pipeline_from_toml(toml, &HashMap::new()).unwrap();
+        assert_eq!(p.node_count(), 1);
     }
 }

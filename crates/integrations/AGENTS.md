@@ -31,8 +31,8 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 - transport 三态:`McpTransport::Stdio`(默认)/ `Http`(别名 `streamable-http`)/ `Sse`(legacy 兼容别名,实现上委托 streamable-http 客户端)。落点:`crates/integrations/zhuye-mcp/src/config.rs`、`crates/integrations/zhuye-mcp/src/client/transport.rs`。
 - 协议版本由常量 `PROTOCOL_VERSION` 固定(`crates/integrations/zhuye-mcp/src/protocol/version.rs`),判断 wire 兼容性先看它。
-- 工具全名强制 `mcp__<server>__<tool>` 前缀(`crates/integrations/zhuye-mcp/src/client/tool.rs`),不得与内置工具重名。
-- 配置走 `[mcp_servers.<name>]` TOML 表。
+- 工具全名强制 `mcp__<server>__<tool>` 前缀(`crates/integrations/zhuye-mcp/src/client/tool.rs`),不得与内置工具重名;工具调用完成/失败的事件派发(`emit_invoked_event`)先 `try_send` 再带取消与短超时 `select!`,避免事件通道背压阻塞结果返回。
+- 配置走 `[mcp_servers.<name>]` TOML 表;热重载(`entry_unchanged`)同时比较 `timeout` 与 `oauth`,变更即重建连接。
 - `timeout_ms` 同时约束连接握手、首次 `tools/list` 和单次工具调用；初始化超时上报 `McpServerFailed` 并清理连接。
 - stdio 子进程 env 用 `env_clear()` 隔离,只注入 `HOME` / `PATH` + 用户显式 env(`crates/integrations/zhuye-mcp/src/client/transport.rs` 的 `inject_safe_env`)。
 - MCP 连接主动关闭或对端断开时必须取消共享 token 并结束后台任务；握手后工具列表获取失败也必须关闭连接，不能遗留子进程。
@@ -45,8 +45,8 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 ### LSP 客户端(`zhuye-lsp`)
 
-- 只暴露**一个**工具 `lsp`(`crates/integrations/zhuye-lsp/src/tool.rs`):`action` 决定 method,`file_path` 决定路由到哪个 server。
-- transport 仅 stdio;方法集为只读 MVP(`textDocument/definition` / `references` / `hover`)。
+- 只暴露**一个**工具 `lsp`(`crates/integrations/zhuye-lsp/src/tool.rs`):`action` 决定 method,`file_path` 决定路由到哪个 server;`action_permission` 与 `is_concurrency_safe` 与只读 action 定义保持一致(Auto / 并发安全)。
+- transport 仅 stdio;方法集为只读 MVP(`textDocument/definition` / `references` / `hover`);`stop_server` 超时终止时同时取消 `client.cancel` 与 `client.peer.cancel`,防止外部持有句柄时子进程驻留。
 - JSON-RPC framing 严格按 `Content-Length: N\r\n\r\n` + N 字节 body(`crates/integrations/zhuye-lsp/src/transport.rs`),漏字节会直接断连。
 - 配置走 `[lsp_servers.<name>]` TOML 表;env 隔离与 MCP 同口径。
 
@@ -60,6 +60,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 - 模块:`cron`、`autopilot`、`queue`、`workspace_sync`、`postgres_session`、`sse_redis`。
 - `queue` 是 session 级 FIFO 任务队列(`QueueScheduler`),以 `plugins/goal-queue` 形态交付;`cron` / `autopilot` 的类型由 `zhuye` 门面再导出(`crates/runtime/zhuye/src/lib.rs`)。
+- 队列变更先持久化候选状态再更新内存，失败返回错误；派发前须落盘 Running，终态落盘失败时重试并阻止后续派发。`enqueue`、`enqueue_goal`、`clear`、`set_running` 和结清方法均返回 `Result`。
 - 依赖 `zhuye-protocol` / `zhuye-config` / `zhuye-fs`;持久化路径沿用 `zhuye-config` 的运行时目录约定。
 
 ### Computer Use(`zhuye-computer-use`)
@@ -67,7 +68,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 - 工具面:`computer_screenshot` / `computer_click` / `computer_type` / `computer_key` / `computer_scroll`。
 - 平台重依赖(xcap 截屏 + enigo 输入)走 `real` feature 且默认关闭;关闭时统一返回 `MediaError::Unavailable`,**不 panic**(`crates/integrations/zhuye-computer-use/src/backend.rs`、`crates/integrations/zhuye-computer-use/src/types.rs`)。
 - 权限下限为 `Prompt`(宿主审批),不得降级为静默放行。
-- `crates/integrations/zhuye-computer-use/src/a11y.rs` 负责 a11y 树寻址、快照绑定与动作后验;改动作语义要同步改这里的绑定与校验。
+- `crates/integrations/zhuye-computer-use/src/a11y.rs` 负责 a11y 树寻址、快照绑定与动作后验(`ElementDisappears` 须先存在于 `before`、`ValueBecomes` 校验 `(role, name)` 身份连续性、`diff_snapshots` 按角色名多重集比对);改动作语义要同步改这里的绑定与校验。
 
 ### 浏览器控制(`zhuye-browser`)
 
@@ -100,12 +101,13 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 ### 常驻 shell(`zhuye-shell`)
 
 - 与内置 `bash` 工具的分工:bash 是一次性命令,本 crate 是可交互长驻会话(启动 → 增量读 → 写 stdin → kill)。
-- 三条正确性细节不得回退:有界分块读取并容错解码(非 UTF-8 不能让 reader 提前退出而堵死管道,跨块 UTF-8 须保留);锁不跨 await(等待退出用 `try_wait` 轮询);输出序号在拿锁后分配,保证 stdout / stderr / exit 序号与写入顺序一致。每流最多缓存 1 MiB,丢弃未读旧内容时在下次读取中报告字节数。
+- 四条正确性细节不得回退:有界分块读取并容错解码(非 UTF-8 不能让 reader 提前退出而堵死管道,跨块 UTF-8 须保留);锁不跨 await(等待退出用 `try_wait` 轮询);输出序号在拿锁后分配,保证 stdout / stderr / exit 序号与写入顺序一致;Unix `pgid` 与 Windows `JobHandle` 脱离 `Option<Child>` 单独持久化,保证直接 shell 退出后 `kill` / `remove_with_status` 仍可回收遗留后台子进程树。每流最多缓存 1 MiB,丢弃未读旧内容时在下次读取中报告字节数。
 - PTY(resize / raw mode)明确不做,不要顺手加。
 
 ### git 工作流(`zhuye-git-tools`)
 
 - 派发逻辑放 lib(可单测);`crates/integrations/zhuye-git-tools/src/bin/zhuye-git-tools-server.rs` 只做 stdio I/O,`crates/integrations/zhuye-git-tools/src/bin/zhuye-cp-hook.rs` 是 Stop hook 入口(永远退出 0,失败只写 stderr,不拦截 turn)。
+- 自动 checkpoint 只使用 Stop 事件显式提供的工作区；没有工作区时跳过，不使用进程当前目录。
 - 工具清单与 schema 由 `tools_json()` 统一产出;新增工具只改这一处。
 - 协议版本同样用常量 `PROTOCOL_VERSION` 声明。
 

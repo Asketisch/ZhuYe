@@ -91,10 +91,19 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     let decision = ctx
         .hook_engine
-        .dispatch(&HookEvent::Stop {
-            reason: StopReason::AgentDecision,
-            attempt: state.stop_hook_attempts,
-        })
+        .dispatch_with_context(
+            &HookEvent::Stop {
+                reason: StopReason::AgentDecision,
+                attempt: state.stop_hook_attempts,
+            },
+            Some(&zhuye_hooks::HookContext {
+                session_id: ctx.session_id,
+                turn_id: ctx.turn_id,
+                workspace: ctx.cfg.current_workspace(),
+                permission_mode: ctx.cfg.permission_mode(),
+                approval_policy: None,
+            }),
+        )
         .await;
     let resolved = decision.resolve();
     match resolved.deny_reason {

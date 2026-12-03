@@ -391,6 +391,9 @@ impl ZhuyeBuilder {
         }
         let mut cfg = AgentConfig::new(self.model.clone(), self.workspace.clone())
             .with_approvals(self.approvals)
+            // 修复原因：同步构造曾使用与记录器不同的 ID 和未关联的取消令牌。
+            .with_session_id(thread_id)
+            .with_cancel(cancel.clone())
             .with_context_window_overrides(app_cfg.effective_context_window_overrides(&self.model));
         if self.plan_mode {
             cfg = cfg.with_initial_permission_mode(zhuye_protocol::PermissionMode::Plan);
@@ -1856,6 +1859,45 @@ mod tests {
         let t = agent.cancel_token().clone();
         t.cancel();
         assert!(agent.cancel_token().is_cancelled());
+        assert!(
+            agent.thread().cancel_token().is_cancelled(),
+            "取消必须传递到底层会话"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_builder_uses_rollout_thread_id_for_session() {
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Zhuye::builder("mock")
+            .with_rollout_dir(dir.path())
+            .build()
+            .unwrap();
+        let session_id = agent
+            .thread()
+            .config()
+            .session_id
+            .expect("会话应使用记录器的线程 ID");
+        let mut stream = agent.submit(Submission::user_input("hello")).await;
+        while let Some(event) = stream.next().await {
+            if matches!(event.msg, zhuye_protocol::EventMsg::TurnComplete(_)) {
+                break;
+            }
+        }
+        let expected = format!("{session_id}.jsonl");
+        let mut pending = vec![dir.path().to_path_buf()];
+        let mut found = false;
+        while let Some(path) = pending.pop() {
+            for entry in std::fs::read_dir(path).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    pending.push(entry.path());
+                } else if entry.file_name() == expected.as_str() {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "会话事件和记录文件 ID 应一致");
     }
 
     #[tokio::test]

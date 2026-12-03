@@ -69,6 +69,9 @@ pub struct AgentsMdHook {
     /// 每会话只注一次(hook 实例随 thread 生命周期,SessionStart 后首个
     /// UserPromptSubmit 注入,后续跳过 —— 避免逐轮堆叠)。
     injected: AtomicBool,
+    /// 记录已占位注入的 turn_id:若该 turn 被后续 UserPromptSubmit hook
+    /// 拒绝或在进模型前取消,可通过 `rollback_prompt_submit` 撤销标记。
+    injected_turn: std::sync::Mutex<Option<zhuye_protocol::TurnId>>,
 }
 
 impl AgentsMdHook {
@@ -80,6 +83,7 @@ impl AgentsMdHook {
             workspace: workspace.into(),
             user_data_dir,
             injected: AtomicBool::new(false),
+            injected_turn: std::sync::Mutex::new(None),
         }
     }
 }
@@ -98,11 +102,18 @@ impl Hook for AgentsMdHook {
         &[HookEventKind::UserPromptSubmit]
     }
 
-    async fn handle(&self, _event: &HookEvent) -> Result<HookDecision, HookError> {
+    async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
         // 首轮语义:swap 防并发双注入(cargo test 多线程下同 hook 也不会
         // 并发同一会话,但防御性取值)。
-        if self.injected.swap(true, Ordering::Relaxed) {
+        if self.injected.swap(true, Ordering::AcqRel) {
             return Ok(HookDecision::Allow);
+        }
+        let turn_id = match event {
+            HookEvent::UserPromptSubmit { ctx, .. } => Some(ctx.turn_id),
+            _ => None,
+        };
+        if let Ok(mut g) = self.injected_turn.lock() {
+            *g = turn_id;
         }
         let content = read_agents_md_merged(&self.workspace, self.user_data_dir.clone());
         if content.trim().is_empty() {
@@ -113,6 +124,18 @@ impl Hook for AgentsMdHook {
         // append_agents_md_section 会加段头;这里只需正文段(strip 掉外层
         // 空行由 SystemMessage 包装 system-reminder 时统一)。
         Ok(HookDecision::InjectMessage(SystemMessage::new(core)))
+    }
+
+    fn rollback_prompt_submit(&self, ctx: &zhuye_hooks::HookContext) {
+        // 修复原因/依据(L84):此前 `UserPromptSubmit` 一旦翻转 `injected`,
+        // 即使同链路后续 hook Deny 或回合进模型前被取消,下一回合也不会再注入 AGENTS.md;
+        // 核对同一 turn_id 后回滚占位,让下一轮真正入模的首回合重新注入。
+        if let Ok(mut g) = self.injected_turn.lock()
+            && *g == Some(ctx.turn_id)
+        {
+            *g = None;
+            self.injected.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -340,6 +363,47 @@ mod tests {
             matches!(second, HookDecision::Allow),
             "次轮必须放行,实际 {second:?}"
         );
+    }
+
+    /// 回归测试(L84):同链路后续 hook Deny 第一回合时,AgentsMdHook 必须回滚占位,
+    /// 让下一轮未被拒绝的回合仍能注入 AGENTS.md。
+    #[tokio::test]
+    async fn agents_md_hook_首轮被拒后次轮仍注入() {
+        struct ToggleDenyHook(std::sync::Arc<AtomicBool>);
+        #[async_trait::async_trait]
+        impl Hook for ToggleDenyHook {
+            fn name(&self) -> &str {
+                "toggle-deny"
+            }
+            fn events(&self) -> &[HookEventKind] {
+                &[HookEventKind::UserPromptSubmit]
+            }
+            async fn handle(&self, _ev: &HookEvent) -> Result<HookDecision, HookError> {
+                if self.0.load(Ordering::Relaxed) {
+                    Ok(HookDecision::Deny {
+                        reason: "blocked".into(),
+                    })
+                } else {
+                    Ok(HookDecision::Allow)
+                }
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("AGENTS.md"), "必须保留的规则").unwrap();
+        let block = std::sync::Arc::new(AtomicBool::new(true));
+        let engine = zhuye_hooks::HookEngine::new();
+        engine.register(AgentsMdHook::new(ws.path(), None));
+        engine.register(ToggleDenyHook(block.clone()));
+
+        let first = engine.dispatch(&prompt_event("被拒回合")).await.resolve();
+        assert_eq!(first.deny_reason.as_deref(), Some("blocked"));
+
+        block.store(false, Ordering::Relaxed);
+        let second = engine.dispatch(&prompt_event("放行回合")).await.resolve();
+        assert_eq!(second.deny_reason, None);
+        assert_eq!(second.injected.len(), 1);
+        assert!(second.injected[0].content.contains("必须保留的规则"));
     }
 
     /// `AgentsMdHook`:无任何 AGENTS.md 时首轮也放行(不注入空段)。

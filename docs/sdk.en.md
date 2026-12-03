@@ -35,6 +35,10 @@ key); for real model configuration see
 | persistent session (SDK) | `ZhuyeAgent.spawn()` | embedding into Python / TS products: multi-turn sharing, host tools, approval interaction |
 | in-process library link | `Zhuye::builder(...)` (Rust) | the host itself is Rust; no subprocess needed |
 
+Rust `QueueScheduler` enqueue, clear, mode-change, and settlement methods
+return `Result`; callers must handle persistence errors. A persistent queue
+updates its in-memory state only after the candidate state is saved.
+
 ## Cross-language Custom Tools
 
 The most distinctive capability is **host-language tool registration**:

@@ -43,6 +43,7 @@ F15 符号级主动查询扩展与诊断缓存。
 - **glob 预编译只在 config 层**(`config.rs`):`CompiledFilePattern.glob` 一次编译,
   `matching::pick_server_for` 直接 `is_match()`,不得在路由路径上反复重编译。
 - **env 隔离与 MCP 同口径**:`env_clear()` 只放行 `HOME` / `PATH` + 用户显式 env。
+- **权限与生命周期同步**(`tool.rs` / `manager.rs` / `session/client.rs`):`LspTool::action_permission` 按 `LspAction::required_permission()` 分派(只读 action 返回 `Auto`,未知/缺失回退 `Prompt`),`is_concurrency_safe()` 返回 `true`;`LspClientInner::cancel` 共享 `peer.cancel`,且 `stop_server` 在 `shutdown` 超时后显式触发 `peer.cancel` 确保子进程与 reader/writer 退出。
 - **错误分类**(见 `error.rs` doc):配置 / 启动阶段错误在 bootstrap 路径 warn +
   跳过整 server;单次 method 调用错误转 `ToolError::*` 返回给模型。
 

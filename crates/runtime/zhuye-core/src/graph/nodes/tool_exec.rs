@@ -191,6 +191,14 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
             slot.end_tool(name);
         }
     }
+    // 修复原因/依据(L104):下方 `turn_content.append(&mut state.latest_content)` 会清空
+    // `state.latest_content`,此前 ExitPlanMode 回退时传入已被清空的 `&state.latest_content`
+    // 导致文本 plan 恒丢失。仅当本批含 ExitPlanMode 调用时预先保留本步助手输出快照。
+    let step_blocks_for_plan = if call_meta.values().any(|(name, _)| name == "ExitPlanMode") {
+        state.latest_content.clone()
+    } else {
+        Vec::new()
+    };
     // 在写入结果前归档本批模型输出,保持调用与结果在 rollout 中成对。
     // 若只移除 ToolUse,恢复时会把孤立结果丢弃,导致重连后模型失去工具上下文。
     state.turn_content.append(&mut state.latest_content);
@@ -371,7 +379,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
                         // 到 resolve_plan_markdown 的 args/latest_content 逻辑。
                         let workspace = ctx.cfg.current_workspace();
                         let markdown = read_latest_plan_file(&workspace)
-                            .unwrap_or_else(|| resolve_plan_markdown(&args, &state.latest_content));
+                            .unwrap_or_else(|| resolve_plan_markdown(&args, &step_blocks_for_plan));
                         // 阻塞等待用户审批。无论批准/Revise 都回 PreLoop,
                         // 下一轮按已翻转的 mode 自然推进。
                         // v1.x 计划收尾守卫:PlanReady 已派发,check_stop
@@ -943,23 +951,48 @@ fn resolve_plan_markdown(args: &serde_json::Value, latest_content: &[ContentBloc
     FALLBACK_PLAN_MARKDOWN.to_string()
 }
 
-/// 扫描 `<workspace>/.zhuye/plan/` 目录，返回最新修改的 `.md` 文件内容。
+/// 递归扫描 `<workspace>/.zhuye/plan/` 目录，返回最新修改的 `.md` 文件内容。
 ///
-/// agent 在 Plan mode 下用 write 工具把完整 plan markdown 写入 plan 文件，
-/// ExitPlanMode 调用时从此处读取而非依赖工具参数。目录不存在或为空时返回
-/// `None`（调用方回退到 args/latest_content）。best-effort：IO 错误静默降级。
+/// 修复原因/依据(L104):此前仅读 `.zhuye/plan/` 顶层目录,PlanWrite 或手工写入子目录
+/// (如 `.zhuye/plan/v2/auth.md`)的计划文件无法被 `ExitPlanMode` 识别;现递归遍历子目录
+/// (显式跳过 symlink 防环),按最新修改时间选取非空 `.md`。
 pub(crate) fn read_latest_plan_file(workspace: &std::path::Path) -> Option<String> {
+    fn collect_newest(
+        dir: &std::path::Path,
+        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.filter_map(|e| e.ok()) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                collect_newest(&path, best);
+                continue;
+            }
+            if ft.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                if let Ok(meta) = entry.metadata()
+                    && let Ok(modified) = meta.modified()
+                {
+                    let replace = best.as_ref().is_none_or(|(prev, _)| modified > *prev);
+                    if replace {
+                        *best = Some((modified, path));
+                    }
+                }
+            }
+        }
+    }
+
     let plan_dir = workspace.join(".zhuye/plan");
-    let latest = std::fs::read_dir(&plan_dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-        .filter_map(|e| {
-            let modified = e.metadata().ok()?.modified().ok()?;
-            Some((modified, e.path()))
-        })
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path)?;
+    let mut best = None;
+    collect_newest(&plan_dir, &mut best);
+    let (_, latest) = best?;
     let content = std::fs::read_to_string(&latest).ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -1480,5 +1513,20 @@ mod tests {
         let resolved = resolve_plan_draft_path("PlanWrite", &args, &ws);
         assert!(resolved.is_none(), "plan_dir 不存在时应当返回 None");
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn read_latest_plan_file_finds_nested_markdown() {
+        let tws = TempWorkspace::new();
+        tws.write_plan(
+            "nested/team/architecture.md",
+            "# Nested Plan\n- nested step",
+        );
+        let got = read_latest_plan_file(&tws.ws);
+        assert_eq!(
+            got.as_deref(),
+            Some("# Nested Plan\n- nested step"),
+            "子目录下的 plan.md 也应被递归读取"
+        );
     }
 }

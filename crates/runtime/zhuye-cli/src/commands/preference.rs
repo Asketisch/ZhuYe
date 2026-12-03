@@ -12,7 +12,7 @@
 //! pending(偏好变了,旧确认不再适用)。
 
 use anyhow::{Context, Result};
-use zhuye_memory::{PreferenceStore, load_preferences, save_preferences};
+use zhuye_memory::{PreferenceStore, load_preferences, update_preferences};
 
 /// `$ZHUYE_HOME/preferences.json`(与 bootstrap / preference 工具同源,
 /// 经 `data_path_or_relative` 统一走 ZHUYE_HOME 口径)。
@@ -71,13 +71,12 @@ pub fn forget(key: &str) -> Result<()> {
 /// 时不写盘,打印 no-op 提示。
 fn change(key: &str, label: &str, op: impl FnOnce(&mut PreferenceStore) -> bool) -> Result<()> {
     let path = preferences_path();
-    let mut store =
-        load_preferences(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    if !op(&mut store) {
+    let changed = update_preferences(&path, op)
+        .with_context(|| format!("cannot update {}", path.display()))?;
+    if !changed {
         println!("preference `{key}`: no-op (not found or already in target state)");
         return Ok(());
     }
-    save_preferences(&path, &store).with_context(|| format!("cannot write {}", path.display()))?;
     println!("{label} preference `{key}` ({})", path.display());
     Ok(())
 }

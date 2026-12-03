@@ -30,6 +30,10 @@ ZHUYE_BIN="$PWD/target/debug/zhuye" ZHUYE_MODEL=mock python3 -c \
 | 常驻会话(SDK) | `ZhuyeAgent.spawn()` | 嵌进 Python / TS 产品,多轮共享、宿主工具、审批交互 |
 | 进程内库链接 | `Zhuye::builder(...)`(Rust) | 宿主就是 Rust,免子进程 |
 
+Rust 的 `QueueScheduler` 入队、清空、模式切换及结清接口返回 `Result`；
+调用方需要处理持久化错误。带存储的队列只在候选状态写入成功后更新内存，
+所以失败不会被报告为任务已加入或删除。
+
 ## 跨语言自定义工具
 
 最有特点的能力是**宿主语言工具注册**:把 Python / TS 函数声明成工具

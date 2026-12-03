@@ -334,6 +334,9 @@ async fn marketplace_add_file_copies_into_cache_subdir() {
             .join("marketplace.json")
             .exists()
     );
+    marketplace_remove("file-mkt").unwrap();
+    assert!(!cache_dir.exists());
+    assert!(src_json.exists(), "原始清单不能随托管缓存删除");
 }
 
 /// marketplace_add github 缺 --repo 报错(Phase E 起真的接,先校验 flag)。
@@ -541,12 +544,10 @@ async fn marketplace_add_rejects_reserved_name() {
     assert!(format!("{err}").contains("invalid marketplace name"));
 }
 
-/// marketplace_remove 真删 install_location。
-/// Phase D 决策:Directory fetcher 不复制 → install_location 直接指向
-/// source.path。remove 会清掉 source.path 整个目录。
+/// 目录来源是用户原始目录，移除注册时不得删除目录及其中的数据。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn marketplace_remove_purges_install_location() {
+async fn marketplace_remove_preserves_directory_source() {
     let home = TempDir::new().unwrap();
     let _guard = lock_home(home.path());
 
@@ -570,15 +571,96 @@ async fn marketplace_remove_purges_install_location() {
     .await
     .unwrap();
 
-    // 2. source.path 应存在(Directory fetcher 不复制,直接用 source.path)。
-    assert!(mkt_root.exists());
-    assert!(mkt_root.join(".claude-plugin/marketplace.json").exists());
-
-    // 3. remove —— 真删 install_location(= source.path)。
+    let sentinel = mkt_root.join("personal-data.txt");
+    fs::write(&sentinel, "keep this").unwrap();
     marketplace_remove("purge-mkt").unwrap();
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep this");
+    assert!(mkt_root.join(".claude-plugin/marketplace.json").exists());
+    assert!(
+        load_known_marketplaces(&default_marketplaces_path().unwrap())
+            .unwrap()
+            .marketplaces
+            .is_empty()
+    );
+}
 
-    // 4. install_location 应被删。
-    assert!(!mkt_root.exists());
+/// 损坏或被修改的注册记录不得将缓存清理指向用户目录。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn marketplace_remove_preserves_unowned_record_path() {
+    let home = TempDir::new().unwrap();
+    let _guard = lock_home(home.path());
+    let manifest = home.path().join("marketplace.json");
+    fs::write(
+        &manifest,
+        r#"{"name":"file-mkt","owner":{"name":"X"},"plugins":[]}"#,
+    )
+    .unwrap();
+    marketplace_add(
+        "file-mkt",
+        crate::MarketplaceSourceKind::File,
+        None,
+        None,
+        None,
+        None,
+        Some(manifest.to_str().unwrap()),
+    )
+    .await
+    .unwrap();
+
+    let outside = home.path().join("personal");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("sentinel"), "keep this").unwrap();
+    let path = default_marketplaces_path().unwrap();
+    let mut known = load_known_marketplaces(&path).unwrap();
+    let name = zhuye_plugin::MarketplaceName::parse("file-mkt").unwrap();
+    known.marketplaces.get_mut(&name).unwrap().install_location = outside.clone();
+    marketplace::write_known_marketplaces(&path, &known).unwrap();
+
+    marketplace_remove("file-mkt").unwrap();
+    assert_eq!(
+        fs::read_to_string(outside.join("sentinel")).unwrap(),
+        "keep this"
+    );
+}
+
+/// 托管目录被替换成符号链接后，不得删除链接指向的用户文件。
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn marketplace_remove_preserves_symlinked_cache() {
+    use std::os::unix::fs::symlink;
+
+    let home = TempDir::new().unwrap();
+    let _guard = lock_home(home.path());
+    let manifest = home.path().join("marketplace.json");
+    fs::write(
+        &manifest,
+        r#"{"name":"file-mkt","owner":{"name":"X"},"plugins":[]}"#,
+    )
+    .unwrap();
+    marketplace_add(
+        "file-mkt",
+        crate::MarketplaceSourceKind::File,
+        None,
+        None,
+        None,
+        None,
+        Some(manifest.to_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    let cache = default_plugins_root().unwrap().join("marketplaces");
+    fs::remove_dir_all(&cache).unwrap();
+    let personal = home.path().join("personal");
+    fs::create_dir_all(personal.join("file-mkt")).unwrap();
+    fs::write(personal.join("file-mkt/sentinel"), "keep this").unwrap();
+    symlink(&personal, &cache).unwrap();
+    marketplace_remove("file-mkt").unwrap();
+    assert_eq!(
+        fs::read_to_string(personal.join("file-mkt/sentinel")).unwrap(),
+        "keep this"
+    );
 }
 
 /// marketplace_remove 不存在的名字报错。

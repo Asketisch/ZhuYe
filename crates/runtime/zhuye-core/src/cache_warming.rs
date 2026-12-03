@@ -90,8 +90,8 @@ pub struct WarmingStats {
 /// 由 `model_call` 喂候选、turn 边界排程。
 pub struct CacheWarmingScheduler {
     settings: Arc<RwLock<CacheWarmingSettings>>,
-    /// 会话父令牌:Shutdown 级联取消保温任务。
-    parent_cancel: CancellationToken,
+    /// 会话父令牌:Shutdown 级联取消保温任务(with_cancel 可重绑)。
+    parent_cancel: RwLock<CancellationToken>,
     /// 缓存代际(与 `AgentConfig::cache_generation` 共享同一 Arc)。
     generation: Arc<AtomicU64>,
     candidate: Mutex<Option<WarmCandidate>>,
@@ -123,7 +123,7 @@ impl CacheWarmingScheduler {
     ) -> Self {
         Self {
             settings: Arc::new(RwLock::new(settings)),
-            parent_cancel,
+            parent_cancel: RwLock::new(parent_cancel),
             generation,
             candidate: Mutex::new(None),
             active_cancel: Mutex::new(None),
@@ -198,7 +198,7 @@ impl CacheWarmingScheduler {
             }
         }
         // 单飞:旧任务 cancel 后在新任务循环首轮被感知,不再竞争。
-        let cancel = self.parent_cancel.child_token();
+        let cancel = self.parent_cancel.read().child_token();
         if let Some(old) = self.active_cancel.lock().replace(cancel.clone()) {
             old.cancel();
         }
@@ -211,6 +211,12 @@ impl CacheWarmingScheduler {
         if let Some(token) = self.active_cancel.lock().take() {
             token.cancel();
         }
+    }
+
+    /// 重绑会话父取消令牌(供 `AgentConfig::with_cancel` 调用),先停掉在飞保温任务再切换父令牌。
+    pub fn rebind_parent_cancel(&self, parent_cancel: CancellationToken) {
+        self.cancel_active();
+        *self.parent_cancel.write() = parent_cancel;
     }
 
     /// 保温主循环:睡到刷新点 → 复查(设置 / 代际 / 窗口 / TTL)→

@@ -138,6 +138,9 @@ pub struct AgentConfig {
     /// `SessionConfigured` 时用 `zhuye_llm::context_window_for` 算出后写入
     /// (热重载切 model 后刷新)。`get_context_remaining` 工具读它做分母。
     pub context_window_size: Arc<RwLock<Option<u32>>>,
+    /// 最近一次 LLM 调用的当前上下文 `input_tokens`,共享给 `ToolContext` 以
+    /// 供 `get_context_remaining` 计算本轮真实窗口余量。
+    pub last_context_tokens: Arc<RwLock<Option<u32>>>,
     /// Per-model 上下文窗口覆盖表(从 config.toml `[context_windows]` 段读入,
     /// 优先于内置 `context_window_for` 静态回退表,让私端/新模型无需改代码)。
     /// submission_loop 在 `SessionConfigured` 时先查这个 map,再走回退表。
@@ -406,6 +409,7 @@ impl AgentConfig {
             token_budget: Arc::new(RwLock::new(None)),
             max_iterations: Arc::new(RwLock::new(DEFAULT_MAX_ITERATIONS)),
             context_window_size: Arc::new(RwLock::new(None)),
+            last_context_tokens: Arc::new(RwLock::new(None)),
             context_window_overrides: Arc::new(RwLock::new(HashMap::new())),
             force_compact_next: Arc::new(RwLock::new(false)),
             compact_focus: Arc::new(RwLock::new(None)),
@@ -575,6 +579,7 @@ impl AgentConfig {
         ctx.session_usage = Arc::clone(&self.session_usage);
         ctx.token_budget = Arc::clone(&self.token_budget);
         ctx.context_window_size = Arc::clone(&self.context_window_size);
+        ctx.last_context_tokens = Arc::clone(&self.last_context_tokens);
         // 工具级 env(如 BRAVE_API_KEY)从 TOML 段注入到每个 ToolContext。
         ctx.env = self.tool_env.clone();
         // v1.x:`[sandbox]` 段的 writable_dirs / allow_network 透传到每个
@@ -699,6 +704,10 @@ impl AgentConfig {
     /// 用外部 `CancellationToken` 替换默认 token —— 集成测试共享 cancel
     /// 用。生产代码不需要这条路径 (`zhuye-exec` 自己 wire Ctrl-C)。
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        // 修复原因/依据(L89):此前 with_cancel 只换了 `self.cancel`,
+        // `cache_warming` 仍从构造期旧 token 派生 child token,外部 cancel
+        // 不会停掉已布防的保温任务。同步重绑调度器父令牌。
+        self.cache_warming.rebind_parent_cancel(cancel.clone());
         self.cancel = cancel;
         self
     }
@@ -799,13 +808,27 @@ impl AgentConfig {
         if key.is_empty() {
             return None;
         }
+        // 修复原因/依据(L88):此前使用双向 `k.starts_with(&key) || key.starts_with(k)` 且未
+        // 归一化映射键、未按最长前缀优先,同组下短前缀 `"gpt-4"` 与具体名或混合大小写键可能
+        // 错位覆盖。改为先归一化键精确匹配,再按"输入以归一化键为前缀"取最长键(同长按字典序确定性平手)。
         let map = self.context_window_overrides.read();
         if let Some(v) = map.get(&key) {
             return Some(*v);
         }
+        if let Some((_, v)) = map
+            .iter()
+            .filter(|(k, _)| zhuye_llm::normalize_model_spec(k) == key)
+            .min_by(|(ka, _), (kb, _)| ka.cmp(kb))
+        {
+            return Some(*v);
+        }
         map.iter()
-            .find(|(k, _)| k.starts_with(&key) || key.starts_with(k.as_str()))
-            .map(|(_, v)| *v)
+            .filter_map(|(k, v)| {
+                let norm = zhuye_llm::normalize_model_spec(k);
+                (!norm.is_empty() && key.starts_with(&norm)).then_some((norm, *v))
+            })
+            .max_by(|(ka, _), (kb, _)| ka.len().cmp(&kb.len()).then_with(|| kb.cmp(ka)))
+            .map(|(_, v)| v)
     }
 
     /// 当前覆盖表快照,用于测试 / 诊断。
@@ -1307,5 +1330,29 @@ mod tests {
         let id = ThreadId::new();
         let cfg = AgentConfig::new("anthropic/x", "/tmp").with_session_id(id);
         assert_eq!(cfg.session_id, Some(id), "with_session_id 应注入 id");
+    }
+
+    #[test]
+    fn context_window_override_longest_prefix_and_case_insensitive() {
+        let mut windows = HashMap::new();
+        windows.insert("gpt-4".into(), 8_192);
+        windows.insert("gpt-4o".into(), 128_000);
+        windows.insert("gpt-4o-mini-2026".into(), 200_000);
+        let cfg = AgentConfig::new("openai/gpt-4o", "/tmp").with_context_window_overrides(windows);
+        assert_eq!(
+            cfg.context_window_override_for("OPENAI/GPT-4O-MINI"),
+            Some(128_000),
+            "应命中 normalized 最长前缀 gpt-4o 而非短前缀 gpt-4"
+        );
+        assert_eq!(
+            cfg.context_window_override_for("gpt-4"),
+            Some(8_192),
+            "精确短键应命中自身"
+        );
+        assert_eq!(
+            cfg.context_window_override_for("gpt"),
+            None,
+            "反向子串不应误命中更长 override 键"
+        );
     }
 }

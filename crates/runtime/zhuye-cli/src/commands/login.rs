@@ -13,7 +13,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
-use zhuye_config::{ZhuyeConfig, default_config_path, load_default};
+use zhuye_config::{ZhuyeConfig, default_config_path};
 
 /// v0.4: `zhuye login` 子命令的实际实现。
 ///
@@ -49,8 +49,8 @@ pub fn run(provider: &str, api_key: Option<String>, force: bool) -> anyhow::Resu
         );
     }
 
-    // 3. 加载当前 config(缺失 / 解析失败回退 Default)。
-    let mut cfg = load_default();
+    // 3. 加载当前 config；已有文件读取或解析失败时不得覆盖。
+    let mut cfg = load_for_update()?;
 
     // 4. 改对应模型组的 api_key。
     apply_key(&mut cfg, &provider, api_key);
@@ -69,6 +69,19 @@ pub fn run(provider: &str, api_key: Option<String>, force: bool) -> anyhow::Resu
         path.display()
     );
     Ok(())
+}
+
+/// 更新配置前严格读取；仅文件确实不存在时创建默认配置。
+pub(crate) fn load_for_update() -> anyhow::Result<ZhuyeConfig> {
+    let path =
+        default_config_path().ok_or_else(|| anyhow!("HOME unset; cannot locate config dir"))?;
+    // 修复原因：宽松加载器会把损坏配置变成默认值，随后写回会丢失原文件。
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => zhuye_config::load_from_str(&contents)
+            .with_context(|| format!("cannot update invalid config {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ZhuyeConfig::default()),
+        Err(e) => Err(e).with_context(|| format!("cannot read config {}", path.display())),
+    }
 }
 
 /// 把 `provider` 字符串归一化为小写 trim;返回 `None` 表示未知。
@@ -134,7 +147,8 @@ pub fn write_config_to(cfg: &ZhuyeConfig, path: &Path) -> anyhow::Result<PathBuf
             .with_context(|| format!("failed to create config parent dir {}", parent.display()))?;
     }
     let s = toml::to_string_pretty(cfg).context("failed to serialize ZhuyeConfig")?;
-    std::fs::write(path, s).with_context(|| format!("failed to write {}", path.display()))?;
+    zhuye_fs::write_atomic(path, s.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(path.to_path_buf())
 }
 

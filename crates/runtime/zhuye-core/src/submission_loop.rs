@@ -26,7 +26,7 @@ use zhuye_protocol::{
 use zhuye_tools::{
     ApprovalGate, ApprovalWaiters, AskUserInputWaiters, AskUserQuestionWaiters, PlanApprovalGate,
     ToolExecutionQueue, ToolRegistry, complete_approval, complete_ask_user_input,
-    complete_ask_user_question, complete_plan_approval,
+    complete_ask_user_question,
 };
 
 use crate::background_tasks::BackgroundTaskQueue;
@@ -584,415 +584,37 @@ pub async fn submission_loop(
                     ))
                     .await;
 
-                // v1.5 E1:UserPromptSubmit hook —— prompt 进模型前的最后
-                // 一道用户可编程关卡。Deny 拒绝整个回合(Error + Abort,
-                // prompt 不进模型也不落盘);InjectMessage 以
-                // `<system-reminder>` 附加引导后照常执行。
-                {
-                    let hook_ctx = HookContext {
-                        session_id,
-                        turn_id,
-                        workspace: cfg.current_workspace(),
-                        permission_mode: cfg.permission_mode(),
-                        approval_policy: thread_settings.approval_policy,
-                    };
-                    let prompt_text = merged_items
-                        .iter()
-                        .filter_map(|i| match i {
-                            UserInputItem::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let decision = hook_engine
-                        .dispatch(&HookEvent::UserPromptSubmit {
-                            text: prompt_text,
-                            ctx: hook_ctx,
-                        })
-                        .await;
-                    let resolved = decision.resolve();
-                    if let Some(reason) = resolved.deny_reason {
-                        tracing::info!(reason = %reason, "UserPromptSubmit denied; rejecting turn");
-                        // 本回合被 hook 拒绝、不会 spawn 回合任务 → 在飞回合
-                        // 表里的登记条目无人注销,必须在此移除。否则陈旧条目
-                        // 会让后续空闲期 `Op::Interrupt` 误判「有在飞回合」,
-                        // 既 cancel 不到任何东西、也不发空闲分支的 TurnAborted
-                        // 回执,客户端看不到任何响应。
-                        active_turns.lock().remove(&turn_id);
-                        let _ = turn_tx
-                            .send(Event::new(
-                                sub.id.clone(),
-                                EventMsg::Error(zhuye_protocol::ErrorEvent {
-                                    message: format!("prompt rejected by hook: {reason}"),
-                                    code: "prompt_rejected".into(),
-                                    details: Some(serde_json::json!({ "reason": reason })),
-                                }),
-                            ))
-                            .await;
-                        let _ = turn_tx
-                            .send(Event::new(
-                                sub.id.clone(),
-                                EventMsg::TurnAborted(TurnAbortedEvent {
-                                    turn_id,
-                                    reason: AbortReason::Error {
-                                        code: "prompt_rejected".into(),
-                                        message: reason,
-                                    },
-                                }),
-                            ))
-                            .await;
-                        continue; // 跳过本回合:不落盘、不进模型。
-                    }
-                    if !resolved.injected.is_empty() {
-                        let guidance = resolved
-                            .injected
-                            .iter()
-                            .map(|m| m.content.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        merged_items.push(UserInputItem::Text {
-                            text: format!("<system-reminder>{guidance}</system-reminder>"),
-                        });
-                    }
-                }
-
-                // 崩溃后记录的开始项可能已经产生副作用。通知宿主并把同一
-                // 事实写入本轮输入,避免模型在看不到原调用时盲目重试。
-                let uncertain = std::mem::take(&mut *cfg.recovered_tool_executions.lock());
-                if !uncertain.is_empty() {
-                    for item in &uncertain {
-                        let _ = turn_tx
-                            .send(Event::new(
-                                sub_id.clone(),
-                                EventMsg::ToolExecutionUncertain(item.clone()),
-                            ))
-                            .await;
-                    }
-                    let details = serde_json::to_string(&uncertain).unwrap_or_default();
-                    merged_items.push(UserInputItem::Text {
-                        text: format!(
-                            "<system-reminder>以下工具执行结果未知,可能已产生副作用;请先核实,不要自动重试。记录为数据:{details}</system-reminder>"
-                        ),
-                    });
-                }
-
-                // 由用户输入构造初始 message 列表。
-                // v1.2 P0:Text + Image items 合并为同一个 UserContent blocks 数组,
-                // 让 provider 收到原子化的图文消息。Text-only 单 item 路径与旧行为
-                // 完全一致;LocalImage / Skill 就地展开;QuestionAnswer 已在
-                // 上方分流给 question gate,不进本 turn 上下文。
-                let messages = user_input_items_to_messages(merged_items, &cfg.current_workspace());
-
-                // v1.x 每轮回填:有 recorder 时,每轮 UserInput 前从 rollout
-                // 重建会话历史。放在写本轮 user 记录**之前** replay,历史里
-                // 天然不含本轮输入,不会重复;也让 `Op::Rewind` 截断后下一轮
-                // 自然从更短的 rollout 回放(rewind 分支注释声称的设计落地)。
-                // 这修复了跨轮失忆:引擎除 preload-once 外此前无任何跨轮累积,
-                // 第 2 轮起模型只看到新输入。
-                // 无 recorder 的线程保留旧 preload-once 语义(resume 路径的
-                // recorder 绑定旧 id,replay 已含全部历史,preload 不再叠加,
-                // 避免重复 echo)。
-                let mut replay_record_count = None;
-                let mut last_message_turn_id = None;
-                let retained_history = cfg
-                    .in_memory_history_authoritative
-                    .then(|| serial_history.lock().clone())
-                    .filter(|history| !history.is_empty());
-                let base: Vec<ChatMessage> = if let Some(history) = retained_history {
-                    history
-                } else if let Some(rec) = cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
-                    match rec.replay(session_id).await {
-                        Ok(records) => {
-                            replay_record_count = Some(records.len());
-                            last_message_turn_id = records.iter().rev().find_map(|record| {
-                                if let RolloutRecord::Message { turn_id, .. } = record {
-                                    Some(*turn_id)
-                                } else {
-                                    None
-                                }
-                            });
-                            let mut base = crate::resume::records_to_preload(&records);
-                            // v1.12 回归修复:子代理线程(factory 装配
-                            // rollout_base 后落独立 JSONL)首回合 replay
-                            // 只有 SessionMeta,若就此采用会**丢弃**
-                            // `preload_messages` —— 父上下文按需交接
-                            // (`context_tail` / pass_context_messages)
-                            // 整链断链。rollout 尚无对话记录(全新子
-                            // 会话)时用 preload 作种子历史;已有对话
-                            // 记录时维持 replay 口径,不重复叠加。
-                            if base.is_empty() {
-                                // 回放成功但没有消息也有意义:显式回退可能
-                                // 清空历史,用内存副本会复活已删除的消息。
-                                base = std::mem::take(&mut *cfg.preload_messages.write());
-                            }
-                            base
-                        }
-                        Err(e) => {
-                            // 回填失败不致命:退化为无历史轮(与 recorder
-                            // 缺席同款),本轮对话照常进行。
-                            tracing::warn!("rollout replay 回填失败,退化为无历史轮: {e:#}");
-                            if cfg.serial_turns {
-                                serial_history.lock().clone()
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                    }
-                } else {
-                    let history = serial_history.lock().clone();
-                    if cfg.serial_turns && !history.is_empty() {
-                        history
-                    } else {
-                        std::mem::take(&mut *cfg.preload_messages.write())
-                    }
-                };
-
-                if let Some(rec) = cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
-                    let _ = rec
-                        .record(RolloutRecord::HistorySnapshot {
-                            turn_id,
-                            replay_record_count,
-                            last_message_turn_id,
-                            visible_messages: base.len(),
-                        })
-                        .await;
-                }
-
-                // v1.2 P2:持久化本轮 user 输入(此前从未落盘)。
-                // submission_loop 原先只在 turn 结束后写 assistant 的最后一条
-                // 纯文本,user 消息全 workspace 无一处持久化,导致 session JSONL
-                // 缺一半对话(磁盘实证:83 文件中 26 个零 message)。
-                //
-                // 此处只持久化「本轮新输入」(line 277 的 messages),严格在
-                // preload 历史 extend 之前 —— 避免把 `--resume` 回放的历史 user
-                // 消息重复落盘(那些历史已经在父 session 文件里了)。
-                //
-                // 数据格式:把 llm 层 ContentBlock(仅 Text/Image 两变体)映射成
-                // protocol 层 ContentBlock,统一存为 Vec<protocol ContentBlock>
-                // 的 JSON 数组 —— 与 assistant 落盘格式对称,让 resume / fork
-                // 能无损还原(含图文混排)。
-                if let Some(rec) = cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
-                    let user_blocks: Vec<zhuye_protocol::ContentBlock> = messages
-                        .iter()
-                        .filter_map(|m| match m {
-                            ChatMessage::User(uc) => Some(uc.blocks.iter().cloned()),
-                            _ => None,
-                        })
-                        .flatten()
-                        .map(|b| match b {
-                            zhuye_llm::ContentBlock::Text { text } => {
-                                zhuye_protocol::ContentBlock::Text { text }
-                            }
-                            zhuye_llm::ContentBlock::Image { data, mime_type } => {
-                                zhuye_protocol::ContentBlock::Image { data, mime_type }
-                            }
-                        })
-                        .collect();
-                    if !user_blocks.is_empty() {
-                        let _ = rec
-                            .record(RolloutRecord::message(
-                                turn_id,
-                                MessageRole::User,
-                                serde_json::to_value(&user_blocks)
-                                    .unwrap_or(serde_json::Value::Null),
-                            ))
-                            .await;
-                    }
-                }
-
-                // v1.x resume / 每轮回填:把上面算出的 base 历史(recorder
-                // replay 或 preload-once)前置到当前用户输入之前。`pre_loop`
-                // 会在本 turn 首次进入时把 `ctx.messages` 整体 seed 进
-                // `state.messages`,因此历史 + 新输入会一起进入会话上下文。
-                let messages = if base.is_empty() {
-                    messages
-                } else {
-                    let mut v = base;
-                    v.extend(messages);
-                    v
-                };
-
-                // v1.x:全局迭代上限(env/TOML 解析),可被激活 agent 的
-                // `max_turns` 进一步收紧(取 `min`,即更严格的优先)。
-                let global_max = cfg.current_max_iterations();
-                let max_iterations = cfg
-                    .m4
-                    .as_ref()
-                    .and_then(|m| m.active_agent_def.max_turns)
-                    .map_or(global_max, |n| n.min(global_max));
-
-                // v1.5 R1:ThreadSettingsOverrides 诚实化 —— 三个死字段
-                // 全部消费:
-                // - max_tool_concurrency:热调工具执行队列并发上限(每 turn 可变);
-                // - approval_policy:Prompt/Deny 强制本回合启用审批门
-                //   (Deny 额外置 deny-all,需审批工具一律拒);Auto 跟随会话;
-                // - sandbox_policy:OS 沙箱覆盖(OsSandbox=强制开,
-                //   WorkspaceOnly/FullAccess=关 OS 层,文件工具路径检查不受影响)。
-                if let Some(mc) = thread_settings.max_tool_concurrency {
-                    tools_queue.set_max_concurrency(mc);
-                    tracing::info!(
-                        max_concurrency = mc,
-                        "thread_settings: tool concurrency adjusted"
-                    );
-                }
-                let turn_approval_enabled = match thread_settings.approval_policy {
-                    Some(zhuye_protocol::ApprovalPolicy::Prompt) => {
-                        tracing::info!("thread_settings: approval forced on (prompt)");
-                        true
-                    }
-                    Some(zhuye_protocol::ApprovalPolicy::Deny) => {
-                        tracing::info!("thread_settings: approval deny-all for this turn");
-                        true
-                    }
-                    Some(
-                        zhuye_protocol::ApprovalPolicy::AutoApprove
-                        | zhuye_protocol::ApprovalPolicy::FullAccess,
-                    ) => true,
-                    Some(zhuye_protocol::ApprovalPolicy::Auto) | None => approval_enabled,
-                };
-                // v1.x:Op 未指定 sandbox_policy 时回退到配置表态
-                // (`AgentConfig.sandbox_default`)—— 两者都 None 才跟随 env。
-                let sandbox_override = thread_settings
-                    .sandbox_policy
-                    .map(|p| matches!(p, zhuye_protocol::SandboxPolicy::OsSandbox))
-                    .or(cfg.sandbox_default);
-
-                let ctx = NodeContext {
-                    turn_id,
-                    session_id,
-                    model: model.clone(),
-                    policy: cfg.policy.clone(),
-                    registry: registry.clone(),
-                    hook_engine: hook_engine.clone(),
-                    tools_queue: tools_queue.clone(),
-                    sub_id: sub_id.clone(),
-                    // v1.4 A1:回合级令牌(非会话级)—— `Op::Interrupt`
-                    // 经在飞回合表 cancel 它;`Op::Shutdown` 经父令牌级联。
-                    // 对 graph 各节点而言与旧会话令牌语义兼容(select! /
-                    // kill_on_cancel 不变)。
-                    cancel: turn_cancel.clone(),
-                    event_tx: turn_tx.clone(),
-                    messages,
-                    max_iterations,
-                    m4: cfg.m4.clone(),
-                    recorder: cfg.m4.as_ref().and_then(|m| m.recorder.clone()),
-                    // v1.x S4:`/effort` 切换的读取源。`Clone` 后多副本共享
-                    // 同一把 RwLock,`model_call` 在入口拍快照,单轮 LLM
-                    // 调用不受中途 `/effort` 切换影响。
-                    effort: cfg.effort.clone(),
-                    // v1.2 P1-12:会话级 token 用量 / 预算。与 `cfg` 共享同一把
-                    // RwLock(`Arc` clone),`model_call` 写、预算检查 /
-                    // get_context_remaining 工具读。
-                    session_usage: cfg.session_usage.clone(),
-                    token_budget: cfg.token_budget.clone(),
-                    force_compact_next: cfg.force_compact_next.clone(),
-                    telemetry: cfg.telemetry.clone(),
-                    goal: cfg.goal.clone(),
-                    todos_slot: todos_slot.clone(),
-                    todo_persistence: todo_persistence.clone(),
-                    // v1.x Plan mode:把 submission_loop 拥有的共享
-                    // `PlanApprovalGate` 与 session subscriber list clone
-                    // 进去,让 `tool_exec` 在 LLM 调 EnterPlanMode /
-                    // ExitPlanMode 工具时能直接注册 waiter + emit
-                    // `PlanRequest` / `PlanReady`(无须额外 message
-                    // 通道把工具结果转发回主循环)。
-                    plan_approval_gate: Some(plan_approval_gate.clone()),
-                    plan_session_subs: Some(session_subs.clone()),
-                    session_seq: Some(Arc::clone(&session_seq)),
-                    // v1.4 A2:共享会话级转向队列,pre_loop 每次入口收割。
-                    steering_queue: Some(steering_queue.clone()),
-                    // 在飞异步子代理登记表(与工具侧同一份 Arc)—— check_stop
-                    // 据此挂起等待并把子代理结果注回本轮上下文。
-                    pending_subagents: Some(cfg.pending_subagents.clone()),
-                    // v1.5 R1:每回合沙箱覆盖。
-                    sandbox_override,
-                    // 同上:把 `cfg.clone()` 传下去,让
-                    // `spawn_plan_approval_waiter` 能在 user approve
-                    // 后翻转会话级 `permission_mode` 槽。
-                    cfg: cfg.clone(),
-                    approval_gate: turn_approval_enabled.then(|| {
-                        let g = ApprovalGate::with_state(
-                            turn_tx.clone(),
-                            sub_id.clone(),
-                            approval_waiters.clone(),
-                            session_allow.clone(),
-                            cfg.permission_resolver.clone(),
-                            Some(question_waiters.clone()),
-                            Some(user_input_waiters.clone()),
-                            Some(
-                                cfg.inherited_approval_mode
-                                    .clone()
-                                    .unwrap_or_else(|| cfg.permission_mode.clone()),
-                            ),
-                        )
-                        // 挂上本回合的**回合级**取消令牌:`Op::Interrupt`
-                        // 取消的是它,而 gate 的等待此前只观察会话级令牌
-                        // (调用方 `ToolContext.cancel` 传的是会话级)——
-                        // 于是「agent 正在等审批时按中断」**不解除等待**,
-                        // 回合永远停在审批门上(既没有 turn_aborted 也没有
-                        // turn_complete)。gate 是每回合构造的,挂回合令牌安全。
-                        .with_turn_cancel(turn_cancel.clone())
-                        .with_turn_policy(thread_settings.approval_policy)
-                        // v1.12:挂起交互注册表 + rollout 审计 —— gate 真相
-                        // 上收引擎:reload 后 `pending_interactions()` 可查,
-                        // 注册 / 了结落 `InteractionRequest` / `Resolution`。
-                        .with_pending_registry(cfg.approval_context.pending.clone())
-                        .with_recorder(cfg.m4.as_ref().and_then(|m| m.recorder.clone()));
-                        // P2 `yolo-classifier`:把 cfg 的启发式分类器注入 gate。
-                        if cfg.yolo_classifier.is_some() {
-                            g.set_yolo_classifier(
-                                cfg.yolo_classifier.clone(),
-                                Some(cfg.yolo_threshold),
-                            );
-                        }
-                        // v1.5 R1:approval_policy = deny → 回合级 deny-all。
-                        if matches!(
-                            thread_settings.approval_policy,
-                            Some(zhuye_protocol::ApprovalPolicy::Deny)
-                        ) {
-                            g.set_deny_all(true);
-                        }
-                        Arc::new(g)
-                    }),
-                };
-
-                let memory_seed = cfg.serial_turns.then(|| ctx.messages.clone());
-                let state = AgentState::default();
-                let graph = StateGraph::new(state, ctx);
-
-                // M6:把 turn spawn 成 tokio 任务,让 submission 循环
-                // 能继续处理 Op::ToolApproval / Op::HookApproval /
-                // Op::Interrupt / Op::Shutdown 等提交,即使 turn 正在
-                // 经 `ApprovalGate` 等待用户输入。原先同步的
-                // `graph.run().await` 会让任何审批流程死锁。
+                let serial_guard = cfg.serial_turns.then(|| {
+                    serial_running = true;
+                    SerialTurnFinished(serial_done_tx.clone())
+                });
+                let cfg_turn = cfg.clone();
+                let hook_engine_turn = hook_engine.clone();
+                let registry_turn = registry.clone();
+                let tools_queue_turn = tools_queue.clone();
                 let turn_tx_clone = turn_tx.clone();
                 let sub_id_clone = sub_id.clone();
-                // v1.2 P1:goal / steering / telemetry 句柄 clone 进 spawned task,
-                // 供 turn 结束后自校验 + 续作。
                 let cfg_goal_clone = cfg.goal.read().clone();
                 let steering_queue_clone = steering_queue.clone();
                 let poison_detector_clone = poison_detector.clone();
                 let cfg_telemetry_clone = cfg.telemetry.clone();
-                // v1.4 A1:取消判定三件套 —— 回合令牌(被 Interrupt cancel)、
-                // 会话令牌(被 Shutdown cancel,级联回合令牌)、在飞回合表
-                // (终态注销)。区分两者才能为回合终态选择中断或关闭原因。
-                // v1.4 C1:本线程自己的子代理状态槽(若本线程是子代理)。
-                // 回合结束后写迭代数与 token 用量,父会话查询即时可见。
                 let status_slot = cfg.subagent_status.clone();
                 let turn_cancel_clone = turn_cancel.clone();
                 let session_cancel_clone = cfg.cancel.clone();
                 let active_turns_clone = active_turns.clone();
-                // v1.x 保温:turn 终态排程 / 取消需要调度器句柄(cfg 的
-                // Arc 字段,clone 共享)。
                 let warming_clone = cfg.cache_warming.clone();
-                // v1.x 输入守恒:终态处置落盘需要 cfg(recorder 槽)。
                 let cfg_ledger = cfg.clone();
-                // 在飞异步子代理登记表:回合收尾时放弃本回合来不及等待的条目。
                 let pending_subagents = cfg.pending_subagents.clone();
-                // v1.2 P1:turn 级 telemetry span(RAII guard,drop 时自动写
-                // `turn.completed` + duration)。guard 在 spawned task 内创建,
-                // 这样 drop 时机 = turn 真正完成(而非 spawn 时刻)。
                 let telemetry_sink = cfg.telemetry.clone();
+                let approval_waiters_turn = approval_waiters.clone();
+                let session_allow_turn = session_allow.clone();
+                let question_waiters_turn = question_waiters.clone();
+                let user_input_waiters_turn = user_input_waiters.clone();
+                let todos_slot_turn = todos_slot.clone();
+                let todo_persistence_turn = todo_persistence.clone();
+                let plan_approval_gate_turn = plan_approval_gate.clone();
+                let session_subs_turn = session_subs.clone();
+                let session_seq_turn = Arc::clone(&session_seq);
                 let inherited_budget = cfg.inherited_task_budget_slot.as_ref().map_or_else(
                     || cfg.inherited_task_budget.clone(),
                     |slot| slot.read().clone(),
@@ -1002,13 +624,332 @@ pub async fn submission_loop(
                         .clone()
                         .map(zhuye_llm::task_budget::TaskBudget::new)
                 });
-                let serial_guard = cfg.serial_turns.then(|| {
-                    serial_running = true;
-                    SerialTurnFinished(serial_done_tx.clone())
-                });
                 let serial_history_clone = serial_history.clone();
+
+                // 修复原因/依据(L87):此前 `UserPromptSubmit` 与 rollout replay 在 `submission_loop`
+                // 主循环同步 `.await`,缓慢或阻塞的 user-prompt hook 会卡死整个接收循环,导致
+                // `Op::Interrupt` / `Op::Shutdown` / 审批回执全量失效;统一迁入 spawned 回合任务并
+                // 通过 `tokio::select!` 响应 `turn_cancel`,确保随时可中断。
                 tokio::spawn(async move {
                     let _serial_guard = serial_guard;
+                    let mut merged_items = merged_items;
+
+                    // v1.5 E1:UserPromptSubmit hook —— prompt 进模型前的最后一道关卡。
+                    {
+                        let hook_ctx = HookContext {
+                            session_id,
+                            turn_id,
+                            workspace: cfg_turn.current_workspace(),
+                            permission_mode: cfg_turn.permission_mode(),
+                            approval_policy: thread_settings.approval_policy,
+                        };
+                        let prompt_text = merged_items
+                            .iter()
+                            .filter_map(|i| match i {
+                                UserInputItem::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let prompt_event = HookEvent::UserPromptSubmit {
+                            text: prompt_text,
+                            ctx: hook_ctx.clone(),
+                        };
+                        let decision = tokio::select! {
+                            biased;
+                            _ = turn_cancel_clone.cancelled() => {
+                                hook_engine_turn.rollback_prompt_submit(&hook_ctx);
+                                active_turns_clone.lock().remove(&turn_id);
+                                let reason = if session_cancel_clone.is_cancelled() {
+                                    AbortReason::Shutdown
+                                } else {
+                                    AbortReason::UserInterrupt
+                                };
+                                let _ = turn_tx_clone
+                                    .send(Event::new(
+                                        sub_id_clone.clone(),
+                                        EventMsg::TurnAborted(TurnAbortedEvent { turn_id, reason }),
+                                    ))
+                                    .await;
+                                return;
+                            }
+                            d = hook_engine_turn.dispatch(&prompt_event) => d,
+                        };
+                        if turn_cancel_clone.is_cancelled() {
+                            hook_engine_turn.rollback_prompt_submit(&hook_ctx);
+                            active_turns_clone.lock().remove(&turn_id);
+                            let reason = if session_cancel_clone.is_cancelled() {
+                                AbortReason::Shutdown
+                            } else {
+                                AbortReason::UserInterrupt
+                            };
+                            let _ = turn_tx_clone
+                                .send(Event::new(
+                                    sub_id_clone.clone(),
+                                    EventMsg::TurnAborted(TurnAbortedEvent { turn_id, reason }),
+                                ))
+                                .await;
+                            return;
+                        }
+                        let resolved = decision.resolve();
+                        if let Some(reason) = resolved.deny_reason {
+                            tracing::info!(reason = %reason, "UserPromptSubmit denied; rejecting turn");
+                            active_turns_clone.lock().remove(&turn_id);
+                            let _ = turn_tx_clone
+                                .send(Event::new(
+                                    sub_id_clone.clone(),
+                                    EventMsg::Error(zhuye_protocol::ErrorEvent {
+                                        message: format!("prompt rejected by hook: {reason}"),
+                                        code: "prompt_rejected".into(),
+                                        details: Some(serde_json::json!({ "reason": reason })),
+                                    }),
+                                ))
+                                .await;
+                            let _ = turn_tx_clone
+                                .send(Event::new(
+                                    sub_id_clone.clone(),
+                                    EventMsg::TurnAborted(TurnAbortedEvent {
+                                        turn_id,
+                                        reason: AbortReason::Error {
+                                            code: "prompt_rejected".into(),
+                                            message: reason,
+                                        },
+                                    }),
+                                ))
+                                .await;
+                            return; // 跳过本回合:不落盘、不进模型。
+                        }
+                        if !resolved.injected.is_empty() {
+                            let guidance = resolved
+                                .injected
+                                .iter()
+                                .map(|m| m.content.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            merged_items.push(UserInputItem::Text {
+                                text: format!("<system-reminder>{guidance}</system-reminder>"),
+                            });
+                        }
+                    }
+
+                    // 崩溃后记录的开始项可能已经产生副作用。通知宿主并把同一
+                    // 事实写入本轮输入,避免模型在看不到原调用时盲目重试。
+                    let uncertain = std::mem::take(&mut *cfg_turn.recovered_tool_executions.lock());
+                    if !uncertain.is_empty() {
+                        for item in &uncertain {
+                            let _ = turn_tx_clone
+                                .send(Event::new(
+                                    sub_id_clone.clone(),
+                                    EventMsg::ToolExecutionUncertain(item.clone()),
+                                ))
+                                .await;
+                        }
+                        let details = serde_json::to_string(&uncertain).unwrap_or_default();
+                        merged_items.push(UserInputItem::Text {
+                            text: format!(
+                                "<system-reminder>以下工具执行结果未知,可能已产生副作用;请先核实,不要自动重试。记录为数据:{details}</system-reminder>"
+                            ),
+                        });
+                    }
+
+                    let messages =
+                        user_input_items_to_messages(merged_items, &cfg_turn.current_workspace());
+
+                    let mut replay_record_count = None;
+                    let mut last_message_turn_id = None;
+                    let retained_history = cfg_turn
+                        .in_memory_history_authoritative
+                        .then(|| serial_history_clone.lock().clone())
+                        .filter(|history| !history.is_empty());
+                    let base: Vec<ChatMessage> = if let Some(history) = retained_history {
+                        history
+                    } else if let Some(rec) = cfg_turn.m4.as_ref().and_then(|m| m.recorder.clone())
+                    {
+                        match rec.replay(session_id).await {
+                            Ok(records) => {
+                                replay_record_count = Some(records.len());
+                                last_message_turn_id = records.iter().rev().find_map(|record| {
+                                    if let RolloutRecord::Message { turn_id, .. } = record {
+                                        Some(*turn_id)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let mut base = crate::resume::records_to_preload(&records);
+                                if base.is_empty() {
+                                    base = std::mem::take(&mut *cfg_turn.preload_messages.write());
+                                }
+                                base
+                            }
+                            Err(e) => {
+                                tracing::warn!("rollout replay 回填失败,退化为无历史轮: {e:#}");
+                                if cfg_turn.serial_turns {
+                                    serial_history_clone.lock().clone()
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                        }
+                    } else {
+                        let history = serial_history_clone.lock().clone();
+                        if cfg_turn.serial_turns && !history.is_empty() {
+                            history
+                        } else {
+                            std::mem::take(&mut *cfg_turn.preload_messages.write())
+                        }
+                    };
+
+                    if let Some(rec) = cfg_turn.m4.as_ref().and_then(|m| m.recorder.clone()) {
+                        let _ = rec
+                            .record(RolloutRecord::HistorySnapshot {
+                                turn_id,
+                                replay_record_count,
+                                last_message_turn_id,
+                                visible_messages: base.len(),
+                            })
+                            .await;
+                    }
+
+                    if let Some(rec) = cfg_turn.m4.as_ref().and_then(|m| m.recorder.clone()) {
+                        let user_blocks: Vec<zhuye_protocol::ContentBlock> = messages
+                            .iter()
+                            .filter_map(|m| match m {
+                                ChatMessage::User(uc) => Some(uc.blocks.iter().cloned()),
+                                _ => None,
+                            })
+                            .flatten()
+                            .map(|b| match b {
+                                zhuye_llm::ContentBlock::Text { text } => {
+                                    zhuye_protocol::ContentBlock::Text { text }
+                                }
+                                zhuye_llm::ContentBlock::Image { data, mime_type } => {
+                                    zhuye_protocol::ContentBlock::Image { data, mime_type }
+                                }
+                            })
+                            .collect();
+                        if !user_blocks.is_empty() {
+                            let _ = rec
+                                .record(RolloutRecord::message(
+                                    turn_id,
+                                    MessageRole::User,
+                                    serde_json::to_value(&user_blocks)
+                                        .unwrap_or(serde_json::Value::Null),
+                                ))
+                                .await;
+                        }
+                    }
+
+                    let messages = if base.is_empty() {
+                        messages
+                    } else {
+                        let mut v = base;
+                        v.extend(messages);
+                        v
+                    };
+
+                    let global_max = cfg_turn.current_max_iterations();
+                    let max_iterations = cfg_turn
+                        .m4
+                        .as_ref()
+                        .and_then(|m| m.active_agent_def.max_turns)
+                        .map_or(global_max, |n| n.min(global_max));
+
+                    if let Some(mc) = thread_settings.max_tool_concurrency {
+                        tools_queue_turn.set_max_concurrency(mc);
+                        tracing::info!(
+                            max_concurrency = mc,
+                            "thread_settings: tool concurrency adjusted"
+                        );
+                    }
+                    let turn_approval_enabled = match thread_settings.approval_policy {
+                        Some(zhuye_protocol::ApprovalPolicy::Prompt) => {
+                            tracing::info!("thread_settings: approval forced on (prompt)");
+                            true
+                        }
+                        Some(zhuye_protocol::ApprovalPolicy::Deny) => {
+                            tracing::info!("thread_settings: approval deny-all for this turn");
+                            true
+                        }
+                        Some(
+                            zhuye_protocol::ApprovalPolicy::AutoApprove
+                            | zhuye_protocol::ApprovalPolicy::FullAccess,
+                        ) => true,
+                        Some(zhuye_protocol::ApprovalPolicy::Auto) | None => approval_enabled,
+                    };
+                    let sandbox_override = thread_settings
+                        .sandbox_policy
+                        .map(|p| matches!(p, zhuye_protocol::SandboxPolicy::OsSandbox))
+                        .or(cfg_turn.sandbox_default);
+
+                    let ctx = NodeContext {
+                        turn_id,
+                        session_id,
+                        model: model.clone(),
+                        policy: cfg_turn.policy.clone(),
+                        registry: registry_turn,
+                        hook_engine: hook_engine_turn,
+                        tools_queue: tools_queue_turn,
+                        sub_id: sub_id_clone.clone(),
+                        cancel: turn_cancel_clone.clone(),
+                        event_tx: turn_tx_clone.clone(),
+                        messages,
+                        max_iterations,
+                        m4: cfg_turn.m4.clone(),
+                        recorder: cfg_turn.m4.as_ref().and_then(|m| m.recorder.clone()),
+                        effort: cfg_turn.effort.clone(),
+                        session_usage: cfg_turn.session_usage.clone(),
+                        token_budget: cfg_turn.token_budget.clone(),
+                        force_compact_next: cfg_turn.force_compact_next.clone(),
+                        telemetry: cfg_turn.telemetry.clone(),
+                        goal: cfg_turn.goal.clone(),
+                        todos_slot: todos_slot_turn,
+                        todo_persistence: todo_persistence_turn,
+                        plan_approval_gate: Some(plan_approval_gate_turn),
+                        plan_session_subs: Some(session_subs_turn),
+                        session_seq: Some(session_seq_turn),
+                        steering_queue: Some(steering_queue_clone.clone()),
+                        pending_subagents: Some(cfg_turn.pending_subagents.clone()),
+                        sandbox_override,
+                        cfg: cfg_turn.clone(),
+                        approval_gate: turn_approval_enabled.then(|| {
+                            let g = ApprovalGate::with_state(
+                                turn_tx_clone.clone(),
+                                sub_id_clone.clone(),
+                                approval_waiters_turn,
+                                session_allow_turn,
+                                cfg_turn.permission_resolver.clone(),
+                                Some(question_waiters_turn),
+                                Some(user_input_waiters_turn),
+                                Some(
+                                    cfg_turn
+                                        .inherited_approval_mode
+                                        .clone()
+                                        .unwrap_or_else(|| cfg_turn.permission_mode.clone()),
+                                ),
+                            )
+                            .with_turn_cancel(turn_cancel_clone.clone())
+                            .with_turn_policy(thread_settings.approval_policy)
+                            .with_pending_registry(cfg_turn.approval_context.pending.clone())
+                            .with_recorder(cfg_turn.m4.as_ref().and_then(|m| m.recorder.clone()));
+                            if cfg_turn.yolo_classifier.is_some() {
+                                g.set_yolo_classifier(
+                                    cfg_turn.yolo_classifier.clone(),
+                                    Some(cfg_turn.yolo_threshold),
+                                );
+                            }
+                            if matches!(
+                                thread_settings.approval_policy,
+                                Some(zhuye_protocol::ApprovalPolicy::Deny)
+                            ) {
+                                g.set_deny_all(true);
+                            }
+                            Arc::new(g)
+                        }),
+                    };
+
+                    let memory_seed = cfg_turn.serial_turns.then(|| ctx.messages.clone());
+                    let state = AgentState::default();
+                    let graph = StateGraph::new(state, ctx);
                     let turn_span_guard = telemetry_sink
                         .as_ref()
                         .map(|sink| sink.enter_turn(&turn_id.to_string()));
@@ -1864,8 +1805,9 @@ pub async fn submission_loop(
                 choice,
             } => match plan_id_str.parse::<PlanId>() {
                 Ok(plan_id) => {
-                    let mut resolved =
-                        complete_plan_approval(plan_approval_gate.waiters(), &plan_id, choice);
+                    // 修复原因/依据(L85):此前直接调用 free function `complete_plan_approval` 绕过
+                    // `PlanApprovalGate::complete`,导致 pending_interactions 注册表条目在完成后不移除。
+                    let mut resolved = plan_approval_gate.complete(plan_id, choice);
                     if !resolved && let Some(driver) = cfg.side_channel_driver.as_ref() {
                         resolved = driver.resolve_plan(&plan_id_str, choice).await;
                     }
@@ -2154,6 +2096,11 @@ pub async fn submission_loop(
                             })
                         } else {
                             *cfg.prompt_selection.write() = selection;
+                            // 修复原因/依据(L86):切换会话提示词方案改变了系统前缀字节,必须立即
+                            // 停掉在飞缓存保温并 bump 代际、清空 prompt_snapshot,否则旧方案保温重放/快照复用会读陈旧系统块。
+                            cfg.cache_warming.cancel_active();
+                            cfg.bump_cache_generation();
+                            *cfg.prompt_snapshot.write() = None;
                             let resolved = cfg.resolve_prompt(&cfg.current_model());
                             EventMsg::PromptSwitched(PromptSwitchedEvent {
                                 action: "select".into(),
@@ -2188,6 +2135,10 @@ pub async fn submission_loop(
                             Ok(()) => {
                                 *cfg.prompt_default.write() = selection;
                                 *cfg.prompt_selection.write() = None;
+                                // 修复原因/依据(L86):保存默认方案同样改变生效提示词,同步失效保温与快照。
+                                cfg.cache_warming.cancel_active();
+                                cfg.bump_cache_generation();
+                                *cfg.prompt_snapshot.write() = None;
                                 if (session_emitted || existing_session)
                                     && let Some(recorder) =
                                         cfg.m4.as_ref().and_then(|m| m.recorder.clone())
@@ -2916,6 +2867,7 @@ pub(crate) async fn dispatch_plan_ready_blocking(
         .await
         .is_err()
     {
+        let _ = gate.cancel(plan_id);
         tracing::warn!(
             plan_id = %plan_id,
             "turn_tx dropped before PlanReady could be delivered; blocking dispatch aborted"
@@ -2943,6 +2895,7 @@ pub(crate) async fn dispatch_plan_ready_blocking(
                 Some(choice)
             }
             Err(_) => {
+                let _ = gate.cancel(plan_id);
                 tracing::debug!(
                     plan_id = %plan_id,
                     "blocking plan waiter cancelled (caller dropped or gate cleared)"
@@ -2951,6 +2904,7 @@ pub(crate) async fn dispatch_plan_ready_blocking(
             }
         },
         _ = cancel.cancelled() => {
+            let _ = gate.cancel(plan_id);
             tracing::info!(
                 plan_id = %plan_id,
                 "turn cancelled while awaiting plan approval (Interrupt/Shutdown); aborting blocking dispatch"
@@ -2998,6 +2952,7 @@ pub(crate) async fn dispatch_plan_request_blocking(
         .await
         .is_err()
     {
+        let _ = gate.cancel(plan_id);
         tracing::warn!(
             plan_id = %plan_id,
             "turn_tx dropped before PlanRequest could be delivered; blocking dispatch aborted"
@@ -3021,9 +2976,13 @@ pub(crate) async fn dispatch_plan_request_blocking(
                 ).await;
                 Some(choice)
             }
-            Err(_) => None,
+            Err(_) => {
+                let _ = gate.cancel(plan_id);
+                None
+            }
         },
         _ = cancel.cancelled() => {
+            let _ = gate.cancel(plan_id);
             tracing::info!(
                 plan_id = %plan_id,
                 "turn cancelled while awaiting plan-entry approval (Interrupt/Shutdown); aborting blocking dispatch"

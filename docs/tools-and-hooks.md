@@ -173,6 +173,10 @@ permission_mode, approval_policy }`(`approval_policy` 为本回合的审批策�
 覆盖,`None` = 未覆盖;`PlanModeGate` 用它实现「完全访问下 Plan 模式放开
 bash」)。
 
+运行时派发 Stop 时向命令式 hook 的事件 JSON 顶层补充当前 `workspace`；
+`HookEvent::Stop` 的 Rust 形态不变。自动 checkpoint 缺少该字段时跳过，
+不会回退到进程目录。
+
 ### §4.2 决策(9 种,`decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /

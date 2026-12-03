@@ -185,6 +185,18 @@ pub struct QueueCounts {
     pub failed: usize,
 }
 
+fn finish_task(task: &mut QueueTask, success: bool, note: Option<String>) {
+    task.status = if success {
+        QueueTaskStatus::Done
+    } else {
+        QueueTaskStatus::Failed
+    };
+    task.finished_at = Some(Utc::now());
+    if task.note.is_none() {
+        task.note = note;
+    }
+}
+
 // ── 调度器 ───────────────────────────────────────────────────────────
 
 /// 队列调度器。持有一组 session-scoped `QueueTask`,后台 driver 串行
@@ -314,22 +326,44 @@ impl QueueScheduler {
         }
     }
 
-    /// 落盘当前状态(纯内存时 noop;失败仅 warn)。
-    pub fn persist(&self) {
-        if self.store_error.is_some() {
-            return;
-        }
+    /// 落盘当前状态(纯内存时 noop)。
+    pub fn persist(&self) -> std::io::Result<()> {
+        self.ensure_store_available()?;
         if let Some(path) = self.store_path.as_deref() {
             let _guard = self.store_lock.lock();
-            if let Err(e) = save_state(path, &self.state.read()) {
-                tracing::warn!(path = %path.display(), error = %e, "queue: persist failed");
-            }
+            save_state(path, &self.state.read())?;
         }
+        Ok(())
+    }
+
+    /// 先持久化候选状态，再提交内存；失败时两者均保留旧状态。
+    fn update_state<T>(
+        &self,
+        update: impl FnOnce(&mut QueueState) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        self.ensure_store_available().map_err(|e| e.to_string())?;
+        // 所有事务按 store_lock → state 顺序持锁；不能先改状态再尝试落盘。
+        let _guard = self.store_lock.lock();
+        let mut current = self.state.write();
+        let mut candidate = current.clone();
+        let (result, changed) = update(&mut candidate)?;
+        if changed {
+            if let Some(path) = self.store_path.as_deref() {
+                save_state(path, &candidate)
+                    .map_err(|e| format!("queue persistence failed: {e}"))?;
+            }
+            *current = candidate;
+        }
+        Ok(result)
     }
 
     /// 入队一条任务(FIFO 尾部)。返回入队后的任务(含 id)。
     /// 入队时若队列已在跑(running),driver 下个 tick 自动出队。
-    pub fn enqueue(&self, prompt: impl Into<String>, name: Option<String>) -> QueueTask {
+    pub fn enqueue(
+        &self,
+        prompt: impl Into<String>,
+        name: Option<String>,
+    ) -> Result<QueueTask, String> {
         let task = QueueTask {
             id: uuid_v4(),
             prompt: prompt.into(),
@@ -341,19 +375,13 @@ impl QueueScheduler {
             finished_at: None,
             note: None,
         };
-        self.state.write().tasks.push(task.clone());
-        // 存储不可用时任务只存内存(重启即丢),显式 warn 而非静默 ——
-        // 与 remove 的硬失败不对称会让人误以为已持久化。
-        if self.store_error.is_some() {
-            tracing::warn!(
-                id = %task.id,
-                "queue: store unavailable; task is memory-only and will be lost on restart"
-            );
-        }
-        self.persist();
+        self.update_state(|state| {
+            state.tasks.push(task.clone());
+            Ok(((), true))
+        })?;
         // 队列已在跑且无 active 时让 driver 立即出队,不等周期 tick。
         self.wake();
-        task
+        Ok(task)
     }
 
     /// v1.11 基建#6:入队一条 **goal 任务**(FIFO 尾部)。出队时以目标
@@ -366,7 +394,7 @@ impl QueueScheduler {
         verify_command: Option<String>,
         token_budget: Option<u64>,
         name: Option<String>,
-    ) -> QueueTask {
+    ) -> Result<QueueTask, String> {
         let objective = objective.into();
         let task = QueueTask {
             id: uuid_v4(),
@@ -385,53 +413,38 @@ impl QueueScheduler {
             finished_at: None,
             note: None,
         };
-        self.state.write().tasks.push(task.clone());
-        if self.store_error.is_some() {
-            tracing::warn!(
-                id = %task.id,
-                "queue: store unavailable; goal task is memory-only and will be lost on restart"
-            );
-        }
-        self.persist();
+        self.update_state(|state| {
+            state.tasks.push(task.clone());
+            Ok(((), true))
+        })?;
         self.wake();
-        task
+        Ok(task)
     }
 
     /// 删除一条任务(按 id)。`Queued` 直接删;`Running` 的任务删不掉
     /// (turn 已在跑,等它自己结清)。
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        self.ensure_store_available().map_err(|e| e.to_string())?;
-        // 注意:先改内存、drop 写锁,再落盘 —— 全局锁序是
-        // state → store_lock(单向)。若在此持 state 写锁调 persist
-        // (store_lock → state.read()),与 persist()(store_lock →
-        // state.read())构成 ABBA 反序,两条 tokio worker 互等即死锁。
-        let removed = {
-            let mut st = self.state.write();
+        self.update_state(|st| {
             let Some(idx) = st.tasks.iter().position(|t| t.id == id) else {
-                return Ok(false);
+                return Ok((false, false));
             };
             if st.tasks[idx].status == QueueTaskStatus::Running {
                 return Err("running 任务不能删除,等当前 turn 结束或先 pause".into());
             }
             st.tasks.remove(idx);
-            true
-        };
-        self.persist();
-        Ok(removed)
+            Ok((true, true))
+        })
     }
 
     /// 清空所有**未在执行**的任务(Queued / Done / Failed),保留 Running。
     /// 返回删除条数。
-    pub fn clear(&self) -> usize {
-        let mut st = self.state.write();
-        let before = st.tasks.len();
-        st.tasks.retain(|t| t.status == QueueTaskStatus::Running);
-        let removed = before - st.tasks.len();
-        drop(st);
-        if removed > 0 {
-            self.persist();
-        }
-        removed
+    pub fn clear(&self) -> Result<usize, String> {
+        self.update_state(|st| {
+            let before = st.tasks.len();
+            st.tasks.retain(|t| t.status == QueueTaskStatus::Running);
+            let removed = before - st.tasks.len();
+            Ok((removed, removed > 0))
+        })
     }
 
     /// 任务列表快照(按入队序)。
@@ -452,15 +465,17 @@ impl QueueScheduler {
 
     /// 队列模式开关:`true` = driver 自动出队;`false` = 暂停
     /// (Running 任务照常结清,只是不再出队下一条)。
-    pub fn set_running(&self, running: bool) {
-        {
-            self.state.write().running = running;
-        }
-        self.persist();
+    pub fn set_running(&self, running: bool) -> Result<(), String> {
+        self.update_state(|state| {
+            let changed = state.running != running;
+            state.running = running;
+            Ok(((), changed))
+        })?;
         if running {
             self.wake();
         }
         tracing::info!(running, "queue: mode toggled");
+        Ok(())
     }
 
     /// 结清当前 active 任务(收到 `TurnComplete` 时由 driver 调)。
@@ -470,52 +485,55 @@ impl QueueScheduler {
     /// 注意:**无法归因 turn** —— 任何 turn 结束都会结清 active 任务
     /// (包括用户手动输入先结束的场景)。生产路径请用按 id 结清的
     /// [`QueueScheduler::settle_task`]。
-    pub fn settle_active(&self, success: bool, note: Option<String>) -> bool {
-        let mut st = self.state.write();
-        let Some(t) = st
-            .tasks
-            .iter_mut()
-            .find(|t| t.status == QueueTaskStatus::Running)
-        else {
-            return false;
-        };
-        t.status = if success {
-            QueueTaskStatus::Done
-        } else {
-            QueueTaskStatus::Failed
-        };
-        t.finished_at = Some(Utc::now());
-        if t.note.is_none() {
-            t.note = note;
-        }
-        drop(st);
-        self.persist();
-        true
+    pub fn settle_active(&self, success: bool, note: Option<String>) -> Result<bool, String> {
+        self.update_state(|st| {
+            let Some(task) = st
+                .tasks
+                .iter_mut()
+                .find(|t| t.status == QueueTaskStatus::Running)
+            else {
+                return Ok((false, false));
+            };
+            finish_task(task, success, note);
+            Ok((true, true))
+        })
     }
 
     /// 按任务 id 结清(仅当该任务仍为 `Running`;已结清 / 已删除时
     /// no-op)。turn 终态监视器用它归因,避免误结清别的任务。
-    pub fn settle_task(&self, id: &str, success: bool, note: Option<String>) -> bool {
-        let mut st = self.state.write();
-        let Some(t) = st
-            .tasks
-            .iter_mut()
-            .find(|t| t.id == id && t.status == QueueTaskStatus::Running)
-        else {
-            return false;
-        };
-        t.status = if success {
-            QueueTaskStatus::Done
-        } else {
-            QueueTaskStatus::Failed
-        };
-        t.finished_at = Some(Utc::now());
-        if t.note.is_none() {
-            t.note = note;
+    pub fn settle_task(
+        &self,
+        id: &str,
+        success: bool,
+        note: Option<String>,
+    ) -> Result<bool, String> {
+        self.update_state(|st| {
+            let Some(task) = st
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id && t.status == QueueTaskStatus::Running)
+            else {
+                return Ok((false, false));
+            };
+            finish_task(task, success, note);
+            Ok((true, true))
+        })
+    }
+
+    /// 任务已经运行，不能因落盘失败丢失终态或继续派发；恢复后重试结清。
+    async fn settle_durably(&self, id: &str, success: bool, note: Option<String>) {
+        loop {
+            match self.settle_task(id, success, note.clone()) {
+                Ok(_) => {
+                    self.wake();
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(task_id = %id, %error, "queue: settlement persistence failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
         }
-        drop(st);
-        self.persist();
-        true
     }
 
     /// 单次出队尝试:running && 无 active && 有 Queued → 首条出队,
@@ -549,31 +567,29 @@ impl QueueScheduler {
             // 纯内存(测试):不出队,但推进状态机让语义可测。
             None => None,
         };
-        let started_at = Utc::now();
-        let mut st = self.state.write();
-        // 复核:等容量期间可能被 pause / remove。
-        let can_start = st.running
-            && st.active().is_none()
-            && st
+        let dequeued = self.update_state(|st| {
+            if !st.running || st.active().is_some() {
+                return Ok((None, false));
+            }
+            let Some(t) = st
                 .tasks
-                .iter()
-                .any(|t| t.id == id && t.status == QueueTaskStatus::Queued);
-        if !can_start {
-            return false;
-        }
-        let Some(t) = st
-            .tasks
-            .iter_mut()
-            .find(|t| t.id == id && t.status == QueueTaskStatus::Queued)
-        else {
-            return false;
+                .iter_mut()
+                .find(|t| t.id == id && t.status == QueueTaskStatus::Queued)
+            else {
+                return Ok((None, false));
+            };
+            t.status = QueueTaskStatus::Running;
+            t.started_at = Some(Utc::now());
+            Ok((Some((t.id.clone(), t.prompt.clone())), true))
+        });
+        let (t_id, prompt) = match dequeued {
+            Ok(Some(task)) => task,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "queue: cannot persist task start");
+                return false;
+            }
         };
-        t.status = QueueTaskStatus::Running;
-        t.started_at = Some(started_at);
-        let prompt = t.prompt.clone();
-        let t_id = t.id.clone();
-        drop(st);
-        self.persist();
         if let Some(p) = permit {
             p.send(Submission::user_input(prompt));
         }
@@ -587,12 +603,10 @@ impl QueueScheduler {
     async fn tick_with_submitter(&self, submitter: TurnSubmitter, id: String) -> bool {
         // 先占位(标 Running),提交失败再结清为 Failed —— 占位期间
         // active().is_some() 阻止并发出队。
-        let started_at = Utc::now();
-        // 占位结果(块内拿写锁;guard 不跨 await)。
-        let dequeued = {
-            let mut st = self.state.write();
+        // 占位必须先落盘；失败时不向引擎派发，避免重启后重复执行。
+        let dequeued = self.update_state(|st| {
             if !st.running || st.active().is_some() {
-                None
+                Ok((None, false))
             } else {
                 match st
                     .tasks
@@ -601,27 +615,32 @@ impl QueueScheduler {
                 {
                     Some(t) => {
                         t.status = QueueTaskStatus::Running;
-                        t.started_at = Some(started_at);
-                        Some((t.id.clone(), t.prompt.clone(), t.goal.clone()))
+                        t.started_at = Some(Utc::now());
+                        Ok((Some((t.id.clone(), t.prompt.clone(), t.goal.clone())), true))
                     }
-                    None => None,
+                    None => Ok((None, false)),
                 }
             }
+        });
+        let (t_id, prompt, goal) = match dequeued {
+            Ok(Some(task)) => task,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "queue: cannot persist task start");
+                return false;
+            }
         };
-        let Some((t_id, prompt, goal)) = dequeued else {
-            return false;
-        };
-        self.persist();
         // goal 任务:先注入 EnterGoalMode op(mpsc 有序,先于下面的
         // user_input 处理;fire-and-forget,receiver 直接丢弃)。
         if let Some(g) = &goal {
             if self.goal_probe.is_none() {
                 // 未接线探针:无法观测目标终态,不盲跑 —— 直接结清 Failed。
-                self.settle_task(
+                self.settle_durably(
                     &t_id,
                     false,
                     Some("goal probe not wired; goal task refused".into()),
-                );
+                )
+                .await;
                 tracing::warn!(task_id = %t_id, "queue: goal task refused (no probe)");
                 return false;
             }
@@ -634,7 +653,8 @@ impl QueueScheduler {
                 },
             );
             if submitter(enter).await.is_none() {
-                self.settle_task(&t_id, false, Some("submission channel closed".into()));
+                self.settle_durably(&t_id, false, Some("submission channel closed".into()))
+                    .await;
                 return false;
             }
         }
@@ -643,7 +663,8 @@ impl QueueScheduler {
             None => {
                 // agent loop 已关闭(Shutdown 后):结清为 Failed,不让
                 // 任务卡 Running(重启恢复语义只兜底崩溃场景)。
-                self.settle_task(&t_id, false, Some("submission channel closed".into()));
+                self.settle_durably(&t_id, false, Some("submission channel closed".into()))
+                    .await;
                 tracing::warn!(task_id = %t_id, "queue: submit failed; task marked failed");
                 false
             }
@@ -667,8 +688,7 @@ impl QueueScheduler {
                     None => {
                         tokio::spawn(async move {
                             let (ok, note) = watch_turn_terminal(rx).await;
-                            sched.settle_task(&t_id, ok, note);
-                            sched.wake();
+                            sched.settle_durably(&t_id, ok, note).await;
                         });
                     }
                 }
@@ -774,8 +794,9 @@ async fn watch_goal_task(
             // turn 失败(含中断):目标未竟,结清 Failed;仍发 ExitGoalMode
             // 清理 controller(submission 通道关闭时放弃 —— 会话已死)。
             submit_exit_goal(&submitter).await;
-            sched.settle_task(&t_id, false, note.or(Some("goal turn failed".into())));
-            sched.wake();
+            sched
+                .settle_durably(&t_id, false, note.or(Some("goal turn failed".into())))
+                .await;
             return;
         }
         turns_seen += 1;
@@ -784,15 +805,16 @@ async fn watch_goal_task(
             GoalProbeStatus::Active => {
                 if turns_seen >= MAX_GOAL_TURNS_PER_TASK || snap.turns >= MAX_GOAL_TURNS_PER_TASK {
                     submit_exit_goal(&submitter).await;
-                    sched.settle_task(
-                        &t_id,
-                        false,
-                        Some(format!(
-                            "goal turn cap reached ({MAX_GOAL_TURNS_PER_TASK}); objective: {}",
-                            truncate_str(&goal.objective, 60)
-                        )),
-                    );
-                    sched.wake();
+                    sched
+                        .settle_durably(
+                            &t_id,
+                            false,
+                            Some(format!(
+                                "goal turn cap reached ({MAX_GOAL_TURNS_PER_TASK}); objective: {}",
+                                truncate_str(&goal.objective, 60)
+                            )),
+                        )
+                        .await;
                     return;
                 }
                 // 续跑:续作文本由引擎推进 steering 队列,与本条输入在
@@ -804,16 +826,18 @@ async fn watch_goal_task(
                         continue;
                     }
                     None => {
-                        sched.settle_task(&t_id, false, Some("submission channel closed".into()));
-                        sched.wake();
+                        sched
+                            .settle_durably(&t_id, false, Some("submission channel closed".into()))
+                            .await;
                         return;
                     }
                 }
             }
             GoalProbeStatus::Complete => {
                 submit_exit_goal(&submitter).await;
-                sched.settle_task(&t_id, true, Some("goal complete".into()));
-                sched.wake();
+                sched
+                    .settle_durably(&t_id, true, Some("goal complete".into()))
+                    .await;
                 return;
             }
             status => {
@@ -824,8 +848,7 @@ async fn watch_goal_task(
                     GoalProbeStatus::Paused => "goal paused",
                     _ => "goal mode inactive",
                 };
-                sched.settle_task(&t_id, false, Some(label.into()));
-                sched.wake();
+                sched.settle_durably(&t_id, false, Some(label.into())).await;
                 return;
             }
         }
@@ -948,8 +971,8 @@ mod tests {
     #[test]
     fn enqueue_fifo_and_counts() {
         let q = QueueScheduler::new(None, ThreadId::new());
-        let a = q.enqueue("task-a", Some("A".into()));
-        let b = q.enqueue("task-b", None);
+        let a = q.enqueue("task-a", Some("A".into())).unwrap();
+        let b = q.enqueue("task-b", None).unwrap();
         assert_eq!(q.list().len(), 2);
         let c = q.status().counts;
         assert_eq!((c.queued, c.done), (2, 0));
@@ -962,13 +985,13 @@ mod tests {
     async fn tick_dequeues_one_at_a_time_only_when_running() {
         let (tx, mut rx) = mpsc::channel(8);
         let q = QueueScheduler::new(Some(tx), ThreadId::new());
-        q.enqueue("first", None);
-        q.enqueue("second", None);
+        q.enqueue("first", None).unwrap();
+        q.enqueue("second", None).unwrap();
         // 未开启队列模式 → 不出队。
         assert!(!q.tick().await);
         assert_eq!(q.status().counts.queued, 2);
         // 开启 → 出队第一条。
-        q.set_running(true);
+        q.set_running(true).unwrap();
         assert!(q.tick().await);
         let sub = rx.recv().await.expect("first task injected");
         match sub.op {
@@ -981,7 +1004,7 @@ mod tests {
         assert!(!q.tick().await);
         assert_eq!(q.status().counts.running, 1);
         // 结清(active Done)→ 可再出队。
-        assert!(q.settle_active(true, None));
+        assert!(q.settle_active(true, None).unwrap());
         assert_eq!(q.status().counts.done, 1);
         assert!(q.tick().await);
         assert!(rx.recv().await.is_some());
@@ -991,19 +1014,22 @@ mod tests {
     async fn settle_without_active_is_noop() {
         let q = QueueScheduler::new(None, ThreadId::new());
         // 普通用户输入的 turn 结束不碰队列。
-        assert!(!q.settle_active(true, None));
-        q.enqueue("t", None);
-        assert!(!q.settle_active(false, Some("stopped".into())));
+        assert!(!q.settle_active(true, None).unwrap());
+        q.enqueue("t", None).unwrap();
+        assert!(!q.settle_active(false, Some("stopped".into())).unwrap());
         assert_eq!(q.status().counts.queued, 1);
     }
 
     #[tokio::test]
     async fn failed_settle_marks_failed_with_note() {
         let q = QueueScheduler::new(None, ThreadId::new());
-        q.set_running(true);
-        q.enqueue("risky", None);
+        q.set_running(true).unwrap();
+        q.enqueue("risky", None).unwrap();
         assert!(q.tick().await);
-        assert!(q.settle_active(false, Some("turn status: Stopped".into())));
+        assert!(
+            q.settle_active(false, Some("turn status: Stopped".into()))
+                .unwrap()
+        );
         let list = q.list();
         assert_eq!(list[0].status, QueueTaskStatus::Failed);
         assert_eq!(list[0].note.as_deref(), Some("turn status: Stopped"));
@@ -1012,19 +1038,19 @@ mod tests {
     #[test]
     fn remove_and_clear_semantics() {
         let q = QueueScheduler::new(None, ThreadId::new());
-        let a = q.enqueue("a", None);
-        let b = q.enqueue("b", None);
+        let a = q.enqueue("a", None).unwrap();
+        let b = q.enqueue("b", None).unwrap();
         assert!(q.remove(&a.id).unwrap());
         assert_eq!(q.list().len(), 1);
         // 未知 id → Ok(false)。
         assert!(!q.remove("nope").unwrap());
         // Running 不可删。
-        q.set_running(true);
+        q.set_running(true).unwrap();
         q.state.write().tasks.first_mut().unwrap().status = QueueTaskStatus::Running;
         assert!(q.remove(&b.id).is_err());
         // clear 保留 Running。
-        q.enqueue("c", None);
-        assert_eq!(q.clear(), 1);
+        q.enqueue("c", None).unwrap();
+        assert_eq!(q.clear().unwrap(), 1);
         assert_eq!(q.list().len(), 1);
         assert_eq!(q.status().counts.running, 1);
     }
@@ -1035,11 +1061,12 @@ mod tests {
         let path = dir.path().join("queue.json");
         {
             let q = QueueScheduler::new(None, ThreadId::new()).with_store(&path);
-            q.enqueue("pending", Some("P".into()));
-            q.set_running(true);
+            q.enqueue("pending", Some("P".into())).unwrap();
+            q.set_running(true).unwrap();
             // 模拟进程中断:一条任务卡在 Running。
-            q.enqueue("interrupted", None);
+            q.enqueue("interrupted", None).unwrap();
             q.state.write().tasks[1].status = QueueTaskStatus::Running;
+            q.persist().unwrap();
         }
         // 重新加载:Running 回到 Queued。
         let q2 = QueueScheduler::new(None, ThreadId::new()).with_store(&path);
@@ -1057,6 +1084,74 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         let q3 = QueueScheduler::new(None, ThreadId::new()).with_store(&path);
         assert!(q3.ensure_store_available().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_preserves_memory_and_does_not_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let (tx, mut rx) = mpsc::channel(2);
+        let q = QueueScheduler::new(Some(tx), ThreadId::new()).with_store(&path);
+        let old = q.enqueue("old", None).unwrap();
+        q.set_running(true).unwrap();
+        let before = q.state.read().clone();
+        let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+
+        assert!(q.enqueue("new", None).is_err());
+        assert!(q.enqueue_goal("goal", None, None, None).is_err());
+        assert!(q.remove(&old.id).is_err());
+        assert!(q.clear().is_err());
+        assert!(q.set_running(false).is_err());
+        assert!(!q.tick().await);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(*q.state.read(), before);
+        assert_eq!(load_state(&path).unwrap(), before);
+
+        std::fs::set_permissions(&path, original_permissions).unwrap();
+        assert!(q.tick().await);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn completed_task_waits_for_persistence_recovery_before_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let (submitter, mut receiver) = fake_submitter();
+        let q = QueueScheduler::new(None, ThreadId::new())
+            .with_turn_submitter(submitter)
+            .with_store(&path);
+        let task = q.enqueue("once", None).unwrap();
+        q.set_running(true).unwrap();
+        assert!(q.tick().await);
+        let (_, events) = receiver.recv().await.unwrap();
+        let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        events.send(turn_complete_event(true)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(q.list()[0].status, QueueTaskStatus::Running);
+        assert_eq!(
+            load_state(&path).unwrap().tasks[0].status,
+            QueueTaskStatus::Running
+        );
+        std::fs::set_permissions(&path, original_permissions).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                if q.list()[0].status == QueueTaskStatus::Done {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let disk = load_state(&path).unwrap();
+        assert_eq!(disk.tasks[0].id, task.id);
+        assert_eq!(disk.tasks[0].status, QueueTaskStatus::Done);
     }
 
     #[test]
@@ -1087,8 +1182,8 @@ mod tests {
             })
         });
         let q = QueueScheduler::new(None, ThreadId::new()).with_turn_submitter(submitter);
-        q.set_running(true);
-        let t1 = q.enqueue("ok-task", None);
+        q.set_running(true).unwrap();
+        let t1 = q.enqueue("ok-task", None).unwrap();
         assert!(q.tick().await);
         // 提交成功 → Running;喂 Success 终态 → Done。
         let etx1 = task_rx.recv().await.expect("submitter called");
@@ -1097,7 +1192,7 @@ mod tests {
         wait_for(|| q.list()[0].status == QueueTaskStatus::Done).await;
         let _ = t1;
         // Aborted → Failed(带 note)。
-        let t2 = q.enqueue("aborted-task", None);
+        let t2 = q.enqueue("aborted-task", None).unwrap();
         assert!(q.tick().await);
         let etx2 = task_rx.recv().await.expect("second submitter call");
         etx2.send(turn_abort_event()).await.unwrap();
@@ -1121,7 +1216,7 @@ mod tests {
             t2_final.note
         );
         // 通道关闭但无终态(异常静默丢弃)→ Failed + note。
-        let t3 = q.enqueue("dropped-task", None);
+        let t3 = q.enqueue("dropped-task", None).unwrap();
         assert!(q.tick().await);
         let etx3 = task_rx.recv().await.expect("third submitter call");
         etx3.send(make_event("irrelevant")).await.unwrap();
@@ -1151,15 +1246,15 @@ mod tests {
     #[tokio::test]
     async fn settle_task_is_id_attributed() {
         let q = QueueScheduler::new(None, ThreadId::new());
-        q.set_running(true);
-        let a = q.enqueue("a", None);
+        q.set_running(true).unwrap();
+        let a = q.enqueue("a", None).unwrap();
         q.state.write().tasks[0].status = QueueTaskStatus::Running;
         // 未知 id / 已结清 id → no-op,不碰 Running。
-        assert!(!q.settle_task("nope", true, None));
-        assert!(q.settle_task(&a.id, false, Some("boom".into())));
+        assert!(!q.settle_task("nope", true, None).unwrap());
+        assert!(q.settle_task(&a.id, false, Some("boom".into())).unwrap());
         assert_eq!(q.status().counts.failed, 1);
         // 再结清同 id(已 Failed)→ no-op,note 不被覆盖。
-        assert!(!q.settle_task(&a.id, true, None));
+        assert!(!q.settle_task(&a.id, true, None).unwrap());
         assert_eq!(q.list()[0].note.as_deref(), Some("boom"));
     }
 
@@ -1168,8 +1263,8 @@ mod tests {
     async fn submitter_closed_channel_marks_failed() {
         let submitter: TurnSubmitter = Arc::new(|_| Box::pin(async move { None }));
         let q = QueueScheduler::new(None, ThreadId::new()).with_turn_submitter(submitter);
-        q.set_running(true);
-        let t = q.enqueue("lost", None);
+        q.set_running(true).unwrap();
+        let t = q.enqueue("lost", None).unwrap();
         assert!(!q.tick().await, "提交失败不算成功出队");
         let final_t = q.list().into_iter().find(|x| x.id == t.id).unwrap();
         assert_eq!(final_t.status, QueueTaskStatus::Failed);
@@ -1282,8 +1377,9 @@ mod tests {
         let q = QueueScheduler::new(None, ThreadId::new())
             .with_turn_submitter(submitter)
             .with_goal_probe(probe);
-        q.enqueue_goal("目标A", Some("true".into()), Some(1000), Some("g1".into()));
-        q.set_running(true);
+        q.enqueue_goal("目标A", Some("true".into()), Some(1000), Some("g1".into()))
+            .unwrap();
+        q.set_running(true).unwrap();
         assert!(q.tick().await, "goal 任务应出队");
 
         // 1) 先 EnterGoalMode(objective / verify / budget 全量透传)。
@@ -1355,9 +1451,9 @@ mod tests {
         let q = QueueScheduler::new(None, ThreadId::new())
             .with_turn_submitter(submitter)
             .with_goal_probe(probe);
-        q.enqueue_goal("目标一", None, None, None);
-        q.enqueue_goal("目标二", None, None, None);
-        q.set_running(true);
+        q.enqueue_goal("目标一", None, None, None).unwrap();
+        q.enqueue_goal("目标二", None, None, None).unwrap();
+        q.set_running(true).unwrap();
         // 后台 driver:第一个 goal 结清后自动出队第二个(测试只驱动引擎侧)。
         let _driver = q.clone().start(1);
 
@@ -1420,8 +1516,8 @@ mod tests {
     async fn goal_task_without_probe_refused() {
         let (submitter, _loop_rx) = fake_submitter();
         let q = QueueScheduler::new(None, ThreadId::new()).with_turn_submitter(submitter);
-        q.enqueue_goal("无探针目标", None, None, None);
-        q.set_running(true);
+        q.enqueue_goal("无探针目标", None, None, None).unwrap();
+        q.set_running(true).unwrap();
         assert!(!q.tick().await, "未接线探针时不应真正出队");
         wait_for(|| {
             q.list().first().is_some_and(|t| {
@@ -1446,8 +1542,8 @@ mod tests {
         let q = QueueScheduler::new(None, ThreadId::new())
             .with_turn_submitter(submitter)
             .with_goal_probe(probe);
-        q.enqueue_goal("会失败的目标", None, None, None);
-        q.set_running(true);
+        q.enqueue_goal("会失败的目标", None, None, None).unwrap();
+        q.set_running(true).unwrap();
         assert!(q.tick().await);
         // 消费 EnterGoalMode。
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), loop_rx.recv())

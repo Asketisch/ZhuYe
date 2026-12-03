@@ -125,8 +125,23 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     // Plugin v2:模型调用前钩子(effort 复杂度映射 / TierRouter 自动分级选模 / 外部选模均由此接入,
     // 核心层自身不再硬编码切模策略)。
+    let effective_tools_ready = !state.effective_tools.is_empty()
+        || ctx.m4.as_ref().is_some_and(|m4| {
+            let def = &m4.active_agent_def;
+            !def.tools.is_empty()
+                || !def.disallowed_tools.is_empty()
+                || def.readonly
+                || matches!(
+                    *ctx.cfg.permission_mode.read(),
+                    zhuye_protocol::PermissionMode::Plan | zhuye_protocol::PermissionMode::Prompt
+                )
+        });
     let needs_tools = !state.force_final_answer
-        && (!state.effective_tools.is_empty() || !ctx.tools_queue.registry().list().is_empty());
+        && if effective_tools_ready {
+            !state.effective_tools.is_empty()
+        } else {
+            !ctx.tools_queue.registry().list().is_empty()
+        };
     let prompt_chars = estimate_prompt_chars(&messages);
     let before_decision = ctx
         .hook_engine
@@ -236,7 +251,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         } else {
             Vec::new()
         }
-    } else if !state.effective_tools.is_empty() {
+    // 修复原因：显式限制后的空集是有效结果，不能回退到完整注册表；
+    // 未配置限制的旧入口仍保留注册表回退，以兼容自定义工具场景。
+    } else if effective_tools_ready {
         state.effective_tools.clone()
     } else {
         ctx.tools_queue
@@ -257,6 +274,19 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             })
             .collect()
     };
+    if state.force_final_answer
+        && plan_mode
+        && let Some(m4) = &ctx.m4
+    {
+        // 强制收尾虽扩大工具目录，也必须保留用户配置的硬性限制。
+        let def = &m4.active_agent_def;
+        tools.retain(|tool| {
+            let name = tool.name();
+            (def.tools.is_empty() || def.tools.iter().any(|allowed| allowed == name))
+                && !def.disallowed_tools.iter().any(|denied| denied == name)
+                && (!def.readonly || !zhuye_tools::READONLY_DENYLIST.contains(&name))
+        });
+    }
     // v1.x(tool-defer 门控,默认关):开启后 MCP source 工具不下发完整
     // schema —— 从请求工具清单里移除(它们仍在注册表里,queue 派发前把
     // `deferred_call` 展开成真实调用,审批照走)。目录公告由 pre_loop 在
@@ -1086,6 +1116,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // M8:记录本次调用的输入 token 数,供下一次 pre_loop 的 compaction
     // 触发判定使用(权威上下文大小,区别于 turn 级累计的 total_usage)。
     state.last_llm_input_tokens = Some(usage.input_tokens);
+    // 修复原因/依据(L159):把本次单次请求真实上下文 input_tokens 同步到共享槽,
+    // 使 `get_context_remaining` 按当前上下文占用而非累计 session_usage 计算窗口剩余。
+    *ctx.cfg.last_context_tokens.write() = Some(usage.input_tokens);
     {
         let mut su = ctx.session_usage.write();
         su.input_tokens = su.input_tokens.saturating_add(usage.input_tokens);
@@ -1148,14 +1181,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         .token_budget
         .read()
         .is_some_and(|limit| ctx.session_usage.read().total_tokens as u64 >= limit);
-    if budget_exceeded {
-        // 预算在本步产出**之后**才判定超限:本步文本已经发给客户端,
-        // 必须先落盘再结束,否则中断路径看不到它。锁在 await 前释放,
-        // 否则 parking_lot 的 guard 会让整个回合任务不再是 Send。
-        persist_assistant_step(ctx, &state.latest_content).await;
-        state.budget_exceeded = true;
-        return None;
-    }
+    // 修复原因/依据(L100):line 1088 已完成本步助手内容增量落盘;此前超预算分支在发 TokenCount
+    // 与写遥测前就重复 persist 并提前 return None,导致超预算那一步丢失计费/TokenCount/telemetry。
+    // 统一先完成事件、rollout 记账和 telemetry 记录后再检查 `budget_exceeded` 退出。
     let bare_model = spec.split_once('/').map_or(spec.as_str(), |(_, m)| m);
     let cost_usd = zhuye_llm::providers::price(bare_model, &usage);
     let _ = ctx
@@ -1265,6 +1293,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             zhuye_telemetry::SpanStatus::Completed,
             "main_turn",
         );
+    }
+    if budget_exceeded {
+        state.budget_exceeded = true;
+        return None;
     }
 
     // M2-fix: 把本轮 assistant 输出(text + tool_use)提交到会话历史
@@ -1761,7 +1793,11 @@ async fn emit_context_composition_if_changed(
         .0
         .first()
         .map_or_else(String::new, |b| b.text.clone());
-    let ephemeral_text = state.ephemeral_text.clone();
+    let skills_text = if state.rendered_skills_text.is_empty() {
+        &state.ephemeral_text
+    } else {
+        &state.rendered_skills_text
+    };
     let memory_text = state
         .prompt_core
         .as_ref()
@@ -1804,7 +1840,7 @@ async fn emit_context_composition_if_changed(
         },
         CompositionCategory {
             id: CompositionCategoryId::Skills,
-            tokens: zhuye_compact::tokens::estimate_text(&ephemeral_text),
+            tokens: zhuye_compact::tokens::estimate_text(skills_text),
         },
         CompositionCategory {
             id: CompositionCategoryId::ToolSchemas,

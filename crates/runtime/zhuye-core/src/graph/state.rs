@@ -117,6 +117,9 @@ pub struct AgentState {
     /// M4:临时提醒文本(以带 `<system-reminder>` 标签的 `User` 消息
     /// 渲染)。由 `pre_loop` 设置。
     pub ephemeral_text: String,
+    /// 本步实际渲染出的可用 skills 文本(用于 `ContextComposition` 统计 Skills 类别;
+    /// 修复 L159:此前直接读取已被置空的 `ephemeral_text` 导致 Skills 统计恒为 0)。
+    pub rendered_skills_text: String,
     /// v1.12:上次发出的 ContextComposition 指纹(六类估算分解的哈希)。
     /// `model_call` 每次组装请求后计量一次,与上次指纹相同则**省略不发**
     /// (组成无变化时避免高频重复事件)。每 turn 经 `AgentState::default`

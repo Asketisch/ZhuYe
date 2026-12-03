@@ -14,7 +14,7 @@ use zhuye_telemetry::{list_model_io_files, read_model_io_file, resolve_traces_di
 /// `zhuye traces ls` —— 列出本地 LLM 调用 session(按最近修改 desc,
 /// limit 默认 20)。
 pub fn ls(limit: usize) -> anyhow::Result<()> {
-    let base = resolve_traces_dir(None);
+    let base = traces_dir_from_config(&zhuye_config::load_default());
     let files = list_model_io_files(&base);
     if files.is_empty() {
         println!("(no traces found under {})", base.display());
@@ -67,7 +67,7 @@ pub fn ls(limit: usize) -> anyhow::Result<()> {
 /// `zhuye traces show <id>` —— 显示某 session 的逐条 LLM 调用详情。
 /// `id` 可以是完整 UUID 或前 8 字符前缀。
 pub fn show(id: &str) -> anyhow::Result<()> {
-    let base = resolve_traces_dir(None);
+    let base = traces_dir_from_config(&zhuye_config::load_default());
     let path = resolve_model_io_path(&base, id)?;
     let recs = read_model_io_file(&path);
     if recs.is_empty() {
@@ -145,6 +145,17 @@ fn preview_value(v: &serde_json::Value) -> String {
     }
 }
 
+/// 解析 Telemetry 数据目录:优先读 `[telemetry].dir`,未配置则回退默认。
+///
+/// 修复原因/依据(L41):`runtime_config` 支持 `[telemetry].dir`,此前 CLI `traces ls/show`
+/// 硬编码 `resolve_traces_dir(None)`,导致配置自定义目录后 CLI 找不到任何 trace。
+fn traces_dir_from_config(cfg: &zhuye_config::ZhuyeConfig) -> std::path::PathBuf {
+    cfg.telemetry
+        .as_ref()
+        .and_then(|s| s.dir.clone())
+        .unwrap_or_else(|| resolve_traces_dir(None))
+}
+
 /// UTF-8 字符级截断(超长追加 `…`)。与 session.rs 同语义。
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -217,5 +228,20 @@ mod tests {
         // 前缀解析。
         let resolved = resolve_model_io_path(base, "11111111").unwrap();
         assert_eq!(resolved, path);
+    }
+
+    /// 回归测试(L41):`[telemetry].dir` 存在时 `traces` 命令目录解析直取该目录。
+    #[test]
+    fn traces_dir_from_config_respects_telemetry_dir() {
+        let mut cfg = zhuye_config::ZhuyeConfig::default();
+        assert_eq!(traces_dir_from_config(&cfg), resolve_traces_dir(None));
+        cfg.telemetry = Some(zhuye_config::TelemetrySection {
+            dir: Some(std::path::PathBuf::from("/tmp/zhuye-custom-traces-test")),
+            ..Default::default()
+        });
+        assert_eq!(
+            traces_dir_from_config(&cfg),
+            std::path::PathBuf::from("/tmp/zhuye-custom-traces-test")
+        );
     }
 }

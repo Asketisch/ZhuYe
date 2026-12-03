@@ -89,6 +89,26 @@ fn diff_sections_only_model_group_changes() {
     assert_eq!(changed, vec!["model_group".to_string()]);
 }
 
+/// 回归测试(L83):`[routing]` 与 `[subagent_models]` 变更均须进入
+/// `diff_sections`,使重载调度链能重挂 model-routing 与子代理模型路由。
+#[test]
+fn diff_sections_reports_routing_and_subagent_models() {
+    let old = zhuye_config::ZhuyeConfig::default();
+    let new: zhuye_config::ZhuyeConfig = serde_json::from_str(
+        r#"{
+            "routing": { "max_attempts": 5 },
+            "subagent_models": { "openai": { "model": "gpt-4o-mini" } }
+        }"#,
+    )
+    .unwrap();
+    let changed = diff_sections_for_test(&old, &new);
+    assert!(changed.contains(&"routing".to_string()), "{changed:?}");
+    assert!(
+        changed.contains(&"subagent_models".to_string()),
+        "{changed:?}"
+    );
+}
+
 fn sess() -> Event {
     Event::new(
         zhuye_protocol::EVENT_ID_NONE,

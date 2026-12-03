@@ -22,7 +22,7 @@
 - **新增子命令的同步点**：① `src/commands/` 新增实现文件并在其 `mod.rs` 登记 + `src/main.rs` 的 `enum Command` 变体与 dispatch 分支；② `docs/cli.md` 的总览表与对应小节；③ `tests/functional/` 下的参数面用例（能力面统一用 Python 写）；④ 若因此新增了 crate，补 runtime 层篇的 crate 速览导航。
 - **clap 外壳与逻辑下沉的分工**：`exec` / `serve` 的参数结构与业务逻辑都在 `zhuye-exec`，本 crate 只做投影与转发；工具类子命令在本 crate 内直接实现——17 个落 `src/commands/`（速览见其子目录篇），`plugin` 族落 `src/plugin/`。
 - **本二进制不含 `tui` 子命令**：交互式 TUI 已拆至独立仓库，这里只提供 headless 与工具类子命令。
-- **`marketplace remove` 是不可逆删除**：`src/plugin/marketplace.rs` 用 `std::fs::remove_dir_all` 递归删掉插件安装目录。改动这段代码时保留明确的危险行为提示注释，并确保待删路径不能被未校验的外部输入决定。
+- **`marketplace remove` 的缓存删除不可逆**：目录来源是用户原目录，必须保留；其他来源仅能清理插件根目录下该市场的预期缓存，并拒绝异常注册路径和符号链接。改动时保留危险行为提示注释。
 - 改子命令参数面后按根 `AGENTS.md` 的验证矩阵跑 `./tests/run_all.sh rust`（CLI 参数面）与 `./tests/run_all.sh functional`（能力面）。
 
 ## 禁止事项

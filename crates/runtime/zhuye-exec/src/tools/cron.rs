@@ -252,6 +252,44 @@ fn job_summary(j: &zhuye_stream::CronJobSpec) -> serde_json::Value {
     })
 }
 
+/// 为 `action = "list"` 组装人类/模型可直接阅读的 cron 任务清单文本。
+///
+/// 修复原因/依据(L78):此前 list 恒返回字面量 `"Cron jobs listed."`,模型只读 `content` 时
+/// 看不到实际任务列表(id/schedule/name/enabled/next_fire);把关键摘要写入文本输出。
+fn format_cron_list_text(extra: &serde_json::Value) -> String {
+    let Some(jobs) = extra.get("jobs").and_then(|v| v.as_array()) else {
+        return "Cron jobs listed.".into();
+    };
+    if jobs.is_empty() {
+        return "No cron jobs scheduled.".into();
+    }
+    let mut lines = Vec::with_capacity(jobs.len() + 1);
+    lines.push(format!("Cron jobs ({}):", jobs.len()));
+    for j in jobs {
+        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let schedule = j.get("schedule").and_then(|v| v.as_str()).unwrap_or("?");
+        let enabled = j.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let name = j
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unnamed>");
+        let next = j
+            .get("next_fire")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let last = j.get("last_fired").and_then(|v| v.as_str());
+        match last {
+            Some(l) => lines.push(format!(
+                "  - {id} | `{schedule}` | enabled={enabled} | {name} | next={next} | last={l}"
+            )),
+            None => lines.push(format!(
+                "  - {id} | `{schedule}` | enabled={enabled} | {name} | next={next}"
+            )),
+        }
+    }
+    lines.join("\n")
+}
+
 /// 构造 `ToolOutput`:一个人类可读文本块 + 结构化 metadata。
 fn job_output(
     action: &str,
@@ -275,7 +313,7 @@ fn job_output(
             "Cron job updated: {} — `{}` (enabled={})",
             j.id, j.schedule, j.enabled
         ),
-        ("list", _) => "Cron jobs listed.".into(),
+        ("list", _) => format_cron_list_text(&extra),
         ("get", Some(j)) => format!(
             "Cron job {}: `{}` — {}\n  prompt: {}\n  enabled={}",
             j.id,
@@ -345,6 +383,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.metadata["count"], 1);
+        let list_text = match &out.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.as_str(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert!(list_text.contains(&id), "list 文本应含 job id: {list_text}");
+        assert!(
+            list_text.contains("0 * * * *") && list_text.contains("daily"),
+            "list 文本应含表达式与名称: {list_text}"
+        );
 
         // get
         let out = t

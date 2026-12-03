@@ -197,7 +197,7 @@ pub async fn marketplace_discover(topic: &str, limit: usize) -> anyhow::Result<(
     Ok(())
 }
 
-/// `zhuye plugin marketplace remove <name>` —— 从 known_marketplaces.json 移除 + 真删 cache。
+/// 移除注册；只清理受管理的缓存，保留目录来源的原始文件。
 pub fn marketplace_remove(name: &str) -> anyhow::Result<()> {
     let Some(mp_path) = default_marketplaces_path() else {
         return Err(anyhow!("HOME unset; cannot resolve marketplaces.json path"));
@@ -211,27 +211,46 @@ pub fn marketplace_remove(name: &str) -> anyhow::Result<()> {
     };
     write_known_marketplaces(&mp_path, &f)?;
 
-    // 真删 cache(若存在)。
-    let mut cache_msg = String::from("(no cache to purge)");
-    if entry.install_location.exists() {
-        match std::fs::remove_dir_all(&entry.install_location) {
+    // 修复原因：目录来源直接指向用户原目录，旧逻辑误将其当作缓存递归删除；
+    // 注册记录也可能被手工修改，因此只允许删除预期位置的非符号链接缓存。
+    let cache_root = default_plugins_root()
+        .ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))?
+        .join("marketplaces");
+    let expected = cache_root.join(name);
+    let unsafe_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    let cache_msg = if matches!(entry.source, MarketplaceSource::Directory { .. }) {
+        format!(
+            "(preserved source directory {})",
+            entry.install_location.display()
+        )
+    } else if entry.install_location != expected
+        || unsafe_link(&cache_root)
+        || unsafe_link(&expected)
+    {
+        format!(
+            "(preserved unowned cache path {})",
+            entry.install_location.display()
+        )
+    } else if expected.exists() {
+        match std::fs::remove_dir_all(&expected) {
             Ok(()) => {
-                cache_msg = format!("(purged cache at {})", entry.install_location.display());
+                format!("(purged cache at {})", expected.display())
             }
             Err(e) => {
-                cache_msg = format!(
-                    "(WARN: cache at {} not purged: {})",
-                    entry.install_location.display(),
-                    e
-                );
+                let msg = format!("(WARN: cache at {} not purged: {})", expected.display(), e);
                 tracing::warn!(
-                    path = %entry.install_location.display(),
+                    path = %expected.display(),
                     error = %e,
                     "marketplace_remove: cache purge failed"
                 );
+                msg
             }
         }
-    }
+    } else {
+        String::from("(no cache to purge)")
+    };
     println!("removed marketplace '{name}' {cache_msg}");
     Ok(())
 }

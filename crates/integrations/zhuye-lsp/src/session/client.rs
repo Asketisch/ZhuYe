@@ -61,12 +61,15 @@ impl LspClientInner {
         capabilities: ServerCapabilities,
         timeout: Duration,
     ) -> Self {
+        // 修复原因/依据:原实现新造了一个与 peer.cancel 脱节的 CancellationToken,导致 stop_server
+        // 调用 client.cancel.cancel() 时无法触发 peer 持有 child 句柄的任务退出。改为直接复用 peer.cancel。
+        let cancel = peer.cancel.clone();
         Self {
             peer,
             server_name,
             server_info,
             capabilities,
-            cancel: CancellationToken::new(),
+            cancel,
             docs: RwLock::new(HashMap::new()),
             timeout,
         }

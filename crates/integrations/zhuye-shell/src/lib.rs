@@ -132,11 +132,9 @@ impl JobHandle {
     }
 
     /// 整树终止(异步发起;直接子进程随后由 start_kill 幂等收尾)。
-    fn terminate(&mut self) {
+    fn terminate(&mut self) -> bool {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe {
-            TerminateJobObject(self.0, u32::MAX);
-        }
+        unsafe { TerminateJobObject(self.0, u32::MAX) != 0 }
     }
 }
 
@@ -160,6 +158,11 @@ pub struct ShellSession {
     pub cursor: Arc<Mutex<(usize, usize)>>,
     stdin: Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>,
     kill_requested: AtomicBool,
+    /// Unix:独立进程组 ID(与首进程 PID 相等)。
+    /// 修复原因/依据:watcher 在首进程退出后会 take 走 `self.child`,把 pgid 独立持久化
+    /// 在 Option<Child> 之外后,后续 `kill` / `remove` 仍能按 `-pgid` 清理仍在运行的孤儿孙进程。
+    #[cfg(unix)]
+    pgid: Option<i32>,
     /// Windows:会话的 Job Object(整树终止句柄;与 Unix 进程组对等)。
     /// None = 作业创建失败,降级为仅杀直接子进程(修复前行为)。
     #[cfg(windows)]
@@ -225,6 +228,8 @@ impl ShellSession {
             }
         }
         let mut child = command.spawn()?;
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|id| i32::try_from(id).ok());
         #[cfg(windows)]
         {
             let mut job_slot = job.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,6 +249,8 @@ impl ShellSession {
             cursor: Arc::new(Mutex::new((0, 0))),
             stdin: Arc::new(AsyncMutex::new(Some(stdin))),
             kill_requested: AtomicBool::new(false),
+            #[cfg(unix)]
+            pgid,
             #[cfg(windows)]
             job,
         };
@@ -333,30 +340,33 @@ impl ShellSession {
         )
     }
 
-    /// kill(SIGKILL)。返回是否还有一个活进程可杀。
+    /// kill(SIGKILL)。返回是否还有一个活进程/进程组可杀。
     pub async fn kill(&self) -> bool {
+        // 先拿 child 锁与 watcher 同步回收状态,但不再以 guard.as_mut().is_some() 为前提:
+        // 即使直接子进程已退出(child 已被 take 置 None),持久化的 pgid / JobHandle 仍代表存活的后代进程组。
         let mut guard = self.child.lock().await;
-        let Some(child) = guard.as_mut() else {
-            return false;
-        };
         if self.kill_requested.swap(true, Ordering::AcqRel) {
             return false;
         }
         #[cfg(unix)]
-        let killed = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .is_some_and(|id| {
-                // 进程启动时已创建独立进程组,负 PID 仅向该组发送信号。
-                unsafe { libc::kill(-id, libc::SIGKILL) == 0 }
-            });
+        let killed = if let Some(pgid) = self.pgid {
+            // 修复原因/依据:原实现在 guard.as_mut() 为 None 时直接返回 false,导致首进程退出后
+            // 仍在后台运行(如 `sleep 60 &`)的同进程组孙进程无法被 `kill` / `remove` 清理。
+            unsafe { libc::kill(-pgid, libc::SIGKILL) == 0 }
+        } else {
+            guard.as_mut().is_some_and(|c| c.start_kill().is_ok())
+        };
         #[cfg(not(unix))]
         let killed = {
-            // 先作业整树终止(孙进程一并),再杀直接子进程(幂等)。
-            if let Some(handle) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                handle.terminate();
-            }
-            child.start_kill().is_ok()
+            // 先作业整树终止(孙进程一并),再杀尚存的直接子进程(幂等)。
+            let job_killed = self
+                .job
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .is_some_and(|handle| handle.terminate());
+            let child_killed = guard.as_mut().is_some_and(|c| c.start_kill().is_ok());
+            job_killed || child_killed
         };
         if !killed {
             self.kill_requested.store(false, Ordering::Release);
@@ -460,15 +470,18 @@ impl ShellSessions {
         self.processes.lock().keys().cloned().collect()
     }
 
-    /// 移除会话(先 kill)。
+    /// 移除会话(先 kill):
+    /// - `None`:会话不存在;
+    /// - `Some(true)`:会话存在且确实杀死了存活进程/进程组;
+    /// - `Some(false)`:会话存在但进程与后台进程组均已提前退出。
+    pub async fn remove_with_status(&self, id: &str) -> Option<bool> {
+        let session = self.processes.lock().remove(id)?;
+        Some(session.kill().await)
+    }
+
+    /// 移除会话(先 kill),返回会话原本是否存在。
     pub async fn remove(&self, id: &str) -> bool {
-        let removed = self.processes.lock().remove(id);
-        if let Some(session) = removed {
-            session.kill().await;
-            true
-        } else {
-            false
-        }
+        self.remove_with_status(id).await.is_some()
     }
 }
 
@@ -622,6 +635,40 @@ mod tests {
         assert!(session.kill().await);
         tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
         assert!(!marker.exists(), "终止会话后后台子进程不应继续执行");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_kills_surviving_background_children_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("orphan-finished");
+        // 首进程 sh 不 wait 直接退出,留下同进程组后台孙进程 sleep 后创建标记文件。
+        let command = format!("(sleep 1; touch '{}') & echo spawned", marker.display());
+        let pool = ShellSessions::new();
+        let session = pool
+            .run(vec!["sh".into(), "-c".into(), command], dir.path(), true)
+            .unwrap();
+        // 等到首进程退出且 watcher 完成 guard.take()。
+        let mut exited = false;
+        for _ in 0..80 {
+            let (delta, done) = session.read_delta();
+            let _ = delta;
+            if done {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(exited, "首进程应已退出并清空 child 句柄");
+        // 虽已 exited,但后台孙进程仍在同一进程组中:remove_with_status 应返回 Some(true) 并杀死孙进程。
+        assert_eq!(pool.remove_with_status(&session.id).await, Some(true));
+        // 再移除未知会话返回 None。
+        assert_eq!(pool.remove_with_status(&session.id).await, None);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "首进程退出后孤立的后台孙进程必须被 remove 杀死"
+        );
     }
 
     #[tokio::test]

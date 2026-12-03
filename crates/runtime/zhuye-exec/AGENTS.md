@@ -26,12 +26,14 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 - **压缩热配置**：模型或配置变更时刷新压缩阈值策略与模型窗口覆盖；每次压缩决策以当前模型窗口计算有效阈值。
 - **`ExecArgs`（`src/lib.rs`）与 `ServeArgs`（`src/serve.rs`）是两个入口的参数结构**，也是 CLI 文档的同源定义；`zhuye-cli` 的 clap 外壳投影自它们。改参数先改这里，再改 CLI 侧投影。
 - **恢复链三选一**：`--resume <UUID>` / `-c`（`continue_last`）/ `-r N`（`resume_by`）在 clap 层用 `conflicts_with_all` 互斥；`async_main` 另有 `if/else if` 优先级链兜底（`--resume` 优先于 `-c` / `-r`，二者优先于 `prompt`）。两边都要改才能保持一致。
+- 恢复会话与新会话应用相同的 token / 迭代上限和初始权限模式，并转发生命周期与 MCP 交互事件。
 - **工具执行恢复**：启动和恢复均装配 `[tool_journal].strict`;恢复读取未结清工具记录并交给 core 通知宿主,不自动重放。
 - **子代理隔离装配**：coordinator 启用时要求 worktree 隔离;Git 根目录解析失败后拒绝派发并返回原因。关闭模式时清除隔离设置。
 - **`--prompt-profile` 三态提示词方案**（`ExecArgs::prompt_profile` + `src/lib.rs` 的 `apply_prompt_profile`）：取值 `default` / `auto` / 方案标识，映射 `PromptSelection` 后在会话装配前以一条 `Op::PromptCommand { Select }` 提交生效；与 resume 输入不互斥，仅设定本会话的提示词选择。方案库与来源登记见 abilities 层篇 `zhuye-prompt` 条目。
 - **`PLAN_MODE_EXIT_CODE`**（`src/lib.rs`）：`--plan-mode` 下计划未产出时的退出码，`docs/PLAN_MODE.md` 对它有明文承诺，改它要同步文档与依赖该码值的调用方脚本。
 - **hooks 启用口径**由 `HeadlessArgs::hooks_explicit_only`（`src/headless.rs`）决定：serve 侧收紧为 `true`（内置 hook 需在配置段显式列出才启用），exec / 库侧保持 `false`（未配置即全部启用）。
 - **门控型 / 进程内 bundled 插件的装配接线**（`src/headless.rs` `bootstrap_common` / `bootstrap_normal` / `bootstrap_resumed` 与 `src/reload.rs`）：builtin 注册经 `zhuye_plugin::bundled_tool_gates(enabled, disabled)` 构造 `BundledToolGates` 传入 `register_builtin_tools_with_gates`（web-search / notebook 默认开，关闭 = 不注册）；`verify-hooks` 在 explicit-only 收紧之后经 `enable_hook_names` 注入；`lsp` 走 `bootstrap_lsp` 的 `lsp_plugin_disabled` 粗粒度开关；`goal-queue` 的 gate（`wire_goal_queue_plugin`）与 `smart-switch` 的编排器装配（`bootstrap_normal` 构建控制器、`serve.rs` 起轮询任务）同样委托 `zhuye_plugin::bundled_plugin_enabled`；`model-routing` 作为进程内 `RuntimePlugin`（桥接存量 `[routing.main]` 与 `[plugins.config.model-routing]`，托管 `QuotaTracker` 与 `models.dev` 刷新协程）通过 `bootstrap_plugins_v2` / `reload_plugins_v2` 挂载并在 `[plugins]` / `[routing]` 热重载时同步启停与配置更新。
+- 队列工具向模型返回持久化失败，不得把失败的入队、删除、清空或模式切换描述为成功。
 - **telemetry 与 activity 开关**：sink 由 `src/runtime_config.rs` 的 `build_telemetry_sink` 构造；activity 审计是否落 `~/.zhuye/activity/activity.jsonl` 由配置段的 `activity` 开关决定（父开关 `enabled` 关闭时一并关闭）。
 - **MCP elicitation 桥接**（`src/bootstrap.rs` `bootstrap_m6`）：服务端请求转成全局 `EventMsg::McpElicitation`，回执 waiter 登记在 `AgentConfig.approval_context.mcp_elicitations`（与父子代理共享同一张表）。登记必须**先于**发事件，否则宿主极快回执会丢；宿主不回执时按 TTL（默认 300s，`ZHUYE_MCP_ELICITATION_TTL_SECS` 可调）以 `cancel` 了结（fail-closed）。
 - 改了参数面或事件形状，同步 `docs/cli.md` 的子命令总览表与 `tests/functional/` 下的能力用例。

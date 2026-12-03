@@ -1816,3 +1816,54 @@ async fn single_credential_init_error_burns_full_retry_budget() {
         "单凭证建流失败不再一次就 ALL_CREDENTIALS_EXHAUSTED"
     );
 }
+
+/// L100 回归:达到 token 预算上限退出时,该步的 TokenCount 仍必须发出,不能因提前 return 丢失用量统计。
+#[tokio::test]
+async fn token_budget_exceeded_still_emits_token_count() {
+    let registry = Arc::new(ModelRegistry::new());
+    let stub = Arc::new(StubClient::new(vec![
+        ChatEvent::MessageStart {
+            id: "m1".into(),
+            model: "stub-1".into(),
+        },
+        ChatEvent::ContentDelta("over budget".into()),
+        ChatEvent::Usage {
+            input_tokens: 8,
+            output_tokens: 7,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        ChatEvent::MessageStop,
+    ]));
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let cfg = AgentConfig::new("stub/m1", Path::new("."));
+    cfg.set_token_budget(Some(10));
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+    let mut handle = thread.submit(make_sub("check budget")).await;
+
+    let mut step_totals = Vec::new();
+    let mut final_status = None;
+    while let Some(ev) = handle.next().await {
+        match ev.msg {
+            EventMsg::TokenCount(tc) if !tc.turn_total => {
+                step_totals.push(tc.total_tokens);
+            }
+            EventMsg::TurnComplete(tc) => final_status = Some(tc.status),
+            _ => {}
+        }
+    }
+    assert_eq!(step_totals, vec![15], "超预算步仍必须产出 step TokenCount");
+    assert_eq!(
+        final_status,
+        Some(zhuye_protocol::TurnStatus::TokenBudgetExceeded)
+    );
+}

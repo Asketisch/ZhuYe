@@ -206,8 +206,7 @@ pub struct HeadlessCommon {
     pub watcher: ConfigWatcher,
     /// reload / MCP / LSP 生命周期事件的公共通道(消费者由各分支自定)。
     pub reload_tx: mpsc::Sender<Event>,
-    /// `reload_tx` 的接收端(normal 分支桥接到 stdout drainer;resumed
-    /// 分支 drop 掉,与 exec 历史行为一致)。
+    /// `reload_tx` 的接收端，新建和恢复会话均桥接到 stdout。
     pub(crate) _reload_rx: ReloadRxHandle,
     /// v1.x:`[sandbox]` 段解析出的 OS 沙箱默认开关(env > config > 基线)。
     /// `None` = 配置未表态(每 turn 跟随 env)。
@@ -785,43 +784,77 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
     let tx = thread.submission_sender();
     let mut session_rx = thread.subscribe_session();
     let tick = autopilot_tick_secs();
-    // fire 与终态回填之间的在途计数:fire 成功注入即 +1;watcher 收到
-    // 第一个 turn 终态且计数 >0 时 -1 并回填对应运行(单会话语义下
-    // 先到先得,见函数文档的简化说明)。
-    let pending: std::sync::Arc<std::sync::Mutex<usize>> =
-        std::sync::Arc::new(std::sync::Mutex::new(0));
+    // 在途运行登记表:按提交途径区分主会话队列与具名 agent side-channel,
+    // 在发送 `Submission` 前预登记,避免唤醒 watcher 时出现事件抢跑。
+    #[derive(Default)]
+    struct AutopilotInFlight {
+        turn_runs: std::collections::VecDeque<String>,
+        pending_side_subs: std::collections::HashMap<String, String>,
+        active_side_channels: std::collections::HashMap<String, String>,
+    }
+    let in_flight = std::sync::Arc::new(std::sync::Mutex::new(AutopilotInFlight::default()));
     let fire_manager = manager.clone();
-    let fire_pending = pending.clone();
+    let fire_in_flight = in_flight.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(tick)).await;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(tick));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let fired =
-                zhuye_stream::autopilot::fire_if_due(&fire_manager, &Some(tx.clone())).await;
-            if let Ok(Some(run)) = fired {
-                if run.status == zhuye_stream::autopilot::AutopilotRunStatus::InProgress {
-                    *fire_pending.lock().expect("pending lock poisoned") += 1;
+            let Ok(Some((config, run))) = fire_manager.reserve_due_run() else {
+                continue;
+            };
+            if run.status != zhuye_stream::autopilot::AutopilotRunStatus::InProgress {
+                continue;
+            }
+            let (sub, is_side_channel) = zhuye_stream::autopilot::submission_for_config(&config);
+            let sub_id = sub.id.clone();
+            {
+                let mut guard = fire_in_flight.lock().expect("in_flight lock poisoned");
+                if is_side_channel {
+                    guard
+                        .pending_side_subs
+                        .insert(sub_id.clone(), run.id.clone());
+                } else {
+                    guard.turn_runs.push_back(run.id.clone());
                 }
+            }
+            if tx.send(sub).await.is_err() {
+                let mut guard = fire_in_flight.lock().expect("in_flight lock poisoned");
+                if is_side_channel {
+                    guard.pending_side_subs.remove(&sub_id);
+                } else {
+                    guard.turn_runs.retain(|id| id != &run.id);
+                }
+                drop(guard);
+                let _ = fire_manager.finalize_run(
+                    &run.id,
+                    zhuye_stream::autopilot::AutopilotRunStatus::Failed,
+                    Some("autopilot submission channel unavailable".into()),
+                );
             }
         }
     });
-    // 终态回填:在途计数 >0 时,会话事件流里第一个 turn 终态归本次注入
-    // (Error 事件在无终态前出现则记为失败证据,不消耗计数)。
+    // 终态回填:主会话回合按 `TurnComplete` / `TurnAborted` 队列顺序回填;
+    // 具名 agent side-channel 按 `SideChannelStarted` -> `SideChannelFinished`
+    // (`side_id` 或 sync error 的 `ev.id`)精确归属 run_id。
     let watcher_manager = manager;
-    let watcher_pending = pending;
+    let watcher_in_flight = in_flight;
     tokio::spawn(async move {
         let mut failure: Option<String> = None;
         while let Some(ev) = session_rx.recv().await {
             match &ev.msg {
                 EventMsg::TurnComplete(_) => {
-                    if *watcher_pending.lock().expect("pending lock poisoned") == 0 {
+                    let run_id = watcher_in_flight
+                        .lock()
+                        .expect("in_flight lock poisoned")
+                        .turn_runs
+                        .pop_front();
+                    let Some(run_id) = run_id else {
                         continue;
-                    }
-                    *watcher_pending.lock().expect("pending lock poisoned") -= 1;
-                    let _ = watcher_manager.finalize_run_by_status(
-                        zhuye_stream::autopilot::AutopilotRunStatus::InProgress,
+                    };
+                    let _ = watcher_manager.finalize_run(
+                        &run_id,
                         if failure.is_none() {
                             zhuye_stream::autopilot::AutopilotRunStatus::Success
                         } else {
@@ -832,12 +865,16 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
                     failure = None;
                 }
                 EventMsg::TurnAborted(_) => {
-                    if *watcher_pending.lock().expect("pending lock poisoned") == 0 {
+                    let run_id = watcher_in_flight
+                        .lock()
+                        .expect("in_flight lock poisoned")
+                        .turn_runs
+                        .pop_front();
+                    let Some(run_id) = run_id else {
                         continue;
-                    }
-                    *watcher_pending.lock().expect("pending lock poisoned") -= 1;
-                    let _ = watcher_manager.finalize_run_by_status(
-                        zhuye_stream::autopilot::AutopilotRunStatus::InProgress,
+                    };
+                    let _ = watcher_manager.finalize_run(
+                        &run_id,
                         zhuye_stream::autopilot::AutopilotRunStatus::Failed,
                         Some("autopilot turn aborted".into()),
                     );
@@ -846,11 +883,75 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
                 EventMsg::Error(e) => {
                     failure = Some(e.message.clone());
                 }
+                EventMsg::SideChannelStarted(zhuye_protocol::SideChannelEvent::Started {
+                    id: side_id,
+                    ..
+                }) => {
+                    let mut guard = watcher_in_flight.lock().expect("in_flight lock poisoned");
+                    if let Some(run_id) = guard.pending_side_subs.remove(&ev.id) {
+                        guard.active_side_channels.insert(side_id.clone(), run_id);
+                    }
+                }
+                EventMsg::SideChannelFinished(sc) => {
+                    let side_id = match sc {
+                        zhuye_protocol::SideChannelEvent::Started { id, .. }
+                        | zhuye_protocol::SideChannelEvent::Done { id, .. }
+                        | zhuye_protocol::SideChannelEvent::Cancelled { id, .. }
+                        | zhuye_protocol::SideChannelEvent::Error { id, .. } => id,
+                    };
+                    let run_id = {
+                        let mut guard = watcher_in_flight.lock().expect("in_flight lock poisoned");
+                        guard
+                            .active_side_channels
+                            .remove(side_id)
+                            .or_else(|| guard.pending_side_subs.remove(&ev.id))
+                    };
+                    let Some(run_id) = run_id else {
+                        continue;
+                    };
+                    let (status, err) = match sc {
+                        zhuye_protocol::SideChannelEvent::Done { .. } => {
+                            (zhuye_stream::autopilot::AutopilotRunStatus::Success, None)
+                        }
+                        zhuye_protocol::SideChannelEvent::Cancelled { .. } => (
+                            zhuye_stream::autopilot::AutopilotRunStatus::Failed,
+                            Some("autopilot side-channel cancelled".into()),
+                        ),
+                        zhuye_protocol::SideChannelEvent::Error { message, .. } => (
+                            zhuye_stream::autopilot::AutopilotRunStatus::Failed,
+                            Some(message.clone()),
+                        ),
+                        zhuye_protocol::SideChannelEvent::Started { .. } => continue,
+                    };
+                    let _ = watcher_manager.finalize_run(&run_id, status, err);
+                }
                 _ => {}
             }
         }
     });
     tracing::info!(tick_secs = tick, "autopilot driver started");
+}
+
+/// 转发配置及 MCP 生命周期事件，每次单独持有 stdout 锁以避免阻塞主输出。
+fn spawn_reload_drainer(mut rx: mpsc::Receiver<Event>) {
+    let (sync_tx, sync_rx) = std::sync::mpsc::channel::<Event>();
+    std::thread::spawn(move || {
+        for event in sync_rx {
+            let mut writer = JsonlWriter::new(std::io::stdout().lock());
+            if let Err(e) = writer.write_event(&event) {
+                tracing::warn!(error = %e, "config-reload jsonl write failed; dropping");
+                break;
+            }
+        }
+        tracing::debug!("config-reload drainer thread exited");
+    });
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if sync_tx.send(event).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// 装配普通分支后半段(与原 `async_main` 普通分支逐行对应),返回
@@ -1263,29 +1364,7 @@ pub async fn bootstrap_normal(
         Some(plugin_runtime.clone()),
         Some(hook_engine.clone()),
     );
-    let (sync_tx, sync_rx) = std::sync::mpsc::channel::<Event>();
-    std::thread::spawn(move || {
-        // writer 必须逐事件构造:`stdout().lock()` 的锁随 writer 存活,
-        // 若在此线程持久持有,serve 主 writer task 对 stdout 锁的竞争
-        // 会永久阻塞 —— serve stdout 从此零输出(实测回归)。本线程
-        // 低频(config-reload 事件),逐条拿锁开销可接受。
-        for event in sync_rx {
-            let mut w = JsonlWriter::new(std::io::stdout().lock());
-            if let Err(e) = w.write_event(&event) {
-                tracing::warn!(error = %e, "config-reload jsonl write failed; dropping");
-                break;
-            }
-        }
-        tracing::debug!("config-reload drainer thread exited");
-    });
-    tokio::spawn(async move {
-        let mut rx = reload_rx;
-        while let Some(event) = rx.recv().await {
-            if sync_tx.send(event).is_err() {
-                break;
-            }
-        }
-    });
+    spawn_reload_drainer(reload_rx);
 
     // v1.11 基建#8(重构):后台记忆整理 —— 时间节流,触发留在 exec 层,
     // 不进引擎循环(见 spawn_memory_consolidation_task 文档)。
@@ -1387,6 +1466,16 @@ pub async fn bootstrap_resumed(
         .with_m4(m4)
         .with_approval_context(factory.approval_context())
         .with_policy(Arc::new(initial_cfg.routing_policy_with(&model)))
+        // 修复原因：恢复分支曾漏装预算和迭代上限，使恢复后突破已配置限制。
+        .with_token_budget(zhuye_core::config::token_budget_from_env(
+            initial_cfg
+                .token_budget
+                .as_ref()
+                .and_then(|s| s.session_total_tokens),
+        ))
+        .with_max_iterations(zhuye_core::config::max_iterations_from_env(
+            initial_cfg.active.max_iterations,
+        ))
         .with_quota_tracker(quota_tracker.clone())
         .with_telemetry(telemetry_sink.clone())
         .with_cancel(cancel.clone())
@@ -1399,6 +1488,7 @@ pub async fn bootstrap_resumed(
         // 初始思考强度。
         .with_context_window_overrides(initial_cfg.effective_context_window_overrides(&model))
         .with_initial_effort(initial_cfg.resolve_reasoning_effort())
+        .with_initial_permission_mode(initial_permission_mode(args.full_auto, args.plan_mode))
         .with_preload_messages(bundle.initial_messages.clone())
         // v1.x:compact 主前缀槽与摘要器共享(resume 同口径)。
         .with_compact_main_prefix_slot(compact_prefix_slot);
@@ -1487,16 +1577,6 @@ pub async fn bootstrap_resumed(
         ),
     );
     let cfg = cfg.with_side_channel_driver(side_channel_driver);
-    // 0.5:resume 分支此前完全忽略 `--plan-mode` —— 既不设
-    // `PermissionMode::Plan` 也不注册 `PlanModeGate`,于是
-    // `zhuye exec --plan-mode --resume <id>` 直接是 Auto 模式 + 无
-    // Plan gate,写工具全开。始终传 `--plan-mode` 的脚本调用方只要同时
-    // resume 就静默拿到完整写权限。与 normal 分支对齐。
-    let cfg = if args.plan_mode {
-        cfg.with_initial_permission_mode(zhuye_protocol::PermissionMode::Plan)
-    } else {
-        cfg
-    };
     let cfg_for_reload = cfg.clone();
     // v1.10 功能2:goal 槽共享 Arc(同 normal 分支)。
     let goal_slot = cfg.goal.clone();
@@ -1591,8 +1671,6 @@ pub async fn bootstrap_resumed(
     )
     .await;
     // 插件 runtime —— resume 与普通分支同权:挂载 enabled_plugins。
-    // resume 分支历史上没有 reload drainer(事件静默丢弃),插件
-    // `PluginLoaded` 事件同样无消费者,传 `None` 静默。
     let mcp_for_plugins = mcp_manager.clone().unwrap_or_else(|| {
         let (tx, _rx) = tokio::sync::mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
         Arc::new(McpConnectionManager::new(tx))
@@ -1616,7 +1694,7 @@ pub async fn bootstrap_resumed(
             enabled_plugins: resolve_enabled_plugins(args, &initial_cfg),
             disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
             plugin_configs: initial_cfg.plugins.config.clone(),
-            event_tx: None,
+            event_tx: Some(reload_tx.clone()),
             runtime_plugins: vec![model_routing_plugin],
         },
     )
@@ -1664,9 +1742,8 @@ pub async fn bootstrap_resumed(
         Some(plugin_runtime.clone()),
         Some(thread.hook_engine()),
     );
-    // resume 分支历史上没有 reload drainer(事件静默丢弃),保持原行为:
-    // 这里同样不桥接 reload_rx,drop 即让 reload task 的发送端自然退出。
-    drop(reload_rx);
+    // 修复原因：丢弃接收端会使 MCP 交互请求无法送达宿主并被直接拒绝。
+    spawn_reload_drainer(reload_rx);
 
     Ok(HeadlessSession {
         thread,

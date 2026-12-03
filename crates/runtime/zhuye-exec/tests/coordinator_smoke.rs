@@ -132,8 +132,8 @@ fn worker_registry_strips_all_internal_tools() {
     assert!(names.contains(&"TaskCreate".to_string()));
 }
 
-/// `SubAgentSpec::allowed_tools` 在 coordinator 模式下被忽略 —— 改走
-/// `build_worker_tool_registry`,即 spec 列了 internal tool 也不影响。
+/// coordinator 模式下通过 `build_worker_tool_registry` 剔除 `INTERNAL_WORKER_TOOLS`,
+/// 即使 `SubAgentSpec::allowed_tools` 显式列出 internal tool 也仍会被排除。
 #[tokio::test]
 async fn spawn_with_coordinator_mode_uses_worker_registry_not_spec() {
     use std::sync::atomic::AtomicBool;

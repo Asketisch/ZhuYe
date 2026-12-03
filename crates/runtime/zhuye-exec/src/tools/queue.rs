@@ -123,6 +123,10 @@ impl Tool for QueueTool {
                     message: "queue: missing required field 'action'".into(),
                 })?;
 
+        self.scheduler
+            .ensure_store_available()
+            .map_err(|error| ToolError::Execution(format!("queue: {error}")))?;
+
         match action {
             "add" => self.exec_add(&args),
             "add_goal" => self.exec_add_goal(&args),
@@ -132,7 +136,9 @@ impl Tool for QueueTool {
             "start" => {
                 // set_running(true) 内部已唤醒 driver 立即尝试出队,
                 // 不等 2s 周期 tick。
-                self.scheduler.set_running(true);
+                self.scheduler
+                    .set_running(true)
+                    .map_err(ToolError::Execution)?;
                 Ok(queue_output(
                     "started",
                     serde_json::json!({ "running": true }),
@@ -140,7 +146,9 @@ impl Tool for QueueTool {
                 ))
             }
             "pause" => {
-                self.scheduler.set_running(false);
+                self.scheduler
+                    .set_running(false)
+                    .map_err(ToolError::Execution)?;
                 Ok(queue_output(
                     "paused",
                     serde_json::json!({ "running": false }),
@@ -186,7 +194,10 @@ impl QueueTool {
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let task = self.scheduler.enqueue(prompt, name);
+        let task = self
+            .scheduler
+            .enqueue(prompt, name)
+            .map_err(ToolError::Execution)?;
         let s = self.scheduler.status();
         Ok(queue_output(
             "added",
@@ -231,9 +242,10 @@ impl QueueTool {
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let task =
-            self.scheduler
-                .enqueue_goal(objective, verify_command.clone(), token_budget, name);
+        let task = self
+            .scheduler
+            .enqueue_goal(objective, verify_command.clone(), token_budget, name)
+            .map_err(ToolError::Execution)?;
         let s = self.scheduler.status();
         Ok(queue_output(
             "added_goal",
@@ -315,7 +327,7 @@ impl QueueTool {
     }
 
     fn exec_clear(&self) -> Result<ToolOutput, ToolError> {
-        let removed = self.scheduler.clear();
+        let removed = self.scheduler.clear().map_err(ToolError::Execution)?;
         Ok(queue_output(
             "cleared",
             serde_json::json!({ "removed": removed }),

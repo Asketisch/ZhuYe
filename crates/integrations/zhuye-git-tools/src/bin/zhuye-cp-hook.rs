@@ -1,7 +1,7 @@
 //! `zhuye-cp-hook` — Stop hook 用自动 checkpoint(WP17)。
 //!
 //! 读 stdin 的 hook 事件 JSON(见 `zhuye_hooks::shell` 的派发协议),在
-//! 事件里的 workspace(缺省取进程 cwd)打 git checkpoint。
+//! 事件里的 workspace 打 git checkpoint；缺少 workspace 时跳过。
 //!
 //! ## 为什么必须永远退出 0
 //!
@@ -25,11 +25,11 @@ fn main() {
             v.get("workspace")
                 .and_then(|w| w.as_str())
                 .map(PathBuf::from)
-        })
-        .or_else(|| std::env::current_dir().ok());
+        });
 
     let Some(cwd) = workspace else {
-        eprintln!("[zhuye-cp-hook] no workspace in event and no cwd; skip");
+        // 进程目录可能不是会话工作区，不能在未知目录提交用户文件。
+        eprintln!("[zhuye-cp-hook] no workspace in event; skip");
         return;
     };
     match zhuye_git::checkpoint::create(&cwd, "auto (stop hook)") {

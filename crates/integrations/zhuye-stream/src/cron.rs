@@ -78,25 +78,36 @@ impl CronSchedule {
 
     /// 计算 `after` 之后(不含)的下一个触发时间。
     ///
-    /// 从 `after + 1 分钟` 起逐分钟扫描,最多扫 366 天防死循环。返回
-    /// `None` 表示该表达式在扫描窗口内无解(例如 `2月30日` 这类不可能
-    /// 日期)。
+    /// 修复原因/依据(L90):此前逐分钟仅扫 366 天,闰日表达式(`0 0 29 2 *`)在非闰年
+    /// 或跨世纪平年(如 2100)会提前终止返回 None;现将窗口扩到 8 年(覆盖最坏 8 年
+    /// 跨世纪闰日周期),并按"日 → 时 → 分"跳步扫描,无解表达式也能在毫秒内返回。
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        // 对齐到下一分钟零秒,逐分钟扫描。
+        // 对齐到下一分钟零秒,按天/小时/分钟分级跳步扫描。
         let mut t = after
             .with_second(0)?
             .with_nanosecond(0)?
             .checked_add_signed(Duration::minutes(1))?;
-        for _ in 0..(366 * 24 * 60) {
-            if self.minute.contains(&t.minute())
-                && self.hour.contains(&t.hour())
-                && self.dom.contains(&t.day())
-                && self.month.contains(&t.month())
-                && self.dow.contains(&t.weekday().num_days_from_sunday())
+        let limit = t.checked_add_signed(Duration::days(366 * 8))?;
+        while t <= limit {
+            if !self.month.contains(&t.month())
+                || !self.dom.contains(&t.day())
+                || !self.dow.contains(&t.weekday().num_days_from_sunday())
             {
-                return Some(t);
+                t = (t + Duration::days(1))
+                    .date_naive()
+                    .and_hms_opt(0, 0, 0)?
+                    .and_utc();
+                continue;
             }
-            t = t.checked_add_signed(Duration::minutes(1))?;
+            if !self.hour.contains(&t.hour()) {
+                t = t.checked_add_signed(Duration::minutes(60 - i64::from(t.minute())))?;
+                continue;
+            }
+            if !self.minute.contains(&t.minute()) {
+                t = t.checked_add_signed(Duration::minutes(1))?;
+                continue;
+            }
+            return Some(t);
         }
         None
     }
@@ -1209,5 +1220,25 @@ mod tests {
             after_b.next_fire.unwrap() > Utc::now(),
             "B's next_fire should have been recomputed into the future"
         );
+    }
+
+    /// 回归测试(L90):闰日表达式 `0 0 29 2 *` 跨多年及跨世纪非闰年(2100)仍可命中。
+    #[test]
+    fn leap_day_schedule_finds_next_feb_29_across_non_leap_and_century_years() {
+        let sched = CronSchedule::parse("0 0 29 2 *").unwrap();
+        let after = Utc.with_ymd_and_hms(2025, 3, 1, 12, 0, 0).unwrap();
+        assert_eq!(
+            sched.next_after(after),
+            Some(Utc.with_ymd_and_hms(2028, 2, 29, 0, 0, 0).unwrap())
+        );
+        // 2100 年不是闰年,从 2096-03-01 到 2104-02-29 跨 8 年仍可命中。
+        let century_after = Utc.with_ymd_and_hms(2096, 3, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            sched.next_after(century_after),
+            Some(Utc.with_ymd_and_hms(2104, 2, 29, 0, 0, 0).unwrap())
+        );
+        // 不可能日期(2 月 31 日)应快速结束返回 None。
+        let impossible = CronSchedule::parse("0 0 31 2 *").unwrap();
+        assert_eq!(impossible.next_after(after), None);
     }
 }

@@ -467,6 +467,15 @@ pub(crate) fn diff_sections(
     if old.web_search != new.web_search {
         out.push("web_search".to_string());
     }
+    // 修复原因/依据(L83):此前 `diff_sections` 遗漏 `routing` 与 `subagent_models`,
+    // 下游 reload_plugins_v2 / rebuild_child_registry 虽监听这两个段名却永远收不到变更通知;
+    // 补齐两端差异判定以打通热重载链路。
+    if old.routing != new.routing {
+        out.push("routing".to_string());
+    }
+    if old.subagent_models != new.subagent_models {
+        out.push("subagent_models".to_string());
+    }
     out
 }
 

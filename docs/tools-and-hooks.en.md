@@ -200,6 +200,10 @@ permission_mode, approval_policy }` (`approval_policy` is this turn's
 approval-policy override, `None` = not overridden; `PlanModeGate` uses
 it to implement "Plan mode opens up bash under full access").
 
+When the runtime dispatches Stop, command hooks receive the current
+`workspace` as a top-level JSON field; the Rust `HookEvent::Stop` shape stays
+unchanged. Automatic checkpoints skip events without that field.
+
 ### §4.2 Decisions (9 kinds, `decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
