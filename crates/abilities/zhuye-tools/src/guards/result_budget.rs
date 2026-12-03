@@ -166,6 +166,8 @@ pub fn apply(output: &mut ToolOutput, tool: &str, call_id: &str, budget: &Result
     );
 }
 
+static ARTIFACT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// 把全文写到 artifacts 目录,返回绝对路径。目录按需创建。
 fn write_artifact(tool: &str, call_id: &str, full_text: &str) -> Option<PathBuf> {
     let dir = zhuye_fs::data_dir()?.join("artifacts");
@@ -175,6 +177,9 @@ fn write_artifact(tool: &str, call_id: &str, full_text: &str) -> Option<PathBuf>
     }
     // 文件名清洗:call_id 来自 provider,tool 名来自注册表 —— 只保留
     // 白名单字符,防路径逃逸(与会话数据落盘同纪律)。
+    // 修复原因/依据:此前直接以 `sanitize(tool)_sanitize(call_id).txt` 覆盖写入,
+    // 重复 call_id(子代理或重试)与清洗折叠(`a/b` vs `a:b`)会覆盖先前落盘结果;
+    // 叠加原始内容指纹与进程内原子序号+PID 确保唯一不覆盖。
     let sanitize = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -186,11 +191,43 @@ fn write_artifact(tool: &str, call_id: &str, full_text: &str) -> Option<PathBuf>
             })
             .collect()
     };
-    let path = dir.join(format!("{}_{}.txt", sanitize(tool), sanitize(call_id)));
-    match zhuye_fs::write_atomic(&path, full_text.as_bytes()) {
-        Ok(()) => Some(path),
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(tool.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(call_id.as_bytes());
+    let key_hash: String = hasher
+        .finalize()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let seq = ARTIFACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut candidate = dir.join(format!(
+        "{}_{}_{}_{}_{}.txt",
+        sanitize(tool),
+        sanitize(call_id),
+        key_hash,
+        std::process::id(),
+        seq
+    ));
+    let mut collision_bump = 0u64;
+    while candidate.exists() {
+        collision_bump += 1;
+        candidate = dir.join(format!(
+            "{}_{}_{}_{}_{}_{}.txt",
+            sanitize(tool),
+            sanitize(call_id),
+            key_hash,
+            std::process::id(),
+            seq,
+            collision_bump
+        ));
+    }
+    match zhuye_fs::write_atomic(&candidate, full_text.as_bytes()) {
+        Ok(()) => Some(candidate),
         Err(e) => {
-            tracing::warn!(path = ?path, error = %e, "tool artifact 落盘失败;退化为中间截断");
+            tracing::warn!(path = ?candidate, error = %e, "tool artifact 落盘失败;退化为中间截断");
             None
         }
     }
@@ -329,5 +366,26 @@ mod tests {
                 .any(|b| matches!(b, ContentBlock::Text { text } if is_persisted_envelope(text))),
             "文本块应折叠为信封"
         );
+    }
+
+    #[test]
+    fn duplicate_and_colliding_call_ids_do_not_overwrite_artifacts() {
+        let mut o1 = make_output(&"a".repeat(3_000));
+        let mut o2 = make_output(&"b".repeat(3_000));
+        let mut o3 = make_output(&"c".repeat(3_000));
+        let budget = budget_for_test(1_000);
+        apply(&mut o1, "bash", "a/b", &budget);
+        apply(&mut o2, "bash", "a/b", &budget);
+        apply(&mut o3, "bash", "a:b", &budget);
+
+        let p1 = o1.metadata["artifact"].as_str().unwrap();
+        let p2 = o2.metadata["artifact"].as_str().unwrap();
+        let p3 = o3.metadata["artifact"].as_str().unwrap();
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p2, p3);
+        assert_eq!(std::fs::read_to_string(p1).unwrap(), "a".repeat(3_000));
+        assert_eq!(std::fs::read_to_string(p2).unwrap(), "b".repeat(3_000));
+        assert_eq!(std::fs::read_to_string(p3).unwrap(), "c".repeat(3_000));
     }
 }

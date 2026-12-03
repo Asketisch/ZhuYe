@@ -198,6 +198,20 @@ impl NoteStore for InMemoryNoteStore {
             let line_bytes = format!("{}. {}\n", i + 1, n.text).len();
             let projected = bytes_needed + line_bytes;
             if projected > META_MESSAGE_BUDGET_BYTES {
+                if start_idx == notes.len() {
+                    // 合法中文笔记按字符计长，字节数可能超过整段预算；
+                    // 截断最新笔记而非只注入一个没有内容的提示。
+                    let prefix = format!("{}. ", i + 1);
+                    let suffix = "…\n";
+                    let available = META_MESSAGE_BUDGET_BYTES
+                        .saturating_sub(header.len() + marker_len + prefix.len() + suffix.len());
+                    let mut end = available.min(n.text.len());
+                    while !n.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let older = if i > 0 { truncation_marker } else { "" };
+                    return Some(format!("{header}{prefix}{}{suffix}{older}", &n.text[..end]));
+                }
                 break;
             }
             bytes_needed += line_bytes;
@@ -334,6 +348,18 @@ mod tests {
         let msg = s.as_meta_message().expect("non-empty");
         // 仍然 ≤ 预算(预算紧时只发已有行,marker 可省)。
         assert!(msg.len() <= META_MESSAGE_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn oversized_chinese_note_keeps_a_utf8_safe_excerpt() {
+        let s = InMemoryNoteStore::new();
+        s.add("older".into()).unwrap();
+        s.add("数据库".repeat(1300)).unwrap();
+        let msg = s.as_meta_message().unwrap();
+        assert!(msg.len() <= META_MESSAGE_BUDGET_BYTES);
+        assert!(msg.contains("数据库数据库"));
+        assert!(msg.contains("older notes truncated"));
+        assert!(msg.contains('…'));
     }
 
     /// Review 2026-06-30 P2-1:空 store 仍然返回 None(无回归)。

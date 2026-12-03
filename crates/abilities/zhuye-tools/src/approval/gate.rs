@@ -137,32 +137,68 @@ impl std::fmt::Debug for ApprovalGate {
 ///
 /// 有了它,"注册后、select 前 future 被 drop" 的窗口也不再泄漏
 /// (旧实现在该窗口里条目永久悬挂)。
-struct WaiterLease {
-    map: ApprovalWaiters,
+struct WaiterLease<T = ReviewDecision> {
+    map: Arc<Mutex<HashMap<String, oneshot::Sender<T>>>>,
     request_id: String,
 }
 
-impl WaiterLease {
-    fn register(
-        map: &ApprovalWaiters,
+impl<T> WaiterLease<T> {
+    fn register_capped(
+        map: &Arc<Mutex<HashMap<String, oneshot::Sender<T>>>>,
         request_id: String,
-        tx: oneshot::Sender<ReviewDecision>,
-    ) -> Option<WaiterLease> {
+        tx: oneshot::Sender<T>,
+    ) -> Option<Self> {
         let mut waiters = map.lock();
         if waiters.len() >= MAX_PENDING_APPROVALS {
             return None;
         }
         waiters.insert(request_id.clone(), tx);
-        Some(WaiterLease {
+        Some(Self {
             map: std::sync::Arc::clone(map),
             request_id,
         })
     }
+
+    fn insert(
+        map: &Arc<Mutex<HashMap<String, oneshot::Sender<T>>>>,
+        request_id: String,
+        tx: oneshot::Sender<T>,
+    ) -> Self {
+        map.lock().insert(request_id.clone(), tx);
+        Self {
+            map: std::sync::Arc::clone(map),
+            request_id,
+        }
+    }
 }
 
-impl Drop for WaiterLease {
+impl WaiterLease<ReviewDecision> {
+    fn register(
+        map: &ApprovalWaiters,
+        request_id: String,
+        tx: oneshot::Sender<ReviewDecision>,
+    ) -> Option<Self> {
+        Self::register_capped(map, request_id, tx)
+    }
+}
+
+impl<T> Drop for WaiterLease<T> {
     fn drop(&mut self) {
         self.map.lock().remove(&self.request_id);
+    }
+}
+
+enum SendEventAbort {
+    Cancelled,
+    Interrupted,
+    TimedOut,
+    Closed,
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -475,17 +511,39 @@ impl ApprovalGate {
         event: Event,
         cancel: &CancellationToken,
     ) -> Result<(), ReviewDecision> {
-        let ttl: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            match self.ttl_sleep() {
-                Some(d) => Box::pin(tokio::time::sleep(d)),
-                None => Box::pin(std::future::pending()),
-            };
+        let deadline = self.ttl_sleep().map(|d| tokio::time::Instant::now() + d);
+        self.send_event_with_abort(event, cancel, deadline)
+            .await
+            .map_err(|abort| match abort {
+                SendEventAbort::Cancelled => ReviewDecision::Deny {
+                    reason: "cancelled".into(),
+                },
+                SendEventAbort::Interrupted => ReviewDecision::Deny {
+                    reason: "turn interrupted".into(),
+                },
+                SendEventAbort::TimedOut => ReviewDecision::Deny {
+                    reason: super::expired_reason(),
+                },
+                SendEventAbort::Closed => ReviewDecision::Deny {
+                    reason: "approval channel closed".into(),
+                },
+            })
+    }
+
+    async fn send_event_with_abort(
+        &self,
+        event: Event,
+        cancel: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), SendEventAbort> {
+        // 修复原因/依据:事件通道满阻塞时同样需要响应 cancel / turn_cancel / 死线,
+        // 避免背压卡死取消路径与泄漏挂起 waiter。
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(ReviewDecision::Deny { reason: "cancelled".into() }),
-            _ = self.wait_turn_cancel() => Err(ReviewDecision::Deny { reason: "turn interrupted".into() }),
-            _ = ttl => Err(ReviewDecision::Deny { reason: super::expired_reason() }),
-            result = self.event_tx.send(event) => result.map_err(|_| ReviewDecision::Deny { reason: "approval channel closed".into() }),
+            _ = cancel.cancelled() => Err(SendEventAbort::Cancelled),
+            _ = self.wait_turn_cancel() => Err(SendEventAbort::Interrupted),
+            _ = sleep_until_opt(deadline) => Err(SendEventAbort::TimedOut),
+            result = self.event_tx.send(event) => result.map_err(|_| SendEventAbort::Closed),
         }
     }
 
@@ -1065,7 +1123,7 @@ impl ApprovalGate {
 
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel::<AskUserAnswer>();
-        self.question_waiters.lock().insert(request_id.clone(), tx);
+        let _lease = WaiterLease::insert(&self.question_waiters, request_id.clone(), tx);
 
         // v1.12:登记挂起交互快照(同 ask_tool;TTL = question_timeout_secs)。
         let created_at_ms = Self::now_ms();
@@ -1093,11 +1151,21 @@ impl ApprovalGate {
             EventMsg::AskUserQuestion(AskUserQuestionEvent::new(request_id.clone(), questions)),
         );
 
-        if self.event_tx.send(ev).await.is_err() {
-            self.question_waiters.lock().remove(&request_id);
-            return Err(ToolError::Execution(
-                "ask_user_question: event channel closed".into(),
-            ));
+        let deadline = Some(
+            tokio::time::Instant::now()
+                + std::time::Duration::from_secs(self.question_timeout_secs),
+        );
+        if let Err(abort) = self.send_event_with_abort(ev, cancel, deadline).await {
+            return Err(match abort {
+                SendEventAbort::Cancelled | SendEventAbort::Interrupted => ToolError::Cancelled,
+                SendEventAbort::TimedOut => ToolError::Execution(format!(
+                    "ask_user_question: timed out after {}s waiting for response",
+                    self.question_timeout_secs
+                )),
+                SendEventAbort::Closed => {
+                    ToolError::Execution("ask_user_question: event channel closed".into())
+                }
+            });
         }
 
         // v1.12:等待结果同时给出回执与了结路径(取消 / 中断 / 超时 /
@@ -1113,13 +1181,8 @@ impl ApprovalGate {
                 Err(ToolError::Cancelled),
                 InteractionOutcome::Interrupted,
             ),
-            // v1.x 修复:绝对死线 —— 此前 ask_question 无任何 TTL,headless
-            // 强开审批(ZHUYE_APPROVALS=1 / serve approvals)且无人应答时
-            // 永久挂起,只能 Ctrl-C。与 ask_user 的默认 900s 对齐;GUI 交互
-            // 场景用户 15 分钟未答同样作废并回错,优于无限等待。
-            _sleep = tokio::time::sleep(std::time::Duration::from_secs(
-                self.question_timeout_secs,
-            )) => (
+            // v1.x 修复:绝对死线 —— 与发送阶段共享同一截止时间。
+            _sleep = sleep_until_opt(deadline) => (
                 Err(ToolError::Execution(format!(
                     "ask_user_question: timed out after {}s waiting for response",
                     self.question_timeout_secs
@@ -1136,7 +1199,7 @@ impl ApprovalGate {
                 ),
             }
         };
-        self.question_waiters.lock().remove(&request_id);
+        drop(_lease);
         // v1.12:广播 InteractionResolved + 落盘 resolution(幂等:应答方
         // 与其他客户端都能据此清理本地挂起态)。
         self.resolve_pending(&request_id, outcome).await;
@@ -1266,9 +1329,7 @@ impl ApprovalGate {
 
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel::<String>();
-        self.user_input_waiters
-            .lock()
-            .insert(request_id.clone(), tx);
+        let _lease = WaiterLease::insert(&self.user_input_waiters, request_id.clone(), tx);
 
         // v1.12:登记挂起交互快照(timeout_secs = 0 表示永不超时 → 无过期)。
         let created_at_ms = Self::now_ms();
@@ -1300,34 +1361,31 @@ impl ApprovalGate {
         }
         let ev = Event::new(self.sub_id.clone(), EventMsg::AskUserInput(event));
 
-        if self.event_tx.send(ev).await.is_err() {
-            self.user_input_waiters.lock().remove(&request_id);
-            return Err(ToolError::Execution(
-                "ask_user: event channel closed".into(),
-            ));
+        let deadline = (timeout_secs > 0)
+            .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs));
+        if let Err(abort) = self.send_event_with_abort(ev, cancel, deadline).await {
+            return Err(match abort {
+                SendEventAbort::Cancelled | SendEventAbort::Interrupted => ToolError::Cancelled,
+                SendEventAbort::TimedOut => ToolError::Execution(format!(
+                    "ask_user: timed out after {timeout_secs} seconds"
+                )),
+                SendEventAbort::Closed => {
+                    ToolError::Execution("ask_user: event channel closed".into())
+                }
+            });
         }
 
         // v1.2 review P1:bug-1:把"rx 收到用户响应"包装成 Result,避免
         // `match res { ... }` 在 `tokio::select!` handler 里的复杂模式让
         // macro parser 困惑。
-        let rx_result: Result<String, String> = if timeout_secs == 0 {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err("cancelled".into()),
-                // 回合级中断(Op::Interrupt)。
-                _ = self.wait_turn_cancel() => Err("turn interrupted".into()),
-                recv = rx => recv.map_err(|_| "dropped".into()),
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err("cancelled".into()),
-                // 回合级中断(Op::Interrupt)。
-                _ = self.wait_turn_cancel() => Err("turn interrupted".into()),
-                recv = rx => recv.map_err(|_| "dropped".into()),
-                _sleep = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
-                    Err(format!("timeout:{timeout_secs}"))
-                }
+        let rx_result: Result<String, String> = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("cancelled".into()),
+            // 回合级中断(Op::Interrupt)。
+            _ = self.wait_turn_cancel() => Err("turn interrupted".into()),
+            recv = rx => recv.map_err(|_| "dropped".into()),
+            _sleep = sleep_until_opt(deadline) => {
+                Err(format!("timeout:{timeout_secs}"))
             }
         };
 
@@ -1340,7 +1398,7 @@ impl ApprovalGate {
             Err(reason) if reason.starts_with("timeout:") => InteractionOutcome::Expired,
             Err(_) => InteractionOutcome::ChannelClosed,
         };
-        self.user_input_waiters.lock().remove(&request_id);
+        drop(_lease);
         self.resolve_pending(&request_id, outcome).await;
 
         match rx_result {

@@ -27,6 +27,9 @@ struct NotebookCell {
     source: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<Value>,
+    /// 保留执行结果、单元格 ID 及扩展字段，编辑源码时不能丢失。
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 /// ipynb 根结构。
@@ -40,6 +43,9 @@ struct Notebook {
     nbformat: u32,
     #[serde(default = "default_nbformat_minor")]
     nbformat_minor: u32,
+    /// 保留 notebook 根级扩展字段。
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 fn default_nbformat() -> u32 {
@@ -292,10 +298,17 @@ impl Tool for NotebookEditTool {
                         message: format!("insert index {index} out of range"),
                     });
                 }
+                let cell_type = parse_cell_type(&cell_type)?;
+                let mut extra = serde_json::Map::new();
+                if matches!(cell_type, CellType::Code) {
+                    extra.insert("execution_count".into(), Value::Null);
+                    extra.insert("outputs".into(), Value::Array(Vec::new()));
+                }
                 let cell = NotebookCell {
-                    cell_type: parse_cell_type(&cell_type)?,
+                    cell_type,
                     source: Value::String(source),
-                    metadata: None,
+                    metadata: Some(serde_json::json!({})),
+                    extra,
                 };
                 nb.cells.insert(index, cell);
                 save_notebook(&abs, &nb)?;

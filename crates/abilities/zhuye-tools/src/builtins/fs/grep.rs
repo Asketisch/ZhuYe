@@ -102,11 +102,13 @@ fn execute_search(
         .and_then(|v| v.as_str())
         .is_some_and(|r| r.eq_ignore_ascii_case("bm25"));
 
+    let include_matcher = compile_include_matcher(include_glob.as_deref())?;
+
     if use_bm25 {
         return execute_bm25(
             &root,
             pattern,
-            include_glob.as_deref(),
+            include_matcher.as_ref(),
             max_results,
             &ctx.workspace_path(),
             &cancel,
@@ -129,7 +131,7 @@ fn execute_search(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if !path_matches_include(entry.path(), include_glob.as_deref()) {
+        if !path_matches_include(entry.path(), &root, include_matcher.as_ref()) {
             continue;
         }
         let path = entry.path();
@@ -211,12 +213,52 @@ fn build_walker(root: &Path) -> ignore::Walk {
         .build()
 }
 
-fn path_matches_include(path: &Path, include_glob: Option<&str>) -> bool {
-    let Some(glob) = include_glob else {
+enum IncludeMatcher {
+    FileName(globset::GlobMatcher),
+    RelPath(globset::GlobMatcher),
+}
+
+/// 编译 `include` glob 过滤规则:
+/// - 无 `/` 时匹配文件名本身(如 `*.rs`、`foo*.rs` 均可匹配任意目录深度下文件);
+/// - 含 `/` 时按搜索根相对路径匹配(以 `/` 为分隔符,与 globset 约定一致)。
+fn compile_include_matcher(
+    include_glob: Option<&str>,
+) -> Result<Option<IncludeMatcher>, ToolError> {
+    let Some(raw) = include_glob.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let pat = raw.trim_start_matches("./");
+    // 修复原因/依据:此前用 `trim_start_matches("*.")` + `ends_with` 做后缀比较,
+    // `*.rs` 会误放行 `bars` 而 `foo*.rs` 会漏掉 `foo.rs`;改用真实 glob 编译匹配。
+    let has_sep = pat.contains('/') || pat.contains('\\');
+    let glob = globset::GlobBuilder::new(pat)
+        .literal_separator(true)
+        .build()
+        .map_err(|e| ToolError::InvalidArgs {
+            message: format!("invalid include glob '{raw}': {e}"),
+        })?
+        .compile_matcher();
+    Ok(Some(if has_sep {
+        IncludeMatcher::RelPath(glob)
+    } else {
+        IncludeMatcher::FileName(glob)
+    }))
+}
+
+fn path_matches_include(path: &Path, root: &Path, matcher: Option<&IncludeMatcher>) -> bool {
+    let Some(matcher) = matcher else {
         return true;
     };
-    let path_str = path.to_string_lossy();
-    path_str.ends_with(glob.trim_start_matches("*.")) || path_str.ends_with(glob)
+    match matcher {
+        IncludeMatcher::FileName(m) => path
+            .file_name()
+            .is_some_and(|name| m.is_match(Path::new(name))),
+        IncludeMatcher::RelPath(m) => {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            m.is_match(rel_slash.as_str())
+        }
+    }
 }
 
 /// BM25 模式:收集含任一 query term 的行,按相关性降序返回。
@@ -225,7 +267,7 @@ fn path_matches_include(path: &Path, include_glob: Option<&str>) -> bool {
 fn execute_bm25(
     root: &Path,
     query: &str,
-    include_glob: Option<&str>,
+    include_matcher: Option<&IncludeMatcher>,
     max_results: usize,
     workspace: &Path,
     cancel: &tokio_util::sync::CancellationToken,
@@ -253,18 +295,18 @@ fn execute_bm25(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if !path_matches_include(entry.path(), include_glob) {
+        if !path_matches_include(entry.path(), root, include_matcher) {
             continue;
         }
         let path = entry.path();
         // 两遍扫描保持每文件语料评分,避免把全部候选行和分词结果留在内存。
         let mut stats = CorpusStats::new(&query_terms);
         scan_lines(path, cancel, |_, line| {
-            stats.observe(&tokenize(line));
+            stats.observe(&zhuye_bm25::tokenize_document(line, &query_terms));
         })?;
         let display = crate::sandbox::display_path_relative(path, workspace);
         scan_lines(path, cancel, |line_no, line| {
-            let tokens = tokenize(line);
+            let tokens = zhuye_bm25::tokenize_document(line, &query_terms);
             let score = stats.score(&tokens, BM25_K1, BM25_B);
             if score > 0.0 {
                 total_matches += 1;
@@ -628,5 +670,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    }
+
+    #[tokio::test]
+    async fn include_uses_real_glob_matching() {
+        let ws = tmp_workspace();
+        std::fs::write(ws.join("foo.rs"), "needle one\n").unwrap();
+        std::fs::write(ws.join("bars"), "needle two\n").unwrap();
+        let t = GrepTool;
+
+        for rank in ["regex", "bm25"] {
+            let out_star = t
+                .execute(
+                    make_ctx(&ws),
+                    serde_json::json!({"pattern": "needle", "include": "*.rs", "rank": rank}),
+                )
+                .await
+                .unwrap();
+            let txt_star = match &out_star.content[0] {
+                zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+                _ => panic!("text"),
+            };
+            assert!(txt_star.contains("foo.rs"), "{rank}: {txt_star}");
+            assert!(!txt_star.contains("bars"), "{rank}: {txt_star}");
+
+            let out_prefix = t
+                .execute(
+                    make_ctx(&ws),
+                    serde_json::json!({"pattern": "needle", "include": "foo*.rs", "rank": rank}),
+                )
+                .await
+                .unwrap();
+            let txt_prefix = match &out_prefix.content[0] {
+                zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+                _ => panic!("text"),
+            };
+            assert!(txt_prefix.contains("foo.rs"), "{rank}: {txt_prefix}");
+            assert!(!txt_prefix.contains("bars"), "{rank}: {txt_prefix}");
+        }
     }
 }

@@ -582,14 +582,24 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
                 .and_then(Value::as_str)
                 .or_else(|| err.get("type").and_then(Value::as_str))
                 .unwrap_or("");
-            let is_rate = tag.to_lowercase().contains("rate")
-                || message.to_lowercase().contains("rate limit")
-                || message.to_lowercase().contains("quota");
             let full = if tag.is_empty() || message.contains(tag) {
                 message
             } else {
                 format!("{tag}: {message}")
             };
+            // 修复原因/依据:SSE 错误帧里的 `insufficient_quota` 等耗尽载荷此前因
+            // 文案含 `"quota"` 被归为 `RateLimited{retry_after_ms:1000}` 并丢弃原始
+            // 信息,导致无法触发长期耗尽冷却与识别明细;对齐 HTTP 429 分流,
+            // 优先按统一耗尽词表识别(仅对显式 rate 标签的非钱包限流保留短冷却)。
+            let tag_lower = tag.to_ascii_lowercase();
+            let msg_lower = full.to_ascii_lowercase();
+            let exhaustion = crate::billing::exhaustion::classify_exhaustion(200, &full);
+            let is_exhaustion = matches!(
+                exhaustion,
+                Some(crate::billing::exhaustion::ExhaustionKind::Wallet)
+            ) || (exhaustion.is_some() && !tag_lower.contains("rate"));
+            let is_rate =
+                !is_exhaustion && (tag_lower.contains("rate") || msg_lower.contains("rate limit"));
             out.push(ChatEvent::Error(if is_rate {
                 LlmError::RateLimited {
                     retry_after_ms: 1000,
@@ -1201,6 +1211,37 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ChatEvent::Error(LlmError::RateLimited { .. })))
         );
+    }
+
+    /// 流内错误帧报 insufficient_quota 时保留耗尽错误详情而非退化成限流。
+    #[test]
+    fn 流内错误帧_配额耗尽保留耗尽错误() {
+        let chunk = serde_json::json!({
+            "error": {
+                "message": "You exceeded your current quota",
+                "type": "insufficient_quota",
+                "code": "insufficient_quota"
+            }
+        });
+        let events = parse_chunk(&chunk);
+        let err = events
+            .iter()
+            .find_map(|e| match e {
+                ChatEvent::Error(e) => Some(e),
+                _ => None,
+            })
+            .expect("必须产出 Error");
+        match err {
+            LlmError::Provider { status, message } => {
+                assert_eq!(*status, 200);
+                assert!(message.contains("insufficient_quota"), "{message}");
+                assert!(
+                    crate::billing::exhaustion::classify_exhaustion(*status, message).is_some(),
+                    "下游应识别为耗尽:{message}"
+                );
+            }
+            other => panic!("期望保留耗尽详情的 Provider 错误,实际 {other:?}"),
+        }
     }
 
     /// 普通 chunk 不带 `error` 字段时,行为不变(不误伤)。

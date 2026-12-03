@@ -36,7 +36,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::decision::{HookDecision, SystemMessage};
-use crate::event::{HookEvent, HookEventKind};
+use crate::event::{HookContext, HookEvent, HookEventKind};
 use crate::hook::Hook;
 use crate::hook::HookError;
 
@@ -275,7 +275,12 @@ impl ShellHook {
         if exit_code != 0 {
             let excerpt: String = {
                 let mut e = if err.trim().is_empty() { out } else { err };
-                e.truncate(200);
+                // 错误摘要可能在中文字符中间达到字节上限，需退到 UTF-8 边界。
+                let mut end = e.len().min(200);
+                while !e.is_char_boundary(end) {
+                    end -= 1;
+                }
+                e.truncate(end);
                 e
             };
             tracing::warn!(
@@ -414,6 +419,14 @@ impl Hook for ShellHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
+        self.handle_with_context(event, None).await
+    }
+
+    async fn handle_with_context(
+        &self,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+    ) -> Result<HookDecision, HookError> {
         // matcher:仅对携带工具名的三类事件(PreToolUse / PostToolUse / PostToolUseFailure)生效。
         // 修复原因/依据:此前漏匹配 PostToolUseFailure 的 tool 字段,导致配了精确工具名
         // matcher 的失败后置钩子退化为 tool=None 无条件放行,误收不相关工具的失败事件。
@@ -426,7 +439,15 @@ impl Hook for ShellHook {
         if !self.matcher_allows(tool) {
             return Ok(HookDecision::Allow);
         }
-        let json = serde_json::to_string(event)
+        let mut payload = serde_json::to_value(event)
+            .map_err(|e| HookError::Other(format!("hook event serialize failed: {e}")))?;
+        if let Some(context) = context
+            && let Some(object) = payload.as_object_mut()
+        {
+            // Stop 事件本身没有 workspace；补充当前会话目录避免操作进程目录。
+            object.insert("workspace".into(), serde_json::json!(context.workspace));
+        }
+        let json = serde_json::to_string(&payload)
             .map_err(|e| HookError::Other(format!("hook event serialize failed: {e}")))?;
         Ok(self.run_command(json).await)
     }
@@ -509,6 +530,23 @@ mod tests {
             std::fs::read_to_string(&marker).unwrap(),
             "ran",
             "非工具事件配 matcher 也必须执行"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonzero_hook_truncates_multibyte_error_at_character_boundary() {
+        let message = format!("{}中文错误", "x".repeat(199));
+        let hook = ShellHook::new(
+            "fail",
+            HookEventKind::Stop,
+            None,
+            format!("printf '%s' '{message}' >&2; exit 1"),
+            DEFAULT_SHELL_HOOK_TIMEOUT,
+        );
+        let decision = hook.run_command("{}".into()).await;
+        assert!(
+            matches!(decision, HookDecision::Deny { reason } if reason.contains(&"x".repeat(199)))
         );
     }
 

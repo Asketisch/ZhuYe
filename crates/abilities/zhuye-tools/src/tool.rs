@@ -126,6 +126,10 @@ pub struct ToolContext {
     /// 写入(共享句柄,热重载切 model 后刷新)。`get_context_remaining`
     /// 用它做「已用 / 总量」的分母。`None` = 未知 model。
     pub context_window_size: Arc<RwLock<Option<u32>>>,
+    /// 最近一次 LLM 请求的当前上下文大小(`input_tokens`);由引擎在
+    /// `model_call` 成功后实时刷新,`get_context_remaining` 据此计算单轮
+    /// 上下文窗口剩余而非误减多轮累计总量。
+    pub last_context_tokens: Arc<RwLock<Option<u32>>>,
     /// v1.4 A3:工具输出流式增量回调。`None`(默认)= 工具不上报增量
     /// (零开销,所有既有工具行为不变);`Some` 时长时间运行的工具
     /// (bash 等)在执行期间逐段上报输出,由 `ToolExecutionQueue` 转发为
@@ -404,6 +408,7 @@ impl Default for ToolContext {
             session_usage: Arc::new(RwLock::new(zhuye_protocol::TokenUsage::default())),
             token_budget: Arc::new(RwLock::new(None)),
             context_window_size: Arc::new(RwLock::new(None)),
+            last_context_tokens: Arc::new(RwLock::new(None)),
             progress: None,
             event_forwarder: None,
             os_sandbox: None,

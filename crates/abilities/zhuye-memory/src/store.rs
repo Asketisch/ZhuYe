@@ -183,6 +183,24 @@ impl MemoryStore for FileMemoryStore {
         Ok(())
     }
 
+    fn list_topics(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+    ) -> Result<Vec<String>, MemoryError> {
+        // 修复原因：默认 trait 实现返回空列表，直接使用文件后端会漏掉主题。
+        FileMemoryStore::list_topics(self, scope, agent_type)
+    }
+
+    fn load_topic(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+        topic: &str,
+    ) -> Result<String, MemoryError> {
+        FileMemoryStore::load_topic(self, scope, agent_type, topic)
+    }
+
     fn list_agent_types(&self, scope: MemoryScope) -> Result<Vec<String>, MemoryError> {
         // Session scope 无文件 —— 总是返回空。
         if matches!(scope, MemoryScope::Session) {

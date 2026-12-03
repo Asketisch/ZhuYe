@@ -37,17 +37,39 @@ pub struct ImportStats {
 }
 
 /// 文件字节 hash(SHA-256 十六进制;投影基线比对用)。
-pub(crate) fn file_hash(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+pub(crate) fn file_hash(path: &Path) -> Result<Option<String>, MemoryError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(content_digest(&bytes)))
+}
+
+fn content_digest(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Some(
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 连接不同进程的投影读改写；锁文件独立于会被原子替换的 Markdown。
+pub(crate) fn lock_projection(memory_md: &Path) -> Result<std::fs::File, MemoryError> {
+    let parent = memory_md
+        .parent()
+        .ok_or_else(|| MemoryError::Invalid("memory 路径无父目录".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".memory-projection.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
 }
 
 /// 打开库时的对账入口:首次导入或外部编辑导入。
@@ -58,20 +80,27 @@ pub(crate) fn reconcile_on_open(
     memory_md: &Path,
     scope: MemoryScope,
 ) -> Result<Option<ImportStats>, MemoryError> {
-    let Some(disk_hash) = file_hash(memory_md) else {
-        return Ok(None); // 无投影文件(全新库 / 纯增量场景)
+    let body = match std::fs::read_to_string(memory_md) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
+    let disk_hash = content_digest(body.as_bytes());
     let recorded = meta_get(conn, "projection_hash")?;
     let revision_meta = meta_get(conn, "revision")?;
-    if revision_meta.is_none() {
-        // 全新库:首次导入。
-        let stats = import_pass(conn, memory_md, scope, "import")?;
-        export_projection(conn, memory_md)?;
-        return Ok(Some(stats));
-    }
-    if recorded.as_deref() != Some(disk_hash.as_str()) {
-        // 投影被人改过:增量导入(缺失不删)。
-        let stats = import_pass(conn, memory_md, scope, "import:external-edit")?;
+    if revision_meta.is_none() || recorded.as_deref() != Some(disk_hash.as_str()) {
+        let source = if revision_meta.is_none() {
+            "import"
+        } else {
+            "import:external-edit"
+        };
+        // 修复原因：运行中的人工编辑若不先导入，下一次投影会将其覆盖。
+        let stats = import_body(conn, &body, scope, source)?;
+        if file_hash(memory_md)?.as_deref() != Some(disk_hash.as_str()) {
+            return Err(MemoryError::DocumentChanged);
+        }
+        // 将已读入数据库的原文确认为新基线，再由导出检查它未再次变化。
+        meta_set(conn, "projection_hash", &disk_hash)?;
         export_projection(conn, memory_md)?;
         return Ok(Some(stats));
     }
@@ -81,20 +110,28 @@ pub(crate) fn reconcile_on_open(
 /// 导入一趟:解析 MEMORY.md 条目,与库内活跃条目按(标题, 内容 hash)
 /// 对账。幂等:重复执行第二次全部 unchanged。墓碑条目跳过(revive =
 /// false —— 导入路径永不复活被删事实)。
+#[cfg(test)]
 fn import_pass(
     conn: &mut Connection,
     memory_md: &Path,
     scope: MemoryScope,
     source: &str,
 ) -> Result<ImportStats, MemoryError> {
-    let Ok(body) = std::fs::read_to_string(memory_md) else {
-        return Ok(ImportStats::default());
-    };
+    let body = std::fs::read_to_string(memory_md)?;
+    import_body(conn, &body, scope, source)
+}
+
+fn import_body(
+    conn: &mut Connection,
+    body: &str,
+    scope: MemoryScope,
+    source: &str,
+) -> Result<ImportStats, MemoryError> {
     if body.trim().is_empty() {
         return Ok(ImportStats::default());
     }
     // 复用读侧的拆节逻辑:无标题引言归入首条(与旧路径同源,不丢内容)。
-    let sections = split_sections(scope, &body);
+    let sections = split_sections(scope, body);
     let mut changes: Vec<MemoryChange> = Vec::new();
     let mut stats = ImportStats::default();
     for section in &sections {
@@ -194,17 +231,13 @@ pub(crate) fn export_projection(
     memory_md: &Path,
 ) -> Result<(), MemoryError> {
     let text = render_projection(conn)?;
-    let hash = {
-        let mut hasher = Sha256::new();
-        hasher.update(text.as_bytes());
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
+    let hash = content_digest(text.as_bytes());
     if let Some(parent) = memory_md.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    // 修复原因：提交与导出之间若投影被编辑或删除，不能覆盖未知版本。
+    if meta_get(conn, "projection_hash")? != file_hash(memory_md)? {
+        return Err(MemoryError::DocumentChanged);
     }
     zhuye_fs::write_atomic(memory_md, text.as_bytes())?;
     let tx = conn.transaction().map_err(sql_err)?;
@@ -318,6 +351,28 @@ mod tests {
         assert_eq!(
             meta_get(&conn, "projection_dirty").unwrap().as_deref(),
             Some("0")
+        );
+    }
+
+    #[test]
+    fn export_rejects_external_edit_since_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("MEMORY.md");
+        let mut conn = setup(dir.path());
+        apply_changes(&mut conn, &[MemoryChange::add("A", "before", "test")], None).unwrap();
+        export_projection(&mut conn, &md).unwrap();
+        apply_changes(&mut conn, &[MemoryChange::add("B", "new", "test")], None).unwrap();
+        std::fs::write(&md, "## A\nmanual edit\n").unwrap();
+        assert!(matches!(
+            export_projection(&mut conn, &md),
+            Err(MemoryError::DocumentChanged)
+        ));
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "## A\nmanual edit\n");
+        reconcile_on_open(&mut conn, &md, MemoryScope::Project).unwrap();
+        let body = std::fs::read_to_string(&md).unwrap();
+        assert!(
+            body.contains("manual edit") && body.contains("## B"),
+            "{body}"
         );
     }
 }

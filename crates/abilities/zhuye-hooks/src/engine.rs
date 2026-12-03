@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::abort::HookAbortSignal;
 use crate::decision::{HookDecision, SystemMessage};
-use crate::event::HookEvent;
+use crate::event::{HookContext, HookEvent};
 use crate::hook::Hook;
 
 /// 线程安全的 `Hook` 注册表 + 分发器。
@@ -150,6 +150,15 @@ impl HookEngine {
     /// 不检查 abort 信号 —— 可取消的循环请用
     /// [`dispatch_with_abort`](Self::dispatch_with_abort)。
     pub async fn dispatch(&self, event: &HookEvent) -> HookDecision {
+        self.dispatch_with_context(event, None).await
+    }
+
+    /// 为旧事件的处理器附带回合上下文，不改变事件枚举的公开形态。
+    pub async fn dispatch_with_context(
+        &self,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+    ) -> HookDecision {
         let kind = event.kind();
         // 锁内做快照,await 之前先释放 guard。
         // disabled set 也在同一 read guard 内读,避免 TOCTOU。
@@ -165,8 +174,8 @@ impl HookEngine {
                 .collect()
         };
         let mut decisions: Vec<HookDecision> = Vec::new();
-        for hook in snapshot {
-            match hook.handle(event).await {
+        for hook in &snapshot {
+            match hook.handle_with_context(event, context).await {
                 Ok(d) => decisions.push(d),
                 Err(e) => {
                     tracing::error!(hook = hook.name(), error = %e, "hook failed (fail-closed)");
@@ -176,7 +185,38 @@ impl HookEngine {
                 }
             }
         }
-        Self::merge(decisions)
+        let decision = Self::merge(decisions);
+        // 修复原因/依据(L84):若 `UserPromptSubmit` 链路上某 hook 拒绝该回合(可能包在 `Combined`
+        // 中,需通过 `resolve().deny_reason` 判断),回滚前面已执行 hook(如 AgentsMdHook)在
+        // 本 turn 做的"已注入"标记,避免后续合法首轮误判为已注入而永久丢失 AGENTS.md。
+        if let HookEvent::UserPromptSubmit { ctx, .. } = event
+            && decision.resolve().deny_reason.is_some()
+        {
+            for hook in &snapshot {
+                hook.rollback_prompt_submit(ctx);
+            }
+        }
+        decision
+    }
+
+    /// 显式回滚尚未进入模型的 `UserPromptSubmit`(例如调度阶段在派发 hook 时被中断)。
+    pub fn rollback_prompt_submit(&self, ctx: &HookContext) {
+        let snapshot: Vec<Arc<dyn Hook>> = {
+            let hooks = self.hooks.read();
+            let disabled = self.disabled.read();
+            hooks
+                .iter()
+                .filter(|h| {
+                    h.events()
+                        .contains(&crate::event::HookEventKind::UserPromptSubmit)
+                        && !disabled.contains(h.name())
+                })
+                .cloned()
+                .collect()
+        };
+        for hook in snapshot {
+            hook.rollback_prompt_submit(ctx);
+        }
     }
 
     /// 类似 [`dispatch`](Self::dispatch),但 abort 信号触发时
@@ -201,14 +241,21 @@ impl HookEngine {
         if decisions.is_empty() {
             return HookDecision::Allow;
         }
-        // 展平一层 Combined,以允许单个 hook 一次返回多个决策。
-        let flat: Vec<HookDecision> = decisions
-            .into_iter()
-            .flat_map(|d| match d {
-                HookDecision::Combined(inner) => inner,
-                other => vec![other],
-            })
-            .collect();
+        // 修复原因：只展开一层会丢掉更深层的 Deny，递归保留叶子顺序。
+        fn collect_leaves(decision: HookDecision, out: &mut Vec<HookDecision>) {
+            match decision {
+                HookDecision::Combined(inner) => {
+                    for item in inner {
+                        collect_leaves(item, out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        let mut flat = Vec::new();
+        for decision in decisions {
+            collect_leaves(decision, &mut flat);
+        }
 
         let mut deny_reason: Option<String> = None;
         let mut ask_reason: Option<String> = None;
@@ -216,6 +263,7 @@ impl HookEngine {
         let mut injected: Vec<SystemMessage> = Vec::new();
         let mut switched_model: Option<HookDecision> = None;
         let mut cooldowns: Vec<HookDecision> = Vec::new();
+        let mut permission_override = None;
 
         for d in flat {
             match d {
@@ -241,9 +289,8 @@ impl HookEngine {
                 HookDecision::CooldownCredential { .. } => {
                     cooldowns.push(d);
                 }
-                // PermissionOverride 由需要它的调用方各自收集;在 M3 阶段
-                // 不参与 merge 流程。
-                HookDecision::PermissionOverride(_) => {}
+                // 修复原因：调用方依赖合并结果应用权限覆盖，丢弃会使限制失效。
+                HookDecision::PermissionOverride(mode) => permission_override = Some(mode),
                 HookDecision::Allow | HookDecision::Combined(_) => {}
             }
         }
@@ -253,6 +300,9 @@ impl HookEngine {
             let mut parts: Vec<HookDecision> = vec![HookDecision::Deny { reason }];
             if let Some(v) = modified {
                 parts.push(HookDecision::ModifyArgs(v));
+            }
+            if let Some(mode) = permission_override {
+                parts.push(HookDecision::PermissionOverride(mode));
             }
             for m in injected {
                 parts.push(HookDecision::InjectMessage(m));
@@ -269,6 +319,9 @@ impl HookEngine {
             let mut parts: Vec<HookDecision> = vec![HookDecision::Ask { reason }];
             if let Some(v) = modified {
                 parts.push(HookDecision::ModifyArgs(v));
+            }
+            if let Some(mode) = permission_override {
+                parts.push(HookDecision::PermissionOverride(mode));
             }
             for m in injected {
                 parts.push(HookDecision::InjectMessage(m));
@@ -287,6 +340,9 @@ impl HookEngine {
         }
         if let Some(v) = modified {
             parts.push(HookDecision::ModifyArgs(v));
+        }
+        if let Some(mode) = permission_override {
+            parts.push(HookDecision::PermissionOverride(mode));
         }
         parts.extend(cooldowns);
         for m in injected {
@@ -362,6 +418,27 @@ mod tests {
     #[test]
     fn merge_empty_is_allow() {
         assert_eq!(HookEngine::merge(vec![]), HookDecision::Allow);
+    }
+
+    #[test]
+    fn merge_preserves_nested_deny_and_permission_override() {
+        let nested =
+            HookDecision::Combined(vec![HookDecision::Combined(vec![HookDecision::Deny {
+                reason: "nested denial".into(),
+            }])]);
+        assert_eq!(
+            HookEngine::merge(vec![nested])
+                .resolve()
+                .deny_reason
+                .as_deref(),
+            Some("nested denial")
+        );
+        let permission =
+            HookEngine::merge(vec![HookDecision::PermissionOverride(PermissionMode::Deny)]);
+        assert_eq!(
+            permission.resolve().permission_override,
+            Some(PermissionMode::Deny)
+        );
     }
 
     #[test]

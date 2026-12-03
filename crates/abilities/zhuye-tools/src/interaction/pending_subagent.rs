@@ -325,6 +325,11 @@ impl PendingSubagentRegistry {
         owner: Option<&CancellationToken>,
     ) -> Option<Vec<PendingSubagentResult>> {
         loop {
+            // 修复原因/依据:契约规定取消令牌优先;此前先 `take_completed` 再 `select!`,
+            // 当表内已有完成条目时会在已取消令牌上误消费并返回结果。
+            if cancel.is_cancelled() {
+                return None;
+            }
             // 先订阅再检查:订阅动作把「当前值」标记为已见,随后
             // 取结果若为空,则下一次 `complete` 的 bump 一定能唤醒本等待者
             // (不丢唤醒)。
@@ -712,5 +717,18 @@ mod tests {
             .await
             .expect("不应被取消");
         assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_token_returns_none_even_when_completed_exists() {
+        let reg = PendingSubagentRegistry::new();
+        let turn_a = owner();
+        reg.register("a1", "explorer", "call-a1", turn_a.clone());
+        reg.complete(result("a1", true));
+
+        let cancel = owner();
+        cancel.cancel();
+        assert!(reg.wait_any_for(&turn_a, &cancel).await.is_none());
+        assert!(reg.has_pending_for(&turn_a));
     }
 }

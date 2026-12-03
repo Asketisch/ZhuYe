@@ -194,7 +194,8 @@ fn short_circuit_ok(text: &str) -> bool {
     text.len() < SHORT_CIRCUIT_MIN_LEN
         && !text.contains('=')
         && !text.contains(':')
-        && !text.contains("Bearer")
+        // 修复原因：Bearer 的正则忽略大小写，快速路径也必须覆盖小写凭据。
+        && !text.as_bytes().windows(6).any(|part| part.eq_ignore_ascii_case(b"bearer"))
         && !text.contains("BEGIN")
         && !text.contains("sk-")
         && !text.contains("ghp_")
@@ -242,6 +243,11 @@ mod tests {
             redact_string("Authorization: Bearer eyJabc.def.ghi"),
             "Authorization: Bearer [REDACTED]"
         );
+    }
+
+    #[test]
+    fn short_lowercase_bearer_is_redacted() {
+        assert_eq!(redact_string("bearer synthetic123"), "Bearer [REDACTED]");
     }
 
     #[test]

@@ -106,6 +106,32 @@ pub fn tokenize(text: &str) -> Vec<String> {
     terms
 }
 
+/// 为单字 CJK 查询补齐文档词项，同时保留多字查询原有的二元组评分。
+pub fn tokenize_document(text: &str, query_terms: &[String]) -> Vec<String> {
+    let singles: std::collections::HashSet<char> = query_terms
+        .iter()
+        .filter_map(|term| {
+            let mut chars = term.chars();
+            let ch = chars.next()?;
+            (chars.next().is_none() && is_cjk(ch)).then_some(ch)
+        })
+        .collect();
+    let mut tokens = tokenize(text);
+    if !singles.is_empty() {
+        // 独立单字已由 tokenize 产生，统一重计以免重复；长词内的单字也应参与。
+        tokens.retain(|token| {
+            let mut chars = token.chars();
+            !matches!((chars.next(), chars.next()), (Some(ch), None) if singles.contains(&ch))
+        });
+        tokens.extend(
+            text.chars()
+                .filter(|ch| singles.contains(ch))
+                .map(|ch| ch.to_string()),
+        );
+    }
+    tokens
+}
+
 /// 全角 ASCII(U+FF01..U+FF5E)折叠为对应半角;其余字符原样返回。
 /// 公开给下游(zhuye-memory 的 FTS 预分词列)复用同一套词法。
 pub fn fold_fullwidth(ch: char) -> char {
@@ -174,7 +200,7 @@ pub fn rank_lines(
     let mut df = vec![0usize; query_terms.len()];
     let mut doc_tokens: Vec<Vec<String>> = Vec::with_capacity(n_docs);
     for (_, line) in candidates {
-        let tokens = tokenize(line);
+        let tokens = tokenize_document(line, query_terms);
         for (i, term) in query_terms.iter().enumerate() {
             if tokens.iter().any(|t| t == term) {
                 df[i] += 1;
@@ -253,6 +279,25 @@ mod tests {
         assert_eq!(tokenize("数据库配置"), vec!["数据", "据库", "库配", "配置"]);
         // 单字串退化为单字词项。
         assert_eq!(tokenize("库"), vec!["库"]);
+    }
+
+    #[test]
+    fn single_cjk_query_matches_inside_longer_words() {
+        let hits = rank_lines(
+            &tokenize("库"),
+            &[(1, "数据库配置".into()), (2, "网络设置".into())],
+            1.2,
+            0.75,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line_no, 1);
+        assert_eq!(
+            tokenize_document("库 数据库配置", &tokenize("库"))
+                .iter()
+                .filter(|t| *t == "库")
+                .count(),
+            2
+        );
     }
 
     #[test]

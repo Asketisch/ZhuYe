@@ -193,9 +193,7 @@ impl ReadBeforeEditHook {
             "read" => {
                 if let Some(path_str) = result.metadata.get("path").and_then(|v| v.as_str()) {
                     let path = PathBuf::from(path_str);
-                    // 优先从 metadata 取 mtime_ms(Phase 4 会注入);缺失则
-                    // 退化为 tombstone(read 成功但 mtime 未知 —— 阻止
-                    // 后续 write,直到显式 read 拿到 mtime)。
+                    // 缺少时间戳时不能记作已读，否则后续无法检测外部修改。
                     let mtime = result
                         .metadata
                         .get("mtime_ms")
@@ -203,8 +201,12 @@ impl ReadBeforeEditHook {
                         .and_then(|ms| {
                             std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
                         });
-                    let now = std::time::SystemTime::now();
-                    self.state.mark_read(path, now, mtime);
+                    if let Some(mtime) = mtime {
+                        self.state
+                            .mark_read(path, std::time::SystemTime::now(), Some(mtime));
+                    } else {
+                        self.state.forget(&path);
+                    }
                 }
             }
             t if WRITE_TOOLS.contains(&t) => {
@@ -558,6 +560,38 @@ mod tests {
 
         // tracker 仍空 —— 后续 write 仍 Deny。
         assert_eq!(state.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_without_mtime_does_not_keep_an_earlier_record() {
+        let ws = tmp_workspace();
+        let path = ws.join("a.txt");
+        std::fs::write(&path, "original").unwrap();
+        let path = path.canonicalize().unwrap();
+        let state: SharedFileReadState = Arc::new(FileReadStateTracker::new());
+        state.mark_read(
+            path.clone(),
+            std::time::SystemTime::now(),
+            Some(std::time::SystemTime::now()),
+        );
+        let hook = ReadBeforeEditHook::with_defaults(state.clone());
+        hook.handle(&post_event(
+            "read",
+            tool_output_ok(serde_json::json!({"path": path})),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(state.len(), 0);
+        let pre = pre_event(
+            "write",
+            serde_json::json!({"path": "a.txt"}),
+            PermissionMode::Auto,
+            &ws,
+        );
+        assert!(matches!(
+            hook.handle(&pre).await.unwrap(),
+            HookDecision::Deny { .. }
+        ));
     }
 
     /// 9. write 成功 → forget → 后续 write 需重 read。

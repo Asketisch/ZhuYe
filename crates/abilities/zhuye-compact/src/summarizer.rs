@@ -275,7 +275,10 @@ impl Summarizer for LlmSummarizer {
         let conversation = serialize_messages(msgs);
         let template = resolve_prompt_section("compact.memory-extract", MEMORY_EXTRACT_PROMPT);
         let prompt = template.replace("{{ conversation }}", &conversation);
-        let text = call_summarizer(self, &prompt, None).await?;
+        // 修复原因/依据:`MEMORY_EXTRACT_PROMPT` 要求输出纯 `- fact` 列表而不含
+        // `<summary>` 标签;此前走 `call_summarizer` 被强制要求 `<summary>` 必然报
+        // `NoSummaryTag` 失败,改走原始响应辅助函数。
+        let text = call_summarizer_raw(self, &prompt, None).await?;
         Ok(text
             .lines()
             .map(|l| l.trim())
@@ -303,6 +306,15 @@ Output format: a plain markdown bullet list, one item per line (`- fact`). Outpu
 </conversation>"#;
 
 async fn call_summarizer(
+    s: &LlmSummarizer,
+    prompt: &str,
+    previous: Option<&str>,
+) -> Result<String, SummarizerError> {
+    let raw = call_summarizer_raw(s, prompt, previous).await?;
+    parse_summary(&raw).ok_or(SummarizerError::NoSummaryTag)
+}
+
+async fn call_summarizer_raw(
     s: &LlmSummarizer,
     prompt: &str,
     _previous: Option<&str>,
@@ -485,6 +497,7 @@ async fn call_summarizer(
         }
         match evt {
             ChatEvent::ContentDelta(d) if !stopped => buf.push_str(&d),
+            ChatEvent::AgentMessage { text } if !stopped => buf.push_str(&text),
             ChatEvent::ThinkingDelta(d) if !stopped => buf.push_str(&d),
             ChatEvent::MessageStop | ChatEvent::MessageStopTruncated { .. } => stopped = true,
             ChatEvent::Error(e) => return Err(SummarizerError::Llm(e.to_string())),
@@ -558,7 +571,7 @@ async fn call_summarizer(
             "compact",
         );
     }
-    parse_summary(&buf).ok_or(SummarizerError::NoSummaryTag)
+    Ok(buf)
 }
 
 /// 把消息序列化为 LLM 可读的纯文本 transcript。
@@ -739,6 +752,36 @@ mod tests {
         let s = serialize_messages(&msgs);
         assert!(s.contains("[truncated for length]"));
         assert!(s.len() < 210_000);
+    }
+
+    #[tokio::test]
+    async fn extract_memories_parses_plain_bullets_without_summary_tag() {
+        use zhuye_llm::{CredentialPool, MockClient, MockReply, ModelRegistry, PoolEntry};
+
+        let client = Arc::new(MockClient::with_script(vec![MockReply::Text {
+            text: "- 使用 SQLite 持久化记忆\n* 默认关闭缓存保温\n".into(),
+        }]));
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register_pool(
+            "mock",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client,
+                    label: "default".into(),
+                    weight: 1,
+                }],
+            },
+        );
+        let summarizer =
+            LlmSummarizer::new(registry, Arc::new(RoutingPolicy::default()), "mock/model");
+        let memories = summarizer.extract_memories(&[]).await.unwrap();
+        assert_eq!(
+            memories,
+            vec![
+                "使用 SQLite 持久化记忆".to_string(),
+                "默认关闭缓存保温".to_string()
+            ]
+        );
     }
 
     #[test]

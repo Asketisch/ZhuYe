@@ -73,7 +73,11 @@ pub fn sanitize_branch_name(raw: Option<&str>) -> String {
 }
 
 /// 默认 worktree 目录:`{git_root}/.zhuye/worktrees/{branch_sanitized}`。
+///
+/// 修复原因/依据:此前直接将非字母数字字符折叠为 `-`,不同分支/任务名(如 `a/b` 与
+/// `a-b`)会碰撞到同一路径;当发生清洗或存在分隔符时附加分支名 SHA-256 短摘要保持单射。
 pub fn default_worktree_path(git_root: &Path, branch: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
     let slug = branch
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -81,7 +85,16 @@ pub fn default_worktree_path(git_root: &Path, branch: &str) -> PathBuf {
         .trim_matches('-')
         .to_string();
     let slug = if slug.is_empty() { "wt".into() } else { slug };
-    git_root.join(".zhuye").join("worktrees").join(slug)
+    let needs_disambiguation =
+        !branch.is_empty() && !branch.chars().all(|c| c.is_ascii_alphanumeric());
+    let dir_name = if needs_disambiguation {
+        let digest = Sha256::digest(branch.as_bytes());
+        let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{slug}-{suffix}")
+    } else {
+        slug
+    };
+    git_root.join(".zhuye").join("worktrees").join(dir_name)
 }
 
 /// 创建 worktree 并返回 `(worktree_path, branch)`。
@@ -161,11 +174,17 @@ pub fn remove_worktree(
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+#[derive(Debug)]
+struct CoordinatorEntry {
+    state: SessionWorktreeState,
+    materialized: bool,
+}
+
 /// Coordinator 模式下 per-task worktree 规划(stub:路径规划,可选真实 git)。
 #[derive(Debug)]
 pub struct WorktreeCoordinator {
     git_root: PathBuf,
-    entries: Mutex<HashMap<String, SessionWorktreeState>>,
+    entries: Mutex<HashMap<String, CoordinatorEntry>>,
 }
 
 impl WorktreeCoordinator {
@@ -183,8 +202,22 @@ impl WorktreeCoordinator {
         create_git: bool,
     ) -> Result<SessionWorktreeState, ToolError> {
         let mut g = self.entries.lock().unwrap();
-        if let Some(e) = g.get(task_id) {
-            return Ok(e.clone());
+        if let Some(existing) = g.get_mut(task_id) {
+            if !create_git || (existing.materialized && existing.state.worktree_path.exists()) {
+                return Ok(existing.state.clone());
+            }
+            // 修复原因/依据:此前 `create_git=false` 的规划条目会缓存并在后续
+            // `create_git=true` 时直接命中返回,跳过真实 git worktree 创建。
+            if !existing.state.worktree_path.exists() {
+                create_worktree(
+                    &self.git_root,
+                    &existing.state.branch,
+                    &existing.state.worktree_path,
+                    None,
+                )?;
+            }
+            existing.materialized = true;
+            return Ok(existing.state.clone());
         }
         let branch = format!("zhuye/task-{task_id}");
         let worktree_path = default_worktree_path(&self.git_root, &branch);
@@ -196,15 +229,21 @@ impl WorktreeCoordinator {
             worktree_path,
             branch,
         };
-        g.insert(task_id.to_string(), state.clone());
+        g.insert(
+            task_id.to_string(),
+            CoordinatorEntry {
+                state: state.clone(),
+                materialized: create_git,
+            },
+        );
         Ok(state)
     }
 
     pub fn remove_task(&self, task_id: &str, keep: bool) -> Result<bool, ToolError> {
         let mut g = self.entries.lock().unwrap();
-        if let Some(state) = g.remove(task_id) {
-            if state.worktree_path.exists() {
-                detach_worktree(&self.git_root, &state, keep)?;
+        if let Some(entry) = g.remove(task_id) {
+            if entry.state.worktree_path.exists() {
+                detach_worktree(&self.git_root, &entry.state, keep)?;
             }
             return Ok(true);
         }
@@ -212,7 +251,13 @@ impl WorktreeCoordinator {
     }
 
     pub fn list(&self) -> Vec<SessionWorktreeState> {
-        let mut v: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        let mut v: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| e.state.clone())
+            .collect();
         v.sort_by(|a, b| a.branch.cmp(&b.branch));
         v
     }
@@ -284,6 +329,18 @@ mod tests {
                 .worktree_path
                 .starts_with(root.join(".zhuye/worktrees"))
         );
+        assert!(!state.worktree_path.exists());
+
+        // 先 plan(false) 再 materialize(true) 时必须创建真实工作树目录。
+        let materialized = c.ensure_for_task("99", true).unwrap();
+        assert_eq!(materialized.worktree_path, state.worktree_path);
+        assert!(materialized.worktree_path.exists());
+
+        // 不同分隔符的任务 id 不得映射到同一目录。
+        let p_slash = c.ensure_for_task("a/b", false).unwrap().worktree_path;
+        let p_dash = c.ensure_for_task("a-b", false).unwrap().worktree_path;
+        assert_ne!(p_slash, p_dash);
+
         let _ = StdCommand::new("rm").arg("-rf").arg(&dir).status();
     }
 }

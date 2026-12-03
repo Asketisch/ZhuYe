@@ -67,7 +67,12 @@ impl FileMemoryStore {
                 continue;
             }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                out.push(stem.to_string());
+                // 修复原因：人工放入的非法文件名不能使整次记忆召回失败。
+                if validate_topic_name(stem).is_ok() {
+                    out.push(stem.to_string());
+                } else {
+                    tracing::warn!(topic = %stem, "忽略非法记忆主题文件名");
+                }
             }
         }
         out.sort();
@@ -167,6 +172,34 @@ mod tests {
         // 上限边界:恰好 64 字符合法。
         let ok = "a".repeat(TOPIC_NAME_MAX);
         assert!(validate_topic_name(&ok).is_ok());
+    }
+
+    #[test]
+    fn file_store_retrieves_valid_topics_even_with_invalid_names_on_disk() {
+        use crate::store::MemoryStore;
+
+        let (_dir, store) = store();
+        store
+            .save_topic(
+                MemoryScope::Project,
+                "agent",
+                "architecture",
+                "## Database\npostgres tuning",
+            )
+            .unwrap();
+        let topics = store
+            .path(MemoryScope::Project, "agent")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("topics");
+        std::fs::write(topics.join("invalid name.md"), "unrelated").unwrap();
+        let names = MemoryStore::list_topics(&store, MemoryScope::Project, "agent").unwrap();
+        assert_eq!(names, ["architecture"]);
+        let result =
+            MemoryStore::retrieve(&store, &[MemoryScope::Project], "agent", "postgres", 8000)
+                .unwrap();
+        assert!(result.contains("postgres tuning"), "{result}");
     }
 
     #[test]

@@ -48,17 +48,18 @@ impl Tool for GetContextRemainingTool {
         let usage = ctx.session_usage.read().clone();
         let window = *ctx.context_window_size.read();
         let budget = *ctx.token_budget.read();
+        // 修复原因/依据(L159):上下文窗口对比的是"当前单次请求的上下文大小"而非多轮累计总量。
+        // 引擎已写入最近一次请求 `input_tokens` 时以其作为窗口占用,未写入(纯单元测试)时回退累计总量。
+        let context_used = (*ctx.last_context_tokens.read()).unwrap_or(usage.total_tokens);
 
-        // 上下文窗口剩余(本轮可再发的近似量):窗口 - 已累计总量。
-        // 这是保守估计 —— 实际单轮可用还受本轮已发 token 影响,但累计量
-        // 是会话级最关键的「还能撑多久」信号。
-        let context_remaining = window.map(|w| w.saturating_sub(usage.total_tokens));
+        // 上下文窗口剩余:窗口 - 当前上下文占用。
+        let context_remaining = window.map(|w| w.saturating_sub(context_used));
 
         // 预算剩余(硬上限):budget - 已累计总量。`None` = 无预算上限。
         let budget_remaining = budget.map(|b| b.saturating_sub(usage.total_tokens as u64));
 
         let pct_of_window = match window {
-            Some(w) if w > 0 => Some((usage.total_tokens as f64 / w as f64) * 100.0),
+            Some(w) if w > 0 => Some((context_used as f64 / w as f64) * 100.0),
             _ => None,
         };
         let pct_of_budget = match budget {
@@ -217,5 +218,27 @@ mod tests {
             t.required_permission(),
             zhuye_protocol::PermissionMode::Auto
         );
+    }
+
+    /// 回归测试(L159):当 `last_context_tokens` 可用时,上下文窗口剩余按当次
+    /// 请求上下文大小扣减(不随多轮累计 `session_usage.total_tokens` 归零)。
+    #[tokio::test]
+    async fn last_context_tokens_overrides_cumulative_window_usage() {
+        let usage = zhuye_protocol::TokenUsage {
+            input_tokens: 180_000,
+            output_tokens: 10_000,
+            total_tokens: 190_000,
+            ..Default::default()
+        };
+        let mut ctx = ctx_with(usage, Some(200_000), Some(500_000));
+        ctx.last_context_tokens = Arc::new(RwLock::new(Some(30_000)));
+        let out = GetContextRemainingTool
+            .execute(ctx, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["context_remaining"], 170_000);
+        let pct_w = out.metadata["pct_of_context_window_used"].as_f64().unwrap();
+        assert!((pct_w - 15.0).abs() < 0.01);
+        assert_eq!(out.metadata["budget_remaining"], 310_000);
     }
 }

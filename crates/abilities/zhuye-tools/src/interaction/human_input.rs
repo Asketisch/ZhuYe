@@ -52,10 +52,24 @@ impl HumanInputStore {
         Self { dir: dir.into() }
     }
 
-    /// context_id 安全化:仅保留 `[A-Za-z0-9_-]`,其余折叠 `_`;空串 →
-    /// `"default"`。
+    /// context_id 安全化:仅保留 `[A-Za-z0-9_-]` 并防止路径逃逸。
+    ///
+    /// 修复原因/依据:此前对非安全字符一律折叠为 `_`,导致 `"a/b"` 与 `"a:b"`
+    /// 碰撞到同一挂起/应答文件名;现保留无歧义安全标识符原样,包含任意非安全字符
+    /// 或保留分隔符 `--` 时追加原始内容 SHA-256 前缀确保单射。
     pub fn sanitize(context_id: &str) -> String {
-        let mut s: String = context_id
+        if context_id.is_empty() {
+            return "default".into();
+        }
+        let is_plain_safe = !context_id.contains("--")
+            && context_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if is_plain_safe {
+            return context_id.to_string();
+        }
+        use sha2::{Digest, Sha256};
+        let slug: String = context_id
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -65,10 +79,9 @@ impl HumanInputStore {
                 }
             })
             .collect();
-        if s.is_empty() {
-            s = "default".into();
-        }
-        s
+        let digest = Sha256::digest(context_id.as_bytes());
+        let suffix: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        format!("{slug}--{suffix}")
     }
 
     fn pending_path(&self, context_id: &str) -> PathBuf {
@@ -160,14 +173,20 @@ mod tests {
 
     #[test]
     fn sanitize_blocks_traversal() {
-        // "../../etc/passwd":三段 "../" 各折叠为 3 个 '_'。
-        assert_eq!(
-            HumanInputStore::sanitize("../../etc/passwd"),
-            "______etc_passwd"
-        );
+        let p1 = HumanInputStore::sanitize("../../etc/passwd");
+        let p2 = HumanInputStore::sanitize("../../../");
+        assert!(!p1.contains('/') && !p1.contains(".."));
+        assert!(!p2.contains('/') && !p2.contains(".."));
         assert_eq!(HumanInputStore::sanitize("plan-1"), "plan-1");
         assert_eq!(HumanInputStore::sanitize(""), "default");
-        assert_eq!(HumanInputStore::sanitize("../../../"), "_________");
+        assert_ne!(
+            HumanInputStore::sanitize("a/b"),
+            HumanInputStore::sanitize("a:b")
+        );
+        assert_ne!(
+            HumanInputStore::sanitize("a/b"),
+            HumanInputStore::sanitize("a_b")
+        );
     }
 
     #[test]

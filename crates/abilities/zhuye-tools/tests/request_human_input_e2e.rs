@@ -82,22 +82,39 @@ async fn happy_path_returns_text_with_context_id() {
 }
 
 #[tokio::test]
-async fn default_context_id_is_string_default() {
-    // 场景 2:不传 `context_id` → metadata 标记 `"default"`。
-    let tool = RequestHumanInputTool;
-    let (ctx, mut rx, uw) = make_ctx_with_shared_uw();
-    let exec =
-        tokio::spawn(async move { tool.execute(ctx, serde_json::json!({"prompt": "x"})).await });
+async fn default_context_id_is_unique_when_omitted() {
+    // 场景 2:不传 `context_id` → 自动分配非空唯一上下文 ID(防止并发串用)。
+    let (ctx1, mut rx1, uw1) = make_ctx_with_shared_uw();
+    let (ctx2, mut rx2, uw2) = make_ctx_with_shared_uw();
+    let exec1 = tokio::spawn(async move {
+        RequestHumanInputTool
+            .execute(ctx1, serde_json::json!({"prompt": "x1"}))
+            .await
+    });
+    let exec2 = tokio::spawn(async move {
+        RequestHumanInputTool
+            .execute(ctx2, serde_json::json!({"prompt": "x2"}))
+            .await
+    });
 
-    let ev = rx.recv().await.unwrap();
-    let request_id = match ev.msg {
+    let r1 = match rx1.recv().await.unwrap().msg {
         EventMsg::AskUserInput(AskUserInputEvent { request_id, .. }) => request_id,
         other => panic!("expected AskUserInput, got {other:?}"),
     };
-    assert!(complete_ask_user_input(&uw, &request_id, "y".into()));
+    let r2 = match rx2.recv().await.unwrap().msg {
+        EventMsg::AskUserInput(AskUserInputEvent { request_id, .. }) => request_id,
+        other => panic!("expected AskUserInput, got {other:?}"),
+    };
+    assert!(complete_ask_user_input(&uw1, &r1, "y1".into()));
+    assert!(complete_ask_user_input(&uw2, &r2, "y2".into()));
 
-    let out = exec.await.unwrap().unwrap();
-    assert_eq!(out.metadata["context_id"], "default");
+    let out1 = exec1.await.unwrap().unwrap();
+    let out2 = exec2.await.unwrap().unwrap();
+    let id1 = out1.metadata["context_id"].as_str().unwrap();
+    let id2 = out2.metadata["context_id"].as_str().unwrap();
+    assert!(!id1.is_empty());
+    assert!(!id2.is_empty());
+    assert_ne!(id1, id2);
 }
 
 #[tokio::test]

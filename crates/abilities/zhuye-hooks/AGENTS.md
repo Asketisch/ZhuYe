@@ -14,7 +14,7 @@
 - `src/event.rs` 定义事件种类(`HookEventKind`),`src/decision.rs` 定义决策种类(`HookDecision`)。
 - 两者都是**对外可观察**的:shell hook 以 JSON 形式收事件、回决策,插件 hook 与 Plugin v2 `RuntimePlugin` 也走同一套;因此**既有变体的语义不可改动**,新增只能是 additive(v2 新增模型生命周期三事件 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 与两类决策 `SwitchModel` / `CooldownCredential`)。
 - 新增变体时同步:`docs/tools-and-hooks.md` §4.1(事件表)与 §4.2(决策表)、以及双 SDK 遇到未知变体时的降级路径(未知变体要能降级不崩)。
-- 同一事件下多个 hook 返回的决策由 `HookEngine::merge` 按文档 §4.3 的优先级合并(**Deny > Ask > SwitchModel(后者胜) > ModifyArgs > CooldownCredential(全部收集) > InjectMessage(全部收集)**);`HookDecision::Combined` 只展平一层。
+- 同一事件下多个 hook 返回的决策由 `HookEngine::merge` 按文档 §4.3 的优先级合并(**Deny > Ask > SwitchModel(后者胜) > ModifyArgs > CooldownCredential(全部收集) > InjectMessage(全部收集)**)；`Combined` 递归展开，权限覆盖保留最后一项。
 
 ### 2. shell hook 的执行协议以本 crate 为准
 
@@ -24,10 +24,12 @@
 - **fail-closed**:命令超时或非零退出 → 判为 `Deny`(原因取 stderr / stdout 摘要)。外部守卫不可用时宁可拒绝执行,**不得改成放行**。
 - **env 卫生**:默认剔除名称命中 `SECRET_ENV_PATTERNS` 的环境变量再传给子进程;hook 可在 `hooks.json` 的 `env` 字段显式列名放行(白名单优先于剔除)。
 - **matcher**:仅对携带工具名的事件(`PreToolUse` / `PostToolUse` / `PostToolUseFailure`)生效,支持通配与精确名(大小写不敏感);不匹配则直接 Allow,不启动子进程。**不携带工具名的事件(`UserPromptSubmit` / `Stop` / `Session*` / `*Compact`)不受 matcher 约束** —— 配了 matcher(哪怕 `"*"`)也必须执行(修复:此前 `tool=None` 直接跳过,导致类事件 hook 静默失效;回归用例 `shell.rs::matcher_does_not_skip_non_tool_events`;`WasmHook` 遵守完全同一语义)。
+- Stop 派发附带回合上下文时，命令式 hook 的 JSON 顶层含当前 `workspace`；旧 Rust 事件形态保持不变。失败摘要按 UTF-8 字符边界截断。
 
 ### 3. 内置 hook 与启用语义
 
 - 内置 hook 实现放在 `src/builtins/`;各自的配置段在 `[hooks]` 下(如 `[hooks.search_budget]`),schema 见 `docs/tools-and-hooks.md` §5.5。
+- `read_before_edit` 的路径解析与文件工具一致，绝对路径和 `..` 不能被错误拼接；成功读取缺少 mtime 时清除旧记录，分页读取也需报告 mtime。
 - **`builtins::ask_mode` 不是 hook**,是询问档(`PermissionMode::Prompt`)的工具判定共享函数(`classify_ask_mode_tool`:只读工具与 Safe bash → Allow,写类工具与 Risky/Dangerous bash → Deny,其余 FallThrough)——消费方是 `zhuye-tools` 审批门的 Prompt 臂,不注册进 HookEngine。
 - `HooksConfig.enabled` 为 `None` 表示**全部启用**;调用方可收紧这一默认 —— 例如 serve 嵌入场景通过 `hooks_explicit_only`(定义在 `crates/runtime/zhuye-exec/src/headless.rs`)把「未配置 = 全部启用」收紧为「未配置 = 不启用任何内置 hook」,显式列出的照常启用。**这是调用方的选择,不是本 crate 的默认行为**,改默认值前先确认 serve 场景的意图。
 - **verify-hooks 门控插件的插件路径**经 `HooksConfig::enable_hook_names` 注入(把 hook 短名并进 `enabled` 列表,幂等;`None` 全启用语义不动):verification / test_runner 的启用是**双路径**(config `[hooks] enabled` 显式列出 OR `verify-hooks` 插件启用,等价),装配层在 explicit-only 收紧**之后**调用注入,保证 serve / 嵌入场景同样生效。

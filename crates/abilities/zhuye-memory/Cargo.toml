@@ -16,6 +16,7 @@ serde_json         = { workspace = true }
 toml               = { workspace = true }
 thiserror          = { workspace = true }
 parking_lot        = { workspace = true }
+fs2                = "0.4"
 # v1.11 M5a:SQLite 条目版本库(FTS5 中文检索)。bundled 自带 C 源,
 # 复用 workspace 统一声明;本 crate 经 SDK facade 传递依赖
 # (体积成本已知,换取零系统依赖)。

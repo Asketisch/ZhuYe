@@ -193,6 +193,33 @@ fn permission_resources(args: &Value, workspace: &std::path::Path) -> Vec<String
 /// `ToolContext` 未设置时的单工具默认执行超时。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[derive(Debug, Clone, Copy)]
+struct ConcurrencyState {
+    limit: usize,
+    pending_shrink: usize,
+}
+
+struct TrackedPermit<'a> {
+    permit: Option<tokio::sync::SemaphorePermit<'a>>,
+    state: &'a std::sync::Mutex<ConcurrencyState>,
+}
+
+impl Drop for TrackedPermit<'_> {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        // 修复原因/依据:在途并发占满信号量时 `forget_permits` 拿不到空闲许可,
+        // 若直接 Drop 归还信号量会导致实际并发继续超出新上限;归还前先核销
+        // 欠账并 `forget()` 许可,确保缩容立即压住后续并发窗口。
+        let mut cur = self.state.lock().unwrap();
+        if cur.pending_shrink > 0 {
+            cur.pending_shrink -= 1;
+            permit.forget();
+        }
+    }
+}
+
 /// safe 工具的最大并发数默认值。
 const DEFAULT_MAX_CONCURRENCY: usize = 5;
 
@@ -204,9 +231,8 @@ pub struct ToolExecutionQueue {
     /// 并应用单次调用的覆盖字段(`call_id`、`timeout`)。
     base_ctx: ToolContext,
     semaphore: Arc<Semaphore>,
-    /// v1.5 R1:当前并发上限(随 `set_max_concurrency` 热调;`ThreadSettingsOverrides
-    /// .max_tool_concurrency` 每 turn 可变)。
-    max_concurrency: std::sync::Mutex<usize>,
+    /// v1.5 R1:当前并发上限及缩容欠账(随 `set_max_concurrency` 热调)。
+    max_concurrency: std::sync::Mutex<ConcurrencyState>,
     /// v1.0.0-rc2:工具输出密钥脱敏器,在 `execute_single` 的 `Ok(Ok(_))`
     /// 分支、`tool.execute(...)` 返回之后、`PostToolUse` 派发之前应用。
     /// `Arc` 包装使克隆廉价 —— bootstrap 阶段在 `zhuye-exec` 一次性构造,
@@ -273,7 +299,10 @@ impl ToolExecutionQueue {
             hook_engine,
             base_ctx,
             semaphore: Arc::new(Semaphore::new(max)),
-            max_concurrency: std::sync::Mutex::new(max),
+            max_concurrency: std::sync::Mutex::new(ConcurrencyState {
+                limit: max,
+                pending_shrink: 0,
+            }),
             sanitizer: Arc::new(Sanitizer::with_defaults()),
             prompt_guard: None,
             guard_stats: None,
@@ -337,29 +366,33 @@ impl ToolExecutionQueue {
         self.hook_engine.register(hook);
     }
 
-    /// v1.5 R1:热调并发上限(每 turn 可变)。扩容 `add_permits` 精确;
-    /// 缩容 best-effort —— 只回收当前可用的许可(在途许可归还时自然
-    /// 超出上限,由后续 acquire 的信号量语义兜底)。
+    /// v1.5 R1:热调并发上限(每 turn 可变)。扩容先抵消未结清的缩容欠账再
+    /// `add_permits`;缩容先 `forget_permits`,余量记入 `pending_shrink` 待在途
+    /// 许可归还时核销。
     pub fn set_max_concurrency(&self, n: usize) {
         let n = n.max(1);
         let mut cur = self.max_concurrency.lock().unwrap();
-        if *cur == n {
+        if cur.limit == n {
             return;
         }
-        if n > *cur {
-            self.semaphore.add_permits(n - *cur);
-        } else {
-            let excess = (*cur - n).min(self.semaphore.available_permits());
-            if excess > 0 {
-                self.semaphore.forget_permits(excess);
+        if n > cur.limit {
+            let delta = n - cur.limit;
+            let absorbed = delta.min(cur.pending_shrink);
+            cur.pending_shrink -= absorbed;
+            if delta > absorbed {
+                self.semaphore.add_permits(delta - absorbed);
             }
+        } else {
+            let delta = cur.limit - n;
+            let forgotten = self.semaphore.forget_permits(delta);
+            cur.pending_shrink += delta - forgotten;
         }
-        *cur = n;
+        cur.limit = n;
     }
 
     /// v1.5 R1:当前并发上限(测试 / 诊断)。
     pub fn max_concurrency(&self) -> usize {
-        *self.max_concurrency.lock().unwrap()
+        self.max_concurrency.lock().unwrap().limit
     }
 
     /// 注入会话级 `permission_mode` 共享句柄,让 `execute_single` 每次 clone
@@ -523,7 +556,10 @@ impl ToolExecutionQueue {
             self.semaphore.acquire().await
         };
         let _permit = match permit {
-            Ok(p) => p,
+            Ok(p) => TrackedPermit {
+                permit: Some(p),
+                state: &self.max_concurrency,
+            },
             Err(_) => {
                 return ToolResult {
                     call_id: call.id,
@@ -2415,5 +2451,111 @@ mod loop_guard_queue_tests {
             let results = queue.execute_all(vec![req(&format!("n{i}"), "x")]).await;
             assert_eq!(results[0].content.len(), 1, "无守卫时行为不变");
         }
+    }
+
+    #[tokio::test]
+    async fn shrinking_concurrency_while_saturated_caps_next_batch_to_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        struct GateTool {
+            barrier: Arc<Barrier>,
+            in_flight: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Tool for GateTool {
+            fn name(&self) -> &str {
+                "gate_tool"
+            }
+            fn description(&self) -> &str {
+                "gate"
+            }
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn is_concurrency_safe(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _ctx: ToolContext,
+                args: Value,
+            ) -> Result<ToolOutput, ToolError> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                if args.get("wait").and_then(Value::as_bool) == Some(true) {
+                    self.barrier.wait().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(ToolOutput {
+                    content: vec![ContentBlock::text("ok")],
+                    is_error: false,
+                    elapsed_ms: 0,
+                    metadata: serde_json::json!({}),
+                })
+            }
+        }
+
+        let barrier = Arc::new(Barrier::new(3));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(GateTool {
+            barrier: barrier.clone(),
+            in_flight: in_flight.clone(),
+            peak: peak.clone(),
+        }));
+        let queue = Arc::new(ToolExecutionQueue::new(
+            Arc::new(reg),
+            Arc::new(HookEngine::new()),
+            ToolContext::for_workspace("/tmp"),
+            2,
+        ));
+
+        let q1 = queue.clone();
+        let first_batch = tokio::spawn(async move {
+            q1.execute_all(vec![
+                ToolCallRequest {
+                    id: "1".into(),
+                    name: "gate_tool".into(),
+                    args: serde_json::json!({"wait": true}),
+                },
+                ToolCallRequest {
+                    id: "2".into(),
+                    name: "gate_tool".into(),
+                    args: serde_json::json!({"wait": true}),
+                },
+            ])
+            .await
+        });
+
+        while in_flight.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        // 在两张许可全被占满时缩容到 1。
+        queue.set_max_concurrency(1);
+        barrier.wait().await;
+        first_batch.await.unwrap();
+
+        peak.store(0, Ordering::SeqCst);
+        queue
+            .execute_all(vec![
+                ToolCallRequest {
+                    id: "3".into(),
+                    name: "gate_tool".into(),
+                    args: serde_json::json!({"wait": false}),
+                },
+                ToolCallRequest {
+                    id: "4".into(),
+                    name: "gate_tool".into(),
+                    args: serde_json::json!({"wait": false}),
+                },
+            ])
+            .await;
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "缩容后下批峰值必须受限于 1");
     }
 }

@@ -31,6 +31,17 @@ use crate::tool::{Tool, ToolContext};
 /// 待处理远程工具执行的 `call_id` → oneshot waiter 映射。
 type RemoteWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<ToolOutput>>>>;
 
+struct RemoteWaiterGuard {
+    waiters: RemoteWaiters,
+    call_id: String,
+}
+
+impl Drop for RemoteWaiterGuard {
+    fn drop(&mut self) {
+        self.waiters.lock().remove(&self.call_id);
+    }
+}
+
 /// 远程工具桥:一条独立事件通道 + waiter 表。
 ///
 /// `event_tx` 供 `RemoteTool::execute` 发请求事件;`events()` 只应被
@@ -66,6 +77,10 @@ impl RemoteBridge {
         let call_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel::<ToolOutput>();
         self.waiters.lock().insert(call_id.clone(), tx);
+        let _waiter_guard = RemoteWaiterGuard {
+            waiters: Arc::clone(&self.waiters),
+            call_id: call_id.clone(),
+        };
 
         let ev = Event::new(
             EVENT_ID_NONE,
@@ -75,27 +90,39 @@ impl RemoteBridge {
                 args: args.clone(),
             }),
         );
-        if self.event_tx.send(ev).await.is_err() {
-            // 事件通道关闭 —— serve 已退出,没有任何人会回执。
-            self.waiters.lock().remove(&call_id);
-            return Err(ToolError::Execution(
-                "remote tool: event channel closed (serve exiting?)".into(),
-            ));
+        let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+        let timeout_err = || {
+            Err(ToolError::Execution(format!(
+                "remote tool '{tool}': timed out after {}ms",
+                timeout.as_millis()
+            )))
+        };
+        let timeout_sleep = || async move {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending().await,
+            }
+        };
+
+        // 修复原因/依据:此前 `event_tx.send(ev).await` 位于 `select!` 之外,事件通道满时
+        // 取消与超时均被阻塞并遗留 waiter;现同步受 cancel 与同一绝对死线约束。
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+            _ = timeout_sleep() => return timeout_err(),
+            send_res = self.event_tx.send(ev) => {
+                if send_res.is_err() {
+                    return Err(ToolError::Execution(
+                        "remote tool: event channel closed (serve exiting?)".into(),
+                    ));
+                }
+            }
         }
 
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                self.waiters.lock().remove(&call_id);
-                Err(ToolError::Cancelled)
-            }
-            _ = tokio::time::sleep(timeout), if !timeout.is_zero() => {
-                self.waiters.lock().remove(&call_id);
-                Err(ToolError::Execution(format!(
-                    "remote tool '{tool}': timed out after {}ms",
-                    timeout.as_millis()
-                )))
-            }
+            _ = cancel.cancelled() => Err(ToolError::Cancelled),
+            _ = timeout_sleep() => timeout_err(),
             res = rx => {
                 res.map_err(|_| ToolError::Execution(format!(
                     "remote tool '{tool}': waiter dropped before response"
@@ -454,5 +481,36 @@ mod tests {
             json.contains(r#""type":"tool_execution_request""#),
             "got: {json}"
         );
+    }
+
+    #[tokio::test]
+    async fn full_event_channel_does_not_block_cancel_or_timeout() {
+        let (bridge, _rx) = RemoteBridge::new(1);
+        // 先塞满容量 1 的通道。
+        let c0 = CancellationToken::new();
+        let _ = bridge
+            .request(
+                "filler",
+                serde_json::json!({}),
+                &c0,
+                Duration::from_millis(5),
+            )
+            .await;
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let r = tokio::time::timeout(
+            Duration::from_millis(80),
+            bridge.request(
+                "t",
+                serde_json::json!({}),
+                &cancelled,
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("通道满且已取消时不该阻塞");
+        assert!(matches!(r, Err(ToolError::Cancelled)));
+        assert!(bridge.waiters.lock().is_empty());
     }
 }

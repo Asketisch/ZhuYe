@@ -263,7 +263,10 @@ static SAFE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         // 就让整条管道降级为 Risky。xargs 后接风险命令时仍由后续 RISKY /
         // DANGEROUS 模式正常拦截。
         r"^xargs\s+(grep|rg|find|tree|jq|awk|sed|head|tail|cat|ls|wc|sort|uniq|file|stat|identify|mdls|diff|basename|dirname)\b",
-        r"^git\s+(status|log|diff|show|branch|remote|rev-parse|describe|stash\s+list)\b",
+        r"^git\s+(status|log|diff|show|rev-parse|describe|stash\s+list)\b",
+        // 修复原因：branch/remote 也支持删除、创建和改配置，不能按子命令全放行。
+        r"^git\s+branch(?:\s+(?:--list|--all|--remotes|--verbose|--show-current|-a|-r|-v|-vv))*\s*$",
+        r"^git\s+remote(?:\s+(?:-v|--verbose))*\s*$",
         r"^cargo\s+(check|test|clippy|fmt|tree|metadata)\b",
         r"^npm\s+(test|ls|view)\b",
         r"^(node|python3?|ruby)\s+-[ce]\b",
@@ -297,6 +300,19 @@ mod tests {
         assert_eq!(classify_command("git commit -m x"), BashCommandClass::Risky);
         assert_eq!(classify_command("npm install foo"), BashCommandClass::Risky);
         assert_eq!(classify_command("mv a b"), BashCommandClass::Risky);
+        assert_ne!(
+            classify_command("git branch -D example"),
+            BashCommandClass::Safe
+        );
+        assert_ne!(
+            classify_command("git remote add origin example"),
+            BashCommandClass::Safe
+        );
+        assert_eq!(
+            classify_command("git branch --list"),
+            BashCommandClass::Safe
+        );
+        assert_eq!(classify_command("git remote -v"), BashCommandClass::Safe);
     }
 
     #[test]

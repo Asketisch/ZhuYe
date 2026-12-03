@@ -78,6 +78,10 @@ pub fn is_blocked_v4(v4: &Ipv4Addr) -> bool {
 }
 
 pub fn is_blocked_v6(v6: &Ipv6Addr) -> bool {
+    // 修复原因：IPv4 映射地址可连接 IPv4 内网，必须复用 IPv4 的过滤规则。
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_blocked_v4(&v4);
+    }
     v6.is_loopback()
         || v6.is_unspecified()
         || (v6.segments()[0] & 0xfe00) == 0xfc00  // fc00::/7 ULA
@@ -121,6 +125,15 @@ pub fn sanitize_url_for_metadata(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_mapped_ipv6_uses_ipv4_rules() {
+        for address in ["::ffff:127.0.0.1", "::ffff:10.1.2.3", "::ffff:192.168.1.2"] {
+            assert!(is_blocked_ip(&address.parse().unwrap()), "{address}");
+            assert!(is_blocked_host(&format!("[{address}]")), "{address}");
+        }
+        assert!(!is_blocked_ip(&"::ffff:8.8.8.8".parse().unwrap()));
+    }
 
     // ── 字面量 / 大小写 ──────────────────────────────────────────────
 

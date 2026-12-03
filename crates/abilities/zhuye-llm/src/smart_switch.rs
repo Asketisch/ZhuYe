@@ -77,6 +77,14 @@ impl SmartSwitchController {
     pub async fn poll_once(&self) -> Vec<(String, String, QuotaSnapshot)> {
         let results = self.tracker.poll_via_api_all().await;
         for (provider, label, snapshot) in &results {
+            // 修复原因：查询失败或没有额度数据并不证明凭据恢复，不能解除耗尽冷却。
+            if !snapshot.success
+                || (snapshot.balance.is_none()
+                    && snapshot.remaining_tokens.is_none()
+                    && snapshot.utilization.is_none())
+            {
+                continue;
+            }
             if snapshot.is_exhausted() {
                 let cooldown = cooldown_from_snapshot(snapshot);
                 self.registry.mark_cooldown(
@@ -268,6 +276,19 @@ mod tests {
             "耗尽后应无健康凭据"
         );
         assert!(controller.drained_groups().contains(&"ds".to_string()));
+
+        // 查询失败不代表充值成功，不能解除已耗尽的冷却。
+        let mut failed = wallet_snap(25.0);
+        failed.success = false;
+        failed.error = Some("synthetic query failure".into());
+        *mock.snapshot.lock().unwrap() = Ok(failed);
+        controller.poll_once().await;
+        assert!(registry.healthy_clients("ds/any").is_empty());
+        let mut unknown = wallet_snap(25.0);
+        unknown.balance = None;
+        *mock.snapshot.lock().unwrap() = Ok(unknown);
+        controller.poll_once().await;
+        assert!(registry.healthy_clients("ds/any").is_empty());
 
         // 充值恢复 → 解除冷却,凭据回归轮换。
         *mock.snapshot.lock().unwrap() = Ok(wallet_snap(25.0));

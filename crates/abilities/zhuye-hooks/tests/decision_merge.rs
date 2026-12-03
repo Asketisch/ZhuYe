@@ -81,12 +81,10 @@ fn permission_override_does_not_collide_with_modify() {
         HookDecision::PermissionOverride(PermissionMode::Deny),
         HookDecision::ModifyArgs(serde_json::json!({"x": 1})),
     ]);
-    // M3 v0:PermissionOverride 会被收集但不出现在合并结果里,
-    // 只回 ModifyArgs。调用方需要从各 hook 决策里另行查看。
-    match merged {
-        HookDecision::ModifyArgs(v) => assert_eq!(v, serde_json::json!({"x": 1})),
-        other => panic!("expected modify, got {other:?}"),
-    }
+    // 权限限制和参数改写必须同时送达消费方。
+    let resolved = merged.resolve();
+    assert_eq!(resolved.modified_args, Some(serde_json::json!({"x": 1})));
+    assert_eq!(resolved.permission_override, Some(PermissionMode::Deny));
 }
 
 #[test]

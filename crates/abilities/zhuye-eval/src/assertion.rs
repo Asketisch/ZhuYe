@@ -217,66 +217,117 @@ fn regex_lite_match(pattern: &str, text: &str) -> Result<bool, String> {
     if anchored_end {
         pat = &pat[..pat.len() - 1];
     }
-    // 支持唯一通配 `.*`
+    // 修复原因/依据:此前 `right.is_empty()` 误判 `!anchored_end || rest.is_empty()`,
+    // 导致 `^abc.*$` 等带尾部 `$` 的通配全部拒绝非空后缀;且 `.*` 分支绕过了转义解析。
     if let Some((left, right)) = pat.split_once(".*") {
-        let left_hit = if left.is_empty() {
-            Some(0)
-        } else {
-            find_literal(text, left)
-        };
-        let Some(l) = left_hit else {
+        let left_atoms = parse_atoms(left);
+        let right_atoms = parse_atoms(right);
+        let Some((l_start, l_end)) = find_atoms(text, &left_atoms) else {
             return Ok(false);
         };
-        if anchored_start && l != 0 {
+        if anchored_start && l_start != 0 {
             return Ok(false);
         }
-        let rest = &text[l + left.len()..];
-        if right.is_empty() {
-            // `prefix.*`:`$` 锚定要求后面不再有内容。
-            return Ok(!anchored_end || rest.is_empty());
+        let rest = &text[l_end..];
+        if right_atoms.is_empty() {
+            return Ok(true);
         }
         if anchored_end {
-            // `.*suffix$`:必须以 suffix 结尾。
-            return Ok(rest.ends_with(right));
+            return Ok(ends_with_atoms(rest, &right_atoms));
         }
-        return Ok(find_literal(rest, right).is_some());
+        return Ok(find_atoms(rest, &right_atoms).is_some());
     }
-    // 无通配:纯字面量(转义字符按字面处理)。
-    let needle = unescape(pat);
-    let found = find_literal(text, &needle);
+    let atoms = parse_atoms(pat);
     match (anchored_start, anchored_end) {
-        (true, true) => Ok(text == needle),
-        (true, false) => Ok(text.starts_with(&needle)),
-        (false, true) => Ok(text.ends_with(&needle)),
-        (false, false) => Ok(found.is_some()),
+        (true, true) => Ok(matches_exact_atoms(text, &atoms)),
+        (true, false) => Ok(starts_with_atoms(text, &atoms)),
+        (false, true) => Ok(ends_with_atoms(text, &atoms)),
+        (false, false) => Ok(find_atoms(text, &atoms).is_some()),
     }
 }
 
-fn find_literal(haystack: &str, needle: &str) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.find(needle)
+#[derive(Clone, Copy)]
+enum LiteAtom {
+    Literal(char),
+    Digit,
+    Word,
+    Space,
 }
 
-/// 处理 `\d` / `\w` / `\s` 的极简转义(其余按字面)。
-fn unescape(pat: &str) -> String {
-    let mut out = String::with_capacity(pat.len());
+impl LiteAtom {
+    fn matches(self, c: char) -> bool {
+        match self {
+            LiteAtom::Literal(expected) => c == expected,
+            LiteAtom::Digit => c.is_ascii_digit(),
+            LiteAtom::Word => c.is_ascii_alphanumeric() || c == '_',
+            LiteAtom::Space => c.is_whitespace(),
+        }
+    }
+}
+
+/// 解析极简字面/字符类片段(`\d` / `\w` / `\s` / `\n` / `\t` / 转义字面量)。
+fn parse_atoms(pat: &str) -> Vec<LiteAtom> {
+    let mut out = Vec::with_capacity(pat.len());
     let mut chars = pat.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some('d') => out.push('0'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('d') => out.push(LiteAtom::Digit),
+                Some('w') => out.push(LiteAtom::Word),
+                Some('s') => out.push(LiteAtom::Space),
+                Some('n') => out.push(LiteAtom::Literal('\n')),
+                Some('t') => out.push(LiteAtom::Literal('\t')),
+                Some(other) => out.push(LiteAtom::Literal(other)),
+                None => out.push(LiteAtom::Literal('\\')),
             }
         } else {
-            out.push(c);
+            out.push(LiteAtom::Literal(c));
         }
     }
     out
+}
+
+fn match_at(s: &str, atoms: &[LiteAtom]) -> Option<usize> {
+    let mut idx = 0;
+    for atom in atoms {
+        let ch = s[idx..].chars().next()?;
+        if !atom.matches(ch) {
+            return None;
+        }
+        idx += ch.len_utf8();
+    }
+    Some(idx)
+}
+
+fn find_atoms(haystack: &str, atoms: &[LiteAtom]) -> Option<(usize, usize)> {
+    if atoms.is_empty() {
+        return Some((0, 0));
+    }
+    for (byte_idx, _) in haystack.char_indices() {
+        if let Some(len) = match_at(&haystack[byte_idx..], atoms) {
+            return Some((byte_idx, byte_idx + len));
+        }
+    }
+    None
+}
+
+fn starts_with_atoms(s: &str, atoms: &[LiteAtom]) -> bool {
+    match_at(s, atoms).is_some()
+}
+
+fn matches_exact_atoms(s: &str, atoms: &[LiteAtom]) -> bool {
+    match_at(s, atoms) == Some(s.len())
+}
+
+fn ends_with_atoms(s: &str, atoms: &[LiteAtom]) -> bool {
+    let s_chars: Vec<char> = s.chars().collect();
+    if s_chars.len() < atoms.len() {
+        return false;
+    }
+    s_chars[s_chars.len() - atoms.len()..]
+        .iter()
+        .zip(atoms.iter())
+        .all(|(ch, atom)| atom.matches(*ch))
 }
 
 /// `needle` 是否是 `haystack` 的子序列(保持顺序,允许中间插别的)。
@@ -369,6 +420,12 @@ mod tests {
         assert!(regex_lite_match("^a.*z$", "abczz").unwrap());
         // 不以 z 结尾 → 不匹配。
         assert!(!regex_lite_match("^a.*z$", "abczx").unwrap());
+        // `^abc.*$` 允许非空匹配 `.*`。
+        assert!(regex_lite_match("^abc.*$", "abc123").unwrap());
+        assert!(regex_lite_match("^abc.*$", "abc").unwrap());
+        assert!(!regex_lite_match("^abc.*$", "xabc").unwrap());
+        // 支持 `\d` / `\w` / `\s`。
+        assert!(regex_lite_match(r"^id-\d-\w\sok$", "id-7-A ok").unwrap());
     }
 
     #[test]

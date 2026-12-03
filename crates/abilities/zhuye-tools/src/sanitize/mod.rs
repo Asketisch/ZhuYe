@@ -122,13 +122,8 @@ impl Sanitizer {
     pub fn with_pii_mode(self, mode: pii::PiiMode) -> Self {
         Self {
             inner: Arc::new(SanitizerInner {
-                // CompiledPattern 不可 Clone(regex 未实现),这里重建同一组
-                // pattern —— 构造代价只在 bootstrap 一次,可接受。
-                patterns: if self.inner.patterns.is_empty() {
-                    Vec::new()
-                } else {
-                    default_patterns()
-                },
+                // 修复原因：重建默认规则会丢掉自定义规则和禁用默认规则的设置。
+                patterns: self.inner.patterns.clone(),
                 marker: self.inner.marker.clone(),
                 has_extras: self.inner.has_extras,
                 pii_mode: mode,
@@ -234,7 +229,7 @@ pub enum SanitizeError {
 }
 
 /// 单个编译后的 pattern + 替换策略。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompiledPattern {
     /// 调试 / 日志用稳定 id(`"KEY_ASSIGN"` / `"AWS_ACCESS_KEY"` 等)。
     #[allow(dead_code)]
@@ -439,7 +434,8 @@ fn short_circuit_ok(text: &str, has_extras: bool) -> bool {
         // KEY_ASSIGN 同时接受 `=` 与 `:` 作为分隔符,两者都需要触发。
         && !text.contains('=')
         && !text.contains(':')
-        && !text.contains("Bearer")
+        // 修复原因：Bearer 的正则忽略大小写，快速路径也必须覆盖小写凭据。
+        && !text.as_bytes().windows(6).any(|part| part.eq_ignore_ascii_case(b"bearer"))
         && !text.contains("BEGIN")
         && !text.contains("sk-")
         && !text.contains("ghp_")

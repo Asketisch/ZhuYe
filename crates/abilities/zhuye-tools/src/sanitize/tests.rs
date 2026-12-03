@@ -227,6 +227,31 @@ fn from_config_with_extra_pattern() {
 }
 
 #[test]
+fn changing_pii_mode_preserves_custom_patterns() {
+    let cfg = SanitizeConfig {
+        disable_default_patterns: Some(true),
+        extra_patterns: Some(vec!["CUSTOMTOKEN".into()]),
+        ..Default::default()
+    };
+    let sanitizer = Sanitizer::from_config(&cfg)
+        .unwrap()
+        .with_pii_mode(pii::PiiMode::Off);
+    assert_eq!(sanitize_text("CUSTOMTOKEN", &sanitizer), "[REDACTED]");
+    assert_eq!(
+        sanitize_text("API_KEY=secret", &sanitizer),
+        "API_KEY=secret"
+    );
+}
+
+#[test]
+fn short_lowercase_bearer_is_redacted() {
+    assert_eq!(
+        sanitize_text("bearer synthetic123", &Sanitizer::with_defaults()),
+        "Bearer [REDACTED]"
+    );
+}
+
+#[test]
 fn from_config_with_disable_default_patterns() {
     let cfg = SanitizeConfig {
         disable_default_patterns: Some(true),

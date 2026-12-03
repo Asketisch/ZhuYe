@@ -12,7 +12,7 @@
 //!   `chars / 3.5` 公式 —— `tokens * 7 / 2 = chars`。
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -115,14 +115,7 @@ impl ActiveFileRecovery {
         self
     }
 
-    /// 扫描 `messages`,提取最近 write / edit 的文件路径,读出内容,
-    /// 按预算截断。返回 `(path, content)` 列表(新→旧顺序)。
-    ///
-    /// 任何文件读取失败都静默 skip(只 `tracing::debug!`),保证
-    /// `pre_loop` 不会因为单文件失败而阻塞。
-    pub fn recover(&self, msgs: &[ChatMessage]) -> Vec<(String, String)> {
-        // 1. 收集路径:反向扫 Assistant.tool_calls → 过滤 tool_names →
-        // 提取 args 里的路径字段 → HashSet 去重 → 截断 max_files。
+    fn collect_recent_paths(&self, msgs: &[ChatMessage]) -> Vec<String> {
         let mut ordered: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for msg in msgs.iter().rev() {
@@ -142,8 +135,52 @@ impl ActiveFileRecovery {
                 break;
             }
         }
-        // 截断到 max_files(保留最新 N 个)
         ordered.truncate(self.max_files);
+        ordered
+    }
+
+    /// 解析待恢复路径:绝对路径直接使用;相对路径按 `self.workspace` 解析并阻断
+    /// 越出工作区边界的 `..` 或符号链接逃逸。
+    fn resolve_candidate_path(&self, raw: &str) -> Result<PathBuf, &'static str> {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return Ok(p.to_path_buf());
+        }
+        let mut normalized = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => normalized.push(part),
+                Component::ParentDir => {
+                    if !normalized.pop() {
+                        return Err("outside workspace");
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return Err("outside workspace"),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            return Err("not a file");
+        }
+        let joined = self.workspace.join(&normalized);
+        // 修复原因/依据:此前无条件拒绝相对路径,但 `write`/`edit` 工具合法接收
+        // 工作区相对路径;按 `self.workspace` 解析同时防符号链接逃逸工作区外。
+        if let (Ok(ws_canon), Ok(target_canon)) =
+            (self.workspace.canonicalize(), joined.canonicalize())
+            && !target_canon.starts_with(&ws_canon)
+        {
+            return Err("outside workspace");
+        }
+        Ok(joined)
+    }
+
+    /// 扫描 `messages`,提取最近 write / edit 的文件路径,读出内容,
+    /// 按预算截断。返回 `(path, content)` 列表(新→旧顺序)。
+    ///
+    /// 任何文件读取失败都静默 skip(只 `tracing::debug!`),保证
+    /// `pre_loop` 不会因为单文件失败而阻塞。
+    pub fn recover(&self, msgs: &[ChatMessage]) -> Vec<(String, String)> {
+        let ordered = self.collect_recent_paths(msgs);
 
         // 2. 读 + 截断每个文件,累计总预算。
         let per_file_chars = (self.max_tokens_per_file * 7 / 2) as usize;
@@ -151,13 +188,14 @@ impl ActiveFileRecovery {
         let mut total_consumed: usize = 0;
         let mut out: Vec<(String, String)> = Vec::new();
         for path in ordered {
-            let p = Path::new(&path);
-            // 必须绝对路径 + 存在 + ≤ 20KB
-            if !p.is_absolute() {
-                tracing::debug!(path = %path, "active file skip: 非绝对路径");
-                continue;
-            }
-            let metadata = match std::fs::metadata(p) {
+            let resolved = match self.resolve_candidate_path(&path) {
+                Ok(p) => p,
+                Err(reason) => {
+                    tracing::debug!(path = %path, reason, "active file skip");
+                    continue;
+                }
+            };
+            let metadata = match std::fs::metadata(&resolved) {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::debug!(path = %path, error = %e, "active file skip: metadata 失败");
@@ -176,7 +214,7 @@ impl ActiveFileRecovery {
                 );
                 continue;
             }
-            let raw = match std::fs::read_to_string(p) {
+            let raw = match std::fs::read_to_string(&resolved) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::debug!(path = %path, error = %e, "active file skip: 读取失败(可能非 UTF-8)");
@@ -242,7 +280,7 @@ impl ActiveFileRecovery {
     }
 
     /// `recover` 的加强版 —— 同时返回「成功读出」与「被 skip 但路径有效」
-    /// 两组文件。后者常见原因:相对路径、文件已删除 / 不存在、非 UTF-8
+    /// 两组文件。后者常见原因:越界路径、文件已删除 / 不存在、非 UTF-8
     /// 二进制、超过 20KB 上限。
     ///
     /// Review 2026-06-29 BUG-5 在 `zhuye-core/graph/nodes/mod.rs` 引入此
@@ -251,32 +289,12 @@ impl ActiveFileRecovery {
     ///
     /// 返回元组:`(recovered, deleted)` —— `deleted` 是 `Vec<(path, reason)>`
     /// 其中 `reason` 是简短人类可读原因(`"not found"` / `"not utf-8"` /
-    /// `"non-absolute"` / `"too large"` / `"not a file"` / `"budget exhausted"`)。
+    /// `"outside workspace"` / `"too large"` / `"not a file"` / `"budget exhausted"`)。
     pub fn recover_with_deleted(
         &self,
         msgs: &[ChatMessage],
     ) -> (Vec<RecoveredFile>, Vec<DeletedFile>) {
-        // 1. 收集路径(与 `recover` 同逻辑)。
-        let mut ordered: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for msg in msgs.iter().rev() {
-            if let ChatMessage::Assistant(a) = msg {
-                for tc in &a.tool_calls {
-                    if !self.tool_names.contains(&tc.name) {
-                        continue;
-                    }
-                    if let Some(p) = extract_path_from_args(&tc.arguments)
-                        && seen.insert(p.clone())
-                    {
-                        ordered.push(p);
-                    }
-                }
-            }
-            if ordered.len() >= self.max_files {
-                break;
-            }
-        }
-        ordered.truncate(self.max_files);
+        let ordered = self.collect_recent_paths(msgs);
 
         // 2. 读 + 截断每个文件 —— 不再静默 skip,失败原因进入 `deleted`。
         let per_file_chars = (self.max_tokens_per_file * 7 / 2) as usize;
@@ -285,12 +303,14 @@ impl ActiveFileRecovery {
         let mut recovered: Vec<(String, String)> = Vec::new();
         let mut deleted: Vec<(String, &'static str)> = Vec::new();
         for path in ordered {
-            let p = Path::new(&path);
-            if !p.is_absolute() {
-                deleted.push((path, "non-absolute"));
-                continue;
-            }
-            let metadata = match std::fs::metadata(p) {
+            let resolved = match self.resolve_candidate_path(&path) {
+                Ok(p) => p,
+                Err(reason) => {
+                    deleted.push((path, reason));
+                    continue;
+                }
+            };
+            let metadata = match std::fs::metadata(&resolved) {
                 Ok(m) => m,
                 Err(_) => {
                     deleted.push((path, "not found"));
@@ -305,7 +325,7 @@ impl ActiveFileRecovery {
                 deleted.push((path, "too large"));
                 continue;
             }
-            let raw = match std::fs::read_to_string(p) {
+            let raw = match std::fs::read_to_string(&resolved) {
                 Ok(s) => s,
                 Err(_) => {
                     deleted.push((path, "not utf-8"));
@@ -637,5 +657,51 @@ mod tests {
             ChatMessage::System("sys".into()),
         ];
         assert!(rec.recover(&msgs).is_empty());
+    }
+
+    #[test]
+    fn recover_resolves_workspace_relative_paths_and_blocks_escape() {
+        let ws = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let inside = ws.path().join("src").join("main.rs");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, "fn main() {}\n").unwrap();
+
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, ws.path().join("escape_link.txt")).unwrap();
+
+        let mut msgs = vec![
+            make_assistant_msg("write", serde_json::json!({"path": "src/main.rs"})),
+            make_assistant_msg("write", serde_json::json!({"path": "../secret.txt"})),
+        ];
+        #[cfg(unix)]
+        msgs.push(make_assistant_msg(
+            "write",
+            serde_json::json!({"path": "escape_link.txt"}),
+        ));
+
+        let rec = ActiveFileRecovery::new(Arc::from(ws.path()));
+        let recovered = rec.recover(&msgs);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, "src/main.rs");
+        assert!(recovered[0].1.contains("fn main()"));
+
+        let (rec2, deleted) = rec.recover_with_deleted(&msgs);
+        assert_eq!(rec2.len(), 1);
+        assert_eq!(rec2[0].0, "src/main.rs");
+        assert!(
+            deleted
+                .iter()
+                .any(|(p, r)| p == "../secret.txt" && *r == "outside workspace")
+        );
+        #[cfg(unix)]
+        assert!(
+            deleted
+                .iter()
+                .any(|(p, r)| p == "escape_link.txt" && *r == "outside workspace")
+        );
     }
 }

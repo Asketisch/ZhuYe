@@ -23,7 +23,7 @@ use crate::tool::ToolError;
 
 mod safe_file;
 mod safe_write;
-pub use safe_file::{PinnedFile, open_readonly};
+pub use safe_file::{PinnedFile, open_append, open_readonly};
 pub(crate) use safe_write::PinnedWrite;
 
 /// 将已脱敏的工具文本保存在工作区内，供模型使用 read 工具按需读回。

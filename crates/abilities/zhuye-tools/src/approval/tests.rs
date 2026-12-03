@@ -1798,3 +1798,29 @@ async fn pending_registry_ttl_expiry_resolves_with_expired_outcome() {
     assert_eq!(resolved.request_id, request_id);
     assert_eq!(resolved.outcome, InteractionOutcome::Expired);
 }
+
+#[tokio::test]
+async fn ask_user_unblocks_on_cancel_under_event_backpressure() {
+    let (tx, _rx) = mpsc::channel(1);
+    let filler = Event::new(
+        "pre",
+        EventMsg::TurnAborted(zhuye_protocol::TurnAbortedEvent {
+            turn_id: zhuye_protocol::TurnId::new(),
+            reason: zhuye_protocol::AbortReason::UserInterrupt,
+        }),
+    );
+    tx.try_send(filler).unwrap();
+    let gate = Arc::new(ApprovalGate::new(tx, "sub"));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let err = timeout(
+        Duration::from_millis(80),
+        gate.ask_user("ask_user", "hello?", &cancel, 5),
+    )
+    .await
+    .expect("背压下已取消应及时返回")
+    .unwrap_err();
+    assert!(matches!(err, zhuye_protocol::ToolError::Cancelled));
+    assert!(gate.user_input_waiters().lock().is_empty());
+}

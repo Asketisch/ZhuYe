@@ -21,8 +21,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 use parking_lot::RwLock;
 
@@ -33,6 +35,10 @@ pub type SharedModelRegistry = Arc<ModelRegistry>;
 
 /// 共享的 credential 池,每个 provider 持有一份。
 pub struct ModelRegistry {
+    /// 实例唯一标识:隔离进程内多个独立 registry 的模型清单缓存。
+    instance_id: u64,
+    /// 凭据池代际号:凭据增删/替换时递增,使同实例的旧清单缓存失效。
+    catalog_generation: AtomicU64,
     /// provider 名 → 该 provider 下的 credential 池(顺序固定,不重排)。
     pools: RwLock<HashMap<String, CredentialPool>>,
     /// provider → label → cooldown 状态(双层 map)。
@@ -49,6 +55,8 @@ pub struct ModelRegistry {
 impl Default for ModelRegistry {
     fn default() -> Self {
         Self {
+            instance_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            catalog_generation: AtomicU64::new(0),
             pools: RwLock::new(HashMap::new()),
             cooldowns: RwLock::new(HashMap::new()),
             cursors: RwLock::new(HashMap::new()),
@@ -95,6 +103,19 @@ impl ModelRegistry {
         Self::default()
     }
 
+    /// 返回 `(instance_id, catalog_generation)`,供进程内模型清单缓存区分
+    /// 独立 `ModelRegistry` 实例及凭据池变更代际。
+    pub fn catalog_cache_scope(&self) -> (u64, u64) {
+        (
+            self.instance_id,
+            self.catalog_generation.load(Ordering::Acquire),
+        )
+    }
+
+    fn bump_catalog_generation(&self) {
+        self.catalog_generation.fetch_add(1, Ordering::Release);
+    }
+
     /// 注册完整的 credential pool。`register_pool` 是幂等的:同 provider
     /// 再调一次会整池替换,适用于 `apply_to_registry` 整段重写场景。
     ///
@@ -109,6 +130,7 @@ impl ModelRegistry {
             .entry(name.clone())
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
         self.preferred.write().remove(&name);
+        self.bump_catalog_generation();
     }
 
     /// 钉住 provider 池中的某个 label(`[active].credential`)。label 未
@@ -137,6 +159,7 @@ impl ModelRegistry {
         self.cooldowns.write().remove(name);
         self.cursors.write().remove(name);
         self.preferred.write().remove(name);
+        self.bump_catalog_generation();
     }
 
     /// 在已有 pool 上 upsert 单 credential:`label` 存在则替换,否则追加。
@@ -152,6 +175,8 @@ impl ModelRegistry {
         } else {
             pool.entries.push(entry);
         }
+        drop(pools);
+        self.bump_catalog_generation();
     }
 
     /// 按 label 删除单 credential。pool 变空后**保留**空 pool(让
@@ -169,6 +194,7 @@ impl ModelRegistry {
         if self.preferred.read().get(name).is_some_and(|p| p == label) {
             self.clear_preferred(name);
         }
+        self.bump_catalog_generation();
     }
 
     /// 旧 API:按 provider 名取首个 available client(无 cooldown 时的池首)。

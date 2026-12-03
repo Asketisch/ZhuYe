@@ -34,7 +34,19 @@ pub(super) fn directory_flags() -> rustix::fs::OFlags {
 #[cfg(unix)]
 /// 打开已经通过工作区边界校验的绝对路径，并拒绝沿途符号链接。
 pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
+    open_unix(path, false)
+}
+
+#[cfg(unix)]
+/// 安全打开普通文件供追加；拒绝符号链接和多重硬链接。
+pub fn open_append(path: &Path) -> io::Result<PinnedFile> {
+    open_unix(path, true)
+}
+
+#[cfg(unix)]
+fn open_unix(path: &Path, append: bool) -> io::Result<PinnedFile> {
     use rustix::fs::{self, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
     let mut parts = path.components();
@@ -65,13 +77,19 @@ pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
             "file path has no file",
         ));
     };
+    let access = if append {
+        OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE
+    } else {
+        OFlags::RDONLY
+    };
     let file = File::from(fs::openat(
         &dir,
         *name,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
+        access | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o666),
     )?);
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || (append && metadata.nlink() != 1) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "file is not a regular file",
@@ -86,8 +104,23 @@ pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
 #[cfg(windows)]
 /// 打开已经通过工作区边界校验的绝对路径，并固定目录和拒绝重解析点。
 pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
+    open_windows(path, false)
+}
+
+#[cfg(windows)]
+/// 安全打开普通文件供追加；拒绝沿途重解析点。
+pub fn open_append(path: &Path) -> io::Result<PinnedFile> {
+    open_windows(path, true)
+}
+
+#[cfg(windows)]
+fn open_windows(path: &Path, append: bool) -> io::Result<PinnedFile> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
 
     const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -118,8 +151,13 @@ pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
         }
         dirs.push(dir);
     }
-    let file = OpenOptions::new()
-        .read(true)
+    let mut options = OpenOptions::new();
+    if append {
+        options.append(true).create(true);
+    } else {
+        options.read(true);
+    }
+    let file = options
         .share_mode(SHARE_READ_WRITE)
         .custom_flags(OPEN_REPARSE_POINT)
         .open(path)?;
@@ -130,6 +168,20 @@ pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
             "file is not a regular file",
         ));
     }
+    if append {
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file 是有效句柄，info 指向足够大的输出缓冲区。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 上面的系统调用成功后已完整初始化结构体。
+        if unsafe { info.assume_init() }.nNumberOfLinks != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file has multiple hard links",
+            ));
+        }
+    }
     Ok(PinnedFile {
         file,
         _directories: dirs,
@@ -139,6 +191,15 @@ pub fn open_readonly(path: &Path) -> io::Result<PinnedFile> {
 #[cfg(not(any(unix, windows)))]
 /// 不支持安全文件句柄的平台拒绝访问。
 pub fn open_readonly(_path: &Path) -> io::Result<PinnedFile> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "secure file opening is unavailable",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+/// 不支持安全文件句柄的平台拒绝追加。
+pub fn open_append(_path: &Path) -> io::Result<PinnedFile> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "secure file opening is unavailable",

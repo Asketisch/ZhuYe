@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// 偏好状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -97,6 +98,9 @@ impl Preference {
 #[serde(default)]
 pub struct PreferenceStore {
     prefs: HashMap<String, Preference>,
+    /// 加载时的文件摘要；仅作进程内乐观锁，不写入 JSON。
+    #[serde(skip)]
+    snapshot: parking_lot::Mutex<Option<[u8; 32]>>,
 }
 
 impl PreferenceStore {
@@ -390,17 +394,94 @@ pub fn load_preferences(path: &std::path::Path) -> Result<PreferenceStore, Perso
             });
         }
     };
-    serde_json::from_str(&text).map_err(|error| PersonaFileError::Parse {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })
+    let store: PreferenceStore =
+        serde_json::from_str(&text).map_err(|error| PersonaFileError::Parse {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    *store.snapshot.lock() = Some(Sha256::digest(text.as_bytes()).into());
+    Ok(store)
 }
 
-/// 原子写偏好库(临时文件 + rename,防半行 JSON)。
+/// 原子写偏好库；文件自加载后发生变化时拒绝覆盖旧快照。
 pub fn save_preferences(
     path: &std::path::Path,
     store: &PreferenceStore,
 ) -> Result<(), PersonaFileError> {
+    with_preferences_lock(path, || save_preferences_locked(path, store))
+}
+
+/// 持有跨进程锁完成读取、修改和写入，避免并发观察撤销用户的确认或拒绝。
+pub fn update_preferences<T>(
+    path: &std::path::Path,
+    update: impl FnOnce(&mut PreferenceStore) -> T,
+) -> Result<T, PersonaFileError> {
+    with_preferences_lock(path, || {
+        let mut store = load_preferences(path)?;
+        let previous = store.prefs.clone();
+        let result = update(&mut store);
+        if previous != store.prefs {
+            save_preferences_locked(path, &store)?;
+        }
+        Ok(result)
+    })
+}
+
+fn with_preferences_lock<T>(
+    path: &std::path::Path,
+    action: impl FnOnce() -> Result<T, PersonaFileError>,
+) -> Result<T, PersonaFileError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|error| PersonaFileError::Io {
+            path: path.to_path_buf(),
+            source: error,
+        })?;
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock_path = std::path::PathBuf::from(name);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| PersonaFileError::Io {
+            path: lock_path.clone(),
+            source: error,
+        })?;
+    fs2::FileExt::lock_exclusive(&lock).map_err(|error| PersonaFileError::Io {
+        path: lock_path,
+        source: error,
+    })?;
+    // 锁文件独立于被原子替换的 JSON，句柄在 action 结束后自动释放。
+    let result = action();
+    drop(lock);
+    result
+}
+
+fn save_preferences_locked(
+    path: &std::path::Path,
+    store: &PreferenceStore,
+) -> Result<(), PersonaFileError> {
+    let current = match std::fs::read(path) {
+        Ok(bytes) => Some(Sha256::digest(&bytes).into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(PersonaFileError::Io {
+                path: path.to_path_buf(),
+                source: error,
+            });
+        }
+    };
+    let mut snapshot = store.snapshot.lock();
+    // 修复原因：模型侧旧快照在用户拒绝后写回会复活已拒绝的偏好。
+    if *snapshot != current {
+        return Err(PersonaFileError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("preferences changed since load; reload before saving"),
+        });
+    }
     let text = serde_json::to_string_pretty(store).map_err(|error| PersonaFileError::Parse {
         path: path.to_path_buf(),
         message: error.to_string(),
@@ -414,7 +495,9 @@ pub fn save_preferences(
     zhuye_fs::write_atomic(path, text.as_bytes()).map_err(|error| PersonaFileError::Io {
         path: path.to_path_buf(),
         source: error,
-    })
+    })?;
+    *snapshot = Some(Sha256::digest(text.as_bytes()).into());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -596,6 +679,60 @@ mod tests {
         // 损坏文件报错(降级策略由调用方定:注入侧 warn+空库,CLI 报错)。
         std::fs::write(&path, "{oops").expect("write");
         assert!(load_preferences(&path).is_err(), "坏 JSON 应报错");
+    }
+
+    #[test]
+    fn stale_preference_snapshot_cannot_undo_user_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut initial = PreferenceStore::new();
+        initial.observe(Preference::new("verbosity", "concise"));
+        initial.accept("verbosity");
+        save_preferences(&path, &initial).unwrap();
+
+        let mut stale = load_preferences(&path).unwrap();
+        let mut user = load_preferences(&path).unwrap();
+        user.reject("verbosity");
+        save_preferences(&path, &user).unwrap();
+        stale.observe(Preference::new("theme", "dark"));
+        assert!(save_preferences(&path, &stale).is_err());
+        let actual = load_preferences(&path).unwrap();
+        assert_eq!(
+            actual.get("verbosity").unwrap().status,
+            PreferenceStatus::Rejected
+        );
+        assert!(actual.get("theme").is_none());
+    }
+
+    #[test]
+    fn concurrent_preference_updates_preserve_all_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::sync::Arc::new(dir.path().join("preferences.json"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let threads: Vec<_> = (0..12)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    update_preferences(&path, |store| {
+                        store.observe(Preference::new("theme", "dark"))
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            load_preferences(&path)
+                .unwrap()
+                .get("theme")
+                .unwrap()
+                .observations,
+            12
+        );
     }
 
     #[test]

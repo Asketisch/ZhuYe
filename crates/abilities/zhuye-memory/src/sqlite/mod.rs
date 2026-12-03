@@ -19,7 +19,7 @@ mod retrieve;
 mod schema;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -40,6 +40,23 @@ use crate::store::{FileMemoryStore, MemoryStore};
 /// namespace 连接表:(scope, agent) → 已初始化(含首次导入对账)
 /// 的库连接。
 type NamespaceMap = HashMap<(MemoryScope, String), Arc<Mutex<Connection>>>;
+
+fn lock_and_reconcile(
+    conn: &mut Connection,
+    memory_md: &Path,
+    scope: MemoryScope,
+    agent: &str,
+) -> Result<std::fs::File, MemoryError> {
+    let lock = project::lock_projection(memory_md)?;
+    if let Some(stats) = reconcile_on_open(conn, memory_md, scope)? {
+        tracing::info!(
+            scope = %scope, agent = %agent, added = stats.added, updated = stats.updated,
+            unchanged = stats.unchanged, skipped_tombstoned = stats.skipped_tombstoned,
+            kept_missing = stats.kept_missing, "memory SQLite 库完成投影对账导入"
+        );
+    }
+    Ok(lock)
+}
 
 /// SQLite 后端条目库。构造零 IO(namespace 懒打开),错误在具体
 /// 操作上报告 —— 与旧 store「打开不失败」的装配体验一致。
@@ -87,12 +104,28 @@ impl SqliteMemoryStore {
         if matches!(scope, MemoryScope::Session) {
             return Err(MemoryError::SessionNotPersisted);
         }
-        if let Some(ns) = self.namespaces.read().get(&(scope, agent.to_string())) {
-            return Ok(ns.clone());
+        let existing = self
+            .namespaces
+            .read()
+            .get(&(scope, agent.to_string()))
+            .cloned();
+        if let Some(ns) = existing {
+            let memory_md = self.memory_md_path(scope, agent)?;
+            {
+                let mut conn = ns.lock();
+                let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
+            }
+            return Ok(ns);
         }
         let mut guard = self.namespaces.write();
-        if let Some(ns) = guard.get(&(scope, agent.to_string())) {
-            return Ok(ns.clone());
+        if let Some(ns) = guard.get(&(scope, agent.to_string())).cloned() {
+            drop(guard);
+            let memory_md = self.memory_md_path(scope, agent)?;
+            {
+                let mut conn = ns.lock();
+                let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
+            }
+            return Ok(ns);
         }
         let memory_md = self.memory_md_path(scope, agent)?;
         let db_path = memory_md
@@ -105,19 +138,8 @@ impl SqliteMemoryStore {
         let mut conn = Connection::open(&db_path).map_err(schema::sql_err)?;
         schema::apply_pragmas(&conn)?;
         init(&conn)?;
-        // 首次导入 / 外部编辑对账(幂等;投影 hash 一致时零动作)。
-        if let Some(stats) = reconcile_on_open(&mut conn, &memory_md, scope)? {
-            tracing::info!(
-                scope = %scope,
-                agent = %agent,
-                added = stats.added,
-                updated = stats.updated,
-                unchanged = stats.unchanged,
-                skipped_tombstoned = stats.skipped_tombstoned,
-                kept_missing = stats.kept_missing,
-                "memory SQLite 库完成投影对账导入"
-            );
-        }
+        // 首次导入与跨进程写入共用同一把投影锁。
+        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
         let ns = Arc::new(Mutex::new(conn));
         guard.insert((scope, agent.to_string()), ns.clone());
         Ok(ns)
@@ -135,9 +157,11 @@ impl SqliteMemoryStore {
     ) -> Result<ChangeReport, MemoryError> {
         let ns = self.namespace(scope, agent)?;
         let mut conn = ns.lock();
+        let memory_md = self.memory_md_path(scope, agent)?;
+        // 前次打开后可能有人编辑了投影，修改 DB 前必须重新对账。
+        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
         let report = tx_apply_changes(&mut conn, changes, expected_revision)?;
         if report.revision_after > report.revision_before {
-            let memory_md = self.memory_md_path(scope, agent)?;
             if let Err(e) = project::export_projection(&mut conn, &memory_md) {
                 project::mark_projection_dirty(&conn);
                 tracing::warn!(error = %e, "记忆投影导出失败;DB 为准,投影待补偿导出");
@@ -357,6 +381,8 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
         }
         let ns = self.namespace(scope, agent_type)?;
         let mut conn = ns.lock();
+        let memory_md = self.memory_md_path(scope, agent_type)?;
+        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent_type)?;
         let current = change::active_by_title(&conn, key)?;
         // 先按旧路径同款语义构造变更(乐观锁 / create_only 校验都在
         // 提交前完成),再一次提交 + 导出投影。
@@ -408,7 +434,6 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
         };
         tx_apply_changes(&mut conn, std::slice::from_ref(&ch), None)
             .map_err(map_unique_violation)?;
-        let memory_md = self.memory_md_path(scope, agent_type)?;
         if let Err(e) = project::export_projection(&mut conn, &memory_md) {
             project::mark_projection_dirty(&conn);
             tracing::warn!(error = %e, "记忆投影导出失败(写入后)");
@@ -433,6 +458,8 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
         }
         let ns = self.namespace(scope, agent_type)?;
         let mut conn = ns.lock();
+        let memory_md = self.memory_md_path(scope, agent_type)?;
+        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent_type)?;
         let current = change::active_by_title(&conn, key)?;
         match current {
             Some(cur) => {
@@ -441,7 +468,6 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
                 ch.action = ChangeAction::Delete;
                 let report = tx_apply_changes(&mut conn, std::slice::from_ref(&ch), None)?;
                 let _ = report;
-                let memory_md = self.memory_md_path(scope, agent_type)?;
                 if let Err(e) = project::export_projection(&mut conn, &memory_md) {
                     project::mark_projection_dirty(&conn);
                     tracing::warn!(error = %e, "记忆投影导出失败(删除后)");
@@ -555,6 +581,99 @@ mod tests {
         assert!(std::fs::read_to_string(&md).unwrap().contains("签名"));
         // revision 随提交推进(缓存键可用)。
         assert!(s.current_revision(MemoryScope::Project, "agent").unwrap() >= 2);
+    }
+
+    #[test]
+    fn live_external_edit_is_reconciled_before_subsequent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .write_entry(
+                MemoryScope::Project,
+                "agent",
+                "A",
+                "original",
+                &EntryWriteOptions::default(),
+            )
+            .unwrap();
+        let md = dir.path().join(".zhuye/agent-memory/agent/MEMORY.md");
+        std::fs::write(&md, "## A\nmanual edit\n\n## C\nmanual addition\n").unwrap();
+        store
+            .write_entry(
+                MemoryScope::Project,
+                "agent",
+                "B",
+                "new entry",
+                &EntryWriteOptions::default(),
+            )
+            .unwrap();
+        let body = std::fs::read_to_string(&md).unwrap();
+        assert!(body.contains("manual edit"), "{body}");
+        assert!(body.contains("manual addition"), "{body}");
+        assert!(body.contains("new entry"), "{body}");
+        let entries = store.list_entries(MemoryScope::Project, "agent").unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.key == "A" && entry.value == "manual edit")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.key == "C" && entry.value == "manual addition")
+        );
+    }
+
+    #[test]
+    fn separate_stores_preserve_external_edit_and_concurrent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Arc::new(store(dir.path()));
+        first
+            .write_entry(
+                MemoryScope::Project,
+                "agent",
+                "A",
+                "original",
+                &EntryWriteOptions::default(),
+            )
+            .unwrap();
+        let md = dir.path().join(".zhuye/agent-memory/agent/MEMORY.md");
+        std::fs::write(&md, "## A\nmanual edit\n").unwrap();
+        let second = Arc::new(store(dir.path()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = [(first.clone(), "B"), (second, "C")]
+            .into_iter()
+            .map(|(store, key)| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store
+                        .write_entry(
+                            MemoryScope::Project,
+                            "agent",
+                            key,
+                            key,
+                            &EntryWriteOptions::default(),
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let body = std::fs::read_to_string(md).unwrap();
+        assert!(
+            body.contains("manual edit") && body.contains("## B") && body.contains("## C"),
+            "{body}"
+        );
+        assert_eq!(
+            first
+                .list_entries(MemoryScope::Project, "agent")
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]

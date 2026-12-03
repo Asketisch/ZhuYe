@@ -31,6 +31,10 @@ user scope,session 仅内存;检索走分节 BM25 与混合召回,写侧有确�
 
 ## 本地契约与同步点
 
+- 偏好更新以独立锁文件保护跨进程读改写；旧快照写入必须报冲突，不能撤销用户拒绝。
+- 文件记忆后端通过 trait 检索时也包含主题；无法作为合法主题名读取的文件跳过并记录告警。
+- SQLite 投影读取和写入前协调外部编辑；跨进程写入共享锁，导出前校验文件基线，冲突时保留外部文件并标记 dirty。
+
 - **外部全走根级扁平 re-export**:公开类型与方法全部 `pub use` 在 `src/lib.rs`
   根(`SqliteMemoryStore` / `HybridRetriever` / `MemoryEditor` / `Persona` 等),
   调用方不得深入 `sqlite::` / `insight::` 子模块路径 —— 子目录属内部布局,

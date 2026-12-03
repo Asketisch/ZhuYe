@@ -131,9 +131,12 @@ pub fn retrieve_relevant<T: MemoryStore + ?Sized>(
     }
     // 单 scope 无标题的场景:整文件注入,等价历史行为。
     // (topic 存在时不走该捷径 —— topic 条目需要参与相关度装箱。)
-    let total_chars: usize = non_empty.iter().map(|(_, b)| b.len()).sum();
-    if !has_topics && (query.trim().is_empty() || total_chars <= budget) {
-        return crate::store::full_combined(non_empty);
+    if !has_topics {
+        let full = crate::store::full_combined(non_empty.clone())?;
+        // scope 标题和分隔符也占预算，空查询同样不能绕过预算。
+        if full.chars().count() <= budget {
+            return Ok(full);
+        }
     }
 
     // 拆条目 + BM25 打分(标题并入文档,让标题命中权重自然提升)。
@@ -178,35 +181,50 @@ pub fn retrieve_relevant<T: MemoryStore + ?Sized>(
     });
 
     // 装填(预算内尽量多;至少装一条,单条超预算时截断)。
-    let mut picked: Vec<usize> = Vec::new();
+    let multi_scope = sections
+        .first()
+        .is_some_and(|first| sections.iter().any(|s| s.scope != first.scope));
+    let mut picked: Vec<(usize, String)> = Vec::new();
     let mut used = 0usize;
     for &idx in &order {
-        let len = sections[idx].body.len() + sections[idx].title.len() + 8;
-        if used + len > budget && !picked.is_empty() {
-            break;
-        }
-        picked.push(idx);
-        used += len;
-    }
-    // 还原文件顺序输出(注入稳定性:同集合同顺序,便于 prompt cache)。
-    picked.sort_unstable();
-
-    // 多 scope 时加 scope 分节头(与 load_combined 形态一致)。
-    let multi_scope = non_empty.len() > 1;
-    let mut parts: Vec<String> = Vec::new();
-    for &idx in &picked {
         let sec = &sections[idx];
         let rendered = if sec.title.is_empty() {
             sec.body.clone()
         } else {
             format!("## {}\n{}", sec.title, sec.body)
         };
-        if multi_scope {
-            parts.push(format!("### {} memory\n\n{}", sec.scope, rendered));
+        let rendered = if multi_scope {
+            format!("### {} memory\n\n{}", sec.scope, rendered)
         } else {
-            parts.push(rendered);
+            rendered
+        };
+        let separator = if picked.is_empty() { 0 } else { 2 };
+        let remaining = budget.saturating_sub(used + separator);
+        if remaining == 0 {
+            continue;
+        }
+        let chars = rendered.chars().count();
+        if chars <= remaining {
+            used += separator + chars;
+            picked.push((idx, rendered));
+        } else if picked.is_empty() {
+            // 最高相关的单条超过预算时按字符截断，标记本身也计入预算。
+            let marker = "\n…";
+            let marker_chars = marker.chars().count();
+            let body_chars = remaining.saturating_sub(marker_chars);
+            let mut body: String = rendered.chars().take(body_chars).collect();
+            if remaining >= marker_chars {
+                body.push_str(marker);
+            } else {
+                body = rendered.chars().take(remaining).collect();
+            }
+            picked.push((idx, body));
+            break;
         }
     }
+    // 还原文件顺序输出(注入稳定性:同集合同顺序,便于 prompt cache)。
+    picked.sort_by_key(|(idx, _)| *idx);
+    let parts: Vec<String> = picked.into_iter().map(|(_, text)| text).collect();
     Ok(parts.join("\n\n"))
 }
 
@@ -307,6 +325,22 @@ mod tests {
         let (_d, store) = store_with(body);
         let out = retrieve_relevant(&store, &[MemoryScope::Project], "agent", "", 8000).unwrap();
         assert!(out.contains("alpha") && out.contains("beta"));
+    }
+
+    #[test]
+    fn retrieval_always_obeys_character_budget_including_headings() {
+        let (_dir, store) = store_with("## 中文标题\n数据库连接池的详细内容\n\n## 其他\n额外内容");
+        for budget in 0..60 {
+            for query in ["", "数据库"] {
+                let result =
+                    retrieve_relevant(&store, &[MemoryScope::Project], "agent", query, budget)
+                        .unwrap();
+                assert!(
+                    result.chars().count() <= budget,
+                    "budget={budget} query={query:?} result={result:?}"
+                );
+            }
+        }
     }
 
     /// review 回归:多 scope 下候选 key 不得用按文件重排的 `sec.index`

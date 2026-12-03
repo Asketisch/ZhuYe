@@ -4,18 +4,21 @@
 //! 参见 `docs/tools-and-hooks.md §5.1`。
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
+use zhuye_protocol::TurnId;
 
 use crate::decision::HookDecision;
 use crate::event::{HookEvent, HookEventKind};
 use crate::hook::Hook;
 
 /// PreToolUse 钩子,在 `search_tools` 中的任一工具累计调用达 `max_calls` 次后拒绝执行。
+///
+/// 按 `ctx.turn_id` 计费:进入新 turn 时自动清零计数器。
 pub struct SearchBudgetHook {
     max_calls: u32,
-    counter: AtomicU32,
+    state: Mutex<(Option<TurnId>, u32)>,
     search_tools: HashSet<String>,
 }
 
@@ -35,19 +38,19 @@ impl SearchBudgetHook {
     pub fn new(max_calls: u32, search_tools: HashSet<String>) -> Self {
         Self {
             max_calls,
-            counter: AtomicU32::new(0),
+            state: Mutex::new((None, 0)),
             search_tools,
         }
     }
 
     /// 重置计数器(测试辅助 / turn 结束钩子用)。
     pub fn reset(&self) {
-        self.counter.store(0, Ordering::SeqCst);
+        *self.state.lock().unwrap() = (None, 0);
     }
 
     /// Current count (test helper).
     pub fn count(&self) -> u32 {
-        self.counter.load(Ordering::SeqCst)
+        self.state.lock().unwrap().1
     }
 }
 
@@ -62,18 +65,29 @@ impl Hook for SearchBudgetHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, crate::hook::HookError> {
-        if let HookEvent::PreToolUse { tool, .. } = event {
-            if self.search_tools.contains(tool) {
-                let n = self.counter.fetch_add(1, Ordering::SeqCst);
-                if n >= self.max_calls {
-                    return Ok(HookDecision::Deny {
-                        reason: format!(
-                            "Search budget exceeded ({}/{}). Stop searching and use existing information.",
-                            n + 1,
-                            self.max_calls
-                        ),
-                    });
+        if let HookEvent::PreToolUse { tool, ctx, .. } = event
+            && self.search_tools.contains(tool)
+        {
+            // 修复原因/依据:搜索预算是每 turn 上限,但此前单个原子计数器跨 turn
+            // 累计且从未按 turn_id 重置,导致第 1 个 turn 耗尽额度后第 2 个 turn 被误拒。
+            let n = {
+                let mut g = self.state.lock().unwrap();
+                if g.0 != Some(ctx.turn_id) {
+                    g.0 = Some(ctx.turn_id);
+                    g.1 = 0;
                 }
+                let prev = g.1;
+                g.1 = g.1.saturating_add(1);
+                prev
+            };
+            if n >= self.max_calls {
+                return Ok(HookDecision::Deny {
+                    reason: format!(
+                        "Search budget exceeded ({}/{}). Stop searching and use existing information.",
+                        n + 1,
+                        self.max_calls
+                    ),
+                });
             }
         }
         Ok(HookDecision::Allow)
@@ -87,18 +101,42 @@ mod tests {
     use std::path::PathBuf;
     use zhuye_protocol::{PermissionMode, ThreadId, TurnId};
 
-    fn pre_event(tool: &str) -> HookEvent {
+    fn pre_event_for(tool: &str, turn_id: TurnId) -> HookEvent {
         HookEvent::PreToolUse {
             tool: tool.into(),
             args: serde_json::json!({}),
             ctx: HookContext {
                 session_id: ThreadId::new(),
-                turn_id: TurnId::new(),
+                turn_id,
                 workspace: PathBuf::from("/"),
                 permission_mode: PermissionMode::Auto,
                 approval_policy: None,
             },
         }
+    }
+
+    fn pre_event(tool: &str) -> HookEvent {
+        static TURN: std::sync::OnceLock<TurnId> = std::sync::OnceLock::new();
+        pre_event_for(tool, *TURN.get_or_init(TurnId::new))
+    }
+
+    #[tokio::test]
+    async fn resets_budget_on_new_turn() {
+        let h = SearchBudgetHook::new(1, ["grep".into()].into_iter().collect());
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        assert_eq!(
+            h.handle(&pre_event_for("grep", t1)).await.unwrap(),
+            HookDecision::Allow
+        );
+        assert!(matches!(
+            h.handle(&pre_event_for("grep", t1)).await.unwrap(),
+            HookDecision::Deny { .. }
+        ));
+        assert_eq!(
+            h.handle(&pre_event_for("grep", t2)).await.unwrap(),
+            HookDecision::Allow
+        );
     }
 
     #[tokio::test]

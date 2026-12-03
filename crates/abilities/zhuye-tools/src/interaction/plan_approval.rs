@@ -138,6 +138,17 @@ impl PlanApprovalGate {
         complete_plan_approval(&self.waiters, &plan_id, choice)
     }
 
+    /// 取消单个已结束/超时的 plan approval waiter,释放其等待槽与 pending 注册条目。
+    ///
+    /// 修复原因/依据(L85):此前 dispatch_plan_* 在发送事件失败或被回合取消时直接返回 None,
+    /// 不清理当前 plan_id 的 waiter 与 pending 注册,会残留在 pending_interactions() 列表中。
+    pub fn cancel(&self, plan_id: PlanId) -> bool {
+        if let Some(reg) = &self.pending {
+            crate::approval::pending_resolve(reg, &plan_id.to_string());
+        }
+        self.waiters.lock().remove(&plan_id).is_some()
+    }
+
     /// 取消所有 pending plan approval(用于 session 关闭 / cancel token 触发)。
     pub fn cancel_all(&self) {
         if let Some(reg) = &self.pending {

@@ -114,23 +114,21 @@ impl FileReadStateTracker {
     /// - workspace 必须存在(否则返回 `io::Error`);
     /// - 已存在的路径段 `canonicalize`;
     /// - 不存在的 leaf 保留原样(`write` 会创建它);
-    /// - 跳过 `CurDir`(`.`)、`ParentDir`(`..`)、`Prefix`、`RootDir`
-    ///   —— 避免 `./foo` 与 `foo` 产生不同键,也拒绝上层逃逸
-    ///   (实际 sandbox 由工具层 `PathEscape` 拦截)。
+    /// - 绝对路径重置基准，`ParentDir` 返回上一级，与工具路径解析一致；
+    ///   访问边界仍由工具层审批与沙箱决定。
     pub fn canonicalize(workspace: &Path, path: &Path) -> std::io::Result<PathBuf> {
         use std::path::Component;
         let canonical_workspace = workspace.canonicalize()?;
         let mut final_path = canonical_workspace;
         for component in path.components() {
             match component {
-                Component::CurDir
-                | Component::ParentDir
-                | Component::Prefix(_)
-                | Component::RootDir => {
-                    continue;
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    final_path.pop();
                 }
-                Component::Normal(c) => {
-                    final_path.push(c);
+                other => {
+                    // 原实现丢弃绝对路径根，导致检查与实际写入不同文件。
+                    final_path.push(other);
                     if final_path.exists() {
                         if let Ok(c) = final_path.canonicalize() {
                             final_path = c;
@@ -197,8 +195,10 @@ impl FileReadStateTracker {
             // Tombstone:read 时文件不存在。
             None => {
                 if path.exists() {
-                    // 文件后来出现(可能是其他工具创建),first-write 合法。
-                    Ok(())
+                    // 读取时不存在但后来出现，不能把别人的新文件当作已读。
+                    Err(DenyReason::NeverRead {
+                        path: path.to_path_buf(),
+                    })
                 } else {
                     // 文件仍然不存在 —— agent 幻觉路径,拒绝。
                     Err(DenyReason::ReadWhileMissing {
@@ -378,15 +378,18 @@ mod tests {
         }
     }
 
-    /// 5b. Tombstone + 文件后来出现 → Ok(合法首次写入)。
+    /// 5b. Tombstone + 文件后来出现 → 必须先读取新文件。
     #[test]
-    fn tombstone_allows_when_file_appears() {
+    fn tombstone_rejects_when_file_appears() {
         let ws = tmp_workspace();
         let tracker = FileReadStateTracker::new();
         let canonical = ws.join("ghost.txt");
         tracker.mark_read(canonical.clone(), SystemTime::now(), None);
         std::fs::write(&canonical, "hi").unwrap();
-        assert!(tracker.check_write_safe(&canonical, 500).is_ok());
+        assert!(matches!(
+            tracker.check_write_safe(&canonical, 500),
+            Err(DenyReason::NeverRead { .. })
+        ));
     }
 
     /// 6. `clear` 清空 map。
@@ -611,5 +614,21 @@ mod tests {
         // 多级 missing leaf 同样保留
         let p2 = FileReadStateTracker::canonicalize(&ws, Path::new("a/b/c/new.txt")).unwrap();
         assert_eq!(p2, ws_canonical.join("a/b/c/new.txt"));
+    }
+
+    #[test]
+    fn canonicalize_absolute_and_parent_paths_match_tool_resolution() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(ws.join("nested")).unwrap();
+        std::fs::write(ws.join("file.txt"), "content").unwrap();
+        let expected = ws.join("file.txt").canonicalize().unwrap();
+        assert_eq!(
+            FileReadStateTracker::canonicalize(&ws, &ws.join("file.txt")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            FileReadStateTracker::canonicalize(&ws, Path::new("nested/../file.txt")).unwrap(),
+            expected
+        );
     }
 }

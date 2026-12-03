@@ -150,7 +150,7 @@ impl Tool for ReadTool {
             }
             f.seek(SeekFrom::Start(start))?;
             let mut bytes = Vec::new();
-            f.take(page_size).read_to_end(&mut bytes)?;
+            (&mut *f).take(page_size).read_to_end(&mut bytes)?;
             let valid = match std::str::from_utf8(&bytes) {
                 Ok(_) => bytes.len(),
                 Err(e) if e.error_len().is_none() => e.valid_up_to(),
@@ -168,13 +168,20 @@ impl Tool for ReadTool {
             let text =
                 std::str::from_utf8(&bytes[..valid]).map_err(|e| ToolError::Io(e.to_string()))?;
             let next = start.saturating_add(valid as u64).min(total);
+            // 字节分页也必须传递读时 mtime，供后续写入检测外部修改。
+            let mtime_ms = f
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
             return Ok(ToolOutput {
                 content: vec![zhuye_protocol::ContentBlock::text(format!(
                     "{text}\n[字节分页: next_byte_offset={next}, total_bytes={total}, has_more={}]",
                     next < total
                 ))],
                 is_error: false,
-                metadata: serde_json::json!({"path": abs.to_string_lossy(), "byte_offset": start, "next_byte_offset": next, "total_bytes": total, "has_more": next < total}),
+                metadata: serde_json::json!({"path": abs.to_string_lossy(), "mtime_ms": mtime_ms, "byte_offset": start, "next_byte_offset": next, "total_bytes": total, "has_more": next < total}),
                 elapsed_ms: 0,
             });
         }
@@ -294,6 +301,7 @@ mod tests {
         let out = ReadTool.execute(make_ctx(ws.path()), serde_json::json!({"path":"large.txt", "byte_offset":MAX_READ_BYTES + 1, "byte_limit":4})).await.unwrap();
         assert!(!out.is_error);
         assert_eq!(out.metadata["next_byte_offset"], MAX_READ_BYTES + 4);
+        assert!(out.metadata["mtime_ms"].as_u64().is_some());
         assert_eq!(out.metadata["has_more"], false);
         assert!(
             matches!(&out.content[0], zhuye_protocol::ContentBlock::Text { text } if text.starts_with("尾\n"))

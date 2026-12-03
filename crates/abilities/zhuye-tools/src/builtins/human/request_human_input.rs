@@ -99,15 +99,19 @@ impl Tool for RequestHumanInputTool {
                 message: "request_human_input: 'prompt' must not be empty or whitespace".into(),
             });
         }
-        // context_id 可选,缺省 "default";提供时必须是 string。
+        // context_id 可选:未提供时每次生成独立 UUID,避免并发无参请求覆盖同一文件并串用应答。
         let context_id = match obj.get("context_id") {
-            None => "default".to_string(),
-            Some(v) => v
-                .as_str()
-                .ok_or_else(|| ToolError::InvalidArgs {
+            None => format!("req-{}", uuid::Uuid::new_v4()),
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| ToolError::InvalidArgs {
                     message: "request_human_input: 'context_id' must be a string".into(),
-                })?
-                .to_string(),
+                })?;
+                if s.trim().is_empty() {
+                    format!("req-{}", uuid::Uuid::new_v4())
+                } else {
+                    s.to_string()
+                }
+            }
         };
         span.record("context_id", context_id.as_str());
         span.record("prompt_len", prompt.chars().count());
@@ -325,6 +329,56 @@ mod e2e_tests {
         };
         assert_eq!(text, "go ahead");
         assert!(store.list_pending().is_empty(), "完成后挂起文件清除");
+    }
+
+    #[tokio::test]
+    async fn omitted_context_id_uses_distinct_pending_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(HumanInputStore::new(dir.path()));
+        let (tx, _rx) = tokio::sync::mpsc::channel::<zhuye_protocol::Event>(8);
+        let gate = Arc::new(ApprovalGate::new(tx, "t3"));
+
+        let mut c1 = ToolContext::for_workspace(".");
+        c1.approval = Some(gate.clone());
+        c1.human_input = Some(store.clone());
+        c1.cancel = CancellationToken::new();
+
+        let mut c2 = ToolContext::for_workspace(".");
+        c2.approval = Some(gate);
+        c2.human_input = Some(store.clone());
+        c2.cancel = CancellationToken::new();
+
+        let cancel1 = c1.cancel.clone();
+        let cancel2 = c2.cancel.clone();
+
+        let t1 = tokio::spawn(async move {
+            RequestHumanInputTool
+                .execute(c1, serde_json::json!({"prompt": "first prompt"}))
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            RequestHumanInputTool
+                .execute(c2, serde_json::json!({"prompt": "second prompt"}))
+                .await
+        });
+
+        for _ in 0..40 {
+            if store.list_pending().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let pending = store.list_pending();
+        assert_eq!(
+            pending.len(),
+            2,
+            "两次缺省 context_id 不得互相覆盖:{pending:?}"
+        );
+
+        cancel1.cancel();
+        cancel2.cancel();
+        let _ = t1.await;
+        let _ = t2.await;
     }
 
     use tokio::time::timeout;

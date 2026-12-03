@@ -81,6 +81,11 @@ pub trait ModelClient: Send + Sync {
         while let Some(item) = stream.next().await {
             match item? {
                 ChatEvent::ContentDelta(d) => out.text.push_str(&d),
+                // 修复原因/依据:非流式 provider 或转发适配层通过整段 `AgentMessage`
+                // 交付文本,且流中途 `ChatEvent::Error` 按契约必须转为 `Err` 中止;
+                // 原先 `_ => {}` 静默丢弃两类事件,导致消息丢失和错误返回空成功。
+                ChatEvent::AgentMessage { text } => out.text.push_str(&text),
+                ChatEvent::Error(e) => return Err(e),
                 ChatEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -119,5 +124,60 @@ pub trait ModelClient: Send + Sync {
         _cancel: CancellationToken,
     ) -> Result<Option<Vec<ModelInfo>>, LlmError> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    struct StubStreamClient(Mutex<Vec<Result<ChatEvent, LlmError>>>);
+
+    #[async_trait]
+    impl ModelClient for StubStreamClient {
+        fn name(&self) -> &str {
+            "stub"
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            let events = std::mem::take(&mut *self.0.lock().unwrap());
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_collects_agent_message_and_fails_on_stream_error() {
+        let ok_client = StubStreamClient(Mutex::new(vec![
+            Ok(ChatEvent::AgentMessage {
+                text: "完整响应".into(),
+            }),
+            Ok(ChatEvent::MessageStop),
+        ]));
+        let out = ok_client
+            .complete(ChatRequest::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "完整响应");
+
+        let err_client = StubStreamClient(Mutex::new(vec![
+            Ok(ChatEvent::ContentDelta("partial".into())),
+            Ok(ChatEvent::Error(LlmError::Provider {
+                status: 200,
+                message: "boom".into(),
+            })),
+        ]));
+        let err = err_client
+            .complete(ChatRequest::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
     }
 }
