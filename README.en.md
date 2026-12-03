@@ -8,9 +8,9 @@
   <a href="README.md">中文</a> · <b>English</b>
 </p>
 
-ZhuYe is an **AI agent runtime framework** written in **Rust**. Embed it into your own product, and agents run natively inside your app — reading code, editing files, calling tools, orchestrating models, and spawning sub-agents.
+ZhuYe is an **AI agent runtime framework** written in **Rust**. Embed it into your own product, and agents run natively inside your app — reading code, editing files, calling tools, orchestrating models, and collaborating on complex tasks.
 
-It is not a ready-made terminal coding assistant — there are plenty of off-the-shelf tools for that. ZhuYe is the chassis for building agents: a finished product is the house, and ZhuYe is the framework underneath.
+It is not a ready-made terminal coding assistant — a finished product is the house, and ZhuYe is the framework chassis for building it.
 
 ## Core Capabilities
 
@@ -25,13 +25,20 @@ It is not a ready-made terminal coding assistant — there are plenty of off-the
 | **Three-Layer Safety Gates** | Permission approvals + hooks (15 event types, 9 decision kinds) + OS-level sandboxing (macOS Seatbelt / Linux Landlock), paired with prompt-injection guards, output sanitization, and audit logs | [Tools & Hooks](docs/tools-and-hooks.en.md) · [Sanitization](docs/sanitize.en.md) |
 | **Session Resume & Stable Protocol** | Full JSONL session logs with resume/fork by ID, latest session, or ordinal; frozen Protocol v0 evolves additively so SDKs handle new events gracefully | [CLI Reference](docs/cli.en.md) · [Protocol Spec](sdks/PROTOCOL.md) |
 
+## Family Projects
+
+| Project | Description | Repository |
+|---|---|---|
+| ZhuYe-CLI | A ZhuYe harness that runs inside the terminal | https://github.com/Asketisch/ZhuYe-CLI |
+| ZhuYe-Desktop | A cross-platform desktop ZhuYe harness | https://github.com/Asketisch/ZhuYe-Desktop |
+
 ## Quick Start & Three Usage Modes
 
 > Requirements: Building from source requires **Rust 1.89+** (edition 2024). If you only need the Python or TypeScript SDK, install the package directly (pre-built binaries are bundled).
 
 ### 1. One-Minute Offline Run
 
-Build the CLI and run one turn using the built-in offline `mock` model (no network, no API key required):
+Build the CLI and run one turn using the built-in offline `mock` model (no network, no quota consumed):
 
 ```bash
 cargo build -p zhuye-cli
@@ -106,7 +113,7 @@ See [docs/sdk.en.md](docs/sdk.en.md) for complete SDK integration details.
 |---|---|---|---|
 | `./tests/run_all.sh functional` | Functional coverage & Python/TS SDK bindings | No (`mock` model, zero cost) | Mandatory CI functional gate |
 | `tests/live/run.sh` | Protocol shape, event order, usage, and tool-call pairing on real streams | Yes (requires key & quota) | Skips without `ZHUYE_LIVE=1`; see [Live Tests README](tests/live/README.md) |
-| `tests/eval/run_quality.sh` | Paired baseline vs. candidate quality, latency, and cost on fixed tasks | Yes (requires key & quota) | Writes `target/eval-quality/report.json` & `gate.json` (defaults to `observe` mode) |
+| `tests/eval/run_quality.sh` | Paired quality and cost evaluation of baseline vs. candidate binaries on a fixed task set | Yes (requires key & quota) | Writes `target/eval-quality/report.json` & `gate.json` (defaults to `observe`, which only records and never fails) |
 
 **Run live-model protocol checks:**
 
@@ -145,7 +152,7 @@ bash tests/eval/run_quality.sh
 | Architecture | [docs/architecture.en.md](docs/architecture.en.md) | 6-layer workspace, protocol contracts, and state graph |
 | Security | [docs/sanitize.en.md](docs/sanitize.en.md) | Secret redaction rules for tool outputs |
 | Security | [SECURITY.en.md](SECURITY.en.md) | Security policy and vulnerability reporting |
-| Development | [docs/development.en.md](docs/development.en.md) | Development, testing, and release workflow |
+| Development | [docs/development.en.md](docs/development.en.md) | Development and release workflow |
 | Development | [docs/eval-baseline.md](docs/eval-baseline.md) | Real-task evaluation baseline and comparison (Chinese) |
 
 ## License
