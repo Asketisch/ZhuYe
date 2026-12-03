@@ -421,8 +421,8 @@ impl AstTool {
             .grid
             .parse(lang, &source)
             .map_err(ast_error_to_tool_error)?;
-        let (new_source, unified_diff) =
-            edit::apply_replace(&source, &tree, &target_kind, replacement)
+        let (new_source, unified_diff, replacements) =
+            edit::apply_replace_counted(&source, &tree, &target_kind, replacement)
                 .map_err(ast_error_to_tool_error)?;
 
         // diff 为空(没有命中 target_kind)时跳过写盘,但返回 is_error: false
@@ -446,10 +446,6 @@ impl AstTool {
 
         fs::write(&abs, &new_source)
             .map_err(|e| ToolError::Io(format!("write {path_str}: {e}")))?;
-        // 统计实际替换次数(从 diff 行数估算;不严格,够 LLM 看就行)。
-        let replacements = unified_diff.matches("+fn").count()
-            + unified_diff.matches("+struct").count()
-            + unified_diff.matches("+impl").count();
         Ok(ToolOutput {
             content: vec![ContentBlock::Diff {
                 unified_diff: unified_diff.clone(),

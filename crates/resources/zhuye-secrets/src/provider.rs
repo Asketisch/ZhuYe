@@ -140,6 +140,15 @@ pub struct CommandProvider {
     set_args: Vec<String>,
     /// `delete` 的 argv 模板(`{key}`)。
     delete_args: Vec<String>,
+    preset: CommandPreset,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandPreset {
+    Custom,
+    Macos,
+    SecretService,
+    VaultCli,
 }
 
 impl CommandProvider {
@@ -154,12 +163,13 @@ impl CommandProvider {
             get_args,
             set_args,
             delete_args,
+            preset: CommandPreset::Custom,
         }
     }
 
     /// macOS `security` 钥匙串预设(通用密码项,service = "zhuye")。
     pub fn macos_keychain() -> CommandProvider {
-        CommandProvider::new(
+        let mut provider = CommandProvider::new(
             "security",
             vec![
                 "find-generic-password".into(),
@@ -186,12 +196,14 @@ impl CommandProvider {
                 "-a".into(),
                 "{key}".into(),
             ],
-        )
+        );
+        provider.preset = CommandPreset::Macos;
+        provider
     }
 
     /// 1Password CLI 预设(`op`),vault 名 `zhuye`。
     pub fn onepassword() -> CommandProvider {
-        CommandProvider::new(
+        let mut provider = CommandProvider::new(
             "op",
             vec!["read".into(), "op://zhuye/{key}/password".into()],
             vec![
@@ -203,16 +215,17 @@ impl CommandProvider {
                 "{key}".into(),
                 "--category".into(),
                 "password".into(),
-                "--tags".into(),
-                "zhuye".into(),
+                "-".into(),
             ],
             vec!["item".into(), "delete".into(), "{key}".into()],
-        )
+        );
+        provider.preset = CommandPreset::VaultCli;
+        provider
     }
 
     /// Linux Secret Service 预设(`secret-tool`)。
     pub fn linux_secret_service() -> CommandProvider {
-        CommandProvider::new(
+        let mut provider = CommandProvider::new(
             "secret-tool",
             vec![
                 "lookup".into(),
@@ -237,7 +250,9 @@ impl CommandProvider {
                 "account".into(),
                 "{key}".into(),
             ],
-        )
+        );
+        provider.preset = CommandPreset::SecretService;
+        provider
     }
 
     fn expand(template: &[String], key: &str, value: Option<&str>) -> Vec<String> {
@@ -254,7 +269,7 @@ impl CommandProvider {
         &self,
         args: &[String],
         stdin: Option<&str>,
-    ) -> Result<(bool, String, String), ProviderError> {
+    ) -> Result<(std::process::ExitStatus, String, String), ProviderError> {
         use std::io::Write;
         use std::process::Stdio;
         let mut cmd = Command::new(&self.program);
@@ -272,16 +287,67 @@ impl CommandProvider {
         if let Some(input) = stdin
             && let Some(mut pipe) = child.stdin.take()
         {
-            pipe.write_all(input.as_bytes()).ok();
+            if let Err(error) = pipe.write_all(input.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProviderError::Unavailable(format!(
+                    "{}: stdin: {error}",
+                    self.program
+                )));
+            }
         }
         let out = child
             .wait_with_output()
             .map_err(|e| ProviderError::Unavailable(format!("{}: {e}", self.program)))?;
         Ok((
-            out.status.success(),
+            out.status,
             String::from_utf8_lossy(&out.stdout).to_string(),
             String::from_utf8_lossy(&out.stderr).to_string(),
         ))
+    }
+
+    fn missing(&self, status: std::process::ExitStatus, stderr: &str) -> bool {
+        match self.preset {
+            // 系统钥匙串命令将条目不存在映射为退出码 44。
+            CommandPreset::Macos => status.code() == Some(44),
+            // lookup 没有匹配时返回 1 且没有错误消息；其它失败不能当作未找到。
+            CommandPreset::SecretService => status.code() == Some(1) && stderr.trim().is_empty(),
+            CommandPreset::Custom | CommandPreset::VaultCli => false,
+        }
+    }
+
+    /// 返回精确标题匹配的条目 ID；重复标题必须报错，避免操作错误条目。
+    fn vault_item(&self, key: &str) -> Result<Option<String>, String> {
+        let args = ["item", "list", "--vault", "zhuye", "--format", "json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let (status, stdout, stderr) = self.run(&args, None).map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("{}: {}", status, stderr.trim()));
+        }
+        let items: Vec<serde_json::Value> =
+            serde_json::from_str(&stdout).map_err(|e| e.to_string())?;
+        let mut matches = items
+            .iter()
+            .filter(|item| item.get("title").and_then(|v| v.as_str()) == Some(key));
+        let Some(item) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err("duplicate item titles".into());
+        }
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            })
+            .ok_or_else(|| "invalid item id".to_string())?;
+        Ok(Some(id.to_string()))
     }
 }
 
@@ -301,15 +367,30 @@ impl SecretProvider for CommandProvider {
     }
 
     fn get(&self, key: &str) -> Result<Option<String>, ProviderError> {
-        let args = Self::expand(&self.get_args, key, None);
+        let vault_id = if self.preset == CommandPreset::VaultCli {
+            match self
+                .vault_item(key)
+                .map_err(|detail| ProviderError::LookupFailed {
+                    key: key.into(),
+                    detail,
+                })? {
+                Some(id) => Some(id),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+        let args = Self::expand(&self.get_args, vault_id.as_deref().unwrap_or(key), None);
         // secret-tool 的 store 语义从 stdin 读值;get 不需要。
-        let (ok, stdout, stderr) = self.run(&args, None)?;
-        if !ok {
-            // 「未找到」在各后端都是非零退出;区分是否像"压根没装"。
-            if stderr.contains("could not be found") || stderr.contains("No such") {
+        let (status, stdout, stderr) = self.run(&args, None)?;
+        if !status.success() {
+            if self.missing(status, &stderr) {
                 return Ok(None);
             }
-            return Ok(None);
+            return Err(ProviderError::LookupFailed {
+                key: key.to_string(),
+                detail: format!("{}: {}", status, stderr.trim()),
+            });
         }
         let value = stdout.trim_end_matches(['\n', '\r']).to_string();
         if value.is_empty() {
@@ -319,33 +400,129 @@ impl SecretProvider for CommandProvider {
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), ProviderError> {
+        if self.preset == CommandPreset::VaultCli {
+            return self.set_vault_item(key, value);
+        }
+        let uses_stdin = self.preset == CommandPreset::SecretService
+            || std::path::Path::new(&self.program).file_name()
+                == Some(std::ffi::OsStr::new("secret-tool"));
+        if !uses_stdin && !self.set_args.iter().any(|arg| arg.contains("{value}")) {
+            return Err(ProviderError::StoreFailed {
+                key: key.into(),
+                detail: "set command does not accept a value".into(),
+            });
+        }
         let args = Self::expand(&self.set_args, key, Some(value));
         // `secret-tool store` 从 stdin 读密码;`security -w value` 已带在 argv。
-        let stdin = if self.program == "secret-tool" {
-            Some(value)
-        } else {
-            None
-        };
-        let (ok, _out, err) = self.run(&args, stdin)?;
-        if ok {
+        let stdin = if uses_stdin { Some(value) } else { None };
+        let (status, _out, err) = self.run(&args, stdin)?;
+        if status.success() {
             Ok(())
         } else {
             Err(ProviderError::StoreFailed {
                 key: key.to_string(),
-                detail: err.trim().to_string(),
+                detail: format!("{}: {}", status, redact_value(err.trim(), value)),
             })
         }
     }
 
     fn delete(&self, key: &str) -> Result<(), ProviderError> {
-        let args = Self::expand(&self.delete_args, key, None);
-        let (ok, _out, err) = self.run(&args, None)?;
-        if ok {
+        let vault_id = if self.preset == CommandPreset::VaultCli {
+            match self
+                .vault_item(key)
+                .map_err(|detail| ProviderError::DeleteFailed {
+                    key: key.into(),
+                    detail,
+                })? {
+                Some(id) => Some(id),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+        let mut args = Self::expand(&self.delete_args, vault_id.as_deref().unwrap_or(key), None);
+        if vault_id.is_some() {
+            args.extend(["--vault".into(), "zhuye".into()]);
+        }
+        let (status, _out, err) = self.run(&args, None)?;
+        // clear 的非零退出不能证明条目不存在，必须向调用者报告失败。
+        if status.success() || (self.preset == CommandPreset::Macos && self.missing(status, &err)) {
             Ok(())
         } else {
-            // 删除不存在的项在各后端都是非零 → 视为幂等成功。
-            let _ = (key, err);
+            Err(ProviderError::DeleteFailed {
+                key: key.into(),
+                detail: format!("{}: {}", status, err.trim()),
+            })
+        }
+    }
+}
+
+fn redact_value(text: &str, value: &str) -> String {
+    if value.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(value, "[redacted]")
+    }
+}
+
+impl CommandProvider {
+    fn set_vault_item(&self, key: &str, value: &str) -> Result<(), ProviderError> {
+        let failure = |detail: String| ProviderError::StoreFailed {
+            key: key.into(),
+            detail: redact_value(&detail, value),
+        };
+        let existing = self.vault_item(key).map_err(&failure)?;
+        let (args, mut template) = if let Some(id) = existing {
+            let get_args = [
+                "item", "get", &id, "--vault", "zhuye", "--format", "json", "--reveal",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            let (status, stdout, stderr) = self.run(&get_args, None)?;
+            if !status.success() {
+                return Err(failure(format!("{}: {}", status, stderr.trim())));
+            }
+            let template: serde_json::Value =
+                serde_json::from_str(&stdout).map_err(|e| failure(e.to_string()))?;
+            if template.get("category").and_then(|v| v.as_str()) != Some("PASSWORD") {
+                return Err(failure("existing item has a different category".into()));
+            }
+            (
+                vec![
+                    "item".into(),
+                    "edit".into(),
+                    id,
+                    "--vault".into(),
+                    "zhuye".into(),
+                ],
+                template,
+            )
+        } else {
+            (
+                Self::expand(&self.set_args, key, None),
+                serde_json::json!({
+                    "category": "PASSWORD", "title": key,
+                    "fields": [{"id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password"}]
+                }),
+            )
+        };
+        let fields = template
+            .get_mut("fields")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| failure("item has no fields".into()))?;
+        let field = fields
+            .iter_mut()
+            .find(|field| field.get("id").and_then(|v| v.as_str()) == Some("password"))
+            .ok_or_else(|| failure("item has no password field".into()))?;
+        field["value"] = serde_json::Value::String(value.into());
+        let input = serde_json::to_string(&template).map_err(|e| failure(e.to_string()))?;
+        // 凭据只经 stdin 传递，避免出现在进程参数；已有条目用模板更新而非重复创建。
+        let (status, _, stderr) = self.run(&args, Some(&input))?;
+        if status.success() {
             Ok(())
+        } else {
+            Err(failure(format!("{}: {}", status, stderr.trim())))
         }
     }
 }
@@ -404,6 +581,9 @@ impl SecretProvider for EnvProvider {
         })
     }
     fn delete(&self, key: &str) -> Result<(), ProviderError> {
+        if !self.env.contains_key(key) {
+            return Ok(());
+        }
         Err(ProviderError::DeleteFailed {
             key: key.to_string(),
             detail: "env provider is read-only".to_string(),
@@ -450,11 +630,18 @@ impl ProviderChain {
 
     /// 删除时**所有** provider 都尝试(同一凭据可能多处存在)。
     pub fn delete(&self, key: &str) -> Result<(), ProviderError> {
+        let mut first_error = None;
         for p in &self.providers {
-            // 忽略单项错误:某个后端没这个 key 是正常的。
-            let _ = p.delete(key);
+            if let Err(error) = p.delete(key)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// 各 provider 的可用性(UI 诊断)。
@@ -540,7 +727,11 @@ mod tests {
         assert_eq!(p.kind(), ProviderKind::Env);
         assert_eq!(p.get("OPENAI").unwrap(), Some("sk-test".to_string()));
         assert!(p.set("X", "y").is_err(), "env provider 不可写");
-        assert!(p.delete("X").is_err(), "env provider 不可删");
+        assert!(
+            p.delete("OPENAI").is_err(),
+            "env provider 中存在的凭据不可删"
+        );
+        assert!(p.delete("X").is_ok(), "不存在的凭据按幂等语义处理");
     }
 
     #[test]
@@ -581,6 +772,89 @@ mod tests {
         chain.delete("k").unwrap();
         assert!(a.lock().unwrap().is_empty());
         assert!(b.lock().unwrap().is_empty(), "所有后端都应删除");
+    }
+
+    #[test]
+    fn chain_delete_reports_readonly_values_but_continues_other_deletions() {
+        let file = Arc::new(Mutex::new(HashMap::from([("k".into(), "stored".into())])));
+        let env = EnvProvider::from_map("", HashMap::from([("k".into(), "override".into())]));
+        let chain = ProviderChain::new(vec![Box::new(env), Box::new(map_provider(file.clone()))]);
+        assert!(matches!(
+            chain.delete("k"),
+            Err(ProviderError::DeleteFailed { .. })
+        ));
+        assert!(file.lock().unwrap().is_empty());
+        assert!(chain.delete("missing").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_failures_are_not_reported_as_missing_or_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("command");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho authentication-failed >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let provider = CommandProvider::new(
+            script.to_string_lossy(),
+            vec![],
+            vec!["{value}".into()],
+            vec![],
+        );
+        assert!(matches!(
+            provider.get("k"),
+            Err(ProviderError::LookupFailed { .. })
+        ));
+        assert!(matches!(
+            provider.delete("k"),
+            Err(ProviderError::DeleteFailed { .. })
+        ));
+        assert!(matches!(
+            provider.set("k", "synthetic"),
+            Err(ProviderError::StoreFailed { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_preset_writes_secret_via_stdin_and_updates_existing_item() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("command");
+        let data = dir.path();
+        std::fs::write(&script, format!("#!/bin/sh\ncase \"$1 $2\" in\n  'item list') cat '{}/list.json';;\n  'item get') cat '{}/item.json';;\n  'item create'|'item edit') printf '%s\\n' \"$@\" > '{}/args'; cat > '{}/input';;\n  *) exit 1;;\nesac\n", data.display(), data.display(), data.display(), data.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut provider = CommandProvider::onepassword();
+        provider.program = script.to_string_lossy().into_owned();
+        std::fs::write(data.join("list.json"), "[]").unwrap();
+        provider.set("example", "synthetic-password").unwrap();
+        let input: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data.join("input")).unwrap()).unwrap();
+        assert_eq!(input["title"], "example");
+        assert_eq!(input["fields"][0]["value"], "synthetic-password");
+        assert!(
+            !std::fs::read_to_string(data.join("args"))
+                .unwrap()
+                .contains("synthetic-password")
+        );
+
+        std::fs::write(
+            data.join("list.json"),
+            r#"[{"id":"item123","title":"example"}]"#,
+        )
+        .unwrap();
+        std::fs::write(data.join("item.json"), r#"{"category":"PASSWORD","fields":[{"id":"password","value":"old"},{"id":"other","value":"keep"}]}"#).unwrap();
+        provider.set("example", "updated").unwrap();
+        let args = std::fs::read_to_string(data.join("args")).unwrap();
+        assert!(args.contains("edit\nitem123\n"), "{args}");
+        let input: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data.join("input")).unwrap()).unwrap();
+        assert_eq!(input["fields"][0]["value"], "updated");
+        assert_eq!(input["fields"][1]["value"], "keep");
     }
 
     #[test]

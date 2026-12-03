@@ -189,7 +189,6 @@ impl ChangeSet {
         let mut out: Vec<PathBuf> = self
             .changes
             .iter()
-            .filter(|c| c.kind != ChangeKind::Added) // 新增文件不会冲突
             .filter(|c| source_changed.contains(&c.path))
             .map(|c| c.path.clone())
             .collect();
@@ -258,9 +257,50 @@ impl CowWorkspace {
         }
     }
 
-    /// 克隆侧路径是否落在克隆根内(防止子 agent 逃逸到源)。
+    /// 克隆侧路径是否落在克隆根内。根目录必须存在；该判断不替代安全打开文件。
     pub fn contains(&self, path: &Path) -> bool {
-        path.starts_with(&self.clone_root)
+        use std::path::Component;
+
+        // 单纯的路径前缀会接受 `..` 和指向工作区外的符号链接。
+        if path.components().any(|part| part == Component::ParentDir) {
+            return false;
+        }
+        let Ok(root) = self.clone_root.canonicalize() else {
+            return false;
+        };
+        if !root.is_dir() {
+            return false;
+        }
+        let mut ancestor = path;
+        let mut missing = Vec::new();
+        loop {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    if !missing.is_empty() && !metadata.is_dir() && !metadata.is_symlink() {
+                        return false;
+                    }
+                    let Ok(mut resolved) = ancestor.canonicalize() else {
+                        return false;
+                    };
+                    if !missing.is_empty() && !resolved.is_dir() {
+                        return false;
+                    }
+                    for component in missing.into_iter().rev() {
+                        resolved.push(component);
+                    }
+                    return resolved.starts_with(&root);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent())
+                    else {
+                        return false;
+                    };
+                    missing.push(name);
+                    ancestor = parent;
+                }
+                Err(_) => return false,
+            }
+        }
     }
 
     /// 隔离说明(UI 徽标文案)。
@@ -439,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_detected_for_modified_not_added() {
+    fn conflicts_detected_for_modified_and_independently_added_paths() {
         let mut set = ChangeSet::new();
         set.record(FileChange {
             path: "both-changed.txt".into(),
@@ -460,8 +500,11 @@ mod tests {
         let conflicts = set.conflicts_with(&source_changed);
         assert_eq!(
             conflicts,
-            vec![PathBuf::from("both-changed.txt")],
-            "新增不冲突"
+            vec![
+                PathBuf::from("both-changed.txt"),
+                PathBuf::from("only-new.txt")
+            ],
+            "两侧新增同一路径也可能覆盖"
         );
     }
 
@@ -488,13 +531,33 @@ mod tests {
 
     #[test]
     fn workspace_contains_guard() {
-        let ws = CowWorkspace::new("/src/repo", "/tmp/clone-1", CowBackend::ApfsClonefile);
-        assert!(ws.contains(Path::new("/tmp/clone-1/src/lib.rs")));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("clone");
+        std::fs::create_dir(&root).unwrap();
+        let ws = CowWorkspace::new(temp.path(), &root, CowBackend::Copy);
+        assert!(ws.contains(&root.join("new/file.rs")));
+        assert!(!ws.contains(&root.join("../outside")));
+        assert!(!ws.contains(&temp.path().join("clone-other/file")));
         assert!(
-            !ws.contains(Path::new("/src/repo/src/lib.rs")),
-            "不得逃逸到源"
+            !CowWorkspace::new(temp.path(), temp.path().join("missing"), CowBackend::Copy)
+                .contains(&root)
         );
-        assert!(!ws.contains(Path::new("/tmp/clone-10/x")), "前缀不能误匹配");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_contains_rejects_symlinks_outside_and_dangling_links() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("clone");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(temp.path().join("outside")).unwrap();
+        symlink(temp.path().join("outside"), root.join("escape")).unwrap();
+        symlink(temp.path().join("missing"), root.join("dangling")).unwrap();
+        let ws = CowWorkspace::new(temp.path(), &root, CowBackend::Copy);
+        assert!(!ws.contains(&root.join("escape/new")));
+        assert!(!ws.contains(&root.join("dangling/new")));
     }
 
     #[test]

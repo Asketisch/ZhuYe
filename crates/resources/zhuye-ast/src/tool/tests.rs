@@ -86,7 +86,10 @@ async fn list_languages_returns_default_grammars() {
         }
         other => panic!("expected Text block, got {other:?}"),
     }
+    #[cfg(not(feature = "lang-all"))]
     assert_eq!(out.metadata["count"].as_u64().unwrap(), 6); // rust + ts + tsx + py + go + js
+    #[cfg(feature = "lang-all")]
+    assert_eq!(out.metadata["count"].as_u64().unwrap(), 24);
 }
 
 #[tokio::test]
@@ -629,4 +632,29 @@ async fn mutation_actions_return_error_when_approval_denied() {
     let after = std::fs::read_to_string(ws.join("a.rs")).unwrap();
     assert!(after.contains("fn foo"));
     assert!(!after.contains("fn REPLACED"));
+}
+
+/// 回归测试(L138):replace 非法定义节点(如 call_expression)时 `replacements`
+/// 不按 `"fn "` 猜测次数,必须按实际匹配替换次数上报。
+#[tokio::test]
+async fn replace_metadata_counts_actual_non_fn_matches() {
+    let ws = tmp_workspace();
+    std::fs::write(ws.join("a.rs"), "fn main() { ping(); ping(); ping(); }\n").unwrap();
+    let tool = AstTool::new();
+    let out = tool
+        .execute(
+            make_ctx(&ws),
+            json!({
+                "action": "replace",
+                "path": "a.rs",
+                "pattern": "kind:call_expression",
+                "replacement": "pong()",
+            }),
+        )
+        .await
+        .expect("execute replace");
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.metadata["replacements"].as_u64(), Some(3));
+    let after = std::fs::read_to_string(ws.join("a.rs")).unwrap();
+    assert_eq!(after.matches("pong()").count(), 3);
 }

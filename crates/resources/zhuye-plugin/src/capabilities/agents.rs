@@ -21,6 +21,8 @@ pub struct LoadedAgent {
     /// 整个 frontmatter 块原文 —— `loader::register` 构造 `SubAgentSpec`
     /// 时解析细分。
     pub frontmatter_raw: Option<String>,
+    /// frontmatter 之后的 Markdown 正文 —— 作为 subagent `system_prompt` 主体。
+    pub body: String,
 }
 
 pub fn load(spec: &AgentSpec, plugin_root: &Path, plugin_name: &str) -> Result<Vec<LoadedAgent>> {
@@ -84,34 +86,50 @@ fn scan_dir_recursive(
             } else {
                 format!("{plugin_name}:{}:{stem}", parts.join(":"))
             };
-            let (description, frontmatter_raw) = parse_agent_metadata(&path)?;
+            let (description, frontmatter_raw, body) = parse_agent_metadata(&path)?;
             out.push(LoadedAgent {
                 name,
                 file_path: path,
                 description,
                 frontmatter_raw,
+                body,
             });
         }
     }
     Ok(())
 }
 
-/// 提取 frontmatter 的 `description` 与整段 YAML 原文。
-/// 与 commands 共用解析模式 —— v0 简化版,失败回退 None。
-fn parse_agent_metadata(path: &Path) -> Result<(Option<String>, Option<String>)> {
+/// 提取 frontmatter 的 `description`、YAML 原文与 Markdown 正文。
+/// 与 commands 共用解析模式 —— 兼容 `\r\n` 与无 frontmatter 的纯 Markdown 文件。
+fn parse_agent_metadata(path: &Path) -> Result<(Option<String>, Option<String>, String)> {
     let text = std::fs::read_to_string(path).map_err(|e| PluginError::ManifestIo {
         path: path.to_path_buf(),
         source: e,
     })?;
     let trimmed = text.trim_start();
     if !trimmed.starts_with("---") {
-        return Ok((None, None));
+        return Ok((None, None, trimmed.trim().to_string()));
     }
-    let rest = &trimmed[3..];
-    let Some(end) = rest.find("\n---") else {
-        return Ok((None, None));
+    let after_open = &trimmed[3..];
+    let after_open_line = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))
+        .unwrap_or(after_open);
+    let mut front_end: Option<(usize, usize)> = None;
+    let mut offset = 0usize;
+    for line in after_open_line.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare.trim() == "---" {
+            front_end = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let Some((front_bytes, body_start)) = front_end else {
+        return Ok((None, None, trimmed.trim().to_string()));
     };
-    let front = &rest[..end];
+    let front = &after_open_line[..front_bytes];
+    let body = after_open_line[body_start..].trim().to_string();
     let raw = Some(front.to_string());
     let mut desc = None;
     for line in front.lines() {
@@ -122,7 +140,7 @@ fn parse_agent_metadata(path: &Path) -> Result<(Option<String>, Option<String>)>
             break;
         }
     }
-    Ok((desc, raw))
+    Ok((desc, raw, body))
 }
 
 #[cfg(test)]
@@ -154,6 +172,7 @@ mod tests {
         assert_eq!(out[0].name, "demo:review");
         assert_eq!(out[0].description.as_deref(), Some("Review PR"));
         assert!(out[0].frontmatter_raw.is_some());
+        assert_eq!(out[0].body, "# body");
     }
 
     #[test]

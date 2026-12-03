@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::model::{
     DEFAULT_TRACES_DIR, Level, ModelIoRecord, ModelRef, SpanStatus, TelemetryWriteConfig,
-    TraceEvent, UsageSnapshot, new_span_id, new_trace_id,
+    TraceEvent, UsageSnapshot, new_span_id, new_trace_id, serialize_redacted_with,
 };
 use crate::writer::{ModelIoWriter, SpanLogWriter};
 
@@ -96,6 +96,8 @@ pub struct TelemetrySink {
     session_id: String,
     span_log: SpanLogWriter,
     model_io: ModelIoWriter,
+    /// 远程导出必须使用与本地写入一致的脱敏和截断配置。
+    write_cfg: TelemetryWriteConfig,
     /// v1.x:是否记录完整工具 schema(默认 false,只记工具名)。
     /// 由 `[telemetry].record_tool_schemas` 配置。
     record_tool_schemas: bool,
@@ -128,7 +130,8 @@ impl TelemetrySink {
             trace_id,
             session_id: session_id.clone(),
             span_log: SpanLogWriter::with_config(base_dir.clone(), write_cfg.clone()),
-            model_io: ModelIoWriter::with_config(base_dir, session_id, write_cfg),
+            model_io: ModelIoWriter::with_config(base_dir, session_id, write_cfg.clone()),
+            write_cfg,
             record_tool_schemas,
             langfuse: Mutex::new(None),
         })
@@ -143,6 +146,7 @@ impl TelemetrySink {
             session_id: String::new(),
             span_log: SpanLogWriter::new(dummy.clone()),
             model_io: ModelIoWriter::new(dummy, ""),
+            write_cfg: TelemetryWriteConfig::default(),
             record_tool_schemas: false,
             langfuse: Mutex::new(None),
         })
@@ -163,8 +167,15 @@ impl TelemetrySink {
     /// 把一条 span 事件同时写本地 + forward 到 langfuse(若有)。
     fn emit_span(&self, ev: &TraceEvent) {
         self.span_log.append(ev);
-        if let Some(exp) = self.langfuse.lock().as_ref() {
-            exp.send(ev.clone());
+        if let Some(exp) = self.langfuse.lock().clone() {
+            // 修复原因：本地 writer 只脱敏自己的副本，直接导出原事件会泄露参数。
+            // 若截断使事件无法反序列化，跳过导出，不能回退发送未经处理的原文。
+            match serialize_redacted_with(ev, &self.write_cfg)
+                .and_then(|line| serde_json::from_str::<TraceEvent>(&line))
+            {
+                Ok(redacted) => exp.send(redacted),
+                Err(e) => tracing::warn!(error = %e, "telemetry: redacted export skipped"),
+            }
         }
     }
 
@@ -374,6 +385,89 @@ pub fn resolve_traces_dir(config_dir: Option<&Path>) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn remote_export_uses_same_redaction_as_local_log() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(headers_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..headers_end]);
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= headers_end + 4 + len {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .unwrap();
+                        return String::from_utf8(
+                            request[headers_end + 4..headers_end + 4 + len].to_vec(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+        let dir = tempdir().unwrap();
+        let sink = TelemetrySink::new_with_config(
+            dir.path(),
+            "session",
+            TelemetryWriteConfig {
+                redact: true,
+                max_bytes: 128,
+            },
+            false,
+        );
+        let exporter =
+            crate::langfuse::LangfuseExporter::start(Some(crate::langfuse::LangfuseConfig {
+                endpoint: format!("http://{addr}"),
+                public_key: "public".into(),
+                secret_key: "secret".into(),
+                batch_size: 1,
+            }));
+        sink.set_langfuse(exporter.clone());
+        let token = "Bearer synthetic-token-123456";
+        let long_text = "x".repeat(300);
+        sink.record_tool_call(
+            None,
+            None,
+            "call",
+            "bash",
+            &serde_json::json!({"authorization": token, "long": long_text}),
+            "ok",
+            false,
+            1,
+        );
+        exporter.shutdown().await;
+        let body = receiver.join().unwrap();
+        assert!(!body.contains(token), "远程事件不得包含原始凭据");
+        assert!(
+            !body.contains(&"x".repeat(300)),
+            "远程事件应遵守字段长度限制"
+        );
+        assert!(body.contains("REDACTED"));
+        let files = crate::writer::list_span_log_files(dir.path(), 1);
+        let local = std::fs::read_to_string(&files[0].1).unwrap();
+        assert!(!local.contains(token));
+    }
 
     #[test]
     fn disabled_sink_is_noop() {

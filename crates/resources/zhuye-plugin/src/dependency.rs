@@ -102,19 +102,38 @@ impl<'a> DepResolver<'a> {
             }
         };
 
-        // 递归解析 deps(后序:deps 先)。
+        // 递归解析 deps(后序:deps 先),任一依赖未进入 done(缺失/循环/安装失败)时不得安装父插件。
+        // 修复原因/依据:原实现在依赖 lookup_dep 或 resolve_node 失败后仅向 report.failed 记一条错误,
+        // 随即继续执行父插件的 install_local,导致依赖环或缺失依赖的半残插件被写入磁盘并记入 installed。
+        let mut deps_ok = true;
         for dep in &entry.manifest.dependencies {
             match self.lookup_dep(dep, node) {
                 Ok(child) => {
+                    let child_key = (child.name.clone(), child.marketplace.to_string());
                     self.resolve_node(&child, scope, report);
+                    if !self.done.contains(&child_key) {
+                        deps_ok = false;
+                    }
                 }
                 Err(e) => {
                     report.failed.push(PluginInstallFailure {
                         target: dep.to_string(),
                         error: e,
                     });
+                    deps_ok = false;
                 }
             }
+        }
+        if !deps_ok {
+            report.failed.push(PluginInstallFailure {
+                target: format!("{}@{}", node.name, node.marketplace),
+                error: PluginError::MissingDependency(format!(
+                    "{}@{}: 前置依赖安装未完成",
+                    node.name, node.marketplace
+                )),
+            });
+            self.visiting.remove(&key);
+            return;
         }
 
         // 装自己。
@@ -710,5 +729,86 @@ mod tests {
         // 失败聚合,broken 应在 failed 里。
         assert!(!report.is_success(), "expected failure, got {report:?}");
         assert!(!report.failed.is_empty());
+    }
+
+    #[test]
+    fn failing_dependency_or_cycle_skips_installing_parent_plugin() {
+        let dir = TempDir::new().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        fs::create_dir_all(&plugins_root).unwrap();
+        let m1_root = dir.path().join("m1");
+        fs::create_dir_all(m1_root.join(".claude-plugin")).unwrap();
+
+        for p in &["parent", "cyc_a", "cyc_b"] {
+            let d = m1_root.join("plugins").join(p);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("plugin.toml"),
+                format!("name = \"{p}\"\nversion = \"1.0.0\"\n"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            m1_root.join(".claude-plugin").join("marketplace.json"),
+            r#"{
+                "name": "m1",
+                "owner": { "name": "X" },
+                "plugins": [
+                    { "name": "parent", "version": "1.0.0",
+                      "source": { "source": "directory", "path": "./plugins/parent" },
+                      "dependencies": ["missing_dep"] },
+                    { "name": "cyc_a", "version": "1.0.0",
+                      "source": { "source": "directory", "path": "./plugins/cyc_a" },
+                      "dependencies": ["cyc_b"] },
+                    { "name": "cyc_b", "version": "1.0.0",
+                      "source": { "source": "directory", "path": "./plugins/cyc_b" },
+                      "dependencies": ["cyc_a"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let m1_name = MarketplaceName::parse("m1").unwrap();
+        let known = build_known(&[(m1_name.clone(), m1_root.clone())]);
+
+        let mut mgr = PluginManager::new(&plugins_root);
+        let rep_missing = DepResolver::new(&known, &mut mgr).resolve(
+            ResolvedDep {
+                name: "parent".into(),
+                marketplace: m1_name.clone(),
+                cache_root: m1_root.clone(),
+            },
+            PluginScope::User,
+        );
+        assert!(
+            rep_missing.installed.is_empty(),
+            "缺失依赖时不得安装 parent: {rep_missing:?}"
+        );
+        assert!(
+            rep_missing
+                .failed
+                .iter()
+                .any(|f| matches!(f.error, PluginError::MissingDependency(_)))
+        );
+
+        let mut mgr2 = PluginManager::new(&plugins_root);
+        let rep_cycle = DepResolver::new(&known, &mut mgr2).resolve(
+            ResolvedDep {
+                name: "cyc_a".into(),
+                marketplace: m1_name,
+                cache_root: m1_root,
+            },
+            PluginScope::User,
+        );
+        assert!(
+            rep_cycle.installed.is_empty(),
+            "依赖成环时 cyc_a 与 cyc_b 都不应被安装: {rep_cycle:?}"
+        );
+        assert!(
+            rep_cycle
+                .failed
+                .iter()
+                .any(|f| matches!(f.error, PluginError::DependencyCycle { .. }))
+        );
     }
 }

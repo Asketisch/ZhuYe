@@ -61,6 +61,70 @@ fn install_local_copies_plugin_into_cache() {
 }
 
 #[test]
+fn install_rejects_version_path_escape() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    make_plugin_fixture(&source, "demo", "../escape");
+    let mut manager = PluginManager::new(tmp.path().join("plugins"));
+    let result = manager.install_local(
+        source.join("demo"),
+        &MarketplaceName::inline(),
+        PluginScope::User,
+    );
+    assert!(matches!(result, Err(PluginError::Validation(_))));
+    assert!(manager.state().plugins.is_empty());
+    assert!(!tmp.path().join("plugins/cache/inline/escape").exists());
+}
+
+#[test]
+fn uninstall_preserves_unowned_record_path() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    make_plugin_fixture(&source, "demo", "1.0.0");
+    let mut manager = PluginManager::new(tmp.path().join("plugins"));
+    let (id, mut entry) = manager
+        .install_local(
+            source.join("demo"),
+            &MarketplaceName::inline(),
+            PluginScope::User,
+        )
+        .unwrap();
+    let personal = tmp.path().join("personal");
+    fs::create_dir_all(&personal).unwrap();
+    fs::write(personal.join("sentinel"), "keep this").unwrap();
+    entry.install_path = personal.clone();
+    manager.state.upsert(id.clone(), entry);
+    manager.uninstall(&id, PluginScope::User).unwrap();
+    assert_eq!(
+        fs::read_to_string(personal.join("sentinel")).unwrap(),
+        "keep this"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_rejects_symlinked_cache_ancestor() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    make_plugin_fixture(&source, "demo", "1.0.0");
+    let plugins_root = tmp.path().join("plugins");
+    let personal = tmp.path().join("personal");
+    fs::create_dir_all(&plugins_root).unwrap();
+    fs::create_dir_all(&personal).unwrap();
+    symlink(&personal, plugins_root.join("cache")).unwrap();
+    let mut manager = PluginManager::new(&plugins_root);
+    let result = manager.install_local(
+        source.join("demo"),
+        &MarketplaceName::inline(),
+        PluginScope::User,
+    );
+    assert!(matches!(result, Err(PluginError::Validation(_))));
+    assert!(!personal.join("inline/demo").exists());
+}
+
+#[test]
 fn install_local_persists_state() {
     let tmp = TempDir::new().unwrap();
     let plugins_root = tmp.path().join("plugins");

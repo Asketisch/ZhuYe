@@ -47,6 +47,11 @@
 - JSONL recorder 的增量回放只在会话路径集合不变、文件长度不减、已缓存字节前缀哈希一致时复用记录;rewind、轮转或外部改写会回退到全量回放。
 - `[turn_scheduling].serial` 默认关闭,由会话创建入口读取;变更只影响新建会话。
 - `[task_budget]` 默认缺席,由入口转换为每个根回合的任务树预算参数。
+- 遥测远程导出与本地日志使用同一脱敏和截断配置；审批活动摘要不记录工具参数或审批预览。
+- 插件安装版本必须是单一路径段，卸载只清理受管理的预期缓存路径。
+- checkpoint 回退前核对目标树与忽略文件，发现文件或目录冲突时拒绝 reset，避免覆盖快照未保护的数据。
+- CoW 路径判断拒绝父目录段，解析现存祖先和符号链接；根不存在或路径无法解析时拒绝。该快照判断不能代替使用固定句柄安全打开文件；两侧新增同路径也应报告合并冲突。
+- 命令凭据 provider 区分未找到与命令失败，删除链尝试所有来源后报告失败；需要模板的写入预设通过 stdin 传递密钥，不在进程参数中暴露。
 - `[provenance].mode` 默认 observe,显式值只接受 off / observe / enforce,会话启动遇到未知值时拒绝加载;`[dynamic_context].enabled` 默认 false,均由会话创建入口读取。
 
 ## 本层通用规则
@@ -57,7 +62,7 @@
 4. **插件状态三文件各司其职** —— `installed_plugins.json` 描述「装了什么」(插件 cache 目录内),`~/.zhuye/config.toml` 的 `enabled_plugins` 描述「启用什么」,`~/.zhuye/managed-settings.json` 由企业策略 pin 住不可改的 managed 插件;三者不一致时报配置漂移。插件自身契约见 [zhuye-plugin/](zhuye-plugin/AGENTS.md)。
 5. **skill 扫描目录清单只有一个定义处** —— `zhuye-config/src/paths.rs::default_skill_dirs` 是 skill 目录链(`.zhuye/skills` ×2 + 业界通用 `.agents/skills` ×2,顺序即同名优先级)的唯一出口:两处 bootstrap(exec / m4)与 GUI 列表命令都消费它,不要在消费方自拼 skill 目录名。`.agents/skills` 是外部生态通用目录(非烛夜私有),故不走 `ZHUYE_HOME` 重定向。
 6. **shell 放行规则不能解释动态语法** —— `zhuye-permissions` 的 shell glob 命中含展开、重定向或其他未解析语法的命令时,将 Allow 降为 Ask;默认策略仍使 Deny 优先。不得将 glob 命中当作 shell 语义解析。
-7. **只读命令分类必须保守** —— 支持脚本执行、网络写入或文件输出的程序与参数不得自动放行；`find`、`sort`、`rg`、`diff` 和 Git 的副作用选项必须按具体参数检查。
+7. **只读命令分类必须保守** —— 支持脚本执行、网络写入或文件输出的程序与参数不得自动放行；`find`、`sort`、`rg`、`diff`、Git 和接口请求的副作用选项必须按具体参数检查。
 
 ## 核心文件导航
 

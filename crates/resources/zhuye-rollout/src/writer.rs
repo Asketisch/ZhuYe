@@ -89,6 +89,62 @@ struct Inner {
     session_meta: Option<CachedSessionMeta>,
     /// 最近一次提示词选择，轮转后保留以支持会话恢复。
     prompt_selection: Option<Option<zhuye_protocol::PromptSelection>>,
+    /// 当前打开文件的设备与 inode 标识,用于检测外部截断或替换后重开。
+    file_id: Option<(u64, u64)>,
+}
+
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// 从已有会话文件按顺序扫描缓存 `SessionMeta` 与最新 `PromptSelectionChanged`。
+fn recover_cached_header(
+    files: &[PathBuf],
+    meta_out: &mut Option<CachedSessionMeta>,
+    selection_out: &mut Option<Option<zhuye_protocol::PromptSelection>>,
+) {
+    use std::io::BufRead;
+    for path in files {
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let reader = std::io::BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<RolloutRecord>(&line) else {
+                continue;
+            };
+            match rec {
+                RolloutRecord::SessionMeta {
+                    model,
+                    started_at,
+                    workspace,
+                    ..
+                } if meta_out.is_none() => {
+                    *meta_out = Some(CachedSessionMeta {
+                        model,
+                        started_at,
+                        workspace,
+                    });
+                }
+                RolloutRecord::PromptSelectionChanged { selection } => {
+                    *selection_out = Some(selection);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// 持久化 JSONL writer,一个 thread 一份。
@@ -130,17 +186,45 @@ impl JsonlRolloutWriter {
                 current_size: 0,
                 session_meta: None,
                 prompt_selection: None,
+                file_id: None,
             }),
             replay_cache: Mutex::new(ReplayCache::default()),
         }
     }
 
     fn ensure_open(&self, g: &mut Inner) -> std::io::Result<()> {
-        if g.current_path.is_some() {
+        if let Some(current) = g.current_path.as_ref() {
+            // 修复原因/依据:外部调用 `truncate_file_after_turn` 后文件长度会收缩(或
+            // 被 rename 更换 inode);若不重开与校准 `current_size`,活跃 writer 的
+            // 句柄可能继续写入已 unlink 的旧 inode(或按虚高 size 过早触发轮转)。
+            if let Ok(meta) = fs::metadata(current) {
+                let disk_id = file_identity(&meta);
+                let disk_len = meta.len();
+                let inode_changed =
+                    disk_id.is_some() && g.file_id.is_some() && disk_id != g.file_id;
+                if !inode_changed && disk_len >= g.current_size {
+                    return Ok(());
+                }
+                if let Some(mut w) = g.writer.take() {
+                    let _ = w.flush();
+                }
+                let (file, size) = open_jsonl_for_append(current)?;
+                g.file_id = file.metadata().ok().and_then(|m| file_identity(&m));
+                g.writer = Some(BufWriter::new(file));
+                g.current_size = size;
+                return Ok(());
+            }
             return Ok(());
         }
+        let existing = crate::reader::session_files(&self.base_dir, self.session_id)?;
+        // 修复原因/依据:恢复既有会话时可能直接追加记录而不重写 `SessionMeta`;
+        // 若不从既有文件回填 `session_meta`,超过 `MAX_ROTATED_FILES` 次轮转后
+        // 新文件首行缺少 `SessionMeta`,会话会从索引列表消失。
+        if !existing.is_empty() && (g.session_meta.is_none() || g.prompt_selection.is_none()) {
+            recover_cached_header(&existing, &mut g.session_meta, &mut g.prompt_selection);
+        }
         // 恢复旧会话时继续写原日期目录,避免同一会话被拆成多份活跃文件。
-        let path = crate::reader::session_files(&self.base_dir, self.session_id)?
+        let path = existing
             .last()
             .and_then(|path| {
                 let name = path.file_stem()?.to_str()?.split('.').next()?;
@@ -153,6 +237,7 @@ impl JsonlRolloutWriter {
             fs::create_dir_all(parent)?;
         }
         let (file, size) = open_jsonl_for_append(&path)?;
+        g.file_id = file.metadata().ok().and_then(|m| file_identity(&m));
         g.writer = Some(BufWriter::new(file));
         g.current_path = Some(path);
         g.current_size = size;
@@ -204,6 +289,7 @@ impl JsonlRolloutWriter {
             .create(true)
             .append(true)
             .open(&current)?;
+        g.file_id = file.metadata().ok().and_then(|m| file_identity(&m));
         g.writer = Some(BufWriter::new(file));
         g.current_path = Some(current);
         g.current_size = 0;
@@ -441,6 +527,7 @@ impl JsonlRolloutWriter {
         if let Some(mut w) = g.writer.take() {
             let _ = w.flush();
         }
+        g.file_id = file.metadata().ok().and_then(|m| file_identity(&m));
         g.writer = Some(BufWriter::new(file));
         g.current_size = kept.len() as u64;
 
@@ -499,9 +586,15 @@ pub fn truncate_file_after_turn(
         return Ok(0);
     };
     write_backup(path, &content)?;
-    let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, &kept)?;
-    std::fs::rename(&tmp, path)?;
+    // 修复原因/依据:此前先写 `.tmp` 再 `fs::rename`,会替换 `path` 的 inode,
+    // 导致同一进程内已打开的活跃 `JsonlRolloutWriter` 句柄继续写入被 unlink 的旧
+    // inode,截断后的新记录从 `replay` 消失;改在原文件上原地截断并重写(已先写
+    // 完整 `.bak` 备份保证可恢复),保留原 inode 让 `O_APPEND` 句柄持续生效。
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(kept.as_bytes())?;
+    file.set_len(kept.len() as u64)?;
+    file.flush()?;
     Ok(dropped)
 }
 
@@ -1101,5 +1194,72 @@ mod tests {
         } else {
             panic!("最后一条应是新 Message");
         }
+    }
+
+    #[tokio::test]
+    async fn external_truncate_keeps_live_writer_recording_visible_on_replay() {
+        let dir = tempdir().unwrap();
+        let (w, sid, tids) = seed_three_turns(dir.path()).await;
+        let path = session_path_at(dir.path(), sid, chrono::Utc::now());
+
+        let dropped = truncate_file_after_turn(&path, Some(&tids[2])).unwrap();
+        assert_eq!(dropped, 4);
+
+        let after_tid = TurnId::new();
+        w.record(RolloutRecord::message(
+            after_tid,
+            MessageRole::User,
+            serde_json::json!("after-external-truncate"),
+        ))
+        .await
+        .unwrap();
+
+        let records = w.replay(sid).await.unwrap();
+        assert_eq!(records.len(), 4, "got: {records:?}");
+        assert!(matches!(
+            records.last().unwrap(),
+            RolloutRecord::Message { turn_id, .. } if *turn_id == after_tid
+        ));
+    }
+
+    #[tokio::test]
+    async fn reopened_writer_recovers_session_meta_across_max_rotations() {
+        let dir = tempdir().unwrap();
+        let sid = ThreadId::new();
+        {
+            let first = JsonlRolloutWriter::new(dir.path(), sid);
+            first
+                .record(RolloutRecord::session_meta(sid, "mock/model"))
+                .await
+                .unwrap();
+        }
+
+        // 新建 writer 直接追加记录(不再写 SessionMeta),并触发超过 MAX_ROTATED_FILES 次轮转。
+        let reopened = JsonlRolloutWriter::new(dir.path(), sid);
+        for i in 0..=(MAX_ROTATED_FILES + 1) {
+            reopened
+                .record(RolloutRecord::message(
+                    TurnId::new(),
+                    MessageRole::User,
+                    serde_json::json!(format!("turn-{i}")),
+                ))
+                .await
+                .unwrap();
+            JsonlRolloutWriter::rotate(&mut reopened.inner.lock(), sid).unwrap();
+        }
+        reopened
+            .record(RolloutRecord::message(
+                TurnId::new(),
+                MessageRole::User,
+                serde_json::json!("final-turn"),
+            ))
+            .await
+            .unwrap();
+
+        let sessions = crate::index::list_sessions(dir.path()).unwrap();
+        assert!(
+            sessions.iter().any(|s| s.session_id == sid),
+            "多次轮转后仍应保留 SessionMeta 供索引发现"
+        );
     }
 }

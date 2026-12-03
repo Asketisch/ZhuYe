@@ -21,6 +21,7 @@
 //!    跳过 pre-commit hook(checkpoint 是安全网,不该被项目自己的
 //!    lint/format hook 挡住而静默失败)。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -67,13 +68,17 @@ impl std::fmt::Display for GitError {
 impl std::error::Error for GitError {}
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+    Ok(String::from_utf8_lossy(&run_git_bytes(cwd, args)?).into_owned())
+}
+
+fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
         .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        Ok(out.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         // `rev-parse --show-toplevel` 在非仓库里退出码非 0,归到 NotARepo。
@@ -82,6 +87,92 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
         }
         Err(GitError::Failed(stderr))
     }
+}
+
+/// 检查目标树会否覆盖未纳入快照的忽略文件，含文件与目录互相替换。
+fn reject_ignored_collisions(cwd: &Path, target_sha: &str) -> Result<(), GitError> {
+    let ignored = run_git_bytes(
+        cwd,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+            "--",
+            ":/",
+        ],
+    )?;
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let target = run_git_bytes(
+        cwd,
+        &[
+            "ls-tree",
+            "--full-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            target_sha,
+        ],
+    )?;
+    let ignore_case = run_git(
+        cwd,
+        &[
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignorecase",
+        ],
+    )?
+    .trim()
+        == "true";
+    let normalize = |path: &[u8]| {
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        if ignore_case {
+            match std::str::from_utf8(path) {
+                Ok(text) => text.to_lowercase().into_bytes(),
+                Err(_) => path.iter().map(u8::to_ascii_lowercase).collect(),
+            }
+        } else {
+            path.to_vec()
+        }
+    };
+    let mut files = HashSet::new();
+    let mut dirs = HashSet::new();
+    for raw in target
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let path = normalize(raw);
+        for (index, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            dirs.insert(path[..index].to_vec());
+        }
+        files.insert(path);
+    }
+    for raw in ignored
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let path = normalize(raw);
+        let overlaps = files.contains(&path)
+            || dirs.contains(&path)
+            || path
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'/')
+                .any(|(index, _)| files.contains(&path[..index]));
+        if overlaps {
+            return Err(GitError::Failed(format!(
+                "回退会覆盖未纳入快照的忽略文件 {}; 请先移走或备份该文件",
+                String::from_utf8_lossy(raw)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// 是否是 git 仓库。
@@ -239,11 +330,16 @@ pub fn rewind(cwd: &Path, sha: &str) -> Result<(Checkpoint, Option<Checkpoint>),
     // `reset --hard`。
     let target = find_checkpoint(cwd, sha, 200)?;
 
+    // 修复原因：安全快照遵守 .gitignore，reset --hard 却会覆盖与目标树冲突的忽略文件。
+    reject_ignored_collisions(cwd, &target.sha)?;
+
     // 先存当前状态。有未提交改动时这一步尤其重要。
     let head_is_checkpoint =
         current_sha(cwd).is_some_and(|head| find_checkpoint(cwd, &head, usize::MAX).is_ok());
     let safety = create_snapshot(cwd, "pre-rewind safety snapshot", !head_is_checkpoint)?;
 
+    // 快照期间工作区可能新增忽略文件，在真正 reset 前再检查一次。
+    reject_ignored_collisions(cwd, &target.sha)?;
     run_git(cwd, &["reset", "--hard", &target.sha])?;
     Ok((target, safety))
 }

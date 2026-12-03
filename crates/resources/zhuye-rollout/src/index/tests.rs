@@ -1191,3 +1191,62 @@ fn list_sessions_token_count_zero_for_old_rollouts() {
     assert_eq!(s.total_tokens, 0);
     assert_eq!(s.cost_usd, None);
 }
+
+#[test]
+fn fork_with_history_includes_rotated_files() {
+    let dir = tempdir().unwrap();
+    let day_dir = dir.path().join("2026/07/31");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let parent_id = ThreadId::new();
+    let t1 = TurnId::new();
+    let t2 = TurnId::new();
+
+    let meta = serde_json::to_string(&RolloutRecord::SessionMeta {
+        session_id: parent_id,
+        model: "openai/gpt-5".into(),
+        started_at: chrono::Utc::now(),
+        parent_session_id: None,
+        workspace: None,
+    })
+    .unwrap();
+    let old_msg = serde_json::to_string(&RolloutRecord::message(
+        t1,
+        MessageRole::User,
+        serde_json::json!("from-rotated"),
+    ))
+    .unwrap();
+    let new_msg = serde_json::to_string(&RolloutRecord::message(
+        t2,
+        MessageRole::User,
+        serde_json::json!("from-active"),
+    ))
+    .unwrap();
+
+    // 较旧的记录落在 `.1.jsonl`,较新的在活跃 `.jsonl`。
+    std::fs::write(
+        day_dir.join(format!("{parent_id}.1.jsonl")),
+        format!("{meta}\n{old_msg}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        day_dir.join(format!("{parent_id}.jsonl")),
+        format!("{meta}\n{new_msg}\n"),
+    )
+    .unwrap();
+
+    let child_id = fork_with_history(dir.path(), parent_id, "branch-rot", None).unwrap();
+    let child_path = find_session_path(dir.path(), child_id).unwrap();
+    let child_body = std::fs::read_to_string(child_path).unwrap();
+    assert!(
+        child_body.contains("openai/gpt-5"),
+        "应继承模型:{child_body}"
+    );
+    assert!(
+        child_body.contains("from-rotated"),
+        "缺少轮转历史:{child_body}"
+    );
+    assert!(
+        child_body.contains("from-active"),
+        "缺少活跃历史:{child_body}"
+    );
+}

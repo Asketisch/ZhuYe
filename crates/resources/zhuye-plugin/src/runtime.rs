@@ -198,30 +198,48 @@ impl PluginRuntime {
             }
         }
 
-        for id in &to_enable {
-            if let Err(e) = self.enable_one(id).await {
-                tracing::warn!(plugin = %id, error = %e, "plugin enable failed");
-            }
-        }
+        let mut active_enabled: HashSet<String> = HashSet::new();
 
-        // 配置变化时对仍保持启用的磁盘插件也触发一次反注册再重新注册,使新配置实时透传到 ShellHook / WASM host-context。
-        if configs_changed {
-            for id in &still_enabled {
-                if let Ok(pid) = PluginId::parse_user_input(id)
-                    && self.lookup_raw_config_by_id(&pid).is_some()
-                {
-                    if let Err(e) = unregister(&self.registries, &pid).await {
-                        tracing::warn!(plugin = %id, error = %e, "plugin unregister on config reload failed");
-                    }
-                    self.capabilities.remove(&pid);
-                    if let Err(e) = self.enable_one(id).await {
-                        tracing::warn!(plugin = %id, error = %e, "plugin re-enable on config reload failed");
-                    }
+        for id in &to_enable {
+            match self.enable_one(id).await {
+                Ok(()) => {
+                    active_enabled.insert(id.clone());
+                }
+                Err(e) => {
+                    tracing::warn!(plugin = %id, error = %e, "plugin enable failed");
                 }
             }
         }
 
-        self.enabled = new_disk_set;
+        // 配置变化时对仍保持启用的磁盘插件也触发一次反注册再重新注册,使新配置实时透传到 ShellHook / WASM host-context。
+        for id in &still_enabled {
+            let needs_reload = configs_changed
+                && PluginId::parse_user_input(id)
+                    .ok()
+                    .is_some_and(|pid| self.lookup_raw_config_by_id(&pid).is_some());
+            if needs_reload {
+                if let Ok(pid) = PluginId::parse_user_input(id) {
+                    if let Err(e) = unregister(&self.registries, &pid).await {
+                        tracing::warn!(plugin = %id, error = %e, "plugin unregister on config reload failed");
+                    }
+                    self.capabilities.remove(&pid);
+                }
+                match self.enable_one(id).await {
+                    Ok(()) => {
+                        active_enabled.insert(id.clone());
+                    }
+                    Err(e) => {
+                        tracing::warn!(plugin = %id, error = %e, "plugin re-enable on config reload failed");
+                    }
+                }
+            } else {
+                active_enabled.insert(id.clone());
+            }
+        }
+
+        // 修复原因/依据:原实现直接把包含失败项的 new_disk_set 写入 self.enabled,导致启用或重载失败的
+        // 插件被误记为已启用,后续 sync_v2 会误归入 still_enabled 而永不重试;仅登记真正成功的条目。
+        self.enabled = active_enabled;
 
         // 2. 进程内 `RuntimePlugin`:按 `disabled > enabled > default_enabled` 与配置变更热插拔。
         self.sync_runtime_plugins(enabled_list, disabled_list).await;
@@ -839,5 +857,55 @@ default = "strict"
         assert_eq!(sw.model_spec, "stub/m2");
         assert!(sw.reason.contains("mode:strict"), "reason={}", sw.reason);
         assert!(sw.reason.contains("threshold:42"), "reason={}", sw.reason);
+    }
+
+    #[tokio::test]
+    async fn sync_v2_does_not_mark_failed_plugin_enabled_and_retries_after_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_src = dir.path().join("retry-plugin");
+        std::fs::create_dir_all(&plugin_src).unwrap();
+        std::fs::write(
+            plugin_src.join("plugin.toml"),
+            "name = \"retry-plugin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let plugins_root = dir.path().join("plugins_root");
+        let mut mgr = PluginManager::new(&plugins_root);
+        let (id, entry) = mgr
+            .install_local(&plugin_src, &MarketplaceName::inline(), PluginScope::User)
+            .unwrap();
+        let manifest_path = entry.install_path.join("plugin.toml");
+        // 安装后破坏已落盘的 plugin.toml,使 enable_one 解析失败
+        std::fs::write(&manifest_path, "not valid toml ===").unwrap();
+
+        let (registries, _, registry) = test_registries_and_hooks();
+        let mut rt = PluginRuntime::new_with_manager(
+            mgr,
+            registries,
+            dir.path().to_path_buf(),
+            zhuye_protocol::ThreadId::new(),
+            registry,
+            None,
+        );
+
+        // 首次 sync:enable_one 失败,不得登记在 self.enabled
+        rt.sync_v2(&[id.to_string()], &[], &HashMap::new()).await;
+        assert!(
+            !rt.enabled.contains(&id.to_string()),
+            "启用失败的插件不应被记录在 enabled 中"
+        );
+
+        // 修复 manifest 后用完全相同的 enabled_list 再次 sync:应重试并成功启用
+        std::fs::write(
+            &manifest_path,
+            "name = \"retry-plugin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        rt.sync_v2(&[id.to_string()], &[], &HashMap::new()).await;
+        assert!(
+            rt.enabled.contains(&id.to_string()),
+            "修复 manifest 后同 enabled_list 再次 sync_v2 必须重试并启用"
+        );
     }
 }

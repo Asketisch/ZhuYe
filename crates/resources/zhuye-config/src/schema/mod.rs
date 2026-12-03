@@ -650,16 +650,29 @@ impl ContextWindowsSection {
         if key.is_empty() {
             return None;
         }
-        // 精确匹配(归一化后)。
+        // 精确匹配(归一化后):先查原始键命中(零分配快路径),再对配置条目键统一
+        // 归一化比对,避免 `"MiniMax-M3"` 这类混合大小写键漏掉精确命中并被较短
+        // 小写通用键(如 `"minimax"`)覆盖。多条碰撞时按归一化前原键字典序稳定取胜。
         if let Some(v) = self.entries.get(&key) {
             return Some(*v);
         }
-        // 单向前缀匹配,多候选取最长键(确定性)。
+        if let Some((_, v)) = self
+            .entries
+            .iter()
+            .filter(|(k, _)| normalize_model_key(k) == key)
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+        {
+            return Some(*v);
+        }
+        // 单向前缀匹配,同样对配置键归一化后取最长规范键(长度相等按原键字典序确定)。
         self.entries
             .iter()
-            .filter(|(k, _)| key.starts_with(k.as_str()))
-            .max_by_key(|(k, _)| k.len())
-            .map(|(_, v)| *v)
+            .filter_map(|(k, v)| {
+                let norm = normalize_model_key(k);
+                (!norm.is_empty() && key.starts_with(norm.as_str())).then_some((norm.len(), k, *v))
+            })
+            .max_by(|(la, ka, _), (lb, kb, _)| la.cmp(lb).then_with(|| kb.cmp(ka)))
+            .map(|(_, _, v)| v)
     }
 }
 

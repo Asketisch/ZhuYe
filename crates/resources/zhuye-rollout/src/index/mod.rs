@@ -968,23 +968,30 @@ pub fn fork_with_history(
 ) -> std::io::Result<ThreadId> {
     use std::io::Write;
 
-    // 1) 校验父会话存在并读取全部原始 records(同步,与
-    //    `reader::replay_path` 语义一致:空行跳过,畸形行 skip 不 panic)。
-    let parent_path = find_session_path(base, parent_id).ok_or_else(|| {
-        std::io::Error::new(
+    // 1) 校验父会话存在并按时间序读取全部保留文件(含已轮转 `.N.jsonl` 副本与活跃文件,
+    //    与 `reader::replay` 同口径;空行跳过,畸形行 skip 不 panic)。
+    let parent_paths = crate::reader::session_files(base, parent_id)?;
+    if parent_paths.is_empty() {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!(
                 "parent session {parent_id} not found under {}",
                 base.display()
             ),
-        )
-    })?;
-    let parent_content = std::fs::read_to_string(&parent_path)?;
-    let parent_records: Vec<RolloutRecord> = parent_content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<RolloutRecord>(l).ok())
-        .collect();
+        ));
+    }
+    let parent_active_path =
+        find_session_path(base, parent_id).unwrap_or_else(|| parent_paths.last().unwrap().clone());
+    let mut parent_records: Vec<RolloutRecord> = Vec::new();
+    for path in &parent_paths {
+        let content = std::fs::read_to_string(path)?;
+        parent_records.extend(
+            content
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<RolloutRecord>(l).ok()),
+        );
+    }
 
     // 2) 从父 SessionMeta 提取 model(子会话继承父模型)。
     let parent_model: String = parent_records
@@ -1089,7 +1096,7 @@ pub fn fork_with_history(
     let mut parent_f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&parent_path)?;
+        .open(&parent_active_path)?;
     writeln!(parent_f, "{fork_line}")?;
 
     Ok(child_id)

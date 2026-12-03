@@ -408,7 +408,7 @@ fn is_import_kind(kind: &str, lang: LanguageId) -> bool {
     match lang.as_str() {
         "rust" => kind == "use_declaration",
         "python" => matches!(kind, "import_statement" | "import_from_statement"),
-        "typescript" | "javascript" => kind == "import_statement",
+        "typescript" | "tsx" | "javascript" => kind == "import_statement",
         "go" => kind == "import_spec",
         _ => false,
     }
@@ -453,7 +453,7 @@ fn extract_module_names(text: &str, lang: LanguageId) -> Vec<String> {
                 }
             }
         }
-        "typescript" | "javascript" => {
+        "typescript" | "tsx" | "javascript" => {
             // `import x from "mod"` / `import "mod"`
             if let Some(idx) = text.find("from ") {
                 let rest = &text[idx + 5..];
@@ -475,7 +475,9 @@ fn extract_module_names(text: &str, lang: LanguageId) -> Vec<String> {
 }
 
 fn first_quoted(s: &str) -> Option<String> {
-    let start = s.find(['"', '`'])?;
+    // 修复原因/依据(L137):TS/TSX/JS 普遍使用单引号导入(`import x from 'mod'`),
+    // 原先只认 `"` 与 `` ` `` 导致单引号 import 语句全部提取为空。
+    let start = s.find(['"', '\'', '`'])?;
     let quote = s.as_bytes()[start] as char;
     let rest = &s[start + 1..];
     let end = rest.find(quote)?;
@@ -653,5 +655,19 @@ mod tests {
         sorted.sort();
         assert_eq!(names, sorted);
         assert!(names.contains(&"apple".to_string()));
+    }
+
+    /// 回归测试(L137):TSX 文件的 ES import 语句与 TypeScript 同等纳入依赖图。
+    #[test]
+    fn tsx_import_extraction() {
+        let mut g = CodeGraph::new();
+        index(
+            &mut g,
+            "App.tsx",
+            "import React from 'react';\nimport { Card } from './card';\nexport const App = () => <Card />;\n",
+        );
+        let imports = g.imports_of(Path::new("App.tsx"));
+        assert!(imports.contains(&"react".to_string()), "{imports:?}");
+        assert!(imports.contains(&"./card".to_string()), "{imports:?}");
     }
 }

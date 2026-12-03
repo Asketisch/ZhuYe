@@ -1057,6 +1057,19 @@ fn 工具执行记录严格模式默认关闭并支持配置() {
 }
 
 #[test]
+fn context_windows_lookup_mixed_case_not_shadowed_by_generic_prefix() {
+    let mut entries = HashMap::new();
+    entries.insert("MiniMax-M3".to_string(), 1_000_000);
+    entries.insert("minimax".to_string(), 200_000);
+    let cw = ContextWindowsSection { entries };
+
+    assert_eq!(cw.lookup("MiniMax-M3"), Some(1_000_000));
+    assert_eq!(cw.lookup("minimax/MiniMax-M3"), Some(1_000_000));
+    assert_eq!(cw.lookup("minimax-m3-preview"), Some(1_000_000));
+    assert_eq!(cw.lookup("minimax-m2"), Some(200_000));
+}
+
+#[test]
 fn 串行回合默认关闭并支持配置() {
     let default: ZhuyeConfig = toml::from_str("").unwrap();
     assert!(default.turn_scheduling.is_none());

@@ -133,6 +133,137 @@ impl LanguageGrid {
             language: || tree_sitter_javascript::LANGUAGE.into(),
         });
 
+        // 修复原因/依据(L137):此前仅注册了默认 5 门语言的 spec,Cargo.toml 中其余 18 个
+        // `lang-*` feature 与 `lang-all` 启用后仍全部报错 UnsupportedLanguage;这里为所有
+        // 可选 grammar 补齐 `#[cfg(feature = "...")]` 注册,并将 toml/markdown/kotlin 统一到
+        // 仅依赖 `tree-sitter-language` 的新绑定(避免引入旧版 `tree-sitter 0.19/0.20` 与
+        // `0.26` 产生 C 符号冲突导致全部语言解析返回 None),确保 `--features lang-all` 全量可用。
+        #[cfg(feature = "lang-java")]
+        specs.push(LanguageSpec {
+            id: LanguageId("java"),
+            extensions: &["java"],
+            language: || tree_sitter_java::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-cpp")]
+        specs.push(LanguageSpec {
+            id: LanguageId("cpp"),
+            extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+            language: || tree_sitter_cpp::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-c")]
+        specs.push(LanguageSpec {
+            id: LanguageId("c"),
+            extensions: &["c", "h"],
+            language: || tree_sitter_c::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-ruby")]
+        specs.push(LanguageSpec {
+            id: LanguageId("ruby"),
+            extensions: &["rb", "rake", "gemspec"],
+            language: || tree_sitter_ruby::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-bash")]
+        specs.push(LanguageSpec {
+            id: LanguageId("bash"),
+            extensions: &["sh", "bash", "zsh"],
+            language: || tree_sitter_bash::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-html")]
+        specs.push(LanguageSpec {
+            id: LanguageId("html"),
+            extensions: &["html", "htm"],
+            language: || tree_sitter_html::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-css")]
+        specs.push(LanguageSpec {
+            id: LanguageId("css"),
+            extensions: &["css"],
+            language: || tree_sitter_css::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-json")]
+        specs.push(LanguageSpec {
+            id: LanguageId("json"),
+            extensions: &["json"],
+            language: || tree_sitter_json::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-toml")]
+        specs.push(LanguageSpec {
+            id: LanguageId("toml"),
+            extensions: &["toml"],
+            language: || tree_sitter_toml_ng::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-yaml")]
+        specs.push(LanguageSpec {
+            id: LanguageId("yaml"),
+            extensions: &["yaml", "yml"],
+            language: || tree_sitter_yaml::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-markdown")]
+        specs.push(LanguageSpec {
+            id: LanguageId("markdown"),
+            extensions: &["md", "markdown"],
+            language: || tree_sitter_md::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-swift")]
+        specs.push(LanguageSpec {
+            id: LanguageId("swift"),
+            extensions: &["swift"],
+            language: || tree_sitter_swift::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-kotlin")]
+        specs.push(LanguageSpec {
+            id: LanguageId("kotlin"),
+            extensions: &["kt", "kts"],
+            language: || tree_sitter_kotlin_sg::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-csharp")]
+        specs.push(LanguageSpec {
+            id: LanguageId("csharp"),
+            extensions: &["cs"],
+            language: || tree_sitter_c_sharp::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-scala")]
+        specs.push(LanguageSpec {
+            id: LanguageId("scala"),
+            extensions: &["scala", "sc"],
+            language: || tree_sitter_scala::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-haskell")]
+        specs.push(LanguageSpec {
+            id: LanguageId("haskell"),
+            extensions: &["hs", "lhs"],
+            language: || tree_sitter_haskell::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-elixir")]
+        specs.push(LanguageSpec {
+            id: LanguageId("elixir"),
+            extensions: &["ex", "exs"],
+            language: || tree_sitter_elixir::LANGUAGE.into(),
+        });
+
+        #[cfg(feature = "lang-php")]
+        specs.push(LanguageSpec {
+            id: LanguageId("php"),
+            extensions: &["php"],
+            language: || tree_sitter_php::LANGUAGE_PHP.into(),
+        });
+
         let mut by_ext: HashMap<String, LanguageId> = HashMap::new();
         for spec in &specs {
             for ext in spec.extensions {
@@ -238,5 +369,45 @@ mod tests {
         let grid = LanguageGrid::with_defaults();
         let err = grid.parse(LanguageId("cobol"), "fn main() {}").unwrap_err();
         assert!(matches!(err, AstError::UnsupportedLanguage(_)));
+    }
+
+    /// 回归测试(L137):启用 `--features lang-all` 后 18 门扩展语言全部进注册表且能实际解析。
+    #[cfg(feature = "lang-all")]
+    #[test]
+    fn lang_all_registers_and_parses_all_18_optional_languages() {
+        let grid = LanguageGrid::with_defaults();
+        let samples: &[(&str, &str, &str)] = &[
+            ("Main.java", "java", "class Main { void f() {} }"),
+            ("a.cpp", "cpp", "int main() { return 0; }"),
+            ("a.c", "c", "int main(void) { return 0; }"),
+            ("a.rb", "ruby", "def f; 1; end"),
+            ("a.sh", "bash", "echo hi"),
+            ("a.html", "html", "<div>hi</div>"),
+            ("a.css", "css", "body { color: red; }"),
+            ("a.json", "json", "{\"a\": 1}"),
+            ("a.toml", "toml", "[pkg]\nname = \"x\"\n"),
+            ("a.yaml", "yaml", "a: 1\n"),
+            ("a.md", "markdown", "# Title\n"),
+            ("a.swift", "swift", "func f() -> Int { return 1 }"),
+            ("a.kt", "kotlin", "fun f(): Int = 1"),
+            ("a.cs", "csharp", "class C { void M() {} }"),
+            ("a.scala", "scala", "object A { val x = 1 }"),
+            ("a.hs", "haskell", "f x = x + 1"),
+            ("a.ex", "elixir", "defmodule A do def f, do: 1 end"),
+            ("a.php", "php", "<?php function f() { return 1; }"),
+        ];
+        for (path, expected_id, src) in samples {
+            let lang = grid
+                .for_ext(Path::new(path))
+                .unwrap_or_else(|| panic!("missing ext for {path}"));
+            assert_eq!(lang.0, *expected_id);
+            let tree = grid
+                .parse(lang, src)
+                .unwrap_or_else(|e| panic!("failed parse for {expected_id}: {e}"));
+            assert!(
+                tree.root_node().child_count() > 0,
+                "{expected_id} empty tree"
+            );
+        }
     }
 }

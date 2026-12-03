@@ -94,6 +94,54 @@ fn rewind_on_clean_tree_has_no_safety_snapshot() {
 }
 
 #[test]
+fn rewind_refuses_to_overwrite_ignored_user_files() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    run_git(dir, &["init", "-q"]).unwrap();
+    run_git(dir, &["config", "user.email", "test@zhuye.local"]).unwrap();
+    run_git(dir, &["config", "user.name", "zhuye-test"]).unwrap();
+    std::fs::write(dir.join("data.txt"), "checkpoint content").unwrap();
+    let target = create(dir, "original").unwrap().unwrap();
+    std::fs::remove_file(dir.join("data.txt")).unwrap();
+    std::fs::write(dir.join(".gitignore"), "data.txt\n").unwrap();
+    let current = create(dir, "removed").unwrap().unwrap();
+    std::fs::write(dir.join("data.txt"), "personal content").unwrap();
+
+    let error = rewind(dir, &target.sha).unwrap_err().to_string();
+    assert!(
+        error.contains("忽略") || error.contains("ignored"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("data.txt")).unwrap(),
+        "personal content"
+    );
+    assert_eq!(current_sha(dir).unwrap(), current.sha);
+}
+
+#[test]
+fn rewind_refuses_to_replace_directory_containing_ignored_files() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    run_git(dir, &["init", "-q"]).unwrap();
+    run_git(dir, &["config", "user.email", "test@zhuye.local"]).unwrap();
+    run_git(dir, &["config", "user.name", "zhuye-test"]).unwrap();
+    std::fs::write(dir.join("conflict"), "checkpoint content").unwrap();
+    let target = create(dir, "original").unwrap().unwrap();
+    std::fs::remove_file(dir.join("conflict")).unwrap();
+    std::fs::write(dir.join(".gitignore"), "conflict/\n").unwrap();
+    create(dir, "removed").unwrap().unwrap();
+    std::fs::create_dir(dir.join("conflict")).unwrap();
+    std::fs::write(dir.join("conflict/personal.txt"), "keep").unwrap();
+
+    assert!(rewind(dir, &target.sha).is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("conflict/personal.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
 fn rewind_on_dirty_tree_snapshots_uncommitted_work() {
     let Some(dir) = temp_repo("dirty") else {
         return;

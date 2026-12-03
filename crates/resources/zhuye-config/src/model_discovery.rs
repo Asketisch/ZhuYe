@@ -41,14 +41,15 @@ pub const DEFAULT_DISCOVERY_TIMEOUT_SECS: u64 = 20;
 /// 清单缓存 TTL(秒)—— 进程内,避免每次热重载都打一次上游。
 pub const DEFAULT_CATALOG_CACHE_TTL_SECS: u64 = 300;
 
-/// 进程内清单缓存:provider → (取回时刻, 条目)。
+/// 进程内清单缓存:(registry 实例及代际, provider) → (取回时刻, 条目)。
 ///
-/// 清单是 provider 级的事实,短时间内重复拉取没有新信息 —— 热重载、
-/// CLI 连续调用、live 层的模型探测都走这份缓存。
+/// 清单是特定 `ModelRegistry` 池配置下的事实,加入实例与代际范围键
+/// 避免同进程多个独立 `ModelRegistry` 共用相同组名时互相串用缓存。
 ///
 /// 类型用别名拆开(`clippy::type_complexity` 对
 /// `OnceLock<Mutex<HashMap<..>>>` 这种嵌套泛型直接报错)。
-type CatalogCache = Mutex<HashMap<String, (Instant, Vec<ModelInfo>)>>;
+type CacheKey = ((u64, u64), String);
+type CatalogCache = Mutex<HashMap<CacheKey, (Instant, Vec<ModelInfo>)>>;
 
 static CATALOG_CACHE: OnceLock<CatalogCache> = OnceLock::new();
 
@@ -87,18 +88,21 @@ pub async fn fetch_catalog(
     timeout_secs: u64,
 ) -> Result<DiscoveredCatalog, ConfigError> {
     let ttl = Duration::from_secs(DEFAULT_CATALOG_CACHE_TTL_SECS);
-    if let Some(cached) = read_cache(provider, ttl) {
+    // 修复原因/依据:此前全局缓存仅以组名 `provider` 作键,两个独立构建的
+    // `ModelRegistry` 使用相同组名但指向不同 client 时会读到对方的旧清单。
+    let scope = registry.catalog_cache_scope();
+    if let Some(cached) = read_cache(scope, provider, ttl) {
         return Ok(cached);
     }
     let catalog = fetch_catalog_uncached(registry, provider, timeout_secs).await?;
-    write_cache(provider, &catalog.models);
+    write_cache(scope, provider, &catalog.models);
     Ok(catalog)
 }
 
 /// 读缓存(未命中或已过期返回 `None`)。
-fn read_cache(provider: &str, ttl: Duration) -> Option<DiscoveredCatalog> {
+fn read_cache(scope: (u64, u64), provider: &str, ttl: Duration) -> Option<DiscoveredCatalog> {
     let cache = catalog_cache().lock().ok()?;
-    let (at, models) = cache.get(provider)?;
+    let (at, models) = cache.get(&(scope, provider.to_string()))?;
     if at.elapsed() > ttl {
         return None;
     }
@@ -110,9 +114,12 @@ fn read_cache(provider: &str, ttl: Duration) -> Option<DiscoveredCatalog> {
 }
 
 /// 写缓存。
-fn write_cache(provider: &str, models: &[ModelInfo]) {
+fn write_cache(scope: (u64, u64), provider: &str, models: &[ModelInfo]) {
     if let Ok(mut cache) = catalog_cache().lock() {
-        cache.insert(provider.to_string(), (Instant::now(), models.to_vec()));
+        cache.insert(
+            (scope, provider.to_string()),
+            (Instant::now(), models.to_vec()),
+        );
     }
 }
 
@@ -319,5 +326,77 @@ mod tests {
             .await
             .expect("静态解析不应失败");
         assert_eq!(resolved.as_deref(), Some("openai/gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn 独立registry相同组名不串用模型清单缓存() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zhuye_llm::{CredentialPool, OpenAIClient, OpenAIConfig, PoolEntry};
+
+        clear_catalog_cache();
+
+        let s1 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "model-from-r1" }]
+            })))
+            .mount(&s1)
+            .await;
+
+        let s2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "model-from-r2" }]
+            })))
+            .mount(&s2)
+            .await;
+
+        let c1_client = std::sync::Arc::new(
+            OpenAIClient::new(OpenAIConfig {
+                api_key: "k1".into(),
+                base_url: Some(s1.uri()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let c2_client = std::sync::Arc::new(
+            OpenAIClient::new(OpenAIConfig {
+                api_key: "k2".into(),
+                base_url: Some(s2.uri()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let r1 = ModelRegistry::new();
+        r1.register_pool(
+            "openai",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: c1_client,
+                    label: "a".into(),
+                    weight: 1,
+                }],
+            },
+        );
+        let r2 = ModelRegistry::new();
+        r2.register_pool(
+            "openai",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: c2_client,
+                    label: "b".into(),
+                    weight: 1,
+                }],
+            },
+        );
+
+        let c1 = fetch_catalog(&r1, "openai", 5).await.unwrap();
+        let c2 = fetch_catalog(&r2, "openai", 5).await.unwrap();
+        assert_eq!(c1.models[0].id, "model-from-r1");
+        assert_eq!(c2.models[0].id, "model-from-r2");
     }
 }

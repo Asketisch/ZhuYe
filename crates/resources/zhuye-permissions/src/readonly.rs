@@ -232,7 +232,13 @@ fn classify_git(args: &[String]) -> AccessKind {
         "status" | "log" | "diff" | "show" | "blame" | "annotate" | "grep" | "describe"
         | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "ls-remote" | "cat-file"
         | "for-each-ref" | "shortlog" | "whatchanged" | "version" | "help" | "count-objects"
-        | "fsck" | "reflog" => AccessKind::ReadOnly,
+        | "fsck" => AccessKind::ReadOnly,
+
+        // 修复原因：reflog 的 expire / delete 会修改仓库，不能整个子命令放行。
+        "reflog" => match rest.first().map(String::as_str) {
+            None | Some("show" | "list" | "exists") => AccessKind::ReadOnly,
+            _ => AccessKind::Writes,
+        },
 
         // `git config`:读 `--get` / `--list` / `-l`,写 `name value`。
         "config" => {
@@ -250,7 +256,13 @@ fn classify_git(args: &[String]) -> AccessKind {
         // `git branch`:带 `-a` / `-v` / `--list` 是读,其余(创建/删除/改名)是写。
         "branch" => {
             if has_any_flag(rest, &["-a", "-v", "-vv", "--list", "--show-current"])
-                && !has_any_flag(rest, &["-d", "-D", "-m", "-M", "-c", "-C"])
+                && !has_any_flag(
+                    rest,
+                    &[
+                        "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+                        "--force", "-f",
+                    ],
+                )
             {
                 AccessKind::ReadOnly
             } else {
@@ -267,7 +279,10 @@ fn classify_git(args: &[String]) -> AccessKind {
             }
         }
         "remote" => {
-            if rest.is_empty() || has_any_flag(rest, &["-v", "--verbose"]) {
+            if rest
+                .iter()
+                .all(|arg| matches!(arg.as_str(), "-v" | "--verbose"))
+            {
                 AccessKind::ReadOnly
             } else {
                 AccessKind::Writes
@@ -291,15 +306,51 @@ fn classify_gh(args: &[String]) -> AccessKind {
     let Some(noun) = args.first().map(|s| s.as_str()) else {
         return AccessKind::Unknown;
     };
+    if noun == "api" {
+        // 修复原因：字段或输入体默认改为 POST，紧凑形式的方法参数也必须识别。
+        if args.iter().skip(1).any(|arg| {
+            arg == "-f"
+                || arg == "-F"
+                || arg == "--field"
+                || arg == "--raw-field"
+                || arg == "--input"
+                || arg.starts_with("--field=")
+                || arg.starts_with("--raw-field=")
+                || arg.starts_with("--input=")
+                || (arg.starts_with("-f") && arg.len() > 2)
+                || (arg.starts_with("-F") && arg.len() > 2)
+        }) {
+            return AccessKind::Writes;
+        }
+        let mut index = 1;
+        while index < args.len() {
+            let arg = &args[index];
+            let value = if arg == "-X" || arg == "--method" {
+                index += 1;
+                match args.get(index) {
+                    Some(value) => Some(value.as_str()),
+                    None => return AccessKind::Unknown,
+                }
+            } else {
+                arg.strip_prefix("--method=")
+                    .or_else(|| arg.strip_prefix("-X").filter(|v| !v.is_empty()))
+            };
+            if let Some(value) = value {
+                if !value.eq_ignore_ascii_case("GET") {
+                    return AccessKind::Writes;
+                }
+            }
+            index += 1;
+        }
+        return AccessKind::ReadOnly;
+    }
     let Some(verb) = args.get(1).map(|s| s.as_str()) else {
         // `gh pr` / `gh issue` 无动词 —— 保守。
         return AccessKind::Unknown;
     };
 
     // 读动词:view / list / status / diff / checks / checks 等。
-    let read_verbs = [
-        "view", "list", "status", "diff", "checks", "checks", "download",
-    ];
+    let read_verbs = ["view", "list", "status", "diff", "checks"];
     if read_verbs.contains(&verb) {
         return AccessKind::ReadOnly;
     }
@@ -307,24 +358,10 @@ fn classify_gh(args: &[String]) -> AccessKind {
     let write_verbs = [
         "create", "merge", "close", "reopen", "edit", "delete", "comment", "review", "approve",
         "ready", "lock", "unlock", "transfer", "pin", "unpin", "rerun", "cancel", "add", "remove",
-        "set", "submit", "publish", "upload", "release",
+        "set", "submit", "publish", "upload", "release", "download",
     ];
     if write_verbs.contains(&verb) {
         return AccessKind::Writes;
-    }
-    // `gh api`:`-X GET`(默认)是读,其它方法写。
-    if noun == "api" {
-        return if has_any_flag(args, &["-X", "--method"]) {
-            // 检查方法名
-            let upper: Vec<String> = args.iter().map(|a| a.to_ascii_uppercase()).collect();
-            if upper.iter().any(|a| a == "GET") {
-                AccessKind::ReadOnly
-            } else {
-                AccessKind::Writes
-            }
-        } else {
-            AccessKind::ReadOnly
-        };
     }
     AccessKind::Unknown
 }
@@ -398,6 +435,23 @@ mod tests {
         assert_eq!(kind("mv a b"), AccessKind::Writes);
         assert_eq!(kind("chmod 755 x"), AccessKind::Writes);
         assert_eq!(kind("touch new.txt"), AccessKind::Writes);
+    }
+
+    #[test]
+    fn stateful_git_and_gh_operations_are_not_readonly() {
+        for command in [
+            "git reflog expire --all",
+            "git remote -v add origin example",
+            "git branch --list --delete example",
+            "gh api repos/example -f state=closed",
+            "gh api repos/example --method=POST",
+            "gh api repos/example -XPOST",
+            "gh release download v1",
+        ] {
+            assert_ne!(kind(command), AccessKind::ReadOnly, "{command}");
+        }
+        assert_eq!(kind("git reflog show"), AccessKind::ReadOnly);
+        assert_eq!(kind("gh api repos/example -X GET"), AccessKind::ReadOnly);
     }
 
     #[test]

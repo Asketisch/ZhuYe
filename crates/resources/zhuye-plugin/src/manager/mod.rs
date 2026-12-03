@@ -31,7 +31,7 @@ pub use report::{InstallReport, PluginInstallFailure};
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 
@@ -47,6 +47,18 @@ const INSTALLED_FILE: &str = "installed_plugins.json";
 
 /// plugin 缓存的根目录(相对 `plugins_root`)。
 const CACHE_DIR: &str = "cache";
+
+fn valid_cache_version(version: &str) -> bool {
+    if version.trim().is_empty()
+        || version.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return false;
+    }
+    let mut parts = Path::new(version).components();
+    matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+}
 
 /// 线程安全的插件管理器。
 ///
@@ -161,6 +173,12 @@ impl PluginManager {
             PluginId::new(&manifest.name, marketplace.as_str())?
         };
         let version = manifest.version.unwrap_or_else(|| "0.0.0".into());
+        // 修复原因：版本直接作为路径段时，绝对路径或父目录段可让安装写出缓存根目录。
+        if !valid_cache_version(&version) {
+            return Err(PluginError::Validation(
+                "插件版本必须是安全的单一路径段".into(),
+            ));
+        }
 
         // 已装检查 —— 同 (id, scope) 已存在则报错。
         if self.state.entries_for(&id).iter().any(|e| e.scope == scope) {
@@ -168,6 +186,9 @@ impl PluginManager {
         }
 
         let install_path = self.cache_path_for(&id, &version);
+        if !self.is_managed_cache_path(&id, &version, &install_path) {
+            return Err(PluginError::Validation("插件缓存路径包含符号链接".into()));
+        }
         if install_path.exists() {
             return Err(PluginError::InstallDirConflict(install_path));
         }
@@ -243,25 +264,30 @@ impl PluginManager {
             return Err(PluginError::ManagedLocked(id.to_string()));
         }
         let entries = self.state.entries_for(id);
-        let target = entries
+        let entry = entries
             .iter()
             .find(|e| e.scope == scope)
-            .ok_or_else(|| PluginError::NotInstalled(id.to_string()))?
-            .install_path
-            .clone();
+            .ok_or_else(|| PluginError::NotInstalled(id.to_string()))?;
+        let target = entry.install_path.clone();
+        let managed = self.is_managed_cache_path(id, &entry.version, &target);
         let removed = self.state.remove_scope(id, scope);
         if removed == 0 {
             return Err(PluginError::NotInstalled(id.to_string()));
         }
         self.save()?;
-        if target.exists()
-            && let Err(e) = fs::remove_dir_all(&target)
-        {
-            tracing::warn!(
-                install_path = %target.display(),
-                error = %e,
-                "uninstall: 移除 cache 目录失败,JSON 已清理"
-            );
+        if managed {
+            if target.exists()
+                && let Err(e) = fs::remove_dir_all(&target)
+            {
+                tracing::warn!(
+                    install_path = %target.display(),
+                    error = %e,
+                    "uninstall: 移除 cache 目录失败,JSON 已清理"
+                );
+            }
+        } else {
+            // 修复原因：旧版本或被篡改的状态可能指向用户目录，不能递归删除。
+            tracing::warn!(install_path = %target.display(), "uninstall: 跳过非托管缓存路径");
         }
         Ok(())
     }
@@ -294,6 +320,24 @@ impl PluginManager {
             .join(id.marketplace())
             .join(id.name())
             .join(version)
+    }
+
+    fn is_managed_cache_path(&self, id: &PluginId, version: &str, target: &Path) -> bool {
+        if !valid_cache_version(version) || self.cache_path_for(id, version) != target {
+            return false;
+        }
+        let cache = self.plugins_root.join(CACHE_DIR);
+        let marketplace = cache.join(id.marketplace());
+        let plugin = marketplace.join(id.name());
+        // 缓存祖先若是符号链接，词法上位于根内也可能指向用户目录。
+        [
+            cache.as_path(),
+            marketplace.as_path(),
+            plugin.as_path(),
+            target,
+        ]
+        .into_iter()
+        .all(|path| !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()))
     }
 
     // ── v1.0.0-rc2:生命周期 helpers ──────────────────────────────────

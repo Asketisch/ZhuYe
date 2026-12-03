@@ -69,20 +69,36 @@ pub fn apply_replace(
     target_kind: &str,
     replacement: &str,
 ) -> Result<(String, String), AstError> {
+    let (new_source, unified, _) = apply_replace_counted(source, tree, target_kind, replacement)?;
+    Ok((new_source, unified))
+}
+
+/// 同 [`apply_replace`],额外返回实际替换的节点数(避免工具端按 diff 行正则估算误报为 0)。
+pub fn apply_replace_counted(
+    source: &str,
+    tree: &tree_sitter::Tree,
+    target_kind: &str,
+    replacement: &str,
+) -> Result<(String, String, usize), AstError> {
     let mut ranges = collect_node_ranges(tree, target_kind);
     // review 修复:同类节点天然嵌套(`a + b + c` 的 binary_expression、
     // 嵌套 if 等),嵌套子 range 会让倒序 splice 触发 non-monotonic
     // 断言(debug panic;release 走防御分支静默返回原文、0 diff,用户
     // 以为替换成功实际什么都没写)。只保留最外层目标节点。
     drop_contained_ranges(&mut ranges);
+    let count = ranges.len();
     if ranges.is_empty() {
         let empty_diff = TextDiff::from_lines(source, source);
-        return Ok((source.to_string(), format!("{}", empty_diff.unified_diff())));
+        return Ok((
+            source.to_string(),
+            format!("{}", empty_diff.unified_diff()),
+            0,
+        ));
     }
     let new_source = splice_replacements(source, &ranges, replacement);
     let diff = TextDiff::from_lines(source, &new_source);
     let unified = format!("{}", diff.unified_diff());
-    Ok((new_source, unified))
+    Ok((new_source, unified, count))
 }
 
 /// 走 `tree` 收集所有 `kind == <target>` 节点的 byte range。

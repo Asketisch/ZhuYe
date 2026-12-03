@@ -535,7 +535,7 @@ pub async fn unregister(registries: &LoaderRegistries, plugin_id: &PluginId) -> 
 
 // ── Agent frontmatter 解析 ────────────────────────────────────────────
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 struct AgentFrontmatter {
     #[serde(default)]
     name: Option<String>,
@@ -550,19 +550,28 @@ struct AgentFrontmatter {
 fn parse_agent_frontmatter(
     loaded: &crate::capabilities::agents::LoadedAgent,
 ) -> Result<SubAgentSpec, String> {
-    let raw = loaded
-        .frontmatter_raw
-        .as_deref()
-        .ok_or_else(|| "missing frontmatter".to_string())?;
-    let fm: AgentFrontmatter =
-        serde_yaml::from_str(raw).map_err(|e| format!("frontmatter YAML parse: {e}"))?;
+    let fm: AgentFrontmatter = match loaded.frontmatter_raw.as_deref() {
+        Some(raw) => {
+            serde_yaml::from_str(raw).map_err(|e| format!("frontmatter YAML parse: {e}"))?
+        }
+        None if !loaded.body.trim().is_empty() => AgentFrontmatter::default(),
+        None => return Err("missing frontmatter".to_string()),
+    };
     let role = derive_role(&loaded.name);
     let allowed_tools = fm.tools.unwrap_or_default();
+    // 修复原因/依据:原实现丢弃 YAML frontmatter 之后的 Markdown 正文并拿 description 当作 system_prompt,
+    // 导致长篇 agent 指导正文全部丢失;优先使用正文作为 system_prompt,仅正文为空时才回退 description。
+    let body = loaded.body.trim();
+    let system_prompt = if !body.is_empty() {
+        body.to_string()
+    } else {
+        fm.description.unwrap_or_default()
+    };
     Ok(SubAgentSpec {
         name: fm.name.unwrap_or_else(|| loaded.name.clone()),
         role,
         model: fm.model,
-        system_prompt: fm.description.unwrap_or_default(),
+        system_prompt,
         allowed_tools,
         data_transfer: zhuye_subagent::DataTransferConfig::default(),
         max_turns: None,
@@ -790,13 +799,36 @@ mod tests {
         catalog.lock().add_plugin_skills(id.as_str(), &skill_metas);
         assert!(catalog.lock().plugin_ids().contains(&id.to_string()));
 
-        // Agent frontmatter 解析成功
+        // Agent frontmatter 解析成功且保留 Markdown 正文为 system_prompt
         let agent = &loaded.agents[0];
         let spec = parse_agent_frontmatter(agent).unwrap();
         assert_eq!(spec.name, "Reviewer");
         assert_eq!(spec.role, "full_review");
         assert!(spec.model.is_some());
         assert_eq!(spec.allowed_tools, vec!["read", "grep"]);
+        assert_eq!(spec.system_prompt, "# body");
+
+        // 无 frontmatter 但有 Markdown 正文也能作为 system_prompt 加载;若 frontmatter 有正文且无 description 同样保留
+        let body_only = crate::capabilities::agents::LoadedAgent {
+            name: "full:plain".into(),
+            file_path: tmp.path().join("plain.md"),
+            description: None,
+            frontmatter_raw: None,
+            body: "只写正文的系统提示词".into(),
+        };
+        let plain_spec = parse_agent_frontmatter(&body_only).unwrap();
+        assert_eq!(plain_spec.system_prompt, "只写正文的系统提示词");
+
+        // 正文为空时回退 frontmatter description
+        let desc_fallback = crate::capabilities::agents::LoadedAgent {
+            name: "full:short".into(),
+            file_path: tmp.path().join("short.md"),
+            description: Some("fallback desc".into()),
+            frontmatter_raw: Some("description: fallback desc\n".into()),
+            body: String::new(),
+        };
+        let fb_spec = parse_agent_frontmatter(&desc_fallback).unwrap();
+        assert_eq!(fb_spec.system_prompt, "fallback desc");
     }
 
     #[test]

@@ -20,6 +20,7 @@
 ### 2. 安装模型 = 缓存复制,不是链接也不是增量同步
 
 - `install_local` 的流程:找 manifest → 解析 → 构造 id 与版本 → 检查已装 → `copy_dir_all` 复制到 cache 目录(`<root>/cache/<marketplace>/<plugin>/<version>/`)→ 写 `installed_plugins.json` 条目。
+- 插件版本只能是安全的单一路径段；安装和卸载都拒绝沿缓存符号链接或异常状态路径操作用户目录。
 - **装完就是一份独立副本**:改源目录不会反映到已装的插件上,**迭代插件必须 reinstall**。
 - 同 `(id, scope)` 重复安装 → `PluginError::AlreadyInstalled`(报错文案「插件已安装」);cache 目录已存在 → `PluginError::InstallDirConflict`。
 - marketplace 的 git fetcher 在目标目录已存在时先删后 clone(简化 reinstall 路径);远端参数会校验,拒绝以 `-` 开头的值(否则会被 git 当成选项执行任意命令)。
@@ -27,7 +28,8 @@
 
 ### 3. 扫描与挂载分离
 
-- `capabilities::scan_all` 是纯函数:只扫不挂,返回 `LoadedPlugin`(按类别分组)与一组 `CapabilityError`。
+- `capabilities::scan_all` 是纯函数:只扫不挂,返回 `LoadedPlugin`(按类别分组)与一组 `CapabilityError`;其中 `agents` 会保留 frontmatter 后的 Markdown 正文供 `parse_agent_frontmatter` 优先作为 `system_prompt`(正文为空时才回退 `description`)。
+- `runtime::sync_v2` 只把真正 `enable_one` 成功的插件登记进 `enabled`,失败项不写入集合以免同配置重载无法重试;`DepResolver::resolve_node` 在任意前置依赖缺失、循环或安装失败时拒绝继续安装父插件。
 - `loader::register` / `loader::unregister` 负责真接到各 registry(工具 / hook / MCP / 技能 / 子代理 / 命令表)。
 - 能力类别共六类:五个 loader 文件(`capabilities/agents.rs`、`commands.rs`、`hooks.rs`、`mcp.rs`、`skills.rs`)+ WASM 组件工具(manifest `[[wasm_tools]]`,扫描在 `capabilities/mod.rs`,进程内实例化在 `loader.rs`;未启用 `wasm` feature 时跳过并告警)。
 

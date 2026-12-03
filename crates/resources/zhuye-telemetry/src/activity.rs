@@ -463,7 +463,16 @@ pub fn map_event(event: &Event) -> Option<ActivityEvent> {
         ),
         EventMsg::ApprovalRequest(e) => (
             ActivityKind::ApprovalRequest,
-            format!("Approval pending: {:?}", e.kind),
+            // 修复原因：审批载荷包含原始工具参数和预览，不能直接写入活动日志。
+            match &e.kind {
+                zhuye_protocol::ApprovalKind::Tool { tool_name, .. } => {
+                    format!("Tool approval pending: {tool_name}")
+                }
+                zhuye_protocol::ApprovalKind::Hook { hook_name, .. } => {
+                    format!("Hook approval pending: {hook_name}")
+                }
+                zhuye_protocol::ApprovalKind::Plan { .. } => "Plan approval pending".to_string(),
+            },
             ActivityLevel::Warn,
             Actor::user(),
         ),
@@ -601,6 +610,27 @@ pub async fn pump_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_activity_never_persists_tool_arguments() {
+        let (dir, logger) = temp_logger();
+        let event = Event::new(
+            "sub-1",
+            EventMsg::ApprovalRequest(zhuye_protocol::ApprovalRequestEvent {
+                request_id: "approval-1".into(),
+                kind: zhuye_protocol::ApprovalKind::Tool {
+                    tool_name: "bash".into(),
+                    args: serde_json::json!({"cmd": "private synthetic input"}),
+                },
+                risk: Default::default(),
+            }),
+        );
+        let activity = map_event(&event).unwrap();
+        assert!(activity.summary.contains("bash"));
+        logger.record(activity).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("activity.jsonl")).unwrap();
+        assert!(!body.contains("private synthetic input"));
+    }
 
     fn temp_logger() -> (TempDirGuard, ActivityLogger) {
         let dir = TempDirGuard(tempfile::tempdir().unwrap());
