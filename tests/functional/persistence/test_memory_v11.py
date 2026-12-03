@@ -223,6 +223,66 @@ def _write_project_memory_agent(sandbox) -> None:
     )
 
 
+def test_非法主题文件不影响合法记忆召回(serve_session, mock_script, sandbox) -> None:
+    """目录中的无效主题名不会使合法主题的记忆注入整体失败。"""
+    require_binary()
+    _write_project_memory_agent(sandbox)
+    topics = sandbox.cwd / ".zhuye/agent-memory/default/topics"
+    topics.mkdir(parents=True)
+    (topics / "architecture.md").write_text("## Database\npostgres memory sentinel")
+    (topics / "invalid name.md").write_text("unrelated")
+    script = mock_script(['{"type":"request_echo"}'])
+    with serve_session(env=sandbox.mock_env(script)) as session:
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "postgres"}]})
+    payload = _echo_payload(events)
+    assert "postgres memory sentinel" in json.dumps(payload["system"], ensure_ascii=False), payload
+
+
+def test_sqlite运行中手工编辑与后续写入均保留(serve_session, mock_script, sandbox) -> None:
+    """同一会话中人工编辑投影后，下一次工具写入保留两方数据。"""
+    require_binary()
+    _write_project_memory_agent(sandbox)
+    script = mock_script([
+        '{"type":"tool_call","name":"memory","args":{"action":"write","key":"A","value":"original"}}',
+        '{"type":"text","text":"first done"}',
+        '{"type":"tool_call","name":"memory","args":{"action":"write","key":"B","value":"new entry"}}',
+        '{"type":"text","text":"second done"}',
+        '{"type":"request_echo"}',
+    ])
+    env = sandbox.mock_env(script)
+    env["ZHUYE_MEMORY_BACKEND"] = "sqlite"
+    with serve_session(env=env) as session:
+        first = session.submit({"type": "user_input", "items": [{"type": "text", "text": "写入记忆"}]})
+        assert any(e["msg"]["type"] == "tool_call_end" and not e["msg"]["is_error"] for e in first), first
+        md = sandbox.cwd / ".zhuye/agent-memory/default/MEMORY.md"
+        md.write_text("## A\nmanual edit\n\n## C\nmanual addition\n")
+        second = session.submit({"type": "user_input", "items": [{"type": "text", "text": "继续写入"}]})
+        assert any(e["msg"]["type"] == "tool_call_end" and not e["msg"]["is_error"] for e in second), second
+        body = md.read_text()
+        assert "manual edit" in body and "manual addition" in body and "new entry" in body, body
+        third = session.submit({"type": "user_input", "items": [{"type": "text", "text": "manual edit new entry"}]})
+    system = json.dumps(_echo_payload(third)["system"], ensure_ascii=False)
+    assert "manual edit" in system and "new entry" in system, system
+
+
+def test_长中文会话笔记仍注入上下文(serve_session, mock_script, sandbox) -> None:
+    """合法但超过注入字节预算的中文笔记保留 UTF-8 摘要。"""
+    require_binary()
+    note = "关键资料" * 900
+    script = mock_script([
+        json.dumps({"type": "tool_call", "name": "add_session_note", "args": {"text": note}}, ensure_ascii=False),
+        '{"type":"text","text":"saved"}',
+        '{"type":"request_echo"}',
+    ])
+    with serve_session(env=sandbox.mock_env(script)) as session:
+        first = session.submit({"type": "user_input", "items": [{"type": "text", "text": "保存笔记"}]})
+        assert any(e["msg"]["type"] == "tool_call_end" and not e["msg"]["is_error"] for e in first), first
+        second = session.submit({"type": "user_input", "items": [{"type": "text", "text": "继续"}]})
+    messages = json.dumps(_echo_payload(second)["messages"], ensure_ascii=False)
+    assert "Session Memory" in messages and "关键资料关键资料" in messages, messages[:1000]
+    assert "…" in messages
+
+
 def test_sqlite后端_中文检索与投影(serve_session, mock_script, sandbox) -> None:
     """`ZHUYE_MEMORY_BACKEND=sqlite`:中文条目经 memory 工具写入 →
     `memory.db` 条目库 + MEMORY.md 投影落盘;**新会话**(新 thread、

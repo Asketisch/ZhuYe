@@ -120,7 +120,7 @@ def test_未知程序与含引号命令保守审批(serve_session, mock_script, 
     assert had_approval, f"{cmd} 应保守审批:{msg_types(evs)}"
 
 
-@pytest.mark.parametrize("cmd", ["echo hi>marker", "sed -i s/a/b/ marker", "sort -omarker input", "find . -fprint marker", "curl -o marker http://127.0.0.1/"])
+@pytest.mark.parametrize("cmd", ["echo hi>marker", "sed -i s/a/b/ marker", "sort -omarker input", "find . -fprint marker", "curl -o marker http://127.0.0.1/", "git reflog expire --all", "gh api repos/example -f state=closed", "gh release download v1"])
 def test_可写命令拒绝审批后无副作用(serve_session, mock_script, sandbox, cmd: str) -> None:
     """附着重定向、写入选项和可执行程序不得绕过审批。"""
     script = mock_script([json.dumps({"type": "tool_call", "name": "bash", "args": {"cmd": cmd}}), '{"type":"text","text":"done"}'])

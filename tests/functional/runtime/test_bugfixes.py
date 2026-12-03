@@ -187,6 +187,24 @@ def test_token预算耗尽零文本_发_token_budget_exhausted(
         assert tc is not None and tc["msg"]["status"] == "token_budget_exceeded"
 
 
+def test_resume保留会话token预算(serve_session, mock_script, sandbox) -> None:
+    """恢复会话必须应用与新会话相同的 token 上限。"""
+    from wire import rollout_thread_id
+
+    with serve_session(env=sandbox.mock_env(mock_script(['{"type":"text","text":"initial"}']))) as first:
+        first.submit({"type": "user_input", "items": [{"type": "text", "text": "开始"}]})
+        thread_id = rollout_thread_id(sandbox.home)
+    sandbox.write_config('\n[token_budget]\nsession_total_tokens = 1\n')
+    steps = ['{"type":"tool_call","name":"echo","args":{"text":"must-not-run"}}',
+             '{"type":"text","text":"done"}']
+    with serve_session(args=["--resume", thread_id], env=sandbox.mock_env(mock_script(steps))) as resumed:
+        events = resumed.submit({"type": "user_input", "items": [{"type": "text", "text": "继续"}]})
+    complete = next(e["msg"] for e in events if e["msg"]["type"] == "turn_complete")
+    assert complete["status"] == "token_budget_exceeded", events
+    # 模型流可能已发起工具调用，但预算检查必须阻止工具执行和完成回执。
+    assert not any(e["msg"]["type"] == "tool_call_end" for e in events), events
+
+
 def test_预算耗尽但有最终答案_不误报_error(serve_session, mock_script) -> None:
     """反向守护:预算耗尽但强制收口轮产出了文本(合法完成)→
     **不得**发 error 事件(避免把正常收口当故障)。"""
@@ -267,6 +285,14 @@ def test_active_tools_白名单裁掉内置工具(serve_session, mock_script, sa
     tools = payload["tools"]
     assert tools == ["get_weather"], f"白名单应裁到只剩 get_weather: {tools}"
     assert "bash" not in tools and "write" not in tools, tools
+
+
+def test_active_tools_白名单无匹配时模型不见其他工具(serve_session, mock_script, sandbox) -> None:
+    """白名单无匹配时必须发送空工具集，不能回退暴露全部已注册工具。"""
+    require_binary()
+    sandbox.write_config('\n[active]\ntools = ["not_registered"]\n')
+    payload = _register_and_probe(serve_session, mock_script)
+    assert payload["tools"] == [], payload
 
 
 def test_active_disallowed_tools_黑名单排除(serve_session, mock_script, sandbox) -> None:
@@ -506,3 +532,78 @@ def test_PostToolUseFailure对Io错误正常派发且遵守matcher(serve_session
     assert evt["tool"] == "read"
     assert evt["error"]["type"] == "io"
     assert isinstance(evt["error"].get("message"), str) and len(evt["error"]["message"]) > 0
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="命令式 hook 使用 sh")
+def test_Stop自动快照使用当前工作区(serve_session, mock_script, sandbox) -> None:
+    """切换 worktree 后 Stop 快照只提交当前工作区，缺少工作区时安全跳过。"""
+    import shlex
+    import subprocess
+    from wire import ZHUYE_BIN
+
+    require_binary()
+    cp_hook = ZHUYE_BIN.parent / "zhuye-cp-hook"
+    assert cp_hook.is_file(), cp_hook
+    def git(root, *args):
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+    git(sandbox.cwd, "init", "-q")
+    git(sandbox.cwd, "config", "user.email", "test@localhost")
+    git(sandbox.cwd, "config", "user.name", "test")
+    (sandbox.cwd / "seed.txt").write_text("seed")
+    git(sandbox.cwd, "add", "seed.txt")
+    git(sandbox.cwd, "commit", "-qm", "initial")
+    root_head = git(sandbox.cwd, "rev-parse", "HEAD")
+    (sandbox.cwd / "root-only.txt").write_text("leave uncommitted")
+
+    missing = subprocess.run([str(cp_hook)], cwd=sandbox.cwd, input='{"kind":"stop"}', text=True, capture_output=True, check=True)
+    assert "no workspace" in missing.stderr
+    assert git(sandbox.cwd, "rev-parse", "HEAD") == root_head
+
+    plug = sandbox.home / "checkpoint-plugin"
+    plug.mkdir()
+    (plug / "plugin.toml").write_text('name = "cpcheck"\nversion = "0.1.0"\nhooks = "./hooks.json"\n')
+    (plug / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": shlex.quote(str(cp_hook)), "timeout": 15}
+    ]}]}}))
+    installed = run_cli(sandbox, "plugin", "install", str(plug))
+    assert installed.returncode == 0, installed.stderr
+    worktree = sandbox.home / "worktree"
+    script = mock_script([
+        json.dumps({"type": "tool_call", "name": "EnterWorktree", "args": {"branch": "cp-target", "path": str(worktree)}}),
+        json.dumps({"type": "tool_call", "name": "write", "args": {"path": "only-worktree.txt", "content": "checkpoint me"}}),
+        '{"type":"text","text":"done"}',
+    ])
+    with serve_session(args=["--plugin", "cpcheck@inline"], env=sandbox.mock_env(script)) as session:
+        session.wait_global(lambda e: e.get("msg", {}).get("type") == "plugin_loaded", timeout=10)
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "创建工作树并写入"}]})
+    ends = [e["msg"] for e in events if e["msg"].get("type") == "tool_call_end"]
+    assert len(ends) == 2 and all(not e["is_error"] for e in ends), ends
+    assert git(sandbox.cwd, "rev-parse", "HEAD") == root_head
+    assert (sandbox.cwd / "root-only.txt").read_text() == "leave uncommitted"
+    assert git(worktree, "show", "HEAD:only-worktree.txt") == "checkpoint me"
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="命令式 hook 使用 sh")
+def test_hook错误输出跨UTF8边界不终止会话(serve_session, mock_script, sandbox) -> None:
+    """外部 hook 失败时的多字节错误摘要不会使执行任务 panic。"""
+    require_binary()
+    plug = sandbox.home / "unicode-hook"
+    plug.mkdir()
+    (plug / "plugin.toml").write_text('name = "unicodehook"\nversion = "0.1.0"\nhooks = "./hooks.json"\n')
+    command = "printf '%s' '" + "x" * 199 + "中文错误' >&2; exit 1"
+    (plug / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "echo", "hooks": [
+        {"type": "command", "command": command, "timeout": 10}
+    ]}]}}))
+    installed = run_cli(sandbox, "plugin", "install", str(plug))
+    assert installed.returncode == 0, installed.stderr
+    script = mock_script([
+        '{"type":"tool_call","name":"echo","args":{"text":"test"}}',
+        '{"type":"text","text":"continued"}',
+    ])
+    with serve_session(args=["--plugin", "unicodehook@inline"], env=sandbox.mock_env(script)) as session:
+        session.wait_global(lambda e: e.get("msg", {}).get("type") == "plugin_loaded", timeout=10)
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "执行"}]})
+    ends = [e["msg"] for e in events if e["msg"].get("type") == "tool_call_end"]
+    assert len(ends) == 1 and ends[0]["is_error"] is True, ends
+    assert "x" * 199 in json.dumps(ends[0]["output"], ensure_ascii=False)
+    assert any(e["msg"].get("type") == "turn_complete" for e in events), events

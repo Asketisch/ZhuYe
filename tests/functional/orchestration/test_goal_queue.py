@@ -58,6 +58,41 @@ def _store_path(sandbox) -> Path:
     return sandbox.home / ".zhuye" / "queue" / f"{thread_id}.json"
 
 
+def test_队列写入失败不报告成功也不改变状态(serve_session, mock_script, sandbox) -> None:
+    """磁盘不可写时拒绝入队、清空和启动，内存与文件保留已有任务。"""
+    require_binary()
+    _install_goal_queue_plugin(sandbox)
+    script = mock_script([
+        '{"type":"tool_call","name":"queue","args":{"action":"add","prompt":"old"}}',
+        '{"type":"text","text":"ready"}',
+        '{"type":"tool_call","name":"queue","args":{"action":"add","prompt":"new"}}',
+        '{"type":"tool_call","name":"queue","args":{"action":"clear"}}',
+        '{"type":"tool_call","name":"queue","args":{"action":"start"}}',
+        '{"type":"tool_call","name":"queue","args":{"action":"list"}}',
+        '{"type":"text","text":"checked"}',
+    ])
+    with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)}) as session:
+        first = session.submit({"type": "user_input", "items": [{"type": "text", "text": "加入任务"}]})
+        added = next(e["msg"] for e in first if e.get("msg", {}).get("type") == "tool_call_end")
+        assert added["is_error"] is False, added
+        task_id = added["output"]["metadata"]["id"]
+        store = _store_path(sandbox)
+        original_mode = store.stat().st_mode
+        before = json.loads(store.read_text())
+        store.chmod(0o444)
+        try:
+            second = session.submit({"type": "user_input", "items": [{"type": "text", "text": "再次操作"}]})
+            ends = [e["msg"] for e in second if e.get("msg", {}).get("type") == "tool_call_end"]
+            assert len(ends) == 4, ends
+            assert [e["is_error"] for e in ends] == [True, True, True, False], ends
+            listing = ends[-1]["output"]["metadata"]
+            assert listing["count"] == 1 and listing["tasks"][0]["id"] == task_id, listing
+            assert listing["tasks"][0]["status"] == "queued"
+            assert json.loads(store.read_text()) == before
+        finally:
+            store.chmod(original_mode)
+
+
 def test_goal任务入队并跑到底(serve_session, mock_script, sandbox) -> None:
     """add_goal(objective + verify + budget)→ start → 目标模式执行:
     EnterGoalMode 注入、verdict=met 判完成、任务结清 done。"""

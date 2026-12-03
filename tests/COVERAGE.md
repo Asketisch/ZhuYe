@@ -8,11 +8,11 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 528 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 540 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
-| SDK 单测 | `sdks/*/tests/` | SDK 纯逻辑(mock serve),随包发布 | ✅ | Python 28 / TS 40 条 |
+| SDK 单测 | `sdks/*/tests/` | SDK 纯逻辑(mock serve),随包发布 | ✅ | Python 33 / TS 43 条 |
 | 原生 Python 绑定 | `tests/native-python/` | 安装实际构建的 PyO3 wheel,验证 Python 接口 | ✅ | 2 条 |
 | crate 单测 | `crates/**/tests/` | 内部单元与集成 | — | 既有 |
 | **实模型演练层**(可选) | `tests/live/` | **真实模型**下的引擎行为(协议形状 + 全量端到端场景) | ❌ | 16 条 pytest + 87 场景(cli_e2e 双轨套件:真模型本地跑,网关模式进 CI) |
@@ -108,7 +108,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | 评测流水线离线自检 | 固定 12 条真实任务在 mock provider 下跑通沙箱 / 验收 / 评分 / 门禁全链路,产出成功率、耗时、工具调用与前后差值 | — | — | `tests/eval/run_offline.sh`(并入 functional 套件);真模型基线见 docs/eval-baseline.md | — |
 | MCP 客户端 OAuth(http) | 本地 HTTP 服务要求 Bearer:凭据齐备时自动发现端点并换 token、握手成功;无凭据时明确上报「需要授权」 | — | — | 本地 HTTP 服务(裸 TCP)验证元数据发现 → token 端点 → 带 token 握手 | — |
 | MCP 工具清单动态刷新 | 服务端 `notifications/tools/list_changed` 后：新工具可调用、下线工具不可见 | — | — | `test_runtime_hardening.py` + mock `MOCK_LIST_CHANGED` | — |
-| MCP 用户交互请求(elicitation) | 宿主收到 `mcp_elicitation`（form 字段逐项 / link 链接）并回 `mcp_elicitation_response`，工具结果带回用户输入；宿主不回执时按 TTL 以 `cancel` 了结，回合不再挂起 | — | — | `test_runtime_hardening.py`:本地 stdio 服务在工具调用中发起 `elicitation/create`，回执与超时两条路径 | — |
+| MCP 用户交互请求(elicitation) | 新建和恢复会话的宿主均收到 `mcp_elicitation` 并可回执；宿主不回执时按 TTL 以 `cancel` 了结 | — | — | `test_runtime_hardening.py`:本地 stdio 服务在工具调用中发起交互请求，覆盖回执与超时 | — |
 | MCP 资源与取消 | 本地服务资源列表、混合文本和二进制、嵌入资源逐字段传递；中断时服务端收到对应请求 ID 的取消通知 | — | — | `test_runtime_hardening.py`:stdio 资源往返 + 无响应读取取消及服务端通知 | — |
 | 审批交互(approve / deny / bubble / shell 规则) | T5–T7、shell 动态语法与只读副作用命令审批、O14(bubble)；`test_runtime_hardening.py` 覆盖动态语法宽放行仍需审批 | —(integrations 已迁能力层) | — | ✅ | — |
 | 敏感路径保护(元数据只读) | 可写根内 `.git` 不可写、普通文件可写;平台无法强制时如实上报并在宿主强制要求下失败关闭；bash `metadata.path_protection` 上报 enforced/unsupported | — | — | macOS Seatbelt deny 规则真机验证;Linux 报告 `unsupported`(规则按位合并)并在 `strict_paths` 下拒绝执行；`test_runtime_hardening.py` 校验 metadata | — |
@@ -134,11 +134,14 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | KMS 知识库插件(install → serve --plugin → MCP 读写 → 磁盘落盘) | I12 | —(独立二进制 `zhuye-kms-server`) | — | ✅(zhuye-kms 28 例) | — |
 | Computer Use 插件(headless 降级及无效输入拒绝;真机截屏走 real feature 手动验) | I13、I23 | —(独立二进制 `zhuye-computer-use-server`) | — | ✅(降级 2 例) | — |
 | Browser 插件 shim(降级态 wire 协议全字段:initialize / tools/list 上游命名 / isError 修复指引 / stdin 关闭即退出;真机 open→snapshot→click 走捆绑二进制手动验) | F39(v0.2 起页面寻址语义归上游 agent-browser,submodule 钉版) | —(独立二进制 `zhuye-browser-server`) | — | ✅(降级 6 例 + crate 单测 12 例) | — |
-| Shell 会话插件(run → read → kill 生命周期及后台子进程清理) | I14、I16 | —(独立二进制 `zhuye-shell-server`) | — | ✅(zhuye-shell 7 例) | — |
+| Shell 会话插件(run → read → kill 生命周期及后台子进程清理) | I14、I16 | —(独立二进制 `zhuye-shell-server`) | — | ✅(zhuye-shell 8 例) | — |
 | Git 工作流插件(分支/PR 探测 + tag checkpoint + Stop 自动 checkpoint hook 永远退出 0) | I15 | —(独立二进制 `zhuye-git-tools-server` + `zhuye-cp-hook`) | — | ✅(zhuye-git 21 例 + git-tools 11 例) | — |
 | Markdown Git 指令与字面代码隔离 | —(库接口无 serve 入口) | — | — | ✅(代码块、行内代码、链接与引用定义、转义和参数校验) | — |
 | Git 后台命令输出上限与超时 | I15(大仓库截断时统计不可用) | — | — | ✅(双输出流有界读取及超时终止) | — |
-| Git checkpoint 标签失败与回退安全快照 | I15、T20(子目录快照、干净提交可回退、安全快照失败停止) | — | — | ✅(拒绝回退、保留普通提交及子目录回退恢复) | — |
+| Git checkpoint 标签失败与回退安全快照 | I15、T20、T20b(子目录快照、干净提交可回退、安全快照失败停止、拒绝覆盖忽略文件) | — | — | ✅(拒绝回退、保留普通提交及子目录回退恢复、文件与目录冲突) | — |
+| Coordinator 便笺路径边界 | `test_worker_isolation.py`(非法名称与链接写入拒绝、原文件保留、列表不泄露) | — | — | ✅(名称、符号链接和硬链接回归) | — |
+| Stop hook 工作区与错误摘要 | `test_bugfixes.py`(切换 worktree 后只快照当前工作区、缺失目录跳过、UTF-8 错误摘要正常拒绝) | — | — | ✅(多字节边界与旧事件兼容) | — |
+| 队列持久化故障 | `test_goal_queue.py`(只读文件时入队、清空与启动报错，列表和磁盘保持一致) | — | — | ✅(删除、派发和终态重试) | — |
 | 插件 Hook 持久化禁用及恢复 | C8 | — | — | ✅(延迟注册及重新注册) | — |
 | 插件显式加载(`serve --plugin` 覆盖 config) | I7 | — | K9(Python)/ K10(TS,plugins) | — | — |
 | 门控型 bundled 插件(默认态零变化金测试 / disabled_plugins 注册门控 / disallowed_tools 分层叠加 / verify-hooks 双路径 Stop 否决续作) | G1–G4(`test_gated_plugins.py`) | — | — | ✅(zhuye-plugin bundled 3 例 + zhuye-tools builtin 门控 2 例 + zhuye-hooks enable_hook_names 1 例 + headless goal_queue 判定 2 例) | — |
@@ -164,7 +167,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | v1.11 基建#11:显式完全托管模式(`exec/serve --full-auto`/`--yolo`,Bubble 启动 + 初始模式通告 + Prompt 工具 bubble 自动批准) | ✔(5 条,见 `test_full_auto.py`:启动通告 / 别名等效 / ZHUYE_APPROVALS=1 下 write 免阻塞自动批准 / 默认不发通告 / 与 --plan-mode 互斥) | ✅(clap 互斥由用例 5 直接驱动) | —(复用既有 PermissionModeChanged / PermissionBubble 事件,无新变体) | ✅(zhuye-exec headless `initial_permission_mode` 纯函数 1 例:三分支与 full_auto>plan_mode 优先级;zhuye-core `with_initial_permission_mode` Bubble 例;submission_loop 通告分支由功能层覆盖) | — |
 | v1.11 基建#6:队列支持多 goal(`queue add_goal` + driver 探针驱动目标模式执行) | ✔(2 条,见 `test_goal_queue.py`:单 goal EnterGoalMode→met→ExitGoalMode→done 字段级 / 两 goal 严格串行 started_at 先后) | —(工具参数面) | —(无新 Op/EventMsg 变体;复用 EnterGoalMode/ExitGoalMode) | ✅(zhuye-stream goal watcher 4 例:跑到底 / 双 goal 串行 / 无探针拒绝 / 失败结清;zhuye-exec queue_tool add_goal 3 例:roundtrip 字段透传 / 参数校验 / Prompt 权限;zhuye-goal outcome 记忆) | — |
 | v1.11 基建#8:deepagents 式记忆(topic 多文件 wiki / consolidate 去重 / 跨会话笔记召回 / 后台自动整理) | ✔(5 条,见 `test_memory_v11.py`:topic 工具全链路含落盘路径 / consolidate 合并统计 / 跨会话召回含原文 / 零相关不注入 / env 节流后台整理) | —(工具参数面) | —(无新 Op/EventMsg 变体;召回经既有 system-reminder 通道) | ✅(zhuye-memory topics 5 例 + consolidate 7 例;zhuye-notes recall 6 例;memory_tool topic/consolidate 4 例;MetaKind 新变体;zhuye-exec headless 节流 env 解析 1 例:缺省 / 0 关闭 / 非法回退 / 上限钳制 / 空白容忍) | live `memory_scopes_inject` / `memory_write_recall_roundtrip` |
-| v1.11 M5a:SQLite 记忆后端(`ZHUYE_MEMORY_BACKEND=sqlite`:条目版本库 / FTS5 中文检索 / MEMORY.md 投影 / 墓碑防复活 / notes workspace 归属) | ✔(3 条,见 `test_memory_v11.py`:sqlite 中文检索与投影含跨进程 system 注入 / 删除后投影不复活含 list 存活面 / sqlite 模式跨会话笔记归属召回含 workspace 字段落盘) | —(工具参数面:memory 工具 schema 未变,行为经环境变量切换) | —(无新 Op/EventMsg 变体;MemoryAccess 审计复用既有 record) | ✅(zhuye-memory sqlite 模块 24 例:schema 幂等与 meta / change 端口生命周期·墓碑·CAS·重名 / retrieve 中文·单字·门控·时间窗·墓碑过滤·预算装箱·MATCH 表达式 / project 首次导入幂等·外部编辑·墓碑拦截·投影导出 / store 读写删复活·乐观锁·作用域隔离·trait 路由;bm25 CJK 分词 6 例:纯中文 bigram / 混合不跨类 / 全半角折叠 / 标点分隔 / 中文查询命中 / 旧用例不回归;zhuye-notes 归属 1 例:scoped 召回过滤与旧口径并存) | —(默认关闭,`ZHUYE_MEMORY_BACKEND=sqlite` 显式启用;后端切换不改协议) |
+| v1.11 M5a:SQLite 记忆后端(`ZHUYE_MEMORY_BACKEND=sqlite`:条目版本库 / FTS5 中文检索 / MEMORY.md 投影 / 墓碑防复活 / notes workspace 归属) | ✔(4 条,见 `test_memory_v11.py`:sqlite 中文检索与投影含跨进程 system 注入 / 删除后投影不复活 / 笔记归属召回 / 同会话人工编辑后继续写入并召回) | —(工具参数面:memory 工具 schema 未变,行为经环境变量切换) | —(无新 Op/EventMsg 变体;MemoryAccess 审计复用既有 record) | ✅(zhuye-memory sqlite 回归覆盖外部编辑合并、跨实例并发写入、冲突时保留投影与墓碑) | —(默认关闭,`ZHUYE_MEMORY_BACKEND=sqlite` 显式启用;后端切换不改协议) |
 | v1.11 基建#13:GitHub topic 插件发现(`marketplace discover --topic`,默认 zhuye-plugin) | ✔(2 条,见 `test_plugin_discover.py`:参数面字段级 / 网络解析链路条件跑) | ✅(clap 参数面由用例 1 直接驱动) | —(纯 CLI 展示面,无 Op/EventMsg) | ✅(zhuye-plugin discover 4 例:空 topic 拒绝 / URL 构造与 limit 钳制 0→1·超限→100 / 响应全字段解析与空白描述过滤·topics 缺省 / 坏 JSON 与空清单;非 2xx 错误映射为网络路径,由条件网络用例覆盖) | — |
 | v1.11 桌面#3:复杂度分级路由(`[routing.main.complexity]` effort 档位→模型映射,model_call 自动选模型) | ✔(2 条,见 `test_complexity_routing.py`:low 档命中映射模型 / 未配置档位回退 primary / 无映射模型不变) | —(config 参数面,由 zhuye-config 单测承担) | —(无新 Op/EventMsg 变体;复用 SetEffort) | ✅(zhuye-config 复杂度解析 2 例:非空档位提取 / 空白丢弃;zhuye-core `effort_model_route` 查表 1 例:命中 / 未配置 / 空表 / Clone 共享 RwLock 热重载可见;ReasoningEffortMirror 增 Hash derive) | — |
 | v1.11 F6:组合透明性(`zhuye doctor --dump-config` 生效配置 JSON 快照,密钥脱敏) | ✔(2 条,见 `test_dump_config.py`:空配置结构 + 密钥值不出现在整份 JSON / anthropic 段生效反映 provider·model_spec·凭据 label·has_api_key;runner 门禁下的 env 隔离口径见用例内注释) | ✅(doctor 子命令参数面) | —(CLI 只读诊断面,无 Op/EventMsg) | ✅(zhuye-cli doctor 2 例:凭据脱敏只出布尔·条目无 api_key 字段·段级与池双路径 / 路由与 complexity 档位映射·无 routing 段不 panic) | — |
@@ -222,6 +225,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
   `## <key>` 条目块落盘、读回正文、删除后条目消失;rollout 追加
   `MemoryAccess::Write` 审计记录(agent_type / turn_id 字段级)。
 - **T11 整份记忆保护**:旧格式或无法拆分的文档拒绝条目写入和删除,断言工具错误与文件原文不变。
+- **T31b**:绝对路径未读时禁止覆盖；字节分页返回 mtime，外部修改后禁止写入。
 - **T12** `[sandbox].os_level = false` 显式关闭端到端生效(此前只桥接
   `Some(true)`,用户关不掉);env `ZHUYE_SANDBOX_OS_LEVEL=1` 逃生口压掉
   config。目标取 OS 可写但沙箱 allow 列表外的路径(macOS /Users/Shared)。
@@ -245,6 +249,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 - **T25** 用户级权限文件遵循 `ZHUYE_HOME` 隔离，空值回退 `HOME`，断言实际工具拒绝或放行结果。
 
 - **T26** 用户权限文件损坏时拒绝工具，文件修复后恢复按规则执行。
+- **Notebook 字段保留**：编辑 cell 后仍保留执行结果、其他 cell 与根级扩展字段。
 
 - **T27** 不同 `ZHUYE_HOME` 的用户记忆分别读写，不使用默认用户目录或另一数据目录的内容。
 
@@ -441,9 +446,10 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
   读到(`trigger_tokens=7777` 命中、`$HOME` 那份的 1111 不出现)——
   配置与 session-notes 同一套 `ZHUYE_HOME` 语义。
 - **工具裁切(P-09)**:`[active] tools` 白名单 → 引擎发给模型的工具集恰为
-  白名单(mock `request_echo` 观测,字段级);`[active] disallowed_tools`
+  白名单；无匹配时模型收到空工具集(mock `request_echo` 观测,字段级);`[active] disallowed_tools`
   黑名单 → bash 消失、read 与客户端远程工具保留;无配置 → 内置工具
   默认全量暴露(向后兼容)。
+- **恢复预算**：恢复会话应用配置的 token 上限，预算耗尽时不执行模型发起的工具。
 - **提示词关闭(P-08)**:`.zhuye/prompts/default.md` 覆盖 `## system.plan-mode`
   为 `off` → 引擎 system prompt 不含 `## Plan Mode` / `ExitPlanMode`,
   自定义 `## system.main` 全文生效;未覆盖时 Plan Mode 段保持既有行为。
@@ -484,9 +490,9 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 
 ### C10–C19 组 CLI 深度参数面(`test_cli.py`,原 `tests/rust/cli_deep.sh` 194 断言迁入 + secrets 接线)
 - **C10** login:4 provider 路径 / 缺 key 报错(含 api_key 提示)/ 短 key
-  告警与 `--force` 静默 / `config show` 脱敏与 `--reveal`。
+  告警与 `--force` 静默 / `config show` 的 OAuth、遥测及请求头脱敏与 `--reveal`。
 - **C11** config:set 回显 / ls 新值与 `<unset>` / 非法 key 列出允许清单 /
-  unset 复位 / show 打印 ZhuyeConfig 头。
+  unset 复位 / show 打印 ZhuyeConfig 头；损坏配置拒绝更新并保留原文。
 - **C12** mcp:stdio+http add / `--command`×`--url` 互斥(rc=2)/ ls 标注
   传输 / show(stdio/http)/ `test` 真 mock server 列出双工具、坏 binary
   报 failed to start / remove / registry ls 三条目 + 有效 id + unknown 报错。
@@ -502,7 +508,7 @@ C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 - **C16** plugin:marketplace add/ls/缺 manifest 报错 / install / info
   (user scope + version)/ show manifest / enable 写入 config、disable
   移除 / uninstall + not installed / 本地目录 inline 安装 / refresh +
-  marketplace remove。
+  marketplace remove 保留目录来源原数据；安装拒绝越界的插件版本。
 - **C17** workspace(本地 clone / `file://` + `--depth 1` shallow 标记 /
   坏 URL 报 git clone)、update(版本 + cargo install 提示 + check-only)、
   doctor(常规段 + network probe skipped + `--check-network`)、lsp(空配置
@@ -845,16 +851,17 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/test_runner.py` | 7 条(测试入口自检) |
 | `functional/runtime/test_wire_harness.py` | 8 条(隔离、会话日志、非法输出、提前断线和终态缓冲自检) |
 | `functional/cli/test_agents_md.py` | 4 条(v1.11 基建#9:默认注入 / 用户级+项目级顺序 / 显式关闭 / 无文件不注入) |
-| `functional/runtime/test_full_auto.py` | 5 条(v1.11 基建#11:启动通告 / yolo 别名 / bubble 自动批准 / 默认不通告 / plan 互斥) |
+| `functional/runtime/test_full_auto.py` | 6 条(v1.11 基建#11:启动及恢复通告 / yolo 别名 / bubble 自动批准 / 默认不通告 / plan 互斥) |
 | `functional/orchestration/test_goal_queue.py` | 2 条(v1.11 基建#6:单 goal 字段级全链 / 多 goal 严格串行) |
-| `functional/persistence/test_memory_v11.py` | 8 条(v1.11 基建#8:topic 全链路 / consolidate / 跨会话召回 / 零相关 / 后台节流;M5a:sqlite 中文检索与投影 / 删除不复活 / 笔记归属召回) |
-| `functional/persistence/test_persona_preferences.py` | 4 条(v1.x F19:persona 注入 / 显式关闭 / 偏好 pending 不注入 / accept 后同会话注入 + CLI 状态机) |
+| `functional/persistence/test_memory_v11.py` | 10 条(v1.11 基建#8:topic 全链路 / 非法主题隔离 / consolidate / 跨会话召回 / 零相关 / 后台节流;M5a:sqlite 中文检索与投影 / 删除不复活 / 笔记归属召回 / 人工编辑与后续写入) |
+| `functional/orchestration/test_worker_isolation.py` | 4 条(三种工作树创建场景 / Coordinator 便笺路径边界) |
+| `functional/persistence/test_persona_preferences.py` | 5 条(v1.x F19:persona 注入 / 显式关闭 / 偏好 pending 不注入 / accept 后同会话注入 + CLI 状态机 / 跨进程并发拒绝) |
 | `functional/runtime/test_plugin_discover.py` | 2 条(v1.11 基建#13:参数面 / 真网络条件跳) |
 | `functional/runtime/test_complexity_routing.py` | 2 条(v1.11 桌面#3:档位命中映射 / 回退 primary) |
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
 | `functional/runtime/test_smart_switch.py` | 1 条(v1.12 智能切换:402 余额耗尽分类 + 跨组 spec_fallback 成功收尾) |
-| **能力覆盖层合计** | **528 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **547 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |

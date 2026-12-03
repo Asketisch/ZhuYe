@@ -437,6 +437,43 @@ def test_C10_login四provider与脱敏(sandbox) -> None:
     assert p.returncode == 0, p.stderr
     assert "very short" not in p.stdout + p.stderr
 
+    cfg = sandbox.home / ".zhuye" / "config.toml"
+    cfg.write_text('''[hooks.langfuse_tracker]
+secret_key = "private-telemetry-value"
+[mcp_servers.demo]
+type = "http"
+url = "https://example.invalid"
+[mcp_servers.demo.oauth]
+token = "private-oauth-value"
+client_secret = "private-client-value"
+[mcp_servers.demo.headers]
+Authorization = "private-header-value"
+''')
+    hidden = run_cli(sandbox, "config", "show")
+    revealed = run_cli(sandbox, "config", "show", "--reveal")
+    for secret in ("private-telemetry-value", "private-oauth-value", "private-client-value", "private-header-value"):
+        assert secret not in hidden.stdout
+        assert secret in revealed.stdout
+
+
+def test_损坏配置不能被更新命令覆盖(sandbox) -> None:
+    """配置解析失败时登录、配置和 MCP 修改均失败并保留原文件。"""
+    require_binary()
+    cfg = sandbox.home / ".zhuye" / "config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    broken = '# 保留用户原文件\n[invalid\n'
+    cfg.write_text(broken)
+    commands = [
+        ("login", "--provider", "openai", "--api-key", "synthetic-key"),
+        ("config", "set", "openai.model", "example"),
+        ("config", "unset", "openai.model"),
+        ("mcp", "add", "example", "--command", "echo"),
+    ]
+    for command in commands:
+        result = run_cli(sandbox, *command)
+        assert result.returncode != 0, command
+        assert cfg.read_text() == broken, command
+
 
 def test_C11_config_set_unset_ls(sandbox) -> None:
     """config set / ls / 非法 key / unset / show 输出契约。"""
@@ -444,6 +481,11 @@ def test_C11_config_set_unset_ls(sandbox) -> None:
     p = run_cli(sandbox, "config", "set", "anthropic.model", "claude-x-test")
     assert p.returncode == 0, p.stderr
     assert "set anthropic.model = claude-x-test" in p.stdout
+
+    key = "private-cli-key-123456"
+    p = run_cli(sandbox, "config", "set", "openai.api_key", key)
+    assert p.returncode == 0, p.stderr
+    assert key not in p.stdout + p.stderr
 
     ls = run_cli(sandbox, "config", "ls")
     assert "claude-x-test" in ls.stdout
@@ -672,6 +714,7 @@ def test_C16_plugin_marketplace全链路(sandbox) -> None:
         "plugins": [{"name": "hello", "version": "0.1.0",
                      "source": {"source": "directory", "path": "./plugins/hello"}}],
     }))
+    (mkt / "personal-data.txt").write_text("keep this")
 
     p = run_cli(sandbox, "plugin", "marketplace", "add", "deep-mk",
                 "--from", "directory", "--path", str(mkt))
@@ -712,6 +755,20 @@ def test_C16_plugin_marketplace全链路(sandbox) -> None:
     p = run_cli(sandbox, "plugin", "marketplace", "remove", "deep-mk")
     assert p.returncode == 0 and "removed marketplace 'deep-mk'" in p.stdout
     assert "deep-mk" not in run_cli(sandbox, "plugin", "marketplace", "ls").stdout
+    assert (mkt / "personal-data.txt").read_text() == "keep this"
+    assert (mkt / ".claude-plugin" / "marketplace.json").is_file()
+
+
+def test_插件版本不能越过缓存目录(sandbox) -> None:
+    """不可信插件版本不能作为路径越过受管理的缓存目录。"""
+    require_binary()
+    plugin = sandbox.cwd / "bad-version"
+    plugin.mkdir()
+    (plugin / "plugin.toml").write_text('name = "bad-version"\nversion = "../escape"\n')
+    result = run_cli(sandbox, "plugin", "install", str(plugin))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert not (sandbox.home / ".zhuye/plugins/cache/inline/escape").exists()
+    assert (plugin / "plugin.toml").exists()
 
 
 def test_C17_workspace_update_doctor_lsp_security(sandbox) -> None:

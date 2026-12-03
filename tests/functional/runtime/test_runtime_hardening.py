@@ -464,8 +464,9 @@ MOCK_DISCONNECT_ON_CALL = "1"
     assert "turn_complete" in msg_types(events), msg_types(events)
 
 
-def test_MCP用户交互请求回执驱动工具结果(serve_session, mock_script, sandbox) -> None:
-    """MCP server 发起 elicitation:宿主收到请求并回执,工具结果带回用户输入。"""
+@pytest.mark.parametrize("resume", [False, True], ids=["新会话", "恢复会话"])
+def test_MCP用户交互请求回执驱动工具结果(resume, serve_session, mock_script, sandbox) -> None:
+    """新建和恢复会话均向宿主转发 MCP 交互请求及答复。"""
     require_binary()
     _require_mock_mcp()
     sandbox.write_config(
@@ -477,6 +478,14 @@ command = {json.dumps(str(MOCK_MCP))}
 MOCK_ELICITATION = {json.dumps(json.dumps(_DEFAULT_ELICITATION, ensure_ascii=False))}
 '''
     )
+    args = []
+    if resume:
+        from wire import rollout_thread_id
+        first_script = mock_script(['{"type":"text","text":"initial"}'])
+        with serve_session(env=sandbox.mock_env(first_script)) as first:
+            _mcp_ready(first, "elicit")
+            first.submit({"type": "user_input", "items": [{"type": "text", "text": "开始"}]})
+            args = ["--resume", rollout_thread_id(sandbox.home)]
     script = mock_script(
         [
             json.dumps(
@@ -489,7 +498,7 @@ MOCK_ELICITATION = {json.dumps(json.dumps(_DEFAULT_ELICITATION, ensure_ascii=Fal
             '{"type":"text","text":"done"}',
         ]
     )
-    with serve_session(env=sandbox.mock_env(script)) as session:
+    with serve_session(args=args, env=sandbox.mock_env(script)) as session:
         _mcp_ready(session, "elicit")
         sub_id = session.send({"type": "user_input", "items": [{"type": "text", "text": "调用工具"}]})
         request = session.wait_global(lambda e: e.get("msg", {}).get("type") == "mcp_elicitation")

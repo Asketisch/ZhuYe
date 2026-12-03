@@ -154,3 +154,23 @@ def test_偏好accept后注入与CLI状态机(serve_session, mock_script, sandbo
     assert run_cli(sandbox, "preference", "forget", "verbosity").returncode == 0
     state = json.loads((sandbox.home / ".zhuye" / "preferences.json").read_text())
     assert "verbosity" not in state.get("prefs", {}), state
+
+
+def test_并发拒绝不同偏好均保留(sandbox) -> None:
+    """多个 CLI 进程并发更新偏好时不能覆盖其他人的拒绝。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    require_binary()
+    path = sandbox.home / ".zhuye" / "preferences.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"prefs": {
+        f"key-{i}": {"key": f"key-{i}", "value": "value", "observations": 1,
+                     "status": "active", "evidence": []}
+        for i in range(12)
+    }}))
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(lambda i: run_cli(sandbox, "preference", "reject", f"key-{i}"), range(12)))
+    assert all(result.returncode == 0 for result in results), [result.stderr for result in results]
+    state = json.loads(path.read_text())["prefs"]
+    assert len(state) == 12
+    assert all(entry["status"] == "rejected" for entry in state.values()), state

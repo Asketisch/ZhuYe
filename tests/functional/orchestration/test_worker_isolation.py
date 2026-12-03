@@ -1,6 +1,7 @@
 """子代理工作区隔离与会话归属。"""
 
 import json
+import os
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +10,44 @@ from pathlib import Path
 import pytest
 
 from wire import rollout_records
+
+
+def test_coordinator便笺限制读取和写入路径(sandbox, serve_session, mock_script):
+    sandbox.write_config('[coordinator]\nenabled = true\n')
+    script = mock_script([
+        json.dumps({"type": "tool_call", "name": "WriteNote", "args": {"name": "inside", "body": "safe"}}),
+        '{"type":"text","text":"ready"}',
+        json.dumps({"type": "tool_call", "name": "ReadNotes", "args": {"name": "../outside"}}),
+        '{"type":"text","text":"done"}',
+        json.dumps({"type": "tool_call", "name": "WriteNote", "args": {"name": "link", "body": "changed"}}),
+        '{"type":"text","text":"done"}',
+        json.dumps({"type": "tool_call", "name": "ReadNotes", "args": {}}),
+        '{"type":"text","text":"done"}',
+    ])
+
+    def end(events):
+        return next(e["msg"] for e in events if e["msg"].get("type") == "tool_call_end")
+
+    def turn(session):
+        return end(session.submit({"type": "user_input", "items": [{"type": "text", "text": "处理便笺"}]}))
+
+    with serve_session(env=sandbox.mock_env(script)) as session:
+        created = turn(session)
+        assert created["is_error"] is False, created
+        root = Path(created["output"]["metadata"]["path"]).parent
+        outside = root.parent / "outside.md"
+        outside.write_text("classified-note-value")
+        traversal = turn(session)
+        assert traversal["is_error"] is True, traversal
+        if os.name != "nt":
+            (root / "link.md").symlink_to(outside)
+        rejected = turn(session)
+        if os.name != "nt":
+            assert rejected["is_error"] is True, rejected
+            assert outside.read_text() == "classified-note-value"
+        listed = turn(session)
+        assert listed["is_error"] is False, listed
+        assert "classified-note-value" not in json.dumps(listed["output"], ensure_ascii=False)
 
 
 @pytest.mark.parametrize("repository", ["missing", "unborn", "ready"])

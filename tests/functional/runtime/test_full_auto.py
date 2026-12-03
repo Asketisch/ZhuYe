@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from wire import ZHUYE_BIN, msg_types, require_binary
+from wire import ZHUYE_BIN, first_event, msg_types, require_binary
 
 pytestmark = pytest.mark.usefixtures("sandbox")
 
@@ -76,6 +76,25 @@ def test_yolo别名等效(serve_session, mock_script) -> None:
         and e["msg"].get("to") == "bubble"
     ]
     assert changed, "别名 --yolo 未触发 bubble 模式通告"
+
+
+def test_resume时完全托管仍通告bubble(serve_session, mock_script, sandbox) -> None:
+    """恢复会话显式指定 full-auto 后仍须通告 Bubble 初始模式。"""
+    from wire import rollout_thread_id
+
+    require_binary()
+    initial = mock_script(['{"type":"text","text":"initial"}'])
+    with serve_session(env=sandbox.mock_env(initial)) as session:
+        session.submit({"type": "user_input", "items": [{"type": "text", "text": "开始"}]})
+        thread_id = rollout_thread_id(sandbox.home)
+    resumed_script = mock_script(['{"type":"text","text":"resumed"}'])
+    with serve_session(args=["--resume", thread_id, "--full-auto"],
+                       env=sandbox.mock_env(resumed_script)) as session:
+        events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "继续"}]})
+        changed = [e["msg"] for e in session.all_events()
+                   if e["msg"].get("type") == "permission_mode_changed"]
+    assert any(e["from"] == "auto" and e["to"] == "bubble" for e in changed), changed
+    assert first_event(events, "turn_complete")["msg"]["status"] == "success"
 
 
 def test_完全托管下Prompt工具自动批准(serve_session, mock_script, sandbox) -> None:

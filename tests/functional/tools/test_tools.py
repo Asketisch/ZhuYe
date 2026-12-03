@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Any
@@ -773,6 +774,44 @@ def test_T20_干净checkpoint可回退且安全快照失败时停止(serve_sessi
     assert git("show", "HEAD:tracked.txt").stdout == "unsaved changes\n"
 
 
+def test_T20b_rewind拒绝覆盖忽略文件(serve_session, mock_script, sandbox) -> None:
+    """回退目标与用户忽略文件冲突时，工具报错并保留文件和当前提交。"""
+    import subprocess
+
+    require_binary()
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=sandbox.cwd, capture_output=True, text=True, check=True)
+    git("init", "-q")
+    git("config", "user.email", "test@localhost")
+    git("config", "user.name", "test")
+    path = sandbox.cwd / "data.txt"
+    path.write_text("checkpoint content")
+    create_script = mock_script([
+        '{"type":"tool_call","name":"checkpoint","args":{"action":"create","label":"target"}}',
+        '{"type":"text","text":"created"}',
+    ])
+    with serve_session(env=sandbox.mock_env(create_script)) as session:
+        created = _tool_end(session.submit({"type": "user_input", "items": [{"type": "text", "text": "保存"}]}))
+    assert not created["is_error"], created
+    sha = created["output"]["metadata"]["sha"]
+    path.unlink()
+    (sandbox.cwd / ".gitignore").write_text("data.txt\n")
+    git("add", "-A")
+    git("commit", "-qm", "current")
+    current = git("rev-parse", "HEAD").stdout.strip()
+    path.write_text("personal content")
+    rewind_script = mock_script([
+        json.dumps({"type": "tool_call", "name": "rewind", "args": {"sha": sha, "scope": "workspace"}}),
+        '{"type":"text","text":"done"}',
+    ])
+    with serve_session(env=sandbox.mock_env(rewind_script)) as session:
+        end = _tool_end(session.submit({"type": "user_input", "items": [{"type": "text", "text": "回退"}]}))
+    assert end["is_error"] is True, end
+    assert "忽略文件" in _tool_text(end), end
+    assert path.read_text() == "personal content"
+    assert git("rev-parse", "HEAD").stdout.strip() == current
+
+
 def test_T11_记忆整份文档拒绝条目修改(serve_session, mock_script, sandbox) -> None:
     """旧格式记忆只能整份编辑,条目写入或删除不能改变原文件。"""
     require_binary()
@@ -1378,6 +1417,18 @@ def test_T30b_bm25跨文件保留高分(serve_session, mock_script, sandbox) -> 
     assert output["metadata"]["truncated"] is True
 
 
+def test_单字中文BM25搜索召回长词(serve_session, mock_script, sandbox) -> None:
+    (sandbox.cwd / "knowledge.txt").write_text("数据库配置\n网络设置\n")
+    proc, results = _results_of(sandbox, mock_script, [
+        _tc("grep", {"pattern": "库", "rank": "bm25", "include": "*.txt"}),
+        '{"type":"text","text":"done"}',
+    ])
+    assert proc.returncode == 0, proc.stderr
+    result = _assert_ok(results, "grep")
+    assert "数据库配置" in result["text"]
+    assert "网络设置" not in result["text"]
+
+
 def test_T31_exec_read_before_edit_hook四态(serve_session, mock_script, sandbox) -> None:
     """新建放行 / 未读 Deny / 读后放行 / mtime 漂移 Deny。"""
     require_binary()
@@ -1422,6 +1473,34 @@ def test_T31_exec_read_before_edit_hook四态(serve_session, mock_script, sandbo
     assert proc.returncode == 0, proc.stderr
     _assert_err(results, "edit")
     assert "D9" in (sandbox.cwd / "d.txt").read_text()
+
+
+def test_T31b_绝对路径及字节分页的编辑检查(serve_session, mock_script, sandbox) -> None:
+    """写入绝对路径使用同一检查键；字节分页读后仍检测外部修改。"""
+    require_binary()
+    absolute = sandbox.cwd / "absolute.txt"
+    absolute.write_text("keep absolute")
+    proc, results = _results_of(sandbox, mock_script, [
+        _tc("write", {"path": str(absolute), "content": "lost"}),
+        '{"type":"text","text":"done"}',
+    ])
+    assert proc.returncode == 0, proc.stderr
+    assert "never read" in _assert_err(results, "write")["text"]
+    assert absolute.read_text() == "keep absolute"
+
+    page = sandbox.cwd / "paged.txt"
+    page.write_text("original file")
+    proc, results = _results_of(sandbox, mock_script, [
+        _tc("read", {"path": "paged.txt", "byte_offset": 0, "byte_limit": 8}),
+        _tc("bash", {"cmd": "sleep 1; printf external > paged.txt"}),
+        _tc("write", {"path": "paged.txt", "content": "lost"}),
+        '{"type":"text","text":"done"}',
+    ])
+    assert proc.returncode == 0, proc.stderr
+    metadata = json.loads(_assert_ok(results, "read")["raw"])["metadata"]
+    assert isinstance(metadata["mtime_ms"], int) and metadata["has_more"] is True
+    assert "modified since" in _assert_err(results, "write")["text"]
+    assert page.read_text() == "external"
 
 
 def test_T32_exec_bash沙箱越界写(serve_session, mock_script, sandbox) -> None:
@@ -1485,12 +1564,15 @@ def test_T34_exec_image_view与离线web工具(serve_session, mock_script, sandb
     proc, results = _results_of(sandbox, mock_script, [
         _tc("image_view", {"path": "img.png"}),
         _tc("web_fetch", {"url": "http://127.0.0.1:1/x"}),
+        _tc("web_fetch", {"url": "http://[::ffff:127.0.0.1]:1/x"}),
         _tc("web_search", {"query": "offline q"}),
         '{"type":"text","text":"done"}',
     ], prompt="media")
     assert proc.returncode == 0, proc.stderr
     assert "image/png" in _assert_out(results, "image_view", "image/png")["raw"]
-    assert "blocked range" in _assert_out(results, "web_fetch", "blocked range")["raw"]
+    fetch_results = [r for r in results if r["tool"] == "web_fetch"]
+    assert len(fetch_results) == 2
+    assert all("blocked range" in r["raw"] for r in fetch_results)
     assert "BRAVE_API_KEY" in _assert_out(results, "web_search", "BRAVE_API_KEY")["raw"]
 
 
@@ -1513,6 +1595,34 @@ def test_T35_exec_notebook_edit(serve_session, mock_script, sandbox) -> None:
     assert proc.returncode == 0, proc.stderr
     assert "code" in _assert_ok(results, "notebook_edit")["text"]
     _assert_err(results, "notebook_edit")
+
+
+def test_notebook编辑保留其它数据(serve_session, mock_script, sandbox) -> None:
+    """编辑一个 cell 后保留执行结果、其他 cell 和根级扩展字段。"""
+    notebook = {
+        "cells": [
+            {"cell_type": "code", "id": "one", "execution_count": 7, "metadata": {},
+             "outputs": [{"output_type": "stream", "name": "stdout", "text": "keep"}], "source": ["old"]},
+            {"cell_type": "code", "id": "two", "execution_count": 2, "metadata": {},
+             "outputs": [{"output_type": "stream", "name": "stdout", "text": "other"}], "source": ["other"]},
+        ],
+        "metadata": {}, "nbformat": 4, "nbformat_minor": 5, "custom_root": {"keep": True},
+    }
+    path = sandbox.cwd / "preserve.ipynb"
+    path.write_text(json.dumps(notebook))
+    proc, results = _results_of(sandbox, mock_script, [
+        _tc("read", {"path": "preserve.ipynb"}),
+        _tc("notebook_edit", {"action": "edit", "path": "preserve.ipynb", "index": 0, "source": "new"}),
+        '{"type":"text","text":"done"}',
+    ], prompt="notebook")
+    assert proc.returncode == 0, proc.stderr
+    assert "edited cell 0" in _assert_ok(results, "notebook_edit")["text"]
+    actual = json.loads(path.read_text())
+    assert actual["custom_root"] == notebook["custom_root"]
+    assert actual["cells"][0]["source"] == "new"
+    for key in ("id", "execution_count", "outputs"):
+        assert actual["cells"][0][key] == notebook["cells"][0][key]
+    assert actual["cells"][1] == notebook["cells"][1]
 
 
 def test_T36_exec_git_worktree(serve_session, mock_script, sandbox) -> None:
