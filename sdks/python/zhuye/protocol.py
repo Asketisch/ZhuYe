@@ -294,6 +294,13 @@ class ToolExecutionResponseOp(TypedDict):
     output: dict[str, Any]  # ToolOutput wire dict(见下)
 
 
+class KillBackgroundTaskOp(TypedDict):
+    """主动终止后台命令/进程任务,并禁止后续无意义自动唤醒。"""
+
+    type: Literal["kill_background_task"]
+    task_id: str
+
+
 Op = Union[
     UserInputOp,
     CompactOp,
@@ -323,6 +330,7 @@ Op = Union[
     QuerySideChannelsOp,
     RegisterToolsOp,
     ToolExecutionResponseOp,
+    KillBackgroundTaskOp,
 ]
 
 
@@ -535,6 +543,23 @@ class TaskBudgetSnapshot(TypedDict):
     unknown_calls: int
     estimate_overrun_tokens: int
     dispatched_subagents: int
+
+
+class _BackgroundTaskUpdatedOptionalFields(TypedDict, total=False):
+    exit_code: int | None       # 尚未退出或被信号中断时缺席
+    output_preview: str | None  # 输出尾部截断摘要
+    auto_wake: bool             # 终态是否触发空闲期自动唤醒 LLM 续跑
+
+
+class BackgroundTaskUpdated(_BackgroundTaskUpdatedOptionalFields):
+    """后台进程状态变化:启动 / 完成 / 失败 / 被终止。"""
+
+    type: Literal["background_task_updated"]
+    task_id: str
+    kind: str
+    command: str
+    status: Literal["pending", "running", "completed", "failed", "killed"]
+    elapsed_ms: int
 
 
 class ToolExecutionRequest(TypedDict):
@@ -954,6 +979,7 @@ EventMsg = Union[
     ToolCallEnd,
     ToolExecutionUncertain,
     TaskBudgetSnapshot,
+    BackgroundTaskUpdated,
     ToolExecutionRequest,
     ApprovalRequest,
     AskUserQuestion,

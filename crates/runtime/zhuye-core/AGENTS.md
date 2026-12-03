@@ -46,6 +46,7 @@
 - **手动强制压缩（`Op::Compact`）的 force 语义必须穿透到压缩阶段**：`compact_outcome` 的 `force` 参数会一路传进 microcompact / smart_prune —— 两阶段各自用自己的本地估算再判一次阈值，force 不穿透就会被整段跳过（手动强制压缩静默失效）。force 时 smart_prune 的裁剪目标降到 0（按 trigger 推导的目标会让裁剪循环一次都不执行），且 microcompact 之后不因「水位低于阈值」提前返回（microcompact 只替换工具结果正文、不删消息，提前返回会让 force 只压缩工具结果就收工）。
 - **压缩恢复与阈值**：每次决策读取当前模型及窗口并固定阈值快照；新压缩记录含消息快照，恢复时从该边界继续，旧记录仍按摘要兼容回放。
 - **后台 shell 生命周期**：复用工具层独立进程组，会话取消或任务丢弃时先终止 Unix 同组后代，再回收直接子进程；自行脱组的后代不在保证范围。
+- **失败任务的排空语义**（`src/background_tasks.rs::drain_undelivered_finished`）：`include_failed=false` 时 failed 任务不得从队列移除，只跳过投递、留在队列供 `background_status` 查询原始退出码。此前无条件 drain 全部终态任务再过滤会静默丢弃 failed 任务（v0.1.19 的 T29 回归）；改动此函数必须同时保住「不投递」与「可查询」两种口径。
 - **side-channel 并发上限**由 `src/side_channel/registry.rs` 的 `MAX_CONCURRENT` 约束，它与子代理工厂的在途上限是两套独立计数器。side-channel 的三条不变式：①取消令牌**独立于主令牌**（非 `cfg.cancel` 子级，registry.start 显式声明）；②事件**不进主历史**——终态经 `fan_out_session` 扇出仅供观察，rollout 由工厂以 `recorder=None` 承诺不落盘；③审批/问答经 approval_bridge 回注原 thread 的 submission sender，**不得**在 side-channel 内绕过主会话审批门。
 - **prompt cache 保温(`src/cache_warming.rs`)有四条不变式**,改动调度器或其钩子点前必读:
   1. **候选 = wire 请求逐字节克隆**:重放只允许改 `max_tokens=1` 与 `warm_replay` 标记,其余一律不动;且必须用 `model_call` 成功那次的同一 client(同凭据同缓存),不经 `ModelRegistry` 轮询。

@@ -61,6 +61,14 @@ provider 验证流水线可用 —— **不衡量模型能力**,真实基线必�
   第二轮 payload 断言。
 - 组 id 勿用 `fake` —— builder 的 canonical_group 会把它归一成 mock
   别名,流量被进程内 mock 截走(fixture 默认已用 `stub`)。
+- 用固定脚本队列的用例(进程内 `ZHUYE_MOCK_SCRIPT` 或共享网关)若会启动
+  后台任务,必须显式关掉 `background-watch` 的空闲自动唤醒与失败任务
+  注入:插件默认 `auto_wake_on_finish=true` / `include_failed=true`,合成
+  回合会在用户回合之间偷走脚本行,失败任务也会被排空导致
+  `background_status` 查不到(v0.1.19 的 T29 与 e2e 多模态场景曾因此红)。
+  配置写在隔离 HOME 的 `[plugins.config.background-watch]` 下
+  (`auto_wake_on_finish = false` / `include_failed = false`);本场景被测
+  能力不是自动唤醒时不要靠改脚本或删断言来适配。
 
 ### plan 会话场景写法(tests/functional/plan_harness.py)
 

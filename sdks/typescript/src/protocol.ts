@@ -76,7 +76,9 @@ export type Op =
   /** v1.x:取消 side-channel(未知 / 已终态 id 为 noop,不回错误)。 */
   | { type: 'cancel_side_channel'; id: string }
   /** v1.x:查询 side-channel 快照(应答 side_channel_status)。 */
-  | { type: 'query_side_channels'; id?: string };
+  | { type: 'query_side_channels'; id?: string }
+  /** 主动终止后台命令/进程任务,并禁止后续无意义自动唤醒。 */
+  | { type: 'kill_background_task'; task_id: string };
 
 export interface UserInputItem {
   type: 'text' | 'image';
@@ -185,6 +187,7 @@ export type EventMsg =
   | ToolCallEnd
   | ToolExecutionUncertain
   | TaskBudgetSnapshot
+  | BackgroundTaskUpdated
   | ToolExecutionRequest
   | ApprovalRequest
   | AskUserQuestion
@@ -384,6 +387,22 @@ export interface TaskBudgetSnapshot {
   unknown_calls: number;
   estimate_overrun_tokens: number;
   dispatched_subagents: number;
+}
+
+/** 后台进程状态变化:启动 / 完成 / 失败 / 被终止。 */
+export interface BackgroundTaskUpdated {
+  type: 'background_task_updated';
+  task_id: string;
+  kind: string;
+  command: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'killed';
+  /** 尚未退出或被信号中断时缺席。 */
+  exit_code?: number;
+  elapsed_ms: number;
+  /** 输出尾部截断摘要。 */
+  output_preview?: string;
+  /** 终态是否触发空闲期自动唤醒 LLM 续跑;缺省 false。 */
+  auto_wake?: boolean;
 }
 
 /** v1.3 SDK:请求客户端执行其注册的远程工具。 */

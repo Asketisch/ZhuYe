@@ -673,15 +673,16 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside_file, ws.path().join("escape_link.txt")).unwrap();
 
-        let mut msgs = vec![
+        // 符号链接逃逸用例只在 unix 成立(Windows 无 symlink 语义),
+        // 门控打在**元素**上而非整条语句上 —— 若改成 `#[cfg(unix)] msgs.push(...)`,
+        // Windows 侧 `msgs` 不再被修改,`mut` 就成了未使用变量,
+        // CI 的 `-D warnings` 会把 unused_mut 升级成硬错误(2026-12 CI 门禁事故)。
+        let msgs = vec![
             make_assistant_msg("write", serde_json::json!({"path": "src/main.rs"})),
             make_assistant_msg("write", serde_json::json!({"path": "../secret.txt"})),
+            #[cfg(unix)]
+            make_assistant_msg("write", serde_json::json!({"path": "escape_link.txt"})),
         ];
-        #[cfg(unix)]
-        msgs.push(make_assistant_msg(
-            "write",
-            serde_json::json!({"path": "escape_link.txt"}),
-        ));
 
         let rec = ActiveFileRecovery::new(Arc::from(ws.path()));
         let recovered = rec.recover(&msgs);

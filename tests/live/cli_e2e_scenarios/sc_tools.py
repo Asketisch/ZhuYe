@@ -321,7 +321,18 @@ def _setup_media(ws: str) -> None:
 
 
 def _run_multimodal_meta(cx: lib.Ctx) -> None:
-    env = cx.env(setup=_setup_media)
+    # 本场景验证多模态 / 元信息工具与失败任务查询,不是后台自动唤醒。
+    # background-watch 默认开启空闲自动唤醒并注入失败任务,合成回合会抢走
+    # 固定网关脚本的行序、并把 failed 任务从队列排空;显式关闭这两个开关
+    # 保持原断言不弱化(见下方 background_status 的状态词与退出码断言)。
+    env = cx.env(
+        setup=_setup_media,
+        extra_toml=(
+            "[plugins.config.background-watch]\n"
+            "auto_wake_on_finish = false\n"
+            "include_failed = false\n"
+        ),
+    )
     s = cx.session(env)
 
     # 先发起一条必失败的后台 bash 任务,供下一轮 background_status 查询验证。

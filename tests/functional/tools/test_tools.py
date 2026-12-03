@@ -1214,6 +1214,14 @@ def test_T29_后台bash任务与边界注入(serve_session, mock_script, sandbox
     if os.name == "nt":
         pytest.skip("后台 bash 用例依赖 POSIX shell 与 marker 轮询")
     require_binary()
+    # background-watch 默认开启空闲自动唤醒,会额外发起合成回合偷走固定
+    # mock 脚本的行序;本用例验证 v1.5 回合边界注入语义,显式关闭自动
+    # 唤醒与失败任务投递,保持 failed 任务可由 background_status 查询。
+    sandbox.write_config(
+        "\n[plugins.config.background-watch]\n"
+        "auto_wake_on_finish = false\n"
+        "include_failed = false\n"
+    )
     script = mock_script([
         # turn1:发起成功后台任务(命令自己写完成 marker,消除竞态)。
         json.dumps({"type": "tool_call", "name": "bash", "args": {
@@ -1269,7 +1277,7 @@ def test_T29_后台bash任务与边界注入(serve_session, mock_script, sandbox
     injections = [m["text"] for m in payload["messages"]
                   if m["role"] == "user" and "[background task " in m["text"]]
     assert len(injections) == 1, payload["messages"]
-    assert ok_id in injections[0] and "completed]" in injections[0], injections
+    assert ok_id in injections[0] and "completed exit_code=0]" in injections[0], injections
     assert "bg-marker-t29" in injections[0] and "[exit_code: 0]" in injections[0], injections
     # 失败任务的输出不得走边界注入(仅 background_status 查询可见)。
     assert fail_id not in injections[0], injections
