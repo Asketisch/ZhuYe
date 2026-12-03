@@ -675,6 +675,9 @@ impl ZhuyeBuilder {
                 Some(&self.model),
                 None,
             ));
+        let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
+            zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
+        );
         let plugin_runtime = bootstrap_plugins_v2(
             tools,
             hook_engine,
@@ -689,7 +692,7 @@ impl ZhuyeBuilder {
                 disabled_plugins: app_cfg.plugins.disabled_plugins.clone(),
                 plugin_configs: app_cfg.plugins.config.clone(),
                 event_tx: None,
-                runtime_plugins: vec![model_routing_plugin],
+                runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
             },
         )
         .await;

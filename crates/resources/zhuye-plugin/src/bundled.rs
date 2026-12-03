@@ -42,6 +42,9 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     // 零开销(轮询只覆盖声明了 check_via 的凭据);周期 5 分钟,
     // 余额 API 压力可控。能力本体在 zhuye-llm::smart_switch。
     ("smart-switch", true),
+    // background-watch 运行时插件:background_wait / background_kill 工具、
+    // 后台 bash 防轮询引导钩子与空闲期完成自动唤醒。默认开;禁用即完全卸除。
+    ("background-watch", true),
 ];
 
 /// 查 bundled 插件的默认开关;未登记的名字一律默认关(保守)。
@@ -101,6 +104,7 @@ mod tests {
         assert!(bundled_plugin_default_on("model-routing"));
         // v1.12 smart-switch 默认开。
         assert!(bundled_plugin_default_on("smart-switch"));
+        assert!(bundled_plugin_default_on("background-watch"));
         // 未登记名字保守关。
         assert!(!bundled_plugin_default_on("unknown-plugin"));
     }

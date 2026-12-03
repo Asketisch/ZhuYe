@@ -300,6 +300,12 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+
+    /// 主动终止一个正在运行的后台命令/进程任务（如构建长任务），并禁止后续无意义自动唤醒。
+    KillBackgroundTask {
+        /// 要终止的后台任务 id（如 `bg-...`）。
+        task_id: String,
+    },
 }
 
 /// v1.3 SDK:客户端注册的自定义工具声明(spec 由客户端提供,
@@ -354,6 +360,7 @@ impl Op {
             Op::StartSideChannel { .. } => "start_side_channel",
             Op::CancelSideChannel { .. } => "cancel_side_channel",
             Op::QuerySideChannels { .. } => "query_side_channels",
+            Op::KillBackgroundTask { .. } => "kill_background_task",
         }
     }
 }

@@ -74,6 +74,19 @@ fn tools_json() -> Value {
                 "name": "shell_list",
                 "description": "列出全部活跃会话 id。",
                 "inputSchema": {"type": "object", "properties": {}}
+            },
+            {
+                "name": "shell_wait",
+                "description": "基于事件监听阻塞等待常驻 shell 会话退出，或输出匹配指定正则模式（无轮询；超时不终止进程）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "string"},
+                        "pattern": {"type": "string", "description": "可选正则表达式（命中 stdout/stderr 即唤醒返回，适合等待服务就绪日志）"},
+                        "timeout_ms": {"type": "integer", "description": "最大等待毫秒数（默认 120000，上限 600000）"}
+                    },
+                    "required": ["session_id"]
+                }
             }
         ]
     })
@@ -237,6 +250,38 @@ async fn dispatch_tool(
                 } else {
                     Ok(ids.join("\n"))
                 }
+            }
+            "shell_wait" => {
+                let id = str_arg(&args, "session_id")?;
+                let pattern = args.get("pattern").and_then(Value::as_str);
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(120_000)
+                    .clamp(100, 600_000);
+                let session = pool.get(&id).ok_or(format!("unknown session: {id}"))?;
+                let (delta, _exited, matched, timed_out) = session
+                    .wait_for(pattern, std::time::Duration::from_millis(timeout_ms))
+                    .await?;
+                let mut out = String::new();
+                if !delta.stdout.is_empty() {
+                    out.push_str(&format!("--- stdout ---\n{}", delta.stdout));
+                }
+                if !delta.stderr.is_empty() {
+                    out.push_str(&format!("--- stderr ---\n{}", delta.stderr));
+                }
+                if let Some(code) = delta.exit_code {
+                    out.push_str(&format!("--- exited: {code} ---\n"));
+                } else if matched {
+                    out.push_str("--- pattern matched (still running) ---\n");
+                } else if timed_out {
+                    out.push_str(&format!(
+                        "--- timed out after {timeout_ms} ms (still running) ---\n"
+                    ));
+                } else {
+                    out.push_str("--- still running ---\n");
+                }
+                Ok(out)
             }
             other => Err(format!("unknown tool: {other}")),
         }

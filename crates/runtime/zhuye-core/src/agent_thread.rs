@@ -31,6 +31,8 @@ pub struct AgentThread {
     cancel: CancellationToken,
     /// v1.5 R2:后台任务队列(测试 / 诊断快照入口)。
     background_tasks: Arc<crate::background_tasks::BackgroundTaskQueue>,
+    /// 插件与调度器共享的后台进程监听策略句柄（`BackgroundWatchPlugin` 挂载时启用）。
+    bg_watch_policy: Arc<zhuye_tools::BackgroundWatchPolicy>,
     /// `Submission.id` → 该 submission 的事件 channel。submission loop 在
     /// 回合结束时移除条目,随之 drop `Sender` 并关闭调用方
     /// `TurnHandle` 里的 `Receiver`。
@@ -73,6 +75,8 @@ impl AgentThread {
         // 边界注入。队列 Arc 同时暴露给 `background_tasks()` 供测试 /
         // 诊断快照。
         let background_tasks = Arc::new(crate::background_tasks::BackgroundTaskQueue::new());
+        let bg_watch_policy = Arc::new(zhuye_tools::BackgroundWatchPolicy::default());
+        background_tasks.set_watch_policy(bg_watch_policy.clone());
         let background_bridge = Arc::new(crate::background_tasks::CoreTaskSpawner::new(
             background_tasks.clone(),
             cfg.workspace.clone(),
@@ -113,6 +117,7 @@ impl AgentThread {
         let cfg_c = cfg.clone();
         let tools_queue_for_loop = tools_queue.clone();
         let background_for_loop = background_tasks.clone();
+        let bg_policy_for_loop = bg_watch_policy.clone();
         tokio::spawn(async move {
             submission_loop(
                 sub_rx,
@@ -123,6 +128,7 @@ impl AgentThread {
                 tools_c,
                 tools_queue_for_loop,
                 background_for_loop,
+                bg_policy_for_loop,
             )
             .await;
         });
@@ -135,6 +141,7 @@ impl AgentThread {
             sub_tx,
             cancel,
             background_tasks,
+            bg_watch_policy,
             turn_subs,
             session_subs,
         }
@@ -143,6 +150,11 @@ impl AgentThread {
     /// v1.5 R2:后台任务队列快照入口(测试 / 诊断)。
     pub fn background_tasks(&self) -> Arc<crate::background_tasks::BackgroundTaskQueue> {
         self.background_tasks.clone()
+    }
+
+    /// 获取插件与事件循环共享的后台进程监听策略句柄。
+    pub fn background_watch_policy(&self) -> Arc<zhuye_tools::BackgroundWatchPolicy> {
+        self.bg_watch_policy.clone()
     }
 
     /// 提交一个 `Submission`,并获取对应的 `TurnHandle` 用于接收其事件。

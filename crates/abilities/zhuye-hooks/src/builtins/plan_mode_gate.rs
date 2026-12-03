@@ -65,6 +65,7 @@ pub fn default_read_only_allowlist() -> Vec<String> {
         "web_fetch".into(),
         "image_view".into(),
         "background_status".into(),
+        "background_wait".into(),
         "read_skill_resource".into(),
         // 用户交互工具:零副作用(不改文件、不改外部状态,只阻塞等用户
         // 回执),语义上"读"的是用户意见。Plan 模式恰恰是最该问的场景 ——

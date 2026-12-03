@@ -47,11 +47,11 @@ pub const ALWAYS_ON_TOOLS: &[&str] = &[
     "PlanWrite",
     // v1.4 D3:渐进披露第三级 —— 附属资源按需读取,常驻可见。
     "read_skill_resource",
-    // v1.5 R2:bash 后台任务的状态查询面。run_in_background 的回执让
-    // 模型「可用 background_status 查询」,不在 always_on 时
-    // pre_loop 的 curated 过滤会把它从模型工具集移除,回执承诺落空
-    // (真二进制 wire 实测暴露;引擎测试手工注册绕过了这层过滤)。
+    // v1.5 R2:bash 后台任务的状态查询面与事件驱动等待/终止工具
+    // (`background_wait` / `background_kill` 由 background-watch 插件按需注册)。
     "background_status",
+    "background_wait",
+    "background_kill",
     // v1.x 修复:「工具受限无法弹窗」—— ask 三工具与 PlanWrite 同构:
     // 系统提示词(system.plan-mode,全模式注入)要求「用 ask_user_question
     // 提问」,但三者不在 always_on 时被 pre_loop 的 curated 过滤从 wire

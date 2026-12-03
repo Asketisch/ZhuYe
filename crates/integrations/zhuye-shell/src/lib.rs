@@ -23,9 +23,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
+use regex::Regex;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -157,6 +158,7 @@ pub struct ShellSession {
     /// 兼容保留的读取游标;读取后缓冲已清空,游标归零。
     pub cursor: Arc<Mutex<(usize, usize)>>,
     stdin: Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>,
+    signal: watch::Sender<u64>,
     kill_requested: AtomicBool,
     /// Unix:独立进程组 ID(与首进程 PID 相等)。
     /// 修复原因/依据:watcher 在首进程退出后会 take 走 `self.child`,把 pgid 独立持久化
@@ -241,6 +243,7 @@ impl ShellSession {
         let stderr = child.stderr.take().expect("piped");
         let stdin = child.stdin.take().expect("piped");
 
+        let (signal, _) = watch::channel(0u64);
         let session = Self {
             id,
             command: argv.join(" "),
@@ -248,6 +251,7 @@ impl ShellSession {
             output: Arc::new(Mutex::new(OutputBuffer::default())),
             cursor: Arc::new(Mutex::new((0, 0))),
             stdin: Arc::new(AsyncMutex::new(Some(stdin))),
+            signal,
             kill_requested: AtomicBool::new(false),
             #[cfg(unix)]
             pgid,
@@ -256,13 +260,18 @@ impl ShellSession {
         };
 
         // 两条 pump:有界分块读取并容错解码(细节见模块 doc)。
-        let out_buf = session.output.clone();
-        pump_stream(stdout, out_buf, true);
-        pump_stream(stderr, session.output.clone(), false);
+        pump_stream(stdout, session.output.clone(), session.signal.clone(), true);
+        pump_stream(
+            stderr,
+            session.output.clone(),
+            session.signal.clone(),
+            false,
+        );
 
-        // 退出监视:try_wait 轮询(50ms;不在锁内 await),退出码写入缓冲。
+        // 退出监视:try_wait 轮询(50ms;不在锁内 await),退出码写入缓冲并广播 watch 信号。
         let child_lock = session.child.clone();
         let out_buf = session.output.clone();
+        let exit_sig = session.signal.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -283,12 +292,15 @@ impl ShellSession {
                         } = &mut *buf;
                         append_bounded(stdout, stdout_dropped, &format!("\n[exit {code}]\n"));
                         guard.take();
+                        drop(buf);
+                        exit_sig.send_modify(|n| *n = n.wrapping_add(1));
                         break;
                     }
                     Ok(None) => {}
                     Err(_) => {
                         out_buf.lock().exit_code = Some(-1);
                         guard.take();
+                        exit_sig.send_modify(|n| *n = n.wrapping_add(1));
                         break;
                     }
                 }
@@ -340,6 +352,50 @@ impl ShellSession {
         )
     }
 
+    /// 零轮询阻塞等待进程退出或输出匹配指定正则（超时仍保持后台进程存活）。
+    ///
+    /// 返回 `(增量输出, 是否已退出, 是否命中正则模式, 是否超时)`。
+    pub async fn wait_for(
+        &self,
+        pattern: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<(OutputDelta, bool, bool, bool), String> {
+        let re = match pattern.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(pat) => Some(Regex::new(pat).map_err(|e| format!("invalid pattern: {e}"))?),
+            None => None,
+        };
+        let mut rx = self.signal.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let _ = rx.borrow_and_update();
+            let (exited, matched) = {
+                let buf = self.output.lock();
+                let is_exited = buf.exit_code.is_some();
+                let is_matched = re
+                    .as_ref()
+                    .is_some_and(|r| r.is_match(&buf.stdout) || r.is_match(&buf.stderr));
+                (is_exited, is_matched)
+            };
+            if exited || matched {
+                let (delta, exited_now) = self.read_delta();
+                return Ok((delta, exited_now, matched, false));
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    let (delta, exited_now) = self.read_delta();
+                    return Ok((delta, exited_now, false, true));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        let (delta, exited_now) = self.read_delta();
+                        return Ok((delta, exited_now, false, false));
+                    }
+                }
+            }
+        }
+    }
+
     /// kill(SIGKILL)。返回是否还有一个活进程/进程组可杀。
     pub async fn kill(&self) -> bool {
         // 先拿 child 锁与 watcher 同步回收状态,但不再以 guard.as_mut().is_some() 为前提:
@@ -387,8 +443,12 @@ pub struct OutputDelta {
 }
 
 /// 单流 pump:有界读取并容错解码写入缓冲。
-fn pump_stream<R>(reader: R, buffer: Arc<Mutex<OutputBuffer>>, is_stdout: bool)
-where
+fn pump_stream<R>(
+    reader: R,
+    buffer: Arc<Mutex<OutputBuffer>>,
+    signal: watch::Sender<u64>,
+    is_stdout: bool,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -426,6 +486,7 @@ where
             }
             buf.seq += 1;
             drop(buf);
+            signal.send_modify(|s| *s = s.wrapping_add(1));
             pending.drain(..end);
             if n == 0 {
                 break;
@@ -503,7 +564,8 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut writer, reader) = tokio::io::duplex(16384);
         let buffer = Arc::new(Mutex::new(OutputBuffer::default()));
-        pump_stream(reader, buffer.clone(), true);
+        let (signal_tx, _signal_rx) = watch::channel(0u64);
+        pump_stream(reader, buffer.clone(), signal_tx, true);
         writer.write_all(&[0xe4]).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         writer.write_all(&[0xb8, 0xad]).await.unwrap();
@@ -722,5 +784,38 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         panic!("非 UTF-8 输出后 pump 应继续工作(累积:{all_stdout})");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_for_wakes_on_regex_pattern_then_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ShellSessions::new();
+        let session = pool
+            .run(
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "sleep 0.08; echo 'Listening on :8080'; sleep 0.12; echo 'bye'".into(),
+                ],
+                dir.path(),
+                true,
+            )
+            .unwrap();
+        let (delta, exited, matched, timed_out) = session
+            .wait_for(Some("Listening on"), std::time::Duration::from_secs(5))
+            .await
+            .expect("regex match wait");
+        assert!(!timed_out);
+        assert!(matched);
+        assert!(!exited, "命中就绪日志时进程仍在运行");
+        assert!(delta.stdout.contains("Listening on :8080"));
+
+        let (end_delta, exited2, _, timed_out2) = session
+            .wait_for(None, std::time::Duration::from_secs(5))
+            .await
+            .expect("exit wait");
+        assert!(!timed_out2);
+        assert!(exited2);
+        assert_eq!(end_delta.exit_code, Some(0));
     }
 }

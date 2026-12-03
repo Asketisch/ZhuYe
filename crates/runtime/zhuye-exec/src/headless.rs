@@ -1299,6 +1299,9 @@ pub async fn bootstrap_normal(
             Some(&model),
             quota_tracker,
         ));
+    let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
+        zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
+    );
     let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
         thread.hook_engine(),
@@ -1313,7 +1316,7 @@ pub async fn bootstrap_normal(
             disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
             plugin_configs: initial_cfg.plugins.config.clone(),
             event_tx: Some(reload_tx.clone()),
-            runtime_plugins: vec![model_routing_plugin],
+            runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
         },
     )
     .await;
@@ -1681,6 +1684,9 @@ pub async fn bootstrap_resumed(
             Some(&model),
             quota_tracker,
         ));
+    let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
+        zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
+    );
     let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
         hook_engine.clone(),
@@ -1695,7 +1701,7 @@ pub async fn bootstrap_resumed(
             disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
             plugin_configs: initial_cfg.plugins.config.clone(),
             event_tx: Some(reload_tx.clone()),
-            runtime_plugins: vec![model_routing_plugin],
+            runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
         },
     )
     .await;

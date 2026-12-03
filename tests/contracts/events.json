@@ -529,6 +529,15 @@
       "attempt": 1,
       "anchor": "previous_message",
       "retry_in_ms": 500
+    },
+    "background_task_updated": {
+      "type": "background_task_updated",
+      "task_id": "bg-1",
+      "kind": "bash",
+      "command": "cargo build",
+      "status": "running",
+      "elapsed_ms": 120,
+      "auto_wake": true
     }
   }
 }
