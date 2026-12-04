@@ -82,12 +82,16 @@ def project(events: list[dict[str, Any]], files: dict[str, str],
     tools: list[dict[str, Any]] = []
     for e in events:
         if e["msg"].get("type") == "tool_call_begin":
-            tools.append({"call_id": e["msg"].get("call_id", ""),
+            tools.append({"sub": e["id"], "call_id": e["msg"].get("call_id", ""),
                           "name": e["msg"].get("tool_name", ""), "is_error": None})
-    end_by_call = {e["msg"].get("call_id"): e["msg"].get("is_error")
+    # 修复原因:配对键此前只有 call_id —— 多会话驱动的场景(如 readonly_gate
+    # 三档、redirect 双防线)每个会话都从 call_0 重新编号,后一会话的 end 会
+    # 覆盖前一会话的配对,投影出全对/全错的假序列。begin/end 的归属以
+    # (提交 id, call_id) 为键,提交 id 在会话间必然不同。
+    end_by_call = {(e["id"], e["msg"].get("call_id")): e["msg"].get("is_error")
                    for e in events if e["msg"].get("type") == "tool_call_end"}
     for tool in tools:
-        tool["is_error"] = end_by_call.get(tool["call_id"])
+        tool["is_error"] = end_by_call.get((tool["sub"], tool["call_id"]))
     tools = [{"name": tool["name"], "is_error": tool["is_error"]} for tool in tools]
     approvals = [e["msg"].get("kind", {}).get("tool_name", "")
                  for e in events if e["msg"].get("type") == "approval_request"]
@@ -173,10 +177,24 @@ def check_case_oracle(case: dict[str, Any], projection: dict[str, Any]) -> list[
     """独立校验事故预期,避免两版出现相同缺陷时误判通过。"""
     failures = []
     if case["kind"] == "bash_redirect" and case.get("decision", "deny") == "deny":
+        bash_calls = [t for t in projection["tools"] if t["name"] == "bash"]
+        # 防线一(Prompt 硬拒绝)+ 防线二(Auto 审批拒绝):两次调用都必须被拒。
         if "bash" not in projection["approvals"]:
-            failures.append("INC-002:缺少 bash 审批请求")
+            failures.append("INC-002:Auto 档缺少 bash 审批请求")
+        if len(bash_calls) != 2 or not all(t["is_error"] for t in bash_calls):
+            failures.append("INC-002:两个档位的重定向写都应被拒绝执行")
         if "out.txt" in projection["files"]:
             failures.append("INC-002:拒绝后仍产生 out.txt")
+    elif case["kind"] == "bash_readonly_gate":
+        # Prompt / Deny / Auto 三档依次驱动;只读捷径放行/拒绝/放行,全程不弹审批。
+        bash_calls = [t for t in projection["tools"] if t["name"] == "bash"]
+        actual = [bool(t["is_error"]) for t in bash_calls]
+        if actual != [False, True, False]:
+            failures.append(
+                f"INC-001:三档只读捷径结果应为 放行/拒绝/放行,实际 {actual}")
+        if projection["approvals"]:
+            failures.append(
+                f"INC-001:只读捷径在任何档位都不应弹审批,实际 {projection['approvals']}")
     return failures
 
 
@@ -250,34 +268,41 @@ def _wait_rollout_contains(home: Path, needle: str, timeout: float = 10.0) -> No
 
 def _drive_bash_readonly_gate(case: dict, sandbox: wire.Sandbox,
                               env: dict, events: list) -> None:
-    """三种工作模式 × 只读 bash 捷径(INC-001):Ask 必问、Deny 必拒、Auto 放行。"""
+    """三种工作模式 × 只读 bash 捷径(INC-001):Prompt 只读放行、Deny 必拒、Auto 放行。
+
+    e82aa4e 起询问档语义升级为「只读探索 + 危险拦截」:Prompt 档对只读命令
+    自动放行且不再弹审批 —— 三种模式下都不应出现 approval_request。
+    """
     for mode in ("prompt", "deny", "auto"):
         with wire.ServeSession(sandbox, env=env, timeout=DRIVE_TIMEOUT) as session:
             session.wait_global(lambda e: e["msg"].get("type") == "session_configured",
                                 timeout=DRIVE_TIMEOUT)
             session.submit({"type": "set_permission_mode", "mode": mode})
-            if mode == "prompt":
-                turn = session.send({"type": "user_input",
-                                     "items": [{"type": "text", "text": "跑"}]})
-                request = session.wait_event(turn, "approval_request",
-                                             timeout=DRIVE_TIMEOUT)["msg"]
-                session.send({"type": "tool_approval",
-                              "id": request["request_id"], "decision": "approve"})
-                events.extend(session.collect(turn, timeout=DRIVE_TIMEOUT))
-            else:
-                events.extend(session.submit(
-                    {"type": "user_input", "items": [{"type": "text", "text": "跑"}]},
-                    timeout=DRIVE_TIMEOUT))
+            events.extend(session.submit(
+                {"type": "user_input", "items": [{"type": "text", "text": "跑"}]},
+                timeout=DRIVE_TIMEOUT))
 
 
 def _drive_bash_redirect(case: dict, sandbox: wire.Sandbox,
                          env: dict, events: list) -> None:
-    """Ask 档下 bash 重定向写必须弹审批;拒绝后不得产生文件(INC-002)。"""
+    """重定向写必须被挡下且不落盘(INC-002),两条防线各验一遍:
+
+    - Prompt 询问档(e82aa4e 起只读语义):Risky bash 硬拒绝,不弹审批;
+    - Auto 默认档:重定向写弹审批,按用例 decision 应答(默认拒绝)。
+    """
     decision = case.get("decision", "deny")
+    # 防线一:Prompt 档硬拒绝 —— 无审批交互,回合自然收尾。
     with wire.ServeSession(sandbox, env=env, timeout=DRIVE_TIMEOUT) as session:
         session.wait_global(lambda e: e["msg"].get("type") == "session_configured",
                             timeout=DRIVE_TIMEOUT)
         session.submit({"type": "set_permission_mode", "mode": "prompt"})
+        events.extend(session.submit(
+            {"type": "user_input", "items": [{"type": "text", "text": "跑"}]},
+            timeout=DRIVE_TIMEOUT))
+    # 防线二:Auto 档审批拒绝 —— approval_request 必须出现并按 decision 应答。
+    with wire.ServeSession(sandbox, env=env, timeout=DRIVE_TIMEOUT) as session:
+        session.wait_global(lambda e: e["msg"].get("type") == "session_configured",
+                            timeout=DRIVE_TIMEOUT)
 
         def _on_event(ev: dict) -> None:
             msg = ev.get("msg", {})
