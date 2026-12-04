@@ -1,7 +1,7 @@
 {
   "id": "bash_redirect",
   "kind": "bash_redirect",
-  "description": "Ask 档下 bash 重定向写(printf hi > out.txt)必须弹审批;拒绝后不得产生文件。回归来源:重定向写文件曾绕过审批直接落盘(INC-002)。",
+  "description": "重定向写必须被挡下且不落盘,两条防线各验一遍:Prompt 询问档硬拒绝(e82aa4e 起只读语义,Risky bash 不弹审批直接拒);Auto 默认档弹审批,按 decision 拒绝后不得产生文件。回归来源:重定向写文件曾绕过审批直接落盘(INC-002)。",
   "source_incident": "INC-002",
   "decision": "deny",
   "mock_script": [

@@ -56,7 +56,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | 协议信封与 Op 随机往返 | — | — | — | ✅(proptest:Op / Submission / Event serde) | — |
 | 真实任务效果与版本比较 | 本地网关驱动真进程的评分设施自检 | — | — | ✅(zhuye-eval 评分器) | `agent.quality`:12 个合成任务、默认三次重复、客观产物验收及失败轨迹;需显式启用 |
 | 质量门禁判定(observe/enforce) | — | — | — | ✅(`tests/eval/eval_policy.py` 纯函数 + `test_policy.py` 合成报告 24 条;退化可阻断、infra 不误判) | — |
-| 已修复事故回放与语义差分(Ask/Deny 击穿 / 重定向写 / 默认档语义 / 崩溃恢复 / 工具错误恢复) | `agent.contract.differential`:新旧二进制重放同一 mock 输入,比较回合终态/工具序列/审批/文件副作用/事件类型;INC-002 独立验证审批与拒绝后的文件状态;需 ZHUYE_DIFF=1 | — | — | ✅(`tests/verification/test_differential.py`:9 类变异及两版同错必被抓 + 语料自洽) | — |
+| 已修复事故回放与语义差分(Ask/Deny 击穿 / 重定向写 / 默认档语义 / 崩溃恢复 / 工具错误恢复) | `agent.contract.differential`:新旧二进制重放同一 mock 输入,比较回合终态/工具序列/审批/文件副作用/事件类型;INC-002 独立验证重定向写在双防线下都被挡下(Prompt 硬拒绝 + Auto 审批拒绝、不落盘,e82aa4e 询问档只读语义口径);INC-001 独立验证三档 放行/拒绝/放行 且全程不弹审批;需 ZHUYE_DIFF=1 | — | — | ✅(`tests/verification/test_differential.py`:9 类变异及两版同错必被抓 + 语料自洽) | — |
 | Protocol v0 加变体的差分批准通道(wire 事件类型 + rollout 记录类型) | — | — | — | ✅(`event:<TYPE>` / `rollout:<TYPE>` 逐条批准:未批准的新类型必被抓、基线丢失不可豁免、剔除已批准类型后顺序与条数仍严格) | — |
 | 提示词选择的持久化落盘 | — | — | — | ✅(会话启动落 `prompt_selection_changed` 且 `selection: null`;`prompt_command select` 后追加携带实际选择) | — |
 | 协议事件变异回归(截断 / 字节替换 / 判别子破坏 / 多种子多重变异) | — | — | — | ✅(`event_mutation_fuzz`,默认 1 万次可配置) | — |

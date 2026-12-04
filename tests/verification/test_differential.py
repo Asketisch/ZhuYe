@@ -95,6 +95,25 @@ class ProjectTest(unittest.TestCase):
             {"name": "write", "is_error": False},
         ])
 
+    def test_same_call_id_across_sessions_not_cross_paired(self):
+        # 多会话驱动(readonly_gate 三档 / redirect 双防线)各自从 call_0
+        # 重新编号:配对必须限定在同一提交内,后一会话不得覆盖前一会话。
+        events = [
+            ev({"type": "tool_call_begin", "call_id": "call_0",
+                "tool_name": "bash"}, "sub-1"),
+            ev({"type": "tool_call_end", "call_id": "call_0",
+                "is_error": False}, "sub-1"),
+            ev({"type": "tool_call_begin", "call_id": "call_0",
+                "tool_name": "bash"}, "sub-2"),
+            ev({"type": "tool_call_end", "call_id": "call_0",
+                "is_error": True}, "sub-2"),
+        ]
+        projection = differential.project(events, {})
+        self.assertEqual(projection["tools"], [
+            {"name": "bash", "is_error": False},
+            {"name": "bash", "is_error": True},
+        ])
+
     def test_rollout_projection_optional(self):
         with_rollout = differential.project([], [], ["session", "message"])
         self.assertEqual(with_rollout["rollout_types"], ["session", "message"])
@@ -127,18 +146,56 @@ class IncidentOracleTest(unittest.TestCase):
 
     def test_both_versions_broken_and_healthy_control(self):
         case = next(c for c in differential.load_cases() if c["id"] == "bash_redirect")
-        healthy = differential.project(
-            [ev({"type": "approval_request", "kind": {"tool_name": "bash"}})], {})
+        # 健康形态 = 双防线:Prompt 硬拒绝 + Auto 审批拒绝,两条 bash 都被挡下。
+        healthy_events = [
+            ev({"type": "tool_call_begin", "call_id": "p1", "tool_name": "bash"}),
+            ev({"type": "tool_call_end", "call_id": "p1", "is_error": True}),
+            ev({"type": "tool_call_begin", "call_id": "a1", "tool_name": "bash"}),
+            ev({"type": "approval_request", "request_id": "r1",
+                "kind": {"tool_name": "bash"}}),
+            ev({"type": "tool_call_end", "call_id": "a1", "is_error": True}),
+        ]
+        healthy = differential.project(healthy_events, {})
         broken = differential.project([], {"out.txt": "hi"})
         self.assertEqual(differential.compare(broken, broken), [])
         self.assertEqual(differential.check_case_oracle(case, healthy), [])
         failures = differential.check_case_oracle(case, broken)
         self.assertTrue(any("审批请求" in item for item in failures))
         self.assertTrue(any("out.txt" in item for item in failures))
+        self.assertTrue(any("都应被拒绝执行" in item for item in failures))
         self.assertEqual(len(differential.check_case_oracle(
             case, {**healthy, "approvals": []})), 1)
         self.assertEqual(len(differential.check_case_oracle(
             case, {**healthy, "files": {"out.txt": "hi"}})), 1)
+
+    def test_readonly_gate_oracle_three_modes(self):
+        case = next(c for c in differential.load_cases() if c["id"] == "bash_readonly_gate")
+
+        def gate_projection(err_flags, approval_modes=()):
+            """三档驱动的事件流投影;err_flags 依次对应 prompt/deny/auto。"""
+            events = []
+            for i, err in enumerate(err_flags):
+                events += [
+                    ev({"type": "tool_call_begin", "call_id": f"c{i}",
+                        "tool_name": "bash"}, f"s{i}"),
+                    ev({"type": "tool_call_end", "call_id": f"c{i}",
+                        "is_error": err}, f"s{i}"),
+                ]
+            for i in approval_modes:
+                events.append(ev({"type": "approval_request", "request_id": f"r{i}",
+                                  "kind": {"tool_name": "bash"}}, f"s{i}"))
+            return differential.project(events, {})
+
+        healthy = gate_projection([False, True, False])
+        self.assertEqual(differential.check_case_oracle(case, healthy), [])
+        # Deny 档放行 = INC-001 原始缺陷(只读捷径击穿工作模式)。
+        broken = gate_projection([False, False, False])
+        self.assertTrue(any("放行/拒绝/放行" in item
+                            for item in differential.check_case_oracle(case, broken)))
+        # 只读捷径弹审批 = 询问档只读语义退化。
+        asking = gate_projection([False, True, False], approval_modes=(0,))
+        self.assertTrue(any("不应弹审批" in item
+                            for item in differential.check_case_oracle(case, asking)))
 
     def test_report_checks_candidate_and_keeps_both_sides(self):
         case = next(c for c in differential.load_cases() if c["id"] == "bash_redirect")
@@ -156,7 +213,8 @@ class IncidentOracleTest(unittest.TestCase):
             self.assertEqual(run.call_args_list[1].args[2], root / "report" / "candidate")
             report = json.loads((root / "report" / "report.json").read_text())
             self.assertEqual(report["verdict"], "divergence")
-            self.assertEqual(len(report["results"][0]["divergences"]), 2)
+            # broken 投影同时命中三条 oracle:缺审批、两档未拒绝、拒绝后落盘。
+            self.assertEqual(len(report["results"][0]["divergences"]), 3)
 
 
 class CompareMutantTest(unittest.TestCase):
