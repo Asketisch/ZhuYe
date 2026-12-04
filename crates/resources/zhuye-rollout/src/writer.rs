@@ -502,56 +502,175 @@ impl RolloutRecorder for JsonlRolloutWriter {
     /// `None` = 丢弃最后一个 turn。
     ///
     /// # 流程(全在 `inner` mutex 内,同步 IO)
-    /// 1. 读当前活跃文件全文(`current_path`),逐行解析定位截断行。
-    /// 2. 未找到目标 turn → no-op,返回 0。
-    /// 3. **备份**:复制全文到 `<id>.rewind-<unix_ts>.bak`(同目录,可恢复)。
-    /// 4. 原子 rewrite:写 `.tmp`(SessionMeta + 截断行之前)→ `fs::rename` 覆盖。
-    /// 5. 重开 `BufWriter`(append 模式),更新 `current_size`,保留 `session_meta` 缓存。
-    /// 6. 返回被丢弃的 `Message` 记录数。
-    ///
-    /// 仅作用于当前活跃文件;已 rotate 的 `.N` 文件不处理
-    /// (罕见边界,/fork 是替代)。
+    /// 1. 按时间顺序汇总当前会话全部文件(`.N.jsonl` 轮转副本到活跃 `.jsonl`)。
+    /// 2. 定位 `to_turn_id` 首次出现的文件 `k` 与行索引(含跨文件回退)。
+    /// 3. 未找到目标 turn → no-op,返回 0。
+    /// 4. **备份**:为受影响文件分别写 `<stem>.rewind-<unix_ts>.bak`。
+    /// 5. 原地重写 `k`,删除中间轮转副本 `(k+1)..active`,活跃文件仅保留头部 `SessionMeta`。
+    /// 6. 重开活跃文件的 `BufWriter`,清空 `replay_cache`,返回被丢弃的 `Message` 记录数。
     async fn truncate_after(&self, to_turn_id: Option<&TurnId>) -> Result<usize, RolloutError> {
-        let mut g = self.inner.lock();
-        Self::ensure_open(self, &mut g)?;
-        Self::truncate_inner(&mut g, to_turn_id)
+        let dropped = {
+            let mut g = self.inner.lock();
+            Self::ensure_open(self, &mut g)?;
+            self.truncate_inner(&mut g, to_turn_id)?
+        };
+        if dropped > 0 {
+            *self.replay_cache.lock() = ReplayCache::default();
+        }
+        Ok(dropped)
     }
 }
 
 impl JsonlRolloutWriter {
     /// `truncate_after` 的同步核心,持有 `inner` 锁的调用方使用。
-    /// 解析当前活跃文件,定位 `to_turn_id`(或 None = 最后一个 turn)所在行,
-    /// 备份 + 原子 rewrite 到该行之前(不含)。返回丢弃的 `Message` 记录数。
-    fn truncate_inner(g: &mut Inner, to_turn_id: Option<&TurnId>) -> Result<usize, RolloutError> {
-        let path = g.current_path.clone().ok_or(RolloutError::NoActiveFile)?;
-
-        // 共享纯核心:解析 + 定位 + 计算保留文本。
-        let content = std::fs::read_to_string(&path)?;
-        let Some((kept, dropped_messages)) = truncate_content(&content, to_turn_id) else {
-            return Ok(0); // 空文件 / 未找到目标 turn,no-op。
-        };
-
-        // 备份:整文件复制到 <id>.rewind-<ts>.bak(可恢复)。
-        write_backup(&path, &content)?;
-
-        // 原子 rewrite:写 `.tmp` → 用 `fs::rename` 覆盖
-        // (匹配 zhuye-task/zhuye-plugin 的约定)。
-        let tmp = path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, &kept)?;
-        std::fs::rename(&tmp, &path)?;
-
-        // 重开 BufWriter(append 模式),让后续 record() 继续追加;
-        // 保留 session_meta 缓存。
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    /// 支持跨已轮转 `.N.jsonl` 文件的截断并维持活跃 `.jsonl` 首行 `SessionMeta` 不变量。
+    fn truncate_inner(
+        &self,
+        g: &mut Inner,
+        to_turn_id: Option<&TurnId>,
+    ) -> Result<usize, RolloutError> {
+        let current = g.current_path.clone().ok_or(RolloutError::NoActiveFile)?;
         if let Some(mut w) = g.writer.take() {
             let _ = w.flush();
         }
-        g.file_id = file.metadata().ok().and_then(|m| file_identity(&m));
-        g.writer = Some(BufWriter::new(file));
-        g.current_size = kept.len() as u64;
 
-        Ok(dropped_messages)
+        let res = (|| -> Result<usize, RolloutError> {
+            let mut paths = crate::reader::session_files(&self.base_dir, self.session_id)?;
+            if !paths.iter().any(|p| p == &current) {
+                paths.push(current.clone());
+            }
+            truncate_session_files(&paths, to_turn_id)
+        })();
+
+        // 无论截断成功或失败,均恢复 `writer` 与 `current_size` 以维持 `Inner` 不变量。
+        if let Ok((file, size)) = open_jsonl_for_append(&current) {
+            g.file_id = file.metadata().ok().and_then(|m| file_identity(&m));
+            g.writer = Some(BufWriter::new(file));
+            g.current_size = size;
+        }
+        res
     }
+}
+
+/// 跨会话全部 JSONL 文件(旧 `.N.jsonl` 轮转副本 → 新活跃 `.jsonl`)执行截断。
+/// 返回被丢弃的 `Message` 记录总数;未找到目标 turn 时 no-op 返回 0。
+pub(crate) fn truncate_session_files(
+    paths: &[PathBuf],
+    to_turn_id: Option<&TurnId>,
+) -> Result<usize, RolloutError> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let contents: Vec<String> = paths
+        .iter()
+        .map(std::fs::read_to_string)
+        .collect::<Result<_, _>>()?;
+
+    let Some(target_tid) = resolve_target_turn_id(&contents, to_turn_id) else {
+        return Ok(0);
+    };
+
+    // 从最旧文件到最新文件查找首个出现 `target_tid` 的位置(单 turn 可能跨轮转边界)。
+    let Some((hit_idx, kept, dropped_in_hit)) = contents
+        .iter()
+        .enumerate()
+        .find_map(|(idx, body)| truncate_content(body, Some(&target_tid)).map(|r| (idx, r.0, r.1)))
+    else {
+        return Ok(0);
+    };
+
+    let active_idx = paths.len() - 1;
+    let mut total_dropped = dropped_in_hit;
+
+    write_backup(&paths[hit_idx], &contents[hit_idx])?;
+    rewrite_file_in_place(&paths[hit_idx], &kept)?;
+
+    if hit_idx < active_idx {
+        for j in (hit_idx + 1)..active_idx {
+            write_backup(&paths[j], &contents[j])?;
+            total_dropped += count_messages(&contents[j]);
+            fs::remove_file(&paths[j])?;
+        }
+        write_backup(&paths[active_idx], &contents[active_idx])?;
+        total_dropped += count_messages(&contents[active_idx]);
+        let header = extract_active_header(&contents);
+        rewrite_file_in_place(&paths[active_idx], &header)?;
+    }
+
+    Ok(total_dropped)
+}
+
+fn resolve_target_turn_id(contents: &[String], to_turn_id: Option<&TurnId>) -> Option<TurnId> {
+    if let Some(tid) = to_turn_id {
+        return Some(*tid);
+    }
+    // `None` 时从最新文件倒序找最后一个拥有 turn_id 的 turn。
+    for body in contents.iter().rev() {
+        if let Some(tid) = body.lines().rev().find_map(|line| parse_line_meta(line).0) {
+            return Some(tid);
+        }
+    }
+    None
+}
+
+fn count_messages(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|line| parse_line_meta(line).1)
+        .count()
+}
+
+fn line_type(line: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()?
+        .get("type")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn extract_active_header(contents: &[String]) -> String {
+    let mut out = String::new();
+    let active_body = contents.last().map(String::as_str).unwrap_or("");
+    let mut has_meta = false;
+    for line in active_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match line_type(trimmed).as_deref() {
+            Some("session_meta") => {
+                out.push_str(trimmed);
+                out.push('\n');
+                has_meta = true;
+            }
+            Some("prompt_selection_changed") if has_meta => {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+            _ => break,
+        }
+    }
+    if !has_meta {
+        for body in contents {
+            if let Some(meta_line) = body
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && line_type(l).as_deref() == Some("session_meta"))
+            {
+                return format!("{meta_line}\n");
+            }
+        }
+    }
+    out
+}
+
+fn rewrite_file_in_place(path: &Path, kept: &str) -> std::io::Result<()> {
+    // 原地截断重写以保留 inode,让同一进程内持有 `O_APPEND` 句柄的调用方持续生效。
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(kept.as_bytes())?;
+    file.set_len(kept.len() as u64)?;
+    file.flush()
 }
 
 /// `truncate_inner` 与文件级 [`truncate_file_after_turn`] 共享的纯核心:
@@ -605,15 +724,7 @@ pub fn truncate_file_after_turn(
         return Ok(0);
     };
     write_backup(path, &content)?;
-    // 修复原因/依据:此前先写 `.tmp` 再 `fs::rename`,会替换 `path` 的 inode,
-    // 导致同一进程内已打开的活跃 `JsonlRolloutWriter` 句柄继续写入被 unlink 的旧
-    // inode,截断后的新记录从 `replay` 消失;改在原文件上原地截断并重写(已先写
-    // 完整 `.bak` 备份保证可恢复),保留原 inode 让 `O_APPEND` 句柄持续生效。
-    let mut file = OpenOptions::new().write(true).open(path)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(kept.as_bytes())?;
-    file.set_len(kept.len() as u64)?;
-    file.flush()?;
+    rewrite_file_in_place(path, &kept)?;
     Ok(dropped)
 }
 
@@ -1296,5 +1407,142 @@ mod tests {
         recover_cached_header(&[target], &mut meta, &mut selection);
         assert!(meta.is_none());
         assert!(selection.is_none());
+    }
+
+    #[tokio::test]
+    async fn truncate_after_crosses_rotated_files_and_clears_boundary_turn() {
+        let dir = tempdir().unwrap();
+        let sid = ThreadId::new();
+        let w = JsonlRolloutWriter::new(dir.path(), sid);
+        w.record(RolloutRecord::session_meta(sid, "mock/model"))
+            .await
+            .unwrap();
+
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        let t3 = TurnId::new();
+
+        // 回合 1（在 .2.jsonl）
+        w.record(RolloutRecord::message(
+            t1,
+            MessageRole::User,
+            serde_json::json!("u1"),
+        ))
+        .await
+        .unwrap();
+        w.record(RolloutRecord::message(
+            t1,
+            MessageRole::Assistant,
+            serde_json::json!("a1"),
+        ))
+        .await
+        .unwrap();
+        JsonlRolloutWriter::rotate(&mut w.inner.lock(), sid).unwrap();
+
+        // 回合 2 的 User（在 .1.jsonl），随后触发轮转，Assistant 落在活跃 .jsonl（贴合 56800b3f 场景）
+        w.record(RolloutRecord::message(
+            t2,
+            MessageRole::User,
+            serde_json::json!("u2"),
+        ))
+        .await
+        .unwrap();
+        JsonlRolloutWriter::rotate(&mut w.inner.lock(), sid).unwrap();
+        w.record(RolloutRecord::message(
+            t2,
+            MessageRole::Assistant,
+            serde_json::json!("a2"),
+        ))
+        .await
+        .unwrap();
+        w.record(RolloutRecord::message(
+            t3,
+            MessageRole::User,
+            serde_json::json!("u3"),
+        ))
+        .await
+        .unwrap();
+
+        // 先预热 replay 缓存,确保回退后不会命中过期缓存。
+        let before: Vec<_> = w
+            .replay(sid)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| matches!(r, RolloutRecord::Message { .. }))
+            .collect();
+        assert_eq!(before.len(), 5);
+
+        // 回退到跨越 .1.jsonl -> .jsonl 边界的 t2,应同时清除 t2(2 条)和 t3(1 条)。
+        let dropped = w.truncate_after(Some(&t2)).await.unwrap();
+        assert_eq!(dropped, 3);
+
+        let msgs: Vec<_> = w
+            .replay(sid)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                RolloutRecord::Message { turn_id, .. } => Some(turn_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec![t1, t1]);
+
+        // 回退到轮转副本中的首条回合时，应清理中间副本并保持活跃文件仍带 SessionMeta。
+        let t_new = TurnId::new();
+        w.record(RolloutRecord::message(
+            t_new,
+            MessageRole::User,
+            serde_json::json!("edited"),
+        ))
+        .await
+        .unwrap();
+        let sessions = crate::index::list_sessions(dir.path()).unwrap();
+        assert!(sessions.iter().any(|s| s.session_id == sid));
+    }
+
+    #[tokio::test]
+    async fn truncate_after_none_drops_last_turn_even_if_rotated() {
+        let dir = tempdir().unwrap();
+        let sid = ThreadId::new();
+        let w = JsonlRolloutWriter::new(dir.path(), sid);
+        w.record(RolloutRecord::session_meta(sid, "mock/model"))
+            .await
+            .unwrap();
+
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        w.record(RolloutRecord::message(
+            t1,
+            MessageRole::User,
+            serde_json::json!("u1"),
+        ))
+        .await
+        .unwrap();
+        w.record(RolloutRecord::message(
+            t2,
+            MessageRole::User,
+            serde_json::json!("u2"),
+        ))
+        .await
+        .unwrap();
+        // 仅含 t1/t2 的文件被轮转到 .1.jsonl,活跃文件当前只有 SessionMeta。
+        JsonlRolloutWriter::rotate(&mut w.inner.lock(), sid).unwrap();
+
+        let dropped = w.truncate_after(None).await.unwrap();
+        assert_eq!(dropped, 1);
+
+        let msgs: Vec<_> = w
+            .replay(sid)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                RolloutRecord::Message { turn_id, .. } => Some(turn_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec![t1]);
     }
 }
