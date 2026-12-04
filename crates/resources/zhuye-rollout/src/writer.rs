@@ -630,7 +630,7 @@ fn line_type(line: &str) -> Option<String> {
 
 fn extract_active_header(contents: &[String]) -> String {
     let mut out = String::new();
-    let active_body = contents.last().map(String::as_str).unwrap_or("");
+    let active_body = contents.last().map_or("", String::as_str);
     let mut has_meta = false;
     for line in active_body.lines() {
         let trimmed = line.trim();
@@ -1464,14 +1464,14 @@ mod tests {
         .unwrap();
 
         // 先预热 replay 缓存,确保回退后不会命中过期缓存。
-        let before: Vec<_> = w
+        let before = w
             .replay(sid)
             .await
             .unwrap()
             .into_iter()
             .filter(|r| matches!(r, RolloutRecord::Message { .. }))
-            .collect();
-        assert_eq!(before.len(), 5);
+            .count();
+        assert_eq!(before, 5);
 
         // 回退到跨越 .1.jsonl -> .jsonl 边界的 t2,应同时清除 t2(2 条)和 t3(1 条)。
         let dropped = w.truncate_after(Some(&t2)).await.unwrap();
