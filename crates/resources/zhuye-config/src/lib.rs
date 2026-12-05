@@ -122,17 +122,17 @@ pub mod flags;
 pub use flags::{FlagDecl, FlagRegistry, FlagState, ReleaseStage};
 pub use schema::{
     ACP_DEFAULT_BIND, AcpSection, ActiveSection, AnalyticsSection, AskUserQuestionSection,
-    BridgeSection, CompactSection, ContextWindowsSection, CoordinatorSection, CredentialConfig,
-    DapSection, DynamicContextSection, GoalSection, HooksSection, LangfuseSection, LspFilePattern,
-    LspServerEntry, LspServersSection, McpServerEntry, McpServersSection, McpTransport,
-    ModelDiscoverySection, ModelGroupSection, ModelSection, NotificationChannel,
-    NotificationsSection, PermissionsSection, PlanCompletionSection, PostgresSessionSection,
-    PromptGuardSection, ProvenanceSection, QuotaConfig, QuotaSource, ReadBeforeEditSection,
-    ResolvedAskUserQuestion, RoutingSection, SandboxSection, SanitizeSection, SearchBudgetSection,
-    SpecSlotConfig, SseRedisSection, SubagentSpecConfig, TaskBudgetSection, TelemetrySection,
-    TestRunnerSection, TokenBudgetSection, ToolJournalSection, TuiNotificationsSection,
-    TurnSchedulingSection, VerificationSection, VoiceSection, WebSearchSection, ZhuyeConfig,
-    parse_permission_entry,
+    BridgeSection, CompactSection, ConfigDiff, ConfigSection, ContextWindowsSection,
+    CoordinatorSection, CredentialConfig, DapSection, DynamicContextSection, GoalSection,
+    HooksSection, LangfuseSection, LspFilePattern, LspServerEntry, LspServersSection,
+    McpServerEntry, McpServersSection, McpTransport, ModelDiscoverySection, ModelGroupSection,
+    ModelSection, NotificationChannel, NotificationsSection, PermissionsSection,
+    PlanCompletionSection, PostgresSessionSection, PromptGuardSection, ProvenanceSection,
+    QuotaConfig, QuotaSource, ReadBeforeEditSection, ResolvedAskUserQuestion, RoutingSection,
+    SandboxSection, SanitizeSection, SearchBudgetSection, SpecSlotConfig, SseRedisSection,
+    SubagentSpecConfig, TaskBudgetSection, TelemetrySection, TestRunnerSection, TokenBudgetSection,
+    ToolJournalSection, TuiNotificationsSection, TurnSchedulingSection, VerificationSection,
+    VoiceSection, WebSearchSection, ZhuyeConfig, parse_permission_entry,
 };
 pub use watch::{ConfigWatcher, WatcherHandle};
 

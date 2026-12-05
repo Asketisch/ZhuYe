@@ -11,6 +11,7 @@
 
 mod agent;
 mod env;
+mod handles;
 mod m4;
 
 pub use agent::{AgentConfig, CompactPrefixSlot, PromptSnapshotSlot};
@@ -19,4 +20,5 @@ pub use env::{
     compact_trigger_policy, compactor_config_from_env_and_toml, compactor_config_with_window,
     max_iterations_from_env, token_budget_from_env, trigger_tokens_from_env,
 };
+pub use handles::{CacheHandles, CompactionHandles, NodeRuntimeEnv};
 pub use m4::{M4Deps, default_m4_deps};

@@ -614,10 +614,12 @@ impl AgentConfig {
 
     /// 解析当前会话和实际模型使用的提示词。
     pub fn resolve_prompt(&self, spec: &str) -> zhuye_prompt::PromptResolution {
-        let selection = self.current_prompt_selection();
-        self.prompt_library
-            .read()
-            .resolve_selection(spec, &selection)
+        super::handles::resolve_prompt_with(
+            &self.prompt_library,
+            &self.prompt_selection,
+            &self.prompt_default,
+            spec,
+        )
     }
 
     /// 返回当前会话生效的提示词选择。
@@ -804,31 +806,8 @@ impl AgentConfig {
     /// 原始模型串做精确 `get`,`"MiniMax-M3"` 这类大小写 / 前缀写法永远
     /// 命不中。
     pub fn context_window_override_for(&self, model_spec: &str) -> Option<u32> {
-        let key = zhuye_llm::normalize_model_spec(model_spec);
-        if key.is_empty() {
-            return None;
-        }
-        // 修复原因/依据(L88):此前使用双向 `k.starts_with(&key) || key.starts_with(k)` 且未
-        // 归一化映射键、未按最长前缀优先,同组下短前缀 `"gpt-4"` 与具体名或混合大小写键可能
-        // 错位覆盖。改为先归一化键精确匹配,再按"输入以归一化键为前缀"取最长键(同长按字典序确定性平手)。
         let map = self.context_window_overrides.read();
-        if let Some(v) = map.get(&key) {
-            return Some(*v);
-        }
-        if let Some((_, v)) = map
-            .iter()
-            .filter(|(k, _)| zhuye_llm::normalize_model_spec(k) == key)
-            .min_by(|(ka, _), (kb, _)| ka.cmp(kb))
-        {
-            return Some(*v);
-        }
-        map.iter()
-            .filter_map(|(k, v)| {
-                let norm = zhuye_llm::normalize_model_spec(k);
-                (!norm.is_empty() && key.starts_with(&norm)).then_some((norm, *v))
-            })
-            .max_by(|(ka, _), (kb, _)| ka.len().cmp(&kb.len()).then_with(|| kb.cmp(ka)))
-            .map(|(_, v)| v)
+        super::handles::lookup_context_window_override(&map, model_spec)
     }
 
     /// 当前覆盖表快照,用于测试 / 诊断。

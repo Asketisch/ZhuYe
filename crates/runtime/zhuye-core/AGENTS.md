@@ -12,8 +12,11 @@
 |------|-----------|
 | `src/graph/mod.rs` | `GraphNode` 四节点枚举与 `next` 转移表，`StateGraph::run` 主循环 |
 | `src/graph/nodes/` | 四个节点的实现：`pre_loop` / `model_call` / `tool_exec` / `check_stop`；`nudge` / `retry` 是节点内复用的子例程模块，**不是**图节点 |
-| `src/graph/state.rs` | `AgentState` 回合状态载体，节点间传递 |
-| `src/submission_loop.rs` | 消费 `Submission`、组装 `NodeContext`、驱动 StateGraph 并发射事件 |
+| `src/graph/state.rs` | `AgentState` 回合状态载体，节点间传递（`MessageHistory::seed_once` / `TurnMetrics::record_model_usage` 封装不变式） |
+| `src/submission_loop/` | 分模块事件循环：`mod.rs`（`SessionShared`/`LoopState` 主循环）/ `turn_runner.rs`（`NodeContext` 与单轮运行）/ `input.rs` / `session_ops.rs` / `prompt_ops.rs` / `side_channel.rs` / `approval_ops.rs` |
+| `src/plan/` | Plan 模式集中状态机与协调器：`PlanTurnState`（单回合防死锁守卫 + `Revise` 重武装）/ `PlanCoordinator`（tool/Op 双路审批）/ 计划文件读写 |
+| `src/session_io.rs` | 会话广播序号（`SessionSeq`）、双路扇出（`fan_out_session*`）、best-effort rollout 落盘与权限模式变更通告 |
+| `src/config/handles.rs` | `NodeContext` 窄化子视图：`NodeRuntimeEnv` / `CompactionHandles` / `CacheHandles` |
 | `src/agent_thread.rs` | `AgentThread`：持有 submission 通道与每 turn / 每 session 的事件分发 |
 | `src/cache_warming.rs` | v1.x prompt cache 保温调度器:候选槽 / 单飞 / 代际失效 / 事件出口 |
 | `src/side_channel/` | side-channel 旁路 agent 的注册表与驱动（并发旁路） |
@@ -27,12 +30,13 @@
 
 - **StateGraph 是手写 `enum` + `match`**，转移表集中在 `src/graph/mod.rs` 的 `GraphNode::next`；本 crate 的 `Cargo.toml` 不依赖 petgraph 等图算法库，换成库实现属于架构级改动。
 - **节点提前终止有三态**：自然结束（`CheckStop` 终止且**回合令牌未触发**时置 `state.completed_normally`，判定在 `GraphNode::is_natural_stop`）、取消（`CancellationToken` 触发）、错误（`model_call` / `tool_exec` 返回 `None`）。只有自然结束算正常完成，取消与错误都不置该标记 —— `CheckStop` 在等待异步子代理时被取消同样返回 `None`，不算自然完成。
-- **`NodeContext` 是回合级依赖的唯一装配点**：定义与组装都在 `src/submission_loop.rs`。它携带 model spec、路由策略、model registry、`HookEngine`、工具执行队列、事件通道、取消令牌、审批 gate、在飞异步子代理登记表（`pending_subagents`）等（v2 起不再携带 `quota_tracker`，配额追踪与选模切模由 `model_call` 派发 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 钩子交由插件承载）。
+- **`NodeContext` 是回合级依赖的唯一装配点**：定义与组装都在 `src/submission_loop/turn_runner.rs`（`crate::submission_loop::NodeContext` 公开路径保持兼容）。它携带 model spec、路由策略、model registry、`HookEngine`、工具执行队列、事件通道、取消令牌、审批 gate、在飞异步子代理登记表（`pending_subagents`），并通过 `NodeRuntimeEnv`、`CompactionHandles`、`CacheHandles` 与 `PlanCoordinator` 窄化子视图注入策略与句柄，不再整颗透传 65+ 字段的 `AgentConfig`（v2 起不再携带 `quota_tracker`，配额追踪与选模切模由 `model_call` 派发 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 钩子交由插件承载）。
+- **Plan 单回合防死锁状态机集中于 `src/plan/`**：`tool_exec` 仅经 `ctx.plan`（`PlanCoordinator`）派发阻塞审批并驱动 `AgentState.plan`（`PlanTurnState`），不得反向回调 `submission_loop`；用户选 `Revise` 进入 `ReviseRequested` 后，尚未重写草稿前允许纯文本向用户索取反馈，一旦再次写出新草稿即重新武装 `check_stop` 的收尾否决守卫（仍受 `MAX_STOP_GUARD_ATTEMPTS` 上限兜底防死循环）。
 - **核心 `model_call` 的纯净单模型边界**：核心循环仅负责根据单个有效 `model_spec` 从对应 `CredentialPool` 选取凭据发起请求与同池重试；`effort_model_routes`、`SpecSlot.fallbacks`、`TierRouter` 与配额冷却逻辑全部由外部/内置插件（`model-routing`）通过 `HookEngine` 驱动，`SwitchModel` 时核心同步更新 `request.model`、提示词层与工具描述覆盖。
 - **Stop hook 否决续跑链路**在 `src/graph/nodes/check_stop.rs`：节点派发 `HookEvent::Stop`，被否决时累加尝试计数、把 hook 注入的提醒投递给下一轮，并让循环回到 `PreLoop` 强制续作；只有放行才终止本轮。
 - Stop 派发同时携带当前回合上下文；外部命令式 hook 的 `workspace` 必须随 worktree 切换变化。
 - **异步子代理的挂起 / 激活**同样落在 `src/graph/nodes/check_stop.rs`：节点先查 `ctx.pending_subagents`（在飞异步子代理登记表，`zhuye_tools::PendingSubagentRegistry`）。有在飞项说明模型只是**还没拿到结果**，回合应挂起等待而非结束 —— `wait_any` 拿到结果后把结果作为尾部 user `<system-reminder>` 注入 `state.messages`，再回 `PreLoop` **在同一轮内**续跑。五条要点：①顺序上**先等子代理、再判 Stop hook**（让模型先看到结果再决定是否收尾）；②注入的结果**要落盘**（`role=user` 记录，与 steering 插话同格式、同回合）—— 引擎每轮从 rollout 重建历史，不落盘的结果下一轮就只剩「已派发」占位回执；正文走 `tool_exec::limit_model_tool_output`，与同步工具回执同一套上下文预算；③等待被取消时直接返回 `None`，不要为了绕开「`CheckStop` 的 `None` = 自然完成」而返回 `PreLoop` —— 那会让已取消的回合完整跑一遍前置流水线（hook / 压缩 / steering 收割），自然完成的判定已由 `is_natural_stop` 挡住；④**异步子代理不跨越派发它的回合**：回合任务在 `graph.run()` 返回后调 `pending_subagents.abandon_turn(&turn_cancel)`，放弃本回合仍登记在表的条目（正常收尾为空操作）。不做这一步，被打断的回合的子代理会继续跑完，结果被之后某个回合当成待回填结果注入；卡在审批上的子代理还会让此后每个回合收尾都为它挂起；⑤等待与取走**按回合令牌筛选**（`wait_any_for(&ctx.cancel, …)`）—— 登记表是每线程一份，同线程可能并发跑多个回合，无差别等待会让 A 回合的子代理结果注入 B 回合的上下文。
-- **SessionMeta 落盘前的通告不持久化**（`src/submission_loop.rs`）：权限模式切换 / plan 派发发生在会话头未写（`meta_written=false`）时只广播内存事件，待会话头落地后按需补记 —— 保证 JSONL 物理首行是 `SessionMeta`，rollout 索引依赖此前置（索引侧的恢复兜底见 resources 层篇 `zhuye-rollout` 条目）。
+- **SessionMeta 落盘前的通告不持久化**（`src/submission_loop/mod.rs` + `src/session_io.rs`）：权限模式切换 / plan 派发发生在会话头未写（`meta_written=false`）时只广播内存事件，待会话头落地后按需补记 —— 保证 JSONL 物理首行是 `SessionMeta`，rollout 索引依赖此前置（索引侧的恢复兜底见 resources 层篇 `zhuye-rollout` 条目）。
 - **assistant 内容按步骤增量落盘**：`graph/nodes/mod.rs::persist_assistant_step` 在每次 `model_call` 产出（文本 + 工具调用）和每批 `tool_exec` 结果后立即写一条同 `turn_id` 的 assistant 记录。回合收尾不再整体重写，否则回填会把历史读两遍。流被取消时，已流出的半截文本由 `preserve_interrupted_text` 就地落盘。消费端 `RolloutRecord::coalesce_turn_messages` 按回合同角色把数组内容拼回一条，块顺序与旧的整体记录一致。
 - **缺失工具回执的恢复**：恢复时为未配对调用合成错误结果,说明执行结果未知且可能已有副作用;不得断言工具未执行或自动重放。
 - **执行记录回合身份**：每批 forwarder 注入当前 session / turn 和 recorder;恢复后的未知执行仅在首个实际用户回合通知宿主并写入尾部提醒。
@@ -55,7 +59,7 @@
   4. **决策在 zhuye-llm**:本模块只管调度;`evaluate` / TTL / 延时全部来自 `zhuye_llm::cache_warming` 纯函数,不得在本模块复刻算式。
 - **缓存前缀稳定性纪律(5.3 审计结论)**:一切 turn 边界注入必须走**尾部 user `<system-reminder>` 追加**(append-only),禁止内联 `ChatMessage::System`(fold_system_messages 会折叠进 system 块,改写已发送前缀 → 缓存全量失效;实例修复:PreCompact InjectMessage)。默认模式仍影响前缀的动态点(启用 dynamic_context 时移入尾部):①todos checklist 注入 `compose_prompt_core`(todo 变更即改写 system 首块);②memory 检索结果注入 system 首块(演化/整合时变化);③子代理登记 / 恢复注入(已走 `<system-reminder>` 追加 ✓)。**Prompt Snapshot 只定格稳定 core**:①checklist 回放时按当前值拼回;②memory / persona 注入段纳入快照新鲜度校验(`PromptSnapshotSlot.mutable_memory` / `mutable_persona`,内容变化即本轮重渲染并发请求、随后按新前缀重捕获 —— 会话内写入的记忆 / CLI accept 的偏好不会被首次调用的冻结字节顶掉);③ephemeral 块(Active Tools / skills `(active)` / 固定迭代上限)回放时按本轮新渲染覆盖;当前迭代数只经尾部提醒传递,避免逐次调用改写前缀。改动这条链要同步 live 场景 `memory_write_recall_roundtrip` / `persona_profile_and_prefs` / `skills_activate_toolset`。
 - 改了节点行为或事件发射顺序，要同步 `tests/functional/` 下对应的能力用例（断言到字段级），并按根 `AGENTS.md` 的验证矩阵跑 `./tests/run_all.sh functional`。
-- **`TokenCount` 有两种语义，必须用 `turn_total` 区分**：`model_call` 每次成功调用发一条**单次调用快照**（`turn_total = false`）；回合收尾时 `submission_loop.rs` 另发一条**回合累计**（`turn_total = true`，数字 = 本回合逐次调用的累计，`provider` / `credential_label` / `model` 均为 `None`）。消费方把两者**一并累计**会让会话总量与费用翻倍 —— GUI 的 `sessionTotal` / `sessionCost` 因此只累计 `turn_total = false` 的事件。
+- **`TokenCount` 有两种语义，必须用 `turn_total` 区分**：`model_call` 每次成功调用发一条**单次调用快照**（`turn_total = false`）；回合收尾时 `submission_loop/turn_runner.rs` 另发一条**回合累计**（`turn_total = true`，数字 = 本回合逐次调用的累计，`provider` / `credential_label` / `model` 均为 `None`）。消费方把两者**一并累计**会让会话总量与费用翻倍 —— GUI 的 `sessionTotal` / `sessionCost` 因此只累计 `turn_total = false` 的事件。
 
 ## 禁止事项
 

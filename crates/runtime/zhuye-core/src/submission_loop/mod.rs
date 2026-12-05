@@ -1,0 +1,599 @@
+//! `submission_loop` — 消费 `Submission`，通过 4 节点 `StateGraph` 驱动
+//! turn，并发出事件。
+//!
+//! M2：把 M1 的内联 LLM 循环换成真正的 `StateGraph::run`，使用
+//! `nodes::model_call` / `nodes::tool_exec` / `nodes::check_stop`。
+//! M3：hook 通过 `HookEngine` 触发。
+//! M4：`pre_loop` 在每次 model call 之前运行 compaction + memory +
+//! skills + prompt builder；`NodeContext` 携带 M4 依赖。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use zhuye_hooks::{HookEngine, HookEvent};
+use zhuye_llm::{ChatMessage, SharedModelRegistry};
+use zhuye_protocol::{Event, RolloutRecord, Submission, TurnId};
+use zhuye_tools::{
+    ApprovalWaiters, AskUserInputWaiters, AskUserQuestionWaiters, PlanApprovalGate,
+    ToolExecutionQueue, ToolRegistry,
+};
+
+use crate::background_tasks::BackgroundTaskQueue;
+use crate::config::AgentConfig;
+use crate::plan::PlanCoordinator;
+use crate::session_io::{SessionSeq, fan_out_session};
+use crate::steering_queue::SteeringQueue;
+
+mod approval_ops;
+mod input;
+mod prompt_ops;
+mod session_ops;
+mod side_channel;
+mod turn_runner;
+
+pub use turn_runner::NodeContext;
+pub(crate) use turn_runner::task_budget_snapshot;
+
+/// 会话级不可变共享句柄，供各个 Op 分发分支与异步回合任务安全借用。
+pub(super) struct SessionShared {
+    pub cfg: AgentConfig,
+    pub registry: SharedModelRegistry,
+    pub tools: Arc<ToolRegistry>,
+    pub tools_queue: Arc<ToolExecutionQueue>,
+    pub background_tasks: Arc<BackgroundTaskQueue>,
+    pub bg_watch_policy: Arc<zhuye_tools::BackgroundWatchPolicy>,
+    pub hook_engine: Arc<HookEngine>,
+    pub approval_waiters: ApprovalWaiters,
+    pub question_waiters: AskUserQuestionWaiters,
+    pub user_input_waiters: AskUserInputWaiters,
+    pub session_allow: Arc<Mutex<HashSet<String>>>,
+    pub poison_detector: Arc<Mutex<crate::poisoned::PoisonDetector>>,
+    pub plan_approval_gate: Arc<PlanApprovalGate>,
+    pub steering_queue: Arc<Mutex<SteeringQueue>>,
+    pub active_turns: Arc<Mutex<HashMap<TurnId, CancellationToken>>>,
+    pub approval_enabled: bool,
+    pub session_id: zhuye_protocol::ThreadId,
+    pub existing_session: bool,
+    pub turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
+    pub session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    pub session_seq: Arc<SessionSeq>,
+    pub serial_done_tx: mpsc::UnboundedSender<()>,
+}
+
+impl SessionShared {
+    /// 同时向当前 submission 的专属通道与会话广播订阅者发送事件。
+    pub(super) async fn emit_both(&self, turn_tx: &mpsc::Sender<Event>, ev: Event) {
+        let _ = turn_tx.send(ev.clone()).await;
+        fan_out_session(&self.session_subs, &self.session_seq, &ev);
+    }
+
+    /// 构造与当前会话共享 gate / 广播句柄的 Plan 模式协调器。
+    pub(super) fn plan_coordinator(&self) -> PlanCoordinator {
+        PlanCoordinator::from_config(
+            Arc::clone(&self.plan_approval_gate),
+            Arc::clone(&self.session_subs),
+            Arc::clone(&self.session_seq),
+            &self.cfg,
+        )
+    }
+
+    /// 会话元数据是否已写入 rollout（首次首轮完成或恢复自已有会话）。
+    pub(super) fn has_persisted_session(&self, state: &LoopState) -> bool {
+        state.session_emitted || self.existing_session
+    }
+}
+
+/// 仅归主事件循环独占持有的可变状态。
+pub(super) struct LoopState {
+    pub todos_slot: Arc<parking_lot::RwLock<Option<String>>>,
+    pub todo_persistence: Arc<tokio::sync::Mutex<()>>,
+    pub session_end_sent: bool,
+    pub session_emitted: bool,
+    pub session_workspace: Option<String>,
+    pub serial_running: bool,
+    pub input_closed: bool,
+    pub pending: VecDeque<(Submission, mpsc::Sender<Event>)>,
+    /// 无 recorder 时也要保留上一轮的上下文；只有显式串行模式读写此槽。
+    pub serial_history: Arc<Mutex<Vec<ChatMessage>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn submission_loop(
+    mut sub_rx: mpsc::Receiver<Submission>,
+    turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
+    session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    cfg: AgentConfig,
+    registry: SharedModelRegistry,
+    // F01:`Op::QueryGuardStats` 从这里取裁决统计快照(此前未用,
+    // 下划线前缀转正)。
+    tools: Arc<ToolRegistry>,
+    tools_queue: Arc<ToolExecutionQueue>,
+    background_tasks: Arc<BackgroundTaskQueue>,
+    bg_watch_policy: Arc<zhuye_tools::BackgroundWatchPolicy>,
+) {
+    // Hook engine 由 `tools_queue` 持有(M6)。此处不构造它;
+    // queue 提供 `register_hook` 供调用方扩展。
+    let hook_engine = tools_queue.hook_engine().clone();
+
+    // M6:会话级审批状态。waiters map 被所有回合级 gate 共享,让
+    // request_id(uuid)能直接路由,无需定位原始 gate。session_allow 集合
+    // 让 ApproveForSession 决策跨回合持续生效。
+    let approval_waiters = cfg.approval_context.waiters.clone();
+    // v1.1.0 P1 #14:session-wide ask-user-question waiters。同 `approval_waiters`
+    // 模式 —— per-turn gate 通过 `with_state(..., Some(qw.clone()))` 共享引用,
+    // `Op::AskUserQuestionResponse` 进来时由 `complete_ask_user_question` 全局
+    // 路由,不需要找原始 gate。
+    let question_waiters = cfg.approval_context.question_waiters.clone();
+    let user_input_waiters = cfg.approval_context.user_input_waiters.clone();
+    let session_allow = cfg.approval_context.session_allow.clone();
+    // v1.9 C3:会话级中毒检测器(submission_loop 即会话作用域)。
+    // turn 结束时喂证据;判定中毒 → 向客户端发带 `session_poisoned`
+    // code 的 Error 事件,宿主据此退役本会话(新开会话迁移 notes/memory)。
+    let poison_detector = Arc::new(Mutex::new(crate::poisoned::PoisonDetector::with_defaults()));
+    // v1.x Plan mode:全局 `PlanApprovalGate` 持有所有 pending plan 切换
+    // 请求的 oneshot。`Op::EnterPlanMode` / `Op::ExitPlanMode` 注册 waiter
+    // 然后 emit `PlanRequest` / `PlanReady` 等待 TUI 回执;`Op::PlanApproval`
+    // 投递决策后由 `complete_plan_approval` 唤醒 waiter。
+    // 包裹在 `Arc` 内,让 `tool_exec` 节点(`NodeContext`)可以共享同一份
+    // gate 状态(原 `PlanApprovalGate` 不实现 `Clone`)。
+    // v1.12:注入会话级挂起交互注册表,plan 审批进入
+    // `pending_interactions()` 查询面(与工具审批同表)。
+    let plan_approval_gate = Arc::new(
+        PlanApprovalGate::new().with_pending_registry(cfg.approval_context.pending.clone()),
+    );
+    // P2:session 级 steering 队列与后台任务注入队列。
+    let steering_queue = Arc::new(Mutex::new(SteeringQueue::new()));
+    // v1.4 A1:在飞回合表 —— turn 级取消令牌的登记处。每个 UserInput
+    // turn spawn 前登记(turn_id → 从会话令牌派生的 child_token),
+    // turn 任务退出时注销。`Op::Interrupt`(不带 child_id)对表中所有
+    // 令牌执行 cancel,让正在 `graph.run()` 里跑的 turn 真正停下来
+    // (模型流 / bash 击杀 / 审批等待都监听该令牌)—— 此前 Interrupt
+    // 只发事件不取消,正在跑的 turn 打不断。会话级 `Op::Shutdown` 走
+    // `cfg.cancel.cancel()`(父令牌),级联所有 child_token,不经本表。
+    let active_turns: Arc<Mutex<HashMap<TurnId, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    // 是否安装回合级 ApprovalGate。M6 v0:通过 `AgentConfig.approvals`
+    // 标志(由 TUI / lib facade 设置)或 `ZHUYE_APPROVALS=1` 环境变量
+    // 显式开启。headless `zhuye-exec` 保持关闭,让既有 JSONL 路径
+    // 默认维持免确认行为。
+    let approval_enabled = cfg.approvals
+        || std::env::var("ZHUYE_APPROVALS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    // SessionStart hook 每线程只触发一次。
+    //
+    // v1.x:`session_id` 优先用外部注入(`cfg.session_id`),否则回退到内部
+    // 新分配(历史行为)。外部注入让 recorder 文件名、`SessionMeta.session_id`
+    // 与 `SessionConfigured` 报告的 id 三者一致(TUI / 持久化场景需要)。
+    let session_id = cfg.session_id.unwrap_or_default();
+    let mut existing_session = false;
+    let todos_slot = cfg.todos_slot.clone();
+    let todo_persistence = Arc::new(tokio::sync::Mutex::new(()));
+    if let Some(recorder) = cfg.m4.as_ref().and_then(|m| m.recorder.clone())
+        && cfg.session_id.is_some()
+        && let Ok(records) = recorder.replay(session_id).await
+    {
+        crate::resume::restore_tainted_sources(&records, &cfg.provenance_tracker);
+        if cfg.dynamic_context
+            && let Some(checklist) = crate::resume::latest_dynamic_checklist(&records)
+        {
+            *todos_slot.write() = Some(checklist);
+        }
+        existing_session = records
+            .iter()
+            .any(|record| matches!(record, RolloutRecord::SessionMeta { .. }));
+        let has_prompt_override = cfg.prompt_selection.read().is_some();
+        if !has_prompt_override
+            && let Some(selection) = records.iter().rev().find_map(|record| match record {
+                RolloutRecord::PromptSelectionChanged { selection } => Some(selection.clone()),
+                _ => None,
+            })
+        {
+            *cfg.prompt_selection.write() = selection;
+        }
+    }
+    let _ = hook_engine
+        .dispatch(&HookEvent::SessionStart {
+            session_id,
+            config: serde_json::json!({ "model": cfg.current_model() }),
+        })
+        .await;
+
+    // v1.12:会话扇出序号计数器(从 1 起单调递增)。会话扇出出口
+    // (`fan_out_session` / `fan_out_session_reliable`)统一 stamp,客户端
+    // 据此检测缺口;per-turn 专属流不赋号(`seq = 0`)。`Arc` 包装以便
+    // 进入 spawn 的转发任务 / plan waiter。
+    let session_seq = Arc::new(SessionSeq::new(0));
+    // v1.x 保温:开启时挂事件出口 —— forwarder 把调度器的
+    // `CacheWarming` 事件 stamp seq 后扇出到 session 订阅者
+    // (与 side-channel 转发任务同形;channel 满则 try_send 丢帧,
+    // 可观测性事件不阻塞引擎)。
+    if cfg.cache_warming.settings().enabled {
+        let (warm_tx, warm_rx) = mpsc::channel::<Event>(32);
+        cfg.cache_warming.set_event_tx(warm_tx);
+        spawn_session_forwarder(warm_rx, &session_subs, &session_seq);
+    }
+    // 后台进程实时状态转发：将 Running/Completed/Failed/Killed 事件经会话扇出推送至客户端。
+    {
+        let (bg_ev_tx, bg_ev_rx) = mpsc::channel::<Event>(64);
+        background_tasks.set_event_tx(bg_ev_tx);
+        spawn_session_forwarder(bg_ev_rx, &session_subs, &session_seq);
+    }
+
+    let mut bg_watch_rx = background_tasks.subscribe();
+    let (serial_done_tx, mut serial_done_rx) = mpsc::unbounded_channel();
+    let shared = Arc::new(SessionShared {
+        cfg,
+        registry,
+        tools,
+        tools_queue,
+        background_tasks,
+        bg_watch_policy,
+        hook_engine,
+        approval_waiters,
+        question_waiters,
+        user_input_waiters,
+        session_allow,
+        poison_detector,
+        plan_approval_gate,
+        steering_queue,
+        active_turns,
+        approval_enabled,
+        session_id,
+        existing_session,
+        turn_subs,
+        session_subs,
+        session_seq,
+        serial_done_tx,
+    });
+    let mut state = LoopState {
+        todos_slot,
+        todo_persistence,
+        // v1.6:SessionEnd 是否已派发。`Op::Shutdown` 与提交通道关闭两条
+        // 退出路径互斥触发,保证每个会话恰好一次(与 SessionStart 配对)。
+        session_end_sent: false,
+        session_emitted: false,
+        // v1.x:从首条 Submission(通常是首条 UserInput)携带的 `workspace`
+        // 字段捕获。GUI 主动注入当前激活工作区;CLI / 测试场景不指定 →
+        // 后续 `cfg.current_workspace()` 作为回退。捕获后保持不变,即使
+        // `set_workspace` 后续切换工作区也不影响已归属 session。
+        session_workspace: None,
+        serial_running: false,
+        input_closed: false,
+        pending: VecDeque::new(),
+        serial_history: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    loop {
+        let queued = if shared.cfg.serial_turns && !state.serial_running {
+            state.pending.pop_front()
+        } else {
+            None
+        };
+        let (mut sub, queued_tx) = if let Some((sub, tx)) = queued {
+            (sub, Some(tx))
+        } else {
+            if state.input_closed && !state.serial_running {
+                break;
+            }
+            if !state.input_closed
+                && !state.serial_running
+                && shared.active_turns.lock().is_empty()
+                && shared.bg_watch_policy.auto_wake_on_finish()
+                && shared
+                    .background_tasks
+                    .has_undelivered_finished(shared.bg_watch_policy.include_failed())
+            {
+                let _ = bg_watch_rx.borrow_and_update();
+                let drained = shared
+                    .background_tasks
+                    .drain_undelivered_finished(shared.bg_watch_policy.include_failed());
+                if let Some(wake_sub) = input::build_background_wake_submission(
+                    drained,
+                    state.session_workspace.clone(),
+                ) {
+                    (wake_sub, None)
+                } else {
+                    continue;
+                }
+            } else {
+                tokio::select! {
+                    done = serial_done_rx.recv(), if state.serial_running => {
+                        if done.is_some() { state.serial_running = false; }
+                        continue;
+                    }
+                    sub = sub_rx.recv(), if !state.input_closed => match sub {
+                        Some(sub) => (sub, None),
+                        None => { state.input_closed = true; continue; }
+                    },
+                    changed = bg_watch_rx.changed(), if !state.input_closed && !state.serial_running => {
+                        if changed.is_err()
+                            || !shared.active_turns.lock().is_empty()
+                            || !shared.bg_watch_policy.auto_wake_on_finish()
+                        {
+                            continue;
+                        }
+                        let drained = shared
+                            .background_tasks
+                            .drain_undelivered_finished(shared.bg_watch_policy.include_failed());
+                        if let Some(wake_sub) = input::build_background_wake_submission(
+                            drained,
+                            state.session_workspace.clone(),
+                        ) {
+                            (wake_sub, None)
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+
+        // `AgentThread::submit` 会预注册 per-turn 订阅者;调度器等内部
+        // 发送方直接注入 submission sender 时没有外部 handle。此时建立
+        // 一个转发器,把回合事件送到 session 订阅者(serve 据此输出
+        // cron 触发的回合,activity 也能记录)。
+        let turn_tx = match queued_tx.or_else(|| shared.turn_subs.lock().remove(&sub.id)) {
+            Some(tx) => tx,
+            None => {
+                let (tx, rx) = mpsc::channel::<Event>(64);
+                spawn_session_forwarder(rx, &shared.session_subs, &shared.session_seq);
+                tx
+            }
+        };
+
+        // 首条 Submission(无论 op 类型)就锁定 workspace —— 之后即使
+        // 切 workspace 也不影响该 session 的归属。
+        if state.session_workspace.is_none() {
+            state.session_workspace = sub.workspace.clone();
+        }
+
+        // 问答是解除当前回合阻塞的控制信号,必须在新输入入队前分流。
+        match input::preprocess_user_input(&shared, &mut state, &mut sub).await {
+            input::PreprocessOutcome::Consumed => continue,
+            input::PreprocessOutcome::Queue => {
+                state.pending.push_back((sub, turn_tx));
+                continue;
+            }
+            input::PreprocessOutcome::Proceed => {}
+        }
+
+        match sub.op {
+            zhuye_protocol::Op::UserInput {
+                items,
+                thread_settings,
+            } => {
+                turn_runner::handle_user_input(
+                    &shared,
+                    &mut state,
+                    sub.id,
+                    turn_tx.clone(),
+                    items,
+                    thread_settings,
+                )
+                .await;
+            }
+            zhuye_protocol::Op::Compact { instructions } => {
+                session_ops::handle_compact(&shared, sub.id, &turn_tx, instructions).await;
+            }
+            zhuye_protocol::Op::Interrupt { child_id } => {
+                session_ops::handle_interrupt(&shared, &mut state, sub.id, &turn_tx, child_id)
+                    .await;
+            }
+            zhuye_protocol::Op::Rewind { to_turn_id } => {
+                session_ops::handle_rewind(&shared, &mut state, sub.id, &turn_tx, to_turn_id).await;
+            }
+            zhuye_protocol::Op::Shutdown => {
+                session_ops::handle_shutdown(&shared, &mut state, sub.id, &turn_tx).await;
+                break;
+            }
+            zhuye_protocol::Op::Steer { priority, items } => {
+                input::handle_steer(&shared, sub.id, &turn_tx, priority, items).await;
+            }
+            zhuye_protocol::Op::QuerySubagents { child_id } => {
+                session_ops::handle_query_subagents(&shared, sub.id, &turn_tx, child_id).await;
+            }
+            zhuye_protocol::Op::StartSideChannel { agent, prompt } => {
+                side_channel::handle_start_side_channel(&shared, sub.id, &turn_tx, agent, prompt)
+                    .await;
+            }
+            zhuye_protocol::Op::CancelSideChannel { id } => {
+                side_channel::handle_cancel_side_channel(&shared, id);
+            }
+            zhuye_protocol::Op::QuerySideChannels { id } => {
+                side_channel::handle_query_side_channels(&shared, sub.id, &turn_tx, id).await;
+            }
+            zhuye_protocol::Op::KillBackgroundTask { task_id } => {
+                session_ops::handle_kill_background_task(&shared, task_id);
+            }
+            zhuye_protocol::Op::ToolApproval { id, decision }
+            | zhuye_protocol::Op::HookApproval { id, decision } => {
+                approval_ops::handle_tool_or_hook_approval(&shared, id, decision).await;
+            }
+            zhuye_protocol::Op::EnterPlanMode { task } => {
+                session_ops::handle_enter_plan_mode(&shared, &state, turn_tx.clone(), sub.id, task)
+                    .await;
+            }
+            zhuye_protocol::Op::ExitPlanMode => {
+                session_ops::handle_exit_plan_mode(&shared, &state, turn_tx.clone(), sub.id).await;
+            }
+            zhuye_protocol::Op::PlanApproval { id, choice } => {
+                approval_ops::handle_plan_approval(&shared, id, choice).await;
+            }
+            zhuye_protocol::Op::SetEffort { effort } => {
+                session_ops::handle_set_effort(&shared, effort);
+            }
+            zhuye_protocol::Op::AskUserQuestionResponse { id, answers } => {
+                approval_ops::handle_ask_user_question_response(&shared, id, answers).await;
+            }
+            zhuye_protocol::Op::AskUserInputResponse { id, text } => {
+                approval_ops::handle_ask_user_input_response(&shared, id, text).await;
+            }
+            zhuye_protocol::Op::McpElicitationResponse(response) => {
+                approval_ops::handle_mcp_elicitation_response(&shared, response);
+            }
+            zhuye_protocol::Op::SetPermissionMode { mode } => {
+                session_ops::handle_set_permission_mode(&shared, &state, mode);
+            }
+            zhuye_protocol::Op::CyclePermissionMode => {
+                session_ops::handle_cycle_permission_mode(&shared, &state);
+            }
+            zhuye_protocol::Op::EnterGoalMode {
+                goal,
+                verify_command,
+                token_budget,
+            } => {
+                session_ops::handle_enter_goal_mode(
+                    &shared,
+                    &turn_tx,
+                    goal,
+                    verify_command,
+                    token_budget,
+                )
+                .await;
+            }
+            zhuye_protocol::Op::ExitGoalMode => {
+                session_ops::handle_exit_goal_mode(&shared);
+            }
+            zhuye_protocol::Op::PromptCommand { action } => {
+                prompt_ops::handle_prompt_command(&shared, &state, sub.id, &turn_tx, action).await;
+            }
+            zhuye_protocol::Op::RescanExtensions { skills, commands } => {
+                prompt_ops::handle_rescan_extensions(&shared, sub.id, &turn_tx, skills, commands)
+                    .await;
+            }
+            zhuye_protocol::Op::QueryGuardStats => {
+                prompt_ops::handle_query_guard_stats(&shared, sub.id, &turn_tx).await;
+            }
+            // v1.3 SDK:`RegisterTools` / `ToolExecutionResponse` 是 serve
+            // 模式的**进程内控制 Op**,由 `zhuye serve` 的 stdin 循环就
+            // 地处理,正常不进 submission_loop。误入时(如 exec 转发 /
+            // 未来其它入口)安全忽略并留审计日志,不影响 turn 状态。
+            zhuye_protocol::Op::RegisterTools { .. }
+            | zhuye_protocol::Op::ToolExecutionResponse { .. } => {
+                tracing::debug!(
+                    op = sub.op.discriminant(),
+                    "serve-local op reached core loop; ignored"
+                );
+            }
+        }
+
+        drop(turn_tx);
+    }
+
+    // v1.6:提交通道关闭(所有发送端 drop —— exec 进程收尾 / 客户端断开)
+    // 时触发 SessionEnd。`Op::Shutdown` 路径已派发过则跳过,保证每会话
+    // 恰好一次。注意此处在 loop 之外,`hook_engine` 仍存活。
+    if !state.session_end_sent {
+        let _ = shared
+            .hook_engine
+            .dispatch(&HookEvent::SessionEnd {
+                session_id: shared.session_id,
+                reason: "closed".into(),
+            })
+            .await;
+    }
+}
+
+/// 将无独立消费端的事件通道统一转接到会话广播订阅者，并自动写入单调序号。
+fn spawn_session_forwarder(
+    mut rx: mpsc::Receiver<Event>,
+    session_subs: &Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    session_seq: &Arc<SessionSeq>,
+) {
+    let subs = Arc::clone(session_subs);
+    let seq = Arc::clone(session_seq);
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            fan_out_session(&subs, &seq, &ev);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    /// 为各子模块单元测试按给定 [`AgentConfig`] 构造完全隔离的 `SessionShared` 与 `LoopState`。
+    pub(super) fn new_harness_with(
+        cfg: AgentConfig,
+    ) -> (
+        Arc<SessionShared>,
+        LoopState,
+        mpsc::Sender<Event>,
+        mpsc::Receiver<Event>,
+        mpsc::Receiver<Event>,
+    ) {
+        let tools = Arc::new(ToolRegistry::new());
+        let hook_engine = Arc::new(HookEngine::new());
+        let tools_queue = Arc::new(ToolExecutionQueue::with_defaults(
+            Arc::clone(&tools),
+            Arc::clone(&hook_engine),
+            cfg.shared_tool_context(),
+        ));
+        let background_tasks = Arc::new(BackgroundTaskQueue::new());
+        let bg_watch_policy = Arc::new(zhuye_tools::BackgroundWatchPolicy::default());
+        let (turn_tx, turn_rx) = mpsc::channel(32);
+        let (sub_ev_tx, sub_ev_rx) = mpsc::channel(32);
+        let (serial_done_tx, _serial_done_rx) = mpsc::unbounded_channel();
+        let todos_slot = cfg.todos_slot.clone();
+        let approval_waiters = cfg.approval_context.waiters.clone();
+        let question_waiters = cfg.approval_context.question_waiters.clone();
+        let user_input_waiters = cfg.approval_context.user_input_waiters.clone();
+        let session_allow = cfg.approval_context.session_allow.clone();
+        let session_id = cfg.session_id.unwrap_or_default();
+        let shared = Arc::new(SessionShared {
+            cfg,
+            registry: Arc::new(zhuye_llm::ModelRegistry::new()),
+            tools,
+            tools_queue,
+            background_tasks,
+            bg_watch_policy,
+            hook_engine,
+            approval_waiters,
+            question_waiters,
+            user_input_waiters,
+            session_allow,
+            poison_detector: Arc::new(Mutex::new(crate::poisoned::PoisonDetector::with_defaults())),
+            plan_approval_gate: Arc::new(PlanApprovalGate::new()),
+            steering_queue: Arc::new(Mutex::new(SteeringQueue::new())),
+            active_turns: Arc::new(Mutex::new(HashMap::new())),
+            approval_enabled: false,
+            session_id,
+            existing_session: false,
+            turn_subs: Arc::new(Mutex::new(HashMap::new())),
+            session_subs: Arc::new(Mutex::new(vec![sub_ev_tx])),
+            session_seq: Arc::new(SessionSeq::new(0)),
+            serial_done_tx,
+        });
+        let state = LoopState {
+            todos_slot,
+            todo_persistence: Arc::new(tokio::sync::Mutex::new(())),
+            session_end_sent: false,
+            session_emitted: false,
+            session_workspace: None,
+            serial_running: false,
+            input_closed: false,
+            pending: VecDeque::new(),
+            serial_history: Arc::new(Mutex::new(Vec::new())),
+        };
+        (shared, state, turn_tx, turn_rx, sub_ev_rx)
+    }
+
+    /// 默认配置下的子模块测试夹具快捷入口。
+    pub(super) fn new_harness(
+        workspace: impl Into<std::path::PathBuf>,
+    ) -> (
+        Arc<SessionShared>,
+        LoopState,
+        mpsc::Sender<Event>,
+        mpsc::Receiver<Event>,
+        mpsc::Receiver<Event>,
+    ) {
+        new_harness_with(AgentConfig::new("openai/gpt-4o", workspace))
+    }
+}

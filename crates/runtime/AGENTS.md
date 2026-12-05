@@ -11,6 +11,7 @@
 | crate | 一句话职责 | 本地契约在哪 |
 |-------|-----------|-----------|
 | `zhuye-core` | `AgentThread` + 4 节点 StateGraph 引擎、回合级上下文与事件发射 | [zhuye-core/AGENTS.md](zhuye-core/AGENTS.md) |
+| `zhuye-session` | `zhuye` 与 `zhuye-exec` 的共享会话装配层：M4 引导、note/memory/prompt 解析与 side-channel 工厂 | 契约见本篇 |
 | `zhuye-exec` | headless 单轮与 serve 常驻会话的共享装配层，产出 JSONL 事件流 | [zhuye-exec/AGENTS.md](zhuye-exec/AGENTS.md) |
 | `zhuye-cli` | `zhuye` 二进制的 clap 参数面与子命令分发 | [zhuye-cli/AGENTS.md](zhuye-cli/AGENTS.md) |
 | `zhuye` | 库门面：Builder 入口 + 对外扁平 re-export | 契约见本篇 |
@@ -18,8 +19,8 @@
 
 ## 层内依赖约定
 
-- 层内以 `zhuye-core` 为底：`zhuye-exec`、`zhuye`（门面）、`zhuye-py` 都建立在 `zhuye-core` 之上；`zhuye-cli` 建立在 `zhuye-exec` 之上。
-- 禁止反向依赖：`zhuye-core` 不得引用 `zhuye-exec` / `zhuye-cli` / `zhuye` / `zhuye-py`；`zhuye-exec` 不得引用 `zhuye-cli`。
+- 层内以 `zhuye-core` 为底：`zhuye-session` 位于 `zhuye-core` 之上、`zhuye` 与 `zhuye-exec` 之下（仅承载两者的依赖交集，不得引入单侧专属插件或存储依赖）；`zhuye-exec`、`zhuye`（门面）、`zhuye-py` 都建立在 `zhuye-core` 之上；`zhuye-cli` 建立在 `zhuye-exec` 之上。
+- 禁止反向依赖：`zhuye-core` 不得引用 `zhuye-session` / `zhuye-exec` / `zhuye-cli` / `zhuye` / `zhuye-py`；`zhuye-session` 不得引用 `zhuye-exec` / `zhuye` / `zhuye-cli`；`zhuye-exec` 不得引用 `zhuye-cli`。
 - `zhuye-cli` 是**薄壳**：子命令的业务逻辑下沉到 `zhuye-exec` 或其它层 crate，CLI 只做参数解析与转发。
 
 ## 跨层边界

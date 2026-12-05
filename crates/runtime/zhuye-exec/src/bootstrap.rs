@@ -6,111 +6,20 @@
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
-use zhuye_agent_def::AgentDefinition;
-use zhuye_compact::{Compactor, LlmSummarizer, Summarizer, SummarizerError};
-use zhuye_llm::{ChatMessage, SharedModelRegistry};
+use zhuye_llm::SharedModelRegistry;
 use zhuye_lsp::{LspConnectionManager, LspLifecycleEvent, LspTool};
 use zhuye_mcp::{McpConnectionManager, McpLifecycleEvent, McpServerConfig, McpToolAdapter};
-use zhuye_memory::MemoryStore;
 
 use crate::{MemoryTool, PreferenceTool};
-use zhuye_prompt::PromptBuilder;
 use zhuye_protocol::ThreadId;
-use zhuye_rollout::JsonlRolloutWriter;
-use zhuye_skills::SkillsCatalog;
 use zhuye_subagent::{CallSubAgentTool, SubAgentFactory};
-use zhuye_task::coordinator::CoordinatorConfig;
 use zhuye_tools::ToolRegistry;
-
-// ── Thread-local 工具注册表句柄 ───────────────────────────────────────
-
-// M4 bootstrap 用的 thread-local tool registry 句柄。`async_main`
-// 在调用 `bootstrap_m4` 前设置之。
-thread_local! {
-    pub(crate) static TOOLS: std::cell::RefCell<Option<Arc<ToolRegistry>>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn tools() -> Arc<ToolRegistry> {
-    TOOLS.with(|t| t.borrow().clone().expect("tools not initialized"))
-}
 
 // ── M4 引导 ────────────────────────────────────────────────────────────
 
-// 默认 agent 系统提示已外置(v1.6):原 5 条约束迁入提示词库
-// `system.main` section(内嵌 `prompts/default.md`),运行时按当前
-// 模型 spec 解析,可被 `.zhuye/prompts/*.md` 按模型覆盖。
-
-/// v1.1.0 Phase 6 P0:在 `$ZHUYE_HOME/session-notes/<thread_id>.jsonl`
-/// 上构造 `FileBackedNoteStore`。任何一步失败都返回 `None` —— caller
-/// (`bootstrap_m4`) 会 fallback 到纯 `InMemoryNoteStore`,保证启动不
-/// 因 note 落盘失败而阻塞。
-fn build_note_store(
-    thread_id: zhuye_protocol::ThreadId,
-) -> Option<Arc<dyn zhuye_notes::NoteStore>> {
-    let home = zhuye_notes::resolve_notes_home()?;
-    let dir = home.join("session-notes");
-    let path = dir.join(format!("{}.jsonl", thread_id));
-    match zhuye_notes::FileBackedNoteStore::open_or_create_default(&path) {
-        Ok(s) => {
-            tracing::info!(
-                thread_id = %thread_id,
-                path = %path.display(),
-                "session notes 落盘已启用"
-            );
-            Some(Arc::new(s))
-        }
-        Err(e) => {
-            tracing::warn!(
-                thread_id = %thread_id,
-                path = %path.display(),
-                error = %e,
-                "session notes JSONL 初始化失败;fallback 纯 RAM"
-            );
-            None
-        }
-    }
-}
-
-/// `[active] tools` / `[active] disallowed_tools` → 主 agent 定义
-/// 的工具过滤字段。规则:
-/// - cfg `tools` 非空:def.tools 为空 → 直接采用;否则求交(两边都列
-///   才保留,取更严格者);
-/// - cfg `disallowed_tools` 非空:并集(排除是叠加语义);
-/// - cfg 两项皆空:原样返回(零行为变化)。
-fn apply_active_tool_filter(
-    mut def: AgentDefinition,
-    cfg: &zhuye_config::ZhuyeConfig,
-) -> AgentDefinition {
-    let allow = &cfg.active.tools;
-    let deny = &cfg.active.disallowed_tools;
-    if !allow.is_empty() {
-        if def.tools.is_empty() {
-            def.tools = allow.clone();
-        } else {
-            def.tools.retain(|t| allow.iter().any(|x| x == t));
-        }
-    }
-    if !deny.is_empty() {
-        for t in deny {
-            if !def.disallowed_tools.iter().any(|x| x == t) {
-                def.disallowed_tools.push(t.clone());
-            }
-        }
-    }
-    if !allow.is_empty() || !deny.is_empty() {
-        tracing::info!(
-            allow = ?allow,
-            deny = ?deny,
-            "[active] 工具裁切已应用(白名单 ∩ / 黑名单 ∪)"
-        );
-    }
-    def
-}
-
-/// 为当前 session 构造 M4 依赖项:agent 定义、记忆、技能、压缩器、
-/// prompt 构建器。
+/// 为当前 session 构造 M4 依赖项:复用 `zhuye_session::bootstrap_m4` 单一事实源,
+/// 并追加 exec 专属的 `MemoryTool` 与 `PreferenceTool`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bootstrap_m4(
     workspace: &std::path::Path,
@@ -124,274 +33,48 @@ pub(crate) fn bootstrap_m4(
     telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
     compact_prefix_slot: zhuye_core::config::CompactPrefixSlot,
 ) -> Option<zhuye_core::config::M4Deps> {
-    // Agent 定义:从 workspace + home agent 目录加载。
-    let user_data_dir = zhuye_config::data_path_or_relative(&[]);
-
-    // v1.6:按模型匹配的外置提示词库。home 在前、workspace 在后
-    // (workspace 同名层优先),另兼容旧版 `~/.zhuye/prompts.md`。
-    let ws_prompts = workspace.join(".zhuye").join("prompts");
-    let home_prompts = user_data_dir.join("prompts");
-    let legacy_prompts_md = user_data_dir.join("prompts.md");
-    let legacy = std::fs::read_to_string(&legacy_prompts_md).ok();
-    if legacy.is_some() {
-        tracing::warn!(
-            path = %legacy_prompts_md.display(),
-            "~/.zhuye/prompts.md is deprecated; migrate to ~/.zhuye/prompts/default.md"
-        );
-    }
-    zhuye_prompt::init_library(&[&home_prompts, &ws_prompts], legacy.as_deref());
-
-    let ws_agents = workspace.join(".zhuye").join("agents");
-    let home_agents = user_data_dir.join("agents");
-    let mut agents = zhuye_agent_def::load_agents_dir(&ws_agents).unwrap_or_default();
-    let home_agents_map = zhuye_agent_def::load_agents_dir(&home_agents).unwrap_or_default();
-    agents.extend(home_agents_map);
-    let active_def = agents.remove(agent_name).unwrap_or_else(|| {
-        #[allow(clippy::field_reassign_with_default)] // pre-M5
-        {
-            // v1.6:默认 agent 不再携带固定文案 —— `BuiltinDefault` 来源
-            // 标记让 pre_loop 按当前模型 spec 从提示词库解析 `system.main`。
-            let mut d = AgentDefinition::default();
-            d.name = agent_name.to_string();
-            d.description = "default agent".into();
-            d.system_prompt = String::new();
-            d.source = zhuye_agent_def::SystemPromptSource::BuiltinDefault;
-            d
-        }
-    });
-    // 把 config 层 `[active] tools` / `[active] disallowed_tools`
-    // 应用到主 agent 定义(serve / SDK 接入方由此裁掉内置工具,无需写
-    // `.zhuye/agents/*.md`)。语义与 agent 定义层一致:
-    // - `tools` 非空:与定义层白名单**求交**(定义层为空时直接采用);
-    // - `disallowed_tools` 非空:与定义层黑名单**取并集**。
-    // 两项都为空时不动 agent 定义(向后兼容)。
-    let active_def = apply_active_tool_filter(active_def, cfg);
-    let active_def = Arc::new(active_def);
-
-    // Skills:扫描默认目录清单(workspace × {.zhuye,.agents} + home × 同)
-    // —— 唯一来源 `zhuye_config::default_skill_dirs`,顺序即同名优先级;
-    // `.agents/skills` 为业界通用 agent 目录(跨 agent 互操作)。
-    let skill_dirs_owned = zhuye_config::default_skill_dirs(workspace);
-    let skill_dirs: Vec<&std::path::Path> = skill_dirs_owned
-        .iter()
-        .map(std::convert::AsRef::as_ref)
-        .collect();
-    let skills_catalog = SkillsCatalog::new();
-    skills_catalog.scan(&skill_dirs);
-    // 内置 skill 包(15 项编码技能,编译期嵌入)**默认关闭**:框架层不向
-    // 会话注入应用层偏好的目录死文本,`[active] bundled_skills = true` 显式
-    // 开启。同名 skill 以文件目录扫描结果优先(`merge_bundled` 内部
-    // `get().is_none()` 守卫),用户自定义始终覆盖内置。
-    if cfg.active.bundled_skills {
-        zhuye_skills::merge_bundled(&skills_catalog);
-    }
-    let skills_catalog = Arc::new(skills_catalog);
-
-    // 注册 `load_skill` 工具。
-    // v1.3:走 `register_runtime_tool`,触发 Runtime 源的 `Prompt` 安全
-    // floor。即使 `load_skill` 自身声明 `Auto`,外部 source 也会被
-    // `FloorEnforcingTool` 包装抬升到 `Prompt`,避免被 plugin / MCP
-    // 利用做静态放行。
-    let load_skill = Arc::new(zhuye_skills::LoadSkillTool::new(skills_catalog.clone()));
-    tools.register_runtime_tool(load_skill);
-    // v1.4 D3:附属资源读取(渐进披露第三级)—— 与 load_skill 同源
-    // catalog,按需读取 skill 目录下的 scripts / references。
-    let read_skill_resource = Arc::new(zhuye_skills::ReadSkillResourceTool::new(
-        skills_catalog.clone(),
-    ));
-    tools.register_runtime_tool(read_skill_resource);
-
-    // Memory:project + user 走文件,session 走内存。
-    // v1.x:接线 `CompositeMemoryStore`(此前孤儿)—— Session scope 走内存
-    // (进程退出即丢,对话历史已在 rollout JSONL),Project/User scope 走文件。
-    // v1.11 M5a:`ZHUYE_MEMORY_BACKEND=sqlite` 切换 SQLite 条目版本库
-    // (FTS5 中文检索 + MEMORY.md 投影);默认保持 Markdown 旧路径,
-    // 两种模式共享同一检索路由(`MemoryStore::retrieve`)与编辑端口。
-    let memory_stack = zhuye_memory::bootstrap_stack(workspace, &user_data_dir);
-    let memory: Arc<dyn MemoryStore> = memory_stack.store.clone();
-    let file_store = memory_stack.file.clone();
-
-    // v1.x:memory 读写工具 —— 写侧与 pre_loop 注入读侧共用同一个
-    // FileMemoryStore(同一 resolve_path 口径);agent_type 取构造时的
-    // 活跃 agent 名(不引入进程级全局,桌面端曾因此出现「GUI 写的记忆
-    // agent 读不到」)。走 register_runtime_tool 应用 Runtime 源安全 floor。
-    // v1.11 M5a:条目写入经 `MemoryStack::editor` 路由(sqlite 模式 =
-    // SQLite 变更端口,禁止文件写旁路);topic 文件继续走文件 store。
-    tools.register_runtime_tool(Arc::new(
-        MemoryTool::with_editor(file_store, memory_stack.editor(), agent_name.to_string())
-            .with_session(zhuye_rollout::path::default_base(), thread_id),
-    ));
-
-    // v1.x F19:用户偏好观察工具 —— 与 pre_loop 注入侧共用
-    // `$ZHUYE_HOME/preferences.json`(工具 observe 写、注入每 turn 读,
-    // CLI accept/reject 在另一进程改状态)。审批门在用户侧:工具只能
-    // 记 pending,模型不能自我确认。
-    let preferences_path = user_data_dir.join("preferences.json");
-    tools.register_runtime_tool(Arc::new(PreferenceTool::new(&preferences_path)));
-
-    // v1.1.0 Phase 6 P0:Session memory notes。
-    //
-    // 路径 = `$ZHUYE_HOME/session-notes/<thread_id>.jsonl`,落盘失败
-    // 时 fallback 纯 RAM store(不阻塞启动)。`AddSessionNoteTool` 走
-    // 同一 Arc,工具调用写入和 pre_loop 注入读到同一份 FIFO 队列。
-    let note_store: Arc<dyn zhuye_notes::NoteStore> = match build_note_store(thread_id) {
-        Some(store) => store,
-        None => Arc::new(zhuye_notes::InMemoryNoteStore::new()),
-    };
-    let note_tool: Arc<dyn zhuye_tools::Tool> =
-        Arc::new(zhuye_notes::AddSessionNoteTool::new(note_store.clone()));
-    // v1.3:走 `register_runtime_tool` 应用 Runtime 源安全 floor。
-    tools.register_runtime_tool(note_tool);
-
-    // v1.1.0 Phase 6 P0:Active File Recovery。post-compact 扫最近
-    // write / edit 工具调用,重读文件内容注入 `<system-reminder>`。
-    // workspace 走当前 session 的 workspace 绝对路径(与 `MemoryStore`
-    // 一致)。`ActiveFileRecovery` 自身无 I/O 副作用,构造不会失败。
-    let file_recovery = Arc::new(zhuye_recovery::ActiveFileRecovery::new(Arc::from(
-        workspace.to_path_buf(),
-    )));
-
-    // v1.1.0 Phase 6 P0:子代理调用注册表。`bootstrap_m5` 会把同一
-    // Arc 注入 `SubAgentFactory`,`CallSubAgentTool::execute` 写,
-    // `pre_loop` 读。纯 RAM,不落盘(子代理 session 结束即清理)。
-    let subagent_registry = zhuye_recovery::SubagentRegistry::shared();
-
-    // Compactor:在有 LLM 客户端时接上 LLM 摘要器。
-    // 先把 Compact primary 拷进 spec(空则用主模型),再把这份真实 policy
-    // 和 spec 一起交给 LlmSummarizer。摘要器不读 compact.fallbacks,
-    // 失败只在该 spec 的凭据池里切换。
-    let summarizer: Arc<dyn Summarizer> = {
-        let policy = cfg.routing_policy_with(model);
-        // 选 compact slot 的 primary 作 spec 起点(向后兼容 model)
-        let spec = {
-            let p = policy.resolve(zhuye_llm::Role::Compact).primary.clone();
-            if p.is_empty() { model.to_string() } else { p }
-        };
-        if registry.next_for(&spec, &[]).is_some() {
-            Arc::new(
-                LlmSummarizer::new(registry.clone(), Arc::new(policy), spec)
-                    .with_telemetry(telemetry)
-                    // v1.x:compact 摘要请求复用主循环前缀(命中主缓存)。
-                    // 槽由 exec 创建并与 AgentConfig 共享(模型每步更新)。
-                    .with_main_prefix_provider({
-                        let slot = compact_prefix_slot;
-                        Arc::new(move || slot.read().clone())
-                    }),
-            )
-        } else {
-            Arc::new(NoopSummarizer)
-        }
-    };
-    // M8 P0b:触发阈值取自环境变量 `ZHUYE_AUTO_COMPACT_INPUT_TOKENS`
-    // > TOML `[compact].trigger_tokens` > 模型上下文窗口 × 压缩比。
-    // v1.x:窗口联动升级为「每个模型按自己的窗口(显式配置 > 静态表 >
-    // models.dev > 128K 兜底)× `[compact].trigger_ratio`(默认 0.85)」
-    // 推导,不再有一刀切 10k(1M 窗口模型在 12K token 就触发压缩是
-    // 桌面 sess_77cd626f 幽灵压缩死循环的温床)。
-    let compactor_cfg = zhuye_core::config::compactor_config_with_window(
-        toml_trigger_tokens,
-        cfg.compact.trigger_ratio,
-        cfg.configured_context_window_for(model),
+    let out = zhuye_session::bootstrap_m4(zhuye_session::M4BootstrapOptions {
+        workspace,
+        agent_name,
         model,
-    );
-    // v1.4 D2:记忆固化门控 —— `ZHUYE_MEMORY_CONSOLIDATION`:
-    //   未设 / `0` / `false` = 关闭(默认,行为不变);
-    //   `1` / `session` = 写 Session scope(进程内,重启即丢,最安全);
-    //   `project` / `user` = 显式写对应文件 scope(入 VCS / 跨项目,
-    //   需用户显式授权)。
-    // LLM 摘要器在位时才接线(Noop 摘要器提取不出内容,徒劳)。
-    let consolidation_scope = match std::env::var("ZHUYE_MEMORY_CONSOLIDATION")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "1" | "true" | "session" => Some(zhuye_memory::MemoryScope::Session),
-        "project" => Some(zhuye_memory::MemoryScope::Project),
-        "user" => Some(zhuye_memory::MemoryScope::User),
-        _ => None,
-    };
-    // v1.11 M5a:sqlite 后端下 compact 固化(append_memories 整文旁路)
-    // 尚未适配统一变更端口 —— 新模式禁用,不允许继续文件写旁路
-    // (plan §12 M5a 退出条件;可靠自动写入属 M5b 持久队列)。
-    let consolidation_scope = match (consolidation_scope, memory_stack.backend) {
-        (Some(_), zhuye_memory::MemoryBackend::Sqlite) => {
-            tracing::info!(
-                "sqlite 记忆后端:compact 固化未接入统一变更端口,新模式下禁用 \
-                 (自动写入将在 M5b 经持久队列提供)"
-            );
-            None
-        }
-        (scope, _) => scope,
-    };
-    let compactor_base = Compactor::new(compactor_cfg, summarizer);
-    compactor_base.set_trigger_policy(zhuye_core::config::compact_trigger_policy(
+        registry,
+        thread_id,
+        cfg,
+        extra_prompt_dirs: &[],
+        extra_skill_dirs: &[],
+        rollout_base: None,
+        rollout_enabled: true,
         toml_trigger_tokens,
-        cfg.compact.trigger_ratio,
-    ));
-    let compactor = match consolidation_scope {
-        Some(scope) if registry.next_for(&model, &[]).is_some() => {
-            tracing::info!(?scope, "memory consolidation enabled");
-            Arc::new(compactor_base.with_memory_consolidation(
-                memory.clone(),
-                scope,
-                agent_name.to_string(),
-            ))
-        }
-        _ => Arc::new(compactor_base),
-    };
+        telemetry,
+        compact_prefix_slot: Some(compact_prefix_slot),
+        tools: Some(tools),
+    });
 
-    // Prompt 构建器。
-    // v1.1.0 Phase 4:若 `CoordinatorConfig::enabled`,把 coordinator
-    // system prompt 作为命名 section 追加到 prompt_builder;`build_request`
-    // 阶段会把 section 拼到 core 末尾,见 `zhuye-prompt::builder::add_section`。
-    let prompt_builder = Arc::new(Mutex::new(PromptBuilder::new()));
-    let coord_cfg = CoordinatorConfig::from_env_or_config(
-        cfg.coordinator
-            .as_ref()
-            .unwrap_or(&zhuye_config::CoordinatorSection::default()),
-    );
-    if coord_cfg.enabled {
-        prompt_builder
-            .lock()
-            .upsert_section("Coordinator", coord_cfg.system_prompt.clone());
-        tracing::info!(
-            max_workers = coord_cfg.max_workers,
-            "coordinator mode enabled; system prompt 注入到 prompt_builder"
-        );
-    }
+    // exec 专属持久化记忆工具:与 `M4Deps.memory` 共用底层 `MemoryStack`。
+    register_exec_m4_tools(tools, &out, agent_name, thread_id);
 
-    Some(zhuye_core::config::M4Deps {
-        compactor,
-        memory,
-        skills: skills_catalog,
-        prompt_builder,
-        active_agent_def: active_def,
-        recorder: Some(Arc::new(JsonlRolloutWriter::new(
-            zhuye_rollout::path::default_base(),
-            thread_id,
-        ))),
-        note_store,
-        file_recovery,
-        subagent_registry,
-        // v1.6.1:`/prompt` Switch 重扫用的目录序(home 在前、workspace 在后,
-        // 与启动时 init_library 同序)。
-        prompt_dirs: vec![home_prompts, ws_prompts],
-        skill_dirs: skill_dirs_owned,
-        bundled_skills: cfg.active.bundled_skills,
-        // v1.x F19:Persona / 偏好注入源。persona.toml 工作区在前、用户级
-        // 在后(第一个存在者生效 —— 工作区是更具体的局,局部覆盖全局);
-        // `[active].persona` 未表态默认开启(文件不存在零变化)。
-        persona_enabled: cfg.active.persona.unwrap_or(true),
-        persona_paths: vec![
-            workspace.join(".zhuye").join("persona.toml"),
-            user_data_dir.join("persona.toml"),
-        ],
-        preferences_path: Some(preferences_path),
-    })
+    Some(out.deps)
 }
 
-/// M4 bootstrap 用的 thread-local tool registry 句柄。
-///
+/// 在 `ToolRegistry` 上注册 exec 层专属 M4 工具(`MemoryTool` + `PreferenceTool`)。
+/// 主会话引导与 side-channel M4 后置钩子共用同一装配函数。
+pub(crate) fn register_exec_m4_tools(
+    tools: &ToolRegistry,
+    out: &zhuye_session::M4BootstrapOutput,
+    agent_name: &str,
+    thread_id: ThreadId,
+) {
+    // 走 `register_runtime_tool` 应用 Runtime 源安全 floor。
+    tools.register_runtime_tool(Arc::new(
+        MemoryTool::with_editor(
+            out.memory_stack.file.clone(),
+            out.memory_stack.editor(),
+            agent_name.to_string(),
+        )
+        .with_session(zhuye_rollout::path::default_base(), thread_id),
+    ));
+    tools.register_runtime_tool(Arc::new(PreferenceTool::new(&out.preferences_path)));
+}
 /// 在 M4 之上构建 M5 层面:一个以当前 thread 为根的 `SubAgentFactory`,
 /// 以及在父 `ToolRegistry` 上为每个声明的 subagent spec 注册一个
 /// `call_<role>` 工具。
@@ -409,6 +92,7 @@ pub(crate) fn bootstrap_m5(
     agent_name: &str,
     model: &str,
     registry: &SharedModelRegistry,
+    tools: Arc<ToolRegistry>,
     thread_id: ThreadId,
     parent_recorder: Arc<dyn zhuye_protocol::RolloutRecorder>,
     m4: &zhuye_core::config::M4Deps,
@@ -423,7 +107,7 @@ pub(crate) fn bootstrap_m5(
         model.to_string(),
         registry.clone(),
         child_registry,
-        tools(),
+        tools.clone(),
         CancellationToken::new(),
         Some(parent_recorder),
     ));
@@ -492,7 +176,7 @@ pub(crate) fn bootstrap_m5(
         let tool: Arc<dyn zhuye_tools::Tool> =
             Arc::new(CallSubAgentTool::new(factory.clone(), spec));
         // v1.3:走 `register_runtime_tool` 应用 Runtime 源安全 floor。
-        tools().register_runtime_tool(tool);
+        tools.register_runtime_tool(tool);
         tracing::debug!(role = %role, "registered subagent spec");
     }
 
@@ -546,6 +230,7 @@ fn mcp_elicitation_ttl() -> std::time::Duration {
 pub(crate) async fn bootstrap_m6(
     initial_cfg: &zhuye_config::ZhuyeConfig,
     event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
+    tools: Arc<ToolRegistry>,
     elicitation_waiters: zhuye_tools::McpElicitationWaiters,
 ) -> Option<Arc<McpConnectionManager>> {
     let configs = match initial_cfg.mcp_server_configs() {
@@ -562,11 +247,10 @@ pub(crate) async fn bootstrap_m6(
     // 后台 task:internal event → protocol Event → event_tx (经 JSONL drainer 推到 stdout)。
     let event_tx_clone = event_tx;
     let elicitations = elicitation_waiters;
-    // 工具注册表必须在**当前线程**取(TOOLS 是 thread_local,后台 task 可能
-    // 跑在别的 worker 线程上,那时 thread_local 取不到 → panic「tools not
-    // initialized」,整个生命周期转发任务会被打挂,连带的 elicitation /
-    // 工具刷新事件全部丢失)。
-    let registry_for_task = tools();
+    // 修复原因/依据:此前经 `thread_local! TOOLS` 传参,在多线程 Tokio
+    // 运行时跨 `.await` 发生 worker 迁移时会触发 `tools not initialized`
+    // panic;改为显式传入 `Arc<ToolRegistry>` 彻底消除跨线程隐式状态。
+    let registry_for_task = tools;
     // 工具列表刷新时需要拿活连接重建 adapter。
     let manager_for_tools = manager.clone();
     tokio::spawn(async move {
@@ -926,77 +610,10 @@ pub struct ResumeBundle {
     pub unsettled_tools: Vec<zhuye_protocol::ToolExecutionUncertainEvent>,
 }
 
-/// 无可用 LLM 客户端时使用的 fallback summarizer。始终报错,让
-/// compactor 退回 smart_prune。
-pub(crate) struct NoopSummarizer;
-
-#[async_trait::async_trait]
-impl Summarizer for NoopSummarizer {
-    async fn summarize_full(&self, _: &[ChatMessage]) -> Result<String, SummarizerError> {
-        Err(SummarizerError::Cancelled)
-    }
-    async fn summarize_recent(
-        &self,
-        _: &[ChatMessage],
-        _: Option<&str>,
-    ) -> Result<String, SummarizerError> {
-        Err(SummarizerError::Cancelled)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use zhuye_protocol::{ContentBlock, MessageRole, RolloutRecord, ThreadId, TurnId};
-
-    /// `apply_active_tool_filter` 的三种组合语义。
-    #[test]
-    fn active_tool_filter_intersect_union_and_noop() {
-        // 全空 → 原样返回(向后兼容)。
-        let cfg = zhuye_config::ZhuyeConfig::default();
-        let def = AgentDefinition::default();
-        let out = apply_active_tool_filter(def, &cfg);
-        assert!(out.tools.is_empty() && out.disallowed_tools.is_empty());
-
-        // 白名单:定义层为空 → 直接采用。
-        let mut cfg = zhuye_config::ZhuyeConfig::default();
-        cfg.active.tools = vec!["get_weather".into(), "read".into()];
-        let out = apply_active_tool_filter(AgentDefinition::default(), &cfg);
-        assert_eq!(
-            out.tools,
-            vec!["get_weather".to_string(), "read".to_string()]
-        );
-
-        // 白名单:定义层已有 → 求交(取更严格者)。
-        let def = AgentDefinition {
-            tools: vec!["read".into(), "bash".into()],
-            ..Default::default()
-        };
-        let out = apply_active_tool_filter(def, &cfg);
-        assert_eq!(out.tools, vec!["read".to_string()]);
-
-        // 黑名单:并集叠加,不重复。
-        let cfg2 = zhuye_config::ZhuyeConfig {
-            active: zhuye_config::ActiveSection {
-                disallowed_tools: vec!["bash".into(), "write".into()],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let def2 = AgentDefinition {
-            disallowed_tools: vec!["bash".into(), "web_search".into()],
-            ..Default::default()
-        };
-        let out = apply_active_tool_filter(def2, &cfg2);
-        assert_eq!(
-            out.disallowed_tools,
-            vec![
-                "bash".to_string(),
-                "web_search".to_string(),
-                "write".to_string()
-            ]
-        );
-    }
 
     /// 构造一个临时 HOME,在其下 `.zhuye/sessions/<今天>/<tid>.jsonl` 写入
     /// 给定 records,返回 tid 字符串。`bootstrap_resume` 通过 `default_base()`

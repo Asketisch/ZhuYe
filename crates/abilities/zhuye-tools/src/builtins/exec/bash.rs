@@ -35,7 +35,7 @@ use tracing::{error, warn};
 
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 pub use zhuye_hooks::{BashCommandClass, classify_command};
-use zhuye_protocol::PermissionMode;
+use zhuye_protocol::{PermissionMode, RiskLevel};
 
 // `ToolError` 与 `ToolOutput` 通过 `crate::tool::*` 从 `zhuye_protocol` 重新导出。
 
@@ -334,6 +334,30 @@ impl Tool for BashTool {
             }
         }
         PermissionMode::Auto
+    }
+
+    fn action_permission_in_mode(&self, mode: PermissionMode, args: &Value) -> PermissionMode {
+        // v1.x Plan mode 特例：PlanModeGate 已把 Risky/Dangerous 拦截，能到达执行队列的
+        // bash 必为 Safe 只读命令，在 Plan 模式下免二次 y/n 弹窗避免卡死调研。
+        // 仅限定 Plan 模式；其他模式仍走 `action_permission`（保留 v1.3 "删除 Auto+Safe 后门" 基线）。
+        if mode == PermissionMode::Plan
+            && crate::bash_command::resolve_bash_command(args)
+                .is_some_and(|cmd| classify_command(cmd) == BashCommandClass::Safe)
+        {
+            return PermissionMode::Auto;
+        }
+        self.action_permission(args)
+    }
+
+    fn risk_level(&self, args: &Value) -> RiskLevel {
+        // 0.3：必须经 `resolve_bash_command` 统一别名解析，防止 `{"command": "rm -rf /"}`
+        // 将风险等级从 High 降级为 Medium 绕过强制审批。
+        crate::bash_command::resolve_bash_command(args)
+            .map_or(RiskLevel::Medium, |cmd| classify_command(cmd).risk_level())
+    }
+
+    fn permission_command<'a>(&self, args: &'a Value) -> Option<&'a str> {
+        crate::bash_command::resolve_bash_command(args)
     }
 
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {

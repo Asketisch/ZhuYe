@@ -830,3 +830,59 @@ async fn handle_reload_preserves_registry_client_when_model_sections_unchanged()
         "非模型配置重载不应替换现有 ModelClient 实例"
     );
 }
+
+/// 回归:修改 `[model]` / `[context_windows]` / `[model_discovery]` 必须进入
+/// `ConfigReloaded.sections_changed` 并递增 `cache_generation`。
+#[tokio::test]
+async fn handle_reload_reports_model_window_sections_and_bumps_cache_generation() {
+    let registry = Arc::new(ModelRegistry::new());
+    let (tx, mut rx) = mpsc::channel::<Event>(4);
+    let old_cfg = zhuye_config::ZhuyeConfig::default();
+    let mut new_cfg = old_cfg.clone();
+    new_cfg.model = Some(zhuye_config::ModelSection {
+        context_window: Some(256_000),
+        ..Default::default()
+    });
+    let cw: zhuye_config::ContextWindowsSection =
+        serde_json::from_str(r#"{"my-model": 131072}"#).unwrap();
+    new_cfg.context_windows = Some(cw);
+    new_cfg.model_discovery = Some(zhuye_config::ModelDiscoverySection {
+        enabled: false,
+        ..Default::default()
+    });
+
+    let path = std::path::PathBuf::from("/tmp/test-model-window-reload.toml");
+    let agent_cfg = AgentConfig::new("mock/my-model", "/tmp");
+    let gen_before = agent_cfg.current_cache_generation();
+
+    handle_reload(
+        &old_cfg,
+        &new_cfg,
+        &registry,
+        &agent_cfg,
+        None,
+        None,
+        &path,
+        &tx,
+        None,
+        &ToolRegistry::default(),
+        None,
+        None,
+    )
+    .await
+    .expect("handle_reload ok");
+
+    assert!(
+        agent_cfg.current_cache_generation() > gen_before,
+        "变更模型/窗口配置必须递增 cache_generation"
+    );
+    let ev = rx.try_recv().expect("ConfigReloaded emitted");
+    match ev.msg {
+        EventMsg::ConfigReloaded(cr) => {
+            assert!(cr.sections_changed.contains(&"model".to_string()));
+            assert!(cr.sections_changed.contains(&"context_windows".to_string()));
+            assert!(cr.sections_changed.contains(&"model_discovery".to_string()));
+        }
+        other => panic!("expected ConfigReloaded, got {other:?}"),
+    }
+}

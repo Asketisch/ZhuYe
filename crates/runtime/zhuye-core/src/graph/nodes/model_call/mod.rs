@@ -17,7 +17,7 @@ use zhuye_llm::{AssistantContent, ChatMessage, ChatRequest, CooldownReason, LlmE
 use zhuye_protocol::{
     CompositionCategory, CompositionCategoryId, ContentBlock, ContextCompositionEvent, ErrorEvent,
     Event, EventMsg, QuotaExhaustedEvent, RolloutRecord, RoutingEvent, RoutingEventKind,
-    StreamErrorEvent, TokenCountEvent, TokenUsage, TriedCredential,
+    StreamErrorEvent, TokenCountEvent, TriedCredential,
 };
 
 use super::nudge::MAX_AUTO_CONTINUATIONS;
@@ -46,9 +46,8 @@ fn retry_budget_exhausted(elapsed: Duration) -> bool {
 /// `model_call` —— 调用 LLM 并流式返回响应。
 pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<GraphNode> {
     state.iteration = state.iteration.saturating_add(1);
-    // v1.x:会话级模型步号 +1 —— rapid-refill 熔断器等跨 turn 机制的
-    // 单调时间轴(见 AgentConfig::compact_refill)。
-    ctx.cfg
+    // v1.x:会话级模型步号 +1 —— rapid-refill 熔断器等跨 turn 机制的单调时间轴。
+    ctx.compaction
         .model_step_counter
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if state.iteration > ctx.max_iterations {
@@ -64,7 +63,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         // (且本轮保留该工具可执行,见下方 force_final_answer 分支);其余
         // 模式维持「无工具 + FINAL ANSWER 模板」。Plan 模式仍发全量工具
         // (plan 文件可能还没写,模型需要 PlanWrite)。
-        let plan_mode = *ctx.cfg.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
+        let plan_mode = *ctx.env.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
         let reminder = if plan_mode {
             "<system-reminder>\nYou have reached the maximum number of tool-use steps \
              for this task. Finish the planning flow NOW: if the plan file has been \
@@ -132,7 +131,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 || !def.disallowed_tools.is_empty()
                 || def.readonly
                 || matches!(
-                    *ctx.cfg.permission_mode.read(),
+                    *ctx.env.permission_mode.read(),
                     zhuye_protocol::PermissionMode::Plan | zhuye_protocol::PermissionMode::Prompt
                 )
         });
@@ -179,7 +178,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         if !next_spec.is_empty() && next_spec != spec {
             let previous = spec.clone();
             spec = next_spec.to_string();
-            ctx.cfg.bump_cache_generation();
+            ctx.cache.bump_generation();
             tracing::info!(
                 from = %previous,
                 to = %spec,
@@ -219,7 +218,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 记录本次 model_call 已尝试过的全部 model_spec,防止 OnModelPoolExhausted 插件切换成环。
     let mut tried_specs: Vec<String> = vec![spec.clone()];
     let mut last_error_code: Option<String> = None;
-    let plan_mode = *ctx.cfg.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
+    let plan_mode = *ctx.env.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
     let mut tools: Vec<zhuye_llm::ToolSpec> = if state.force_final_answer {
         // v1.x 修复:Plan 模式下保留 ExitPlanMode。最后一轮清空全部工具会
         // 把唯一的计划提交出口也清掉 —— 调研耗尽迭代预算的 plan 永远无法
@@ -291,7 +290,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // schema —— 从请求工具清单里移除(它们仍在注册表里,queue 派发前把
     // `deferred_call` 展开成真实调用,审批照走)。目录公告由 pre_loop 在
     // turn 边界注入(append-only 尾部追加)。
-    if ctx.cfg.tool_defer_enabled {
+    if ctx.env.tool_defer_enabled {
         let deferred: std::collections::HashSet<String> = ctx
             .tools_queue
             .registry()
@@ -324,8 +323,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         .as_ref()
         .and_then(|c| c.persona.clone())
         .unwrap_or_default();
-    let prompt_library = ctx.cfg.prompt_library.read().clone();
-    let selection = ctx.cfg.current_prompt_selection();
+    let prompt_library = ctx.env.prompt_library.read().clone();
+    let selection = ctx.env.current_prompt_selection();
     let resolve_for_request =
         |spec: &str, tools: &mut Vec<zhuye_llm::ToolSpec>, system: &mut zhuye_llm::SystemBlocks| {
             let resolved = prompt_library.resolve_selection(spec, &selection);
@@ -351,9 +350,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 校验:model 一致 + 代际一致(压缩 / 工具集 / prompt 切换即失效,
     // 下一成功调用按新前缀重捕获)。冻结语义的诚实标注见
     // AgentConfig::prompt_snapshot 文档。
-    let snapshot_generation = ctx.cfg.current_cache_generation();
+    let snapshot_generation = ctx.cache.current_generation();
     let snapshot_active = {
-        let snap = ctx.cfg.prompt_snapshot.read();
+        let snap = ctx.cache.prompt_snapshot.read();
         snap.as_ref().is_some_and(|s| {
             s.model == spec
                 && s.generation == snapshot_generation
@@ -366,7 +365,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     };
     if snapshot_active {
         let blocks_json = ctx
-            .cfg
+            .cache
             .prompt_snapshot
             .read()
             .as_ref()
@@ -1061,12 +1060,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         return None;
     }
 
-    // 构造 latest_content:text + tool_use 块。
-    // v1.5 持久化保真:上一轮步骤的 content(text + tool_use + tool_result)
-    // 移入 turn_content 累加器 —— 若直接 clear,这些块在 turn 结束后的
-    // rollout 记录里彻底丢失,只有最后一次 model_call 的内容会落盘
-    // (实战测试实证:mock 调 write 工具后,rollout 里查不到工具调用)。
-    state.turn_content.append(&mut state.latest_content);
+    // 每步调用已通过 `persist_assistant_step` 增量持久化，此处只需清空准备接纳本步输出。
+    state.latest_content.clear();
     // 完整 assistant 文本快照:此时 text_buf 尚未被 move 进 latest_content,
     // 先 clone 一份供 telemetry 落库用(下方 push 会消费 text_buf 所有权)。
     let text_for_telemetry = text_buf.clone();
@@ -1086,39 +1081,12 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 回合未结束(plan 审批阻塞 / 中断)时,解析 session 文件也能复现
     // 助手历史。同 turn 的后续步骤继续追加,消费端按 turn 归并。
     persist_assistant_step(ctx, &state.latest_content).await;
-    // 注意:此前 `cached_tokens` 误累加了 `cache_write_tokens`(复制粘贴 bug),
-    // 与下方 `session_usage` 正确使用的 `usage.cached_tokens` 分叉 —— 导致
-    // `TurnComplete.usage`(走 total_usage)与预算统计(session_usage)的
-    // 缓存读 token 数长期不一致。这里对齐为 `cached_tokens`,并把全部字段
-    // 改为 `saturating_add`(与 session_usage 一致),避免长会话累加溢出回绕。
-    state.total_usage = TokenUsage {
-        input_tokens: state
-            .total_usage
-            .input_tokens
-            .saturating_add(usage.input_tokens),
-        output_tokens: state
-            .total_usage
-            .output_tokens
-            .saturating_add(usage.output_tokens),
-        cached_tokens: state
-            .total_usage
-            .cached_tokens
-            .saturating_add(usage.cached_tokens),
-        cache_write_tokens: state
-            .total_usage
-            .cache_write_tokens
-            .saturating_add(usage.cache_write_tokens),
-        total_tokens: state
-            .total_usage
-            .total_tokens
-            .saturating_add(usage.total_tokens),
-    };
-    // M8:记录本次调用的输入 token 数,供下一次 pre_loop 的 compaction
-    // 触发判定使用(权威上下文大小,区别于 turn 级累计的 total_usage)。
-    state.last_llm_input_tokens = Some(usage.input_tokens);
+    // 原子更新回合累计用量与最近一次 LLM 输入水位（修复 cached_tokens 误累加 cache_write_tokens
+    // 及 M8 误用累计值触发幽灵压缩的双重问题）。
+    state.metrics.record_model_usage(&usage);
     // 修复原因/依据(L159):把本次单次请求真实上下文 input_tokens 同步到共享槽,
     // 使 `get_context_remaining` 按当前上下文占用而非累计 session_usage 计算窗口剩余。
-    *ctx.cfg.last_context_tokens.write() = Some(usage.input_tokens);
+    *ctx.cache.last_context_tokens.write() = Some(usage.input_tokens);
     {
         let mut su = ctx.session_usage.write();
         su.input_tokens = su.input_tokens.saturating_add(usage.input_tokens);
@@ -1349,20 +1317,20 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             request.system.0.first().map_or(0, |b| b.text.len()),
             request.tools.len(),
         );
-        let needs_update =
-            ctx.cfg
-                .compact_main_prefix
-                .read()
-                .as_ref()
-                .is_none_or(|(sys, tools)| {
-                    (
-                        sys.0.len(),
-                        sys.0.first().map_or(0, |b| b.text.len()),
-                        tools.len(),
-                    ) != fingerprint
-                });
+        let needs_update = ctx
+            .compaction
+            .compact_main_prefix
+            .read()
+            .as_ref()
+            .is_none_or(|(sys, tools)| {
+                (
+                    sys.0.len(),
+                    sys.0.first().map_or(0, |b| b.text.len()),
+                    tools.len(),
+                ) != fingerprint
+            });
         if needs_update {
-            *ctx.cfg.compact_main_prefix.write() =
+            *ctx.compaction.compact_main_prefix.write() =
                 Some((request.system.clone(), request.tools.clone()));
         }
     }
@@ -1370,9 +1338,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 后的首次成功)按当前 system 定格;有 recorder 时同步落盘(resume
     // 恢复源)。快照激活中(校验通过)则不重复捕获。
     {
-        let snapshot_generation = ctx.cfg.current_cache_generation();
+        let snapshot_generation = ctx.cache.current_generation();
         let needs_capture = {
-            let snap = ctx.cfg.prompt_snapshot.read();
+            let snap = ctx.cache.prompt_snapshot.read();
             snap.as_ref().is_none_or(|s| {
                 s.model != spec
                     || s.generation != snapshot_generation
@@ -1385,7 +1353,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         if needs_capture {
             let system_json =
                 serde_json::to_value(&request.system).unwrap_or(serde_json::Value::Null);
-            *ctx.cfg.prompt_snapshot.write() = Some(crate::config::PromptSnapshotSlot {
+            *ctx.cache.prompt_snapshot.write() = Some(crate::config::PromptSnapshotSlot {
                 model: spec.clone(),
                 system_json: system_json.clone(),
                 generation: snapshot_generation,
@@ -1403,8 +1371,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             }
         }
     }
-    if ctx.cfg.cache_warming.settings().enabled {
-        let warming = &ctx.cfg.cache_warming;
+    if ctx.cache.warming.settings().enabled {
+        let warming = &ctx.cache.warming;
         let replayable = success_client.warming_replayable(&request);
         warming.record_candidate(crate::cache_warming::WarmCandidate {
             request: request.clone(),
@@ -1416,7 +1384,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             },
             client: Arc::clone(&success_client),
             credential_label: success_label.clone(),
-            generation: ctx.cfg.current_cache_generation(),
+            generation: ctx.cache.current_generation(),
             created_at: std::time::Instant::now(),
             replayable,
             task_budget: zhuye_llm::task_budget::current_task_budget(),
@@ -1484,8 +1452,8 @@ fn build_hook_ctx(ctx: &NodeContext) -> HookContext {
     HookContext {
         session_id: ctx.session_id,
         turn_id: ctx.turn_id,
-        workspace: ctx.cfg.current_workspace(),
-        permission_mode: ctx.cfg.permission_mode(),
+        workspace: ctx.env.current_workspace(),
+        permission_mode: ctx.env.permission_mode(),
         approval_policy: None,
     }
 }

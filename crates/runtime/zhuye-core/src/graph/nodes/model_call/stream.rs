@@ -542,7 +542,7 @@ fn preserve_interrupted_text(state: &mut AgentState, text: &mut String) -> Optio
     if text.is_empty() {
         return None;
     }
-    state.turn_content.append(&mut state.latest_content);
+    state.latest_content.clear();
     let block = ContentBlock::Text {
         text: std::mem::take(text),
     };
@@ -733,7 +733,6 @@ fn build_cooldown_reason(e: &LlmError) -> zhuye_llm::CooldownReason {
 mod tests {
     use super::*;
     use futures::stream;
-    use std::sync::Arc;
 
     /// 最小 `NodeContext`(与 check_stop 测试同款),额外保留 event 接收端,
     /// 供断言转发的事件序列。
@@ -742,46 +741,8 @@ mod tests {
         tokio::sync::mpsc::Receiver<zhuye_protocol::Event>,
     ) {
         let (event_tx, rx) = tokio::sync::mpsc::channel::<zhuye_protocol::Event>(64);
-        let ctx = NodeContext {
-            session_seq: None,
-            turn_id: zhuye_protocol::TurnId::new(),
-            session_id: zhuye_protocol::ThreadId::new(),
-            model: Arc::new(parking_lot::RwLock::new("stub/model".to_string())),
-            policy: Arc::new(zhuye_llm::RoutingPolicy::default()),
-            registry: Arc::new(zhuye_llm::ModelRegistry::new()),
-            hook_engine: Arc::new(zhuye_hooks::HookEngine::new()),
-            tools_queue: Arc::new(zhuye_tools::ToolExecutionQueue::with_defaults(
-                Arc::new(zhuye_tools::ToolRegistry::new()),
-                Arc::new(zhuye_hooks::HookEngine::new()),
-                zhuye_tools::ToolContext::default(),
-            )),
-            sub_id: "sub-test".into(),
-            cancel: tokio_util::sync::CancellationToken::new(),
-            event_tx,
-            messages: vec![],
-            max_iterations: 32,
-            m4: None,
-            recorder: None,
-            approval_gate: None,
-            effort: Arc::new(parking_lot::RwLock::new(
-                zhuye_protocol::ReasoningEffortMirror::Medium,
-            )),
-            session_usage: Arc::new(parking_lot::RwLock::new(
-                zhuye_protocol::TokenUsage::default(),
-            )),
-            token_budget: Arc::new(parking_lot::RwLock::new(None)),
-            force_compact_next: Arc::new(parking_lot::RwLock::new(false)),
-            telemetry: None,
-            goal: Arc::new(parking_lot::RwLock::new(None)),
-            todos_slot: Arc::new(parking_lot::RwLock::new(None)),
-            todo_persistence: Arc::new(tokio::sync::Mutex::new(())),
-            plan_approval_gate: None,
-            plan_session_subs: None,
-            steering_queue: None,
-            pending_subagents: None,
-            sandbox_override: None,
-            cfg: crate::config::AgentConfig::new("stub/model", "/tmp"),
-        };
+        let mut ctx = NodeContext::for_test("/tmp", "stub/model");
+        ctx.event_tx = event_tx;
         (ctx, rx)
     }
 

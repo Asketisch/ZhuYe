@@ -2,7 +2,6 @@
 
 use zhuye_hooks::{HookEvent, StopReason};
 use zhuye_llm::{ChatMessage, ContentBlock, UserContent};
-use zhuye_protocol::PermissionMode;
 
 use crate::graph::GraphNode;
 use crate::graph::state::AgentState;
@@ -60,22 +59,18 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }
     }
 
-    // v1.x 计划收尾守卫:Plan 模式下 plan 文件已写、PlanReady 未派发时,
-    // 否决「纯文本收尾」并逼模型立即调 ExitPlanMode(上限 2 次,防死循环;
-    // 命中上限说明模型确实无法收口,放行由用户人工接管)。实测 session
-    // 889c3bd0:PlanWrite 成功后模型被 nudge 逼成「FINAL ANSWER: 计划已
-    // 写入…」收尾,PlanReady 永不派发,审批链路死锁。
-    if ctx.cfg.permission_mode() == PermissionMode::Plan
-        && state.plan_draft_written
-        && !state.plan_ready_dispatched
-        && state.plan_stop_guard_attempts < 2
+    // v1.x 计划收尾守卫:Plan 模式下 plan 文件已写（包括 Revise 后再次重写草稿）
+    // 而 ExitPlanMode 未调用时,否决「纯文本收尾」并逼模型立即调 ExitPlanMode
+    // (上限 2 次,防死循环;实测 session 889c3bd0)。
+    if let Some(attempt) = state
+        .plan
+        .try_veto_text_completion(ctx.env.permission_mode())
     {
-        state.plan_stop_guard_attempts = state.plan_stop_guard_attempts.saturating_add(1);
         tracing::warn!(
-            attempt = state.plan_stop_guard_attempts,
+            attempt,
             "plan stop guard: plan written but ExitPlanMode not called; vetoing text completion"
         );
-        let set = ctx.cfg.resolve_prompt(&ctx.model.read()).set;
+        let set = ctx.env.resolve_prompt(&ctx.model.read()).set;
         let nudge = set.get_or(
             "runtime.nudge-plan-submit",
             "The plan file has been written with PlanWrite but ExitPlanMode has NOT been              called yet. Call ExitPlanMode NOW to submit the plan for user approval. Do not \
@@ -99,8 +94,8 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             Some(&zhuye_hooks::HookContext {
                 session_id: ctx.session_id,
                 turn_id: ctx.turn_id,
-                workspace: ctx.cfg.current_workspace(),
-                permission_mode: ctx.cfg.permission_mode(),
+                workspace: ctx.env.current_workspace(),
+                permission_mode: ctx.env.permission_mode(),
                 approval_policy: None,
             }),
         )
@@ -147,7 +142,7 @@ async fn inject_subagent_results(
     ctx: &NodeContext,
     results: Vec<zhuye_tools::PendingSubagentResult>,
 ) {
-    let budget = ctx.cfg.result_budget.as_deref();
+    let budget = ctx.env.result_budget.as_deref();
     let mut protocol_blocks: Vec<zhuye_protocol::ContentBlock> = Vec::with_capacity(results.len());
     let mut has_provenance = false;
     for r in results {
@@ -159,17 +154,17 @@ async fn inject_subagent_results(
                 r.error.unwrap_or_else(|| "未知错误".to_string())
             )
         };
-        let provenance = if ctx.cfg.provenance_mode.tracks() {
+        let provenance = if ctx.env.provenance_mode.tracks() {
             let key = format!(
                 "subagent:{}",
                 zhuye_sanitize::prompt_guard::fingerprint(format!("call_{}", r.role).as_bytes())
             );
-            ctx.cfg.provenance_tracker.observe(&key);
-            if let Some(guard) = ctx.cfg.prompt_guard.as_ref() {
+            ctx.env.provenance_tracker.observe(&key);
+            if let Some(guard) = ctx.env.prompt_guard.as_ref() {
                 let verdict = guard.scan(&body).verdict;
                 let was_tainted = verdict != zhuye_sanitize::prompt_guard::Verdict::Allow
-                    && !ctx.cfg.provenance_tracker.mark(&key);
-                if ctx.cfg.provenance_mode.escalates()
+                    && !ctx.env.provenance_tracker.mark(&key);
+                if ctx.env.provenance_mode.escalates()
                     && was_tainted
                     && verdict != zhuye_sanitize::prompt_guard::Verdict::Allow
                 {
@@ -178,7 +173,7 @@ async fn inject_subagent_results(
             }
             let label = format!(
                 "[来源数据: subagent; 标识: {key}; 已污染: {}]",
-                ctx.cfg.provenance_tracker.is_tainted(&key)
+                ctx.env.provenance_tracker.is_tainted(&key)
             );
             has_provenance = true;
             Some(label)
@@ -199,7 +194,7 @@ async fn inject_subagent_results(
         }
         super::tool_exec::limit_model_tool_output(
             &mut body_blocks,
-            &ctx.cfg.current_workspace(),
+            &ctx.env.current_workspace(),
             budget,
         )
         .await;
@@ -241,7 +236,7 @@ async fn inject_subagent_results(
             crate::resume::persist_provenance_snapshot(
                 rec.as_ref(),
                 ctx.turn_id,
-                &ctx.cfg.provenance_tracker,
+                &ctx.env.provenance_tracker,
             )
             .await;
         }
@@ -325,47 +320,15 @@ mod tests {
         engine: Arc<HookEngine>,
         pending_subagents: Option<Arc<zhuye_tools::PendingSubagentRegistry>>,
     ) -> NodeContext {
-        let (event_tx, _rx) = tokio::sync::mpsc::channel::<zhuye_protocol::Event>(8);
-        NodeContext {
-            session_seq: None,
-            turn_id: zhuye_protocol::TurnId::new(),
-            session_id: zhuye_protocol::ThreadId::new(),
-            model: Arc::new(parking_lot::RwLock::new("stub/model".to_string())),
-            policy: Arc::new(zhuye_llm::RoutingPolicy::default()),
-            registry: Arc::new(zhuye_llm::ModelRegistry::new()),
-            hook_engine: engine,
-            tools_queue: Arc::new(zhuye_tools::ToolExecutionQueue::with_defaults(
-                Arc::new(zhuye_tools::ToolRegistry::new()),
-                Arc::new(HookEngine::new()),
-                zhuye_tools::ToolContext::default(),
-            )),
-            sub_id: "sub-test".into(),
-            cancel: CancellationToken::new(),
-            event_tx,
-            messages: vec![],
-            max_iterations: 32,
-            m4: None,
-            recorder: None,
-            approval_gate: None,
-            effort: Arc::new(parking_lot::RwLock::new(
-                zhuye_protocol::ReasoningEffortMirror::Medium,
-            )),
-            session_usage: Arc::new(parking_lot::RwLock::new(
-                zhuye_protocol::TokenUsage::default(),
-            )),
-            token_budget: Arc::new(parking_lot::RwLock::new(None)),
-            force_compact_next: Arc::new(parking_lot::RwLock::new(false)),
-            telemetry: None,
-            goal: Arc::new(parking_lot::RwLock::new(None)),
-            todos_slot: Arc::new(parking_lot::RwLock::new(None)),
-            todo_persistence: Arc::new(tokio::sync::Mutex::new(())),
-            plan_approval_gate: None,
-            plan_session_subs: None,
-            steering_queue: None,
-            pending_subagents,
-            sandbox_override: None,
-            cfg: crate::config::AgentConfig::new("stub/model", "/tmp"),
-        }
+        let mut ctx = NodeContext::for_test("/tmp", "stub/model");
+        ctx.tools_queue = Arc::new(zhuye_tools::ToolExecutionQueue::with_defaults(
+            Arc::new(zhuye_tools::ToolRegistry::new()),
+            Arc::clone(&engine),
+            zhuye_tools::ToolContext::default(),
+        ));
+        ctx.hook_engine = engine;
+        ctx.pending_subagents = pending_subagents;
+        ctx
     }
 
     /// 注册一个返回 `Combined([InjectMessage, Deny])` 的 Stop hook ——
@@ -547,8 +510,8 @@ mod tests {
     async fn oversized_result_is_budgeted_like_a_tool_result() {
         let registry = Arc::new(zhuye_tools::PendingSubagentRegistry::new());
         let workspace = tempfile::tempdir().unwrap();
-        let mut ctx = minimal_ctx_with(Arc::new(HookEngine::new()), Some(registry.clone()));
-        ctx.cfg = crate::config::AgentConfig::new("stub/model", workspace.path());
+        let mut ctx = NodeContext::for_test(workspace.path(), "stub/model");
+        ctx.pending_subagents = Some(registry.clone());
         registry.register("child-1", "explorer", "call-1", ctx.cancel.clone());
         let mut state = AgentState::default();
         registry.complete(zhuye_tools::PendingSubagentResult {

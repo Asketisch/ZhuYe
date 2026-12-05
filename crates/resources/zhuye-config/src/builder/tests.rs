@@ -1313,3 +1313,69 @@ fn active_group_wins_over_env_model_prefix() {
         Some("other")
     );
 }
+
+#[test]
+fn build_quota_tracker_returns_none_without_quota_declarations() {
+    let cfg = ZhuyeConfig::default();
+    assert!(cfg.build_quota_tracker().is_none());
+}
+
+#[tokio::test]
+async fn build_quota_tracker_registers_provider_and_skips_blank_group_ids() {
+    use crate::schema::{CredentialConfig, QuotaConfig, QuotaSource};
+
+    let cfg = ZhuyeConfig {
+        model_group: vec![
+            ModelGroupSection {
+                id: "   ".into(),
+                credentials: vec![CredentialConfig {
+                    label: "ignored".into(),
+                    quota: Some(QuotaConfig {
+                        window_secs: 60,
+                        max_tokens: 1000,
+                        check_via: Some(QuotaSource::Kimi),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ModelGroupSection {
+                id: "my-pool".into(),
+                credentials: vec![
+                    CredentialConfig {
+                        label: "local-only".into(),
+                        quota: Some(QuotaConfig {
+                            window_secs: 60,
+                            max_tokens: 500,
+                            check_via: None,
+                        }),
+                        ..Default::default()
+                    },
+                    CredentialConfig {
+                        label: "volc-unimplemented".into(),
+                        quota: Some(QuotaConfig {
+                            window_secs: 60,
+                            max_tokens: 500,
+                            check_via: Some(QuotaSource::Volcengine),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let tracker = cfg.build_quota_tracker().expect("应构造 QuotaTracker");
+    assert!(!tracker.is_tracked("   ", "ignored"));
+    assert!(tracker.is_tracked("my-pool", "local-only"));
+    assert!(tracker.is_tracked("my-pool", "volc-unimplemented"));
+    // 未实现 API 的来源应安全回退本地统计（check_via_api 返回 None）。
+    assert!(
+        tracker
+            .check_via_api("my-pool", "volc-unimplemented")
+            .await
+            .is_none()
+    );
+}

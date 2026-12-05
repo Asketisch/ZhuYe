@@ -7,6 +7,7 @@ description = "ZhuYe: top-level library facade (pub use re-exports)"
 
 [dependencies]
 zhuye-core       = { workspace = true }
+zhuye-session    = { workspace = true }
 zhuye-protocol   = { workspace = true }
 zhuye-llm        = { workspace = true }
 zhuye-tools      = { workspace = true }

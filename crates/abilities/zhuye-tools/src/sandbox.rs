@@ -18,6 +18,9 @@ use std::path::{Component, Path, PathBuf};
 use tracing::warn;
 
 use zhuye_protocol::ReviewDecision;
+use zhuye_sandbox::{
+    DEFAULT_PROTECTED_ENTRIES, PROTECTED_ZHUYE_CHILDREN, SENSITIVE_READ_SUFFIXES, candidate_homes,
+};
 
 use crate::tool::ToolError;
 
@@ -47,71 +50,6 @@ pub fn write_spill_text(_: &Path, _: &str) -> std::io::Result<std::path::PathBuf
         std::io::ErrorKind::Unsupported,
         "private spill is unavailable on this platform",
     ))
-}
-
-/// 凭证路径后缀(相对各用户主目录)—— 读拒绝。
-///
-/// 与 `zhuye-sandbox` 的 `os_sandbox.rs::seatbelt_profile` 里 sensitive_reads
-/// 同口径:OS 沙箱关闭(WorkspaceOnly)时这层是唯一防线,改动需两侧同步。
-const SENSITIVE_READ_SUFFIXES: [&str; 12] = [
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".kube",
-    ".docker",
-    ".config/gh",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".cargo/credentials",
-    ".config/git/credentials",
-    "Library/Keychains",
-];
-
-/// 写保护的工作区元数据分量:出现在路径任意一层即拒绝写 / 改 / 删。
-/// `.git`(含 hooks)、`.agents`、`.aws` 都是「改了就能借宿主身份提权」
-/// 的位置;`.zhuye` 单独走 [`PROTECTED_ZHUYE_CHILDREN`] 的 denylist。
-/// 读仍允许,`git status` 不受影响。
-const PROTECTED_WRITE_COMPONENTS: [&str; 3] = [".git", ".agents", ".aws"];
-
-/// `.zhuye` 之下的写保护子项(denylist):会话历史 / 配置 / 权限规则 /
-/// 计划任务等「改了就能借宿主身份提权或污染未来上下文」的位置。
-/// 反例(放行):`spill`(v1.11 大输出落盘)、`plan`(PlanWrite 草稿)、
-/// `worktrees`(side-channel 工作树)、`uploads`(附件暂存)等引擎托管
-/// 的工作数据 —— 枚举式豁免已被 CI 证伪(A23 / plan / spill 三连误伤),
-/// 保护面收敛到真正的提权清单。新引擎工作目录默认可写;新提权面进本表。
-const PROTECTED_ZHUYE_CHILDREN: [&str; 10] = [
-    "config.toml",
-    "permissions.toml",
-    "remote-hosts.json",
-    "sessions",
-    "cron",
-    "prompt_history.jsonl",
-    "workspaces.json",
-    "quota-state.json",
-    "session-notes",
-    "autopilot",
-];
-
-/// 候选用户主目录:当前 `$HOME` + (macOS) `/Users` 下的真实用户目录。
-/// 与 `seatbelt_profile` 的 homes 枚举同口径。
-fn candidate_homes() -> Vec<PathBuf> {
-    let mut homes = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        homes.push(home.canonicalize().unwrap_or(home));
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(entries) = std::fs::read_dir("/Users") {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                homes.push(entry.path());
-            }
-        }
-    }
-    homes.sort();
-    homes.dedup();
-    homes
 }
 
 /// `abs` 落在某个用户主目录的凭证后缀下 → Some(该后缀)。
@@ -382,7 +320,7 @@ fn find_protected_component(final_path: &Path) -> Option<String> {
     for (idx, name) in names.iter().enumerate() {
         if name != ".zhuye" {
             // `.git` / `.agents` / `.aws` 任意一层出现即拒绝(提权面)。
-            if PROTECTED_WRITE_COMPONENTS.contains(&name.as_str()) {
+            if DEFAULT_PROTECTED_ENTRIES.contains(&name.as_str()) {
                 return Some(name.clone());
             }
             continue;

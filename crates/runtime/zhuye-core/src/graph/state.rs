@@ -9,58 +9,147 @@ use zhuye_llm::{ChatMessage, SystemBlocks, ToolSpec};
 use zhuye_protocol::{ContentBlock, ErrorEvent, TokenUsage};
 use zhuye_recovery::RecoveryEntry;
 
-/// 完整对话消息历史(system + user + assistant + tool)。
+/// 完整对话消息历史（system + user + assistant + tool）与单回合首次播种守卫。
 #[derive(Debug, Default)]
 pub struct MessageHistory {
     pub messages: Vec<ChatMessage>,
+    /// v1.x M2-fix：本回合内 `pre_loop` 一旦已用初始用户输入填充过 `messages` 即为 `true`。
+    /// 后续同回合 `PreLoop` 重入不得清空 `messages`，否则已提交的助手工具调用与结果会丢失。
+    seeded: bool,
+}
+
+impl MessageHistory {
+    /// 是否已完成本回合首次历史播种。
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    /// 从回合初始输入播种一次历史，并提取回放历史中的增量压缩 `<summary>`（若尚未持有）。
+    ///
+    /// 返回 `true` 表示本次确实执行了首次播种；同回合再次调用直接返回 `false` 且保留既有消息。
+    pub fn seed_once(
+        &mut self,
+        initial: &[ChatMessage],
+        compaction_summary: &mut Option<String>,
+    ) -> bool {
+        if self.seeded {
+            return false;
+        }
+        self.messages.clear();
+        self.messages.extend(initial.iter().cloned());
+        if compaction_summary.is_none() {
+            *compaction_summary = self.messages.iter().rev().find_map(|m| match m {
+                ChatMessage::System(s)
+                    if s.trim_start().starts_with("<summary>") && s.contains("</summary>") =>
+                {
+                    Some(s.clone())
+                }
+                _ => None,
+            });
+        }
+        self.seeded = true;
+        true
+    }
+
+    /// 回合收尾时构造供串行会话内存重放的历史快照：
+    /// 若本回合已完整播种，`self.messages` 即规范全量；否则把增量消息拼接在 `seed` 之后。
+    pub fn replay_snapshot(&self, mut seed: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        if self.seeded {
+            self.messages.clone()
+        } else {
+            seed.extend(self.messages.iter().cloned());
+            seed
+        }
+    }
+
+    /// 测试夹具：直接将历史标记为已播种（跳过初始上下文重放步骤）。
+    #[cfg(test)]
+    pub(crate) fn mark_seeded_for_test(&mut self) {
+        self.seeded = true;
+    }
+}
+
+/// 单回合 token 用量与上下文水位计量。
+///
+/// 修复原因/依据(M8)：`pre_loop` 压缩阈值判定必须读取最近一次 LLM 调用上报的
+/// 权威上下文大小（`last_llm_input_tokens`），而绝不能误读多步累加的
+/// `total_usage.input_tokens` —— 否则长回合会在每次迭代都触发幽灵压缩死循环。
+/// 两字段同时经 [`Self::record_model_usage`] 原子更新，防止漏更新或 `cached_tokens` 错加。
+#[derive(Debug, Default, Clone)]
+pub struct TurnMetrics {
+    total_usage: TokenUsage,
+    last_llm_input_tokens: Option<u32>,
+}
+
+impl TurnMetrics {
+    /// 原子登记单次模型调用返回的用量：累加回合总用量（全字段 `saturating_add`）并刷新最新上下文水位。
+    pub fn record_model_usage(&mut self, usage: &TokenUsage) {
+        self.total_usage = TokenUsage {
+            input_tokens: self
+                .total_usage
+                .input_tokens
+                .saturating_add(usage.input_tokens),
+            output_tokens: self
+                .total_usage
+                .output_tokens
+                .saturating_add(usage.output_tokens),
+            cached_tokens: self
+                .total_usage
+                .cached_tokens
+                .saturating_add(usage.cached_tokens),
+            cache_write_tokens: self
+                .total_usage
+                .cache_write_tokens
+                .saturating_add(usage.cache_write_tokens),
+            total_tokens: self
+                .total_usage
+                .total_tokens
+                .saturating_add(usage.total_tokens),
+        };
+        self.last_llm_input_tokens = Some(usage.input_tokens);
+    }
+
+    /// 读取供 `pre_loop` 压缩器使用的权威单次请求输入 token（忽略 0 占位值）。
+    pub fn compaction_input_tokens(&self) -> Option<u32> {
+        self.last_llm_input_tokens.filter(|n| *n > 0)
+    }
+
+    /// 当前回合累计 token 用量只读视图。
+    pub fn total_usage(&self) -> &TokenUsage {
+        &self.total_usage
+    }
+
+    /// 回合结束时取出累计用量送入 `TurnCompleteEvent`。
+    pub fn into_total_usage(self) -> TokenUsage {
+        self.total_usage
+    }
+
+    /// 测试夹具：设定模拟的最近一次 LLM 输入 token 上报值。
+    #[cfg(test)]
+    pub(crate) fn set_reported_input_tokens_for_test(&mut self, tokens: u32) {
+        self.last_llm_input_tokens = Some(tokens);
+    }
 }
 
 /// 每轮可变状态。
 #[derive(Debug, Default)]
 pub struct AgentState {
-    /// 完整对话历史。M4:这是规范存储;`pre_loop` 从 `NodeContext.messages`
-    /// 填充,随后 `model_call` 从中读取。
+    /// 完整对话历史与首次播种守卫。
     pub messages: MessageHistory,
     /// 当前迭代计数(自 session 起始的 model_call 计数)。
     pub iteration: u32,
     /// 本 turn 内 Stop hook 否决完成的次数。
     pub stop_hook_attempts: u32,
-    /// 搜索调用次数(M3 中供 `search_budget` hook 使用)。
-    pub search_calls: u32,
     /// 本 turn 是否已触发 compaction。
     pub compact_triggered: bool,
-    /// 本 turn 累积的文件 diff(M5 中用于 commit 消息)。
-    pub file_diffs: HashMap<std::path::PathBuf, String>,
-    /// 本 turn 累计 token 用量(`AgentState` 每 turn 新建,故实为 turn 级;
-    /// 会话级累计见 `NodeContext::session_usage`)。
-    pub total_usage: TokenUsage,
-    /// M8:最近一次 LLM 调用上报的 `input_tokens`(权威上下文大小信号)。
-    /// `pre_loop` 把它透传给 compactor 作 `llm_reported_input_tokens`。
-    /// 此前误用 `total_usage.input_tokens`(turn 内逐次 model_call 的
-    /// **累计**值)—— 累计值随迭代数线性增长,长 turn 下(默认阈值
-    /// 10k,3 次调用 × ~5k 即越线)compactor 会在每次迭代都误触发
-    /// microcompact / smart_prune。由 `model_call` 在每次成功调用后置位,
-    /// 每 turn 经 `AgentState::default()` 重置。
-    pub last_llm_input_tokens: Option<u32>,
+    /// 本 turn 累计 token 用量与单次权威上下文水位。
+    pub metrics: TurnMetrics,
     /// LLM 近期输出的 content blocks(文本 + 工具调用)。
     pub latest_content: Vec<ContentBlock>,
-    /// v1.5 持久化保真:本 turn 内**已完成步骤**的 content 归档
-    /// (assistant 文本 + tool_use + tool_result)。`model_call` 每次构造
-    /// 新的 `latest_content` 前,把上一轮内容移入本累加器;turn 结束时
-    /// `turn_content ++ latest_content` = 完整时序。此前 rollout 只落盘
-    /// 最后一次 model_call 的块,中间工具调用在 resume / `session search`
-    /// 视角下完全丢失(实战测试实证)。
-    pub turn_content: Vec<ContentBlock>,
     /// 已向客户端输出部分内容后发生的错误,由回合收尾先落盘再发送。
     pub deferred_error: Option<ErrorEvent>,
     /// 本次模型输出中 JSON 无效的工具参数,按调用 ID 保存错误而不执行工具。
     pub invalid_tool_args: HashMap<String, String>,
-    /// v1.x M2-fix:本回合内 `pre_loop` 一旦已用 `ctx.messages`(初始用户
-    /// 输入)填充过 `state.messages` 即为 `true`。同回合内后续的
-    /// `pre_loop` 调用**不得**清空 `state.messages` —— 否则 `model_call` /
-    /// `tool_exec` 提交的助手工具调用与工具结果会被丢弃,模型每次迭代
-    /// 都只看到原始问题(导致它循环重复同一工具调用)。
-    pub history_seeded: bool,
     /// v1.x loop-guard: 上一轮 `tool_exec` 看到的「规范化调用签名」(name +
     /// args 的稳定字符串)与连续命中次数。当同一签名连续出现 ≥
     /// `REPEAT_LOOP_THRESHOLD` 次时,注入一条 system-reminder 提示模型停止
@@ -96,16 +185,8 @@ pub struct AgentState {
     /// 下次再进 `model_call` 入口安全阀时据此**真正终止**。一次性 flag,
     /// 保证不会无限续作。由 `AgentState::default` 每 turn 重置。
     pub force_final_answer: bool,
-    /// v1.x 计划收尾守卫:本 turn 内 PlanWrite(write 到 `.zhuye/plan/`)已
-    /// 成功落盘(由 `tool_exec` 的 `maybe_emit_plan_draft_updated` 成功路径
-    /// 置位)。Plan 模式下 `check_stop` 据此否决「写了 plan 却用纯文本
-    /// 收尾」的 turn(实测 session 889c3bd0)。
-    pub plan_draft_written: bool,
-    /// v1.x 计划收尾守卫:本 turn 内 ExitPlanMode 已派发 PlanReady(由
-    /// `tool_exec` 的 ExitPlanMode 分支置位)。置位后 `check_stop` 放行。
-    pub plan_ready_dispatched: bool,
-    /// v1.x 计划收尾守卫:已否决收尾的次数(上限 2,防死循环)。
-    pub plan_stop_guard_attempts: u32,
+    /// v1.x 计划收尾守卫状态机：封装写草稿 / 派发 `ExitPlanMode` / `Revise` 重排与否决计数。
+    pub plan: crate::plan::PlanTurnState,
     /// M4:本回合 LLM 可见的工具,按 `always_on ∪ active_skills` 过滤。
     /// 由 `pre_loop` 设置、`model_call` 读取。未配置 M4 依赖时为空。
     pub effective_tools: Vec<ToolSpec>,
@@ -203,5 +284,67 @@ impl AgentState {
         self.latest_content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zhuye_llm::{AssistantContent, UserContent};
+
+    #[test]
+    fn message_history_seed_once_preserves_accumulated_turns_on_reentry() {
+        let mut history = MessageHistory::default();
+        let mut summary = None;
+        let initial = vec![
+            ChatMessage::System("<summary>prior</summary>".into()),
+            ChatMessage::User(UserContent {
+                blocks: vec![zhuye_llm::ContentBlock::Text {
+                    text: "task".into(),
+                }],
+            }),
+        ];
+        assert!(history.seed_once(&initial, &mut summary));
+        assert!(history.is_seeded());
+        assert_eq!(summary.as_deref(), Some("<summary>prior</summary>"));
+
+        // 模拟 model_call / tool_exec 往历史里追加了一轮助手与工具交互。
+        history
+            .messages
+            .push(ChatMessage::Assistant(AssistantContent {
+                text: Some("working".into()),
+                tool_calls: Vec::new(),
+                thinking: None,
+            }));
+
+        // 同回合二次进 PreLoop：不得覆盖已有历史或重洗 summary。
+        assert!(!history.seed_once(&initial, &mut summary));
+        assert_eq!(history.messages.len(), 3);
+    }
+
+    #[test]
+    fn turn_metrics_separates_cumulative_total_from_compaction_window_signal() {
+        let mut metrics = TurnMetrics::default();
+        metrics.record_model_usage(&TokenUsage {
+            input_tokens: 4_000,
+            output_tokens: 200,
+            cached_tokens: 1_000,
+            cache_write_tokens: 500,
+            total_tokens: 4_200,
+        });
+        metrics.record_model_usage(&TokenUsage {
+            input_tokens: 4_500,
+            output_tokens: 300,
+            cached_tokens: 2_000,
+            cache_write_tokens: 0,
+            total_tokens: 4_800,
+        });
+
+        // 累计总量为两轮之和（cached_tokens 不得混加 cache_write_tokens）。
+        assert_eq!(metrics.total_usage().input_tokens, 8_500);
+        assert_eq!(metrics.total_usage().cached_tokens, 3_000);
+        assert_eq!(metrics.total_usage().total_tokens, 9_000);
+        // 压缩器看到的上下文水位必须是单次最新上报（4_500），而非累计值（8_500）。
+        assert_eq!(metrics.compaction_input_tokens(), Some(4_500));
     }
 }

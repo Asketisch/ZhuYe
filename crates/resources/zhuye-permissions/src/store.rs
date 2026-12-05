@@ -77,6 +77,13 @@ impl InMemoryPermissionStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 以初始规则集构造内存权限存储（供同步配置装配复用，避免无谓异步包装）。
+    pub fn with_rules(rules: Vec<PermissionRule>) -> Self {
+        Self {
+            rules: Mutex::new(rules),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -191,6 +198,11 @@ impl FilePermissionStore {
     /// 暴露路径,给 Pill 输出提示用(让用户知道 rules 存在哪)。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 同步读取磁盘上的权限规则列表（供同步会话装配期初始化与日志统计使用）。
+    pub fn list_sync(&self) -> Result<Vec<PermissionRule>, PermissionsError> {
+        Ok(self.read()?.rules)
     }
 
     async fn write_lock(&self) -> Result<std::fs::File, PermissionsError> {

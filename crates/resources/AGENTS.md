@@ -70,7 +70,7 @@
 | 文件 | 一句话职责 |
 |---|---|
 | `zhuye-fs/src/lib.rs` | 数据目录解析与原子写实现 |
-| `zhuye-config/src/schema/mod.rs` | 配置数据结构定义处 |
+| `zhuye-config/src/schema/mod.rs` | 配置数据结构定义处（配套 `schema/diff.rs` 的全量枚举 `ConfigSection` / `ConfigDiff` 与 `ZhuyeConfig::diff`；`schema/provider.rs` 的配额构造直接委托 `zhuye_llm::QuotaConfig`） |
 | `zhuye-config/src/schema/model_group.rs` | 模型组(`[[model_group]]`)schema:**唯一的模型接入单元**,组 id 即模型 spec 前缀与池名;`endpoint` 支持 openai / anthropic / ollama / google |
 | `zhuye-config/src/schema/legacy.rs` | v1 固定接入段(`[anthropic]` / `[openai]` / `[ollama]`)schema:仅用于读入旧配置并迁移,不参与序列化 |
 | `zhuye-config/src/load.rs` | 配置加载 + **v1→v2 迁移**(旧固定段 → 等价模型组,幂等;`load_from_str` / `load_from_file` / `load_default` 全跑迁移) |

@@ -484,6 +484,50 @@ impl ZhuyeConfig {
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
+
+    /// 遍历 `[[model_group]]` 中声明了 `quota` 的凭据，构造并注册 `QuotaTracker`。
+    /// 没有任何凭据声明配额时返回 `None`（保持向后兼容）。
+    pub fn build_quota_tracker(&self) -> Option<zhuye_llm::SharedQuotaTracker> {
+        let tracker = Arc::new(zhuye_llm::QuotaTracker::new());
+        let mut any = false;
+
+        let mut register_provider = |provider: &str, creds: &[crate::schema::CredentialConfig]| {
+            for c in creds {
+                if let Some(q) = &c.quota {
+                    tracker.register(provider, &c.label, q.clone());
+                    let base_url = c
+                        .base_url
+                        .clone()
+                        .unwrap_or_else(|| format!("https://{provider}"));
+                    tracker.register_credential(provider, &c.label, &base_url, &c.api_key);
+                    if let Some(src) = q.check_via {
+                        if let Some(p) = src.build_provider() {
+                            tracker.register_provider(provider, &c.label, p);
+                        }
+                    }
+                    tracing::info!(
+                        provider,
+                        label = %c.label,
+                        window_secs = q.window_secs,
+                        max_tokens = q.max_tokens,
+                        has_api = q.check_via.is_some(),
+                        "registered token plan quota for credential"
+                    );
+                    any = true;
+                }
+            }
+        };
+
+        for group in &self.model_group {
+            let id = group.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            register_provider(id, &group.credentials);
+        }
+
+        any.then_some(tracker)
+    }
 }
 
 // v1.0 多 Provider 路由:`RoutingPolicy::with_role` 内部辅助,避免

@@ -32,7 +32,6 @@ use zhuye_protocol::{Event, Submission, ThreadId};
 use zhuye_telemetry::TelemetrySink;
 use zhuye_tools::{Tool, ToolRegistry};
 
-use crate::m4_bootstrap;
 use crate::stream::EventStream;
 
 /// telemetry 记录开关的三态(v1.x)。
@@ -310,11 +309,16 @@ impl ZhuyeBuilder {
     /// - `Off` → `None`(telemetry 关闭);
     /// - `Custom(sink)` → 原样注入;
     /// - `Auto` → 按 `[telemetry]` config 段构造(见 `build_telemetry_sink`)。
-    fn resolve_telemetry_sink(&self) -> Option<Arc<TelemetrySink>> {
+    fn resolve_telemetry_sink(
+        &self,
+        cfg: &zhuye_config::ZhuyeConfig,
+    ) -> Option<Arc<TelemetrySink>> {
         match &self.telemetry {
             TelemetryChoice::Off => None,
             TelemetryChoice::Custom(sink) => Some(sink.clone()),
-            TelemetryChoice::Auto => build_telemetry_sink(self.traces_dir.as_deref()),
+            TelemetryChoice::Auto => {
+                zhuye_session::build_telemetry_sink(cfg, self.traces_dir.as_deref())
+            }
         }
     }
 
@@ -346,351 +350,229 @@ impl ZhuyeBuilder {
         self.plan_mode
     }
 
-    /// 消费 builder 构造一个 [`Zhuye`]。从当前 `OPENAI_API_KEY` /
-    /// `ANTHROPIC_API_KEY` 环境变量新建一个 `ModelRegistry`,并在
-    /// `ToolRegistry` 上注册全部内置工具(经
-    /// `zhuye_tools::register_builtin_tools`,与 exec / serve 共用)。
-    ///
-    /// `build` 始终构造完整 m4(单 agent 场景必须挂 compactor / memory
-    /// 等才能跑),与 `zhuye-exec` 路径对齐 —— 不需要单独的
-    /// `with_defaults` 步骤(该方法保留用于兼容旧代码)。
-    /// 如果想用最小 m4 路径,直接通过
-    /// `AgentThread::new + AgentConfig::with_m4(default_m4_deps)` 走底层 API。
-    pub fn build(self) -> Result<Zhuye, BuilderError> {
-        // v1.x(WP13):app_cfg 提前加载 —— 门控型 bundled 插件工具的注册
-        // 门要与 exec 路径同源判定(默认开插件空配置下保持注册)。
+    /// 同步构造公共前置材料（`build()` 与 `build_async()` 共用唯一路径，消除双侧漂移）。
+    fn prepare_sync_session(self) -> Result<PreparedSyncSession, BuilderError> {
         let app_cfg = zhuye_config::load_default_for_runtime()?;
         let registry = build_registry_from_env(&self.model)?;
-        let tools = default_tool_registry(bundled_gates_for(&app_cfg, self.plugins.as_deref()));
-        // B6:嵌入方注入点 —— 自定义工具(Runtime floor)/ hook / skills
-        // 目录。与 build_async 同权(两条路径能力面一致)。
+        let enabled_plugins = self
+            .plugins
+            .clone()
+            .unwrap_or_else(|| app_cfg.plugins.enabled_plugins.clone());
+        let gates = bundled_gates_for(&app_cfg, self.plugins.as_deref());
+        let tools = default_tool_registry(gates);
         for t in &self.extra_tools {
             tools.register_with_source_floor(zhuye_tools::ToolSource::Runtime, Arc::clone(t));
         }
-        // v1.x:先解析 telemetry sink —— self.cancel 随后被移出,部分移动后
-        // 不能再整体借用 self。
-        let telemetry_sink = self.resolve_telemetry_sink();
+
+        let telemetry_sink = self.resolve_telemetry_sink(&app_cfg);
         let cancel = self.cancel.unwrap_or_default();
         let thread_id = ThreadId::new();
-        // 默认构造完整 M4 依赖 —— compactor / memory / skills / agent def
-        // / recorder / note store / file recovery / subagent registry。
-        // 可选依赖失败在 bootstrap 内部优雅降级,此处无失败路径;
-        // `with_prompts_dir` 的额外目录一并传入。
-        let mut m4 = m4_bootstrap::build_default_m4_with_prompts(
-            &self.workspace,
-            "default",
-            &self.model,
-            &registry,
+        let (prompt_guard, guard_stats) = zhuye_session::resolve_prompt_guard(&app_cfg);
+        tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
+
+        let quota_tracker = app_cfg.build_quota_tracker();
+        if let Some(t) = &quota_tracker {
+            t.load_state();
+        }
+        let compact_prefix_slot: zhuye_core::config::CompactPrefixSlot =
+            Arc::new(parking_lot::RwLock::new(None));
+        let m4_out = zhuye_session::bootstrap_m4(zhuye_session::M4BootstrapOptions {
+            workspace: &self.workspace,
+            agent_name: "default",
+            model: &self.model,
+            registry: &registry,
             thread_id,
-            self.prompts_dir.as_slice(),
-            self.rollout_base.as_deref(),
+            cfg: &app_cfg,
+            extra_prompt_dirs: self.prompts_dir.as_slice(),
+            // 修复原因/依据:此前 `build_async()` 完全漏掉 `self.skills_dirs`，
+            // 与 `with_skills_dir` 文档承诺不符；统一收拢后两条路径均挂载。
+            extra_skill_dirs: self.skills_dirs.as_slice(),
+            rollout_base: self.rollout_base.as_deref(),
+            rollout_enabled: self.rollout_enabled,
+            toml_trigger_tokens: app_cfg.compact.trigger_tokens,
+            telemetry: telemetry_sink.clone(),
+            compact_prefix_slot: Some(compact_prefix_slot.clone()),
+            tools: Some(&tools),
+        });
+        let skills_for_plugins = m4_out.deps.skills.clone();
+
+        let hook_engine = zhuye_session::build_hook_engine(
+            &app_cfg,
+            true,
+            &enabled_plugins,
+            &app_cfg.plugins.disabled_plugins,
+            &self.extra_hooks,
         );
-        // v1.x:`without_rollout()` → 摘掉 recorder(M4Deps.recorder 为 Option)。
-        if !self.rollout_enabled {
-            m4.recorder = None;
-        }
-        let mut cfg = AgentConfig::new(self.model.clone(), self.workspace.clone())
-            .with_approvals(self.approvals)
-            // 修复原因：同步构造曾使用与记录器不同的 ID 和未关联的取消令牌。
-            .with_session_id(thread_id)
-            .with_cancel(cancel.clone())
-            .with_context_window_overrides(app_cfg.effective_context_window_overrides(&self.model));
-        if self.plan_mode {
-            cfg = cfg.with_initial_permission_mode(zhuye_protocol::PermissionMode::Plan);
-        }
-        cfg = cfg.with_m4(m4);
-        cfg.strict_tool_journal = app_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
-        cfg.serial_turns = app_cfg.turn_scheduling.as_ref().is_some_and(|s| s.serial);
-        cfg.task_budget_limits = app_cfg.task_budget.as_ref().map(|s| s.limits());
-        cfg.dynamic_context = app_cfg.dynamic_context.as_ref().is_some_and(|s| s.enabled);
-        cfg.provenance_mode = app_cfg
-            .provenance
-            .as_ref()
-            .and_then(|s| s.mode.as_deref())
-            .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-            .unwrap_or_default();
+
+        let token_budget = zhuye_core::config::token_budget_from_env(
+            app_cfg
+                .token_budget
+                .as_ref()
+                .and_then(|s| s.session_total_tokens),
+        );
+        let max_iterations =
+            zhuye_core::config::max_iterations_from_env(app_cfg.active.max_iterations);
+        let policy = Arc::new(app_cfg.routing_policy_with(&self.model));
+        let mut cfg = zhuye_session::apply_zhuye_config(
+            AgentConfig::new(self.model.clone(), self.workspace.clone()),
+            &app_cfg,
+            zhuye_session::AgentConfigOptions {
+                initial_permission_mode: self
+                    .plan_mode
+                    .then_some(zhuye_protocol::PermissionMode::Plan),
+                approvals: Some(self.approvals),
+                cancel: Some(cancel.clone()),
+                session_id: Some(thread_id),
+                prompt_selection: self.prompt_selection.clone(),
+                telemetry: telemetry_sink.clone(),
+                quota_tracker: quota_tracker.clone(),
+                token_budget,
+                max_iterations: Some(max_iterations),
+                compact_prefix_slot: Some(compact_prefix_slot),
+                policy: Some(policy),
+                tool_defer_enabled: gates.tool_defer,
+                cache_warming_override: self.cache_warming,
+                prompt_guard,
+                guard_stats,
+                subagent_runtime: None,
+                approval_context: None,
+                m4: Some(m4_out.deps),
+                extra_tool_env: Default::default(),
+                apply_permissions: true,
+            },
+        );
         validate_prompt_selection(&cfg, self.prompt_selection.as_ref())?;
-        *cfg.prompt_selection.write() = self.prompt_selection.clone();
-        // v1.x:注入 telemetry 记录 sink(Auto 路径按 [telemetry] config 构造)。
-        cfg = cfg.with_telemetry(telemetry_sink);
-        // v1.x:prompt cache 保温 —— config `[cache_warming]` 缺省应用,
-        // Builder 显式设置优先(嵌入方代码覆盖文件)。
-        let warming_settings = self
-            .cache_warming
-            .clone()
-            .or_else(|| app_cfg.cache_warming.as_ref().map(|s| s.resolved()));
-        if let Some(settings) = warming_settings {
-            cfg.enable_cache_warming(settings);
-        }
-        // v1.x(WP13):与 build_async / exec 对齐 —— build() 此前
-        // sanitizer 与 hook_engine 恒 None,[sanitize] 配置在库路径是死信、
-        // Plan mode 的 PlanModeGate 也无从注册。hook 策略与 build_async
-        // 一致:config [hooks] 未显式列出 = 不启用内置 hook(嵌入场景从紧)。
-        // (app_cfg 已在上方提前加载,供注册门判定。)
-        let sanitizer = build_sanitizer(app_cfg.sanitize.as_ref());
-        let mut hooks_cfg = zhuye_hooks::config::HooksConfig::from_zhuye_section(&app_cfg.hooks);
-        if hooks_cfg.enabled.is_none() {
-            hooks_cfg.enabled = Some(Vec::new());
-        }
-        // verify-hooks 门控插件(默认关):插件启用 = 显式启用 verification
-        // / test_runner(双路径,与 exec 同一判定;见 headless 装配注释)。
-        if zhuye_plugin::bundled_plugin_enabled(
-            "verify-hooks",
-            self.plugins
-                .as_deref()
-                .unwrap_or(&app_cfg.plugins.enabled_plugins),
-            &app_cfg.plugins.disabled_plugins,
-        ) {
-            hooks_cfg.enable_hook_names(&["verification", "test_runner"]);
-        }
-        let hook_engine: Arc<zhuye_hooks::HookEngine> = Arc::new(hooks_cfg.build_engine());
-        // B6:注入 hook 注册进引擎(名字即 `Hook::name()`,可按名启停)。
-        for h in &self.extra_hooks {
-            hook_engine.register_dyn(Arc::clone(h));
-        }
-        // Plugin v2:同步 build() 路径按 model-routing 门控决定是否挂载路由钩子(默认开)。
-        if zhuye_plugin::bundled_plugin_enabled(
-            "model-routing",
-            self.plugins
-                .as_deref()
-                .unwrap_or(&app_cfg.plugins.enabled_plugins),
-            &app_cfg.plugins.disabled_plugins,
-        ) {
-            hook_engine.register(zhuye_model_routing::ModelRoutingHook::new(
-                zhuye_model_routing::ModelRoutingConfig::from_zhuye_config(
-                    &app_cfg,
-                    Some(&self.model),
-                ),
-                Some(Arc::clone(&registry)),
-                None,
-            ));
-        }
-        // B6:追加 skills 目录(m4.skills 追加扫描,同名以既有为准)。
-        if !self.skills_dirs.is_empty()
-            && let Some(m4) = cfg.m4.as_ref()
-        {
-            let dir_refs: Vec<&std::path::Path> =
-                self.skills_dirs.iter().map(|p| p.as_path()).collect();
-            m4.skills.load_dirs(&dir_refs);
-        }
-        // v1.x(WP13):[sandbox] / side-channel 与 exec 对齐(此前 build()
-        // 两者皆缺 —— Op::StartSideChannel 会以 Error 诚实应答,但既然
-        // bootstrap 材料都在,直接装配)。
-        cfg = apply_sandbox_config(cfg, &app_cfg);
-        let side_channel_driver = build_side_channel_driver(
-            cfg.workspace.clone(),
-            cfg.model.clone(),
+
+        let sanitizer = zhuye_session::build_sanitizer(app_cfg.sanitize.as_ref());
+        let side_channel_driver = zhuye_session::build_side_channel_driver(
+            &cfg,
             registry.clone(),
             tools.clone(),
-            &app_cfg,
-            cfg.permission_mode.clone(),
-            cfg.approvals,
+            app_cfg.clone(),
+            telemetry_sink,
+            None,
         );
         cfg = cfg.with_side_channel_driver(side_channel_driver);
-        let thread = Arc::new(AgentThread::new(
-            cfg,
+
+        Ok(PreparedSyncSession {
+            model: self.model,
+            workspace: self.workspace,
+            rollout_base: self.rollout_base,
+            enabled_plugins,
+            app_cfg,
             registry,
             tools,
-            Some(sanitizer),
-            Some(hook_engine),
-        ));
-        if self.plan_mode {
-            thread.register_hook(zhuye_hooks::builtins::PlanModeGate::default_mode());
+            hook_engine,
+            sanitizer,
+            cfg,
+            cancel,
+            thread_id,
+            quota_tracker,
+            skills_for_plugins,
+        })
+    }
+
+    /// 消费 builder 构造一个 [`Zhuye`]。
+    pub fn build(self) -> Result<Zhuye, BuilderError> {
+        let prep = self.prepare_sync_session()?;
+        if zhuye_plugin::bundled_plugin_enabled(
+            "model-routing",
+            &prep.enabled_plugins,
+            &prep.app_cfg.plugins.disabled_plugins,
+        ) {
+            prep.hook_engine
+                .register(zhuye_model_routing::ModelRoutingHook::new(
+                    zhuye_model_routing::ModelRoutingConfig::from_zhuye_config(
+                        &prep.app_cfg,
+                        Some(&prep.model),
+                    ),
+                    Some(Arc::clone(&prep.registry)),
+                    prep.quota_tracker,
+                ));
         }
-        maybe_spawn_activity_logger(&thread, &app_cfg);
+        let thread = Arc::new(AgentThread::new(
+            prep.cfg,
+            prep.registry,
+            prep.tools,
+            Some(prep.sanitizer),
+            Some(prep.hook_engine),
+        ));
+        zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
+        zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
         Ok(Zhuye {
             thread,
-            cancel,
+            cancel: prep.cancel,
             plugin_runtime: empty_plugin_runtime(),
         })
     }
 
-    /// [`ZhuyeBuilder::build`] 的异步完整版:额外构造真实 `HookEngine`
-    /// 与 MCP manager,并按 [`ZhuyeBuilder::with_plugins`] 挂载插件
-    /// (skills / agents / MCP servers / shell hooks / slash 命令)。
-    ///
-    /// 与 exec 路径的差异(与 `build()` 一致,嵌入场景从紧):
-    /// - config `[hooks]` 未显式列出 = 不启用内置 hook(verification 之类
-    ///   Stop hook 会在宿主 cwd 跑 shell,静默启用不可预期);插件自带
-    ///   hooks 不受此开关影响,照常挂载;
-    /// - config `[mcp_servers]` 不消费(空 manager 兜底,仅供插件的
-    ///   mcp_servers 能力落点)。
+    /// [`ZhuyeBuilder::build`] 的异步完整版:在共享同步前置之上额外挂载
+    /// MCP manager、`SubAgentFactory` 与已启用插件。
     pub async fn build_async(self) -> Result<Zhuye, BuilderError> {
-        // app_cfg 提前加载 —— 门控型 bundled 插件工具的注册门要与 exec
-        // 路径同源判定(默认开插件空配置下保持注册,外部用法零影响)。
-        let app_cfg = zhuye_config::load_default_for_runtime()?;
-        let registry = build_registry_from_env(&self.model)?;
-        let tools = default_tool_registry(bundled_gates_for(&app_cfg, self.plugins.as_deref()));
-        // B6:嵌入方注入点(与 build 同款,两条路径能力面一致)。
-        for t in &self.extra_tools {
-            tools.register_with_source_floor(zhuye_tools::ToolSource::Runtime, Arc::clone(t));
-        }
-        // v1.x:先解析 telemetry sink —— self.cancel 随后被移出。
-        let telemetry_sink = self.resolve_telemetry_sink();
-        let cancel = self.cancel.unwrap_or_default();
-        let thread_id = ThreadId::new();
-        let mut m4 = m4_bootstrap::build_default_m4_with_prompts(
-            &self.workspace,
-            "default",
-            &self.model,
-            &registry,
-            thread_id,
-            self.prompts_dir.as_slice(),
-            self.rollout_base.as_deref(),
-        );
-        // v1.x:`without_rollout()` → 摘掉 recorder。
-        if !self.rollout_enabled {
-            m4.recorder = None;
-        }
-        let skills_for_plugins = m4.skills.clone();
+        let mut prep = self.prepare_sync_session()?;
 
-        // HookEngine:插件 shell hooks 与内置 hook 的共同落点。嵌入场景
-        // 未显式配置的内置 hook 不启用(见方法 doc)。
-        // (app_cfg 已在上方提前加载,供注册门判定。)
-        let mut hooks_cfg = zhuye_hooks::config::HooksConfig::from_zhuye_section(&app_cfg.hooks);
-        if hooks_cfg.enabled.is_none() {
-            hooks_cfg.enabled = Some(Vec::new());
-        }
-        // verify-hooks 门控插件(默认关):插件启用 = 显式启用 verification
-        // / test_runner(双路径,与 exec 同一判定)。
-        if zhuye_plugin::bundled_plugin_enabled(
-            "verify-hooks",
-            self.plugins
-                .as_deref()
-                .unwrap_or(&app_cfg.plugins.enabled_plugins),
-            &app_cfg.plugins.disabled_plugins,
-        ) {
-            hooks_cfg.enable_hook_names(&["verification", "test_runner"]);
-        }
-        let hook_engine: Arc<zhuye_hooks::HookEngine> = Arc::new(hooks_cfg.build_engine());
-        // B6:注入 hook 注册进引擎(与 build 同款)。
-        for h in &self.extra_hooks {
-            hook_engine.register_dyn(Arc::clone(h));
-        }
-
-        // MCP manager:空壳兜底 —— 插件 mcp_servers 经 loader 挂进同一份。
         let (mcp_tx, _mcp_rx) = mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
         let mcp: Arc<zhuye_mcp::McpConnectionManager> =
             Arc::new(zhuye_mcp::McpConnectionManager::new(mcp_tx));
 
-        // SubAgentFactory:插件 agents 能力的落点(loader 会注册
-        // `call_<role>` 工具并把 spec 记在 factory 上)。
+        let parent_recorder = prep.cfg.m4.as_ref().and_then(|m| m.recorder.clone());
         let factory = Arc::new(zhuye_subagent::SubAgentFactory::new(
-            thread_id,
-            self.model.clone(),
-            registry.clone(),
+            prep.thread_id,
+            prep.model.clone(),
+            prep.registry.clone(),
             None,
-            tools.clone(),
-            cancel.clone(),
-            m4.recorder.clone(),
+            prep.tools.clone(),
+            prep.cancel.clone(),
+            parent_recorder,
         ));
-        factory.set_parent_skills(skills_for_plugins.clone());
-
-        let mut cfg = AgentConfig::new(self.model.clone(), self.workspace.clone())
-            .with_session_id(thread_id)
-            .with_cancel(cancel.clone())
-            .with_approvals(self.approvals)
-            .with_context_window_overrides(app_cfg.effective_context_window_overrides(&self.model));
-        // 0.5:Plan mode 必须**既设 permission mode,又注册 PlanModeGate**。
-        // 此前这里只做了前者 —— `PermissionMode::Plan` 单独存在时没有任何
-        // 强制力(它只是让审批层知道当前是 Plan 模式),写工具照样放行。
-        // 真正的执行机制是 `PlanModeGate` 这个 PreToolUse hook 把白名单外
-        // 工具 blanket-deny。此前全 workspace 只有 `zhuye-exec/src/
-        // headless.rs` 注册它,导致库门面(Zhuye-TUI / ZhuYe-Desktop)与
-        // zhuye-py 的 `plan_mode(true)` 拿到的是一个零强制的 Plan mode。
-        if self.plan_mode {
-            cfg = cfg.with_initial_permission_mode(zhuye_protocol::PermissionMode::Plan);
-        }
-        cfg = cfg.with_m4(m4);
-        cfg.strict_tool_journal = app_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
-        cfg.serial_turns = app_cfg.turn_scheduling.as_ref().is_some_and(|s| s.serial);
-        cfg.task_budget_limits = app_cfg.task_budget.as_ref().map(|s| s.limits());
-        cfg.dynamic_context = app_cfg.dynamic_context.as_ref().is_some_and(|s| s.enabled);
-        cfg.provenance_mode = app_cfg
-            .provenance
-            .as_ref()
-            .and_then(|s| s.mode.as_deref())
-            .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-            .unwrap_or_default();
-        validate_prompt_selection(&cfg, self.prompt_selection.as_ref())?;
-        *cfg.prompt_selection.write() = self.prompt_selection.clone();
-        // v1.x:注入 telemetry 记录 sink(Auto 路径按 [telemetry] config 构造)。
-        cfg = cfg.with_telemetry(telemetry_sink);
-        // v1.x:prompt cache 保温 —— config `[cache_warming]` 缺省应用,
-        // Builder 显式设置优先(与 build() 同口径)。
-        let warming_settings = self
-            .cache_warming
-            .clone()
-            .or_else(|| app_cfg.cache_warming.as_ref().map(|s| s.resolved()));
-        if let Some(settings) = warming_settings {
-            cfg.enable_cache_warming(settings);
-        }
-        // v1.x(WP13):[sandbox] / side-channel 与 exec / build() 对齐。
-        cfg = apply_sandbox_config(cfg, &app_cfg);
-        let side_channel_driver = build_side_channel_driver(
-            cfg.workspace.clone(),
-            cfg.model.clone(),
-            registry.clone(),
-            tools.clone(),
-            &app_cfg,
-            cfg.permission_mode.clone(),
-            cfg.approvals,
-        );
-        cfg = cfg.with_side_channel_driver(side_channel_driver);
-        configure_plugin_subagents(
+        let subagent_runtime = Arc::new(zhuye_core::SubagentRuntimeRegistry::new());
+        factory.set_runtime_registry(subagent_runtime.clone());
+        factory.set_parent_skills(prep.skills_for_plugins.clone());
+        prep.cfg = prep
+            .cfg
+            .with_subagent_runtime(subagent_runtime)
+            .with_approval_context(factory.approval_context());
+        zhuye_session::configure_plugin_subagents(
             &factory,
-            &tools,
-            &cfg,
-            &app_cfg,
-            self.rollout_base.as_deref(),
+            &prep.tools,
+            &prep.cfg,
+            &prep.app_cfg,
+            prep.rollout_base.as_deref(),
         );
-        let model_registry_for_plugins = Arc::clone(&registry);
-        let thread = Arc::new(AgentThread::new(
-            cfg,
-            registry,
-            tools.clone(),
-            Some(build_sanitizer(app_cfg.sanitize.as_ref())),
-            Some(hook_engine.clone()),
-        ));
-        maybe_spawn_activity_logger(&thread, &app_cfg);
-        if self.plan_mode {
-            thread.register_hook(zhuye_hooks::builtins::PlanModeGate::default_mode());
-            let rbe_section = app_cfg.hooks.read_before_edit.as_ref();
-            let (_rbe_state, rbe_hook) = zhuye_hooks::builtins::build_read_before_edit(
-                rbe_section.and_then(|s| s.enabled),
-                rbe_section.and_then(|s| s.mtime_drift_tolerance_ms),
-            );
-            thread.register_hook(rbe_hook);
-            tracing::info!("plan_mode=true: registered PlanModeGate + read_before_edit hooks");
-        }
 
-        // 插件挂载(Plugin v2):显式列表优先,否则读 config,并挂载内置 `model-routing` RuntimePlugin。
-        let workspace_for_plugins = self.workspace.clone();
-        let enabled = self
-            .plugins
-            .unwrap_or_else(|| app_cfg.plugins.enabled_plugins.clone());
+        let model_registry_for_plugins = Arc::clone(&prep.registry);
+        let thread = Arc::new(AgentThread::new(
+            prep.cfg,
+            prep.registry,
+            prep.tools.clone(),
+            Some(prep.sanitizer),
+            Some(prep.hook_engine.clone()),
+        ));
+        zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
+        zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
+
         let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
             Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
-                &app_cfg,
-                Some(&self.model),
-                None,
+                &prep.app_cfg,
+                Some(&prep.model),
+                prep.quota_tracker,
             ));
         let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
             zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
         );
         let plugin_runtime = bootstrap_plugins_v2(
-            tools,
-            hook_engine,
+            prep.tools,
+            prep.hook_engine,
             mcp,
-            skills_for_plugins,
+            prep.skills_for_plugins,
             factory,
             PluginBootstrapOptions {
-                workspace: workspace_for_plugins,
-                session_id: thread_id,
+                workspace: prep.workspace,
+                session_id: prep.thread_id,
                 model_registry: model_registry_for_plugins,
-                enabled_plugins: enabled,
-                disabled_plugins: app_cfg.plugins.disabled_plugins.clone(),
-                plugin_configs: app_cfg.plugins.config.clone(),
+                enabled_plugins: prep.enabled_plugins,
+                disabled_plugins: prep.app_cfg.plugins.disabled_plugins.clone(),
+                plugin_configs: prep.app_cfg.plugins.config.clone(),
                 event_tx: None,
                 runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
             },
@@ -699,10 +581,27 @@ impl ZhuyeBuilder {
 
         Ok(Zhuye {
             thread,
-            cancel,
+            cancel: prep.cancel,
             plugin_runtime,
         })
     }
+}
+
+struct PreparedSyncSession {
+    model: String,
+    workspace: PathBuf,
+    rollout_base: Option<PathBuf>,
+    enabled_plugins: Vec<String>,
+    app_cfg: zhuye_config::ZhuyeConfig,
+    registry: zhuye_llm::SharedModelRegistry,
+    tools: Arc<ToolRegistry>,
+    hook_engine: Arc<zhuye_hooks::HookEngine>,
+    sanitizer: Arc<zhuye_tools::Sanitizer>,
+    cfg: AgentConfig,
+    cancel: CancellationToken,
+    thread_id: ThreadId,
+    quota_tracker: Option<zhuye_llm::SharedQuotaTracker>,
+    skills_for_plugins: Arc<zhuye_skills::SkillsCatalog>,
 }
 
 /// 顶层库句柄。包装一个 `Arc<AgentThread>`,让使用者能在多个 task 间
@@ -783,96 +682,7 @@ impl Zhuye {
     }
 }
 
-/// v1.x:按 `[telemetry]` config 段构造本地 telemetry sink。
-///
-/// 与 `zhuye-exec::runtime_config::build_telemetry_sink` 同逻辑,下沉到
-/// 门面让 SDK 路径默认有记录:
-/// - `enabled = false`(显式)→ `None`;
-/// - `enabled = true` 或缺省 → 构造 `TelemetrySink`,trace 目录按
-///   `traces_dir` 覆盖参数 → `[telemetry].dir` → 默认 `~/.zhuye/traces`
-///   依次解析;
-/// - `[hooks].langfuse_tracker` 配了 endpoint + keys → 并行挂 Langfuse
-///   cloud exporter(缺省 / 缺 key 时 no-op,仅本地日志)。
-///
-/// sink 的 session_id 用新生成的 uuid(与 rollout 的 thread_id 独立,
-/// 因 telemetry 的 model-io 文件按这个 id 命名)。
-fn build_telemetry_sink(traces_dir: Option<&Path>) -> Option<Arc<TelemetrySink>> {
-    let cfg = zhuye_config::load_default();
-    let default_section = zhuye_config::TelemetrySection::default();
-    let section = cfg.telemetry.as_ref().unwrap_or(&default_section);
-    if !section.is_enabled() {
-        return None;
-    }
-    let base_dir = traces_dir
-        .map(|p| p.to_path_buf())
-        .or_else(|| section.dir.clone())
-        .unwrap_or_else(|| zhuye_telemetry::resolve_traces_dir(None));
-    let session_id = uuid::Uuid::new_v4().to_string();
-    // v1.x:redact / max_bytes / record_tool_schemas 经 new_with_config
-    // 真正生效(此前 schema 定义了但从未读取)。
-    let write_cfg = zhuye_telemetry::TelemetryWriteConfig {
-        redact: section.should_redact(),
-        max_bytes: section
-            .max_bytes
-            .map_or(zhuye_telemetry::model::MAX_FIELD_CHARS, |n| n as usize),
-    };
-    let sink = TelemetrySink::new_with_config(
-        base_dir,
-        session_id,
-        write_cfg,
-        section.should_record_tool_schemas(),
-    );
-
-    if let Some(lf) = cfg.hooks.langfuse_tracker.as_ref()
-        && lf.enabled.unwrap_or(false)
-        && let (Some(endpoint), Some(pk), Some(sk)) = (
-            lf.endpoint.as_ref(),
-            lf.public_key.as_ref(),
-            lf.secret_key.as_ref(),
-        )
-        && !endpoint.is_empty()
-        && !pk.is_empty()
-        && !sk.is_empty()
-    {
-        let lf_cfg = zhuye_telemetry::LangfuseConfig {
-            endpoint: endpoint.clone(),
-            public_key: pk.clone(),
-            secret_key: sk.clone(),
-            batch_size: 64,
-        };
-        let exporter = zhuye_telemetry::LangfuseExporter::start(Some(lf_cfg));
-        sink.set_langfuse(exporter);
-        tracing::info!(endpoint = %endpoint, "langfuse cloud exporter 已启用");
-    }
-
-    Some(sink)
-}
-
-/// 从标准 env 变量构造 `SharedModelRegistry`。与 `zhuye_exec::async_main`
-/// 的设置保持一致,这样库的使用者无需直接触碰 exec 的私有 helper。
-///
-/// `model_spec`:调用方显式传入的 model spec —— 参与 mock 判定
-/// (`Zhuye::builder("mock")` 应当离线可用)。
-/// [`ZhuyeBuilder::build`] / [`ZhuyeBuilder::build_async`] 的失败原因。
-#[derive(Debug, thiserror::Error)]
-pub enum BuilderError {
-    /// 会话配置校验失败。
-    #[error(transparent)]
-    Config(#[from] zhuye_config::ConfigError),
-    /// 模型客户端构造失败(provider 配置非法 / HTTP 客户端初始化失败)。
-    #[error("model registry bootstrap failed: {0}")]
-    Registry(#[from] zhuye_llm::LlmError),
-    /// 未配置任何 provider:缺少 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` /
-    /// `OLLAMA_HOST`(离线场景可显式用 mock spec)。
-    #[error(
-        "no provider available: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_HOST/OLLAMA_API_KEY (离线场景可显式用 mock)"
-    )]
-    NoProvider,
-    /// 显式指定的提示词方案不存在。
-    #[error("prompt profile not found: {0}")]
-    PromptProfileNotFound(String),
-}
-
+/// 校验显式提示词方案在提示词库中确实存在。
 fn validate_prompt_selection(
     cfg: &AgentConfig,
     selection: Option<&zhuye_protocol::PromptSelection>,
@@ -1014,209 +824,10 @@ fn is_mock_provider(model_spec: &str) -> bool {
     false
 }
 
-/// v1.x(WP13):`[sandbox]` 段 → AgentConfig.sandbox_default /
-/// writable / network(与 exec headless 同口径;env > config > 基线,
-/// 解析走 zhuye-sandbox::OsSandbox::resolve)。
-fn apply_sandbox_config(
-    mut cfg: zhuye_core::AgentConfig,
-    app_cfg: &zhuye_config::ZhuyeConfig,
-) -> zhuye_core::AgentConfig {
-    let sec = &app_cfg.sandbox;
-    if sec.os_level.is_none() && sec.writable_dirs.is_empty() && !sec.allow_network {
-        return cfg; // 配置未表态 → 每 turn 跟随 env(与旧行为一致)。
-    }
-    let resolved = zhuye_sandbox::OsSandbox::resolve(
-        sec.os_level,
-        sec.writable_dirs.clone(),
-        sec.allow_network,
-    );
-    cfg = cfg.with_sandbox_default(Some(resolved.enabled));
-    cfg = cfg.with_sandbox_writable(resolved.writable_dirs);
-    cfg = cfg.with_sandbox_network(Some(resolved.allow_network));
-    cfg
+fn default_tool_registry(gates: zhuye_tools::BundledToolGates) -> Arc<ToolRegistry> {
+    zhuye_session::default_tool_registry(None, gates)
 }
 
-fn configure_plugin_subagents(
-    factory: &zhuye_subagent::SubAgentFactory,
-    tools: &zhuye_tools::ToolRegistry,
-    parent: &AgentConfig,
-    app_cfg: &zhuye_config::ZhuyeConfig,
-    rollout_base: Option<&Path>,
-) {
-    // 修复原因:插件子代理此前回落到默认策略,会绕过父会话的严格工具记录。
-    factory.set_parent_config(parent.clone());
-    if parent.m4.as_ref().is_some_and(|m4| m4.recorder.is_some()) {
-        factory.set_rollout_base(
-            rollout_base.map_or_else(zhuye_rollout::path::default_base, Path::to_path_buf),
-        );
-    }
-
-    let default_section = zhuye_config::CoordinatorSection::default();
-    let coordinator = zhuye_task::coordinator::CoordinatorConfig::from_env_or_config(
-        app_cfg.coordinator.as_ref().unwrap_or(&default_section),
-    );
-    if !coordinator.enabled {
-        return;
-    }
-
-    let workspace = parent.current_workspace();
-    // 修复原因:仅注入协调提示词时,worker 会在同一目录执行。探测失败也必须拒绝派发。
-    match zhuye_tools::git_root(&workspace) {
-        Ok(root) => factory
-            .set_worktree_coordinator(Some(Arc::new(zhuye_tools::WorktreeCoordinator::new(root)))),
-        Err(error) => factory.set_worktree_isolation_error(format!(
-            "无法确定工作区 {} 的 Git 根目录: {error}",
-            workspace.display()
-        )),
-    }
-
-    let prompt = &coordinator.system_prompt;
-    let footer_start = prompt
-        .char_indices()
-        .rev()
-        .nth(199)
-        .map_or(0, |(index, _)| index);
-    factory.set_coordinator_mode(true, Some(prompt[footer_start..].to_owned()));
-
-    let session_id = factory.parent_session_id().to_string();
-    zhuye_task::coordinator::ensure_scratchpad(&coordinator, &workspace, &session_id);
-    let scratchpad = Arc::new(zhuye_task::coordinator::build_scratchpad_path(
-        &workspace,
-        &session_id,
-    ));
-    tools.register_with_source(
-        zhuye_tools::ToolSource::Builtin,
-        Arc::new(zhuye_task::tools::WriteNoteTool::new(scratchpad.clone())),
-    );
-    tools.register_with_source(
-        zhuye_tools::ToolSource::Builtin,
-        Arc::new(zhuye_task::tools::ReadNotesTool::new(scratchpad)),
-    );
-}
-
-/// v1.x(WP13):side-channel driver —— thread 工厂复用本 crate 的
-/// m4_bootstrap(与主会话同材料),recorder=None(不写主历史),取消
-/// 令牌由 registry 独立生成。
-fn build_side_channel_driver(
-    workspace: Arc<parking_lot::RwLock<std::path::PathBuf>>,
-    model: Arc<parking_lot::RwLock<String>>,
-    registry: zhuye_llm::SharedModelRegistry,
-    tools: Arc<ToolRegistry>,
-    app_cfg: &zhuye_config::ZhuyeConfig,
-    parent_mode: Arc<parking_lot::RwLock<zhuye_protocol::PermissionMode>>,
-    parent_approvals: bool,
-) -> zhuye_core::side_channel::SideChannelDriver {
-    let factory =
-        build_side_channel_factory(registry, tools, app_cfg, parent_mode, parent_approvals);
-    zhuye_core::side_channel::SideChannelDriver::new_with_context(
-        zhuye_core::side_channel::SideChannelRegistry::new(),
-        workspace,
-        model,
-        factory,
-    )
-}
-
-fn build_side_channel_factory(
-    registry: zhuye_llm::SharedModelRegistry,
-    tools: Arc<ToolRegistry>,
-    app_cfg: &zhuye_config::ZhuyeConfig,
-    parent_mode: Arc<parking_lot::RwLock<zhuye_protocol::PermissionMode>>,
-    parent_approvals: bool,
-) -> zhuye_core::side_channel::SideContextThreadFactory {
-    let registry_for_factory = registry;
-    // 闭包要求 'static —— 克隆 config(含 policy 计算所需段)进去。
-    let app_cfg = app_cfg.clone();
-    Arc::new(
-        move |agent_name: &str,
-              cancel: tokio_util::sync::CancellationToken,
-              context: zhuye_core::side_channel::SideChannelContext| {
-            let workspace = context.workspace;
-            let model = context.model;
-            let mut m4 = m4_bootstrap::build_default_m4(
-                &workspace,
-                agent_name,
-                &model,
-                &registry_for_factory,
-                zhuye_protocol::ThreadId::new(),
-            );
-            m4.recorder = None; // 不写主历史。
-            let cfg = zhuye_core::AgentConfig::new(model.clone(), workspace)
-                .with_m4(m4)
-                .with_policy(Arc::new(app_cfg.routing_policy_with(&model)))
-                .with_cancel(cancel);
-            let mut cfg = apply_sandbox_config(cfg.with_approvals(parent_approvals), &app_cfg);
-            // 侧通道不落盘;严格模式下未声明只读的工具必须失败关闭。
-            cfg.strict_tool_journal = app_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
-            cfg.serial_turns = app_cfg.turn_scheduling.as_ref().is_some_and(|s| s.serial);
-            cfg.task_budget_limits = app_cfg.task_budget.as_ref().map(|s| s.limits());
-            cfg.dynamic_context = app_cfg.dynamic_context.as_ref().is_some_and(|s| s.enabled);
-            cfg.provenance_mode = app_cfg
-                .provenance
-                .as_ref()
-                .and_then(|s| s.mode.as_deref())
-                .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-                .unwrap_or_default();
-            cfg.inherited_approval_mode = Some(parent_mode.clone());
-            let thread = crate::AgentThread::new(
-                cfg,
-                registry_for_factory.clone(),
-                tools.clone(),
-                Some(build_sanitizer(app_cfg.sanitize.as_ref())),
-                None,
-            );
-            thread.register_hook(zhuye_core::side_channel::InheritedPlanGate::new(
-                parent_mode.clone(),
-            ));
-            Ok(thread)
-        },
-    )
-}
-
-/// v1.x(WP13):`[telemetry].activity`(默认开)控制审计订阅;关闭时
-/// 不 spawn 泵、不落 activity.jsonl。
-fn maybe_spawn_activity_logger(
-    thread: &Arc<crate::AgentThread>,
-    app_cfg: &zhuye_config::ZhuyeConfig,
-) {
-    let enabled = app_cfg
-        .telemetry
-        .as_ref()
-        .is_none_or(|t| t.activity_enabled());
-    if !enabled {
-        tracing::info!("[telemetry].activity=false: audit logger disabled");
-        return;
-    }
-    let logger = zhuye_telemetry::ActivityLogger::with_default_home();
-    let rx = thread.subscribe_session();
-    tokio::spawn(zhuye_telemetry::pump_events(logger, rx));
-}
-
-/// `[sanitize]` 段 → Sanitizer(与 exec 同口径;解析失败 fallback 默认
-/// pattern,不阻塞启动)。
-fn build_sanitizer(
-    section: Option<&zhuye_config::SanitizeSection>,
-) -> Arc<zhuye_tools::sanitize::Sanitizer> {
-    let cfg = zhuye_tools::sanitize::SanitizeConfig {
-        enabled: section.and_then(|s| s.enabled),
-        marker: section.and_then(|s| s.marker.clone()),
-        disable_default_patterns: section.and_then(|s| s.disable_default_patterns),
-        extra_patterns: section.and_then(|s| s.extra_patterns.clone()),
-        // F03:PII 档位透传。
-        pii: section.and_then(|s| s.pii.clone()),
-    };
-    match zhuye_tools::sanitize::Sanitizer::from_config(&cfg) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            tracing::warn!(error = %e, "[sanitize] 配置解析失败,fallback 到默认 pattern");
-            Arc::new(zhuye_tools::sanitize::Sanitizer::with_defaults())
-        }
-    }
-}
-
-/// 门控型 bundled 插件工具门 —— 与 exec headless 同一判定源
-/// (`zhuye_plugin::bundled_tool_gates`)。`explicit` 是 Builder 的
-/// `with_plugins` 显式覆盖(语义同 serve `--plugin`:显式列表不隐含
-/// 关闭默认开插件,关闭走 `[plugins].disabled_plugins`)。
 fn bundled_gates_for(
     app_cfg: &zhuye_config::ZhuyeConfig,
     explicit: Option<&[String]>,
@@ -1228,22 +839,26 @@ fn bundled_gates_for(
     zhuye_plugin::bundled_tool_gates(&enabled, &app_cfg.plugins.disabled_plugins)
 }
 
-fn default_tool_registry(gates: zhuye_tools::BundledToolGates) -> Arc<ToolRegistry> {
-    // v1.x:内置清单收编至 `zhuye_tools::register_builtin_tools`(exec /
-    // serve / lib facade 三条路径共用,消除此前的双份漂移 —— 门面曾缺
-    // AskUser / ToolSearch / Checkpoint 等 9 个工具)。门控型 bundled
-    // 插件工具(web-search / notebook)按插件状态决定是否注册。
-    let tools = Arc::new(ToolRegistry::default());
-    zhuye_tools::register_builtin_tools_with_gates(
-        &tools,
-        None,
-        Arc::new(zhuye_ast::AstTool::new()),
-        gates,
-    );
-    tools
+/// [`ZhuyeBuilder::build`] / [`ZhuyeBuilder::build_async`] 的失败原因。
+#[derive(Debug, thiserror::Error)]
+pub enum BuilderError {
+    /// 会话配置校验失败。
+    #[error(transparent)]
+    Config(#[from] zhuye_config::ConfigError),
+    /// 模型客户端构造失败(provider 配置非法 / HTTP 客户端初始化失败)。
+    #[error("model registry bootstrap failed: {0}")]
+    Registry(#[from] zhuye_llm::LlmError),
+    /// 未配置任何 provider:缺少 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` /
+    /// `OLLAMA_HOST`(离线场景可显式用 mock spec)。
+    #[error(
+        "no provider available: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_HOST/OLLAMA_API_KEY (离线场景可显式用 mock)"
+    )]
+    NoProvider,
+    /// 显式指定的提示词方案不存在。
+    #[error("prompt profile not found: {0}")]
+    PromptProfileNotFound(String),
 }
 
-// 用法占位 helper —— 让 builder 可以原样返回 Self,虽然
 #[cfg(test)]
 // 测试在很短时间内持有一个同步 std::sync::Mutex 守卫,把并发的
 // std::env::set_var 调用串行化。任何会做 I/O 的 await 之前都先释放
@@ -1340,19 +955,77 @@ mod tests {
         let _g = env_lock().lock().unwrap();
         let _env = ProviderEnvGuard::clear();
 
+        let sync_skill_dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = sync_skill_dir.path().join("aligned-skill");
+        std::fs::create_dir(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: aligned-skill\ndescription: 对齐测试\n---\nbody\n",
+        )
+        .unwrap();
+
         let sync_agent = Zhuye::builder("mock")
             .workspace("/tmp")
+            .with_skills_dir(sync_skill_dir.path())
             .build()
             .expect("sync build");
         let async_agent = Zhuye::builder("mock")
             .workspace("/tmp")
+            .with_skills_dir(sync_skill_dir.path())
             .build_async()
             .await
             .expect("async build");
 
-        // 工具清单对齐(WP8 单一事实源)。
-        let sync_tools = sync_agent.thread().config();
-        let _ = sync_tools; // AgentConfig 无 tools 直读口;以 registry 数量断言。
+        // 1. 工具集、skills、hook 与核心开关实质对齐（修补此前仅测 side-channel 的空洞断言）。
+        // 说明：`build_async()` 额外通过 `bootstrap_plugins_v2` 挂载异步后台监视插件
+        // `BackgroundWatchPlugin`（注册 `background_kill` 与 `background_wait`）；除此插件
+        // 显式扩展外，基础工具集必须与 `build()` 完全一致。
+        let sync_tools = sync_agent.thread().tools().list();
+        let async_tools = async_agent.thread().tools().list();
+        for tool_name in &sync_tools {
+            assert!(
+                async_tools.contains(tool_name),
+                "build_async 缺失同步路径已注册工具 {tool_name}: async={async_tools:?}"
+            );
+        }
+        let extra_in_async: Vec<&str> = async_tools
+            .iter()
+            .filter(|name| !sync_tools.contains(name))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            extra_in_async,
+            vec!["background_kill", "background_wait"],
+            "build 与 build_async 的同步基线工具清单发生漂移"
+        );
+        assert!(
+            sync_agent
+                .thread()
+                .config()
+                .m4
+                .as_ref()
+                .unwrap()
+                .skills
+                .get("aligned-skill")
+                .is_some()
+        );
+        assert!(
+            async_agent
+                .thread()
+                .config()
+                .m4
+                .as_ref()
+                .unwrap()
+                .skills
+                .get("aligned-skill")
+                .is_some(),
+            "build_async 必须加载 with_skills_dir（修复此前静默丢弃缺陷）"
+        );
+        for agent in [&sync_agent, &async_agent] {
+            let names = agent.thread().hook_engine().hook_names();
+            assert!(names.iter().any(|n| n == "plan_mode_gate"), "{names:?}");
+            assert!(names.iter().any(|n| n == "read_before_edit"), "{names:?}");
+        }
         // side-channel driver 两条路径都已装配(Op::StartSideChannel 不再走
         // "not configured" Error 分支)—— AgentConfig 字段无公开读取器,
         // 借助事件行为断言:提交
@@ -1439,13 +1112,21 @@ mod tests {
                 }],
             },
         );
-        let expected = apply_sandbox_config(AgentConfig::new("mock", dir.path()), &config);
-        let factory = build_side_channel_factory(
+        let expected =
+            zhuye_session::apply_sandbox_config(AgentConfig::new("mock", dir.path()), &config);
+        let factory = zhuye_session::build_side_channel_factory(
             registry,
             default_tool_registry(zhuye_tools::BundledToolGates::all_on()),
-            &config,
-            expected.permission_mode.clone(),
-            false,
+            config.clone(),
+            None,
+            zhuye_session::SideChannelSecurity {
+                permission_resolver: expected.permission_resolver.clone(),
+                yolo_classifier: expected.yolo_classifier.clone(),
+                yolo_threshold: expected.yolo_threshold,
+                parent_mode: expected.permission_mode.clone(),
+                approvals: false,
+            },
+            None,
         );
         let thread = factory(
             "default",
@@ -1557,7 +1238,7 @@ mod tests {
             parent.cancel.clone(),
             None,
         );
-        configure_plugin_subagents(&factory, &tools, &parent, &config, None);
+        zhuye_session::configure_plugin_subagents(&factory, &tools, &parent, &config, None);
         let error = factory
             .spawn(plugin_worker_spec(), Vec::new(), "写入文件".into())
             .await
@@ -1616,7 +1297,13 @@ mod tests {
                 parent.cancel.clone(),
                 None,
             );
-            configure_plugin_subagents(&factory, &tools, &parent, &config, Some(&rollout_base));
+            zhuye_session::configure_plugin_subagents(
+                &factory,
+                &tools,
+                &parent,
+                &config,
+                Some(&rollout_base),
+            );
             let mut child = factory
                 .spawn(plugin_worker_spec(), Vec::new(), "写入文件".into())
                 .await
@@ -1681,12 +1368,19 @@ mod tests {
             ..Default::default()
         };
         let parent = AgentConfig::new("mock/mock-1", ".");
-        let factory = build_side_channel_factory(
+        let factory = zhuye_session::build_side_channel_factory(
             Arc::new(zhuye_llm::ModelRegistry::new()),
             default_tool_registry(zhuye_tools::BundledToolGates::all_on()),
-            &config,
-            parent.permission_mode.clone(),
-            false,
+            config,
+            None,
+            zhuye_session::SideChannelSecurity {
+                permission_resolver: parent.permission_resolver.clone(),
+                yolo_classifier: parent.yolo_classifier.clone(),
+                yolo_threshold: parent.yolo_threshold,
+                parent_mode: parent.permission_mode.clone(),
+                approvals: false,
+            },
+            None,
         );
         let thread = factory(
             "default",
@@ -2004,8 +1698,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _g = with_temp_home(tmp.path());
         let b = Zhuye::builder("openai/gpt-4o");
+        let cfg = zhuye_config::load_default();
         assert!(
-            b.resolve_telemetry_sink().is_some(),
+            b.resolve_telemetry_sink(&cfg).is_some(),
             "Auto 路径应默认构造 telemetry sink(与 zhuye-exec 对齐)"
         );
     }
@@ -2014,7 +1709,8 @@ mod tests {
     fn telemetry_explicit_off_disables_sink() {
         // with_telemetry(None) = 显式关闭,不读 config。
         let b = Zhuye::builder("openai/gpt-4o").with_telemetry(None);
-        assert!(b.resolve_telemetry_sink().is_none());
+        let cfg = zhuye_config::ZhuyeConfig::default();
+        assert!(b.resolve_telemetry_sink(&cfg).is_none());
     }
 
     #[test]
@@ -2024,7 +1720,8 @@ mod tests {
             "test-session",
         );
         let b = Zhuye::builder("openai/gpt-4o").with_telemetry(Some(sink.clone()));
-        let resolved = b.resolve_telemetry_sink().expect("custom sink");
+        let cfg = zhuye_config::ZhuyeConfig::default();
+        let resolved = b.resolve_telemetry_sink(&cfg).expect("custom sink");
         assert!(Arc::ptr_eq(&resolved, &sink), "自定义 sink 应原样注入");
     }
 
@@ -2034,7 +1731,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _g = with_temp_home(tmp.path());
         let b = Zhuye::builder("openai/gpt-4o").with_traces_dir(tmp.path().join("traces"));
-        assert!(b.resolve_telemetry_sink().is_some());
+        let cfg = zhuye_config::load_default();
+        assert!(b.resolve_telemetry_sink(&cfg).is_some());
     }
 
     #[test]

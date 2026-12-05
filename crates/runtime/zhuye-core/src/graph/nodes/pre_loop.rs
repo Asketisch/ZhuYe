@@ -127,15 +127,18 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
 
     let model = ctx.model.read().clone();
     let window = ctx
-        .cfg
+        .env
         .context_window_override_for(&model)
         .or_else(|| zhuye_llm::context_window_for(&model));
     let compactor = m4.compactor.for_window(window);
     tracing::debug!(model = %model, window, threshold = compactor.trigger_tokens(), source = compactor.trigger_source(), window_known = window.is_some(), "上下文压缩决策配置");
-    if !state.history_seeded && window.is_none() && compactor.trigger_source() == "window_ratio" {
+    if !state.messages.is_seeded()
+        && window.is_none()
+        && compactor.trigger_source() == "window_ratio"
+    {
         tracing::warn!(model = %model, fallback_window = 128_000, threshold = compactor.trigger_tokens(), "未知模型窗口，压缩阈值使用回退值");
     }
-    if !state.history_seeded && window.is_some_and(|w| compactor.trigger_tokens() > w) {
+    if !state.messages.is_seeded() && window.is_some_and(|w| compactor.trigger_tokens() > w) {
         tracing::warn!(model = %model, window, threshold = compactor.trigger_tokens(), source = compactor.trigger_source(), "压缩阈值超过模型窗口");
     }
 
@@ -144,56 +147,24 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // 导致 active file meta-message 反复注入。
     state.compact_triggered = false;
 
-    // 1. 从初始用户输入(`ctx.messages`)播种 `state.messages`。
-    // 仅在本 turn 首次进入 pre_loop 时播种;之后 model_call / tool_exec 会把
-    // assistant 消息与工具结果 commit 进 state.messages,若每轮都 clear 会
-    // 丢弃这些记录 —— 模型每轮只看到原始用户问题,于是重复发同样的工具
-    // 调用(M2 多步历史丢失 bug)。
-    if !state.history_seeded {
-        state.messages.messages.clear();
-        for m in &ctx.messages {
-            state.messages.messages.push(m.clone());
-        }
-        // 回放历史将最近一次持久化摘要作为 System 消息注入。每个回合
-        // 都新建 AgentState,需从回放内容恢复摘要,后续压缩才能增量更新。
-        if state.compaction_summary.is_none() {
-            state.compaction_summary = state.messages.messages.iter().rev().find_map(|m| match m {
-                ChatMessage::System(s)
-                    if s.trim_start().starts_with("<summary>") && s.contains("</summary>") =>
-                {
-                    Some(s.clone())
-                }
-                _ => None,
-            });
-        }
-        state.history_seeded = true;
-    }
+    // 1. 从初始用户输入(`ctx.messages`)仅在本回合首次进入 pre_loop 时播种 `state.messages`
+    // （由 `MessageHistory::seed_once` 封装 M2-fix 不变量，后续同回合重入不得覆盖已有历史）。
+    state
+        .messages
+        .seed_once(&ctx.messages, &mut state.compaction_summary);
 
     // 2. Compact。M8:把**最近一次** LLM 调用上报的 `input_tokens` 透传,
     // 使之优先于本地 `estimate_messages` 启发式(见
     // `Compactor::compact_with_prior_and_tokens`)。
-    //
-    // 注意:必须用 `last_llm_input_tokens`(最近一次调用的输入,即权威
-    // 上下文大小),**不能**用 `total_usage.input_tokens`(turn 内逐次
-    // model_call 的累计值)—— 累计值随迭代数线性增长,长 turn 下会在
-    // 每次迭代都误触发 compaction(默认阈值 10k,3 次调用 × ~5k 输入
-    // 即越线),导致 microcompact / smart_prune / LLM 摘要反复空转。
-    // turn 首次 pre_loop 时尚无先验调用(`None`),仅以本地估算为信号。
-    let llm_reported = state.last_llm_input_tokens.filter(|n| *n > 0);
-    // v1.2 P1-12(已有-B):`/compact` 手动触发 —— 读 + 清零
-    // `force_compact_next`,若为 true 则把 `llm_reported` 强制成 `u32::MAX`
-    // 让 `before_tokens` 超过任何阈值,compactor 必然运行(microcompact /
-    // smart_prune)。这样 `Op::Compact` 设置的标志在本轮 pre_loop 生效。
+    let llm_reported = state.metrics.compaction_input_tokens();
     let force_compact = {
-        let mut g = ctx.force_compact_next.write();
+        let mut g = ctx.compaction.force_compact_next.write();
         let v = *g;
         *g = false;
         v
     };
-    // v1.x:`/compact <指示>` 的附加指示 —— 与强制标志同批取出(仅在
-    // 手动压缩本轮注入摘要 prompt;阈值触发的自动压缩不消费残留值)。
     let compact_focus = if force_compact {
-        ctx.cfg.take_compact_focus()
+        ctx.compaction.take_compact_focus()
     } else {
         None
     };
@@ -202,14 +173,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     } else {
         llm_reported
     };
-    // v1.x:rapid-refill 熔断(借鉴同类 agent 的 compact rapid-refill 熔断)——
-    // 「压缩 → 立即填满 → 再压缩」是纯烧钱的死循环,专门熔断。预检只在
-    // 「本次真的会触发压缩」(LLM 上报 ≥ 阈值,或手动 force)时进行:
-    // 窗口内 refill 前两次跳过压缩并注入提醒让模型收敛,连续第 3 次
-    // 直接以结构化错误收口当前 turn。手动 `/compact`(force)绕过守卫
-    // —— 用户显式指令不被熔断拦截。
     let step_no = ctx
-        .cfg
+        .compaction
         .model_step_counter
         .load(std::sync::atomic::Ordering::Relaxed);
     let estimated = zhuye_compact::estimate_messages(&state.messages.messages);
@@ -219,7 +184,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         None
     } else {
         let decision = {
-            let mut guard = ctx.cfg.compact_refill.lock();
+            let mut guard = ctx.compaction.compact_refill.lock();
             guard.pre_check(
                 step_no,
                 zhuye_compact::RAPID_REFILL_WINDOW_STEPS,
@@ -243,34 +208,20 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                 return None;
             }
             zhuye_compact::RefillDecision::Skip => {
-                // Skip 也推进窗口锚点。
-                //
-                // 修复原因:锚点只在「压缩实际发生」时登记,而 Skip 分支
-                // 恰恰**跳过了**压缩 → 锚点不推进 → 窗口以首次压缩的步号
-                // 为起点计时。跳过的轮次消耗掉的模型步数照样计入窗口,
-                // 于是「跳过压缩」反而让熔断窗口提前过期:窗口外 → 连续
-                // 计数清零 → 又放行压缩 → 又跳过 —— 死循环得以反复喘息,
-                // 熔断永远攒不满连续次数。
-                //
-                // 「跳过压缩」本身就是一次 refill 事件(上下文又被填满了),
-                // 窗口应当从这一轮重新起算。
-                ctx.cfg.compact_refill.lock().on_compacted(step_no);
+                ctx.compaction.compact_refill.lock().on_compacted(step_no);
                 Some(format!(
                     "<system-reminder>\n上下文刚压缩过又在很短的几步内再次逼近阈值\
                      (rapid refill,连续第 {} 次)。为避免无限压缩循环,本次已跳过\
                      自动压缩。请立即收敛:减少产出规模、不要再次读取大文件、\
                      尽快完成任务并给出最终答复。\n</system-reminder>",
                     {
-                        let g = ctx.cfg.compact_refill.lock();
+                        let g = ctx.compaction.compact_refill.lock();
                         g.consecutive()
                     }
                 ))
             }
             zhuye_compact::RefillDecision::Abort => {
-                // 连续 refill 达上限:放弃压缩并收口当前 turn(与
-                // model_call 的 GiveUp 同路径 —— deferred_error 由
-                // submission_loop 统一转为 Error + TurnAborted)。
-                let consecutive = ctx.cfg.compact_refill.lock().consecutive();
+                let consecutive = ctx.compaction.compact_refill.lock().consecutive();
                 tracing::warn!(
                     step = step_no,
                     consecutive,
@@ -303,8 +254,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         let hook_ctx = zhuye_hooks::HookContext {
             session_id: ctx.session_id,
             turn_id: ctx.turn_id,
-            workspace: ctx.cfg.current_workspace(),
-            permission_mode: ctx.cfg.permission_mode(),
+            workspace: ctx.env.current_workspace(),
+            permission_mode: ctx.env.permission_mode(),
             approval_policy: None,
         };
         let trigger = if force_compact { "manual" } else { "threshold" };
@@ -455,7 +406,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         //
         // 手动压缩在进入压缩器前已经绕过预检。
         if refill_armed {
-            ctx.cfg.compact_refill.lock().on_compacted(step_no);
+            ctx.compaction.compact_refill.lock().on_compacted(step_no);
         } else {
             tracing::info!(
                 step = step_no,
@@ -490,8 +441,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             let hook_ctx = zhuye_hooks::HookContext {
                 session_id: ctx.session_id,
                 turn_id: ctx.turn_id,
-                workspace: ctx.cfg.current_workspace(),
-                permission_mode: ctx.cfg.permission_mode(),
+                workspace: ctx.env.current_workspace(),
+                permission_mode: ctx.env.permission_mode(),
                 approval_policy: None,
             };
             let strategy_name = match strategy {
@@ -549,10 +500,10 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             crate::resume::persist_provenance_snapshot(
                 rec.as_ref(),
                 ctx.turn_id,
-                &ctx.cfg.provenance_tracker,
+                &ctx.env.provenance_tracker,
             )
             .await;
-            if ctx.cfg.dynamic_context {
+            if ctx.env.dynamic_context {
                 super::persist_dynamic_checklist(ctx, rec.as_ref()).await;
             }
         }
@@ -619,7 +570,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // rescan)时按新目录整份重发 —— 旧目录条目被新公告覆盖语义。
     // 落盘一致性:提醒进 state.messages,随 assistant 步骤的持久化节奏
     // 走(与 steering 注入同先例),resume 后由注入条件重推导。
-    if ctx.cfg.tool_defer_enabled {
+    if ctx.env.tool_defer_enabled {
         let names = ctx.tools_queue.registry().deferred_tool_names();
         if !names.is_empty() {
             use std::hash::{Hash, Hasher};
@@ -628,7 +579,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                 n.hash(&mut hasher);
             }
             let fingerprint = hasher.finish();
-            let announced = ctx.cfg.deferred_dir_announced.lock();
+            let announced = ctx.env.deferred_dir_announced.lock();
             if announced.as_ref() != Some(&fingerprint) {
                 let registry = ctx.tools_queue.registry();
                 let mut listing = String::new();
@@ -652,7 +603,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                         blocks: vec![zhuye_llm::ContentBlock::Text { text: announcement }],
                     }));
                 drop(announced);
-                *ctx.cfg.deferred_dir_announced.lock() = Some(fingerprint);
+                *ctx.env.deferred_dir_announced.lock() = Some(fingerprint);
             }
         }
     }
@@ -805,10 +756,10 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // `BuiltinDefault` 时用提示词库解析 `system.main`,用户自定义
     // (`.zhuye/agents/*.md`)则原文不动。
     let model_spec = ctx.model.read().clone();
-    let prompt_set = ctx.cfg.resolve_prompt(&model_spec).set;
-    let current_mode = ctx.cfg.permission_mode();
+    let prompt_set = ctx.env.resolve_prompt(&model_spec).set;
+    let current_mode = ctx.env.permission_mode();
     let checklist = ctx.todos_slot.read().clone();
-    if ctx.cfg.dynamic_context {
+    if ctx.env.dynamic_context {
         inject_dynamic_context(state, ctx, &memory_text, checklist.as_deref()).await;
     }
     let prompt_context = crate::graph::state::PromptCoreContext {
@@ -817,14 +768,14 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             zhuye_agent_def::SystemPromptSource::Custom
         )
         .then(|| m4.active_agent_def.system_prompt.clone()),
-        memory: if ctx.cfg.dynamic_context {
+        memory: if ctx.env.dynamic_context {
             String::new()
         } else {
             memory_text
         },
         // v1.x F19:Persona / 用户偏好段(None = 无文件无 active 偏好)。
         persona: (!persona_section.trim().is_empty()).then_some(persona_section),
-        checklist: if ctx.cfg.dynamic_context {
+        checklist: if ctx.env.dynamic_context {
             None
         } else {
             checklist
@@ -922,7 +873,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // `## Previous Turn` 段,提示 LLM 「上轮被中断,在 Plan mode 下应该
     // 收尾并调 ExitPlanMode」。take-once 保证只对紧邻的下一个 turn 注
     // 入一次,不会持续唠叨。
-    if let Some(AbortReason::UserInterrupt) = ctx.cfg.take_last_abort_reason()
+    if let Some(AbortReason::UserInterrupt) = ctx.take_last_abort_reason()
         && matches!(current_mode, PermissionMode::Plan)
     {
         // 插在 `</system-reminder>` 闭合标签之前 —— `compose_ephemeral`
@@ -941,13 +892,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         }
     }
 
-    // v1.x Plan mode: 仅注入 plan 文件目录这一运行时信息。PlanWrite → ExitPlanMode
-    // 的收尾指引已由 `compose_ephemeral_with_mode` 在 plan mode 下写入「## Important」
-    // 段,这里不再重复,避免两处措辞漂移。
-    // `PlanWrite` 在 Plan mode 白名单内且 `required_permission = Auto`,
-    // 故写盘免审批(此前用通用 `write` 每次都弹「⚠ Approved: write」)。
     if matches!(current_mode, PermissionMode::Plan) {
-        let plan_dir = ctx.cfg.current_workspace().join(".zhuye/plan");
+        let plan_dir = ctx.env.current_workspace().join(".zhuye/plan");
         if let Some(close_tag_pos) = ephemeral.find("</system-reminder>") {
             let mut new_ephemeral = String::with_capacity(ephemeral.len() + 128);
             new_ephemeral.push_str(&ephemeral[..close_tag_pos]);
@@ -1154,7 +1100,6 @@ async fn inject_steering_messages(
 mod calibration_tests {
     use super::*;
     use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
     use zhuye_compact::{Compactor, CompactorConfig, Summarizer, SummarizerError};
     use zhuye_llm::{ChatMessage, ContentBlock, ToolResult, UserContent};
 
@@ -1184,11 +1129,9 @@ mod calibration_tests {
             },
             Arc::new(FailingSummarizer),
         ));
-        let mut state = AgentState {
-            history_seeded: true,
-            last_llm_input_tokens: Some(reported),
-            ..Default::default()
-        };
+        let mut state = AgentState::default();
+        state.messages.mark_seeded_for_test();
+        state.metrics.set_reported_input_tokens_for_test(reported);
         state.messages.messages = vec![
             ChatMessage::System("s".repeat(500)),
             ChatMessage::Tool(ToolResult {
@@ -1200,68 +1143,27 @@ mod calibration_tests {
                 blocks: vec![ContentBlock::text("继续")],
             }),
         ];
-        let (event_tx, _rx) = tokio::sync::mpsc::channel(8);
-        let engine = Arc::new(zhuye_hooks::HookEngine::new());
-        let ctx = NodeContext {
-            session_seq: None,
-            turn_id: zhuye_protocol::TurnId::new(),
-            session_id: zhuye_protocol::ThreadId::new(),
-            model: Arc::new(parking_lot::RwLock::new("stub/model".into())),
-            policy: Arc::new(zhuye_llm::RoutingPolicy::default()),
-            registry: Arc::new(zhuye_llm::ModelRegistry::new()),
-            hook_engine: Arc::clone(&engine),
-            tools_queue: Arc::new(zhuye_tools::ToolExecutionQueue::with_defaults(
-                Arc::new(zhuye_tools::ToolRegistry::new()),
-                engine,
-                zhuye_tools::ToolContext::for_workspace("."),
-            )),
-            sub_id: "sub".into(),
-            cancel: CancellationToken::new(),
-            event_tx,
-            messages: vec![],
-            max_iterations: 4,
-            m4: Some(crate::config::M4Deps {
-                compactor,
-                memory: Arc::new(zhuye_memory::InMemoryStore::new()),
-                skills: Arc::new(zhuye_skills::SkillsCatalog::new()),
-                prompt_builder: Arc::new(parking_lot::Mutex::new(
-                    zhuye_prompt::PromptBuilder::new(),
-                )),
-                active_agent_def: Arc::new(zhuye_agent_def::AgentDefinition::default()),
-                recorder: None,
-                note_store: Arc::new(zhuye_notes::InMemoryNoteStore::new()),
-                file_recovery: Arc::new(zhuye_recovery::ActiveFileRecovery::new(Arc::from(
-                    std::path::PathBuf::from("."),
-                ))),
-                subagent_registry: zhuye_recovery::SubagentRegistry::shared(),
-                prompt_dirs: Vec::new(),
-                skill_dirs: Vec::new(),
-                bundled_skills: false,
-                persona_enabled: false,
-                persona_paths: Vec::new(),
-                preferences_path: None,
-            }),
+        let mut ctx = NodeContext::for_test(".", "stub/model");
+        ctx.max_iterations = 4;
+        ctx.m4 = Some(crate::config::M4Deps {
+            compactor,
+            memory: Arc::new(zhuye_memory::InMemoryStore::new()),
+            skills: Arc::new(zhuye_skills::SkillsCatalog::new()),
+            prompt_builder: Arc::new(parking_lot::Mutex::new(zhuye_prompt::PromptBuilder::new())),
+            active_agent_def: Arc::new(zhuye_agent_def::AgentDefinition::default()),
             recorder: None,
-            approval_gate: None,
-            effort: Arc::new(parking_lot::RwLock::new(
-                zhuye_protocol::ReasoningEffortMirror::Medium,
-            )),
-            session_usage: Arc::new(parking_lot::RwLock::new(
-                zhuye_protocol::TokenUsage::default(),
-            )),
-            token_budget: Arc::new(parking_lot::RwLock::new(None)),
-            force_compact_next: Arc::new(parking_lot::RwLock::new(false)),
-            telemetry: None,
-            goal: Arc::new(parking_lot::RwLock::new(None)),
-            todos_slot: Arc::new(parking_lot::RwLock::new(None)),
-            todo_persistence: Arc::new(tokio::sync::Mutex::new(())),
-            plan_approval_gate: None,
-            plan_session_subs: None,
-            steering_queue: None,
-            pending_subagents: None,
-            sandbox_override: None,
-            cfg: crate::config::AgentConfig::new("stub/model", "."),
-        };
+            note_store: Arc::new(zhuye_notes::InMemoryNoteStore::new()),
+            file_recovery: Arc::new(zhuye_recovery::ActiveFileRecovery::new(Arc::from(
+                std::path::PathBuf::from("."),
+            ))),
+            subagent_registry: zhuye_recovery::SubagentRegistry::shared(),
+            prompt_dirs: Vec::new(),
+            skill_dirs: Vec::new(),
+            bundled_skills: false,
+            persona_enabled: false,
+            persona_paths: Vec::new(),
+            preferences_path: None,
+        });
         (state, ctx)
     }
 
@@ -1365,12 +1267,12 @@ mod calibration_tests {
         let next = pre_loop(&mut state, &ctx).await;
         assert_eq!(next, Some(GraphNode::ModelCall));
         assert!(state.compact_triggered, "有效裁剪仍要回写");
-        let anchor = ctx.cfg.compact_refill.lock();
+        let anchor = ctx.compaction.compact_refill.lock();
         assert_eq!(anchor.consecutive(), 0);
         drop(anchor);
         // 直接检查锚点：未压到阈值下时 last_compact_step 必须保持空。
         let decision = {
-            let mut guard = ctx.cfg.compact_refill.lock();
+            let mut guard = ctx.compaction.compact_refill.lock();
             guard.pre_check(100, 3, 3)
         };
         assert_eq!(decision, zhuye_compact::RefillDecision::Allow);
@@ -1383,7 +1285,7 @@ mod calibration_tests {
         assert_eq!(next, Some(GraphNode::ModelCall));
         assert!(state.compact_triggered);
         let decision = {
-            let mut guard = ctx.cfg.compact_refill.lock();
+            let mut guard = ctx.compaction.compact_refill.lock();
             guard.pre_check(1, 3, 3)
         };
         assert_eq!(decision, zhuye_compact::RefillDecision::Skip);
@@ -1392,29 +1294,27 @@ mod calibration_tests {
     #[tokio::test]
     async fn manual_compact_bypasses_refill_precheck() {
         let (_state, ctx) = test_context(4_000, 5_000);
-        ctx.cfg.compact_refill.lock().on_compacted(0);
-        ctx.cfg
+        ctx.compaction.compact_refill.lock().on_compacted(0);
+        ctx.compaction
             .model_step_counter
             .store(1, std::sync::atomic::Ordering::Relaxed);
-        *ctx.force_compact_next.write() = true;
-        let mut state = AgentState {
-            history_seeded: true,
-            last_llm_input_tokens: Some(12_000),
-            ..Default::default()
-        };
+        *ctx.compaction.force_compact_next.write() = true;
+        let mut state = AgentState::default();
+        state.messages.mark_seeded_for_test();
+        state.metrics.set_reported_input_tokens_for_test(12_000);
         state.messages.messages = vec![ChatMessage::User(UserContent {
             blocks: vec![ContentBlock::text("手动压缩")],
         })];
         let blocked = {
-            let mut guard = ctx.cfg.compact_refill.lock();
+            let mut guard = ctx.compaction.compact_refill.lock();
             guard.pre_check(1, 3, 3)
         };
         assert_eq!(blocked, zhuye_compact::RefillDecision::Skip);
         // 上面的预检只证明窗口已武装。真正的手动路径必须绕过它。
-        ctx.cfg.compact_refill.lock().on_compacted(0);
+        ctx.compaction.compact_refill.lock().on_compacted(0);
         let next = pre_loop(&mut state, &ctx).await;
         assert_eq!(next, Some(GraphNode::ModelCall));
         assert!(state.deferred_error.is_none(), "手动压缩不得被熔断错误拦住");
-        assert!(!*ctx.force_compact_next.read());
+        assert!(!*ctx.compaction.force_compact_next.read());
     }
 }

@@ -14,6 +14,7 @@
 //! 所有子模块类型通过 `pub use` 重导出,外部代码仍走 `crate::schema::XxxSection`。
 
 pub mod agent;
+pub mod diff;
 pub mod discovery;
 pub mod integrations;
 pub mod legacy;
@@ -23,6 +24,7 @@ pub mod permission_syntax;
 pub mod plugins;
 pub mod provider;
 
+pub use diff::{ConfigDiff, ConfigSection};
 pub use integrations::ACP_DEFAULT_BIND;
 
 pub use agent::{
@@ -221,11 +223,11 @@ impl ZhuyeConfig {
         let mut map: HashMap<String, u32> = self
             .context_window_override_entries()
             .into_iter()
-            .map(|(k, v)| (normalize_model_key(&k), v))
+            .map(|(k, v)| (zhuye_llm::normalize_model_spec(&k), v))
             .filter(|(k, _)| !k.is_empty())
             .collect();
         if let Some(w) = self.model.as_ref().and_then(|m| m.context_window) {
-            let key = normalize_model_key(active_model);
+            let key = zhuye_llm::normalize_model_spec(active_model);
             if !key.is_empty() {
                 // per-model 条目已「覆盖」该模型就不插入 —— 覆盖判定必须
                 // 与消费方的查找规则同口径(精确 → **单向前缀**,见
@@ -646,7 +648,7 @@ impl ContextWindowsSection {
     /// 预算按错误窗口放大即超窗。与 `zhuye_llm::context_window_override_for`
     /// 同口径。
     pub fn lookup(&self, model_spec: &str) -> Option<u32> {
-        let key = normalize_model_key(model_spec);
+        let key = zhuye_llm::normalize_model_spec(model_spec);
         if key.is_empty() {
             return None;
         }
@@ -659,7 +661,7 @@ impl ContextWindowsSection {
         if let Some((_, v)) = self
             .entries
             .iter()
-            .filter(|(k, _)| normalize_model_key(k) == key)
+            .filter(|(k, _)| zhuye_llm::normalize_model_spec(k) == key)
             .min_by(|(a, _), (b, _)| a.cmp(b))
         {
             return Some(*v);
@@ -668,21 +670,12 @@ impl ContextWindowsSection {
         self.entries
             .iter()
             .filter_map(|(k, v)| {
-                let norm = normalize_model_key(k);
+                let norm = zhuye_llm::normalize_model_spec(k);
                 (!norm.is_empty() && key.starts_with(norm.as_str())).then_some((norm.len(), k, *v))
             })
             .max_by(|(la, ka, _), (lb, kb, _)| la.cmp(lb).then_with(|| kb.cmp(ka)))
             .map(|(_, _, v)| v)
     }
-}
-
-/// 模型名归一化(与 `zhuye_llm::context_window_for` 对齐):
-/// 去 provider 前缀(`anthropic/claude-...` → `claude-...`)、去 ollama tag(`:7b`),
-/// 小写化 trim。
-fn normalize_model_key(model_spec: &str) -> String {
-    let no_provider = model_spec.rsplit_once('/').map_or(model_spec, |(_, m)| m);
-    let no_tag = no_provider.split(':').next().unwrap_or(no_provider);
-    no_tag.trim().to_ascii_lowercase()
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use zhuye_config::ConfigWatcher;
+use zhuye_config::{ConfigSection, ConfigWatcher};
 use zhuye_core::AgentConfig;
 use zhuye_llm::ModelRegistry;
 use zhuye_mcp::{McpConnectionManager, McpServerConfig};
@@ -118,16 +118,15 @@ pub async fn handle_reload(
     // ModelRegistry 池。若只是 `[mcp_servers]` / `[hooks]` 等无关段变更(或
     // `old_cfg == new_cfg` 空重载),无条件 `apply_to_registry` 会重建所有连接池
     // 并在 mock 模式下用 `MockClient::from_env()` 顶掉在飞会话的脚本游标。
-    let registry_cfg_changed = old_cfg.model_group != new_cfg.model_group
-        || old_cfg.active != new_cfg.active
-        || old_cfg.model != new_cfg.model
-        || old_cfg.context_windows != new_cfg.context_windows
-        || old_cfg.model_discovery != new_cfg.model_discovery;
-    if registry_cfg_changed && let Err(e) = new_cfg.apply_to_registry(registry) {
+    // 词表与差异判定统一由 `ZhuyeConfig::diff` 提供（强类型穷尽解构）。
+    let diff = old_cfg.diff(new_cfg);
+    if diff.affects_model_registry()
+        && let Err(e) = new_cfg.apply_to_registry(registry)
+    {
         return Err(format!("apply_to_registry failed: {e}"));
     }
-    let sections_changed = diff_sections(old_cfg, new_cfg);
-    if old_cfg.prompts != new_cfg.prompts {
+    let sections_changed = diff.section_names();
+    if diff.contains(ConfigSection::Prompts) {
         *agent_cfg.prompt_default.write() = new_cfg.prompts.clone();
     }
     // `model = "free"` 这类运行时才知道的值要在**这里**重新解析 —— 配置
@@ -178,7 +177,9 @@ pub async fn handle_reload(
             let _ = recorder; // 参数保留(签名稳定),仅不再写重复 header。
             let sc = zhuye_protocol::SessionConfiguredEvent::new(
                 new_model.clone(),
-                provider_of_spec(new_model),
+                zhuye_llm::ModelRegistry::provider_name(new_model)
+                    .unwrap_or("unknown")
+                    .to_string(),
             );
             event_tx
                 .send(zhuye_protocol::Event::new(
@@ -201,7 +202,7 @@ pub async fn handle_reload(
     // v0.3: MCP server diff。校验失败不阻塞 ConfigReloaded 推送,
     // 只 warn + 跳过 reload —— 现有 server 继续运行,等下一次保存若
     // 配置仍有错用户能持续看到。
-    if old_cfg.mcp_servers != new_cfg.mcp_servers {
+    if diff.contains(ConfigSection::McpServers) {
         if let Some(manager) = mcp_manager {
             match new_cfg.mcp_server_configs() {
                 Ok(new_shapes) => {
@@ -226,7 +227,7 @@ pub async fn handle_reload(
 
     // v1.1.0 Phase 4:`[coordinator]` 段变更 → 热重载 coordinator 开关、
     // footer、WriteNote/ReadNotes 工具与 prompt_builder section。
-    if sections_changed.iter().any(|s| s == "coordinator") {
+    if diff.contains(ConfigSection::Coordinator) {
         if let Some(f) = factory {
             apply_coordinator_from_config(
                 new_cfg,
@@ -240,12 +241,9 @@ pub async fn handle_reload(
 
     // Plugin v2: `[plugins]` 或 `[routing]` 段变更 → 同步磁盘插件、`disabled_plugins`、
     // `[plugins.config.<name>]` 以及内置 `RuntimePlugin`(`model-routing`)。
-    if sections_changed
-        .iter()
-        .any(|s| s == "plugins" || s == "routing")
-    {
+    if diff.any(&[ConfigSection::Plugins, ConfigSection::Routing]) {
         if let Some(rt) = plugin_runtime {
-            let routing_changed = sections_changed.iter().any(|s| s == "routing");
+            let routing_changed = diff.contains(ConfigSection::Routing);
             let updated_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>> =
                 if routing_changed {
                     vec![Arc::new(
@@ -277,7 +275,7 @@ pub async fn handle_reload(
     // v1.x:`[hooks]` 段变更 → 应用引擎级 enable/disable。此前 diff 检出
     // hooks 变更但无 handler —— 用户改 hook 开关静默不生效。引擎 API
     // 按名字幂等(未知名字 no-op),差集应用安全。
-    if sections_changed.iter().any(|s| s == "hooks") {
+    if diff.contains(ConfigSection::Hooks) {
         if let Some(engine) = hook_engine {
             apply_hook_toggles(engine, &old_cfg.hooks, &new_cfg.hooks);
         }
@@ -286,7 +284,7 @@ pub async fn handle_reload(
     // v1.2 P1-12:`[token_budget]` 段变更 → 更新会话预算上限。env
     // `ZHUYE_TOKEN_BUDGET` 优先于 TOML;`None` = 关闭预算(仅靠
     // max_iterations)。下一轮 `model_call` 读最新值。
-    if sections_changed.iter().any(|s| s == "token_budget") {
+    if diff.contains(ConfigSection::TokenBudget) {
         let budget = zhuye_core::config::token_budget_from_env(
             new_cfg
                 .token_budget
@@ -300,14 +298,14 @@ pub async fn handle_reload(
     // v1.x:`active.max_iterations` 段变更 → 更新全局迭代上限。env
     // `ZHUYE_MAX_ITERATIONS` 优先于 TOML;缺省回退默认 32。下一轮
     // `submission_loop` 构造 `NodeContext` 时读最新值。
-    if sections_changed.iter().any(|s| s == "active") {
+    if diff.contains(ConfigSection::Active) {
         let max_iter = zhuye_core::config::max_iterations_from_env(new_cfg.active.max_iterations);
         agent_cfg.set_max_iterations(max_iter);
         tracing::info!(max_iter, "config reload: active.max_iterations updated");
     }
 
     // (`model-routing` 插件已在上方通过 `reload_plugins_v2` 完成热重挂;这里保留日志以维持可观测性。)
-    if sections_changed.iter().any(|s| s == "routing") {
+    if diff.contains(ConfigSection::Routing) {
         let n = new_cfg.effort_model_routes().len();
         tracing::info!(
             routes = n,
@@ -318,7 +316,7 @@ pub async fn handle_reload(
     // v1.x 功能 1:`[subagent_models]` 段变更 → 重建 child registry。
     // 后续 `spawn()` 拿新 registry(独立 base_url + api_key + model)。
     // `None` = 清除独立凭证,回退父子共享(向后兼容)。
-    if sections_changed.iter().any(|s| s == "subagent_models") {
+    if diff.contains(ConfigSection::SubagentModels) {
         if let Some(f) = factory {
             let child_reg = new_cfg.to_child_registry().map(Arc::new);
             f.set_child_registry(child_reg.clone());
@@ -333,7 +331,7 @@ pub async fn handle_reload(
     // 时生效;关闭即取消在飞保温任务)。此外任何配置重载都可能改动
     // 工具清单 / 提示词(插件热挂载、MCP 增删)→ 统一 bump 缓存代际,
     // 让保温候选在 fire 时失效重验。
-    if sections_changed.iter().any(|s| s == "cache_warming") {
+    if diff.contains(ConfigSection::CacheWarming) {
         let settings = new_cfg
             .cache_warming
             .as_ref()
@@ -341,7 +339,20 @@ pub async fn handle_reload(
         agent_cfg.enable_cache_warming(settings);
         tracing::info!("config reload: cache_warming updated");
     }
-    if !sections_changed.is_empty() {
+    let restart_only: Vec<&'static str> = diff
+        .sections()
+        .iter()
+        .copied()
+        .filter(|s| !s.is_hot_reloaded())
+        .map(ConfigSection::as_str)
+        .collect();
+    if !restart_only.is_empty() {
+        tracing::info!(
+            sections = ?restart_only,
+            "config reload: restart-only sections changed (will apply on next session)"
+        );
+    }
+    if !diff.is_empty() {
         agent_cfg.bump_cache_generation();
     }
 
@@ -390,101 +401,10 @@ fn apply_hook_toggles(
     }
 }
 
-/// 比较两份 `ZhuyeConfig`,返回发生变化的 section 名列表。
-/// v0.2.2 升级替代 M8 的 `vec!["all"]` 占位实现。
-///
-/// v0.3: 加 `mcp_servers` —— 走 `PartialEq` 直接比对,manager 用
-/// `entry_unchanged` 做字段级细分(只重启真改了 command/args/env/url
-/// 的 server,timeout 变化不 restart)。
+/// 比较两份 `ZhuyeConfig`,返回发生变化的 section 名列表（委托 `ZhuyeConfig::diff`）。
 pub fn diff_sections_for_test(
     old: &zhuye_config::ZhuyeConfig,
     new: &zhuye_config::ZhuyeConfig,
 ) -> Vec<String> {
-    diff_sections(old, new)
-}
-
-pub(crate) fn diff_sections(
-    old: &zhuye_config::ZhuyeConfig,
-    new: &zhuye_config::ZhuyeConfig,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if old.prompts != new.prompts {
-        out.push("prompts".to_string());
-    }
-    if old.active != new.active {
-        out.push("active".to_string());
-    }
-    // 模型组(`[[model_group]]`)是唯一的模型接入单元 —— 组变化(新增 /
-    // 删除 / 改端点或凭据)统一报 "model_group"。
-    if old.model_group != new.model_group {
-        out.push("model_group".to_string());
-    }
-    if old.compact != new.compact {
-        out.push("compact".to_string());
-    }
-    // v1.2 P1-12:`[token_budget]` 段变更 → reload 时重新生效(下一轮
-    // model_call 读最新 budget)。预算变更不影响已计入的 session_usage。
-    if old.token_budget != new.token_budget {
-        out.push("token_budget".to_string());
-    }
-    if old.hooks != new.hooks {
-        out.push("hooks".to_string());
-    }
-    if old.mcp_servers != new.mcp_servers {
-        out.push("mcp_servers".to_string());
-    }
-    // v1.0.0-rc2: `[plugins]` 段变更 → PluginManager 走 sync 路径
-    // (enable 新加的、disable 移除的、reload 修改的)。
-    if old.plugins != new.plugins {
-        out.push("plugins".to_string());
-    }
-    // v1.1.0 Phase 4: `[coordinator]` 段变更 → reload 时 coordinator
-    // 重新生效(enabled / system_prompt_path / max_workers)。
-    if old.coordinator != new.coordinator {
-        out.push("coordinator".to_string());
-    }
-    // v1.2 P1: `[telemetry]` 段变更 → reload 时触发 writer 重开文件
-    // (用户改了 dir / max_bytes / enabled)。
-    if old.telemetry != new.telemetry {
-        out.push("telemetry".to_string());
-    }
-    // v1.2 P1: `[goal]` 段变更 → reload 时重新生效(max_turns / 校验模型)。
-    if old.goal != new.goal {
-        out.push("goal".to_string());
-    }
-    // v1.x:`[cache_warming]` 段变更 → reload 时更新保温设置(下一轮
-    // fire 时生效;关闭即取消在飞保温任务)。
-    if old.cache_warming != new.cache_warming {
-        out.push("cache_warming".to_string());
-    }
-    // v1.x 功能 2:`[[subagents]]` 段变更 → reload 时重建 spec 注册
-    // (用户增删改 subagent 定义)。`Vec<SubagentSpecConfig>` 走 PartialEq。
-    if old.subagents != new.subagents {
-        out.push("subagents".to_string());
-    }
-    // `[web_search]` 段变更 → reload 报告(实际 key 注入发生在 bootstrap,
-    // 热重载后下一进程实例生效;此处仅做 diff 通知)。
-    if old.web_search != new.web_search {
-        out.push("web_search".to_string());
-    }
-    // 修复原因/依据(L83):此前 `diff_sections` 遗漏 `routing` 与 `subagent_models`,
-    // 下游 reload_plugins_v2 / rebuild_child_registry 虽监听这两个段名却永远收不到变更通知;
-    // 补齐两端差异判定以打通热重载链路。
-    if old.routing != new.routing {
-        out.push("routing".to_string());
-    }
-    if old.subagent_models != new.subagent_models {
-        out.push("subagent_models".to_string());
-    }
-    out
-}
-
-/// 把 `"{provider}/{model}"` 拆分,返回 provider 段。
-/// 与 `zhuye_core::submission_loop::provider_of` 同语义 —— 这里是
-/// SessionConfigured 重新 emit 时的局部副本,避免 `submission_loop` 私有
-/// 工具跨 crate 暴露。
-fn provider_of_spec(model_spec: &str) -> String {
-    model_spec
-        .split_once('/')
-        .map_or_else(|| "unknown".to_string(), |(p, _)| p.to_string())
+    old.diff(new).section_names()
 }

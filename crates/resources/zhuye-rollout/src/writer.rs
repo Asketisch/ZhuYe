@@ -213,7 +213,7 @@ impl JsonlRolloutWriter {
 
     fn ensure_open(&self, g: &mut Inner) -> std::io::Result<()> {
         if let Some(current) = g.current_path.as_ref() {
-            // 修复原因/依据:外部调用 `truncate_file_after_turn` 后文件长度会收缩(或
+            // 修复原因/依据:外部调用 `index::truncate_session_after_turn` 后文件长度会收缩(或
             // 被 rename 更换 inode);若不重开与校准 `current_size`,活跃 writer 的
             // 句柄可能继续写入已 unlink 的旧 inode(或按虚高 size 过早触发轮转)。
             if let Ok(meta) = fs::metadata(current) {
@@ -673,7 +673,7 @@ fn rewrite_file_in_place(path: &Path, kept: &str) -> std::io::Result<()> {
     file.flush()
 }
 
-/// `truncate_inner` 与文件级 [`truncate_file_after_turn`] 共享的纯核心:
+/// `truncate_inner` 与跨文件 [`truncate_session_files`] 共享的纯核心:
 /// 全文解析 → 定位截断行(`to_turn_id` 含)→ 返回 `(保留文本, 丢弃的
 /// Message 记录数)`。空文件或未找到目标 turn → `None`(调用方 no-op)。
 fn truncate_content(content: &str, to_turn_id: Option<&TurnId>) -> Option<(String, usize)> {
@@ -704,28 +704,6 @@ fn truncate_content(content: &str, to_turn_id: Option<&TurnId>) -> Option<(Strin
         }
     }
     Some((kept, dropped_messages))
-}
-
-/// 文件级对话回退:把 `path` 指向的 session JSONL 截断到 `to_turn_id`
-/// (含)之前,`None` = 丢弃最后一个 turn。与
-/// [`JsonlRolloutWriter::truncate_after`] 共享定位/备份/原子重写逻辑,
-/// 但**不持有 writer 内锁与缓冲状态** —— 供工具层(`rewind` 工具的
-/// conversation / both 作用域)与 CLI 跨进程使用。writer 侧每次
-/// `record()` 都 flush,故同进程内先截断、后追加的 interleaving 也是
-/// 一致的(截断后追加的记录天然落在截断点之后)。
-///
-/// 返回被丢弃的 `Message` 记录数;未找到目标 turn 时 no-op 返回 0。
-pub fn truncate_file_after_turn(
-    path: &Path,
-    to_turn_id: Option<&TurnId>,
-) -> Result<usize, RolloutError> {
-    let content = std::fs::read_to_string(path)?;
-    let Some((kept, dropped)) = truncate_content(&content, to_turn_id) else {
-        return Ok(0);
-    };
-    write_backup(path, &content)?;
-    rewrite_file_in_place(path, &kept)?;
-    Ok(dropped)
 }
 
 /// 解析一行 JSONL,返回 (该行关联的 turn_id 若有, 是否为 Message 记录)。
@@ -1330,9 +1308,9 @@ mod tests {
     async fn external_truncate_keeps_live_writer_recording_visible_on_replay() {
         let dir = tempdir().unwrap();
         let (w, sid, tids) = seed_three_turns(dir.path()).await;
-        let path = session_path_at(dir.path(), sid, chrono::Utc::now());
 
-        let dropped = truncate_file_after_turn(&path, Some(&tids[2])).unwrap();
+        let dropped =
+            crate::index::truncate_session_after_turn(dir.path(), sid, Some(&tids[2])).unwrap();
         assert_eq!(dropped, 4);
 
         let after_tid = TurnId::new();

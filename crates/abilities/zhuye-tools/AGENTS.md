@@ -61,8 +61,8 @@ Unix 前后台命令共用 `child_process::GroupedChild`：取消、超时或执
 
 | 文件 | 一句话职责 |
 |---|---|
-| `src/tool.rs` | `Tool` trait 与伴随类型 |
-| `src/registry.rs` | name → 工具的注册表(带 source 标记);复制或派发时用 `get_with_source` 同时读取工具和来源 |
+| `src/tool.rs` | `Tool` trait、权限/风险路由方法（`action_permission_in_mode` / `risk_level` / `permission_command` / `permission_target`）与 `PermissionTarget` 伴随类型 |
+| `src/registry.rs` | name → 工具的注册表(带 source 标记与 `FloorEnforcingTool` 夹紧代理);复制或派发时用 `get_with_source` 同时读取工具和来源 |
 | `src/builtin_tools.rs` | 内置工具注册入口与计数常量 |
 | `src/queue.rs` | 工具执行队列(串行 / 并行分组) |
 | `src/sandbox.rs` | 路径沙箱(workspace-write 口径:读全盘 + 凭证拒绝;写限 `resolve_writable_path` 允许根 + `.git`/`.agents`/`.aws` 元数据只读;`.zhuye` 走提权子项 denylist(`PROTECTED_ZHUYE_CHILDREN`:config/sessions/cron 等),其余子树(spill/plan/worktrees/uploads)放行;`resolve_sandbox_path` 旧工作区墙保留给 LSP)。写类工具(write/edit/delete_file/notebook_edit)经 `resolve_writable_path_with_approval` 接入:写根之外不再 `PathEscape` 硬拒,改走 `ApprovalGate::ask_tool_forced` 强制询问(never-auto:压过回合策略/模式/分类器直通,权限规则与会话拒绝档仍生效;headless 无审批通道维持 PathEscape)。**子代理例外**:`ToolContext.subagent_scope` 为真(factory 派生的子代理线程)时越界写恒为 `PathEscape` 硬拒、不进审批门 —— 强制询问会被父级权限规则短路直通,父级允许只扩大审批面、不扩大子代理文件系统沙箱 |
@@ -114,6 +114,7 @@ Unix 前后台命令共用 `child_process::GroupedChild`：取消、超时或执
 - **工具结果预算**(`src/guards/result_budget.rs`):提供独立预算工具及队列可选接口。运行时配置在宿主事件发出后应用于模型上下文；持久化输出写入工作区的安全溢出目录，保持可读回与恢复一致。
 - **来源追踪**：队列为工具结果写入来源类别、摘要键和污染状态;默认仅观察,显式 enforce 才将已污染来源的后续 Review 升级为 Block。队列为成功回执及进入模型上下文的工具执行错误签发来源字段;关闭来源追踪时清除工具自报的同名保留字段。来源追踪不代替权限、审批与沙箱。
 - **deferred_call**(tool-defer 门控插件,默认关):只有入口已注册且目标来自 MCP 时,queue 才在**派发前**展开调用,审批/hook/floor 按真实工具走;直接执行、嵌套转发和非 MCP 目标均拒绝。`registry.deferred_tool_names()` 供 core 目录公告。
+- **工具声明式权限与风险路由**：工具权限动作（`action_permission_in_mode`）、风险等级（`risk_level`）、命令提取（`permission_command`）与资源目标（`permission_target` → `PermissionTarget`）统一收口在 `Tool` trait 默认方法与具体实现（如 `BashTool` 按命令安全分类放行只读命令）上，`FloorEnforcingTool` 在转发时按 `floor` 与 `RiskLevel::Medium` 下限夹紧；执行队列（`src/queue.rs`）不再按 `"bash"` 硬编码特判，且在 `Auto` 模式下对声明为 `PermissionMode::Deny` 的工具直接拒绝执行。
 - **stop_turn 级联**:工具以 `metadata["stop_turn"]=true` 请求结算后收口 turn(置 `force_final_answer`,结果仍完整回灌)。
 
 ## 禁止事项

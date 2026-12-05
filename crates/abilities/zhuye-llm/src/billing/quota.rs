@@ -69,20 +69,25 @@ impl Default for QuotaTracker {
     }
 }
 
-/// 配额配置(运行时镜像)。字段语义与 `zhuye_config::QuotaConfig` 一致,
-/// 但单独定义避免 zhuye-llm 反向依赖 zhuye-config;转换在 zhuye-exec
-/// 里做(`QuotaConfig { window_secs, max_tokens, check_via }`)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 配额配置（全仓唯一正本，供 `zhuye-config` schema 直接复用序列化）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QuotaConfig {
+    /// 配额重置周期（秒），如 5h = 18000。
     pub window_secs: u64,
+    /// 窗口内最大 token 数（input + output）。
     pub max_tokens: u64,
-    /// `None` = 本地统计;`Some` = 调厂商 quota API(具体厂商由 bootstrap
-    /// 映射成 `QuotaProvider` 实例注入 `register_provider`)。
+    /// `None` = 本地统计；`Some` = 调厂商 quota API（由 [`QuotaSource::build_provider`]
+    /// 映射成 `QuotaProvider` 实例注入 `register_provider`）。
+    #[serde(default)]
     pub check_via: Option<QuotaSource>,
 }
 
-/// 厂商 quota API 路由(运行时镜像,与 `zhuye_config::QuotaSource` 一致)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 厂商 quota API 路由（全仓唯一正本，TOML 与运行时共用）。
+///
+/// v1.12 智能切换扩容：除套餐窗口类（Kimi / Zhipu / Minimax / Zenmux）外，
+/// 新增钱包余额类九家；新增变体是向后兼容扩展，旧版本读到新变体会反序列化失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuotaSource {
     Kimi,
     Zhipu,
@@ -91,16 +96,49 @@ pub enum QuotaSource {
     Volcengine,
     AnthropicUsage,
     OpenAIUsage,
-    // ── v1.12 智能切换:钱包余额类 ──
+    // ── v1.12 智能切换：钱包余额类 ──
     Deepseek,
     Moonshot,
     Siliconflow,
     Stepfun,
     Openrouter,
     Novita,
+    /// 智谱账户余额（区别于套餐窗口的 [`QuotaSource::Zhipu`]）。
     ZhipuBalance,
     Aihubmix,
+    /// new-api / one-api 中转站（base_url 为站点地址）。
     Newapi,
+}
+
+impl QuotaSource {
+    /// 根据配额来源构造对应的在线查询 Provider；尚未实现的来源返回 `None`（回退本地统计）。
+    ///
+    /// 使用穷尽匹配，新增 [`QuotaSource`] 变体时必须在编译期同步落位此处。
+    pub fn build_provider(self) -> Option<Arc<dyn QuotaProvider>> {
+        use crate::providers::{
+            AihubmixQuotaProvider, DeepseekQuotaProvider, KimiQuotaProvider, MinimaxQuotaProvider,
+            MoonshotQuotaProvider, NewapiQuotaProvider, NovitaQuotaProvider,
+            OpenrouterQuotaProvider, SiliconflowQuotaProvider, StepfunQuotaProvider,
+            ZenmuxQuotaProvider, ZhipuBalanceQuotaProvider, ZhipuQuotaProvider,
+        };
+        match self {
+            Self::Kimi => Some(Arc::new(KimiQuotaProvider)),
+            Self::Zhipu => Some(Arc::new(ZhipuQuotaProvider)),
+            Self::Minimax => Some(Arc::new(MinimaxQuotaProvider)),
+            Self::Zenmux => Some(Arc::new(ZenmuxQuotaProvider)),
+            Self::Deepseek => Some(Arc::new(DeepseekQuotaProvider)),
+            Self::Moonshot => Some(Arc::new(MoonshotQuotaProvider)),
+            Self::Siliconflow => Some(Arc::new(SiliconflowQuotaProvider)),
+            Self::Stepfun => Some(Arc::new(StepfunQuotaProvider)),
+            Self::Openrouter => Some(Arc::new(OpenrouterQuotaProvider)),
+            Self::Novita => Some(Arc::new(NovitaQuotaProvider)),
+            Self::ZhipuBalance => Some(Arc::new(ZhipuBalanceQuotaProvider)),
+            Self::Aihubmix => Some(Arc::new(AihubmixQuotaProvider)),
+            Self::Newapi => Some(Arc::new(NewapiQuotaProvider)),
+            // 火山需 AK/SK 签名；Anthropic/OpenAI 需 OAuth 凭据，API Key 不适用，回退本地统计。
+            Self::Volcengine | Self::AnthropicUsage | Self::OpenAIUsage => None,
+        }
+    }
 }
 
 /// 共享句柄类型(供 `AgentConfig` / `NodeContext` 持有)。
@@ -635,5 +673,34 @@ mod tests {
         );
         let snap = t.check_via_api("openai", "kimi").await;
         assert!(snap.is_none(), "网络失败应回退本地统计(返回 None)");
+    }
+
+    #[test]
+    fn quota_source_build_provider_and_snake_case_serde() {
+        let all = [
+            (QuotaSource::Kimi, "kimi", true),
+            (QuotaSource::Zhipu, "zhipu", true),
+            (QuotaSource::Minimax, "minimax", true),
+            (QuotaSource::Zenmux, "zenmux", true),
+            (QuotaSource::Volcengine, "volcengine", false),
+            (QuotaSource::AnthropicUsage, "anthropic_usage", false),
+            (QuotaSource::OpenAIUsage, "open_a_i_usage", false),
+            (QuotaSource::Deepseek, "deepseek", true),
+            (QuotaSource::Moonshot, "moonshot", true),
+            (QuotaSource::Siliconflow, "siliconflow", true),
+            (QuotaSource::Stepfun, "stepfun", true),
+            (QuotaSource::Openrouter, "openrouter", true),
+            (QuotaSource::Novita, "novita", true),
+            (QuotaSource::ZhipuBalance, "zhipu_balance", true),
+            (QuotaSource::Aihubmix, "aihubmix", true),
+            (QuotaSource::Newapi, "newapi", true),
+        ];
+        for (src, expected_wire, expect_provider) in all {
+            assert_eq!(src.build_provider().is_some(), expect_provider);
+            let encoded = serde_json::to_string(&src).unwrap();
+            assert_eq!(encoded, format!("\"{expected_wire}\""));
+            let decoded: QuotaSource = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, src);
+        }
     }
 }

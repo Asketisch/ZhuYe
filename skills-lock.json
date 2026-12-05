@@ -21,6 +21,13 @@
       "source": "github/awesome-copilot",
       "sourceType": "github"
     },
+    "improve-codebase-architecture": {
+      "commit": "4536c43243015826ff5a107fa6379f3f2419ae6c",
+      "computedHash": "5d69191136d3a0d622ff3a4a07dfa96ec286326380946b8a5e335d5cb6f6b8bc",
+      "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
     "rust-async-patterns": {
       "commit": "c96b5f6552dba32e4492307493ee613581430715",
       "computedHash": "286b73077a434af5844dd480e5b98026bea5b31fcfafce3c04405a7392331601",

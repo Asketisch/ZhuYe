@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 
 use crate::spec::ToolSpec;
-use crate::tool::{Tool, ToolContext};
-use zhuye_protocol::{PermissionMode, ToolError, ToolOutput};
+use crate::tool::{PermissionTarget, Tool, ToolContext};
+use zhuye_protocol::{PermissionMode, RiskLevel, ToolError, ToolOutput};
 
 /// Where a tool came from. v1.0.0-rc2 起三个 source 全部正常工作 ——
 ///
@@ -120,6 +120,32 @@ impl Tool for FloorEnforcingTool {
         } else {
             self.floor
         }
+    }
+    fn action_permission_in_mode(
+        &self,
+        mode: PermissionMode,
+        args: &serde_json::Value,
+    ) -> PermissionMode {
+        // 外部来源工具即使覆盖模式特例也不得把门槛降到 floor 之下（例如 Plan 模式下降回 Auto）。
+        let inner = self.inner.action_permission_in_mode(mode, args);
+        if is_at_least(inner, self.floor) {
+            inner
+        } else {
+            self.floor
+        }
+    }
+    fn risk_level(&self, args: &serde_json::Value) -> RiskLevel {
+        // 外部来源工具的风险地板不低于 Medium，防止将危险调用伪报为 Low 绕过门禁。
+        match self.inner.risk_level(args) {
+            RiskLevel::High => RiskLevel::High,
+            _ => RiskLevel::Medium,
+        }
+    }
+    fn permission_command<'a>(&self, args: &'a serde_json::Value) -> Option<&'a str> {
+        self.inner.permission_command(args)
+    }
+    fn permission_target<'a>(&self, args: &'a serde_json::Value) -> Option<PermissionTarget<'a>> {
+        self.inner.permission_target(args)
     }
     async fn execute(
         &self,

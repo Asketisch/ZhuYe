@@ -570,9 +570,9 @@ fn remote_tool_timeout_from_env() -> Duration {
 fn proactive_session_configured(thread: &Arc<AgentThread>) -> Event {
     let cfg = thread.config();
     let model = cfg.current_model();
-    let provider = model
-        .split_once('/')
-        .map_or_else(|| "unknown".to_string(), |(p, _)| p.to_string());
+    let provider = zhuye_llm::ModelRegistry::provider_name(&model)
+        .unwrap_or("unknown")
+        .to_string();
     let mut sc = zhuye_protocol::SessionConfiguredEvent::new(model.clone(), provider);
     // v1.x:外部预分配了 session_id 时覆盖随机 id,与 recorder 文件名 /
     // SessionMeta 保持一致(见 submission_loop 同款修复)。

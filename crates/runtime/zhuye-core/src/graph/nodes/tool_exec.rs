@@ -2,19 +2,8 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
-
 use zhuye_llm::ChatMessage;
-/// v1.12:plan dispatch 在无订阅者构造的测试上下文里用的兜底序号计数器
-/// (按需新建,各自独立计数 —— 仅保证 API 兼容,序号语义无跨流意义)。
-fn fallback_session_seq() -> Arc<std::sync::atomic::AtomicU64> {
-    Arc::new(std::sync::atomic::AtomicU64::new(0))
-}
-
-use zhuye_protocol::{
-    ContentBlock, Event, EventMsg, PermissionMode, PlanDraftUpdatedEvent, PlanRejectedEvent,
-    RolloutRecord, RolloutRecorder, ToolCallEndEvent,
-};
+use zhuye_protocol::{ContentBlock, Event, EventMsg, ToolCallEndEvent};
 
 use super::nudge::{
     REPEAT_LOOP_THRESHOLD, WEB_HISTORY_CAP, canonical_call_signature, inject_loop_nudge,
@@ -22,10 +11,8 @@ use super::nudge::{
 };
 use crate::graph::GraphNode;
 use crate::graph::state::{AgentState, WebFetchEntry};
-use crate::submission_loop::{
-    FALLBACK_PLAN_MARKDOWN, NodeContext, dispatch_plan_ready_blocking,
-    dispatch_plan_request_blocking,
-};
+use crate::plan::maybe_emit_plan_draft_updated;
+use crate::submission_loop::NodeContext;
 
 /// `tool_exec` — 经 queue 分发 tool_use blocks 并把结果追加进
 /// `state.latest_content`。为每个工具发出 `ToolCallEnd`。
@@ -98,7 +85,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
         }
         // 提交 assistant(若本轮只有 tool calls 无文本,补一个空占位避免
         // 连续两条 assistant;此处直接注入提醒消息即可)。
-        let prompt_set = ctx.cfg.resolve_prompt(&ctx.model.read()).set;
+        let prompt_set = ctx.env.resolve_prompt(&ctx.model.read()).set;
         inject_loop_nudge(state, &prompt_set);
         // 重置计数,避免下一轮立即再触发。
         state.repeat_hit_count = 0;
@@ -120,7 +107,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     // v1.4 C1:子代理自报告 —— 本线程若是父会话 spawn 的子代理
     // (cfg.subagent_status 为 Some),把本批工具开始写入自己的状态槽,
     // 父会话经 QuerySubagents 即时可见。
-    if let Some(slot) = ctx.cfg.subagent_status.as_ref() {
+    if let Some(slot) = ctx.subagent_status.as_ref() {
         for c in &calls {
             slot.begin_tool(&c.name);
         }
@@ -157,7 +144,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     forwarder.turn_id = Some(ctx.turn_id);
     forwarder.session_id = Some(ctx.session_id);
     forwarder.recorder = ctx.recorder.clone();
-    forwarder.strict_tool_journal = ctx.cfg.strict_tool_journal;
+    forwarder.strict_tool_journal = ctx.strict_tool_journal;
     let forwarder = Arc::new(forwarder);
     let mut valid_calls = Vec::new();
     let mut results = Vec::new();
@@ -186,22 +173,20 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
             .unwrap_or(usize::MAX)
     });
     // v1.4 C1:本批工具全部结束 → 清空子代理状态槽的 current_tool。
-    if let Some(slot) = ctx.cfg.subagent_status.as_ref() {
+    if let Some(slot) = ctx.subagent_status.as_ref() {
         for (name, _) in call_meta.values() {
             slot.end_tool(name);
         }
     }
-    // 修复原因/依据(L104):下方 `turn_content.append(&mut state.latest_content)` 会清空
-    // `state.latest_content`,此前 ExitPlanMode 回退时传入已被清空的 `&state.latest_content`
-    // 导致文本 plan 恒丢失。仅当本批含 ExitPlanMode 调用时预先保留本步助手输出快照。
+    // 修复原因/依据(L104):下方 `state.latest_content.clear()` 会清空本步模型输出块，
+    // 此前 ExitPlanMode 回退时读到已被清空的 `&state.latest_content` 导致文本 plan 恒丢失。
+    // 仅当本批含 ExitPlanMode 调用时预先保留本步助手输出快照，本步本身已由 model_call 持久化。
     let step_blocks_for_plan = if call_meta.values().any(|(name, _)| name == "ExitPlanMode") {
         state.latest_content.clone()
     } else {
         Vec::new()
     };
-    // 在写入结果前归档本批模型输出,保持调用与结果在 rollout 中成对。
-    // 若只移除 ToolUse,恢复时会把孤立结果丢弃,导致重连后模型失去工具上下文。
-    state.turn_content.append(&mut state.latest_content);
+    state.latest_content.clear();
     let mut stop_turn_requested = false;
     let mut provenance_labels = Vec::new();
     let mut child_sessions = Vec::new();
@@ -279,185 +264,35 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
             ))
             .await;
         // v1.x Plan mode:LLM 调 `EnterPlanModeTool` / `ExitPlanModeTool`
-        // 时,工具本身只回 ToolOutput(成功 + metadata);真正的
-        // `PlanRequest` / `PlanReady` 事件 + 用户审批 + 模式翻转由
-        // core 在 tool_exec 末尾按 tool_name 派发。
-        //
-        // 关键不变量(回归保护):
-        // - 工具调用失败(`is_error`)→ **不**发 `PlanRequest` /
-        //   `PlanReady`,改发 `PlanRejected { reason }`。避免「工具
-        //   报参数错却触发 Plan 审批 round-trip」的语义错位。
-        // - `markdown` 解析顺序:`args["markdown"]` 非空 → 用之;
-        //   否则取 `state.latest_content` 中最近一段 assistant text
-        //   block(典型场景:agent 先输出「## Plan ...」再调工具);
-        //   否则走 [`FALLBACK_PLAN_MARKDOWN`] 确定性安全回退。
-        match tool_name.as_str() {
-            "EnterPlanMode" => {
-                // v1.x 防御性兜底:若用户已通过 Shift+Tab 进入 Plan 模式,
-                // LLM 仍调 `EnterPlanMode` 是冗余调用 —— 跳过
-                // `PlanRequest` 派发,避免「Enter Plan Mode」弹窗残留
-                // (用户已确认过,无需再次进入)。`PlanModeGate` hook
-                // 应已 deny 此调用,此处兜底 hook 未注册/被跳过的情况。
-                if *ctx.cfg.permission_mode.read() == PermissionMode::Plan {
-                    tracing::info!(
-                        tool_call_id = %r.call_id,
-                        "EnterPlanMode called but already in Plan mode; \
-                         skipping PlanRequest dispatch"
-                    );
-                } else if let (Some(gate), Some(subs)) = (
-                    ctx.plan_approval_gate.as_ref(),
-                    ctx.plan_session_subs.as_ref(),
-                ) {
-                    if r.is_error {
-                        emit_plan_rejected(
-                            ctx.event_tx.clone(),
-                            ctx.sub_id.clone(),
-                            format!("EnterPlanMode tool failed: {}", summarize_tool_error(&r)),
-                            ctx.recorder.clone(),
-                        )
-                        .await;
-                    } else {
-                        let task = args
-                            .get("task")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if task.is_empty() {
-                            // 防御性:工具校验层已拒,但万一有非空 trim
-                            // 异常,以「工具调用方出错」语义拒绝。
-                            emit_plan_rejected(
-                                ctx.event_tx.clone(),
-                                ctx.sub_id.clone(),
-                                "EnterPlanMode tool returned empty 'task'".to_string(),
-                                ctx.recorder.clone(),
-                            )
-                            .await;
-                        } else {
-                            let _ = dispatch_plan_request_blocking(
-                                gate,
-                                subs,
-                                // v1.12:扇出序号计数器(测试无订阅者时用
-                                // fallback,序号不参与跨流缺口判定)。
-                                ctx.session_seq
-                                    .clone()
-                                    .unwrap_or_else(|| fallback_session_seq()),
-                                ctx.event_tx.clone(),
-                                ctx.sub_id.clone(),
-                                ctx.cfg.clone(),
-                                task,
-                                ctx.cancel.clone(),
-                            )
-                            .await;
-                        }
-                    }
-                }
-            }
-            "ExitPlanMode" => {
-                // v1.x 复盘:曾在此加「非 Plan 模式跳过派发」守卫,已被上游
-                // functional 测试(test_A8b_plan审批_工具路径全链路)证伪——
-                // 「非 Plan 模式直接调 ExitPlanMode 提交计划」是合法工作流,
-                // 且 plan 审批走独立的 PlanApprovalGate(永远人工弹窗,不经
-                // approval policy 自动批准),不存在守卫要防的自动提权路径。
-                // 意外模式翻转的真实防线在 SetPermissionMode 的 cancel_all
-                // 与审批落盘,守卫本身回退。
-                if let (Some(gate), Some(subs)) = (
-                    ctx.plan_approval_gate.as_ref(),
-                    ctx.plan_session_subs.as_ref(),
-                ) {
-                    if r.is_error {
-                        emit_plan_rejected(
-                            ctx.event_tx.clone(),
-                            ctx.sub_id.clone(),
-                            format!("ExitPlanMode tool failed: {}", summarize_tool_error(&r)),
-                            ctx.recorder.clone(),
-                        )
-                        .await;
-                    } else {
-                        // 优先从 plan 文件读取（agent 在 Plan mode 下用 write
-                        // 写入 .zhuye/plan/）。读到非空内容则用之，否则回退
-                        // 到 resolve_plan_markdown 的 args/latest_content 逻辑。
-                        let workspace = ctx.cfg.current_workspace();
-                        let markdown = read_latest_plan_file(&workspace)
-                            .unwrap_or_else(|| resolve_plan_markdown(&args, &step_blocks_for_plan));
-                        // 阻塞等待用户审批。无论批准/Revise 都回 PreLoop,
-                        // 下一轮按已翻转的 mode 自然推进。
-                        // v1.x 计划收尾守卫:PlanReady 已派发,check_stop
-                        // 放行(先于可能的 cancel 提前返回置位也无害 ——
-                        // waiter 被 cancel 时 turn 即将中止)。
-                        state.plan_ready_dispatched = true;
-                        let choice = dispatch_plan_ready_blocking(
-                            gate,
-                            subs,
-                            // v1.12:扇出序号计数器(同上)。
-                            ctx.session_seq
-                                .clone()
-                                .unwrap_or_else(|| fallback_session_seq()),
-                            ctx.event_tx.clone(),
-                            ctx.sub_id.clone(),
-                            ctx.cfg.clone(),
-                            markdown,
-                            ctx.cancel.clone(),
-                        )
-                        .await;
-                        // v1.4 审批信号回传:choice 此前被丢弃,模型收到的
-                        // 工具输出始终是 "Plan ready (N chars)",感知不到
-                        // 「用户已批准 / 要求修改」——真实 LLM 在 ExitPlanMode
-                        // 返回后倾向直接结束 turn("Waiting for your
-                        // approval to proceed."),已批准的 plan 永远不会被执行。
-                        // 这里把决策重写进工具输出(模型可见的 Tool 消息 +
-                        // latest_content),驱动模型在批准后立即执行 plan。
-                        // 注:ToolCallEnd 事件(上方)发的是原始输出,TUI
-                        // 侧另有 PlanApproved 确认条,不受影响。
-                        if let Some(choice) = choice {
-                            match choice {
-                                zhuye_protocol::PlanApprovalChoice::AutoMode
-                                | zhuye_protocol::PlanApprovalChoice::ManualApprove => {
-                                    rewrite_first_text_block(
-                                        &mut r,
-                                        "Plan approved. The user approved this \
-                                         plan and the permission mode has been \
-                                         switched accordingly. Execute the plan \
-                                         now: perform the planned steps and \
-                                         report the result.",
-                                    );
-                                }
-                                zhuye_protocol::PlanApprovalChoice::Revise => {
-                                    rewrite_first_text_block(
-                                        &mut r,
-                                        "The user requested changes to the plan. \
-                                         Stay in Plan mode: refine the plan \
-                                         according to the user's feedback, update \
-                                         it with PlanWrite, then call ExitPlanMode \
-                                         again to request approval.",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        // v1.x Plan mode 草稿预览:写盘到 `.zhuye/plan/` 后即时 emit
-        // `PlanDraftUpdated`,让 TUI 把 plan 草稿推到对话流。**不阻塞** agent
-        // turn,也**不**触发 approval modal —— 真正的 1/2/3 决策仍走
-        // `ExitPlanMode` → `PlanReady`。best-effort:任何 IO / 路径不匹配都
-        // 静默退出,不影响主流程。
-        if !r.is_error {
-            // v1.x 计划收尾守卫:草稿落盘成功置位 —— Plan 模式下
-            // `check_stop` 据此否决纯文本收尾。
-            if maybe_emit_plan_draft_updated(
+        // 时由 `PlanCoordinator` 统一接管派发、阻断与决策信号回写。
+        if matches!(tool_name.as_str(), "EnterPlanMode" | "ExitPlanMode")
+            && let Some(plan) = ctx.plan.as_ref()
+        {
+            plan.handle_plan_tool_result(
                 &tool_name,
                 &args,
-                &ctx.cfg.current_workspace(),
-                ctx.event_tx.clone(),
-                ctx.sub_id.clone(),
+                &mut r,
+                &step_blocks_for_plan,
+                &ctx.event_tx,
+                &ctx.sub_id,
+                &ctx.cancel,
+                &mut state.plan,
+            )
+            .await;
+        }
+        // v1.x Plan mode 草稿预览:写盘到 `.zhuye/plan/` 后即时 emit
+        // `PlanDraftUpdated` 并推进 `PlanTurnState::on_draft_written`。
+        if !r.is_error
+            && maybe_emit_plan_draft_updated(
+                &tool_name,
+                &args,
+                &ctx.env.current_workspace(),
+                &ctx.event_tx,
+                &ctx.sub_id,
             )
             .await
-            {
-                state.plan_draft_written = true;
-            }
+        {
+            state.plan.on_draft_written();
         }
         // v1.2 P1:写本地 telemetry —— tool.call.ended span。best-effort。
         if let Some(sink) = ctx.telemetry.as_ref()
@@ -520,8 +355,8 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
         }
         limit_model_tool_output(
             &mut r.content,
-            &ctx.cfg.current_workspace(),
-            ctx.cfg.result_budget.as_deref(),
+            &ctx.env.current_workspace(),
+            ctx.env.result_budget.as_deref(),
         )
         .await;
         let call_id = r.call_id.clone();
@@ -628,7 +463,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
         crate::resume::persist_provenance_snapshot(
             recorder.as_ref(),
             ctx.turn_id,
-            &ctx.cfg.provenance_tracker,
+            &ctx.env.provenance_tracker,
         )
         .await;
     }
@@ -692,13 +527,13 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     // 检测器(同签名)之外的额外机制,处理两类真实失败模式:① 不同 URL 但同
     // 主题重复检索无法收敛;② 多步推理跑满迭代却没产出 `FINAL ANSWER:`
     // (GAIA 截断类失败的主因)。已重新启用,原注释「暂禁用」作废。
-    let prompt_set = ctx.cfg.resolve_prompt(&ctx.model.read()).set;
+    let prompt_set = ctx.env.resolve_prompt(&ctx.model.read()).set;
     // v1.x:Plan 模式下 nudge 的收尾指令指向 ExitPlanMode 而非 FINAL ANSWER。
     maybe_inject_progress_nudge_with_set(
         state,
         ctx.max_iterations,
         &prompt_set,
-        ctx.cfg.permission_mode(),
+        ctx.env.permission_mode(),
     );
     // 工具执行完毕后回到 PreLoop → ModelCall,让模型基于工具结果继续推理。
     // 此前返回 CheckStop 会让默认 Stop hook(无拒绝)直接终止 turn,
@@ -832,288 +667,6 @@ fn model_tool_receipt(text: &str, limit: usize, preview_chars: usize, status: &s
         }
         allowance = allowance.saturating_sub(size - limit);
     }
-}
-
-// ── v1.x Plan mode helpers (LLM-driven path) ──────────────────────────
-//
-// 与 `submission_loop` 中 `dispatch_plan_request` / `dispatch_plan_ready`
-// 配套使用:这三个函数处理 tool_exec 检测到 plan-mode 工具调用后的
-// 派生事件路径(成功 → dispatch;失败 → PlanRejected)。
-
-/// v1.x Plan mode:EnterPlanModeTool / ExitPlanModeTool 失败时,发
-/// `PlanRejected { plan_id: <synthesized>, reason }` 让 TUI 弹 plan
-/// reject 反馈(而不是悄悄走 ToolCallEnd 然后让 agent 重试)。
-///
-/// 用一个**新的** `PlanId`(而不是 call_id)是因为 plan_id 是与
-/// PlanApproval gate oneshot 配对的 stable handle;这里没有挂 waiter
-/// (工具已失败,根本不进入审批 round-trip),但保持 plan_id 形式
-/// 一致让 TUI reducer 单一分支处理 `PlanRejected`,无须为「
-/// 工具失败」单开一类事件。
-async fn emit_plan_rejected(
-    turn_tx: mpsc::Sender<Event>,
-    sub_id: String,
-    reason: String,
-    recorder: Option<Arc<dyn RolloutRecorder>>,
-) {
-    let plan_id = zhuye_protocol::PlanId::new();
-    // v1.x:把 tool 失败合成的 PlanRejected 也落进 session JSONL,确保
-    // 同一 chat 内所有 plan 操作都被记录(与 dispatch_plan_ready 配对)。
-    if let Some(rec) = recorder {
-        let at = chrono::Utc::now();
-        let rec_reason = Some(reason.clone());
-        tokio::spawn(async move {
-            if let Err(e) = rec
-                .record(RolloutRecord::PlanRejected {
-                    plan_id,
-                    reason: rec_reason,
-                    at,
-                })
-                .await
-            {
-                tracing::warn!(error = %e, "rollout: failed to persist plan_rejected (tool path)");
-            }
-        });
-    }
-    let _ = turn_tx
-        .send(Event::new(
-            sub_id,
-            EventMsg::PlanRejected(PlanRejectedEvent {
-                plan_id,
-                reason: Some(reason),
-            }),
-        ))
-        .await;
-}
-
-/// 把 `ToolResult.content` 里第一个 text block 截前 ~200 字符作为
-/// 「失败原因」文本。EnterPlanMode / ExitPlanMode 的工具实现把
-/// `InvalidArgs` / `Execution` 等错误用 `Text { text: ... }` 形式
-/// 塞进 content(沿用 `ToolExecutionQueue::execute_single` 通用约定),
-/// 此函数纯文本抽取即可。
-/// 重写 `ToolResult.content` 里第一个 text block(把 plan 审批决策
-/// 回传给模型用)。已有 text block 则覆盖;没有则追加一个。
-fn rewrite_first_text_block(r: &mut zhuye_tools::ToolResult, text: &str) {
-    if let Some(b) = r
-        .content
-        .iter_mut()
-        .find(|b| matches!(b, ContentBlock::Text { .. }))
-    {
-        if let ContentBlock::Text { text: t } = b {
-            *t = text.to_string();
-        }
-    } else {
-        r.content.push(ContentBlock::Text {
-            text: text.to_string(),
-        });
-    }
-}
-
-fn summarize_tool_error(r: &zhuye_tools::ToolResult) -> String {
-    r.content
-        .iter()
-        .find_map(|b| match b {
-            ContentBlock::Text { text } => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.chars().take(200).collect::<String>())
-                }
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| "(no detail)".to_string())
-}
-
-/// v1.x Plan mode:`ExitPlanModeTool` 调成功时,markdown 解析顺序:
-/// 1. `args["markdown"]` 非空 → 用之(agent 显式给的内容优先)
-/// 2. `state.latest_content` 中最近一段 assistant `Text` block → 用之
-///    (典型场景:agent 在工具调用前已经发出 `## Plan\n- step1\n- step2`
-///    摘要,这里直接拼出来)
-/// 3. 兜底 [`FALLBACK_PLAN_MARKDOWN`] —— 确定性安全字符串,而不是
-///    会误导用户的「待 Phase 5 接入」placeholder。
-fn resolve_plan_markdown(args: &serde_json::Value, latest_content: &[ContentBlock]) -> String {
-    if let Some(s) = args.get("markdown").and_then(|v| v.as_str()) {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    // 倒序找最近一段非空 assistant Text block。
-    for block in latest_content.iter().rev() {
-        if let ContentBlock::Text { text } = block {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    FALLBACK_PLAN_MARKDOWN.to_string()
-}
-
-/// 递归扫描 `<workspace>/.zhuye/plan/` 目录，返回最新修改的 `.md` 文件内容。
-///
-/// 修复原因/依据(L104):此前仅读 `.zhuye/plan/` 顶层目录,PlanWrite 或手工写入子目录
-/// (如 `.zhuye/plan/v2/auth.md`)的计划文件无法被 `ExitPlanMode` 识别;现递归遍历子目录
-/// (显式跳过 symlink 防环),按最新修改时间选取非空 `.md`。
-pub(crate) fn read_latest_plan_file(workspace: &std::path::Path) -> Option<String> {
-    fn collect_newest(
-        dir: &std::path::Path,
-        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
-    ) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.filter_map(|e| e.ok()) {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                collect_newest(&path, best);
-                continue;
-            }
-            if ft.is_file() && path.extension().is_some_and(|ext| ext == "md") {
-                if let Ok(meta) = entry.metadata()
-                    && let Ok(modified) = meta.modified()
-                {
-                    let replace = best.as_ref().is_none_or(|(prev, _)| modified > *prev);
-                    if replace {
-                        *best = Some((modified, path));
-                    }
-                }
-            }
-        }
-    }
-
-    let plan_dir = workspace.join(".zhuye/plan");
-    let mut best = None;
-    collect_newest(&plan_dir, &mut best);
-    let (_, latest) = best?;
-    let content = std::fs::read_to_string(&latest).ok()?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// v1.x Plan mode 草稿预览:解析工具调用是否写到了 `<workspace>/.zhuye/plan/`
-/// 之下,若是则返回 canonicalize 后的绝对路径,否则返回 `None`。
-///
-/// 三种工具的路径语义:
-/// - **PlanWrite** —— `args["path"]` 是文件名/相对子路径,工具内部强制拼到
-///   `.zhuye/plan/` 下(已通过 canonicalize + strip_prefix 验证),所以
-///   这里直接 join,不再重复 strip_prefix 检查。
-/// - **write / edit** —— `args["path"]` 是 workspace 相对路径或绝对路径,
-///   需要独立 canonicalize 后判断 `starts_with(plan_dir)`,避免把任意路径
-///   错误地当成 plan 草稿事件广播。
-///
-/// `canonicalize` 失败(文件不存在 / 权限)时返回 `None` —— 此函数只在
-/// `ToolCallEnd(is_error = false)` 之后调用,文件应当已存在,canonicalize
-/// 失败多半是 race 或权限问题,best-effort 静默跳过即可。
-fn resolve_plan_draft_path(
-    tool_name: &str,
-    args: &serde_json::Value,
-    workspace: &std::path::Path,
-) -> Option<std::path::PathBuf> {
-    let plan_dir = workspace.join(".zhuye/plan");
-    let plan_dir_canon = plan_dir.canonicalize().ok()?;
-
-    let raw = args.get("path").and_then(|v| v.as_str())?;
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let candidate = match tool_name {
-        "PlanWrite" => plan_dir.join(raw),
-        "write" | "edit" => {
-            let p = std::path::Path::new(raw);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                workspace.join(p)
-            }
-        }
-        _ => return None,
-    };
-
-    let canon = candidate.canonicalize().ok()?;
-    if !canon.starts_with(&plan_dir_canon) {
-        return None;
-    }
-    Some(canon)
-}
-
-/// v1.x Plan mode 草稿预览的派发器:若工具调用写到了 plan_dir 之下,
-/// 读出文件内容,emit `PlanDraftUpdated` 给所有 session 订阅者(TUI)。
-///
-/// 设计要点:
-/// - **不阻塞** —— 不注册 `PlanApprovalGate` waiter,agent turn 自然推进;
-///   用户做 1/2/3 决策仍走 `ExitPlanMode` → `PlanReady` → approval modal。
-/// - **多次 emit 即多次刷新** —— 同一文件多次写盘会触发多次事件,TUI
-///   端可据 `draft_id` 辨识是否同一草稿的迭代,做覆盖式更新。
-/// - **空文件不 emit** —— 避免工具调用失败但 is_error=false 的边界场景
-///   把空 plan 推给 TUI。
-///
-/// 返回是否真的 emit 了草稿事件(`check_stop` 的计划收尾守卫据此置位)。
-async fn maybe_emit_plan_draft_updated(
-    tool_name: &str,
-    args: &serde_json::Value,
-    workspace: &std::path::Path,
-    event_tx: mpsc::Sender<Event>,
-    sub_id: String,
-) -> bool {
-    let path = match resolve_plan_draft_path(tool_name, args, workspace) {
-        Some(p) => p,
-        None => return false,
-    };
-    let markdown = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "plan_draft_updated: failed to read plan file after tool write"
-            );
-            return false;
-        }
-    };
-    let trimmed = markdown.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    // draft_id 取文件名(不含扩展名),便于 TUI 标识同一草稿的迭代。
-    let draft_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("draft")
-        .to_string();
-
-    tracing::info!(
-        draft_id = %draft_id,
-        path = %path.display(),
-        len = trimmed.len(),
-        "emitting PlanDraftUpdated for in-flight plan preview"
-    );
-
-    let _ = event_tx
-        .send(Event::new(
-            sub_id,
-            EventMsg::PlanDraftUpdated(PlanDraftUpdatedEvent {
-                draft_id,
-                markdown: trimmed.to_string(),
-                path: Some(path),
-            }),
-        ))
-        .await;
-    true
 }
 
 // ── todo 清单回灌 ────────────────────────────────────────────────────────
@@ -1276,257 +829,5 @@ mod tests {
         for limit in 0..200 {
             assert!(model_tool_receipt(&input, limit, 100, "可回读").len() <= limit);
         }
-    }
-
-    fn text(s: &str) -> ContentBlock {
-        ContentBlock::Text {
-            text: s.to_string(),
-        }
-    }
-
-    // ── resolve_plan_markdown:markdown 解析顺序 ──
-
-    #[test]
-    fn resolve_plan_markdown_uses_explicit_args_markdown_when_present() {
-        let args = serde_json::json!({"markdown": "## Plan\n- step1"});
-        let out = resolve_plan_markdown(&args, &[]);
-        assert_eq!(out, "## Plan\n- step1");
-    }
-
-    #[test]
-    fn resolve_plan_markdown_ignores_whitespace_only_args_markdown() {
-        // 空白 markdown 视同未提供,回退到 latest_content。
-        let args = serde_json::json!({"markdown": "   \n\t  "});
-        let latest = vec![text("## Plan from assistant\n- step2")];
-        let out = resolve_plan_markdown(&args, &latest);
-        assert_eq!(out, "## Plan from assistant\n- step2");
-    }
-
-    #[test]
-    fn resolve_plan_markdown_falls_back_to_latest_assistant_text() {
-        // 典型场景:agent 先输出 `## Plan ...` 文本块,再调 ExitPlanMode(无 markdown)。
-        let args = serde_json::json!({});
-        let latest = vec![
-            text("thinking..."),
-            text("## Plan\n1. read foo.rs\n2. edit bar.rs"),
-            ContentBlock::ToolUse {
-                id: "x".into(),
-                name: "ExitPlanMode".into(),
-                args: serde_json::json!({}),
-            },
-        ];
-        // 倒序:应取最近一段非空 assistant Text(跳过 ToolUse / 空块)。
-        let out = resolve_plan_markdown(&args, &latest);
-        assert!(out.contains("## Plan"));
-        assert!(out.contains("read foo.rs"));
-    }
-
-    #[test]
-    fn resolve_plan_markdown_falls_back_when_latest_content_empty() {
-        let args = serde_json::json!({});
-        let out = resolve_plan_markdown(&args, &[]);
-        assert_eq!(out, FALLBACK_PLAN_MARKDOWN);
-        // 兜底必须可被断言为非 placeholder 性质,避免误导用户。
-        assert!(!out.contains("placeholder"));
-    }
-
-    #[test]
-    fn resolve_plan_markdown_skips_blank_assistant_text_blocks() {
-        // 中间空 Text 块不应被当成「最近非空」。
-        let args = serde_json::json!({});
-        let latest = vec![text("   \n"), text(""), text("## Plan\n- real")];
-        let out = resolve_plan_markdown(&args, &latest);
-        assert_eq!(out, "## Plan\n- real");
-    }
-
-    // ── summarize_tool_error ──
-
-    #[test]
-    fn summarize_tool_error_extracts_first_text_block() {
-        let r = zhuye_tools::ToolResult {
-            call_id: "c1".into(),
-            content: vec![
-                text("InvalidArgs: missing 'task'"),
-                text("should be ignored"),
-            ],
-            is_error: true,
-            elapsed_ms: 0,
-            metadata: serde_json::json!({}),
-        };
-        let s = summarize_tool_error(&r);
-        assert!(s.contains("missing 'task'"));
-        assert!(!s.contains("ignored"));
-    }
-
-    #[test]
-    fn summarize_tool_error_truncates_long_messages() {
-        let long = "x".repeat(500);
-        let r = zhuye_tools::ToolResult {
-            call_id: "c1".into(),
-            content: vec![text(&long)],
-            is_error: true,
-            elapsed_ms: 0,
-            metadata: serde_json::json!({}),
-        };
-        let s = summarize_tool_error(&r);
-        // 截到 ~200 字符(char-based)。
-        assert!(s.chars().count() <= 200);
-        assert!(s.chars().count() >= 100);
-    }
-
-    #[test]
-    fn summarize_tool_error_falls_back_when_no_text() {
-        let r = zhuye_tools::ToolResult {
-            call_id: "c1".into(),
-            content: vec![],
-            is_error: true,
-            elapsed_ms: 0,
-            metadata: serde_json::json!({}),
-        };
-        assert_eq!(summarize_tool_error(&r), "(no detail)");
-    }
-
-    #[test]
-    fn summarize_tool_error_skips_whitespace_only_text() {
-        let r = zhuye_tools::ToolResult {
-            call_id: "c1".into(),
-            content: vec![text("   \n\t ")],
-            is_error: true,
-            elapsed_ms: 0,
-            metadata: serde_json::json!({}),
-        };
-        assert_eq!(summarize_tool_error(&r), "(no detail)");
-    }
-
-    #[test]
-    fn fallback_plan_markdown_is_not_placeholder() {
-        // 防回归:兜底字符串绝不能是误导性的「待 Phase 5 接入」placeholder。
-        // 也不应被任何「final plan」文本污染,避免用户看到空白计划。
-        assert!(!FALLBACK_PLAN_MARKDOWN.contains("placeholder"));
-        assert!(!FALLBACK_PLAN_MARKDOWN.contains("Phase"));
-        assert!(!FALLBACK_PLAN_MARKDOWN.is_empty());
-    }
-
-    // ── v1.x Plan mode 草稿预览:resolve_plan_draft_path 单元测试 ────────
-
-    use std::fs;
-    use std::path::PathBuf;
-
-    /// 创建临时 workspace + `.zhuye/plan/` 目录,返回 (workspace, plan_dir)。
-    /// 测试结束自动清理。
-    struct TempWorkspace {
-        ws: PathBuf,
-    }
-    impl TempWorkspace {
-        fn new() -> Self {
-            let ws = std::env::temp_dir().join(format!(
-                "zhuye-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(ws.join(".zhuye/plan")).unwrap();
-            Self { ws }
-        }
-        fn write_plan(&self, name: &str, content: &str) -> PathBuf {
-            let p = self.ws.join(".zhuye/plan").join(name);
-            // 并行测试线程各自持有独立 TempWorkspace,但 macOS runner 上
-            // 曾实测 create_dir_all 成功后数微秒内 fs::write 报 ENOENT
-            // (目录瞬间消失,疑与并发 Drop 的 remove_dir_all 竞态相关)。
-            // 写前兜底重建目录,消除这层测试夹具竞态。
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(&p, content).unwrap();
-            p
-        }
-    }
-    impl Drop for TempWorkspace {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.ws);
-        }
-    }
-
-    #[test]
-    fn resolve_plan_draft_path_recognizes_planwrite() {
-        let tws = TempWorkspace::new();
-        tws.write_plan("refactor.md", "## Plan\n- step");
-        let args = serde_json::json!({"path": "refactor.md", "content": "## Plan\n- step"});
-        let resolved = resolve_plan_draft_path("PlanWrite", &args, &tws.ws);
-        assert!(resolved.is_some(), "PlanWrite 应识别为 plan 草稿");
-        let p = resolved.unwrap();
-        assert!(p.ends_with("refactor.md"));
-    }
-
-    #[test]
-    fn resolve_plan_draft_path_recognizes_write_into_plan_dir() {
-        let tws = TempWorkspace::new();
-        tws.write_plan("foo.md", "draft");
-        let abs = tws.ws.join(".zhuye/plan/foo.md");
-        let args = serde_json::json!({"path": abs.to_string_lossy(), "content": "draft"});
-        let resolved = resolve_plan_draft_path("write", &args, &tws.ws);
-        assert!(resolved.is_some(), "write 到 .zhuye/plan/ 应识别");
-    }
-
-    #[test]
-    fn resolve_plan_draft_path_rejects_write_outside_plan_dir() {
-        let tws = TempWorkspace::new();
-        // 写到 workspace 根目录(非 plan_dir)。
-        let outside = tws.ws.join("README.md");
-        fs::write(&outside, "readme").unwrap();
-        let args = serde_json::json!({"path": outside.to_string_lossy(), "content": "readme"});
-        let resolved = resolve_plan_draft_path("write", &args, &tws.ws);
-        assert!(resolved.is_none(), "写到 plan_dir 外不应识别为草稿");
-    }
-
-    #[test]
-    fn resolve_plan_draft_path_rejects_unknown_tool() {
-        let tws = TempWorkspace::new();
-        tws.write_plan("x.md", "x");
-        let args = serde_json::json!({"path": "x.md"});
-        let resolved = resolve_plan_draft_path("read", &args, &tws.ws);
-        assert!(resolved.is_none(), "非 write/edit/PlanWrite 不应识别");
-    }
-
-    #[test]
-    fn resolve_plan_draft_path_rejects_missing_path_arg() {
-        let tws = TempWorkspace::new();
-        let args = serde_json::json!({"content": "x"});
-        let resolved = resolve_plan_draft_path("PlanWrite", &args, &tws.ws);
-        assert!(resolved.is_none(), "缺 path 参数应返回 None");
-    }
-
-    #[test]
-    fn resolve_plan_draft_path_rejects_nonexistent_plan_dir() {
-        // workspace 存在但 .zhuye/plan/ 不存在 → canonicalize 失败 → None。
-        let ws = std::env::temp_dir().join(format!(
-            "zhuye-test-empty-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&ws).unwrap();
-        let args = serde_json::json!({"path": "x.md", "content": "x"});
-        let resolved = resolve_plan_draft_path("PlanWrite", &args, &ws);
-        assert!(resolved.is_none(), "plan_dir 不存在时应当返回 None");
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn read_latest_plan_file_finds_nested_markdown() {
-        let tws = TempWorkspace::new();
-        tws.write_plan(
-            "nested/team/architecture.md",
-            "# Nested Plan\n- nested step",
-        );
-        let got = read_latest_plan_file(&tws.ws);
-        assert_eq!(
-            got.as_deref(),
-            Some("# Nested Plan\n- nested step"),
-            "子目录下的 plan.md 也应被递归读取"
-        );
     }
 }

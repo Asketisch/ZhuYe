@@ -7892,6 +7892,7 @@ dependencies = [
  "zhuye-recovery",
  "zhuye-rollout",
  "zhuye-sandbox",
+ "zhuye-session",
  "zhuye-skills",
  "zhuye-stream",
  "zhuye-subagent",
@@ -8215,6 +8216,7 @@ dependencies = [
  "zhuye-rollout",
  "zhuye-sandbox",
  "zhuye-sanitize",
+ "zhuye-session",
  "zhuye-skills",
  "zhuye-stream",
  "zhuye-subagent",
@@ -8656,6 +8658,41 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "typenum",
+]
+
+[[package]]
+name = "zhuye-session"
+version = "0.1.19"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zhuye-agent-def",
+ "zhuye-ast",
+ "zhuye-compact",
+ "zhuye-config",
+ "zhuye-core",
+ "zhuye-hooks",
+ "zhuye-llm",
+ "zhuye-memory",
+ "zhuye-notes",
+ "zhuye-permissions",
+ "zhuye-plugin",
+ "zhuye-prompt",
+ "zhuye-protocol",
+ "zhuye-recovery",
+ "zhuye-rollout",
+ "zhuye-sandbox",
+ "zhuye-sanitize",
+ "zhuye-skills",
+ "zhuye-subagent",
+ "zhuye-task",
+ "zhuye-telemetry",
+ "zhuye-tools",
 ]
 
 [[package]]

@@ -67,6 +67,7 @@ members = [
     # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),
     # 核心仓库的 `zhuye` 二进制不再含 TUI 子命令。TUI 二进制由 Zhuye-TUI 仓库提供。
     "crates/runtime/zhuye-core",
+    "crates/runtime/zhuye-session",
     "crates/runtime/zhuye-exec",
     "crates/runtime/zhuye-cli",
     "crates/runtime/zhuye",
@@ -153,8 +154,9 @@ zhuye-stream        = { path = "crates/integrations/zhuye-stream" }
 zhuye-model-routing = { path = "crates/integrations/zhuye-model-routing" }
 
 # ── runtime ── 运行时与入口
-zhuye-core = { path = "crates/runtime/zhuye-core" }
-zhuye-exec = { path = "crates/runtime/zhuye-exec" }
+zhuye-core    = { path = "crates/runtime/zhuye-core" }
+zhuye-session = { path = "crates/runtime/zhuye-session" }
+zhuye-exec    = { path = "crates/runtime/zhuye-exec" }
 zhuye      = { path = "crates/runtime/zhuye" }
 
 # 公共外部依赖

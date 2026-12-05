@@ -10,8 +10,8 @@ pub mod untrusted;
 
 pub use os_sandbox::{
     DEFAULT_PROTECTED_ENTRIES, GitProtectionSnapshot, OsSandbox, OsSandboxStatus,
-    OsSandboxStubStatus, PathProtection, PathProtectionVerdict, detect_backend,
-    probe_landlock_exec,
+    OsSandboxStubStatus, PROTECTED_ZHUYE_CHILDREN, PathProtection, PathProtectionVerdict,
+    SENSITIVE_READ_SUFFIXES, candidate_homes, detect_backend, probe_landlock_exec,
 };
 pub use untrusted::{CommandOrigin, GateDecision, UntrustedGate};
 

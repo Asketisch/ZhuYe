@@ -208,6 +208,12 @@ impl ModelRegistry {
         self.next_for(spec, &[]).map(|nc| nc.client)
     }
 
+    /// 解析 `"provider/model"` spec 的 provider 前缀（纯字符串，无锁）。
+    /// 不含 `/` 时返回 `None`，由调用方决定回退 `"unknown"` 还是原串。
+    pub fn provider_name(spec: &str) -> Option<&str> {
+        spec.split_once('/').map(|(p, _)| p)
+    }
+
     /// 解析 `"provider/model"` spec 的 model 部分(纯字符串,无锁)。
     pub fn model_name<'a>(spec: &'a str) -> &'a str {
         spec.split_once('/').map_or(spec, |(_, m)| m)
@@ -232,7 +238,7 @@ impl ModelRegistry {
     ///
     /// 返回 `None` 表示该 provider 下所有 credential 都不可用。
     pub fn next_for(&self, spec: &str, exclude: &[Arc<dyn ModelClient>]) -> Option<NextClient> {
-        let provider = spec.split_once('/').map_or(spec, |(p, _)| p);
+        let provider = Self::provider_name(spec).unwrap_or(spec);
         let pools = self.pools.read();
         let pool = pools.get(provider)?;
         if pool.entries.is_empty() {
@@ -417,7 +423,7 @@ impl ModelRegistry {
     /// 列出某 provider 下当前不在 cooldown 的 client,供 TUI `/status` /
     /// `healthy_clients` 等只读接口用。
     pub fn healthy_clients(&self, spec: &str) -> Vec<NextClient> {
-        let provider = spec.split_once('/').map_or(spec, |(p, _)| p);
+        let provider = Self::provider_name(spec).unwrap_or(spec);
         let pools = self.pools.read();
         let Some(pool) = pools.get(provider) else {
             return Vec::new();
@@ -921,5 +927,16 @@ mod tests {
         r.set_preferred("anthropic", "b");
         r.unregister("anthropic");
         assert_eq!(r.preferred_label("anthropic"), None);
+    }
+
+    #[test]
+    fn provider_name_extracts_prefix_without_fallback() {
+        assert_eq!(
+            ModelRegistry::provider_name("openai/gpt-4o"),
+            Some("openai")
+        );
+        assert_eq!(ModelRegistry::provider_name("mock/mock-1"), Some("mock"));
+        assert_eq!(ModelRegistry::provider_name("claude-3"), None);
+        assert_eq!(ModelRegistry::model_name("openai/gpt-4o"), "gpt-4o");
     }
 }

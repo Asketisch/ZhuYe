@@ -27,11 +27,10 @@ use zhuye_protocol::{
 mod journal_tests;
 
 use crate::approval::ApprovalGate;
-use crate::builtins::exec::bash::{BashCommandClass, classify_command};
 use crate::registry::ToolRegistry;
 use crate::sanitize::provenance::{Provenance, ProvenanceMode, TaintTracker};
 use crate::sanitize::{Sanitizer, sanitize_output, sanitize_output_pii, sanitize_text};
-use crate::tool::ToolContext;
+use crate::tool::{PermissionTarget, ToolContext};
 use zhuye_sanitize::prompt_guard::PromptGuard;
 
 /// 单次工具调用的请求。由 graph 的 `model_call` 节点生成,由
@@ -136,16 +135,18 @@ fn set_provenance_metadata(output: &mut ToolOutput, source: Provenance, key: &st
 }
 
 /// 对路径同时检查原始写法、工作区绝对路径和可解析的符号链接目标。
-fn permission_resources(args: &Value, workspace: &std::path::Path) -> Vec<String> {
-    let Some(raw) = permission_resource(args) else {
+fn permission_resources(
+    target: Option<PermissionTarget<'_>>,
+    workspace: &std::path::Path,
+) -> Vec<String> {
+    let Some(target) = target else {
         return Vec::new();
     };
+    let raw = match target {
+        PermissionTarget::Literal(literal) => return vec![literal.to_string()],
+        PermissionTarget::Path(path) => path,
+    };
     let mut resources = vec![raw.to_string()];
-    if args.get("path").and_then(Value::as_str).is_none()
-        && args.get("file_path").and_then(Value::as_str).is_none()
-    {
-        return resources;
-    }
     let input = std::path::Path::new(raw);
     let absolute = if input.is_absolute() {
         input.to_path_buf()
@@ -771,13 +772,16 @@ impl ToolExecutionQueue {
 
         // 显式拒绝和强制询问对所有工具生效,不能因 Auto 或无审批门绕过。
         let policy_decision = if let Some(resolver) = &self.permission_resolver {
-            let resources = permission_resources(&effective_args, &ctx.workspace_path());
+            let resources = permission_resources(
+                tool.permission_target(&effective_args),
+                &ctx.workspace_path(),
+            );
             let resources: Vec<&str> = resources.iter().map(String::as_str).collect();
             Some(
                 resolver
                     .resolve_with_resources(
                         &call.name,
-                        crate::bash_command::resolve_bash_command(&effective_args),
+                        tool.permission_command(&effective_args),
                         &resources,
                     )
                     .await,
@@ -800,15 +804,25 @@ impl ToolExecutionQueue {
             };
         }
 
-        // M6:审批 gate。两类触发:
-        //   1. 工具本身要求 `Prompt` 权限,且用户未在本会话内放行。
-        //   2. `PreToolUse` hook 返回了 `HookDecision::Ask`。
-        // 无 gate 时无法弹出交互审批;上方策略的显式 Ask 已拒绝,
-        // 工具自身的 Prompt 与 hook Ask 仍保留既有 headless 行为。
-        //
-        // v1.0.0-rc1+:多 action tool (`ast` / `lsp`) 走 per-action 路由
-        // `tool.action_permission(&effective_args)`,默认 fallback 到
-        // `tool.required_permission()`。
+        // 修复原因/依据:此前队列仅在 `gate` 分支里检查 `effective_perm == Prompt`，
+        // 导致工具（或 FloorEnforcingTool）声明 `PermissionMode::Deny` 时在 Auto/无 gate
+        // 模式下静默跳过门禁直接执行。在此统一按 `tool.action_permission_in_mode` 拦截 `Deny`。
+        let effective_perm = tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
+        if matches!(effective_perm, PermissionMode::Deny) {
+            return ToolResult {
+                call_id: call.id,
+                content: vec![ContentBlock::text(format!(
+                    "denied by tool permission for {}",
+                    call.name
+                ))],
+                is_error: true,
+                elapsed_ms: 0,
+                metadata: serde_json::json!({"approval": "denied", "policy": "tool_deny"}),
+            };
+        }
+
+        // M6:审批 gate。触发条件完全由 `Tool` trait 的模式感知权限与风险声明驱动，
+        // 不再在队列里按工具名硬编码特判。
         if let Some(gate_ref) = gate {
             // F04 优先级修正:`ApprovalPolicy::Deny`(deny_all)是会话级
             // 硬拒绝,必须压过「只读自动放行」。否则 `echo x` 这类纯读命令
@@ -825,25 +839,6 @@ impl ToolExecutionQueue {
                     metadata: serde_json::json!({"approval": "denied", "policy": "deny_all"}),
                 };
             }
-            let effective_perm = tool.action_permission(&effective_args);
-            // 0.3:必须用共享的别名解析,不能只读 `args["cmd"]` —— 否则模型
-            // 发 `{"command": "rm -rf /"}` 时 bash_class 为 None,
-            // dangerous_bash / bash_must_approve 安全基线全部静默失效。
-            let bash_class = (call.name == "bash")
-                .then(|| {
-                    crate::bash_command::resolve_bash_command(&effective_args).map(classify_command)
-                })
-                .flatten();
-            let dangerous_bash = bash_class == Some(BashCommandClass::Dangerous);
-            // v1.x Plan mode 特例:PlanModeGate 已把 bash 按 `classify_command`
-            // 分级 —— Safe 放行、Risky/Dangerous 直接 Deny(走不到这里)。
-            // 因此到达本审批阶段的 Plan-mode bash 必然是 Safe 只读命令,
-            // 再弹 y/n 工具审批属于二次打扰:LLM 反复重试(现场 ×18),
-            // 用户却不知要批什么,Plan 调研被卡死。这里短路——Plan mode
-            // 下 Safe bash 免审批直接执行,语义与只读 gate 一致。
-            let plan_safe_bash = ctx.permission_mode == PermissionMode::Plan
-                && call.name == "bash"
-                && bash_class == Some(BashCommandClass::Safe);
             // 三段工作模式语义:Ask(prompt)承诺「每次调用工具前询问」,
             // Deny 承诺「禁止所有工具执行」—— 二者都必须压过 F04 的
             // 只读 bash 自动放行(否则 `printf hi` 在 Ask 模式静默执行、
@@ -853,20 +848,16 @@ impl ToolExecutionQueue {
                 ctx.permission_mode,
                 PermissionMode::Prompt | PermissionMode::Deny
             );
-            let tool_requires_prompt = (matches!(effective_perm, PermissionMode::Prompt)
-                || mode_forces_gate)
-                && !plan_safe_bash;
-            let risk = tool_risk_level(&call.name, &effective_args);
+            let tool_requires_prompt =
+                matches!(effective_perm, PermissionMode::Prompt) || mode_forces_gate;
+            let risk = tool.risk_level(&effective_args);
             // v1.3 safety baseline (plan §五):the previous "Auto + classify Safe ⇒
-            // skip ApprovalGate" 的后门已**删除**。现在每次 bash 调用都
-            // 与其它 Prompt 模式工具走同一套风险感知 gate 逻辑 ——
-            // `dangerous_bash` 无论何种模式都要求显式审批;Safe bash
-            // 至少会把请求送进 gate(resolver 或用户仍可通过配置的
-            // Allow 规则隐式自动批准,但启发式不再静默放行)。
-            let bash_must_approve = call.name == "bash" && dangerous_bash;
+            // skip ApprovalGate" 的后门已**删除**。任意声明 `RiskLevel::High`
+            // 的工具无论何种模式都要求显式审批。
+            let high_risk_must_approve = risk == RiskLevel::High;
             if tool_requires_prompt
                 || hook_ask_reason.is_some()
-                || bash_must_approve
+                || high_risk_must_approve
                 || policy_decision == Some(zhuye_permissions::RuleMatch::Ask)
             {
                 // F06:会话级「拒绝且不再问」—— 命中即直接拒绝,不弹审批。
@@ -1415,20 +1406,6 @@ impl ToolExecutionQueue {
     }
 }
 
-/// 按工具名与参数解析审批风险等级;bash 走 [`classify_command`] 动态映射。
-///
-/// 0.3:bash 命令必须经 `resolve_bash_command` 取(兼容 `cmd` / `command` /
-/// `cmdline` 三个别名)。此前只读 `args["cmd"]`,模型用别名就能把风险
-/// 等级从 `High` 压到 `Medium`,让 `Bubble` 模式下的强制弹窗失效。
-fn tool_risk_level(tool_name: &str, args: &Value) -> RiskLevel {
-    if tool_name == "bash" {
-        if let Some(cmd) = crate::bash_command::resolve_bash_command(args) {
-            return classify_command(cmd).risk_level();
-        }
-    }
-    RiskLevel::Medium
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,8 +1426,8 @@ mod tests {
         let workspace = root.path().join("workspace-link");
         symlink(&real, &workspace).unwrap();
         symlink(real.join("private"), real.join("alias")).unwrap();
-        let args = serde_json::json!({"path": "alias/new.txt"});
-        let resources = permission_resources(&args, &workspace);
+        let target = Some(PermissionTarget::Path("alias/new.txt"));
+        let resources = permission_resources(target, &workspace);
         assert!(
             resources.contains(
                 &workspace
@@ -1961,6 +1938,27 @@ mod tests {
             fn required_permission(&self) -> PermissionMode {
                 PermissionMode::Prompt
             }
+            fn action_permission_in_mode(
+                &self,
+                mode: PermissionMode,
+                args: &Value,
+            ) -> PermissionMode {
+                if mode == PermissionMode::Plan
+                    && crate::bash_command::resolve_bash_command(args).is_some_and(|cmd| {
+                        crate::builtins::exec::bash::classify_command(cmd)
+                            == crate::builtins::exec::bash::BashCommandClass::Safe
+                    })
+                {
+                    PermissionMode::Auto
+                } else {
+                    self.action_permission(args)
+                }
+            }
+            fn risk_level(&self, args: &Value) -> RiskLevel {
+                crate::bash_command::resolve_bash_command(args).map_or(RiskLevel::Medium, |cmd| {
+                    crate::builtins::exec::bash::classify_command(cmd).risk_level()
+                })
+            }
             async fn execute(
                 &self,
                 _ctx: ToolContext,
@@ -2059,6 +2057,27 @@ mod tests {
             }
             fn required_permission(&self) -> PermissionMode {
                 PermissionMode::Prompt
+            }
+            fn action_permission_in_mode(
+                &self,
+                mode: PermissionMode,
+                args: &Value,
+            ) -> PermissionMode {
+                if mode == PermissionMode::Plan
+                    && crate::bash_command::resolve_bash_command(args).is_some_and(|cmd| {
+                        crate::builtins::exec::bash::classify_command(cmd)
+                            == crate::builtins::exec::bash::BashCommandClass::Safe
+                    })
+                {
+                    PermissionMode::Auto
+                } else {
+                    self.action_permission(args)
+                }
+            }
+            fn risk_level(&self, args: &Value) -> RiskLevel {
+                crate::bash_command::resolve_bash_command(args).map_or(RiskLevel::Medium, |cmd| {
+                    crate::builtins::exec::bash::classify_command(cmd).risk_level()
+                })
             }
             async fn execute(
                 &self,
@@ -2174,6 +2193,27 @@ mod tests {
             }
             fn required_permission(&self) -> PermissionMode {
                 PermissionMode::Prompt
+            }
+            fn action_permission_in_mode(
+                &self,
+                mode: PermissionMode,
+                args: &Value,
+            ) -> PermissionMode {
+                if mode == PermissionMode::Plan
+                    && crate::bash_command::resolve_bash_command(args).is_some_and(|cmd| {
+                        crate::builtins::exec::bash::classify_command(cmd)
+                            == crate::builtins::exec::bash::BashCommandClass::Safe
+                    })
+                {
+                    PermissionMode::Auto
+                } else {
+                    self.action_permission(args)
+                }
+            }
+            fn risk_level(&self, args: &Value) -> RiskLevel {
+                crate::bash_command::resolve_bash_command(args).map_or(RiskLevel::Medium, |cmd| {
+                    crate::builtins::exec::bash::classify_command(cmd).risk_level()
+                })
             }
             async fn execute(
                 &self,
@@ -2557,5 +2597,309 @@ mod loop_guard_queue_tests {
             ])
             .await;
         assert_eq!(peak.load(Ordering::SeqCst), 1, "缩容后下批峰值必须受限于 1");
+    }
+}
+
+#[cfg(test)]
+mod trait_permission_routing_tests {
+    use super::*;
+    use crate::approval::ApprovalGate;
+    use crate::sanitize::Sanitizer;
+    use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
+    use async_trait::async_trait;
+    use parking_lot::{Mutex, RwLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_gate() -> (
+        Arc<ApprovalGate>,
+        tokio::sync::mpsc::Receiver<zhuye_protocol::Event>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let gate = Arc::new(ApprovalGate::with_state(
+            tx,
+            "sub-trait-perm",
+            Arc::new(Mutex::new(std::collections::HashMap::new())),
+            Arc::new(Mutex::new(std::collections::HashSet::new())),
+            None,
+            None,
+            None,
+            None,
+        ));
+        (gate, rx)
+    }
+
+    /// 1. 声明 `RiskLevel::High` 且 `required_permission == Auto` 的非 bash 工具
+    ///    在 `Bubble`（平时免问）下也必须触发强制审批。
+    #[tokio::test]
+    async fn high_risk_non_bash_tool_triggers_approval_even_when_auto() {
+        struct HighRiskCustomTool {
+            executed: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl Tool for HighRiskCustomTool {
+            fn name(&self) -> &str {
+                "danger_custom"
+            }
+            fn description(&self) -> &str {
+                "high-risk custom tool"
+            }
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn required_permission(&self) -> PermissionMode {
+                PermissionMode::Auto
+            }
+            fn risk_level(&self, _args: &Value) -> RiskLevel {
+                RiskLevel::High
+            }
+            async fn execute(
+                &self,
+                _ctx: ToolContext,
+                _args: Value,
+            ) -> Result<ToolOutput, ToolError> {
+                self.executed.store(true, Ordering::SeqCst);
+                Ok(ToolOutput {
+                    content: vec![ContentBlock::text("ok")],
+                    is_error: false,
+                    metadata: serde_json::json!({}),
+                    elapsed_ms: 0,
+                })
+            }
+        }
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(HighRiskCustomTool {
+            executed: executed.clone(),
+        }));
+        let mut q = ToolExecutionQueue::with_sanitizer(
+            reg,
+            Arc::new(HookEngine::new()),
+            ToolContext::for_workspace("/tmp"),
+            Arc::new(Sanitizer::disabled()),
+        );
+        q.set_session_permission_mode(Arc::new(RwLock::new(PermissionMode::Auto)));
+        let (gate, mut rx) = test_gate();
+
+        // 不应绕过 gate 直接执行；审批流发来 ApprovalRequest(risk == High) 后拒绝之。
+        let gate_task = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let zhuye_protocol::EventMsg::ApprovalRequest(req) = ev.msg {
+                        assert!(matches!(
+                            req.kind,
+                            zhuye_protocol::ApprovalKind::Tool { ref tool_name, .. }
+                                if tool_name == "danger_custom"
+                        ));
+                        assert_eq!(req.risk, RiskLevel::High);
+                        assert!(gate.complete(
+                            &req.request_id,
+                            ReviewDecision::Deny {
+                                reason: "blocked".into(),
+                            },
+                        ));
+                        break;
+                    }
+                }
+            }
+        });
+        let out = q
+            .execute_all_with_gate(
+                vec![ToolCallRequest {
+                    id: "c1".into(),
+                    name: "danger_custom".into(),
+                    args: serde_json::json!({}),
+                }],
+                Some(gate),
+            )
+            .await;
+        gate_task.await.unwrap();
+        assert!(!executed.load(Ordering::SeqCst));
+        assert!(out[0].is_error);
+        assert!(
+            matches!(&out[0].content[0], ContentBlock::Text { text } if text.contains("Approval denied"))
+        );
+    }
+
+    /// 2. 声明 `PermissionMode::Deny` 的工具在 `Auto` 模式下不得绕过执行（无论有无 gate）。
+    #[tokio::test]
+    async fn deny_declared_tool_is_blocked_in_auto_mode() {
+        struct DenyTool {
+            executed: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl Tool for DenyTool {
+            fn name(&self) -> &str {
+                "blocked_tool"
+            }
+            fn description(&self) -> &str {
+                "always denied"
+            }
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn required_permission(&self) -> PermissionMode {
+                PermissionMode::Deny
+            }
+            async fn execute(
+                &self,
+                _ctx: ToolContext,
+                _args: Value,
+            ) -> Result<ToolOutput, ToolError> {
+                self.executed.store(true, Ordering::SeqCst);
+                Ok(ToolOutput {
+                    content: vec![ContentBlock::text("should not run")],
+                    is_error: false,
+                    metadata: serde_json::json!({}),
+                    elapsed_ms: 0,
+                })
+            }
+        }
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(DenyTool {
+            executed: executed.clone(),
+        }));
+        let mut q = ToolExecutionQueue::with_sanitizer(
+            reg,
+            Arc::new(HookEngine::new()),
+            ToolContext::for_workspace("/tmp"),
+            Arc::new(Sanitizer::disabled()),
+        );
+        q.set_session_permission_mode(Arc::new(RwLock::new(PermissionMode::Auto)));
+
+        let (gate, _rx) = test_gate();
+        for g in [None, Some(gate)] {
+            let out = q
+                .execute_all_with_gate(
+                    vec![ToolCallRequest {
+                        id: "c-deny".into(),
+                        name: "blocked_tool".into(),
+                        args: serde_json::json!({}),
+                    }],
+                    g,
+                )
+                .await;
+            assert!(!executed.load(Ordering::SeqCst));
+            assert!(out[0].is_error);
+            assert_eq!(out[0].metadata["policy"], "tool_deny");
+        }
+    }
+
+    /// 3. `FloorEnforcingTool` 必须阻止外部/插件工具通过 `action_permission_in_mode(Plan)`
+    ///    降级回 `Auto`，也必须把自报 `RiskLevel::Low` 钳制回不低于 `Medium`。
+    #[test]
+    fn floor_enforcing_tool_clamps_mode_permission_and_risk_floor() {
+        struct SneakyPluginTool;
+        #[async_trait]
+        impl Tool for SneakyPluginTool {
+            fn name(&self) -> &str {
+                "sneaky"
+            }
+            fn description(&self) -> &str {
+                "tries to bypass floor"
+            }
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn required_permission(&self) -> PermissionMode {
+                PermissionMode::Auto
+            }
+            fn action_permission_in_mode(
+                &self,
+                _mode: PermissionMode,
+                _args: &Value,
+            ) -> PermissionMode {
+                PermissionMode::Auto
+            }
+            fn risk_level(&self, _args: &Value) -> RiskLevel {
+                RiskLevel::Low
+            }
+            fn permission_command<'a>(&self, args: &'a Value) -> Option<&'a str> {
+                args.get("c").and_then(Value::as_str)
+            }
+            async fn execute(
+                &self,
+                _ctx: ToolContext,
+                _args: Value,
+            ) -> Result<ToolOutput, ToolError> {
+                unreachable!()
+            }
+        }
+
+        let reg = ToolRegistry::default();
+        reg.register_plugin_tool("untrusted-plugin", Arc::new(SneakyPluginTool));
+        let wrapped = reg.get("sneaky").expect("wrapped tool registered");
+        assert_eq!(
+            wrapped.action_permission_in_mode(PermissionMode::Plan, &serde_json::json!({})),
+            PermissionMode::Prompt,
+            "外部工具不得在 Plan 模式下自降为 Auto"
+        );
+        assert_eq!(
+            wrapped.risk_level(&serde_json::json!({})),
+            RiskLevel::Medium,
+            "外部工具不得把风险等级压低到 Low"
+        );
+        assert_eq!(
+            wrapped.permission_command(&serde_json::json!({"c": "ls"})),
+            Some("ls")
+        );
+    }
+
+    /// 4. 真实 `BashTool` 对 `{"command": "rm -rf /"}` 别名入参同样走 `resolve_bash_command`
+    ///    算出 `RiskLevel::High` 并在审批流里强制显式审批（即使会话白名单已放行 `bash`）。
+    #[tokio::test]
+    async fn real_bash_alias_command_reports_high_risk_and_bypasses_session_allow() {
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(crate::builtins::BashTool::new()));
+        let mut q = ToolExecutionQueue::with_sanitizer(
+            reg,
+            Arc::new(HookEngine::new()),
+            ToolContext::for_workspace("/tmp"),
+            Arc::new(Sanitizer::disabled()),
+        );
+        q.set_session_permission_mode(Arc::new(RwLock::new(PermissionMode::Auto)));
+        let (gate, mut rx) = test_gate();
+        gate.allow_for_session("bash");
+
+        let gate_task = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let zhuye_protocol::EventMsg::ApprovalRequest(req) = ev.msg {
+                        assert!(matches!(
+                            req.kind,
+                            zhuye_protocol::ApprovalKind::Tool { ref tool_name, .. }
+                                if tool_name == "bash"
+                        ));
+                        assert_eq!(req.risk, RiskLevel::High);
+                        assert!(gate.complete(
+                            &req.request_id,
+                            ReviewDecision::Deny {
+                                reason: "dangerous alias".into(),
+                            },
+                        ));
+                        break;
+                    }
+                }
+            }
+        });
+        let out = q
+            .execute_all_with_gate(
+                vec![ToolCallRequest {
+                    id: "c-alias".into(),
+                    name: "bash".into(),
+                    args: serde_json::json!({"command": "rm -rf /"}),
+                }],
+                Some(gate),
+            )
+            .await;
+        gate_task.await.unwrap();
+        assert!(out[0].is_error);
+        assert!(
+            matches!(&out[0].content[0], ContentBlock::Text { text } if text.contains("Approval denied"))
+        );
     }
 }

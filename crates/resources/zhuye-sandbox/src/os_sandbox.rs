@@ -52,12 +52,67 @@ pub enum OsSandboxStatus {
 
 /// 默认受保护的元数据目录名(位于每个可写根的顶层)。
 ///
-/// 与 `zhuye-tools::sandbox` 的 `PROTECTED_WRITE_COMPONENTS` 同口径:
 /// `.git`(改 hook 即提权)、`.agents`、`.aws`(凭据)都是「改了就能借宿主
 /// 身份提权」的位置。macOS Seatbelt 可用 deny 规则强制只读;Linux
 /// Landlock 的规则按位合并,无法在可写根内撤销嵌套路径的写权(见
 /// [`PathProtectionVerdict::Unsupported`])。
 pub const DEFAULT_PROTECTED_ENTRIES: [&str; 3] = [".git", ".agents", ".aws"];
+
+/// 凭证路径后缀(相对各用户主目录)—— 读拒绝（工具层与 OS 沙箱唯一定义处）。
+///
+/// OS 沙箱关闭(WorkspaceOnly)时由 `zhuye-tools::sandbox` 独立执行,
+/// 开启时同步生成 macOS Seatbelt deny 规则。
+pub const SENSITIVE_READ_SUFFIXES: [&str; 12] = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".config/git/credentials",
+    "Library/Keychains",
+];
+
+/// `.zhuye` 之下的写保护子项(denylist):会话历史 / 配置 / 权限规则 /
+/// 计划任务等「改了就能借宿主身份提权或污染未来上下文」的位置。
+/// 反例(放行):`spill`、`plan`、`worktrees`、`uploads` 等引擎托管的工作数据。
+pub const PROTECTED_ZHUYE_CHILDREN: [&str; 10] = [
+    "config.toml",
+    "permissions.toml",
+    "remote-hosts.json",
+    "sessions",
+    "cron",
+    "prompt_history.jsonl",
+    "workspaces.json",
+    "quota-state.json",
+    "session-notes",
+    "autopilot",
+];
+
+/// 候选用户主目录:当前 `$HOME` + (macOS) `/Users` 下的真实用户目录。
+/// 工具层读路径校验与 macOS Seatbelt 规则生成共用此列表。
+pub fn candidate_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        homes.push(home.canonicalize().unwrap_or(home));
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(entries) = std::fs::read_dir("/Users") {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                homes.push(entry.path());
+            }
+        }
+    }
+    homes.sort();
+    homes.dedup();
+    homes
+}
 
 /// `.git` 是否承载用户资产:HEAD 指向的分支**有提交**即视为用户仓库
 /// (改它的 hook / config 即提权 —— 用户随后在自己的终端跑 git,hook
@@ -769,38 +824,11 @@ impl OsSandbox {
         };
 
         // subpath 按字面路径匹配,不展开星号;必须为真实用户目录生成规则。
-        let mut homes = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            homes.push(home.canonicalize().unwrap_or(home));
-        }
-        if let Ok(entries) = std::fs::read_dir("/Users") {
-            for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    homes.push(entry.path());
-                }
-            }
-        }
-        homes.sort();
-        homes.dedup();
+        let homes = candidate_homes();
         let sensitive_reads = homes
             .iter()
             .flat_map(|home| {
-                [
-                    ".ssh",
-                    ".aws",
-                    ".gnupg",
-                    ".kube",
-                    ".docker",
-                    ".config/gh",
-                    ".netrc",
-                    ".npmrc",
-                    ".pypirc",
-                    ".cargo/credentials",
-                    ".config/git/credentials",
-                    "Library/Keychains",
-                ]
-                .map(|suffix| {
+                SENSITIVE_READ_SUFFIXES.iter().map(|suffix| {
                     format!(
                         "(deny file-read* (subpath {}))",
                         serde_json::to_string(&home.join(suffix).to_string_lossy())
@@ -812,8 +840,9 @@ impl OsSandbox {
             .join("\n            ");
 
         // 元数据只读:workspace 与额外目录顶层的 `.git` / `.agents` / `.aws`
-        // / `.zhuye`(与 `zhuye-tools::sandbox` 的 `PROTECTED_WRITE_COMPONENTS`
-        // 同口径:改 hook / 改凭据即提权),外加宿主显式要求的受保护路径。
+        // / `.zhuye`(与 `zhuye-tools::sandbox` 共用 [`DEFAULT_PROTECTED_ENTRIES`]
+        // 与 [`PROTECTED_ZHUYE_CHILDREN`]:改 hook / 改凭据即提权),外加宿主显式
+        // 要求的受保护路径。
         // deny 置于 allow 之后(Seatbelt 后匹配优先),嵌套 `.git`
         // (submodule)由文件工具层的分量检查兜底。
         //
@@ -861,21 +890,8 @@ impl OsSandbox {
         // worktrees / uploads…),枚举豁免已被 CI 证伪(A23 / plan / spill
         // 三连误伤),改为整树放行 + 显式 deny 提权子项。规则顺序依赖
         // Seatbelt 后匹配优先:最终命中 = 最后一条匹配规则。
-        // 与 zhuye-tools::sandbox 的 PROTECTED_ZHUYE_CHILDREN 同口径
-        // (两处手工同步 —— 文件工具的精细拒绝在工具层,本表兜底 bash
-        // 重定向这类不经文件工具的写入)。
-        const PROTECTED_ZHUYE_CHILDREN: [&str; 10] = [
-            "config.toml",
-            "permissions.toml",
-            "remote-hosts.json",
-            "sessions",
-            "cron",
-            "prompt_history.jsonl",
-            "workspaces.json",
-            "quota-state.json",
-            "session-notes",
-            "autopilot",
-        ];
+        // 与 zhuye-tools::sandbox 共用顶层 `PROTECTED_ZHUYE_CHILDREN`
+        // (文件工具的精细拒绝在工具层,本表兜底 bash 重定向这类不经文件工具的写入)。
         let zhuye_allow = meta_roots
             .iter()
             .map(|root| {

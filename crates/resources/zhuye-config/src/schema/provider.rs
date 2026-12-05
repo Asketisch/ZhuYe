@@ -44,49 +44,8 @@ fn default_weight() -> u32 {
     1
 }
 
-/// token plan 配额声明。
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct QuotaConfig {
-    /// 配额重置周期(秒)。如 5h = 18000。
-    pub window_secs: u64,
-    /// 窗口内最大 token 数(input + output)。
-    pub max_tokens: u64,
-    /// 配额数据来源。`None` = 本地统计(默认);`Some` = 调厂商 quota API。
-    #[serde(default)]
-    pub check_via: Option<QuotaSource>,
-}
-
-/// 厂商 quota API 路由。
-///
-/// v1.12 智能切换扩容:除套餐窗口类(Kimi / Zhipu / Minimax / Zenmux)
-/// 外,新增钱包余额类九家(DeepSeek / Moonshot / SiliconFlow / StepFun /
-/// OpenRouter / Novita / 智谱账户余额 / AiHubMix / new-api 中转站)——
-/// 查询账户剩余金额,`balance <= 0` 判耗尽。新增变体是 Protocol v0
-/// 允许的向后兼容扩展;旧版本读到新变体会反序列化失败,消费方(桌面端)
-/// 需同步升级指针。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaSource {
-    Kimi,
-    Zhipu,
-    Minimax,
-    Zenmux,
-    Volcengine,
-    AnthropicUsage,
-    OpenAIUsage,
-    // ── v1.12 钱包余额类 ──
-    Deepseek,
-    Moonshot,
-    Siliconflow,
-    Stepfun,
-    Openrouter,
-    Novita,
-    /// 智谱账户余额(区别于套餐窗口的 [`QuotaSource::Zhipu`])。
-    ZhipuBalance,
-    Aihubmix,
-    /// new-api / one-api 中转站(base_url 为站点地址)。
-    Newapi,
-}
+/// 配额定义：单源位于 `zhuye-llm`，此处直接重导出以维持 `zhuye_config::{QuotaConfig, QuotaSource}` 兼容。
+pub use zhuye_llm::{QuotaConfig, QuotaSource};
 
 impl CredentialConfig {
     /// 转为 `zhuye_llm::Credential`。

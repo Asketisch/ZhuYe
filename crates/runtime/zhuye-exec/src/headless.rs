@@ -17,7 +17,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zhuye_config::ConfigWatcher;
 use zhuye_core::{AgentConfig, AgentThread};
-use zhuye_hooks::builtins::{PlanModeGate, build_read_before_edit};
 use zhuye_llm::ModelRegistry;
 use zhuye_mcp::McpConnectionManager;
 use zhuye_plugin::runtime::{PluginBootstrapOptions, SharedPluginRuntime, bootstrap_plugins_v2};
@@ -26,13 +25,13 @@ use zhuye_task::coordinator::CoordinatorConfig;
 use zhuye_tools::{Sanitizer, ToolRegistry, ToolSource};
 
 use crate::bootstrap::{
-    self, bootstrap_lsp, bootstrap_m4, bootstrap_m5, bootstrap_m6, bootstrap_resume,
+    ResumeBundle, bootstrap_lsp, bootstrap_m4, bootstrap_m5, bootstrap_m6, bootstrap_resume,
+    register_exec_m4_tools,
 };
 use crate::jsonl::JsonlWriter;
 use crate::reload::spawn_reload_task;
 use crate::runtime_config::{
-    apply_coordinator_from_config, build_quota_tracker, build_sanitizer, build_telemetry_sink,
-    init_tracing,
+    apply_coordinator_from_config, build_sanitizer, build_telemetry_sink, init_tracing,
 };
 
 /// headless bootstrap 的公共参数(exec / serve 各自的 args 投影)。
@@ -208,13 +207,6 @@ pub struct HeadlessCommon {
     pub reload_tx: mpsc::Sender<Event>,
     /// `reload_tx` 的接收端，新建和恢复会话均桥接到 stdout。
     pub(crate) _reload_rx: ReloadRxHandle,
-    /// v1.x:`[sandbox]` 段解析出的 OS 沙箱默认开关(env > config > 基线)。
-    /// `None` = 配置未表态(每 turn 跟随 env)。
-    pub sandbox_default: Option<bool>,
-    /// v1.x:`[sandbox].writable_dirs`(workspace 之外额外可写目录)。
-    pub sandbox_writable: Vec<PathBuf>,
-    /// v1.x:`[sandbox].allow_network`。
-    pub sandbox_network: Option<bool>,
     /// v1.x(tool-defer 门控插件,默认关):MCP 工具按需加载开关。
     /// `bootstrap_normal` / `bootstrap_resumed` 据此设置 `AgentConfig`。
     pub tool_defer_enabled: bool,
@@ -249,85 +241,23 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     let initial_cfg = zhuye_config::load_default_for_runtime()?;
     init_tracing(initial_cfg.analytics.as_ref());
 
-    // v1.x:`[sandbox]` 段启动期解析为 OS 沙箱默认开关(env > config >
-    // 基线,见 `OsSandbox::resolve`),经 `AgentConfig.sandbox_default` 注入
-    // 每 turn —— 取代此前的 `unsafe set_var` 进程级桥接(Rust 2024 下
-    // set_var 是 unsafe 且多线程有竞态;且旧桥接只处理 `Some(true)`,
-    // `os_level = Some(false)` 用户显式关闭反而无效)。
-    let sandbox_cfg = &initial_cfg.sandbox;
-    let sandbox_default = (sandbox_cfg.os_level.is_some()
-        || !sandbox_cfg.writable_dirs.is_empty()
-        || sandbox_cfg.allow_network)
-        .then(|| {
-            zhuye_sandbox::OsSandbox::resolve(
-                sandbox_cfg.os_level,
-                sandbox_cfg.writable_dirs.clone(),
-                sandbox_cfg.allow_network,
-            )
-            .enabled
-        });
-    let sandbox_writable = sandbox_cfg.writable_dirs.clone();
-    let sandbox_network = sandbox_cfg.allow_network.then_some(true);
-    if let Some(on) = sandbox_default {
-        tracing::info!(
-            enabled = on,
-            writable_dirs = sandbox_cfg.writable_dirs.len(),
-            allow_network = sandbox_cfg.allow_network,
-            "[sandbox] resolved → AgentConfig.sandbox_default (env 优先)"
-        );
-    }
-
     // `[sanitize]` 段接到 queue 的脱敏 pass;失败 → warn + fallback 默认。
     let sanitizer = build_sanitizer(initial_cfg.sanitize.as_ref());
 
-    // F01:`[prompt_guard]` 由 opt-in 转默认开启。优先级:
-    // env `ZHUYE_PROMPT_GUARD`(1/true 压开,0/false 压关)>
-    // `[prompt_guard] enabled` > 默认开启。开启后:
-    // - 工具输出进模型上下文前被扫描(Block 拦截 / Review 标注);
-    // - 外部工具(MCP/plugin/runtime)注册时扫描定义,Block 拒绝注册。
-    let prompt_guard_env = std::env::var("ZHUYE_PROMPT_GUARD")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase());
-    let prompt_guard_enabled = match prompt_guard_env.as_deref() {
-        Some("1") | Some("true") | Some("yes") => true,
-        Some("0") | Some("false") | Some("no") => false,
-        _ => initial_cfg
-            .prompt_guard
-            .as_ref()
-            .and_then(|s| s.enabled)
-            .unwrap_or(true),
-    };
-    let prompt_guard = prompt_guard_enabled.then(|| {
-        tracing::info!(
-            "[prompt_guard] enabled (F01 起默认开启,置 [prompt_guard] enabled=false 或 \
-             ZHUYE_PROMPT_GUARD=0 可关闭):工具输出与外部工具定义将做注入扫描"
-        );
-        Arc::new(zhuye_sanitize::prompt_guard::PromptGuard::new())
-    });
-    // F01:裁决统计(定义侧挂 registry,输出侧经 AgentConfig 进 queue)。
-    let guard_stats =
-        prompt_guard_enabled.then(|| Arc::new(zhuye_sanitize::guard_stats::GuardStats::new()));
+    // F01:`[prompt_guard]` 由 opt-in 转默认开启（委托 `zhuye_session`）。
+    let (prompt_guard, guard_stats) = zhuye_session::resolve_prompt_guard(&initial_cfg);
 
     // 从 `~/.zhuye/config.toml [hooks]` 段构建 HookEngine(含 builtin +
-    // 插件 hook),AgentThread 与 TaskManager 共享同一份。
-    // serve(hooks_explicit_only)把「未配置 = 全部启用」收紧为「未配置
-    // = 不启用任何内置 hook」:嵌入场景不应默认跑 verification 之类
-    // 会在宿主 cwd 执行 shell 命令的 Stop hook;显式列出的照常启用。
-    let mut hooks_cfg = zhuye_hooks::config::HooksConfig::from_zhuye_section(&initial_cfg.hooks);
-    if args.hooks_explicit_only && hooks_cfg.enabled.is_none() {
-        hooks_cfg.enabled = Some(Vec::new());
-    }
-    // verify-hooks 门控插件(默认关):插件启用 = 显式启用 verification /
-    // test_runner 两个内置 hook(双路径:config [hooks] 显式列出 OR 插件
-    // 启用;注入在 explicit-only 收紧之后,保证 serve / 嵌入场景同样生效)。
-    if zhuye_plugin::bundled_plugin_enabled(
-        "verify-hooks",
-        &resolve_enabled_plugins(args, &initial_cfg),
-        &initial_cfg.plugins.disabled_plugins,
-    ) {
-        hooks_cfg.enable_hook_names(&["verification", "test_runner"]);
-    }
-    let hook_engine: Arc<zhuye_hooks::HookEngine> = Arc::new(hooks_cfg.build_engine());
+    // 插件 hook),AgentThread 与 TaskManager 共享同一份（委托 `zhuye_session`）。
+    let plugin_enabled_ids = resolve_enabled_plugins(args, &initial_cfg);
+    let plugin_disabled_ids = initial_cfg.plugins.disabled_plugins.clone();
+    let hook_engine = zhuye_session::build_hook_engine(
+        &initial_cfg,
+        args.hooks_explicit_only,
+        &plugin_enabled_ids,
+        &plugin_disabled_ids,
+        &[],
+    );
 
     // 1. ModelRegistry(env 兜底;v1.3 起 `ZHUYE_MODEL=mock` 可离线注册
     //    mock provider)+ 热重载 watcher。
@@ -387,32 +317,16 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     // Receiver 会让 HeadlessCommon 无法 Clone;这里包成消费端句柄。
     let reload_rx = ReloadRxHandle(reload_rx);
 
-    // 2. 工具注册表(builtin 全量注册 —— 单一事实源
-    // `register_builtin_tools`,与 lib facade 共用,勿在此内联追加)。
-    let tools = Arc::new(ToolRegistry::default());
-    // F01:guard 接到注册表 —— 后续 MCP / plugin / runtime 工具注册时
-    // 扫描定义(Block 拒绝 / Review 标注);builtin 不经此扫描。
-    // 必须在 `register_builtin_tools` 之后、任何外部源注册之前挂好
-    // (builtin 直通不扫描,先后顺序无行为差,但统计实例要就位)。
-    tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
+    // 2. 工具注册表(builtin 全量注册 —— 单一事实源 `zhuye_session::default_tool_registry`)。
     let ask_uq_max = initial_cfg
         .ask_user_question
         .as_ref()
         .and_then(|s| s.resolved())
         .map(|r| r.max_questions as u32);
-    // 门控型 bundled 插件(web-search / notebook 等)按插件启用状态
-    // 决定是否注册;默认开插件在空配置下保持注册(外部用法零影响),
-    // 关闭走 `[plugins].disabled_plugins`(区别于 [active].disallowed_tools
-    // 的可见性过滤)。门控判定与插件挂载列表同源(--plugin 显式覆盖)。
-    let plugin_enabled_ids = resolve_enabled_plugins(args, &initial_cfg);
-    let plugin_disabled_ids = initial_cfg.plugins.disabled_plugins.clone();
     let gates = zhuye_plugin::bundled_tool_gates(&plugin_enabled_ids, &plugin_disabled_ids);
-    zhuye_tools::register_builtin_tools_with_gates(
-        &tools,
-        ask_uq_max,
-        Arc::new(zhuye_ast::AstTool::new()),
-        gates,
-    );
+    let tools = zhuye_session::default_tool_registry(ask_uq_max, gates);
+    // F01:guard 接到注册表 —— 后续 MCP / plugin / runtime 工具注册时扫描定义。
+    tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
 
     // task 系统:默认 FileTaskStore 持久化,`--ephemeral-*` / HOME 缺失
     // 时降级内存后端。
@@ -448,7 +362,6 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
         zhuye_task::TaskManager::new(task_store, team_store).with_hook_engine(hook_engine.clone()),
     );
     zhuye_task::register_task_tools(&tools, task_manager.clone());
-    bootstrap::TOOLS.with(|t| *t.borrow_mut() = Some(tools.clone()));
 
     // v1.4 D1:tokenizer feature 开启时注册 tiktoken 全局估算器
     // (set-once;失败仅 warn,回退启发式,不阻塞启动)。
@@ -498,9 +411,6 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
         watcher,
         reload_tx,
         _reload_rx: reload_rx,
-        sandbox_default,
-        sandbox_writable,
-        sandbox_network,
     })
 }
 
@@ -511,172 +421,10 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
 /// send 失败后自然退出,不会泄漏。
 pub(crate) struct ReloadRxHandle(pub(crate) mpsc::Receiver<Event>);
 
-/// 装配权限层 + YOLO 分类器(normal 与 resume 分支共用)。
-///
-/// 优先级(链式 first-match-wins,更具体的作用域在前):
-/// config.toml `[permissions]`(会话) > project
-/// (`<workspace>/.zhuye/permissions.toml`) > 用户级
-/// (`$ZHUYE_HOME/permissions.toml`,默认 `~/.zhuye/permissions.toml`)。
-/// `add` / `remove` 委托链尾的用户级
-/// file store,运行时写入照旧落盘到用户文件;project 文件手工维护,
-/// 随工作区签入。
-///
-/// v1.5 修复:此前只有 normal 分支装配权限,resume 分支完全绕过
-/// v1.x:side-channel thread 工厂 —— 按 agent 名构造**独立** AgentThread。
-///
-/// 与主会话共用 bootstrap(agent 定义 / 工具 / memory store / policy),
-/// 差异两点:
-/// - **recorder = None** —— side-channel 不写主会话 rollout(「事件不进
-///   主历史」的承诺在这里落地);
-/// - **取消令牌由 registry 生成**(参数传入),不是主 token 的子级。
-struct SideChannelSecurity {
-    permission_resolver: Option<Arc<dyn zhuye_permissions::PermissionResolver>>,
-    yolo_classifier: Option<Arc<dyn zhuye_permissions::YoloClassifier>>,
-    yolo_threshold: f32,
-    parent_mode: Arc<parking_lot::RwLock<zhuye_protocol::PermissionMode>>,
-    approvals: bool,
-    sandbox_default: Option<bool>,
-    sandbox_writable: Vec<std::path::PathBuf>,
-    sandbox_network: Option<bool>,
-}
-
-fn build_side_channel_factory(
-    registry: zhuye_llm::SharedModelRegistry,
-    tools: Arc<ToolRegistry>,
-    cfg: zhuye_config::ZhuyeConfig,
-    telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
-    security: SideChannelSecurity,
-) -> zhuye_core::side_channel::SideContextThreadFactory {
-    Arc::new(
-        move |agent_name: &str,
-              cancel: CancellationToken,
-              context: zhuye_core::side_channel::SideChannelContext| {
-            let workspace = context.workspace;
-            let model = context.model;
-            // 独立注册表避免侧通道的 session 工具覆盖主会话工具。
-            let side_tools = Arc::new(ToolRegistry::new());
-            for (name, source) in tools.list_with_source() {
-                if let Some(tool) = tools.get(&name) {
-                    side_tools.register_with_source(source, tool);
-                }
-            }
-            let mut m4 = bootstrap_m4(
-                &workspace,
-                &side_tools,
-                agent_name,
-                &model,
-                &registry,
-                ThreadId::new(),
-                None,
-                &cfg,
-                telemetry.clone(),
-                // side-channel 独立槽(其摘要请求无主前缀可复用,历史形态)。
-                Arc::new(parking_lot::RwLock::new(None)),
-            )
-            .ok_or_else(|| {
-                zhuye_core::SideChannelStartError::Factory(format!(
-                    "side-channel: agent `{agent_name}` bootstrap failed"
-                ))
-            })?;
-            // 不写主历史:摘掉 recorder。
-            m4.recorder = None;
-            let mut thread_cfg = AgentConfig::new(model.clone(), workspace)
-                .with_m4(m4)
-                .with_policy(Arc::new(cfg.routing_policy_with(&model)))
-                .with_sandbox_default(security.sandbox_default)
-                .with_sandbox_writable(security.sandbox_writable.clone())
-                .with_sandbox_network(security.sandbox_network)
-                .with_approvals(security.approvals)
-                // v1.10 功能3/4:side-channel 代理与主会话同口径 ——
-                // 合并窗口覆盖表 + 初始思考强度。
-                .with_context_window_overrides(cfg.effective_context_window_overrides(&model))
-                .with_initial_effort(cfg.resolve_reasoning_effort())
-                .with_cancel(cancel);
-            thread_cfg.inherited_approval_mode = Some(security.parent_mode.clone());
-            // 侧通道不落盘;严格模式不能因此绕过父会话的执行记录要求。
-            thread_cfg.strict_tool_journal = cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
-            thread_cfg.serial_turns = cfg.turn_scheduling.as_ref().is_some_and(|s| s.serial);
-            thread_cfg.task_budget_limits = cfg.task_budget.as_ref().map(|s| s.limits());
-            thread_cfg.dynamic_context = cfg.dynamic_context.as_ref().is_some_and(|s| s.enabled);
-            thread_cfg.provenance_mode = cfg
-                .provenance
-                .as_ref()
-                .and_then(|s| s.mode.as_deref())
-                .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-                .unwrap_or_default();
-            thread_cfg.yolo_classifier = security.yolo_classifier.clone();
-            thread_cfg.yolo_threshold = security.yolo_threshold;
-            if let Some(resolver) = &security.permission_resolver {
-                thread_cfg = thread_cfg.with_permission_resolver(resolver.clone());
-            }
-            let thread = AgentThread::new(
-                thread_cfg,
-                registry.clone(),
-                side_tools,
-                Some(build_sanitizer(cfg.sanitize.as_ref())),
-                None,
-            );
-            thread.register_hook(zhuye_core::side_channel::InheritedPlanGate::new(
-                security.parent_mode.clone(),
-            ));
-            Ok(thread)
-        },
-    )
-}
-
-/// 权限规则与 YOLO 分类器。
-async fn apply_permission_layers(
-    mut cfg: AgentConfig,
-    initial_cfg: &zhuye_config::ZhuyeConfig,
-    workspace: &std::path::Path,
-) -> AgentConfig {
-    let file_store: Arc<dyn zhuye_permissions::PermissionStore> =
-        match zhuye_permissions::FilePermissionStore::with_default_home() {
-            Ok(store) => Arc::new(store),
-            Err(error) => {
-                tracing::warn!(%error, "无法确定用户权限文件路径，仍应用会话与项目规则");
-                Arc::new(zhuye_permissions::InMemoryPermissionStore::new())
-            }
-        };
-    let cfg_store: Arc<dyn zhuye_permissions::PermissionStore> =
-        Arc::new(zhuye_permissions::InMemoryPermissionStore::new());
-    if let Some(sec) = &initial_cfg.permissions {
-        let rules = sec.expanded_rules();
-        for rule in &rules {
-            if let Err(e) = cfg_store.add(rule.clone()).await {
-                tracing::warn!(error = %e, "permission rule from config.toml 落库失败,跳过");
-            }
-        }
-        tracing::info!(
-            rules = rules.len(),
-            "loaded permissions rules from config.toml [permissions]"
-        );
-    }
-    // v1.5:project 级权限 —— `<workspace>/.zhuye/permissions.toml`。
-    let project_path = workspace.join(".zhuye").join("permissions.toml");
-    let project_store: Arc<dyn zhuye_permissions::PermissionStore> = Arc::new(
-        zhuye_permissions::FilePermissionStore::with_path(project_path.clone()),
-    );
-    if let Ok(rules) = project_store.list().await {
-        if !rules.is_empty() {
-            tracing::info!(
-                rules = rules.len(),
-                path = %project_path.display(),
-                "loaded project permissions from .zhuye/permissions.toml"
-            );
-        }
-    }
-    let chained: Arc<dyn zhuye_permissions::PermissionStore> =
-        Arc::new(zhuye_permissions::ChainedPermissionStore::new(vec![
-            cfg_store,
-            project_store,
-            file_store,
-        ]));
-    let resolver: Arc<dyn zhuye_permissions::PermissionResolver> =
-        Arc::new(zhuye_permissions::StorePermissionResolver::new(chained));
-    cfg = cfg.with_permission_resolver(resolver);
-    cfg.yolo_classifier = Some(Arc::new(zhuye_permissions::HeuristicYoloClassifier));
-    cfg
+fn exec_side_channel_post_m4_hook() -> zhuye_session::SideChannelPostM4Hook {
+    Arc::new(|side_tools, m4_out, agent_name, thread_id| {
+        register_exec_m4_tools(side_tools, m4_out, agent_name, thread_id);
+    })
 }
 
 /// v1.11 基建#11 / v1.x plan-mode:会话初始权限模式选择(纯函数,便于单测)。
@@ -954,11 +702,11 @@ fn spawn_reload_drainer(mut rx: mpsc::Receiver<Event>) {
     });
 }
 
-/// 装配普通分支后半段(与原 `async_main` 普通分支逐行对应),返回
-/// 可供 exec / serve 使用的 session。
-pub async fn bootstrap_normal(
+/// 统一会话后半段装配（normal 与 resume 共用单一路径，彻底消除两条分支间的漂移）。
+async fn bootstrap_session(
     common: HeadlessCommon,
     args: &HeadlessArgs,
+    resume: Option<ResumeBundle>,
 ) -> anyhow::Result<HeadlessSession> {
     let HeadlessCommon {
         initial_cfg,
@@ -976,21 +724,19 @@ pub async fn bootstrap_normal(
         watcher,
         reload_tx,
         _reload_rx: ReloadRxHandle(reload_rx),
-        sandbox_default,
-        sandbox_writable,
-        sandbox_network,
         tool_defer_enabled,
     } = common;
 
-    // M4 bootstrap:agent 定义、skills、压缩器、记忆、prompt 构建器。
-    let thread_id = ThreadId::new();
-    let telemetry_sink = build_telemetry_sink(&initial_cfg);
+    let is_resumed = resume.is_some();
+    let thread_id = resume.as_ref().map_or_else(ThreadId::new, |b| b.thread_id);
+    let agent_name = args.agent.as_deref().unwrap_or("default");
+    let telemetry_sink = build_telemetry_sink(&initial_cfg, None);
     let compact_prefix_slot: zhuye_core::config::CompactPrefixSlot =
         Arc::new(parking_lot::RwLock::new(None));
     let m4 = bootstrap_m4(
         &workspace,
         &tools,
-        args.agent.as_deref().unwrap_or("default"),
+        agent_name,
         &model,
         &registry,
         thread_id,
@@ -999,34 +745,33 @@ pub async fn bootstrap_normal(
         telemetry_sink.clone(),
         compact_prefix_slot.clone(),
     )
-    .expect("bootstrap_m4 must succeed for the normal (non-resume) path");
+    .expect("bootstrap_m4 must succeed for headless/serve session");
     let policy = Arc::new(initial_cfg.routing_policy_with(&model));
-
-    // M5 bootstrap:subagent 工具(call_<role>)。
     let parent_recorder: Arc<dyn zhuye_protocol::RolloutRecorder> = m4
         .recorder
         .clone()
         .unwrap_or_else(|| Arc::new(zhuye_protocol::NullRecorder));
+    let skills_for_plugins = m4.skills.clone();
+
+    // M5:子代理工厂（normal 与 resume 共用，补齐 resume 的 runtime_registry 与 coordinator）。
     let factory = bootstrap_m5(
         &workspace,
-        args.agent.as_deref().unwrap_or("default"),
+        agent_name,
         &model,
         &registry,
+        tools.clone(),
         thread_id,
         parent_recorder.clone(),
         &m4,
         &initial_cfg,
     );
     factory.set_telemetry(telemetry_sink.clone());
-    // v1.4 A1:子代理运行注册表 + 主会话令牌注入 —— 同一 `Arc` 双侧共享
-    // (主 cfg 的 `Op::Interrupt { child_id }` 路由侧 / 工厂的 spawn 登记
-    // 侧);同时把主会话 Ctrl-C 令牌覆盖进 factory,让子代理的 child_token
-    // 挂在会话令牌之下,Shutdown / Ctrl-C 能级联取消在飞子代理。
+    // 修复原因/依据:此前仅 normal 分支装配 SubagentRuntimeRegistry，resume 会话无法通过
+    // `Op::Interrupt { child_id }` 定向取消子代理；现两条路径统一装配。
     let subagent_runtime = Arc::new(zhuye_core::SubagentRuntimeRegistry::new());
     factory.set_runtime_registry(subagent_runtime.clone());
     factory.set_cancel(cancel.clone());
 
-    // Coordinator 模式整合:team spec 注入 factory + 统一开关。
     let coord_enabled = CoordinatorConfig::from_env_or_config(
         initial_cfg
             .coordinator
@@ -1034,14 +779,11 @@ pub async fn bootstrap_normal(
             .unwrap_or(&zhuye_config::CoordinatorSection::default()),
     )
     .enabled;
-    if coord_enabled {
-        if let Err(e) = task_manager.sync_team_specs(&factory).await {
-            tracing::warn!(error = %e, "coordinator: sync_team_specs 失败");
-        }
+    if coord_enabled && let Err(e) = task_manager.sync_team_specs(&factory).await {
+        tracing::warn!(error = %e, "coordinator: sync_team_specs 失败");
     }
     apply_coordinator_from_config(&initial_cfg, &workspace, Some(&m4), &factory, &tools);
 
-    let skills_for_plugins = m4.skills.clone();
     let token_budget = zhuye_core::config::token_budget_from_env(
         initial_cfg
             .token_budget
@@ -1050,151 +792,100 @@ pub async fn bootstrap_normal(
     );
     let max_iterations =
         zhuye_core::config::max_iterations_from_env(initial_cfg.active.max_iterations);
-    let quota_tracker = build_quota_tracker(&initial_cfg);
-    // v1.5 R4:恢复上次的配额窗口(重启不静默重置;文件缺失 no-op)。
+    let quota_tracker = initial_cfg.build_quota_tracker();
     if let Some(t) = &quota_tracker {
         t.load_state();
     }
-    // v1.12 智能切换:smart-switch 门控装配(goal-queue 同款判定;
-    // 主动轮询任务由 serve_main 在拿到事件 sink 后启动)。
+    let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
+    // 修复原因/依据:此前 resume 分支硬编码 `smart_switch: None` 且错误注释称未装配
+    // quota_tracker，导致 `zhuye serve --resume` 永不轮询配额；现两条路径统一装配。
     let smart_switch = quota_tracker.as_ref().and_then(|t| {
-        let enabled = resolve_enabled_plugins(args, &initial_cfg);
-        let disabled = initial_cfg.plugins.disabled_plugins.clone();
-        zhuye_plugin::bundled_plugin_enabled(SMART_SWITCH_PLUGIN, &enabled, &disabled).then(|| {
+        zhuye_plugin::bundled_plugin_enabled(
+            SMART_SWITCH_PLUGIN,
+            &enabled_plugins,
+            &initial_cfg.plugins.disabled_plugins,
+        )
+        .then(|| {
             Arc::new(zhuye_llm::SmartSwitchController::new(
                 registry.clone(),
                 t.clone(),
             ))
         })
     });
-    // web_search 工具级 env:`[web_search].api_key` → BRAVE_API_KEY。
-    let mut tool_env = std::collections::HashMap::new();
-    if let Some(ws) = &initial_cfg.web_search {
-        if let Some(key) = &ws.api_key {
-            if !key.is_empty() {
-                tool_env.insert("BRAVE_API_KEY".to_string(), key.clone());
-            }
+
+    let mut cfg = zhuye_session::apply_zhuye_config(
+        AgentConfig::new(model.clone(), workspace.clone()),
+        &initial_cfg,
+        zhuye_session::AgentConfigOptions {
+            initial_permission_mode: Some(initial_permission_mode(args.full_auto, args.plan_mode)),
+            approvals: None,
+            cancel: Some(cancel),
+            session_id: Some(thread_id),
+            prompt_selection: None,
+            telemetry: telemetry_sink.clone(),
+            quota_tracker: quota_tracker.clone(),
+            token_budget,
+            max_iterations: Some(max_iterations),
+            compact_prefix_slot: Some(compact_prefix_slot),
+            policy: Some(policy),
+            tool_defer_enabled,
+            cache_warming_override: None,
+            prompt_guard,
+            guard_stats,
+            subagent_runtime: Some(subagent_runtime),
+            approval_context: Some(factory.approval_context()),
+            m4: Some(m4),
+            extra_tool_env: Default::default(),
+            apply_permissions: true,
+        },
+    );
+
+    if let Some(bundle) = &resume {
+        cfg = cfg.with_preload_messages(bundle.initial_messages.clone());
+        if let Some((snap_model, snap_system)) = &bundle.prompt_snapshot
+            && *snap_model == model
+        {
+            cfg.prompt_snapshot
+                .write()
+                .replace(zhuye_core::config::PromptSnapshotSlot {
+                    model: snap_model.clone(),
+                    system_json: snap_system.clone(),
+                    generation: cfg.current_cache_generation(),
+                    mutable_memory: String::new(),
+                    mutable_persona: String::new(),
+                });
+            tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
         }
+        *cfg.recovered_tool_executions.lock() = bundle.unsettled_tools.clone();
     }
 
-    let mut cfg = AgentConfig::new(model.clone(), workspace.clone())
-        .with_sandbox_default(sandbox_default)
-        .with_sandbox_writable(sandbox_writable.clone())
-        .with_sandbox_network(sandbox_network)
-        .with_m4(m4)
-        .with_approval_context(factory.approval_context())
-        .with_policy(policy)
-        .with_token_budget(token_budget)
-        .with_max_iterations(max_iterations)
-        .with_quota_tracker(quota_tracker.clone())
-        .with_tool_env(tool_env)
-        .with_telemetry(telemetry_sink.clone())
-        .with_cancel(cancel.clone())
-        .with_session_id(thread_id)
-        .with_subagent_runtime(subagent_runtime.clone())
-        // v1.10 功能3:`[context_windows]` per-model 表 + `[model].context_window`
-        // (作用于当前活跃模型)合并后的覆盖表 —— 此前 `[model]` 段的窗口
-        // 解析后无消费方,是死配置。
-        .with_context_window_overrides(initial_cfg.effective_context_window_overrides(&model))
-        // v1.10 功能4:`[model].reasoning_effort` 作为会话初始思考强度
-        // (运行时仍可经 `Op::SetEffort` 覆盖;发 wire 前按模型族钳制)。
-        .with_initial_effort(initial_cfg.resolve_reasoning_effort())
-        // v1.11 基建#11 / v1.x plan-mode:初始权限模式选择(纯函数见
-        // `initial_permission_mode`,含 full_auto → Bubble 的安全基线注释)。
-        .with_initial_permission_mode(initial_permission_mode(args.full_auto, args.plan_mode))
-        // v1.x:compact 主前缀槽与摘要器共享(摘要请求命中主前缀缓存)。
-        .with_compact_main_prefix_slot(compact_prefix_slot);
-    cfg = apply_permission_layers(cfg, &initial_cfg, &workspace).await;
-    // v1.x:prompt injection guard 注入(None = 关闭;子代理 factory
-    // 自行读同一 config,这里只接主会话与 resume 路径)。
-    cfg.prompt_guard = prompt_guard.clone();
-    cfg.guard_stats = guard_stats.clone();
-    cfg.strict_tool_journal = initial_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
-    cfg.serial_turns = initial_cfg
-        .turn_scheduling
-        .as_ref()
-        .is_some_and(|s| s.serial);
-    cfg.task_budget_limits = initial_cfg.task_budget.as_ref().map(|s| s.limits());
-    cfg.dynamic_context = initial_cfg
-        .dynamic_context
-        .as_ref()
-        .is_some_and(|s| s.enabled);
-    cfg.provenance_mode = initial_cfg
-        .provenance
-        .as_ref()
-        .and_then(|s| s.mode.as_deref())
-        .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-        .unwrap_or_default();
-    // v1.x(tool-defer 门控):MCP 工具按需加载开关。
-    cfg.tool_defer_enabled = tool_defer_enabled;
-    // v1.x:`[cache_warming]` 段 → 保温调度器设置(默认关闭,显式
-    // opt-in;quota / telemetry 句柄此时已就位,一并挂入)。
-    if let Some(section) = &initial_cfg.cache_warming {
-        cfg.enable_cache_warming(section.resolved());
-    }
-    // v1.x:`[tool_results]` 段 → 工具结果预算(超长输出落盘 + 信封)。
-    if let Some(section) = &initial_cfg.tool_results {
-        let resolved = section.resolved();
-        cfg.result_budget = Some(Arc::new(zhuye_tools::result_budget::ResultBudget {
-            enabled: true,
-            max_inline_bytes: resolved.max_inline_bytes,
-            preview_chars: resolved.preview_chars,
-            persist: resolved.persist,
-        }));
-    }
-    // 侧通道复用主会话策略,避免独立执行绕过权限规则。
-    let side_channel_driver = zhuye_core::side_channel::SideChannelDriver::new_with_context(
-        zhuye_core::side_channel::SideChannelRegistry::new(),
-        cfg.workspace.clone(),
-        cfg.model.clone(),
-        build_side_channel_factory(
-            registry.clone(),
-            tools.clone(),
-            initial_cfg.clone(),
-            telemetry_sink.clone(),
-            SideChannelSecurity {
-                permission_resolver: cfg.permission_resolver.clone(),
-                yolo_classifier: cfg.yolo_classifier.clone(),
-                yolo_threshold: cfg.yolo_threshold,
-                parent_mode: cfg.permission_mode.clone(),
-                approvals: cfg.approvals,
-                sandbox_default,
-                sandbox_writable: sandbox_writable.clone(),
-                sandbox_network,
-            },
-        ),
+    // 修复原因/依据:必须先在 cfg 上挂载 `side_channel_driver` 再调 `factory.set_parent_config`,
+    // 此前 resume 分支顺序颠倒导致子代理无法继承主会话 side-channel driver。
+    let side_channel_driver = zhuye_session::build_side_channel_driver(
+        &cfg,
+        registry.clone(),
+        tools.clone(),
+        initial_cfg.clone(),
+        telemetry_sink,
+        Some(exec_side_channel_post_m4_hook()),
     );
     cfg = cfg.with_side_channel_driver(side_channel_driver);
     factory.set_parent_config(cfg.clone());
     factory.set_workspace(cfg.current_workspace());
     factory.set_rollout_base(zhuye_rollout::path::default_base());
-    let cfg_for_reload = cfg.clone(); // 共享 model Arc<RwLock>
-    // v1.10 功能2:goal 槽的共享 Arc 先取出(构造 GoalTool 用,避免
-    // 工具持有 AgentThread 造成引用环)。
+
+    let cfg_for_reload = cfg.clone();
     let goal_slot = cfg.goal.clone();
     let thread = Arc::new(AgentThread::new(
         cfg,
         registry.clone(),
         tools.clone(),
-        Some(sanitizer.clone()),
+        Some(sanitizer),
         Some(hook_engine.clone()),
     ));
-    // v1.x:Activity 审计(WP12)—— 会话事件沉淀到
-    // `~/.zhuye/activity/activity.jsonl`。独立 receiver,与 stdout
-    // drainer 并行互不阻塞;`[telemetry].activity=false` 关闭。
-    if initial_cfg
-        .telemetry
-        .as_ref()
-        .is_none_or(|t| t.activity_enabled())
-    {
-        let logger = zhuye_telemetry::ActivityLogger::with_default_home();
-        let rx = thread.subscribe_session();
-        tokio::spawn(zhuye_telemetry::pump_events(logger, rx));
-    }
+    zhuye_session::maybe_spawn_activity_logger(&thread, &initial_cfg);
 
-    // Cron 真实调度:到期把 job.prompt 作为 user_input 注入。
-    // v1.x:启用持久化(`~/.zhuye/cron/<session>.json`)—— resume 同一
-    // thread id 时 job 恢复,进程退出不再丢。坏文件不覆盖、起步为空。
+    // Cron 与 Autopilot 调度器（normal 与 resume 共用）。
     let cron_scheduler = {
         let mut scheduler =
             zhuye_stream::CronScheduler::new(Some(thread.submission_sender()), thread_id);
@@ -1212,17 +903,16 @@ pub async fn bootstrap_normal(
         let _handle = cron_driver;
         std::future::pending::<()>().await;
     });
-    tracing::info!(session_id = %thread_id, tick_secs = cron_tick_secs(), "cron scheduler started");
-
-    // v1.x:Autopilot 真实调度(config.json opt-in;到期注入真实 turn)。
+    tracing::info!(
+        session_id = %thread_id,
+        tick_secs = cron_tick_secs(),
+        resumed = is_resumed,
+        "cron scheduler started"
+    );
     spawn_autopilot_driver(&thread);
 
-    // Plan mode hooks:PlanModeGate + read_before_edit。
-    thread.register_hook(PlanModeGate::default_mode());
-    // v1.11 重构:AGENTS.md 首轮注入 + 跨会话笔记召回 —— 特性以
-    // UserPromptSubmit 内置 hook 形态挂在 exec 层,不进引擎循环
-    // (见 builtin_hooks.rs 模块文档)。`[active] agents_md = false`
-    // 显式关闭时不注册 AgentsMdHook。
+    // Plan mode hooks + read_before_edit + exec 上下文注入 hooks。
+    zhuye_session::register_plan_and_edit_hooks(&thread, &initial_cfg);
     if initial_cfg.active.agents_md.unwrap_or(true) {
         let user_data_dir = zhuye_config::data_path_or_relative(&[]);
         thread.register_hook(crate::builtin_hooks::AgentsMdHook::new(
@@ -1230,8 +920,6 @@ pub async fn bootstrap_normal(
             Some(user_data_dir),
         ));
     }
-    // v1.11 M5a:sqlite 记忆后端时限定召回归属 workspace(旧无归属
-    // 笔记不参加跨项目召回);旧后端保持无过滤口径。
     let recall_hook = crate::builtin_hooks::CrossSessionRecallHook::new(thread_id.to_string());
     let recall_hook = if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
         recall_hook.with_workspace_filter(workspace.display().to_string())
@@ -1239,28 +927,16 @@ pub async fn bootstrap_normal(
         recall_hook
     };
     thread.register_hook(recall_hook);
-    let rbe_section = initial_cfg.hooks.read_before_edit.as_ref();
-    let (_rbe_state, rbe_hook) = build_read_before_edit(
-        rbe_section.and_then(|s| s.enabled),
-        rbe_section.and_then(|s| s.mtime_drift_tolerance_ms),
-    );
-    thread.register_hook(rbe_hook);
-    tracing::info!(
-        "registered read_before_edit hook (enabled={:?}, drift_ms={:?})",
-        rbe_section.and_then(|s| s.enabled),
-        rbe_section.and_then(|s| s.mtime_drift_tolerance_ms),
-    );
 
     if args.plan_mode {
         tracing::info!("exec started with --plan-mode; only read-only tools are usable");
     }
 
-    // MCP / LSP bootstrap(失败仅 warn,不阻塞主流程)。
-    // elicitation 等待表必须与 `AgentConfig.approval_context` 同一份 Arc,
-    // 否则宿主回执找不到 waiter(factory 的 context 就是 cfg 用的那份)。
+    // MCP / LSP + 4 个 MCP Resource/Prompt 工具（normal 与 resume 统一注册）。
     let mcp_manager = bootstrap_m6(
         &initial_cfg,
         reload_tx.clone(),
+        tools.clone(),
         factory.approval_context().mcp_elicitations.clone(),
     )
     .await;
@@ -1268,12 +944,9 @@ pub async fn bootstrap_normal(
         &initial_cfg,
         reload_tx.clone(),
         tools.clone(),
-        // lsp 门控插件粗粒度开关:显式禁用即整体关闭(config 语义不变)。
         initial_cfg.plugins.is_disabled("lsp"),
     )
     .await;
-
-    // 插件 runtime —— 挂载 enabled_plugins 能力。
     let mcp_for_plugins = mcp_manager.clone().unwrap_or_else(|| {
         let (tx, _rx) = tokio::sync::mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
         Arc::new(McpConnectionManager::new(tx))
@@ -1284,7 +957,6 @@ pub async fn bootstrap_normal(
     tools.register(Arc::new(zhuye_mcp::ReadMcpResourceTool::new(
         mcp_for_plugins.clone(),
     )));
-    // v1.6:MCP Prompts 原语(与 Resources 对齐的第三类原语)。
     tools.register(Arc::new(zhuye_mcp::ListMcpPromptsTool::new(
         mcp_for_plugins.clone(),
     )));
@@ -1292,7 +964,6 @@ pub async fn bootstrap_normal(
         mcp_for_plugins.clone(),
     )));
 
-    let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
     let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
         Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
             &initial_cfg,
@@ -1320,17 +991,15 @@ pub async fn bootstrap_normal(
         },
     )
     .await;
-    // B4:用户级 slash 命令目录(workspace + 用户级),与 plugin 命令
-    // 同表共存(裸名 vs `<plugin>:` 前缀名)。
+
     let user_cmd_dirs = vec![
         thread
             .config()
             .current_workspace()
             .join(".zhuye")
             .join("commands"),
-        zhuye_config::data_path(&[]).map_or_else(|| Default::default(), |d| d.join("commands")),
+        zhuye_config::data_path(&[]).map_or_else(Default::default, |d| d.join("commands")),
     ];
-    // SharedPluginRuntime 是锁包装:快照内部句柄尽快释放(展开范式同款)。
     let user_cmds = {
         let guard = plugin_runtime.lock().await;
         match guard.as_ref() {
@@ -1339,25 +1008,27 @@ pub async fn bootstrap_normal(
         }
     };
     if user_cmds > 0 {
-        tracing::info!(count = user_cmds, "user slash commands mounted");
+        tracing::info!(
+            count = user_cmds,
+            resumed = is_resumed,
+            "user slash commands mounted"
+        );
     }
 
-    // v1.10 功能2:goal + 队列模式(goal-queue 插件门控;未启用 no-op)。
     wire_goal_queue_plugin(
         &enabled_plugins,
         &initial_cfg.plugins.disabled_plugins,
-        &tools.clone(),
+        &tools,
         &thread,
         goal_slot,
         thread_id,
     );
 
-    // reload task + `ConfigReloaded` drainer(转发到 stdout JSONL)。
     spawn_reload_task(
-        registry.clone(),
+        registry,
         watcher,
         reload_tx,
-        config_path.clone(),
+        config_path,
         initial_cfg,
         cfg_for_reload,
         Some(factory),
@@ -1365,402 +1036,43 @@ pub async fn bootstrap_normal(
         mcp_manager,
         tools.clone(),
         Some(plugin_runtime.clone()),
-        Some(hook_engine.clone()),
+        Some(hook_engine),
     );
+    // 修复原因：丢弃接收端会使 MCP 交互请求无法送达宿主并被直接拒绝。
     spawn_reload_drainer(reload_rx);
 
-    // v1.11 基建#8(重构):后台记忆整理 —— 时间节流,触发留在 exec 层,
-    // 不进引擎循环(见 spawn_memory_consolidation_task 文档)。
-    spawn_memory_consolidation_task(&workspace, args.agent.as_deref().unwrap_or("default"));
+    spawn_memory_consolidation_task(&workspace, agent_name);
 
+    let (prior_messages, unsettled_inputs) = match resume {
+        Some(b) => (b.initial_messages.len(), b.unsettled_inputs.len()),
+        None => (0, 0),
+    };
     Ok(HeadlessSession {
         thread,
         tools,
-        prior_messages: 0,
+        prior_messages,
         plugin_runtime,
-        unsettled_inputs: 0,
+        unsettled_inputs,
         smart_switch,
     })
 }
 
-/// 装配 resume 分支:回放历史消息到全新 AgentThread,并与普通分支共用
-/// 完整 M4/M5 装配 + 插件挂载。
-///
-/// 历史 resume 分支为了最小依赖用了测试辅助 `default_m4_deps`(空壳
-/// skills catalog + "You are a test agent." system prompt)且不带
-/// factory / plugin,导致续跑会话丢失 skills / 子代理 / 插件能力。
-/// 现在 resume 与普通分支同权:M4 真实装配(recorder 仍续写原
-/// session)、SubAgentFactory 在位、`enabled_plugins` 挂载且
-/// `[plugins]` 段热重载生效。
+/// 装配普通分支后半段,返回可供 exec / serve 使用的 session。
+pub async fn bootstrap_normal(
+    common: HeadlessCommon,
+    args: &HeadlessArgs,
+) -> anyhow::Result<HeadlessSession> {
+    bootstrap_session(common, args, None).await
+}
+
+/// 装配 resume 分支:回放历史消息并与普通分支共用同一 [`bootstrap_session`] 主路径。
 pub async fn bootstrap_resumed(
     common: HeadlessCommon,
     args: &HeadlessArgs,
     thread_id_str: &str,
 ) -> anyhow::Result<HeadlessSession> {
-    let HeadlessCommon {
-        initial_cfg,
-        config_path,
-        registry,
-        hook_engine,
-        sanitizer,
-        prompt_guard,
-        guard_stats,
-        tools,
-        task_manager: _task_manager,
-        cancel,
-        workspace,
-        model,
-        watcher,
-        reload_tx,
-        _reload_rx: ReloadRxHandle(reload_rx),
-        sandbox_default,
-        sandbox_writable,
-        sandbox_network,
-        tool_defer_enabled,
-    } = common;
-
     let bundle = bootstrap_resume(thread_id_str).await?;
-    let thread_id = bundle.thread_id;
-    let telemetry_sink = build_telemetry_sink(&initial_cfg);
-    // 与普通分支相同的 M4 装配:真实 skills 扫描 + 记忆 + 压缩器 + note
-    // 落盘。`bootstrap_m4` 内部按 thread_id 续写同一 JSONL,与旧 resume
-    // 的 `resume_recorder` 等价。
-    let compact_prefix_slot: zhuye_core::config::CompactPrefixSlot =
-        Arc::new(parking_lot::RwLock::new(None));
-    let m4 = bootstrap_m4(
-        &workspace,
-        &tools,
-        args.agent.as_deref().unwrap_or("default"),
-        &model,
-        &registry,
-        thread_id,
-        initial_cfg.compact.trigger_tokens,
-        &initial_cfg,
-        telemetry_sink.clone(),
-        compact_prefix_slot.clone(),
-    )
-    .expect("bootstrap_m4 must succeed for the resume path");
-    let resume_recorder: Arc<dyn zhuye_protocol::RolloutRecorder> = m4
-        .recorder
-        .clone()
-        .unwrap_or_else(|| Arc::new(zhuye_protocol::NullRecorder));
-    let skills_for_plugins = m4.skills.clone();
-    // M5:子代理工厂 —— 插件 agents 能力与内置 subagent spec 都落在这里。
-    let factory = bootstrap_m5(
-        &workspace,
-        args.agent.as_deref().unwrap_or("default"),
-        &model,
-        &registry,
-        thread_id,
-        resume_recorder.clone(),
-        &m4,
-        &initial_cfg,
-    );
-    factory.set_telemetry(telemetry_sink.clone());
-    factory.set_cancel(cancel.clone());
-    let quota_tracker = build_quota_tracker(&initial_cfg);
-    if let Some(t) = &quota_tracker {
-        t.load_state();
-    }
-    let cfg = AgentConfig::new(model.clone(), workspace.clone())
-        .with_sandbox_default(sandbox_default)
-        .with_sandbox_writable(sandbox_writable.clone())
-        .with_sandbox_network(sandbox_network)
-        .with_m4(m4)
-        .with_approval_context(factory.approval_context())
-        .with_policy(Arc::new(initial_cfg.routing_policy_with(&model)))
-        // 修复原因：恢复分支曾漏装预算和迭代上限，使恢复后突破已配置限制。
-        .with_token_budget(zhuye_core::config::token_budget_from_env(
-            initial_cfg
-                .token_budget
-                .as_ref()
-                .and_then(|s| s.session_total_tokens),
-        ))
-        .with_max_iterations(zhuye_core::config::max_iterations_from_env(
-            initial_cfg.active.max_iterations,
-        ))
-        .with_quota_tracker(quota_tracker.clone())
-        .with_telemetry(telemetry_sink.clone())
-        .with_cancel(cancel.clone())
-        // 回填 session_id:submission_loop 每轮 `rec.replay(cfg.session_id)`
-        // 重建历史 —— 未设置时是随机新 uuid,永远命不中原文件,恢复的
-        // 历史进不了模型上下文(跨轮失忆)。三处 id(文件名 /
-        // session_meta.session_id / 此处)对齐后,历史稳定进入每轮 base。
-        .with_session_id(thread_id)
-        // v1.10 功能3/4:与 normal 分支同口径 —— 合并后的窗口覆盖表 +
-        // 初始思考强度。
-        .with_context_window_overrides(initial_cfg.effective_context_window_overrides(&model))
-        .with_initial_effort(initial_cfg.resolve_reasoning_effort())
-        .with_initial_permission_mode(initial_permission_mode(args.full_auto, args.plan_mode))
-        .with_preload_messages(bundle.initial_messages.clone())
-        // v1.x:compact 主前缀槽与摘要器共享(resume 同口径)。
-        .with_compact_main_prefix_slot(compact_prefix_slot);
-    // v1.x:Prompt Snapshot 激活 —— 快照 model 与当前模型一致时,后续
-    // system 按快照字节发送(跨重启前缀稳定,缓存不失效);代际失效
-    // (压缩 / 工具集 / prompt 切换)与重捕获由 model_call 管理。
-    if let Some((snap_model, snap_system)) = &bundle.prompt_snapshot
-        && *snap_model == model
-    {
-        cfg.prompt_snapshot
-            .write()
-            .replace(zhuye_core::config::PromptSnapshotSlot {
-                model: snap_model.clone(),
-                system_json: snap_system.clone(),
-                generation: cfg.current_cache_generation(),
-                // 可变注入段(memory / persona)落盘快照不带 —— 填空串让
-                // 首 turn 的快照校验判失配,按当轮检索值重渲染一次并重
-                // 捕获(保守正确:resume 后注入内容以当下盘上状态为准)。
-                mutable_memory: String::new(),
-                mutable_persona: String::new(),
-            });
-        tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
-    }
-    // 与 normal 分支同权:权限三层装配(config > project > user)+ YOLO
-    // 分类器。此前 resume 分支漏装,resume 会话会绕过权限规则。
-    let mut cfg = apply_permission_layers(cfg, &initial_cfg, &workspace).await;
-    *cfg.recovered_tool_executions.lock() = bundle.unsettled_tools.clone();
-    // v1.x:prompt injection guard 注入(resume 路径与新会话一致)。
-    cfg.prompt_guard = prompt_guard.clone();
-    cfg.guard_stats = guard_stats.clone();
-    cfg.strict_tool_journal = initial_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
-    cfg.serial_turns = initial_cfg
-        .turn_scheduling
-        .as_ref()
-        .is_some_and(|s| s.serial);
-    cfg.task_budget_limits = initial_cfg.task_budget.as_ref().map(|s| s.limits());
-    cfg.dynamic_context = initial_cfg
-        .dynamic_context
-        .as_ref()
-        .is_some_and(|s| s.enabled);
-    cfg.provenance_mode = initial_cfg
-        .provenance
-        .as_ref()
-        .and_then(|s| s.mode.as_deref())
-        .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-        .unwrap_or_default();
-    // v1.x(tool-defer 门控):MCP 工具按需加载开关(resume 同口径)。
-    cfg.tool_defer_enabled = tool_defer_enabled;
-    // v1.x:`[cache_warming]` 段 → 保温调度器设置(resume 路径与
-    // 新会话同口径)。
-    if let Some(section) = &initial_cfg.cache_warming {
-        cfg.enable_cache_warming(section.resolved());
-    }
-    // v1.x:`[tool_results]` 段 → 工具结果预算(resume 路径同口径)。
-    if let Some(section) = &initial_cfg.tool_results {
-        let resolved = section.resolved();
-        cfg.result_budget = Some(Arc::new(zhuye_tools::result_budget::ResultBudget {
-            enabled: true,
-            max_inline_bytes: resolved.max_inline_bytes,
-            preview_chars: resolved.preview_chars,
-            persist: resolved.persist,
-        }));
-    }
-    factory.set_parent_config(cfg.clone());
-    factory.set_workspace(cfg.current_workspace());
-    factory.set_rollout_base(zhuye_rollout::path::default_base());
-    let side_channel_driver = zhuye_core::side_channel::SideChannelDriver::new_with_context(
-        zhuye_core::side_channel::SideChannelRegistry::new(),
-        cfg.workspace.clone(),
-        cfg.model.clone(),
-        build_side_channel_factory(
-            registry.clone(),
-            tools.clone(),
-            initial_cfg.clone(),
-            telemetry_sink.clone(),
-            SideChannelSecurity {
-                permission_resolver: cfg.permission_resolver.clone(),
-                yolo_classifier: cfg.yolo_classifier.clone(),
-                yolo_threshold: cfg.yolo_threshold,
-                parent_mode: cfg.permission_mode.clone(),
-                approvals: cfg.approvals,
-                sandbox_default,
-                sandbox_writable: sandbox_writable.clone(),
-                sandbox_network,
-            },
-        ),
-    );
-    let cfg = cfg.with_side_channel_driver(side_channel_driver);
-    let cfg_for_reload = cfg.clone();
-    // v1.10 功能2:goal 槽共享 Arc(同 normal 分支)。
-    let goal_slot = cfg.goal.clone();
-    let thread = Arc::new(AgentThread::new(
-        cfg,
-        registry.clone(),
-        tools.clone(),
-        Some(sanitizer.clone()),
-        Some(hook_engine.clone()),
-    ));
-    // v1.x:Activity 审计(resume 分支与 normal 同权;开关同 [telemetry].activity)。
-    if initial_cfg
-        .telemetry
-        .as_ref()
-        .is_none_or(|t| t.activity_enabled())
-    {
-        let logger = zhuye_telemetry::ActivityLogger::with_default_home();
-        let rx = thread.subscribe_session();
-        tokio::spawn(zhuye_telemetry::pump_events(logger, rx));
-    }
-    // v1.x:resume 分支补齐 CronTool + 持久化(此前只在 normal 分支装配,
-    // resume 会话里 cron 工具不存在 → "tool not found";持久化 store 也
-    // 没接,job 跨重启恢复不了)。store 以 thread_id 命名,与 normal 分支
-    // 同一文件 → 同一 session 的 job 跨重启可见。
-    {
-        let mut scheduler =
-            zhuye_stream::CronScheduler::new(Some(thread.submission_sender()), thread_id);
-        if let Some(base) = zhuye_stream::default_cron_base() {
-            scheduler = scheduler.with_store(zhuye_stream::store_path_for(&base, &thread_id));
-        }
-        tools.register_with_source(
-            ToolSource::Builtin,
-            Arc::new(crate::CronTool::new(Arc::new(scheduler.clone()))),
-        );
-        let cron_driver = scheduler.start(cron_tick_secs());
-        tokio::spawn(async move {
-            let _handle = cron_driver;
-            std::future::pending::<()>().await;
-        });
-        tracing::info!(session_id = %thread_id, tick_secs = cron_tick_secs(), "cron scheduler started (resume)");
-
-        // v1.x:resume 路径同样接 Autopilot(与 cron 对齐)。
-        spawn_autopilot_driver(&thread);
-    }
-    // 0.5:Plan mode 的执行机制是 hook,不是 permission mode。normal 分支
-    // 注册的 PlanModeGate / read_before_edit 在 resume 分支也要有。
-    // v1.x 修复:此前这组注册整体包在 `if args.plan_mode` 里,与 normal
-    // 分支(无条件注册)不对称 —— 不带 --plan-mode 的 resume:(a) 会话从
-    // 记录恢复为 Plan 模式时 PlanModeGate 缺席,只读边界失守;
-    // (b) AGENTS.md 注入 / 跨会话召回 / read_before_edit 全部丢失。
-    // PlanModeGate 自身按当前 mode 判定,无条件注册对非 Plan 会话无副作用。
-    thread.register_hook(PlanModeGate::default_mode());
-    // v1.11 重构:resume 路径同款内置注入 hooks(见上方普通分支注释)。
-    if initial_cfg.active.agents_md.unwrap_or(true) {
-        let user_data_dir = zhuye_config::data_path_or_relative(&[]);
-        thread.register_hook(crate::builtin_hooks::AgentsMdHook::new(
-            workspace.clone(),
-            Some(user_data_dir),
-        ));
-    }
-    // v1.11 M5a:sqlite 记忆后端时限定召回归属 workspace(旧无归属
-    // 笔记不参加跨项目召回);旧后端保持无过滤口径。
-    let recall_hook = crate::builtin_hooks::CrossSessionRecallHook::new(thread_id.to_string());
-    let recall_hook = if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
-        recall_hook.with_workspace_filter(workspace.display().to_string())
-    } else {
-        recall_hook
-    };
-    thread.register_hook(recall_hook);
-    let rbe_section = initial_cfg.hooks.read_before_edit.as_ref();
-    let (_rbe_state, rbe_hook) = build_read_before_edit(
-        rbe_section.and_then(|s| s.enabled),
-        rbe_section.and_then(|s| s.mtime_drift_tolerance_ms),
-    );
-    thread.register_hook(rbe_hook);
-    tracing::info!("resume path: registered PlanModeGate + agents_md + recall + read_before_edit");
-    // resume 也跑 MCP bootstrap,方便继续使用之前挂的 MCP server。
-    // elicitation 等待表必须与 `AgentConfig.approval_context` 同一份 Arc,
-    // 否则宿主回执找不到 waiter(factory 的 context 就是 cfg 用的那份)。
-    let mcp_manager = bootstrap_m6(
-        &initial_cfg,
-        reload_tx.clone(),
-        factory.approval_context().mcp_elicitations.clone(),
-    )
-    .await;
-    let _lsp_manager = bootstrap_lsp(
-        &initial_cfg,
-        reload_tx.clone(),
-        tools.clone(),
-        // lsp 门控插件粗粒度开关:显式禁用即整体关闭(config 语义不变)。
-        initial_cfg.plugins.is_disabled("lsp"),
-    )
-    .await;
-    // 插件 runtime —— resume 与普通分支同权:挂载 enabled_plugins。
-    let mcp_for_plugins = mcp_manager.clone().unwrap_or_else(|| {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
-        Arc::new(McpConnectionManager::new(tx))
-    });
-    let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
-        Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
-            &initial_cfg,
-            Some(&model),
-            quota_tracker,
-        ));
-    let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
-        zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
-    );
-    let plugin_runtime = bootstrap_plugins_v2(
-        tools.clone(),
-        hook_engine.clone(),
-        mcp_for_plugins,
-        skills_for_plugins,
-        factory.clone(),
-        PluginBootstrapOptions {
-            workspace: workspace.clone(),
-            session_id: thread_id,
-            model_registry: registry.clone(),
-            enabled_plugins: resolve_enabled_plugins(args, &initial_cfg),
-            disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
-            plugin_configs: initial_cfg.plugins.config.clone(),
-            event_tx: Some(reload_tx.clone()),
-            runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
-        },
-    )
-    .await;
-    // B4:resume 路径同样挂用户级命令目录(见 bootstrap_normal 注释)。
-    let user_cmd_dirs = vec![
-        thread
-            .config()
-            .current_workspace()
-            .join(".zhuye")
-            .join("commands"),
-        zhuye_config::data_path(&[]).map_or_else(|| Default::default(), |d| d.join("commands")),
-    ];
-    let user_cmds = {
-        let guard = plugin_runtime.lock().await;
-        match guard.as_ref() {
-            Some(rt) => rt.register_user_commands(&user_cmd_dirs),
-            None => 0,
-        }
-    };
-    if user_cmds > 0 {
-        tracing::info!(count = user_cmds, "user slash commands mounted (resume)");
-    }
-
-    // v1.10 功能2:resume 分支与 normal 同权(goal-queue 插件门控)。
-    wire_goal_queue_plugin(
-        &resolve_enabled_plugins(args, &initial_cfg),
-        &initial_cfg.plugins.disabled_plugins,
-        &tools.clone(),
-        &thread,
-        goal_slot,
-        thread_id,
-    );
-    spawn_reload_task(
-        registry.clone(),
-        watcher,
-        reload_tx,
-        config_path.clone(),
-        initial_cfg,
-        cfg_for_reload,
-        Some(factory),
-        Some(resume_recorder),
-        mcp_manager,
-        tools.clone(),
-        Some(plugin_runtime.clone()),
-        Some(thread.hook_engine()),
-    );
-    // 修复原因：丢弃接收端会使 MCP 交互请求无法送达宿主并被直接拒绝。
-    spawn_reload_drainer(reload_rx);
-
-    Ok(HeadlessSession {
-        thread,
-        tools,
-        prior_messages: bundle.initial_messages.len(),
-        unsettled_inputs: bundle.unsettled_inputs.len(),
-        plugin_runtime,
-        // resume 分支暂无 quota tracker 装配,smart-switch 随之缺省
-        // (与 goal-queue 的 resume 缺省口径一致)。
-        smart_switch: None,
-    })
+    bootstrap_session(common, args, Some(bundle)).await
 }
 
 /// 供 exec / serve 复用的 resume 三选一解析(`--resume` / `-c` / `-r`)。
@@ -1938,12 +1250,12 @@ mod side_channel_security_tests {
         let classifier: Arc<dyn zhuye_permissions::YoloClassifier> =
             Arc::new(zhuye_permissions::HeuristicYoloClassifier);
         let workspace = Arc::new(parking_lot::RwLock::new(dir.path().to_path_buf()));
-        let factory = build_side_channel_factory(
+        let factory = zhuye_session::build_side_channel_factory(
             Arc::new(ModelRegistry::new()),
             Arc::new(ToolRegistry::new()),
             zhuye_config::ZhuyeConfig::default(),
             None,
-            SideChannelSecurity {
+            zhuye_session::SideChannelSecurity {
                 permission_resolver: None,
                 yolo_classifier: Some(classifier.clone()),
                 yolo_threshold: 0.93,
@@ -1951,10 +1263,8 @@ mod side_channel_security_tests {
                     zhuye_protocol::PermissionMode::Auto,
                 )),
                 approvals: true,
-                sandbox_default: None,
-                sandbox_writable: Vec::new(),
-                sandbox_network: None,
             },
+            Some(exec_side_channel_post_m4_hook()),
         );
         let thread = factory(
             "default",
@@ -2203,5 +1513,161 @@ mod initial_mode_and_throttle_tests {
         if let Some(p) = prev {
             unsafe { std::env::set_var(VAR, p) };
         }
+    }
+
+    /// 回归守卫：`bootstrap_session` 的正常路径与 resume 路径必须对齐全部关键会话能力
+    /// （Coordinator、`SubagentRuntimeRegistry`、`smart_switch`、4 个 MCP Resource/Prompt
+    /// 工具、`hook_engine`、以及 `side_channel_driver` 先行挂载再传入 `factory.set_parent_config`）。
+    #[tokio::test]
+    async fn bootstrap_session_normal_and_resumed_have_aligned_capabilities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "").expect("write config.toml");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+        let make_common = |ws: PathBuf, cfg_path: PathBuf| {
+            let mut initial_cfg = zhuye_config::ZhuyeConfig {
+                coordinator: Some(zhuye_config::CoordinatorSection {
+                    enabled: Some(true),
+                    ..Default::default()
+                }),
+                model_group: vec![zhuye_config::ModelGroupSection {
+                    id: "mock".into(),
+                    credentials: vec![zhuye_config::CredentialConfig {
+                        label: "default".into(),
+                        quota: Some(zhuye_llm::QuotaConfig {
+                            window_secs: 3600,
+                            max_tokens: 1000,
+                            check_via: None,
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            initial_cfg.plugins.disabled_plugins.push("lsp".into());
+
+            let registry = Arc::new(ModelRegistry::new());
+            registry.register_pool(
+                "mock",
+                zhuye_llm::CredentialPool {
+                    entries: vec![zhuye_llm::PoolEntry {
+                        client: Arc::new(zhuye_llm::MockClient::with_script(vec![])),
+                        label: "default".into(),
+                        weight: 1,
+                    }],
+                },
+            );
+            let watcher =
+                ConfigWatcher::spawn(cfg_path.clone(), initial_cfg.clone()).expect("watcher");
+            let (reload_tx, reload_rx) = mpsc::channel::<Event>(8);
+            let sanitizer = build_sanitizer(initial_cfg.sanitize.as_ref());
+            let (prompt_guard, guard_stats) = zhuye_session::resolve_prompt_guard(&initial_cfg);
+            let hook_engine = zhuye_session::build_hook_engine(
+                &initial_cfg,
+                true,
+                &initial_cfg.plugins.enabled_plugins,
+                &initial_cfg.plugins.disabled_plugins,
+                &[],
+            );
+            let gates = zhuye_plugin::bundled_tool_gates(
+                &initial_cfg.plugins.enabled_plugins,
+                &initial_cfg.plugins.disabled_plugins,
+            );
+            let tools = zhuye_session::default_tool_registry(None, gates);
+            let task_manager = Arc::new(zhuye_task::TaskManager::new(
+                Arc::new(zhuye_task::InMemoryTaskStore::default()),
+                Arc::new(zhuye_task::InMemoryTeamStore::default()),
+            ));
+            HeadlessCommon {
+                initial_cfg,
+                config_path: cfg_path,
+                registry,
+                hook_engine,
+                sanitizer,
+                prompt_guard,
+                guard_stats,
+                tools,
+                task_manager,
+                cancel: CancellationToken::new(),
+                workspace: ws,
+                model: "mock/default".into(),
+                watcher,
+                reload_tx,
+                _reload_rx: ReloadRxHandle(reload_rx),
+                tool_defer_enabled: gates.tool_defer,
+            }
+        };
+
+        let args = HeadlessArgs {
+            ephemeral_tasks: true,
+            ephemeral_teams: true,
+            ..Default::default()
+        };
+
+        let normal = bootstrap_session(make_common(ws.clone(), cfg_path.clone()), &args, None)
+            .await
+            .expect("bootstrap normal session");
+
+        let resumed_tid = ThreadId::new();
+        let resumed = bootstrap_session(
+            make_common(ws, cfg_path),
+            &args,
+            Some(ResumeBundle {
+                thread_id: resumed_tid,
+                initial_messages: vec![],
+                prompt_snapshot: None,
+                unsettled_inputs: vec![],
+                unsettled_tools: vec![],
+            }),
+        )
+        .await
+        .expect("bootstrap resumed session");
+
+        // 1. 工具集（含 4 个 MCP Resource/Prompt 工具）完全一致。
+        let normal_tools = normal.tools.list();
+        let resumed_tools = resumed.tools.list();
+        assert_eq!(normal_tools, resumed_tools);
+        for mcp_tool in [
+            "ListMcpResources",
+            "ReadMcpResource",
+            "ListMcpPrompts",
+            "GetMcpPrompt",
+        ] {
+            assert!(
+                resumed_tools.iter().any(|t| t == mcp_tool),
+                "resume 路径缺失 MCP 工具 {mcp_tool}"
+            );
+        }
+
+        // 2. smart_switch、SubagentRuntimeRegistry、Coordinator prompt section、side-channel 均对齐。
+        assert!(normal.smart_switch.is_some());
+        assert!(resumed.smart_switch.is_some());
+
+        for sess in [&normal, &resumed] {
+            let cfg = sess.thread.config();
+            assert!(
+                cfg.subagent_runtime.is_some(),
+                "SubagentRuntimeRegistry 必须双侧装配"
+            );
+            assert!(
+                cfg.side_channel_driver.is_some(),
+                "side_channel_driver 必须双侧装配"
+            );
+            let pb = cfg.m4.as_ref().expect("m4").prompt_builder.lock();
+            assert!(
+                pb.section_count() > 0,
+                "Coordinator section 必须注入到 prompt_builder"
+            );
+        }
+
+        // 3. hook_engine 名称集合完全对齐（插件 hook 注册顺序依赖非确定序，按字典序归一化）。
+        let mut normal_hooks = normal.thread.hook_engine().hook_names();
+        let mut resumed_hooks = resumed.thread.hook_engine().hook_names();
+        normal_hooks.sort();
+        resumed_hooks.sort();
+        assert_eq!(normal_hooks, resumed_hooks);
     }
 }

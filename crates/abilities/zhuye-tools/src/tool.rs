@@ -16,13 +16,22 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use zhuye_protocol::{PermissionMode, ThreadId, TurnId};
+use zhuye_protocol::{PermissionMode, RiskLevel, ThreadId, TurnId};
 
 use crate::approval::ApprovalGate;
 use crate::checkpoint::worktree::SessionWorktreeState;
 
 pub use zhuye_protocol::ToolError;
 pub use zhuye_protocol::ToolOutput;
+
+/// 工具参数提取出的权限资源标识，用于在规则引擎中区分路径规范化与纯字面量匹配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionTarget<'a> {
+    /// 文件系统路径参数（解析时会展开逻辑路径、物理路径与工作区符号链接别名）。
+    Path(&'a str),
+    /// 非路径类字面量资源（如 URL），直接按原字符串参与规则匹配。
+    Literal(&'a str),
+}
 
 /// 模型可调用的一项能力。无状态(状态在 `ToolRegistry` 里)。
 #[async_trait]
@@ -73,6 +82,41 @@ pub trait Tool: Send + Sync {
     /// —— 单 action 工具不需要覆盖这个方法。
     fn action_permission(&self, _args: &serde_json::Value) -> PermissionMode {
         self.required_permission()
+    }
+
+    /// 结合当前会话 [`PermissionMode`] 的按动作权限路由。默认回落到 [`action_permission`](Self::action_permission)；
+    /// 若具体工具在特定模式下有合法例外（如 `bash` 在 `Plan` 模式下对只读命令免二次审批），
+    /// 应由该工具自身实现，不在执行队列中按工具名硬编码特判。
+    fn action_permission_in_mode(
+        &self,
+        _mode: PermissionMode,
+        args: &serde_json::Value,
+    ) -> PermissionMode {
+        self.action_permission(args)
+    }
+
+    /// 评估本次调用的审批风险等级（默认 `Medium`）。队列与 `ApprovalGate` 据此执行
+    /// 高危强制显式审批及会话白名单放行策略，`RiskLevel::High` 适用于任意工具。
+    fn risk_level(&self, _args: &serde_json::Value) -> RiskLevel {
+        RiskLevel::Medium
+    }
+
+    /// 提取供权限规则引擎匹配 `"<tool>(<cmd>)"` 规则的命令文本（默认 `None`）。
+    fn permission_command<'a>(&self, _args: &'a serde_json::Value) -> Option<&'a str> {
+        None
+    }
+
+    /// 提取供权限规则引擎匹配的资源目标；默认兼容提取常用 `path` / `file_path` / `url` 字段。
+    fn permission_target<'a>(&self, args: &'a serde_json::Value) -> Option<PermissionTarget<'a>> {
+        ["path", "file_path"]
+            .iter()
+            .find_map(|key| args.get(key).and_then(serde_json::Value::as_str))
+            .map(PermissionTarget::Path)
+            .or_else(|| {
+                args.get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PermissionTarget::Literal)
+            })
     }
 
     /// 执行该工具。`elapsed_ms` 由 queue 在返回的 `ToolOutput` 上填入
