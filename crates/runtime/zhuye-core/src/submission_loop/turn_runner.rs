@@ -276,6 +276,15 @@ pub(super) async fn handle_user_input(
     let todo_persistence_turn = Arc::clone(&state.todo_persistence);
     let serial_history_turn = Arc::clone(&state.serial_history);
 
+    // 目标模式按「回合派发时已激活」采样:EnterGoalMode 与本条输入在同一条
+    // submission 通道上有序(队列 driver 先发 EnterGoalMode 再发 objective),
+    // goal turn 必然采样到已激活;而回合进行中到达的 EnterGoalMode 不再回溯
+    // 作用于本回合收尾。修复原因/依据:队列 driver 在 `queue start` 工具执行
+    // 时立即出队注入,EnterGoalMode 会在主回合进行中生效,主回合收尾被误做
+    // goal 校验(2026-12-05 CI:mock 脚本行被校验调用错位消费,校验连环
+    // parse 失败,探针停摆,任务卡 Running 直至测试超时)。
+    let goal_armed_at_start = shared.cfg.goal.read().is_some();
+
     // 修复原因/依据(L87):此前 `UserPromptSubmit` 与 rollout replay 在 `submission_loop`
     // 主循环同步 `.await`,缓慢或阻塞的 user-prompt hook 会卡死整个接收循环,导致
     // `Op::Interrupt` / `Op::Shutdown` / 审批回执全量失效;统一迁入 spawned 回合任务并
@@ -344,6 +353,7 @@ pub(super) async fn handle_user_input(
             &serial_history_turn,
             task_budget.as_deref(),
             turn_span_guard.as_ref(),
+            goal_armed_at_start,
         )
         .await;
     });
@@ -808,6 +818,7 @@ async fn finalize_turn(
     serial_history: &parking_lot::Mutex<Vec<ChatMessage>>,
     task_budget: Option<&zhuye_llm::task_budget::TaskBudget>,
     turn_span_guard: Option<&zhuye_telemetry::TurnSpan>,
+    goal_armed_at_start: bool,
 ) {
     if let Some(budget) = task_budget {
         let _ = turn_tx
@@ -971,7 +982,13 @@ async fn finalize_turn(
             ))
             .await;
 
-        let goal = shared.cfg.goal.read().clone();
+        // 只对「派发时目标模式已激活」的回合做自校验(采样点见 handle_user_input
+        // 的 goal_armed_at_start);回合中途开启的目标不回溯作用于本回合。
+        let goal = if goal_armed_at_start {
+            shared.cfg.goal.read().clone()
+        } else {
+            None
+        };
         if let Some(goal) = goal {
             match goal
                 .on_turn_end(&last_assistant_text, goal_turn_tokens)

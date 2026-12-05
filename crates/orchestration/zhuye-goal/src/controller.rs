@@ -130,15 +130,32 @@ impl GoalController {
             });
         }
 
-        // 1. LLM 自校验。
-        let verdict = verify(
+        // 1. LLM 自校验。校验失败(网络 / 解析)也必须推进 turn_count 并回写
+        // tokens —— 此前 `?` 提前返回导致探针 turn_count 停摆:队列 driver 的
+        // wait_goal_settled 轮询「turn_count >= 已观察终态数」永远不满足,
+        // 每轮空等满 SETTLE_TIMEOUT(120s),goal 任务长时间卡 Running
+        // (2026-12-05 CI 事故)。
+        let verdict = match verify(
             &state.goal,
             work_context,
             self.client.as_ref(),
             &self.cancel,
             self.telemetry.as_ref(),
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(error) => {
+                {
+                    let mut g = self.state.write();
+                    if let Some(s) = g.as_mut() {
+                        s.turn_count += 1;
+                        s.tokens_used = s.tokens_used.saturating_add(tokens_this_turn);
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         // 2. 可选命令校验(AND 条件:verdict=met 且命令 exit 0 才算真完成)。
         let command_passed = if let Some(cmd) = &state.verify_command {
@@ -372,5 +389,33 @@ mod tests {
         // 第 5 次(同一原因第 3 次)→ 进入 Blocked。
         let fifth = controller.on_turn_end("done", 10).await.unwrap();
         assert_eq!(fifth.status, GoalStatus::Blocked);
+    }
+
+    /// 回归测试(2026-12-05 CI 事故):verdict 解析失败(校验 LLM 输出非法
+    /// JSON)时 `on_turn_end` 返回 Err,但 turn_count / tokens_used 必须照常
+    /// 推进 —— 否则队列 driver 的 wait_goal_settled 轮询「turn_count >=
+    /// 已观察终态数」永不满足,每轮空等满 SETTLE_TIMEOUT(120s),goal
+    /// 任务卡 Running。
+    #[tokio::test]
+    async fn verify_failure_still_advances_turn_count() {
+        let controller = GoalController::new(
+            "ship",
+            None,
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                // 非 JSON 回复 → verdict parse error。
+                zhuye_llm::MockReply::Text {
+                    text: "答案就是 42".into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        );
+        let outcome = controller.on_turn_end("work done", 123).await;
+        assert!(outcome.is_err(), "非法 verdict 应返回 Err");
+        let snap = controller.snapshot().expect("校验失败不应清空 goal 状态");
+        assert_eq!(snap.turn_count, 1, "校验失败也必须推进 turn_count");
+        assert_eq!(snap.tokens_used, 123, "校验失败也必须累计 tokens");
+        assert_eq!(snap.status, GoalStatus::Active);
     }
 }
