@@ -1392,8 +1392,7 @@ where
             let backoff = retry_backoff_ms(delay_ms, loop_state.attempt);
             let outcome = error
                 .as_ref()
-                .map(|e| outcome_code(e).to_string())
-                .unwrap_or_else(|| "retry_same".to_string());
+                .map_or_else(|| "retry_same".to_string(), |e| outcome_code(e).to_string());
             *loop_state.last_error_code = Some(outcome.clone());
             if let Some(e) = error.as_ref() {
                 loop_state.tried.push(TriedCredential {
