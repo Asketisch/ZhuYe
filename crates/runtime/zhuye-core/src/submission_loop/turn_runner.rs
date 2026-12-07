@@ -246,13 +246,34 @@ pub(super) async fn handle_user_input(
         // 用户手动发起了新回合（将顺带消费 steering_queue），取消之前挂起的自动续跑触发。
         *shared.pending_goal_wake.lock() = false;
     }
-    let mut merged_items = items;
+    let mut steering_items = Vec::new();
     {
         let mut sq = shared.steering_queue.lock();
         for msg in sq.drain_all() {
-            merged_items.extend(msg.items);
+            // 与 pre_loop::inject_steering_messages 对齐：非 Now 优先级文本以 <system-reminder> 包裹，
+            // 防止 `[goal continuation]` 等内部挂载项作为裸用户文本落盘或暴露在 UI 气泡中。
+            let wrap_attachment =
+                !matches!(msg.priority, crate::steering_queue::SteeringPriority::Now);
+            for item in msg.items {
+                steering_items.push(match item {
+                    zhuye_protocol::UserInputItem::Text { text } if wrap_attachment => {
+                        zhuye_protocol::UserInputItem::Text {
+                            text: crate::reminder::wrap_inline(&text),
+                        }
+                    }
+                    other => other,
+                });
+            }
         }
     }
+    let is_goal_auto_continue = sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX);
+    let mut merged_items = if is_goal_auto_continue && !steering_items.is_empty() {
+        // steering_queue 已携带目标未达标续跑上下文时，无需重复叠放外层唤醒文本
+        Vec::new()
+    } else {
+        items
+    };
+    merged_items.extend(steering_items);
     merged_items.extend(super::input::format_background_task_items(
         shared
             .background_tasks

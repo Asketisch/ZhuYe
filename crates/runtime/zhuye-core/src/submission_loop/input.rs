@@ -157,11 +157,17 @@ pub(super) fn build_goal_continuation_submission(
     thread_settings: zhuye_protocol::ThreadSettingsOverrides,
 ) -> Submission {
     Submission {
-        id: format!("{}{}", super::GOAL_AUTO_CONTINUE_ID_PREFIX, uuid::Uuid::new_v4()),
+        id: format!(
+            "{}{}",
+            super::GOAL_AUTO_CONTINUE_ID_PREFIX,
+            uuid::Uuid::new_v4()
+        ),
         op: zhuye_protocol::Op::UserInput {
             items: vec![UserInputItem::Text {
-                text: "继续推进并执行当前目标（上一轮校验尚未达成目标，请基于事实状态继续完成改动与验证）。"
-                    .to_string(),
+                // 内部自动续跑指令必须包裹在 <system-reminder> 中，避免回放/标题被误认作用户发言
+                text: crate::reminder::wrap_inline(
+                    "继续推进并执行当前目标（上一轮校验尚未达成目标，请基于事实状态继续完成改动与验证）。",
+                ),
             }],
             thread_settings,
         },

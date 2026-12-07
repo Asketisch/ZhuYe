@@ -1695,11 +1695,19 @@ async fn standalone_goal_mode_passes_nonempty_model_and_auto_continues_until_met
         sys1.contains("Goal Mode Active"),
         "Goal 激活首轮应注入 Goal Mode Active 指令: {sys1}"
     );
-    // 核心断言 3：第 2 轮自动续跑消息应携带 verifier 生成的剩余项反馈
+    // 核心断言 3：第 2 轮自动续跑消息应携带 verifier 生成的剩余项反馈，且必须包裹在 <system-reminder> 内
     let msg2 = format!("{:?}", calls[2].messages);
     assert!(
         msg2.contains("实施修改并验证"),
         "第 2 轮续跑上下文必须包含上一轮校验的 remaining 反馈: {msg2}"
+    );
+    assert!(
+        msg2.contains("<system-reminder>[goal continuation]"),
+        "第 2 轮自动续跑 SteeringPriority::Attachment 必须以 <system-reminder> 包裹，不能裸露为用户文本: {msg2}"
+    );
+    assert!(
+        !msg2.contains("继续推进并执行当前目标"),
+        "steering_queue 已携带目标续跑上下文时不应再叠放重复唤醒文本: {msg2}"
     );
 }
 

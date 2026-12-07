@@ -169,7 +169,12 @@ async fn run_goal_task(
                         .await;
                     return;
                 }
-                let cont = Submission::user_input("继续推进当前目标(队列 goal 续跑)。");
+                let mut cont = Submission::user_input(
+                    "<system-reminder>继续推进当前目标(队列 goal 续跑)。</system-reminder>",
+                );
+                // 队列续跑同样对齐内部自动续跑前缀与来源标记，便于前端识别且不显示为用户消息
+                cont.id = format!("goal-cont-{}", uuid::Uuid::new_v4());
+                cont.source_command = Some("__goal_auto_continue__".to_string());
                 rx = thread.submit(cont).await.into_receiver();
             }
             Some(GoalStatus::Complete) => {
