@@ -7,6 +7,11 @@
 - 本地估算器:exec bootstrap 注册了 tiktoken(cl100k)全局估算器 ——
   英文 ≈ 4.16 字符/token(实测),中文 ≈ 1 字符/token 量级。本模块的
   夹具一律用 ASCII 填充,以便按字符数反推 token 数;
+- loop-guard:同一工具 + **完全相同参数**在滑动窗口(64)内连调达
+  block_threshold(6)次起,工具结果被 `[loop-guard] blocked` 占位文
+  替换(warn 档 3 次)—— 结果内容不再计入上下文。因此凡靠「连续读
+  文件」累积上下文的夹具必须**每轮变更参数**(如逐轮换文件名),
+  否则估算见顶、永远够不到压缩阈值(compact_auto 曾因此失效);
 - 压缩管线:microcompact(消息数 > keep_recent(30) 时清掉旧工具结果)→
   smart_prune(工具结果截断到 300 字符 / 删旧工具对,目标 trigger×0.75)
   → LLM 摘要(前两阶段都压不下来且估算 ≥ trigger 时);
@@ -73,13 +78,24 @@ def _run_compact_auto(cx: lib.Ctx) -> None:
     window = int(cx.p("window", 4500))
     rounds = int(cx.p("rounds", 30))
     file_chars = int(cx.p("file_chars", 420))
-    env = cx.env(
-        model_windows={"e2e/gateway-1": window},
-        setup=_data_file("data.txt", file_chars),
-    )
+    # 修复原因/依据:loop-guard(默认 warn=3 / block=6 / 窗口 64)会把同一工具
+    # +完全相同参数的连调用 `[loop-guard] blocked` 占位文替换结果,内容不再
+    # 计入上下文 —— 旧夹具「30 次读同一 data.txt」从第 6 轮起被拦截,估算
+    # 停在 ~1200,永远够不到压缩阈值。改为每轮读不同文件(data-N.txt),
+    # 参数哈希各异不触发守卫;实测每轮 +213 token,第 ~18 轮越过阈值时
+    # 消息数 >keep_recent(30),microcompact 正常落地;压缩后回到
+    # ~2868,再越阈需 ≈4.5 步 > rapid-refill 窗口(3 步),不会误触熔断。
+    paths = [f"data-{i}.txt" for i in range(1, rounds + 1)]
+
+    def setup(ws: str) -> None:
+        for rel in paths:
+            with open(f"{ws}/{rel}", "w", encoding="utf-8") as f:
+                f.write(_ascii(file_chars))
+
+    env = cx.env(model_windows={"e2e/gateway-1": window}, setup=setup)
     s = cx.session(env)
 
-    turn = s.turn("逐段读取 data.txt 并汇报进度。", timeout=cx.timeout())
+    turn = s.turn(f"逐个读取 data-N.txt(N=1..{rounds})并汇报进度。", timeout=cx.timeout())
     comp = turn.compactions
     cx.checks.add(
         "自动压缩发生(strategy ≠ noop)",
@@ -103,7 +119,7 @@ def _run_compact_auto(cx: lib.Ctx) -> None:
 
 def _mock_compact_auto(params: dict) -> list[dict]:
     rounds = int(params.get("rounds", 30))
-    return [_read("data.txt") for _ in range(rounds)] + [_text("读取完毕。")]
+    return [_read(f"data-{i}.txt") for i in range(1, rounds + 1)] + [_text("读取完毕。")]
 
 
 COMPACT_AUTO = lib.Scenario(
