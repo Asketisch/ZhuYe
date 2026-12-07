@@ -176,16 +176,17 @@ pub(crate) enum WritablePathDecision {
 /// `.aws` 任意层分量,或 `.zhuye` 提权子项 [`PROTECTED_ZHUYE_CHILDREN`])
 /// → `Err`(硬拒,不提供审批通道 —— 改 hook / 配置是提权面,不是「多问
 /// 一句」能覆盖的风险)。
-pub(crate) fn classify_writable_path(
+pub(crate) fn classify_writable_path_with_git(
     workspace: &Path,
     extra_writable: &[PathBuf],
     path: &Path,
+    allow_git_write: bool,
 ) -> Result<WritablePathDecision, ToolError> {
     let canonical_workspace = workspace
         .canonicalize()
         .map_err(|e| ToolError::Io(e.to_string()))?;
     let final_path = resolve_components(&canonical_workspace, path);
-    if let Some(component) = find_protected_component(&final_path) {
+    if let Some(component) = find_protected_component_with_git(&final_path, allow_git_write) {
         warn!(
             path = %final_path.display(),
             "write: 工作区元数据目录拒绝写入"
@@ -224,7 +225,7 @@ pub fn resolve_writable_path(
     extra_writable: &[PathBuf],
     path: &Path,
 ) -> Result<PathBuf, ToolError> {
-    match classify_writable_path(workspace, extra_writable, path)? {
+    match classify_writable_path_with_git(workspace, extra_writable, path, false)? {
         WritablePathDecision::Allow(final_path) => Ok(final_path),
         // 未接入审批流的调用方保持旧行为:越界一律 PathEscape 硬拒。
         WritablePathDecision::AskApproval(_) => Err(ToolError::PathEscape {
@@ -253,7 +254,12 @@ pub(crate) async fn resolve_writable_path_with_approval(
         return Ok(pre.resolved_path.clone());
     }
     let workspace = ctx.workspace_path();
-    match classify_writable_path(&workspace, &ctx.os_sandbox_writable, path)? {
+    match classify_writable_path_with_git(
+        &workspace,
+        &ctx.os_sandbox_writable,
+        path,
+        ctx.allow_git_write.unwrap_or(false),
+    )? {
         WritablePathDecision::Allow(resolved) => Ok(resolved),
         WritablePathDecision::AskApproval(resolved) => {
             // 修复字条:子代理作用域内越界写保持 PathEscape 硬拒,不走强制
@@ -327,7 +333,7 @@ pub(crate) async fn resolve_writable_path_with_approval(
 /// 其下的 `worktrees` 子树(side-channel / worktree 任务的工作目录)与
 /// `plan` 子树(PlanWrite 草稿)是引擎托管的合法写入目标,不是「改了
 /// 就能借宿主身份提权」的元数据,放行。
-fn find_protected_component(final_path: &Path) -> Option<String> {
+fn find_protected_component_with_git(final_path: &Path, allow_git_write: bool) -> Option<String> {
     let names: Vec<String> = final_path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -335,7 +341,10 @@ fn find_protected_component(final_path: &Path) -> Option<String> {
     for (idx, name) in names.iter().enumerate() {
         if name != ".zhuye" {
             // `.git` / `.agents` / `.aws` 任意一层出现即拒绝(提权面)。
-            if DEFAULT_PROTECTED_ENTRIES.contains(&name.as_str()) {
+            // 显式放行 `allow_git_write` 时仅跳过 `.git`，`.agents` / `.aws` 仍硬拒。
+            if DEFAULT_PROTECTED_ENTRIES.contains(&name.as_str())
+                && !(allow_git_write && name == ".git")
+            {
                 return Some(name.clone());
             }
             continue;
@@ -589,6 +598,17 @@ mod tests {
         ));
         // .gitignore 不受影响(整名比较,不是前缀)。
         assert!(resolve_writable_path(&inner, &[], Path::new(".gitignore")).is_ok());
+
+        // 显式放行 `.git` 写（如 FullAccess 回合）时，允许 `.git` 分量写入，
+        // 但 `.agents` / `.aws` 仍必须被拒绝。
+        assert!(matches!(
+            classify_writable_path_with_git(&inner, &[], Path::new(".git/index.lock"), true),
+            Ok(WritablePathDecision::Allow(_))
+        ));
+        assert!(matches!(
+            classify_writable_path_with_git(&inner, &[], Path::new(".agents/hook.sh"), true),
+            Err(ToolError::PermissionDenied { .. })
+        ));
         teardown(&inner);
     }
 

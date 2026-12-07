@@ -64,6 +64,8 @@ pub struct NodeContext {
     pub pending_subagents: Option<Arc<zhuye_tools::PendingSubagentRegistry>>,
     /// v1.5 R1:OS 沙箱覆盖。
     pub sandbox_override: Option<bool>,
+    /// 本回合是否放行工作区及可写根内的 `.git` 写入（综合 `[sandbox].protect_git` 与 `FullAccess`）。
+    pub allow_git_write: Option<bool>,
     /// 运行时环境策略视图（替代原先整颗 65+ 字段 `AgentConfig`）。
     pub env: NodeRuntimeEnv,
     /// 压缩与 rapid-refill 熔断句柄。
@@ -127,6 +129,7 @@ impl NodeContext {
             steering_queue: None,
             pending_subagents: None,
             sandbox_override: None,
+            allow_git_write: None,
             env: NodeRuntimeEnv::from_config(&cfg),
             compaction: CompactionHandles::from_config(&cfg),
             cache: CacheHandles::from_config(&cfg),
@@ -677,6 +680,10 @@ fn build_node_context(
         .sandbox_policy
         .map(|p| matches!(p, zhuye_protocol::SandboxPolicy::OsSandbox))
         .or(shared.cfg.sandbox_default);
+    let allow_git_write = resolve_allow_git_write(
+        shared.cfg.sandbox_protect_git,
+        thread_settings.approval_policy,
+    );
 
     NodeContext {
         turn_id,
@@ -702,6 +709,7 @@ fn build_node_context(
         steering_queue: Some(Arc::clone(&shared.steering_queue)),
         pending_subagents: Some(Arc::clone(&shared.cfg.pending_subagents)),
         sandbox_override,
+        allow_git_write,
         env: NodeRuntimeEnv::from_config(&shared.cfg),
         compaction: CompactionHandles::from_config(&shared.cfg),
         cache: CacheHandles::from_config(&shared.cfg),
@@ -1085,6 +1093,24 @@ async fn finalize_turn(
     }
 }
 
+/// 根据配置表态与本回合审批策略解析工作区 `.git` 写放行开关。
+///
+/// 显式 `[sandbox].protect_git` 优先；未表态（`None`）时默认只读保护，
+/// 仅在 `ApprovalPolicy::FullAccess` 回合自动放行。
+fn resolve_allow_git_write(
+    protect_git: Option<bool>,
+    approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
+) -> Option<bool> {
+    match protect_git {
+        Some(true) => Some(false),
+        Some(false) => Some(true),
+        None => Some(matches!(
+            approval_policy,
+            Some(zhuye_protocol::ApprovalPolicy::FullAccess)
+        )),
+    }
+}
+
 #[cfg(test)]
 mod poison_evidence_tests {
     use super::*;
@@ -1096,5 +1122,27 @@ mod poison_evidence_tests {
         assert!(poison_evidence(&state, true).completed_with_outcome);
         state.hit_max_iterations = true;
         assert!(poison_evidence(&state, false).completed_with_outcome);
+    }
+
+    #[test]
+    fn allow_git_write_follows_config_and_full_access_policy() {
+        use zhuye_protocol::ApprovalPolicy;
+        assert_eq!(resolve_allow_git_write(None, None), Some(false));
+        assert_eq!(
+            resolve_allow_git_write(None, Some(ApprovalPolicy::Auto)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_allow_git_write(None, Some(ApprovalPolicy::FullAccess)),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_allow_git_write(Some(true), Some(ApprovalPolicy::FullAccess)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_allow_git_write(Some(false), Some(ApprovalPolicy::Prompt)),
+            Some(true)
+        );
     }
 }

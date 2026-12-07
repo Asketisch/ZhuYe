@@ -209,6 +209,10 @@ pub struct ToolContext {
     /// 会话内 agent `git init` 的空仓库全程可写,用户已有仓库只读;
     /// `None` = 无会话上下文,`.git` 恒受保护(历史口径)。
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
+    /// 本轮是否显式放行工作区及可写根内的 `.git` 写入（例如
+    /// `ApprovalPolicy::FullAccess` 回合或 `[sandbox].protect_git = false`）。
+    /// `None` 等价于 `false`（走默认 `.git` 只读保护与 `git_protection` 快照）。
+    pub allow_git_write: Option<bool>,
     /// v1.9 S2:本次调用命令文本的来源(authorship)。`None` = 默认
     /// `ModelAuthored`(harness 里 bash 工具的命令几乎都是模型产出)。
     /// 不可信来源经 `zhuye_sandbox::UntrustedGate` 强制沙箱 —— 全局
@@ -264,6 +268,8 @@ pub struct ToolEventForwarder {
     pub parent_tail_json: Arc<Vec<serde_json::Value>>,
     /// v1.5 R1:本批执行生效的 OS 沙箱覆盖(每 turn 可变)。
     pub os_sandbox: Option<bool>,
+    /// 本批执行是否放行工作区内的 `.git` 写入（每 turn 可变）。
+    pub allow_git_write: Option<bool>,
     /// 本批所属回合的取消令牌;为空时沿用队列的基础上下文。
     pub turn_cancel: Option<CancellationToken>,
     /// 本批回合与会话标识;未设置时保留基础上下文。
@@ -295,6 +301,7 @@ impl ToolEventForwarder {
             tx,
             parent_tail_json: Arc::new(parent_tail_json),
             os_sandbox: None,
+            allow_git_write: None,
             turn_cancel: None,
             turn_id: None,
             session_id: None,
@@ -443,6 +450,8 @@ pub struct BackgroundBashSandbox {
     /// 会话级 `.git` 归属快照(`ToolContext.git_protection`),与前台
     /// bash 同源 —— 后台任务同样要能 commit agent 自建的仓库。
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
+    /// 是否显式放行 `.git` 写入（与前台 bash 同源）。
+    pub allow_git_write: Option<bool>,
 }
 
 impl BackgroundBashSandbox {
@@ -453,6 +462,7 @@ impl BackgroundBashSandbox {
             writable_dirs: ctx.os_sandbox_writable.clone(),
             network: ctx.os_sandbox_network,
             git_protection: ctx.git_protection.clone(),
+            allow_git_write: ctx.allow_git_write,
         }
     }
 }
@@ -572,6 +582,7 @@ impl Default for ToolContext {
             os_sandbox_writable: Vec::new(),
             os_sandbox_network: None,
             git_protection: None,
+            allow_git_write: None,
             command_origin: None,
             loop_guard: None,
             pending_subagents: None,

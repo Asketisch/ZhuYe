@@ -21,7 +21,7 @@ use zhuye_protocol::{ContentBlock, PermissionMode, ReviewDecision, RiskLevel, To
 
 use crate::approval::ApprovalGate;
 use crate::queue::{ToolCallRequest, ToolResult, permission_resources, tool_error_output};
-use crate::sandbox::{WritablePathDecision, classify_writable_path};
+use crate::sandbox::{WritablePathDecision, classify_writable_path_with_git};
 use crate::tool::{PreauthorizedWrite, Tool, ToolContext};
 
 /// 授权阶段产生的中间产物：放行并携带已规范化上下文，或立即阻断返回 [`ToolResult`]。
@@ -195,8 +195,12 @@ impl<'a> ToolAuthorizer<'a> {
         let mut outside_write: Option<(String, PathBuf)> = None;
         if let Some(raw_path) = writable_target_for_preauth(&call.name, &effective_args, &workspace)
         {
-            match classify_writable_path(&workspace, &ctx.os_sandbox_writable, Path::new(raw_path))
-            {
+            match classify_writable_path_with_git(
+                &workspace,
+                &ctx.os_sandbox_writable,
+                Path::new(raw_path),
+                ctx.allow_git_write.unwrap_or(false),
+            ) {
                 Ok(WritablePathDecision::Allow(resolved_path)) => {
                     ctx.preauthorized_write = Some(PreauthorizedWrite {
                         raw_path: raw_path.to_string(),

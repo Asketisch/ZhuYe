@@ -84,6 +84,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
         zhuye_tools::ToolEventForwarder::new(ctx.sub_id.clone(), ctx.event_tx.clone(), parent_tail);
     // v1.5 R1:每回合沙箱覆盖透传给队列(→ ToolContext.os_sandbox)。
     forwarder.os_sandbox = ctx.sandbox_override;
+    forwarder.allow_git_write = ctx.allow_git_write;
     // 队列由会话共享;取消令牌必须逐批传递,不能修改队列的会话级上下文。
     forwarder.turn_cancel = Some(ctx.cancel.clone());
     forwarder.turn_id = Some(ctx.turn_id);

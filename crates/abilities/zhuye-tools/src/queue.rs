@@ -628,6 +628,9 @@ impl ToolExecutionQueue {
             per_tool.parent_tail_json = Arc::clone(&history);
             ctx.event_forwarder = Some(Arc::new(per_tool));
             ctx.os_sandbox = fwd.os_sandbox;
+            if fwd.allow_git_write.is_some() {
+                ctx.allow_git_write = fwd.allow_git_write;
+            }
             if let Some(cancel) = &fwd.turn_cancel {
                 ctx.cancel = cancel.clone();
             }

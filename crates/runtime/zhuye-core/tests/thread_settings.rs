@@ -441,3 +441,156 @@ async fn sandbox_policy_os_forces_seatbelt_per_turn() {
         "os_sandbox 覆盖应拒写系统目录: {t2}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn full_access_unlocks_existing_git_repo_writes_while_keeping_sandbox() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_path = ws.path().canonicalize().unwrap();
+    let init_ok = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&ws_path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(init_ok);
+    std::fs::write(ws_path.join("seed.txt"), "seed\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.com",
+                "-c",
+                "commit.gpgsign=false",
+                "add",
+                "seed.txt",
+            ])
+            .current_dir(&ws_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "seed",
+            ])
+            .current_dir(&ws_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir_all(ws_path.join(".agents")).unwrap();
+    std::fs::write(ws_path.join("next.txt"), "next\n").unwrap();
+
+    let cmd = "git add next.txt 2>&1 && git -c user.name=t -c user.email=t@e.com -c commit.gpgsign=false commit -m next 2>&1; \
+               (touch .agents/bad.sh) 2>/dev/null; \
+               test -f .agents/bad.sh && echo AGENTS_WROTE || echo AGENTS_BLOCKED";
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            tool_call_script("c1", "bash", serde_json::json!({"cmd": cmd})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+            tool_call_script("c2", "bash", serde_json::json!({"cmd": cmd})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+        ]),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(zhuye_tools::builtins::BashTool::default()));
+    let cfg = AgentConfig::new("scripted/m1", &ws_path);
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let extract_text = |events: &[zhuye_protocol::Event]| {
+        events
+            .iter()
+            .filter_map(|e| match &e.msg {
+                EventMsg::ToolCallEnd(end) => Some(
+                    end.output
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            zhuye_protocol::ContentBlock::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+
+    // turn 1: Auto 模式（默认 protect_git = None）应锁定已有仓库 .git。
+    let mut h1 = thread
+        .submit(sub_with_settings(
+            "s1",
+            "自动档提交",
+            ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::Auto),
+                sandbox_policy: Some(zhuye_protocol::SandboxPolicy::OsSandbox),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let ev1 = drain_until_terminal(&mut h1).await;
+    let t1 = extract_text(&ev1);
+    assert!(
+        t1.contains("index.lock") || t1.contains("Operation not permitted"),
+        "Auto 模式必须保护已有仓库 .git: {t1}"
+    );
+    assert!(t1.contains("AGENTS_BLOCKED"));
+
+    // turn 2: FullAccess 模式应放开 .git 写入并成功 commit，同时保持 .agents 只读。
+    let mut h2 = thread
+        .submit(sub_with_settings(
+            "s2",
+            "完全访问提交",
+            ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                sandbox_policy: Some(zhuye_protocol::SandboxPolicy::OsSandbox),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let ev2 = drain_until_terminal(&mut h2).await;
+    let t2 = extract_text(&ev2);
+    assert!(
+        !t2.contains("Operation not permitted") && !t2.contains("index.lock"),
+        "FullAccess 应允许提交已有仓库: {t2}"
+    );
+    assert!(
+        t2.contains("AGENTS_BLOCKED"),
+        ".agents 仍应受沙箱保护: {t2}"
+    );
+}

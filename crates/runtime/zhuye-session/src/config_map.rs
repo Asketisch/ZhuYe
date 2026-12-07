@@ -77,7 +77,11 @@ pub fn resolve_prompt_guard(
 /// `[sandbox]` 配置段 → `AgentConfig` 沙箱默认开关 / 可写目录 / 网络开关。
 pub fn apply_sandbox_config(mut cfg: AgentConfig, zhuye_cfg: &ZhuyeConfig) -> AgentConfig {
     let sec = &zhuye_cfg.sandbox;
-    if sec.os_level.is_none() && sec.writable_dirs.is_empty() && !sec.allow_network {
+    if sec.os_level.is_none()
+        && sec.writable_dirs.is_empty()
+        && !sec.allow_network
+        && sec.protect_git.is_none()
+    {
         return cfg;
     }
     let resolved = zhuye_sandbox::OsSandbox::resolve(
@@ -89,11 +93,13 @@ pub fn apply_sandbox_config(mut cfg: AgentConfig, zhuye_cfg: &ZhuyeConfig) -> Ag
         enabled = resolved.enabled,
         writable_dirs = sec.writable_dirs.len(),
         allow_network = sec.allow_network,
+        protect_git = ?sec.protect_git,
         "[sandbox] resolved → AgentConfig.sandbox_default (env 优先)"
     );
     cfg = cfg.with_sandbox_default(Some(resolved.enabled));
     cfg = cfg.with_sandbox_writable(resolved.writable_dirs);
     cfg = cfg.with_sandbox_network(Some(resolved.allow_network));
+    cfg = cfg.with_sandbox_protect_git(sec.protect_git);
     cfg
 }
 

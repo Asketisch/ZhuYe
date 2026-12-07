@@ -270,6 +270,9 @@ pub struct AgentConfig {
     /// `AgentConfig::new` 创建,整条会话(含子代理)共享同一份判定;
     /// 经 `tool_context()` 透传到每个 `ToolContext`。
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
+    /// `[sandbox].protect_git` 配置透传：`None` = 默认保护（`FullAccess` 回合放开），
+    /// `Some(true)` = 始终只读保护 `.git`，`Some(false)` = 允许写入工作区 `.git`。
+    pub sandbox_protect_git: Option<bool>,
     /// v1.11 桌面#3:复杂度分级路由 —— effort 档位 → 模型 spec 映射
     /// (config `[routing.main.complexity]`,bootstrap / 热重载装配;
     /// core 不读 config)。`model_call` 在 effort 档位命中映射时覆盖
@@ -392,6 +395,7 @@ pub struct InheritablePolicy {
     pub sandbox_writable: Vec<PathBuf>,
     pub sandbox_network: Option<bool>,
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
+    pub sandbox_protect_git: Option<bool>,
     pub tool_env: HashMap<String, String>,
     pub prompt_guard: Option<Arc<zhuye_sanitize::prompt_guard::PromptGuard>>,
     pub guard_stats: Option<Arc<zhuye_sanitize::guard_stats::GuardStats>>,
@@ -477,6 +481,7 @@ impl AgentConfig {
             sandbox_writable: Vec::new(),
             sandbox_network: None,
             git_protection: Some(zhuye_sandbox::GitProtectionSnapshot::new()),
+            sandbox_protect_git: None,
             effort_model_routes: Arc::new(RwLock::new(HashMap::new())),
             cache_generation,
             cache_warming,
@@ -554,6 +559,7 @@ impl AgentConfig {
             sandbox_writable: self.sandbox_writable.clone(),
             sandbox_network: self.sandbox_network,
             git_protection: self.git_protection.clone(),
+            sandbox_protect_git: self.sandbox_protect_git,
             tool_env: self.tool_env.clone(),
             prompt_guard: self.prompt_guard.clone(),
             guard_stats: self.guard_stats.clone(),
@@ -587,6 +593,7 @@ impl AgentConfig {
         self.sandbox_writable = inherited.sandbox_writable;
         self.sandbox_network = inherited.sandbox_network;
         self.git_protection = inherited.git_protection;
+        self.sandbox_protect_git = inherited.sandbox_protect_git;
         self.tool_env = inherited.tool_env;
         self.prompt_guard = inherited.prompt_guard;
         self.guard_stats = inherited.guard_stats;
@@ -719,6 +726,7 @@ impl AgentConfig {
         ctx.os_sandbox_writable = self.sandbox_writable.clone();
         ctx.os_sandbox_network = self.sandbox_network;
         ctx.git_protection = self.git_protection.clone();
+        ctx.allow_git_write = self.sandbox_protect_git.map(|protect| !protect);
         // 在飞异步子代理登记表:工具侧(`call_<role>` 的 mode="async")
         // 登记 / 回填终态,引擎侧(`check_stop`)挂起等待。基座 context 是
         // 每线程一份,所以这里注入的是**本线程**的表 —— 嵌套场景下子代理
@@ -787,6 +795,12 @@ impl AgentConfig {
     /// v1.x:注入 `[sandbox].allow_network`。
     pub fn with_sandbox_network(mut self, allow: Option<bool>) -> Self {
         self.sandbox_network = allow;
+        self
+    }
+
+    /// 注入 `[sandbox].protect_git` 配置表态。
+    pub fn with_sandbox_protect_git(mut self, protect: Option<bool>) -> Self {
+        self.sandbox_protect_git = protect;
         self
     }
 
@@ -1474,6 +1488,7 @@ mod tests {
         let mut parent = AgentConfig::new("openai/gpt-4o", "/tmp/ws")
             .with_initial_effort(Some(ReasoningEffortMirror::High))
             .with_context_window_overrides(HashMap::from([("gpt-4o".into(), 64_000)]))
+            .with_sandbox_protect_git(Some(false))
             .with_policy(Arc::new(policy));
         parent.tool_defer_enabled = true;
         parent.result_budget = Some(Arc::new(zhuye_tools::result_budget::ResultBudget {
@@ -1486,6 +1501,7 @@ mod tests {
         let mut child = AgentConfig::new("mock/sub", "/tmp/sub");
         child.apply_inheritable_policy(parent.inheritable_policy());
 
+        assert_eq!(child.sandbox_protect_git, Some(false));
         assert_eq!(child.context_window_override_for("gpt-4o"), Some(64_000));
         assert!(child.tool_defer_enabled);
         assert_eq!(

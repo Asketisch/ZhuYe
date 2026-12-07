@@ -463,6 +463,14 @@ pub struct SandboxSection {
     pub writable_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub allow_network: bool,
+    /// `[sandbox].protect_git` —— 是否强制只读保护已有仓库的 `.git` 目录。
+    ///
+    /// 三态语义（与 `os_level` 同源）：
+    /// - `None`（未表态）= 默认保护已有仓库 `.git`，但在「完全访问（`ApprovalPolicy::FullAccess`）」回合放开写权限；
+    /// - `Some(true)` = 始终强制只读保护 `.git`（即便处于 `FullAccess` 回合也不放行）；
+    /// - `Some(false)` = 允许写入工作区内的 `.git` 目录（`.agents`/`.aws`/`.zhuye` 提权面仍受保护）。
+    #[serde(default)]
+    pub protect_git: Option<bool>,
 }
 
 /// `[permissions]` 段 —— 工具权限规则,直接复用 `zhuye_permissions::PermissionRule`

@@ -333,6 +333,11 @@ pub struct OsSandbox {
     /// `.git` 仅在会话开始前已存在才受保护,agent 自建的仓库全程可写;
     /// `None` = 调用方没有会话上下文,`.git` 恒受保护(历史口径)。
     pub git_snapshot: Option<GitProtectionSnapshot>,
+    /// 显式放行工作区及可写根内的 `.git` 写入（例如 `FullAccess` 回合或
+    /// `[sandbox].protect_git = false`）。为 `true` 时 [`OsSandbox::git_is_protected`]
+    /// 返回 `false`，跳过 `.git` 的只读 deny 规则，同时保留 `.agents`/`.aws`/`.zhuye`
+    /// 提权面、敏感读拒绝与工作区外系统路径保护。
+    pub allow_git_write: bool,
     /// 探测到的 backend(`enabled=false` 时为 `Disabled`)。
     backend: OsSandboxStatus,
 }
@@ -348,6 +353,7 @@ impl Default for OsSandbox {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: detect_backend(),
         }
     }
@@ -365,6 +371,7 @@ impl OsSandbox {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::Disabled,
         }
     }
@@ -380,6 +387,7 @@ impl OsSandbox {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: detect_backend(),
         }
     }
@@ -460,6 +468,12 @@ impl OsSandbox {
         self
     }
 
+    /// 显式设置是否允许写入可写根内的 `.git` 目录（仅放行 `.git`，不影响 `.agents`/`.aws`/`.zhuye`）。
+    pub fn with_allow_git_write(mut self, allow: bool) -> Self {
+        self.allow_git_write = allow;
+        self
+    }
+
     /// 当前生效状态(综合 enabled + backend)。
     pub fn status(&self) -> OsSandboxStatus {
         if !self.enabled {
@@ -520,8 +534,13 @@ impl OsSandbox {
                 )
             }
             OsSandboxStatus::Seatbelt => {
+                let git_note = if self.allow_git_write {
+                    ".git:允许写"
+                } else {
+                    ".git:只读保护"
+                };
                 format!(
-                    "os-sandbox: 已请求 macOS Seatbelt(bash 启动成功后受 sandbox-exec 约束);{net};{sensitive};strict={}",
+                    "os-sandbox: 已请求 macOS Seatbelt(bash 启动成功后受 sandbox-exec 约束);{net};{sensitive};{git_note};strict={}",
                     self.strict
                 )
             }
@@ -739,9 +758,12 @@ impl OsSandbox {
         }
     }
 
-    /// 可写根 `root` 顶层的 `.git` 是否受保护:有会话快照时随快照
-    /// ([`GitProtectionSnapshot`]),没有则恒受保护。
+    /// 可写根 `root` 顶层的 `.git` 是否受保护:若显式放行 `.git` 写则返回 `false`;
+    /// 否则有会话快照时随快照([`GitProtectionSnapshot`]),没有则恒受保护。
     fn git_is_protected(&self, root: &Path) -> bool {
+        if self.allow_git_write {
+            return false;
+        }
         match &self.git_snapshot {
             Some(snapshot) => snapshot.protects(root),
             None => true,
@@ -1568,6 +1590,7 @@ mod tests {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::WindowsJobObject,
         }
         .with_protected_paths([outside.clone()], false);
@@ -1765,6 +1788,7 @@ mod tests {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::NoBackend,
         };
         assert!(s.enforce_or_fail().is_err());
@@ -1815,6 +1839,7 @@ mod tests {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::Landlock,
         };
         let line = ll.status_line();
@@ -1856,6 +1881,7 @@ mod tests {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::Seatbelt,
         };
         assert!(sb.status_line().contains("网络:仅本机"));
@@ -1885,6 +1911,7 @@ mod tests {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::Landlock,
         };
         let supported = landlock_kernel_supported();
@@ -1928,6 +1955,7 @@ mod tests {
             protected_paths: Vec::new(),
             strict_paths: false,
             git_snapshot: None,
+            allow_git_write: false,
             backend: OsSandboxStatus::NoBackend,
         };
         assert_eq!(s.enforce_or_fail().is_err(), cfg!(target_os = "linux"));
@@ -2286,6 +2314,51 @@ mod tests {
         assert!(
             output.contains("GIT_BLOCKED"),
             "已有仓库的 .git 必须不可写;输出: {output}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// 显式设置 `allow_git_write = true` 时（例如 `FullAccess` 回合或
+    /// `[sandbox].protect_git = false`），已有提交的仓库 `.git`（含
+    /// `.git/modules/*`）应可写，而 `.agents` / `.aws` / `.zhuye`
+    /// 提权面与系统目录仍被严格拦截。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_allows_existing_git_when_allow_git_write_enabled_while_keeping_other_protections() {
+        let workspace =
+            std::env::temp_dir().join(format!("zhuye-sandbox-git-allow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(workspace.join(".git/modules/sub")).expect("建工作区 .git");
+        std::fs::create_dir_all(workspace.join(".agents")).expect("建工作区 .agents");
+        std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(workspace.join(".git/refs/heads")).unwrap();
+        std::fs::write(workspace.join(".git/refs/heads/main"), "0000000\n").unwrap();
+
+        let s = OsSandbox::enabled(Vec::new()).with_allow_git_write(true);
+        assert!(
+            !s.path_protection_report(&workspace)
+                .iter()
+                .any(|item| item.resolved.file_name().is_some_and(|n| n == ".git")),
+            "allow_git_write=true 时不得把 .git 报告为受保护"
+        );
+        let script = format!(
+            "cd '{ws}' && (echo x > .git/index.lock) 2>/dev/null; \
+             (echo x > .git/modules/sub/FETCH_HEAD) 2>/dev/null; \
+             (echo x > .agents/evil.sh) 2>/dev/null; \
+             test -f .git/index.lock && echo GIT_OK || echo GIT_FAIL; \
+             test -f .git/modules/sub/FETCH_HEAD && echo SUBMOD_OK || echo SUBMOD_FAIL; \
+             test -f .agents/evil.sh && echo AGENTS_WROTE || echo AGENTS_BLOCKED",
+            ws = workspace.display()
+        );
+        let (_, output) = run_in_seatbelt(&s, &workspace, &script);
+        assert!(output.contains("GIT_OK"), "允许写 .git 失败: {output}");
+        assert!(
+            output.contains("SUBMOD_OK"),
+            "允许写 .git/modules 失败: {output}"
+        );
+        assert!(
+            output.contains("AGENTS_BLOCKED"),
+            ".agents 必须继续被沙箱保护: {output}"
         );
         let _ = std::fs::remove_dir_all(&workspace);
     }

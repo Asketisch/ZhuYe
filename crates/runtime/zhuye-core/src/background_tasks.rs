@@ -913,9 +913,9 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
         if let Some(net) = sandbox_ctx.network {
             sandbox.allow_network = net;
         }
-        // 会话级 `.git` 归属快照 —— 与前台 bash 同源(见
-        // zhuye_sandbox::GitProtectionSnapshot)。
+        // 会话级 `.git` 归属快照与 `.git` 写放行标记 —— 与前台 bash 同源。
         sandbox.git_snapshot = sandbox_ctx.git_protection.clone();
+        sandbox.allow_git_write = sandbox_ctx.allow_git_write.unwrap_or(false);
         sandbox
             .enforce_or_fail()
             .map_err(|reason| zhuye_protocol::ToolError::SandboxUnavailable { reason })?;
@@ -1069,6 +1069,7 @@ mod spawn_command_tests {
                 // 字段新增(a6bd50c1)时漏了这条 Linux-only 用例 —— macOS 上
                 // 它被 cfg 排除,编译不到,Linux CI 直接 E0063。
                 git_protection: None,
+                allow_git_write: None,
             };
             let id = spawner.spawn_bash(&cmd, workspace.path(), &policy).unwrap();
             let result = tokio::time::timeout(Duration::from_secs(10), async {

@@ -457,6 +457,7 @@ impl Tool for BashTool {
         // zhuye_sandbox::GitProtectionSnapshot)。ForceSandbox 重建分支
         // 随后照搬,保证强制沙箱不丢会话口径。
         sandbox.git_snapshot = ctx.git_protection.clone();
+        sandbox.allow_git_write = ctx.allow_git_write.unwrap_or(false);
         // v1.9 S2:不可信来源强制隔离闸门。模型/流程写的命令不受全局
         // 沙箱开关约束 —— 后端可用时强制沙箱,后端不可用时拒绝执行。
         // 见 zhuye_sandbox::untrusted 模块文档(模块文档即规则)。
@@ -476,6 +477,7 @@ impl Tool for BashTool {
                     forced.protected_paths = std::mem::take(&mut sandbox.protected_paths);
                     forced.strict_paths = sandbox.strict_paths;
                     forced.git_snapshot = sandbox.git_snapshot.clone();
+                    forced.allow_git_write = sandbox.allow_git_write;
                     sandbox = forced;
                 }
                 // 即使沙箱原本已启用,初始化失败也不能降级为裸执行。
@@ -781,6 +783,7 @@ impl Tool for BashTool {
                 "exit_code": exit_code,
                 "network_restriction": network_restriction,
                 "path_protection": path_protection,
+                "git_write_allowed": sandbox.allow_git_write,
                 "cwd": final_cwd.or_else(|| effective_prev.map(|p| p.to_string_lossy().into_owned())),
             }),
             elapsed_ms: 0,
@@ -1395,6 +1398,43 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(text.contains("user-bare-ok"), "got: {text}");
+    }
+
+    /// 当不可信来源命令触发 `UntrustedGate::ForceSandbox` 且上下文显式设置
+    /// `allow_git_write = Some(true)`（如 `FullAccess` 回合）时，已有仓库
+    /// `.git` 应可写，而 `.agents` 与工作区外系统路径仍受 Seatbelt 保护。
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn untrusted_force_sandbox_preserves_allow_git_write() {
+        let ws = std::env::temp_dir().join(format!("zhuye-bash-force-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(ws.join(".agents")).unwrap();
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(ws.join(".git/refs/heads/main"), "0000000\n").unwrap();
+
+        let mut ctx = ToolContext::for_workspace(&ws);
+        ctx.os_sandbox = Some(false);
+        ctx.allow_git_write = Some(true);
+        ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
+        let cmd = "touch .git/index.lock && (touch .agents/bad.sh) 2>/dev/null; \
+                   test -f .git/index.lock && echo GIT_OK || echo GIT_FAIL; \
+                   test -f .agents/bad.sh && echo AGENTS_WROTE || echo AGENTS_BLOCKED";
+        let out = BashTool::default()
+            .execute(ctx, serde_json::json!({"cmd": cmd, "timeout_ms": 15000}))
+            .await
+            .unwrap();
+        let text = match &out.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(text.contains("GIT_OK"), "FullAccess 放开 .git 失败: {text}");
+        assert!(
+            text.contains("AGENTS_BLOCKED"),
+            ".agents 仍必须被保护: {text}"
+        );
+        assert_eq!(out.metadata["git_write_allowed"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// v1.3 fail-closed 不变式:strict + 后端不可用时 BashTool 必须
