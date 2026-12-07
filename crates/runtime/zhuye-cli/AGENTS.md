@@ -18,7 +18,7 @@
 ## 本地契约与同步点
 
 - **`enum Command`（`src/main.rs`）是 CLI 参数面的唯一权威**：子命令集合、旗标名、互斥关系、帮助文案都从这里出。`docs/cli.md` 的总览表是它的文档投影，不是另一份事实源。
-- `doctor` 展示静态可解析模型的窗口、压缩阈值及来源；未解析模型应明确说明阈值尚未确定。
+- `doctor` 展示静态可解析模型的窗口、压缩阈值及来源；未解析模型应明确说明阈值尚未确定（Postgres 连通性探针随 `experimental = ["zhuye-stream/experimental"]` 门控）。
 - **新增子命令的同步点**：① `src/commands/` 新增实现文件并在其 `mod.rs` 登记 + `src/main.rs` 的 `enum Command` 变体与 dispatch 分支；② `docs/cli.md` 的总览表与对应小节；③ `tests/functional/` 下的参数面用例（能力面统一用 Python 写）；④ 若因此新增了 crate，补 runtime 层篇的 crate 速览导航。
 - **clap 外壳与逻辑下沉的分工**：`exec` / `serve` 的参数结构与业务逻辑都在 `zhuye-exec`，本 crate 只做投影与转发；工具类子命令在本 crate 内直接实现——17 个落 `src/commands/`（速览见其子目录篇），`plugin` 族落 `src/plugin/`。
 - **本二进制不含 `tui` 子命令**：交互式 TUI 已拆至独立仓库，这里只提供 headless 与工具类子命令。

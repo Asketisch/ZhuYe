@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zhuye_hooks::{HookEngine, HookEvent};
 use zhuye_llm::{ChatMessage, SharedModelRegistry};
-use zhuye_protocol::{Event, RolloutRecord, Submission, TurnId};
+use zhuye_protocol::{Event, Submission, TurnId};
 use zhuye_tools::{
     ApprovalWaiters, AskUserInputWaiters, AskUserQuestionWaiters, PlanApprovalGate,
     ToolExecutionQueue, ToolRegistry,
@@ -98,6 +98,8 @@ pub(super) struct LoopState {
     pub pending: VecDeque<(Submission, mpsc::Sender<Event>)>,
     /// 无 recorder 时也要保留上一轮的上下文；只有显式串行模式读写此槽。
     pub serial_history: Arc<Mutex<Vec<ChatMessage>>>,
+    /// 启动期 `SessionLedger::open` 水合出的首回合基底投影（避免首轮重复重放 JSONL）。
+    pub boot_hydration: Option<crate::ledger::HydratedSession>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,32 +172,10 @@ pub async fn submission_loop(
     // 新分配(历史行为)。外部注入让 recorder 文件名、`SessionMeta.session_id`
     // 与 `SessionConfigured` 报告的 id 三者一致(TUI / 持久化场景需要)。
     let session_id = cfg.session_id.unwrap_or_default();
-    let mut existing_session = false;
     let todos_slot = cfg.todos_slot.clone();
     let todo_persistence = Arc::new(tokio::sync::Mutex::new(()));
-    if let Some(recorder) = cfg.m4.as_ref().and_then(|m| m.recorder.clone())
-        && cfg.session_id.is_some()
-        && let Ok(records) = recorder.replay(session_id).await
-    {
-        crate::resume::restore_tainted_sources(&records, &cfg.provenance_tracker);
-        if cfg.dynamic_context
-            && let Some(checklist) = crate::resume::latest_dynamic_checklist(&records)
-        {
-            *todos_slot.write() = Some(checklist);
-        }
-        existing_session = records
-            .iter()
-            .any(|record| matches!(record, RolloutRecord::SessionMeta { .. }));
-        let has_prompt_override = cfg.prompt_selection.read().is_some();
-        if !has_prompt_override
-            && let Some(selection) = records.iter().rev().find_map(|record| match record {
-                RolloutRecord::PromptSelectionChanged { selection } => Some(selection.clone()),
-                _ => None,
-            })
-        {
-            *cfg.prompt_selection.write() = selection;
-        }
-    }
+    let boot_hydration = crate::ledger::SessionLedger::open(&cfg).await;
+    let existing_session = boot_hydration.as_ref().is_some_and(|h| h.existing_session);
     let _ = hook_engine
         .dispatch(&HookEvent::SessionStart {
             session_id,
@@ -266,6 +246,7 @@ pub async fn submission_loop(
         input_closed: false,
         pending: VecDeque::new(),
         serial_history: Arc::new(Mutex::new(Vec::new())),
+        boot_hydration,
     };
 
     loop {
@@ -580,6 +561,7 @@ pub(super) mod test_support {
             input_closed: false,
             pending: VecDeque::new(),
             serial_history: Arc::new(Mutex::new(Vec::new())),
+            boot_hydration: None,
         };
         (shared, state, turn_tx, turn_rx, sub_ev_rx)
     }

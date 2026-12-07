@@ -43,7 +43,7 @@ grep 两种模式逐行扫描,单行超过 32 MiB 时显式报错;BM25 两遍扫
 ### 3. 工具输出上限与文档同源
 
 各工具有**各自的**截断上限,没有统一截断值;16 KiB 是 rollout JSONL 单字段的落盘上限,与工具输出无关。
-引擎另对发给模型的所有来源工具文本统一控制上下文预算,不改变工具对宿主的原始结果;溢出文本由本 crate 的 `sandbox::write_spill_text` 安全落盘供 read 读回。
+引擎另对发给模型的所有来源工具文本统一经 `guards/result_budget.rs::limit_model_content` (`model_tool_receipt`) 控制上下文预算,不改变工具对宿主的原始结果;溢出文本由本 crate 的 `sandbox::write_spill_text` 安全落盘供 read 读回。
 
 `sandbox::open_readonly` / `open_append` 使用固定句柄打开普通文件并拒绝符号链接或重解析点;追加还拒绝多重硬链接。调用方须先确认文件位于允许的根内。
 `read` 的行与字节分页都在 metadata 中返回文件 mtime，供编辑前 hook 检测外部修改。
@@ -64,14 +64,14 @@ Unix 前后台命令共用 `child_process::GroupedChild`：取消、超时或执
 | `src/tool.rs` | `Tool` trait、权限/风险路由方法（`action_permission_in_mode` / `risk_level` / `permission_command` / `permission_target`）与 `PermissionTarget` 伴随类型 |
 | `src/registry.rs` | name → 工具的注册表(带 source 标记与 `FloorEnforcingTool` 夹紧代理);复制或派发时用 `get_with_source` 同时读取工具和来源 |
 | `src/builtin_tools.rs` | 内置工具注册入口与计数常量 |
-| `src/queue.rs` | 工具执行队列(串行 / 并行分组) |
+| `src/queue.rs` | 工具执行队列(串行 / 并行分组；内部统一委托 `ToolAuthorizer` 与 `approval/gate.rs`，并返回 `post_hook_reminders`) |
 | `src/sandbox.rs` | 路径沙箱(workspace-write 口径:读全盘 + 凭证拒绝;写限 `resolve_writable_path` 允许根 + `.git`/`.agents`/`.aws` 元数据只读;`.zhuye` 走提权子项 denylist(`PROTECTED_ZHUYE_CHILDREN`:config/sessions/cron 等),其余子树(spill/plan/worktrees/uploads)放行;`resolve_sandbox_path` 旧工作区墙保留给 LSP)。写类工具(write/edit/delete_file/notebook_edit)经 `resolve_writable_path_with_approval` 接入:写根之外不再 `PathEscape` 硬拒,改走 `ApprovalGate::ask_tool_forced` 强制询问(never-auto:压过回合策略/模式/分类器直通,权限规则与会话拒绝档仍生效;headless 无审批通道维持 PathEscape)。**子代理例外**:`ToolContext.subagent_scope` 为真(factory 派生的子代理线程)时越界写恒为 `PathEscape` 硬拒、不进审批门 —— 强制询问会被父级权限规则短路直通,父级允许只扩大审批面、不扩大子代理文件系统沙箱 |
-| `src/approval/` | 审批门与决策路由(`gate.rs`);`ApprovalContext`：waiter 表族（审批 / 问答 / 询问 / MCP elicitation）+ 会话放行集 + 挂起交互注册表(`mod.rs`) |
+| `src/approval/` | 统一授权管线 `authorizer.rs`(`ToolAuthorizer` + `collect_post_hook_reminders`)与审批决策路由(`gate.rs`,规范化资源解析);`ApprovalContext`：waiter 表族（审批 / 问答 / 询问 / MCP elicitation）+ 会话放行集 + 挂起交互注册表(`mod.rs`) |
 | `src/builtins/` | 各内置工具实现,按能力域分六簇(fs/web/human/plan/exec/meta);对外平铺路径契约见 [builtins/AGENTS.md](src/builtins/AGENTS.md) |
-| `src/guards/` | 守卫与预算:`arg_repair`(schema 修参) / `loop_guard`(循环失控) / `result_budget`(超长输出落盘) / `web_guard`(failover + SSRF) |
+| `src/guards/` | 守卫与预算:`arg_repair`(schema 修参) / `loop_guard`(循环失控) / `result_budget`(`limit_model_content` / `model_tool_receipt` 统一模型侧截断落盘) / `web_guard`(failover + SSRF) |
 | `src/checkpoint/` | git 快照与回退:`snapshot`(原语,实现下沉 zhuye-git) / `checkpoint_tool`(Checkpoint/Rewind 工具) / `worktree`(会话状态) |
 | `src/interaction/` | 挂起交互:`human_input`(持久化存储) / `plan_approval`(Plan 审批路由) / `pending_subagent`(在飞异步子代理登记表) |
-| `src/execution/` | 执行形态:`code_mode`(批量调用计划) / `child_process`(进程组隔离) / `remote`(跨语言自定义工具) / `office`(文档读取) |
+| `src/execution/` | 执行形态:`code_mode`(`#[cfg(feature = "experimental")]` 门控,批量调用计划) / `child_process`(进程组隔离) / `remote`(跨语言自定义工具) / `office`(文档读取) |
 
 ## 在飞异步子代理登记表
 

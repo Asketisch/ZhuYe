@@ -4,5 +4,6 @@
 //!   选相关条目 + 最近使用条目。
 //! - [`hybrid`]：BM25 + 向量 RRF 融合的语义检索（F16）。
 
+#[cfg(feature = "experimental")]
 pub mod hybrid;
 pub mod sections;

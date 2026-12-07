@@ -320,6 +320,12 @@ pub struct AgentConfig {
     /// 当前 turn(结构化错误 `compact_rapid_refill`);窗口内的前几次
     /// 跳过压缩并注入提醒。手动 `/compact`(force)绕过守卫。
     pub compact_refill: Arc<parking_lot::Mutex<zhuye_compact::RapidRefillGuard>>,
+    /// 由上层 `bootstrap_resumed` 预水合好的会话投影，供 `SessionLedger::open` 直接复用以消除重复 `replay()`。
+    #[doc(hidden)]
+    pub pre_hydrated: Arc<parking_lot::Mutex<Option<crate::ledger::HydratedSession>>>,
+    /// 会话级循环失控守卫，注入每个 `ToolContext` 由 `ToolExecutionQueue` 统一执行
+    /// 重复调用与无进展检测（替代原先 `tool_exec` 中的朴素重复检测副本）。
+    pub loop_guard: Arc<std::sync::Mutex<zhuye_tools::LoopGuard>>,
 }
 
 impl Default for AgentConfig {
@@ -356,6 +362,46 @@ pub struct PromptSnapshotSlot {
     /// (`PromptCoreContext.persona`,同 `mutable_memory` 口径 —— CLI
     /// `zhuye preference accept` 跨进程改状态后,下一 turn 必须可见)。
     pub mutable_persona: String,
+    /// 捕获该快照时的权限模式（`None` = 磁盘恢复旧记录，经段头校验兼容）。
+    pub permission_mode: Option<PermissionMode>,
+    /// 捕获该快照时的可用工具集合指纹（`None` = 磁盘恢复旧记录，首次命中后按实时值重捕获）。
+    pub tools_fingerprint: Option<u64>,
+}
+
+/// 由父 `AgentThread` 传向子代理 / 派生线程的统一可继承策略快照。
+///
+/// 子代理仍保留自己的工作区、M4 依赖、rollout recorder、串口历史及状态槽，
+/// 仅继承安全、提示词解析、工具环境、预算与路由相关策略。
+#[derive(Clone)]
+pub struct InheritablePolicy {
+    pub strict_tool_journal: bool,
+    pub provenance_tracker: Arc<zhuye_tools::sanitize::provenance::TaintTracker>,
+    pub provenance_mode: zhuye_tools::sanitize::provenance::ProvenanceMode,
+    pub dynamic_context: bool,
+    pub prompt_library: Arc<RwLock<Arc<zhuye_prompt::PromptLibrary>>>,
+    pub prompt_selection: Arc<RwLock<Option<zhuye_protocol::PromptSelection>>>,
+    pub prompt_default: Arc<RwLock<zhuye_protocol::PromptSelection>>,
+    pub approvals: bool,
+    pub approval_context: ApprovalContext,
+    pub permission_mode: Arc<RwLock<PermissionMode>>,
+    pub inherited_approval_mode: Option<Arc<RwLock<PermissionMode>>>,
+    pub permission_resolver: Option<Arc<dyn zhuye_permissions::PermissionResolver>>,
+    pub yolo_classifier: Option<Arc<dyn zhuye_permissions::YoloClassifier>>,
+    pub yolo_threshold: f32,
+    pub sandbox_default: Option<bool>,
+    pub sandbox_writable: Vec<PathBuf>,
+    pub sandbox_network: Option<bool>,
+    pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
+    pub tool_env: HashMap<String, String>,
+    pub prompt_guard: Option<Arc<zhuye_sanitize::prompt_guard::PromptGuard>>,
+    pub guard_stats: Option<Arc<zhuye_sanitize::guard_stats::GuardStats>>,
+    pub context_window_overrides: Arc<RwLock<HashMap<String, u32>>>,
+    pub result_budget: Option<Arc<zhuye_tools::result_budget::ResultBudget>>,
+    pub tool_defer_enabled: bool,
+    pub effort: ReasoningEffortMirror,
+    pub effort_model_routes: Arc<RwLock<HashMap<ReasoningEffortMirror, String>>>,
+    pub policy: Arc<RoutingPolicy>,
+    pub quota_tracker: Option<SharedQuotaTracker>,
 }
 
 impl AgentConfig {
@@ -441,7 +487,22 @@ impl AgentConfig {
             deferred_dir_announced: Arc::new(parking_lot::Mutex::new(None)),
             prompt_snapshot: Arc::new(parking_lot::RwLock::new(None)),
             compact_main_prefix: Arc::new(parking_lot::RwLock::new(None)),
+            pre_hydrated: Arc::new(parking_lot::Mutex::new(None)),
+            loop_guard: Arc::new(std::sync::Mutex::new(
+                zhuye_tools::LoopGuard::with_defaults(),
+            )),
         }
+    }
+
+    /// 注入预水合好的会话账本投影，避免 `submission_loop` 启动时重复全量 `replay()`。
+    pub fn with_pre_hydrated(self, hydrated: crate::ledger::HydratedSession) -> Self {
+        *self.pre_hydrated.lock() = Some(hydrated);
+        self
+    }
+
+    /// 一次性取出预水合投影（供 `SessionLedger::open` 消费）。
+    pub(crate) fn take_pre_hydrated(&self) -> Option<crate::ledger::HydratedSession> {
+        self.pre_hydrated.lock().take()
     }
 
     /// 当前激活的 model spec 快照(读 `RwLock` 后 clone)。读侧唯一入口;
@@ -458,14 +519,84 @@ impl AgentConfig {
         *self.model.write() = new_spec.into();
     }
 
-    /// v1.x:缓存代际 +1,返回新代际值。任何改变下一请求 wire 前缀的
-    /// 变更(rewind / compact / model / effort / tools / prompt 切换 /
-    /// 配置重载 / 远程工具注册)都必须调用 —— 保温调度器 fire 时比对
-    /// 候选代际,不一致即弃(见 [`crate::cache_warming`])。
+    /// v1.x:缓存代际 +1,返回新代际值并原子失效全部前缀缓存面。
+    /// 任何改变下一请求 wire 前缀的变更(rewind / compact / model / effort /
+    /// tools / permission_mode / prompt 切换 / 配置重载 / 远程工具注册)均通过同一入口失效。
     pub fn bump_cache_generation(&self) -> u64 {
-        self.cache_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1
+        self.invalidate_prompt_cache()
+    }
+
+    /// 原子失效本会话的系统提示词前缀缓存：取消在飞保温、递增代际、清空快照与压缩主前缀。
+    pub fn invalidate_prompt_cache(&self) -> u64 {
+        crate::prompt_cache::PromptPrefixCache::from_config(self).invalidate()
+    }
+
+    /// 抽取父会话应由子代理统一继承的安全、提示词、路由与预算策略快照，
+    /// 避免在 `SubAgentFactory` 中逐字段手工拷贝而遗漏上下文窗口覆盖、
+    /// 结果预算、延后加载开关、推理档位与路由策略。
+    pub fn inheritable_policy(&self) -> InheritablePolicy {
+        InheritablePolicy {
+            strict_tool_journal: self.strict_tool_journal,
+            provenance_tracker: self.provenance_tracker.clone(),
+            provenance_mode: self.provenance_mode,
+            dynamic_context: self.dynamic_context,
+            prompt_library: self.prompt_library.clone(),
+            prompt_selection: self.prompt_selection.clone(),
+            prompt_default: self.prompt_default.clone(),
+            approvals: self.approvals,
+            approval_context: self.approval_context.clone(),
+            permission_mode: self.permission_mode.clone(),
+            inherited_approval_mode: self.inherited_approval_mode.clone(),
+            permission_resolver: self.permission_resolver.clone(),
+            yolo_classifier: self.yolo_classifier.clone(),
+            yolo_threshold: self.yolo_threshold,
+            sandbox_default: self.sandbox_default,
+            sandbox_writable: self.sandbox_writable.clone(),
+            sandbox_network: self.sandbox_network,
+            git_protection: self.git_protection.clone(),
+            tool_env: self.tool_env.clone(),
+            prompt_guard: self.prompt_guard.clone(),
+            guard_stats: self.guard_stats.clone(),
+            context_window_overrides: self.context_window_overrides.clone(),
+            result_budget: self.result_budget.clone(),
+            tool_defer_enabled: self.tool_defer_enabled,
+            effort: self.current_effort(),
+            effort_model_routes: self.effort_model_routes.clone(),
+            policy: self.policy.clone(),
+            quota_tracker: self.quota_tracker.clone(),
+        }
+    }
+
+    /// 将 [`InheritablePolicy`] 一次性应用到子代理 `AgentConfig`。
+    pub fn apply_inheritable_policy(&mut self, inherited: InheritablePolicy) {
+        self.strict_tool_journal = inherited.strict_tool_journal;
+        self.provenance_tracker = inherited.provenance_tracker;
+        self.provenance_mode = inherited.provenance_mode;
+        self.dynamic_context = inherited.dynamic_context;
+        self.prompt_library = inherited.prompt_library;
+        self.prompt_selection = inherited.prompt_selection;
+        self.prompt_default = inherited.prompt_default;
+        self.approvals = inherited.approvals;
+        self.approval_context = inherited.approval_context;
+        self.permission_mode = inherited.permission_mode;
+        self.inherited_approval_mode = inherited.inherited_approval_mode;
+        self.permission_resolver = inherited.permission_resolver;
+        self.yolo_classifier = inherited.yolo_classifier;
+        self.yolo_threshold = inherited.yolo_threshold;
+        self.sandbox_default = inherited.sandbox_default;
+        self.sandbox_writable = inherited.sandbox_writable;
+        self.sandbox_network = inherited.sandbox_network;
+        self.git_protection = inherited.git_protection;
+        self.tool_env = inherited.tool_env;
+        self.prompt_guard = inherited.prompt_guard;
+        self.guard_stats = inherited.guard_stats;
+        self.context_window_overrides = inherited.context_window_overrides;
+        self.result_budget = inherited.result_budget;
+        self.tool_defer_enabled = inherited.tool_defer_enabled;
+        self.effort = Arc::new(RwLock::new(inherited.effort));
+        self.effort_model_routes = inherited.effort_model_routes;
+        self.policy = inherited.policy;
+        self.quota_tracker = inherited.quota_tracker;
     }
 
     /// v1.x:当前缓存代际快照。
@@ -596,6 +727,7 @@ impl AgentConfig {
         // 子代理作用域标记:写类工具对越界写按硬边界处理(见 ToolContext
         // .subagent_scope 文档)。主线程恒为 false,零行为变化。
         ctx.subagent_scope = self.subagent_scope;
+        ctx.loop_guard = Some(Arc::clone(&self.loop_guard));
         ctx
     }
 
@@ -1332,6 +1464,38 @@ mod tests {
             cfg.context_window_override_for("gpt"),
             None,
             "反向子串不应误命中更长 override 键"
+        );
+    }
+
+    #[test]
+    fn inheritable_policy_preserves_overrides_budget_defer_effort_and_routing() {
+        let mut policy = RoutingPolicy::default();
+        policy.main.primary = "anthropic/claude-sonnet".into();
+        let mut parent = AgentConfig::new("openai/gpt-4o", "/tmp/ws")
+            .with_initial_effort(Some(ReasoningEffortMirror::High))
+            .with_context_window_overrides(HashMap::from([("gpt-4o".into(), 64_000)]))
+            .with_policy(Arc::new(policy));
+        parent.tool_defer_enabled = true;
+        parent.result_budget = Some(Arc::new(zhuye_tools::result_budget::ResultBudget {
+            enabled: true,
+            max_inline_bytes: 1234,
+            preview_chars: 256,
+            persist: true,
+        }));
+
+        let mut child = AgentConfig::new("mock/sub", "/tmp/sub");
+        child.apply_inheritable_policy(parent.inheritable_policy());
+
+        assert_eq!(child.context_window_override_for("gpt-4o"), Some(64_000));
+        assert!(child.tool_defer_enabled);
+        assert_eq!(
+            child.result_budget.as_ref().map(|b| b.max_inline_bytes),
+            Some(1234)
+        );
+        assert_eq!(child.current_effort(), ReasoningEffortMirror::High);
+        assert_eq!(
+            child.policy.resolve(zhuye_llm::Role::Main).primary,
+            "anthropic/claude-sonnet"
         );
     }
 }

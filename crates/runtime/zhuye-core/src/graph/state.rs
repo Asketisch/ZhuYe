@@ -150,12 +150,6 @@ pub struct AgentState {
     pub deferred_error: Option<ErrorEvent>,
     /// 本次模型输出中 JSON 无效的工具参数,按调用 ID 保存错误而不执行工具。
     pub invalid_tool_args: HashMap<String, String>,
-    /// v1.x loop-guard: 上一轮 `tool_exec` 看到的「规范化调用签名」(name +
-    /// args 的稳定字符串)与连续命中次数。当同一签名连续出现 ≥
-    /// `REPEAT_LOOP_THRESHOLD` 次时,注入一条 system-reminder 提示模型停止
-    /// 重复、基于已有结果作答。防御模型在历史已持久化后仍偶发的重复循环。
-    pub last_call_signature: Option<String>,
-    pub repeat_hit_count: u32,
     /// v1.x progress-nudge:本 turn 已发起的 web_fetch URL 序列(最近优先,
     /// 容量 `WEB_HISTORY_CAP`)。`tool_exec` 用它检测「同域名反复抓取」并
     /// 注入结构化事实摘要,对抗 step-3.7-flash 类模型在多源检索中无法收敛

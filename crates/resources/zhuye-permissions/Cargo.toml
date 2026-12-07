@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "ZhuYe: persistent tool-permission rules and approval resolver (v1.x S5a)"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 zhuye-protocol = { workspace = true }
 zhuye-fs       = { workspace = true }
@@ -19,6 +23,8 @@ parking_lot        = { workspace = true }
 globset            = { workspace = true }
 fs2                = "0.4"
 tokio              = { workspace = true, features = ["time"] }
+once_cell          = { workspace = true }
+regex              = { workspace = true }
 
 [dev-dependencies]
 tokio    = { workspace = true }

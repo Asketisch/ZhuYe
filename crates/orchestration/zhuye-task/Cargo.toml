@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: 结构化任务与团队管理 (TaskCreate/Get/Update/List/Stop/Output + TeamCreate/Delete + TodoWrite + Coordinator)"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 zhuye-protocol = { workspace = true }
 zhuye-hooks    = { workspace = true }

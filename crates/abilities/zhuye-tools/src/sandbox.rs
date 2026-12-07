@@ -246,7 +246,14 @@ pub(crate) async fn resolve_writable_path_with_approval(
     args: &serde_json::Value,
     path: &Path,
 ) -> Result<PathBuf, ToolError> {
-    match classify_writable_path(&ctx.workspace_path(), &ctx.os_sandbox_writable, path)? {
+    // 队列经 `ToolAuthorizer` 完成执行前预授权时直接消费规范化路径，避免工具体内二次重入审批门。
+    if let Some(pre) = &ctx.preauthorized_write
+        && Path::new(&pre.raw_path) == path
+    {
+        return Ok(pre.resolved_path.clone());
+    }
+    let workspace = ctx.workspace_path();
+    match classify_writable_path(&workspace, &ctx.os_sandbox_writable, path)? {
         WritablePathDecision::Allow(resolved) => Ok(resolved),
         WritablePathDecision::AskApproval(resolved) => {
             // 修复字条:子代理作用域内越界写保持 PathEscape 硬拒,不走强制
@@ -270,15 +277,23 @@ pub(crate) async fn resolve_writable_path_with_approval(
                     path: path.to_path_buf(),
                 });
             };
+            // 直接调用路径（单元测试等）同样传入规范化展开的资源集合，与队列侧同口径。
+            let raw_str = path.to_string_lossy();
+            let expanded = crate::queue::permission_resources(
+                Some(crate::tool::PermissionTarget::Path(raw_str.as_ref())),
+                &workspace,
+            );
+            let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
             // 风险档取 Medium:单个文件写入本身可控;「必须人工确认」由
             // 强制询问语义保证,不靠 High 档(High 会连带跳过「本会话
             // 允许」记忆,让审批卡上的「始终允许本会话」失效)。
             match gate
-                .ask_tool_forced(
+                .ask_tool_forced_with_resources(
                     tool_name,
                     args,
                     zhuye_protocol::RiskLevel::Medium,
                     &ctx.cancel,
+                    &refs,
                 )
                 .await
             {

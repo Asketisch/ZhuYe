@@ -26,7 +26,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 | `zhuye-memory` | 三 scope 持久记忆与检索;F19 Persona / 用户偏好(审批门)注入源 | [zhuye-memory/](zhuye-memory/AGENTS.md) |
 | `zhuye-agent-def` | Markdown + frontmatter 的 agent 定义解析 | 并入本篇 |
 | `zhuye-prompt` | 提示词模板装配、provider 提示词资源、三态方案选择（default / auto / manual）与上游来源维护；v1.7 起两级目录（工具 → 模型变体，`catalog.rs`）与 auto 按模型匹配 | 并入本篇 |
-| `zhuye-compact` | 上下文压缩策略 + v1.x rapid-refill 熔断器(`refill.rs`:压缩后 ≤3 步再触发 = refill,连续 3 次 Abort 收口,force 绕过) | 并入本篇 |
+| `zhuye-compact` | 上下文压缩策略、`CompactionSession` 状态机(`session.rs`:`[0.7x, 1.0x)` 窗口与校准统一推进)与 rapid-refill 熔断器(`refill.rs`) | 并入本篇 |
 | `zhuye-recovery` | 上下文恢复(元消息收集与回填) | 并入本篇 |
 | `zhuye-notes` | 会话级增量笔记 | 并入本篇 |
 | `zhuye-sanitize` | 密钥脱敏叶 crate | 并入本篇 |
@@ -72,6 +72,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 7. **按需工具转发必须保留门控和审批** —— `deferred_call` 仅在入口已注册时展开 MCP 目标,目标权限与 hook 按真实工具执行;禁止嵌套转发及绕过队列的直接转发。
 8. **工具批次屏障** —— 只并发连续的安全调用,非安全调用等待之前的调用完成并阻止后续调用提前开始;结果保持输入顺序。
 9. **工具执行记录** —— 严格模式下未声明只读的工具执行前必须持久化开始记录;并发安全与无副作用是不同声明。
+10. **实验特性门控** —— `zhuye-compact` (`context_gov`)、`zhuye-hooks` (`extended`/`reviewer`)、`zhuye-memory` (`longtail`/`evolution`/`extract`/`hybrid`)、`zhuye-prompt` (`mentions`/`rules`)、`zhuye-tools` (`execution::code_mode`) 与 `zhuye-llm` (`RoleBinding`/`CapabilitySlots`) 统一经 `[features] experimental` 门控;变动需同步跑默认与 `--features experimental` 检查。
 
 ## 核心文件导航
 

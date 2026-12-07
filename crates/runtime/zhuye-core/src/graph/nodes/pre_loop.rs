@@ -153,9 +153,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         .messages
         .seed_once(&ctx.messages, &mut state.compaction_summary);
 
-    // 2. Compact。M8:把**最近一次** LLM 调用上报的 `input_tokens` 透传,
-    // 使之优先于本地 `estimate_messages` 启发式(见
-    // `Compactor::compact_with_prior_and_tokens`)。
+    // 2. Compact。由 `zhuye_compact::CompactionSession` 统一驱动阈值判定、
+    // rapid-refill 熔断、PreCompact hook 门控、策略执行与窗口上限收敛。
     let llm_reported = state.metrics.compaction_input_tokens();
     let force_compact = {
         let mut g = ctx.compaction.force_compact_next.write();
@@ -168,375 +167,324 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     } else {
         None
     };
-    let llm_reported = if force_compact {
-        Some(u32::MAX)
-    } else {
-        llm_reported
-    };
     let step_no = ctx
         .compaction
         .model_step_counter
         .load(std::sync::atomic::Ordering::Relaxed);
-    let estimated = zhuye_compact::estimate_messages(&state.messages.messages);
-    let observed = llm_reported.unwrap_or(0).max(estimated);
-    let will_trigger = observed >= compactor.trigger_tokens();
-    let refill_skip_reminder: Option<String> = if !will_trigger || force_compact {
-        None
-    } else {
-        let decision = {
-            let mut guard = ctx.compaction.compact_refill.lock();
-            guard.pre_check(
-                step_no,
-                zhuye_compact::RAPID_REFILL_WINDOW_STEPS,
-                zhuye_compact::RAPID_REFILL_MAX_CONSECUTIVE,
-            )
-        };
-        match decision {
-            zhuye_compact::RefillDecision::Allow => None,
-            zhuye_compact::RefillDecision::Skip
-                if window.is_some_and(|w| u64::from(observed) * 100 >= u64::from(w) * 95) =>
-            {
-                state.deferred_error = Some(zhuye_protocol::ErrorEvent {
-                    code: "compact_rapid_refill_window_full".into(),
-                    message:
-                        "上下文快速回填且接近模型窗口上限，无法安全继续；请缩小任务或开启新会话。"
-                            .into(),
-                    details: Some(
-                        serde_json::json!({"model": model, "window": window, "observed": observed, "threshold": compactor.trigger_tokens()}),
-                    ),
-                });
-                return None;
-            }
-            zhuye_compact::RefillDecision::Skip => {
-                ctx.compaction.compact_refill.lock().on_compacted(step_no);
-                Some(format!(
-                    "<system-reminder>\n上下文刚压缩过又在很短的几步内再次逼近阈值\
-                     (rapid refill,连续第 {} 次)。为避免无限压缩循环,本次已跳过\
-                     自动压缩。请立即收敛:减少产出规模、不要再次读取大文件、\
-                     尽快完成任务并给出最终答复。\n</system-reminder>",
-                    {
-                        let g = ctx.compaction.compact_refill.lock();
-                        g.consecutive()
-                    }
-                ))
-            }
-            zhuye_compact::RefillDecision::Abort => {
-                let consecutive = ctx.compaction.compact_refill.lock().consecutive();
-                tracing::warn!(
-                    step = step_no,
-                    consecutive,
-                    "rapid refill 死循环熔断:放弃压缩并终止当前 turn"
-                );
-                state.deferred_error = Some(zhuye_protocol::ErrorEvent {
-                    code: "compact_rapid_refill".into(),
-                    message: format!(
-                        "连续 {consecutive} 次压缩后立即再次触发压缩(rapid refill \
-                         死循环),已停止当前 turn。建议开启新会话或把任务拆小。"
-                    ),
-                    details: Some(serde_json::json!({
-                        "consecutive": consecutive,
-                        "window_steps": zhuye_compact::RAPID_REFILL_WINDOW_STEPS,
-                        "model_step": step_no,
-                    })),
-                });
-                return None;
-            }
+    let compact_session = zhuye_compact::CompactionSession::from_guard(std::sync::Arc::clone(
+        &ctx.compaction.compact_refill,
+    ));
+    let step_outcome = match compact_session
+        .run_step(
+            &compactor,
+            zhuye_compact::CompactionStepRequest {
+                messages: &state.messages.messages,
+                prev_summary: state.compaction_summary.as_deref(),
+                llm_reported_input_tokens: llm_reported,
+                focus: compact_focus.as_deref(),
+                force: force_compact,
+                model_step: step_no,
+                window,
+            },
+            |trigger| async move {
+                let hook_ctx = zhuye_hooks::HookContext {
+                    session_id: ctx.session_id,
+                    turn_id: ctx.turn_id,
+                    workspace: ctx.env.current_workspace(),
+                    permission_mode: ctx.env.permission_mode(),
+                    approval_policy: None,
+                };
+                let decision = ctx
+                    .hook_engine
+                    .dispatch(&zhuye_hooks::HookEvent::PreCompact {
+                        trigger: trigger.into(),
+                        ctx: hook_ctx,
+                    })
+                    .await;
+                let resolved = decision.resolve();
+                zhuye_compact::PreCompactVerdict {
+                    denied: resolved.deny_reason.is_some(),
+                    injected_messages: resolved.injected.into_iter().map(|m| m.content).collect(),
+                }
+            },
+        )
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(zhuye_compact::CompactionStepError::RapidRefillWindowFull {
+            window,
+            observed,
+            threshold,
+        }) => {
+            state.deferred_error = Some(zhuye_protocol::ErrorEvent {
+                code: "compact_rapid_refill_window_full".into(),
+                message: "上下文快速回填且接近模型窗口上限，无法安全继续；请缩小任务或开启新会话。"
+                    .into(),
+                details: Some(serde_json::json!({
+                    "model": model,
+                    "window": window,
+                    "observed": observed,
+                    "threshold": threshold,
+                })),
+            });
+            return None;
+        }
+        Err(zhuye_compact::CompactionStepError::RapidRefillAborted {
+            consecutive,
+            window_steps,
+            model_step,
+        }) => {
+            tracing::warn!(
+                step = model_step,
+                consecutive,
+                "rapid refill 死循环熔断:放弃压缩并终止当前 turn"
+            );
+            state.deferred_error = Some(zhuye_protocol::ErrorEvent {
+                code: "compact_rapid_refill".into(),
+                message: format!(
+                    "连续 {consecutive} 次压缩后立即再次触发压缩(rapid refill 死循环),已停止当前 turn。建议开启新会话或把任务拆小。"
+                ),
+                details: Some(serde_json::json!({
+                    "consecutive": consecutive,
+                    "window_steps": window_steps,
+                    "model_step": model_step,
+                })),
+            });
+            return None;
+        }
+        Err(zhuye_compact::CompactionStepError::WindowFullUnprunable {
+            window,
+            observed,
+            threshold,
+        }) => {
+            state.deferred_error = Some(zhuye_protocol::ErrorEvent {
+                code: "compact_unavailable_window_full".into(),
+                message: "上下文已达到模型窗口且没有可压缩的消息；请缩小输入或调整模型窗口配置。"
+                    .into(),
+                details: Some(serde_json::json!({
+                    "model": model,
+                    "window": window,
+                    "observed": observed,
+                    "threshold": threshold,
+                })),
+            });
+            return None;
         }
     };
-    // v1.5 E1:PreCompact hook —— 压缩前最后关口。Deny 跳过本轮压缩
-    // (本轮照常执行,阈值下一轮再议);InjectMessage 在压缩后追加
-    // System 提醒。
-    // 修复原因/依据(L99):此前未判断是否达到触发阈值或已被 rapid-refill 跳过就无条件
-    // 派发 `PreCompact`,导致普通非压缩步每轮都误触发 PreCompact hook。现仅在确实
-    // 将执行压缩时(`force_compact` 或达阈值且未被 rapid-refill 跳过)才派发。
-    let should_attempt_compact = force_compact || (will_trigger && refill_skip_reminder.is_none());
-    let (compact_denied, compact_injected) = if should_attempt_compact {
-        let hook_ctx = zhuye_hooks::HookContext {
-            session_id: ctx.session_id,
-            turn_id: ctx.turn_id,
-            workspace: ctx.env.current_workspace(),
-            permission_mode: ctx.env.permission_mode(),
-            approval_policy: None,
-        };
-        let trigger = if force_compact { "manual" } else { "threshold" };
-        let decision = ctx
-            .hook_engine
-            .dispatch(&zhuye_hooks::HookEvent::PreCompact {
-                trigger: trigger.into(),
-                ctx: hook_ctx,
-            })
-            .await;
-        let resolved = decision.resolve();
-        // injected 是本块 owned 值:直接 move 出 content,无需逐条克隆。
-        (
-            resolved.deny_reason.is_some(),
-            resolved
-                .injected
-                .into_iter()
-                .map(|m| m.content)
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        (false, Vec::new())
-    };
 
-    // v1.x:第三返回值是记忆固化写入摘要(compact 期间 append 进 MEMORY.md
-    // 的事实),供下方落盘 MemoryAccess 审计。
-    // 消息列表按借用传入;压缩判定每迭代执行且绝大多数走 Noop ——
-    // None 表示未压缩,保持原列表不回写,不为「借一下」深拷贝整个会话。
-    let (compacted, evt, memory_write, below_trigger, refill_armed) =
-        if compact_denied || refill_skip_reminder.is_some() {
-            if refill_skip_reminder.is_some() {
-                tracing::info!(
-                    step = step_no,
-                    "rapid refill:跳过本轮自动压缩(窗口内连续触发),已注入收敛提醒"
-                );
-            } else {
-                tracing::info!("PreCompact hook denied; skipping compaction this round");
-            }
-            (
-                None,
-                zhuye_protocol::ContextCompactedEvent {
-                    strategy: ContextCompactedStrategy::Noop,
-                    removed_messages: 0,
-                    before_tokens: 0,
-                    after_tokens: 0,
-                },
-                None,
-                false,
-                false,
-            )
-        } else {
-            match compactor
-                .compact_outcome(
-                    &state.messages.messages,
-                    state.compaction_summary.as_deref(),
-                    llm_reported,
-                    compact_focus.as_deref(),
-                    force_compact,
-                )
-                .await
-            {
-                zhuye_compact::CompactionOutcome::Noop { event, reason } => {
-                    tracing::debug!(reason, "上下文压缩未发生");
-                    (None, event, None, false, false)
-                }
-                zhuye_compact::CompactionOutcome::Applied {
-                    messages,
-                    event,
-                    memory_write,
-                    micro_changed,
-                    pruned,
-                    truncated,
-                    below_trigger,
-                    refill_armed,
-                } => {
-                    tracing::info!(
-                        micro_changed,
-                        pruned,
-                        truncated,
-                        below_trigger,
-                        refill_armed,
-                        "上下文压缩阶段结果"
-                    );
-                    (
-                        Some(messages),
-                        event,
-                        memory_write,
-                        below_trigger,
-                        refill_armed,
-                    )
-                }
-            }
-        };
-    tracing::info!(
-        model = %model,
-        threshold = compactor.trigger_tokens(),
-        local_estimate = estimated,
-        reported_tokens = llm_reported,
-        strategy = ?evt.strategy,
-        applied = compacted.is_some(),
-        below_trigger,
-        "上下文压缩结果"
-    );
-    if !force_compact
-        && !compact_denied
-        && refill_skip_reminder.is_none()
-        && compacted.is_none()
-        && window.is_some_and(|w| observed >= w)
-    {
-        state.deferred_error = Some(zhuye_protocol::ErrorEvent {
-            code: "compact_unavailable_window_full".into(),
-            message: "上下文已达到模型窗口且没有可压缩的消息；请缩小输入或调整模型窗口配置。"
-                .into(),
-            details: Some(
-                serde_json::json!({"model": model, "window": window, "observed": observed, "threshold": compactor.trigger_tokens()}),
-            ),
-        });
-        return None;
-    }
-    // 从压缩后的消息列表里抽取 LLM 生成的摘要
-    // (它是带 `<summary>...</summary>` 的 System 消息)。
-    // iter().flatten() 对 None(未回写)短路,对无摘要的
-    // Microcompact / SmartPrune 同样安全。
-    let summary_text = if matches!(evt.strategy, ContextCompactedStrategy::LlMSummarize) {
-        compacted.iter().flatten().find_map(|m| match m {
-            ChatMessage::System(s) if s.contains("<summary>") => Some(s.clone()),
-            _ => None,
-        })
-    } else {
-        None
-    };
-    // 压缩器仅在消息确实改动时返回 Some；只截断但未删除消息也要计入。
-    state.compact_triggered = compacted.is_some();
-    if state.compact_triggered {
-        // 守卫上膛的判据是「**这次压缩让水位实质下降了吗**」
-        // (`refill_armed`),而不是「水位降到阈值以下」(below_trigger)。
-        //
-        // 修复原因:此前用 `below_trigger` 当上膛条件,把 rapid-refill
-        // 熔断守卫**最需要的那一类**排除在外 —— rapid-refill 的形态恰恰
-        // 是「压缩裁掉了东西、但填得比裁的快,水位没降」,于是锚点永远
-        // 不登记 → `in_window` 恒假 → 连续计数每轮清零 → 熔断永不触发,
-        // 死循环照旧烧钱。
-        //
-        // 两个判据问的问题不同,不可混用:
-        // - `below_trigger`:「压得够不够狠」(防弱压缩被当成成功);
-        // - `refill_armed`:「压了有没有用」(水位没降 = 压了等于没压,
-        //   该熔断;水位降了 = 该来更强的一轮压缩,不该上膛)。
-        //
-        // 手动压缩在进入压缩器前已经绕过预检。
-        if refill_armed {
-            ctx.compaction.compact_refill.lock().on_compacted(step_no);
-        } else {
+    let (compacted, compact_injected, refill_skip_reminder) = match step_outcome {
+        zhuye_compact::CompactionStepOutcome::Noop {
+            event,
+            reason,
+            injected_messages,
+            estimated,
+            ..
+        } => {
+            tracing::debug!(reason, "上下文压缩未发生");
+            tracing::info!(
+                model = %model,
+                threshold = compactor.trigger_tokens(),
+                local_estimate = estimated,
+                reported_tokens = llm_reported,
+                strategy = ?event.strategy,
+                applied = false,
+                below_trigger = false,
+                "上下文压缩结果"
+            );
+            (None, injected_messages, None)
+        }
+        zhuye_compact::CompactionStepOutcome::SkippedRapidRefill {
+            event,
+            reminder,
+            estimated,
+            consecutive,
+            ..
+        } => {
             tracing::info!(
                 step = step_no,
-                threshold = compactor.trigger_tokens(),
-                below_trigger,
-                "压缩后水位实质下降，不登记快速回填锚点"
+                consecutive,
+                "rapid refill:跳过本轮自动压缩(窗口内连续触发),已注入收敛提醒"
             );
+            tracing::info!(
+                model = %model,
+                threshold = compactor.trigger_tokens(),
+                local_estimate = estimated,
+                reported_tokens = llm_reported,
+                strategy = ?event.strategy,
+                applied = false,
+                below_trigger = false,
+                "上下文压缩结果"
+            );
+            (None, Vec::new(), Some(reminder))
         }
-        // 在 `evt` 被移入 wire event 之前捕获我们需要的字段。
-        let strategy = evt.strategy;
-        let removed_count = evt.removed_messages;
-        let before_tokens = evt.before_tokens;
-        let after_tokens = evt.after_tokens;
-
-        if summary_text.is_some() {
-            state.compaction_summary = summary_text.clone();
+        zhuye_compact::CompactionStepOutcome::DeniedByHook {
+            event,
+            injected_messages,
+            estimated,
+            ..
+        } => {
+            tracing::info!("PreCompact hook denied; skipping compaction this round");
+            tracing::info!(
+                model = %model,
+                threshold = compactor.trigger_tokens(),
+                local_estimate = estimated,
+                reported_tokens = llm_reported,
+                strategy = ?event.strategy,
+                applied = false,
+                below_trigger = false,
+                "上下文压缩结果"
+            );
+            (None, injected_messages, None)
         }
+        zhuye_compact::CompactionStepOutcome::Applied {
+            messages,
+            event,
+            memory_write,
+            summary_text,
+            micro_changed,
+            pruned,
+            truncated,
+            below_trigger,
+            refill_armed,
+            injected_messages,
+            estimated,
+            ..
+        } => {
+            tracing::info!(
+                micro_changed,
+                pruned,
+                truncated,
+                below_trigger,
+                refill_armed,
+                "上下文压缩阶段结果"
+            );
+            tracing::info!(
+                model = %model,
+                threshold = compactor.trigger_tokens(),
+                local_estimate = estimated,
+                reported_tokens = llm_reported,
+                strategy = ?event.strategy,
+                applied = true,
+                below_trigger,
+                "上下文压缩结果"
+            );
+            state.compact_triggered = true;
+            if !refill_armed {
+                tracing::info!(
+                    step = step_no,
+                    threshold = compactor.trigger_tokens(),
+                    below_trigger,
+                    "校准水位未达上膛条件，本轮不登记快速回填锚点"
+                );
+            }
+            let strategy = event.strategy;
+            let removed_count = event.removed_messages;
+            let before_tokens = event.before_tokens;
+            let after_tokens = event.after_tokens;
+            if summary_text.is_some() {
+                state.compaction_summary = summary_text.clone();
+            }
 
-        let _ = ctx
-            .event_tx
-            .send(Event::new(
-                ctx.sub_id.clone(),
-                EventMsg::ContextCompacted(evt),
-            ))
-            .await;
-
-        // v1.6:PostCompact hook —— 压缩完成后触发(与 PreCompact 配对)。
-        // 决策仅作信息性记录(压缩已发生,不可回滚);典型用途:审计
-        // 落盘、上下文恢复钩子(重读 active files 等)。与 PreCompact
-        // 同构的 HookContext 便于外部命令式 hook 消费。
-        {
-            let hook_ctx = zhuye_hooks::HookContext {
-                session_id: ctx.session_id,
-                turn_id: ctx.turn_id,
-                workspace: ctx.env.current_workspace(),
-                permission_mode: ctx.env.permission_mode(),
-                approval_policy: None,
-            };
-            let strategy_name = match strategy {
-                ContextCompactedStrategy::Noop => "noop",
-                ContextCompactedStrategy::Microcompact => "microcompact",
-                ContextCompactedStrategy::SmartPrune => "smart_prune",
-                ContextCompactedStrategy::LlMSummarize => "llm_summarize",
-            };
             let _ = ctx
-                .hook_engine
-                .dispatch(&zhuye_hooks::HookEvent::PostCompact {
-                    strategy: strategy_name.into(),
-                    removed_messages: removed_count,
-                    before_tokens,
-                    after_tokens,
-                    ctx: hook_ctx,
-                })
+                .event_tx
+                .send(Event::new(
+                    ctx.sub_id.clone(),
+                    EventMsg::ContextCompacted(event),
+                ))
                 .await;
-        }
 
-        // M5:持久化 Compaction 记录,让 `resume` 能回放。
-        //
-        // 有实际改动即记审计；仅截断时删除数也可能为零。
-        if let Some(rec) = ctx.recorder.as_ref() {
-            let strategy_str = match strategy {
-                ContextCompactedStrategy::Noop => "noop",
-                ContextCompactedStrategy::Microcompact => "microcompact",
-                ContextCompactedStrategy::SmartPrune => "smart_prune",
-                ContextCompactedStrategy::LlMSummarize => "llm_summarize",
-            };
-            if let Err(error) = rec
-                .record(RolloutRecord::Compaction {
+            // v1.6:PostCompact hook —— 压缩完成后触发(与 PreCompact 配对)。
+            {
+                let hook_ctx = zhuye_hooks::HookContext {
+                    session_id: ctx.session_id,
                     turn_id: ctx.turn_id,
-                    strategy: strategy_str.into(),
-                    removed_count,
-                    summary: summary_text.clone().unwrap_or_default(),
-                    // v1.x:压缩前后 token 估算落盘(此前只在内存事件里,
-                    // 会话统计无法回答「压缩省了多少」)。
-                    before_tokens,
-                    after_tokens,
-                    context_snapshot: compacted.as_ref().and_then(|messages| {
-                        match crate::resume::encode_context_snapshot(messages) {
+                    workspace: ctx.env.current_workspace(),
+                    permission_mode: ctx.env.permission_mode(),
+                    approval_policy: None,
+                };
+                let strategy_name = match strategy {
+                    ContextCompactedStrategy::Noop => "noop",
+                    ContextCompactedStrategy::Microcompact => "microcompact",
+                    ContextCompactedStrategy::SmartPrune => "smart_prune",
+                    ContextCompactedStrategy::LlMSummarize => "llm_summarize",
+                };
+                let _ = ctx
+                    .hook_engine
+                    .dispatch(&zhuye_hooks::HookEvent::PostCompact {
+                        strategy: strategy_name.into(),
+                        removed_messages: removed_count,
+                        before_tokens,
+                        after_tokens,
+                        ctx: hook_ctx,
+                    })
+                    .await;
+            }
+
+            if let Some(rec) = ctx.recorder.as_ref() {
+                let strategy_str = match strategy {
+                    ContextCompactedStrategy::Noop => "noop",
+                    ContextCompactedStrategy::Microcompact => "microcompact",
+                    ContextCompactedStrategy::SmartPrune => "smart_prune",
+                    ContextCompactedStrategy::LlMSummarize => "llm_summarize",
+                };
+                if let Err(error) = rec
+                    .record(RolloutRecord::Compaction {
+                        turn_id: ctx.turn_id,
+                        strategy: strategy_str.into(),
+                        removed_count,
+                        summary: summary_text.unwrap_or_default(),
+                        before_tokens,
+                        after_tokens,
+                        context_snapshot: match crate::resume::encode_context_snapshot(&messages) {
                             Ok(snapshot) => Some(snapshot),
                             Err(error) => {
                                 tracing::warn!(%error, "压缩快照编码失败，恢复时使用旧历史");
                                 None
                             }
-                        }
-                    }),
-                })
-                .await
-            {
-                tracing::warn!(%error, "压缩快照记录失败，恢复时可能使用旧历史");
-            }
-            crate::resume::persist_provenance_snapshot(
-                rec.as_ref(),
-                ctx.turn_id,
-                &ctx.env.provenance_tracker,
-            )
-            .await;
-            if ctx.env.dynamic_context {
-                super::persist_dynamic_checklist(ctx, rec.as_ref()).await;
-            }
-        }
-
-        // v1.x:记忆固化写入审计 —— compact 的 LLM 摘要成功后把提取的事实
-        // append 进了 MEMORY.md(此前只有 tracing 日志,无持久化)。
-        // 注意:缓存失效**不能**嵌在 recorder 分支内 —— `M4Config` 默认
-        // `recorder: None`(lib 嵌入等无 rollout 的运行模式),嵌套会让
-        // 固化写入后检索缓存仍然命中,新事实到不了 system prompt。
-        if let Some(info) = &memory_write {
-            // 固化改变了 MEMORY.md:失效本 turn 的检索缓存,让后续迭代
-            // 重新检索到新写入的事实。
-            state.memory_retrieval_cache = None;
-            state.memory_read_recorded = false;
-            if let Some(rec) = ctx.recorder.as_ref() {
-                let _ = rec
-                    .record(RolloutRecord::MemoryAccess {
-                        turn_id: ctx.turn_id,
-                        op: zhuye_protocol::MemoryOp::Write,
-                        scope: info.scope.to_string(),
-                        agent_type: info.agent.clone(),
-                        chars: info.chars as u32,
-                        entries: info.facts as u32,
-                        at: chrono::Utc::now(),
+                        },
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%error, "压缩快照记录失败，恢复时可能使用旧历史");
+                }
+                crate::resume::persist_provenance_snapshot(
+                    rec.as_ref(),
+                    ctx.turn_id,
+                    &ctx.env.provenance_tracker,
+                )
+                .await;
+                if ctx.env.dynamic_context {
+                    super::persist_dynamic_checklist(ctx, rec.as_ref()).await;
+                }
             }
+
+            // 注意:缓存失效不能嵌在 recorder 分支内 —— 无 rollout 模式仍须刷新检索缓存。
+            if let Some(info) = &memory_write {
+                state.memory_retrieval_cache = None;
+                state.memory_read_recorded = false;
+                if let Some(rec) = ctx.recorder.as_ref() {
+                    let _ = rec
+                        .record(RolloutRecord::MemoryAccess {
+                            turn_id: ctx.turn_id,
+                            op: zhuye_protocol::MemoryOp::Write,
+                            scope: info.scope.to_string(),
+                            agent_type: info.agent.clone(),
+                            chars: info.chars as u32,
+                            entries: info.facts as u32,
+                            at: chrono::Utc::now(),
+                        })
+                        .await;
+                }
+            }
+
+            (Some(messages), injected_messages, None)
         }
-    }
+    };
     // 仅真正压缩过才回写;Noop 迭代保持原消息列表(零拷贝路径)。
     if let Some(compacted) = compacted {
         state.messages.messages = compacted;
     }
+
     // v1.5 E1:PreCompact 的 InjectMessage 注入(压缩后可见,天然进入
     // 下一请求上下文)。
     // 修复原因(缓存审计):此前以**内联 System 消息**追加 —— 下一请求
@@ -547,11 +495,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         state
             .messages
             .messages
-            .push(ChatMessage::User(zhuye_llm::UserContent {
-                blocks: vec![zhuye_llm::ContentBlock::Text {
-                    text: format!("<system-reminder>\n{content}\n</system-reminder>"),
-                }],
-            }));
+            .push(crate::reminder::chat_message(&content));
     }
 
     // v1.x:rapid-refill 跳过时注入收敛提醒。尾部 user 追加(append-only,
@@ -589,19 +533,16 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                         .map_or_else(String::new, |t| t.description().chars().take(100).collect());
                     listing.push_str(&format!("- {name}:{desc}\n"));
                 }
-                let announcement = format!(
-                    "<system-reminder>\n以下 MCP 工具已启用按需加载(deferred),\
+                let announcement = crate::reminder::wrap(&format!(
+                    "以下 MCP 工具已启用按需加载(deferred),\
                      完整定义未随本次请求下发。目录:\n{listing}\n\
                      调用方式:使用 deferred_call 工具(name = 工具名,args = 参数对象)。\n\
-                     需要确认某工具的参数细节时,先用 tool_search 查询该工具。\n\
-                     </system-reminder>"
-                );
+                     需要确认某工具的参数细节时,先用 tool_search 查询该工具。"
+                ));
                 state
                     .messages
                     .messages
-                    .push(ChatMessage::User(zhuye_llm::UserContent {
-                        blocks: vec![zhuye_llm::ContentBlock::Text { text: announcement }],
-                    }));
+                    .push(crate::reminder::chat_message(&announcement));
                 drop(announced);
                 *ctx.env.deferred_dir_announced.lock() = Some(fingerprint);
             }
@@ -1042,10 +983,10 @@ async fn inject_steering_messages(
                     if matches!(msg.priority, SteeringPriority::Now) {
                         zhuye_protocol::ContentBlock::Text { text }
                     } else {
-                        // Attachment:包 system-reminder,与项目内其他 meta
-                        // 注入的惯例一致 —— 模型可见但不冒充直接指令。
+                        // Attachment:沿用行内 <system-reminder>{text}</system-reminder> 包裹，
+                        // 模型可见但不冒充直接指令。
                         zhuye_protocol::ContentBlock::Text {
-                            text: format!("<system-reminder>{text}</system-reminder>"),
+                            text: crate::reminder::wrap_inline(&text),
                         }
                     }
                 }

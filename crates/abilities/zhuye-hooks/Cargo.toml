@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: 5-event hook engine and built-in hooks"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
-zhuye-protocol = { workspace = true }
-zhuye-config   = { workspace = true }
+zhuye-protocol    = { workspace = true }
+zhuye-config      = { workspace = true }
+zhuye-permissions = { workspace = true }
 async-trait        = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }

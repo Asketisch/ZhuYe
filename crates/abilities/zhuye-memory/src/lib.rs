@@ -30,6 +30,7 @@ pub mod store;
 
 pub use backend::{MemoryBackend, MemoryStack, backend_from_env, bootstrap_stack};
 pub use edit::{EntryWriteOptions, MemoryEntry, WHOLE_DOCUMENT_KEY, migrate_legacy_agent_dir};
+#[cfg(feature = "experimental")]
 pub use insight::longtail::{
     EdgeKind, Evidence, EvidenceSource, GroundedFact, LongTailStore, NamedSlot, SlotField,
     TemporalEdge,
@@ -41,15 +42,18 @@ pub use insight::persona::{
 };
 pub use insight::topics::validate_topic_name;
 pub use lifecycle::consolidate::{ConsolidateStats, Consolidator, consolidate_document};
+#[cfg(feature = "experimental")]
 pub use lifecycle::evolution::{
     CachedSolution, CandidateQueue, CandidateStatus, ErrorSolutionCache, EvolutionError,
     SkillCandidate, SkillWriteBackup, prepare_write, restore_from_backup,
 };
+#[cfg(feature = "experimental")]
 pub use lifecycle::extract::{
     CandidateFact, ConsolidateOutcome, LayerPolicy, MemoryFact, MemoryLayer, consolidate,
     extract_candidates, injection_budget,
 };
 pub use model::{MemoryError, MemoryScope};
+#[cfg(feature = "experimental")]
 pub use retrieval::hybrid::{
     HybridHit, HybridRetriever, InMemoryVectorIndex, RetrievalSource, cosine_similarity, fuse_rrf,
 };

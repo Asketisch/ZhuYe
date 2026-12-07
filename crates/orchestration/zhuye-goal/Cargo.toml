@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: 目标模式(参考设计),LLM 自校验 + 可选命令"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 zhuye-protocol = { workspace = true }
 zhuye-llm = { workspace = true }

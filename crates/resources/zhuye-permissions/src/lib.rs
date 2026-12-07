@@ -25,17 +25,22 @@
 //! 期把 `Arc<dyn PermissionResolver>` 灌进 gate,`ask_tool` 短路
 //! Allow/Deny(详见 S5a.2 commit)。
 
+pub mod command_semantics;
 pub mod matcher;
 pub mod policy;
-/// F04:命令只读语义分类(子命令/flag 粒度 + OPAQUE 包装器)。
+/// F04:命令只读语义分类(由 `command_semantics` 统一承载)。
 pub mod readonly;
 pub mod resolver;
 pub mod rules;
 /// F12:live policy 热切换 / 一次性提权票据 / 子代理只读降级。
+#[cfg(feature = "experimental")]
 pub mod safety;
 pub mod store;
 pub mod yolo;
 
+pub use command_semantics::{
+    BashCommandClass, CommandSemantics, CommandVerdict, classify_command, classify_shell_access,
+};
 pub use matcher::{evaluate_full, evaluate_with_context};
 pub use policy::{
     Decision, DecisionReason, PolicyConfig, PolicyEngine, Precedence, RiskLabel,
@@ -44,6 +49,7 @@ pub use policy::{
 pub use readonly::{AccessKind, classify_access};
 pub use resolver::{PermissionResolver, StorePermissionResolver};
 pub use rules::{PermissionAction, PermissionRule, RuleMatch, evaluate};
+#[cfg(feature = "experimental")]
 pub use safety::{EscalationTickets, LivePolicy, SubagentReadonly};
 pub use store::{
     ChainedPermissionStore, FilePermissionStore, InMemoryPermissionStore, PermissionStore,

@@ -169,6 +169,7 @@ pub struct CacheHandles {
     pub prompt_snapshot: Arc<RwLock<Option<PromptSnapshotSlot>>>,
     pub warming: Arc<crate::cache_warming::CacheWarmingScheduler>,
     pub last_context_tokens: Arc<RwLock<Option<u32>>>,
+    pub prefix_cache: crate::prompt_cache::PromptPrefixCache,
 }
 
 impl CacheHandles {
@@ -179,6 +180,7 @@ impl CacheHandles {
             prompt_snapshot: Arc::clone(&cfg.prompt_snapshot),
             warming: Arc::clone(&cfg.cache_warming),
             last_context_tokens: Arc::clone(&cfg.last_context_tokens),
+            prefix_cache: crate::prompt_cache::PromptPrefixCache::from_config(cfg),
         }
     }
 
@@ -187,8 +189,13 @@ impl CacheHandles {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// 递增缓存代际版本号（任一前置失效事件均需调用）。
+    /// 递增缓存代际并原子失效全部前缀缓存面（保温取消 + 清空快照与压缩前缀）。
     pub fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.invalidate();
+    }
+
+    /// 原子失效全部前缀缓存面。
+    pub fn invalidate(&self) -> u64 {
+        self.prefix_cache.invalidate()
     }
 }

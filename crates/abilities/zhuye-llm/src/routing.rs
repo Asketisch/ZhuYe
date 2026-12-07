@@ -22,8 +22,6 @@
 //! 生产环境可用小模型分类(更准),测试 / 离线用启发式(零成本)。
 //! [`classify_turn`] 是启发式实现;[`ClassifierFn`] 允许替换。
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 /// 模型档位。
@@ -255,13 +253,15 @@ impl TierRouter {
     }
 }
 
-/// 角色绑定(不同角色各配各的模型)。
+/// 实验性角色绑定（主库路由已统一收归插件 `ModelRoutingHook`，仅 `experimental` feature 暴露）。
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleBinding {
     /// `role -> model spec`。
-    pub bindings: BTreeMap<String, String>,
+    pub bindings: std::collections::BTreeMap<String, String>,
 }
 
+#[cfg(feature = "experimental")]
 impl RoleBinding {
     pub fn new() -> RoleBinding {
         RoleBinding::default()
@@ -288,13 +288,15 @@ impl RoleBinding {
     }
 }
 
-/// 模型能力槽位(按能力需求选模型)。
+/// 实验性模型能力槽位（仅 `experimental` feature 暴露）。
+#[cfg(feature = "experimental")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySlots {
     /// `capability -> model`。
-    pub slots: BTreeMap<String, String>,
+    pub slots: std::collections::BTreeMap<String, String>,
 }
 
+#[cfg(feature = "experimental")]
 impl CapabilitySlots {
     pub fn new() -> CapabilitySlots {
         CapabilitySlots::default()
@@ -309,7 +311,7 @@ impl CapabilitySlots {
         self.slots.get(capability).map(String::as_str)
     }
 
-    /// 需要多能力时取第一个有绑定的(优先级:调用方按顺序给)。
+    /// 按候选能力顺序查找首个已绑定模型。
     pub fn first_available<'a>(
         &'a self,
         capabilities: &'a [&'a str],
@@ -461,6 +463,7 @@ mod tests {
         assert_eq!(d.tier, ModelTier::Cheap, "0 应视为默认 2");
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn role_binding() {
         let b = RoleBinding::defaults();
@@ -470,6 +473,7 @@ mod tests {
         assert!(b.model_for("unknown").is_none());
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn role_binding_custom() {
         let mut b = RoleBinding::new();
@@ -477,6 +481,7 @@ mod tests {
         assert_eq!(b.model_for("reviewer"), Some("claude-opus"));
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn capability_slots() {
         let mut slots = CapabilitySlots::new();

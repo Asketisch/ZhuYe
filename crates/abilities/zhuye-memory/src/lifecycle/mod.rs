@@ -6,5 +6,7 @@
 //! - [`evolution`]：技能自进化与经验沉淀（F18）。
 
 pub mod consolidate;
+#[cfg(feature = "experimental")]
 pub mod evolution;
+#[cfg(feature = "experimental")]
 pub mod extract;

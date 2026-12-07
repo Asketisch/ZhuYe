@@ -12,10 +12,12 @@ pub mod decision;
 pub mod engine;
 pub mod event;
 /// F61:hook 体系扩展(新钩点 + HTTP/prompt-judge 形态 + exit 2 兼容)。
+#[cfg(feature = "experimental")]
 pub mod extended;
 pub mod file_read_state;
 pub mod hook;
 /// F07:LLM 审批评审器 + 不变地板 + 连续拒绝熔断。
+#[cfg(feature = "experimental")]
 pub mod reviewer;
 pub mod shell;
 
@@ -27,12 +29,14 @@ pub use decision::{
 };
 pub use engine::HookEngine;
 pub use event::{HookContext, HookEvent, HookEventKind, StopReason};
+#[cfg(feature = "experimental")]
 pub use extended::{
     HookDecl, HookForm, HookKind, HookRegistry, HookVerdict, parse_judge_output,
     render_judge_prompt,
 };
 pub use file_read_state::{DenyReason, FileReadStateTracker, ReadRecord, SharedFileReadState};
 pub use hook::{Hook, HookError};
+#[cfg(feature = "experimental")]
 pub use reviewer::{
     InvariantFloor, JudgeFn, ModelReviewer, ReviewOutcome, ReviewRequest, ReviewVerdict,
     ReviewerConfig, ReviewerStats,

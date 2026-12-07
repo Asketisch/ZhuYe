@@ -4,7 +4,6 @@
 //! 重复抓取同一域名、迭代预算近乎耗尽),并注入结构化的
 //! `<system-reminder>` 引导模型给出最终答案。
 
-use zhuye_llm::ChatMessage;
 use zhuye_protocol::PermissionMode;
 
 use crate::graph::state::AgentState;
@@ -20,9 +19,6 @@ fn render_nudge(
     let template = set.get_or(key, fallback);
     zhuye_prompt::render(template, vars).unwrap_or_else(|_| fallback.to_string())
 }
-
-/// loop-guard:同一规范化调用签名连续命中多少次后注入提醒。
-pub(crate) const REPEAT_LOOP_THRESHOLD: u32 = 3;
 
 /// progress-nudge:web_fetch 历史条目保留上限(超过则淘汰最早)。
 pub(crate) const WEB_HISTORY_CAP: usize = 6;
@@ -41,45 +37,6 @@ pub(crate) const MAX_ITERATIONS_REMAINING_THRESHOLD: u32 = 2;
 /// 3 次足以让需要长推理的题(如 GAIA Rubik's cube)补完作答,又不至于在
 /// 模型反复啰嗦时无限烧 token。
 pub(crate) const MAX_AUTO_CONTINUATIONS: u32 = 3;
-
-/// 把一组工具调用规约为稳定签名(name + args 的 canonical JSON)。同一签名
-/// 连续出现即视为「模型在重复同样的调用」。
-pub(crate) fn canonical_call_signature(calls: &[zhuye_tools::ToolCallRequest]) -> String {
-    let mut parts: Vec<String> = calls
-        .iter()
-        .map(|c| {
-            let args = serde_json::to_string(&c.args).unwrap_or_default();
-            format!("{}({})", c.name, args)
-        })
-        .collect();
-    parts.sort();
-    parts.join("|")
-}
-
-/// 注入一条 system-reminder,提示模型停止重复调用工具、基于已有结果作答。
-pub(crate) fn inject_loop_nudge(state: &mut AgentState, set: &zhuye_prompt::PromptSet) {
-    // v1.6:文案外置为 `runtime.nudge-loop` section,按库内当前(空
-    // spec → default 层)解析;`FINAL ANSWER` 模板仍由常量注入保持契约。
-    let nudge = render_nudge(
-        set,
-        "runtime.nudge-loop",
-        "You are repeating the same tool call with identical arguments \
-         without making progress. Stop calling tools. Review the results \
-         you already have and give your final answer now using the \
-         template: {{ final_answer_template }}.",
-        &serde_json::json!({
-            "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
-        }),
-    );
-    state
-        .messages
-        .messages
-        .push(ChatMessage::User(zhuye_llm::UserContent {
-            blocks: vec![zhuye_llm::ContentBlock::Text {
-                text: format!("<system-reminder>\n{}\n</system-reminder>", nudge),
-            }],
-        }));
-}
 
 /// 从 URL 中提取 host(netloc,小写)。失败时返回 None。
 pub fn url_host(url: &str) -> Option<String> {
@@ -242,9 +199,5 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
     state
         .messages
         .messages
-        .push(ChatMessage::User(zhuye_llm::UserContent {
-            blocks: vec![zhuye_llm::ContentBlock::Text {
-                text: format!("<system-reminder>\n{}\n</system-reminder>", nudge),
-            }],
-        }));
+        .push(crate::reminder::chat_message(&nudge));
 }

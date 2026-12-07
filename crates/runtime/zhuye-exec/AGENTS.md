@@ -13,12 +13,12 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 | `src/lib.rs` | `ExecArgs` 参数结构、`PLAN_MODE_EXIT_CODE`、`run` 入口与终结事件到退出码的映射 |
 | `src/headless.rs` | `HeadlessArgs` 与 exec / serve 共用的 `bootstrap_session` 会话装配层 |
 | `src/serve.rs` | `ServeArgs` 与常驻 stdio JSONL 会话服务（双 SDK 的协议入口） |
-| `src/bootstrap.rs` | 会话引导：委托 `zhuye_session::bootstrap_m4` 并挂载 exec 专属工具与 M6 MCP elicitation 桥 |
-| `src/jsonl.rs` | stdout 流的 JSONL 事件 writer |
+| `src/bootstrap.rs` | 会话引导：委托 `zhuye_session::bootstrap_m4`、`extensions` 与 `queue_driver::start_queue_driver`，挂载 M6 MCP elicitation 桥 |
+| `src/event_bus.rs` | 单通道串行 JSONL 事件出口 `SessionEventBus`（独立 OS 写线程独占 `std::io::stdout()`，`finish()` 冲刷排空） |
+| `src/jsonl.rs` | JSONL 事件格式化 writer（仅由 `SessionEventBus` 独占写线程调用） |
 | `src/runtime_config.rs` | 运行时配置构造器：tracing 初始化、telemetry sink、`build_quota_tracker` 适配（映射收口在 `zhuye-config`） |
-| `src/reload.rs` | 配置热重载：registry 替换、`ZhuyeConfig::diff` 全量枚举差集分发、事件推送 |
+| `src/reload.rs` | 配置热重载：registry 替换、`ZhuyeConfig::diff` 全量枚举差集分发、事件推送（经 `SessionEventBus` 投递） |
 | `src/builtin_hooks.rs` | 内置上下文注入 hooks（AGENTS.md 注入等），归属 exec 层不进引擎循环 |
-| `src/tools/` | exec 层内置工具：把引擎外运行时组件包装成 agent 工具，五件同构 `impl Tool`——`cron`(cron 调度) / `goal`(目标模式) / `memory`(记忆读写) / `preference`(用户偏好观察，F19) / `queue`(队列模式) |
 
 ## 本地契约与同步点
 
@@ -32,7 +32,7 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 - **`--prompt-profile` 三态提示词方案**（`ExecArgs::prompt_profile` + `src/lib.rs` 的 `apply_prompt_profile`）：取值 `default` / `auto` / 方案标识，映射 `PromptSelection` 后在会话装配前以一条 `Op::PromptCommand { Select }` 提交生效；与 resume 输入不互斥，仅设定本会话的提示词选择。方案库与来源登记见 abilities 层篇 `zhuye-prompt` 条目。
 - **`PLAN_MODE_EXIT_CODE`**（`src/lib.rs`）：`--plan-mode` 下计划未产出时的退出码，`docs/PLAN_MODE.md` 对它有明文承诺，改它要同步文档与依赖该码值的调用方脚本。
 - **hooks 启用口径**由 `HeadlessArgs::hooks_explicit_only`（`src/headless.rs`）决定：serve 侧收紧为 `true`（内置 hook 需在配置段显式列出才启用），exec / 库侧保持 `false`（未配置即全部启用）。
-- **门控型 / 进程内 bundled 插件的装配接线**（`src/headless.rs` `bootstrap_common` / `bootstrap_session` 与 `src/reload.rs`）：builtin 注册经 `zhuye_plugin::bundled_tool_gates(enabled, disabled)` 构造 `BundledToolGates` 传入 `register_builtin_tools_with_gates`（web-search / notebook 默认开，关闭 = 不注册）；`verify-hooks` 在 explicit-only 收紧之后经 `enable_hook_names` 注入；`lsp` 走 `bootstrap_lsp` 的 `lsp_plugin_disabled` 粗粒度开关；`goal-queue` 的 gate（`wire_goal_queue_plugin`）与 `smart-switch` 的编排器装配（`bootstrap_session` 构建控制器、`serve.rs` 起轮询任务）同样委托 `zhuye_plugin::bundled_plugin_enabled`；`model-routing` 作为进程内 `RuntimePlugin`（桥接存量 `[routing.main]` 与 `[plugins.config.model-routing]`，托管 `QuotaTracker` 与 `models.dev` 刷新协程）通过 `bootstrap_plugins_v2` / `reload_plugins_v2` 挂载并在 `[plugins]` / `[routing]` 热重载时同步启停与配置更新。
+- **门控型 / 进程内 bundled 插件的装配接线**（`src/headless.rs` `bootstrap_common` / `bootstrap_session` 与 `src/reload.rs`）：builtin 注册经 `zhuye_plugin::bundled_tool_gates(enabled, disabled)` 构造 `BundledToolGates` 传入 `register_builtin_tools_with_gates`（web-search / notebook 默认开，关闭 = 不注册）；`verify-hooks` 在 explicit-only 收紧之后经 `enable_hook_names` 注入；`lsp` 走 `bootstrap_lsp` 的 `lsp_plugin_disabled` 粗粒度开关；`goal-queue` 与共享五扩展工具（`cron` / `goal` / `memory` / `preference` / `queue`，已整体迁入 `zhuye-session` 并从 `zhuye_session` re-export）经 `zhuye_session::extensions` 与 `zhuye_session::start_queue_driver` 对齐装配；`model-routing` 作为进程内 `RuntimePlugin`（桥接存量 `[routing.main]` 与 `[plugins.config.model-routing]`，托管 `QuotaTracker`、`SmartSwitchController` 轮询与 `models.dev` 刷新协程）通过 `bootstrap_plugins_v2` / `reload_plugins_v2` 挂载并在 `[plugins]` / `[routing]` 热重载时同步启停与配置更新。
 - 队列工具向模型返回持久化失败，不得把失败的入队、删除、清空或模式切换描述为成功。
 - **telemetry 与 activity 开关**：sink 由 `src/runtime_config.rs` 的 `build_telemetry_sink` 构造；activity 审计是否落 `~/.zhuye/activity/activity.jsonl` 由配置段的 `activity` 开关决定（父开关 `enabled` 关闭时一并关闭）。
 - **MCP elicitation 桥接**（`src/bootstrap.rs` `bootstrap_m6`）：服务端请求转成全局 `EventMsg::McpElicitation`，回执 waiter 登记在 `AgentConfig.approval_context.mcp_elicitations`（与父子代理共享同一张表）。登记必须**先于**发事件，否则宿主极快回执会丢；宿主不回执时按 TTL（默认 300s，`ZHUYE_MCP_ELICITATION_TTL_SECS` 可调）以 `cancel` 了结（fail-closed）。
@@ -49,8 +49,8 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 
 ## 注意事项
 
-- `src/lib.rs` 是库入口、`src/main.rs` 是独立二进制入口，`zhuye-cli` 复用库入口而不是二进制。
-- serve 的主 writer task 长期持有 stdout 锁；另起线程写 stdout 时要按事件逐次构造 writer，持久持锁会互相阻塞。
+- `src/lib.rs` 是库入口、`src/main.rs` 是独立二进制入口，`zhuye-cli` 复用库入口而不是二进制；`ActivityLogger` 在 `lib.rs` 统一装配（`drain_exec_turn` / `Op::Shutdown` 冲刷），`serve.rs` 不再重复挂载。
+- stdout 写入完全收口在 `SessionEventBus` 单条独立写线程中，主事件循环与热重载转发只往其通道投递 `Event`，禁止在 `.await` 期间持 `StdoutLock` 或另起直写 stdout 的线程。
 - `src/tests.rs` 是从 `lib.rs` 内联迁移而来的单元测试，改行为时同步更新断言。
 - 注释与文档一律中文；应用层错误用 `anyhow`。
 

@@ -22,6 +22,7 @@
 //! `zhuye session ls/show` 跨进程可见累计。
 
 /// F42:GenUI 产物(内容寻址 + 可见性 + 沙箱渲染策略)。
+#[cfg(feature = "experimental")]
 pub mod artifacts;
 pub mod export;
 pub mod index;
@@ -30,10 +31,13 @@ pub mod reader;
 pub mod redact;
 pub mod search;
 /// F48:会话索引 + 血缘 + 变更捕获。
+#[cfg(feature = "experimental")]
 pub mod session_store;
+#[cfg(feature = "experimental")]
 pub use artifacts::{
     Artifact, ArtifactError, ArtifactKind, ArtifactStore, ArtifactVisibility, RenderPolicy,
 };
+#[cfg(feature = "experimental")]
 pub use session_store::{ChangeEvent, ChangeLog, Lineage, SessionEntry, SessionIndex};
 pub mod types;
 pub mod writer;

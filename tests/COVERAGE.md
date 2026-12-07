@@ -165,7 +165,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | v1.11 基建#9:AGENTS.md 默认读取(内置 UserPromptSubmit hook 注入 `## Project Instructions`) | ✔(4 条,见 `test_agents_md.py`:默认注入 / 用户级+项目级顺序 / `[active] agents_md=false` 关闭 / 无文件不注入空段) | —(serve 内部行为,非 CLI 参数) | —(无 Op/EventMsg 变更) | ✅(zhuye-prompt 段落插桩 3 例;zhuye-exec builtin_hooks 8 例:来源标注 / 空白与缺失 / 超长截断 / 合并顺序 / 单源与双缺失 / hook 首轮注入次轮放行 / 无文件不注入 / 跨会话召回 hook 命中·空查询·排除自身;zhuye-config 三态解析 3 例 None/false/true) | live `persona_agents_md` |
 | v1.x F19:个性化接线(Persona 档案注入 / 用户偏好审批门 / `preference` 内置工具) | ✔(4 条,见 `test_persona_preferences.py`:persona.toml 注入 system / `[active] persona=false` 关闭 / observe 落 pending 且不注入 / CLI accept 后**同会话下一回合**注入 + reject·forget 落盘) | —(无新 CLI 参数面;`preference` 子命令读写 `preferences.json`) | —(无新 Op/EventMsg 变体) | ✅(zhuye-memory persona 单测 13 例 + 文件助手 3 例;zhuye-prompt 段序单测 3 例;zhuye-exec preference 工具 2 例;快照可变段新鲜度由功能层用例回归) | live `persona_agents_md` / `persona_profile_and_prefs` |
 | v1.11 基建#11:显式完全托管模式(`exec/serve --full-auto`/`--yolo`,Bubble 启动 + 初始模式通告 + Prompt 工具 bubble 自动批准) | ✔(5 条,见 `test_full_auto.py`:启动通告 / 别名等效 / ZHUYE_APPROVALS=1 下 write 免阻塞自动批准 / 默认不发通告 / 与 --plan-mode 互斥) | ✅(clap 互斥由用例 5 直接驱动) | —(复用既有 PermissionModeChanged / PermissionBubble 事件,无新变体) | ✅(zhuye-exec headless `initial_permission_mode` 纯函数 1 例:三分支与 full_auto>plan_mode 优先级;zhuye-core `with_initial_permission_mode` Bubble 例;submission_loop 通告分支由功能层覆盖) | — |
-| v1.11 基建#6:队列支持多 goal(`queue add_goal` + driver 探针驱动目标模式执行) | ✔(2 条,见 `test_goal_queue.py`:单 goal EnterGoalMode→met→ExitGoalMode→done 字段级 / 两 goal 严格串行 started_at 先后) | —(工具参数面) | —(无新 Op/EventMsg 变体;复用 EnterGoalMode/ExitGoalMode) | ✅(zhuye-stream goal watcher 4 例:跑到底 / 双 goal 串行 / 无探针拒绝 / 失败结清;zhuye-exec queue_tool add_goal 3 例:roundtrip 字段透传 / 参数校验 / Prompt 权限;zhuye-goal outcome 记忆) | — |
+| v1.11 基建#6:队列支持多 goal(`queue add_goal` + 事件驱动 `zhuye-session::queue_driver` 驱动目标模式执行) | ✔(2 条,见 `test_goal_queue.py`:单 goal EnterGoalMode→met→ExitGoalMode→done 字段级 / 两 goal 严格串行 started_at 先后) | —(工具参数面) | —(无新 Op/EventMsg 变体;复用 EnterGoalMode/ExitGoalMode) | ✅(zhuye-session queue_driver / zhuye-stream 调度队列与 watch_turn_terminal / queue_tool add_goal / zhuye-goal in-turn 结算与 outcome 记忆) | — |
 | v1.11 基建#8:deepagents 式记忆(topic 多文件 wiki / consolidate 去重 / 跨会话笔记召回 / 后台自动整理) | ✔(5 条,见 `test_memory_v11.py`:topic 工具全链路含落盘路径 / consolidate 合并统计 / 跨会话召回含原文 / 零相关不注入 / env 节流后台整理) | —(工具参数面) | —(无新 Op/EventMsg 变体;召回经既有 system-reminder 通道) | ✅(zhuye-memory topics 5 例 + consolidate 7 例;zhuye-notes recall 6 例;memory_tool topic/consolidate 4 例;MetaKind 新变体;zhuye-exec headless 节流 env 解析 1 例:缺省 / 0 关闭 / 非法回退 / 上限钳制 / 空白容忍) | live `memory_scopes_inject` / `memory_write_recall_roundtrip` |
 | v1.11 M5a:SQLite 记忆后端(`ZHUYE_MEMORY_BACKEND=sqlite`:条目版本库 / FTS5 中文检索 / MEMORY.md 投影 / 墓碑防复活 / notes workspace 归属) | ✔(4 条,见 `test_memory_v11.py`:sqlite 中文检索与投影含跨进程 system 注入 / 删除后投影不复活 / 笔记归属召回 / 同会话人工编辑后继续写入并召回) | —(工具参数面:memory 工具 schema 未变,行为经环境变量切换) | —(无新 Op/EventMsg 变体;MemoryAccess 审计复用既有 record) | ✅(zhuye-memory sqlite 回归覆盖外部编辑合并、跨实例并发写入、冲突时保留投影与墓碑) | —(默认关闭,`ZHUYE_MEMORY_BACKEND=sqlite` 显式启用;后端切换不改协议) |
 | v1.11 基建#13:GitHub topic 插件发现(`marketplace discover --topic`,默认 zhuye-plugin) | ✔(2 条,见 `test_plugin_discover.py`:参数面字段级 / 网络解析链路条件跑) | ✅(clap 参数面由用例 1 直接驱动) | —(纯 CLI 展示面,无 Op/EventMsg) | ✅(zhuye-plugin discover 4 例:空 topic 拒绝 / URL 构造与 limit 钳制 0→1·超限→100 / 响应全字段解析与空白描述过滤·topics 缺省 / 坏 JSON 与空清单;非 2xx 错误映射为网络路径,由条件网络用例覆盖) | — |
@@ -426,13 +426,13 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
 - **V7 队列全链路**:plugin install + enable → mock 调 `queue add/start`
   成功 → 任务落 `~/.zhuye/queue/<thread_id>.json`(id / prompt / name
   字段级)→ 出队注入的 turn 以 TurnComplete 收尾后状态 `done`
-  (started_at / finished_at 记录)。结清信号是 per-turn 事件监视
-  (`QueueScheduler::with_turn_submitter` + `TurnHandle::into_receiver`,
-  按任务 id 归因,TurnComplete / TurnAborted / 通道关闭三类终态都结清)
+  (started_at / finished_at 记录)。结清信号是事件驱动 per-turn 监视
+  (`zhuye_session::queue_driver::start_queue_driver` +
+  `QueueScheduler::watch_turn_terminal` + 回合内 `TurnComplete` 前 `goal.on_turn_end`
+  结算,零 150ms 轮询,TurnComplete / TurnAborted / 通道关闭三类终态都结清)
   —— 曾用 Stop hook 作唯一信号,绕过 check_stop 的结束路径(凭证耗尽 /
   预算耗尽 / Interrupt)会让 active 永久卡 Running;该路径的单测在
-  `zhuye-stream::queue::tests`(submitter_tick_settles_on_turn_terminal_events
-  / settle_task_is_id_attributed / submitter_closed_channel_marks_failed);
+  `zhuye-stream::queue::tests` 与 `zhuye-session::queue_driver::tests`;
 - **V8 goal 工具**:`goal status` 报未激活;`goal enter` 提交 Op(输出
   回显目标)、无 `GOAL_NO_CLIENT` 错误;
 ### 缺陷修复回归(`test_bugfixes.py`)

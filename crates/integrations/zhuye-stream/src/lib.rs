@@ -8,8 +8,10 @@
 
 pub mod autopilot;
 pub mod cron;
+#[cfg(feature = "experimental")]
 pub mod postgres_session;
 pub mod queue;
+#[cfg(feature = "experimental")]
 pub mod sse_redis;
 pub mod workspace_sync;
 
@@ -20,12 +22,13 @@ pub use cron::{
     CronDriverHandle, CronJobSpec, CronParseError, CronSchedule, CronScheduler, CronStatus,
     CronStubStatus, default_cron_base, load_jobs, save_jobs, store_path_for,
 };
+#[cfg(feature = "experimental")]
 pub use postgres_session::{PostgresSessionConfig, PostgresSessionStore, StubPostgresSessionStore};
 pub use queue::{
-    GoalProbe, GoalProbeSnapshot, GoalProbeStatus, MAX_GOAL_TURNS_PER_TASK, QueueCounts,
-    QueueDriverHandle, QueueScheduler, QueueState, QueueStatusSummary, QueueTask, QueueTaskGoal,
-    QueueTaskStatus, TurnSubmitter, default_queue_base, load_state, queue_store_path_for,
-    save_state,
+    MAX_GOAL_TURNS_PER_TASK, QueueCounts, QueueDriverHandle, QueueScheduler, QueueState,
+    QueueStatusSummary, QueueTask, QueueTaskGoal, QueueTaskStatus, TurnSubmitter,
+    default_queue_base, load_state, queue_store_path_for, save_state, watch_turn_terminal,
 };
+#[cfg(feature = "experimental")]
 pub use sse_redis::{SseRedisBackend, SseRedisConfig, SseRedisStubStatus};
 pub use workspace_sync::{WorkspaceSyncOptions, clone_repo, sync_status_line};

@@ -65,28 +65,26 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         // (plan 文件可能还没写,模型需要 PlanWrite)。
         let plan_mode = *ctx.env.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
         let reminder = if plan_mode {
-            "<system-reminder>\nYou have reached the maximum number of tool-use steps \
+            "You have reached the maximum number of tool-use steps \
              for this task. Finish the planning flow NOW: if the plan file has been \
              written with PlanWrite, call ExitPlanMode immediately to submit it for \
              approval; otherwise write a concise plan with PlanWrite first and then \
-             call ExitPlanMode. Do NOT answer with a text summary.\n</system-reminder>"
+             call ExitPlanMode. Do NOT answer with a text summary."
                 .to_string()
         } else {
             format!(
-                "<system-reminder>\nYou have reached the maximum number of \
+                "You have reached the maximum number of \
                    tool-use steps for this task. You can no longer use any tools. Based \
                    ONLY on the information you have already gathered, give your final \
                    answer right now using the template: {}. Do not say you cannot answer \
-                   — provide your best answer.\n</system-reminder>",
+                   — provide your best answer.",
                 zhuye_prompt::FINAL_ANSWER_TEMPLATE
             )
         };
         state
             .messages
             .messages
-            .push(ChatMessage::User(zhuye_llm::UserContent {
-                blocks: vec![zhuye_llm::ContentBlock::Text { text: reminder }],
-            }));
+            .push(crate::reminder::chat_message(&reminder));
         tracing::info!(
             iteration = state.iteration,
             max_iterations = ctx.max_iterations,
@@ -111,14 +109,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     };
     let last_user_text = extract_last_user_text(&messages);
     if !state.ephemeral_text.trim().is_empty() {
-        messages.push(ChatMessage::User(zhuye_llm::UserContent {
-            blocks: vec![zhuye_llm::ContentBlock::Text {
-                text: format!(
-                    "<system-reminder>\n{}\n</system-reminder>",
-                    state.ephemeral_text
-                ),
-            }],
-        }));
+        messages.push(crate::reminder::chat_message(&state.ephemeral_text));
     }
     messages.extend(recovery_meta_to_messages(&state.recovery_meta));
 
@@ -178,7 +169,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         if !next_spec.is_empty() && next_spec != spec {
             let previous = spec.clone();
             spec = next_spec.to_string();
-            ctx.cache.bump_generation();
+            ctx.cache.invalidate();
             tracing::info!(
                 from = %previous,
                 to = %spec,
@@ -218,7 +209,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 记录本次 model_call 已尝试过的全部 model_spec,防止 OnModelPoolExhausted 插件切换成环。
     let mut tried_specs: Vec<String> = vec![spec.clone()];
     let mut last_error_code: Option<String> = None;
-    let plan_mode = *ctx.env.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
+    let current_mode = ctx.env.permission_mode();
+    let plan_mode = current_mode == zhuye_protocol::PermissionMode::Plan;
     let mut tools: Vec<zhuye_llm::ToolSpec> = if state.force_final_answer {
         // v1.x 修复:Plan 模式下保留 ExitPlanMode。最后一轮清空全部工具会
         // 把唯一的计划提交出口也清掉 —— 调研耗尽迭代预算的 plan 永远无法
@@ -345,72 +337,26 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     let mut system = base_system.clone();
     resolve_for_request(&spec, &mut tools, &mut system);
 
-    // v1.x:Prompt Snapshot(借鉴同类 agent 的 prompt-snapshot 做法)—— resume /
-    // 升级后按快照字节发送 system,已发送前缀不因重新渲染而全量失效。
-    // 校验:model 一致 + 代际一致(压缩 / 工具集 / prompt 切换即失效,
-    // 下一成功调用按新前缀重捕获)。冻结语义的诚实标注见
-    // AgentConfig::prompt_snapshot 文档。
-    let snapshot_generation = ctx.cache.current_generation();
-    let snapshot_active = {
-        let snap = ctx.cache.prompt_snapshot.read();
-        snap.as_ref().is_some_and(|s| {
-            s.model == spec
-                && s.generation == snapshot_generation
-                // v1.x 修复:会话期可变注入段(memory / persona)内容变化
-                // 时快照判失效 —— 否则写后检索出的记忆 / CLI accept 后的
-                // 偏好被首次调用的冻结字节顶掉,永远到不了模型。
-                && s.mutable_memory == cur_memory
-                && s.mutable_persona == cur_persona
-        })
+    let initial_prefix_key = crate::prompt_cache::PrefixKey {
+        model: spec.clone(),
+        generation: ctx.cache.current_generation(),
+        permission_mode: current_mode,
+        tools_fingerprint: crate::prompt_cache::PromptPrefixCache::compute_tools_fingerprint(
+            &tools,
+        ),
+        mutable_memory: cur_memory.clone(),
+        mutable_persona: cur_persona.clone(),
     };
-    if snapshot_active {
-        let blocks_json = ctx
-            .cache
-            .prompt_snapshot
-            .read()
-            .as_ref()
-            .map(|s| s.system_json.clone());
-        if let Some(blocks_json) = blocks_json
-            && let Ok(mut blocks) = serde_json::from_value::<zhuye_llm::SystemBlocks>(blocks_json)
-        {
-            // todos 拼回:清单随 TodoWrite 每 turn 变化,快照应用时把当前
-            // 清单替换回「## Current Todo List」段(清单**变化才**破缓存
-            // —— 与无快照行为一致;不变则字节稳定)。清单在 compose 中
-            // 恒为 core 块末段,从标记替换到块尾。
-            if let Some(first) = blocks.0.first_mut()
-                && let Some(checklist) = state
-                    .prompt_core
-                    .as_ref()
-                    .and_then(|c| c.checklist.clone())
-                    .filter(|t| !t.trim().is_empty())
-            {
-                let section = format!(
-                    "\n\n## Current Todo List\n{checklist}\nThis is your own \
-                     working checklist — keep it up to date with the `TodoWrite` \
-                     tool, and work through the remaining items.\n"
-                );
-                let text = &mut first.text;
-                match text.find("\n\n## Current Todo List\n") {
-                    Some(pos) => text.replace_range(pos.., &section),
-                    None => text.push_str(&section),
-                }
-            }
-            system = blocks;
-            // v1.x 修复:ephemeral 块包含工具列表与 skills `(active)` 标记等，
-            // 回放时用本轮新渲染的 ephemeral 覆盖快照里的旧 ephemeral（若工具集或
-            // 激活技能未变化，其字节与上一轮一致，不破坏前缀缓存；Iteration
-            // 只在 ephemeral 保留静态上限）。
-            let current_ephemeral: Vec<zhuye_llm::SystemBlock> = base_system
-                .0
-                .iter()
-                .filter(|b| b.ephemeral)
-                .cloned()
-                .collect();
-            if !current_ephemeral.is_empty() {
-                system.0.retain(|b| !b.ephemeral);
-                system.0.extend(current_ephemeral);
-            }
-        }
+    let checklist = state
+        .prompt_core
+        .as_ref()
+        .and_then(|c| c.checklist.as_deref());
+    if let Some(cached_system) =
+        ctx.cache
+            .prefix_cache
+            .resolve_cached_system(&initial_prefix_key, &base_system, checklist)
+    {
+        system = cached_system;
     }
     let mut request = ChatRequest {
         model: spec
@@ -1338,37 +1284,29 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 后的首次成功)按当前 system 定格;有 recorder 时同步落盘(resume
     // 恢复源)。快照激活中(校验通过)则不重复捕获。
     {
-        let snapshot_generation = ctx.cache.current_generation();
-        let needs_capture = {
-            let snap = ctx.cache.prompt_snapshot.read();
-            snap.as_ref().is_none_or(|s| {
-                s.model != spec
-                    || s.generation != snapshot_generation
-                    // v1.x 修复:可变注入段变化 → 按新 system 重捕获(下一
-                    // 轮起按新前缀回放)。
-                    || s.mutable_memory != cur_memory
-                    || s.mutable_persona != cur_persona
-            })
+        let capture_key = crate::prompt_cache::PrefixKey {
+            model: spec.clone(),
+            generation: ctx.cache.current_generation(),
+            permission_mode: current_mode,
+            tools_fingerprint: crate::prompt_cache::PromptPrefixCache::compute_tools_fingerprint(
+                &request.tools,
+            ),
+            mutable_memory: cur_memory.clone(),
+            mutable_persona: cur_persona.clone(),
         };
-        if needs_capture {
-            let system_json =
-                serde_json::to_value(&request.system).unwrap_or(serde_json::Value::Null);
-            *ctx.cache.prompt_snapshot.write() = Some(crate::config::PromptSnapshotSlot {
-                model: spec.clone(),
-                system_json: system_json.clone(),
-                generation: snapshot_generation,
-                mutable_memory: cur_memory.clone(),
-                mutable_persona: cur_persona.clone(),
-            });
-            if let Some(rec) = ctx.recorder.as_ref() {
-                let _ = rec
-                    .record(zhuye_protocol::RolloutRecord::PromptSnapshot {
-                        model: spec.clone(),
-                        system_json,
-                        at: chrono::Utc::now(),
-                    })
-                    .await;
-            }
+        if let Some(system_json) = ctx
+            .cache
+            .prefix_cache
+            .capture_if_stale(&capture_key, &request.system)
+            && let Some(rec) = ctx.recorder.as_ref()
+        {
+            let _ = rec
+                .record(zhuye_protocol::RolloutRecord::PromptSnapshot {
+                    model: spec.clone(),
+                    system_json,
+                    at: chrono::Utc::now(),
+                })
+                .await;
         }
     }
     if ctx.cache.warming.settings().enabled {
@@ -1419,18 +1357,14 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             state
                 .messages
                 .messages
-                .push(ChatMessage::User(zhuye_llm::UserContent {
-                    blocks: vec![zhuye_llm::ContentBlock::Text {
-                        text: format!(
-                            "<system-reminder>\nYour previous response was cut off \
-                               because it reached the output length limit. Continue and complete \
-                               your answer. Pick up exactly where your previous message left \
-                               off — do not repeat what you already wrote. When you have enough \
-                               to answer, finish with: {}.\n</system-reminder>",
-                            zhuye_prompt::FINAL_ANSWER_TEMPLATE
-                        ),
-                    }],
-                }));
+                .push(crate::reminder::chat_message(&format!(
+                    "Your previous response was cut off \
+                     because it reached the output length limit. Continue and complete \
+                     your answer. Pick up exactly where your previous message left \
+                     off — do not repeat what you already wrote. When you have enough \
+                     to answer, finish with: {}.",
+                    zhuye_prompt::FINAL_ANSWER_TEMPLATE
+                )));
             return Some(GraphNode::PreLoop);
         }
         Some(GraphNode::CheckStop)
@@ -1471,7 +1405,7 @@ fn extract_last_user_text(messages: &[ChatMessage]) -> String {
                 }
             }
             let trimmed = text.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("<system-reminder>") {
+            if !trimmed.is_empty() && !crate::reminder::is_reminder_text(trimmed) {
                 return text;
             }
         }

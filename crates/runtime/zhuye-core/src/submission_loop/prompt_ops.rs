@@ -38,10 +38,8 @@ pub(super) async fn handle_prompt_command(
             shared.emit_both(turn_tx, ev).await;
         }
         PromptAction::Switch { layer } => {
-            // v1.x 保温:提示词库切换改写 system prompt →
-            // 取消在飞保温 + bump 代际。
-            shared.cfg.cache_warming.cancel_active();
-            shared.cfg.bump_cache_generation();
+            // 提示词库切换改写 system prompt → 原子失效全部前缀缓存面。
+            shared.cfg.invalidate_prompt_cache();
             // layer 槽位当前固定走全量重扫;预留未来聚焦切换。
             let dirs = shared
                 .cfg
@@ -110,11 +108,8 @@ pub(super) async fn handle_prompt_command(
                 })
             } else {
                 *shared.cfg.prompt_selection.write() = selection;
-                // 修复原因/依据(L86):切换会话提示词方案改变了系统前缀字节,必须立即
-                // 停掉在飞缓存保温并 bump 代际、清空 prompt_snapshot,否则旧方案保温重放/快照复用会读陈旧系统块。
-                shared.cfg.cache_warming.cancel_active();
-                shared.cfg.bump_cache_generation();
-                *shared.cfg.prompt_snapshot.write() = None;
+                // 切换提示词方案改变系统前缀字节 → 原子失效全部前缀缓存面。
+                shared.cfg.invalidate_prompt_cache();
                 let resolved = shared.cfg.resolve_prompt(&shared.cfg.current_model());
                 EventMsg::PromptSwitched(PromptSwitchedEvent {
                     action: "select".into(),
@@ -148,10 +143,8 @@ pub(super) async fn handle_prompt_command(
                 Ok(()) => {
                     *shared.cfg.prompt_default.write() = selection;
                     *shared.cfg.prompt_selection.write() = None;
-                    // 修复原因/依据(L86):保存默认方案同样改变生效提示词,同步失效保温与快照。
-                    shared.cfg.cache_warming.cancel_active();
-                    shared.cfg.bump_cache_generation();
-                    *shared.cfg.prompt_snapshot.write() = None;
+                    // 保存默认方案改变生效提示词 → 原子失效全部前缀缓存面。
+                    shared.cfg.invalidate_prompt_cache();
                     if shared.has_persisted_session(state)
                         && let Some(recorder) =
                             shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone())
@@ -189,9 +182,8 @@ pub(super) async fn handle_rescan_extensions(
     skills: bool,
     commands: bool,
 ) {
-    // v1.x 保温:skills / 工具集可能变化 → 取消在飞保温 + bump 代际。
-    shared.cfg.cache_warming.cancel_active();
-    shared.cfg.bump_cache_generation();
+    // skills / 工具集可能变化 → 原子失效全部前缀缓存面。
+    shared.cfg.invalidate_prompt_cache();
     let mut skills_count = 0usize;
     if skills && let Some(m4) = shared.cfg.m4.as_ref() {
         // 目录序与 bootstrap 同源(M4Deps.skill_dirs,core 不反推目录);

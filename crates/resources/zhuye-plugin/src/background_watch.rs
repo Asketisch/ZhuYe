@@ -127,26 +127,17 @@ impl BackgroundWatchPlugin {
     pub fn with_policy(policy: Arc<BackgroundWatchPolicy>) -> Self {
         Self::new(Some(policy), BackgroundWatchConfig::default())
     }
-}
 
-#[async_trait]
-impl RuntimePlugin for BackgroundWatchPlugin {
-    fn name(&self) -> &str {
-        "background-watch"
-    }
-
-    fn default_enabled(&self) -> bool {
-        true
-    }
-
-    fn config_fingerprint(&self) -> u64 {
-        let has_policy = u64::from(self.policy.is_some());
-        self.base_config.fingerprint() ^ has_policy.rotate_left(5)
-    }
-
-    async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
+    /// 同步构建 `background-watch` 的策略、工具与钩子贡献，供 `ZhuyeBuilder::build()`
+    /// 与异步 `RuntimePlugin::mount` 共用单一事实源，防止同步门面遗漏插件能力。
+    pub fn build_contributions_sync(
+        &self,
+        plugin_config: Option<&serde_json::Value>,
+    ) -> PluginContributions {
         let mut merged = self.base_config.clone();
-        merged.apply_plugin_json_override(&ctx.config);
+        if let Some(cfg) = plugin_config {
+            merged.apply_plugin_json_override(cfg);
+        }
 
         if let Some(policy) = &self.policy {
             policy.apply(
@@ -168,21 +159,40 @@ impl RuntimePlugin for BackgroundWatchPlugin {
             auto_wake: merged.auto_wake_on_finish,
         })];
 
-        let mut tasks = Vec::new();
+        PluginContributions {
+            hooks,
+            tools,
+            prompt_sections: Vec::new(),
+            tasks: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl RuntimePlugin for BackgroundWatchPlugin {
+    fn name(&self) -> &str {
+        "background-watch"
+    }
+
+    fn default_enabled(&self) -> bool {
+        true
+    }
+
+    fn config_fingerprint(&self) -> u64 {
+        let has_policy = u64::from(self.policy.is_some());
+        self.base_config.fingerprint() ^ has_policy.rotate_left(5)
+    }
+
+    async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
+        let mut contributions = self.build_contributions_sync(Some(&ctx.config));
         if let Some(policy) = self.policy.clone() {
-            let cancel = ctx.cancel.clone();
-            tasks.push(tokio::spawn(async move {
+            let cancel = ctx.cancel;
+            contributions.tasks.push(tokio::spawn(async move {
                 cancel.cancelled().await;
                 policy.reset();
             }));
         }
-
-        Ok(PluginContributions {
-            hooks,
-            tools,
-            prompt_sections: Vec::new(),
-            tasks,
-        })
+        Ok(contributions)
     }
 }
 

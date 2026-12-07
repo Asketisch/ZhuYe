@@ -21,9 +21,40 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use parking_lot::RwLock;
 
 use crate::providers::quota::{QuotaProvider, QuotaSnapshot};
+
+/// 仅提供余额且无固定重置时刻的配额凭据默认冷却时长（1 小时）。
+pub const DEFAULT_API_EXHAUSTION_COOLDOWN: Duration = Duration::from_secs(3600);
+/// 窗口型配额快照下限冷却时长（60 秒，防止时钟偏差导致 0ms 空转）。
+pub const MIN_SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(60);
+
+const BACKGROUND_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 根据厂商配额快照推导统一冷却时长：
+/// 带重置时间的窗口按距 `resets_at` 剩余时长且不少于 60s；钱包按量付费无重置时间则取 1h。
+pub fn cooldown_duration_from_snapshot(snapshot: &QuotaSnapshot) -> Duration {
+    match snapshot.resets_at {
+        Some(resets) => {
+            let until = (resets - Utc::now())
+                .to_std()
+                .unwrap_or(MIN_SNAPSHOT_COOLDOWN);
+            until.max(MIN_SNAPSHOT_COOLDOWN)
+        }
+        None => DEFAULT_API_EXHAUSTION_COOLDOWN,
+    }
+}
+
+/// 统一配额冷却裁决（供 `ModelRoutingHook::AfterModelCall` 等调用点直接消费）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaCooldownDecision {
+    pub duration: Duration,
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+    pub window_ends_secs: u64,
+}
 
 /// (provider, label) 组合键 —— 同一 provider 下不同 credential 各自独立窗口。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,6 +87,10 @@ pub struct QuotaTracker {
     providers: RwLock<HashMap<CredentialKey, Arc<dyn QuotaProvider>>>,
     /// key → credential 的 base_url + api_key(厂商 API 查询需要)。
     credentials: RwLock<HashMap<CredentialKey, (String, String)>>,
+    /// key → 最近一次有效的厂商 API 快照（仅缓存 `snapshot.success == true` 且带额度信息的快照）。
+    last_snapshots: RwLock<HashMap<CredentialKey, QuotaSnapshot>>,
+    /// key → 最近一次触发后台 API 刷新的时间戳（限频，防止工具循环密集群发 HTTP）。
+    last_api_poll_at: RwLock<HashMap<CredentialKey, Instant>>,
 }
 
 impl Default for QuotaTracker {
@@ -65,6 +100,8 @@ impl Default for QuotaTracker {
             configs: RwLock::new(HashMap::new()),
             providers: RwLock::new(HashMap::new()),
             credentials: RwLock::new(HashMap::new()),
+            last_snapshots: RwLock::new(HashMap::new()),
+            last_api_poll_at: RwLock::new(HashMap::new()),
         }
     }
 }
@@ -194,7 +231,7 @@ impl QuotaTracker {
 
     /// 异步查询厂商 API 判定配额是否耗尽。`check_via = None` 或无 provider
     /// 时返回 `None`(调用方回退本地统计)。API 失败(瞬时)也返回 `None`,
-    /// 让本地统计兜底;API 成功但 `snapshot.is_exhausted()` 返回真实判定。
+    /// 让本地统计兜底;成功快照同步写入本地快照缓存供非阻塞路径消费。
     pub async fn check_via_api(&self, provider: &str, label: &str) -> Option<QuotaSnapshot> {
         let key = CredentialKey {
             provider: provider.to_string(),
@@ -207,8 +244,14 @@ impl QuotaTracker {
             let creds = creds.get(&key).cloned()?;
             (p, creds)
         };
+        self.last_api_poll_at
+            .write()
+            .insert(key.clone(), Instant::now());
         match p.query(&base_url, &api_key).await {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                self.record_snapshot(provider, label, s.clone());
+                Some(s)
+            }
             Err(e) => {
                 tracing::warn!(
                     provider = provider,
@@ -219,6 +262,109 @@ impl QuotaTracker {
                 None
             }
         }
+    }
+
+    /// 缓存来自厂商 API（或主动轮询）的配额快照。
+    ///
+    /// 修复原因/依据：仅缓存 `success == true` 且含真实额度指标的快照，
+    /// 避免鉴权失败或空响应快照阻断本地窗口统计回退，并防止错误覆盖历史有效判定。
+    pub fn record_snapshot(&self, provider: &str, label: &str, snapshot: QuotaSnapshot) {
+        if !snapshot_has_quota(&snapshot) {
+            return;
+        }
+        let key = CredentialKey {
+            provider: provider.to_string(),
+            label: label.to_string(),
+        };
+        self.last_snapshots.write().insert(key, snapshot);
+    }
+
+    /// 检查给定凭据是否已挂载可用的厂商 API 配额适配器与凭据对。
+    pub fn has_api_provider(&self, provider: &str, label: &str) -> bool {
+        let key = CredentialKey {
+            provider: provider.to_string(),
+            label: label.to_string(),
+        };
+        self.providers.read().contains_key(&key) && self.credentials.read().contains_key(&key)
+    }
+
+    /// 在模型调用完成后**非阻塞**记账并评估是否应当触发凭据冷却。
+    ///
+    /// 统一收敛以下修复：
+    /// 1. 热路径不做同步 HTTP `.await`，仅消费最近的有效 API 快照缓存，并在过期/节流窗口外
+    ///    后台异步触发 `check_via_api` 刷新；
+    /// 2. 无有效 `snapshot.success` 时自动回退本地 `is_exhausted`（不被空失败快照屏蔽）；
+    /// 3. 钱包类凭据（`resets_at == None` 且本地 `window_secs == 0`）统一使用
+    ///    [`DEFAULT_API_EXHAUSTION_COOLDOWN`]（1h），消除此前落为 1ms 冷却与 `max_tokens: 0` 的缺陷。
+    pub fn record_usage_and_evaluate(
+        self: &Arc<Self>,
+        provider: &str,
+        label: &str,
+        tokens: u64,
+    ) -> Option<QuotaCooldownDecision> {
+        self.record_usage(provider, label, tokens);
+
+        let key = CredentialKey {
+            provider: provider.to_string(),
+            label: label.to_string(),
+        };
+        let cfg = self.configs.read().get(&key).cloned();
+        let cfg_max_tokens = cfg.as_ref().map_or(0, |c| c.max_tokens);
+        let used_tokens = self.used_tokens(provider, label).unwrap_or(0);
+
+        if self.has_api_provider(provider, label) {
+            let now = Instant::now();
+            let should_refresh = {
+                let mut polled = self.last_api_poll_at.write();
+                let stale = polled
+                    .get(&key)
+                    .is_none_or(|t| now.duration_since(*t) >= BACKGROUND_REFRESH_MIN_INTERVAL);
+                if stale {
+                    polled.insert(key.clone(), now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_refresh && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let tracker = Arc::clone(self);
+                let provider_owned = provider.to_string();
+                let label_owned = label.to_string();
+                handle.spawn(async move {
+                    let _ = tracker.check_via_api(&provider_owned, &label_owned).await;
+                });
+            }
+        }
+
+        // 先消费未过期的有效 API 快照（若不存在有效快照则回退本地统计）。
+        let cached_snap = self.last_snapshots.read().get(&key).cloned().filter(|s| {
+            snapshot_has_quota(s) && s.resets_at.is_none_or(|resets| resets > Utc::now())
+        });
+        if let Some(snap) = cached_snap {
+            if snap.is_exhausted() {
+                let duration = cooldown_duration_from_snapshot(&snap);
+                return Some(QuotaCooldownDecision {
+                    duration,
+                    used_tokens,
+                    max_tokens: snap.max_tokens.unwrap_or(cfg_max_tokens),
+                    window_ends_secs: duration.as_secs(),
+                });
+            }
+            return None;
+        }
+
+        if !self.is_exhausted(provider, label) {
+            return None;
+        }
+        let duration = self
+            .remaining_window(provider, label)
+            .max(Duration::from_millis(1));
+        Some(QuotaCooldownDecision {
+            duration,
+            used_tokens,
+            max_tokens: cfg_max_tokens,
+            window_ends_secs: duration.as_secs(),
+        })
     }
 
     /// 该 credential 是否声明了配额(即被 register 过)。
@@ -270,7 +416,11 @@ impl QuotaTracker {
         });
         let results: Vec<Option<(String, String, QuotaSnapshot)>> =
             futures::future::join_all(queries).await;
-        results.into_iter().flatten().collect()
+        let out: Vec<(String, String, QuotaSnapshot)> = results.into_iter().flatten().collect();
+        for (provider, label, snapshot) in &out {
+            self.record_snapshot(provider, label, snapshot.clone());
+        }
+        out
     }
 
     /// 累计一次 LLM 调用的 token 用量。若窗口已过期则先重置再累加。
@@ -470,6 +620,13 @@ impl std::fmt::Debug for QuotaTracker {
             .field("tracked", &self.configs.read().len())
             .finish_non_exhaustive()
     }
+}
+
+fn snapshot_has_quota(snapshot: &QuotaSnapshot) -> bool {
+    snapshot.success
+        && (snapshot.balance.is_some()
+            || snapshot.remaining_tokens.is_some()
+            || snapshot.utilization.is_some())
 }
 
 #[cfg(test)]

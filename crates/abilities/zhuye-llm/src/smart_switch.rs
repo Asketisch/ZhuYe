@@ -22,28 +22,16 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::billing::cooldown::CooldownReason;
-use crate::billing::quota::SharedQuotaTracker;
+use crate::billing::quota::{SharedQuotaTracker, cooldown_duration_from_snapshot};
 use crate::providers::quota::QuotaSnapshot;
 use crate::registry::SharedModelRegistry;
 
 /// 轮询周期:默认 5 分钟(插件默认开启;余额 API 的请求压力可控)。
 pub const SMART_SWITCH_POLL_SECS: u64 = 300;
 
-/// 无窗口重置信息时的耗尽冷却时长:1 小时(与 model_call 错误体分类
-/// 的耗尽冷却同级;registry 指数退避同样以 1h 封顶)。
-const DEFAULT_EXHAUSTION_COOLDOWN: Duration = Duration::from_secs(3600);
-
-/// 由快照推冷却时长:窗口类(`resets_at`)取「距重置」时长;钱包类
-/// 无重置概念取默认 1h。下限 60s,防时钟偏差导致 0 冷却空转。
+/// 由快照推冷却时长：复用 `quota` 层的统一计算规则，保证请求期与轮询期口径一致。
 pub fn cooldown_from_snapshot(snapshot: &QuotaSnapshot) -> Duration {
-    const FLOOR: Duration = Duration::from_secs(60);
-    match snapshot.resets_at {
-        Some(resets) => {
-            let until = (resets - chrono::Utc::now()).to_std().unwrap_or(FLOOR);
-            until.max(FLOOR)
-        }
-        None => DEFAULT_EXHAUSTION_COOLDOWN,
-    }
+    cooldown_duration_from_snapshot(snapshot)
 }
 
 /// 智能切换编排器:持 registry + quota tracker 句柄,做主动轮询与
@@ -396,7 +384,7 @@ mod tests {
 
         assert_eq!(
             cooldown_from_snapshot(&wallet_snap(0.0)),
-            DEFAULT_EXHAUSTION_COOLDOWN
+            crate::billing::quota::DEFAULT_API_EXHAUSTION_COOLDOWN
         );
     }
 }

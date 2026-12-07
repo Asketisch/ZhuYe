@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: unified TOML config loader with hot reload"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 zhuye-llm  = { workspace = true }
 zhuye-protocol = { workspace = true }

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use zhuye_hooks::HookEvent;
 use zhuye_protocol::{
@@ -22,9 +21,8 @@ pub(super) async fn handle_compact(
     turn_tx: &mpsc::Sender<Event>,
     instructions: Option<String>,
 ) {
-    // v1.x 保温:压缩将改写历史 → 取消在飞保温 + bump 代际(候选前缀即将失效)。
-    shared.cfg.cache_warming.cancel_active();
-    shared.cfg.bump_cache_generation();
+    // 压缩将改写历史 → 原子失效全部前缀缓存面（保温 + 代际 + 快照 + 压缩前缀）。
+    shared.cfg.invalidate_prompt_cache();
     // v1.x:`/compact <指示>` 的附加指示写入共享槽,下一轮 `pre_loop` 取出注入摘要 prompt。
     shared.cfg.set_compact_focus(instructions);
     // v1.2 P1-12(已有-B):`/compact` 设置 `force_compact_next` 标志,让下一个 turn 的
@@ -115,46 +113,19 @@ pub(super) async fn handle_rewind(
     turn_tx: &mpsc::Sender<Event>,
     to_turn_id: Option<String>,
 ) {
-    // v1.x 保温:rewind 截断历史 → 取消在飞保温 + bump 代际(候选前缀已失效)。
-    shared.cfg.cache_warming.cancel_active();
-    shared.cfg.bump_cache_generation();
     let target = to_turn_id
         .as_deref()
         .and_then(|s| TurnId::parse_str(s).ok());
-    let dropped = if let Some(rec) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
-        let dropped = rec
-            .truncate_after(target.as_ref())
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "历史截断失败,仅返回回退事件");
-                0
-            });
-        if dropped > 0 {
-            // 截断前缓存的种子历史可能包含被删除的消息。
-            shared.cfg.preload_messages.write().clear();
-            if shared.cfg.dynamic_context {
-                let checklist = match rec.replay(shared.session_id).await {
-                    Ok(records) => crate::resume::latest_dynamic_checklist(&records),
-                    Err(error) => {
-                        tracing::warn!(%error, "回退后待办重建失败,清空旧状态");
-                        None
-                    }
-                };
-                // 修复原因:旧槽缓存了已被回退的待办,在飞任务也可能写入它。
-                // 新回合使用从保留记录重建的独立槽位。
-                state.todos_slot = Arc::new(parking_lot::RwLock::new(checklist));
-                state.todo_persistence = Arc::new(tokio::sync::Mutex::new(()));
-            }
-        }
-        dropped
-    } else {
-        0
-    };
-    if shared.cfg.serial_turns && dropped > 0 {
-        // 修复原因:回退后的回放若失败,旧内存历史会复活被删消息。
-        // 更换槽位也隔离仍可能写入旧副本的在飞任务。
-        state.serial_history = Arc::new(Mutex::new(Vec::new()));
-    }
+    let dropped = crate::ledger::SessionLedger::rewind(
+        &shared.cfg,
+        shared.session_id,
+        target.as_ref(),
+        &mut state.todos_slot,
+        &mut state.todo_persistence,
+        &mut state.serial_history,
+        &mut state.boot_hydration,
+    )
+    .await;
     let _ = turn_tx
         .send(Event::new(
             sub_id,
@@ -260,9 +231,8 @@ pub(super) fn handle_set_effort(
     shared: &SessionShared,
     effort: zhuye_protocol::ReasoningEffortMirror,
 ) {
-    // v1.x 保温:effort 改变 thinking 配置 → 下一请求 wire 形态变化 → 取消在飞保温 + bump 代际。
-    shared.cfg.cache_warming.cancel_active();
-    shared.cfg.bump_cache_generation();
+    // effort 改变 thinking 配置 → 下一请求 wire 形态变化 → 原子失效全部前缀缓存。
+    shared.cfg.invalidate_prompt_cache();
     tracing::info!(
         ?effort,
         "effort override applied; will take effect on next model_call"
@@ -309,9 +279,11 @@ fn apply_mode_and_cancel_plans(
     target: zhuye_protocol::PermissionMode,
 ) {
     shared.plan_approval_gate.cancel_all();
+    let prefix_cache = crate::prompt_cache::PromptPrefixCache::from_config(&shared.cfg);
     apply_permission_mode_change(
         &shared.cfg.permission_mode,
         shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref()),
+        Some(&prefix_cache),
         target,
         &shared.session_subs,
         Arc::clone(&shared.session_seq),
@@ -425,6 +397,7 @@ mod tests {
         let mut cfg = AgentConfig::new("openai/gpt-4o", ".");
         cfg.dynamic_context = true;
         cfg.serial_turns = true;
+        cfg.provenance_tracker.mark("workspace:stale");
         let recorder = Arc::new(TruncateStubRecorder {
             dropped: 2,
             records: Vec::new(),
@@ -443,6 +416,11 @@ mod tests {
         assert!(!Arc::ptr_eq(&stale_todos, &state.todos_slot));
         assert!(!Arc::ptr_eq(&stale_todo_lock, &state.todo_persistence));
         assert!(!Arc::ptr_eq(&stale_history, &state.serial_history));
+        assert!(
+            !shared.cfg.provenance_tracker.is_tainted("workspace:stale"),
+            "回退截断后必须清洗不再存在的来源污染状态"
+        );
+        assert_eq!(*shared.cfg.todos_slot.read(), *state.todos_slot.read());
         let ev = turn_rx.recv().await.expect("TurnRewound event");
         assert!(matches!(
             ev.msg,

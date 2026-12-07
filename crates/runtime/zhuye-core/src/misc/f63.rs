@@ -112,39 +112,8 @@ impl TurnDeadline {
     }
 }
 
-/// 系统提醒信封。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SystemReminderEnvelope {
-    /// 提醒类型(`budget` / `deadline` / `hook` / `safety`)。
-    pub kind: String,
-    /// 正文。
-    pub content: String,
-}
-
-impl SystemReminderEnvelope {
-    pub fn new(kind: impl Into<String>, content: impl Into<String>) -> SystemReminderEnvelope {
-        SystemReminderEnvelope {
-            kind: kind.into(),
-            content: content.into(),
-        }
-    }
-
-    /// 渲染成 XML 结构化通知。
-    pub fn render(&self) -> String {
-        format!(
-            "<system-reminder kind=\"{}\">{}</system-reminder>",
-            escape_xml(&self.kind),
-            escape_xml(&self.content)
-        )
-    }
-}
-
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+/// 统一由 `crate::reminder::SystemReminderEnvelope` 承载，此处保留兼容再导出。
+pub use crate::reminder::SystemReminderEnvelope;
 
 /// 迟到的审批。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

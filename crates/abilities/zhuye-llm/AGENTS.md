@@ -9,7 +9,7 @@
 
 ## 本地契约
 
-- 额度轮询仅在成功且取得有效额度数据时更新耗尽冷却；查询失败或缺少数据不得当作恢复。
+- 额度轮询仅在成功且取得有效额度数据时更新耗尽冷却；查询失败或缺少数据不得当作恢复；用量记账与冷却阈值判定统一收敛在 `QuotaTracker::record_usage_and_evaluate`；实验性 `RoleBinding` / `CapabilitySlots` 在 `routing.rs` 经 `#[cfg(feature = "experimental")]` 门控。
 
 - OpenAI 兼容流支持多种缓存读取/写入字段,缓存分段必须按 `TokenUsage` 的输入子集口径汇总。
 

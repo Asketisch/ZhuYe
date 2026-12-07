@@ -69,22 +69,6 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// F04:把单个命令段切成 argv(简单空白切分)。
-///
-/// **保守**:命令里出现引号 / 反引号 / `$(` 时直接返回空 vec —— 那意味着
-/// 需要真正的 shell 解析才能确定 argv,而"解析差异 = 绕过"是这类判定的
-/// 经典坑。空 vec 让调用方回落 `Prompt`(要审批),不会误放行。
-fn naive_argv(segment: &str) -> Vec<String> {
-    if segment.contains(['\'', '"', '`', '$', '\\', '<', '>', '(', ')', '{', '}']) {
-        return Vec::new();
-    }
-    segment
-        .split_whitespace()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
-}
-
 /// v1.7:从 stdout 字节中定位并解析 sentinel 行。
 ///
 /// 返回 `(解析结果, 剥除 sentinel 后的输出)`。解析结果:
@@ -300,40 +284,16 @@ impl Tool for BashTool {
     /// **保守原则**:`Opaque`(`sh -c` / `eval` / `xargs`)与 `Unknown`
     /// 一律回落到 `Prompt` —— 绝不因为"外层看着像读"放行内层。
     fn action_permission(&self, args: &Value) -> PermissionMode {
-        // 命令归一化与所有安全判定点共用同一入口(引号/转义差异 = 绕过的
-        // 经典来源,这里不另起一套解析)。
+        // 命令归一化与语义裁决统一委托 `zhuye_permissions::classify_shell_access`，
+        // 与 Hook 层共用同一事实源。
         let Some(cmd) = crate::bash_command::resolve_bash_command(args) else {
             return PermissionMode::Prompt;
         };
-        // 分段(`a && b` / `a | b` / `a ; b`):任一段不是纯读 → 整条要审批。
-        let segments = crate::bash_command::split_shell_segments(cmd);
-        if segments.is_empty() {
-            return PermissionMode::Prompt;
+        if zhuye_permissions::classify_shell_access(cmd).is_auto_allow() {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::Prompt
         }
-        for seg in segments {
-            let argv = naive_argv(seg);
-            if argv.is_empty() {
-                // 空白段(分隔符残留)跳过;非空但无法切 argv(含引号/替换)
-                // 意味着不能静态判定 → 保守走审批。
-                if seg.trim().is_empty() {
-                    continue;
-                }
-                return PermissionMode::Prompt;
-            }
-            // F04 安全补丁:重定向(`>` / `>>` / `<>`)写文件 —— 即使基础
-            // 命令是纯读(`echo x > f`),也是写操作。检测到重定向符号
-            // 一律走审批(naive_argv 不解析 shell 语义,这里按 token 判)。
-            if argv
-                .iter()
-                .any(|t| t == ">" || t == ">>" || t == "<>" || t == "&>")
-            {
-                return PermissionMode::Prompt;
-            }
-            if !zhuye_permissions::classify_access(&argv).is_auto_allow() {
-                return PermissionMode::Prompt;
-            }
-        }
-        PermissionMode::Auto
     }
 
     fn action_permission_in_mode(&self, mode: PermissionMode, args: &Value) -> PermissionMode {

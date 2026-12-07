@@ -17,7 +17,7 @@ stdio / streamable-http / legacy SSE。
 | `src/config.rs` | MCP server 强类型配置(`McpServerConfig` / `McpTransport` / `McpOAuthConfig`) |
 | `src/protocol/` | 协议基础形状:`content.rs`(MCP Content ↔ ContentBlock 转换)、`version.rs`(`PROTOCOL_VERSION` 常量) |
 | `src/protocol_ext/` | 协议完整性扩展:`oauth.rs`(F29 OAuth / elicitation / sampling)、`server_mode.rs`(F30 自暴露 server) |
-| `src/client/manager.rs` | 连接生命周期:`start_server` / reload 增量 diff(added/removed/changed)/ shutdown |
+| `src/client/manager.rs` | 连接生命周期:`start_server` / `with_runtime_sync` / reload 增量 diff / 串行 `ToolRegistry` 同步(`sync_lock`)与生命周期转发 / shutdown |
 | `src/client/tool.rs` | `McpToolAdapter`:单个 MCP tool → `zhuye_tools::Tool` 适配器 |
 | `src/client/transport.rs` | stdio / streamable-http / SSE transport 构造 + `env_clear()` 安全注入 |
 | `src/tools/prompts.rs` | `ListMcpPromptsTool` / `GetMcpPromptTool`(v1.6 接线) |
@@ -40,6 +40,10 @@ stdio / streamable-http / legacy SSE。
 - **stdio 子进程 env 用 `env_clear()` 隔离**(`client/transport.rs`):只注入
   `HOME` / `PATH` + 用户显式 env,防止 `OPENAI_API_KEY` 等凭据泄入第三方子进程;
   `kill_on_drop(true)` 防 zombie。改 env 逻辑须与 `zhuye-lsp` 同口径。
+- **运行时托管同步(`with_runtime_sync`)**:`McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions)`
+  通过内部 `Weak<McpConnectionManager>` 后台 actor 与 `sync_lock` 串行收敛 reload 及动态刷新对 `ToolRegistry` 的写入，
+  并将生命周期事件（含 `Elicitation`）与服务端工具刷新直连 `host_event_tx`（`AgentThread::session_event_sender()`）及 `elicitation_waiters`；装配层可用 `has_runtime_sync()` 校验(`zhuye-exec` / `zhuye`)。
+- **未实现能力声明**:Sampling 与授权码流程的浏览器交互明确未实现,sampling 能力**不声明**。
 - **能力清单登记在 `src/lib.rs` 头部**(已实现 / 未实现),新增实现要同步改那处
   清单;Sampling 与授权码流程的浏览器交互明确未实现,sampling 能力**不声明**。
 - **OAuth 硬规则**(`protocol_ext/oauth.rs`):server 请求授权而无凭据时报

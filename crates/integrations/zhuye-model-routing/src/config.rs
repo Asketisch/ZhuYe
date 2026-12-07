@@ -71,6 +71,9 @@ pub struct ModelRoutingConfig {
     /// 是否按 24h TTL 后台刷新 `models.dev` 模型能力目录(默认 `true`)。
     #[serde(default = "default_true")]
     pub models_dev_refresh: bool,
+    /// 是否由插件后台托管 `SmartSwitchController` 主动配额轮询(默认随 `smart-switch` 插件开启)。
+    #[serde(default = "default_true")]
+    pub smart_switch_polling: bool,
     /// 可选默认主模型 spec(供离线 mock 检测使用)。
     #[serde(default)]
     pub default_model: Option<String>,
@@ -86,6 +89,7 @@ impl Default for ModelRoutingConfig {
             fallbacks: Vec::new(),
             quota_tracking: true,
             models_dev_refresh: true,
+            smart_switch_polling: true,
             default_model: None,
         }
     }
@@ -108,6 +112,11 @@ impl ModelRoutingConfig {
                 .map(str::to_string)
                 .or_else(|| cfg.routing.as_ref().and_then(|r| r.main.primary.clone()))
                 .or_else(|| cfg.resolved_model_spec()),
+            smart_switch_polling: zhuye_plugin::bundled_plugin_enabled(
+                "smart-switch",
+                &cfg.plugins.enabled_plugins,
+                &cfg.plugins.disabled_plugins,
+            ),
             ..Default::default()
         };
 
@@ -169,6 +178,9 @@ impl ModelRoutingConfig {
         if let Some(v) = obj.get("models_dev_refresh").and_then(|v| v.as_bool()) {
             self.models_dev_refresh = v;
         }
+        if let Some(v) = obj.get("smart_switch_polling").and_then(|v| v.as_bool()) {
+            self.smart_switch_polling = v;
+        }
         if let Some(v) = obj.get("default_model").and_then(|v| v.as_str()) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -199,6 +211,7 @@ impl ModelRoutingConfig {
         self.fallbacks.hash(&mut h);
         self.quota_tracking.hash(&mut h);
         self.models_dev_refresh.hash(&mut h);
+        self.smart_switch_polling.hash(&mut h);
         self.default_model.hash(&mut h);
         h.finish()
     }

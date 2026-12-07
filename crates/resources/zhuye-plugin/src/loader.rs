@@ -212,18 +212,21 @@ pub async fn register_with_config(
             .await
         {
             Ok(handle) => {
-                // server 启动成功后,把工具 adapter 以 scoped 全名注册进
-                // ToolRegistry —— 否则工具只存在于 manager 缓存里,LLM
-                // 的可见工具集(pre_loop 读 registry)看不到它们。
-                for desc in &handle.tools {
-                    let adapter = zhuye_mcp::McpToolAdapter::from_descriptor(
-                        handle.inner.clone(),
-                        desc,
-                        &handle.server_name,
-                        timeout,
-                        None,
-                    );
-                    registries.tools.register_mcp_tool(Arc::new(adapter));
+                // 修复原因/依据：此前无论管理器是否已接管注册，均在此绕过对账 actor 直接以
+                // `event_tx: None` 调 `register_mcp_tool`，一方面与 `ToolsChanged` 并发竞态，
+                // 另一方面丢失 `McpToolInvoked` 遥测事件。当管理器已启用 `with_runtime_sync` 时，
+                // `start_server_with_namespace` 返回前已在单一串行锁内完成注册，仅对裸测试实例保留回退。
+                if !registries.mcp.has_runtime_sync() {
+                    for desc in &handle.tools {
+                        let adapter = zhuye_mcp::McpToolAdapter::from_descriptor(
+                            handle.inner.clone(),
+                            desc,
+                            &handle.server_name,
+                            timeout,
+                            None,
+                        );
+                        registries.tools.register_mcp_tool(Arc::new(adapter));
+                    }
                 }
             }
             Err(e) => errors.push(RegisterError {
@@ -488,9 +491,10 @@ pub async fn unregister(registries: &LoaderRegistries, plugin_id: &PluginId) -> 
             all_mcp_tool_names.extend(tool_names);
         }
     }
-    // 反注册 mcp__* tools (ToolRegistry 里)
-    for tn in all_mcp_tool_names {
-        registries.tools.unregister(&tn);
+    if !registries.mcp.has_runtime_sync() {
+        for tn in all_mcp_tool_names {
+            registries.tools.unregister(&tn);
+        }
     }
 
     // 2. 来自 Plugin 的工具(本插件的 agents 与未来 commands)

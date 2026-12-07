@@ -21,12 +21,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 
 use zhuye_core::AgentThread;
-use zhuye_llm::SMART_SWITCH_POLL_SECS;
 use zhuye_plugin::runtime::SharedPluginRuntime;
-use zhuye_protocol::{
-    EVENT_ID_NONE, ErrorEvent, Event, EventMsg, Op, RoutingEvent, RoutingEventKind, Submission,
-    UserInputItem,
-};
+use zhuye_protocol::{EVENT_ID_NONE, ErrorEvent, Event, EventMsg, Op, Submission, UserInputItem};
 use zhuye_tools::remote::{RemoteBridge, RemoteTool};
 use zhuye_tools::{ToolRegistry, ToolSource};
 
@@ -102,65 +98,6 @@ impl From<&ServeArgs> for HeadlessArgs {
     }
 }
 
-/// v1.12 智能切换:smart-switch 编排器的常驻轮询任务。
-///
-/// 周期 [`zhuye_llm::SMART_SWITCH_POLL_SECS`](默认 5 分钟;interval 首
-/// tick 立即触发 = 启动即做一轮预判)。每轮:
-/// - `poll_once` → 耗尽凭据提前冷却 / 恢复凭据解除冷却;
-/// - 与上一轮对比 `drained_groups`,新出现的整组耗尽 → 发
-///   `Routing{group_drained}`(from_credential 装组 id)。
-///
-/// 退出条件:sink 关闭(serve 收尾)。
-fn spawn_smart_switch_polling(
-    controller: Arc<zhuye_llm::SmartSwitchController>,
-    sink: mpsc::Sender<Event>,
-) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(SMART_SWITCH_POLL_SECS));
-        let mut known_drained: std::collections::HashSet<String> = std::collections::HashSet::new();
-        loop {
-            interval.tick().await;
-            let results = controller.poll_once().await;
-            tracing::debug!(polled = results.len(), "smart-switch: poll round done");
-            for group in update_drained_groups(&mut known_drained, controller.drained_groups()) {
-                let ev = Event::new(
-                    EVENT_ID_NONE,
-                    EventMsg::Routing(RoutingEvent {
-                        kind: RoutingEventKind::GroupDrained,
-                        role: "main".into(),
-                        from_credential: Some(group),
-                        to_credential: None,
-                        reason: "all_credentials_drained".into(),
-                        cooldown_until_ms: None,
-                    }),
-                );
-                if sink.send(ev).await.is_err() {
-                    return; // serve 收尾,sink 关闭。
-                }
-            }
-        }
-    });
-}
-
-/// 更新已上报耗尽的组集合,并返回本轮新进入耗尽状态的组列表。
-///
-/// 修复原因/依据(L156):此前 `known_drained` 只 insert 从不清理已恢复组,某组
-/// 凭据恢复后若再次耗尽永远不会重发 `GroupDrained`。先保留仍在 `current_drained`
-/// 中的组,再插入新条目,保证"恢复→再耗尽"能重新告警。
-fn update_drained_groups(
-    known_drained: &mut std::collections::HashSet<String>,
-    current_drained: Vec<String>,
-) -> Vec<String> {
-    known_drained.retain(|g| current_drained.iter().any(|c| c == g));
-    let mut newly_drained = Vec::new();
-    for group in current_drained {
-        if known_drained.insert(group.clone()) {
-            newly_drained.push(group);
-        }
-    }
-    newly_drained
-}
-
 /// 入口:构造 tokio runtime 并阻塞跑 [`serve_main`]。
 pub fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -169,7 +106,7 @@ pub fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     runtime.block_on(serve_main(args))
 }
 
-/// 装配 session(或 resume)后进入 stdin 循环;所有事件写进程 stdout。
+/// 装配 session(或 resume)后进入 stdin 循环;所有事件经单一 `SessionEventBus` 串行写进程 stdout。
 async fn serve_main(args: ServeArgs) -> anyhow::Result<()> {
     let hargs = HeadlessArgs::from(&args);
     let common = bootstrap_common(&hargs).await?;
@@ -180,39 +117,31 @@ async fn serve_main(args: ServeArgs) -> anyhow::Result<()> {
         None => bootstrap_normal(common, &hargs).await?,
     };
 
-    let (sink, sink_rx) = mpsc::channel::<Event>(256);
-    let writer = tokio::spawn(async move {
-        let mut rx = sink_rx;
-        while let Some(ev) = rx.recv().await {
-            let mut w = crate::jsonl::JsonlWriter::new(std::io::stdout().lock());
-            if w.write_event(&ev).is_err() {
-                tracing::warn!(id = %ev.id, "serve: stdout 写事件失败;writer 退出");
-                break;
-            }
-        }
-        tracing::debug!("serve: writer task exited");
-    });
+    // 修复原因/依据：此前 `serve_main` 的 stdout writer 与 `spawn_reload_drainer` 独立抢占
+    // `stdout().lock()`；统一通过 `SessionEventBus` 单通道串行输出，并在同一写线内
+    // tee 全量去重后的 wire 事件至 `ActivityLogger`，确保 `TurnStarted`/`TurnComplete` 等
+    // 回合事件同步落盘而不与 `subscribe_session` 重复。
+    let mut bus = crate::event_bus::SessionEventBus::spawn_stdout_with_activity(
+        session.activity_logger.clone(),
+    );
+    bus.forward_receiver(session.reload_rx);
+    let sink = bus.sender();
 
-    // v1.12 智能切换:门控装配的编排器 → 主动轮询任务(GroupDrained
-    // 事件与 turn 事件同走 stdout drainer;`smart_switch` 为 None =
-    // 插件关闭 / 无 quota 声明,零开销)。
-    if let Some(controller) = session.smart_switch.clone() {
-        spawn_smart_switch_polling(controller, sink.clone());
-    }
-
+    // `smart-switch` 主动配额轮询已下沉至 `ModelRoutingPlugin::mount` 随插件生命周期托管。
     let stdin = tokio::io::stdin();
-    serve_session(
-        session.thread,
+    let res = serve_session(
+        session.thread.clone(),
         session.tools,
         session.plugin_runtime,
         stdin,
         sink,
     )
-    .await?;
+    .await;
 
-    // 有界等待 writer 排空:在跑 turn 的 reader task 可能还持有 sink
-    // clone,超时后直接放弃(迟到事件丢弃,进程即将退出)。
-    let _ = tokio::time::timeout(WRITER_DRAIN_TIMEOUT, writer).await;
+    // 先触发取消令牌促使后台转发表与在飞 turn 尽快收尾，再有界等待写总线排空全部已提交终态事件。
+    session.thread.cancel_token().cancel();
+    bus.finish(WRITER_DRAIN_TIMEOUT).await;
+    res?;
     Ok(())
 }
 
@@ -243,12 +172,9 @@ where
         let ev = proactive_session_configured(&thread);
         sink.send(ev).await?;
     }
-    // v1.x:Activity 审计 tee(WP12)—— serve 的三条 per-turn 排水环共用。
-    let activity = zhuye_config::load_default()
-        .telemetry
-        .as_ref()
-        .is_none_or(|config| config.activity_enabled())
-        .then(zhuye_telemetry::ActivityLogger::with_default_home);
+    // 修复原因/依据：审计落盘统一由 `headless::bootstrap_session` 启动的单一
+    // `zhuye_session::maybe_spawn_activity_logger`（经 `subscribe_session`）负责，
+    // 移除此处冗余的 `ActivityLogger` 避免每条事件重复双写。
     // 远程工具桥:请求事件经独立通道产出,由专职 task 转发到 sink。
     let (bridge, mut bridge_rx) = RemoteBridge::new(64);
     let mut session_rx = thread.subscribe_session();
@@ -349,14 +275,8 @@ where
                 let sub_id = sub.id.clone();
                 let mut handle = thread.submit(sub).await;
                 while let Some(ev) = handle.next().await {
-                    // 审计事件在 send 移走 ev 前先算好;record 在转发之后
-                    // 执行,不阻塞事件到客户端的通路。
-                    let act = zhuye_telemetry::map_event(&ev);
                     if sink.send(ev).await.is_err() {
                         break;
-                    }
-                    if let (Some(logger), Some(a)) = (&activity, act) {
-                        let _ = logger.record(a);
                     }
                 }
                 // 收尾标记:客户端迭代器已被 shutdown_complete 终结,
@@ -388,20 +308,14 @@ where
                         prompt_sub.id = sub_id.clone();
                         let mut handle = thread.submit(prompt_sub).await;
                         let sink5 = sink.clone();
-                        let activity5 = activity.clone();
                         tokio::spawn(async move {
                             while let Some(ev) = handle.next().await {
-                                // SessionConfigured 同时走 session 扇出通道,此处
-                                // 跳过避免重复;审计先算后记,不阻塞客户端通路。
+                                // SessionConfigured 同时走 session 扇出通道,此处跳过避免重复。
                                 if matches!(ev.msg, EventMsg::SessionConfigured(_)) {
                                     continue;
                                 }
-                                let act = zhuye_telemetry::map_event(&ev);
                                 if sink5.send(ev).await.is_err() {
                                     break;
-                                }
-                                if let (Some(logger), Some(a)) = (&activity5, act) {
-                                    let _ = logger.record(a);
                                 }
                             }
                             let _ = sink5
@@ -418,21 +332,16 @@ where
                 let sub_id = sub.id.clone();
                 let mut handle = thread.submit(sub).await;
                 let sink4 = sink.clone();
-                let activity4 = activity.clone();
                 tokio::spawn(async move {
                     while let Some(ev) = handle.next().await {
                         // SessionConfigured 同时走 session 扇出通道(见
                         // submission_loop),由 session 转发 task 统一写出;
-                        // 此处跳过避免重复。审计先算后记,不阻塞客户端通路。
+                        // 此处跳过避免重复。
                         if matches!(ev.msg, EventMsg::SessionConfigured(_)) {
                             continue;
                         }
-                        let act = zhuye_telemetry::map_event(&ev);
                         if sink4.send(ev).await.is_err() {
                             break;
-                        }
-                        if let (Some(logger), Some(a)) = (&activity4, act) {
-                            let _ = logger.record(a);
                         }
                     }
                     // v1.3 SDK:per-turn 通道排空 = 该 submission 在 core
@@ -609,21 +518,5 @@ mod tests {
         unsafe {
             std::env::remove_var("ZHUYE_REMOTE_TOOL_TIMEOUT_SECS");
         }
-    }
-
-    /// 回归测试(L156):组耗尽上报一次后持续耗尽不重复报,恢复后再耗尽须重新告警。
-    #[test]
-    fn drained_group_recovery_allows_realert() {
-        let mut known = std::collections::HashSet::new();
-        assert_eq!(
-            update_drained_groups(&mut known, vec!["g1".into()]),
-            vec!["g1"]
-        );
-        assert!(update_drained_groups(&mut known, vec!["g1".into()]).is_empty());
-        assert!(update_drained_groups(&mut known, Vec::new()).is_empty());
-        assert_eq!(
-            update_drained_groups(&mut known, vec!["g1".into()]),
-            vec!["g1"]
-        );
     }
 }

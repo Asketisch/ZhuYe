@@ -29,22 +29,14 @@ pub struct RoutingPolicy {
     pub main: SpecSlot,
     /// 压缩模型槽。构造摘要器时只拷贝 `primary`;`fallbacks` 不被摘要器读取。
     pub compact: SpecSlot,
-    /// 配置会写入此槽。没有任何调用方 `resolve(Role::Subagent)`。
-    /// 子代理模型来自启动时传入的主模型,或 `[subagent_models]`。
+    /// 子代理兜底配置槽位（配置写入与 `doctor` 诊断可见）。
     pub subagent: SpecSlot,
-    /// 角色名前缀,留扩展用;`Role::Subagent("researcher")` 配合
-    /// `subagent_prefix = "subagent"` 形成 `"subagent/researcher"`。
-    pub subagent_prefix: String,
     /// 单次 LLM 调用的最大尝试次数(含同凭证重试 / cooldown / failover)。
     /// 默认 10:「初始 1 次 + 最多 9 次自动重试」,瞬时错误烧满 10 次
     /// 才对客户端报错(v1.10 前默认 16)。
     pub max_attempts: u32,
     /// 429 全局默认 cooldown(credential 级 `cooldown_override` 优先)。
     pub default_cooldown_rate_limited: Duration,
-    /// 401 全局默认 cooldown(默认 1 小时,Auth 不自愈)。
-    pub default_cooldown_auth: Duration,
-    /// 5xx 全局默认 cooldown。
-    pub default_cooldown_5xx: Duration,
 }
 
 impl Default for RoutingPolicy {
@@ -53,11 +45,8 @@ impl Default for RoutingPolicy {
             main: SpecSlot::default(),
             compact: SpecSlot::default(),
             subagent: SpecSlot::default(),
-            subagent_prefix: "subagent".to_string(),
             max_attempts: 10,
             default_cooldown_rate_limited: Duration::from_secs(60),
-            default_cooldown_auth: Duration::from_secs(3600),
-            default_cooldown_5xx: Duration::from_secs(60),
         }
     }
 }

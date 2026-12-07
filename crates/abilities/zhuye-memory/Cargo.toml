@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: agent persistent memory (project / local / user scopes)"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 zhuye-protocol = { workspace = true }
 zhuye-bm25    = { workspace = true }

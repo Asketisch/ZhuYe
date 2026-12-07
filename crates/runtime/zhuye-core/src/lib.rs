@@ -16,12 +16,19 @@ pub mod cache_warming;
 pub mod config;
 pub mod eval;
 pub mod graph;
+/// 会话账本与恢复水合唯一事实源。
+pub mod ledger;
 /// F63/F64/F65:引擎杂项(dry-run / 截止时间 / 通知栈 / ADR / 人话错误)。
+#[cfg(feature = "experimental")]
 pub mod misc;
 pub mod plan;
 pub mod poisoned;
+/// 请求级系统提示词前缀缓存与原子失效协调器。
+pub mod prompt_cache;
 /// F11:派发 ReasonCode 稳定枚举 + 工作记忆连续性通知。
 pub mod reason_code;
+/// 统一 `<system-reminder>` 提醒信封与构造原语。
+pub mod reminder;
 pub mod resume;
 pub(crate) mod session_io;
 pub mod side_channel;
@@ -40,9 +47,11 @@ pub use config::AgentConfig;
 pub use eval::{
     EvalExpectations, EvalOp, EvalReport, EvalScenario, FinalStatus, run_all, run_scenario,
 };
+pub use ledger::{HydratedSession, SessionLedger, TurnHistoryBasis};
 pub use poisoned::{
     PoisonClass, PoisonConfig, PoisonDetector, PoisonSnapshot, PoisonVerdict, TurnEvidence,
 };
+pub use prompt_cache::{PrefixKey, PromptPrefixCache};
 pub use side_channel::{
     MAX_CONCURRENT as SIDE_CHANNEL_MAX_CONCURRENT, SideChannelDriver, SideChannelEvent,
     SideChannelId, SideChannelInfo, SideChannelRegistry, SideChannelStartError, SideChannelStatus,

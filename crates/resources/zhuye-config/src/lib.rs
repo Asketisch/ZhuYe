@@ -118,7 +118,9 @@ pub use paths::{
     project_data_dir, project_data_path, resolve_data_dir, user_agents_skills_dir,
 };
 /// F70:feature flag 注册表(阶段 + env/config 覆盖 + 锁定)。
+#[cfg(feature = "experimental")]
 pub mod flags;
+#[cfg(feature = "experimental")]
 pub use flags::{FlagDecl, FlagRegistry, FlagState, ReleaseStage};
 pub use schema::{
     ACP_DEFAULT_BIND, AcpSection, ActiveSection, AnalyticsSection, AskUserQuestionSection,

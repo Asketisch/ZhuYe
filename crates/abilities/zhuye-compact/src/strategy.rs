@@ -105,22 +105,18 @@ pub enum CompactionOutcome {
         /// **不是**快速回填守卫的上膛判据(那是 `refill_armed`),两者问的
         /// 问题不同,不可混用。
         below_trigger: bool,
-        /// 本次压缩是否让校准后的水位**实质下降** —— 快速回填守卫的上膛
-        /// 判据。
+        /// 本次压缩是否让校准水位满足快速回填守卫的上膛判据：
+        /// 即压缩后按校准比例折算的水位低于 `trigger_tokens`，**且**
+        /// 本地估算未因巨大上报偏差被 3.0 倍缩放夹住。
         ///
-        /// 修复原因:守卫此前用 `below_trigger` 当上膛条件,把 rapid-refill
-        /// 熔断守卫**最需要的那一类**排除在外 —— rapid-refill 的形态恰恰
-        /// 是「裁掉了东西、但填得比裁的快,水位没降」,于是锚点永远不登记
-        /// → 连续计数每轮清零 → 熔断永不触发,死循环照旧烧钱。
-        ///
-        /// 而 `below_trigger` 为 false 也可能来自「压得有效、只是没压够」
-        /// (本地估算降下来了、只是按上报折算仍超阈),那一类**不该**上膛 ——
-        /// 它需要的是更强的一轮压缩,不是熔断。两个判据必须分开。
-        ///
-        /// 判据:压缩后校准水位相对压缩前**有实质下降**即视为「压有效」
-        /// (不上膛,让更强的压缩继续试);水位没降即为「压了等于没压」
-        /// (上膛,由守卫按连续次数熔断)。
+        /// 修复原因/依据：守卫此前错误要求压缩后水位相对压缩前「实质下降」，
+        /// 导致 rapid-refill 典型场景（裁后仍立刻被填回）无法登记锚点、
+        /// 连续计数每轮清零而熔断永不触发。`below_trigger` 衡量「压得够不够狠」，
+        /// `refill_armed` 衡量「是否可作为快速回填的起点登记锚点」，两者正交。
         refill_armed: bool,
+        /// 本次压缩生成的新 LLM `<summary>...</summary>` 文本（仅 `LlMSummarize`
+        /// 策略为 `Some`，供状态机直接更新 `compaction_summary` 与持久化审计）。
+        summary_text: Option<String>,
     },
 }
 
@@ -200,6 +196,12 @@ impl Compactor {
     /// 计入 refill 连击,避免把未超阈值的普通步也当 refill。
     pub fn trigger_tokens(&self) -> u32 {
         self.cfg.trigger_tokens
+    }
+
+    /// 软裁剪（microcompact）触发水位，默认约为 `0.7 * trigger_tokens`。
+    /// 与 `CompactionSession` 共享同一计算口径，消除核心状态机与压缩器间阈值分歧。
+    pub fn micro_threshold_tokens(&self) -> u32 {
+        ((self.cfg.trigger_tokens as f32) * self.cfg.microcompact_ratio) as u32
     }
 
     /// 更新共享策略；调用方在配置热重载时使用。
@@ -353,8 +355,7 @@ impl Compactor {
             Some(n) => n.max(local_estimate),
             None => local_estimate,
         };
-        let micro_threshold =
-            ((self.cfg.trigger_tokens as f32) * self.cfg.microcompact_ratio) as u32;
+        let micro_threshold = self.micro_threshold_tokens();
 
         // 快速回填守卫的上膛判据:「校准水位降到阈值下」**且**「本地估算
         // 可信」。
@@ -364,30 +365,11 @@ impl Compactor {
         // 1. 水位降到阈值下(`below_trigger`)—— 锚点必须在此登记,守卫的
         //    窗口与连续计数才有起点。
         //
-        //    修复原因:此前上膛条件额外要求「水位**实质下降**」(相对压缩
-        //    前),而 rapid-refill 的形态恰恰是「裁掉了东西、但填得比裁的
-        //    快」—— 压缩把水位压到阈值下(锚点该登记),紧接着又被填回。
-        //    旧判据因水位「没相对下降」而拒绝登记 → 锚点永远为空 →
-        //    `in_window` 恒假 → 连续计数每轮清零 → 熔断永不触发,死循环
-        //    照旧烧钱。
-        //
-        // 2. 本地估算可信(校准比例未撞上限 3.0)—— 模型上报的 token 数
-        //    远大于引擎自己的估算时,「水位降了」可能只是估算偏差的产物
-        //    (引擎本来就少算),此时压缩器的判断不足以采信,不该上膛。
-        // 快速回填守卫的上膛判据 = 「校准水位降到阈值下」**且**「本地
-        // 估算可信」。
-        //
-        // 两个条件缺一不可,各自对应一类不同的失败:
-        //
-        // 1. 水位降到阈值下(`below_trigger`)—— 锚点必须在此登记,守卫的
-        //    窗口与连续计数才有起点。
-        //
-        //    修复原因:此前上膛条件额外要求「水位**实质下降**」(相对压缩
-        //    前),而 rapid-refill 的形态恰恰是「裁掉了东西、但填得比裁的
-        //    快」—— 压缩把水位压到阈值下(锚点该登记),紧接着又被填回。
-        //    旧判据因水位「没相对下降」而拒绝登记 → 锚点永远为空 →
-        //    `in_window` 恒假 → 连续计数每轮清零 → 熔断永不触发,死循环
-        //    照旧烧钱。
+        //    修复原因/依据:此前上膛条件额外要求「水位实质下降」(相对压缩前),
+        //    而 rapid-refill 的形态恰恰是「裁掉了东西、但填得比裁的快」——
+        //    压缩把水位压到阈值下(锚点该登记),紧接着又被填回。旧判据因水位
+        //    「没相对下降」而拒绝登记 → 锚点永远为空 → `in_window` 恒假 →
+        //    连续计数每轮清零 → 熔断永不触发,死循环照旧烧钱。
         //
         // 2. 本地估算可信(校准比例未撞上限 3.0)—— 模型上报的 token 数
         //    远大于引擎自己的估算时,「水位降了」可能只是估算偏差的产物
@@ -468,6 +450,7 @@ impl Compactor {
                 truncated: 0,
                 below_trigger: true,
                 refill_armed,
+                summary_text: None,
             };
         }
 
@@ -540,6 +523,7 @@ impl Compactor {
                     after_sp_tokens,
                     mc_report.removed_count + sp_report.removed_count + sp_report.truncated_count,
                 ),
+                summary_text: None,
             };
         }
 
@@ -584,9 +568,8 @@ impl Compactor {
                     // `messages must not be empty`(GAIA 截断类失败的直接原因)。
                     // 修复:summary 之后追加 smart_prune 的尾部 `keep_recent`
                     // 条消息(含最新用户问题 + 最近工具结果),让对话能续作。
-                    let mut summary_msg = vec![ChatMessage::System(format!(
-                        "<summary>\n{summary}\n</summary>"
-                    ))];
+                    let wrapped_summary = format!("<summary>\n{summary}\n</summary>");
+                    let mut summary_msg = vec![ChatMessage::System(wrapped_summary.clone())];
                     let tail = keep_recent_tail(&after_sp, self.cfg.keep_recent_smart_prune);
                     summary_msg.extend(tail);
                     let after_tokens = estimate_messages(&summary_msg);
@@ -617,6 +600,7 @@ impl Compactor {
                                 + sp_report.removed_count
                                 + sp_report.truncated_count,
                         ),
+                        summary_text: Some(wrapped_summary),
                     };
                 }
                 Err(e) => {
@@ -686,6 +670,7 @@ impl Compactor {
                 after_sp_tokens,
                 mc_report.removed_count + sp_report.removed_count + sp_report.truncated_count,
             ),
+            summary_text: None,
         }
     }
 }

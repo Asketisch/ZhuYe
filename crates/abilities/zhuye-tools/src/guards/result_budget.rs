@@ -233,6 +233,129 @@ fn write_artifact(tool: &str, call_id: &str, full_text: &str) -> Option<PathBuf>
     }
 }
 
+/// 文本低于 rollout 单字段上限，避免恢复时再次截断并丢失溢出路径。
+pub const MODEL_TOOL_TEXT_PREVIEW_BYTES: usize = 8 * 1024;
+/// 进入模型上下文的单条工具结果字节上限。
+pub const MODEL_TOOL_TEXT_LIMIT_BYTES: usize = 12 * 1024;
+
+/// 限制进入模型上下文的工具/异步子代理输出文本，超限则落盘溢出文本并返回头尾定位预览；
+/// 图片等非文本块保持原样保留。
+pub async fn limit_model_content(
+    content: &mut Vec<ContentBlock>,
+    workspace: &Path,
+    budget: Option<&ResultBudget>,
+) {
+    if content.is_empty() && budget.is_some_and(|b| b.enabled) {
+        content.push(ContentBlock::text(EMPTY_OUTPUT_PLACEHOLDER));
+        return;
+    }
+    let text_parts: Vec<String> = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image { .. } => None,
+            ContentBlock::Text { text } => Some(text.clone()),
+            other => Some(serde_json::to_string(other).unwrap_or_default()),
+        })
+        .collect();
+    let text = text_parts.join("\n");
+    let budget = budget.filter(|b| b.enabled);
+    let limit = budget.map_or(MODEL_TOOL_TEXT_LIMIT_BYTES, |b| {
+        b.max_inline_bytes.min(MODEL_TOOL_TEXT_LIMIT_BYTES)
+    });
+    if text.len() <= limit {
+        return;
+    }
+    let text_bytes = text.len();
+    let images = content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::Image { .. }))
+        .count();
+    let preview_chars = budget.map_or(usize::MAX, |b| b.preview_chars);
+    let persist = !budget.is_some_and(|b| !b.persist);
+    let result = if persist {
+        let workspace = workspace.to_path_buf();
+        let full_text = text.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                crate::sandbox::write_spill_text(&workspace, &full_text)
+            })
+            .await,
+        )
+    } else {
+        None
+    };
+    let status = match result {
+        Some(Ok(Ok(path))) => format!(
+            "完整文本可用 read 字节分页读取: {}；建议先搜索错误或查看末尾，再从 byte_offset=头部结束偏移 按 next_byte_offset 继续",
+            path.display()
+        ),
+        Some(Ok(Err(error))) => {
+            tracing::warn!(%error, "工具输出溢出文件写入失败");
+            "完整文本保存失败，无法读回".to_string()
+        }
+        Some(Err(error)) => {
+            tracing::warn!(%error, "工具输出溢出任务失败");
+            "完整文本保存失败，无法读回".to_string()
+        }
+        None => "完整文本保存已禁用，无法读回".to_string(),
+    };
+    tracing::info!(text_bytes, limit, images, "工具输出模型预算");
+    let preview = model_tool_receipt(&text, limit, preview_chars, &status);
+    let mut emitted = false;
+    *content = content
+        .drain(..)
+        .filter_map(|block| match block {
+            ContentBlock::Image { .. } => Some(block),
+            _ if !emitted => {
+                emitted = true;
+                Some(ContentBlock::text(preview.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+}
+
+/// 在总预算内生成可定位的头尾预览，偏移始终指向原始 UTF-8 文本。
+pub fn model_tool_receipt(text: &str, limit: usize, preview_chars: usize, status: &str) -> String {
+    let total = text.len();
+    let char_head = preview_chars / 2;
+    let char_tail = preview_chars.saturating_sub(char_head);
+    let head_chars_end = text.char_indices().nth(char_head).map_or(total, |(i, _)| i);
+    let tail_chars_start = text
+        .char_indices()
+        .rev()
+        .nth(char_tail.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    let tail_chars_start = if char_tail == 0 {
+        total
+    } else {
+        tail_chars_start
+    };
+    let mut allowance = MODEL_TOOL_TEXT_PREVIEW_BYTES.min(limit);
+    loop {
+        let head_end =
+            zhuye_protocol::truncate_str(text, (allowance / 2).min(head_chars_end)).len();
+        let mut tail_start = total
+            .saturating_sub(allowance - allowance / 2)
+            .max(tail_chars_start)
+            .max(head_end);
+        while tail_start < total && !text.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let notice = format!(
+            "\n[输出已截断，中间省略；总字节数={total}；头部结束偏移={head_end}；尾部起始偏移={tail_start}；{status}]\n"
+        );
+        let size = head_end + notice.len() + total - tail_start;
+        if size <= limit {
+            return format!("{}{notice}{}", &text[..head_end], &text[tail_start..]);
+        }
+        if allowance == 0 {
+            return zhuye_protocol::truncate_str("[输出已截断，回执预算不足]", limit).to_owned();
+        }
+        allowance = allowance.saturating_sub(size - limit);
+    }
+}
+
 /// 供测试与调用方核对信封形状。
 pub fn is_persisted_envelope(text: &str) -> bool {
     text.starts_with(PERSISTED_OUTPUT_OPEN)
@@ -387,5 +510,119 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p1).unwrap(), "a".repeat(3_000));
         assert_eq!(std::fs::read_to_string(p2).unwrap(), "b".repeat(3_000));
         assert_eq!(std::fs::read_to_string(p3).unwrap(), "c".repeat(3_000));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn model_output_spills_text_and_preserves_images() {
+        let workspace = tempfile::tempdir().unwrap();
+        let original = "中文".repeat(4000);
+        let mut content = vec![
+            ContentBlock::text(&original),
+            ContentBlock::Image {
+                data: vec![1, 2, 3],
+                mime_type: "image/png".into(),
+            },
+            ContentBlock::text("末尾"),
+        ];
+        limit_model_content(&mut content, workspace.path(), None).await;
+        let ContentBlock::Text { text: preview } = &content[0] else {
+            panic!("缺少文本回执")
+        };
+        assert!(preview.len() < MODEL_TOOL_TEXT_LIMIT_BYTES);
+        assert!(preview.contains("完整文本可用 read 字节分页读取"));
+        assert!(matches!(&content[1], ContentBlock::Image { data, .. } if data == &[1, 2, 3]));
+        let files: Vec<_> = std::fs::read_dir(workspace.path().join(".zhuye/spill"))
+            .unwrap()
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap(),
+            format!("{original}\n末尾")
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(not(unix))]
+    async fn model_output_without_spill_falls_back_to_failure_notice() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut content = vec![
+            ContentBlock::text("中文".repeat(4000)),
+            ContentBlock::Image {
+                data: vec![1, 2, 3],
+                mime_type: "image/png".into(),
+            },
+        ];
+        limit_model_content(&mut content, workspace.path(), None).await;
+        let ContentBlock::Text { text: preview } = &content[0] else {
+            panic!("缺少文本回执")
+        };
+        assert!(preview.len() < MODEL_TOOL_TEXT_LIMIT_BYTES);
+        assert!(preview.contains("完整文本保存失败"));
+        assert!(matches!(&content[1], ContentBlock::Image { data, .. } if data == &[1, 2, 3]));
+        assert!(!workspace.path().join(".zhuye/spill").exists());
+    }
+
+    #[tokio::test]
+    async fn configured_budget_without_persistence_preserves_both_ends() {
+        let workspace = tempfile::tempdir().unwrap();
+        let original = format!("起始{}末尾", "中".repeat(5000));
+        let mut content = vec![ContentBlock::text(original)];
+        let budget = ResultBudget {
+            enabled: true,
+            max_inline_bytes: 3000,
+            preview_chars: 200,
+            persist: false,
+        };
+        limit_model_content(&mut content, workspace.path(), Some(&budget)).await;
+        let ContentBlock::Text { text } = &content[0] else {
+            panic!("缺少文本回执")
+        };
+        assert!(text.starts_with("起始"));
+        assert!(text.ends_with("末尾"));
+        assert!(text.len() < 3100);
+        assert!(!workspace.path().join(".zhuye/spill").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_spill_reports_loss_without_claiming_readback() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut content = vec![ContentBlock::text(format!(
+            "开始{}结束",
+            "x".repeat(MODEL_TOOL_TEXT_LIMIT_BYTES + 1)
+        ))];
+        limit_model_content(&mut content, &workspace.path().join("missing"), None).await;
+        let ContentBlock::Text { text } = &content[0] else {
+            panic!("缺少失败回执")
+        };
+        assert!(text.contains("完整文本保存失败"));
+        assert!(text.contains("开始") && text.contains("结束"));
+        assert!(!text.contains("完整文本可用 read 字节分页读取"));
+    }
+
+    #[test]
+    fn receipt_respects_utf8_offsets_and_tiny_budgets() {
+        let input = format!("开头{}结尾", "😀中".repeat(5000));
+        let receipt = model_tool_receipt(&input, 800, 100, "可回读");
+        assert!(receipt.len() <= 800);
+        assert!(receipt.starts_with("开头") && receipt.ends_with("结尾"));
+        let value = |name: &str| -> usize {
+            receipt
+                .split(name)
+                .nth(1)
+                .unwrap()
+                .split('；')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let head = value("头部结束偏移=");
+        let tail = value("尾部起始偏移=");
+        assert!(input.is_char_boundary(head) && input.is_char_boundary(tail));
+        assert!(receipt.starts_with(&input[..head]) && receipt.ends_with(&input[tail..]));
+        for limit in 0..200 {
+            assert!(model_tool_receipt(&input, limit, 100, "可回读").len() <= limit);
+        }
     }
 }

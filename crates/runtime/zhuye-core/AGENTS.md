@@ -13,16 +13,19 @@
 | `src/graph/mod.rs` | `GraphNode` 四节点枚举与 `next` 转移表，`StateGraph::run` 主循环 |
 | `src/graph/nodes/` | 四个节点的实现：`pre_loop` / `model_call` / `tool_exec` / `check_stop`；`nudge` / `retry` 是节点内复用的子例程模块，**不是**图节点 |
 | `src/graph/state.rs` | `AgentState` 回合状态载体，节点间传递（`MessageHistory::seed_once` / `TurnMetrics::record_model_usage` 封装不变式） |
-| `src/submission_loop/` | 分模块事件循环：`mod.rs`（`SessionShared`/`LoopState` 主循环）/ `turn_runner.rs`（`NodeContext` 与单轮运行）/ `input.rs` / `session_ops.rs` / `prompt_ops.rs` / `side_channel.rs` / `approval_ops.rs` |
+| `src/submission_loop/` | 分模块事件循环：`mod.rs`（`SessionShared`/`LoopState` 主循环）/ `turn_runner.rs`（`NodeContext`、单轮运行与 `finalize_turn` 回合内 `goal.on_turn_end` 结算）/ `input.rs` / `session_ops.rs` / `prompt_ops.rs` / `side_channel.rs` / `approval_ops.rs` |
+| `src/ledger.rs` | 会话恢复水合单一账本 `SessionLedger`（单次遍历 rollout、`mutable_memory`/`mutable_persona` 恢复与 `handle_rewind` 污染/待办/缓存同步） |
+| `src/prompt_cache.rs` | 系统提示词前缀缓存单一事实源 `PromptPrefixCache` / `PrefixKey`、原子 `invalidate()` 与有界 `patch_todo_section` |
+| `src/reminder.rs` | `SystemReminderEnvelope` 系统提醒统一信封（块式 `wrap` / 内联 `wrap_inline` / 消息包装） |
 | `src/plan/` | Plan 模式集中状态机与协调器：`PlanTurnState`（单回合防死锁守卫 + `Revise` 重武装）/ `PlanCoordinator`（tool/Op 双路审批）/ 计划文件读写 |
 | `src/session_io.rs` | 会话广播序号（`SessionSeq`）、双路扇出（`fan_out_session*`）、best-effort rollout 落盘与权限模式变更通告 |
-| `src/config/handles.rs` | `NodeContext` 窄化子视图：`NodeRuntimeEnv` / `CompactionHandles` / `CacheHandles` |
-| `src/agent_thread.rs` | `AgentThread`：持有 submission 通道与每 turn / 每 session 的事件分发 |
+| `src/config/` | 会话配置中心：`AgentConfig`、`InheritablePolicy`（子代理策略继承单一入口）与 `handles.rs` 窄化子视图（`NodeRuntimeEnv` / `CompactionHandles` / `CacheHandles`） |
+| `src/agent_thread.rs` | `AgentThread`：持有 submission 通道、`session_event_sender()` 与每 turn / 每 session 的事件分发 |
 | `src/cache_warming.rs` | v1.x prompt cache 保温调度器:候选槽 / 单飞 / 代际失效 / 事件出口 |
 | `src/side_channel/` | side-channel 旁路 agent 的注册表与驱动（并发旁路） |
 | `src/resume.rs` | `RolloutRecord` → `ChatMessage` 的纯映射，恢复历史用 |
 | `src/steering_queue.rs` | 下一轮 steer 输入队列 |
-| `src/misc/` | 引擎杂项三组：`f63`(干跑预览 / 回合截止 / 系统提醒信封 / 迟到审批)、`f64`(sudo 凭据 / 通知投递栈 / 系统权限引导)、`f65`(ADR / 错误人话化 / CLI↔GUI 行为差异) |
+| `src/misc/` | (`#[cfg(feature = "experimental")]` 门控) 引擎杂项三组：`f63`(干跑预览 / 回合截止 / 迟到审批)、`f64`(sudo 凭据 / 通知投递栈 / 系统权限引导)、`f65`(ADR / 错误人话化 / CLI↔GUI 行为差异) |
 
 ## 本地契约与同步点
 
@@ -33,7 +36,12 @@
 - **`NodeContext` 是回合级依赖的唯一装配点**：定义与组装都在 `src/submission_loop/turn_runner.rs`（`crate::submission_loop::NodeContext` 公开路径保持兼容）。它携带 model spec、路由策略、model registry、`HookEngine`、工具执行队列、事件通道、取消令牌、审批 gate、在飞异步子代理登记表（`pending_subagents`），并通过 `NodeRuntimeEnv`、`CompactionHandles`、`CacheHandles` 与 `PlanCoordinator` 窄化子视图注入策略与句柄，不再整颗透传 65+ 字段的 `AgentConfig`（v2 起不再携带 `quota_tracker`，配额追踪与选模切模由 `model_call` 派发 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 钩子交由插件承载）。
 - **Plan 单回合防死锁状态机集中于 `src/plan/`**：`tool_exec` 仅经 `ctx.plan`（`PlanCoordinator`）派发阻塞审批并驱动 `AgentState.plan`（`PlanTurnState`），不得反向回调 `submission_loop`；用户选 `Revise` 进入 `ReviseRequested` 后，尚未重写草稿前允许纯文本向用户索取反馈，一旦再次写出新草稿即重新武装 `check_stop` 的收尾否决守卫（仍受 `MAX_STOP_GUARD_ATTEMPTS` 上限兜底防死循环）。
 - **核心 `model_call` 的纯净单模型边界**：核心循环仅负责根据单个有效 `model_spec` 从对应 `CredentialPool` 选取凭据发起请求与同池重试；`effort_model_routes`、`SpecSlot.fallbacks`、`TierRouter` 与配额冷却逻辑全部由外部/内置插件（`model-routing`）通过 `HookEngine` 驱动，`SwitchModel` 时核心同步更新 `request.model`、提示词层与工具描述覆盖。
-- **Stop hook 否决续跑链路**在 `src/graph/nodes/check_stop.rs`：节点派发 `HookEvent::Stop`，被否决时累加尝试计数、把 hook 注入的提醒投递给下一轮，并让循环回到 `PreLoop` 强制续作；只有放行才终止本轮。
+- **Stop hook 否决续跑、Goal 回合内结算与共享工具守卫**：
+  - `src/graph/nodes/check_stop.rs` 派发 `HookEvent::Stop`，被否决时累加尝试计数、经 `reminder::SystemReminderEnvelope` 投递提醒并回 `PreLoop` 强制续作；
+  - `src/submission_loop/turn_runner.rs` 的 `finalize_turn` 在发射 `EventMsg::TurnComplete` **之前** 调用 `goal.on_turn_end(...)`，保证协议完成事件即携带已结算的目标状态与遥测；
+  - `PreLoop` 压缩决策统一委托 `zhuye_compact::CompactionSession::run_step`（统一 `[0.7x, 1.0x)` 窗口与 rapid-refill）；
+  - `tool_exec` 统一消费 `ToolExecutionQueue` 返回的 `post_hook_reminders`、经 `zhuye_tools::limit_model_content` 执行模型侧结果预算截断落盘，并共享 `ToolContext.loop_guard`（不再内置第二份循环签名守卫）；
+  - `src/misc` 由 `#[cfg(feature = "experimental")]` 门控（`SystemReminderEnvelope` 已晋升至常驻模块 `src/reminder.rs`）。
 - Stop 派发同时携带当前回合上下文；外部命令式 hook 的 `workspace` 必须随 worktree 切换变化。
 - **异步子代理的挂起 / 激活**同样落在 `src/graph/nodes/check_stop.rs`：节点先查 `ctx.pending_subagents`（在飞异步子代理登记表，`zhuye_tools::PendingSubagentRegistry`）。有在飞项说明模型只是**还没拿到结果**，回合应挂起等待而非结束 —— `wait_any` 拿到结果后把结果作为尾部 user `<system-reminder>` 注入 `state.messages`，再回 `PreLoop` **在同一轮内**续跑。五条要点：①顺序上**先等子代理、再判 Stop hook**（让模型先看到结果再决定是否收尾）；②注入的结果**要落盘**（`role=user` 记录，与 steering 插话同格式、同回合）—— 引擎每轮从 rollout 重建历史，不落盘的结果下一轮就只剩「已派发」占位回执；正文走 `tool_exec::limit_model_tool_output`，与同步工具回执同一套上下文预算；③等待被取消时直接返回 `None`，不要为了绕开「`CheckStop` 的 `None` = 自然完成」而返回 `PreLoop` —— 那会让已取消的回合完整跑一遍前置流水线（hook / 压缩 / steering 收割），自然完成的判定已由 `is_natural_stop` 挡住；④**异步子代理不跨越派发它的回合**：回合任务在 `graph.run()` 返回后调 `pending_subagents.abandon_turn(&turn_cancel)`，放弃本回合仍登记在表的条目（正常收尾为空操作）。不做这一步，被打断的回合的子代理会继续跑完，结果被之后某个回合当成待回填结果注入；卡在审批上的子代理还会让此后每个回合收尾都为它挂起；⑤等待与取走**按回合令牌筛选**（`wait_any_for(&ctx.cancel, …)`）—— 登记表是每线程一份，同线程可能并发跑多个回合，无差别等待会让 A 回合的子代理结果注入 B 回合的上下文。
 - **SessionMeta 落盘前的通告不持久化**（`src/submission_loop/mod.rs` + `src/session_io.rs`）：权限模式切换 / plan 派发发生在会话头未写（`meta_written=false`）时只广播内存事件，待会话头落地后按需补记 —— 保证 JSONL 物理首行是 `SessionMeta`，rollout 索引依赖此前置（索引侧的恢复兜底见 resources 层篇 `zhuye-rollout` 条目）。

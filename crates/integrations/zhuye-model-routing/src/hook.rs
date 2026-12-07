@@ -2,7 +2,6 @@
 //! (`OnModelPoolExhausted`) 与调用后配额统计冷却(`AfterModelCall`)。
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -152,32 +151,20 @@ impl ModelRoutingHook {
             return HookDecision::Allow;
         };
         let pool_name = model_spec.split_once('/').map_or(model_spec, |(p, _)| p);
-        tracker.record_usage(pool_name, credential_label, usage.total_tokens as u64);
-
-        let api_snapshot = tracker.check_via_api(pool_name, credential_label).await;
-        let exhausted = match &api_snapshot {
-            Some(s) => s.is_exhausted(),
-            None => tracker.is_exhausted(pool_name, credential_label),
-        };
-        if !exhausted {
+        // 修复原因/依据：此前此处直接在 LLM 结束热路径同步 await `check_via_api()` 发起 HTTP
+        // 请求，且忽略 `!snapshot.success`（导致失败快照屏蔽本地统计）并把无重置时间的钱包凭据
+        // `duration_ms` 压成 `1ms` / `max_tokens: 0`。统一收归 `QuotaTracker::record_usage_and_evaluate`
+        // 做非阻塞评估 + 后台节流刷新。
+        let Some(decision) = tracker.record_usage_and_evaluate(
+            pool_name,
+            credential_label,
+            usage.total_tokens as u64,
+        ) else {
             return HookDecision::Allow;
-        }
-
-        let remaining = match &api_snapshot {
-            Some(s) if s.resets_at.is_some() => {
-                let now = chrono::Utc::now();
-                let until = s.resets_at.expect("checked is_some");
-                Duration::from_secs((until - now).num_seconds().max(1) as u64)
-            }
-            _ => tracker.remaining_window(pool_name, credential_label),
         };
-        let window_ends_secs = remaining.as_secs();
-        let duration_ms = u64::try_from(remaining.as_millis())
+        let duration_ms = u64::try_from(decision.duration.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let used = tracker
-            .used_tokens(pool_name, credential_label)
-            .unwrap_or(0);
 
         HookDecision::CooldownCredential {
             provider: pool_name.to_string(),
@@ -185,9 +172,9 @@ impl ModelRoutingHook {
             duration_ms,
             reason: "quota_exhausted".to_string(),
             quota_notice: Some(QuotaExhaustedNotice {
-                used_tokens: used,
-                max_tokens: 0,
-                window_ends_secs,
+                used_tokens: decision.used_tokens,
+                max_tokens: decision.max_tokens,
+                window_ends_secs: decision.window_ends_secs,
             }),
         }
     }
@@ -478,9 +465,79 @@ mod tests {
                 assert_eq!(provider, "openai");
                 assert_eq!(label, "primary");
                 assert!(duration_ms > 0);
-                assert_eq!(quota_notice.map(|n| n.used_tokens), Some(120));
+                assert_eq!(
+                    quota_notice.as_ref().map(|n| (n.used_tokens, n.max_tokens)),
+                    Some((120, 100))
+                );
             }
             other => panic!("期望 CooldownCredential,实际 {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_wallet_exhaustion_uses_hour_cooldown_and_failed_snapshot_falls_back() {
+        let tracker = Arc::new(QuotaTracker::new());
+        // 钱包凭据：window_secs=0, max_tokens=0，由缓存 API 余额判定。
+        tracker.register(
+            "deepseek",
+            "wallet",
+            QuotaConfig {
+                window_secs: 0,
+                max_tokens: 0,
+                check_via: Some(zhuye_llm::QuotaSource::Deepseek),
+            },
+        );
+        // 失败快照不得覆盖/进入有效判定缓存。
+        tracker.record_snapshot(
+            "deepseek",
+            "wallet",
+            zhuye_llm::QuotaSnapshot {
+                success: false,
+                error: Some("401".into()),
+                utilization: None,
+                resets_at: None,
+                remaining_tokens: None,
+                max_tokens: None,
+                balance: None,
+                currency: None,
+            },
+        );
+        tracker.record_snapshot(
+            "deepseek",
+            "wallet",
+            zhuye_llm::QuotaSnapshot {
+                success: true,
+                error: None,
+                utilization: None,
+                resets_at: None,
+                remaining_tokens: None,
+                max_tokens: None,
+                balance: Some(0.0),
+                currency: Some("USD".into()),
+            },
+        );
+        let hook = ModelRoutingHook::new(ModelRoutingConfig::default(), None, Some(tracker));
+        let dec = hook
+            .handle(&HookEvent::AfterModelCall {
+                model_spec: "deepseek/deepseek-chat".into(),
+                provider: "deepseek".into(),
+                credential_label: "wallet".into(),
+                usage: TokenUsage {
+                    total_tokens: 10,
+                    ..Default::default()
+                },
+                truncated: false,
+                has_tool_calls: false,
+                elapsed_ms: 10,
+                ctx: test_ctx(),
+            })
+            .await
+            .unwrap();
+        match dec {
+            HookDecision::CooldownCredential { duration_ms, .. } => {
+                assert_eq!(duration_ms, 3_600_000, "钱包类无 resets_at 不得退化为 1ms");
+            }
+            other => panic!("期望 1h 冷却，实际 {other:?}"),
         }
     }
 }

@@ -275,6 +275,7 @@ pub(super) async fn handle_user_input(
     let todos_slot_turn = Arc::clone(&state.todos_slot);
     let todo_persistence_turn = Arc::clone(&state.todo_persistence);
     let serial_history_turn = Arc::clone(&state.serial_history);
+    let mut boot_hydration_turn = state.boot_hydration.take();
 
     // 目标模式按「回合派发时已激活」采样:EnterGoalMode 与本条输入在同一条
     // submission 通道上有序(队列 driver 先发 EnterGoalMode 再发 objective),
@@ -312,6 +313,7 @@ pub(super) async fn handle_user_input(
             turn_id,
             merged_items,
             &serial_history_turn,
+            &mut boot_hydration_turn,
         )
         .await;
 
@@ -550,6 +552,7 @@ async fn build_initial_messages(
     turn_id: TurnId,
     mut merged_items: Vec<UserInputItem>,
     serial_history: &parking_lot::Mutex<Vec<ChatMessage>>,
+    boot_cache: &mut Option<crate::ledger::HydratedSession>,
 ) -> Vec<ChatMessage> {
     // 崩溃后记录的开始项可能已经产生副作用。通知宿主并把同一事实写入本轮输入。
     let uncertain = std::mem::take(&mut *shared.cfg.recovered_tool_executions.lock());
@@ -571,49 +574,16 @@ async fn build_initial_messages(
     }
 
     let messages = user_input_items_to_messages(merged_items, &shared.cfg.current_workspace());
-    let mut replay_record_count = None;
-    let mut last_message_turn_id = None;
-    let retained_history = shared
-        .cfg
-        .in_memory_history_authoritative
-        .then(|| serial_history.lock().clone())
-        .filter(|history| !history.is_empty());
-    let base: Vec<ChatMessage> = if let Some(history) = retained_history {
-        history
-    } else if let Some(rec) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
-        match rec.replay(shared.session_id).await {
-            Ok(records) => {
-                replay_record_count = Some(records.len());
-                last_message_turn_id = records.iter().rev().find_map(|record| {
-                    if let RolloutRecord::Message { turn_id, .. } = record {
-                        Some(*turn_id)
-                    } else {
-                        None
-                    }
-                });
-                let mut base = crate::resume::records_to_preload(&records);
-                if base.is_empty() {
-                    base = std::mem::take(&mut *shared.cfg.preload_messages.write());
-                }
-                base
-            }
-            Err(e) => {
-                tracing::warn!("rollout replay 回填失败,退化为无历史轮: {e:#}");
-                if shared.cfg.serial_turns {
-                    serial_history.lock().clone()
-                } else {
-                    Vec::new()
-                }
-            }
-        }
-    } else {
-        let history = serial_history.lock().clone();
-        if shared.cfg.serial_turns && !history.is_empty() {
-            history
-        } else {
-            std::mem::take(&mut *shared.cfg.preload_messages.write())
-        }
-    };
+    let basis = crate::ledger::SessionLedger::load_turn_history_basis(
+        &shared.cfg,
+        shared.session_id,
+        serial_history,
+        boot_cache,
+    )
+    .await;
+    let base = basis.messages;
+    let replay_record_count = basis.replay_record_count;
+    let last_message_turn_id = basis.last_message_turn_id;
 
     if let Some(rec) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
         let _ = rec
@@ -759,7 +729,8 @@ fn build_node_context(
             .with_turn_cancel(turn_cancel.clone())
             .with_turn_policy(thread_settings.approval_policy)
             .with_pending_registry(shared.cfg.approval_context.pending.clone())
-            .with_recorder(shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()));
+            .with_recorder(shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()))
+            .with_workspace(Arc::clone(&shared.cfg.workspace));
             if shared.cfg.yolo_classifier.is_some() {
                 g.set_yolo_classifier(
                     shared.cfg.yolo_classifier.clone(),
@@ -971,19 +942,10 @@ async fn finalize_turn(
             }
         }
 
-        let _ = turn_tx
-            .send(Event::new(
-                sub_id.to_string(),
-                EventMsg::TurnComplete(TurnCompleteEvent {
-                    turn_id,
-                    usage: turn_usage_snapshot,
-                    status,
-                }),
-            ))
-            .await;
-
-        // 只对「派发时目标模式已激活」的回合做自校验(采样点见 handle_user_input
-        // 的 goal_armed_at_start);回合中途开启的目标不回溯作用于本回合。
+        // 修复原因/依据：此前先发送 `TurnComplete` 再执行 `goal.on_turn_end`，
+        // 导致消费 `TurnComplete` 的驱动方读到未结算的目标状态（被迫 150ms 轮询），
+        // 且下回合用户输入可能抢在 continuation 压入 steering 队列前抵达。
+        // 在发送 `TurnComplete` 之前完成目标自校验，使协议终态即真实结算边界。
         let goal = if goal_armed_at_start {
             shared.cfg.goal.read().clone()
         } else {
@@ -1022,9 +984,32 @@ async fn finalize_turn(
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "goal verification failed; continuing");
+                    if let Some(sink) = &shared.cfg.telemetry {
+                        sink.record_goal_event(
+                            Some(&turn_id.to_string()),
+                            "goal.turn.verify_error",
+                            zhuye_telemetry::Level::Warn,
+                            serde_json::json!({
+                                "error": e.to_string(),
+                                "goal_turn": final_state.iteration,
+                                "tokens_used": goal_turn_tokens,
+                            }),
+                        );
+                    }
                 }
             }
         }
+
+        let _ = turn_tx
+            .send(Event::new(
+                sub_id.to_string(),
+                EventMsg::TurnComplete(TurnCompleteEvent {
+                    turn_id,
+                    usage: turn_usage_snapshot,
+                    status,
+                }),
+            ))
+            .await;
     } else if turn_cancel.is_cancelled() || final_state.deferred_error.is_some() {
         // v1.10:取消**优先于**并发错误 —— 被取消的回合终态也必须是 Cancelled。
         let event = if turn_cancel.is_cancelled() {

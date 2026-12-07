@@ -394,6 +394,18 @@ impl ZhuyeBuilder {
             compact_prefix_slot: Some(compact_prefix_slot.clone()),
             tools: Some(&tools),
         });
+        let rollout_for_tools = self.rollout_enabled.then(|| {
+            self.rollout_base
+                .clone()
+                .unwrap_or_else(zhuye_rollout::path::default_base)
+        });
+        zhuye_session::register_session_m4_tools(
+            &tools,
+            &m4_out,
+            "default",
+            thread_id,
+            rollout_for_tools.as_deref(),
+        );
         let skills_for_plugins = m4_out.deps.skills.clone();
 
         let hook_engine = zhuye_session::build_hook_engine(
@@ -450,7 +462,9 @@ impl ZhuyeBuilder {
             tools.clone(),
             app_cfg.clone(),
             telemetry_sink,
-            None,
+            Some(zhuye_session::session_side_channel_post_m4_hook(
+                self.rollout_enabled,
+            )),
         );
         cfg = cfg.with_side_channel_driver(side_channel_driver);
 
@@ -458,6 +472,7 @@ impl ZhuyeBuilder {
             model: self.model,
             workspace: self.workspace,
             rollout_base: self.rollout_base,
+            rollout_enabled: self.rollout_enabled,
             enabled_plugins,
             app_cfg,
             registry,
@@ -475,30 +490,43 @@ impl ZhuyeBuilder {
     /// 消费 builder 构造一个 [`Zhuye`]。
     pub fn build(self) -> Result<Zhuye, BuilderError> {
         let prep = self.prepare_sync_session()?;
-        if zhuye_plugin::bundled_plugin_enabled(
-            "model-routing",
-            &prep.enabled_plugins,
-            &prep.app_cfg.plugins.disabled_plugins,
-        ) {
-            prep.hook_engine
-                .register(zhuye_model_routing::ModelRoutingHook::new(
-                    zhuye_model_routing::ModelRoutingConfig::from_zhuye_config(
-                        &prep.app_cfg,
-                        Some(&prep.model),
-                    ),
-                    Some(Arc::clone(&prep.registry)),
-                    prep.quota_tracker,
-                ));
-        }
         let thread = Arc::new(AgentThread::new(
             prep.cfg,
-            prep.registry,
-            prep.tools,
+            prep.registry.clone(),
+            prep.tools.clone(),
             Some(prep.sanitizer),
-            Some(prep.hook_engine),
+            Some(prep.hook_engine.clone()),
         ));
         zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
-        zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
+        let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
+        zhuye_session::mount_sync_bundled_plugins(
+            &prep.tools,
+            &prep.hook_engine,
+            &thread,
+            &prep.app_cfg,
+            &prep.enabled_plugins,
+            &prep.model,
+            &prep.registry,
+            prep.quota_tracker,
+        );
+        let goal_slot = thread.config().goal.clone();
+        let _cron = zhuye_session::wire_cron_scheduler(
+            &prep.tools,
+            &thread,
+            prep.thread_id,
+            30,
+            prep.rollout_enabled,
+            false,
+        );
+        zhuye_session::wire_goal_queue_plugin(
+            &prep.enabled_plugins,
+            &prep.app_cfg.plugins.disabled_plugins,
+            &prep.tools,
+            &thread,
+            goal_slot,
+            prep.thread_id,
+            prep.rollout_enabled,
+        );
         Ok(Zhuye {
             thread,
             cancel: prep.cancel,
@@ -510,10 +538,6 @@ impl ZhuyeBuilder {
     /// MCP manager、`SubAgentFactory` 与已启用插件。
     pub async fn build_async(self) -> Result<Zhuye, BuilderError> {
         let mut prep = self.prepare_sync_session()?;
-
-        let (mcp_tx, _mcp_rx) = mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
-        let mcp: Arc<zhuye_mcp::McpConnectionManager> =
-            Arc::new(zhuye_mcp::McpConnectionManager::new(mcp_tx));
 
         let parent_recorder = prep.cfg.m4.as_ref().and_then(|m| m.recorder.clone());
         let factory = Arc::new(zhuye_subagent::SubAgentFactory::new(
@@ -548,15 +572,54 @@ impl ZhuyeBuilder {
             Some(prep.sanitizer),
             Some(prep.hook_engine.clone()),
         ));
-        zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
+        let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
         zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
+        let goal_slot = thread.config().goal.clone();
+        let _cron = zhuye_session::wire_cron_scheduler(
+            &prep.tools,
+            &thread,
+            prep.thread_id,
+            30,
+            prep.rollout_enabled,
+            false,
+        );
+        zhuye_session::wire_goal_queue_plugin(
+            &prep.enabled_plugins,
+            &prep.app_cfg.plugins.disabled_plugins,
+            &prep.tools,
+            &thread,
+            goal_slot,
+            prep.thread_id,
+            prep.rollout_enabled,
+        );
 
-        let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
-            Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+        // 修复原因/依据：此前此处创建 channel 后立即丢弃 `_mcp_rx`，导致插件或运行期
+        // 挂载的 MCP server 在发生 ToolsChanged / Elicitation / McpToolInvoked 时全部失声。
+        // 改用托管同步器统一串行维护 ToolRegistry，并向会话订阅者透传事件。
+        let mcp_cache_cfg = thread.config().clone();
+        let mcp =
+            zhuye_mcp::McpConnectionManager::with_runtime_sync(zhuye_mcp::McpRuntimeSyncOptions {
+                tools: Arc::clone(&prep.tools),
+                elicitation_waiters: Some(factory.approval_context().mcp_elicitations),
+                host_event_tx: Some(thread.session_event_sender()),
+                on_tools_synced: Some(Arc::new(move || {
+                    let _ = mcp_cache_cfg.bump_cache_generation();
+                })),
+            });
+
+        let session_tx_for_plugins = thread.session_event_sender();
+        let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
+            zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
                 &prep.app_cfg,
                 Some(&prep.model),
                 prep.quota_tracker,
-            ));
+            )
+            .with_smart_switch_polling(zhuye_plugin::bundled_plugin_enabled(
+                "smart-switch",
+                &prep.enabled_plugins,
+                &prep.app_cfg.plugins.disabled_plugins,
+            )),
+        );
         let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
             zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
         );
@@ -573,7 +636,7 @@ impl ZhuyeBuilder {
                 enabled_plugins: prep.enabled_plugins,
                 disabled_plugins: prep.app_cfg.plugins.disabled_plugins.clone(),
                 plugin_configs: prep.app_cfg.plugins.config.clone(),
-                event_tx: None,
+                event_tx: Some(session_tx_for_plugins),
                 runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
             },
         )
@@ -591,6 +654,7 @@ struct PreparedSyncSession {
     model: String,
     workspace: PathBuf,
     rollout_base: Option<PathBuf>,
+    rollout_enabled: bool,
     enabled_plugins: Vec<String>,
     app_cfg: zhuye_config::ZhuyeConfig,
     registry: zhuye_llm::SharedModelRegistry,
@@ -976,12 +1040,24 @@ mod tests {
             .await
             .expect("async build");
 
-        // 1. 工具集、skills、hook 与核心开关实质对齐（修补此前仅测 side-channel 的空洞断言）。
-        // 说明：`build_async()` 额外通过 `bootstrap_plugins_v2` 挂载异步后台监视插件
-        // `BackgroundWatchPlugin`（注册 `background_kill` 与 `background_wait`）；除此插件
-        // 显式扩展外，基础工具集必须与 `build()` 完全一致。
+        // 1. 工具集、skills、hook 与核心开关实质对齐：`build()` 通过
+        // `mount_sync_bundled_plugins` 同步对齐 `BackgroundWatchPlugin` 与 `ModelRoutingPlugin`，
+        // 两者基础工具集（含 `background_wait`/`background_kill`/`memory`/`preference`/`cron`）
+        // 必须完全一致，零漂移。
         let sync_tools = sync_agent.thread().tools().list();
         let async_tools = async_agent.thread().tools().list();
+        for expected in [
+            "background_wait",
+            "background_kill",
+            "memory",
+            "preference",
+            "cron",
+        ] {
+            assert!(
+                sync_tools.iter().any(|n| n == expected),
+                "build() 应同步注册 {expected}: {sync_tools:?}"
+            );
+        }
         for tool_name in &sync_tools {
             assert!(
                 async_tools.contains(tool_name),
@@ -993,10 +1069,9 @@ mod tests {
             .filter(|name| !sync_tools.contains(name))
             .map(String::as_str)
             .collect();
-        assert_eq!(
-            extra_in_async,
-            vec!["background_kill", "background_wait"],
-            "build 与 build_async 的同步基线工具清单发生漂移"
+        assert!(
+            extra_in_async.is_empty(),
+            "build 与 build_async 的工具清单不应再发生漂移: extra_in_async={extra_in_async:?}"
         );
         assert!(
             sync_agent

@@ -76,11 +76,10 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             "The plan file has been written with PlanWrite but ExitPlanMode has NOT been              called yet. Call ExitPlanMode NOW to submit the plan for user approval. Do not \
              output any other content.",
         );
-        state.messages.messages.push(ChatMessage::User(UserContent {
-            blocks: vec![ContentBlock::Text {
-                text: format!("<system-reminder>\n{}\n</system-reminder>", nudge),
-            }],
-        }));
+        state
+            .messages
+            .messages
+            .push(crate::reminder::chat_message(nudge));
         return Some(GraphNode::PreLoop);
     }
 
@@ -107,11 +106,10 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             tracing::warn!(%reason, attempt = state.stop_hook_attempts, "Stop hook vetoed completion");
             // 投递 hook 注入的提醒(否决时才有下一轮 model_call 可注入)。
             for m in &resolved.injected {
-                state.messages.messages.push(ChatMessage::User(UserContent {
-                    blocks: vec![ContentBlock::Text {
-                        text: format!("<system-reminder>\n{}\n</system-reminder>", m.content),
-                    }],
-                }));
+                state
+                    .messages
+                    .messages
+                    .push(crate::reminder::chat_message(&m.content));
             }
             Some(GraphNode::PreLoop)
         }
@@ -192,7 +190,7 @@ async fn inject_subagent_results(
         if let Some(label) = provenance {
             body_blocks.insert(0, zhuye_protocol::ContentBlock::Text { text: label });
         }
-        super::tool_exec::limit_model_tool_output(
+        zhuye_tools::result_budget::limit_model_content(
             &mut body_blocks,
             &ctx.env.current_workspace(),
             budget,
@@ -206,12 +204,10 @@ async fn inject_subagent_results(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        protocol_blocks.push(zhuye_protocol::ContentBlock::Text {
-            text: format!(
-                "<system-reminder>\n[子代理 {} 已完成(session={})]\n{body}\n</system-reminder>",
-                r.role, r.child_id
-            ),
-        });
+        protocol_blocks.push(crate::reminder::protocol_block(&format!(
+            "[子代理 {} 已完成(session={})]\n{body}",
+            r.role, r.child_id
+        )));
     }
     if protocol_blocks.is_empty() {
         return;

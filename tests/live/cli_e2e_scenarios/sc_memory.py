@@ -12,7 +12,7 @@ r"""memory 组场景:记忆注入(默认 Markdown 后端 + 审计记录 + 写读
   (zhuye-memory/src/store.rs 的 combine + builder MEMORY_HEADER)。
 - 审计:检索非空时每 turn 落一条 rollout `memory_access` 记录
   (op="read"、scope 为逗号拼接的作用域、agent_type、chars);
-  memory 工具 write 落一条 op="write"(zhuye-exec/src/tools/memory.rs)。
+  memory 工具 write 落一条 op="write"(zhuye-session/src/tools/memory.rs)。
 - 写读回流:`memory` 工具 write 回执文首
   `memory entry \`<key>\` written (<scope> scope, N chars)`,metadata
   {action:"write", scope, agent_type};MEMORY.md 落 `## <key>` 块;

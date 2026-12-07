@@ -89,6 +89,8 @@ pub struct ApprovalGate {
     /// `InteractionRequest` / `InteractionResolution` 审计记录。
     /// `None`(测试 / TUI 简单装配)时只维护内存注册表,不落盘。
     pub(super) recorder: Option<Arc<dyn RolloutRecorder>>,
+    /// 工作区路径句柄（用于直接调 `ask_tool` 时把路径目标展开为逻辑/物理/别名资源列表）。
+    pub(super) workspace: Option<Arc<parking_lot::RwLock<std::path::PathBuf>>>,
 }
 
 // 手写 Debug —— `Arc<dyn PermissionResolver>` 没 derive Debug。
@@ -305,7 +307,18 @@ impl ApprovalGate {
             created_at: std::time::Instant::now(),
             pending: super::pending::new_pending_registry(),
             recorder: None,
+            workspace: None,
         }
+    }
+
+    /// 注入工作区句柄，使 `ask_tool` / `ask_tool_forced` 在未传预先展开的
+    /// `resources` 时仍能将相对路径和符号链接规范化后再匹配权限规则。
+    pub fn with_workspace(
+        mut self,
+        workspace: Arc<parking_lot::RwLock<std::path::PathBuf>>,
+    ) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 
     /// v1.12:注入会话级共享的挂起交互注册表。`submission_loop` 装配时
@@ -696,6 +709,27 @@ impl ApprovalGate {
             .await
     }
 
+    /// 与 [`Self::ask_tool_forced`] 相同，但复用调用方已展开的规范化资源列表。
+    pub(crate) async fn ask_tool_forced_with_resources(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        risk: RiskLevel,
+        cancel: &CancellationToken,
+        resources: &[&str],
+    ) -> ReviewDecision {
+        self.ask_tool_with_resources_and_policy(
+            tool_name,
+            args,
+            risk,
+            cancel,
+            Some(resources),
+            None,
+            true,
+        )
+        .await
+    }
+
     /// 队列已判定策略要求询问时,不能再被会话模式或分类器自动放行;
     /// `forced = true` 时连回合策略(FullAccess / AutoApprove)的直通也
     /// 失效(见 [`Self::ask_tool_forced`])。
@@ -708,6 +742,31 @@ impl ApprovalGate {
         policy_decision: Option<zhuye_permissions::RuleMatch>,
         forced: bool,
     ) -> ReviewDecision {
+        self.ask_tool_with_resources_and_policy(
+            tool_name,
+            args,
+            risk,
+            cancel,
+            None,
+            policy_decision,
+            forced,
+        )
+        .await
+    }
+
+    /// 收口后的统一内部审批入口：`resources` 为 `Some` 时直接复用，否则从
+    /// `args` + 工作区句柄规范化展开，杜绝 `permission_resource` 单字符串漏匹配符号链接。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ask_tool_with_resources_and_policy(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        risk: RiskLevel,
+        cancel: &CancellationToken,
+        resources: Option<&[&str]>,
+        policy_decision: Option<zhuye_permissions::RuleMatch>,
+        forced: bool,
+    ) -> ReviewDecision {
         // 0. v1.5 R1:回合级 deny-all(`approval_policy = deny`)最优先。
         if self.deny_all.load(std::sync::atomic::Ordering::SeqCst) {
             return ReviewDecision::Deny {
@@ -715,21 +774,37 @@ impl ApprovalGate {
             };
         }
         // 1. S5a:resolver 短路。Ask / NoMatch / None → fall through。
-        // 带 bash 命令上下文调 `resolve_with_context`,让 `shell_pattern`
-        // 规则(如 `Bash: git *`)能命中 —— 否则该类规则静默失效。
+        // 带 bash 命令上下文调 `resolve_with_resources`,让 `shell_pattern`
+        // 与规范化后的 `resource_glob`（含相对路径 / 符号链接目标）均可命中。
         //
-        // 0.3:bash 命令必须经 `resolve_bash_command` 取(兼容 `cmd` /
-        // `command` / `cmdline` 三个别名),不能只读 `args["cmd"]` ——
-        // 否则模型发 `{"command": "rm -rf /"}` 时 bash_cmd 为 None,
-        // 所有 shell_pattern 规则(含 Deny)被整体跳过。
+        // 修复原因/依据：此前此处只取 `queue::permission_resource(args)` 的单个
+        // 裸字符串，导致从 `ask_tool_forced` 等路径进入时相对路径或软链绕过 `resource_glob`。
         let decision = if let Some(decision) = policy_decision {
             decision
         } else if let Some(resolver) = &self.permission_resolver {
             let bash_cmd = crate::bash_command::resolve_bash_command(args);
-            let resource = crate::queue::permission_resource(args);
-            resolver
-                .resolve_with_resource(tool_name, bash_cmd, resource)
-                .await
+            if let Some(res_slice) = resources {
+                resolver
+                    .resolve_with_resources(tool_name, bash_cmd, res_slice)
+                    .await
+            } else {
+                let ws = self.workspace.as_ref().map_or_default(|w| w.read().clone());
+                let target = crate::queue::permission_resource(args).map(|r| {
+                    if args.get("url").and_then(serde_json::Value::as_str) == Some(r)
+                        && args.get("path").is_none()
+                        && args.get("file_path").is_none()
+                    {
+                        crate::tool::PermissionTarget::Literal(r)
+                    } else {
+                        crate::tool::PermissionTarget::Path(r)
+                    }
+                });
+                let expanded = crate::queue::permission_resources(target, &ws);
+                let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+                resolver
+                    .resolve_with_resources(tool_name, bash_cmd, &refs)
+                    .await
+            }
         } else {
             zhuye_permissions::RuleMatch::NoMatch
         };

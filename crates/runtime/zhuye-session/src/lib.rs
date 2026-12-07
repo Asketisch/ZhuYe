@@ -7,20 +7,31 @@
 
 pub mod config_map;
 pub mod coordinator;
+pub mod extensions;
 pub mod hooks;
 pub mod m4;
 pub mod observability;
+pub mod queue_driver;
 pub mod side_channel;
+pub mod tools;
 
 pub use config_map::{
     AgentConfigOptions, apply_permission_layers, apply_sandbox_config, apply_zhuye_config,
     default_tool_registry, resolve_prompt_guard,
 };
 pub use coordinator::{apply_coordinator_from_config, configure_plugin_subagents};
+pub use extensions::{
+    mount_sync_bundled_plugins, register_session_m4_tools, session_side_channel_post_m4_hook,
+    wire_cron_scheduler, wire_goal_queue_plugin,
+};
 pub use hooks::{build_hook_engine, register_plan_and_edit_hooks};
 pub use m4::{M4BootstrapOptions, M4BootstrapOutput, NoopSummarizer, bootstrap_m4};
-pub use observability::{build_sanitizer, build_telemetry_sink, maybe_spawn_activity_logger};
+pub use observability::{
+    build_sanitizer, build_telemetry_sink, maybe_build_activity_logger, maybe_spawn_activity_logger,
+};
+pub use queue_driver::start_queue_driver;
 pub use side_channel::{
     SideChannelPostM4Hook, SideChannelSecurity, build_side_channel_driver,
     build_side_channel_factory,
 };
+pub use tools::{CronTool, GoalTool, MemoryTool, PreferenceTool, QueueTool};

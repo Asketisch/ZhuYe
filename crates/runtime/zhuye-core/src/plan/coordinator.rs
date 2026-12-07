@@ -39,6 +39,7 @@ pub struct PlanCoordinator {
     permission_mode: Arc<RwLock<PermissionMode>>,
     workspace: Arc<RwLock<PathBuf>>,
     recorder: Option<Arc<dyn RolloutRecorder>>,
+    prefix_cache: Option<crate::prompt_cache::PromptPrefixCache>,
 }
 
 impl PlanCoordinator {
@@ -58,7 +59,17 @@ impl PlanCoordinator {
             permission_mode,
             workspace,
             recorder,
+            prefix_cache: None,
         }
+    }
+
+    /// 绑定前缀缓存，以便计划审批触发模式切换时同步原子失效。
+    pub(crate) fn with_prefix_cache(
+        mut self,
+        cache: crate::prompt_cache::PromptPrefixCache,
+    ) -> Self {
+        self.prefix_cache = Some(cache);
+        self
     }
 
     /// 从会话共享 [`AgentConfig`] 构建协调句柄（`submission_loop` / 测试共用）。
@@ -76,6 +87,7 @@ impl PlanCoordinator {
             Arc::clone(&cfg.workspace),
             cfg.m4.as_ref().and_then(|m| m.recorder.clone()),
         )
+        .with_prefix_cache(crate::prompt_cache::PromptPrefixCache::from_config(cfg))
     }
 
     /// 供 `Op::PlanApproval` / `SetPermissionMode` 路由审批或取消在飞 waiter。
@@ -107,6 +119,7 @@ impl PlanCoordinator {
             direction,
             &self.permission_mode,
             self.recorder.as_ref(),
+            self.prefix_cache.as_ref(),
             sub_id,
             &self.session_subs,
             Arc::clone(&self.session_seq),
@@ -167,6 +180,7 @@ impl PlanCoordinator {
             PlanDirection::Enter,
             Arc::clone(&self.permission_mode),
             self.recorder.clone(),
+            self.prefix_cache.clone(),
             sub_id,
             Arc::clone(&self.session_subs),
             Arc::clone(&self.session_seq),
@@ -228,6 +242,7 @@ impl PlanCoordinator {
             PlanDirection::Exit,
             Arc::clone(&self.permission_mode),
             self.recorder.clone(),
+            self.prefix_cache.clone(),
             sub_id,
             Arc::clone(&self.session_subs),
             Arc::clone(&self.session_seq),
@@ -485,6 +500,7 @@ fn spawn_plan_waiter(
     direction: PlanDirection,
     permission_mode: Arc<RwLock<PermissionMode>>,
     recorder: Option<Arc<dyn RolloutRecorder>>,
+    prefix_cache: Option<crate::prompt_cache::PromptPrefixCache>,
     sub_id: String,
     session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     session_seq: Arc<SessionSeq>,
@@ -503,6 +519,7 @@ fn spawn_plan_waiter(
             direction,
             &permission_mode,
             recorder.as_ref(),
+            prefix_cache.as_ref(),
             &sub_id,
             &session_subs,
             Arc::clone(&session_seq),
@@ -518,6 +535,7 @@ async fn apply_plan_approval_choice(
     direction: PlanDirection,
     permission_mode: &Arc<RwLock<PermissionMode>>,
     recorder: Option<&Arc<dyn RolloutRecorder>>,
+    prefix_cache: Option<&crate::prompt_cache::PromptPrefixCache>,
     sub_id: &str,
     session_subs: &Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     session_seq: Arc<SessionSeq>,
@@ -554,6 +572,11 @@ async fn apply_plan_approval_choice(
                 return;
             }
             *permission_mode.write() = target_mode;
+            // 修复原因/依据：Plan 审批推进模式变更（如 Plan -> AcceptEdits）须原子失效
+            // 前缀缓存，防止下一请求继续复用 Plan 阶段系统提示词快照。
+            if let Some(cache) = prefix_cache {
+                cache.invalidate();
+            }
             // 修复原因/依据：审批引发的模式切换必须同样持久化 `PermissionModeChanged`，
             // 否则恢复会话时会把已批准退出的会话「幽灵复活」回 Plan 模式。
             persist_rollout_best_effort(recorder, || RolloutRecord::PermissionModeChanged {
@@ -995,6 +1018,7 @@ mod tests {
             is_error: true,
             elapsed_ms: 0,
             metadata: serde_json::json!({}),
+            injected_reminders: Vec::new(),
         };
         let s = summarize_tool_error(&r);
         assert!(s.contains("missing 'task'"));
@@ -1009,6 +1033,7 @@ mod tests {
             is_error: true,
             elapsed_ms: 0,
             metadata: serde_json::json!({}),
+            injected_reminders: Vec::new(),
         };
         let s = summarize_tool_error(&r);
         assert!(s.chars().count() <= 200);
@@ -1023,6 +1048,7 @@ mod tests {
             is_error: true,
             elapsed_ms: 0,
             metadata: serde_json::json!({}),
+            injected_reminders: Vec::new(),
         };
         assert_eq!(summarize_tool_error(&r), "(no detail)");
     }
@@ -1035,6 +1061,7 @@ mod tests {
             is_error: true,
             elapsed_ms: 0,
             metadata: serde_json::json!({}),
+            injected_reminders: Vec::new(),
         };
         assert_eq!(summarize_tool_error(&r), "(no detail)");
     }
@@ -1057,6 +1084,7 @@ mod tests {
             is_error: false,
             elapsed_ms: 0,
             metadata: serde_json::json!({}),
+            injected_reminders: Vec::new(),
         };
 
         let gate_for_revise = coord.gate().clone();

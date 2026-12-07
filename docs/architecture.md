@@ -35,7 +35,7 @@
 
 ## 2. Workspace 六层分层
 
-workspace 共 **46 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
+workspace 共 **47 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 依赖方向**自上而下**(上层依赖下层;`protocol` 是所有层的公共契约,被所有
 层依赖)。完整成员清单以根目录 [Cargo.toml](../Cargo.toml) 的 `members` 段
 为唯一事实源;下表与其逐行对应。
@@ -47,7 +47,7 @@ workspace 共 **46 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | 配置热重载、权限规则、插件 lifecycle、JSONL 持久化、可观测性遥测、OS 沙箱(macOS Seatbelt / Linux Landlock 与 seccomp)、审计日志、密钥加密存储、共享文件原语(原子写)、git 能力族(checkpoint/branch/指令解析)、tree-sitter AST 搜索、WASM 组件插件宿主 |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | 多 agent 编排:子代理工厂(并发在途 ≤16)、角色讨论、任务/团队/squad 委派、DAG 流水线、目标模式 |
 | `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing` | MCP 客户端(stdio / streamable-http)、LSP、外部集成、流式会话后端(含 cron / autopilot / 队列)、Computer Use(截屏/键鼠,`real` feature 门控)、浏览器控制 shim(代理 agent-browser MCP)、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体 |
-| `runtime/` | `core`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph`(core)、headless + serve(exec)、CLI 入口(cli)、库门面 + Builder(zhuye)、PyO3 绑定(py) |
+| `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph`(core)、共享会话装配(session)、headless + serve(exec)、CLI 入口(cli)、库门面 + Builder(zhuye)、PyO3 绑定(py) |
 
 分层规则:依赖只允许从上往下流动。`protocol` 在最底,任何层都可以依赖它;
 `runtime` 在最顶,聚合所有层对外暴露入口。`orchestration` 与 `integrations`
@@ -151,8 +151,8 @@ max-iteration 安全阀兜底防止无限续跑。
 
 ### 编排、路由、恢复的实际消费点
 
-- **目标续作。** `EnterGoalMode` 之后,每轮 `TurnComplete` 调用
-  `GoalController::on_turn_end`。未完成时续作文本推进 `steering_queue`,
+- **目标续作。** `EnterGoalMode` 之后,每轮 `finalize_turn` 在发射 `EventMsg::TurnComplete` **之前**
+  先调用 `GoalController::on_turn_end` 完成回合内结算与遥测上报。未完成时续作文本推进 `steering_queue`,
   下一条 `UserInput` 在 `submission_loop` 里 `drain_all` 并进那条用户
   消息。引擎不会自己再提交一轮。
 - **流水线失败策略。** `Abort` 与 `ContinueCollect` 都不提前结束循环。

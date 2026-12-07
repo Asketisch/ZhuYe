@@ -12,7 +12,7 @@
 | crate | 一句话职责 | 本地契约在哪 |
 |---|---|---|
 | `zhuye-config` | 统一 TOML 配置加载与热重载 | 并入本篇 |
-| `zhuye-permissions` | 持久化工具权限规则与审批 resolver | 并入本篇 |
+| `zhuye-permissions` | 持久化工具权限规则、审批 resolver 与命令语义分类(`CommandSemantics`) | 并入本篇 |
 | `zhuye-plugin` | 插件 manifest、lifecycle 与能力 loader | [zhuye-plugin/](zhuye-plugin/AGENTS.md) |
 | `zhuye-rollout` | 带轮转与脱敏的 JSONL rollout 持久化 | 并入本篇 |
 | `zhuye-telemetry` | 本地 Langfuse 式日志(两层 JSONL) | 并入本篇 |
@@ -65,11 +65,14 @@
 6. **shell 放行规则不能解释动态语法** —— `zhuye-permissions` 的 shell glob 命中含展开、重定向或其他未解析语法的命令时,将 Allow 降为 Ask;默认策略仍使 Deny 优先。不得将 glob 命中当作 shell 语义解析。
 7. **只读命令分类必须保守** —— 支持脚本执行、网络写入或文件输出的程序与参数不得自动放行；`find`、`sort`、`rg`、`diff`、Git 和接口请求的副作用选项必须按具体参数检查。
 
+8. **实验特性门控** —— `zhuye-permissions` (`safety`)、`zhuye-rollout` (`artifacts`/`session_store`)、`zhuye-config` (`flags`)、`zhuye-sandbox` (`cow`/`egress`/`windows`/`windows_ffi`) 的零调用方前瞻模块统一收敛在 `#[cfg(feature = "experimental")]` 下,默认构建保持精简,改动时需同步跑 `--features experimental`。
+
 ## 核心文件导航
 
 | 文件 | 一句话职责 |
 |---|---|
 | `zhuye-fs/src/lib.rs` | 数据目录解析与原子写实现 |
+| `zhuye-permissions/src/command_semantics.rs` | Bash 命令分类单一事实源(`CommandSemantics`:只读/风险/重定向/子命令解析,`zhuye-hooks` 与 `zhuye-tools` 共用) |
 | `zhuye-config/src/schema/mod.rs` | 配置数据结构定义处（配套 `schema/diff.rs` 的全量枚举 `ConfigSection` / `ConfigDiff` 与 `ZhuyeConfig::diff`；`schema/provider.rs` 的配额构造直接委托 `zhuye_llm::QuotaConfig`） |
 | `zhuye-config/src/schema/model_group.rs` | 模型组(`[[model_group]]`)schema:**唯一的模型接入单元**,组 id 即模型 spec 前缀与池名;`endpoint` 支持 openai / anthropic / ollama / google |
 | `zhuye-config/src/schema/legacy.rs` | v1 固定接入段(`[anthropic]` / `[openai]` / `[ollama]`)schema:仅用于读入旧配置并迁移,不参与序列化 |

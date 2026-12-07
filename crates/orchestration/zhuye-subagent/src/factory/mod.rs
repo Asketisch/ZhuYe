@@ -768,31 +768,7 @@ impl SubAgentFactory {
         let budget_slot = Arc::new(parking_lot::RwLock::new(task_budget));
         cfg.inherited_task_budget_slot = Some(budget_slot.clone());
         if let Some(parent) = self.parent_config.lock().clone() {
-            cfg.strict_tool_journal = parent.strict_tool_journal;
-            cfg.provenance_tracker = parent.provenance_tracker.clone();
-            cfg.provenance_mode = parent.provenance_mode;
-            cfg.dynamic_context = parent.dynamic_context;
-            cfg.prompt_library = parent.prompt_library.clone();
-            cfg.prompt_selection = parent.prompt_selection.clone();
-            cfg.prompt_default = parent.prompt_default.clone();
-            cfg.approvals = parent.approvals;
-            cfg.approval_context = parent.approval_context.clone();
-            cfg.permission_mode = parent.permission_mode.clone();
-            cfg.inherited_approval_mode = parent.inherited_approval_mode.clone();
-            cfg.permission_resolver = parent.permission_resolver.clone();
-            cfg.yolo_classifier = parent.yolo_classifier.clone();
-            cfg.yolo_threshold = parent.yolo_threshold;
-            cfg.sandbox_default = parent.sandbox_default;
-            cfg.sandbox_writable = parent.sandbox_writable.clone();
-            cfg.sandbox_network = parent.sandbox_network;
-            // `.git` 归属快照与父共享同一份判定(父会话里 init 的仓库,
-            // 子代理同样要能 commit)。
-            cfg.git_protection = parent.git_protection.clone();
-            cfg.tool_env = parent.tool_env.clone();
-            // F01:子代理继承父会话注入 guard 与裁决统计(子会话工具输出
-            // 同样是注入面;统计共享同一实例,父 /status 可见全量计数)。
-            cfg.prompt_guard = parent.prompt_guard.clone();
-            cfg.guard_stats = parent.guard_stats.clone();
+            cfg.apply_inheritable_policy(parent.inheritable_policy());
         }
         // 修复原因:无 recorder 的子会话需要串行历史才能在续派时保留上下文。
         cfg.serial_turns = true;

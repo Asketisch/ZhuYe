@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: layered system prompt and Anthropic cache_control injection"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 zhuye-protocol = { workspace = true }
 zhuye-config   = { workspace = true }

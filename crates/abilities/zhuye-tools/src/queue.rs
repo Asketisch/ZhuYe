@@ -17,16 +17,16 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::warn;
-use zhuye_hooks::{HookContext, HookEngine, HookEvent};
-use zhuye_protocol::{
-    ContentBlock, PermissionMode, ReviewDecision, RiskLevel, ToolError, ToolOutput,
-};
+use zhuye_hooks::{HookEngine, HookEvent};
+use zhuye_protocol::{ContentBlock, PermissionMode, ToolError, ToolOutput};
 
 #[cfg(test)]
 #[path = "queue_journal_tests.rs"]
 mod journal_tests;
 
-use crate::approval::ApprovalGate;
+use crate::approval::{
+    ApprovalGate, AuthorizationOutcome, ToolAuthorizer, collect_post_hook_reminders,
+};
 use crate::registry::ToolRegistry;
 use crate::sanitize::provenance::{Provenance, ProvenanceMode, TaintTracker};
 use crate::sanitize::{Sanitizer, sanitize_output, sanitize_output_pii, sanitize_text};
@@ -52,6 +52,9 @@ pub struct ToolResult {
     pub is_error: bool,
     pub elapsed_ms: u64,
     pub metadata: Value,
+    /// `PreToolUse` / `PostToolUse` / `PostToolUseFailure` 钩子通过 `InjectMessage`
+    /// 产出的系统提醒正文（由 `tool_exec` 统一追加为尾部 user `<system-reminder>`）。
+    pub injected_reminders: Vec<String>,
 }
 
 impl ToolResult {
@@ -66,6 +69,24 @@ impl ToolResult {
                 elapsed_ms: self.elapsed_ms,
             },
         }
+    }
+}
+
+/// 将 [`ToolError`] 统一编码为带结构化 `error` 元数据的 [`ToolOutput`]。
+pub(crate) fn tool_error_output(e: &ToolError, elapsed_ms: u64) -> ToolOutput {
+    ToolOutput {
+        content: vec![ContentBlock::text(e.to_string())],
+        is_error: true,
+        metadata: serde_json::json!({
+            // 结构化错误(类别 + 消息):消费方可按 `type` 区分
+            // io / 路径越界 / 权限拒绝 / 审批拒绝等类别。直接
+            // serde 序列化 ToolError 对纯字符串 newtype 变体
+            // (Io / Execution)不可行(内部 tagged 限制),类别
+            // 取 `ToolError::kind()`。`kind`(Debug 串)保留向后兼容。
+            "error": { "type": e.kind(), "message": e.to_string() },
+            "kind": format!("{e:?}"),
+        }),
+        elapsed_ms,
     }
 }
 
@@ -135,7 +156,7 @@ fn set_provenance_metadata(output: &mut ToolOutput, source: Provenance, key: &st
 }
 
 /// 对路径同时检查原始写法、工作区绝对路径和可解析的符号链接目标。
-fn permission_resources(
+pub(crate) fn permission_resources(
     target: Option<PermissionTarget<'_>>,
     workspace: &std::path::Path,
 ) -> Vec<String> {
@@ -549,6 +570,7 @@ impl ToolExecutionQueue {
                         is_error: true,
                         elapsed_ms: 0,
                         metadata: serde_json::json!({"error": "cancelled"}),
+                        injected_reminders: Vec::new(),
                     };
                 }
                 permit = self.semaphore.acquire() => permit,
@@ -568,6 +590,7 @@ impl ToolExecutionQueue {
                     is_error: true,
                     elapsed_ms: 0,
                     metadata: serde_json::json!({}),
+                    injected_reminders: Vec::new(),
                 };
             }
         };
@@ -582,6 +605,7 @@ impl ToolExecutionQueue {
                     is_error: true,
                     elapsed_ms: 0,
                     metadata: serde_json::json!({"error": "tool_not_found"}),
+                    injected_reminders: Vec::new(),
                 };
             }
         };
@@ -657,275 +681,21 @@ impl ToolExecutionQueue {
             ctx.timeout
         };
 
-        // PreToolUse 钩子。
-        let hook_ctx = HookContext {
-            session_id: ctx.session_id,
-            turn_id: ctx.turn_id,
-            workspace: ctx.workspace_path(),
-            permission_mode: ctx.permission_mode,
-            // 本回合审批策略：PlanModeGate 在 FullAccess 下放开 Plan 模式
-            // 的 bash（gate 按 thread_settings 构造，这里是同一份快照）。
-            approval_policy: gate.and_then(|g| g.turn_policy()),
+        // 执行前统一授权：PreToolUse 钩子 → 参数修复 → 规范化资源规则 →
+        // 模式/动作权限 → 写工具路径边界预授权 → 单次审批门仲裁。
+        let authorizer = ToolAuthorizer {
+            hook_engine: &self.hook_engine,
+            permission_resolver: self.permission_resolver.as_ref(),
         };
-        let pre_decision = self
-            .hook_engine
-            .dispatch(&HookEvent::PreToolUse {
-                tool: call.name.clone(),
-                args: call.args.clone(),
-                ctx: hook_ctx,
-            })
-            .await;
-
-        // 应用决策。
-        //
-        // 决策经 `resolve()` 展开:hook 可返回 `Combined([InjectMessage, Deny])`
-        // 等多叶形态,`HookEngine::dispatch` 的合并产物对这种输入仍是含 `Deny`
-        // 叶子的 `Combined`。此前 `Combined` 分支重新 `merge` 后只 `match`
-        // 单个变体,`[InjectMessage, Deny]` 落进 `_ => {}` —— hook 的否决被
-        // 静默丢弃,被拒工具照常执行(安全边界失效)。现在按叶子统一处理,
-        // `Deny` 恒优先。
-        let mut effective_args = call.args.clone();
-        // hook 发出的 Ask reason;处理完简单分支后,若 gate 存在则走 gate。
-        let mut hook_ask_reason: Option<String> = None;
-        let resolved = pre_decision.resolve();
-        if let Some(mode) = resolved.permission_override {
-            ctx.permission_mode = mode;
-        }
-        if let Some(new_args) = resolved.modified_args {
-            effective_args = new_args;
-        }
-        // F22:参数自动修复(在 hook 改写之后、权限判定之前)。
-        //
-        // 只做无损修正(字符串数字 → 数字、标量 → 单元素数组、拆多余
-        // 的 {"args":...} 包装、补默认值)。每次 `InvalidArgs` 都是一次
-        // 往返重试,修好比报错便宜。修复记录进 metadata 供诊断。
-        {
-            let schema = tool.parameters_schema();
-            let repaired = crate::guards::arg_repair::repair_args(&effective_args, &schema);
-            let with_defaults = crate::guards::arg_repair::apply_defaults(&repaired.args, &schema);
-            let mut notes = repaired.notes;
-            notes.extend(with_defaults.notes);
-            if !notes.is_empty() {
-                effective_args = with_defaults.args;
-                tracing::debug!(
-                    tool = %call.name,
-                    notes = ?notes,
-                    "arg_repair: 参数已无损修正"
-                );
-                ctx.metadata = match ctx.metadata.as_object_mut() {
-                    Some(obj) => {
-                        obj.insert(
-                            "arg_repair".into(),
-                            serde_json::json!(
-                                notes
-                                    .iter()
-                                    .map(
-                                        |n| serde_json::json!({"path": n.path, "change": n.change})
-                                    )
-                                    .collect::<Vec<_>>()
-                            ),
-                        );
-                        ctx.metadata.clone()
-                    }
-                    None => serde_json::json!({
-                        "arg_repair": notes
-                            .iter()
-                            .map(|n| serde_json::json!({"path": n.path, "change": n.change}))
-                            .collect::<Vec<_>>()
-                    }),
-                };
-            }
-        }
-        if !resolved.injected.is_empty() {
-            // 把 reminder 追加到 metadata,模型下一次调用时能看到
-            // (M3 v0:暂存到 metadata;M4 可能会迁到独立的 system-reminder 通道)。
-            // 多个注入按序拼接,避免后者覆盖前者。
-            let combined = resolved
-                .injected
-                .iter()
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let prev = std::mem::replace(
-                &mut ctx.metadata,
-                serde_json::Value::Object(Default::default()),
-            );
-            let mut obj = prev.as_object().cloned().unwrap_or_default();
-            obj.insert(
-                "system_reminder".into(),
-                serde_json::Value::String(combined),
-            );
-            ctx.metadata = serde_json::Value::Object(obj);
-        }
-        if let Some(reason) = resolved.ask_reason {
-            hook_ask_reason = Some(reason);
-        }
-        if let Some(reason) = resolved.deny_reason {
-            return ToolResult {
-                call_id: call.id,
-                content: vec![ContentBlock::text(format!("Denied by hook: {reason}"))],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"hook": "deny"}),
+        let (ctx, effective_args, mut injected_reminders) =
+            match authorizer.authorize(&call, tool.as_ref(), ctx, gate).await {
+                AuthorizationOutcome::Proceed {
+                    ctx,
+                    effective_args,
+                    pre_injected_reminders,
+                } => (*ctx, effective_args, pre_injected_reminders),
+                AuthorizationOutcome::Blocked(result) => return result,
             };
-        }
-
-        // 显式拒绝和强制询问对所有工具生效,不能因 Auto 或无审批门绕过。
-        let policy_decision = if let Some(resolver) = &self.permission_resolver {
-            let resources = permission_resources(
-                tool.permission_target(&effective_args),
-                &ctx.workspace_path(),
-            );
-            let resources: Vec<&str> = resources.iter().map(String::as_str).collect();
-            Some(
-                resolver
-                    .resolve_with_resources(
-                        &call.name,
-                        tool.permission_command(&effective_args),
-                        &resources,
-                    )
-                    .await,
-            )
-        } else {
-            None
-        };
-        if policy_decision == Some(zhuye_permissions::RuleMatch::Deny)
-            || (policy_decision == Some(zhuye_permissions::RuleMatch::Ask) && gate.is_none())
-        {
-            return ToolResult {
-                call_id: call.id,
-                content: vec![ContentBlock::text(format!(
-                    "denied by rule for {}",
-                    call.name
-                ))],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"approval": "denied"}),
-            };
-        }
-
-        // 修复原因/依据:此前队列仅在 `gate` 分支里检查 `effective_perm == Prompt`，
-        // 导致工具（或 FloorEnforcingTool）声明 `PermissionMode::Deny` 时在 Auto/无 gate
-        // 模式下静默跳过门禁直接执行。在此统一按 `tool.action_permission_in_mode` 拦截 `Deny`。
-        let effective_perm = tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
-        if matches!(effective_perm, PermissionMode::Deny) {
-            return ToolResult {
-                call_id: call.id,
-                content: vec![ContentBlock::text(format!(
-                    "denied by tool permission for {}",
-                    call.name
-                ))],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"approval": "denied", "policy": "tool_deny"}),
-            };
-        }
-
-        // M6:审批 gate。触发条件完全由 `Tool` trait 的模式感知权限与风险声明驱动，
-        // 不再在队列里按工具名硬编码特判。
-        if let Some(gate_ref) = gate {
-            // F04 优先级修正:`ApprovalPolicy::Deny`(deny_all)是会话级
-            // 硬拒绝,必须压过「只读自动放行」。否则 `echo x` 这类纯读命令
-            // 会绕过 deny-all 策略直接执行 —— 这是 F04 引入的回归。
-            if gate_ref.is_deny_all() {
-                return ToolResult {
-                    call_id: call.id,
-                    content: vec![ContentBlock::text(format!(
-                        "denied by policy for {} (approval_policy = deny)",
-                        call.name
-                    ))],
-                    is_error: true,
-                    elapsed_ms: 0,
-                    metadata: serde_json::json!({"approval": "denied", "policy": "deny_all"}),
-                };
-            }
-            // 三段工作模式语义:Ask(prompt)承诺「每次调用工具前询问」,
-            // Deny 承诺「禁止所有工具执行」—— 二者都必须压过 F04 的
-            // 只读 bash 自动放行(否则 `printf hi` 在 Ask 模式静默执行、
-            // 在 Deny 模式照跑,两份承诺同时被击穿)。只读捷径仅在默认
-            // (auto)与弃用档下生效。
-            let mode_forces_gate = matches!(
-                ctx.permission_mode,
-                PermissionMode::Prompt | PermissionMode::Deny
-            );
-            let tool_requires_prompt =
-                matches!(effective_perm, PermissionMode::Prompt) || mode_forces_gate;
-            let risk = tool.risk_level(&effective_args);
-            // v1.3 safety baseline (plan §五):the previous "Auto + classify Safe ⇒
-            // skip ApprovalGate" 的后门已**删除**。任意声明 `RiskLevel::High`
-            // 的工具无论何种模式都要求显式审批。
-            let high_risk_must_approve = risk == RiskLevel::High;
-            if tool_requires_prompt
-                || hook_ask_reason.is_some()
-                || high_risk_must_approve
-                || policy_decision == Some(zhuye_permissions::RuleMatch::Ask)
-            {
-                // F06:会话级「拒绝且不再问」—— 命中即直接拒绝,不弹审批。
-                // 放在 gate 调用之前:用户既然说过别再问,就不该再看到弹窗。
-                if let Some(reason) = gate_ref.session_deny_reason(&call.name) {
-                    return ToolResult {
-                        call_id: call.id,
-                        content: vec![ContentBlock::text(format!(
-                            "Approval denied (remembered for this session): {reason}"
-                        ))],
-                        is_error: true,
-                        elapsed_ms: 0,
-                        metadata: serde_json::json!({
-                            "approval": "denied_for_session",
-                            "tool": call.name,
-                        }),
-                    };
-                }
-                let decision = if let Some(reason) = hook_ask_reason.clone() {
-                    // Hook 级别的审批 —— 通过 `ApprovalKind::Hook` 渲染。
-                    gate_ref
-                        .ask_hook("pre_tool_use", reason, risk, &ctx.cancel)
-                        .await
-                } else {
-                    gate_ref
-                        .ask_tool_with_policy(
-                            &call.name,
-                            &effective_args,
-                            risk,
-                            &ctx.cancel,
-                            policy_decision,
-                            false,
-                        )
-                        .await
-                };
-                match decision {
-                    ReviewDecision::Approve => {}
-                    ReviewDecision::ApproveForSession => {
-                        gate_ref.allow_for_session(&call.name);
-                    }
-                    ReviewDecision::Deny { reason } => {
-                        return ToolResult {
-                            call_id: call.id,
-                            content: vec![ContentBlock::text(format!("Approval denied: {reason}"))],
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: serde_json::json!({"approval": "denied"}),
-                        };
-                    }
-                    // F06:拒绝且不再问 —— 记进会话级拒绝表,本次同样拒绝。
-                    ReviewDecision::RejectForSession { reason } => {
-                        gate_ref.deny_for_session(call.name.clone(), reason.clone());
-                        return ToolResult {
-                            call_id: call.id,
-                            content: vec![ContentBlock::text(format!(
-                                "Approval denied (will not ask again this session): {reason}"
-                            ))],
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: serde_json::json!({
-                                "approval": "denied_for_session",
-                                "tool": call.name,
-                            }),
-                        };
-                    }
-                }
-            }
-        }
 
         // v1.9 C1/C2:循环失控守卫(执行前裁决)。
         // 软档 → 放行 + advisory 文本(执行后前插到输出);
@@ -961,6 +731,7 @@ impl ToolExecutionQueue {
                         is_error: true,
                         elapsed_ms: 0,
                         metadata: serde_json::json!({"loop_guard": "blocked"}),
+                        injected_reminders,
                     };
                 }
                 crate::guards::loop_guard::GuardDecision::Advise { message } => {
@@ -1000,6 +771,7 @@ impl ToolExecutionQueue {
                         is_error: true,
                         elapsed_ms: 0,
                         metadata: serde_json::json!({"error": "cancelled"}),
+                        injected_reminders,
                     };
                 }
                 result = rec.record(entry) => result,
@@ -1025,6 +797,7 @@ impl ToolExecutionQueue {
                     is_error: true,
                     elapsed_ms: 0,
                     metadata: serde_json::json!({"error": "tool_journal_unavailable"}),
+                    injected_reminders,
                 };
             }
         }
@@ -1036,6 +809,7 @@ impl ToolExecutionQueue {
                 is_error: true,
                 elapsed_ms: 0,
                 metadata: serde_json::json!({"error": "cancelled"}),
+                injected_reminders,
             };
         }
         let journal_identity = (ctx.session_id, ctx.turn_id);
@@ -1270,20 +1044,24 @@ impl ToolExecutionQueue {
                                 );
                             }
                             let blocked_clone = blocked.clone();
-                            let _ = self
-                                .hook_engine
-                                .dispatch(&HookEvent::PostToolUse {
-                                    tool: call.name.clone(),
-                                    result: blocked_clone,
-                                    elapsed_ms,
-                                })
-                                .await;
+                            injected_reminders.extend(
+                                collect_post_hook_reminders(
+                                    &self.hook_engine,
+                                    &HookEvent::PostToolUse {
+                                        tool: call.name.clone(),
+                                        result: blocked_clone,
+                                        elapsed_ms,
+                                    },
+                                )
+                                .await,
+                            );
                             return ToolResult {
                                 call_id: call.id,
                                 content: blocked.content,
                                 is_error: true,
                                 elapsed_ms,
                                 metadata: blocked.metadata,
+                                injected_reminders,
                             };
                         }
                     }
@@ -1306,14 +1084,19 @@ impl ToolExecutionQueue {
                     .join("\n");
                 lg_record!(success_text);
                 let output_clone = output.clone();
-                let _ = self
-                    .hook_engine
-                    .dispatch(&HookEvent::PostToolUse {
-                        tool: call.name.clone(),
-                        result: output_clone,
-                        elapsed_ms,
-                    })
-                    .await;
+                // 修复原因/依据：此前此处用 `let _ = hook_engine.dispatch(&PostToolUse)` 丢弃返回值，
+                // 导致 `BackgroundWatchHook` 与 `TestRunnerHook` 的 `InjectMessage` 在生产中静默失效。
+                injected_reminders.extend(
+                    collect_post_hook_reminders(
+                        &self.hook_engine,
+                        &HookEvent::PostToolUse {
+                            tool: call.name.clone(),
+                            result: output_clone,
+                            elapsed_ms,
+                        },
+                    )
+                    .await,
+                );
                 // v1.9 C1/C2:advisory 前插(在脱敏后的输出前,提醒模型
                 // 它在重复同一调用;不阻断执行)。
                 let mut final_content = Vec::with_capacity(output.content.len() + 1);
@@ -1327,24 +1110,12 @@ impl ToolExecutionQueue {
                     is_error: is_err,
                     elapsed_ms,
                     metadata: output.metadata,
+                    injected_reminders,
                 }
             }
             Ok(Err(e)) => {
                 let tool_error = e.clone();
-                let mut output = ToolOutput {
-                    content: vec![ContentBlock::text(e.to_string())],
-                    is_error: true,
-                    metadata: serde_json::json!({
-                        // 结构化错误(类别 + 消息):消费方可按 `type` 区分
-                        // io / 路径越界 / 权限拒绝 / 审批拒绝等类别。直接
-                        // serde 序列化 ToolError 对纯字符串 newtype 变体
-                        // (Io / Execution)不可行(内部 tagged 限制),类别
-                        // 取 `ToolError::kind()`。`kind`(Debug 串)保留向后兼容。
-                        "error": { "type": e.kind(), "message": e.to_string() },
-                        "kind": format!("{e:?}"),
-                    }),
-                    elapsed_ms,
-                };
+                let mut output = tool_error_output(&e, elapsed_ms);
                 // 失败文本也会送入模型;远程工具与子代理返回的错误要保留来源。
                 if let Some((source, key)) = provenance.as_ref() {
                     self.provenance_tracker.observe(key);
@@ -1357,20 +1128,24 @@ impl ToolExecutionQueue {
                 }
                 // v1.9 C1/C2:登记失败输出指纹。
                 lg_record!(e.to_string());
-                let _ = self
-                    .hook_engine
-                    .dispatch(&HookEvent::PostToolUseFailure {
-                        tool: call.name.clone(),
-                        error: tool_error,
-                        elapsed_ms,
-                    })
-                    .await;
+                injected_reminders.extend(
+                    collect_post_hook_reminders(
+                        &self.hook_engine,
+                        &HookEvent::PostToolUseFailure {
+                            tool: call.name.clone(),
+                            error: tool_error,
+                            elapsed_ms,
+                        },
+                    )
+                    .await,
+                );
                 ToolResult {
                     call_id: call.id,
                     content: output.content,
                     is_error: true,
                     elapsed_ms,
                     metadata: output.metadata,
+                    injected_reminders,
                 }
             }
             Err(_elapsed) => {
@@ -1386,20 +1161,24 @@ impl ToolExecutionQueue {
                 // v1.9 C1/C2:登记超时指纹(超时文本含 elapsed,变化中 ——
                 // 记录完整文本;相同 elapsed 才算无进展)。
                 lg_record!(timeout_text);
-                let _ = self
-                    .hook_engine
-                    .dispatch(&HookEvent::PostToolUseFailure {
-                        tool: call.name.clone(),
-                        error: tool_error,
-                        elapsed_ms,
-                    })
-                    .await;
+                injected_reminders.extend(
+                    collect_post_hook_reminders(
+                        &self.hook_engine,
+                        &HookEvent::PostToolUseFailure {
+                            tool: call.name.clone(),
+                            error: tool_error,
+                            elapsed_ms,
+                        },
+                    )
+                    .await,
+                );
                 ToolResult {
                     call_id: call.id,
                     content: output.content,
                     is_error: true,
                     elapsed_ms,
                     metadata: output.metadata,
+                    injected_reminders,
                 }
             }
         }
@@ -1415,6 +1194,7 @@ mod tests {
     use zhuye_hooks::HookEngine;
     #[allow(unused_imports)] // pre-M5
     use zhuye_protocol::{PermissionMode, ThreadId};
+    use zhuye_protocol::{ReviewDecision, RiskLevel};
 
     #[cfg(unix)]
     #[test]
@@ -2609,6 +2389,7 @@ mod trait_permission_routing_tests {
     use async_trait::async_trait;
     use parking_lot::{Mutex, RwLock};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use zhuye_protocol::{ReviewDecision, RiskLevel};
 
     fn test_gate() -> (
         Arc<ApprovalGate>,
@@ -2901,5 +2682,175 @@ mod trait_permission_routing_tests {
         assert!(
             matches!(&out[0].content[0], ContentBlock::Text { text } if text.contains("Approval denied"))
         );
+    }
+
+    /// 回归：PostToolUse 钩子返回 `InjectMessage` 时，提醒正文必须保留到
+    /// `ToolResult.injected_reminders`（修复 `BackgroundWatchHook` 注入静默丢失缺陷）。
+    #[tokio::test]
+    async fn post_tool_use_inject_message_propagates_to_tool_result() {
+        use zhuye_hooks::{Hook, HookDecision, HookError, HookEventKind, SystemMessage};
+
+        struct PostInjectHook;
+        #[async_trait]
+        impl Hook for PostInjectHook {
+            fn name(&self) -> &str {
+                "post-inject-test"
+            }
+            fn events(&self) -> &[HookEventKind] {
+                &[HookEventKind::PostToolUse]
+            }
+            async fn handle(&self, _e: &HookEvent) -> Result<HookDecision, HookError> {
+                Ok(HookDecision::InjectMessage(SystemMessage::new(
+                    "<system-reminder>后台等待提示</system-reminder>",
+                )))
+            }
+        }
+
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(crate::builtins::EchoTool));
+        let engine = Arc::new(HookEngine::new());
+        engine.register(PostInjectHook);
+        let q = ToolExecutionQueue::with_sanitizer(
+            reg,
+            engine,
+            ToolContext::for_workspace("/tmp"),
+            Arc::new(Sanitizer::disabled()),
+        );
+        let out = q
+            .execute_all(vec![ToolCallRequest {
+                id: "c-post".into(),
+                name: "echo".into(),
+                args: serde_json::json!({"text": "ok"}),
+            }])
+            .await;
+        assert!(!out[0].is_error);
+        assert_eq!(
+            out[0].injected_reminders,
+            vec!["<system-reminder>后台等待提示</system-reminder>".to_string()]
+        );
+    }
+
+    /// 回归：越界写入经 `ToolExecutionQueue` 执行时仅触发**一次**审批提示，
+    /// 批准后工具体内复用 `PreauthorizedWrite` 直接落盘，不再二次弹窗；且通过
+    /// `../outside/secret` 等相对路径访问 `resource_glob` 拒绝目标时同样命中规范化规则。
+    #[tokio::test]
+    async fn outside_workspace_write_prompts_once_and_respects_canonical_deny() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .expect("测试需要 HOME");
+        let outside_dir = std::path::Path::new(&home)
+            .join(format!(".zhuye_auth_single_prompt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let ws = outside_dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let target = outside_dir.join("outside.txt");
+
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(crate::builtins::WriteTool));
+        let mut q = ToolExecutionQueue::with_sanitizer(
+            reg,
+            Arc::new(HookEngine::new()),
+            ToolContext::for_workspace(&ws),
+            Arc::new(Sanitizer::disabled()),
+        );
+        q.set_session_permission_mode(Arc::new(RwLock::new(PermissionMode::Auto)));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let gate = Arc::new(ApprovalGate::with_state(
+            tx,
+            "sub-single-prompt",
+            Arc::new(Mutex::new(std::collections::HashMap::new())),
+            Arc::new(Mutex::new(std::collections::HashSet::new())),
+            None,
+            None,
+            None,
+            None,
+        ));
+        let prompt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate_task = tokio::spawn({
+            let gate = gate.clone();
+            let prompt_count = prompt_count.clone();
+            async move {
+                while let Some(ev) = rx.recv().await {
+                    if let zhuye_protocol::EventMsg::ApprovalRequest(req) = ev.msg {
+                        prompt_count.fetch_add(1, Ordering::SeqCst);
+                        gate.complete(&req.request_id, ReviewDecision::Approve);
+                    }
+                }
+            }
+        });
+
+        let out = q
+            .execute_all_with_gate(
+                vec![ToolCallRequest {
+                    id: "w-1".into(),
+                    name: "write".into(),
+                    args: serde_json::json!({
+                        "path": target.to_string_lossy(),
+                        "content": "single-prompt-ok"
+                    }),
+                }],
+                Some(gate),
+            )
+            .await;
+        drop(q);
+        gate_task.abort();
+        let _ = gate_task.await;
+        assert!(!out[0].is_error, "批准后写入应成功: {:?}", out[0].content);
+        assert_eq!(
+            prompt_count.load(Ordering::SeqCst),
+            1,
+            "越界写入应只在执行前触发 1 次审批，禁止工具体内二次弹窗"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "single-prompt-ok"
+        );
+
+        // 直接调 `ask_tool_forced` 对相对穿越路径也必须命中规范化 `resource_glob` 拒绝规则。
+        let store: Arc<dyn zhuye_permissions::PermissionStore> =
+            Arc::new(zhuye_permissions::InMemoryPermissionStore::new());
+        store
+            .add(zhuye_permissions::PermissionRule {
+                tool: "write".into(),
+                action: zhuye_permissions::PermissionAction::Deny,
+                tool_glob: None,
+                shell_pattern: None,
+                resource_glob: Some(format!(
+                    "{}/**",
+                    outside_dir.canonicalize().unwrap().display()
+                )),
+            })
+            .await
+            .unwrap();
+        let resolver: Arc<dyn zhuye_permissions::PermissionResolver> =
+            Arc::new(zhuye_permissions::StorePermissionResolver::new(store));
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+        let gate2 = ApprovalGate::with_state(
+            tx2,
+            "sub-canonical-forced",
+            Arc::new(Mutex::new(std::collections::HashMap::new())),
+            Arc::new(Mutex::new(std::collections::HashSet::new())),
+            Some(resolver),
+            None,
+            None,
+            None,
+        )
+        .with_workspace(Arc::new(RwLock::new(ws)));
+        let dec = gate2
+            .ask_tool_forced(
+                "write",
+                &serde_json::json!({"path": "../outside.txt", "content": "nope"}),
+                zhuye_protocol::RiskLevel::Medium,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(dec, ReviewDecision::Deny { .. }),
+            "相对越界路径应命中规范化拒绝规则: {dec:?}"
+        );
+        assert!(rx2.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

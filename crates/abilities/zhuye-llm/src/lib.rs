@@ -75,7 +75,11 @@ pub use providers::{
     detect_wallet_provider, is_priced, normalize_model_spec, price, pricing_for, pricing_table,
     rate_card, rate_cards, set_context_window_overrides,
 };
-pub use quota::{CredentialKey, QuotaConfig, QuotaSource, QuotaTracker, SharedQuotaTracker};
+pub use quota::{
+    CredentialKey, DEFAULT_API_EXHAUSTION_COOLDOWN, MIN_SNAPSHOT_COOLDOWN, QuotaConfig,
+    QuotaCooldownDecision, QuotaSource, QuotaTracker, SharedQuotaTracker,
+    cooldown_duration_from_snapshot,
+};
 pub use reasoning_effort::{
     DEFAULT_MAX_EFFORT, clamp_effort_for_model, effort_menu_for_model, effort_wire_str,
     max_effort_for_model, supported_efforts_for_model,

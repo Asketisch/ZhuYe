@@ -3,25 +3,21 @@
 
 mod bootstrap;
 pub mod builtin_hooks;
+mod event_bus;
 mod headless;
 mod jsonl;
 mod reload;
 mod runtime_config;
 pub mod serve;
-mod tools;
 
 #[cfg(test)]
 mod tests;
 
-// 重导出,保留历史公共 API 表面积。内部也通过 `crate::` 路径引用这些项。
+// 重导出,保留历史公共 API 表面积。五件会话工具实体已下沉至 `zhuye-session` 供库门面共用。
 pub use bootstrap::ResumeBundle;
 pub use jsonl::JsonlWriter;
 pub use reload::{diff_sections_for_test, handle_reload, spawn_reload_task};
-pub use tools::cron::CronTool;
-pub use tools::goal::GoalTool;
-pub use tools::memory::MemoryTool;
-pub use tools::preference::PreferenceTool;
-pub use tools::queue::QueueTool;
+pub use zhuye_session::{CronTool, GoalTool, MemoryTool, PreferenceTool, QueueTool};
 
 use clap::Args;
 use zhuye_protocol::{EventMsg, Submission, TurnStatus};
@@ -324,49 +320,8 @@ async fn async_main(args: ExecArgs) -> anyhow::Result<i32> {
             session.unsettled_inputs,
         );
         let sub = Submission::user_input(prompt);
-        let mut handle = session.thread.submit(sub).await;
-        let stdout = std::io::stdout();
-        let mut writer = JsonlWriter::new(stdout.lock());
-        // v1.x:Activity 审计 tee(WP12)—— 与 stdout 排水同环,不额外
-        // 消费者;record 失败只丢审计不杀会话。
-        let activity = zhuye_telemetry::ActivityLogger::with_default_home();
-        let mut plan_produced = false;
-        let mut autoreplied_exit_zero = false;
-        let mut code = 0;
-        while let Some(event) = handle.next().await {
-            if let Some(a) = zhuye_telemetry::map_event(&event) {
-                let _ = activity.record(a);
-            }
-            if is_plan_ready_event(&event) {
-                plan_produced = true;
-            }
-            // v1.x:headless 无交互方 → plan 审批自动应答,防 blocking
-            // dispatch 无限等待挂死(见 plan_event_autoreply 文档)。
-            if let Some((plan_id, choice, interrupt)) = plan_event_autoreply(&event.msg) {
-                send_plan_autoreply(&session.thread, plan_id, choice, interrupt).await;
-                if interrupt {
-                    autoreplied_exit_zero = true;
-                }
-            }
-            // 一般失败(Error / 非 Success 的 TurnComplete / TurnAborted)→
-            // 非零退出码,CI 与脚本可据此感知失败。
-            code = exit_code_for(&args, &event.msg);
-            if let Err(e) = writer.write_event(&event) {
-                tracing::warn!(error = %e, "jsonl writer failed; exiting");
-                break;
-            }
-        }
-        // 冲出攒批滞留的尾部 delta(broken pipe 退出时忽略二次错误)。
-        let _ = writer.flush();
-        // 回合是被**自动应答主动终止**的(计划已交付),TurnAborted 的
-        // 122/1 映射不适用 —— 归零。
-        if autoreplied_exit_zero {
-            code = 0;
-        }
-        // plan 模式未产出计划 → 按上游约定 exit 122;其余失败由上面的
-        // `exit_code_for` 映射成 0 / 1 / 122。
-        finish_plan_mode(args.plan_mode, plan_produced)?;
-        return Ok(code);
+        let handle = session.thread.submit(sub).await;
+        return drain_exec_turn(&args, session, handle).await;
     }
 
     // ── 普通分支:单条 prompt → JSONL 流 ──
@@ -397,44 +352,48 @@ async fn async_main(args: ExecArgs) -> anyhow::Result<i32> {
         }
         zhuye_protocol::Submission::user_input_items(items)
     };
-    let mut handle = session.thread.submit(sub).await;
-    // v1.x:Activity 审计 tee(同 resume 分支)。
-    let activity = zhuye_telemetry::ActivityLogger::with_default_home();
+    let handle = session.thread.submit(sub).await;
+    drain_exec_turn(&args, session, handle).await
+}
+
+/// 排空单个 exec 回合事件流到单一 `SessionEventBus` 并完成尾部 flush 与受控审计落盘。
+async fn drain_exec_turn(
+    args: &ExecArgs,
+    mut session: headless::HeadlessSession,
+    mut handle: zhuye_core::TurnHandle,
+) -> anyhow::Result<i32> {
+    // 修复原因/依据：此前 `async_main` 在 `.await` 循环期间持续持有 `std::io::stdout().lock()`，
+    // 会导致 `reload_drainer` 线程发射热重载 / `McpElicitationRequest` 时阻塞甚至死锁；
+    // 且无视 `[telemetry].activity` 开关重复写双份 `activity.jsonl`。
+    let mut bus = event_bus::SessionEventBus::spawn_stdout_with_activity(session.activity_logger.take());
+    let (_, dummy_rx) = tokio::sync::mpsc::channel(1);
+    let reload_rx = std::mem::replace(&mut session.reload_rx, dummy_rx);
+    bus.forward_receiver(reload_rx);
+
     let mut plan_produced = false;
     let mut autoreplied_exit_zero = false;
     let mut code = 0;
-    // writer 移出循环:此前每事件重建 JsonlWriter(BufWriter + flush)
-    // 是纯浪费;复用同一实例,由 write_event 内部按事件类型决定冲刷。
-    let stdout = std::io::stdout();
-    let mut writer = JsonlWriter::new(stdout.lock());
     while let Some(event) = handle.next().await {
-        if let Some(a) = zhuye_telemetry::map_event(&event) {
-            let _ = activity.record(a);
-        }
         if is_plan_ready_event(&event) {
             plan_produced = true;
         }
-        // v1.x:headless 无交互方 → plan 审批自动应答,防 blocking
-        // dispatch 无限等待挂死(见 plan_event_autoreply 文档)。
+        // headless 无交互方 → plan 审批自动应答,防 blocking dispatch 无限等待挂死。
         if let Some((plan_id, choice, interrupt)) = plan_event_autoreply(&event.msg) {
             send_plan_autoreply(&session.thread, plan_id, choice, interrupt).await;
             if interrupt {
                 autoreplied_exit_zero = true;
             }
         }
-        // 一般失败(Error / 非 Success 的 TurnComplete / TurnAborted)→
-        // 非零退出码,CI 与脚本可据此感知失败。
-        code = exit_code_for(&args, &event.msg);
-        if let Err(e) = writer.write_event(&event) {
-            // broken pipe(如 | head 已关闭)—— 优雅退出
-            tracing::warn!(error = %e, "jsonl writer failed; exiting");
+        // 一般失败(Error / 非 Success 的 TurnComplete / TurnAborted)→ 非零退出码。
+        code = exit_code_for(args, &event.msg);
+        if !bus.send(event).await {
+            tracing::warn!("jsonl writer failed; exiting");
             break;
         }
     }
-    // 冲出攒批滞留的尾部 delta(broken pipe 退出时忽略二次错误)。
-    let _ = writer.flush();
-    // 回合是被**自动应答主动终止**的(计划已交付),TurnAborted 的
-    // 122/1 映射不适用 —— 归零。
+    bus.finish(std::time::Duration::from_secs(2)).await;
+    session.thread.cancel_token().cancel();
+    drop(session);
     if autoreplied_exit_zero {
         code = 0;
     }

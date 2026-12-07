@@ -195,6 +195,23 @@ impl AgentThread {
         rx
     }
 
+    /// 返回向当前活跃 `session_subs` 广播会话级事件的轻量转发通道（如后台 MCP 生命周期事件）。
+    /// 当调用方持有 `AgentThread` 而没有单独会话级 `event_tx`（例如 SDK `ZhuyeBuilder`）时使用。
+    pub fn session_event_sender(&self) -> mpsc::Sender<Event> {
+        let (tx, mut rx) = mpsc::channel::<Event>(64);
+        let subs = Arc::clone(&self.session_subs);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let mut guard = subs.lock();
+                guard.retain(|sub| match sub.try_send(ev.clone()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                });
+            }
+        });
+        tx
+    }
+
     pub fn config(&self) -> &AgentConfig {
         &self.cfg
     }

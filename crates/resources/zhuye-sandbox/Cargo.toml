@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: 沙箱与 eval 扩展 stub(eval-cells、hindsight-memory、os-sandbox)"
 
+[features]
+default = []
+experimental = []
+
 [dependencies]
 async-trait = { workspace = true }
 serde       = { workspace = true }

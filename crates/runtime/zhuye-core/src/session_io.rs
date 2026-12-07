@@ -77,11 +77,13 @@ where
     }
 }
 
-/// 将权限模式切换写入共享锁、扇出会话与各在飞 turn 订阅者，并在首行 `SessionMeta`
-/// 已落盘的前提下异步追加 `RolloutRecord::PermissionModeChanged`。
+/// 将权限模式切换写入共享锁、原子失效前缀缓存、扇出会话与各在飞 turn 订阅者，并在首行
+/// `SessionMeta` 已落盘的前提下异步追加 `RolloutRecord::PermissionModeChanged`。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_permission_mode_change(
     permission_mode: &Arc<parking_lot::RwLock<PermissionMode>>,
     recorder: Option<&Arc<dyn RolloutRecorder>>,
+    prefix_cache: Option<&crate::prompt_cache::PromptPrefixCache>,
     to: PermissionMode,
     session_subs: &Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     session_seq: Arc<SessionSeq>,
@@ -93,6 +95,11 @@ pub(crate) fn apply_permission_mode_change(
         return;
     }
     *permission_mode.write() = to;
+    // 修复原因/依据：此前 `Auto -> Plan` 等实时模式切换未失效前缀缓存，
+    // 下一请求继续复用旧模式的 `PromptSnapshotSlot` 覆盖 `## Active Mode`。
+    if let Some(cache) = prefix_cache {
+        cache.invalidate();
+    }
     let ev = Event::new(
         zhuye_protocol::EVENT_ID_NONE,
         EventMsg::PermissionModeChanged(PermissionModeChangedEvent { from, to }),

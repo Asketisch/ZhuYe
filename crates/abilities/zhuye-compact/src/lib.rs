@@ -18,10 +18,13 @@
 //! microcompact,再升级到 smart_prune,最后调用 LLM 摘要。
 
 /// F26:上下文治理(可搜索溢出句柄 + 输出预算自适应 + 缓存友好度)。
+#[cfg(feature = "experimental")]
 pub mod context_gov;
 pub mod microcompact;
 /// v1.x:rapid-refill 熔断器(阻断「压缩 → 立即填满」死循环)。
 pub mod refill;
+/// 上下文压缩单步状态机（统一阈值、rapid-refill 与 PreCompact 门控）。
+pub mod session;
 pub mod smart_prune;
 pub mod strategy;
 pub mod summarizer;
@@ -31,7 +34,12 @@ pub mod tool_pair;
 pub use refill::{
     RAPID_REFILL_MAX_CONSECUTIVE, RAPID_REFILL_WINDOW_STEPS, RapidRefillGuard, RefillDecision,
 };
+pub use session::{
+    CompactionSession, CompactionStepError, CompactionStepOutcome, CompactionStepRequest,
+    PreCompactVerdict,
+};
 
+#[cfg(feature = "experimental")]
 pub use context_gov::{
     CacheFriendly, SpillHandle, SpillStore, adaptive_output_cap, cache_friendly, stable_prefix_len,
 };

@@ -3,7 +3,11 @@ name = "zhuye-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "ZhuYe: AgentThread, 4-node StateGraph and ThreadManager"
+description = "ZhuYe: AgentThread, StateGraph and ThreadManager"
+
+[features]
+default = []
+experimental = []
 
 [dependencies]
 zhuye-protocol = { workspace = true }

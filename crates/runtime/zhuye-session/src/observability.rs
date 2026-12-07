@@ -87,14 +87,29 @@ pub fn build_telemetry_sink(
     Some(sink)
 }
 
-/// `[telemetry].activity`（默认开启）启用时启动后台审计日志写入任务。
-pub fn maybe_spawn_activity_logger(thread: &Arc<AgentThread>, cfg: &ZhuyeConfig) {
+/// `[telemetry].activity`（默认开启）启用时构建进程内 `ActivityLogger` 实例。
+pub fn maybe_build_activity_logger(cfg: &ZhuyeConfig) -> Option<Arc<ActivityLogger>> {
     let enabled = cfg.telemetry.as_ref().is_none_or(|t| t.activity_enabled());
     if !enabled {
         tracing::info!("[telemetry].activity=false: audit logger disabled");
-        return;
+        return None;
     }
-    let logger = ActivityLogger::with_default_home();
+    Some(ActivityLogger::with_default_home())
+}
+
+/// `[telemetry].activity`（默认开启）启用时启动后台审计日志写入任务。
+///
+/// 供不经过 `SessionEventBus` 的库门面路径按需消费会话订阅事件；
+/// 若未处于 Tokio 运行时内则返回 `None`。
+pub fn maybe_spawn_activity_logger(
+    thread: &Arc<AgentThread>,
+    cfg: &ZhuyeConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let logger = maybe_build_activity_logger(cfg)?;
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::debug!("Tokio runtime absent; skipping background activity logger");
+        return None;
+    };
     let rx = thread.subscribe_session();
-    tokio::spawn(pump_events(logger, rx));
+    Some(handle.spawn(pump_events(logger, rx)))
 }

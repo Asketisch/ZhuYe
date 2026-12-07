@@ -16,22 +16,30 @@ pub use os_sandbox::{
 pub use untrusted::{CommandOrigin, GateDecision, UntrustedGate};
 
 /// F25:CoW 隔离后端(平台选择 + 差异契约 + 合回策略)。
+#[cfg(feature = "experimental")]
 pub mod cow;
 /// F23:网络出口管控(域名白名单 / 默认全禁 / 子域匹配)。
+#[cfg(feature = "experimental")]
 pub mod egress;
 /// F24:Windows 沙箱策略层(AppContainer / Job Object / ACL / 进程树)。
+#[cfg(feature = "experimental")]
 pub mod windows;
 /// F24:Windows FFI 执行层(spawn / job / kill / ACL 的 Win32 落地;
 /// 非 Windows 提供_UNSUPPORTED stub,调用方回退平台原生后端)。
+#[cfg(feature = "experimental")]
 pub mod windows_ffi;
+#[cfg(feature = "experimental")]
 pub use cow::{
     ChangeKind, ChangeSet, CowBackend, CowWorkspace, FileChange, MergeStrategy, diff_hashes,
 };
+#[cfg(feature = "experimental")]
 pub use egress::{EgressDecision, EgressPolicy, host_of};
+#[cfg(feature = "experimental")]
 pub use windows::{
     AppContainerCapability, JobLimits, KillPlan, WindowsSandbox, WindowsSandboxConfig,
     WindowsSandboxError, WindowsSandboxPlan,
 };
+#[cfg(feature = "experimental")]
 pub use windows_ffi::{
     SpawnError, Spawned, build_command_line, build_env_block, enumerate_process_tree, kill_tree,
     spawn_sandboxed,

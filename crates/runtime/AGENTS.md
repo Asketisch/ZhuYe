@@ -11,7 +11,7 @@
 | crate | 一句话职责 | 本地契约在哪 |
 |-------|-----------|-----------|
 | `zhuye-core` | `AgentThread` + 4 节点 StateGraph 引擎、回合级上下文与事件发射 | [zhuye-core/AGENTS.md](zhuye-core/AGENTS.md) |
-| `zhuye-session` | `zhuye` 与 `zhuye-exec` 的共享会话装配层：M4 引导、note/memory/prompt 解析与 side-channel 工厂 | 契约见本篇 |
+| `zhuye-session` | `zhuye` 与 `zhuye-exec` 的共享会话装配层：M4 引导、共享扩展工具(`cron`/`goal`/`memory`/`preference`/`queue`)、事件驱动 `queue_driver`、Bundled 插件与扩展接线(`extensions`)、note/memory/prompt 解析与 side-channel 工厂 | 契约见本篇 |
 | `zhuye-exec` | headless 单轮与 serve 常驻会话的共享装配层，产出 JSONL 事件流 | [zhuye-exec/AGENTS.md](zhuye-exec/AGENTS.md) |
 | `zhuye-cli` | `zhuye` 二进制的 clap 参数面与子命令分发 | [zhuye-cli/AGENTS.md](zhuye-cli/AGENTS.md) |
 | `zhuye` | 库门面：Builder 入口 + 对外扁平 re-export | 契约见本篇 |
@@ -50,6 +50,10 @@
 - **Linux 后台命令**：后台 bash 必须与前台使用同一个 Landlock/seccomp 策略；启用沙箱时任何安装失败均不得重试为裸执行。
 - **同回合缓存前缀**：系统提示词中的迭代提醒只包含固定上限，临近上限的动态提醒追加到消息尾部；工具规范按工具名稳定排序。
 - **后台命令生命周期**：会话取消或后台执行任务被丢弃时，经工具层进程组封装清理 Unix 同组后代并回收直接子进程；不可声称清理主动脱组的进程。
+
+- **库门面与 exec 能力对齐**：`ZhuyeBuilder::build()` / `build_async()` 与 `zhuye-exec` 共用 `zhuye_session::extensions`（`register_session_m4_tools` / `session_side_channel_post_m4_hook` / `wire_cron_scheduler` / `wire_goal_queue_plugin` / `mount_sync_bundled_plugins`）与 `zhuye_session::queue_driver::start_queue_driver`，确保同步构造、异步构造与 headless 入口的能力面同源一致。
+- **跨层策略继承**：子代理派发经 `zhuye_core::InheritablePolicy` (`apply_inheritable_policy`) 从父 `AgentConfig` 统一继承 `context_window_overrides`、`result_budget`、`tool_defer_enabled`、`effort`、`effort_model_routes`、`policy` 与 `quota_tracker` 等会话策略。
+- **单通道 JSONL 事件出口**：`zhuye-exec` 的 `SessionEventBus` 独占 `std::io::stdout()` 的单条写线程，收敛主事件流、`serve` sink、热重载与 MCP/LSP 生命周期事件（见 `zhuye-exec/AGENTS.md`）。
 
 ## 本层通用规则
 

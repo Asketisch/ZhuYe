@@ -8302,6 +8302,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "zhuye-config",
+ "zhuye-permissions",
  "zhuye-protocol",
 ]
 
@@ -8473,7 +8474,9 @@ dependencies = [
  "async-trait",
  "fs2",
  "globset",
+ "once_cell",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -8665,7 +8668,10 @@ name = "zhuye-session"
 version = "0.1.19"
 dependencies = [
  "async-trait",
+ "chrono",
  "parking_lot",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -8676,9 +8682,11 @@ dependencies = [
  "zhuye-compact",
  "zhuye-config",
  "zhuye-core",
+ "zhuye-goal",
  "zhuye-hooks",
  "zhuye-llm",
  "zhuye-memory",
+ "zhuye-model-routing",
  "zhuye-notes",
  "zhuye-permissions",
  "zhuye-plugin",
@@ -8689,6 +8697,7 @@ dependencies = [
  "zhuye-sandbox",
  "zhuye-sanitize",
  "zhuye-skills",
+ "zhuye-stream",
  "zhuye-subagent",
  "zhuye-task",
  "zhuye-telemetry",

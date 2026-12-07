@@ -35,7 +35,7 @@
 - `call_<role>` 可传 `session_id` 续派同一工厂中已完成的同角色子会话;保留其历史、工具与工作区,同时按当前父任务账本计费。运行中、角色或工具不匹配、隔离或协调模式变化、已中断或已淘汰的会话拒绝续派;进程内最多保留 64 个会话,不承诺跨进程续派。
 - 工作区共享时继承父会话当前工作区;显式注入 worktree 隔离后,创建失败必须拒绝派发并释放槽位,不可静默回退共享目录。子会话元数据记录实际执行目录,供恢复定位。
 - 父历史尾部保留跨边界的工具调用与结果;按实际消息计数,选中工具结果时也会传递它后面的来源说明。
-- 子会话工具白名单保留父注册表中的工具来源及权限包装;coordinator 按原有白名单筛选。
+- 子会话工具白名单保留父注册表中的工具来源及权限包装;coordinator 按原有白名单筛选；父级策略（`context_window_overrides`、`result_budget`、`tool_defer_enabled`、`effort`、`effort_model_routes`、`policy`、`quota_tracker` 等）统一经 `zhuye_core::InheritablePolicy` (`apply_inheritable_policy`) 下传子工厂与子线程。
 - 子代理派发先在当前根任务账本预留派发次数;创建失败或取消释放预留,成功派发后计入总数并把同一账本传给子回合。
 
 - 并发在途（in-flight）槽位上限常量 `MAX_DEPTH` 定义在 `crates/orchestration/zhuye-subagent/src/lib.rs`。它是**在途**计数而非累计 spawn 数：子代理终态回收后槽位自动释放。
@@ -62,7 +62,11 @@
 
 ## 目标模式
 
-- 目标模式只负责「自校验 + 续作文本」，是否真的开下一轮由引擎决定；它不自行驱动事件循环。
+- 目标模式只负责「自校验 + 续作文本」（并经 `last_verify_error()` 暴露最近校验失败原因），是否真的开下一轮及结算时机由引擎决定 —— `zhuye-core` 在 `finalize_turn` 发射 `EventMsg::TurnComplete` **之前** 调用 `GoalController::on_turn_end`，使协议完成事件即反映已结算状态，队列驱动层无需轮询或探针。
+
+## 实验特性门控
+
+- `zhuye-subagent` (`external`/`governance`)、`zhuye-goal` (`autonomy`)、`zhuye-pipeline` (`durable`/`flow`) 与 `zhuye-task` (`task_graph`) 的零调用方前瞻模块收敛在 `#[cfg(feature = "experimental")]` 下，改动需同步检查 `--features experimental`。
 
 ## 本层通用规则
 

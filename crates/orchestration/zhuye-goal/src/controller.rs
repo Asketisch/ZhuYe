@@ -40,6 +40,9 @@ pub struct GoalController {
     /// 外部观察者(队列 goal 探针)无从区分「met 完成」与「从未进入」;
     /// 此槽在 clear 前记下终态,`Op::ExitGoalMode` 的 `clear()` 一并清空。
     last_outcome: RwLock<Option<GoalStatus>>,
+    /// 最近一次 `verify()` 失败原因 —— 运行时队列驱动器据此在校验报错时立即结清失败，
+    /// 避免保持 `Active` 并盲推最多 16 轮无上下文续跑。
+    last_verify_error: RwLock<Option<String>>,
     /// 校验用 LLM client(可与主 agent 不同)。Arc<dyn> 便于跨 spawn。
     client: Arc<dyn zhuye_llm::client::ModelClient>,
     cancel: CancellationToken,
@@ -61,6 +64,7 @@ impl GoalController {
         Self {
             state: Arc::new(RwLock::new(Some(state))),
             last_outcome: RwLock::new(None),
+            last_verify_error: RwLock::new(None),
             client,
             cancel,
             telemetry,
@@ -88,16 +92,22 @@ impl GoalController {
 
     pub fn clear(&self) {
         *self.state.write() = None;
-        // 连带清空终态记忆:clear 之后 outcome() 也归 None,
+        // 连带清空终态记忆与校验错误:clear 之后 outcome() 也归 None,
         // 「已退出目标模式」与「从未进入」对外不可区分(既有语义)。
         *self.last_outcome.write() = None;
+        *self.last_verify_error.write() = None;
     }
 
     /// v1.11 基建#6:最近一次终态。`snapshot()` 因终态 clear 回 `None`
-    /// 时,外部观察者(队列 goal 探针)用它区分 met / blocked / 预算尽。
+    /// 时,外部观察者用它区分 met / blocked / 预算尽。
     /// `None` = 无终态记忆(活跃中 / 从未进入 / 已被 `clear()`)。
     pub fn outcome(&self) -> Option<GoalStatus> {
         *self.last_outcome.read()
+    }
+
+    /// 最近一次回合校验失败的错误信息；成功校验或 `clear()` 时清空。
+    pub fn last_verify_error(&self) -> Option<String> {
+        self.last_verify_error.read().clone()
     }
 
     /// 引擎在 turn 结束后调用(work_context = 本轮 assistant 的最后文本,
@@ -131,10 +141,7 @@ impl GoalController {
         }
 
         // 1. LLM 自校验。校验失败(网络 / 解析)也必须推进 turn_count 并回写
-        // tokens —— 此前 `?` 提前返回导致探针 turn_count 停摆:队列 driver 的
-        // wait_goal_settled 轮询「turn_count >= 已观察终态数」永远不满足,
-        // 每轮空等满 SETTLE_TIMEOUT(120s),goal 任务长时间卡 Running
-        // (2026-12-05 CI 事故)。
+        // tokens，并记录 `last_verify_error` 以便运行时队列驱动器直接结清失败而非盲推续跑。
         let verdict = match verify(
             &state.goal,
             work_context,
@@ -144,8 +151,12 @@ impl GoalController {
         )
         .await
         {
-            Ok(v) => v,
+            Ok(v) => {
+                *self.last_verify_error.write() = None;
+                v
+            }
             Err(error) => {
+                *self.last_verify_error.write() = Some(error.to_string());
                 {
                     let mut g = self.state.write();
                     if let Some(s) = g.as_mut() {

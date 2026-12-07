@@ -18,17 +18,14 @@ use tokio_util::sync::CancellationToken;
 use zhuye_config::ConfigWatcher;
 use zhuye_core::{AgentConfig, AgentThread};
 use zhuye_llm::ModelRegistry;
-use zhuye_mcp::McpConnectionManager;
 use zhuye_plugin::runtime::{PluginBootstrapOptions, SharedPluginRuntime, bootstrap_plugins_v2};
 use zhuye_protocol::{Event, EventMsg, Submission, ThreadId};
 use zhuye_task::coordinator::CoordinatorConfig;
-use zhuye_tools::{Sanitizer, ToolRegistry, ToolSource};
+use zhuye_tools::{Sanitizer, ToolRegistry};
 
 use crate::bootstrap::{
     ResumeBundle, bootstrap_lsp, bootstrap_m4, bootstrap_m5, bootstrap_m6, bootstrap_resume,
-    register_exec_m4_tools,
 };
-use crate::jsonl::JsonlWriter;
 use crate::reload::spawn_reload_task;
 use crate::runtime_config::{
     apply_coordinator_from_config, build_sanitizer, build_telemetry_sink, init_tracing,
@@ -79,108 +76,17 @@ pub fn resolve_enabled_plugins(
 /// v1.10 功能2:goal + 队列模式的交付插件名。
 /// `zhuye plugin install plugins/goal-queue && zhuye plugin enable goal-queue`
 /// 后,headless 装配 `goal` / `queue` 工具并启动队列 driver。
-pub const GOAL_QUEUE_PLUGIN: &str = "goal-queue";
+#[cfg(test)]
+pub(crate) const GOAL_QUEUE_PLUGIN: &str = "goal-queue";
 
 /// v1.12 智能切换的交付插件名。门控判定与 goal-queue 同一套
 /// `bundled_plugin_enabled` 语义(默认开;`disabled_plugins` 显式禁用)。
 pub const SMART_SWITCH_PLUGIN: &str = "smart-switch";
 
-/// enabled 列表里的条目形如 `goal-queue@inline` / `goal-queue@user`,
-/// 取 `@` 前的名字比对。判定委托 `zhuye_plugin::bundled_plugin_enabled`
-/// (goal-queue 在 bundled 默认表中登记为默认关,显式启用才开;
-/// `[plugins].disabled_plugins` 显式禁用同样生效 —— 与其余门控插件
-/// 共用同一套语义)。
-pub fn goal_queue_plugin_enabled(enabled: &[String], disabled: &[String]) -> bool {
+/// `goal-queue` 插件启用判定，委托 `zhuye_plugin::bundled_plugin_enabled`。
+#[cfg(test)]
+pub(crate) fn goal_queue_plugin_enabled(enabled: &[String], disabled: &[String]) -> bool {
     zhuye_plugin::bundled_plugin_enabled(GOAL_QUEUE_PLUGIN, enabled, disabled)
-}
-
-/// v1.10 功能2:`goal-queue` 插件启用时注册 `queue` / `goal` 工具并启动
-/// 队列 driver(事件驱动串行消费,持久化到 `~/.zhuye/queue/<session>.json`)。
-/// 未启用时 no-op —— goal 模式的 Op 路径(`Op::EnterGoalMode`)不受影响,
-/// 插件只是给 headless / SDK 侧的模型补上工具入口。
-#[allow(clippy::too_many_arguments)]
-fn wire_goal_queue_plugin(
-    enabled: &[String],
-    disabled: &[String],
-    tools: &Arc<ToolRegistry>,
-    thread: &Arc<AgentThread>,
-    goal_slot: Arc<parking_lot::RwLock<Option<Arc<zhuye_goal::GoalController>>>>,
-    thread_id: zhuye_protocol::ThreadId,
-) {
-    if !goal_queue_plugin_enabled(enabled, disabled) {
-        return;
-    }
-    // 队列:完成信号走 per-turn 事件监视(出队时经 `AgentThread::submit`
-    // 拿到该 submission 的事件通道,在 TurnComplete / TurnAborted / 通道
-    // 关闭时按任务 id 结清)—— Stop hook 覆盖不到绕过 check_stop 的结束
-    // 路径(凭证耗尽 / 预算耗尽 / Interrupt),曾致 active 任务永久卡
-    // Running。driver 周期 tick 只作兜底。
-    // v1.11 基建#6:goal 探针 —— driver 每个 goal turn 结束后读共享
-    // `AgentConfig.goal` 槽的 controller 快照,决定续跑 / 结清;
-    // zhuye-stream(integrations 层)不依赖 zhuye-core,经闭包解耦。
-    let scheduler = {
-        let thread_for_queue = Arc::clone(thread);
-        let submitter: zhuye_stream::TurnSubmitter = Arc::new(move |sub| {
-            let t = Arc::clone(&thread_for_queue);
-            Box::pin(async move { Some(t.submit(sub).await.into_receiver()) })
-        });
-        let probe_slot = goal_slot.clone();
-        let probe: zhuye_stream::GoalProbe = Arc::new(move || {
-            let controller = probe_slot.read().clone();
-            match controller.as_ref().and_then(|c| c.snapshot()) {
-                // 活跃(或 Paused 等):state 仍在,直接映射。
-                Some(state) => zhuye_stream::GoalProbeSnapshot {
-                    status: goal_status_to_probe(state.status),
-                    turns: state.turn_count,
-                },
-                // state 已 clear:终态记忆区分 met / blocked / 预算尽;
-                // 无记忆 = 未进入 / 已退出(None)。
-                None => {
-                    let controller = controller.as_ref();
-                    zhuye_stream::GoalProbeSnapshot {
-                        status: controller
-                            .and_then(|c| c.outcome())
-                            .map_or(zhuye_stream::GoalProbeStatus::None, goal_status_to_probe),
-                        turns: 0,
-                    }
-                }
-            }
-        });
-        let mut s = zhuye_stream::QueueScheduler::new(Some(thread.submission_sender()), thread_id)
-            .with_turn_submitter(submitter)
-            .with_goal_probe(probe);
-        if let Some(base) = zhuye_stream::default_queue_base() {
-            s = s.with_store(zhuye_stream::queue_store_path_for(&base, &thread_id));
-        }
-        Arc::new(s)
-    };
-    tools.register_with_source(
-        ToolSource::Builtin,
-        Arc::new(crate::QueueTool::new(scheduler.clone())),
-    );
-    let queue_driver = (*scheduler).clone().start(2);
-    tokio::spawn(async move {
-        let _handle = queue_driver;
-        std::future::pending::<()>().await;
-    });
-    // goal:共享 `AgentConfig.goal` 槽读状态;enter/exit 经 submission
-    // 通道提交 Op(引擎构造 controller,复用校验/3-strike/预算语义)。
-    tools.register_with_source(
-        ToolSource::Builtin,
-        Arc::new(crate::GoalTool::new(thread.submission_sender(), goal_slot)),
-    );
-    tracing::info!(session_id = %thread_id, "goal-queue plugin wired (queue + goal tools)");
-}
-
-/// v1.11 基建#6:`GoalStatus` → 队列探针状态映射(goal probe 闭包用)。
-fn goal_status_to_probe(status: zhuye_goal::GoalStatus) -> zhuye_stream::GoalProbeStatus {
-    match status {
-        zhuye_goal::GoalStatus::Active => zhuye_stream::GoalProbeStatus::Active,
-        zhuye_goal::GoalStatus::Paused => zhuye_stream::GoalProbeStatus::Paused,
-        zhuye_goal::GoalStatus::Blocked => zhuye_stream::GoalProbeStatus::Blocked,
-        zhuye_goal::GoalStatus::BudgetLimited => zhuye_stream::GoalProbeStatus::BudgetLimited,
-        zhuye_goal::GoalStatus::Complete => zhuye_stream::GoalProbeStatus::Complete,
-    }
 }
 
 /// [`bootstrap_common`] 的产物:两个分支后续装配都要用的共享句柄。
@@ -205,8 +111,8 @@ pub struct HeadlessCommon {
     pub watcher: ConfigWatcher,
     /// reload / MCP / LSP 生命周期事件的公共通道(消费者由各分支自定)。
     pub reload_tx: mpsc::Sender<Event>,
-    /// `reload_tx` 的接收端，新建和恢复会话均桥接到 stdout。
-    pub(crate) _reload_rx: ReloadRxHandle,
+    /// `reload_tx` 的接收端，由调用方接入单一 [`SessionEventBus`]。
+    pub(crate) reload_rx: mpsc::Receiver<Event>,
     /// v1.x(tool-defer 门控插件,默认关):MCP 工具按需加载开关。
     /// `bootstrap_normal` / `bootstrap_resumed` 据此设置 `AgentConfig`。
     pub tool_defer_enabled: bool,
@@ -225,11 +131,10 @@ pub struct HeadlessSession {
     /// 运行时插件状态 —— exec / serve 用它在 submit 前展开
     /// `/plugin:ns:name args` 形式的 slash 命令(`expand_user_input`)。
     pub plugin_runtime: SharedPluginRuntime,
-    /// v1.12 智能切换编排器(smart-switch 门控插件启用且声明了 quota
-    /// 时 `Some`)。serve_main 据此启动主动轮询任务(GroupDrained 事件
-    /// 要走 stdout drainer,故装配在 serve 层而非 bootstrap);exec
-    /// 一次性运行不轮询,读快照走 `tracker.check_via_api`。
-    pub smart_switch: Option<Arc<zhuye_llm::SmartSwitchController>>,
+    /// 配置热重载 / MCP / LSP 生命周期事件接收端，汇入调用方的 `SessionEventBus`。
+    pub(crate) reload_rx: mpsc::Receiver<Event>,
+    /// 审计日志记录器实例（受 `[telemetry].activity` 开关控制，随 `SessionEventBus` 同步落盘）。
+    pub(crate) activity_logger: Option<Arc<zhuye_telemetry::ActivityLogger>>,
 }
 
 /// 装配公共前半段:config → tracing → 工具注册表 → task manager →
@@ -311,11 +216,7 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
             config_path.display()
         )
     })?;
-    // `ConfigReloaded` 事件的专用 channel;消费者由各分支接。
-    let (reload_tx, reload_rx) = mpsc::channel::<Event>(8);
-    // 把 reload_rx 存进 HeadlessCommon 之外单独带回 —— 直接作为字段携带
-    // Receiver 会让 HeadlessCommon 无法 Clone;这里包成消费端句柄。
-    let reload_rx = ReloadRxHandle(reload_rx);
+    let (reload_tx, reload_rx) = mpsc::channel::<Event>(32);
 
     // 2. 工具注册表(builtin 全量注册 —— 单一事实源 `zhuye_session::default_tool_registry`)。
     let ask_uq_max = initial_cfg
@@ -410,21 +311,12 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
         model,
         watcher,
         reload_tx,
-        _reload_rx: reload_rx,
+        reload_rx,
     })
 }
 
-/// `HeadlessCommon` 内部携带的 reload 接收端句柄。
-///
-/// `bootstrap_normal` / `bootstrap_resumed` 消费它(桥接到 stdout);
-/// `HeadlessCommon` 被 drop 时接收端一并释放,reload task 的发送端
-/// send 失败后自然退出,不会泄漏。
-pub(crate) struct ReloadRxHandle(pub(crate) mpsc::Receiver<Event>);
-
 fn exec_side_channel_post_m4_hook() -> zhuye_session::SideChannelPostM4Hook {
-    Arc::new(|side_tools, m4_out, agent_name, thread_id| {
-        register_exec_m4_tools(side_tools, m4_out, agent_name, thread_id);
-    })
+    zhuye_session::session_side_channel_post_m4_hook(true)
 }
 
 /// v1.11 基建#11 / v1.x plan-mode:会话初始权限模式选择(纯函数,便于单测)。
@@ -680,28 +572,6 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
     tracing::info!(tick_secs = tick, "autopilot driver started");
 }
 
-/// 转发配置及 MCP 生命周期事件，每次单独持有 stdout 锁以避免阻塞主输出。
-fn spawn_reload_drainer(mut rx: mpsc::Receiver<Event>) {
-    let (sync_tx, sync_rx) = std::sync::mpsc::channel::<Event>();
-    std::thread::spawn(move || {
-        for event in sync_rx {
-            let mut writer = JsonlWriter::new(std::io::stdout().lock());
-            if let Err(e) = writer.write_event(&event) {
-                tracing::warn!(error = %e, "config-reload jsonl write failed; dropping");
-                break;
-            }
-        }
-        tracing::debug!("config-reload drainer thread exited");
-    });
-    tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            if sync_tx.send(event).is_err() {
-                break;
-            }
-        }
-    });
-}
-
 /// 统一会话后半段装配（normal 与 resume 共用单一路径，彻底消除两条分支间的漂移）。
 async fn bootstrap_session(
     common: HeadlessCommon,
@@ -723,7 +593,7 @@ async fn bootstrap_session(
         model,
         watcher,
         reload_tx,
-        _reload_rx: ReloadRxHandle(reload_rx),
+        reload_rx,
         tool_defer_enabled,
     } = common;
 
@@ -797,21 +667,11 @@ async fn bootstrap_session(
         t.load_state();
     }
     let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
-    // 修复原因/依据:此前 resume 分支硬编码 `smart_switch: None` 且错误注释称未装配
-    // quota_tracker，导致 `zhuye serve --resume` 永不轮询配额；现两条路径统一装配。
-    let smart_switch = quota_tracker.as_ref().and_then(|t| {
-        zhuye_plugin::bundled_plugin_enabled(
-            SMART_SWITCH_PLUGIN,
-            &enabled_plugins,
-            &initial_cfg.plugins.disabled_plugins,
-        )
-        .then(|| {
-            Arc::new(zhuye_llm::SmartSwitchController::new(
-                registry.clone(),
-                t.clone(),
-            ))
-        })
-    });
+    let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled(
+        SMART_SWITCH_PLUGIN,
+        &enabled_plugins,
+        &initial_cfg.plugins.disabled_plugins,
+    );
 
     let mut cfg = zhuye_session::apply_zhuye_config(
         AgentConfig::new(model.clone(), workspace.clone()),
@@ -841,22 +701,31 @@ async fn bootstrap_session(
     );
 
     if let Some(bundle) = &resume {
-        cfg = cfg.with_preload_messages(bundle.initial_messages.clone());
-        if let Some((snap_model, snap_system)) = &bundle.prompt_snapshot
-            && *snap_model == model
-        {
-            cfg.prompt_snapshot
-                .write()
-                .replace(zhuye_core::config::PromptSnapshotSlot {
-                    model: snap_model.clone(),
-                    system_json: snap_system.clone(),
-                    generation: cfg.current_cache_generation(),
-                    mutable_memory: String::new(),
-                    mutable_persona: String::new(),
-                });
-            tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
+        if let Some(hydrated) = &bundle.hydrated {
+            zhuye_core::SessionLedger::apply_hydrated_to_config(hydrated, &cfg, false);
+            cfg = cfg.with_pre_hydrated(hydrated.clone());
+        } else {
+            cfg = cfg.with_preload_messages(bundle.initial_messages.clone());
+            if let Some((snap_model, snap_system)) = &bundle.prompt_snapshot
+                && *snap_model == model
+            {
+                let (mutable_memory, mutable_persona) =
+                    zhuye_core::ledger::extract_mutable_sections_from_system_json(snap_system);
+                cfg.prompt_snapshot
+                    .write()
+                    .replace(zhuye_core::config::PromptSnapshotSlot {
+                        model: snap_model.clone(),
+                        system_json: snap_system.clone(),
+                        generation: cfg.current_cache_generation(),
+                        mutable_memory,
+                        mutable_persona,
+                        permission_mode: None,
+                        tools_fingerprint: None,
+                    });
+                tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
+            }
+            *cfg.recovered_tool_executions.lock() = bundle.unsettled_tools.clone();
         }
-        *cfg.recovered_tool_executions.lock() = bundle.unsettled_tools.clone();
     }
 
     // 修复原因/依据:必须先在 cfg 上挂载 `side_channel_driver` 再调 `factory.set_parent_config`,
@@ -883,31 +752,16 @@ async fn bootstrap_session(
         Some(sanitizer),
         Some(hook_engine.clone()),
     ));
-    zhuye_session::maybe_spawn_activity_logger(&thread, &initial_cfg);
+    let activity_logger = zhuye_session::maybe_spawn_activity_logger(&thread, &initial_cfg);
 
     // Cron 与 Autopilot 调度器（normal 与 resume 共用）。
-    let cron_scheduler = {
-        let mut scheduler =
-            zhuye_stream::CronScheduler::new(Some(thread.submission_sender()), thread_id);
-        if let Some(base) = zhuye_stream::default_cron_base() {
-            scheduler = scheduler.with_store(zhuye_stream::store_path_for(&base, &thread_id));
-        }
-        Arc::new(scheduler)
-    };
-    tools.register_with_source(
-        ToolSource::Builtin,
-        Arc::new(crate::CronTool::new(cron_scheduler.clone())),
-    );
-    let cron_driver = (*cron_scheduler).clone().start(cron_tick_secs());
-    tokio::spawn(async move {
-        let _handle = cron_driver;
-        std::future::pending::<()>().await;
-    });
-    tracing::info!(
-        session_id = %thread_id,
-        tick_secs = cron_tick_secs(),
-        resumed = is_resumed,
-        "cron scheduler started"
+    let _cron_scheduler = zhuye_session::wire_cron_scheduler(
+        &tools,
+        &thread,
+        thread_id,
+        cron_tick_secs(),
+        true,
+        is_resumed,
     );
     spawn_autopilot_driver(&thread);
 
@@ -933,11 +787,15 @@ async fn bootstrap_session(
     }
 
     // MCP / LSP + 4 个 MCP Resource/Prompt 工具（normal 与 resume 统一注册）。
+    let mcp_cache_cfg = thread.config().clone();
     let mcp_manager = bootstrap_m6(
         &initial_cfg,
         reload_tx.clone(),
         tools.clone(),
         factory.approval_context().mcp_elicitations.clone(),
+        Some(Arc::new(move || {
+            let _ = mcp_cache_cfg.bump_cache_generation();
+        })),
     )
     .await;
     let _lsp_manager = bootstrap_lsp(
@@ -947,36 +805,34 @@ async fn bootstrap_session(
         initial_cfg.plugins.is_disabled("lsp"),
     )
     .await;
-    let mcp_for_plugins = mcp_manager.clone().unwrap_or_else(|| {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
-        Arc::new(McpConnectionManager::new(tx))
-    });
     tools.register(Arc::new(zhuye_mcp::ListMcpResourcesTool::new(
-        mcp_for_plugins.clone(),
+        mcp_manager.clone(),
     )));
     tools.register(Arc::new(zhuye_mcp::ReadMcpResourceTool::new(
-        mcp_for_plugins.clone(),
+        mcp_manager.clone(),
     )));
     tools.register(Arc::new(zhuye_mcp::ListMcpPromptsTool::new(
-        mcp_for_plugins.clone(),
+        mcp_manager.clone(),
     )));
     tools.register(Arc::new(zhuye_mcp::GetMcpPromptTool::new(
-        mcp_for_plugins.clone(),
+        mcp_manager.clone(),
     )));
 
-    let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> =
-        Arc::new(zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+    let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
+        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
             &initial_cfg,
             Some(&model),
             quota_tracker,
-        ));
+        )
+        .with_smart_switch_polling(smart_switch_enabled),
+    );
     let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
         zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
     );
     let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
         thread.hook_engine(),
-        mcp_for_plugins,
+        mcp_manager.clone(),
         skills_for_plugins,
         factory.clone(),
         PluginBootstrapOptions {
@@ -1015,13 +871,14 @@ async fn bootstrap_session(
         );
     }
 
-    wire_goal_queue_plugin(
+    zhuye_session::wire_goal_queue_plugin(
         &enabled_plugins,
         &initial_cfg.plugins.disabled_plugins,
         &tools,
         &thread,
         goal_slot,
         thread_id,
+        true,
     );
 
     spawn_reload_task(
@@ -1033,13 +890,11 @@ async fn bootstrap_session(
         cfg_for_reload,
         Some(factory),
         Some(parent_recorder),
-        mcp_manager,
+        Some(mcp_manager),
         tools.clone(),
         Some(plugin_runtime.clone()),
         Some(hook_engine),
     );
-    // 修复原因：丢弃接收端会使 MCP 交互请求无法送达宿主并被直接拒绝。
-    spawn_reload_drainer(reload_rx);
 
     spawn_memory_consolidation_task(&workspace, agent_name);
 
@@ -1053,7 +908,8 @@ async fn bootstrap_session(
         prior_messages,
         plugin_runtime,
         unsettled_inputs,
-        smart_switch,
+        reload_rx,
+        activity_logger,
     })
 }
 
@@ -1596,7 +1452,7 @@ mod initial_mode_and_throttle_tests {
                 model: "mock/default".into(),
                 watcher,
                 reload_tx,
-                _reload_rx: ReloadRxHandle(reload_rx),
+                reload_rx,
                 tool_defer_enabled: gates.tool_defer,
             }
         };
@@ -1621,6 +1477,7 @@ mod initial_mode_and_throttle_tests {
                 prompt_snapshot: None,
                 unsettled_inputs: vec![],
                 unsettled_tools: vec![],
+                hydrated: None,
             }),
         )
         .await
@@ -1642,9 +1499,9 @@ mod initial_mode_and_throttle_tests {
             );
         }
 
-        // 2. smart_switch、SubagentRuntimeRegistry、Coordinator prompt section、side-channel 均对齐。
-        assert!(normal.smart_switch.is_some());
-        assert!(resumed.smart_switch.is_some());
+        // 2. quota_tracker、model-routing 钩子、SubagentRuntimeRegistry、Coordinator prompt section、side-channel 均对齐。
+        assert!(normal.thread.config().quota_tracker.is_some());
+        assert!(resumed.thread.config().quota_tracker.is_some());
 
         for sess in [&normal, &resumed] {
             let cfg = sess.thread.config();

@@ -14,9 +14,11 @@
 pub mod data_transfer;
 pub mod error;
 /// F28:外部 agent 编排(能力协商 + 审批桥 + 会话五态)。
+#[cfg(feature = "experimental")]
 pub mod external;
 pub mod factory;
 /// F34:子代理治理(作业账本 + 心跳 + AIMD 并发 + 深度守卫 + 分型)。
+#[cfg(feature = "experimental")]
 pub mod governance;
 pub mod loader;
 pub mod spec;
@@ -25,11 +27,13 @@ pub mod worker_registry;
 
 pub use data_transfer::{DataTransferConfig, ResultExtractor};
 pub use error::SubAgentError;
+#[cfg(feature = "experimental")]
 pub use external::{
     Capability, CapabilitySet, ExternalApprovalRequest, MediatorDecision, MediatorPolicy,
     PermissionMediator, SessionMachine, SessionState, TransitionError,
 };
 pub use factory::{SpawnedChild, SubAgentFactory};
+#[cfg(feature = "experimental")]
 pub use governance::{
     AgentKind, AimdController, DepthError, DepthGuard, HeartbeatMonitor, JobLedger, JobRecord,
     JobStatus, LedgerError,

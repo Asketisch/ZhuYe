@@ -9,9 +9,10 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zhuye_llm::SharedModelRegistry;
 use zhuye_lsp::{LspConnectionManager, LspLifecycleEvent, LspTool};
-use zhuye_mcp::{McpConnectionManager, McpLifecycleEvent, McpServerConfig, McpToolAdapter};
+use zhuye_mcp::{
+    McpConnectionManager, McpRuntimeSyncOptions, McpServerConfig, OnToolsSyncedCallback,
+};
 
-use crate::{MemoryTool, PreferenceTool};
 use zhuye_protocol::ThreadId;
 use zhuye_subagent::{CallSubAgentTool, SubAgentFactory};
 use zhuye_tools::ToolRegistry;
@@ -19,7 +20,7 @@ use zhuye_tools::ToolRegistry;
 // ── M4 引导 ────────────────────────────────────────────────────────────
 
 /// 为当前 session 构造 M4 依赖项:复用 `zhuye_session::bootstrap_m4` 单一事实源,
-/// 并追加 exec 专属的 `MemoryTool` 与 `PreferenceTool`。
+/// 并委托 `zhuye_session::register_session_m4_tools` 注册 `MemoryTool` 与 `PreferenceTool`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bootstrap_m4(
     workspace: &std::path::Path,
@@ -50,30 +51,17 @@ pub(crate) fn bootstrap_m4(
         tools: Some(tools),
     });
 
-    // exec 专属持久化记忆工具:与 `M4Deps.memory` 共用底层 `MemoryStack`。
-    register_exec_m4_tools(tools, &out, agent_name, thread_id);
+    // 与 ZhuyeBuilder / side-channel 共用唯一记忆与偏好工具装配函数。
+    let rollout_base = zhuye_rollout::path::default_base();
+    zhuye_session::register_session_m4_tools(
+        tools,
+        &out,
+        agent_name,
+        thread_id,
+        Some(rollout_base.as_path()),
+    );
 
     Some(out.deps)
-}
-
-/// 在 `ToolRegistry` 上注册 exec 层专属 M4 工具(`MemoryTool` + `PreferenceTool`)。
-/// 主会话引导与 side-channel M4 后置钩子共用同一装配函数。
-pub(crate) fn register_exec_m4_tools(
-    tools: &ToolRegistry,
-    out: &zhuye_session::M4BootstrapOutput,
-    agent_name: &str,
-    thread_id: ThreadId,
-) {
-    // 走 `register_runtime_tool` 应用 Runtime 源安全 floor。
-    tools.register_runtime_tool(Arc::new(
-        MemoryTool::with_editor(
-            out.memory_stack.file.clone(),
-            out.memory_stack.editor(),
-            agent_name.to_string(),
-        )
-        .with_session(zhuye_rollout::path::default_base(), thread_id),
-    ));
-    tools.register_runtime_tool(Arc::new(PreferenceTool::new(&out.preferences_path)));
 }
 /// 在 M4 之上构建 M5 层面:一个以当前 thread 为根的 `SubAgentFactory`,
 /// 以及在父 `ToolRegistry` 上为每个声明的 subagent spec 注册一个
@@ -189,195 +177,33 @@ pub(crate) fn bootstrap_m5(
 
 // ── M6 引导 (v0.3: MCP) ────────────────────────────────────────────────
 
-/// MCP server 发起的 elicitation 等待宿主裁决的绝对死线(秒)。
+/// v0.3: 构造托管 MCP 连接管理器并异步启动 `[mcp_servers]` 配置中的服务端。
 ///
-/// 与 `ApprovalGate` 的审批 TTL(`zhuye_tools::approval::DEFAULT_APPROVAL_TTL_SECS`)
-/// 同口径:elicitation 同样是「要人答」的阻塞请求,等不到答案就必须
-/// fail-closed 了结,不能把 rmcp 请求永久挂在 MCP 连接上。
-const MCP_ELICITATION_TTL_SECS: u64 = 300;
-
-/// 读出本次会话实际生效的 elicitation 死线。
-///
-/// 默认 [`MCP_ELICITATION_TTL_SECS`];`ZHUYE_MCP_ELICITATION_TTL_SECS` 可覆盖
-/// (测试与无人值守场景需要更短的兜底时间)。非正数视为未设置。
-fn mcp_elicitation_ttl() -> std::time::Duration {
-    let secs = std::env::var("ZHUYE_MCP_ELICITATION_TTL_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(MCP_ELICITATION_TTL_SECS);
-    std::time::Duration::from_secs(secs)
-}
-
-/// v0.3: 启动 v0.3 M6 MCP server 集合。
-///
-/// 流程:
-/// 1. 校验 `[mcp_servers]` 配置,失败 → warn + 整段跳过(单 server 错不阻塞)。
-/// 2. 构造 `McpConnectionManager` + 内置 mpsc channel `internal_tx` →
-///    `McpLifecycleEvent`,由后台 task 转成 `EventMsg::McpServerStarted/Failed`
-///    推到 `event_tx` 经 JSONL stdout drainer 输出(M8 沿用的模式)。
-///    `McpLifecycleEvent::Elicitation` 分支额外把回执 waiter 登记进
-///    `elicitation_waiters`(与 `AgentConfig.approval_context` 同一张表,
-///    父子代理共享),宿主经 `Op::McpElicitationResponse` 按 request_id 解锁;
-///    超过 [`MCP_ELICITATION_TTL_SECS`] 未裁决按 `cancel` 了结。
-/// 3. 对每个 server 并发 `tokio::spawn` 启动任务 → `start_server` → 拿到
-///    `McpServerHandle` 后逐个 `register_if_absent` 把 adapter 写到
-///    `ToolRegistry::Runtime`。
-/// 4. 返回 `Arc<McpConnectionManager>`,给 reload task 用于 diff 重启。
-///
-/// 单 server 启动失败(spawn / initialize / list_tools)仅 warn,不阻塞
-/// 其它 server 与 agent 启动。
+/// 即使 `[mcp_servers]` 初始为空，也始终返回挂载了内置生命周期同步 actor 的
+/// `Arc<McpConnectionManager>`，以便后续 `reload` 或插件热挂载的 MCP 服务能立即
+/// 享受串行工具对账、`ToolsChanged` 刷新与 `Elicitation` 桥接。
 pub(crate) async fn bootstrap_m6(
     initial_cfg: &zhuye_config::ZhuyeConfig,
     event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
     tools: Arc<ToolRegistry>,
     elicitation_waiters: zhuye_tools::McpElicitationWaiters,
-) -> Option<Arc<McpConnectionManager>> {
+    on_tools_synced: Option<OnToolsSyncedCallback>,
+) -> Arc<McpConnectionManager> {
+    let manager = McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions {
+        tools,
+        elicitation_waiters: Some(elicitation_waiters),
+        host_event_tx: Some(event_tx),
+        on_tools_synced,
+    });
     let configs = match initial_cfg.mcp_server_configs() {
-        Ok(c) if c.is_empty() => return None,
+        Ok(c) if c.is_empty() => return manager,
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "MCP config invalid; skipping all MCP servers");
-            return None;
+            return manager;
         }
     };
-    let (internal_tx, mut internal_rx) = tokio::sync::mpsc::channel::<McpLifecycleEvent>(32);
-    let manager = Arc::new(McpConnectionManager::new(internal_tx));
 
-    // 后台 task:internal event → protocol Event → event_tx (经 JSONL drainer 推到 stdout)。
-    let event_tx_clone = event_tx;
-    let elicitations = elicitation_waiters;
-    // 修复原因/依据:此前经 `thread_local! TOOLS` 传参,在多线程 Tokio
-    // 运行时跨 `.await` 发生 worker 迁移时会触发 `tools not initialized`
-    // panic;改为显式传入 `Arc<ToolRegistry>` 彻底消除跨线程隐式状态。
-    let registry_for_task = tools;
-    // 工具列表刷新时需要拿活连接重建 adapter。
-    let manager_for_tools = manager.clone();
-    tokio::spawn(async move {
-        while let Some(evt) = internal_rx.recv().await {
-            let msg = match evt {
-                McpLifecycleEvent::Started {
-                    server,
-                    mut tools,
-                    mut tool_names,
-                    transport,
-                } => {
-                    // 修复原因/依据:此前由 start_server 的并发 spawn 任务在读快照后
-                    // 各自调用 register_if_absent_with_floor 注册工具,与本循环内的
-                    // ToolsChanged 事件存在严重竞态 —— ToolsChanged 刚把旧工具(如 slow)
-                    // 从注册表反注册并写入新工具(extra),并发启动任务紧接着拿陈旧快照
-                    // 把 slow 重新插回注册表,导致已下线工具复活(CI e2e-gateway 暴露)。
-                    // 收拢为在本单一串行循环内统一对账注册(并先于 McpServerStarted 发出)。
-                    if let Some(descriptors) = manager_for_tools.server_tool_snapshot(&server).await
-                    {
-                        tools = descriptors.len();
-                        tool_names = descriptors.iter().map(|d| d.full_name.clone()).collect();
-                        sync_mcp_server_tools(
-                            &registry_for_task,
-                            &manager_for_tools,
-                            &server,
-                            &descriptors,
-                            &event_tx_clone,
-                        )
-                        .await;
-                    }
-                    zhuye_protocol::EventMsg::McpServerStarted(
-                        zhuye_protocol::McpServerStartedEvent {
-                            server,
-                            tool_count: tools,
-                            tool_names,
-                            transport: transport_mirror_from_runtime(transport),
-                        },
-                    )
-                }
-                McpLifecycleEvent::Failed {
-                    server,
-                    error,
-                    will_retry,
-                } => zhuye_protocol::EventMsg::McpServerFailed(
-                    zhuye_protocol::McpServerFailedEvent {
-                        server,
-                        error,
-                        will_retry,
-                    },
-                ),
-                McpLifecycleEvent::Stopped { server: _ } => {
-                    // v0.3 不发 protocol event;reload task 已经把反注册事件喂回 caller。
-                    continue;
-                }
-                McpLifecycleEvent::ToolsChanged { server, tools } => {
-                    sync_mcp_server_tools(
-                        &registry_for_task,
-                        &manager_for_tools,
-                        &server,
-                        &tools,
-                        &event_tx_clone,
-                    )
-                    .await;
-                    continue;
-                }
-                McpLifecycleEvent::Elicitation { event, respond } => {
-                    // 顺序关键:先把 waiter 登记进会话级等待表,再发事件 ——
-                    // 反过来的话,宿主可能在登记完成前就回执,回执会被当作
-                    // 「无对应 waiter」丢弃,rmcp 请求只能等 TTL 才解绑。
-                    let request_id = event.request_id.clone();
-                    let server = event.server.clone();
-                    elicitations.lock().insert(request_id.clone(), respond);
-                    let ev = zhuye_protocol::Event::new(
-                        zhuye_protocol::EVENT_ID_NONE,
-                        zhuye_protocol::EventMsg::McpElicitation(event),
-                    );
-                    if event_tx_clone.send(ev).await.is_err() {
-                        // 宿主事件通道已关闭(会话退出中):立即按 cancel 了结,
-                        // 不等 TTL,避免 MCP 子进程里挂着一个永远不会答的请求。
-                        if let Some(tx) = elicitations.lock().remove(&request_id) {
-                            let _ = tx.send(zhuye_protocol::McpElicitationResponse {
-                                id: request_id.clone(),
-                                action: "cancel".into(),
-                                content: None,
-                            });
-                        }
-                        break;
-                    }
-                    // 绝对死线兜底:与审批门同口径的 fail-closed —— 无人应答 /
-                    // 客户端失联时统一按 cancel 了结,请求不会永久挂起。
-                    let waiters = elicitations.clone();
-                    let ttl = mcp_elicitation_ttl();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(ttl).await;
-                        if let Some(tx) = waiters.lock().remove(&request_id) {
-                            tracing::warn!(
-                                server = %server,
-                                request_id = %request_id,
-                                "MCP elicitation 未在 TTL 内获宿主裁决;按 cancel 了结"
-                            );
-                            let _ = tx.send(zhuye_protocol::McpElicitationResponse {
-                                id: request_id.clone(),
-                                action: "cancel".into(),
-                                content: None,
-                            });
-                        }
-                    });
-                    continue;
-                }
-            };
-            if event_tx_clone
-                .send(zhuye_protocol::Event::new(
-                    zhuye_protocol::EVENT_ID_NONE,
-                    msg,
-                ))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    // 并发启动每个 server —— stdio spawn + initialize 网络 I/O 受限于
-    // server 数通常 <10,tokio::spawn 足够轻量;工具注册统一收拢到上方的
-    // internal_rx 串行循环(McpLifecycleEvent::Started / ToolsChanged),避免
-    // 启动注册与 list_changed 刷新并发互踩。
     for cfg_shape in &configs {
         let cfg: McpServerConfig = McpServerConfig::from(cfg_shape.clone());
         let manager_clone = manager.clone();
@@ -395,67 +221,7 @@ pub(crate) async fn bootstrap_m6(
         mcp_servers = configs.len(),
         "MCP bootstrap: spawning start tasks"
     );
-    Some(manager)
-}
-
-/// 在单一事件循环内按快照差集同步某个 MCP server 的工具注册表(移除已下线 + 补齐新增)。
-async fn sync_mcp_server_tools(
-    registry: &Arc<ToolRegistry>,
-    manager: &Arc<McpConnectionManager>,
-    server: &str,
-    tools: &[zhuye_mcp::McpToolDescriptor],
-    event_tx: &tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
-) {
-    let prefix = format!("mcp__{server}__");
-    let new_names: std::collections::HashSet<String> = tools
-        .iter()
-        .map(|descriptor| descriptor.full_name.clone())
-        .collect();
-    let removed: Vec<String> = registry
-        .list_with_source()
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| name.starts_with(&prefix))
-        .filter(|name| !new_names.contains(name))
-        .collect();
-    for name in &removed {
-        if registry.unregister(name) {
-            tracing::info!(server = %server, tool = %name, "MCP 工具已下线,反注册");
-        }
-    }
-    let Some((client, timeout)) = manager.server_client(server).await else {
-        tracing::warn!(server = %server, "同步工具清单时找不到活连接,跳过注册");
-        return;
-    };
-    for descriptor in tools {
-        let adapter = McpToolAdapter::from_descriptor(
-            client.clone(),
-            descriptor,
-            server,
-            timeout,
-            Some(event_tx.clone()),
-        );
-        let arc: Arc<dyn zhuye_tools::Tool> = Arc::new(adapter);
-        // v1.3 / F01:MCP 工具统一走安全 floor(Prompt)与工具定义扫描。
-        registry.register_if_absent_with_floor(zhuye_tools::ToolSource::Mcp, arc);
-    }
-    tracing::info!(
-        server = %server,
-        current = tools.len(),
-        removed = removed.len(),
-        "MCP 工具清单已同步"
-    );
-}
-
-/// `zhuye_mcp::McpTransport` → `zhuye_protocol::McpTransportMirror`。
-pub(crate) fn transport_mirror_from_runtime(
-    t: zhuye_mcp::McpTransport,
-) -> zhuye_protocol::McpTransportMirror {
-    match t {
-        zhuye_mcp::McpTransport::Stdio => zhuye_protocol::McpTransportMirror::Stdio,
-        zhuye_mcp::McpTransport::Http => zhuye_protocol::McpTransportMirror::Http,
-        zhuye_mcp::McpTransport::Sse => zhuye_protocol::McpTransportMirror::Sse,
-    }
+    manager
 }
 
 /// v0.5: 启动 LSP server 集合并注册 `lsp` 工具。
@@ -577,22 +343,15 @@ pub(crate) async fn bootstrap_resume(thread_id_str: &str) -> anyhow::Result<Resu
     let tid = ThreadId(parsed);
     let base = zhuye_rollout::path::default_base();
     let records = zhuye_rollout::reader::replay(&base, tid).await?;
+    let hydrated = zhuye_core::SessionLedger::hydrate_from_records(tid, &records);
 
-    // v1.x:记录 → ChatMessage 的映射抽到 `zhuye_core::resume`
-    // (GUI 等非 exec 宿主复用同一语义;exec 只保留 uuid 解析 + replay 外壳)。
-    let messages = zhuye_core::resume::records_to_preload(&records);
-    // v1.x:提取 Prompt Snapshot(resume 恢复源;model 匹配校验在
-    // bootstrap_resumed 激活槽时做)。
-    let prompt_snapshot = zhuye_core::resume::last_prompt_snapshot(&records);
-    // v1.x:输入守恒对账 —— 崩溃窗口里未完成 turn 的 user 输入。
-    let unsettled_inputs = zhuye_core::resume::unsettled_input_turns(&records);
-    let unsettled_tools = zhuye_core::resume::unsettled_tool_executions(&records);
     Ok(ResumeBundle {
         thread_id: tid,
-        initial_messages: messages,
-        prompt_snapshot,
-        unsettled_inputs,
-        unsettled_tools,
+        initial_messages: hydrated.initial_messages.clone(),
+        prompt_snapshot: hydrated.prompt_snapshot.clone(),
+        unsettled_inputs: hydrated.unsettled_inputs.clone(),
+        unsettled_tools: hydrated.unsettled_tools.clone(),
+        hydrated: Some(hydrated),
     })
 }
 
@@ -608,6 +367,8 @@ pub struct ResumeBundle {
     pub unsettled_inputs: Vec<String>,
     /// 上次进程退出时尚未结清的工具执行。
     pub unsettled_tools: Vec<zhuye_protocol::ToolExecutionUncertainEvent>,
+    /// 单次重放派生出的全量水合状态（供 `headless::bootstrap_session` 直接挂载 `AgentConfig`）。
+    pub hydrated: Option<zhuye_core::HydratedSession>,
 }
 
 #[cfg(test)]

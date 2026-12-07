@@ -23,7 +23,7 @@
 | `src/team.rs` | `team-lead@<team>` agent id 约定 + `validate_team_name`(与 `SubAgentSpec::validate` 同规则)+ `TeamMemberSpec → SubAgentSpec` 转换 |
 | `src/manager/` | `TaskManager` 高层 API(CRUD + 钩子触发 + event_sink + `sync_team_specs`);`tests.rs` 同目录 |
 | `src/squad.rs` | Squad + Leader 委派:复用 `TaskManager` / `TeamFile` 存储,不改 Task schema |
-| `src/task_graph.rs` | F56:依赖图(拓扑 / 就绪队列 / 死锁检测)+ 重复防护 + 项目容器 |
+| `src/task_graph.rs` | (`#[cfg(feature = "experimental")]` 门控) F56:依赖图(拓扑 / 就绪队列 / 死锁检测)+ 重复防护 + 项目容器 |
 | `src/coordinator.rs`(+`src/coordinator/coordinator_prompt.md`) | Coordinator 模式:开关(env / `[coordinator]`)、worker 工具白名单、scratchpad 路径、默认 prompt(`include_str!` 嵌入) |
 | `src/tools/mod.rs` | `register_all`:11 个工具以 `ToolSource::Builtin` 注册的统一入口;note 两工具因需 scratchpad 路径**不在其中** |
 | `src/tools/task/` | 8 个 Task 工具(task_create / get / update / list / stop / output / claim / release),同构 stateful |

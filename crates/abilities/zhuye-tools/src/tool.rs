@@ -128,6 +128,14 @@ pub trait Tool: Send + Sync {
     ) -> Result<ToolOutput, ToolError>;
 }
 
+/// 已通过执行前授权校验并规范化的可写路径凭证（内部字段私有，外部不可伪造）。
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreauthorizedWrite {
+    pub(crate) raw_path: String,
+    pub(crate) resolved_path: PathBuf,
+}
+
 /// 每次工具调用都会收到的上下文。
 ///
 /// `ToolContext` **不**携带 `HookEngine` —— 引擎由 `ToolExecutionQueue`
@@ -237,6 +245,9 @@ pub struct ToolContext {
     /// 越界写保持 `PathEscape` 硬拒、不走强制审批(强制询问会被父级权限
     /// 规则短路直通,给子代理留下逃逸向量)。`false`(默认)= 主线程。
     pub subagent_scope: bool,
+    /// 执行前由 `ToolAuthorizer` 预先完成规范化路径与越界写授权后的句柄。
+    #[doc(hidden)]
+    pub preauthorized_write: Option<PreauthorizedWrite>,
 }
 
 /// v1.4 C1:工具 → 引擎事件通道的转发器。`tool_exec` 在每批执行前构造
@@ -565,6 +576,7 @@ impl Default for ToolContext {
             loop_guard: None,
             pending_subagents: None,
             subagent_scope: false,
+            preauthorized_write: None,
         }
     }
 }

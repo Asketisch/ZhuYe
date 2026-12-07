@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "ZhuYe: top-level CLI router (produces the `zhuye` binary)"
 
+[features]
+default = []
+experimental = ["zhuye-stream/experimental"]
+
 [[bin]]
 name = "zhuye"
 path = "src/main.rs"

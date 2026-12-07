@@ -10,12 +10,15 @@
 pub mod config;
 pub mod hook;
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use zhuye_config::ZhuyeConfig;
-use zhuye_llm::SharedQuotaTracker;
+use zhuye_llm::{SMART_SWITCH_POLL_SECS, SharedQuotaTracker, SmartSwitchController};
 use zhuye_plugin::{PluginContributions, PluginMountContext, RuntimePlugin};
+use zhuye_protocol::{EVENT_ID_NONE, Event, EventMsg, RoutingEvent, RoutingEventKind};
 
 pub use config::{ModelRoutingConfig, TierBindingsConfig};
 pub use hook::ModelRoutingHook;
@@ -49,6 +52,30 @@ impl ModelRoutingPlugin {
     pub fn with_defaults(quota_tracker: Option<SharedQuotaTracker>) -> Self {
         Self::new(ModelRoutingConfig::default(), quota_tracker)
     }
+
+    /// 显式覆写是否开启 `smart-switch` 主动配额轮询（例如叠加上 CLI `--plugin` 解析结果）。
+    pub fn with_smart_switch_polling(mut self, enabled: bool) -> Self {
+        self.base_config.smart_switch_polling = enabled;
+        self
+    }
+}
+
+/// 更新已上报耗尽的组集合，并返回本轮新进入耗尽状态的组列表。
+///
+/// 修复原因/依据(L156)：此前只 insert 不清理已恢复组，某组恢复后再次耗尽不再重发
+/// `GroupDrained`；先保留仍在 `current_drained` 中的条目再插入新增组。
+pub fn update_drained_groups(
+    known_drained: &mut HashSet<String>,
+    current_drained: Vec<String>,
+) -> Vec<String> {
+    known_drained.retain(|g| current_drained.iter().any(|c| c == g));
+    let mut newly_drained = Vec::new();
+    for group in current_drained {
+        if known_drained.insert(group.clone()) {
+            newly_drained.push(group);
+        }
+    }
+    newly_drained
 }
 
 fn should_skip_models_dev_refresh(default_model: Option<&str>) -> bool {
@@ -91,10 +118,55 @@ impl RuntimePlugin for ModelRoutingPlugin {
         let hook = Arc::new(ModelRoutingHook::new(
             merged.clone(),
             Some(Arc::clone(&ctx.model_registry)),
-            tracker,
+            tracker.clone(),
         ));
 
         let mut tasks = Vec::new();
+        if let Some(tracker) = tracker
+            && merged.smart_switch_polling
+        {
+            let controller = SmartSwitchController::new(Arc::clone(&ctx.model_registry), tracker);
+            let cancel = ctx.cancel.clone();
+            let mut event_tx = ctx.event_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut interval =
+                    tokio::time::interval(Duration::from_secs(SMART_SWITCH_POLL_SECS));
+                let mut known_drained: HashSet<String> = HashSet::new();
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            tracing::debug!("smart-switch polling cancelled on plugin unmount");
+                            break;
+                        }
+                        _ = interval.tick() => {}
+                    }
+                    let results = controller.poll_once().await;
+                    tracing::debug!(polled = results.len(), "smart-switch: poll round done");
+                    let newly_drained =
+                        update_drained_groups(&mut known_drained, controller.drained_groups());
+                    if let Some(tx) = event_tx.as_ref() {
+                        for group in newly_drained {
+                            let ev = Event::new(
+                                EVENT_ID_NONE,
+                                EventMsg::Routing(RoutingEvent {
+                                    kind: RoutingEventKind::GroupDrained,
+                                    role: "main".into(),
+                                    from_credential: Some(group),
+                                    to_credential: None,
+                                    reason: "all_credentials_drained".into(),
+                                    cooldown_until_ms: None,
+                                }),
+                            );
+                            if tx.send(ev).await.is_err() {
+                                // 宿主接收端已关闭：停止发事件但保留后台冷却轮询直到插件卸载。
+                                event_tx = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
         if merged.models_dev_refresh
             && !should_skip_models_dev_refresh(merged.default_model.as_deref())
         {
@@ -300,5 +372,20 @@ mod tests {
             .switched_model
             .expect("重新启用后应命中 complexity 覆盖");
         assert_eq!(high_sw.model_spec, "deepseek/deepseek-reasoner");
+    }
+
+    #[test]
+    fn drained_group_recovery_allows_realert() {
+        let mut known = HashSet::new();
+        assert_eq!(
+            update_drained_groups(&mut known, vec!["g1".into()]),
+            vec!["g1"]
+        );
+        assert!(update_drained_groups(&mut known, vec!["g1".into()]).is_empty());
+        assert!(update_drained_groups(&mut known, Vec::new()).is_empty());
+        assert_eq!(
+            update_drained_groups(&mut known, vec!["g1".into()]),
+            vec!["g1"]
+        );
     }
 }

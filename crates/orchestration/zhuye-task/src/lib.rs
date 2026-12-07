@@ -35,7 +35,9 @@ pub mod manager;
 pub mod model;
 pub mod squad;
 /// F56:任务依赖图 + 重复检测 + 项目容器。
+#[cfg(feature = "experimental")]
 pub mod task_graph;
+#[cfg(feature = "experimental")]
 pub use task_graph::{
     DuplicateDetector, ProjectBundle, TaskGraph, TaskGraphError, TaskNode, TaskState,
 };

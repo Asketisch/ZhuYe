@@ -49,8 +49,8 @@ pub mod tools;
 // 公开 API re-export
 pub use catalog::registry::{McpRegistryEntry, curated_catalog, find_entry, install_hint};
 pub use client::manager::{
-    McpConnectionManager, McpLifecycleEvent, McpServerHandle, McpServerStatus, list_plugin_servers,
-    scoped_plugin_name,
+    McpConnectionManager, McpLifecycleEvent, McpRuntimeSyncOptions, McpServerHandle,
+    McpServerStatus, OnToolsSyncedCallback, list_plugin_servers, scoped_plugin_name,
 };
 pub use client::tool::{McpToolAdapter, McpToolDescriptor};
 pub use config::{McpOAuthConfig, McpServerConfig, McpTransport};

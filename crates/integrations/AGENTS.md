@@ -21,7 +21,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 | `zhuye-shell` | 常驻 shell 会话池:启动进程 / 增量读 / 写 stdin / kill | 常驻 shell |
 | `zhuye-git-tools` | git 工作流 MCP server 协议层:分支摘要 / checkpoint 快照 | git 工作流 |
 | `zhuye-kms` | 本地知识库 wiki(grep 检索 + dream 固化),`plugins/kms` 的能力本体 | [zhuye-kms/](zhuye-kms/AGENTS.md) |
-| `zhuye-model-routing` | 自动切换模型插件(`plugins/model-routing` 本体):`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、`QuotaTracker` 冷却与 `models.dev` 后台刷新 | `plugins/model-routing/` + `RuntimePlugin` |
+| `zhuye-model-routing` | 自动切换模型插件(`plugins/model-routing` 本体):`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、`QuotaTracker` 冷却、`SmartSwitchController` 轮询与 `models.dev` 后台刷新 | `plugins/model-routing/` + `RuntimePlugin` |
 
 ## 本层本地契约
 
@@ -39,7 +39,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 - MCP 资源读取按服务端顺序保留文本、二进制及来源信息；二进制以 base64 JSON 文本传递，嵌入资源和链接也不得丢失；资源列表与读取响应宿主取消并向服务端发送取消通知。
 - 自暴露 MCP server(`crates/integrations/zhuye-mcp/src/protocol_ext/server_mode.rs`)默认只读、随机 token 鉴权、仅回环监听、工具白名单。
 - **客户端侧 OAuth(http 传输)**:`[mcp_servers.<name>.oauth]` 支持 `token` / `token_env` / `client_credentials` / `refresh_token`;token 端点缺省时按受保护资源元数据(RFC 9728)与授权服务器元数据(RFC 8414)发现。服务端要求授权而无可用凭据时,启动失败并上报 `McpError::AuthRequired`(含可执行提示),**不**含糊报「握手失败」。授权码流程(浏览器)由宿主完成。
-- **工具列表动态刷新**:服务端发 `notifications/tools/list_changed` → 重新 `tools/list` → 新工具注册、下线工具反注册(注册表是 LLM 可见面的唯一真相)。刷新与启动注册的先后不可预知,故以**版本化快照 + 注册表现状求差集**收口。
+- **工具列表动态刷新与运行时同步**:服务端发 `notifications/tools/list_changed` → 重新 `tools/list` → 新工具注册、下线工具反注册(注册表是 LLM 可见面的唯一真相)。刷新与启动注册的先后不可预知,故以**版本化快照 + 注册表现状求差集**收口。接入 `McpConnectionManager::with_runtime_sync` 后，由内部 `Weak` 后台 actor + `sync_lock` 串行同步 `ToolRegistry` 并直接经 `host_event_tx` 透传宿主生命周期事件。
 - **Elicitation(server→client `elicitation/create`)**:`HostClientHandler` 把请求转成 `McpLifecycleEvent::Elicitation`,由宿主经 `Op::McpElicitationResponse` 裁决;`form` 形态按服务端 schema 逐字段还原,字段名不得改写;`link` 形态只带 URL。客户端**不声明 sampling 能力**(未实现),服务端不得依赖它。
 - 未实现能力(Sampling / OAuth)登记在 `crates/integrations/zhuye-mcp/src/lib.rs` 头部清单,新增实现要同步改那处清单。
 
@@ -58,8 +58,8 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 ### 流式后端(`zhuye-stream`)
 
-- 模块:`cron`、`autopilot`、`queue`、`workspace_sync`、`postgres_session`、`sse_redis`。
-- `queue` 是 session 级 FIFO 任务队列(`QueueScheduler`),以 `plugins/goal-queue` 形态交付;`cron` / `autopilot` 的类型由 `zhuye` 门面再导出(`crates/runtime/zhuye/src/lib.rs`)。
+- 模块:`cron`、`autopilot`、`queue`、`workspace_sync`，以及由 `#[cfg(feature = "experimental")]` 门控的 `postgres_session` / `sse_redis`。
+- `queue` 是 session 级纯持久 FIFO 队列存储(`QueueScheduler`:`claim_next_task`、`settle_durably`、`wake_handle`、`watch_turn_terminal`、`QueueDriverHandle::from_join_handle`),不再持有跨层 `GoalProbe` 轮询；事件驱动多轮推进与目标模式收敛由 `runtime` 层 `zhuye_session::start_queue_driver` 承担。`cron` / `autopilot` / `queue` 的类型由 `zhuye` 门面再导出(`crates/runtime/zhuye/src/lib.rs`)。
 - 队列变更先持久化候选状态再更新内存，失败返回错误；派发前须落盘 Running，终态落盘失败时重试并阻止后续派发。`enqueue`、`enqueue_goal`、`clear`、`set_running` 和结清方法均返回 `Result`。
 - 依赖 `zhuye-protocol` / `zhuye-config` / `zhuye-fs`;持久化路径沿用 `zhuye-config` 的运行时目录约定。
 

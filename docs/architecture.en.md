@@ -40,7 +40,7 @@ In one sentence: the engine is a library; the binaries are just a thin shell aro
 
 ## 2. The Six-Layer Workspace Structure
 
-The workspace has **46 crates**, grouped into 6 layers under `crates/<layer>/<crate>/`, with dependencies
+The workspace has **47 crates**, grouped into 6 layers under `crates/<layer>/<crate>/`, with dependencies
 flowing **top-down** (upper layers depend on lower ones; `protocol` is the common contract of all layers
 and is depended on by every layer). The complete member list in the root [Cargo.toml](../Cargo.toml)
 `members` section is the single source of truth; the table below corresponds to it line by line.
@@ -52,7 +52,7 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle, JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock and seccomp), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines, goal mode |
 | `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing` | MCP client (stdio / streamable-http), LSP, external integrations, streaming session backend (including cron / autopilot / queue), Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), browser control shim (proxying the agent-browser MCP), resident shell session pool, git workflow MCP server, local knowledge-base wiki, model auto-routing plugin core |
-| `runtime/` | `core`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
+| `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), shared session assembly (session), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
 
 Layering rule: dependencies may only flow from top to bottom. `protocol` sits at the bottom; any layer
 may depend on it. `runtime` sits at the top, aggregating all layers and exposing the entry points.
@@ -162,8 +162,8 @@ exhaustion, after which the `TurnHandle` closes.
 
 ### Real consumption points of orchestration, routing, and recovery
 
-- **Goal continuation.** After `EnterGoalMode`, each `TurnComplete`
-calls `GoalController::on_turn_end`. When the goal is not complete, the continuation text advances the
+- **Goal continuation.** After `EnterGoalMode`, each `finalize_turn`
+calls `GoalController::on_turn_end` **before** emitting `EventMsg::TurnComplete` for in-turn settlement. When the goal is not complete, the continuation text advances the
 `steering_queue`; the next `UserInput` `drain_all`s it inside `submission_loop` and merges it into that
 user message. The engine does not submit another turn by itself.
 - **Pipeline failure policy.** Neither `Abort` nor `ContinueCollect`

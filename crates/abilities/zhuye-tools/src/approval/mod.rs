@@ -35,6 +35,7 @@
 //! 默认 TTL 5 分钟(人类响应审批的合理上限);`without_approval_ttl()`
 //! 显式关闭(headless 全自动流水线等场景)。
 
+mod authorizer;
 mod gate;
 mod pending;
 
@@ -47,6 +48,7 @@ use tracing::warn;
 
 use zhuye_protocol::{AskUserAnswer, ReviewDecision};
 
+pub(crate) use authorizer::{AuthorizationOutcome, ToolAuthorizer, collect_post_hook_reminders};
 pub use gate::ApprovalGate;
 pub use pending::{
     PendingLease, PendingRegistry, new_pending_registry, pending_register, pending_resolve,
