@@ -365,7 +365,8 @@ async fn drain_exec_turn(
     // 修复原因/依据：此前 `async_main` 在 `.await` 循环期间持续持有 `std::io::stdout().lock()`，
     // 会导致 `reload_drainer` 线程发射热重载 / `McpElicitationRequest` 时阻塞甚至死锁；
     // 且无视 `[telemetry].activity` 开关重复写双份 `activity.jsonl`。
-    let mut bus = event_bus::SessionEventBus::spawn_stdout_with_activity(session.activity_logger.take());
+    let mut bus =
+        event_bus::SessionEventBus::spawn_stdout_with_activity(session.activity_logger.take());
     let (_, dummy_rx) = tokio::sync::mpsc::channel(1);
     let reload_rx = std::mem::replace(&mut session.reload_rx, dummy_rx);
     bus.forward_receiver(reload_rx);

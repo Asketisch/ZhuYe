@@ -752,7 +752,10 @@ async fn bootstrap_session(
         Some(sanitizer),
         Some(hook_engine.clone()),
     ));
-    let activity_logger = zhuye_session::maybe_spawn_activity_logger(&thread, &initial_cfg);
+    // 修复原因/依据：审计落盘已统一为 `SessionEventBus` 单通道 tee（exec / serve 共用），
+    // 此处只构建 logger 实例交由总线同步落盘；不可再 `maybe_spawn_activity_logger`
+    // 启动 `subscribe_session` 订阅泵，否则与总线 tee 双写 `activity.jsonl` 且类型不符。
+    let activity_logger = zhuye_session::maybe_build_activity_logger(&initial_cfg);
 
     // Cron 与 Autopilot 调度器（normal 与 resume 共用）。
     let _cron_scheduler = zhuye_session::wire_cron_scheduler(

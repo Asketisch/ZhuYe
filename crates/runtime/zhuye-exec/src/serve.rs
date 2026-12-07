@@ -172,9 +172,9 @@ where
         let ev = proactive_session_configured(&thread);
         sink.send(ev).await?;
     }
-    // 修复原因/依据：审计落盘统一由 `headless::bootstrap_session` 启动的单一
-    // `zhuye_session::maybe_spawn_activity_logger`（经 `subscribe_session`）负责，
-    // 移除此处冗余的 `ActivityLogger` 避免每条事件重复双写。
+    // 修复原因/依据：审计落盘统一由 `SessionEventBus` 单通道 tee 负责（logger 实例
+    // 由 `headless::bootstrap_session` 按 `[telemetry].activity` 开关构建并随会话
+    // 传递），移除此处冗余的 `ActivityLogger` 避免每条事件重复双写。
     // 远程工具桥:请求事件经独立通道产出,由专职 task 转发到 sink。
     let (bridge, mut bridge_rx) = RemoteBridge::new(64);
     let mut session_rx = thread.subscribe_session();
