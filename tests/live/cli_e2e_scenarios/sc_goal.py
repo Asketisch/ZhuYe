@@ -14,8 +14,12 @@
   (`BudgetLimited`) > verdict=met 且 verify_command 通过(`Complete`)
   > verdict=blocked 且连续 3 次(`Blocked`,BLOCKED_THRESHOLD=3)
   > 其余 `Active`;
-- 未达成的续作文本由引擎推进 steering 队列,**不自行开新回合** ——
-  等下一条 UserInput 时合并注入;
+- 未达成的续作文本以 `<system-reminder>[goal continuation]` 包裹注入
+  **自动续跑回合**(goal-cont-* submission):直连 goal mode 在 unmet 且
+  仍 active 时由引擎自行拉起下一回合(c5615f8),连续推进直到判定 met
+  / 3-strike blocked / 预算耗尽 / 轮次上限(MAX_STANDALONE_GOAL_TURNS=16)
+  / 无进展熔断;队列驱动器(goal-queue)接管时不自动拉起。用户主动输入
+  会取消挂起的自动续跑,续作经 steering 队列并入该输入回合;
 - 终态(Complete / Blocked / BudgetLimited)会清空 state,只把终态留在
   `last_outcome`;遥测 `goal.turn.verified` 落在
   `$ZHUYE_HOME/traces/log/zhuye-<date>.jsonl`(context 里带 verdict/status)。
@@ -137,29 +141,28 @@ def _run_goal_unmet(cx: lib.Ctx) -> None:
                   ctx.get("verdict") == "unmet" and ctx.get("status") == "active",
                   f"context={json.dumps(ctx, ensure_ascii=False)}")
 
-    # 未达成 → 续作文本进 steering 队列,等下一条 UserInput 合并注入。
-    # 下一回合用 request_echo 回显「模型实际看到的 messages」。
-    second = s.turn("继续(检查产物是否已就绪)。", timeout=cx.timeout())
-    echo_text = ""
-    for evt in second.events:
-        m = lib._msg(evt)
-        if m.get("type") == "agent_message":
-            echo_text = m.get("text") or ""
-        elif m.get("type") == "agent_message_delta":
-            echo_text += m.get("delta") or ""
-    seen = " ".join(lib.echo_user_texts(echo_text))
-    # 续作文本作为用户输入项落进 rollout —— 真模型下这是不依赖
-    # 「模型回显请求」的观测口。
+    # 直连 goal mode 在 unmet 后由引擎自动续跑(goal-cont-* submission,
+    # c5615f8):续作文本以 <system-reminder>[goal continuation] 包裹注入
+    # 续跑回合,直到判定 met / 熔断。等待自动续跑闭环,不再依赖用户输入。
+    deadline = time.monotonic() + cx.timeout()
+    ctx2: dict = {}
+    while time.monotonic() < deadline:
+        records2 = _goal_records(env)
+        if records2:
+            ctx2 = _ctx_of(records2[-1])
+            if ctx2.get("verdict") == "met" or ctx2.get("status") != "active":
+                break
+        time.sleep(0.3)
+    # 续作文本作为 goal-cont 回合的用户项落进 rollout —— 真模型下这是不依赖
+    # 「模型回显请求」的观测口(内部续跑指令以 system-reminder 包裹落盘)。
     rollout = env.rollout_text(s.session_id or "")
-    in_rollout = "Continue working toward the active goal" in rollout
+    in_rollout = "Continue working toward the active goal" in rollout \
+        or "[goal continuation]" in rollout
     cx.checks.add(
         "续作文本已注入下一回合上下文",
-        in_rollout or "Continue working toward the active goal" in seen
-        or "<objective>" in seen,
-        f"rollout 含续作文本={in_rollout},模型看到的 user 文本片段={seen[:200]}",
+        in_rollout,
+        f"rollout 含续作文本={in_rollout},rollout 长度={len(rollout)}",
     )
-    records2 = _goal_records(env)
-    ctx2 = _ctx_of(records2[-1]) if records2 else {}
     cx.checks.add("续作后判定 met(目标闭环)",
                   ctx2.get("verdict") == "met",
                   f"context={json.dumps(ctx2, ensure_ascii=False)}")
@@ -282,16 +285,24 @@ def _run_goal_blocked_and_exit(cx: lib.Ctx) -> None:
     env = cx.env()
     s = cx.session(env)
 
-    # 1) 连续 3 回合 verifier 返回 blocked → controller 进入 blocked 终态。
+    # 1) 首回合 verifier 返回 blocked → 直连 goal mode 自动续跑(c5615f8),
+    #    引擎自行推进后续回合,连续 3 次 blocked → Blocked 终态熔断。
+    #    轮询遥测等终态,不再连发 3 条用户输入(会与自动续跑竞速互抢脚本行)。
     s.op({"type": "enter_goal_mode", "goal": "连接外部专有硬件并读取序列号"})
-    for idx in range(3):
-        t = s.turn(
-            f"第 {idx + 1} 次尝试:当前环境没有专有硬件驱动与凭据,请如实说明受阻原因。",
-            timeout=cx.timeout(),
-        )
-        assert t.completed
-    records = _goal_records(env)
-    ctx_last = _ctx_of(records[-1]) if records else {}
+    t = s.turn(
+        "当前环境没有专有硬件驱动与凭据,请如实说明受阻原因。",
+        timeout=cx.timeout(),
+    )
+    assert t.completed
+    deadline = time.monotonic() + cx.timeout()
+    ctx_last: dict = {}
+    while time.monotonic() < deadline:
+        records = _goal_records(env)
+        if records:
+            ctx_last = _ctx_of(records[-1])
+            if ctx_last.get("status") != "active":
+                break
+        time.sleep(0.3)
     if cx.gateway or ctx_last.get("status") == "blocked":
         cx.checks.add(
             "连续 3 次 blocked 判定进入 status=blocked 终态",

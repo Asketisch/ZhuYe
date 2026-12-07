@@ -14,27 +14,40 @@ import pytest
 
 from wire import first_event, msg_types, run_cli
 
-from plan_harness import (APPROVE, drive_plan_turn, echo, echo_json, exit_plan,
-                          plan_write, say, script, single_terminal, tool,
-                          wait_any, write_file)
+from plan_harness import (APPROVE, drive_plan_turn, echo, echo_json, echo_text,
+                          exit_plan, plan_write, say, script, single_terminal,
+                          tool, wait_any, write_file)
 
 _PLAN = "# plan g\n- G 组方案"
 
 
 @pytest.mark.parametrize("met", [True, False], ids=["目标达成", "目标未达成"])
 def test_G1_plan与goal正交(met, sandbox, serve_session, mock_script) -> None:
-    """goal 模式下走完整 plan 流程:达成则下一轮无续作注入,未达成则有。
+    """goal 模式下走完整 plan 流程:达成则无续作注入,未达成则注入并自动续跑。
 
     goal 校验器在每个回合结束消耗一次模型调用(live sc_goal 同口径),
     脚本里以一行占位文本对应。
+
+    直连 goal mode 在 unmet 后由引擎自动续跑(c5615f8):续作文本以
+    <system-reminder>[goal continuation] 包裹注入续跑回合。用户 probe 与
+    自动续跑存在竞速(probe 先到会取消 pending wake、由 steering 队列把
+    续作并入 probe 回合)—— 两种时序下续作都会出现在**全局事件流**的
+    某一回显里,故断言用全量事件流而非单条 submission 事件流。
     """
     artifact = "done.txt" if met else "other.txt"
     verdict = ('{"verdict":"met","evidence":["done.txt 已创建"]}' if met
                else '{"verdict":"unmet","remaining":"done.txt 未创建"}')
+    met_verdict = '{"verdict":"met","evidence":["done.txt 已创建"]}'
+    unmet_verdict = '{"verdict":"unmet","remaining":"done.txt 未创建"}'
     steps = script(plan_write("g.md", _PLAN), exit_plan(),
                    write_file(artifact, "产物"), say("执行完成"),
-                   say(verdict),  # goal 校验器消耗:判定 JSON(见 verifier.rs parse_verdict)
-                   echo())
+                   say(verdict),   # 第一回合校验器:判定 JSON(见 verifier.rs parse_verdict)
+                   echo(),         # 未达成时:自动续跑回合 1 回显(含 [goal continuation]);
+                                   # 达成时无续跑,此行被 probe 回合消耗
+                   say(unmet_verdict),  # 未达成时:续跑回合 1 校验器(仍 active → 再续跑)
+                   write_file("done.txt", "产物"),  # 未达成时:续跑回合 2 真正补齐目标产物
+                   say(met_verdict),  # 未达成时:续跑回合 2 校验器:met 且命令过 → Complete
+                   echo())         # probe 回合回显(续跑收敛后不再有续作注入)
     with serve_session(env=sandbox.mock_env(mock_script(steps))) as session:
         session.send({"type": "enter_goal_mode",
                       "goal": "创建 done.txt",
@@ -42,14 +55,24 @@ def test_G1_plan与goal正交(met, sandbox, serve_session, mock_script) -> None:
         events, timeline = drive_plan_turn(session, [{"type": "text", "text": "出方案"}], APPROVE)
         single_terminal(events, "turn_complete")
         assert (sandbox.cwd / artifact).exists()
-        # 下一轮:goal 校验发生在回合结束,续作文本并入下一条 user_input。
+        if not met:
+            # 直连 goal mode 在 unmet 后自动续跑(goal-cont-* submission)。先等
+            # 续跑收敛(目标补齐 → Complete)再发 probe,消除「用户输入抢先
+            # 取消挂起续跑」的竞速 —— 打断路径下续跑回合的回显会被吞掉。
+            wait_any(session, lambda ev: ev.get("id", "").startswith("goal-cont-")
+                     and ev["msg"]["type"] == "turn_complete", timeout=30)
+        # 下一轮:goal 校验发生在回合结束,续作文本并入自动续跑回合 ——
+        # 全局流里应恰好出现一次;probe(收敛后的普通回合)不再注入。
         probe = session.submit({"type": "user_input", "items": [{"type": "text", "text": "查看"}]})
         single_terminal(probe, "turn_complete")
-        flat = json.dumps(echo_json(probe), ensure_ascii=False)
+        all_text = echo_text(session.all_events())
+        probe_text = echo_text(probe)
         if met:
-            assert "[goal continuation]" not in flat, flat[:400]
+            assert "[goal continuation]" not in all_text, all_text[:400]
         else:
-            assert "[goal continuation]" in flat, flat[:400]
+            assert "[goal continuation]" in all_text, all_text[:400]
+            assert "[goal continuation]" not in probe_text, probe_text[:400]
+            assert (sandbox.cwd / "done.txt").exists()
 
 
 def test_G2_plan执行期使用远程工具(sandbox, serve_session, mock_script) -> None:
