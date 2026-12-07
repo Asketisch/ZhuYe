@@ -11,14 +11,22 @@
 
 ```bash
 make check                                            # cargo check --workspace
+make check-fast C=zhuye-core                          # single-crate fast type check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace                                # or make test-fast + make test-doc (parallel via nextest)
 ./tests/run_all.sh functional                         # capability coverage layer
 ./scripts/e2e.sh                                      # end-to-end smoke
 ```
 
 Examples and e2e both run on the offline `ZHUYE_MODEL=mock` model — no
 API key needed.
+
+## Build Caching & Disk Cleanup
+
+- **Lightweight debuginfo**: The root `Cargo.toml` sets `debug = 0` for external dependencies and `debug = "line-tables-only"` for workspace crates under `dev`/`test` (preserving accurate panic `file:line` traces with smaller `.rlib`s and faster linking); pass `CARGO_PROFILE_DEV_DEBUG=2` temporarily whenever variable-level `lldb` debugging is needed.
+- **Global `sccache` (recommended across repos)**: Because `dev` and `test` disable `incremental = false`, configuring `[build] rustc-wrapper = "sccache"` and `[env] SCCACHE_CACHE_SIZE = "15G"` in your user-level `~/.cargo/config.toml` shares cache objects across sibling repos without polluting tracked `.cargo/config.toml` files.
+- **Formatting**: CI enforces `cargo fmt --all -- --check` (~1–2s workspace-wide); avoid style-altering formatters.
+- **Automated & manual cleanup**: Cargo 1.100+ stores build units under `target/*/build/<crate>/<hash>/`. Run `make gc` (`GC_DAYS=7` by default) or `make gc-deep` when needed; configure `[cache] auto-clean-frequency = "3 days"` in `~/.cargo/config.toml` for global registry GC, and optionally schedule `~/.local/bin/zhuye-cargo-gc` to enforce a hard disk budget automatically.
 
 ## More Entry Points
 

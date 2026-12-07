@@ -43,7 +43,8 @@ make check-fast C=zhuye-core            # 单 crate 快查
 
 # 测试
 cargo test --workspace                    # 全量(CI 用 --all-targets)
-make test-fast                            # cargo nextest(需已安装 cargo-nextest)
+make test-fast                            # cargo nextest --all-targets(需已安装 cargo-nextest)
+make test-doc                             # 全 workspace 文档测试(与 test-fast 互补)
 make test-changed                         # nextest 只跑自 HEAD 起受变更影响的测试
 cargo test -p zhuye-core <test_name>    # 单个测试
 cargo test -p zhuye-tools -p zhuye-hooks    # 多 crate
@@ -64,7 +65,7 @@ cargo doc --no-deps
 
 # 打包分发 / 磁盘治理
 make dist                                 # DMG / tar.gz / zip 到 dist/
-make gc                                   # 清整个 target/ 中 cargo 不 GC 的中间产物(含 release-fast/交叉 target 的 incremental;曾膨胀 30+GB)
+make gc                                   # 清 incremental/examples/tmp 与 >7 天过期构建单元(适配 Cargo 1.100 v2 build-dir)
 
 # SDK 发布(PyPI / npm,详见 docs/release.md)
 ./scripts/release_sdk.sh check            # 版本一致性 + 双包构建检查(dry-run,不发布)
@@ -197,5 +198,5 @@ make gc                                   # 清整个 target/ 中 cargo 不 GC �
   的暗知识
 - 约一半 lib.rs 顶部有 `#![allow(clippy::...)]` 宽松头(clippy.toml 中
   `avoid-breaking-exported-api = false`);新代码仍以 `-D warnings` 全绿为门槛
-- `[profile.dev]` 刻意关闭 incremental、`[profile.release-fast]` 供本地快速迭代
+- `[profile.dev]` 刻意关闭 incremental(默认工作区 `line-tables-only`、外部依赖 `debug = 0`;单步查变量可临时设 `CARGO_PROFILE_DEV_DEBUG=2`),`[profile.release-fast]` 供本地快速迭代
   (见根 Cargo.toml 注释;发布分发用默认 release,thin LTO)

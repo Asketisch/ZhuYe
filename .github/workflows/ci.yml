@@ -54,6 +54,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -66,6 +69,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -89,6 +95,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -100,12 +109,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       # --no-fail-fast:一个 test binary 失败不阻断其余 binaries(一次
-      # 看到全部失败面,失败诊断不再打地鼠)。
-      - run: cargo test --workspace --all-targets --no-fail-fast
+      # 看到全部失败面,失败诊断不再打地鼠);nextest 不跑 doctest,故补跑 --doc。
+      - run: cargo nextest run --workspace --all-targets --no-fail-fast
+      - run: cargo test --workspace --doc
 
   # SDK 测试用本地 Node "mock serve" 驱动协议,不依赖 zhuye 二进制
   # 与网络(离线;真二进制的端到端覆盖在 Rust 集成测试 serve_stdio.rs)。
@@ -174,6 +190,9 @@ jobs:
       # 任何在仓库外执行的 cargo 都会报
       # "rustup could not choose a version of cargo to run"。
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

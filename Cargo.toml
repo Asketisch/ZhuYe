@@ -285,15 +285,24 @@ incremental = true
 
 # ── dev profile ─────────────────────────────────────────
 # 关掉 incremental:cargo 不会 GC `target/debug/incremental/`,
-# 不开 incremental 模式下该目录根本不会生成,长期占用可控。
-# 代价是首次 cargo build 略慢(同源码改动重编依赖关系需重计算),
-# 但收益是 `make gc` 不再是刚需、磁盘不再无界膨胀。
-# debug 字段保持默认(=2 完整变量名信息),TUI 单步调试体验不受影响。
+# 不开 incremental 模式下该目录根本不会生成,并可使全局 sccache 100% 命中。
+# 默认仅对工作区 crate 保留行号表(debug = "line-tables-only"),保证 panic
+# 堆栈精确到文件名与行号,同时显著缩小 .rlib/.o 体积并加速编译与链接;
+# 需用 lldb 单步查看局部变量时,按需传 CARGO_PROFILE_DEV_DEBUG=2 即可。
 [profile.dev]
 incremental = false
+debug = "line-tables-only"
+
+# 外部依赖开发期免生成 DWARF 符号(Cargo 通配符 "*" 不匹配 workspace 成员)。
+[profile.dev.package."*"]
+debug = 0
 
 # ── test profile ──────────────────────────────────────
 # 加速测试二进制编译(测试通常无需单步调试)。
 [profile.test]
-debug = 1            # 仅行号信息,减小测试产物体积、加速编译与链接
-codegen-units = 256  # 高并行度(cargo 默认值,显式声明便于后续调优)
+debug = "line-tables-only" # 仅行号表,减小 75 个测试二进制体积、加速编译与链接
+codegen-units = 256        # 高并行度(cargo 默认值,显式声明便于后续调优)
+
+# 包级覆盖不会自动从 profile.dev 继承到 profile.test,需显式关闭外部依赖测试期 debuginfo。
+[profile.test.package."*"]
+debug = 0
