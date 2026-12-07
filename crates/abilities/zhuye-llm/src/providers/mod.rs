@@ -23,6 +23,9 @@ use crate::request::ChatRequest;
 /// 让自动重试与用户反馈都能及时到来。LLM 端点(含内网 vLLM)正常建连
 /// 远快于 10s,超过即视为路径不通。
 const CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(10);
+/// 流式 HTTP 默认读空闲超时（120 秒）：仅在连接完全无字节回吐时触发断开，
+/// 配合上层 `max_attempts = 10` 与 `RETRY_TOTAL_BUDGET = 1200s` 让超时和断流场景均能跑满重试次数。
+pub(crate) const DEFAULT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 构建流式 provider 共用的 HTTP client(建连 + 读空闲双层超时)。
 ///
@@ -38,8 +41,8 @@ const CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(10);
 ///   防端点不可达时久挂;
 /// - `read_timeout`:**读空闲**超时 —— 每次读到数据即重置计时,流只要
 ///   还在吐字节就永不超时,只在连接真正挂死(无字节窗口超时)才断。
-///   默认 300s 覆盖推理模型 prefill/思考期的无字节窗口(对齐
-///   OpenAI/Anthropic 官方 SDK 600s 量级的包容度)。
+///   默认 120s（`DEFAULT_STREAM_READ_TIMEOUT`）兼顾深度推理模型 prefill/思考期
+///   无字节窗口，并与上层 `max_attempts = 10` 协同控制在 `1200s` 总预算内。
 pub(crate) fn stream_http_client(timeout: Duration) -> Result<reqwest::Client, LlmError> {
     reqwest::Client::builder()
         .connect_timeout(timeout.min(CONNECT_TIMEOUT_CAP))

@@ -1158,7 +1158,48 @@ async fn finalize_turn(
                 }),
             ))
             .await;
-    } else if turn_cancel.is_cancelled() || final_state.deferred_error.is_some() {
+    }
+
+    // 必须在 `.take()` 消费 deferred_error 之前捕获失败码、消息与 tried 摘要，
+    // 否则下方 RolloutRecord::InputDisposition.reason 只能写笼统的 `"error"`。
+    let (terminal_error_reason, suppress_bg_wake_on_failure) = if turn_cancel.is_cancelled() {
+        (None, false)
+    } else if let Some(error) = final_state.deferred_error.as_ref() {
+        let tried_summary = error
+            .details
+            .as_ref()
+            .and_then(|d| d.get("tried"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("outcome").and_then(|o| o.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty());
+        let reason = match tried_summary {
+            Some(outcomes) => format!(
+                "error:{}:{} [tried: {}]",
+                error.code, error.message, outcomes
+            ),
+            None => format!("error:{}:{}", error.code, error.message),
+        };
+        let suppress = matches!(
+            error.code.as_str(),
+            "ALL_CREDENTIALS_EXHAUSTED"
+                | "MAX_ATTEMPTS"
+                | "RETRY_BUDGET_EXHAUSTED"
+                | "AUTH_FAILED"
+                | "RATE_LIMITED"
+        );
+        (Some(reason), suppress)
+    } else {
+        (None, false)
+    };
+
+    if !final_state.completed_normally
+        && (turn_cancel.is_cancelled() || final_state.deferred_error.is_some())
+    {
         // v1.10:取消**优先于**并发错误 —— 被取消的回合终态也必须是 Cancelled。
         let event = if turn_cancel.is_cancelled() {
             let reason = if shared.cfg.cancel.is_cancelled() {
@@ -1187,6 +1228,12 @@ async fn finalize_turn(
         let _ = turn_tx.send(Event::new(sub_id.to_string(), event)).await;
     }
 
+    if final_state.completed_normally {
+        *shared.suppress_auto_bg_wake.lock() = false;
+    } else if suppress_bg_wake_on_failure {
+        *shared.suppress_auto_bg_wake.lock() = true;
+    }
+
     shared.active_turns.lock().remove(&turn_id);
     if *shared.pending_goal_wake.lock() {
         shared.goal_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
@@ -1210,10 +1257,7 @@ async fn finalize_turn(
         } else {
             (
                 "failed".into(),
-                final_state
-                    .deferred_error
-                    .as_ref()
-                    .map_or_else(|| "error".to_string(), |e| format!("error:{}", e.code)),
+                terminal_error_reason.unwrap_or_else(|| "error".to_string()),
             )
         };
         persist_rollout_best_effort(

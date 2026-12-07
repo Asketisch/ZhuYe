@@ -8,6 +8,7 @@
 mod stream;
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,28 +16,31 @@ use tokio::time::sleep;
 use zhuye_hooks::{HookContext, HookEvent};
 use zhuye_llm::{AssistantContent, ChatMessage, ChatRequest, CooldownReason, LlmError, Role};
 use zhuye_protocol::{
-    CompositionCategory, CompositionCategoryId, ContentBlock, ContextCompositionEvent, ErrorEvent,
-    Event, EventMsg, QuotaExhaustedEvent, RolloutRecord, RoutingEvent, RoutingEventKind,
-    StreamErrorEvent, TokenCountEvent, TriedCredential,
+    AgentMessageResetEvent, CompositionCategory, CompositionCategoryId, ContentBlock,
+    ContextCompositionEvent, ErrorEvent, Event, EventMsg, QuotaExhaustedEvent, RolloutRecord,
+    RoutingEvent, RoutingEventKind, StreamErrorEvent, StreamRecoveryEvent, TokenCountEvent,
+    TriedCredential,
 };
 
 use super::nudge::MAX_AUTO_CONTINUATIONS;
-use super::retry::{RetryAction, classify_action, error_code, outcome_code, retry_backoff_ms};
+use super::retry::{
+    RetryAction, build_cooldown_reason, classify_action, error_code, isolated_server_retry_base_ms,
+    outcome_code, retry_backoff_ms,
+};
 use crate::graph::GraphNode;
 use crate::graph::nodes::persist_assistant_step;
 use crate::graph::state::AgentState;
 use crate::submission_loop::NodeContext;
 use zhuye_recovery::recovery_meta_to_messages;
 
-use crate::graph::nodes::model_call::stream::process_stream_events;
+use crate::graph::nodes::model_call::stream::{MidstreamFailure, process_stream_events};
 
-/// 单次 `model_call` 跨全部重试的总时长预算(5 分钟)。
+/// 单次 `model_call` 跨全部重试的总时长预算(20 分钟，覆盖 10 × 120s 读空闲超时或长断流重试)。
 ///
-/// 与 `RoutingPolicy::max_attempts`(次数上限)互补:次数限不住
-/// 「每次都要等满超时」的死端点(建连 / 读空闲超时 × 10 次可达
-/// 几十分钟)。超过本预算立即放弃并报 `RETRY_BUDGET_EXHAUSTED`,
-/// 保证用户能在可接受的时间内拿到明确失败。
-const RETRY_TOTAL_BUDGET: Duration = Duration::from_secs(300);
+/// 与 `RoutingPolicy::max_attempts`(默认 10 次)互补:既让真正的 10 次
+/// 读超时/断流/5xx 重试能够完整走完，又防止配置了超大 timeout_secs 的
+/// 死端点无限空转。超过本预算后以 `RETRY_BUDGET_EXHAUSTED` 收场。
+const RETRY_TOTAL_BUDGET: Duration = Duration::from_secs(1200);
 
 /// 是否已超出重试总时长预算(抽成纯函数便于单测)。
 fn retry_budget_exhausted(elapsed: Duration) -> bool {
@@ -609,249 +613,37 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             }
             Err(zhuye_llm::task_budget::BudgetedCallError::Model(e)) => {
                 let action = classify_action(&e, default_cooldown_rate_limited);
-                let outcome = outcome_code(&e).to_string();
-                last_error_code = Some(outcome.clone());
-                // v1.10:单凭证且无 fallback 模型时,RetrySame 不把当前
-                // 凭证排除出候选 —— 排除等于直接 ALL_CREDENTIALS_EXHAUSTED,
-                // 「默认自动重试 10 次」在单凭证配置下永远不可达。
-                let mut keep_client_for_retry = false;
-                match action {
-                    RetryAction::CooldownAndFailover { cooldown } => {
-                        let reason = match &e {
-                            LlmError::RateLimited { .. } => {
-                                CooldownReason::RateLimited { retry_after_ms: 0 }
-                            }
-                            LlmError::Overloaded { .. } => CooldownReason::Overloaded,
-                            LlmError::Provider { status, .. } => {
-                                CooldownReason::Provider5xx { status: *status }
-                            }
-                            LlmError::Auth => CooldownReason::Auth,
-                            _ => CooldownReason::Auth,
-                        };
-                        ctx.registry
-                            .mark_cooldown(&pool_name, &label, cooldown, reason);
-                        let cooldown_until_ms = Some(cooldown.as_millis() as u64);
-                        let _ = ctx
-                            .event_tx
-                            .send(Event::new(
-                                ctx.sub_id.clone(),
-                                EventMsg::Routing(RoutingEvent {
-                                    kind: RoutingEventKind::CooldownStarted,
-                                    role: "main".into(),
-                                    from_credential: Some(label.clone()),
-                                    to_credential: None,
-                                    reason: outcome.clone(),
-                                    cooldown_until_ms,
-                                }),
-                            ))
-                            .await;
-                    }
-                    RetryAction::QuotaExhausted { cooldown } => {
-                        // v1.12 智能切换:错误体分类出的额度耗尽。与
-                        // quota_tracker 判定的窗口耗尽(成功调用后检查,
-                        // 下方 AfterModelCall 钩子处)共用同一套事件契约 ——
-                        // 凭据按 QuotaExhausted 长冷却 + 广播 QuotaExhausted
-                        // 事件,宿主余额 UI / 智能切换依赖此信号。
-                        // used/max 未知(错误体不带统计),填 0。
-                        let window_ends_secs = cooldown.as_secs();
-                        ctx.registry.mark_cooldown(
-                            &pool_name,
-                            &label,
-                            cooldown,
-                            CooldownReason::QuotaExhausted { window_ends_secs },
-                        );
-                        let _ = ctx
-                            .event_tx
-                            .send(Event::new(
-                                ctx.sub_id.clone(),
-                                EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
-                                    provider: pool_name.clone(),
-                                    label: label.clone(),
-                                    used_tokens: 0,
-                                    max_tokens: 0,
-                                    window_ends_secs,
-                                }),
-                            ))
-                            .await;
-                        let cooldown_until_ms = Some(cooldown.as_millis() as u64);
-                        let _ = ctx
-                            .event_tx
-                            .send(Event::new(
-                                ctx.sub_id.clone(),
-                                EventMsg::Routing(RoutingEvent {
-                                    kind: RoutingEventKind::CooldownStarted,
-                                    role: "main".into(),
-                                    from_credential: Some(label.clone()),
-                                    to_credential: None,
-                                    reason: outcome.clone(),
-                                    cooldown_until_ms,
-                                }),
-                            ))
-                            .await;
-                    }
-                    RetryAction::RetrySame { delay_ms } => {
-                        let backoff = retry_backoff_ms(delay_ms, attempt);
-                        let exhausted_same_cred = per_cred_attempts
-                            .get(&cred_ptr)
-                            .copied()
-                            .is_some_and(|ca| ca >= 2);
-                        let same_pool_alt =
-                            has_same_pool_alternative(ctx, &spec, &exclude, &client);
-                        if same_pool_alt {
-                            if retry_cancelled(&ctx.cancel, backoff).await {
-                                return None;
-                            }
-                            if exhausted_same_cred {
-                                let _ = ctx
-                                    .event_tx
-                                    .send(Event::new(
-                                        ctx.sub_id.clone(),
-                                        EventMsg::Routing(RoutingEvent {
-                                            kind: RoutingEventKind::Switched,
-                                            role: "main".into(),
-                                            from_credential: Some(label.clone()),
-                                            to_credential: None,
-                                            reason: "retry_same_exhausted".into(),
-                                            cooldown_until_ms: None,
-                                        }),
-                                    ))
-                                    .await;
-                            }
-                        } else if exhausted_same_cred {
-                            if retry_cancelled(&ctx.cancel, backoff).await {
-                                return None;
-                            }
-                            if let Some(sw) = dispatch_pool_exhausted(
-                                ctx,
-                                &spec,
-                                attempt,
-                                &tried_specs,
-                                Some(outcome.clone()),
-                            )
-                            .await
-                            {
-                                tried.push(TriedCredential {
-                                    label: label.clone(),
-                                    outcome: outcome.clone(),
-                                });
-                                apply_pool_fallback_switch(
-                                    ctx,
-                                    &mut spec,
-                                    &mut tried_specs,
-                                    &mut request,
-                                    &mut exclude,
-                                    &resolve_for_request,
-                                    sw,
-                                )
-                                .await;
-                                last_error_code = None;
-                                continue;
-                            }
-                            // 单凭证且无可用跨模型 fallback:重置计数继续同凭证退避重试,
-                            // 直到烧满 max_attempts。
-                            if let Some(ca) = per_cred_attempts.get_mut(&cred_ptr) {
-                                *ca = 0;
-                            }
-                            keep_client_for_retry = true;
-                        } else {
-                            // 单凭证首次瞬时失败:保留当前凭据与计数等待下次确认,避免
-                            // 一次瞬时抖动即丢弃或跨模型破缓存。
-                            keep_client_for_retry = true;
-                            if retry_cancelled(&ctx.cancel, backoff).await {
-                                return None;
-                            }
-                        }
-                    }
-                    RetryAction::GiveUp => {
-                        tried.push(TriedCredential {
-                            label: label.clone(),
-                            outcome: outcome.clone(),
-                        });
-                        // v1.10:不在此处直接发 Error —— 写 deferred_error 让
-                        // submission loop 统一发「Error + TurnAborted」,保证
-                        // 失败回合必有 turn 终态(否则客户端 turn 卡在 streaming)。
-                        if state.deferred_error.is_none() {
-                            state.deferred_error = Some(ErrorEvent {
-                                code: error_code(&e).into(),
-                                message: e.to_string(),
-                                details: Some(serde_json::json!({
-                                    "provider": provider_name,
-                                    "credential_label": label,
-                                    "tried": tried.clone(),
-                                })),
-                            });
-                        }
-                        // v1.x:补一条 failed span(此前失败调用在 telemetry
-                        // 里完全不可见)。
-                        record_failed_model_call(
-                            ctx,
-                            &spec,
-                            Some(&provider_name),
-                            attempt,
-                            &e.to_string(),
-                            llm_call_started,
-                        );
-                        return None;
-                    }
-                    RetryAction::Failover => {}
+                let mut loop_ctx = RetryLoopState {
+                    spec: &mut spec,
+                    tried_specs: &mut tried_specs,
+                    tried: &mut tried,
+                    request: &mut request,
+                    exclude: &mut exclude,
+                    per_cred_attempts: &mut per_cred_attempts,
+                    last_error_code: &mut last_error_code,
+                    resolve_for_request: &resolve_for_request,
+                    attempt,
+                    llm_call_started,
+                };
+                match handle_retry_or_cooldown(
+                    ctx,
+                    state,
+                    &mut loop_ctx,
+                    &client,
+                    cred_ptr,
+                    &provider_name,
+                    &pool_name,
+                    &label,
+                    action,
+                    Some(e),
+                    false,
+                    true,
+                )
+                .await
+                {
+                    ControlFlow::Continue(()) => continue,
+                    ControlFlow::Break(()) => return None,
                 }
-                tried.push(TriedCredential {
-                    label: label.clone(),
-                    outcome: outcome.clone(),
-                });
-                let _ = ctx
-                    .event_tx
-                    .send(Event::new(
-                        ctx.sub_id.clone(),
-                        EventMsg::StreamError(StreamErrorEvent {
-                            code: error_code(&e).into(),
-                            message: e.to_string(),
-                            retry_in_ms: match action {
-                                RetryAction::CooldownAndFailover { cooldown }
-                                | RetryAction::QuotaExhausted { cooldown } => {
-                                    cooldown.as_millis() as u64
-                                }
-                                // 与实际 sleep 同公式(指数退避),UI 展示
-                                // 的等待时长与真实等待一致。
-                                RetryAction::RetrySame { delay_ms } => {
-                                    retry_backoff_ms(delay_ms, attempt)
-                                }
-                                _ => 0,
-                            },
-                            provider: Some(provider_name.clone()),
-                            credential_label: Some(label.clone()),
-                            tried: Some(tried.clone()),
-                        }),
-                    ))
-                    .await;
-                // v1.10:单凭证 RetrySame 保留当前凭证不排除(见上方
-                // keep_client_for_retry);其余路径照旧排除。
-                if !keep_client_for_retry {
-                    exclude.push(client.clone());
-                }
-                if !matches!(action, RetryAction::RetrySame { .. }) {
-                    let _ = ctx
-                        .event_tx
-                        .send(Event::new(
-                            ctx.sub_id.clone(),
-                            EventMsg::Routing(RoutingEvent {
-                                kind: RoutingEventKind::Switched,
-                                role: "main".into(),
-                                from_credential: Some(label.clone()),
-                                to_credential: None,
-                                reason: outcome,
-                                cooldown_until_ms: match action {
-                                    RetryAction::CooldownAndFailover { cooldown }
-                                    | RetryAction::QuotaExhausted { cooldown } => {
-                                        Some(cooldown.as_millis() as u64)
-                                    }
-                                    _ => None,
-                                },
-                            }),
-                        ))
-                        .await;
-                }
-                continue;
             }
         };
 
@@ -860,7 +652,6 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             &mut tried,
             &stream::AttemptCtx {
                 provider_name: &provider_name,
-                pool_name: &pool_name,
                 label: &label,
                 attempt,
             },
@@ -874,95 +665,41 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             Ok((tb, tc, usg, prov, lbl, trunc, think)) => {
                 break (tb, tc, usg, prov, lbl, trunc, think, client.clone());
             }
-            Err(action) => {
-                last_error_code = Some(match &action {
-                    RetryAction::RetrySame { .. } => "retry_same".to_string(),
-                    RetryAction::Failover => "failover".to_string(),
-                    RetryAction::CooldownAndFailover { .. } => "cooldown_and_failover".to_string(),
-                    RetryAction::QuotaExhausted { .. } => "quota_exhausted".to_string(),
-                    RetryAction::GiveUp => "give_up".to_string(),
-                });
-                match action {
-                    RetryAction::RetrySame { delay_ms } => {
-                        let backoff = retry_backoff_ms(delay_ms, attempt);
-                        let exhausted_same_cred = per_cred_attempts
-                            .get(&cred_ptr)
-                            .copied()
-                            .is_some_and(|ca| ca >= 2);
-                        let same_pool_alt =
-                            has_same_pool_alternative(ctx, &spec, &exclude, &client);
-                        if exhausted_same_cred {
-                            if same_pool_alt {
-                                let _ = ctx
-                                    .event_tx
-                                    .send(Event::new(
-                                        ctx.sub_id.clone(),
-                                        EventMsg::Routing(RoutingEvent {
-                                            kind: RoutingEventKind::Switched,
-                                            role: "main".into(),
-                                            from_credential: Some(label.clone()),
-                                            to_credential: None,
-                                            reason: "retry_same_exhausted".into(),
-                                            cooldown_until_ms: None,
-                                        }),
-                                    ))
-                                    .await;
-                                exclude.push(client.clone());
-                                continue;
-                            }
-                            if let Some(sw) = dispatch_pool_exhausted(
-                                ctx,
-                                &spec,
-                                attempt,
-                                &tried_specs,
-                                Some("retry_same_exhausted".into()),
-                            )
-                            .await
-                            {
-                                apply_pool_fallback_switch(
-                                    ctx,
-                                    &mut spec,
-                                    &mut tried_specs,
-                                    &mut request,
-                                    &mut exclude,
-                                    &resolve_for_request,
-                                    sw,
-                                )
-                                .await;
-                                last_error_code = None;
-                                continue;
-                            }
-                            if let Some(ca) = per_cred_attempts.get_mut(&cred_ptr) {
-                                *ca = 0;
-                            }
-                        }
-                        if retry_cancelled(&ctx.cancel, backoff).await {
-                            return None;
-                        }
-                        continue;
-                    }
-                    RetryAction::Failover => {
-                        exclude.push(client.clone());
-                        continue;
-                    }
-                    // 冷却类动作已由上方分支登记冷却(next_for 的冷却过滤
-                    // 会跳过该凭据),无需再 exclude —— 直接进入下一轮派位。
-                    RetryAction::CooldownAndFailover { .. }
-                    | RetryAction::QuotaExhausted { .. } => continue,
-                    RetryAction::GiveUp => {
-                        // v1.x:mid-stream 错误彻底放弃时补一条 failed span
-                        // (错误详情已由 process_stream_events 发 StreamError
-                        // 事件,这里只记 span 骨架)。
-                        record_failed_model_call(
-                            ctx,
-                            &spec,
-                            Some(&provider_name),
-                            attempt,
-                            "stream error (give up)",
-                            llm_call_started,
-                        );
-                        return None;
-                    }
+            Err(MidstreamFailure {
+                action,
+                error,
+                had_visible_output,
+            }) => {
+                let mut loop_ctx = RetryLoopState {
+                    spec: &mut spec,
+                    tried_specs: &mut tried_specs,
+                    tried: &mut tried,
+                    request: &mut request,
+                    exclude: &mut exclude,
+                    per_cred_attempts: &mut per_cred_attempts,
+                    last_error_code: &mut last_error_code,
+                    resolve_for_request: &resolve_for_request,
+                    attempt,
+                    llm_call_started,
+                };
+                match handle_retry_or_cooldown(
+                    ctx,
+                    state,
+                    &mut loop_ctx,
+                    &client,
+                    cred_ptr,
+                    &provider_name,
+                    &pool_name,
+                    &label,
+                    action,
+                    error,
+                    had_visible_output,
+                    false,
+                )
+                .await
+                {
+                    ControlFlow::Continue(()) => continue,
+                    ControlFlow::Break(()) => return None,
                 }
             }
         }
@@ -999,6 +736,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             Some(&success_provider),
             0,
             "suspicious empty model result",
+            &tried,
             llm_call_started,
         );
         state.deferred_error = Some(ErrorEvent {
@@ -1549,6 +1287,446 @@ async fn apply_pool_fallback_switch<F>(
         .await;
 }
 
+/// 单次失败尝试进入 `handle_retry_or_cooldown` 所需的可变循环状态。
+struct RetryLoopState<'a, F> {
+    spec: &'a mut String,
+    tried_specs: &'a mut Vec<String>,
+    tried: &'a mut Vec<TriedCredential>,
+    request: &'a mut ChatRequest,
+    exclude: &'a mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
+    per_cred_attempts: &'a mut HashMap<usize, u32>,
+    last_error_code: &'a mut Option<String>,
+    resolve_for_request: &'a F,
+    attempt: u32,
+    llm_call_started: std::time::Instant,
+}
+
+/// 统一处理建流阶段与流消费阶段的所有失败（`RetrySame` / `CooldownAndFailover` / `QuotaExhausted` / `Failover` / `GiveUp`），
+/// 并在单凭据无 fallback 的服务端 5xx/Overloaded 超时场景下保底走满 `max_attempts` 次退避重试。
+#[allow(clippy::too_many_arguments)]
+async fn handle_retry_or_cooldown<F>(
+    ctx: &NodeContext,
+    state: &mut AgentState,
+    loop_state: &mut RetryLoopState<'_, F>,
+    client: &Arc<dyn zhuye_llm::ModelClient>,
+    cred_ptr: usize,
+    provider_name: &str,
+    pool_name: &str,
+    label: &str,
+    action: RetryAction,
+    error: Option<LlmError>,
+    had_visible_output: bool,
+    exclude_on_init_retry_same_alt: bool,
+) -> ControlFlow<()>
+where
+    F: Fn(&str, &mut Vec<zhuye_llm::ToolSpec>, &mut zhuye_llm::SystemBlocks),
+{
+    match action {
+        RetryAction::GiveUp => {
+            if let Some(e) = error {
+                let outcome = outcome_code(&e).to_string();
+                loop_state.tried.push(TriedCredential {
+                    label: label.to_string(),
+                    outcome,
+                });
+                if state.deferred_error.is_none() {
+                    state.deferred_error = Some(ErrorEvent {
+                        code: error_code(&e).into(),
+                        message: e.to_string(),
+                        details: Some(serde_json::json!({
+                            "provider": provider_name,
+                            "credential_label": label,
+                            "tried": loop_state.tried.clone(),
+                        })),
+                    });
+                }
+                record_failed_model_call(
+                    ctx,
+                    loop_state.spec,
+                    Some(provider_name),
+                    loop_state.attempt,
+                    &e.to_string(),
+                    loop_state.tried,
+                    loop_state.llm_call_started,
+                );
+            } else {
+                record_failed_model_call(
+                    ctx,
+                    loop_state.spec,
+                    Some(provider_name),
+                    loop_state.attempt,
+                    "stream error (give up)",
+                    loop_state.tried,
+                    loop_state.llm_call_started,
+                );
+            }
+            ControlFlow::Break(())
+        }
+        RetryAction::Failover => {
+            if let Some(e) = error {
+                let outcome = outcome_code(&e).to_string();
+                *loop_state.last_error_code = Some(outcome.clone());
+                loop_state.tried.push(TriedCredential {
+                    label: label.to_string(),
+                    outcome: outcome.clone(),
+                });
+                emit_retry_stream_error(
+                    ctx,
+                    &e,
+                    provider_name,
+                    label,
+                    loop_state.attempt,
+                    0,
+                    had_visible_output,
+                    loop_state.tried,
+                )
+                .await;
+                emit_routing_switched(ctx, label, outcome, None).await;
+            } else {
+                *loop_state.last_error_code = Some("failover".to_string());
+            }
+            loop_state.exclude.push(client.clone());
+            ControlFlow::Continue(())
+        }
+        RetryAction::RetrySame { delay_ms } => {
+            let backoff = retry_backoff_ms(delay_ms, loop_state.attempt);
+            let outcome = error
+                .as_ref()
+                .map(|e| outcome_code(e).to_string())
+                .unwrap_or_else(|| "retry_same".to_string());
+            *loop_state.last_error_code = Some(outcome.clone());
+            if let Some(e) = error.as_ref() {
+                loop_state.tried.push(TriedCredential {
+                    label: label.to_string(),
+                    outcome: outcome.clone(),
+                });
+                emit_retry_stream_error(
+                    ctx,
+                    e,
+                    provider_name,
+                    label,
+                    loop_state.attempt,
+                    backoff,
+                    had_visible_output,
+                    loop_state.tried,
+                )
+                .await;
+            }
+            let exhausted_same_cred = loop_state
+                .per_cred_attempts
+                .get(&cred_ptr)
+                .copied()
+                .is_some_and(|ca| ca >= 2);
+            let same_pool_alt =
+                has_same_pool_alternative(ctx, loop_state.spec, loop_state.exclude, client);
+            if same_pool_alt {
+                if exclude_on_init_retry_same_alt {
+                    if retry_cancelled(&ctx.cancel, backoff).await {
+                        return ControlFlow::Break(());
+                    }
+                    if exhausted_same_cred {
+                        emit_routing_switched(ctx, label, "retry_same_exhausted".into(), None)
+                            .await;
+                    }
+                    loop_state.exclude.push(client.clone());
+                    return ControlFlow::Continue(());
+                }
+                if exhausted_same_cred {
+                    emit_routing_switched(ctx, label, "retry_same_exhausted".into(), None).await;
+                    loop_state.exclude.push(client.clone());
+                    return ControlFlow::Continue(());
+                }
+                if retry_cancelled(&ctx.cancel, backoff).await {
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(());
+            }
+            if exhausted_same_cred {
+                if retry_cancelled(&ctx.cancel, backoff).await {
+                    return ControlFlow::Break(());
+                }
+                let fallback_reason = if exclude_on_init_retry_same_alt {
+                    outcome
+                } else {
+                    "retry_same_exhausted".to_string()
+                };
+                if let Some(sw) = dispatch_pool_exhausted(
+                    ctx,
+                    loop_state.spec,
+                    loop_state.attempt,
+                    loop_state.tried_specs,
+                    Some(fallback_reason),
+                )
+                .await
+                {
+                    apply_pool_fallback_switch(
+                        ctx,
+                        loop_state.spec,
+                        loop_state.tried_specs,
+                        loop_state.request,
+                        loop_state.exclude,
+                        loop_state.resolve_for_request,
+                        sw,
+                    )
+                    .await;
+                    *loop_state.last_error_code = None;
+                    return ControlFlow::Continue(());
+                }
+                // 单凭据且无跨模型 fallback：重置 per-cred 计数继续原地重试，直到耗尽 max_attempts
+                if let Some(ca) = loop_state.per_cred_attempts.get_mut(&cred_ptr) {
+                    *ca = 0;
+                }
+                return ControlFlow::Continue(());
+            }
+            if retry_cancelled(&ctx.cancel, backoff).await {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        RetryAction::CooldownAndFailover { cooldown }
+        | RetryAction::QuotaExhausted { cooldown } => {
+            let Some(e) = error else {
+                *loop_state.last_error_code = Some("cooldown_and_failover".to_string());
+                return ControlFlow::Continue(());
+            };
+            let outcome = outcome_code(&e).to_string();
+            *loop_state.last_error_code = Some(outcome.clone());
+            let same_pool_alt =
+                has_same_pool_alternative(ctx, loop_state.spec, loop_state.exclude, client);
+            let is_quota = matches!(action, RetryAction::QuotaExhausted { .. });
+
+            // 单凭据且无备用池时：对于 5xx（含 502/504 网关超时）和 529 Overloaded，先查询是否有
+            // fallback 模型可接管；无 fallback 则走原地退避重试（烧满 max_attempts=10），绝不在第 1 次就冷却打死。
+            if !is_quota
+                && !same_pool_alt
+                && let Some(base_ms) = isolated_server_retry_base_ms(&e)
+            {
+                if let Some(sw) = dispatch_pool_exhausted(
+                    ctx,
+                    loop_state.spec,
+                    loop_state.attempt,
+                    loop_state.tried_specs,
+                    Some(outcome.clone()),
+                )
+                .await
+                {
+                    mark_cooldown_and_emit(
+                        ctx,
+                        pool_name,
+                        label,
+                        cooldown,
+                        build_cooldown_reason(&e),
+                        false,
+                        &outcome,
+                    )
+                    .await;
+                    loop_state.tried.push(TriedCredential {
+                        label: label.to_string(),
+                        outcome,
+                    });
+                    emit_retry_stream_error(
+                        ctx,
+                        &e,
+                        provider_name,
+                        label,
+                        loop_state.attempt,
+                        cooldown.as_millis() as u64,
+                        had_visible_output,
+                        loop_state.tried,
+                    )
+                    .await;
+                    apply_pool_fallback_switch(
+                        ctx,
+                        loop_state.spec,
+                        loop_state.tried_specs,
+                        loop_state.request,
+                        loop_state.exclude,
+                        loop_state.resolve_for_request,
+                        sw,
+                    )
+                    .await;
+                    *loop_state.last_error_code = None;
+                    return ControlFlow::Continue(());
+                }
+
+                let backoff = retry_backoff_ms(base_ms, loop_state.attempt);
+                loop_state.tried.push(TriedCredential {
+                    label: label.to_string(),
+                    outcome,
+                });
+                emit_retry_stream_error(
+                    ctx,
+                    &e,
+                    provider_name,
+                    label,
+                    loop_state.attempt,
+                    backoff,
+                    had_visible_output,
+                    loop_state.tried,
+                )
+                .await;
+                if let Some(ca) = loop_state.per_cred_attempts.get_mut(&cred_ptr) {
+                    *ca = 0;
+                }
+                if retry_cancelled(&ctx.cancel, backoff).await {
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(());
+            }
+
+            let reason = if is_quota {
+                CooldownReason::QuotaExhausted {
+                    window_ends_secs: cooldown.as_secs(),
+                }
+            } else {
+                build_cooldown_reason(&e)
+            };
+            mark_cooldown_and_emit(ctx, pool_name, label, cooldown, reason, is_quota, &outcome)
+                .await;
+            loop_state.tried.push(TriedCredential {
+                label: label.to_string(),
+                outcome: outcome.clone(),
+            });
+            let retry_in_ms = cooldown.as_millis() as u64;
+            emit_retry_stream_error(
+                ctx,
+                &e,
+                provider_name,
+                label,
+                loop_state.attempt,
+                retry_in_ms,
+                had_visible_output,
+                loop_state.tried,
+            )
+            .await;
+            if exclude_on_init_retry_same_alt {
+                loop_state.exclude.push(client.clone());
+                emit_routing_switched(ctx, label, outcome, Some(retry_in_ms)).await;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+async fn mark_cooldown_and_emit(
+    ctx: &NodeContext,
+    pool_name: &str,
+    label: &str,
+    cooldown: Duration,
+    reason: CooldownReason,
+    is_quota: bool,
+    outcome: &str,
+) {
+    ctx.registry
+        .mark_cooldown(pool_name, label, cooldown, reason);
+    if is_quota {
+        let _ = ctx
+            .event_tx
+            .send(Event::new(
+                ctx.sub_id.clone(),
+                EventMsg::QuotaExhausted(QuotaExhaustedEvent {
+                    provider: pool_name.to_string(),
+                    label: label.to_string(),
+                    used_tokens: 0,
+                    max_tokens: 0,
+                    window_ends_secs: cooldown.as_secs(),
+                }),
+            ))
+            .await;
+    }
+    let _ = ctx
+        .event_tx
+        .send(Event::new(
+            ctx.sub_id.clone(),
+            EventMsg::Routing(RoutingEvent {
+                kind: RoutingEventKind::CooldownStarted,
+                role: "main".into(),
+                from_credential: Some(label.to_string()),
+                to_credential: None,
+                reason: outcome.to_string(),
+                cooldown_until_ms: Some(cooldown.as_millis() as u64),
+            }),
+        ))
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_retry_stream_error(
+    ctx: &NodeContext,
+    e: &LlmError,
+    provider_name: &str,
+    label: &str,
+    attempt: u32,
+    retry_in_ms: u64,
+    had_visible_output: bool,
+    tried: &[TriedCredential],
+) {
+    let code = error_code(e);
+    let _ = ctx
+        .event_tx
+        .send(Event::new(
+            ctx.sub_id.clone(),
+            EventMsg::StreamError(StreamErrorEvent {
+                code: code.into(),
+                message: e.to_string(),
+                retry_in_ms,
+                provider: Some(provider_name.to_string()),
+                credential_label: Some(label.to_string()),
+                tried: Some(tried.to_vec()),
+            }),
+        ))
+        .await;
+    if had_visible_output {
+        let _ = ctx
+            .event_tx
+            .send(Event::new(
+                ctx.sub_id.clone(),
+                EventMsg::AgentMessageReset(AgentMessageResetEvent {
+                    reason_code: code.into(),
+                    retry_in_ms,
+                }),
+            ))
+            .await;
+        let _ = ctx
+            .event_tx
+            .send(Event::new(
+                ctx.sub_id.clone(),
+                EventMsg::StreamRecoveryRetryStarted(StreamRecoveryEvent {
+                    attempt,
+                    reason_code: code.into(),
+                    transient: None,
+                    anchor: Some("previous_message".into()),
+                    discarded_text_chars: None,
+                    discarded_thinking_chars: None,
+                    retry_in_ms: Some(retry_in_ms),
+                }),
+            ))
+            .await;
+    }
+}
+
+async fn emit_routing_switched(
+    ctx: &NodeContext,
+    label: &str,
+    reason: String,
+    cooldown_until_ms: Option<u64>,
+) {
+    let _ = ctx
+        .event_tx
+        .send(Event::new(
+            ctx.sub_id.clone(),
+            EventMsg::Routing(RoutingEvent {
+                kind: RoutingEventKind::Switched,
+                role: "main".into(),
+                from_credential: Some(label.to_string()),
+                to_credential: None,
+                reason,
+                cooldown_until_ms,
+            }),
+        ))
+        .await;
+}
+
 /// 判断排除当前凭据后同 `spec` 池内是否还有其他可用凭据。
 fn has_same_pool_alternative(
     ctx: &NodeContext,
@@ -1593,7 +1771,7 @@ async fn failed(
         attempt,
         started,
     } = *call;
-    record_failed_model_call(ctx, model, provider, attempt, code, started);
+    record_failed_model_call(ctx, model, provider, attempt, code, &tried, started);
     if state.deferred_error.is_none() {
         let elapsed_secs = started.elapsed().as_secs();
         state.deferred_error = Some(ErrorEvent {
@@ -1622,8 +1800,19 @@ fn record_failed_model_call(
     provider: Option<&str>,
     attempt: u32,
     error: &str,
+    tried: &[TriedCredential],
     started: std::time::Instant,
 ) {
+    tracing::warn!(
+        session_id = %ctx.session_id,
+        turn_id = %ctx.turn_id,
+        model = %model,
+        provider = ?provider,
+        attempt,
+        error = %error,
+        ?tried,
+        "model_call: 模型调用失败"
+    );
     let Some(sink) = ctx.telemetry.as_ref() else {
         return;
     };
@@ -1642,7 +1831,7 @@ fn record_failed_model_call(
         Some(&ctx.turn_id.to_string()),
         model_ref,
         serde_json::json!({ "model": model, "attempt": attempt }),
-        serde_json::json!({ "error": error }),
+        serde_json::json!({ "error": error, "tried": tried }),
         zhuye_telemetry::UsageSnapshot::default(),
         started.elapsed().as_millis() as u64,
         attempt,

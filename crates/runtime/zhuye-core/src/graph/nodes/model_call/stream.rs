@@ -66,14 +66,35 @@ pub type StreamResult = (
 
 /// 单次流式尝试的上报上下文:provider 名 / 路由池名 / 凭证标签 / 尝试序号。
 ///
-/// 打成一个结构体只为收敛参数个数与语义:错误分类、cooldown、事件上报
-/// 都以这四元组为坐标系;`attempt` 用于把 RetrySame 的指数退避时长算成
+/// 打成一个结构体只为收敛参数个数与语义:错误分类、冷却判定、事件上报
+/// 都以这三元组为坐标系;`attempt` 用于把 RetrySame 的指数退避时长算成
 /// 与 model_call 实际 sleep 一致的 `retry_in_ms`。
 pub(crate) struct AttemptCtx<'a> {
     pub provider_name: &'a str,
-    pub pool_name: &'a str,
     pub label: &'a str,
     pub attempt: u32,
+}
+
+/// 流式消费失败返回给上层重试循环的结构化信息。
+///
+/// 对于 `CooldownAndFailover` / `QuotaExhausted`（或部分无需在流层冷却的动作），
+/// `error = Some(e)` 交由 `model_call` 统一决定「跨凭据冷却切换」或「单凭据就地重试」，
+/// 避免在未知晓备用池/fallback 状态时过早锁定唯一凭据。
+#[derive(Debug)]
+pub(crate) struct MidstreamFailure {
+    pub action: RetryAction,
+    pub error: Option<LlmError>,
+    pub had_visible_output: bool,
+}
+
+impl MidstreamFailure {
+    fn give_up() -> Self {
+        Self {
+            action: RetryAction::GiveUp,
+            error: None,
+            had_visible_output: false,
+        }
+    }
 }
 
 /// 从 `client.stream()` 消费事件直到流结束。
@@ -83,8 +104,8 @@ pub(crate) struct AttemptCtx<'a> {
 /// 由于 `Box` 是 `Unpin`,可以直接 `&mut *s` 传引用。
 ///
 /// - `Ok(StreamResult)` — 流正常结束
-/// - `Err(RetryAction)` — 流中发生错误,上层根据决策处理
-pub async fn process_stream_events(
+/// - `Err(MidstreamFailure)` — 流中发生错误,上层根据决策处理
+pub(crate) async fn process_stream_events(
     s: &mut (dyn Stream<Item = std::result::Result<ChatEvent, LlmError>> + Send + Unpin),
     tried: &mut Vec<TriedCredential>,
     attempt_ctx: &AttemptCtx<'_>,
@@ -93,10 +114,9 @@ pub async fn process_stream_events(
     default_cooldown_rate_limited: std::time::Duration,
     // v1.x:首字节耗时出参(TTFT 拆解;None = 流结束仍无任何事件)。
     first_byte_ms: &mut Option<u64>,
-) -> Result<StreamResult, RetryAction> {
+) -> Result<StreamResult, MidstreamFailure> {
     let AttemptCtx {
         provider_name,
-        pool_name,
         label,
         attempt,
     } = *attempt_ctx;
@@ -149,7 +169,7 @@ pub async fn process_stream_events(
                         crate::graph::nodes::persist_assistant_step(ctx, std::slice::from_ref(&block))
                             .await;
                     }
-                    return Err(RetryAction::GiveUp);
+                    return Err(MidstreamFailure::give_up());
                 },
                 next = tokio::time::timeout_at(deadline, s.next()) => next,
             };
@@ -184,7 +204,7 @@ pub async fn process_stream_events(
                     crate::graph::nodes::persist_assistant_step(ctx, std::slice::from_ref(&block))
                         .await;
                 }
-                return Err(RetryAction::GiveUp);
+                return Err(MidstreamFailure::give_up());
             }
             evt = s.next() => {
                 match evt {
@@ -353,7 +373,7 @@ pub async fn process_stream_events(
                     "tried": tried,
                 })),
             });
-            return Err(RetryAction::GiveUp);
+            return Err(MidstreamFailure::give_up());
         }
         if has_visible_output {
             // v1.10:可重试错误(SSE 中断 / 网络 / 5xx / 429)不再因
@@ -430,32 +450,15 @@ pub async fn process_stream_events(
                     ))
                     .await;
             }
-            if let RetryAction::CooldownAndFailover { cooldown } = action {
-                ctx.registry
-                    .mark_cooldown(pool_name, label, cooldown, build_cooldown_reason(&e));
-            } else if let RetryAction::QuotaExhausted { cooldown } = action {
-                // v1.12 智能切换:流中耗尽(有可见输出后)同 process_midstream_error
-                // 的耗尽分支 —— QuotaExhausted 冷却 + 广播 QuotaExhausted 事件。
-                let window_ends_secs = cooldown.as_secs();
-                ctx.registry.mark_cooldown(
-                    pool_name,
-                    label,
-                    cooldown,
-                    zhuye_llm::CooldownReason::QuotaExhausted { window_ends_secs },
-                );
-                let _ = ctx
-                    .event_tx
-                    .send(Event::new(
-                        ctx.sub_id.clone(),
-                        EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
-                            provider: pool_name.to_string(),
-                            label: label.to_string(),
-                            used_tokens: 0,
-                            max_tokens: 0,
-                            window_ends_secs,
-                        }),
-                    ))
-                    .await;
+            if matches!(
+                action,
+                RetryAction::CooldownAndFailover { .. } | RetryAction::QuotaExhausted { .. }
+            ) {
+                return Err(MidstreamFailure {
+                    action,
+                    error: Some(e),
+                    had_visible_output: true,
+                });
             }
             tried.push(TriedCredential {
                 label: label.to_string(),
@@ -503,10 +506,14 @@ pub async fn process_stream_events(
                     }),
                 ))
                 .await;
-            return Err(action);
+            return Err(MidstreamFailure {
+                action,
+                error: None,
+                had_visible_output: true,
+            });
         }
         return Err(process_midstream_error(
-            &e,
+            e,
             attempt_ctx,
             tried,
             state,
@@ -563,127 +570,63 @@ fn action_retry_in_ms(action: &RetryAction, attempt: u32) -> u64 {
     }
 }
 
-/// 流式消费中发生错误时的处理逻辑:分类 + cooldown + 事件 + 决策。
+/// 流式消费中发生错误时的处理逻辑:分类 + 事件 + 决策。
 async fn process_midstream_error(
-    e: &LlmError,
+    e: LlmError,
     attempt_ctx: &AttemptCtx<'_>,
     tried: &mut Vec<TriedCredential>,
     state: &mut AgentState,
     ctx: &NodeContext,
     default_cooldown_rate_limited: std::time::Duration,
-) -> RetryAction {
+) -> MidstreamFailure {
     let AttemptCtx {
         provider_name,
-        pool_name,
         label,
         attempt,
     } = *attempt_ctx;
-    let action = classify_action(e, default_cooldown_rate_limited);
-    let outcome = outcome_code(e).to_string();
+    let action = classify_action(&e, default_cooldown_rate_limited);
+    let outcome = outcome_code(&e).to_string();
 
     match action {
-        RetryAction::CooldownAndFailover { cooldown } => {
-            let reason = build_cooldown_reason(e);
-            ctx.registry
-                .mark_cooldown(pool_name, label, cooldown, reason);
-            let _ = ctx
-                .event_tx
-                .send(Event::new(
-                    ctx.sub_id.clone(),
-                    EventMsg::StreamError(StreamErrorEvent {
-                        code: error_code(e).into(),
-                        message: e.to_string(),
-                        retry_in_ms: cooldown.as_millis() as u64,
-                        provider: Some(provider_name.to_string()),
-                        credential_label: Some(label.to_string()),
-                        tried: Some({
-                            let mut t = tried.clone();
-                            t.push(TriedCredential {
-                                label: label.to_string(),
-                                outcome: outcome.clone(),
-                            });
-                            t
-                        }),
-                    }),
-                ))
-                .await;
-        }
-        RetryAction::QuotaExhausted { cooldown } => {
-            // v1.12 智能切换:流中额度耗尽 —— QuotaExhausted 冷却 +
-            // 广播 QuotaExhausted 事件(与 model_call 初始化错误分支的
-            // 耗尽路径同一事件契约),再发 StreamError 告知等待时长。
-            let window_ends_secs = cooldown.as_secs();
-            ctx.registry.mark_cooldown(
-                pool_name,
-                label,
-                cooldown,
-                zhuye_llm::CooldownReason::QuotaExhausted { window_ends_secs },
-            );
-            let _ = ctx
-                .event_tx
-                .send(Event::new(
-                    ctx.sub_id.clone(),
-                    EventMsg::QuotaExhausted(zhuye_protocol::QuotaExhaustedEvent {
-                        provider: pool_name.to_string(),
-                        label: label.to_string(),
-                        used_tokens: 0,
-                        max_tokens: 0,
-                        window_ends_secs,
-                    }),
-                ))
-                .await;
-            let _ = ctx
-                .event_tx
-                .send(Event::new(
-                    ctx.sub_id.clone(),
-                    EventMsg::StreamError(StreamErrorEvent {
-                        code: error_code(e).into(),
-                        message: e.to_string(),
-                        retry_in_ms: cooldown.as_millis() as u64,
-                        provider: Some(provider_name.to_string()),
-                        credential_label: Some(label.to_string()),
-                        tried: Some({
-                            let mut t = tried.clone();
-                            t.push(TriedCredential {
-                                label: label.to_string(),
-                                outcome: outcome.clone(),
-                            });
-                            t
-                        }),
-                    }),
-                ))
-                .await;
+        RetryAction::CooldownAndFailover { .. } | RetryAction::QuotaExhausted { .. } => {
+            MidstreamFailure {
+                action,
+                error: Some(e),
+                had_visible_output: false,
+            }
         }
         // 退避由 model_call 统一处理,以便期间响应取消且不重复等待。
         // v1.10:补发 StreamError 消除重试期间的 UI 盲区 —— 此前只有
         // cooldown 路径有事件,RetrySame / Failover 期间客户端只见静默。
         RetryAction::RetrySame { .. } | RetryAction::Failover => {
+            tried.push(TriedCredential {
+                label: label.to_string(),
+                outcome,
+            });
             let _ = ctx
                 .event_tx
                 .send(Event::new(
                     ctx.sub_id.clone(),
                     EventMsg::StreamError(StreamErrorEvent {
-                        code: error_code(e).into(),
+                        code: error_code(&e).into(),
                         message: e.to_string(),
                         retry_in_ms: action_retry_in_ms(&action, attempt),
                         provider: Some(provider_name.to_string()),
                         credential_label: Some(label.to_string()),
-                        tried: Some({
-                            let mut t = tried.clone();
-                            t.push(TriedCredential {
-                                label: label.to_string(),
-                                outcome: outcome.clone(),
-                            });
-                            t
-                        }),
+                        tried: Some(tried.clone()),
                     }),
                 ))
                 .await;
+            MidstreamFailure {
+                action,
+                error: None,
+                had_visible_output: false,
+            }
         }
         RetryAction::GiveUp => {
             tried.push(TriedCredential {
                 label: label.to_string(),
-                outcome: outcome.clone(),
+                outcome,
             });
             // v1.10:写 deferred_error 交由 submission loop 统一发
             // 「Error + TurnAborted」—— 失败回合必须带 turn 终态事件,
@@ -694,7 +637,7 @@ async fn process_midstream_error(
             // 否则下游(子代理工厂 / UI)会把用户中断误记为 Failed。
             if state.deferred_error.is_none() && !matches!(e, LlmError::Cancelled) {
                 state.deferred_error = Some(ErrorEvent {
-                    code: error_code(e).into(),
+                    code: error_code(&e).into(),
                     message: e.to_string(),
                     details: Some(serde_json::json!({
                         "provider": provider_name,
@@ -703,29 +646,8 @@ async fn process_midstream_error(
                     })),
                 });
             }
-            return RetryAction::GiveUp;
+            MidstreamFailure::give_up()
         }
-    }
-
-    tried.push(TriedCredential {
-        label: label.to_string(),
-        outcome,
-    });
-    action
-}
-
-/// 根据错误类型构造对应的 `CooldownReason`。
-fn build_cooldown_reason(e: &LlmError) -> zhuye_llm::CooldownReason {
-    match e {
-        LlmError::RateLimited { .. } => {
-            zhuye_llm::CooldownReason::RateLimited { retry_after_ms: 0 }
-        }
-        LlmError::Overloaded { .. } => zhuye_llm::CooldownReason::Overloaded,
-        LlmError::Provider { status, .. } => {
-            zhuye_llm::CooldownReason::Provider5xx { status: *status }
-        }
-        LlmError::Auth => zhuye_llm::CooldownReason::Auth,
-        _ => zhuye_llm::CooldownReason::Auth,
     }
 }
 
@@ -776,7 +698,6 @@ mod tests {
             &mut tried,
             &AttemptCtx {
                 provider_name: "mock",
-                pool_name: "mock",
                 label: "label",
                 attempt: 1,
             },
@@ -874,7 +795,6 @@ mod recovery_tests {
         let mut tried = Vec::new();
         let attempt_ctx = AttemptCtx {
             provider_name: "stub",
-            pool_name: "stub",
             label: "c1",
             attempt: 1,
         };

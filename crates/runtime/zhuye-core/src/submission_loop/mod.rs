@@ -73,6 +73,8 @@ pub(super) struct SessionShared {
     pub pending_goal_wake: Arc<Mutex<bool>>,
     /// 唤醒 `submission_loop` 检查并派发直连 `/goal` 续跑回合的通知通道。
     pub goal_wake_tx: tokio::sync::watch::Sender<u64>,
+    /// 上一回合因凭据冷却/重试耗尽失败时暂停后台进程自动唤醒，避免紧跟着空转连环失败。
+    pub suppress_auto_bg_wake: Arc<Mutex<bool>>,
 }
 
 impl SessionShared {
@@ -222,6 +224,7 @@ pub async fn submission_loop(
     let (serial_done_tx, mut serial_done_rx) = mpsc::unbounded_channel();
     let pending_goal_wake = Arc::new(Mutex::new(false));
     let (goal_wake_tx, mut goal_wake_rx) = tokio::sync::watch::channel(0u64);
+    let suppress_auto_bg_wake = Arc::new(Mutex::new(false));
     let shared = Arc::new(SessionShared {
         cfg,
         registry,
@@ -247,6 +250,7 @@ pub async fn submission_loop(
         serial_done_tx,
         pending_goal_wake,
         goal_wake_tx,
+        suppress_auto_bg_wake,
     });
     let mut state = LoopState {
         todos_slot,
@@ -282,6 +286,7 @@ pub async fn submission_loop(
             }
             if !state.input_closed
                 && !state.serial_running
+                && !*shared.suppress_auto_bg_wake.lock()
                 && shared.active_turns.lock().is_empty()
                 && shared.bg_watch_policy.auto_wake_on_finish()
                 && shared
@@ -326,6 +331,7 @@ pub async fn submission_loop(
                     },
                     changed = bg_watch_rx.changed(), if !state.input_closed && !state.serial_running => {
                         if changed.is_err()
+                            || *shared.suppress_auto_bg_wake.lock()
                             || !shared.active_turns.lock().is_empty()
                             || !shared.bg_watch_policy.auto_wake_on_finish()
                         {
@@ -402,6 +408,8 @@ pub async fn submission_loop(
                     && !sub.id.starts_with("bg-wake-")
                 {
                     state.last_turn_settings = thread_settings.clone();
+                    // 用户手动发起新输入时解除之前因凭据/重试耗尽触发的后台自动唤醒抑制
+                    *shared.suppress_auto_bg_wake.lock() = false;
                 }
                 turn_runner::handle_user_input(
                     &shared,
@@ -663,6 +671,7 @@ pub(super) mod test_support {
             serial_done_tx,
             pending_goal_wake,
             goal_wake_tx,
+            suppress_auto_bg_wake: Arc::new(Mutex::new(false)),
         });
         let state = LoopState {
             todos_slot,

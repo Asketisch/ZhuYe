@@ -155,6 +155,30 @@ pub(crate) fn error_code(e: &LlmError) -> &'static str {
     }
 }
 
+/// 当单凭据且无跨模型 fallback 时，服务端瞬态故障（5xx 网关超时/不可用、529 Overloaded）
+/// 应当走指数退避就地重试（直到耗尽 `max_attempts`），避免第 1 次 5xx 就冷却唯一凭据导致立即失败。
+pub(crate) fn isolated_server_retry_base_ms(e: &LlmError) -> Option<u64> {
+    match e {
+        LlmError::Provider { status, .. } if *status >= 500 => Some(1000),
+        LlmError::Overloaded { retry_after_ms } => Some((*retry_after_ms).clamp(500, 10_000)),
+        _ => None,
+    }
+}
+
+/// 根据 LLM 错误构造路由注册表 `CooldownReason`。
+pub(crate) fn build_cooldown_reason(e: &LlmError) -> zhuye_llm::CooldownReason {
+    match e {
+        LlmError::RateLimited { .. } => {
+            zhuye_llm::CooldownReason::RateLimited { retry_after_ms: 0 }
+        }
+        LlmError::Overloaded { .. } => zhuye_llm::CooldownReason::Overloaded,
+        LlmError::Provider { status, .. } => {
+            zhuye_llm::CooldownReason::Provider5xx { status: *status }
+        }
+        _ => zhuye_llm::CooldownReason::Auth,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +349,61 @@ mod tests {
                 message: "invalid parameter".into()
             }),
             "provider_4xx"
+        );
+    }
+
+    /// 单凭据且无 fallback 时：5xx 与 Overloaded 走就地退避重试，限流/鉴权/4xx 保持不拦截。
+    #[test]
+    fn isolated_server_retry_base_ms_matches_5xx_and_overloaded() {
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Provider {
+                status: 502,
+                message: "bad gateway".into()
+            }),
+            Some(1000)
+        );
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Provider {
+                status: 504,
+                message: "gateway timeout".into()
+            }),
+            Some(1000)
+        );
+        // Overloaded 尊重服务端建议间隔并钳制在 500ms..=10_000ms。
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Overloaded { retry_after_ms: 0 }),
+            Some(500)
+        );
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Overloaded {
+                retry_after_ms: 2_500
+            }),
+            Some(2_500)
+        );
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Overloaded {
+                retry_after_ms: 60_000
+            }),
+            Some(10_000)
+        );
+        // 限流 / 鉴权 / 客户端 4xx / SSE 解析均不走该分支。
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::RateLimited {
+                retry_after_ms: 1_000
+            }),
+            None
+        );
+        assert_eq!(isolated_server_retry_base_ms(&LlmError::Auth), None);
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Provider {
+                status: 402,
+                message: "insufficient_balance".into()
+            }),
+            None
+        );
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::SseParse("eof".into())),
+            None
         );
     }
 }

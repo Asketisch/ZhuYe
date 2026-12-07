@@ -55,8 +55,8 @@ pub struct OpenAIResponsesConfig {
 
 fn default_timeout_secs() -> u64 {
     // 语义为「建连 + 读空闲」双层超时(见 `stream_http_client`),
-    // 非整请求总时长;300s 覆盖推理模型思考期无字节窗口。
-    300
+    // 非整请求总时长;120s 覆盖思考期静默窗口并允许上层完整 10 次重试。
+    crate::providers::DEFAULT_STREAM_READ_TIMEOUT.as_secs()
 }
 
 fn default_model() -> String {
