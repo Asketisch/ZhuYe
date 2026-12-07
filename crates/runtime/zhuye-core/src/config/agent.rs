@@ -7,7 +7,9 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use zhuye_llm::{RoutingPolicy, SharedQuotaTracker};
-use zhuye_protocol::{AbortReason, PermissionMode, ReasoningEffortMirror, ThreadId};
+use zhuye_protocol::{
+    AbortReason, ApprovalPolicy, PermissionMode, ReasoningEffortMirror, ThreadId,
+};
 use zhuye_tools::{ApprovalContext, SessionWorktreeState};
 
 use super::env::DEFAULT_MAX_ITERATIONS;
@@ -38,6 +40,10 @@ pub struct AgentConfig {
     /// `PlanModeGate`)和 tool queue 通过 [`Self::permission_mode`]
     /// 读到最新 mode。默认 `PermissionMode::Auto`(普通执行模式)。
     pub permission_mode: Arc<RwLock<PermissionMode>>,
+    /// 会话级固定的审批策略（`None` = 未固定，沿用回合覆盖与 `permission_mode` 默认门控）。
+    /// 由桌面端在切换/绑定/提交会话时固定，保证 `goal-cont-*`、`bg-wake-*`、`queue_driver`
+    /// 与后续回合权限一致。
+    pub approval_policy: Arc<RwLock<Option<ApprovalPolicy>>>,
     /// 侧通道审批仅读取父会话模式,不允许侧通道修改父会话状态。
     pub inherited_approval_mode: Option<Arc<RwLock<PermissionMode>>>,
     /// 工作区根路径 —— 各工具相对该路径操作。
@@ -437,6 +443,7 @@ impl AgentConfig {
             prompt_default: Arc::new(RwLock::new(zhuye_protocol::PromptSelection::default())),
             model: Arc::new(RwLock::new(model.into())),
             permission_mode: Arc::new(RwLock::new(PermissionMode::Auto)),
+            approval_policy: Arc::new(RwLock::new(None)),
             inherited_approval_mode: None,
             workspace: Arc::new(RwLock::new(workspace.into())),
             worktree: Arc::new(RwLock::new(None)),
@@ -850,6 +857,22 @@ impl AgentConfig {
         self
     }
 
+    /// 构造时注入会话级固定审批策略（`Clone` 后多副本共享同一把锁）。
+    pub fn with_approval_policy(self, policy: Option<ApprovalPolicy>) -> Self {
+        *self.approval_policy.write() = policy;
+        self
+    }
+
+    /// 运行时动态更新会话级固定审批策略（供桌面切换权限/热同步立即生效）。
+    pub fn set_approval_policy(&self, policy: Option<ApprovalPolicy>) {
+        *self.approval_policy.write() = policy;
+    }
+
+    /// 读取当前固定的会话级审批策略。
+    pub fn current_approval_policy(&self) -> Option<ApprovalPolicy> {
+        *self.approval_policy.read()
+    }
+
     /// S5a:挂载 `StorePermissionResolver`(与 TUI `/permissions` 同源 store)。
     pub fn with_permission_resolver(
         mut self,
@@ -1194,6 +1217,21 @@ mod tests {
         let cfg = AgentConfig::new("anthropic/x", "/tmp")
             .with_initial_permission_mode(PermissionMode::Bubble);
         assert_eq!(cfg.permission_mode(), PermissionMode::Bubble);
+    }
+
+    #[test]
+    fn agent_config_approval_policy_defaults_none_and_shares_via_clone() {
+        let cfg = AgentConfig::new("anthropic/x", "/tmp");
+        assert_eq!(cfg.current_approval_policy(), None);
+        let cfg2 = cfg.clone();
+        cfg.set_approval_policy(Some(ApprovalPolicy::FullAccess));
+        assert_eq!(
+            cfg2.current_approval_policy(),
+            Some(ApprovalPolicy::FullAccess)
+        );
+        let cfg3 = AgentConfig::new("anthropic/x", "/tmp")
+            .with_approval_policy(Some(ApprovalPolicy::Prompt));
+        assert_eq!(cfg3.current_approval_policy(), Some(ApprovalPolicy::Prompt));
     }
 
     /// v1.11 桌面#3:复杂度路由查表 —— 配置档位命中返回映射模型;未配置

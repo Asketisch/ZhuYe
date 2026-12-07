@@ -132,6 +132,7 @@ pub(super) fn format_background_task_items(tasks: Vec<BackgroundTask>) -> Vec<Us
 pub(super) fn build_background_wake_submission(
     tasks: Vec<BackgroundTask>,
     workspace: Option<String>,
+    thread_settings: zhuye_protocol::ThreadSettingsOverrides,
 ) -> Option<Submission> {
     let items = format_background_task_items(tasks);
     if items.is_empty() {
@@ -141,7 +142,7 @@ pub(super) fn build_background_wake_submission(
         id: format!("bg-wake-{}", uuid::Uuid::new_v4()),
         op: zhuye_protocol::Op::UserInput {
             items,
-            thread_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
+            thread_settings,
         },
         trace: None,
         source_command: Some("__background_task__".to_string()),
@@ -151,7 +152,10 @@ pub(super) fn build_background_wake_submission(
 }
 
 /// 构造直连 `/goal` 未达标后自动进入下一轮执行的内部 `Submission`。
-pub(super) fn build_goal_continuation_submission(workspace: Option<String>) -> Submission {
+pub(super) fn build_goal_continuation_submission(
+    workspace: Option<String>,
+    thread_settings: zhuye_protocol::ThreadSettingsOverrides,
+) -> Submission {
     Submission {
         id: format!("{}{}", super::GOAL_AUTO_CONTINUE_ID_PREFIX, uuid::Uuid::new_v4()),
         op: zhuye_protocol::Op::UserInput {
@@ -159,7 +163,7 @@ pub(super) fn build_goal_continuation_submission(workspace: Option<String>) -> S
                 text: "继续推进并执行当前目标（上一轮校验尚未达成目标，请基于事实状态继续完成改动与验证）。"
                     .to_string(),
             }],
-            thread_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
+            thread_settings,
         },
         trace: None,
         source_command: Some(super::GOAL_AUTO_CONTINUE_SOURCE.to_string()),

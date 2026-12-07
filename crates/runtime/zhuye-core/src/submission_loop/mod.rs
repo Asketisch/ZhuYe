@@ -112,6 +112,8 @@ pub(super) struct LoopState {
     pub serial_history: Arc<Mutex<Vec<ChatMessage>>>,
     /// 启动期 `SessionLedger::open` 水合出的首回合基底投影（避免首轮重复重放 JSONL）。
     pub boot_hydration: Option<crate::ledger::HydratedSession>,
+    /// 最近一轮外部用户输入携带的回合设置，供 `goal-cont-*` / `bg-wake-*` 自动续跑一致继承权限/沙箱/模型覆盖。
+    pub last_turn_settings: zhuye_protocol::ThreadSettingsOverrides,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -263,6 +265,7 @@ pub async fn submission_loop(
         pending: VecDeque::new(),
         serial_history: Arc::new(Mutex::new(Vec::new())),
         boot_hydration,
+        last_turn_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
     };
 
     loop {
@@ -289,9 +292,11 @@ pub async fn submission_loop(
                 let drained = shared
                     .background_tasks
                     .drain_undelivered_finished(shared.bg_watch_policy.include_failed());
+                let wake_settings = effective_continuation_settings(&shared, &state);
                 if let Some(wake_sub) = input::build_background_wake_submission(
                     drained,
                     state.session_workspace.clone(),
+                    wake_settings,
                 ) {
                     (wake_sub, None)
                 } else {
@@ -303,6 +308,7 @@ pub async fn submission_loop(
                 && !shared.cfg.cancel.is_cancelled()
                 && let Some(goal_sub) = take_goal_wake_submission(
                     &shared,
+                    &state,
                     &mut goal_wake_rx,
                     state.session_workspace.clone(),
                 )
@@ -328,9 +334,11 @@ pub async fn submission_loop(
                         let drained = shared
                             .background_tasks
                             .drain_undelivered_finished(shared.bg_watch_policy.include_failed());
+                        let wake_settings = effective_continuation_settings(&shared, &state);
                         if let Some(wake_sub) = input::build_background_wake_submission(
                             drained,
                             state.session_workspace.clone(),
+                            wake_settings,
                         ) {
                             (wake_sub, None)
                         } else {
@@ -343,6 +351,7 @@ pub async fn submission_loop(
                         }
                         if let Some(goal_sub) = take_goal_wake_submission(
                             &shared,
+                            &state,
                             &mut goal_wake_rx,
                             state.session_workspace.clone(),
                         ) {
@@ -389,6 +398,11 @@ pub async fn submission_loop(
                 items,
                 thread_settings,
             } => {
+                if !sub.id.starts_with(GOAL_AUTO_CONTINUE_ID_PREFIX)
+                    && !sub.id.starts_with("bg-wake-")
+                {
+                    state.last_turn_settings = thread_settings.clone();
+                }
                 turn_runner::handle_user_input(
                     &shared,
                     &mut state,
@@ -522,9 +536,32 @@ pub async fn submission_loop(
     }
 }
 
+/// 计算自动续跑与后台唤醒应当沿用的有效 `ThreadSettingsOverrides`：
+/// 在 `state.last_turn_settings` 基础上，优先采用实时会话固定的 `approval_policy`，并在缺失时回填 `sandbox_default`。
+fn effective_continuation_settings(
+    shared: &SessionShared,
+    state: &LoopState,
+) -> zhuye_protocol::ThreadSettingsOverrides {
+    let mut settings = state.last_turn_settings.clone();
+    if let Some(pinned) = shared.cfg.current_approval_policy() {
+        settings.approval_policy = Some(pinned);
+    }
+    if settings.sandbox_policy.is_none() {
+        settings.sandbox_policy = shared.cfg.sandbox_default.map(|on| {
+            if on {
+                zhuye_protocol::SandboxPolicy::OsSandbox
+            } else {
+                zhuye_protocol::SandboxPolicy::WorkspaceOnly
+            }
+        });
+    }
+    settings
+}
+
 /// 若直连 `/goal` 挂起了续跑唤醒信号且目标仍处于活跃可自驱动状态，取出并构造续跑 `Submission`。
 fn take_goal_wake_submission(
     shared: &SessionShared,
+    state: &LoopState,
     goal_wake_rx: &mut tokio::sync::watch::Receiver<u64>,
     workspace: Option<String>,
 ) -> Option<Submission> {
@@ -544,7 +581,10 @@ fn take_goal_wake_submission(
     if !active_standalone {
         return None;
     }
-    Some(input::build_goal_continuation_submission(workspace))
+    let settings = effective_continuation_settings(shared, state);
+    Some(input::build_goal_continuation_submission(
+        workspace, settings,
+    ))
 }
 
 /// 将无独立消费端的事件通道统一转接到会话广播订阅者，并自动写入单调序号。
@@ -635,6 +675,7 @@ pub(super) mod test_support {
             pending: VecDeque::new(),
             serial_history: Arc::new(Mutex::new(Vec::new())),
             boot_hydration: None,
+            last_turn_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
         };
         (shared, state, turn_tx, turn_rx, sub_ev_rx)
     }

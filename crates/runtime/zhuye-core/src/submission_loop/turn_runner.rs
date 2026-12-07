@@ -222,6 +222,20 @@ pub(super) async fn handle_user_input(
     items: Vec<UserInputItem>,
     thread_settings: ThreadSettingsOverrides,
 ) {
+    // 回合覆盖字段未显式指定时回退会话级固定策略，保证后续/队列/后台唤醒与子代理权限一致。
+    let mut thread_settings = thread_settings;
+    if thread_settings.approval_policy.is_none() {
+        thread_settings.approval_policy = shared.cfg.current_approval_policy();
+    }
+    if thread_settings.sandbox_policy.is_none() {
+        thread_settings.sandbox_policy = shared.cfg.sandbox_default.map(|on| {
+            if on {
+                zhuye_protocol::SandboxPolicy::OsSandbox
+            } else {
+                zhuye_protocol::SandboxPolicy::WorkspaceOnly
+            }
+        });
+    }
     // v1.x 保温:新请求即将到来 → 取消在飞保温任务(真实请求会刷新缓存,重放已无意义)。
     shared.cfg.cache_warming.cancel_active();
     let turn_span = tracing::info_span!("agent.turn", sub_id = %sub_id);

@@ -461,3 +461,146 @@ async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
     .expect("应发出 Killed 状态事件");
     assert!(!q.has_undelivered_finished(true));
 }
+
+/// 后台唤醒回合(`bg-wake-*`)必须继承启动 Turn 的审批策略，不得在 `FullAccess` 会话下退回弹审批。
+#[tokio::test]
+async fn idle_auto_wake_inherits_turn_approval_policy() {
+    struct ProbeTool;
+    #[async_trait]
+    impl zhuye_tools::Tool for ProbeTool {
+        fn name(&self) -> &str {
+            "wake_probe"
+        }
+        fn description(&self) -> &str {
+            "prompt-gated probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn required_permission(&self) -> zhuye_protocol::PermissionMode {
+            zhuye_protocol::PermissionMode::Prompt
+        }
+        async fn execute(
+            &self,
+            _ctx: zhuye_tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> Result<zhuye_tools::ToolOutput, zhuye_tools::ToolError> {
+            Ok(zhuye_tools::ToolOutput {
+                content: vec![zhuye_protocol::ContentBlock::text("wake-probe-ok")],
+                is_error: false,
+                metadata: serde_json::Value::Null,
+                elapsed_ms: 0,
+            })
+        }
+    }
+
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            tool_call_script(
+                "w1",
+                "bash",
+                serde_json::json!({
+                    "cmd": "sleep 0.1 && echo bg-wake-done",
+                    "run_in_background": true
+                }),
+            ),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+            // Turn 2 (`bg-wake-*`) 调需 Prompt 审批的 wake_probe，必须自动放行不弹窗
+            tool_call_script("w2", "wake_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("wake done cleanly".into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(BashTool::default()));
+    tools.register(Arc::new(ProbeTool));
+    let thread = AgentThread::new(
+        AgentConfig::new("scripted/m1", Path::new(".")).with_approvals(true),
+        registry,
+        tools,
+        None,
+        None,
+    );
+    thread.background_watch_policy().apply(true, true, 30_000);
+    let mut sess_rx = thread.subscribe_session();
+
+    let sub1 = Submission {
+        id: "wake-perm-t1".into(),
+        op: Op::UserInput {
+            items: vec![UserInputItem::Text {
+                text: "后台执行并在唤醒后运行 probe".into(),
+            }],
+            thread_settings: zhuye_protocol::ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                ..Default::default()
+            },
+        },
+        client_user_message_id: None,
+        trace: None,
+        source_command: None,
+        workspace: None,
+    };
+    let mut h1 = thread.submit(sub1).await;
+    let deadline = Duration::from_secs(10);
+    timeout(deadline, async {
+        while let Some(ev) = h1.next().await {
+            if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn1 completes");
+
+    let mut wake_probe_ok = false;
+    let mut wake_done = false;
+    timeout(deadline, async {
+        while let Some(ev) = sess_rx.recv().await {
+            match &ev.msg {
+                EventMsg::ApprovalRequest(req) => {
+                    panic!("bg-wake-* 不应丢失 Turn 1 的 FullAccess 弹出审批: {req:?}");
+                }
+                EventMsg::ToolCallEnd(end) if ev.id.starts_with("bg-wake-") && !end.is_error => {
+                    if end.output.content.iter().any(|b| {
+                        matches!(b, zhuye_protocol::ContentBlock::Text { text } if text.contains("wake-probe-ok"))
+                    }) {
+                        wake_probe_ok = true;
+                    }
+                }
+                EventMsg::TurnComplete(_) if ev.id.starts_with("bg-wake-") => {
+                    wake_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("bg-wake-* 应无审批弹窗完成");
+    assert!(wake_probe_ok, "bg-wake-* 必须成功执行 wake_probe");
+    assert!(wake_done);
+}

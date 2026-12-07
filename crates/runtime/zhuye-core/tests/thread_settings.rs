@@ -594,3 +594,350 @@ async fn full_access_unlocks_existing_git_repo_writes_while_keeping_sandbox() {
         ".agents 仍应受沙箱保护: {t2}"
     );
 }
+
+#[tokio::test]
+async fn pinned_approval_policy_applies_to_default_turns_and_switches_live() {
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            tool_call_script("c1", "approval_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("turn1 ok".into()),
+                ChatEvent::MessageStop,
+            ],
+            tool_call_script("c2", "approval_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("turn2 denied".into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(ApprovalProbeTool));
+    let cfg = AgentConfig::new("scripted/m1", Path::new("."))
+        .with_approvals(true)
+        .with_approval_policy(Some(zhuye_protocol::ApprovalPolicy::FullAccess));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    // Turn 1: 未传单回合覆盖，继承会话固定 FullAccess，不得弹审批且工具执行成功。
+    let mut h1 = thread
+        .submit(sub_with_settings(
+            "p1",
+            "run probe",
+            ThreadSettingsOverrides::default(),
+        ))
+        .await;
+    let ev1 = drain_until_terminal(&mut h1).await;
+    assert!(
+        !ev1.iter()
+            .any(|e| matches!(e.msg, EventMsg::ApprovalRequest(_))),
+        "会话固定 FullAccess 时默认提交也不得弹审批"
+    );
+    assert!(ev1.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::ToolCallEnd(end) if !end.is_error
+            && end.output.content.iter().any(|b| matches!(b, zhuye_protocol::ContentBlock::Text { text } if text.contains("approved-run")))
+    )));
+
+    // 热切换会话固定策略为 Deny 后，下一轮同样 Default 提交立刻按 Deny 生效。
+    thread
+        .config()
+        .set_approval_policy(Some(zhuye_protocol::ApprovalPolicy::Deny));
+    let mut h2 = thread
+        .submit(sub_with_settings(
+            "p2",
+            "run probe denied",
+            ThreadSettingsOverrides::default(),
+        ))
+        .await;
+    let ev2 = drain_until_terminal(&mut h2).await;
+    assert!(
+        !ev2.iter()
+            .any(|e| matches!(e.msg, EventMsg::ApprovalRequest(_))),
+        "切换会话固定 Deny 后不得弹审批"
+    );
+    assert!(ev2.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::ToolCallEnd(end) if end.is_error
+    )));
+}
+
+#[tokio::test]
+async fn goal_continuation_inherits_turn1_full_access_without_prompt() {
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            // Turn 1 主体：调用 approval_probe -> 输出文本 -> 校验 unmet
+            tool_call_script("g1", "approval_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("turn1 progress".into()),
+                ChatEvent::MessageStop,
+            ],
+            vec![
+                ChatEvent::MessageStart {
+                    id: "v1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta(
+                    r#"{"verdict":"unmet","remaining":["run turn2 tool"]}"#.into(),
+                ),
+                ChatEvent::MessageStop,
+            ],
+            // Turn 2 (`goal-cont-*`) 主体：再次调用 approval_probe -> 输出文本 -> 校验 met
+            tool_call_script("g2", "approval_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("turn2 done".into()),
+                ChatEvent::MessageStop,
+            ],
+            vec![
+                ChatEvent::MessageStart {
+                    id: "v2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta(r#"{"verdict":"met","evidence":["ok"]}"#.into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(ApprovalProbeTool));
+    let cfg = AgentConfig::new("scripted/m1", Path::new(".")).with_approvals(true);
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+    let mut session_rx = thread.subscribe_session();
+
+    let mut enter_h = thread
+        .submit(sub(
+            "enter-goal",
+            Op::EnterGoalMode {
+                goal: "完成双轮权限一致测试".into(),
+                verify_command: None,
+                token_budget: None,
+            },
+        ))
+        .await;
+    while enter_h.next().await.is_some() {}
+
+    // 仅在 Turn 1 传单回合 FullAccess（模拟未单独设 session slot 时的续跑继承）
+    let mut h1 = thread
+        .submit(sub_with_settings(
+            "u1",
+            "开始任务",
+            ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                sandbox_policy: Some(zhuye_protocol::SandboxPolicy::WorkspaceOnly),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let ev1 = drain_until_terminal(&mut h1).await;
+    assert!(
+        !ev1.iter()
+            .any(|e| matches!(e.msg, EventMsg::ApprovalRequest(_))),
+        "Turn 1 FullAccess 不得弹审批"
+    );
+
+    let mut turn2_complete = false;
+    let mut turn2_probe_ok = false;
+    while let Ok(Some(ev)) = timeout(Duration::from_secs(5), session_rx.recv()).await {
+        match &ev.msg {
+            EventMsg::ApprovalRequest(req) => {
+                panic!("Goal 续跑 Turn 2 不得丢失 FullAccess 弹出审批: {req:?}");
+            }
+            EventMsg::ToolCallEnd(end) if ev.id.starts_with("goal-cont-") && !end.is_error => {
+                if end.output.content.iter().any(
+                    |b| matches!(b, zhuye_protocol::ContentBlock::Text { text } if text.contains("approved-run")),
+                ) {
+                    turn2_probe_ok = true;
+                }
+            }
+            EventMsg::TurnComplete(_) if ev.id.starts_with("goal-cont-") => {
+                turn2_complete = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        turn2_probe_ok,
+        "Goal 续跑 Turn 2 必须自动放行并执行 approval_probe"
+    );
+    assert!(turn2_complete, "Goal 续跑 Turn 2 必须完成");
+}
+
+#[tokio::test]
+async fn goal_continuation_prefers_live_pinned_policy_over_turn1_settings() {
+    struct FlipPinVerifierClient {
+        scripts: std::sync::Mutex<Vec<Vec<ChatEvent>>>,
+        cfg: AgentConfig,
+        call_idx: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ModelClient for FlipPinVerifierClient {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                tool_use: true,
+                ..Default::default()
+            }
+        }
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            let idx = self
+                .call_idx
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // 第 3 次模型调用 = Turn 1 verifier，此时模拟用户在 UI 中改用固定 Deny
+            if idx == 2 {
+                self.cfg
+                    .set_approval_policy(Some(zhuye_protocol::ApprovalPolicy::Deny));
+            }
+            let next = {
+                let mut q = self.scripts.lock().unwrap();
+                if q.is_empty() { vec![] } else { q.remove(0) }
+            };
+            Ok(Box::pin(stream::iter(
+                next.into_iter().map(Ok::<ChatEvent, LlmError>),
+            )))
+        }
+    }
+
+    let cfg = AgentConfig::new("scripted/m1", Path::new(".")).with_approvals(true);
+    let client = Arc::new(FlipPinVerifierClient {
+        scripts: std::sync::Mutex::new(vec![
+            tool_call_script("g1", "approval_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("turn1 ok".into()),
+                ChatEvent::MessageStop,
+            ],
+            vec![
+                ChatEvent::MessageStart {
+                    id: "v1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta(r#"{"verdict":"unmet","remaining":["next"]}"#.into()),
+                ChatEvent::MessageStop,
+            ],
+            tool_call_script("g2", "approval_probe", serde_json::json!({})),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta("turn2 denied".into()),
+                ChatEvent::MessageStop,
+            ],
+            vec![
+                ChatEvent::MessageStart {
+                    id: "v2".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::ContentDelta(r#"{"verdict":"met","evidence":["done"]}"#.into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+        cfg: cfg.clone(),
+        call_idx: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(ApprovalProbeTool));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+    let mut session_rx = thread.subscribe_session();
+
+    let mut enter_h = thread
+        .submit(sub(
+            "enter-goal-flip",
+            Op::EnterGoalMode {
+                goal: "验证中途切换固定权限".into(),
+                verify_command: None,
+                token_budget: None,
+            },
+        ))
+        .await;
+    while enter_h.next().await.is_some() {}
+
+    let mut h1 = thread
+        .submit(sub_with_settings(
+            "u1",
+            "开始",
+            ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let _ = drain_until_terminal(&mut h1).await;
+
+    let mut turn2_denied = false;
+    while let Ok(Some(ev)) = timeout(Duration::from_secs(5), session_rx.recv()).await {
+        match &ev.msg {
+            EventMsg::ApprovalRequest(req) => {
+                panic!("切换为固定 Deny 后不应弹审批: {req:?}");
+            }
+            EventMsg::ToolCallEnd(end) if ev.id.starts_with("goal-cont-") && end.is_error => {
+                turn2_denied = true;
+            }
+            EventMsg::TurnComplete(_) if ev.id.starts_with("goal-cont-") => break,
+            _ => {}
+        }
+    }
+    assert!(
+        turn2_denied,
+        "中途切换会话固定策略后，Goal Turn 2 必须使用新固定策略而非首轮旧快照"
+    );
+}
