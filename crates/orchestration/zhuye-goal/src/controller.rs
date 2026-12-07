@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use zhuye_protocol::UserInputItem;
 
-use crate::state::{DEFAULT_TOKEN_BUDGET, GoalState, GoalStatus, GoalTurnRecord, GoalVerdict};
+use crate::state::{GoalState, GoalStatus, GoalStopReason, GoalTurnRecord, GoalVerdict};
 use crate::verifier::{VerifyError, run_verify_command, verify_with_model};
 
 /// 引擎在 turn 结束后调用,返回是否需要续作 + 续作 prompt。
@@ -30,6 +30,12 @@ pub struct TurnResult {
     pub status: GoalStatus,
     /// 本轮 verdict(met/unmet/blocked)。
     pub verdict: GoalVerdict,
+    /// 完成本轮校验后的累计 Goal 轮次（从 1 开始；若已退出则返回 0）。
+    pub turn_count: u32,
+    /// 本轮累计后的有效 token 用量。
+    pub tokens_used: u64,
+    /// 进入非成功终止态时的细分停机原因。
+    pub stop_reason: Option<GoalStopReason>,
 }
 
 /// 目标控制器(一个 session 一个,`NodeContext.goal` 持 `Option<Arc<Self>>`)。
@@ -140,11 +146,22 @@ impl GoalController {
     }
 
     /// 引擎在 turn 结束后调用(work_context = 本轮 assistant 的最后文本,
-    /// tokens_this_turn = 本轮 total_tokens)。
+    /// tokens_this_turn = 本轮有效消耗 token)。兼容调用不校验无工具熔断。
     pub async fn on_turn_end(
         &self,
         work_context: &str,
         tokens_this_turn: u64,
+    ) -> Result<TurnResult, VerifyError> {
+        self.on_turn_end_with_signals(work_context, tokens_this_turn, None)
+            .await
+    }
+
+    /// 引擎在 turn 结束后调用，附带本轮工具调用次数用于无进展停滞熔断。
+    pub async fn on_turn_end_with_signals(
+        &self,
+        work_context: &str,
+        tokens_this_turn: u64,
+        tool_calls_this_turn: Option<u32>,
     ) -> Result<TurnResult, VerifyError> {
         // 取出 state 副本(持锁时间短),若已被 clear 返回无续作。
         let mut state = {
@@ -156,6 +173,9 @@ impl GoalController {
                         continuation_prompt: None,
                         status: GoalStatus::Complete,
                         verdict: GoalVerdict::Met { evidence: vec![] },
+                        turn_count: 0,
+                        tokens_used: 0,
+                        stop_reason: None,
                     });
                 }
             }
@@ -166,6 +186,9 @@ impl GoalController {
                 continuation_prompt: None,
                 status: state.status,
                 verdict: GoalVerdict::Met { evidence: vec![] },
+                turn_count: state.turn_count,
+                tokens_used: state.tokens_used,
+                stop_reason: None,
             });
         }
 
@@ -213,20 +236,21 @@ impl GoalController {
         state.turn_count += 1;
         state.tokens_used = state.tokens_used.saturating_add(tokens_this_turn);
 
-        // 4. 状态转移。
-        let budget = state.token_budget.unwrap_or(DEFAULT_TOKEN_BUDGET);
-        let new_status = if state.tokens_used >= budget {
-            GoalStatus::BudgetLimited
-        } else if verdict.is_met() {
-            if command_passed.unwrap_or(true) {
-                GoalStatus::Complete
-            } else {
-                // LLM 判 met 但命令未通过 → 继续尝试,不重置 blocked 计数。
-                GoalStatus::Active
-            }
+        // 4. 状态转移：达成目标且校验命令通过优先于预算上限；仅在显式配置 token_budget 时判 BudgetLimited。
+        let (new_status, stop_reason) = if verdict.is_met() && command_passed.unwrap_or(true) {
+            (GoalStatus::Complete, None)
+        } else if state
+            .token_budget
+            .is_some_and(|budget| state.tokens_used >= budget)
+        {
+            (
+                GoalStatus::BudgetLimited,
+                Some(GoalStopReason::BudgetLimited),
+            )
         } else if let GoalVerdict::Blocked { reason } = &verdict {
             // 修复原因/依据(L109):3-strike 规则约束"相同 blocker 连续 ≥ 3 次才标 Blocked";
             // 此前仅自增计数器,连续出现 3 个不同阻碍原因也被误判为 Blocked。
+            state.consecutive_no_progress_turns = 0;
             let norm = reason.trim();
             if state.last_blocker_reason.as_deref() == Some(norm) {
                 state.consecutive_blocked_turns += 1;
@@ -235,15 +259,25 @@ impl GoalController {
                 state.last_blocker_reason = Some(norm.to_string());
             }
             if state.should_block() {
-                GoalStatus::Blocked
+                (GoalStatus::Blocked, Some(GoalStopReason::RepeatedBlocker))
             } else {
-                GoalStatus::Active // 继续尝试(3-strike 未达)
+                (GoalStatus::Active, None) // 继续尝试(3-strike 未达)
             }
         } else {
-            // unmet → 重置 blocked 计数与上次原因,继续工作。
+            // unmet 或命令校验未通过 → 重置 blocked 计数，检测是否连续无工具进展。
             state.consecutive_blocked_turns = 0;
             state.last_blocker_reason = None;
-            GoalStatus::Active
+            if tool_calls_this_turn == Some(0) {
+                state.consecutive_no_progress_turns =
+                    state.consecutive_no_progress_turns.saturating_add(1);
+            } else {
+                state.consecutive_no_progress_turns = 0;
+            }
+            if state.should_stop_no_progress() {
+                (GoalStatus::Blocked, Some(GoalStopReason::NoProgress))
+            } else {
+                (GoalStatus::Active, None)
+            }
         };
 
         let should_continue = new_status == GoalStatus::Active;
@@ -267,6 +301,9 @@ impl GoalController {
             continuation_prompt,
             status: new_status,
             verdict: verdict.clone(),
+            turn_count: state.turn_count,
+            tokens_used: state.tokens_used,
+            stop_reason,
         };
 
         // 终止态(Complete/Blocked/BudgetLimited)→ clear state(退出目标模式),
@@ -458,5 +495,122 @@ mod tests {
         assert_eq!(snap.turn_count, 1, "校验失败也必须推进 turn_count");
         assert_eq!(snap.tokens_used, 123, "校验失败也必须累计 tokens");
         assert_eq!(snap.status, GoalStatus::Active);
+    }
+
+    /// 回归测试：未设 `token_budget`（`None`）时，即便累计百万级 token 也不应误判 `BudgetLimited`；
+    /// 最后一轮同时达成 `Met` 且踩到显式预算线时，应优先判 `Complete`。
+    #[tokio::test]
+    async fn unbounded_goal_survives_large_usage_and_met_beats_budget_cap() {
+        let unbounded = GoalController::new(
+            "large refactor",
+            None,
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"unmet","remaining":["remaining step"]}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        );
+        let r1 = unbounded
+            .on_turn_end_with_signals("fixed 5/12", 1_500_000, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(r1.status, GoalStatus::Active);
+        assert_eq!(r1.turn_count, 1);
+        assert_eq!(r1.stop_reason, None);
+        assert!(r1.continuation_prompt.is_some());
+
+        let capped = GoalController::new(
+            "finish on budget",
+            None,
+            Some(1_000),
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"met","evidence":["all checks pass"]}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        );
+        let r_met = capped
+            .on_turn_end_with_signals("done", 2_000, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(r_met.status, GoalStatus::Complete);
+        assert_eq!(r_met.stop_reason, None);
+    }
+
+    /// 回归测试：连续 3 轮未调用工具且仍 `unmet` 时触发无进展停滞熔断；中途有工具调用则清零计数。
+    #[tokio::test]
+    async fn no_progress_breaker_trips_only_after_three_toolless_unmet_turns() {
+        let controller = GoalController::new(
+            "ship",
+            None,
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"unmet","remaining":["a"]}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"unmet","remaining":["a"]}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"unmet","remaining":["a"]}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"unmet","remaining":["a"]}"#.into(),
+                },
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"unmet","remaining":["a"]}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        );
+        assert_eq!(
+            controller
+                .on_turn_end_with_signals("idle 1", 10, Some(0))
+                .await
+                .unwrap()
+                .status,
+            GoalStatus::Active
+        );
+        // 有工具调用时归零计数
+        assert_eq!(
+            controller
+                .on_turn_end_with_signals("edited file", 10, Some(1))
+                .await
+                .unwrap()
+                .status,
+            GoalStatus::Active
+        );
+        assert_eq!(
+            controller.snapshot().unwrap().consecutive_no_progress_turns,
+            0
+        );
+        assert_eq!(
+            controller
+                .on_turn_end_with_signals("idle 2", 10, Some(0))
+                .await
+                .unwrap()
+                .status,
+            GoalStatus::Active
+        );
+        assert_eq!(
+            controller
+                .on_turn_end_with_signals("idle 3", 10, Some(0))
+                .await
+                .unwrap()
+                .status,
+            GoalStatus::Active
+        );
+        let tripped = controller
+            .on_turn_end_with_signals("idle 4", 10, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(tripped.status, GoalStatus::Blocked);
+        assert_eq!(tripped.stop_reason, Some(GoalStopReason::NoProgress));
     }
 }

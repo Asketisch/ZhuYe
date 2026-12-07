@@ -64,12 +64,23 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         // 模式维持「无工具 + FINAL ANSWER 模板」。Plan 模式仍发全量工具
         // (plan 文件可能还没写,模型需要 PlanWrite)。
         let plan_mode = *ctx.env.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
+        let goal_active = !plan_mode
+            && ctx.goal.as_ref().is_some_and(|g| {
+                g.snapshot()
+                    .is_some_and(|s| s.status == zhuye_goal::GoalStatus::Active)
+            });
         let reminder = if plan_mode {
             "You have reached the maximum number of tool-use steps \
              for this task. Finish the planning flow NOW: if the plan file has been \
              written with PlanWrite, call ExitPlanMode immediately to submit it for \
              approval; otherwise write a concise plan with PlanWrite first and then \
              call ExitPlanMode. Do NOT answer with a text summary."
+                .to_string()
+        } else if goal_active {
+            "You have reached the tool-step limit for this single turn. Tools are paused \
+             for this turn-boundary wrap-up; do NOT output a FINAL ANSWER stub or claim completion \
+             if items remain. Concretely summarize what edits/verifications succeeded and list \
+             exact remaining items so Goal mode can verify and continue in the next turn."
                 .to_string()
         } else {
             format!(

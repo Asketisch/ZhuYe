@@ -950,8 +950,10 @@ fn active_goal_section(ctx: &NodeContext) -> Option<String> {
          Goal turn: {}\n\
          You are executing autonomously in Goal mode: perform the actual code edits, builds, \
          and verification directly. Do NOT stop after only writing an analysis or plan or asking \
-         whether to proceed unless genuinely blocked by an external constraint. When this turn finishes, \
-         an independent verifier checks completion and automatically continues until the goal is met.\n",
+         whether to proceed unless genuinely blocked by an external constraint. If this turn approaches \
+         its single-turn tool-step limit, summarize completed edits, verified checks, and exact remaining \
+         work instead of writing a fake FINAL ANSWER; when this turn finishes, an independent verifier \
+         checks completion and automatically continues until the goal is met.\n",
         goal_state.goal,
         goal_state.turn_count + 1,
     ))

@@ -1799,6 +1799,381 @@ async fn standalone_goal_verify_error_emits_error_event_without_looping() {
     assert!(thread.goal_snapshot().is_none());
 }
 
+/// 可记录每次请求、并按序回放预设流事件的 Goal 回归测试用 stub。
+struct ScriptedGoalClient {
+    replies: Mutex<Vec<Vec<ChatEvent>>>,
+    recorded: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl ModelClient for ScriptedGoalClient {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    async fn stream(
+        &self,
+        request: ChatRequest,
+        _cancel: CancellationToken,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError> {
+        self.recorded.lock().push(request);
+        let evs = {
+            let mut q = self.replies.lock();
+            if q.is_empty() { vec![] } else { q.remove(0) }
+        };
+        Ok(Box::pin(stream::iter(evs.into_iter().map(Ok))))
+    }
+}
+
+fn setup_goal_thread(
+    cfg: AgentConfig,
+    replies: Vec<Vec<ChatEvent>>,
+    tools: Arc<ToolRegistry>,
+) -> (AgentThread, Arc<ScriptedGoalClient>) {
+    let client = Arc::new(ScriptedGoalClient {
+        replies: Mutex::new(replies),
+        recorded: Mutex::new(Vec::new()),
+    });
+    let reg = ModelRegistry::new();
+    reg.register_pool(
+        "Magpie",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let thread = AgentThread::new(cfg, Arc::new(reg), tools, None, None);
+    (thread, client)
+}
+
+async fn enter_standalone_goal(thread: &AgentThread, goal: &str, token_budget: Option<u64>) {
+    let sub = Submission {
+        id: "enter-goal".into(),
+        op: zhuye_protocol::Op::EnterGoalMode {
+            goal: goal.into(),
+            verify_command: None,
+            token_budget,
+        },
+        client_user_message_id: None,
+        trace: None,
+        workspace: None,
+        source_command: None,
+    };
+    let mut handle = thread.submit(sub).await;
+    while handle.next().await.is_some() {}
+}
+
+fn usage_reply(text: &str, input: u32, output: u32, cached: u32) -> Vec<ChatEvent> {
+    vec![
+        ChatEvent::MessageStart {
+            id: "m".into(),
+            model: "stub-goal".into(),
+        },
+        ChatEvent::ContentDelta(text.into()),
+        ChatEvent::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            cache_write_tokens: 0,
+        },
+        ChatEvent::MessageStop,
+    ]
+}
+
+/// 回归 e98c3a44：`token_budget = None` 时即使单轮 raw `total_tokens` 超过百万（92%+ 为缓存重读），
+/// 也不得误触发 `BudgetLimited`，`unmet` 必须自动续跑第 2 轮直至 `met`。
+#[tokio::test]
+async fn standalone_goal_unbounded_survives_million_cached_tokens_and_completes() {
+    let replies = vec![
+        // Turn 1 主响应：复现 e98c3a44 实测用量 (input=1,264,876, cached=1,175,616, output=14,310)
+        usage_reply("已修复 5/12 处编译错误", 1_264_876, 14_310, 1_175_616),
+        // Turn 1 校验：unmet
+        usage_reply(
+            r#"{"verdict":"unmet","remaining":["完成剩余 7 处编译错误并全量验证"]}"#,
+            200,
+            30,
+            0,
+        ),
+        // Turn 2 主响应
+        usage_reply("已完成全部修复并通过检查", 400_000, 3_000, 380_000),
+        // Turn 2 校验：met
+        usage_reply(
+            r#"{"verdict":"met","evidence":["cargo check pass"]}"#,
+            200,
+            20,
+            0,
+        ),
+    ];
+    let cfg = AgentConfig::new("Magpie/minimax-code/MiniMax-M3.1-Flash", Path::new("."));
+    let (thread, client) = setup_goal_thread(cfg, replies, Arc::new(ToolRegistry::default()));
+    let mut session_rx = thread.subscribe_session();
+
+    enter_standalone_goal(&thread, "修复全部编译错误", None).await;
+    let mut turn1_handle = thread.submit(make_sub("修复全部编译错误")).await;
+
+    let mut turn1_errors = Vec::new();
+    let mut turn1_done = false;
+    while let Some(ev) = turn1_handle.next().await {
+        match ev.msg {
+            EventMsg::Error(e) => turn1_errors.push(e.code),
+            EventMsg::TurnComplete(_) => {
+                turn1_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(turn1_done, "Turn 1 必须发出 TurnComplete");
+    assert!(
+        turn1_errors.is_empty(),
+        "Turn 1 不得误发错误: {turn1_errors:?}"
+    );
+
+    let mut turn2_done = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), session_rx.recv()).await {
+            Ok(Some(ev)) => {
+                assert!(
+                    !matches!(ev.msg, EventMsg::Error(_)),
+                    "Turn 2 不应报错: {:?}",
+                    ev.msg
+                );
+                if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+                    turn2_done = true;
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(turn2_done, "unbounded Goal 必须在 Turn 1 后自动续跑 Turn 2");
+    assert!(thread.goal_snapshot().is_none(), "met 后应退出 Goal 模式");
+    assert_eq!(client.recorded.lock().len(), 4);
+}
+
+/// 回归：显式配置 `token_budget` 时仅按有效 token（`input - cached + output`）计入预算，
+/// 未超预算时继续续跑，真正超预算停止时在 `TurnComplete` 前发射 `GOAL_BUDGET_EXCEEDED`。
+#[tokio::test]
+async fn standalone_goal_explicit_budget_counts_effective_tokens_and_emits_error() {
+    let replies = vec![
+        // Turn 1：raw = 1,279,186，但有效 token = 103,570 < 150,000 -> 应续跑
+        usage_reply("第一阶段修改完成", 1_264_876, 14_310, 1_175_616),
+        usage_reply(
+            r#"{"verdict":"unmet","remaining":["完成收尾验证"]}"#,
+            100,
+            20,
+            0,
+        ),
+        // Turn 2：有效 token = (60,000 - 10,000) + 10,000 = 60,000 -> 累计 163,570 >= 150,000
+        usage_reply("第二阶段进行中", 60_000, 10_000, 10_000),
+        usage_reply(
+            r#"{"verdict":"unmet","remaining":["仍差最后检查"]}"#,
+            100,
+            20,
+            0,
+        ),
+    ];
+    let cfg = AgentConfig::new("Magpie/minimax-code/MiniMax-M3.1-Flash", Path::new("."));
+    let (thread, client) = setup_goal_thread(cfg, replies, Arc::new(ToolRegistry::default()));
+    let mut session_rx = thread.subscribe_session();
+
+    enter_standalone_goal(&thread, "按预算完成修改", Some(150_000)).await;
+    let mut turn1_handle = thread.submit(make_sub("按预算完成修改")).await;
+
+    let mut turn1_done = false;
+    while let Some(ev) = turn1_handle.next().await {
+        assert!(
+            !matches!(&ev.msg, EventMsg::Error(e) if e.code == "GOAL_BUDGET_EXCEEDED"),
+            "Turn 1 仅消耗 103,570 有效 token，不得提前触发 BUDGET_EXCEEDED"
+        );
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            turn1_done = true;
+            break;
+        }
+    }
+    assert!(turn1_done);
+
+    let mut saw_budget_err = false;
+    let mut turn2_complete_after_err = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), session_rx.recv()).await {
+            Ok(Some(ev)) => match &ev.msg {
+                EventMsg::Error(err) if err.code == "GOAL_BUDGET_EXCEEDED" => {
+                    assert!(
+                        err.message.contains("仍差最后检查"),
+                        "应附带剩余项: {}",
+                        err.message
+                    );
+                    saw_budget_err = true;
+                }
+                EventMsg::TurnComplete(_) => {
+                    if saw_budget_err {
+                        turn2_complete_after_err = true;
+                        break;
+                    }
+                }
+                _ => {}
+            },
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(
+        saw_budget_err,
+        "达到有效预算停止时必须在 TurnComplete 前发 GOAL_BUDGET_EXCEEDED"
+    );
+    assert!(turn2_complete_after_err);
+    assert!(thread.goal_snapshot().is_none());
+    assert_eq!(client.recorded.lock().len(), 4);
+}
+
+/// 回归：连续 3 轮无工具调用且 `unmet` 时触发 `GOAL_NO_PROGRESS` 熔断，防止纯文本空转。
+#[tokio::test]
+async fn standalone_goal_no_progress_breaker_emits_error_after_three_toolless_unmet_turns() {
+    let replies = vec![
+        usage_reply("第 1 轮只分析不改代码", 100, 20, 0),
+        usage_reply(r#"{"verdict":"unmet","remaining":["改代码"]}"#, 50, 10, 0),
+        usage_reply("第 2 轮仍只分析", 100, 20, 0),
+        usage_reply(r#"{"verdict":"unmet","remaining":["改代码"]}"#, 50, 10, 0),
+        usage_reply("第 3 轮还是没调工具", 100, 20, 0),
+        usage_reply(r#"{"verdict":"unmet","remaining":["改代码"]}"#, 50, 10, 0),
+    ];
+    let cfg = AgentConfig::new("Magpie/minimax-code/MiniMax-M3.1-Flash", Path::new("."));
+    let (thread, client) = setup_goal_thread(cfg, replies, Arc::new(ToolRegistry::default()));
+    let mut session_rx = thread.subscribe_session();
+
+    enter_standalone_goal(&thread, "实施修复", None).await;
+    let mut turn1_handle = thread.submit(make_sub("实施修复")).await;
+    while let Some(ev) = turn1_handle.next().await {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+
+    let mut saw_no_progress = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), session_rx.recv()).await {
+            Ok(Some(ev)) => match &ev.msg {
+                EventMsg::Error(err) if err.code == "GOAL_NO_PROGRESS" => {
+                    saw_no_progress = true;
+                }
+                EventMsg::TurnComplete(_) if saw_no_progress => break,
+                _ => {}
+            },
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert!(
+        saw_no_progress,
+        "连续 3 轮无工具 unmet 必须发 GOAL_NO_PROGRESS"
+    );
+    assert!(thread.goal_snapshot().is_none());
+    assert_eq!(
+        client.recorded.lock().len(),
+        6,
+        "第 3 轮熔断后不得继续第 4 轮"
+    );
+}
+
+/// 回归：Goal 模式下单 turn 触及 `max_iterations` 时不得注入 `FINAL ANSWER:` 误导文案，
+/// 且 `[goal].max_turns` 可覆盖默认 16 轮上限并在超限后发 `GOAL_TURN_CAP`。
+#[tokio::test]
+async fn standalone_goal_max_iterations_avoids_final_answer_and_respects_goal_max_turns() {
+    let tool_round = |id: &str| {
+        vec![
+            ChatEvent::MessageStart {
+                id: id.into(),
+                model: "stub-goal".into(),
+            },
+            ChatEvent::ToolUseStart {
+                id: format!("tc-{id}"),
+                name: "echo".into(),
+                input_json: r#"{"text":"work"}"#.into(),
+            },
+            ChatEvent::MessageStop,
+        ]
+    };
+    let replies = vec![
+        // Turn 1: iter 1 tool, iter 2 tool (触发 nudge), iter 3 (force_final_answer checkpoint)
+        tool_round("m1"),
+        tool_round("m2"),
+        usage_reply("Turn 1 已完成前 2 步，剩余第 2 轮项", 500, 40, 0),
+        // Turn 1 校验：unmet
+        usage_reply(
+            r#"{"verdict":"unmet","remaining":["完成剩余步骤"]}"#,
+            100,
+            20,
+            0,
+        ),
+        // Turn 2: iter 1 tool + wrap-up，达到 goal_max_turns=2 触发 GOAL_TURN_CAP
+        tool_round("m3"),
+        usage_reply("Turn 2 又完成一步", 500, 40, 0),
+        usage_reply(
+            r#"{"verdict":"unmet","remaining":["还有第 3 步"]}"#,
+            100,
+            20,
+            0,
+        ),
+    ];
+    let cfg = AgentConfig::new("Magpie/minimax-code/MiniMax-M3.1-Flash", Path::new("."))
+        .with_max_iterations(2)
+        .with_goal_max_turns(Some(2));
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(EchoTool));
+    let (thread, client) = setup_goal_thread(cfg, replies, tools);
+    let mut session_rx = thread.subscribe_session();
+
+    enter_standalone_goal(&thread, "多轮持续推进", None).await;
+    let mut turn1_handle = thread.submit(make_sub("多轮持续推进")).await;
+    while let Some(ev) = turn1_handle.next().await {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+
+    let mut cap_err = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), session_rx.recv()).await {
+            Ok(Some(ev)) => match &ev.msg {
+                EventMsg::Error(err) if err.code == "GOAL_TURN_CAP" => {
+                    cap_err = Some(err.clone());
+                }
+                EventMsg::TurnComplete(_) if cap_err.is_some() => break,
+                _ => {}
+            },
+            Ok(None) | Err(_) => break,
+        }
+    }
+    let cap_err = cap_err.expect("应按 goal_max_turns=2 发射 GOAL_TURN_CAP");
+    assert_eq!(
+        cap_err.details.as_ref().and_then(|d| d["cap"].as_u64()),
+        Some(2)
+    );
+    assert!(thread.goal_snapshot().is_none());
+
+    // 验证 Turn 1 触顶收口消息注入了 Goal 检查点引导，且不含误导性的 "Give your final answer"
+    let calls = client.recorded.lock();
+    let wrapup_msgs = format!("{:?}", calls[2].messages);
+    assert!(
+        wrapup_msgs.contains("Tools are paused for this turn-boundary wrap-up")
+            && wrapup_msgs.contains("Goal mode can verify and continue in the next turn")
+            && wrapup_msgs.contains("Goal mode will automatically verify and continue"),
+        "Goal 触顶收口必须引导总结进度供下一轮续跑: {wrapup_msgs}"
+    );
+    assert!(
+        !wrapup_msgs.contains("Give your final answer"),
+        "Goal 模式不得注入 FINAL ANSWER 强收口文案: {wrapup_msgs}"
+    );
+}
+
 // ── v1.10:自动重试(可见增量重试化 / 单凭证烧满预算)+ 失败终态 ──────
 
 /// v1.10 夹具:第 1 次调用在已产出可见增量后中途断流(SSE 中断的典型

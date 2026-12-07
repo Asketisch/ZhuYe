@@ -135,6 +135,14 @@ pub fn apply_zhuye_config(
     if let Some(max_iter) = opts.max_iterations {
         cfg = cfg.with_max_iterations(max_iter);
     }
+    if let Some(goal_turns) = zhuye_cfg
+        .goal
+        .as_ref()
+        .and_then(|g| g.max_turns)
+        .filter(|n| *n > 0)
+    {
+        cfg = cfg.with_goal_max_turns(Some(goal_turns));
+    }
     if let Some(tracker) = opts.quota_tracker {
         cfg = cfg.with_quota_tracker(Some(tracker));
     }

@@ -178,8 +178,9 @@ pub enum Op {
         /// 为 0 才算完成。`None` = 仅凭 LLM 自校验。
         #[serde(default)]
         verify_command: Option<String>,
-        /// 目标模式累计 token 预算,用尽即以 BudgetLimited 终止;`None` 时取
-        /// 默认预算(`zhuye_goal::DEFAULT_TOKEN_BUDGET`)。
+        /// 目标模式累计有效 token 预算（按非缓存输入 + 输出计量），用尽即以
+        /// `BudgetLimited` 终止；`None` 表示不设 token 上限（仅受最大轮次、
+        /// 3 次重复阻塞与连续无进度熔断保护）。
         #[serde(default)]
         token_budget: Option<u64>,
     },

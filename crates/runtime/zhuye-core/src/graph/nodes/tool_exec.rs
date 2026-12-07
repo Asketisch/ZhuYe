@@ -498,12 +498,17 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     // 主题重复检索无法收敛;② 多步推理跑满迭代却没产出 `FINAL ANSWER:`
     // (GAIA 截断类失败的主因)。已重新启用,原注释「暂禁用」作废。
     let prompt_set = ctx.env.resolve_prompt(&ctx.model.read()).set;
-    // v1.x:Plan 模式下 nudge 的收尾指令指向 ExitPlanMode 而非 FINAL ANSWER。
+    let goal_active = ctx.goal.as_ref().is_some_and(|g| {
+        g.snapshot()
+            .is_some_and(|s| s.status == zhuye_goal::GoalStatus::Active)
+    });
+    // v1.x:Plan 模式下 nudge 的收尾指令指向 ExitPlanMode，Goal 模式指向检查点总结。
     maybe_inject_progress_nudge_with_set(
         state,
         ctx.max_iterations,
         &prompt_set,
         ctx.env.permission_mode(),
+        goal_active,
     );
     // 工具执行完毕后回到 PreLoop → ModelCall,让模型基于工具结果继续推理。
     // 此前返回 CheckStop 会让默认 Stop hook(无拒绝)直接终止 turn,

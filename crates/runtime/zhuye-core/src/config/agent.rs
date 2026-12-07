@@ -134,6 +134,10 @@ pub struct AgentConfig {
     /// `submission_loop` 通过共享句柄读到新值。可被 `AgentDefinition.max_turns`
     /// / `SubAgentSpec.max_turns` 进一步收紧(取 `min`)。
     pub max_iterations: Arc<RwLock<u32>>,
+    /// 目标模式单会话连续自动续跑轮次上限；`None` 时回退
+    /// [`crate::submission_loop::MAX_STANDALONE_GOAL_TURNS`]（16 轮）。
+    /// 由 `[goal].max_turns` 解析并支持热重载，不重建会话线程。
+    pub goal_max_turns: Arc<RwLock<Option<u32>>>,
     /// v1.2 P1-12:当前 model 的上下文窗口大小(token)。引擎在
     /// `SessionConfigured` 时用 `zhuye_llm::context_window_for` 算出后写入
     /// (热重载切 model 后刷新)。`get_context_remaining` 工具读它做分母。
@@ -459,6 +463,7 @@ impl AgentConfig {
             session_usage: Arc::new(RwLock::new(zhuye_protocol::TokenUsage::default())),
             token_budget: Arc::new(RwLock::new(None)),
             max_iterations: Arc::new(RwLock::new(DEFAULT_MAX_ITERATIONS)),
+            goal_max_turns: Arc::new(RwLock::new(None)),
             context_window_size: Arc::new(RwLock::new(None)),
             last_context_tokens: Arc::new(RwLock::new(None)),
             context_window_overrides: Arc::new(RwLock::new(HashMap::new())),
@@ -1008,6 +1013,22 @@ impl AgentConfig {
         *self.max_iterations.read()
     }
 
+    /// 设置直连 `/goal` 最大自动续跑轮次（`None` 或 `Some(0)` 回退默认上限）。
+    pub fn with_goal_max_turns(self, max_turns: Option<u32>) -> Self {
+        *self.goal_max_turns.write() = max_turns.filter(|n| *n > 0);
+        self
+    }
+
+    /// 热重载更新直连 `/goal` 最大自动续跑轮次。
+    pub fn set_goal_max_turns(&self, max_turns: Option<u32>) {
+        *self.goal_max_turns.write() = max_turns.filter(|n| *n > 0);
+    }
+
+    /// 读取当前配置的直连 `/goal` 最大续跑轮次（`None` 时走默认 16 轮）。
+    pub fn current_goal_max_turns(&self) -> Option<u32> {
+        *self.goal_max_turns.read()
+    }
+
     /// v1.2 P1-12(已有-B):设置 `/compact` 强制标志(由 `Op::Compact` 调)。
     pub fn request_force_compact(&self) {
         *self.force_compact_next.write() = true;
@@ -1445,6 +1466,17 @@ mod tests {
             5,
             "clone 必须能观察到 max_iterations 写入"
         );
+    }
+
+    #[test]
+    fn agent_config_goal_max_turns_filters_zero_and_shares_via_clone() {
+        let cfg = AgentConfig::new("anthropic/x", "/tmp").with_goal_max_turns(Some(0));
+        assert_eq!(cfg.current_goal_max_turns(), None);
+        let cfg2 = cfg.clone();
+        cfg.set_goal_max_turns(Some(24));
+        assert_eq!(cfg2.current_goal_max_turns(), Some(24));
+        cfg.set_goal_max_turns(Some(0));
+        assert_eq!(cfg2.current_goal_max_turns(), None);
     }
 
     // ── v1.x:session_id 注入(让 TUI / 持久化 caller 预分配 id) ──────

@@ -6,8 +6,9 @@
 //! 关键安全机制:
 //! - **3-strike blocked 规则**:同一 blocker 连续重复 ≥ 3 个 goal turn 才
 //!   允许标 `blocked`(防 LLM 遇到小障碍就放弃)。
-//! - **token budget**:累计达上限 → `budget_limited`(软停,让 agent 收尾)。
-//! - **无硬 turn 上限**:靠 budget + 3-strike + 用户 `/goal pause` 兜底。
+//! - **无进展熔断**:连续 ≥ 3 个 goal turn 未调用任何工具且未达标时自动停机(防空转)。
+//! - **按需 token budget**:仅当显式设置 `token_budget` 时启用预算软停;`None` 不设 token 上限。
+//! - **turn 安全上限**:独立 `/goal` 由运行时配置轮次安全帽兜底。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,18 @@ impl std::fmt::Display for GoalStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
     }
+}
+
+/// Goal 非正常完成而终止的具体细分原因（供运行时发出明确的用户错误与遥测字段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStopReason {
+    /// 累计有效消耗达到显式设置的 `token_budget`。
+    BudgetLimited,
+    /// 同一阻塞原因连续重复达到 `BLOCKED_THRESHOLD` 轮。
+    RepeatedBlocker,
+    /// 连续达到 `NO_PROGRESS_THRESHOLD` 轮未执行任何工具且仍未达标，触发停滞熔断。
+    NoProgress,
 }
 
 /// LLM 自校验的判定结果(对齐同类 agent 的目标完成度校验)。
@@ -113,6 +126,9 @@ pub struct GoalState {
     /// 最近一次触发 Blocked 的原因(同原因连续出现才累加 3-strike)。
     #[serde(default)]
     pub last_blocker_reason: Option<String>,
+    /// 连续无工具调用且未达标的停滞轮次计数。
+    #[serde(default)]
+    pub consecutive_no_progress_turns: u32,
     pub started_at: DateTime<Utc>,
     /// 每轮校验历史(供 TUI + telemetry)。
     pub turns: Vec<GoalTurnRecord>,
@@ -133,6 +149,7 @@ impl GoalState {
             turn_count: 0,
             consecutive_blocked_turns: 0,
             last_blocker_reason: None,
+            consecutive_no_progress_turns: 0,
             started_at: Utc::now(),
             turns: Vec::new(),
         }
@@ -142,12 +159,20 @@ impl GoalState {
     pub fn should_block(&self) -> bool {
         self.consecutive_blocked_turns >= BLOCKED_THRESHOLD
     }
+
+    /// 无进展熔断:连续无工具进展达 `NO_PROGRESS_THRESHOLD` 轮时触发停滞保护。
+    pub fn should_stop_no_progress(&self) -> bool {
+        self.consecutive_no_progress_turns >= NO_PROGRESS_THRESHOLD
+    }
 }
 
 /// 连续 blocked turn 阈值(3 次规则)。
 pub const BLOCKED_THRESHOLD: u32 = 3;
 
-/// 默认 token 预算(None 时的兜底,防无限循环)。
+/// 连续无工具调用且未达标的停滞熔断阈值(3 轮)。
+pub const NO_PROGRESS_THRESHOLD: u32 = 3;
+
+/// 默认 token 预算参考常量(兼容保留；当 `token_budget = None` 时不触发预算截断)。
 pub const DEFAULT_TOKEN_BUDGET: u64 = 500_000;
 
 #[cfg(test)]

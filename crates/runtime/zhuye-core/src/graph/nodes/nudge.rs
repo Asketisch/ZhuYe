@@ -63,7 +63,7 @@ pub fn url_host(url: &str) -> Option<String> {
 /// `FINAL ANSWER:`,而非带着 "Let me check ..." 中途用尽迭代。
 pub fn maybe_inject_progress_nudge(state: &mut AgentState, max_iterations: u32) {
     let set = zhuye_prompt::library().resolve("");
-    maybe_inject_progress_nudge_with_set(state, max_iterations, &set, PermissionMode::Auto);
+    maybe_inject_progress_nudge_with_set(state, max_iterations, &set, PermissionMode::Auto, false);
 }
 
 /// v1.x:Plan 模式下任何 progress-nudge 的收尾指令都必须指向
@@ -71,11 +71,13 @@ pub fn maybe_inject_progress_nudge(state: &mut AgentState, max_iterations: u32) 
 /// 文件后被 nudge 逼成纯文本收尾,`PlanReady` 永不派发(实测 session
 /// 889c3bd0:第 31/32 轮 PlanWrite 成功 → `runtime.nudge-final` → 模型
 /// 输出「FINAL ANSWER: 计划已写入…」)。
+/// Goal 模式下同理不得催促 `FINAL ANSWER:` 假收口，而应引导总结已完成进度与剩余项供自动续跑。
 pub(crate) fn maybe_inject_progress_nudge_with_set(
     state: &mut AgentState,
     max_iterations: u32,
     set: &zhuye_prompt::PromptSet,
     mode: PermissionMode,
+    goal_active: bool,
 ) {
     let plan_mode = matches!(mode, PermissionMode::Plan);
     let mut nudge_lines: Vec<String> = Vec::new();
@@ -102,6 +104,18 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
                  do NOT end the turn with a text summary.",
                 &vars,
             ));
+        } else if goal_active {
+            // Goal 模式单回合即将触顶时：提示总结已验证进展与剩余工作，严禁套用 FINAL ANSWER 假收口。
+            nudge_lines.push(render_nudge(
+                set,
+                "runtime.nudge-final-goal",
+                "You are on iteration {{ iteration }}/{{ max_iterations }} of this turn. Finish \
+                 any immediate verification and write a clear checkpoint summary of what was \
+                 completed, what was verified, and what remains — Goal mode will automatically \
+                 verify and continue in the next turn. Do NOT use {{ final_answer_template }} or \
+                 claim completion if work remains.",
+                &vars,
+            ));
         } else {
             // v1.6:文案外置为 `runtime.nudge-final` section。
             nudge_lines.push(render_nudge(
@@ -117,9 +131,11 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
     }
 
     // 触发条件 1:N 次 web_fetch → 列出已抓 URL + 片段(让模型看到自己的进度)
+    let mut added_web_nudge = false;
     if !state.web_fetch_history.is_empty() {
         let n = state.web_fetch_history.len();
         if n >= WEB_HISTORY_NUDGE_THRESHOLD {
+            added_web_nudge = true;
             // v1.6:标题行外置为 `runtime.nudge-web-fetched` section。
             nudge_lines.push(render_nudge(
                 set,
@@ -156,6 +172,7 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
             .filter(|(_, c)| **c >= WEB_DOMAIN_REPEAT_THRESHOLD)
             .collect();
         if !repeated.is_empty() {
+            added_web_nudge = true;
             let list = repeated
                 .iter()
                 .map(|(d, c)| format!("{}×{}", d, c))
@@ -189,6 +206,16 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
             "Plan mode: do NOT answer with the {{ final_answer_template }} template. Finish by \
              writing the plan with PlanWrite (if not yet written) and then calling \
              ExitPlanMode to request approval.",
+            &serde_json::json!({
+                "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
+            }),
+        ));
+    } else if goal_active && added_web_nudge {
+        nudge_lines.push(render_nudge(
+            set,
+            "runtime.nudge-goal-tail",
+            "Goal mode: do NOT wrap up with a {{ final_answer_template }} stub while goal work \
+             remains. Continue editing/verifying or summarize verified progress and exact remaining steps.",
             &serde_json::json!({
                 "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
             }),
