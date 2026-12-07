@@ -41,9 +41,22 @@ pub async fn verify(
     cancel: &CancellationToken,
     telemetry: Option<&Arc<zhuye_telemetry::TelemetrySink>>,
 ) -> Result<GoalVerdict, VerifyError> {
+    verify_with_model(goal, work_context, client, None, cancel, telemetry).await
+}
+
+/// 校验目标是否达成（可显式传入 API model id，避免兼容网关拒绝空 `model` 字段）。
+pub async fn verify_with_model(
+    goal: &str,
+    work_context: &str,
+    client: &dyn ModelClient,
+    model: Option<&str>,
+    cancel: &CancellationToken,
+    telemetry: Option<&Arc<zhuye_telemetry::TelemetrySink>>,
+) -> Result<GoalVerdict, VerifyError> {
+    let resolved_model = model.map_or_default(str::trim).to_string();
     let prompt = build_verification_prompt(goal, work_context);
     let request = ChatRequest {
-        model: String::new(), // client 内部已知自己的 model
+        model: resolved_model.clone(),
         messages: vec![ChatMessage::User(UserContent {
             blocks: vec![ContentBlock::Text { text: prompt }],
         })],
@@ -71,13 +84,12 @@ pub async fn verify(
         .await
         .map_err(|e| VerifyError::Llm(e.to_string()))?;
     let text = out.text;
-    // v1.2 P1:落库(若有 sink)。verifier 用 &dyn ModelClient 无法获知
-    // 具体 model 名,model_id 留空(provider 仍记录 client.name())。
+    // 记录实际传给 API 的 model_id（由 GoalController / submission_loop 解析后传入）。
     if let Some(sink) = telemetry
         && sink.enabled()
     {
         let model_ref = zhuye_telemetry::ModelRef {
-            model_id: String::new(),
+            model_id: resolved_model,
             provider_id: Some(provider.clone()),
             role: Some("goal".into()),
             source: Some("goal_verification".into()),
@@ -361,5 +373,63 @@ mod tests {
     #[tokio::test]
     async fn run_verify_command_exit_nonzero() {
         assert!(!run_verify_command("false").await);
+    }
+
+    #[tokio::test]
+    async fn verify_with_model_forwards_model_name_into_chat_request() {
+        use async_trait::async_trait;
+        use futures::stream;
+        use parking_lot::Mutex;
+        use std::pin::Pin;
+        use zhuye_llm::client::ModelClient;
+        use zhuye_llm::error::LlmError;
+        use zhuye_llm::{Capabilities, ChatEvent};
+
+        struct ProbeModelClient {
+            seen_model: Mutex<String>,
+        }
+
+        #[async_trait]
+        impl ModelClient for ProbeModelClient {
+            fn name(&self) -> &str {
+                "anthropic"
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                _cancel: CancellationToken,
+            ) -> Result<
+                Pin<Box<dyn futures::Stream<Item = Result<ChatEvent, LlmError>> + Send>>,
+                LlmError,
+            > {
+                *self.seen_model.lock() = request.model;
+                let events = vec![
+                    Ok(ChatEvent::ContentDelta(
+                        r#"{"verdict":"unmet","remaining":["apply edits"]}"#.into(),
+                    )),
+                    Ok(ChatEvent::MessageStop),
+                ];
+                Ok(Box::pin(stream::iter(events)))
+            }
+        }
+
+        let client = ProbeModelClient {
+            seen_model: Mutex::new(String::new()),
+        };
+        let verdict = verify_with_model(
+            "upgrade submodule",
+            "plan only",
+            &client,
+            Some("minimax-code/MiniMax-M3.1-Flash"),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*client.seen_model.lock(), "minimax-code/MiniMax-M3.1-Flash");
+        assert!(matches!(verdict, GoalVerdict::Unmet { .. }));
     }
 }

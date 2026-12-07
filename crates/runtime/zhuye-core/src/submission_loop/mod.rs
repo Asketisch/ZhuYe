@@ -37,6 +37,14 @@ mod turn_runner;
 pub use turn_runner::NodeContext;
 pub(crate) use turn_runner::task_budget_snapshot;
 
+/// 队列驱动器提交 `Op::EnterGoalMode` 时附带的来源标记：仅由 `queue_driver` 接管多轮续跑，避免与主循环自驱动重复派发。
+pub(super) const QUEUE_GOAL_DRIVER_SOURCE: &str = "__queue_goal_driver__";
+/// 直连 `/goal` 自动续跑内部派发回合的 `Submission::id` 前缀与来源标记。
+pub(super) const GOAL_AUTO_CONTINUE_ID_PREFIX: &str = "goal-cont-";
+pub(super) const GOAL_AUTO_CONTINUE_SOURCE: &str = "__goal_auto_continue__";
+/// 直连 `/goal` 单会话连续自动续跑安全轮次上限（与 token 预算 / 3-strike / Esc 中断共同防失控）。
+pub(super) const MAX_STANDALONE_GOAL_TURNS: u32 = 16;
+
 /// 会话级不可变共享句柄，供各个 Op 分发分支与异步回合任务安全借用。
 pub(super) struct SessionShared {
     pub cfg: AgentConfig,
@@ -61,6 +69,10 @@ pub(super) struct SessionShared {
     pub session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     pub session_seq: Arc<SessionSeq>,
     pub serial_done_tx: mpsc::UnboundedSender<()>,
+    /// 直连 `/goal` 回合未达成时挂起等待自动发起下一轮续跑的标志。
+    pub pending_goal_wake: Arc<Mutex<bool>>,
+    /// 唤醒 `submission_loop` 检查并派发直连 `/goal` 续跑回合的通知通道。
+    pub goal_wake_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl SessionShared {
@@ -206,6 +218,8 @@ pub async fn submission_loop(
 
     let mut bg_watch_rx = background_tasks.subscribe();
     let (serial_done_tx, mut serial_done_rx) = mpsc::unbounded_channel();
+    let pending_goal_wake = Arc::new(Mutex::new(false));
+    let (goal_wake_tx, mut goal_wake_rx) = tokio::sync::watch::channel(0u64);
     let shared = Arc::new(SessionShared {
         cfg,
         registry,
@@ -229,6 +243,8 @@ pub async fn submission_loop(
         session_subs,
         session_seq,
         serial_done_tx,
+        pending_goal_wake,
+        goal_wake_tx,
     });
     let mut state = LoopState {
         todos_slot,
@@ -281,6 +297,17 @@ pub async fn submission_loop(
                 } else {
                     continue;
                 }
+            } else if !state.input_closed
+                && !state.serial_running
+                && shared.active_turns.lock().is_empty()
+                && !shared.cfg.cancel.is_cancelled()
+                && let Some(goal_sub) = take_goal_wake_submission(
+                    &shared,
+                    &mut goal_wake_rx,
+                    state.session_workspace.clone(),
+                )
+            {
+                (goal_sub, None)
             } else {
                 tokio::select! {
                     done = serial_done_rx.recv(), if state.serial_running => {
@@ -306,6 +333,20 @@ pub async fn submission_loop(
                             state.session_workspace.clone(),
                         ) {
                             (wake_sub, None)
+                        } else {
+                            continue;
+                        }
+                    }
+                    changed = goal_wake_rx.changed(), if !state.input_closed && !state.serial_running => {
+                        if changed.is_err() || !shared.active_turns.lock().is_empty() {
+                            continue;
+                        }
+                        if let Some(goal_sub) = take_goal_wake_submission(
+                            &shared,
+                            &mut goal_wake_rx,
+                            state.session_workspace.clone(),
+                        ) {
+                            (goal_sub, None)
                         } else {
                             continue;
                         }
@@ -434,6 +475,7 @@ pub async fn submission_loop(
                     goal,
                     verify_command,
                     token_budget,
+                    sub.source_command.as_deref(),
                 )
                 .await;
             }
@@ -478,6 +520,31 @@ pub async fn submission_loop(
             })
             .await;
     }
+}
+
+/// 若直连 `/goal` 挂起了续跑唤醒信号且目标仍处于活跃可自驱动状态，取出并构造续跑 `Submission`。
+fn take_goal_wake_submission(
+    shared: &SessionShared,
+    goal_wake_rx: &mut tokio::sync::watch::Receiver<u64>,
+    workspace: Option<String>,
+) -> Option<Submission> {
+    let _ = goal_wake_rx.borrow_and_update();
+    let mut pending = shared.pending_goal_wake.lock();
+    if !*pending {
+        return None;
+    }
+    *pending = false;
+    drop(pending);
+    let active_standalone = shared
+        .cfg
+        .goal
+        .read()
+        .as_ref()
+        .is_some_and(|g| !g.is_externally_driven() && g.is_active());
+    if !active_standalone {
+        return None;
+    }
+    Some(input::build_goal_continuation_submission(workspace))
 }
 
 /// 将无独立消费端的事件通道统一转接到会话广播订阅者，并自动写入单调序号。
@@ -527,6 +594,10 @@ pub(super) mod test_support {
         let user_input_waiters = cfg.approval_context.user_input_waiters.clone();
         let session_allow = cfg.approval_context.session_allow.clone();
         let session_id = cfg.session_id.unwrap_or_default();
+        let (pending_goal_wake, (goal_wake_tx, _goal_wake_rx)) = (
+            Arc::new(Mutex::new(false)),
+            tokio::sync::watch::channel(0u64),
+        );
         let shared = Arc::new(SessionShared {
             cfg,
             registry: Arc::new(zhuye_llm::ModelRegistry::new()),
@@ -550,6 +621,8 @@ pub(super) mod test_support {
             session_subs: Arc::new(Mutex::new(vec![sub_ev_tx])),
             session_seq: Arc::new(SessionSeq::new(0)),
             serial_done_tx,
+            pending_goal_wake,
+            goal_wake_tx,
         });
         let state = LoopState {
             todos_slot,

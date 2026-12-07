@@ -98,7 +98,8 @@ async fn run_goal_task(
             verify_command: goal.verify_command.clone(),
             token_budget: goal.token_budget,
         },
-    );
+    )
+    .with_source_command("__queue_goal_driver__");
     let mut enter_handle = thread.submit(enter).await;
     while let Some(ev) = enter_handle.next().await {
         if let EventMsg::Error(err) = ev.msg {

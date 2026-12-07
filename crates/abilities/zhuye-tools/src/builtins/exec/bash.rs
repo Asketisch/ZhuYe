@@ -320,6 +320,15 @@ impl Tool for BashTool {
         crate::bash_command::resolve_bash_command(args)
     }
 
+    fn execution_timeout(&self, args: &Value) -> Option<Duration> {
+        let timeout_ms = resolved_bash_timeout_ms(args);
+        let default_ms =
+            u64::try_from(crate::tool::DEFAULT_TOOL_TIMEOUT.as_millis()).unwrap_or(120_000);
+        // 调用方显式指定了长耗时命令预算时，放宽队列超时至命令预算 + 5s 以保留完整退出输出。
+        (timeout_ms > default_ms && timeout_ms.saturating_add(5_000) > default_ms)
+            .then(|| Duration::from_millis(timeout_ms.saturating_add(5_000)))
+    }
+
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         // 弱模型(如 step-3.7-flash)常把命令放进 `command` / `cmdline` 而非
         // schema 声明的 `cmd`;流式 JSON 解析失败时 args 还会退化为 `Value::Null`
@@ -339,10 +348,7 @@ impl Tool for BashTool {
                 message: "missing 'cmd'".into(),
             })?;
 
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(120_000);
+        let timeout_ms = resolved_bash_timeout_ms(&args);
         let timeout = Duration::from_millis(timeout_ms);
 
         // 已取消的请求不能再启动命令产生副作用。
@@ -789,6 +795,13 @@ impl Tool for BashTool {
             elapsed_ms: 0,
         })
     }
+}
+
+/// 从入参解析 `bash` 命令超时预算（毫秒，缺省 120s）。
+fn resolved_bash_timeout_ms(args: &Value) -> u64 {
+    args.get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120_000)
 }
 
 #[cfg(test)]

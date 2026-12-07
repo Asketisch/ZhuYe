@@ -1549,6 +1549,256 @@ async fn goal_mode_without_client_reports_error() {
     );
 }
 
+#[tokio::test]
+async fn standalone_goal_mode_passes_nonempty_model_and_auto_continues_until_met() {
+    struct RecordingGoalClient {
+        replies: Mutex<Vec<Vec<ChatEvent>>>,
+        recorded: Mutex<Vec<ChatRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for RecordingGoalClient {
+        fn name(&self) -> &str {
+            "anthropic"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            self.recorded.lock().push(request);
+            let evs = {
+                let mut q = self.replies.lock();
+                if q.is_empty() { vec![] } else { q.remove(0) }
+            };
+            Ok(Box::pin(stream::iter(evs.into_iter().map(Ok))))
+        }
+    }
+
+    let client = Arc::new(RecordingGoalClient {
+        replies: Mutex::new(vec![
+            // Turn 1 主模型输出（仅产方案未改动）
+            vec![
+                ChatEvent::ContentDelta("我已完成调研规划，尚未改动代码".into()),
+                ChatEvent::MessageStop,
+            ],
+            // Turn 1 校验返回 unmet
+            vec![
+                ChatEvent::ContentDelta(
+                    r#"{"verdict":"unmet","remaining":["实施修改并验证"]}"#.into(),
+                ),
+                ChatEvent::MessageStop,
+            ],
+            // Turn 2 自动续跑主模型输出
+            vec![
+                ChatEvent::ContentDelta("已完成全部修改并通过测试".into()),
+                ChatEvent::MessageStop,
+            ],
+            // Turn 2 校验返回 met
+            vec![
+                ChatEvent::ContentDelta(r#"{"verdict":"met","evidence":["测试全绿"]}"#.into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+        recorded: Mutex::new(Vec::new()),
+    });
+
+    let reg = ModelRegistry::new();
+    reg.register_pool(
+        "Magpie",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let cfg = AgentConfig::new("Magpie/minimax-code/MiniMax-M3.1-Flash", Path::new("."));
+    let tools = Arc::new(ToolRegistry::default());
+    let thread = AgentThread::new(cfg, Arc::new(reg), tools, None, None);
+    let mut session_rx = thread.subscribe_session();
+
+    let enter_sub = Submission {
+        id: "enter-goal".into(),
+        op: zhuye_protocol::Op::EnterGoalMode {
+            goal: "更新并完成全部接线".into(),
+            verify_command: None,
+            token_budget: None,
+        },
+        client_user_message_id: None,
+        trace: None,
+        workspace: None,
+        source_command: None,
+    };
+    let mut enter_handle = thread.submit(enter_sub).await;
+    while enter_handle.next().await.is_some() {}
+
+    let mut user_handle = thread.submit(make_sub("更新并完成全部接线")).await;
+
+    // 回合 1 的事件路由给发起它的 per-turn TurnHandle，自动续跑的回合 2 经 spawn_session_forwarder 扇出到 session_rx。
+    let mut turn1_complete = false;
+    while let Some(ev) = user_handle.next().await {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            turn1_complete = true;
+            break;
+        }
+    }
+    assert!(turn1_complete, "Turn 1 应发出 TurnComplete");
+
+    let mut turn2_complete = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), session_rx.recv()).await {
+            Ok(Some(ev)) => {
+                if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+                    turn2_complete = true;
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    assert!(
+        turn2_complete,
+        "直连 /goal 在第 1 轮 unmet 后必须自动续跑第 2 轮"
+    );
+    assert!(
+        thread.goal_snapshot().is_none(),
+        "达成 met 终态后应退出活跃 Goal"
+    );
+
+    let calls = client.recorded.lock();
+    assert_eq!(
+        calls.len(),
+        4,
+        "应依次发生 主1 -> 校验1 -> 主2 -> 校验2 共 4 次模型调用"
+    );
+    // 核心断言 1：两次 verifier 调用都必须携带剥离组前缀后的非空模型名
+    assert_eq!(calls[1].model, "minimax-code/MiniMax-M3.1-Flash");
+    assert_eq!(calls[3].model, "minimax-code/MiniMax-M3.1-Flash");
+    // 核心断言 2：Turn 1 主请求应感知处于 Goal 自动执行模式
+    let sys1 = calls[0]
+        .system
+        .0
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        sys1.contains("Goal Mode Active"),
+        "Goal 激活首轮应注入 Goal Mode Active 指令: {sys1}"
+    );
+    // 核心断言 3：第 2 轮自动续跑消息应携带 verifier 生成的剩余项反馈
+    let msg2 = format!("{:?}", calls[2].messages);
+    assert!(
+        msg2.contains("实施修改并验证"),
+        "第 2 轮续跑上下文必须包含上一轮校验的 remaining 反馈: {msg2}"
+    );
+}
+
+#[tokio::test]
+async fn standalone_goal_verify_error_emits_error_event_without_looping() {
+    struct FailVerifyClient {
+        replies: Mutex<Vec<Result<Vec<ChatEvent>, LlmError>>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for FailVerifyClient {
+        fn name(&self) -> &str {
+            "anthropic"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            let next = self.replies.lock().remove(0);
+            match next {
+                Ok(evs) => Ok(Box::pin(stream::iter(evs.into_iter().map(Ok)))),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    let client = Arc::new(FailVerifyClient {
+        replies: Mutex::new(vec![
+            Ok(vec![
+                ChatEvent::ContentDelta("partial work".into()),
+                ChatEvent::MessageStop,
+            ]),
+            Err(LlmError::Provider {
+                status: 400,
+                message: "invalid model".into(),
+            }),
+        ]),
+    });
+
+    let reg = ModelRegistry::new();
+    reg.register_pool(
+        "Magpie",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let cfg = AgentConfig::new("Magpie/minimax-code/MiniMax-M3.1-Flash", Path::new("."));
+    let thread = AgentThread::new(
+        cfg,
+        Arc::new(reg),
+        Arc::new(ToolRegistry::default()),
+        None,
+        None,
+    );
+
+    let mut enter_handle = thread
+        .submit(Submission {
+            id: "enter-fail".into(),
+            op: zhuye_protocol::Op::EnterGoalMode {
+                goal: "do work".into(),
+                verify_command: None,
+                token_budget: None,
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    while enter_handle.next().await.is_some() {}
+
+    let mut turn_handle = thread.submit(make_sub("do work")).await;
+    let mut saw_verify_err = false;
+    let mut turn_completes = 0usize;
+    while let Some(ev) = turn_handle.next().await {
+        match &ev.msg {
+            EventMsg::Error(err) if err.code == "GOAL_VERIFY_FAILED" => saw_verify_err = true,
+            EventMsg::TurnComplete(_) => turn_completes += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_verify_err,
+        "Goal 校验报错不得静默吞掉，应发 GOAL_VERIFY_FAILED"
+    );
+    assert_eq!(turn_completes, 1);
+    assert!(thread.goal_snapshot().is_none());
+}
+
 // ── v1.10:自动重试(可见增量重试化 / 单凭证烧满预算)+ 失败终态 ──────
 
 /// v1.10 夹具:第 1 次调用在已产出可见增量后中途断流(SSE 中断的典型

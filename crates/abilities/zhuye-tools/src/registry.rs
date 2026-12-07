@@ -147,6 +147,9 @@ impl Tool for FloorEnforcingTool {
     fn permission_target<'a>(&self, args: &'a serde_json::Value) -> Option<PermissionTarget<'a>> {
         self.inner.permission_target(args)
     }
+    fn execution_timeout(&self, args: &serde_json::Value) -> Option<std::time::Duration> {
+        self.inner.execution_timeout(args)
+    }
     async fn execute(
         &self,
         ctx: ToolContext,

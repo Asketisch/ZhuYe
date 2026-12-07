@@ -33,4 +33,4 @@ pub use controller::{GoalController, TurnResult, continuation_to_items};
 pub use state::{
     BLOCKED_THRESHOLD, DEFAULT_TOKEN_BUDGET, GoalState, GoalStatus, GoalTurnRecord, GoalVerdict,
 };
-pub use verifier::{VerifyError, run_verify_command, verify};
+pub use verifier::{VerifyError, run_verify_command, verify, verify_with_model};

@@ -75,6 +75,17 @@ pub(super) async fn handle_interrupt(
     }
 
     abort_queued_turns(&mut state.pending, AbortReason::UserInterrupt).await;
+    // 用户主动中断时撤销直连 Goal 的自动续跑；若为直连模式一并退出，避免后续正常对话误续触发校验。
+    *shared.pending_goal_wake.lock() = false;
+    let should_exit_standalone_goal = shared
+        .cfg
+        .goal
+        .read()
+        .as_ref()
+        .is_some_and(|g| !g.is_externally_driven());
+    if should_exit_standalone_goal {
+        handle_exit_goal_mode(shared);
+    }
     // v1.4 A1:真中断 —— 对所有在飞回合的 turn 级令牌执行 cancel。
     let cancelled: Vec<TurnId> = {
         let mut turns = shared.active_turns.lock();
@@ -299,6 +310,7 @@ pub(super) async fn handle_enter_goal_mode(
     goal: String,
     verify_command: Option<String>,
     token_budget: Option<u64>,
+    source_command: Option<&str>,
 ) {
     let mut spec = shared
         .cfg
@@ -324,20 +336,31 @@ pub(super) async fn handle_enter_goal_mode(
         shared.emit_both(turn_tx, ev).await;
         return;
     };
-    let controller = Arc::new(zhuye_goal::GoalController::new(
-        &goal,
-        verify_command,
-        token_budget,
-        nc.client.clone(),
-        shared.cfg.cancel.clone(),
-        shared.cfg.telemetry.clone(),
-    ));
+    let verify_model = spec
+        .split_once('/')
+        .map_or(spec.as_str(), |(_, m)| m)
+        .to_string();
+    let externally_driven = source_command == Some(super::QUEUE_GOAL_DRIVER_SOURCE);
+    let controller = Arc::new(
+        zhuye_goal::GoalController::new(
+            &goal,
+            verify_command,
+            token_budget,
+            nc.client.clone(),
+            shared.cfg.cancel.clone(),
+            shared.cfg.telemetry.clone(),
+        )
+        .with_model(verify_model)
+        .with_external_driver(externally_driven),
+    );
+    *shared.pending_goal_wake.lock() = false;
     *shared.cfg.goal.write() = Some(controller);
-    tracing::info!(goal = %goal, "goal mode entered");
+    tracing::info!(goal = %goal, externally_driven, "goal mode entered");
 }
 
 /// 退出目标模式并清空控制器状态。
 pub(super) fn handle_exit_goal_mode(shared: &SessionShared) {
+    *shared.pending_goal_wake.lock() = false;
     if let Some(c) = shared.cfg.goal.write().take() {
         c.clear();
     }

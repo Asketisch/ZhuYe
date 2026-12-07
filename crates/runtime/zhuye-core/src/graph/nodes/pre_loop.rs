@@ -122,6 +122,21 @@ pub(super) fn compose_prompt_core(
 /// 保持空;`model_call` 回退到 `ctx.messages`(向后兼容)。
 pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<GraphNode> {
     let Some(m4) = ctx.m4.as_ref() else {
+        // 无完整 M4 上下文时（如轻量配置/单测路径），仍注入激活中的 Goal 指令段，
+        // 避免模型失去自主推进约束。同 turn 工具回环复用 state，去重防止重复叠加。
+        if let Some(section) = active_goal_section(ctx)
+            && !state
+                .system_blocks
+                .0
+                .iter()
+                .any(|block| block.text.contains("## Goal Mode Active"))
+        {
+            state.system_blocks.0.push(zhuye_llm::SystemBlock {
+                text: format!("<system-reminder>{section}</system-reminder>"),
+                cache_control: None,
+                ephemeral: true,
+            });
+        }
         return Some(GraphNode::ModelCall);
     };
 
@@ -817,36 +832,30 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     if let Some(AbortReason::UserInterrupt) = ctx.take_last_abort_reason()
         && matches!(current_mode, PermissionMode::Plan)
     {
-        // 插在 `</system-reminder>` 闭合标签之前 —— `compose_ephemeral`
-        // 末尾固定是 `</system-reminder>` 字符串(见 builder.rs:201)。
-        if let Some(close_tag_pos) = ephemeral.find("</system-reminder>") {
-            let mut new_ephemeral = String::with_capacity(ephemeral.len() + 128);
-            new_ephemeral.push_str(&ephemeral[..close_tag_pos]);
-            new_ephemeral.push_str(
-                "\n## Previous Turn\n\
-                 Your previous turn was interrupted by the user (Esc/Stop).\n\
-                 In Plan mode, this usually means the user wants you to wrap up:\n\
-                 call `ExitPlanMode` with your findings as a Markdown plan.\n",
-            );
-            new_ephemeral.push_str(&ephemeral[close_tag_pos..]);
-            ephemeral = new_ephemeral;
-        }
+        append_ephemeral_section(
+            &mut ephemeral,
+            "\n## Previous Turn\n\
+             Your previous turn was interrupted by the user (Esc/Stop).\n\
+             In Plan mode, this usually means the user wants you to wrap up:\n\
+             call `ExitPlanMode` with your findings as a Markdown plan.\n",
+        );
     }
 
     if matches!(current_mode, PermissionMode::Plan) {
         let plan_dir = ctx.env.current_workspace().join(".zhuye/plan");
-        if let Some(close_tag_pos) = ephemeral.find("</system-reminder>") {
-            let mut new_ephemeral = String::with_capacity(ephemeral.len() + 128);
-            new_ephemeral.push_str(&ephemeral[..close_tag_pos]);
-            new_ephemeral.push_str(&format!(
+        append_ephemeral_section(
+            &mut ephemeral,
+            &format!(
                 "\n## Plan Mode Active\n\
                  Your plan file directory: {}\n\
                  Pass a `.md` filename as `path` to `PlanWrite`; it lands in this directory automatically.\n",
                 plan_dir.display(),
-            ));
-            new_ephemeral.push_str(&ephemeral[close_tag_pos..]);
-            ephemeral = new_ephemeral;
-        }
+            ),
+        );
+    }
+
+    if let Some(section) = active_goal_section(ctx) {
+        append_ephemeral_section(&mut ephemeral, &section);
     }
 
     // 把 core 前置为 system block(比 System message 更清爽
@@ -920,6 +929,43 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     }
 
     Some(GraphNode::ModelCall)
+}
+
+/// 构建当前激活 Goal 模式的提示词片段；未启用或已离开 Active 状态时返回 `None`。
+fn active_goal_section(ctx: &NodeContext) -> Option<String> {
+    let goal_state = ctx.goal.as_ref()?.snapshot()?;
+    if goal_state.status != zhuye_goal::GoalStatus::Active {
+        return None;
+    }
+    let verify_line = goal_state
+        .verify_command
+        .as_deref()
+        .filter(|cmd| !cmd.trim().is_empty())
+        .map_or_else(String::new, |cmd| {
+            format!("\nRequired verify command: `{cmd}`")
+        });
+    Some(format!(
+        "\n## Goal Mode Active\n\
+         Active objective: {}{verify_line}\n\
+         Goal turn: {}\n\
+         You are executing autonomously in Goal mode: perform the actual code edits, builds, \
+         and verification directly. Do NOT stop after only writing an analysis or plan or asking \
+         whether to proceed unless genuinely blocked by an external constraint. When this turn finishes, \
+         an independent verifier checks completion and automatically continues until the goal is met.\n",
+        goal_state.goal,
+        goal_state.turn_count + 1,
+    ))
+}
+
+/// 在 `ephemeral` 提示词闭合 `</system-reminder>` 标签前追加激活模式段落（保持外层标签闭合）。
+fn append_ephemeral_section(ephemeral: &mut String, section: &str) {
+    if let Some(close_tag_pos) = ephemeral.find("</system-reminder>") {
+        let mut next = String::with_capacity(ephemeral.len() + section.len());
+        next.push_str(&ephemeral[..close_tag_pos]);
+        next.push_str(section);
+        next.push_str(&ephemeral[close_tag_pos..]);
+        *ephemeral = next;
+    }
 }
 
 /// v1.4 A2:单 turn 允许注入的回合中途转向消息总数上限。

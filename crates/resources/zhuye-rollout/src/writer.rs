@@ -65,12 +65,13 @@ fn open_jsonl_for_append(path: &Path) -> std::io::Result<(File, u64)> {
 /// `rotate()` 能合成一份 `SessionMeta`,写入新打开文件的首行
 /// (不变量含义见模块级 doc)。
 ///
-/// v1.x:增加 `workspace` 缓存 —— 轮转时把同一份 `workspace` 带到新文件首行,
-/// 保证索引层 `SessionInfo.workspace` 在轮转后仍可命中。
+/// v1.x:增加 `workspace` 与 `parent_session_id` 缓存 —— 轮转时完整带到新文件首行,
+/// 保证索引层 `SessionInfo.workspace` 与子会话父子归属在轮转后仍可命中。
 #[derive(Clone)]
 struct CachedSessionMeta {
     model: String,
     started_at: DateTime<Utc>,
+    parent_session_id: Option<ThreadId>,
     workspace: Option<String>,
 }
 
@@ -148,12 +149,14 @@ fn recover_cached_header(
                 RolloutRecord::SessionMeta {
                     model,
                     started_at,
+                    parent_session_id,
                     workspace,
                     ..
                 } if meta_out.is_none() => {
                     *meta_out = Some(CachedSessionMeta {
                         model,
                         started_at,
+                        parent_session_id,
                         workspace,
                     });
                 }
@@ -322,7 +325,7 @@ impl JsonlRolloutWriter {
                 session_id,
                 model: meta.model,
                 started_at: meta.started_at,
-                parent_session_id: None,
+                parent_session_id: meta.parent_session_id,
                 workspace: meta.workspace,
             })?;
             if let Some(w) = g.writer.as_mut() {
@@ -363,6 +366,7 @@ impl RolloutRecorder for JsonlRolloutWriter {
             && let RolloutRecord::SessionMeta {
                 model,
                 started_at,
+                parent_session_id,
                 workspace,
                 ..
             } = &r
@@ -370,6 +374,7 @@ impl RolloutRecorder for JsonlRolloutWriter {
             g.session_meta = Some(CachedSessionMeta {
                 model: model.clone(),
                 started_at: *started_at,
+                parent_session_id: *parent_session_id,
                 workspace: workspace.clone(),
             });
         }

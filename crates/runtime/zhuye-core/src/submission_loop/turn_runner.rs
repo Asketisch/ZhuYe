@@ -84,6 +84,8 @@ pub struct NodeContext {
     pub subagent_status: Option<Arc<crate::subagent_registry::SubagentStatusSlot>>,
     /// 工具账本严格记录策略标志。
     pub strict_tool_journal: bool,
+    /// 回合启动时的 Goal 控制器快照句柄（供 `pre_loop` 在激活时向模型注入 Goal 执行约束）。
+    pub goal: Option<Arc<zhuye_goal::GoalController>>,
 }
 
 impl NodeContext {
@@ -143,6 +145,7 @@ impl NodeContext {
             last_abort_reason: Arc::clone(&cfg.last_abort_reason),
             subagent_status: None,
             strict_tool_journal: false,
+            goal: None,
         }
     }
 }
@@ -225,6 +228,10 @@ pub(super) async fn handle_user_input(
     let _turn_enter = turn_span.enter();
 
     // P2:合并 steering 队列与未投递的已完成/失败后台任务结果。
+    if !sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX) {
+        // 用户手动发起了新回合（将顺带消费 steering_queue），取消之前挂起的自动续跑触发。
+        *shared.pending_goal_wake.lock() = false;
+    }
     let mut merged_items = items;
     {
         let mut sq = shared.steering_queue.lock();
@@ -539,6 +546,9 @@ async fn cancel_before_turn_start(
 ) {
     shared.hook_engine.rollback_prompt_submit(hook_ctx);
     shared.active_turns.lock().remove(&turn_id);
+    if *shared.pending_goal_wake.lock() {
+        shared.goal_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
     shared.background_tasks.notify_signal();
     let reason = if shared.cfg.cancel.is_cancelled() {
         AbortReason::Shutdown
@@ -725,6 +735,7 @@ fn build_node_context(
         last_abort_reason: Arc::clone(&shared.cfg.last_abort_reason),
         subagent_status: shared.cfg.subagent_status.clone(),
         strict_tool_journal: shared.cfg.strict_tool_journal,
+        goal: shared.cfg.goal.read().clone(),
         approval_gate: turn_approval_enabled.then(|| {
             let g = ApprovalGate::with_state(
                 turn_tx.clone(),
@@ -962,6 +973,7 @@ async fn finalize_turn(
         // 导致消费 `TurnComplete` 的驱动方读到未结算的目标状态（被迫 150ms 轮询），
         // 且下回合用户输入可能抢在 continuation 压入 steering 队列前抵达。
         // 在发送 `TurnComplete` 之前完成目标自校验，使协议终态即真实结算边界。
+        let mut wake_standalone_goal = false;
         let goal = if goal_armed_at_start {
             shared.cfg.goal.read().clone()
         } else {
@@ -979,6 +991,40 @@ async fn finalize_turn(
                             .steering_queue
                             .lock()
                             .push(crate::steering_queue::SteeringPriority::Attachment, items);
+                        let standalone_still_armed = !goal.is_externally_driven()
+                            && !final_state.budget_exceeded
+                            && !shared.cfg.cancel.is_cancelled()
+                            && shared.cfg.goal.read().is_some();
+                        if standalone_still_armed {
+                            let turns_done = goal.snapshot().map_or(0, |s| s.turn_count);
+                            if turns_done >= super::MAX_STANDALONE_GOAL_TURNS {
+                                // 达到单会话安全上限时主动退出并明确报错，防止无休止循环。
+                                if let Some(c) = shared.cfg.goal.write().take() {
+                                    c.clear();
+                                }
+                                let _ = turn_tx
+                                    .send(Event::new(
+                                        sub_id.to_string(),
+                                        EventMsg::Error(ErrorEvent {
+                                            code: "GOAL_TURN_CAP".into(),
+                                            message: format!(
+                                                "Goal 已达自动续跑轮次上限 ({} 轮) 并停止，请检查当前结果或手动继续",
+                                                super::MAX_STANDALONE_GOAL_TURNS
+                                            ),
+                                            details: Some(serde_json::json!({
+                                                "turns_done": turns_done,
+                                                "cap": super::MAX_STANDALONE_GOAL_TURNS,
+                                            })),
+                                        }),
+                                    ))
+                                    .await;
+                            } else {
+                                wake_standalone_goal = true;
+                            }
+                        }
+                    } else if !goal.is_externally_driven() {
+                        // 直连 `/goal` 已进入 Complete / Blocked / BudgetLimited 终态：同步清空 cfg.goal 槽。
+                        shared.cfg.goal.write().take();
                     }
                     if let Some(sink) = &shared.cfg.telemetry {
                         sink.record_goal_event(
@@ -999,7 +1045,22 @@ async fn finalize_turn(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "goal verification failed; continuing");
+                    tracing::warn!(error = %e, "goal verification failed; stopping auto continuation");
+                    if !goal.is_externally_driven() {
+                        if let Some(c) = shared.cfg.goal.write().take() {
+                            c.clear();
+                        }
+                    }
+                    let _ = turn_tx
+                        .send(Event::new(
+                            sub_id.to_string(),
+                            EventMsg::Error(ErrorEvent {
+                                code: "GOAL_VERIFY_FAILED".into(),
+                                message: format!("Goal 自动校验失败，已停止自动续跑: {e}"),
+                                details: None,
+                            }),
+                        ))
+                        .await;
                     if let Some(sink) = &shared.cfg.telemetry {
                         sink.record_goal_event(
                             Some(&turn_id.to_string()),
@@ -1014,6 +1075,10 @@ async fn finalize_turn(
                     }
                 }
             }
+        }
+
+        if wake_standalone_goal {
+            *shared.pending_goal_wake.lock() = true;
         }
 
         let _ = turn_tx
@@ -1056,6 +1121,9 @@ async fn finalize_turn(
     }
 
     shared.active_turns.lock().remove(&turn_id);
+    if *shared.pending_goal_wake.lock() {
+        shared.goal_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
     shared.background_tasks.notify_signal();
     // v1.x:输入守恒 ledger —— turn 终态处置显式落盘。
     {

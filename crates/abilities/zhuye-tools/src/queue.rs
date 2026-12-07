@@ -213,7 +213,18 @@ pub(crate) fn permission_resources(
 }
 
 /// `ToolContext` 未设置时的单工具默认执行超时。
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_TIMEOUT: Duration = crate::tool::DEFAULT_TOOL_TIMEOUT;
+
+/// 解析单次工具执行的最终超时：未自定义 `ctx.timeout` 时允许工具按实际参数延伸上限；
+/// 测试或流水线显式设置更紧的 `ctx.timeout` 时严格优先。
+fn resolve_effective_timeout(ctx_timeout: Duration, tool_timeout: Option<Duration>) -> Duration {
+    match (ctx_timeout, tool_timeout) {
+        (d, Some(tool_d)) if !tool_d.is_zero() && (d.is_zero() || d == DEFAULT_TIMEOUT) => tool_d,
+        (d, Some(tool_d)) if !tool_d.is_zero() && d > DEFAULT_TIMEOUT => d.max(tool_d),
+        (d, _) if !d.is_zero() => d,
+        _ => DEFAULT_TIMEOUT,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ConcurrencyState {
@@ -680,12 +691,6 @@ impl ToolExecutionQueue {
         if ctx.approval.is_none() {
             ctx.approval = gate.cloned();
         }
-        let effective_timeout = if ctx.timeout.is_zero() {
-            DEFAULT_TIMEOUT
-        } else {
-            ctx.timeout
-        };
-
         // 执行前统一授权：PreToolUse 钩子 → 参数修复 → 规范化资源规则 →
         // 模式/动作权限 → 写工具路径边界预授权 → 单次审批门仲裁。
         let authorizer = ToolAuthorizer {
@@ -701,6 +706,8 @@ impl ToolExecutionQueue {
                 } => (*ctx, effective_args, pre_injected_reminders),
                 AuthorizationOutcome::Blocked(result) => return result,
             };
+        let effective_timeout =
+            resolve_effective_timeout(ctx.timeout, tool.execution_timeout(&effective_args));
 
         // v1.9 C1/C2:循环失控守卫(执行前裁决)。
         // 软档 → 放行 + advisory 文本(执行后前插到输出);
@@ -2857,5 +2864,86 @@ mod trait_permission_routing_tests {
         );
         assert!(rx2.try_recv().is_err());
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn tool_execution_timeout_extends_default_but_respects_tight_caller_cap() {
+        use std::sync::atomic::AtomicU64;
+
+        struct TimedSleepTool {
+            seen_override: AtomicU64,
+        }
+
+        #[async_trait]
+        impl Tool for TimedSleepTool {
+            fn name(&self) -> &str {
+                "timed_sleep"
+            }
+            fn description(&self) -> &str {
+                "sleep tool with arg-driven timeout"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn execution_timeout(&self, args: &serde_json::Value) -> Option<Duration> {
+                let ms = args.get("timeout_ms").and_then(|v| v.as_u64())?;
+                self.seen_override.store(ms, Ordering::SeqCst);
+                Some(Duration::from_millis(ms))
+            }
+            async fn execute(
+                &self,
+                _ctx: ToolContext,
+                args: serde_json::Value,
+            ) -> Result<ToolOutput, ToolError> {
+                let sleep_ms = args.get("sleep_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                Ok(ToolOutput {
+                    content: vec![zhuye_protocol::ContentBlock::text("slept")],
+                    is_error: false,
+                    metadata: serde_json::json!({}),
+                    elapsed_ms: 0,
+                })
+            }
+        }
+
+        assert_eq!(
+            resolve_effective_timeout(DEFAULT_TIMEOUT, Some(Duration::from_secs(900))),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            resolve_effective_timeout(Duration::ZERO, Some(Duration::from_secs(300))),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            resolve_effective_timeout(Duration::from_millis(50), Some(Duration::from_secs(900))),
+            Duration::from_millis(50),
+            "调用方显式收紧的超时上限必须严格优先于工具自身超时建议"
+        );
+        assert_eq!(
+            resolve_effective_timeout(Duration::from_secs(300), Some(Duration::from_secs(900))),
+            Duration::from_secs(900)
+        );
+
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(TimedSleepTool {
+            seen_override: AtomicU64::new(0),
+        }));
+        let ctx = ToolContext {
+            timeout: Duration::from_millis(40),
+            ..ToolContext::default()
+        };
+        let q = ToolExecutionQueue::with_defaults(reg, Arc::new(HookEngine::new()), ctx);
+        let res = q
+            .execute_all(vec![ToolCallRequest {
+                id: "c-tight".into(),
+                name: "timed_sleep".into(),
+                args: serde_json::json!({"timeout_ms": 5000, "sleep_ms": 200}),
+            }])
+            .await;
+        assert!(res[0].is_error);
+        assert!(matches!(
+            &res[0].content[0],
+            zhuye_protocol::ContentBlock::Text { text } if text.contains("timed out")
+        ));
     }
 }

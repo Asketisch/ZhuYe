@@ -24,6 +24,9 @@ use crate::checkpoint::worktree::SessionWorktreeState;
 pub use zhuye_protocol::ToolError;
 pub use zhuye_protocol::ToolOutput;
 
+/// 工具队列默认单次执行超时上限（未设置自定义上限且工具未另行声明时生效）。
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// 工具参数提取出的权限资源标识，用于在规则引擎中区分路径规范化与纯字面量匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionTarget<'a> {
@@ -117,6 +120,14 @@ pub trait Tool: Send + Sync {
                     .and_then(serde_json::Value::as_str)
                     .map(PermissionTarget::Literal)
             })
+    }
+
+    /// 工具单次执行的超时建议（在 `PreToolUse` / 参数修复后按最终参数评估）。
+    ///
+    /// 返回 `None` 时沿用队列默认超时（120s）；当调用方使用默认 `ctx.timeout`（或 0）
+    /// 时采用本上限，而调用方显式指定更短阈值（如单测或流水线限制）仍严格优先。
+    fn execution_timeout(&self, _args: &serde_json::Value) -> Option<Duration> {
+        None
     }
 
     /// 执行该工具。`elapsed_ms` 由 queue 在返回的 `ToolOutput` 上填入
@@ -573,7 +584,7 @@ impl Default for ToolContext {
             workspace: Arc::new(RwLock::new(PathBuf::new())),
             worktree: Arc::new(RwLock::new(None)),
             cancel: CancellationToken::new(),
-            timeout: Duration::from_secs(120),
+            timeout: DEFAULT_TOOL_TIMEOUT,
             call_id: String::new(),
             session_id: ThreadId::new(),
             turn_id: TurnId::new(),

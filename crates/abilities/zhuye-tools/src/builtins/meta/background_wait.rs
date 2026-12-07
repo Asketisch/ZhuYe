@@ -21,6 +21,17 @@ impl BackgroundWaitTool {
     pub fn with_policy(policy: Option<Arc<BackgroundWatchPolicy>>) -> Self {
         Self { policy }
     }
+
+    fn resolved_timeout_ms(&self, args: &serde_json::Value) -> u64 {
+        let default_timeout = self
+            .policy
+            .as_ref()
+            .map_or(120_000, |p| p.default_wait_timeout_ms());
+        args.get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default_timeout)
+            .clamp(100, 600_000)
+    }
 }
 
 #[async_trait]
@@ -60,6 +71,15 @@ impl Tool for BackgroundWaitTool {
         true
     }
 
+    fn execution_timeout(&self, args: &serde_json::Value) -> Option<std::time::Duration> {
+        let timeout_ms = self.resolved_timeout_ms(args);
+        let default_ms =
+            u64::try_from(crate::tool::DEFAULT_TOOL_TIMEOUT.as_millis()).unwrap_or(120_000);
+        // 留出 5s 宽限，确保到期时工具能先于外层队列返回结构化“仍在运行”的非错误状态。
+        (timeout_ms.saturating_add(5_000) > default_ms)
+            .then(|| std::time::Duration::from_millis(timeout_ms.saturating_add(5_000)))
+    }
+
     async fn execute(
         &self,
         ctx: ToolContext,
@@ -80,15 +100,7 @@ impl Tool for BackgroundWaitTool {
             .get("wait_all")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let default_timeout = self
-            .policy
-            .as_ref()
-            .map_or(120_000, |p| p.default_wait_timeout_ms());
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(default_timeout)
-            .clamp(100, 600_000);
+        let timeout_ms = self.resolved_timeout_ms(&args);
 
         let started = std::time::Instant::now();
         let report = spawner

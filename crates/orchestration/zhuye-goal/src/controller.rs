@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use zhuye_protocol::UserInputItem;
 
 use crate::state::{DEFAULT_TOKEN_BUDGET, GoalState, GoalStatus, GoalTurnRecord, GoalVerdict};
-use crate::verifier::{VerifyError, run_verify_command, verify};
+use crate::verifier::{VerifyError, run_verify_command, verify_with_model};
 
 /// 引擎在 turn 结束后调用,返回是否需要续作 + 续作 prompt。
 pub struct TurnResult {
@@ -45,6 +45,10 @@ pub struct GoalController {
     last_verify_error: RwLock<Option<String>>,
     /// 校验用 LLM client(可与主 agent 不同)。Arc<dyn> 便于跨 spawn。
     client: Arc<dyn zhuye_llm::client::ModelClient>,
+    /// 校验 LLM 请求携带的 API model id（剥离模型组前缀）；`None` 仅用于向后兼容测试。
+    model: Option<String>,
+    /// 是否由外部队列驱动器（`queue_driver`）接管多轮续跑；直连 `/goal` 为 `false`。
+    externally_driven: bool,
     cancel: CancellationToken,
     /// v1.2 P1:可选 telemetry sink,注入后每次 verify 调用落 model-io
     /// 记录(query_source = "goal_verification")。`None`(默认)= 不落库。
@@ -66,9 +70,34 @@ impl GoalController {
             last_outcome: RwLock::new(None),
             last_verify_error: RwLock::new(None),
             client,
+            model: None,
+            externally_driven: false,
             cancel,
             telemetry,
         }
+    }
+
+    /// 绑定目标自校验使用的非空模型名（如 `minimax-code/MiniMax-M3.1-Flash`）。
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let trimmed = model.into().trim().to_string();
+        self.model = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// 标记是否由外部队列驱动器接管续跑。
+    pub fn with_external_driver(mut self, external: bool) -> Self {
+        self.externally_driven = external;
+        self
+    }
+
+    /// 获取绑定的校验模型名。
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// 当前目标是否由外部队列驱动器接管（`true` 时引擎不再另行自动拉起下一轮）。
+    pub fn is_externally_driven(&self) -> bool {
+        self.externally_driven
     }
 
     pub fn is_active(&self) -> bool {
@@ -142,10 +171,11 @@ impl GoalController {
 
         // 1. LLM 自校验。校验失败(网络 / 解析)也必须推进 turn_count 并回写
         // tokens，并记录 `last_verify_error` 以便运行时队列驱动器直接结清失败而非盲推续跑。
-        let verdict = match verify(
+        let verdict = match verify_with_model(
             &state.goal,
             work_context,
             self.client.as_ref(),
+            self.model.as_deref(),
             &self.cancel,
             self.telemetry.as_ref(),
         )

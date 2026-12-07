@@ -71,6 +71,63 @@ async fn current_file_is_small_after_rotation() {
     assert!(cur < 256 * 1024, "轮转后当前文件应 < 256 KiB,实际 {cur}");
 }
 
+#[tokio::test]
+async fn rotation_preserves_parent_session_id_in_new_active_file() {
+    let dir = tempdir().unwrap();
+    let parent_sid = ThreadId::new();
+    let child_sid = ThreadId::new();
+    let writer = JsonlRolloutWriter::new(dir.path(), child_sid);
+
+    writer
+        .record(RolloutRecord::SessionMeta {
+            session_id: child_sid,
+            model: "relay/model".into(),
+            started_at: chrono::Utc::now(),
+            parent_session_id: Some(parent_sid),
+            workspace: Some("/tmp/ws".into()),
+        })
+        .await
+        .unwrap();
+
+    for i in 0..160 {
+        writer
+            .record(RolloutRecord::message(
+                TurnId::new(),
+                MessageRole::Assistant,
+                serde_json::json!({"i": i, "blob": "y".repeat(2048)}),
+            ))
+            .await
+            .unwrap();
+    }
+
+    let child_file_name = format!("{child_sid}.jsonl");
+    let mut active_path = None;
+    walk(dir.path(), &mut |path| {
+        if path.file_name().and_then(|s| s.to_str()) == Some(child_file_name.as_str()) {
+            active_path = Some(path.to_path_buf());
+        }
+    });
+    let active_path = active_path.expect("轮转后应存在子会话当前活动 jsonl 文件");
+    let first_line = std::fs::read_to_string(&active_path)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let rec: RolloutRecord = serde_json::from_str(&first_line).unwrap();
+    match rec {
+        RolloutRecord::SessionMeta {
+            parent_session_id,
+            workspace,
+            ..
+        } => {
+            assert_eq!(parent_session_id, Some(parent_sid));
+            assert_eq!(workspace.as_deref(), Some("/tmp/ws"));
+        }
+        other => panic!("新片首行应为 SessionMeta，实际: {other:?}"),
+    }
+}
+
 fn walk<F: FnMut(&std::path::Path)>(root: &std::path::Path, f: &mut F) {
     if let Ok(rd) = std::fs::read_dir(root) {
         for e in rd.flatten() {

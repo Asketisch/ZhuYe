@@ -11,6 +11,9 @@ use zhuye_tools::{PendingSubagentRegistry, PendingSubagentResult, Tool, ToolCont
 use crate::factory::{SpawnThreadOverrides, SubAgentFactory};
 use crate::spec::SubAgentSpec;
 
+/// 子代理同步模式（`mode="sync"`）单次执行预算（15 分钟）；异步模式走回合边界等待，不受队列计时限制。
+pub const SYNC_SUBAGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
 /// 统计当前仍在运行的子代理数（优先从 `runtime_registry` 取 `Running` 条目，
 /// 无运行时表时退化为 `factory.depth()`）。
 fn active_worker_count(factory: &SubAgentFactory) -> usize {
@@ -397,7 +400,7 @@ impl Tool for CallSubAgentTool {
         DESC.get_or_init(|| {
             "Spawn a sub-agent invocation with the given prompt. The sub-agent has its own session and tools; the returned text is its final answer. \
              Supply session_id from an earlier completed invocation of the same role to continue that sub-agent with its prior context. \
-             mode=\"sync\" (default) blocks until the sub-agent finishes. mode=\"async\" returns immediately; the sub-agent keeps running in the background and its result is injected back into the current turn once it completes."
+             mode=\"sync\" (default) blocks up to 15 minutes until the sub-agent finishes. Prefer mode=\"async\" for parallel or multi-step deep research/implementation so the call returns immediately and its result is injected back into the current turn once ready."
                 .to_string()
         })
         // 必须返回 `&str`。用另一种技巧:每个实例泄漏一份。
@@ -419,7 +422,7 @@ impl Tool for CallSubAgentTool {
                     "type": "string",
                     "enum": ["sync", "async"],
                     "default": "sync",
-                    "description": "sync (default): block until the sub-agent finishes and return its answer. async: return immediately and let the sub-agent run in the background; its result is injected into the current turn when it finishes."
+                    "description": "sync (default): block until the sub-agent finishes and return its answer (15 min ceiling). async (recommended for parallel/heavy work): return immediately and let the sub-agent run in the background; its result is injected into the current turn when it finishes."
                 }
             },
             "required": ["prompt"]
@@ -434,6 +437,12 @@ impl Tool for CallSubAgentTool {
     fn parent_context_limit(&self, _args: &serde_json::Value) -> Option<usize> {
         // PreToolUse hook 可以改写 context_tail,因此需在改写前准备历史。
         None
+    }
+
+    fn execution_timeout(&self, args: &serde_json::Value) -> Option<std::time::Duration> {
+        // 同步派发需完整跑完子代理多轮推理与工具调用，不能沿用默认 120s 队列上限；
+        // 异步派发立即返回占位回执，沿用队列默认短超时即可。
+        matches!(parse_mode(args), DispatchMode::Sync).then_some(SYNC_SUBAGENT_TIMEOUT)
     }
 
     async fn execute(
@@ -1291,5 +1300,43 @@ mod tests {
         }
         assert!(saw_running, "spawn 后应立刻推送 Running SubagentStatus");
         assert!(saw_completed, "后台完成后应推送 Completed SubagentStatus");
+    }
+
+    #[test]
+    fn call_subagent_tool_sync_uses_900s_timeout_while_async_uses_none() {
+        let factory = Arc::new(SubAgentFactory::new(
+            ThreadId::new(),
+            "openai/gpt-4o",
+            Arc::new(zhuye_llm::ModelRegistry::new()),
+            None,
+            Arc::new(ToolRegistry::default()),
+            CancellationToken::new(),
+            None,
+        ));
+        let tool = CallSubAgentTool::new(
+            factory,
+            SubAgentSpec {
+                name: "Explorer".into(),
+                role: "explorer".into(),
+                model: None,
+                system_prompt: "x".into(),
+                allowed_tools: vec![],
+                data_transfer: DataTransferConfig::default(),
+                max_turns: None,
+                allowed_skills: vec![],
+            },
+        );
+        assert_eq!(
+            tool.execution_timeout(&serde_json::json!({ "prompt": "explore" })),
+            Some(SYNC_SUBAGENT_TIMEOUT)
+        );
+        assert_eq!(
+            tool.execution_timeout(&serde_json::json!({ "prompt": "explore", "mode": "sync" })),
+            Some(SYNC_SUBAGENT_TIMEOUT)
+        );
+        assert_eq!(
+            tool.execution_timeout(&serde_json::json!({ "prompt": "explore", "mode": "async" })),
+            None
+        );
     }
 }
