@@ -52,7 +52,7 @@
 - **后台命令生命周期**：会话取消或后台执行任务被丢弃时，经工具层进程组封装清理 Unix 同组后代并回收直接子进程；不可声称清理主动脱组的进程。
 
 - **库门面与 exec 能力对齐**：`ZhuyeBuilder::build()` / `build_async()` 与 `zhuye-exec` 共用 `zhuye_session::extensions`（`register_session_m4_tools` / `session_side_channel_post_m4_hook` / `wire_cron_scheduler` / `wire_goal_queue_plugin` / `mount_sync_bundled_plugins`）与 `zhuye_session::queue_driver::start_queue_driver`，确保同步构造、异步构造与 headless 入口的能力面同源一致。
-- **跨层策略继承**：子代理派发经 `zhuye_core::InheritablePolicy` (`apply_inheritable_policy`) 从父 `AgentConfig` 统一继承 `context_window_overrides`、`result_budget`、`tool_defer_enabled`、`effort`、`effort_model_routes`、`policy` 与 `quota_tracker` 等会话策略。
+- **跨层策略继承**：子代理派发经 `zhuye_core::InheritablePolicy` (`apply_inheritable_policy`) 从父 `AgentConfig` 统一继承 `context_window_overrides`、`result_budget`、`tool_defer_enabled`、`effort`、`effort_model_routes`、`policy`、`quota_tracker` 与 `compactor` 等会话策略；子代理 `M4Deps` 通过 `subagent_m4_deps` 优先复用父级 `Compactor`（缺失时以 `WindowRatio(0.85)` 兜底，不沿用 10k 测试默认值），并通过 `NodeContext` → `ToolEventForwarder` → `ToolContext` 透传每回合 `approval_policy` / `sandbox_policy`。
 - **单通道 JSONL 事件出口**：`zhuye-exec` 的 `SessionEventBus` 独占 `std::io::stdout()` 的单条写线程，收敛主事件流、`serve` sink、热重载与 MCP/LSP 生命周期事件（见 `zhuye-exec/AGENTS.md`）。
 
 ## 本层通用规则

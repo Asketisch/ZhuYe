@@ -562,6 +562,8 @@ mod tests {
                     args: serde_json::json!({"cmd": "ls"}),
                 },
                 risk: RiskLevel::Medium,
+                source_role: None,
+                source_session_id: None,
             }),
             EventMsg::AskUserQuestion(AskUserQuestionEvent {
                 request_id: "q1".into(),
@@ -744,6 +746,8 @@ mod tests {
                 args: serde_json::json!({"cmd": "rm -rf /tmp/x"}),
             },
             risk: RiskLevel::High,
+            source_role: None,
+            source_session_id: None,
         });
         let j = serde_json::to_string(&ev).unwrap();
         assert!(j.contains(r#""type":"approval_request""#), "got: {j}");
@@ -775,9 +779,12 @@ mod tests {
                 decision_preview: "deny: matched 'rm -rf /'".into(),
             },
             risk: RiskLevel::default(),
+            source_role: None,
+            source_session_id: None,
         });
         let j = serde_json::to_string(&ev).unwrap();
         assert!(j.contains(r#""risk":"low""#), "got: {j}");
+        assert!(!j.contains("source_role"), "未设来源时应省略字段: {j}");
         let back: EventMsg = serde_json::from_str(&j).unwrap();
         if let EventMsg::ApprovalRequest(e) = back {
             assert!(matches!(e.kind, ApprovalKind::Hook { .. }));
@@ -1334,6 +1341,8 @@ mod tests {
                 summary: "Refactor auth module: split into 3 files".into(),
             },
             risk: RiskLevel::Medium,
+            source_role: None,
+            source_session_id: None,
         });
         let j = serde_json::to_string(&ev).unwrap();
         assert!(j.contains(r#""type":"plan""#), "Plan kind tag: got: {j}");

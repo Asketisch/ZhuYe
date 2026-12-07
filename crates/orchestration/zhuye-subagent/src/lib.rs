@@ -32,7 +32,7 @@ pub use external::{
     Capability, CapabilitySet, ExternalApprovalRequest, MediatorDecision, MediatorPolicy,
     PermissionMediator, SessionMachine, SessionState, TransitionError,
 };
-pub use factory::{SpawnedChild, SubAgentFactory};
+pub use factory::{SpawnThreadOverrides, SpawnedChild, SubAgentFactory};
 #[cfg(feature = "experimental")]
 pub use governance::{
     AgentKind, AimdController, DepthError, DepthGuard, HeartbeatMonitor, JobLedger, JobRecord,

@@ -418,6 +418,8 @@ export interface ApprovalRequest {
   request_id: string;
   kind: ApprovalKind;
   risk: 'low' | 'medium' | 'high';
+  source_role?: string;
+  source_session_id?: string;
 }
 
 export type ApprovalKind =

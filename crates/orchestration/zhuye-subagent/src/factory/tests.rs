@@ -1317,3 +1317,372 @@ async fn coordinator_mode_still_enforces_spec_allowed_tools() {
     };
     assert_eq!(worker_tools, vec!["Read".to_string()]);
 }
+
+async fn drain_thread_events(handle: &mut zhuye_core::TurnHandle) -> Vec<zhuye_protocol::EventMsg> {
+    let mut msgs = Vec::new();
+    while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), handle.next())
+        .await
+        .expect("事件流超时未推进")
+    {
+        let terminal = matches!(
+            ev.msg,
+            zhuye_protocol::EventMsg::TurnComplete(_)
+                | zhuye_protocol::EventMsg::TurnAborted(_)
+                | zhuye_protocol::EventMsg::ShutdownComplete
+        );
+        msgs.push(ev.msg);
+        if terminal {
+            break;
+        }
+    }
+    msgs
+}
+
+/// 回归（de0baa52 缺陷 1）：父回合启用 `ApprovalPolicy::FullAccess` 经 `call_explorer`
+/// 派发子代理执行带引号复合 bash 命令时，必须继承 `FullAccess` 不再弹 bash 权限框，
+/// 同时保留子代理 `subagent_scope` 越界写保护（写工作区与系统临时目录之外的绝对路径仍被阻断）。
+#[tokio::test]
+async fn full_access_parent_propagates_to_subagent_and_keeps_path_escape() {
+    let ws = tempfile::tempdir().unwrap();
+
+    let registry = Arc::new(zhuye_llm::ModelRegistry::new());
+    registry.register_pool(
+        "mock",
+        zhuye_llm::CredentialPool {
+            entries: vec![zhuye_llm::PoolEntry {
+                client: Arc::new(zhuye_llm::MockClient::with_script(vec![
+                    zhuye_llm::MockReply::ToolCall {
+                        name: "call_explorer".into(),
+                        args: serde_json::json!({
+                            "prompt": "inspect workspace",
+                            "mode": "async"
+                        }),
+                    },
+                    zhuye_llm::MockReply::Text {
+                        text: "parent finished".into(),
+                    },
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    // 为子代理单独注册模型池，避免异步并发回合与父线程争抢同一个 FIFO MockClient 脚本。
+    registry.register_pool(
+        "mock-child",
+        zhuye_llm::CredentialPool {
+            entries: vec![zhuye_llm::PoolEntry {
+                client: Arc::new(zhuye_llm::MockClient::with_script(vec![
+                    zhuye_llm::MockReply::ToolCall {
+                        name: "bash".into(),
+                        args: serde_json::json!({
+                            "cmd": "echo \"---SUBMODULE---\" && printf OK"
+                        }),
+                    },
+                    zhuye_llm::MockReply::ToolCall {
+                        name: "write".into(),
+                        args: serde_json::json!({
+                            "path": "/zhuye-subagent-outside-escape/escape.txt",
+                            "content": "forbidden"
+                        }),
+                    },
+                    zhuye_llm::MockReply::Text {
+                        text: "explorer finished".into(),
+                    },
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(zhuye_tools::builtins::BashTool::default()));
+    tools.register(Arc::new(zhuye_tools::builtins::WriteTool));
+
+    let parent_cfg = AgentConfig::new("mock/mock-1", ws.path())
+        .with_approvals(true)
+        .with_m4(zhuye_core::config::subagent_m4_deps("main", None));
+    let runtime = Arc::new(zhuye_core::SubagentRuntimeRegistry::new());
+    let factory = Arc::new(SubAgentFactory::new(
+        ThreadId::new(),
+        "mock/mock-1",
+        registry.clone(),
+        None,
+        tools.clone(),
+        CancellationToken::new(),
+        None,
+    ));
+    factory.set_parent_config(parent_cfg.clone());
+    factory.set_runtime_registry(runtime);
+
+    let mut explorer_spec = dummy_spec("explorer");
+    explorer_spec.model = Some("mock-child/m1".into());
+    explorer_spec.allowed_tools = vec!["bash".into(), "write".into()];
+    tools.register(Arc::new(crate::tools::CallSubAgentTool::new(
+        factory,
+        explorer_spec,
+    )));
+
+    let parent_thread = AgentThread::new(parent_cfg, registry, tools, None, None);
+    let sub = Submission {
+        id: "parent-full-access".into(),
+        op: zhuye_protocol::Op::UserInput {
+            items: vec![zhuye_protocol::UserInputItem::Text {
+                text: "run explorer".into(),
+            }],
+            thread_settings: zhuye_protocol::ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                sandbox_policy: Some(zhuye_protocol::SandboxPolicy::WorkspaceOnly),
+                ..Default::default()
+            },
+        },
+        client_user_message_id: None,
+        trace: None,
+        workspace: None,
+        source_command: None,
+    };
+    let mut handle = parent_thread.submit(sub).await;
+    let events = drain_thread_events(&mut handle).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|m| matches!(m, zhuye_protocol::EventMsg::ApprovalRequest(_))),
+        "FullAccess 父回合派发的子代理不应发出 bash ApprovalRequest，实际: {events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |m| matches!(m, zhuye_protocol::EventMsg::SubagentStatus(s) if !s.children.is_empty())
+        ),
+        "异步派发与收尾应主动广播非空 SubagentStatus 快照"
+    );
+    assert!(
+        events.iter().any(|m| matches!(
+            m,
+            zhuye_protocol::EventMsg::SubagentProgress(p)
+                if p.kind == zhuye_protocol::SubagentProgressKind::ToolEnd
+                    && p.text == "bash"
+        )),
+        "子代理的 bash 调用应成功执行完成（未阻塞且未标 failed）: {events:?}"
+    );
+    assert!(
+        events.iter().any(|m| matches!(
+            m,
+            zhuye_protocol::EventMsg::SubagentProgress(p)
+                if p.kind == zhuye_protocol::SubagentProgressKind::ToolEnd
+                    && p.text == "write (failed)"
+        )),
+        "FullAccess 下子代理写工作区外路径仍受 subagent_scope 硬拒（应以 error 收尾）: {events:?}"
+    );
+    assert!(
+        !std::path::Path::new("/zhuye-subagent-outside-escape/escape.txt").exists(),
+        "越界路径不得落盘"
+    );
+    assert!(
+        events.iter().any(|m| matches!(
+            m,
+            zhuye_protocol::EventMsg::TurnComplete(tc)
+                if tc.status == zhuye_protocol::TurnStatus::Success
+        )),
+        "父回合应正常成功完成: {events:?}"
+    );
+}
+
+/// 回归（de0baa52 缺陷 1+2）：父回合为 `ApprovalPolicy::Auto` 时，子代理执行未知复合
+/// bash 仍需触发审批弹窗，并且转发到父会话的 `ApprovalRequest` 携带来源角色与子会话 ID。
+#[tokio::test]
+async fn auto_parent_prompts_unknown_bash_and_annotates_subagent_source() {
+    let ws = tempfile::tempdir().unwrap();
+    let registry = Arc::new(zhuye_llm::ModelRegistry::new());
+    registry.register_pool(
+        "mock",
+        zhuye_llm::CredentialPool {
+            entries: vec![zhuye_llm::PoolEntry {
+                client: Arc::new(zhuye_llm::MockClient::with_script(vec![
+                    zhuye_llm::MockReply::ToolCall {
+                        name: "call_explorer".into(),
+                        args: serde_json::json!({
+                            "prompt": "run bash",
+                            "mode": "sync"
+                        }),
+                    },
+                    zhuye_llm::MockReply::ToolCall {
+                        name: "bash".into(),
+                        args: serde_json::json!({
+                            "cmd": "echo \"---SUBMODULE---\" && printf OK"
+                        }),
+                    },
+                    zhuye_llm::MockReply::Text {
+                        text: "denied cleanly".into(),
+                    },
+                    zhuye_llm::MockReply::Text {
+                        text: "parent done".into(),
+                    },
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(zhuye_tools::builtins::BashTool::default()));
+
+    let parent_cfg = AgentConfig::new("mock/mock-1", ws.path())
+        .with_approvals(true)
+        .with_m4(zhuye_core::config::subagent_m4_deps("main", None));
+    let factory = Arc::new(SubAgentFactory::new(
+        ThreadId::new(),
+        "mock/mock-1",
+        registry.clone(),
+        None,
+        tools.clone(),
+        CancellationToken::new(),
+        None,
+    ));
+    factory.set_parent_config(parent_cfg.clone());
+    factory.set_runtime_registry(Arc::new(zhuye_core::SubagentRuntimeRegistry::new()));
+
+    let mut explorer_spec = dummy_spec("explorer");
+    explorer_spec.allowed_tools = vec!["bash".into()];
+    tools.register(Arc::new(crate::tools::CallSubAgentTool::new(
+        factory,
+        explorer_spec,
+    )));
+
+    let parent_thread = AgentThread::new(parent_cfg, registry, tools, None, None);
+    let mut handle = parent_thread
+        .submit(Submission::user_input("run auto explorer"))
+        .await;
+
+    let mut req_seen = None;
+    let mut saw_status = false;
+    while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), handle.next())
+        .await
+        .expect("等待子代理 ApprovalRequest 超时")
+    {
+        match ev.msg {
+            zhuye_protocol::EventMsg::SubagentStatus(s) if !s.children.is_empty() => {
+                saw_status = true;
+            }
+            zhuye_protocol::EventMsg::ApprovalRequest(req) => {
+                req_seen = Some(req.clone());
+                let _ = parent_thread
+                    .submit(Submission {
+                        id: "deny-subagent-bash".into(),
+                        op: zhuye_protocol::Op::ToolApproval {
+                            id: req.request_id,
+                            decision: zhuye_protocol::ReviewDecision::Deny {
+                                reason: "test deny".into(),
+                            },
+                        },
+                        client_user_message_id: None,
+                        trace: None,
+                        workspace: None,
+                        source_command: None,
+                    })
+                    .await;
+            }
+            zhuye_protocol::EventMsg::TurnComplete(_)
+            | zhuye_protocol::EventMsg::TurnAborted(_)
+            | zhuye_protocol::EventMsg::ShutdownComplete => break,
+            _ => {}
+        }
+    }
+
+    let req = req_seen.expect("Auto 模式应转发子代理 bash ApprovalRequest");
+    assert_eq!(req.source_role.as_deref(), Some("explorer"));
+    assert!(
+        req.source_session_id
+            .as_ref()
+            .is_some_and(|s| !s.is_empty()),
+        "forwarded ApprovalRequest 必须附带子会话 ID"
+    );
+    assert!(saw_status, "同步派发期间也应收到 SubagentStatus");
+}
+
+/// 回归（de0baa52 缺陷 3）：子代理通过 `InheritablePolicy` 继承父 `Compactor`，
+/// 缺失父配置时使用 `WindowRatio(0.85)` 兜底；超过 10k token 的子代理上下文
+/// 不会触发 10k 测试默认值下的 `compact_rapid_refill` 崩溃。
+#[tokio::test]
+async fn subagent_inherits_parent_compactor_and_survives_over_10k_tokens() {
+    let fallback = zhuye_core::config::subagent_m4_deps("subagent", None);
+    assert_eq!(
+        fallback
+            .compactor
+            .for_window(Some(1_000_000))
+            .trigger_tokens(),
+        850_000,
+        "无父 Compactor 时兜底策略必须为 WindowRatio(0.85) 而非 10k"
+    );
+
+    let ws = tempfile::tempdir().unwrap();
+    let registry = Arc::new(zhuye_llm::ModelRegistry::new());
+    registry.register_pool(
+        "mock",
+        zhuye_llm::CredentialPool {
+            entries: vec![zhuye_llm::PoolEntry {
+                client: Arc::new(zhuye_llm::MockClient::with_script(vec![
+                    zhuye_llm::MockReply::Text {
+                        text: "survived over 10k".into(),
+                    },
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let parent_m4 = zhuye_core::config::subagent_m4_deps("main", None);
+    let parent_cfg = AgentConfig::new("mock/mock-1", ws.path()).with_m4(parent_m4);
+    let factory = SubAgentFactory::new(
+        ThreadId::new(),
+        "mock/mock-1",
+        registry,
+        None,
+        Arc::new(ToolRegistry::default()),
+        CancellationToken::new(),
+        None,
+    );
+    factory.set_parent_config(parent_cfg);
+
+    let big_prompt = "token ".repeat(14_000);
+    let mut child = factory
+        .spawn(dummy_spec("explorer"), Vec::new(), big_prompt)
+        .await
+        .expect("超过 10k token 的子代理应正常 spawn");
+
+    let mut events = Vec::new();
+    while let Some(ev) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), child.handle.next())
+            .await
+            .expect("等待子代理完成超时")
+    {
+        let terminal = matches!(
+            ev.msg,
+            zhuye_protocol::EventMsg::TurnComplete(_)
+                | zhuye_protocol::EventMsg::TurnAborted(_)
+                | zhuye_protocol::EventMsg::ShutdownComplete
+        );
+        events.push(ev.msg);
+        if terminal {
+            break;
+        }
+    }
+
+    assert!(
+        !events
+            .iter()
+            .any(|m| matches!(m, zhuye_protocol::EventMsg::ContextCompacted(_))),
+        "超过 10k token 而不触发 WindowRatio(0.85) 时不应发生压缩: {events:?}"
+    );
+    assert!(
+        events.iter().any(|m| matches!(
+            m,
+            zhuye_protocol::EventMsg::TurnComplete(tc)
+                if tc.status == zhuye_protocol::TurnStatus::Success
+        )),
+        "子代理应成功完成而非 compact_rapid_refill 中止: {events:?}"
+    );
+}

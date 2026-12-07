@@ -631,6 +631,8 @@ impl ToolExecutionQueue {
             if fwd.allow_git_write.is_some() {
                 ctx.allow_git_write = fwd.allow_git_write;
             }
+            ctx.approval_policy = fwd.approval_policy;
+            ctx.sandbox_policy = fwd.sandbox_policy;
             if let Some(cancel) = &fwd.turn_cancel {
                 ctx.cancel = cancel.clone();
             }

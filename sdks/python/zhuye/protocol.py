@@ -586,7 +586,12 @@ class HookApprovalKind(TypedDict):
 ApprovalKind = Union[ToolApprovalKind, HookApprovalKind]
 
 
-class ApprovalRequest(TypedDict):
+class _ApprovalRequestOptional(TypedDict, total=False):
+    source_role: str
+    source_session_id: str
+
+
+class ApprovalRequest(_ApprovalRequestOptional):
     type: Literal["approval_request"]
     request_id: str
     kind: ApprovalKind

@@ -87,7 +87,8 @@ impl std::fmt::Debug for M4Deps {
 /// 使用空 `Compactor`(no-op)+ 空 `FileMemoryStore`(写入 tempdir 或
 /// scratch 目录)+ 空 `SkillsCatalog` + 默认 `PromptBuilder` +
 /// 默认 `AgentDefinition`。
-pub fn default_m4_deps(agent_name: &str) -> M4Deps {
+/// 构造测试与缺省兜底用的 no-op `Compactor`（不发起真实 LLM 摘要）。
+fn build_noop_compactor() -> Arc<Compactor> {
     use std::sync::Arc as StdArc;
     use zhuye_compact::{CompactorConfig, Summarizer};
     struct NoopSummarizer;
@@ -107,13 +108,16 @@ pub fn default_m4_deps(agent_name: &str) -> M4Deps {
             Err(zhuye_compact::SummarizerError::Cancelled)
         }
     }
-    let compactor = Arc::new(Compactor::new(
+    Arc::new(Compactor::new(
         CompactorConfig {
-            summarize_after: false, // 测试不希望发生真实 LLM 调用
+            summarize_after: false, // 测试与兜底不希望发生真实 LLM 调用
             ..Default::default()
         },
         StdArc::new(NoopSummarizer),
-    ));
+    ))
+}
+
+fn m4_deps_with_compactor(agent_name: &str, compactor: Arc<Compactor>) -> M4Deps {
     // 用唯一 tempdir 存 memory,避免测试间相互污染。
     let tmp = std::env::temp_dir().join(format!("zhuye-test-mem-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -148,4 +152,24 @@ pub fn default_m4_deps(agent_name: &str) -> M4Deps {
         persona_paths: Vec::new(),
         preferences_path: None,
     }
+}
+
+/// 测试辅助:按给定 agent 名构造一个 no-op `M4Deps`。
+/// 保留固定 `DEFAULT_TRIGGER_TOKENS`（10k）供现有压缩测试复用。
+pub fn default_m4_deps(agent_name: &str) -> M4Deps {
+    m4_deps_with_compactor(agent_name, build_noop_compactor())
+}
+
+/// 构造子代理使用的 `M4Deps`：优先复用从父会话继承的 [`Compactor`]，
+/// 缺失时兜底使用按模型窗口 85% 自适应的压缩策略，避免回落到 10k 测试默认值。
+pub fn subagent_m4_deps(agent_name: &str, inherited_compactor: Option<Arc<Compactor>>) -> M4Deps {
+    let compactor = match inherited_compactor {
+        Some(c) => c,
+        None => {
+            let c = build_noop_compactor();
+            c.set_trigger_policy(zhuye_compact::TriggerPolicy::WindowRatio(0.85));
+            c
+        }
+    };
+    m4_deps_with_compactor(agent_name, compactor)
 }

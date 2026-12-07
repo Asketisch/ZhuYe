@@ -977,6 +977,8 @@ impl ApprovalGate {
                     args: args.clone(),
                 },
                 risk,
+                source_role: None,
+                source_session_id: None,
             }),
         );
 
@@ -1089,6 +1091,8 @@ impl ApprovalGate {
                     decision_preview: decision_preview.clone(),
                 },
                 risk,
+                source_role: None,
+                source_session_id: None,
             }),
         );
 

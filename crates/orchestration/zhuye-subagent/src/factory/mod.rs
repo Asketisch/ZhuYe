@@ -39,6 +39,32 @@ const MAX_CONTINUABLE_SESSIONS: usize = 64;
 type BudgetSlot = Arc<parking_lot::RwLock<Option<Arc<zhuye_llm::task_budget::TaskBudget>>>>;
 type Sessions = Arc<Mutex<HashMap<ThreadId, ContinuableSession>>>;
 
+/// 父回合向子代理线程透传的每回合运行时覆盖（`ThreadSettingsOverrides` 子集）。
+/// 由 [`SubAgentFactory::spawn_with_overrides`] 与 [`SubAgentFactory::follow_up_with_overrides`]
+/// 写入子会话首条 `Op::UserInput.thread_settings`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnThreadOverrides {
+    pub approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
+    pub sandbox_policy: Option<zhuye_protocol::SandboxPolicy>,
+}
+
+fn make_user_input_submission(text: String, overrides: &SpawnThreadOverrides) -> Submission {
+    let mut sub = Submission::user_input(text);
+    if overrides.approval_policy.is_some() || overrides.sandbox_policy.is_some() {
+        if let zhuye_protocol::Op::UserInput {
+            thread_settings, ..
+        } = &mut sub.op
+        {
+            *thread_settings = zhuye_protocol::ThreadSettingsOverrides {
+                approval_policy: overrides.approval_policy,
+                sandbox_policy: overrides.sandbox_policy,
+                ..Default::default()
+            };
+        }
+    }
+    sub
+}
+
 struct ContinuableSession {
     spec: SubAgentSpec,
     tools: Arc<ToolRegistry>,
@@ -629,6 +655,23 @@ impl SubAgentFactory {
         parent_tail: Vec<ChatMessage>,
         user_prompt: String,
     ) -> Result<SpawnedChild, SubAgentError> {
+        self.spawn_with_overrides(
+            spec,
+            parent_tail,
+            user_prompt,
+            SpawnThreadOverrides::default(),
+        )
+        .await
+    }
+
+    /// 携带父回合 `approval_policy` / `sandbox_policy` 等每回合覆盖 spawn 子 thread。
+    pub async fn spawn_with_overrides(
+        &self,
+        spec: SubAgentSpec,
+        parent_tail: Vec<ChatMessage>,
+        user_prompt: String,
+        overrides: SpawnThreadOverrides,
+    ) -> Result<SpawnedChild, SubAgentError> {
         spec.validate().map_err(SubAgentError::SpecInvalid)?;
 
         let task_budget = zhuye_llm::task_budget::current_task_budget();
@@ -767,9 +810,14 @@ impl SubAgentFactory {
         cfg.subagent_scope = true;
         let budget_slot = Arc::new(parking_lot::RwLock::new(task_budget));
         cfg.inherited_task_budget_slot = Some(budget_slot.clone());
-        if let Some(parent) = self.parent_config.lock().clone() {
-            cfg.apply_inheritable_policy(parent.inheritable_policy());
-        }
+        let inherited_compactor = if let Some(parent) = self.parent_config.lock().clone() {
+            let policy = parent.inheritable_policy();
+            let compactor = policy.compactor.clone();
+            cfg.apply_inheritable_policy(policy);
+            compactor
+        } else {
+            None
+        };
         // 修复原因:无 recorder 的子会话需要串行历史才能在续派时保留上下文。
         cfg.serial_turns = true;
         // 修复原因:首轮的父上下文只预载而不落子会话日志;后续仅回放
@@ -778,10 +826,10 @@ impl SubAgentFactory {
 
         // v1.x 功能 6:child M4 构造。即便没有 recorder,也构造一份 m4
         // (注入 skills catalog + subagent registry),让 subagent 拥有
-        // skill 能力 + 完成记录 reminder。recorder 缺省时用 `default_m4_deps`
-        // 的 None。
+        // skill 能力 + 完成记录 reminder。优先继承父会话 Compactor（无则
+        // 退化为 WindowRatio(0.85) 自适应压缩），避免回落到 10k 测试默认值。
         let parent_skills = self.parent_skills.lock().clone();
-        let mut m4 = zhuye_core::config::default_m4_deps("subagent");
+        let mut m4 = zhuye_core::config::subagent_m4_deps("subagent", inherited_compactor);
         // v1.1.0 review bug-1 (P0):注入父 factory 的同一 subagent registry Arc。
         if let Some(reg) = self.subagent_registry() {
             m4.subagent_registry = reg;
@@ -864,7 +912,7 @@ impl SubAgentFactory {
             self.coordinator_mode.load(Ordering::SeqCst),
             self.coordinator_footer.lock().clone(),
         );
-        let sub = Submission::user_input(combined_user_input);
+        let sub = make_user_input_submission(combined_user_input, &overrides);
         let handle = child_thread.submit(sub).await;
         {
             let mut sessions = self.sessions.lock();
@@ -929,6 +977,18 @@ impl SubAgentFactory {
         spec: &SubAgentSpec,
         session_id: ThreadId,
         prompt: String,
+    ) -> Result<SpawnedChild, SubAgentError> {
+        self.follow_up_with_overrides(spec, session_id, prompt, SpawnThreadOverrides::default())
+            .await
+    }
+
+    /// 向已完成的同角色子会话续派任务，并透传父回合 `approval_policy` / `sandbox_policy`。
+    pub async fn follow_up_with_overrides(
+        &self,
+        spec: &SubAgentSpec,
+        session_id: ThreadId,
+        prompt: String,
+        overrides: SpawnThreadOverrides,
     ) -> Result<SpawnedChild, SubAgentError> {
         let budget = zhuye_llm::task_budget::current_task_budget();
         let dispatch = budget
@@ -1011,7 +1071,9 @@ impl SubAgentFactory {
             }
         }
         reservation.status_slot = status;
-        let handle = thread.submit(Submission::user_input(prompt)).await;
+        let handle = thread
+            .submit(make_user_input_submission(prompt, &overrides))
+            .await;
         if let Some(dispatch) = dispatch {
             dispatch.commit();
         }

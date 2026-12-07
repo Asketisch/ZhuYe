@@ -15,6 +15,12 @@ pub struct ApprovalRequestEvent {
     /// 风险等级(仅供 UI 提示,不强制)。
     #[serde(default)]
     pub risk: RiskLevel,
+    /// 可选发起方子代理角色（如 `"explorer"`）；主线程发起时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_role: Option<String>,
+    /// 可选发起方子代理会话 ID；主线程发起时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
 }
 
 /// 被审批的对象。工具调用携带工具名 + 参数;hook 审批携带 hook 名 + 决策载荷的

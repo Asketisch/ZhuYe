@@ -623,6 +623,8 @@ mod tests {
                     args: serde_json::json!({"cmd": "private synthetic input"}),
                 },
                 risk: Default::default(),
+                source_role: None,
+                source_session_id: None,
             }),
         );
         let activity = map_event(&event).unwrap();

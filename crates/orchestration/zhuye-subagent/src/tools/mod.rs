@@ -8,8 +8,49 @@ use tokio_util::sync::CancellationToken;
 use zhuye_protocol::{ToolError, ToolOutput};
 use zhuye_tools::{PendingSubagentRegistry, PendingSubagentResult, Tool, ToolContext};
 
-use crate::factory::SubAgentFactory;
+use crate::factory::{SpawnThreadOverrides, SubAgentFactory};
 use crate::spec::SubAgentSpec;
+
+/// 统计当前仍在运行的子代理数（优先从 `runtime_registry` 取 `Running` 条目，
+/// 无运行时表时退化为 `factory.depth()`）。
+fn active_worker_count(factory: &SubAgentFactory) -> usize {
+    factory.runtime_registry().map_or_else(
+        || factory.depth() as usize,
+        |reg| {
+            reg.snapshot(None)
+                .iter()
+                .filter(|s| s.state == zhuye_protocol::SubagentRunStateMirror::Running)
+                .count()
+        },
+    )
+}
+
+/// 通过父回合转发器向前端主动推送最新子代理运行状态快照（无转发器或无注册表时 no-op）。
+fn emit_subagent_status(
+    factory: &SubAgentFactory,
+    forwarder: Option<&zhuye_tools::ToolEventForwarder>,
+) {
+    let (Some(fwd), Some(reg)) = (forwarder, factory.runtime_registry()) else {
+        return;
+    };
+    fwd.forward(zhuye_protocol::EventMsg::SubagentStatus(
+        zhuye_protocol::SubagentStatusEvent {
+            children: reg.snapshot(None),
+        },
+    ));
+}
+
+/// 守卫：在子代理完成、出错或被取消退出后推送终态 `SubagentStatus`。
+struct EmitStatusOnDrop {
+    factory: Arc<SubAgentFactory>,
+    forwarder: Option<Arc<zhuye_tools::ToolEventForwarder>>,
+}
+
+impl Drop for EmitStatusOnDrop {
+    fn drop(&mut self) {
+        emit_subagent_status(&self.factory, self.forwarder.as_deref());
+    }
+}
 
 /// 子代理派发模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +136,19 @@ impl CallSubAgentTool {
                         | zhuye_protocol::EventMsg::PermissionBubble(_)
                         | zhuye_protocol::EventMsg::InteractionResolved(_)
                 ) {
-                    fwd.forward(ev.msg.clone());
+                    let forwarded = match ev.msg.clone() {
+                        zhuye_protocol::EventMsg::ApprovalRequest(mut req) => {
+                            if req.source_role.is_none() {
+                                req.source_role = Some(role.clone());
+                            }
+                            if req.source_session_id.is_none() {
+                                req.source_session_id = Some(child_id.clone());
+                            }
+                            zhuye_protocol::EventMsg::ApprovalRequest(req)
+                        }
+                        other => other,
+                    };
+                    fwd.forward(forwarded);
                     return;
                 }
                 let payload = match &ev.msg {
@@ -186,10 +239,7 @@ impl CallSubAgentTool {
                 created_at: chrono::Utc::now(),
             });
         }
-        let active_workers = self
-            .factory
-            .subagent_registry()
-            .map_or(0, |r| r.snapshot().len());
+        let active_workers = active_worker_count(&self.factory);
         ToolOutput {
             content: vec![zhuye_protocol::ContentBlock::Text { text: result_text }],
             is_error: false,
@@ -241,6 +291,12 @@ impl CallSubAgentTool {
         let out_role = payload.role.clone();
         let out_session = payload.child_session_id.clone();
         tokio::spawn(async move {
+            // `_emit_status` 声明在 `_guard` 与 `outcome` 之前，确保所有退出路径上
+            // `SpawnedChild` / `PendingCompletionGuard` 先收尾，最后再广播终态快照。
+            let _emit_status = EmitStatusOnDrop {
+                factory: Arc::clone(&factory),
+                forwarder: payload.forwarder.clone(),
+            };
             // `_guard` 绑定到块尾 —— 真实结果先写入,守卫析构时的兜底
             // 因「首个终态为准」被忽略。
             let _guard = guard;
@@ -304,10 +360,7 @@ impl CallSubAgentTool {
                 error,
             });
         });
-        let active_workers = self
-            .factory
-            .subagent_registry()
-            .map_or(0, |r| r.snapshot().len());
+        let active_workers = active_worker_count(&self.factory);
         ToolOutput {
             content: vec![zhuye_protocol::ContentBlock::Text {
                 text: format!(
@@ -427,19 +480,29 @@ impl Tool for CallSubAgentTool {
             ),
             None => None,
         };
+        let thread_overrides = SpawnThreadOverrides {
+            approval_policy: ctx.approval_policy,
+            sandbox_policy: ctx.sandbox_policy,
+        };
         let spawned = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
             result = async {
                 if let Some(id) = session_id {
-                    self.factory.follow_up(&self.spec, id, prompt.clone()).await
+                    self.factory
+                        .follow_up_with_overrides(&self.spec, id, prompt.clone(), thread_overrides.clone())
+                        .await
                 } else {
-                    self.factory.spawn(self.spec.clone(), parent_tail, prompt.clone()).await
+                    self.factory
+                        .spawn_with_overrides(self.spec.clone(), parent_tail, prompt.clone(), thread_overrides)
+                        .await
                 }
             } =>
                 result.map_err(ToolError::from)?,
         };
         let child_session_id = spawned.session_id.to_string();
+        // spawn/follow_up 成功并注册运行槽位后立刻广播一次 Running 快照给 UI。
+        emit_subagent_status(&self.factory, ctx.event_forwarder.as_deref());
         // v1.4 C1:进度推送 —— 把子代理的中间事件(助手文本 / 工具开始 /
         // 结束)包装为 SubagentProgress 事件经转发器发往父事件通道;
         // 转发器缺席(测试 / 直接构造)时 no-op。
@@ -474,6 +537,7 @@ impl Tool for CallSubAgentTool {
                         role: self.spec.role.clone(),
                         call_id: ctx.call_id.clone(),
                         turn_iteration,
+                        forwarder: ctx.event_forwarder.clone(),
                     },
                     progress_cb,
                     registry,
@@ -487,6 +551,10 @@ impl Tool for CallSubAgentTool {
         }
 
         // ── 同步派发(默认,行为不变)────────────────────────────
+        let _emit_on_exit = EmitStatusOnDrop {
+            factory: Arc::clone(&self.factory),
+            forwarder: ctx.event_forwarder.clone(),
+        };
         let result = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -504,6 +572,7 @@ struct SpawnPayload {
     role: String,
     call_id: String,
     turn_iteration: u32,
+    forwarder: Option<Arc<zhuye_tools::ToolEventForwarder>>,
 }
 
 // `SubAgentSpec::role_for_tool_name` 已废弃:此前每次调用 `Box::leak` 一份
@@ -1067,5 +1136,160 @@ mod tests {
             s2.push_str(&format!(" [worker: {}]", role));
         }
         assert_eq!(s2, "find modules");
+    }
+
+    #[test]
+    fn progress_cb_annotates_and_preserves_nested_approval_source() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let fwd = Arc::new(zhuye_tools::ToolEventForwarder::new(
+            "sub-1",
+            tx,
+            Vec::new(),
+        ));
+        let cb = CallSubAgentTool::build_progress_cb(Some(fwd), "child-outer", "explorer")
+            .expect("有转发器时应构造回调");
+
+        // 无来源标注的审批请求应补齐外层子代理身份
+        let req = zhuye_protocol::Event::new(
+            "sub-1",
+            zhuye_protocol::EventMsg::ApprovalRequest(zhuye_protocol::ApprovalRequestEvent {
+                request_id: "r1".into(),
+                kind: zhuye_protocol::ApprovalKind::Tool {
+                    tool_name: "bash".into(),
+                    args: serde_json::json!({ "cmd": "echo hi" }),
+                },
+                risk: zhuye_protocol::RiskLevel::Medium,
+                source_role: None,
+                source_session_id: None,
+            }),
+        );
+        cb(&req);
+
+        // 嵌套子代理已带内层来源时应原样保留
+        let nested = zhuye_protocol::Event::new(
+            "sub-1",
+            zhuye_protocol::EventMsg::ApprovalRequest(zhuye_protocol::ApprovalRequestEvent {
+                request_id: "r2".into(),
+                kind: zhuye_protocol::ApprovalKind::Tool {
+                    tool_name: "bash".into(),
+                    args: serde_json::json!({ "cmd": "echo nested" }),
+                },
+                risk: zhuye_protocol::RiskLevel::Low,
+                source_role: Some("reviewer".into()),
+                source_session_id: Some("child-inner".into()),
+            }),
+        );
+        cb(&nested);
+
+        match rx.try_recv().unwrap().msg {
+            zhuye_protocol::EventMsg::ApprovalRequest(ev) => {
+                assert_eq!(ev.source_role.as_deref(), Some("explorer"));
+                assert_eq!(ev.source_session_id.as_deref(), Some("child-outer"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match rx.try_recv().unwrap().msg {
+            zhuye_protocol::EventMsg::ApprovalRequest(ev) => {
+                assert_eq!(ev.source_role.as_deref(), Some("reviewer"));
+                assert_eq!(ev.source_session_id.as_deref(), Some("child-inner"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_async_emits_subagent_status_and_reports_active_workers() {
+        let registry = Arc::new(zhuye_llm::ModelRegistry::new());
+        registry.register_pool(
+            "mock",
+            zhuye_llm::CredentialPool {
+                entries: vec![zhuye_llm::PoolEntry {
+                    client: Arc::new(zhuye_llm::MockClient::with_script(vec![
+                        zhuye_llm::MockReply::Text { text: "ok".into() },
+                    ])),
+                    label: "default".into(),
+                    weight: 1,
+                }],
+            },
+        );
+        let factory = Arc::new(SubAgentFactory::new(
+            ThreadId::new(),
+            "mock/mock-1",
+            registry,
+            None,
+            Arc::new(ToolRegistry::default()),
+            CancellationToken::new(),
+            None,
+        ));
+        let runtime = Arc::new(zhuye_core::SubagentRuntimeRegistry::new());
+        factory.set_runtime_registry(runtime);
+        let pending = Arc::new(PendingSubagentRegistry::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let fwd = Arc::new(zhuye_tools::ToolEventForwarder::new(
+            "sub-1",
+            tx,
+            Vec::new(),
+        ));
+
+        let tool = CallSubAgentTool::new(
+            factory,
+            SubAgentSpec {
+                name: "explorer".into(),
+                role: "explorer".into(),
+                model: None,
+                system_prompt: "inspect".into(),
+                allowed_tools: vec![],
+                data_transfer: DataTransferConfig::default(),
+                max_turns: None,
+                allowed_skills: vec![],
+            },
+        );
+
+        let ctx = ToolContext {
+            event_forwarder: Some(fwd),
+            pending_subagents: Some(pending.clone()),
+            ..Default::default()
+        };
+        let out = tool
+            .execute(
+                ctx,
+                serde_json::json!({ "prompt": "check", "mode": "async" }),
+            )
+            .await
+            .expect("async execute 应立即成功返回占位回执");
+        assert_eq!(
+            out.metadata["activeWorkers"], 1,
+            "在飞异步子代理的 activeWorkers 应为正在运行数 1 而非已完成数 0"
+        );
+
+        // 等待后台任务在 drop EmitStatusOnDrop 时写入 Running 与 Completed 快照
+        let mut saw_running = false;
+        let mut saw_completed = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            {
+                if let zhuye_protocol::EventMsg::SubagentStatus(st) = ev.msg {
+                    if st
+                        .children
+                        .iter()
+                        .any(|c| c.state == zhuye_protocol::SubagentRunStateMirror::Running)
+                    {
+                        saw_running = true;
+                    }
+                    if st
+                        .children
+                        .iter()
+                        .any(|c| c.state == zhuye_protocol::SubagentRunStateMirror::Completed)
+                    {
+                        saw_completed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_running, "spawn 后应立刻推送 Running SubagentStatus");
+        assert!(saw_completed, "后台完成后应推送 Completed SubagentStatus");
     }
 }

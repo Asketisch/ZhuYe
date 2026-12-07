@@ -406,6 +406,7 @@ pub struct InheritablePolicy {
     pub effort_model_routes: Arc<RwLock<HashMap<ReasoningEffortMirror, String>>>,
     pub policy: Arc<RoutingPolicy>,
     pub quota_tracker: Option<SharedQuotaTracker>,
+    pub compactor: Option<Arc<zhuye_compact::Compactor>>,
 }
 
 impl AgentConfig {
@@ -570,6 +571,7 @@ impl AgentConfig {
             effort_model_routes: self.effort_model_routes.clone(),
             policy: self.policy.clone(),
             quota_tracker: self.quota_tracker.clone(),
+            compactor: self.m4.as_ref().map(|m4| Arc::clone(&m4.compactor)),
         }
     }
 
@@ -604,6 +606,9 @@ impl AgentConfig {
         self.effort_model_routes = inherited.effort_model_routes;
         self.policy = inherited.policy;
         self.quota_tracker = inherited.quota_tracker;
+        if let (Some(compactor), Some(m4)) = (inherited.compactor, self.m4.as_mut()) {
+            m4.compactor = compactor;
+        }
     }
 
     /// v1.x:当前缓存代际快照。
@@ -1513,5 +1518,33 @@ mod tests {
             child.policy.resolve(zhuye_llm::Role::Main).primary,
             "anthropic/claude-sonnet"
         );
+    }
+
+    #[test]
+    fn inheritable_policy_propagates_parent_compactor() {
+        let mut parent = AgentConfig::new("mock/main", "/tmp/ws")
+            .with_m4(crate::config::m4::subagent_m4_deps("main", None));
+        let mut child = AgentConfig::new("mock/sub", "/tmp/sub")
+            .with_m4(crate::config::m4::default_m4_deps("sub"));
+
+        let inherited = parent.inheritable_policy();
+        assert!(
+            inherited.compactor.is_some(),
+            "父配置带 m4 时应导出 compactor"
+        );
+        let parent_ptr = Arc::as_ptr(&parent.m4.as_ref().unwrap().compactor);
+        assert_eq!(
+            Arc::as_ptr(inherited.compactor.as_ref().unwrap()),
+            parent_ptr
+        );
+
+        child.apply_inheritable_policy(inherited);
+        assert_eq!(
+            Arc::as_ptr(&child.m4.as_ref().unwrap().compactor),
+            parent_ptr,
+            "子配置应继承父 compactor 实例而非保留 10k 测试默认实例"
+        );
+        // 清理测试中未使用的变量引用警告
+        parent.tool_defer_enabled = false;
     }
 }

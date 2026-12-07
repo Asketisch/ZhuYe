@@ -213,6 +213,12 @@ pub struct ToolContext {
     /// `ApprovalPolicy::FullAccess` 回合或 `[sandbox].protect_git = false`）。
     /// `None` 等价于 `false`（走默认 `.git` 只读保护与 `git_protection` 快照）。
     pub allow_git_write: Option<bool>,
+    /// 本回合有效的审批策略（`ThreadSettingsOverrides.approval_policy`），
+    /// 供 `call_<role>` 等工具下传子代理以保持父子权限策略一致。
+    pub approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
+    /// 本回合有效的沙箱策略（`ThreadSettingsOverrides.sandbox_policy`），
+    /// 供 `call_<role>` 下传子代理精确保留 `FullAccess` / `WorkspaceOnly` / `OsSandbox`。
+    pub sandbox_policy: Option<zhuye_protocol::SandboxPolicy>,
     /// v1.9 S2:本次调用命令文本的来源(authorship)。`None` = 默认
     /// `ModelAuthored`(harness 里 bash 工具的命令几乎都是模型产出)。
     /// 不可信来源经 `zhuye_sandbox::UntrustedGate` 强制沙箱 —— 全局
@@ -270,6 +276,10 @@ pub struct ToolEventForwarder {
     pub os_sandbox: Option<bool>,
     /// 本批执行是否放行工作区内的 `.git` 写入（每 turn 可变）。
     pub allow_git_write: Option<bool>,
+    /// 本批所属回合的有效审批策略（`ThreadSettingsOverrides.approval_policy`）。
+    pub approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
+    /// 本批所属回合的有效沙箱策略（`ThreadSettingsOverrides.sandbox_policy`）。
+    pub sandbox_policy: Option<zhuye_protocol::SandboxPolicy>,
     /// 本批所属回合的取消令牌;为空时沿用队列的基础上下文。
     pub turn_cancel: Option<CancellationToken>,
     /// 本批回合与会话标识;未设置时保留基础上下文。
@@ -302,6 +312,8 @@ impl ToolEventForwarder {
             parent_tail_json: Arc::new(parent_tail_json),
             os_sandbox: None,
             allow_git_write: None,
+            approval_policy: None,
+            sandbox_policy: None,
             turn_cancel: None,
             turn_id: None,
             session_id: None,
@@ -583,6 +595,8 @@ impl Default for ToolContext {
             os_sandbox_network: None,
             git_protection: None,
             allow_git_write: None,
+            approval_policy: None,
+            sandbox_policy: None,
             command_origin: None,
             loop_guard: None,
             pending_subagents: None,

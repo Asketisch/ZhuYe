@@ -66,6 +66,10 @@ pub struct NodeContext {
     pub sandbox_override: Option<bool>,
     /// 本回合是否放行工作区及可写根内的 `.git` 写入（综合 `[sandbox].protect_git` 与 `FullAccess`）。
     pub allow_git_write: Option<bool>,
+    /// 本回合有效的审批策略（`ThreadSettingsOverrides.approval_policy`），透传给子代理等复合工具。
+    pub approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
+    /// 本回合有效的沙箱策略（`ThreadSettingsOverrides.sandbox_policy`），透传给子代理等复合工具。
+    pub sandbox_policy: Option<zhuye_protocol::SandboxPolicy>,
     /// 运行时环境策略视图（替代原先整颗 65+ 字段 `AgentConfig`）。
     pub env: NodeRuntimeEnv,
     /// 压缩与 rapid-refill 熔断句柄。
@@ -130,6 +134,8 @@ impl NodeContext {
             pending_subagents: None,
             sandbox_override: None,
             allow_git_write: None,
+            approval_policy: None,
+            sandbox_policy: None,
             env: NodeRuntimeEnv::from_config(&cfg),
             compaction: CompactionHandles::from_config(&cfg),
             cache: CacheHandles::from_config(&cfg),
@@ -710,6 +716,8 @@ fn build_node_context(
         pending_subagents: Some(Arc::clone(&shared.cfg.pending_subagents)),
         sandbox_override,
         allow_git_write,
+        approval_policy: thread_settings.approval_policy,
+        sandbox_policy: thread_settings.sandbox_policy,
         env: NodeRuntimeEnv::from_config(&shared.cfg),
         compaction: CompactionHandles::from_config(&shared.cfg),
         cache: CacheHandles::from_config(&shared.cfg),
