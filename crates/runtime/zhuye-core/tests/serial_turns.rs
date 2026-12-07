@@ -307,8 +307,12 @@ async fn task_budget_final_answer_is_bounded_and_settled() {
 #[tokio::test]
 async fn task_deadline_cancels_an_inflight_model_and_releases_reservation() {
     use zhuye_llm::task_budget::{TaskBudget, TaskBudgetLimits};
+    // deadline 从 TaskBudget::new 起算(引擎语义),而 CI 慢机上从 new 到
+    // 首次 reserve 的链路延迟不可控(nextest 高并发调度)—— 曾用 500ms 时
+    // reserve 在截止后被拒、模型请求根本不发,recv 超时随机挂。deadline
+    // 只需显著大于 new→reserve 延迟即可,取消语义与时长无关。
     let budget = TaskBudget::new(TaskBudgetLimits {
-        duration: Some(Duration::from_millis(500)),
+        duration: Some(Duration::from_secs(5)),
         ..Default::default()
     });
     let (thread, mut calls, _permits) = setup_with_budget(false, Some(budget.clone()));
