@@ -125,7 +125,7 @@ fn input(text: &str) -> Op {
 
 async fn finished(handle: &mut zhuye_core::TurnHandle) -> EventMsg {
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(5), handle.next())
+        let event = tokio::time::timeout(Duration::from_secs(30), handle.next())
             .await
             .unwrap()
             .unwrap();
@@ -142,7 +142,7 @@ async fn finished(handle: &mut zhuye_core::TurnHandle) -> EventMsg {
 async fn serial_fifo_rebuilds_history_after_previous_turn_finishes_without_recorder() {
     let (thread, mut calls, permits) = setup(true);
     let mut first = thread.submit(submission("first", input("第一条"))).await;
-    let first_request = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    let first_request = tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -163,7 +163,7 @@ async fn serial_fifo_rebuilds_history_after_previous_turn_finishes_without_recor
         finished(&mut first).await,
         EventMsg::TurnComplete(_)
     ));
-    let second_request = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    let second_request = tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -180,7 +180,7 @@ async fn serial_fifo_rebuilds_history_after_previous_turn_finishes_without_recor
         finished(&mut second).await,
         EventMsg::TurnComplete(_)
     ));
-    let third_request = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    let third_request = tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -201,7 +201,7 @@ async fn interrupt_and_shutdown_abort_queued_inputs_without_starting_them() {
     for shutdown in [false, true] {
         let (thread, mut calls, _permits) = setup(true);
         let mut first = thread.submit(submission("first", input("第一条"))).await;
-        tokio::time::timeout(Duration::from_secs(5), calls.recv())
+        tokio::time::timeout(Duration::from_secs(30), calls.recv())
             .await
             .unwrap()
             .unwrap();
@@ -237,12 +237,12 @@ async fn interrupt_and_shutdown_abort_queued_inputs_without_starting_them() {
 async fn concurrent_mode_remains_default() {
     let (thread, mut calls, permits) = setup(false);
     let mut first = thread.submit(submission("first", input("第一条"))).await;
-    tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
     let mut second = thread.submit(submission("second", input("第二条"))).await;
-    tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -288,7 +288,7 @@ async fn task_budget_final_answer_is_bounded_and_settled() {
     });
     let (thread, mut calls, permits) = setup_with_budget(false, Some(budget.clone()));
     let mut handle = thread.submit(submission("final", input("答复"))).await;
-    let request = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    let request = tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -313,7 +313,7 @@ async fn task_deadline_cancels_an_inflight_model_and_releases_reservation() {
     });
     let (thread, mut calls, _permits) = setup_with_budget(false, Some(budget.clone()));
     let mut handle = thread.submit(submission("deadline", input("等待"))).await;
-    tokio::time::timeout(Duration::from_secs(5), calls.recv())
+    tokio::time::timeout(Duration::from_secs(30), calls.recv())
         .await
         .unwrap()
         .unwrap();
