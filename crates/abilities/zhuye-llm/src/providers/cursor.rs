@@ -349,7 +349,8 @@ impl ModelClient for CursorClient {
                                     if k.num == 2 {
                                         let inner = decode_fields(k.data);
                                         let want_hex = super::cursor_wire::hex_encode(
-                                            super::cursor_pb::pb_field(&inner, 1).map(|f| f.data).unwrap_or(&[]),
+                                            super::cursor_pb::pb_field(&inner, 1)
+                                                .map_or(&[][..], |f| f.data),
                                         );
                                         let blob = built.blobs.get(&want_hex).map(Vec::as_slice);
                                         let reply = encode_kv_blob_reply(kv_id, blob);

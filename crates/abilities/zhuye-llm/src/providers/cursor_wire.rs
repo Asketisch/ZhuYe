@@ -397,9 +397,7 @@ pub(crate) fn decode_mcp_call(data: &[u8]) -> (String, String, String) {
         }
         let ef = decode_fields(kv_f.data);
         let key = pb_str(&ef, 1);
-        let val = pb_field(&ef, 2)
-            .map(|vf| decode_pb_value(vf.data))
-            .unwrap_or(Value::Null);
+        let val = pb_field(&ef, 2).map_or(Value::Null, |vf| decode_pb_value(vf.data));
         map.insert(key, val);
     }
     let explicit_name = pb_str(&a, 5);

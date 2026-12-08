@@ -155,13 +155,13 @@ pub(crate) fn pb_field<'a>(fs: &'a [PbField<'a>], num: u32) -> Option<&'a PbFiel
 }
 
 pub(crate) fn pb_str<'a>(fs: &'a [PbField<'a>], num: u32) -> String {
-    pb_field(fs, num)
-        .map(|f| String::from_utf8_lossy(f.data).into_owned())
-        .unwrap_or_default()
+    pb_field(fs, num).map_or_else(String::new, |f| {
+        String::from_utf8_lossy(f.data).into_owned()
+    })
 }
 
 pub(crate) fn pb_num(fs: &[PbField<'_>], num: u32) -> u64 {
-    pb_field(fs, num).map(|f| f.num_val).unwrap_or(0)
+    pb_field(fs, num).map_or(0, |f| f.num_val)
 }
 
 /// 把任意 `serde_json::Value` 编码为 `google.protobuf.Value`。
@@ -210,9 +210,7 @@ pub(crate) fn decode_pb_value(bytes: &[u8]) -> Value {
             2 => {
                 if f.data.len() == 8 {
                     let v = f64::from_le_bytes(f.data.try_into().unwrap_or([0; 8]));
-                    return serde_json::Number::from_f64(v)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null);
+                    return serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
                 }
                 return Value::from(0.0);
             }
@@ -226,9 +224,7 @@ pub(crate) fn decode_pb_value(bytes: &[u8]) -> Value {
                     }
                     let kv = decode_fields(e.data);
                     let key = pb_str(&kv, 1);
-                    let val = pb_field(&kv, 2)
-                        .map(|vf| decode_pb_value(vf.data))
-                        .unwrap_or(Value::Null);
+                    let val = pb_field(&kv, 2).map_or(Value::Null, |vf| decode_pb_value(vf.data));
                     map.insert(key, val);
                 }
                 return Value::Object(map);
