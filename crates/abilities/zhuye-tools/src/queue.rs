@@ -810,7 +810,7 @@ impl ToolExecutionQueue {
                         effective_args,
                         pre_injected_reminders,
                     } => (*ctx, effective_args, pre_injected_reminders),
-                    AuthorizationOutcome::Blocked(result) => return result,
+                    AuthorizationOutcome::Blocked(result) => return *result,
                 };
             // 在工具执行前仅于会话内存中还原流量占位符参数；原值不写入 rollout 明文。
             let transforms_snapshot: Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>> =

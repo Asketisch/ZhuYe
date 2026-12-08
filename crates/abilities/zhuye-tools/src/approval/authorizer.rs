@@ -31,7 +31,7 @@ pub(crate) enum AuthorizationOutcome {
         effective_args: serde_json::Value,
         pre_injected_reminders: Vec<String>,
     },
-    Blocked(ToolResult),
+    Blocked(Box<ToolResult>),
 }
 
 /// 单一执行前工具授权器。
@@ -53,26 +53,26 @@ fn block_result(
     msg: impl Into<String>,
     metadata: serde_json::Value,
 ) -> AuthorizationOutcome {
-    AuthorizationOutcome::Blocked(ToolResult {
+    AuthorizationOutcome::Blocked(Box::new(ToolResult {
         call_id: call_id.to_string(),
         content: vec![ContentBlock::text(msg)],
         is_error: true,
         elapsed_ms: 0,
         metadata,
         injected_reminders: Vec::new(),
-    })
+    }))
 }
 
 fn block_from_error(call_id: &str, err: &ToolError) -> AuthorizationOutcome {
     let output = tool_error_output(err, 0);
-    AuthorizationOutcome::Blocked(ToolResult {
+    AuthorizationOutcome::Blocked(Box::new(ToolResult {
         call_id: call_id.to_string(),
         content: output.content,
         is_error: true,
         elapsed_ms: 0,
         metadata: output.metadata,
         injected_reminders: Vec::new(),
-    })
+    }))
 }
 
 fn record_edited_audit(
@@ -333,7 +333,7 @@ impl<'a> ToolAuthorizer<'a> {
                 || eval.policy_decision == Some(zhuye_permissions::RuleMatch::Ask)
             {
                 if let Some(reason) = gate_ref.session_deny_reason(&call.name) {
-                    return AuthorizationOutcome::Blocked(ToolResult {
+                    return AuthorizationOutcome::Blocked(Box::new(ToolResult {
                         call_id: call.id.clone(),
                         content: vec![ContentBlock::text(format!(
                             "Approval denied (remembered for this session): {reason}"
@@ -345,7 +345,7 @@ impl<'a> ToolAuthorizer<'a> {
                             "tool": call.name,
                         }),
                         injected_reminders: Vec::new(),
-                    });
+                    }));
                 }
                 let decision = if let Some(reason) = hook_ask_reason {
                     let hook_dec = gate_ref
