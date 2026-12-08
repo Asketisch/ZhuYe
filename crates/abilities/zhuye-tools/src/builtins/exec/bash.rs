@@ -1418,7 +1418,14 @@ mod tests {
     /// `.git` 应可写，而 `.agents` 与工作区外系统路径仍受 Seatbelt 保护。
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 见 SANDBOX_ENV_LOCK 注释:故意全程持锁串行化 env
     async fn untrusted_force_sandbox_preserves_allow_git_write() {
+        // 修复原因/依据:与其他沙箱测试一致全程持 SANDBOX_ENV_LOCK —— 测试
+        // 二进制并发跑时,env 保存/恢复测试正在 unsafe set/remove
+        // ZHUYE_SANDBOX_OS_LEVEL 等(多线程改 env 本身是竞争面),本测试的
+        // sandbox-exec spawn 若与之交错,Seatbelt 的元数据 deny 会被打穿
+        // (CI macOS runner 实证:AGENTS_WROTE;单跑必过)。
+        let _g = SANDBOX_ENV_LOCK.lock().unwrap();
         let ws = std::env::temp_dir().join(format!("zhuye-bash-force-git-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join(".git/refs/heads")).unwrap();
