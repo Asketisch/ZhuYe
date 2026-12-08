@@ -27,6 +27,8 @@ zhuye-sandbox       = { workspace = true }
 zhuye-sanitize      = { workspace = true }
 zhuye-secrets       = { workspace = true }
 zhuye-audit         = { workspace = true }
+zhuye-git           = { workspace = true }
+zhuye-pipeline      = { workspace = true }
 zhuye-permissions   = { workspace = true }
 zhuye-subagent      = { workspace = true }
 zhuye-task          = { workspace = true }

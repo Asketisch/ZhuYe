@@ -503,6 +503,10 @@ impl PluginRuntime {
             workspace: self.workspace.clone(),
             session_id: self.session_id,
             model_registry: Arc::clone(&self.model_registry),
+            tools: Arc::clone(&self.registries.tools),
+            hooks: Arc::clone(&self.registries.hooks),
+            skills: Arc::clone(&self.registries.skills),
+            factory: Arc::clone(&self.registries.subagent_factory),
             event_tx: self.event_tx.clone(),
             cancel: cancel.clone(),
         };

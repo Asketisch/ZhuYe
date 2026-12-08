@@ -7,8 +7,11 @@ use std::sync::Arc;
 
 use zhuye_config::ZhuyeConfig;
 use zhuye_core::AgentThread;
+use zhuye_core::side_channel::SideChannelDriver;
 use zhuye_llm::SharedQuotaTracker;
+use zhuye_memory::storage::editor::MemoryEditor;
 use zhuye_plugin::RuntimePlugin;
+use zhuye_tools::{NestedToolExecutor, SpillRegistry};
 
 /// 构造默认内置 `RuntimePlugin` 清单所需的只读上下文。
 pub struct DefaultRuntimePluginContext<'a> {
@@ -22,6 +25,14 @@ pub struct DefaultRuntimePluginContext<'a> {
     pub enabled_plugins: &'a [String],
     /// 后台命令监听器共享策略句柄（提供时挂载 `background-watch` 插件）。
     pub background_watch_policy: Option<Arc<zhuye_tools::BackgroundWatchPolicy>>,
+    /// 会话 side-channel 驱动句柄（提供时供 `btw` 执行无历史旁白侧通道）。
+    pub side_channel_driver: Option<Arc<SideChannelDriver>>,
+    /// 线程作用域超长工具结果溢出注册表（供 `spill-locator` 读取）。
+    pub spill_registry: Option<Arc<SpillRegistry>>,
+    /// 嵌套工具执行器（供 `code-mode` / `workflow-dag` 走完整权限与沙箱链路）。
+    pub nested_executor: Option<Arc<dyn NestedToolExecutor>>,
+    /// 记忆条目编辑器句柄（可选，供 `memory-curator` 统计与并发巩固）。
+    pub memory_editor: Option<Arc<dyn MemoryEditor>>,
 }
 
 /// 生成供 `bootstrap_plugins_v2` 挂载的全部内置进程内 `RuntimePlugin` 清单。
@@ -36,14 +47,44 @@ pub fn default_runtime_plugins(
         ctx.enabled_plugins,
         &ctx.cfg.plugins.disabled_plugins,
     );
-    let mut plugins: Vec<Arc<dyn RuntimePlugin>> = vec![Arc::new(
-        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
-            ctx.cfg,
-            ctx.model,
-            ctx.quota_tracker,
-        )
-        .with_smart_switch_polling(smart_switch_enabled),
-    )];
+    let mut plugins: Vec<Arc<dyn RuntimePlugin>> = vec![
+        Arc::new(
+            zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
+                ctx.cfg,
+                ctx.model,
+                ctx.quota_tracker,
+            )
+            .with_smart_switch_polling(smart_switch_enabled),
+        ),
+        // Batch 1：默认开启核心能力（安全 / 交付物 / 旁白 / 竞技场）
+        Arc::new(zhuye_plugin::PrivacyMaskingPlugin::new()),
+        Arc::new(crate::bundled_plugins::DeliverablesPlugin::new()),
+        Arc::new(crate::bundled_plugins::BtwPlugin::new(
+            ctx.side_channel_driver,
+            ctx.model.map(str::to_string),
+        )),
+        Arc::new(crate::bundled_plugins::ArenaPlugin::new()),
+        // Batch 2：记忆策展 / 候选技能审批 / 溢出工件读取 / 回合计量
+        Arc::new(match ctx.spill_registry {
+            Some(reg) => zhuye_plugin::SpillLocatorPlugin::with_registry(reg),
+            None => zhuye_plugin::SpillLocatorPlugin::new(),
+        }),
+        Arc::new(crate::bundled_plugins::MemoryCuratorPlugin::new(
+            ctx.memory_editor,
+            "default",
+            None,
+        )),
+        Arc::new(zhuye_plugin::SkillCuratorPlugin::new()),
+        Arc::new(zhuye_plugin::TurnMeterPlugin::new()),
+        // Batch 3：Harness 档位 / Code Mode 脚本引擎 / 条件工作流 DAG
+        Arc::new(zhuye_plugin::HarnessProfilePlugin::new()),
+        Arc::new(zhuye_plugin::CodeModePlugin::with_executor(
+            ctx.nested_executor.clone(),
+        )),
+        Arc::new(crate::bundled_plugins::WorkflowDagPlugin::new(
+            ctx.nested_executor,
+        )),
+    ];
     if let Some(policy) = ctx.background_watch_policy {
         plugins.push(Arc::new(zhuye_plugin::BackgroundWatchPlugin::with_policy(
             policy,
@@ -54,7 +95,8 @@ pub fn default_runtime_plugins(
 
 /// `reload_plugins_v2` 专用的插件实例增量重建入口。
 ///
-/// 当 `[routing]` 等外部配置段变更导致无状态 config-hash 变化时，从唯一清单重建受影响的插件实例。
+/// 当 `[routing]` 等外部配置段变更导致无状态 config-hash 变化时，重建受影响的路由插件实例；
+/// 其它插件通过 `[plugins.config.<name>]` 与禁启用 diff 由 `PluginRuntime` 自动热重挂。
 pub fn reload_runtime_plugins(
     cfg: &ZhuyeConfig,
     model: Option<&str>,
@@ -65,13 +107,15 @@ pub fn reload_runtime_plugins(
     if !routing_changed {
         return Vec::new();
     }
-    default_runtime_plugins(DefaultRuntimePluginContext {
-        cfg,
-        model,
-        quota_tracker,
+    let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled(
+        "smart-switch",
         enabled_plugins,
-        background_watch_policy: None,
-    })
+        &cfg.plugins.disabled_plugins,
+    );
+    vec![Arc::new(
+        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(cfg, model, quota_tracker)
+            .with_smart_switch_polling(smart_switch_enabled),
+    )]
 }
 
 /// 从 `AgentThread` 提取插件提示词段与双向流量变换器写入句柄，供 `PluginBootstrapOptions` 绑定。
@@ -101,10 +145,30 @@ mod tests {
             quota_tracker: None,
             enabled_plugins: &[],
             background_watch_policy: Some(policy),
+            side_channel_driver: None,
+            spill_registry: None,
+            nested_executor: None,
+            memory_editor: None,
         });
         let names: Vec<&str> = list.iter().map(|p| p.name()).collect();
-        assert!(names.contains(&"model-routing"));
-        assert!(names.contains(&"background-watch"));
+        for expected in [
+            "model-routing",
+            "background-watch",
+            "privacy-masking",
+            "deliverables",
+            "btw",
+            "arena",
+            "spill-locator",
+            "memory-curator",
+            "skill-curator",
+            "turn-meter",
+            "harness-profile",
+            "code-mode",
+            "workflow-dag",
+        ] {
+            assert!(names.contains(&expected), "默认插件清单缺少 {expected}");
+        }
+        assert!(!names.contains(&"webhook-trigger"));
     }
 
     #[test]

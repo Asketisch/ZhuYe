@@ -44,6 +44,14 @@ pub struct PluginMountContext {
     pub session_id: zhuye_protocol::ThreadId,
     /// 共享模型注册表与凭据池。
     pub model_registry: zhuye_llm::SharedModelRegistry,
+    /// 当前会话工具注册表（供编排型插件查阅或构造受控子调度）。
+    pub tools: Arc<zhuye_tools::ToolRegistry>,
+    /// 当前会话 Hook 引擎（供编排型插件延续 PreToolUse/PostToolUse 策略）。
+    pub hooks: Arc<zhuye_hooks::HookEngine>,
+    /// 当前会话技能目录（供 `skill-curator` 晋升后刷新/查询）。
+    pub skills: Arc<zhuye_skills::SkillsCatalog>,
+    /// 子代理工厂（供工作流或并行节点复用）。
+    pub factory: Arc<zhuye_subagent::SubAgentFactory>,
     /// 可选协议事件发送通道(如无头模式下的事件流)。
     pub event_tx: Option<tokio::sync::mpsc::Sender<zhuye_protocol::Event>>,
     /// 插件实例专属取消令牌:disable / 热重载卸载 / 会话结束时由宿主触发 `cancel()`。

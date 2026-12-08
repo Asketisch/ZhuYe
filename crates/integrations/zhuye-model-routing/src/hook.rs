@@ -2,12 +2,13 @@
 //! (`OnModelPoolExhausted`) 与调用后配额统计冷却(`AfterModelCall`)。
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use zhuye_hooks::{Hook, HookDecision, HookError, HookEvent, HookEventKind, QuotaExhaustedNotice};
 use zhuye_llm::routing::{ComplexitySignals, ModelTier, TierRouter};
-use zhuye_llm::{SharedModelRegistry, SharedQuotaTracker};
+use zhuye_llm::{CircuitState, RoutingStrategy, SharedModelRegistry, SharedQuotaTracker};
 
 use crate::config::ModelRoutingConfig;
 
@@ -51,6 +52,110 @@ impl ModelRoutingHook {
         self.tier_router.lock().current()
     }
 
+    /// 按 `[routing].strategy`（Sticky / Rotate / Usage / ExpiryFirst）调整目标 Provider 的凭据偏好。
+    fn apply_credential_strategy(&self, target_spec: &str) {
+        let Some(reg) = &self.registry else {
+            return;
+        };
+        let provider = target_spec.split_once('/').map_or(target_spec, |(p, _)| p);
+        let clients = reg.all_clients(provider);
+        if clients.len() <= 1 {
+            return;
+        }
+        let now = Instant::now();
+        let cooldowns = reg.cooldown_entries(provider);
+        let uncooled: Vec<String> = clients
+            .into_iter()
+            .map(|c| c.label)
+            .filter(|lbl| {
+                !cooldowns
+                    .iter()
+                    .any(|(cd_lbl, entry)| cd_lbl == lbl && entry.until > now)
+            })
+            .collect();
+        if uncooled.is_empty() {
+            return;
+        }
+
+        match self.config.strategy {
+            RoutingStrategy::Sticky => {
+                // 粘性优先：仅当当前无钉住凭据或该凭据已被移除/冷却时，选中首个未冷却凭据钉住以最大化 KV-Cache 命中。
+                let keep_current = reg
+                    .preferred_label(provider)
+                    .is_some_and(|cur| uncooled.iter().any(|u| u == &cur));
+                if !keep_current {
+                    reg.set_preferred(provider, &uncooled[0]);
+                }
+            }
+            RoutingStrategy::Rotate => {
+                // 轮询策略：解除固定凭据偏好，让池内游标按权重均匀轮转。
+                reg.clear_preferred(provider);
+            }
+            RoutingStrategy::Usage => {
+                let Some(tracker) = &self.quota_tracker else {
+                    return;
+                };
+                if let Some(best) = uncooled.iter().max_by(|a, b| {
+                    let ra = tracker.remaining_ratio(provider, a).unwrap_or(1.0);
+                    let rb = tracker.remaining_ratio(provider, b).unwrap_or(1.0);
+                    ra.total_cmp(&rb)
+                }) {
+                    reg.set_preferred(provider, best);
+                }
+            }
+            RoutingStrategy::ExpiryFirst => {
+                let Some(tracker) = &self.quota_tracker else {
+                    return;
+                };
+                let candidates: Vec<&String> = uncooled
+                    .iter()
+                    .filter(|lbl| tracker.remaining_ratio(provider, lbl).unwrap_or(1.0) > 0.0)
+                    .collect();
+                let pool = if candidates.is_empty() {
+                    uncooled.iter().collect::<Vec<_>>()
+                } else {
+                    candidates
+                };
+                if let Some(best) = pool.into_iter().min_by_key(|lbl| {
+                    let w = tracker.remaining_window(provider, lbl);
+                    if w.is_zero() { Duration::MAX } else { w }
+                }) {
+                    reg.set_preferred(provider, best);
+                }
+            }
+        }
+    }
+
+    fn classify_intent_tier(prompt: &str, needs_tools: bool) -> ModelTier {
+        let sig = ComplexitySignals::from_prompt(prompt, needs_tools);
+        if sig.mentions_architecture
+            || sig.input_chars > 600
+            || (needs_tools && sig.input_chars > 120)
+        {
+            ModelTier::Flagship
+        } else if !needs_tools && (sig.mentions_trivial || sig.input_chars < 80) {
+            ModelTier::Cheap
+        } else {
+            ModelTier::Standard
+        }
+    }
+
+    fn healthy_fallback(&self, skip_spec: &str) -> Option<String> {
+        for raw in &self.config.fallbacks {
+            let fb = raw.trim();
+            if fb.is_empty() || fb == skip_spec {
+                continue;
+            }
+            if let Some(reg) = &self.registry
+                && reg.next_for(fb, &[]).is_none()
+            {
+                continue;
+            }
+            return Some(fb.to_string());
+        }
+        None
+    }
+
     async fn handle_before_model_call(
         &self,
         model_spec: &str,
@@ -60,10 +165,28 @@ impl ModelRoutingHook {
         needs_tools: bool,
         recent_failures: u32,
     ) -> HookDecision {
+        // 优先级 0:若当前 Provider 熔断器处于 Open 且无可用凭据，主动切往健康 fallback，避免整轮直接失败。
+        if let Some(reg) = &self.registry {
+            let provider = model_spec.split_once('/').map_or(model_spec, |(p, _)| p);
+            let snap = reg.circuit_breaker_snapshot(provider);
+            if snap.state == CircuitState::Open
+                && reg.next_for(model_spec, &[]).is_none()
+                && let Some(fb) = self.healthy_fallback(model_spec)
+            {
+                self.apply_credential_strategy(&fb);
+                return HookDecision::SwitchModel {
+                    model_spec: fb,
+                    effort: None,
+                    reason: format!("circuit_open:{provider}"),
+                };
+            }
+        }
+
         // 优先级 1:显式思考档位 → 模型映射([routing.main.complexity] / [plugins.config.model-routing.complexity])。
         if let Some(routed) = self.config.complexity.get(&effort) {
             let routed = routed.trim();
             if !routed.is_empty() && routed != model_spec {
+                self.apply_credential_strategy(routed);
                 return HookDecision::SwitchModel {
                     model_spec: routed.to_string(),
                     effort: None,
@@ -72,46 +195,71 @@ impl ModelRoutingHook {
             }
             if !routed.is_empty() {
                 // 已命中显式 effort 映射且等于当前模型 → 保持不变,不再被启发式改走。
+                self.apply_credential_strategy(model_spec);
                 return HookDecision::Allow;
             }
         }
 
         // 优先级 2:启用了 `auto_tier` 且配置了 `tiers` 时走有状态 `TierRouter`。
-        if !self.config.tier_routing_active() {
+        if self.config.tier_routing_active() {
+            let failures = recent_failures.max(self.consecutive_failures.load(Ordering::Relaxed));
+            let (target_tier, decision_reason) = {
+                let mut router = self.tier_router.lock();
+                if iteration == 0 || failures > 0 {
+                    let mut signals = ComplexitySignals::from_prompt(last_user_text, needs_tools);
+                    signals.recent_failures = failures;
+                    let decision = router.route(&signals);
+                    (decision.tier, decision.reason)
+                } else {
+                    // 同一 turn 的工具续跑(iteration > 0 且无新失败):沿用本轮选定的档位,
+                    // 避免连续工具调用误推进 downgrade_streak 并保持 prompt cache 稳定。
+                    (router.current(), "keep_turn_tier".to_string())
+                }
+            };
+
+            if let Some(target_spec) = self.config.tiers.spec_for(target_tier)
+                && target_spec != model_spec
+            {
+                // 若挂载了 registry,仅当目标池存在可用凭据时才切模,否则保留当前可用模型。
+                if let Some(reg) = &self.registry
+                    && reg.next_for(target_spec, &[]).is_none()
+                {
+                    self.apply_credential_strategy(model_spec);
+                    return HookDecision::Allow;
+                }
+                self.apply_credential_strategy(target_spec);
+                return HookDecision::SwitchModel {
+                    model_spec: target_spec.to_string(),
+                    effort: None,
+                    reason: format!("tier:{}:{decision_reason}", target_tier.as_str()),
+                };
+            }
+            self.apply_credential_strategy(model_spec);
             return HookDecision::Allow;
         }
 
-        let failures = recent_failures.max(self.consecutive_failures.load(Ordering::Relaxed));
-        let (target_tier, decision_reason) = {
-            let mut router = self.tier_router.lock();
-            if iteration == 0 || failures > 0 {
-                let mut signals = ComplexitySignals::from_prompt(last_user_text, needs_tools);
-                signals.recent_failures = failures;
-                let decision = router.route(&signals);
-                (decision.tier, decision.reason)
-            } else {
-                // 同一 turn 的工具续跑(iteration > 0 且无新失败):沿用本轮选定的档位,
-                // 避免连续工具调用误推进 downgrade_streak 并保持 prompt cache 稳定。
-                (router.current(), "keep_turn_tier".to_string())
-            }
-        };
-
-        if let Some(target_spec) = self.config.tiers.spec_for(target_tier)
-            && target_spec != model_spec
-        {
-            // 若挂载了 registry,仅当目标池存在可用凭据时才切模,否则保留当前可用模型。
-            if let Some(reg) = &self.registry
-                && reg.next_for(target_spec, &[]).is_none()
+        // 优先级 3:关闭 auto_tier 但开启 `intent_routing` 且配置了 tiers 时，在首轮按轻意图分流。
+        if self.config.intent_routing && self.config.tiers.has_any() && iteration == 0 {
+            let tier = Self::classify_intent_tier(last_user_text, needs_tools);
+            if let Some(target_spec) = self.config.tiers.spec_for(tier)
+                && target_spec != model_spec
             {
-                return HookDecision::Allow;
+                let target_ok = self
+                    .registry
+                    .as_ref()
+                    .is_none_or(|reg| reg.next_for(target_spec, &[]).is_some());
+                if target_ok {
+                    self.apply_credential_strategy(target_spec);
+                    return HookDecision::SwitchModel {
+                        model_spec: target_spec.to_string(),
+                        effort: None,
+                        reason: format!("intent:{}", tier.as_str()),
+                    };
+                }
             }
-            return HookDecision::SwitchModel {
-                model_spec: target_spec.to_string(),
-                effort: None,
-                reason: format!("tier:{}:{decision_reason}", target_tier.as_str()),
-            };
         }
 
+        self.apply_credential_strategy(model_spec);
         HookDecision::Allow
     }
 
@@ -538,6 +686,144 @@ mod tests {
                 assert_eq!(duration_ms, 3_600_000, "钱包类无 resets_at 不得退化为 1ms");
             }
             other => panic!("期望 1h 冷却，实际 {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_strategies_usage_expiry_first_and_circuit_fallback_work() {
+        use zhuye_llm::{
+            CircuitBreakerConfig, CredentialPool, ModelRegistry, PoolEntry, providers::MockClient,
+        };
+
+        let reg = Arc::new(ModelRegistry::with_circuit_breaker_config(
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                base_open_duration: Duration::from_secs(60),
+                max_open_duration: Duration::from_secs(60),
+            },
+        ));
+        reg.register_pool(
+            "openai",
+            CredentialPool {
+                entries: vec![
+                    PoolEntry {
+                        client: Arc::new(MockClient::new()),
+                        label: "low_rem".into(),
+                        weight: 1,
+                    },
+                    PoolEntry {
+                        client: Arc::new(MockClient::new()),
+                        label: "high_rem".into(),
+                        weight: 1,
+                    },
+                ],
+            },
+        );
+        reg.register_pool(
+            "anthropic",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: Arc::new(MockClient::new()),
+                    label: "healthy".into(),
+                    weight: 1,
+                }],
+            },
+        );
+
+        let tracker = Arc::new(QuotaTracker::new());
+        tracker.register(
+            "openai",
+            "low_rem",
+            QuotaConfig {
+                window_secs: 60,
+                max_tokens: 100,
+                check_via: None,
+            },
+        );
+        tracker.record_usage("openai", "low_rem", 90); // 剩余 10%，窗口 60s
+        tracker.register(
+            "openai",
+            "high_rem",
+            QuotaConfig {
+                window_secs: 3600,
+                max_tokens: 100,
+                check_via: None,
+            },
+        );
+        tracker.record_usage("openai", "high_rem", 10); // 剩余 90%，窗口 3600s
+
+        // 1) Usage 策略选中剩余比例更高的 high_rem。
+        let hook_usage = ModelRoutingHook::new(
+            ModelRoutingConfig {
+                strategy: RoutingStrategy::Usage,
+                ..Default::default()
+            },
+            Some(Arc::clone(&reg)),
+            Some(Arc::clone(&tracker)),
+        );
+        hook_usage
+            .handle(&HookEvent::BeforeModelCall {
+                model_spec: "openai/gpt-5".into(),
+                effort: ReasoningEffortMirror::Medium,
+                iteration: 0,
+                prompt_chars: 10,
+                last_user_text: "hi".into(),
+                needs_tools: false,
+                recent_failures: 0,
+                ctx: test_ctx(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reg.preferred_label("openai").as_deref(), Some("high_rem"));
+
+        // 2) ExpiryFirst 策略优先消化快过期的 60s 窗口凭据 low_rem。
+        let hook_exp = ModelRoutingHook::new(
+            ModelRoutingConfig {
+                strategy: RoutingStrategy::ExpiryFirst,
+                fallbacks: vec!["anthropic/claude-sonnet-4".into()],
+                ..Default::default()
+            },
+            Some(Arc::clone(&reg)),
+            Some(tracker),
+        );
+        hook_exp
+            .handle(&HookEvent::BeforeModelCall {
+                model_spec: "openai/gpt-5".into(),
+                effort: ReasoningEffortMirror::Medium,
+                iteration: 0,
+                prompt_chars: 10,
+                last_user_text: "hi".into(),
+                needs_tools: false,
+                recent_failures: 0,
+                ctx: test_ctx(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reg.preferred_label("openai").as_deref(), Some("low_rem"));
+
+        // 3) Provider 熔断跳闸后自动切换健康 fallback。
+        reg.record_provider_transient_failure("openai");
+        let switched = hook_exp
+            .handle(&HookEvent::BeforeModelCall {
+                model_spec: "openai/gpt-5".into(),
+                effort: ReasoningEffortMirror::Medium,
+                iteration: 0,
+                prompt_chars: 10,
+                last_user_text: "hi".into(),
+                needs_tools: false,
+                recent_failures: 0,
+                ctx: test_ctx(),
+            })
+            .await
+            .unwrap();
+        match switched {
+            HookDecision::SwitchModel {
+                model_spec, reason, ..
+            } => {
+                assert_eq!(model_spec, "anthropic/claude-sonnet-4");
+                assert!(reason.contains("circuit_open:openai"));
+            }
+            other => panic!("熔断 Open 后期望 SwitchModel，实际 {other:?}"),
         }
     }
 }

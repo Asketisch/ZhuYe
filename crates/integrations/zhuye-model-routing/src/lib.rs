@@ -17,7 +17,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use zhuye_config::ZhuyeConfig;
 use zhuye_llm::{SMART_SWITCH_POLL_SECS, SharedQuotaTracker, SmartSwitchController};
-use zhuye_plugin::{PluginContributions, PluginMountContext, RuntimePlugin};
+use zhuye_plugin::{
+    PluginContributions, PluginMountContext, PluginUiHintEntry, PluginUiHints, PluginUiSlot,
+    RuntimePlugin,
+};
 use zhuye_protocol::{EVENT_ID_NONE, Event, EventMsg, RoutingEvent, RoutingEventKind};
 
 pub use config::{ModelRoutingConfig, TierBindingsConfig};
@@ -99,6 +102,18 @@ impl RuntimePlugin for ModelRoutingPlugin {
 
     fn default_enabled(&self) -> bool {
         true
+    }
+
+    fn ui_hints(&self) -> Option<PluginUiHints> {
+        Some(PluginUiHints {
+            entries: vec![PluginUiHintEntry {
+                id: "routing-health".into(),
+                slot: PluginUiSlot::TelemetryTab,
+                label: "模型路由与熔断".into(),
+                description: Some("展示当前调度策略（Sticky/Rotate/Usage/ExpiryFirst）、Provider 熔断器与智能切换".into()),
+                command: None,
+            }],
+        })
     }
 
     fn config_fingerprint(&self) -> u64 {

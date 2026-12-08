@@ -625,6 +625,10 @@ impl ZhuyeBuilder {
                 quota_tracker: prep.quota_tracker,
                 enabled_plugins: &prep.enabled_plugins,
                 background_watch_policy: Some(policy_for_plugins),
+                side_channel_driver: thread.config().side_channel_driver.clone().map(Arc::new),
+                spill_registry: Some(thread.spill_registry()),
+                nested_executor: Some(thread.nested_tool_executor()),
+                memory_editor: None,
             });
         let plugin_runtime = bootstrap_plugins_v2(
             prep.tools,

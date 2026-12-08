@@ -17,18 +17,24 @@
 pub mod background_watch;
 pub mod bundled;
 pub mod capabilities;
+pub mod code_mode;
 pub mod commands_registry;
 pub mod config_resolver;
 pub mod dependency;
 pub mod errors;
+pub mod harness_profile;
 pub mod identifier;
 pub mod loader;
 pub mod manager;
 pub mod manifest;
 pub mod marketplace;
 pub mod native;
+pub mod privacy_masking;
 pub mod runtime;
+pub mod skill_curator;
+pub mod spill_locator;
 pub mod state;
+pub mod turn_meter;
 
 // ── 公共 re-export ────────────────────────────────────────────────────
 
@@ -45,10 +51,12 @@ pub use capabilities::{
     mcp::{LoadedMcpServer, McpSource, McpTransportKind},
     skills::LoadedSkill,
 };
+pub use code_mode::CodeModePlugin;
 pub use commands_registry::{CommandRegistry, ExpandError, expand_command, expand_user_input};
 pub use config_resolver::{redact_sensitive_config, resolve_plugin_config};
 pub use dependency::{DepResolver, ResolvedDep};
 pub use errors::{PluginError, Result};
+pub use harness_profile::{HarnessProfile, HarnessProfilePlugin};
 pub use identifier::{MarketplaceName, PluginId, RESERVED_MARKETPLACE_NAMES};
 pub use manager::{InstallReport, PluginInstallFailure, PluginManager};
 pub use manifest::{
@@ -61,16 +69,20 @@ pub use native::{
     PluginToolTrust, PromptSectionContext, PromptSectionContributor, RuntimePlugin,
     SectionPlacement, StreamDeltaUnmasker, TrafficTransformError, compute_sections_fingerprint,
 };
+pub use privacy_masking::{PrivacyMaskingConfig, PrivacyMaskingPlugin, PrivacyVault};
 pub use runtime::{
     PluginBootstrapOptions, PluginReloadMode, PluginReloadOptions, PluginReloadOutcome,
     PluginRuntime, SessionGenerationState, SharedPluginRuntime, SharedPromptSectionsSink,
     SharedTrafficTransformsSink, bootstrap_plugins, bootstrap_plugins_v2, empty_plugin_runtime,
     reload_plugins, reload_plugins_v2,
 };
+pub use skill_curator::SkillCuratorPlugin;
+pub use spill_locator::{FetchArtifactTool, SpillLocatorPlugin};
 pub use state::{
     InstallationEntry, InstalledPluginsFile, KnownMarketplace, KnownMarketplacesFile, PluginScope,
     PluginStatus,
 };
+pub use turn_meter::{TurnMeterConfig, TurnMeterPlugin};
 pub use zhuye_skills::{SkillMeta, SkillsCatalog};
 pub use zhuye_subagent::{CallSubAgentTool, SubAgentFactory, SubAgentSpec};
 

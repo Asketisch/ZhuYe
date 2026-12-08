@@ -629,6 +629,18 @@ impl Default for ToolContext {
     }
 }
 
+/// 嵌套工具执行器抽象：供 `code-mode` / `workflow-dag` 等受控编排插件在已持有外层
+/// 并发槽位的工具内部派发子工具调用，继承工作区、权限、审批、审计与沙箱策略且不死锁。
+#[async_trait::async_trait]
+pub trait NestedToolExecutor: Send + Sync {
+    /// 执行单个嵌套工具调用，返回完整脱敏与预算处理后的 [`crate::ToolResult`]。
+    async fn execute_nested(
+        &self,
+        call: crate::queue::ToolCallRequest,
+        caller_ctx: &ToolContext,
+    ) -> crate::queue::ToolResult;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,6 +45,29 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     // background-watch 运行时插件:background_wait / background_kill 工具、
     // 后台 bash 防轮询引导钩子与空闲期完成自动唤醒。默认开;禁用即完全卸除。
     ("background-watch", true),
+    // ── Stage 2 默认开启内建插件套件（均支持 [plugins].disabled_plugins 卸除） ──
+    // 出站可逆隐私/密钥双向脱敏、流式占位符还原与审计统计。
+    ("privacy-masking", true),
+    // TurnSettled 工作区 git diff 交付物摘要与 present 工具。
+    ("deliverables", true),
+    // /btw 旁白侧通道只读问答（不污染主会话历史）。
+    ("btw", true),
+    // 多模型并行盲测对比与胜率记录竞技场。
+    ("arena", true),
+    // 线程作用域超长工具结果溢出定位读取（fetch_artifact）。
+    ("spill-locator", true),
+    // 记忆租约并发锁、访问热度统计与自动巩固策展。
+    ("memory-curator", true),
+    // 候选技能隔离区 staging、供应链扫描与审批晋升工作流。
+    ("skill-curator", true),
+    // 回合级上下文计量与压缩压力 DynamicReminder。
+    ("turn-meter", true),
+    // 运行时 Harness 档位切换（balanced 默认 / minimal / strict）。
+    ("harness-profile", true),
+    // 受限 PTC 脚本与 CallPlan 多步工具编排引擎。
+    ("code-mode", true),
+    // 条件分支 / 并行波次工作流 DAG 断点执行引擎。
+    ("workflow-dag", true),
 ];
 
 /// 查 bundled 插件的默认开关;未登记的名字一律默认关(保守)。
@@ -105,6 +128,21 @@ mod tests {
         // v1.12 smart-switch 默认开。
         assert!(bundled_plugin_default_on("smart-switch"));
         assert!(bundled_plugin_default_on("background-watch"));
+        for name in [
+            "privacy-masking",
+            "deliverables",
+            "btw",
+            "arena",
+            "spill-locator",
+            "memory-curator",
+            "skill-curator",
+            "turn-meter",
+            "harness-profile",
+            "code-mode",
+            "workflow-dag",
+        ] {
+            assert!(bundled_plugin_default_on(name), "{name} 应默认启用");
+        }
         // 未登记名字保守关。
         assert!(!bundled_plugin_default_on("unknown-plugin"));
     }

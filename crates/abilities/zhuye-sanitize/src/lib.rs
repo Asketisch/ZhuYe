@@ -66,6 +66,13 @@ pub struct CompiledPattern {
     replace: fn(&Captures, marker: &str) -> String,
 }
 
+impl CompiledPattern {
+    /// 只读访问编译后的正则引擎，供上层流量双向脱敏复用同一组密钥模式。
+    pub fn regex(&self) -> &Regex {
+        &self.regex
+    }
+}
+
 /// 把 `[REDACTED]` 类带括号 marker 转成 `[REDACTED:<type>]` 形式。
 fn typed_marker(marker: &str, type_id: &str) -> String {
     let inner = marker.strip_prefix('[').unwrap_or(marker);

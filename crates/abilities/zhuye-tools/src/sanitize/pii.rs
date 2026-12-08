@@ -89,6 +89,11 @@ impl PiiRule {
     pub fn redact(&self, text: &str, marker: &str) -> String {
         self.regex.replace_all(text, marker).into_owned()
     }
+
+    /// 只读访问编译后的正则引擎，供双向流量脱敏插件复用。
+    pub fn regex(&self) -> &Regex {
+        &self.regex
+    }
 }
 
 /// 默认 PII 规则集(顺序即执行顺序)。

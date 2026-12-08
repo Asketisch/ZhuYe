@@ -637,449 +637,657 @@ impl ToolExecutionQueue {
             }
         };
 
-        // 修复原因:审批暂停期间注册可能重载,工具和来源必须取同一个快照。
-        let (tool_source, tool) = match self.registry.get_with_source(&call.name) {
-            Some(entry) => entry,
-            None => {
+        self.execute_single_inner(call, gate, forwarder, None).await
+    }
+
+    /// 供外层工具（如 `code-mode` / `workflow-dag`）在已持有外层并发许可的前提下派发子工具调用。
+    ///
+    /// 拒绝递归重入编排入口，复用完整的权限解析、审批门、OS 沙箱、审计与脱敏链路而不重占外层信号量。
+    pub fn execute_nested_call<'a>(
+        &'a self,
+        call: ToolCallRequest,
+        caller_ctx: &'a ToolContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            const ORCHESTRATOR_TOOLS: &[&str] = &[
+                "code_execute",
+                "code_run_stored",
+                "workflow_run_dag",
+                "workflow_resume_dag",
+                "call_plan",
+            ];
+            if ORCHESTRATOR_TOOLS.contains(&call.name.as_str()) {
                 return ToolResult {
                     call_id: call.id,
-                    content: vec![ContentBlock::text(format!("tool not found: {}", call.name))],
+                    content: vec![ContentBlock::text(format!(
+                        "拒绝嵌套递归调用编排工具 {}",
+                        call.name
+                    ))],
                     is_error: true,
                     elapsed_ms: 0,
-                    metadata: serde_json::json!({"error": "tool_not_found"}),
+                    metadata: serde_json::json!({"error": "nested_orchestrator_blocked"}),
                     injected_reminders: Vec::new(),
                 };
             }
-        };
+            let forwarder = caller_ctx.event_forwarder.clone();
+            self.execute_single_inner(
+                call,
+                caller_ctx.approval.as_ref(),
+                forwarder,
+                Some(caller_ctx),
+            )
+            .await
+        })
+    }
 
-        // 构造本次调用的上下文。
-        let mut ctx = self.base_ctx.clone();
-        ctx.call_id = call.id.clone();
-        if ctx.spill_registry.is_none() {
-            ctx.spill_registry = Some(Arc::clone(&self.spill_registry));
-        }
-        // v1.4 C1:注入事件转发器(子代理进度等自定义事件)+ 父历史尾部
-        // 快照快照(CallSubAgentTool 按需截取)。
-        if let Some(fwd) = forwarder.as_ref() {
-            let limit = tool.parent_context_limit(&call.args);
-            let history = match limit {
-                Some(n) if n < fwd.parent_tail_json.len() => {
-                    Arc::new(fwd.parent_tail_json[fwd.parent_tail_json.len() - n..].to_vec())
-                }
-                _ => Arc::clone(&fwd.parent_tail_json),
-            };
-            // 转发器也暴露历史字段,必须对两条访问路径使用相同限制。
-            let mut per_tool = (**fwd).clone();
-            per_tool.parent_tail_json = Arc::clone(&history);
-            ctx.event_forwarder = Some(Arc::new(per_tool));
-            ctx.os_sandbox = fwd.os_sandbox;
-            if fwd.allow_git_write.is_some() {
-                ctx.allow_git_write = fwd.allow_git_write;
-            }
-            ctx.approval_policy = fwd.approval_policy;
-            ctx.sandbox_policy = fwd.sandbox_policy;
-            if let Some(cancel) = &fwd.turn_cancel {
-                ctx.cancel = cancel.clone();
-            }
-            if let Some(turn_id) = fwd.turn_id {
-                ctx.turn_id = turn_id;
-            }
-            if let Some(session_id) = fwd.session_id {
-                ctx.session_id = session_id;
-            }
-            ctx.parent_tail_json = history;
-        }
-        // v1.4 A3:注入进度转发闭包(见 `execute_all_with_progress` 文档):
-        // 工具逐段上报的输出 → `ToolCallOutputDelta` 事件。try_send 满则
-        // 丢帧(增量是预览,End 事件才是权威完整输出)。`Event.id` 用
-        // `EVENT_ID_NONE` —— 增量发生在调用中途,不与某个 Submission
-        // 绑定,客户端按 `call_id` 与 Begin/End 关联。
-        if let Some(fwd) = forwarder.as_ref() {
-            let tx = fwd.raw_sender();
-            let call_id = call.id.clone();
-            ctx.progress = Some(crate::tool::ProgressSink::new(move |is_stderr, delta| {
-                let ev = zhuye_protocol::Event::new(
-                    zhuye_protocol::EVENT_ID_NONE,
-                    zhuye_protocol::EventMsg::ToolCallOutputDelta(
-                        zhuye_protocol::ToolCallOutputDeltaEvent {
-                            call_id: call_id.clone(),
-                            delta: delta.to_string(),
-                            is_stderr,
-                        },
-                    ),
-                );
-                let _ = tx.try_send(ev);
-            }));
-        }
-        // 用会话级共享句柄刷新 `ctx.permission_mode`。`base_ctx.permission_mode`
-        // 是构造时的死值(默认 Auto),否则运行时 `/mode plan` 切换后 PreToolUse
-        // hook(如 `PlanModeGate`)仍看到旧值,只读 gate 形同虚设。`None`(未
-        // 注入)时维持旧行为,向后兼容(headless exec 不切模式)。
-        if let Some(mode_handle) = &self.session_permission_mode {
-            ctx.permission_mode = *mode_handle.read();
-        }
-        // v1.0.0-rc1+:queue 拿到 gate 后,顺手 inject 到 `ToolContext.approval`,
-        // 让 tool 内部能主动调 `gate.ask_tool(...)` 触发 per-action approval
-        // modal(典型:同 tool 不同 action 走不同权限)。`base_ctx.approval` 为 `None`
-        // 时保持 `None` —— backward-compat。
-        if ctx.approval.is_none() {
-            ctx.approval = gate.cloned();
-        }
-        // 执行前统一授权：PreToolUse 钩子 → 参数修复 → 规范化资源规则 →
-        // 模式/动作权限 → 写工具路径边界预授权 → 单次审批门仲裁。
-        let authorizer = ToolAuthorizer {
-            hook_engine: &self.hook_engine,
-            permission_resolver: self.permission_resolver.as_ref(),
-        };
-        let (ctx, mut effective_args, mut injected_reminders) =
-            match authorizer.authorize(&call, tool.as_ref(), ctx, gate).await {
-                AuthorizationOutcome::Proceed {
-                    ctx,
-                    effective_args,
-                    pre_injected_reminders,
-                } => (*ctx, effective_args, pre_injected_reminders),
-                AuthorizationOutcome::Blocked(result) => return result,
-            };
-        // 在工具执行前仅于会话内存中还原流量占位符参数；原值不写入 rollout 明文。
-        let transforms_snapshot: Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>> =
-            self.traffic_transforms.read().clone();
-        if !transforms_snapshot.is_empty() {
-            let sid = ctx.session_id.to_string();
-            let args_before_unmask = effective_args.clone();
-            for transform in &transforms_snapshot {
-                match transform.unmask_tool_args(&sid, &call.name, &effective_args) {
-                    Ok(unmasked) => effective_args = unmasked,
-                    Err(err) => {
-                        return ToolResult {
-                            call_id: call.id,
-                            content: vec![ContentBlock::text(format!(
-                                "工具参数还原被拦截 ({}): {}",
-                                err.code, err.message
-                            ))],
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: serde_json::json!({
-                                "error": "traffic_transform_unmask_failed",
-                                "code": err.code,
-                            }),
-                            injected_reminders,
-                        };
-                    }
-                }
-            }
-            // 若参数被还原且发生改变，针对真实参数再次复核工具权限与拒绝规则（防占位符夹带高危/越界语法）。
-            if effective_args != args_before_unmask {
-                let recheck_perm =
-                    tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
-                if matches!(recheck_perm, PermissionMode::Deny) {
+    fn execute_single_inner<'a>(
+        &'a self,
+        call: ToolCallRequest,
+        gate: Option<&'a Arc<ApprovalGate>>,
+        forwarder: Option<Arc<crate::tool::ToolEventForwarder>>,
+        caller_ctx: Option<&'a ToolContext>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            // 修复原因:审批暂停期间注册可能重载,工具和来源必须取同一个快照。
+            let (tool_source, tool) = match self.registry.get_with_source(&call.name) {
+                Some(entry) => entry,
+                None => {
                     return ToolResult {
                         call_id: call.id,
-                        content: vec![ContentBlock::text(format!(
-                            "denied by tool permission after unmask for {}",
-                            call.name
-                        ))],
+                        content: vec![ContentBlock::text(format!("tool not found: {}", call.name))],
                         is_error: true,
                         elapsed_ms: 0,
-                        metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_deny"}),
-                        injected_reminders,
+                        metadata: serde_json::json!({"error": "tool_not_found"}),
+                        injected_reminders: Vec::new(),
                     };
                 }
-                if let Some(resolver) = &self.permission_resolver {
-                    let ws = ctx.workspace_path();
-                    let expanded =
-                        permission_resources(tool.permission_target(&effective_args), &ws);
-                    let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
-                    let decision = resolver
-                        .resolve_with_resources(
-                            &call.name,
-                            tool.permission_command(&effective_args),
-                            &refs,
-                        )
-                        .await;
-                    if decision == zhuye_permissions::RuleMatch::Deny {
+            };
+
+            // 构造本次调用的上下文（嵌套执行优先继承父工具调用的安全与工作区上下文）。
+            let mut ctx = self.base_ctx.clone();
+            ctx.call_id = call.id.clone();
+            if let Some(caller) = caller_ctx {
+                ctx.workspace = Arc::clone(&caller.workspace);
+                ctx.worktree = Arc::clone(&caller.worktree);
+                ctx.cancel = caller.cancel.clone();
+                ctx.session_id = caller.session_id;
+                ctx.turn_id = caller.turn_id;
+                ctx.os_sandbox = caller.os_sandbox;
+                ctx.os_sandbox_writable = caller.os_sandbox_writable.clone();
+                ctx.os_sandbox_network = caller.os_sandbox_network;
+                ctx.os_sandbox_network_allowlist = caller.os_sandbox_network_allowlist.clone();
+                ctx.os_sandbox_strict_network = caller.os_sandbox_strict_network;
+                ctx.audit_log = caller.audit_log.clone();
+                ctx.allow_git_write = caller.allow_git_write;
+                ctx.approval_policy = caller.approval_policy;
+                ctx.sandbox_policy = caller.sandbox_policy;
+                ctx.subagent_scope = caller.subagent_scope;
+                ctx.git_protection = caller.git_protection.clone();
+                if caller.approval.is_some() {
+                    ctx.approval = caller.approval.clone();
+                }
+            }
+            if ctx.spill_registry.is_none() {
+                ctx.spill_registry = Some(Arc::clone(&self.spill_registry));
+            }
+            // v1.4 C1:注入事件转发器(子代理进度等自定义事件)+ 父历史尾部
+            // 快照快照(CallSubAgentTool 按需截取)。
+            if let Some(fwd) = forwarder.as_ref() {
+                let limit = tool.parent_context_limit(&call.args);
+                let history = match limit {
+                    Some(n) if n < fwd.parent_tail_json.len() => {
+                        Arc::new(fwd.parent_tail_json[fwd.parent_tail_json.len() - n..].to_vec())
+                    }
+                    _ => Arc::clone(&fwd.parent_tail_json),
+                };
+                // 转发器也暴露历史字段,必须对两条访问路径使用相同限制。
+                let mut per_tool = (**fwd).clone();
+                per_tool.parent_tail_json = Arc::clone(&history);
+                ctx.event_forwarder = Some(Arc::new(per_tool));
+                ctx.os_sandbox = fwd.os_sandbox;
+                if fwd.allow_git_write.is_some() {
+                    ctx.allow_git_write = fwd.allow_git_write;
+                }
+                ctx.approval_policy = fwd.approval_policy;
+                ctx.sandbox_policy = fwd.sandbox_policy;
+                if let Some(cancel) = &fwd.turn_cancel {
+                    ctx.cancel = cancel.clone();
+                }
+                if let Some(turn_id) = fwd.turn_id {
+                    ctx.turn_id = turn_id;
+                }
+                if let Some(session_id) = fwd.session_id {
+                    ctx.session_id = session_id;
+                }
+                ctx.parent_tail_json = history;
+            }
+            // v1.4 A3:注入进度转发闭包(见 `execute_all_with_progress` 文档):
+            // 工具逐段上报的输出 → `ToolCallOutputDelta` 事件。try_send 满则
+            // 丢帧(增量是预览,End 事件才是权威完整输出)。`Event.id` 用
+            // `EVENT_ID_NONE` —— 增量发生在调用中途,不与某个 Submission
+            // 绑定,客户端按 `call_id` 与 Begin/End 关联。
+            if let Some(fwd) = forwarder.as_ref() {
+                let tx = fwd.raw_sender();
+                let call_id = call.id.clone();
+                ctx.progress = Some(crate::tool::ProgressSink::new(move |is_stderr, delta| {
+                    let ev = zhuye_protocol::Event::new(
+                        zhuye_protocol::EVENT_ID_NONE,
+                        zhuye_protocol::EventMsg::ToolCallOutputDelta(
+                            zhuye_protocol::ToolCallOutputDeltaEvent {
+                                call_id: call_id.clone(),
+                                delta: delta.to_string(),
+                                is_stderr,
+                            },
+                        ),
+                    );
+                    let _ = tx.try_send(ev);
+                }));
+            }
+            // 用会话级共享句柄刷新 `ctx.permission_mode`。`base_ctx.permission_mode`
+            // 是构造时的死值(默认 Auto),否则运行时 `/mode plan` 切换后 PreToolUse
+            // hook(如 `PlanModeGate`)仍看到旧值,只读 gate 形同虚设。`None`(未
+            // 注入)时维持旧行为,向后兼容(headless exec 不切模式)。
+            if let Some(mode_handle) = &self.session_permission_mode {
+                ctx.permission_mode = *mode_handle.read();
+            }
+            // v1.0.0-rc1+:queue 拿到 gate 后,顺手 inject 到 `ToolContext.approval`,
+            // 让 tool 内部能主动调 `gate.ask_tool(...)` 触发 per-action approval
+            // modal(典型:同 tool 不同 action 走不同权限)。`base_ctx.approval` 为 `None`
+            // 时保持 `None` —— backward-compat。
+            if ctx.approval.is_none() {
+                ctx.approval = gate.cloned();
+            }
+            // 执行前统一授权：PreToolUse 钩子 → 参数修复 → 规范化资源规则 →
+            // 模式/动作权限 → 写工具路径边界预授权 → 单次审批门仲裁。
+            let authorizer = ToolAuthorizer {
+                hook_engine: &self.hook_engine,
+                permission_resolver: self.permission_resolver.as_ref(),
+            };
+            let (ctx, mut effective_args, mut injected_reminders) =
+                match authorizer.authorize(&call, tool.as_ref(), ctx, gate).await {
+                    AuthorizationOutcome::Proceed {
+                        ctx,
+                        effective_args,
+                        pre_injected_reminders,
+                    } => (*ctx, effective_args, pre_injected_reminders),
+                    AuthorizationOutcome::Blocked(result) => return result,
+                };
+            // 在工具执行前仅于会话内存中还原流量占位符参数；原值不写入 rollout 明文。
+            let transforms_snapshot: Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>> =
+                self.traffic_transforms.read().clone();
+            if !transforms_snapshot.is_empty() {
+                let sid = ctx.session_id.to_string();
+                let args_before_unmask = effective_args.clone();
+                for transform in &transforms_snapshot {
+                    match transform.unmask_tool_args(&sid, &call.name, &effective_args) {
+                        Ok(unmasked) => effective_args = unmasked,
+                        Err(err) => {
+                            return ToolResult {
+                                call_id: call.id,
+                                content: vec![ContentBlock::text(format!(
+                                    "工具参数还原被拦截 ({}): {}",
+                                    err.code, err.message
+                                ))],
+                                is_error: true,
+                                elapsed_ms: 0,
+                                metadata: serde_json::json!({
+                                    "error": "traffic_transform_unmask_failed",
+                                    "code": err.code,
+                                }),
+                                injected_reminders,
+                            };
+                        }
+                    }
+                }
+                // 若参数被还原且发生改变，针对真实参数再次复核工具权限与拒绝规则（防占位符夹带高危/越界语法）。
+                if effective_args != args_before_unmask {
+                    let recheck_perm =
+                        tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
+                    if matches!(recheck_perm, PermissionMode::Deny) {
                         return ToolResult {
                             call_id: call.id,
                             content: vec![ContentBlock::text(format!(
-                                "denied by rule after unmask for {}",
+                                "denied by tool permission after unmask for {}",
                                 call.name
                             ))],
                             is_error: true,
                             elapsed_ms: 0,
-                            metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_rule_deny"}),
+                            metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_deny"}),
                             injected_reminders,
                         };
                     }
-                }
-            }
-        }
-        let effective_timeout =
-            resolve_effective_timeout(ctx.timeout, tool.execution_timeout(&effective_args));
-
-        // v1.9 C1/C2:循环失控守卫(执行前裁决)。
-        // 软档 → 放行 + advisory 文本(执行后前插到输出);
-        // 硬档(重复 + 无进展证据)→ 不执行,直接返回阻断错误。
-        // ctx 会被 move 进 tool.execute,守卫句柄先取出。
-        let loop_guard_arc = ctx.loop_guard.clone();
-        let mut loop_advisory: Option<String> = None;
-        if let Some(guard_arc) = &loop_guard_arc {
-            let args_hash =
-                crate::guards::loop_guard::LoopGuard::canonical_args_hash(&effective_args);
-            let decision = {
-                let mut g = guard_arc.lock().expect("loop guard poisoned");
-                let preview = {
-                    // 先脱敏再截断,避免截断导致密钥无法被完整识别。
-                    // 临时 String 先落变量:Cow<'_> 的生命周期绑定它。
-                    let args_json = serde_json::to_string(&effective_args).unwrap_or_default();
-                    let raw = sanitize_text(&args_json, &self.sanitizer);
-                    let cfg_max = g.config.preview_chars;
-                    // 复用模块内截断(按字符截断,不切多字节)。
-                    if raw.chars().count() <= cfg_max {
-                        raw.into_owned()
-                    } else {
-                        format!("{}…", raw.chars().take(cfg_max).collect::<String>())
+                    if let Some(resolver) = &self.permission_resolver {
+                        let ws = ctx.workspace_path();
+                        let expanded =
+                            permission_resources(tool.permission_target(&effective_args), &ws);
+                        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+                        let decision = resolver
+                            .resolve_with_resources(
+                                &call.name,
+                                tool.permission_command(&effective_args),
+                                &refs,
+                            )
+                            .await;
+                        if decision == zhuye_permissions::RuleMatch::Deny {
+                            return ToolResult {
+                                call_id: call.id,
+                                content: vec![ContentBlock::text(format!(
+                                    "denied by rule after unmask for {}",
+                                    call.name
+                                ))],
+                                is_error: true,
+                                elapsed_ms: 0,
+                                metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_rule_deny"}),
+                                injected_reminders,
+                            };
+                        }
                     }
-                };
-                g.observe_hashed(&call.name, &args_hash, Some(&preview))
-            };
-            match decision {
-                crate::guards::loop_guard::GuardDecision::Block { message } => {
-                    return ToolResult {
-                        call_id: call.id,
-                        content: vec![ContentBlock::text(message)],
-                        is_error: true,
-                        elapsed_ms: 0,
-                        metadata: serde_json::json!({"loop_guard": "blocked"}),
-                        injected_reminders,
-                    };
                 }
-                crate::guards::loop_guard::GuardDecision::Advise { message } => {
-                    loop_advisory = Some(message);
-                }
-                crate::guards::loop_guard::GuardDecision::Proceed => {}
             }
-        }
+            let effective_timeout =
+                resolve_effective_timeout(ctx.timeout, tool.execution_timeout(&effective_args));
 
-        // 修复原因:工具可能先产生副作用再因进程退出丢失回执。严格模式
-        // 必须在执行前成功记录,否则恢复时无法区分未执行和结果未知。
-        let recorder = forwarder.as_ref().and_then(|f| f.recorder.clone());
-        let strict =
-            forwarder.as_ref().is_some_and(|f| f.strict_tool_journal) && !tool.is_read_only();
-        let supported = recorder
-            .as_ref()
-            .is_some_and(|r| r.supports_strict_tool_journal());
-        let mut started = false;
-        let start_error = if strict && !supported {
-            Some("严格工具记录需要支持的持久化后端".to_string())
-        } else if let Some(rec) = &recorder {
-            let entry = zhuye_protocol::RolloutRecord::ToolExecution {
-                session_id: ctx.session_id,
-                turn_id: ctx.turn_id,
-                call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                phase: zhuye_protocol::ToolExecutionPhase::Started,
-                is_error: None,
-                at: chrono::Utc::now(),
+            // v1.9 C1/C2:循环失控守卫(执行前裁决)。
+            // 软档 → 放行 + advisory 文本(执行后前插到输出);
+            // 硬档(重复 + 无进展证据)→ 不执行,直接返回阻断错误。
+            // ctx 会被 move 进 tool.execute,守卫句柄先取出。
+            let loop_guard_arc = ctx.loop_guard.clone();
+            let mut loop_advisory: Option<String> = None;
+            if let Some(guard_arc) = &loop_guard_arc {
+                let args_hash =
+                    crate::guards::loop_guard::LoopGuard::canonical_args_hash(&effective_args);
+                let decision = {
+                    let mut g = guard_arc.lock().expect("loop guard poisoned");
+                    let preview = {
+                        // 先脱敏再截断,避免截断导致密钥无法被完整识别。
+                        // 临时 String 先落变量:Cow<'_> 的生命周期绑定它。
+                        let args_json = serde_json::to_string(&effective_args).unwrap_or_default();
+                        let raw = sanitize_text(&args_json, &self.sanitizer);
+                        let cfg_max = g.config.preview_chars;
+                        // 复用模块内截断(按字符截断,不切多字节)。
+                        if raw.chars().count() <= cfg_max {
+                            raw.into_owned()
+                        } else {
+                            format!("{}…", raw.chars().take(cfg_max).collect::<String>())
+                        }
+                    };
+                    g.observe_hashed(&call.name, &args_hash, Some(&preview))
+                };
+                match decision {
+                    crate::guards::loop_guard::GuardDecision::Block { message } => {
+                        return ToolResult {
+                            call_id: call.id,
+                            content: vec![ContentBlock::text(message)],
+                            is_error: true,
+                            elapsed_ms: 0,
+                            metadata: serde_json::json!({"loop_guard": "blocked"}),
+                            injected_reminders,
+                        };
+                    }
+                    crate::guards::loop_guard::GuardDecision::Advise { message } => {
+                        loop_advisory = Some(message);
+                    }
+                    crate::guards::loop_guard::GuardDecision::Proceed => {}
+                }
+            }
+
+            // 修复原因:工具可能先产生副作用再因进程退出丢失回执。严格模式
+            // 必须在执行前成功记录,否则恢复时无法区分未执行和结果未知。
+            let recorder = forwarder.as_ref().and_then(|f| f.recorder.clone());
+            let strict =
+                forwarder.as_ref().is_some_and(|f| f.strict_tool_journal) && !tool.is_read_only();
+            let supported = recorder
+                .as_ref()
+                .is_some_and(|r| r.supports_strict_tool_journal());
+            let mut started = false;
+            let start_error = if strict && !supported {
+                Some("严格工具记录需要支持的持久化后端".to_string())
+            } else if let Some(rec) = &recorder {
+                let entry = zhuye_protocol::RolloutRecord::ToolExecution {
+                    session_id: ctx.session_id,
+                    turn_id: ctx.turn_id,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    phase: zhuye_protocol::ToolExecutionPhase::Started,
+                    is_error: None,
+                    at: chrono::Utc::now(),
+                };
+                let recorded = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => {
+                        return ToolResult {
+                            call_id: call.id,
+                            content: vec![ContentBlock::text("工具调用已取消")],
+                            is_error: true,
+                            elapsed_ms: 0,
+                            metadata: serde_json::json!({"error": "cancelled"}),
+                            injected_reminders,
+                        };
+                    }
+                    result = rec.record(entry) => result,
+                };
+                match recorded {
+                    Ok(()) => {
+                        started = true;
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
+                }
+            } else {
+                None
             };
-            let recorded = tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => {
+            if let Some(error) = start_error {
+                warn!(tool = %call.name, %error, "工具开始记录失败");
+                if strict {
                     return ToolResult {
                         call_id: call.id,
-                        content: vec![ContentBlock::text("工具调用已取消")],
+                        content: vec![ContentBlock::text(format!(
+                            "工具未执行:记录写入失败({error})"
+                        ))],
                         is_error: true,
                         elapsed_ms: 0,
-                        metadata: serde_json::json!({"error": "cancelled"}),
+                        metadata: serde_json::json!({"error": "tool_journal_unavailable"}),
                         injected_reminders,
                     };
                 }
-                result = rec.record(entry) => result,
-            };
-            match recorded {
-                Ok(()) => {
-                    started = true;
-                    None
-                }
-                Err(error) => Some(error.to_string()),
             }
-        } else {
-            None
-        };
-        if let Some(error) = start_error {
-            warn!(tool = %call.name, %error, "工具开始记录失败");
-            if strict {
+            if ctx.cancel.is_cancelled() {
+                // 已写开始项但尚未执行时取消,保守保留未结清记录。
                 return ToolResult {
                     call_id: call.id,
-                    content: vec![ContentBlock::text(format!(
-                        "工具未执行:记录写入失败({error})"
-                    ))],
+                    content: vec![ContentBlock::text("工具调用已取消")],
                     is_error: true,
                     elapsed_ms: 0,
-                    metadata: serde_json::json!({"error": "tool_journal_unavailable"}),
+                    metadata: serde_json::json!({"error": "cancelled"}),
                     injected_reminders,
                 };
             }
-        }
-        if ctx.cancel.is_cancelled() {
-            // 已写开始项但尚未执行时取消,保守保留未结清记录。
-            return ToolResult {
-                call_id: call.id,
-                content: vec![ContentBlock::text("工具调用已取消")],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"error": "cancelled"}),
-                injected_reminders,
+            let journal_identity = (ctx.session_id, ctx.turn_id);
+            let provenance = if self.provenance_mode.tracks() {
+                let workspace = ctx.workspace.read().clone();
+                Some(provenance_identity(
+                    &call.name,
+                    &effective_args,
+                    &workspace,
+                    tool_source,
+                ))
+            } else {
+                None
             };
-        }
-        let journal_identity = (ctx.session_id, ctx.turn_id);
-        let provenance = if self.provenance_mode.tracks() {
-            let workspace = ctx.workspace.read().clone();
-            Some(provenance_identity(
-                &call.name,
-                &effective_args,
-                &workspace,
-                tool_source,
-            ))
-        } else {
-            None
-        };
 
-        // 带超时执行。
-        // (v1.9 C1/C2:args 在 move 前留一份指纹/登记用副本。)
-        let lg_args = effective_args.clone();
-        let edited_by_user = ctx
-            .metadata
-            .get("edited_by_user")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        let session_id_for_locator = ctx.session_id.to_string();
-        let start = Instant::now();
-        let exec = tool.execute(ctx, effective_args);
-        let outcome = timeout(effective_timeout, exec).await;
-        let elapsed_ms = start.elapsed().as_millis() as u64;
+            // 带超时执行。
+            // (v1.9 C1/C2:args 在 move 前留一份指纹/登记用副本。)
+            let lg_args = effective_args.clone();
+            let edited_by_user = ctx
+                .metadata
+                .get("edited_by_user")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let session_id_for_locator = ctx.session_id.to_string();
+            let start = Instant::now();
+            let exec = tool.execute(ctx, effective_args);
+            let outcome = timeout(effective_timeout, exec).await;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
 
-        if started && let Some(rec) = &recorder {
-            let (phase, is_error) = match &outcome {
-                Ok(Ok(output)) => (
-                    zhuye_protocol::ToolExecutionPhase::Completed,
-                    Some(output.is_error),
-                ),
-                Ok(Err(_)) => (zhuye_protocol::ToolExecutionPhase::Completed, Some(true)),
-                Err(_) => (zhuye_protocol::ToolExecutionPhase::Unknown, None),
-            };
-            let entry = zhuye_protocol::RolloutRecord::ToolExecution {
-                session_id: journal_identity.0,
-                turn_id: journal_identity.1,
-                call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                phase,
-                is_error,
-                at: chrono::Utc::now(),
-            };
-            if let Err(error) = rec.record(entry).await {
-                warn!(tool = %call.name, %error, "工具终态记录失败,恢复时结果未知");
-                if let Some(fwd) = &forwarder {
-                    let event = zhuye_protocol::Event::new(
-                        fwd.sub_id.clone(),
-                        zhuye_protocol::EventMsg::Error(zhuye_protocol::ErrorEvent {
-                            code: "tool_journal_completion_failed".into(),
-                            message: "工具已执行,但终态记录失败;恢复后结果未知".into(),
-                            details: Some(
-                                serde_json::json!({"call_id": call.id, "tool": call.name}),
-                            ),
-                        }),
-                    );
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(1), fwd.raw_sender().send(event))
-                            .await;
+            if started && let Some(rec) = &recorder {
+                let (phase, is_error) = match &outcome {
+                    Ok(Ok(output)) => (
+                        zhuye_protocol::ToolExecutionPhase::Completed,
+                        Some(output.is_error),
+                    ),
+                    Ok(Err(_)) => (zhuye_protocol::ToolExecutionPhase::Completed, Some(true)),
+                    Err(_) => (zhuye_protocol::ToolExecutionPhase::Unknown, None),
+                };
+                let entry = zhuye_protocol::RolloutRecord::ToolExecution {
+                    session_id: journal_identity.0,
+                    turn_id: journal_identity.1,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    phase,
+                    is_error,
+                    at: chrono::Utc::now(),
+                };
+                if let Err(error) = rec.record(entry).await {
+                    warn!(tool = %call.name, %error, "工具终态记录失败,恢复时结果未知");
+                    if let Some(fwd) = &forwarder {
+                        let event = zhuye_protocol::Event::new(
+                            fwd.sub_id.clone(),
+                            zhuye_protocol::EventMsg::Error(zhuye_protocol::ErrorEvent {
+                                code: "tool_journal_completion_failed".into(),
+                                message: "工具已执行,但终态记录失败;恢复后结果未知".into(),
+                                details: Some(
+                                    serde_json::json!({"call_id": call.id, "tool": call.name}),
+                                ),
+                            }),
+                        );
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            fwd.raw_sender().send(event),
+                        )
+                        .await;
+                    }
                 }
             }
-        }
 
-        // v1.9 C1/C2:执行后登记输出指纹(进度证据)。error / timeout
-        // 也登记 —— 失败输出的"每次都一样"同样是失控证据。
-        macro_rules! lg_record {
-            ($text:expr) => {
-                if let Some(guard_arc) = &loop_guard_arc {
-                    let args_hash =
-                        crate::guards::loop_guard::LoopGuard::canonical_args_hash(&lg_args);
-                    let rh = crate::guards::loop_guard::LoopGuard::result_hash(&$text);
-                    guard_arc
-                        .lock()
-                        .expect("loop guard poisoned")
-                        .record_result_hashed(&call.name, &args_hash, &rh);
-                }
-            };
-        }
+            // v1.9 C1/C2:执行后登记输出指纹(进度证据)。error / timeout
+            // 也登记 —— 失败输出的"每次都一样"同样是失控证据。
+            macro_rules! lg_record {
+                ($text:expr) => {
+                    if let Some(guard_arc) = &loop_guard_arc {
+                        let args_hash =
+                            crate::guards::loop_guard::LoopGuard::canonical_args_hash(&lg_args);
+                        let rh = crate::guards::loop_guard::LoopGuard::result_hash(&$text);
+                        guard_arc
+                            .lock()
+                            .expect("loop guard poisoned")
+                            .record_result_hashed(&call.name, &args_hash, &rh);
+                    }
+                };
+            }
 
-        match outcome {
-            Ok(Ok(mut output)) => {
-                let is_err = output.is_error;
-                if edited_by_user {
-                    match output.metadata.as_object_mut() {
-                        Some(obj) => {
-                            obj.insert("edited_by_user".into(), serde_json::json!(true));
-                        }
-                        None => {
-                            output.metadata = serde_json::json!({ "edited_by_user": true });
+            match outcome {
+                Ok(Ok(mut output)) => {
+                    let is_err = output.is_error;
+                    if edited_by_user {
+                        match output.metadata.as_object_mut() {
+                            Some(obj) => {
+                                obj.insert("edited_by_user".into(), serde_json::json!(true));
+                            }
+                            None => {
+                                output.metadata = serde_json::json!({ "edited_by_user": true });
+                            }
                         }
                     }
-                }
-                // v1.0.0-rc2:在 `output_clone` 之前做密钥脱敏 —— 这样
-                // PostToolUse 钩子(LangfuseTracker / tracing 等)只看到
-                // 脱敏后版本,密钥不会泄露到 rollout / tracing span。
-                // 错误 / 超时分支合成的 `ContentBlock::text(...)` 不二次
-                // 扫描 —— 那是工具错误模板,不携带真实密钥。
-                //
-                // Review 2026-06-30 P0-3:此分支不看 `output.is_error` —
-                // 工具合法返回 `ToolOutput { is_error: true, content: real_data }`
-                // (典型:Bash exit 0 但 stdout 自标 error) 仍走 sanitize。
-                // 这是有意设计:`is_error` 是工具语义信号,不等于"内容
-                // 可信",密钥检测对所有真实 payload 都应当生效。仅当
-                // 外层 `Result::Err(_)` 或 timeout 触发 `Ok(Err(_))` /
-                // `Err(_)` 分支(行 434-486)时跳过 sanitize —— 那里合成
-                // 的错误模板文本不含真实工具数据。
-                sanitize_output(&mut output, &self.sanitizer);
-                // F03:PII 脱敏在密钥脱敏之后(避免 KEY_ASSIGN 吞掉邮箱等)。
-                // Observe 档只统计并把命中数写进 metadata;Enforce 档同时改写
-                // 正文。`Off` 直接短路径返回全零报告。
-                let pii_report = sanitize_output_pii(&mut output, &self.sanitizer);
-                if !pii_report.is_clean() {
-                    let pii_meta = serde_json::json!({
-                        "total": pii_report.total,
-                        "hits": pii_report.hits.iter()
-                            .map(|(code, n)| serde_json::json!({"code": code, "count": n}))
-                            .collect::<Vec<_>>(),
-                        "mode": format!("{:?}", self.sanitizer.pii_mode()).to_lowercase(),
-                    });
-                    match output.metadata.as_object_mut() {
-                        Some(obj) => {
-                            obj.insert("pii".into(), pii_meta);
-                        }
-                        None => {
-                            output.metadata = serde_json::json!({ "pii": pii_meta });
+                    // v1.0.0-rc2:在 `output_clone` 之前做密钥脱敏 —— 这样
+                    // PostToolUse 钩子(LangfuseTracker / tracing 等)只看到
+                    // 脱敏后版本,密钥不会泄露到 rollout / tracing span。
+                    // 错误 / 超时分支合成的 `ContentBlock::text(...)` 不二次
+                    // 扫描 —— 那是工具错误模板,不携带真实密钥。
+                    //
+                    // Review 2026-06-30 P0-3:此分支不看 `output.is_error` —
+                    // 工具合法返回 `ToolOutput { is_error: true, content: real_data }`
+                    // (典型:Bash exit 0 但 stdout 自标 error) 仍走 sanitize。
+                    // 这是有意设计:`is_error` 是工具语义信号,不等于"内容
+                    // 可信",密钥检测对所有真实 payload 都应当生效。仅当
+                    // 外层 `Result::Err(_)` 或 timeout 触发 `Ok(Err(_))` /
+                    // `Err(_)` 分支(行 434-486)时跳过 sanitize —— 那里合成
+                    // 的错误模板文本不含真实工具数据。
+                    sanitize_output(&mut output, &self.sanitizer);
+                    // F03:PII 脱敏在密钥脱敏之后(避免 KEY_ASSIGN 吞掉邮箱等)。
+                    // Observe 档只统计并把命中数写进 metadata;Enforce 档同时改写
+                    // 正文。`Off` 直接短路径返回全零报告。
+                    let pii_report = sanitize_output_pii(&mut output, &self.sanitizer);
+                    if !pii_report.is_clean() {
+                        let pii_meta = serde_json::json!({
+                            "total": pii_report.total,
+                            "hits": pii_report.hits.iter()
+                                .map(|(code, n)| serde_json::json!({"code": code, "count": n}))
+                                .collect::<Vec<_>>(),
+                            "mode": format!("{:?}", self.sanitizer.pii_mode()).to_lowercase(),
+                        });
+                        match output.metadata.as_object_mut() {
+                            Some(obj) => {
+                                obj.insert("pii".into(), pii_meta);
+                            }
+                            None => {
+                                output.metadata = serde_json::json!({ "pii": pii_meta });
+                            }
                         }
                     }
-                }
-                if let Some((source, key)) = provenance.as_ref() {
-                    self.provenance_tracker.observe(key);
-                    set_provenance_metadata(
-                        &mut output,
-                        *source,
-                        key,
-                        self.provenance_tracker.is_tainted(key),
-                    );
-                } else if let Some(metadata) = output.metadata.as_object_mut() {
-                    // 修复原因:关闭追踪时也必须清除工具自报的保留字段,
-                    // 否则模型侧会把第三方元数据误认成引擎签发的来源。
-                    metadata.remove("provenance");
-                }
-                // v1.x:输入侧提示注入检测(在脱敏后、PostToolUse 前)。
-                // `Block` → 整条输出替换为 guard 错误(注入指令不进模型
-                // 上下文,PostToolUse 也只见替换后版本);`Review` → 正文
-                // 原样保留,metadata 标注 verdict / 规则码 / 指纹供审计
-                // 与上层裁决;`Allow` → 不做任何改动。
-                if let Some(guard) = self.prompt_guard.as_ref() {
-                    let scan_text = output
+                    if let Some((source, key)) = provenance.as_ref() {
+                        self.provenance_tracker.observe(key);
+                        set_provenance_metadata(
+                            &mut output,
+                            *source,
+                            key,
+                            self.provenance_tracker.is_tainted(key),
+                        );
+                    } else if let Some(metadata) = output.metadata.as_object_mut() {
+                        // 修复原因:关闭追踪时也必须清除工具自报的保留字段,
+                        // 否则模型侧会把第三方元数据误认成引擎签发的来源。
+                        metadata.remove("provenance");
+                    }
+                    // v1.x:输入侧提示注入检测(在脱敏后、PostToolUse 前)。
+                    // `Block` → 整条输出替换为 guard 错误(注入指令不进模型
+                    // 上下文,PostToolUse 也只见替换后版本);`Review` → 正文
+                    // 原样保留,metadata 标注 verdict / 规则码 / 指纹供审计
+                    // 与上层裁决;`Allow` → 不做任何改动。
+                    if let Some(guard) = self.prompt_guard.as_ref() {
+                        let scan_text = output
+                            .content
+                            .iter()
+                            .map(|c| match c {
+                                ContentBlock::Text { text } => text.as_str(),
+                                _ => "",
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let report = guard.scan(&scan_text);
+                        let was_tainted = if report.verdict
+                            != zhuye_sanitize::prompt_guard::Verdict::Allow
+                            && let Some((source, key)) = provenance.as_ref()
+                        {
+                            // 修复原因:并发结果若先分别查询再标记,两个可疑结果
+                            // 都可能误认自己是首次发现,从而漏掉加强模式的升级。
+                            let already_tainted = !self.provenance_tracker.mark(key);
+                            set_provenance_metadata(&mut output, *source, key, true);
+                            already_tainted
+                        } else {
+                            provenance
+                                .as_ref()
+                                .is_some_and(|(_, key)| self.provenance_tracker.is_tainted(key))
+                        };
+                        let verdict = if self.provenance_mode.escalates()
+                            && was_tainted
+                            && report.verdict == zhuye_sanitize::prompt_guard::Verdict::Review
+                        {
+                            zhuye_sanitize::prompt_guard::Verdict::Block
+                        } else {
+                            report.verdict
+                        };
+                        match verdict {
+                            zhuye_sanitize::prompt_guard::Verdict::Allow => {}
+                            zhuye_sanitize::prompt_guard::Verdict::Review => {
+                                tracing::warn!(
+                                    tool = %call.name,
+                                    codes = ?report.findings.iter().map(|f| &f.code).collect::<Vec<_>>(),
+                                    fingerprint = %report.fingerprint_sha256,
+                                    "prompt_guard: tool output flagged for review"
+                                );
+                                if let Some(stats) = self.guard_stats.as_ref() {
+                                    stats.record_output_reviewed();
+                                }
+                                let guard_meta = serde_json::json!({
+                                    "verdict": "review",
+                                    "codes": report.findings.iter().map(|f| f.code.clone()).collect::<Vec<_>>(),
+                                    "fingerprint_sha256": report.fingerprint_sha256,
+                                });
+                                match output.metadata.as_object_mut() {
+                                    Some(obj) => {
+                                        obj.insert("prompt_guard".into(), guard_meta);
+                                    }
+                                    None => {
+                                        output.metadata =
+                                            serde_json::json!({ "prompt_guard": guard_meta });
+                                    }
+                                }
+                            }
+                            zhuye_sanitize::prompt_guard::Verdict::Block => {
+                                let codes: Vec<String> = report
+                                    .findings
+                                    .iter()
+                                    .map(|f| f.code.clone())
+                                    .collect::<Vec<_>>();
+                                if let Some(stats) = self.guard_stats.as_ref() {
+                                    stats.record_output_blocked();
+                                }
+                                tracing::warn!(
+                                    tool = %call.name,
+                                    codes = ?codes,
+                                    fingerprint = %report.fingerprint_sha256,
+                                    "prompt_guard: tool output blocked"
+                                );
+                                let mut blocked = ToolOutput {
+                                    content: vec![ContentBlock::text(format!(
+                                        "[prompt injection guard] 工具输出被拦截(规则: {})。原内容未进入模型上下文。",
+                                        codes.join(", ")
+                                    ))],
+                                    is_error: true,
+                                    metadata: serde_json::json!({
+                                        "prompt_guard": {
+                                            "verdict": "block",
+                                            "codes": codes,
+                                            "fingerprint_sha256": report.fingerprint_sha256,
+                                            "input_bytes": report.input_bytes,
+                                        }
+                                    }),
+                                    elapsed_ms: output.elapsed_ms,
+                                };
+                                if let Some((source, key)) = provenance.as_ref() {
+                                    set_provenance_metadata(
+                                        &mut blocked,
+                                        *source,
+                                        key,
+                                        self.provenance_tracker.is_tainted(key),
+                                    );
+                                }
+                                let blocked_clone = blocked.clone();
+                                injected_reminders.extend(
+                                    collect_post_hook_reminders(
+                                        &self.hook_engine,
+                                        &HookEvent::PostToolUse {
+                                            tool: call.name.clone(),
+                                            result: blocked_clone,
+                                            elapsed_ms,
+                                        },
+                                    )
+                                    .await,
+                                );
+                                return ToolResult {
+                                    call_id: call.id,
+                                    content: blocked.content,
+                                    is_error: true,
+                                    elapsed_ms,
+                                    metadata: blocked.metadata,
+                                    injected_reminders,
+                                };
+                            }
+                        }
+                    }
+                    // v1.x:结果预算(超长输出落盘 + 信封替换)在脱敏之后、
+                    // PostToolUse hook 之前应用 —— hook 与模型看到同一份
+                    // 预算后输出。未接线(None)= 历史 no-op。
+                    if let Some(budget) = self.result_budget.as_ref() {
+                        crate::guards::result_budget::apply_with_locator(
+                            &mut output,
+                            &call.name,
+                            &call.id,
+                            budget,
+                            Some((&session_id_for_locator, self.spill_registry.as_ref())),
+                        );
+                    }
+                    // v1.9 C1/C2:登记成功输出指纹(进度证据)。
+                    let success_text = output
                         .content
                         .iter()
                         .map(|c| match c {
@@ -1088,240 +1296,115 @@ impl ToolExecutionQueue {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    let report = guard.scan(&scan_text);
-                    let was_tainted = if report.verdict
-                        != zhuye_sanitize::prompt_guard::Verdict::Allow
-                        && let Some((source, key)) = provenance.as_ref()
-                    {
-                        // 修复原因:并发结果若先分别查询再标记,两个可疑结果
-                        // 都可能误认自己是首次发现,从而漏掉加强模式的升级。
-                        let already_tainted = !self.provenance_tracker.mark(key);
-                        set_provenance_metadata(&mut output, *source, key, true);
-                        already_tainted
-                    } else {
-                        provenance
-                            .as_ref()
-                            .is_some_and(|(_, key)| self.provenance_tracker.is_tainted(key))
-                    };
-                    let verdict = if self.provenance_mode.escalates()
-                        && was_tainted
-                        && report.verdict == zhuye_sanitize::prompt_guard::Verdict::Review
-                    {
-                        zhuye_sanitize::prompt_guard::Verdict::Block
-                    } else {
-                        report.verdict
-                    };
-                    match verdict {
-                        zhuye_sanitize::prompt_guard::Verdict::Allow => {}
-                        zhuye_sanitize::prompt_guard::Verdict::Review => {
-                            tracing::warn!(
-                                tool = %call.name,
-                                codes = ?report.findings.iter().map(|f| &f.code).collect::<Vec<_>>(),
-                                fingerprint = %report.fingerprint_sha256,
-                                "prompt_guard: tool output flagged for review"
-                            );
-                            if let Some(stats) = self.guard_stats.as_ref() {
-                                stats.record_output_reviewed();
-                            }
-                            let guard_meta = serde_json::json!({
-                                "verdict": "review",
-                                "codes": report.findings.iter().map(|f| f.code.clone()).collect::<Vec<_>>(),
-                                "fingerprint_sha256": report.fingerprint_sha256,
-                            });
-                            match output.metadata.as_object_mut() {
-                                Some(obj) => {
-                                    obj.insert("prompt_guard".into(), guard_meta);
-                                }
-                                None => {
-                                    output.metadata =
-                                        serde_json::json!({ "prompt_guard": guard_meta });
-                                }
-                            }
-                        }
-                        zhuye_sanitize::prompt_guard::Verdict::Block => {
-                            let codes: Vec<String> = report
-                                .findings
-                                .iter()
-                                .map(|f| f.code.clone())
-                                .collect::<Vec<_>>();
-                            if let Some(stats) = self.guard_stats.as_ref() {
-                                stats.record_output_blocked();
-                            }
-                            tracing::warn!(
-                                tool = %call.name,
-                                codes = ?codes,
-                                fingerprint = %report.fingerprint_sha256,
-                                "prompt_guard: tool output blocked"
-                            );
-                            let mut blocked = ToolOutput {
-                                content: vec![ContentBlock::text(format!(
-                                    "[prompt injection guard] 工具输出被拦截(规则: {})。原内容未进入模型上下文。",
-                                    codes.join(", ")
-                                ))],
-                                is_error: true,
-                                metadata: serde_json::json!({
-                                    "prompt_guard": {
-                                        "verdict": "block",
-                                        "codes": codes,
-                                        "fingerprint_sha256": report.fingerprint_sha256,
-                                        "input_bytes": report.input_bytes,
-                                    }
-                                }),
-                                elapsed_ms: output.elapsed_ms,
-                            };
-                            if let Some((source, key)) = provenance.as_ref() {
-                                set_provenance_metadata(
-                                    &mut blocked,
-                                    *source,
-                                    key,
-                                    self.provenance_tracker.is_tainted(key),
-                                );
-                            }
-                            let blocked_clone = blocked.clone();
-                            injected_reminders.extend(
-                                collect_post_hook_reminders(
-                                    &self.hook_engine,
-                                    &HookEvent::PostToolUse {
-                                        tool: call.name.clone(),
-                                        result: blocked_clone,
-                                        elapsed_ms,
-                                    },
-                                )
-                                .await,
-                            );
-                            return ToolResult {
-                                call_id: call.id,
-                                content: blocked.content,
-                                is_error: true,
+                    lg_record!(success_text);
+                    let output_clone = output.clone();
+                    // 修复原因/依据：此前此处用 `let _ = hook_engine.dispatch(&PostToolUse)` 丢弃返回值，
+                    // 导致 `BackgroundWatchHook` 与 `TestRunnerHook` 的 `InjectMessage` 在生产中静默失效。
+                    injected_reminders.extend(
+                        collect_post_hook_reminders(
+                            &self.hook_engine,
+                            &HookEvent::PostToolUse {
+                                tool: call.name.clone(),
+                                result: output_clone,
                                 elapsed_ms,
-                                metadata: blocked.metadata,
-                                injected_reminders,
-                            };
-                        }
+                            },
+                        )
+                        .await,
+                    );
+                    // v1.9 C1/C2:advisory 前插(在脱敏后的输出前,提醒模型
+                    // 它在重复同一调用;不阻断执行)。
+                    let mut final_content = Vec::with_capacity(output.content.len() + 1);
+                    if let Some(msg) = loop_advisory.take() {
+                        final_content.push(ContentBlock::text(msg));
+                    }
+                    final_content.extend(output.content);
+                    ToolResult {
+                        call_id: call.id,
+                        content: final_content,
+                        is_error: is_err,
+                        elapsed_ms,
+                        metadata: output.metadata,
+                        injected_reminders,
                     }
                 }
-                // v1.x:结果预算(超长输出落盘 + 信封替换)在脱敏之后、
-                // PostToolUse hook 之前应用 —— hook 与模型看到同一份
-                // 预算后输出。未接线(None)= 历史 no-op。
-                if let Some(budget) = self.result_budget.as_ref() {
-                    crate::guards::result_budget::apply_with_locator(
-                        &mut output,
-                        &call.name,
-                        &call.id,
-                        budget,
-                        Some((&session_id_for_locator, self.spill_registry.as_ref())),
+                Ok(Err(e)) => {
+                    let tool_error = e.clone();
+                    let mut output = tool_error_output(&e, elapsed_ms);
+                    // 失败文本也会送入模型;远程工具与子代理返回的错误要保留来源。
+                    if let Some((source, key)) = provenance.as_ref() {
+                        self.provenance_tracker.observe(key);
+                        set_provenance_metadata(
+                            &mut output,
+                            *source,
+                            key,
+                            self.provenance_tracker.is_tainted(key),
+                        );
+                    }
+                    // v1.9 C1/C2:登记失败输出指纹。
+                    lg_record!(e.to_string());
+                    injected_reminders.extend(
+                        collect_post_hook_reminders(
+                            &self.hook_engine,
+                            &HookEvent::PostToolUseFailure {
+                                tool: call.name.clone(),
+                                error: tool_error,
+                                elapsed_ms,
+                            },
+                        )
+                        .await,
                     );
+                    ToolResult {
+                        call_id: call.id,
+                        content: output.content,
+                        is_error: true,
+                        elapsed_ms,
+                        metadata: output.metadata,
+                        injected_reminders,
+                    }
                 }
-                // v1.9 C1/C2:登记成功输出指纹(进度证据)。
-                let success_text = output
-                    .content
-                    .iter()
-                    .map(|c| match c {
-                        ContentBlock::Text { text } => text.as_str(),
-                        _ => "",
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                lg_record!(success_text);
-                let output_clone = output.clone();
-                // 修复原因/依据：此前此处用 `let _ = hook_engine.dispatch(&PostToolUse)` 丢弃返回值，
-                // 导致 `BackgroundWatchHook` 与 `TestRunnerHook` 的 `InjectMessage` 在生产中静默失效。
-                injected_reminders.extend(
-                    collect_post_hook_reminders(
-                        &self.hook_engine,
-                        &HookEvent::PostToolUse {
-                            tool: call.name.clone(),
-                            result: output_clone,
-                            elapsed_ms,
-                        },
-                    )
-                    .await,
-                );
-                // v1.9 C1/C2:advisory 前插(在脱敏后的输出前,提醒模型
-                // 它在重复同一调用;不阻断执行)。
-                let mut final_content = Vec::with_capacity(output.content.len() + 1);
-                if let Some(msg) = loop_advisory.take() {
-                    final_content.push(ContentBlock::text(msg));
-                }
-                final_content.extend(output.content);
-                ToolResult {
-                    call_id: call.id,
-                    content: final_content,
-                    is_error: is_err,
-                    elapsed_ms,
-                    metadata: output.metadata,
-                    injected_reminders,
-                }
-            }
-            Ok(Err(e)) => {
-                let tool_error = e.clone();
-                let mut output = tool_error_output(&e, elapsed_ms);
-                // 失败文本也会送入模型;远程工具与子代理返回的错误要保留来源。
-                if let Some((source, key)) = provenance.as_ref() {
-                    self.provenance_tracker.observe(key);
-                    set_provenance_metadata(
-                        &mut output,
-                        *source,
-                        key,
-                        self.provenance_tracker.is_tainted(key),
+                Err(_elapsed) => {
+                    warn!(tool = %call.name, "tool execution timed out");
+                    let tool_error = ToolError::Timeout { elapsed_ms };
+                    let timeout_text =
+                        format!("tool '{}' timed out after {elapsed_ms}ms", call.name);
+                    let output = ToolOutput {
+                        content: vec![ContentBlock::text(timeout_text.clone())],
+                        is_error: true,
+                        metadata: serde_json::json!({"timeout_ms": elapsed_ms}),
+                        elapsed_ms,
+                    };
+                    // v1.9 C1/C2:登记超时指纹(超时文本含 elapsed,变化中 ——
+                    // 记录完整文本;相同 elapsed 才算无进展)。
+                    lg_record!(timeout_text);
+                    injected_reminders.extend(
+                        collect_post_hook_reminders(
+                            &self.hook_engine,
+                            &HookEvent::PostToolUseFailure {
+                                tool: call.name.clone(),
+                                error: tool_error,
+                                elapsed_ms,
+                            },
+                        )
+                        .await,
                     );
-                }
-                // v1.9 C1/C2:登记失败输出指纹。
-                lg_record!(e.to_string());
-                injected_reminders.extend(
-                    collect_post_hook_reminders(
-                        &self.hook_engine,
-                        &HookEvent::PostToolUseFailure {
-                            tool: call.name.clone(),
-                            error: tool_error,
-                            elapsed_ms,
-                        },
-                    )
-                    .await,
-                );
-                ToolResult {
-                    call_id: call.id,
-                    content: output.content,
-                    is_error: true,
-                    elapsed_ms,
-                    metadata: output.metadata,
-                    injected_reminders,
+                    ToolResult {
+                        call_id: call.id,
+                        content: output.content,
+                        is_error: true,
+                        elapsed_ms,
+                        metadata: output.metadata,
+                        injected_reminders,
+                    }
                 }
             }
-            Err(_elapsed) => {
-                warn!(tool = %call.name, "tool execution timed out");
-                let tool_error = ToolError::Timeout { elapsed_ms };
-                let timeout_text = format!("tool '{}' timed out after {elapsed_ms}ms", call.name);
-                let output = ToolOutput {
-                    content: vec![ContentBlock::text(timeout_text.clone())],
-                    is_error: true,
-                    metadata: serde_json::json!({"timeout_ms": elapsed_ms}),
-                    elapsed_ms,
-                };
-                // v1.9 C1/C2:登记超时指纹(超时文本含 elapsed,变化中 ——
-                // 记录完整文本;相同 elapsed 才算无进展)。
-                lg_record!(timeout_text);
-                injected_reminders.extend(
-                    collect_post_hook_reminders(
-                        &self.hook_engine,
-                        &HookEvent::PostToolUseFailure {
-                            tool: call.name.clone(),
-                            error: tool_error,
-                            elapsed_ms,
-                        },
-                    )
-                    .await,
-                );
-                ToolResult {
-                    call_id: call.id,
-                    content: output.content,
-                    is_error: true,
-                    elapsed_ms,
-                    metadata: output.metadata,
-                    injected_reminders,
-                }
-            }
-        }
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tool::NestedToolExecutor for ToolExecutionQueue {
+    async fn execute_nested(&self, call: ToolCallRequest, caller_ctx: &ToolContext) -> ToolResult {
+        self.execute_nested_call(call, caller_ctx).await
     }
 }
 

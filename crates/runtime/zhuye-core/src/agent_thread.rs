@@ -260,6 +260,16 @@ impl AgentThread {
         &self.tools
     }
 
+    /// 返回线程底层工具执行队列（实现 [`zhuye_tools::NestedToolExecutor`]），供受控编排插件派发嵌套子调用。
+    pub fn nested_tool_executor(&self) -> Arc<dyn zhuye_tools::NestedToolExecutor> {
+        Arc::clone(&self.tools_queue) as Arc<dyn zhuye_tools::NestedToolExecutor>
+    }
+
+    /// 返回按当前线程隔离的超长结果溢出注册表。
+    pub fn spill_registry(&self) -> Arc<zhuye_tools::SpillRegistry> {
+        self.tools_queue.spill_registry()
+    }
+
     /// 在 thread 共享的 `HookEngine` 上注册 hook。hook 会接收
     /// tool queue 处理的每一条 `PreToolUse` / `PostToolUse` /
     /// `PostToolUseFailure` 事件。

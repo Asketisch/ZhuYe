@@ -984,8 +984,8 @@ struct ScriptVm<'a, F> {
 
 impl<'a, F, Fut> ScriptVm<'a, F>
 where
-    F: Fn(String, serde_json::Value) -> Fut,
-    Fut: std::future::Future<Output = (String, bool)>,
+    F: Fn(String, serde_json::Value) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = (String, bool)> + Send,
 {
     fn resolve_var_or_json(&self, val: &serde_json::Value) -> serde_json::Value {
         match val {
@@ -1019,7 +1019,8 @@ where
     fn exec_block<'b>(
         &'b mut self,
         stmts: &'b [ScriptStmt],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, PlanError>> + 'b>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, PlanError>> + Send + 'b>>
+    {
         Box::pin(async move {
             for stmt in stmts {
                 if self.return_value.is_some() {
@@ -1144,8 +1145,8 @@ pub async fn execute_script<F, Fut>(
     execute: F,
 ) -> Result<ScriptReceipt, PlanError>
 where
-    F: Fn(String, serde_json::Value) -> Fut,
-    Fut: std::future::Future<Output = (String, bool)>,
+    F: Fn(String, serde_json::Value) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = (String, bool)> + Send,
 {
     if program.statements.is_empty() {
         return Err(PlanError::Empty);

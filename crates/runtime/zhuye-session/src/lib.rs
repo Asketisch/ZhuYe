@@ -5,6 +5,7 @@
 //! `Sanitizer` / `TelemetrySink` / coordinator / side-channel」装配收敛为
 //! 单一事实源，消除两条分支与两个入口之间的静默漂移。
 
+pub mod bundled_plugins;
 pub mod config_map;
 pub mod coordinator;
 pub mod extensions;
