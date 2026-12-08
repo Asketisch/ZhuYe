@@ -49,8 +49,14 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use typenum::U12;
 
+/// OAuth 凭据负载加密读写与 `secret://` 引用辅助。
+pub mod oauth;
 /// F08:可插拔凭据 provider(文件 / 系统钥匙串 CLI / env)+ 子进程 env 脱敏。
 pub mod provider;
+pub use oauth::{
+    OAuthSecretKind, OAuthSecretPayload, SECRET_URI_PREFIX, format_secret_uri, lock_filename_for,
+    parse_secret_uri,
+};
 
 /// 存储格式版本(AAD 绑定,防跨版本混用密文)。
 const FORMAT_VERSION: u64 = 1;
