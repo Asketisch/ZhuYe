@@ -67,9 +67,10 @@ fn layer_file_names(providers: &[String], model: &str) -> Vec<String> {
     names
 }
 
-/// 从 model 段推断厂商关键词(仅当 spec 无 `provider/` 前缀时用于回退)。
+/// 从 model 段推断厂商关键词（支持 `provider/vendor/model` 多级路径与 `zai_glm-5.3-flash` 等厂商前缀）。
 fn provider_hint(model: &str) -> Option<&'static str> {
-    let m = model.to_ascii_lowercase();
+    let leaf = model.rsplit('/').next().unwrap_or(model);
+    let m = leaf.to_ascii_lowercase().replace(['_', '.', ':'], "-");
     let hints: &[(&str, &str)] = &[
         ("claude", "claude"),
         ("gpt-", "gpt"),
@@ -90,10 +91,21 @@ fn provider_hint(model: &str) -> Option<&'static str> {
         ("step-", "step"),
         ("mimo", "mimo"),
     ];
-    hints
-        .iter()
-        .find(|(kw, _)| m.starts_with(kw))
-        .map(|(_, p)| *p)
+    if let Some((_, p)) = hints.iter().find(|(kw, _)| m.starts_with(kw)) {
+        return Some(*p);
+    }
+    for (is_direct, prefix_before, cand) in crate::catalog::model_match_candidates(&m) {
+        if is_direct {
+            continue;
+        }
+        if let Some((_, p)) = hints
+            .iter()
+            .find(|(kw, _)| crate::catalog::suffix_prefix_boundary_ok(prefix_before, cand, kw))
+        {
+            return Some(*p);
+        }
+    }
+    None
 }
 
 /// 解析 spec 为 `(provider, model)`。无 `/` 前缀时 provider 用关键词推断。
@@ -702,6 +714,8 @@ mod tests {
             ("grok-4.7-cli", "交互式编码助手"),
             ("glm/glm-5", "交互式 CLI 编码工具"),
             ("glm-5", "交互式 CLI 编码工具"),
+            ("autoclaw-cn/zai_glm-5.3-flash", "交互式 CLI 编码工具"),
+            ("openrouter/z-ai/glm-5.3-flash", "交互式 CLI 编码工具"),
             ("minimax/minimax-m2.5", "编码、写作与设计"),
             ("minimax-m2.5", "编码、写作与设计"),
             // v1.13 新整合厂商(归档仓库供给)。

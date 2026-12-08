@@ -180,10 +180,48 @@ fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
         })
 }
 
-/// 模型名归一化:小写、`_`/`.` 统一为 `-`,使 `claude-opus-4-6` 与
+/// 模型名归一化:小写、`_`/`.`/`:` 统一为 `-`,使 `claude-opus-4-6` 与
 /// `claude-opus-4.6` 等价。
 fn normalize(name: &str) -> String {
-    name.to_ascii_lowercase().replace(['_', '.'], "-")
+    name.to_ascii_lowercase().replace(['_', '.', ':'], "-")
+}
+
+/// 识别允许引导超短家族前缀（`o1`/`o3`/`o4`）的 OpenAI 系厂商前缀词。
+pub(crate) fn is_openai_vendor_prefix(prefix_before: &str) -> bool {
+    let last = prefix_before.rsplit('-').next().unwrap_or("");
+    matches!(last, "openai" | "azure" | "chatgpt" | "codex" | "oai")
+}
+
+/// 词边界后缀切片是否允许按给定前缀匹配（防 `foo-glmer` / `foo-o3` 误命中）。
+pub(crate) fn suffix_prefix_boundary_ok(
+    prefix_before: &str,
+    candidate: &str,
+    prefix: &str,
+) -> bool {
+    if !candidate.starts_with(prefix) {
+        return false;
+    }
+    if prefix.len() < 3 && !is_openai_vendor_prefix(prefix_before) {
+        return false;
+    }
+    if prefix.ends_with('-') {
+        return true;
+    }
+    match candidate.as_bytes().get(prefix.len()) {
+        None => true,
+        Some(b) => *b == b'-' || b.is_ascii_digit(),
+    }
+}
+
+/// 枚举归一化模型叶段的匹配候选：`(是否从头直接匹配, 前置段, 候选后缀)`。
+pub(crate) fn model_match_candidates(model: &str) -> Vec<(bool, &str, &str)> {
+    let mut out = vec![(true, "", model)];
+    for (idx, ch) in model.char_indices() {
+        if ch == '-' && idx + 1 < model.len() {
+            out.push((false, &model[..idx], &model[idx + 1..]));
+        }
+    }
+    out
 }
 
 /// 按变体 id 查**实体变体**(带内嵌文件);回引变体走 library 平铺路径,
@@ -240,36 +278,64 @@ pub fn variant_family_layer(id: &str) -> Option<&'static str> {
 
 /// 「智能匹配模型」:按模型 spec 在目录中选最优变体。
 ///
-/// 评分序:精确 `models` 命中 > 最长 `model_prefixes` 命中;同级
-/// `evaluation:passed` 优先;再同则清单顺序(先登记的工具/变体优先)。
-/// 无命中返回 None,调用方回落 default 并给出 fallback_reason。
+/// 评分序:精确 `models` 命中 > 最长 `model_prefixes` 命中;从头直接匹配优先于
+/// 剥离聚合商/厂商前缀后的词边界后缀匹配;同级 `evaluation:passed` 优先;
+/// 再同则清单顺序(先登记的工具/变体优先)。无命中返回 None,调用方回落
+/// default 并给出 fallback_reason。
 pub fn auto_profile(spec: &str) -> Option<String> {
-    let (_, model) = split_spec(spec);
-    let model = normalize(&model);
-    // 候选比较键(元组越大越优):kind(2=精确 > 1=前缀)→ 前缀长度
-    // → passed → 清单序(Reverse 使登记在前的优先)。
-    type Score = (u8, usize, bool, std::cmp::Reverse<(usize, usize)>);
+    let (_, raw_model) = split_spec(spec);
+    let leaf = raw_model.rsplit('/').next().unwrap_or(&raw_model);
+    let model = normalize(leaf);
+    if model.is_empty() {
+        return None;
+    }
+    let candidates = model_match_candidates(&model);
+    // 候选比较键(元组越大越优):kind(2=精确 > 1=前缀)→ 命中长度
+    // → 直接匹配优先于去前缀后缀匹配 → passed → 清单序。
+    type Score = (u8, usize, bool, bool, std::cmp::Reverse<(usize, usize)>);
     let mut best: Option<(Score, String)> = None;
     for (tool_index, tool) in tools().iter().enumerate() {
         for (variant_index, variant) in tool.variants.iter().enumerate() {
-            // 精确优先;否则取最长命中前缀。
-            let matched = if variant.models.iter().any(|name| normalize(name) == model) {
-                Some((2u8, 0usize))
-            } else {
-                variant
-                    .model_prefixes
-                    .iter()
-                    .map(|p| normalize(p))
-                    .filter(|p| model.starts_with(p.as_str()))
-                    .max_by_key(|p| p.len())
-                    .map(|p| (1u8, p.len()))
-            };
-            let Some((kind, prefix_len)) = matched else {
+            let mut variant_best: Option<(u8, usize, bool)> = None;
+            for &(is_direct, prefix_before, cand) in &candidates {
+                let exact = variant.models.iter().find_map(|name| {
+                    let norm = normalize(name);
+                    if norm == cand
+                        && (is_direct || norm.len() >= 3 || is_openai_vendor_prefix(prefix_before))
+                    {
+                        Some((2u8, norm.len(), is_direct))
+                    } else {
+                        None
+                    }
+                });
+                let hit = exact.or_else(|| {
+                    variant
+                        .model_prefixes
+                        .iter()
+                        .map(|p| normalize(p))
+                        .filter(|p| {
+                            if is_direct {
+                                cand.starts_with(p.as_str())
+                            } else {
+                                suffix_prefix_boundary_ok(prefix_before, cand, p.as_str())
+                            }
+                        })
+                        .max_by_key(|p| p.len())
+                        .map(|p| (1u8, p.len(), is_direct))
+                });
+                if let Some(m) = hit
+                    && variant_best.is_none_or(|cur| m > cur)
+                {
+                    variant_best = Some(m);
+                }
+            }
+            let Some((kind, match_len, is_direct)) = variant_best else {
                 continue;
             };
             let score: Score = (
                 kind,
-                prefix_len,
+                match_len,
+                is_direct,
                 variant.evaluation == "passed",
                 std::cmp::Reverse((tool_index, variant_index)),
             );
@@ -401,6 +467,38 @@ mod tests {
         assert_eq!(auto_profile("step/step-3").as_deref(), Some("step"));
         assert_eq!(auto_profile("stepfun/step-4").as_deref(), Some("step"));
         assert_eq!(auto_profile("mimo/mimo-v2").as_deref(), Some("mimo"));
+        // 聚合商 / 多级路径 / 厂商前缀模型名（如 autoclaw-cn/zai_glm-5.3-flash）
+        assert_eq!(
+            auto_profile("autoclaw-cn/zai_glm-5.3-flash").as_deref(),
+            Some("glm")
+        );
+        assert_eq!(
+            auto_profile("autoclaw-cn/zai_glm5.3").as_deref(),
+            Some("glm")
+        );
+        assert_eq!(
+            auto_profile("openrouter/z-ai/glm-5.3-flash").as_deref(),
+            Some("glm")
+        );
+        assert_eq!(
+            auto_profile("bedrock/anthropic.claude-opus-4-6").as_deref(),
+            Some("claude-code-opus-4.6")
+        );
+        assert_eq!(
+            auto_profile("autoclaw-cn/qwen_qwen3.8-max").as_deref(),
+            Some("qwen3.8-max")
+        );
+        assert_eq!(
+            auto_profile("autoclaw-cn/deepseek_deepseek-v4-flash").as_deref(),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(
+            auto_profile("autoclaw-cn/openai_o3-mini").as_deref(),
+            Some("codex-gpt-5.6")
+        );
+        // 防误判：非 OpenAI 厂商前缀不匹配短前缀 o3，非词边界不匹配 glm。
+        assert_eq!(auto_profile("custom/foo-o3"), None);
+        assert_eq!(auto_profile("custom/foo-glmer"), None);
         // 全无命中:未知模型回落 None。
         assert_eq!(auto_profile("mystery/unknown-model"), None);
         assert_eq!(auto_profile("stub/test"), None);
