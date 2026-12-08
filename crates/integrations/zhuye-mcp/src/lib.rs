@@ -20,10 +20,11 @@
 //!   由宿主经 `Op::McpElicitationResponse` 裁决;**sampling 能力不声明**,
 //!   避免宣称不存在的模型调用通道)。
 //! - 客户端侧 OAuth(http 传输)已接线:静态 token / `token_env` /
-//!   `client_credentials` / `refresh_token`;token 端点缺省时按受保护资源
-//!   元数据(RFC 9728)与授权服务器元数据(RFC 8414)发现。授权码流程需要
-//!   浏览器,由宿主完成 —— 引擎只发现端点并在上报里给出可执行提示。
-//! - 未实现(留后续):Sampling;授权码流程的浏览器交互(宿主侧)。
+//!   `client_credentials` / `refresh_token` / `authorization_code`(PKCE S256
+//!   + `LoopbackAuthServer` 临时回环回调 + `zhuye-secrets` 加密存储与刷新回写);
+//!     token 端点缺省时按受保护资源元数据(RFC 9728)与授权服务器元数据(RFC 8414)
+//!     发现。浏览器打开与系统弹窗由宿主发起。
+//! - 未实现(留后续):Sampling;宿主浏览器拉起(引擎提供完整 PKCE URL 与回环回调收口)。
 //!
 //! ## 关键约束
 //!
@@ -56,6 +57,13 @@ pub use client::tool::{McpToolAdapter, McpToolDescriptor};
 pub use config::{McpOAuthConfig, McpServerConfig, McpTransport};
 pub use protocol::content::convert_mcp_content;
 pub use protocol::version::PROTOCOL_VERSION;
+pub use protocol_ext::oauth::{
+    LoopbackAuthServer, OAuthConfig, OAuthEndpoints, OAuthMetadata, OAuthStage, OAuthToken,
+    PkceChallenge, TokenGrant, build_pkce_authorization_url, delete_oauth_token,
+    discover_authorization_server, discover_protected_resource, exchange_pkce_code_and_store,
+    generate_pkce_challenge, load_oauth_token, oauth_secret_key, resolve_token_with_secrets,
+    save_oauth_token,
+};
 pub use tools::prompts::{GetMcpPromptTool, ListMcpPromptsTool};
 pub use tools::resources::{ListMcpResourcesTool, ReadMcpResourceTool};
 

@@ -322,6 +322,12 @@ pub(crate) async fn resolve_writable_path_with_approval(
                         reason: format!("用户拒绝写入工作区外路径 {}: {reason}", path.display()),
                     })
                 }
+                ReviewDecision::ApproveEdited { .. } => Err(ToolError::PermissionDenied {
+                    reason: format!(
+                        "路径写入审批仅支持批准或拒绝，无法在工具体内修订参数: {}",
+                        path.display()
+                    ),
+                }),
             }
         }
     }

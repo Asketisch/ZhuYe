@@ -119,6 +119,7 @@ export type PlanApprovalChoice =
 export type ReviewDecision =
   | 'approve'
   | 'approve_for_session'
+  | { approve_edited: { edited_args: Record<string, unknown> } }
   | { deny: { reason: string } };
 
 export interface AskUserAnswer {

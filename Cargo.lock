@@ -8400,6 +8400,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -8408,6 +8409,7 @@ dependencies = [
  "uuid",
  "zhuye-config",
  "zhuye-protocol",
+ "zhuye-secrets",
  "zhuye-tools",
 ]
 
@@ -8883,6 +8885,7 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "zhuye-audit",
  "zhuye-bm25",
  "zhuye-fs",
  "zhuye-git",

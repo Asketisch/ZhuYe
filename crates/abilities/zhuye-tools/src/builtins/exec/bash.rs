@@ -459,6 +459,8 @@ impl Tool for BashTool {
         if let Some(net) = ctx.os_sandbox_network {
             sandbox.allow_network = net;
         }
+        sandbox.network_allowlist = ctx.os_sandbox_network_allowlist.clone();
+        sandbox.strict_network = ctx.os_sandbox_strict_network;
         // 会话级 `.git` 归属快照:agent 自建的空仓库全程可写(见
         // zhuye_sandbox::GitProtectionSnapshot)。ForceSandbox 重建分支
         // 随后照搬,保证强制沙箱不丢会话口径。

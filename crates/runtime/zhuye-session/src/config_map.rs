@@ -81,6 +81,8 @@ pub fn apply_sandbox_config(mut cfg: AgentConfig, zhuye_cfg: &ZhuyeConfig) -> Ag
     if sec.os_level.is_none()
         && sec.writable_dirs.is_empty()
         && !sec.allow_network
+        && sec.network_allowlist.is_empty()
+        && !sec.strict_network
         && sec.protect_git.is_none()
     {
         return cfg;
@@ -89,17 +91,21 @@ pub fn apply_sandbox_config(mut cfg: AgentConfig, zhuye_cfg: &ZhuyeConfig) -> Ag
         sec.os_level,
         sec.writable_dirs.clone(),
         sec.allow_network,
-    );
+    )
+    .with_network_allowlist(sec.network_allowlist.clone(), sec.strict_network);
     tracing::info!(
         enabled = resolved.enabled,
         writable_dirs = sec.writable_dirs.len(),
         allow_network = sec.allow_network,
+        allowlist = sec.network_allowlist.len(),
+        strict_network = sec.strict_network,
         protect_git = ?sec.protect_git,
         "[sandbox] resolved → AgentConfig.sandbox_default (env 优先)"
     );
     cfg = cfg.with_sandbox_default(Some(resolved.enabled));
     cfg = cfg.with_sandbox_writable(resolved.writable_dirs);
     cfg = cfg.with_sandbox_network(Some(resolved.allow_network));
+    cfg = cfg.with_sandbox_network_allowlist(resolved.network_allowlist, resolved.strict_network);
     cfg = cfg.with_sandbox_protect_git(sec.protect_git);
     cfg
 }

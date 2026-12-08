@@ -50,6 +50,20 @@ pub enum OsSandboxStatus {
     WindowsJobObject,
 }
 
+/// 网络出站规则在当前后端的执行能力判定（诚实反映内核强制 vs 进程内工具校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkEnforcementVerdict {
+    /// OS 沙箱已在内核/配置文件层强制拦截出站（如 Seatbelt 禁网或 Landlock seccomp 禁 socket）。
+    Enforced,
+    /// 未配置域名级限制或沙箱已关闭，出站未加额外域名白名单限制。
+    Unrestricted,
+    /// 子进程 OS 沙箱无法在内核层按域名白名单拦截（仅进程内 web 工具强实施）。
+    UnsupportedInSubprocess {
+        backend: OsSandboxStatus,
+        reason: String,
+    },
+}
+
 /// 默认受保护的元数据目录名(位于每个可写根的顶层)。
 ///
 /// `.git`(改 hook 即提权)、`.agents`、`.aws`(凭据)都是「改了就能借宿主
@@ -316,6 +330,10 @@ pub struct OsSandbox {
     pub writable_dirs: Vec<PathBuf>,
     /// 是否允许出站网络。默认 false。
     pub allow_network: bool,
+    /// 出站域名白名单（非空且 `allow_network = true` 时启用白名单模式）。
+    pub network_allowlist: Vec<String>,
+    /// 子进程后端不支持域名白名单内核强制时是否 fail-closed。
+    pub strict_network: bool,
     /// v1.3:严格模式。`true` 时后端不可用 / profile 写失败 → 返回
     /// `Err` 而不是降级透传(BashTool 据此抛 `ToolError::SandboxUnavailable`)。
     /// `false` 时其他平台保留降级语义；Linux 启用沙箱时仍失败关闭。
@@ -349,6 +367,8 @@ impl Default for OsSandbox {
             enabled: true,
             writable_dirs: Vec::new(),
             allow_network: false,
+            network_allowlist: Vec::new(),
+            strict_network: false,
             strict: true,
             protected_paths: Vec::new(),
             strict_paths: false,
@@ -367,6 +387,8 @@ impl OsSandbox {
             enabled: false,
             writable_dirs: Vec::new(),
             allow_network: false,
+            network_allowlist: Vec::new(),
+            strict_network: false,
             strict: false,
             protected_paths: Vec::new(),
             strict_paths: false,
@@ -383,6 +405,8 @@ impl OsSandbox {
             enabled: true,
             writable_dirs,
             allow_network: false,
+            network_allowlist: Vec::new(),
+            strict_network: false,
             strict: true,
             protected_paths: Vec::new(),
             strict_paths: false,
@@ -474,6 +498,85 @@ impl OsSandbox {
         self
     }
 
+    /// 配置域名级出站白名单与严格失败模式。
+    pub fn with_network_allowlist(mut self, allowlist: Vec<String>, strict_network: bool) -> Self {
+        self.network_allowlist = allowlist;
+        self.strict_network = strict_network;
+        self
+    }
+
+    /// 构造与当前沙箱配置一致的出站域名策略。
+    pub fn egress_policy(&self) -> crate::egress::EgressPolicy {
+        crate::egress::EgressPolicy::from_config(self.allow_network, self.network_allowlist.clone())
+    }
+
+    /// 校验目标 URL 是否符合当前出站策略。
+    pub fn check_egress_url(&self, url: &str) -> crate::egress::EgressDecision {
+        let policy = self.egress_policy();
+        match crate::egress::host_of(url) {
+            Some(host) => policy.check(&host),
+            None => crate::egress::EgressDecision {
+                allowed: false,
+                reason: format!("egress denied: cannot parse host from `{url}`"),
+            },
+        }
+    }
+
+    /// 构造等价的 Windows AppContainer + Job Object 沙箱执行计划。
+    pub fn windows_plan(&self, workspace: &Path) -> crate::windows::WindowsSandboxPlan {
+        let mut grants = vec![workspace.to_path_buf()];
+        grants.extend(self.writable_dirs.iter().cloned());
+        let cfg = crate::windows::WindowsSandboxConfig {
+            capabilities: if self.allow_network {
+                vec![
+                    crate::windows::AppContainerCapability::WorkspaceReadWrite,
+                    crate::windows::AppContainerCapability::InternetClient,
+                ]
+            } else {
+                vec![crate::windows::AppContainerCapability::WorkspaceReadWrite]
+            },
+            job: crate::windows::JobLimits::default(),
+            read_grants: grants,
+            allow_network: self.allow_network,
+        };
+        crate::windows::WindowsSandbox::new(cfg).plan()
+    }
+
+    /// 报告子进程层与进程内工具层的网络出站实施能力。
+    pub fn network_enforcement_report(&self) -> NetworkEnforcementVerdict {
+        if !self.enabled {
+            return NetworkEnforcementVerdict::Unrestricted;
+        }
+        if self.allow_network && !self.network_allowlist.is_empty() {
+            return NetworkEnforcementVerdict::UnsupportedInSubprocess {
+                backend: self.status(),
+                reason: "当前子进程 OS 沙箱不支持域名级出站白名单的内核强制；进程内 web 工具已执行白名单拦截".to_string(),
+            };
+        }
+        if !self.allow_network
+            && matches!(
+                self.status(),
+                OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
+            )
+        {
+            return NetworkEnforcementVerdict::Enforced;
+        }
+        NetworkEnforcementVerdict::Unrestricted
+    }
+
+    /// 检查网络策略是否可满足；当启用了域名白名单且 `strict_network=true` 时诚实拒绝无法强制的子进程。
+    pub fn enforce_network_policy(&self) -> Result<(), String> {
+        if !self.enabled || !self.strict_network {
+            return Ok(());
+        }
+        if let NetworkEnforcementVerdict::UnsupportedInSubprocess { reason, .. } =
+            self.network_enforcement_report()
+        {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     /// 当前生效状态(综合 enabled + backend)。
     pub fn status(&self) -> OsSandboxStatus {
         if !self.enabled {
@@ -493,14 +596,24 @@ impl OsSandbox {
         let net = match self.status() {
             // Seatbelt 真拦出站(默认放行 localhost / Unix socket)。
             OsSandboxStatus::Seatbelt => {
-                if self.allow_network {
+                if self.allow_network && !self.network_allowlist.is_empty() {
+                    format!(
+                        "网络:允许+白名单({}项，进程内工具强制；子进程降级放行)",
+                        self.network_allowlist.len()
+                    )
+                } else if self.allow_network {
                     "网络:允许".to_string()
                 } else {
                     "网络:仅本机(localhost+Unix socket)".to_string()
                 }
             }
             OsSandboxStatus::Landlock => {
-                if self.allow_network {
+                if self.allow_network && !self.network_allowlist.is_empty() {
+                    format!(
+                        "网络:允许+白名单({}项，进程内工具强制；子进程降级不受约束)",
+                        self.network_allowlist.len()
+                    )
+                } else if self.allow_network {
                     "网络:不受沙箱约束".to_string()
                 } else {
                     "网络:请求禁止创建和连接套接字(seccomp，命令成功启动后生效；允许 socketpair)"
@@ -731,6 +844,7 @@ impl OsSandbox {
         if !self.strict && !cfg!(target_os = "linux") {
             return Ok(()); // 非严格模式 → 允许降级
         }
+        self.enforce_network_policy()?;
         match self.status() {
             OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock => {
                 // Linux:detect_backend() 是乐观的,补一次非破坏性内核探测,
@@ -1592,6 +1706,7 @@ mod tests {
             git_snapshot: None,
             allow_git_write: false,
             backend: OsSandboxStatus::WindowsJobObject,
+            ..Default::default()
         }
         .with_protected_paths([outside.clone()], false);
 
@@ -1790,6 +1905,7 @@ mod tests {
             git_snapshot: None,
             allow_git_write: false,
             backend: OsSandboxStatus::NoBackend,
+            ..Default::default()
         };
         assert!(s.enforce_or_fail().is_err());
     }
@@ -1841,6 +1957,7 @@ mod tests {
             git_snapshot: None,
             allow_git_write: false,
             backend: OsSandboxStatus::Landlock,
+            ..Default::default()
         };
         let line = ll.status_line();
         assert!(line.contains("已请求 Linux Landlock"), "{line}");
@@ -1883,6 +2000,7 @@ mod tests {
             git_snapshot: None,
             allow_git_write: false,
             backend: OsSandboxStatus::Seatbelt,
+            ..Default::default()
         };
         assert!(sb.status_line().contains("网络:仅本机"));
 
@@ -1913,6 +2031,7 @@ mod tests {
             git_snapshot: None,
             allow_git_write: false,
             backend: OsSandboxStatus::Landlock,
+            ..Default::default()
         };
         let supported = landlock_kernel_supported();
         let result = s.enforce_or_fail();
@@ -1957,6 +2076,7 @@ mod tests {
             git_snapshot: None,
             allow_git_write: false,
             backend: OsSandboxStatus::NoBackend,
+            ..Default::default()
         };
         assert_eq!(s.enforce_or_fail().is_err(), cfg!(target_os = "linux"));
         let s = OsSandbox::passthrough();
@@ -2488,5 +2608,27 @@ mod tests {
                 | OsSandboxStatus::WindowsJobObject
                 | OsSandboxStatus::NoBackend
         ));
+    }
+
+    #[test]
+    fn egress_allowlist_and_strict_network_behave_honestly() {
+        let mut s = OsSandbox::enabled(Vec::new());
+        s.allow_network = true;
+        s = s.with_network_allowlist(vec!["github.com".into()], false);
+        assert!(s.check_egress_url("https://api.github.com/repos").allowed);
+        assert!(!s.check_egress_url("https://evil.example.com").allowed);
+        assert!(matches!(
+            s.network_enforcement_report(),
+            NetworkEnforcementVerdict::UnsupportedInSubprocess { .. }
+        ));
+        assert!(s.enforce_network_policy().is_ok());
+
+        let strict_s = s
+            .clone()
+            .with_network_allowlist(vec!["github.com".into()], true);
+        assert!(strict_s.enforce_network_policy().is_err());
+
+        let win_plan = s.windows_plan(Path::new("/tmp/ws"));
+        assert!(win_plan.allow_network);
     }
 }

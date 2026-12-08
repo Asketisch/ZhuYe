@@ -245,11 +245,23 @@ impl Tool for WebFetchTool {
                 ctx.timeout
             });
 
-        // v1.7:手动重定向循环 —— 每一跳都重新做「字面量黑名单 + DNS 解析
-        // 全量校验 + 地址钉定」,重定向目标同样受 DNS rebinding 防护约束。
+        // v1.7:手动重定向循环 —— 每一跳都重新做「出站白名单 + 字面量黑名单 + DNS 解析
+        // 全量校验 + 地址钉定」,重定向目标同样受 DNS rebinding 与域名白名单防护约束。
+        let egress_policy = (!ctx.os_sandbox_network_allowlist.is_empty()).then(|| {
+            zhuye_sandbox::EgressPolicy::Allowlist {
+                domains: ctx.os_sandbox_network_allowlist.clone(),
+            }
+        });
         let mut current = url.clone();
         let mut resp = None;
         for _hop in 0..=MAX_REDIRECTS {
+            if let Some(policy) = egress_policy.as_ref() {
+                let host = current.host_str().unwrap_or("");
+                let dec = policy.check(host);
+                if !dec.allowed {
+                    return Err(ToolError::PermissionDenied { reason: dec.reason });
+                }
+            }
             let resolved = resolve_and_validate_host(&current).await?;
             let client = match &resolved {
                 ResolvedHost::Ip => self.client.clone(),

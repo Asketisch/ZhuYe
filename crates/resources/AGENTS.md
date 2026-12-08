@@ -65,7 +65,7 @@
 6. **shell 放行规则不能解释动态语法** —— `zhuye-permissions` 的 shell glob 命中含展开、重定向或其他未解析语法的命令时,将 Allow 降为 Ask;默认策略仍使 Deny 优先。不得将 glob 命中当作 shell 语义解析。
 7. **只读命令分类必须保守** —— 支持脚本执行、网络写入或文件输出的程序与参数不得自动放行；`find`、`sort`、`rg`、`diff`、Git 和接口请求的副作用选项必须按具体参数检查。
 
-8. **实验特性门控** —— `zhuye-permissions` (`safety`)、`zhuye-rollout` (`artifacts`/`session_store`)、`zhuye-config` (`flags`)、`zhuye-sandbox` (`cow`/`egress`/`windows`/`windows_ffi`) 的零调用方前瞻模块统一收敛在 `#[cfg(feature = "experimental")]` 下,默认构建保持精简,改动时需同步跑 `--features experimental`。
+8. **实验特性门控** —— `zhuye-permissions` (`safety`)、`zhuye-rollout` (`artifacts`/`session_store`)、`zhuye-config` (`flags`)、`zhuye-sandbox` (`cow`) 的零调用方前瞻模块统一收敛在 `#[cfg(feature = "experimental")]` 下,默认构建保持精简,改动时需同步跑 `--features experimental`。（S4.1 已将 `zhuye-sandbox` 的 `egress`/`windows`/`windows_ffi` 晋升为常驻模块）。
 
 ## 核心文件导航
 

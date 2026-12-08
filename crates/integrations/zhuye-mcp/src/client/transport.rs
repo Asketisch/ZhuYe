@@ -431,7 +431,16 @@ pub async fn build_http(
     // 「需要授权」上报(见下方握手错误分支),避免无谓的预取请求。
     let mut token_error: Option<String> = None;
     if let Some(oauth) = oauth.as_ref() {
-        match crate::protocol_ext::oauth::resolve_token(&reqwest_client, oauth, url_str).await {
+        let secrets_dir = zhuye_config::paths::data_path_or_relative(&["secrets"]);
+        match crate::protocol_ext::oauth::resolve_token_with_secrets(
+            &reqwest_client,
+            oauth,
+            server_name,
+            url_str,
+            Some(&secrets_dir),
+        )
+        .await
+        {
             Ok(Some(token)) => cfg = cfg.auth_header(token),
             Ok(None) => {}
             Err(error) => {

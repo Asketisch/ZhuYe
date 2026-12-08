@@ -463,6 +463,12 @@ pub struct SandboxSection {
     pub writable_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub allow_network: bool,
+    /// `[sandbox].network_allowlist` —— 出站域名白名单（非空且 `allow_network = true` 时生效）。
+    #[serde(default)]
+    pub network_allowlist: Vec<String>,
+    /// `[sandbox].strict_network` —— 当子进程沙箱无法在内核层强制域名白名单时是否 fail-closed。
+    #[serde(default)]
+    pub strict_network: bool,
     /// `[sandbox].protect_git` —— 是否强制只读保护已有仓库的 `.git` 目录。
     ///
     /// 三态语义（与 `os_level` 同源）：

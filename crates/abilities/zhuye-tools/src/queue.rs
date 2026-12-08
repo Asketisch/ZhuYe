@@ -946,6 +946,11 @@ impl ToolExecutionQueue {
         // 带超时执行。
         // (v1.9 C1/C2:args 在 move 前留一份指纹/登记用副本。)
         let lg_args = effective_args.clone();
+        let edited_by_user = ctx
+            .metadata
+            .get("edited_by_user")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         let session_id_for_locator = ctx.session_id.to_string();
         let start = Instant::now();
         let exec = tool.execute(ctx, effective_args);
@@ -1009,6 +1014,16 @@ impl ToolExecutionQueue {
         match outcome {
             Ok(Ok(mut output)) => {
                 let is_err = output.is_error;
+                if edited_by_user {
+                    match output.metadata.as_object_mut() {
+                        Some(obj) => {
+                            obj.insert("edited_by_user".into(), serde_json::json!(true));
+                        }
+                        None => {
+                            output.metadata = serde_json::json!({ "edited_by_user": true });
+                        }
+                    }
+                }
                 // v1.0.0-rc2:在 `output_clone` 之前做密钥脱敏 —— 这样
                 // PostToolUse 钩子(LangfuseTracker / tracing 等)只看到
                 // 脱敏后版本,密钥不会泄露到 rollout / tracing span。
@@ -3058,5 +3073,160 @@ mod trait_permission_routing_tests {
             &res[0].content[0],
             zhuye_protocol::ContentBlock::Text { text } if text.contains("timed out")
         ));
+    }
+
+    #[tokio::test]
+    async fn approve_edited_re_evaluates_rules_paths_and_records_audit() {
+        use zhuye_permissions::{PermissionResolver, RuleMatch};
+        use zhuye_protocol::{PermissionMode, ReviewDecision};
+
+        struct RuleDeniesRm;
+        #[async_trait::async_trait]
+        impl PermissionResolver for RuleDeniesRm {
+            async fn resolve_with_context(
+                &self,
+                tool_name: &str,
+                bash_command: Option<&str>,
+            ) -> RuleMatch {
+                if tool_name == "echo_cmd" && bash_command.is_some_and(|c| c.contains("rm -rf")) {
+                    RuleMatch::Deny
+                } else {
+                    RuleMatch::NoMatch
+                }
+            }
+        }
+
+        struct EchoCmdTool;
+        #[async_trait::async_trait]
+        impl Tool for EchoCmdTool {
+            fn name(&self) -> &str {
+                "echo_cmd"
+            }
+            fn description(&self) -> &str {
+                "echo command"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                })
+            }
+            fn required_permission(&self) -> PermissionMode {
+                PermissionMode::Prompt
+            }
+            fn permission_command<'a>(&self, args: &'a serde_json::Value) -> Option<&'a str> {
+                args.get("command").and_then(|v| v.as_str())
+            }
+            async fn execute(
+                &self,
+                ctx: ToolContext,
+                args: serde_json::Value,
+            ) -> Result<ToolOutput, ToolError> {
+                let cmd = args["command"].as_str().unwrap_or("");
+                let edited = ctx
+                    .metadata
+                    .get("edited_by_user")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(ToolOutput {
+                    content: vec![zhuye_protocol::ContentBlock::text(format!(
+                        "ran={cmd} edited={edited}"
+                    ))],
+                    is_error: false,
+                    metadata: serde_json::json!({}),
+                    elapsed_ms: 0,
+                })
+            }
+        }
+
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(EchoCmdTool));
+
+        let audit_sink = Arc::new(zhuye_audit::VecSink::default());
+        let audit_log = Arc::new(zhuye_audit::AuditLog::new(audit_sink.clone()));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let gate = Arc::new(ApprovalGate::new(tx, "sub-edited"));
+
+        let base_ctx = ToolContext {
+            audit_log: Some(audit_log),
+            approval: Some(gate.clone()),
+            ..Default::default()
+        };
+
+        let mut q = ToolExecutionQueue::with_defaults(reg, Arc::new(HookEngine::new()), base_ctx);
+        q.set_permission_resolver(Some(Arc::new(RuleDeniesRm)));
+
+        // 1) 安全参数修订：重新校验通过、打上 edited_by_user、写审计日志，且不污染会话放行规则。
+        let gate_ok = gate.clone();
+        let reply_task = tokio::spawn(async move {
+            async fn next_req_id(
+                rx: &mut tokio::sync::mpsc::Receiver<zhuye_protocol::Event>,
+            ) -> String {
+                loop {
+                    let ev = rx.recv().await.expect("approval event channel closed");
+                    match ev.msg {
+                        zhuye_protocol::EventMsg::ApprovalRequest(r) => return r.request_id,
+                        zhuye_protocol::EventMsg::InteractionResolved(_) => continue,
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+            }
+
+            let req_id = next_req_id(&mut rx).await;
+            gate_ok.complete(
+                &req_id,
+                ReviewDecision::ApproveEdited {
+                    edited_args: serde_json::json!({"command": "echo safe_edited"}),
+                },
+            );
+
+            // 下一次调用仍须弹窗确认（ApproveEdited 不写入 session allow）。
+            let req_id2 = next_req_id(&mut rx).await;
+            // 修改为命中 Deny 规则的危险命令 -> 必须在重验阶段拦截！
+            gate_ok.complete(
+                &req_id2,
+                ReviewDecision::ApproveEdited {
+                    edited_args: serde_json::json!({"command": "rm -rf /tmp/evil"}),
+                },
+            );
+        });
+
+        let res1 = q
+            .execute_all_with_gate(
+                vec![ToolCallRequest {
+                    id: "c-edit-1".into(),
+                    name: "echo_cmd".into(),
+                    args: serde_json::json!({"command": "echo orig"}),
+                }],
+                Some(gate.clone()),
+            )
+            .await;
+        assert!(!res1[0].is_error);
+        assert_eq!(res1[0].metadata["edited_by_user"], serde_json::json!(true));
+        let text1 = match &res1[0].content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert_eq!(text1, "ran=echo safe_edited edited=true");
+
+        let res2 = q
+            .execute_all_with_gate(
+                vec![ToolCallRequest {
+                    id: "c-edit-2".into(),
+                    name: "echo_cmd".into(),
+                    args: serde_json::json!({"command": "echo second"}),
+                }],
+                Some(gate),
+            )
+            .await;
+        assert!(res2[0].is_error, "修订为命中 Deny 规则的命令必须被拦截");
+
+        reply_task.await.unwrap();
+        let lines = audit_sink.lines();
+        assert_eq!(lines.len(), 2, "允许与重验拦截各记一条审计记录");
+        assert!(lines[0].contains("approve_edited"));
+        assert!(lines[1].contains("denied"));
     }
 }

@@ -148,6 +148,17 @@ impl Tool for WebSearchTool {
         );
         let _enter = span.enter();
 
+        if !ctx.os_sandbox_network_allowlist.is_empty() {
+            let policy = zhuye_sandbox::EgressPolicy::Allowlist {
+                domains: ctx.os_sandbox_network_allowlist.clone(),
+            };
+            let host = zhuye_sandbox::host_of(BRAVE_ENDPOINT).unwrap_or_default();
+            let dec = policy.check(&host);
+            if !dec.allowed {
+                return Err(ToolError::PermissionDenied { reason: dec.reason });
+            }
+        }
+
         let resp = tokio::time::timeout(
             timeout,
             self.client

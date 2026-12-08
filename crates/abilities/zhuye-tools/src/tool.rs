@@ -216,6 +216,12 @@ pub struct ToolContext {
     /// v1.x:`[sandbox].allow_network` 透传。`None` = 不覆盖
     /// `OsSandbox` 默认(false = 禁出站)。
     pub os_sandbox_network: Option<bool>,
+    /// `[sandbox].network_allowlist` 出站域名白名单透传（进程内网络工具强制拦截）。
+    pub os_sandbox_network_allowlist: Vec<String>,
+    /// `[sandbox].strict_network` 严格模式透传。
+    pub os_sandbox_strict_network: bool,
+    /// 可选会话审计日志句柄（记录编辑参数批准等关键决策）。
+    pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
     /// 会话级 `.git` 归属快照(见 `zhuye_sandbox::GitProtectionSnapshot`)。
     /// 会话内 agent `git init` 的空仓库全程可写,用户已有仓库只读;
     /// `None` = 无会话上下文,`.git` 恒受保护(历史口径)。
@@ -606,6 +612,9 @@ impl Default for ToolContext {
             parent_tail_json: Arc::new(Vec::new()),
             os_sandbox_writable: Vec::new(),
             os_sandbox_network: None,
+            os_sandbox_network_allowlist: Vec::new(),
+            os_sandbox_strict_network: false,
+            audit_log: None,
             git_protection: None,
             allow_git_write: None,
             approval_policy: None,

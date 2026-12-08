@@ -40,7 +40,188 @@ pub(crate) struct ToolAuthorizer<'a> {
     pub permission_resolver: Option<&'a Arc<dyn PermissionResolver>>,
 }
 
+struct GateEvaluation {
+    policy_decision: Option<zhuye_permissions::RuleMatch>,
+    resource_refs: Vec<String>,
+    effective_perm: PermissionMode,
+    outside_write: Option<(String, PathBuf)>,
+    risk: RiskLevel,
+}
+
+fn block_result(
+    call_id: &str,
+    msg: impl Into<String>,
+    metadata: serde_json::Value,
+) -> AuthorizationOutcome {
+    AuthorizationOutcome::Blocked(ToolResult {
+        call_id: call_id.to_string(),
+        content: vec![ContentBlock::text(msg)],
+        is_error: true,
+        elapsed_ms: 0,
+        metadata,
+        injected_reminders: Vec::new(),
+    })
+}
+
+fn block_from_error(call_id: &str, err: &ToolError) -> AuthorizationOutcome {
+    let output = tool_error_output(err, 0);
+    AuthorizationOutcome::Blocked(ToolResult {
+        call_id: call_id.to_string(),
+        content: output.content,
+        is_error: true,
+        elapsed_ms: 0,
+        metadata: output.metadata,
+        injected_reminders: Vec::new(),
+    })
+}
+
+fn record_edited_audit(
+    audit_log: Option<&Arc<zhuye_audit::AuditLog>>,
+    tool_name: &str,
+    outcome: zhuye_audit::AuditOutcome,
+    risk: RiskLevel,
+    original_args: &serde_json::Value,
+    edited_args: &serde_json::Value,
+    note: &str,
+) {
+    let Some(audit) = audit_log else {
+        return;
+    };
+    let _ = audit.record(zhuye_audit::AuditEntry {
+        kind: zhuye_audit::AuditKind::Approval,
+        subject: tool_name.to_string(),
+        outcome,
+        detail: serde_json::json!({
+            "decision": "approve_edited",
+            "edited_by_user": true,
+            "risk": format!("{risk:?}").to_lowercase(),
+            "note": note,
+            "original_args": original_args,
+            "edited_args": edited_args,
+        }),
+    });
+}
+
 impl<'a> ToolAuthorizer<'a> {
+    async fn evaluate_gates(
+        &self,
+        call_name: &str,
+        call_id: &str,
+        tool: &dyn Tool,
+        ctx: &mut ToolContext,
+        effective_args: &mut serde_json::Value,
+        has_gate: bool,
+    ) -> Result<GateEvaluation, AuthorizationOutcome> {
+        // 2. 参数无损修复（在 hook 改写或用户修订之后、权限与路径判定之前）。
+        {
+            let schema = tool.parameters_schema();
+            let repaired = crate::guards::arg_repair::repair_args(effective_args, &schema);
+            let with_defaults = crate::guards::arg_repair::apply_defaults(&repaired.args, &schema);
+            let mut notes = repaired.notes;
+            notes.extend(with_defaults.notes);
+            if !notes.is_empty() {
+                *effective_args = with_defaults.args;
+                tracing::debug!(
+                    tool = %call_name,
+                    notes = ?notes,
+                    "arg_repair: 参数已无损修正"
+                );
+                let repair_json = serde_json::json!(
+                    notes
+                        .iter()
+                        .map(|n| serde_json::json!({"path": n.path, "change": n.change}))
+                        .collect::<Vec<_>>()
+                );
+                match ctx.metadata.as_object_mut() {
+                    Some(obj) => {
+                        obj.insert("arg_repair".into(), repair_json);
+                    }
+                    None => {
+                        ctx.metadata = serde_json::json!({ "arg_repair": repair_json });
+                    }
+                }
+            }
+        }
+
+        // 3. 规范化资源目标并一次性评估权限规则。
+        let workspace = ctx.workspace_path();
+        let resource_refs =
+            permission_resources(tool.permission_target(effective_args), &workspace);
+        let ref_strs: Vec<&str> = resource_refs.iter().map(String::as_str).collect();
+        let policy_decision = if let Some(resolver) = self.permission_resolver {
+            Some(
+                resolver
+                    .resolve_with_resources(
+                        call_name,
+                        tool.permission_command(effective_args),
+                        &ref_strs,
+                    )
+                    .await,
+            )
+        } else {
+            None
+        };
+        if policy_decision == Some(zhuye_permissions::RuleMatch::Deny)
+            || (policy_decision == Some(zhuye_permissions::RuleMatch::Ask) && !has_gate)
+        {
+            return Err(block_result(
+                call_id,
+                format!("denied by rule for {call_name}"),
+                serde_json::json!({"approval": "denied"}),
+            ));
+        }
+
+        // 4. 工具与当前会话模式声明的权限检查。
+        let effective_perm = tool.action_permission_in_mode(ctx.permission_mode, effective_args);
+        if matches!(effective_perm, PermissionMode::Deny) {
+            return Err(block_result(
+                call_id,
+                format!("denied by tool permission for {call_name}"),
+                serde_json::json!({"approval": "denied", "policy": "tool_deny"}),
+            ));
+        }
+
+        // 5. 文件写类工具的执行前路径边界预裁决。
+        ctx.preauthorized_write = None;
+        let mut outside_write: Option<(String, PathBuf)> = None;
+        if let Some(raw_path) = writable_target_for_preauth(call_name, effective_args, &workspace) {
+            match classify_writable_path_with_git(
+                &workspace,
+                &ctx.os_sandbox_writable,
+                Path::new(raw_path),
+                ctx.allow_git_write.unwrap_or(false),
+            ) {
+                Ok(WritablePathDecision::Allow(resolved_path)) => {
+                    ctx.preauthorized_write = Some(PreauthorizedWrite {
+                        raw_path: raw_path.to_string(),
+                        resolved_path,
+                    });
+                }
+                Ok(WritablePathDecision::AskApproval(resolved_path)) => {
+                    if ctx.subagent_scope || !has_gate {
+                        let err = ToolError::PathEscape {
+                            path: PathBuf::from(raw_path),
+                        };
+                        return Err(block_from_error(call_id, &err));
+                    }
+                    outside_write = Some((raw_path.to_string(), resolved_path));
+                }
+                Err(err) => {
+                    return Err(block_from_error(call_id, &err));
+                }
+            }
+        }
+
+        let risk = tool.risk_level(effective_args);
+        Ok(GateEvaluation {
+            policy_decision,
+            resource_refs,
+            effective_perm,
+            outside_write,
+            risk,
+        })
+    }
+
     /// 执行工具调用前的全部安全、规则、沙箱写边界与交互审批裁决。
     pub(crate) async fn authorize(
         &self,
@@ -76,37 +257,6 @@ impl<'a> ToolAuthorizer<'a> {
             effective_args = new_args;
         }
 
-        // 2. 参数无损修复（在 hook 改写之后、权限与路径判定之前）。
-        {
-            let schema = tool.parameters_schema();
-            let repaired = crate::guards::arg_repair::repair_args(&effective_args, &schema);
-            let with_defaults = crate::guards::arg_repair::apply_defaults(&repaired.args, &schema);
-            let mut notes = repaired.notes;
-            notes.extend(with_defaults.notes);
-            if !notes.is_empty() {
-                effective_args = with_defaults.args;
-                tracing::debug!(
-                    tool = %call.name,
-                    notes = ?notes,
-                    "arg_repair: 参数已无损修正"
-                );
-                let repair_json = serde_json::json!(
-                    notes
-                        .iter()
-                        .map(|n| serde_json::json!({"path": n.path, "change": n.change}))
-                        .collect::<Vec<_>>()
-                );
-                match ctx.metadata.as_object_mut() {
-                    Some(obj) => {
-                        obj.insert("arg_repair".into(), repair_json);
-                    }
-                    None => {
-                        ctx.metadata = serde_json::json!({ "arg_repair": repair_json });
-                    }
-                }
-            }
-        }
-
         let mut pre_injected_reminders = Vec::new();
         if !resolved.injected.is_empty() {
             let combined = resolved
@@ -131,161 +281,56 @@ impl<'a> ToolAuthorizer<'a> {
             hook_ask_reason = Some(reason);
         }
         if let Some(reason) = resolved.deny_reason {
-            return AuthorizationOutcome::Blocked(ToolResult {
-                call_id: call.id.clone(),
-                content: vec![ContentBlock::text(format!("Denied by hook: {reason}"))],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"hook": "deny"}),
-                injected_reminders: Vec::new(),
-            });
+            return block_result(
+                &call.id,
+                format!("Denied by hook: {reason}"),
+                serde_json::json!({"hook": "deny"}),
+            );
         }
 
-        // 3. 规范化资源目标并一次性评估权限规则。
-        let workspace = ctx.workspace_path();
-        let expanded_resources =
-            permission_resources(tool.permission_target(&effective_args), &workspace);
-        let resource_refs: Vec<&str> = expanded_resources.iter().map(String::as_str).collect();
-        let policy_decision = if let Some(resolver) = self.permission_resolver {
-            Some(
-                resolver
-                    .resolve_with_resources(
-                        &call.name,
-                        tool.permission_command(&effective_args),
-                        &resource_refs,
-                    )
-                    .await,
+        let eval = match self
+            .evaluate_gates(
+                &call.name,
+                &call.id,
+                tool,
+                &mut ctx,
+                &mut effective_args,
+                gate.is_some(),
             )
-        } else {
-            None
+            .await
+        {
+            Ok(ev) => ev,
+            Err(blocked) => return blocked,
         };
-        if policy_decision == Some(zhuye_permissions::RuleMatch::Deny)
-            || (policy_decision == Some(zhuye_permissions::RuleMatch::Ask) && gate.is_none())
-        {
-            return AuthorizationOutcome::Blocked(ToolResult {
-                call_id: call.id.clone(),
-                content: vec![ContentBlock::text(format!(
-                    "denied by rule for {}",
-                    call.name
-                ))],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"approval": "denied"}),
-                injected_reminders: Vec::new(),
-            });
-        }
+        let mut outside_write = eval.outside_write;
+        let ref_strs: Vec<&str> = eval.resource_refs.iter().map(String::as_str).collect();
 
-        // 4. 工具与当前会话模式声明的权限检查。
-        let effective_perm = tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
-        if matches!(effective_perm, PermissionMode::Deny) {
-            return AuthorizationOutcome::Blocked(ToolResult {
-                call_id: call.id.clone(),
-                content: vec![ContentBlock::text(format!(
-                    "denied by tool permission for {}",
-                    call.name
-                ))],
-                is_error: true,
-                elapsed_ms: 0,
-                metadata: serde_json::json!({"approval": "denied", "policy": "tool_deny"}),
-                injected_reminders: Vec::new(),
-            });
-        }
-
-        // 5. 文件写类工具的执行前路径边界预裁决（避免工具体内重入审批门造成双问与裸路径漏查）。
-        let mut outside_write: Option<(String, PathBuf)> = None;
-        if let Some(raw_path) = writable_target_for_preauth(&call.name, &effective_args, &workspace)
-        {
-            match classify_writable_path_with_git(
-                &workspace,
-                &ctx.os_sandbox_writable,
-                Path::new(raw_path),
-                ctx.allow_git_write.unwrap_or(false),
-            ) {
-                Ok(WritablePathDecision::Allow(resolved_path)) => {
-                    ctx.preauthorized_write = Some(PreauthorizedWrite {
-                        raw_path: raw_path.to_string(),
-                        resolved_path,
-                    });
-                }
-                Ok(WritablePathDecision::AskApproval(resolved_path)) => {
-                    if ctx.subagent_scope {
-                        let output = tool_error_output(
-                            &ToolError::PathEscape {
-                                path: PathBuf::from(raw_path),
-                            },
-                            0,
-                        );
-                        return AuthorizationOutcome::Blocked(ToolResult {
-                            call_id: call.id.clone(),
-                            content: output.content,
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: output.metadata,
-                            injected_reminders: Vec::new(),
-                        });
-                    }
-                    if gate.is_none() {
-                        let output = tool_error_output(
-                            &ToolError::PathEscape {
-                                path: PathBuf::from(raw_path),
-                            },
-                            0,
-                        );
-                        return AuthorizationOutcome::Blocked(ToolResult {
-                            call_id: call.id.clone(),
-                            content: output.content,
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: output.metadata,
-                            injected_reminders: Vec::new(),
-                        });
-                    }
-                    outside_write = Some((raw_path.to_string(), resolved_path));
-                }
-                Err(err) => {
-                    let output = tool_error_output(&err, 0);
-                    return AuthorizationOutcome::Blocked(ToolResult {
-                        call_id: call.id.clone(),
-                        content: output.content,
-                        is_error: true,
-                        elapsed_ms: 0,
-                        metadata: output.metadata,
-                        injected_reminders: Vec::new(),
-                    });
-                }
-            }
-        }
-
-        // 6. 单次审批门仲裁（合并普通工具审批与越界写强制询问）。
+        // 6. 单次审批门仲裁（合并普通工具审批、越界写强制询问与用户修订参数重验）。
         if let Some(gate_ref) = gate {
             if gate_ref.is_deny_all() {
-                return AuthorizationOutcome::Blocked(ToolResult {
-                    call_id: call.id.clone(),
-                    content: vec![ContentBlock::text(format!(
+                return block_result(
+                    &call.id,
+                    format!(
                         "denied by policy for {} (approval_policy = deny)",
                         call.name
-                    ))],
-                    is_error: true,
-                    elapsed_ms: 0,
-                    metadata: serde_json::json!({"approval": "denied", "policy": "deny_all"}),
-                    injected_reminders: Vec::new(),
-                });
+                    ),
+                    serde_json::json!({"approval": "denied", "policy": "deny_all"}),
+                );
             }
             let mode_forces_gate = matches!(
                 ctx.permission_mode,
                 PermissionMode::Prompt | PermissionMode::Deny
             );
             let tool_requires_prompt =
-                matches!(effective_perm, PermissionMode::Prompt) || mode_forces_gate;
-            let risk = tool.risk_level(&effective_args);
-            let high_risk_must_approve = risk == RiskLevel::High;
+                matches!(eval.effective_perm, PermissionMode::Prompt) || mode_forces_gate;
+            let high_risk_must_approve = eval.risk == RiskLevel::High;
             let forced_outside = outside_write.is_some();
 
             if forced_outside
                 || tool_requires_prompt
                 || hook_ask_reason.is_some()
                 || high_risk_must_approve
-                || policy_decision == Some(zhuye_permissions::RuleMatch::Ask)
+                || eval.policy_decision == Some(zhuye_permissions::RuleMatch::Ask)
             {
                 if let Some(reason) = gate_ref.session_deny_reason(&call.name) {
                     return AuthorizationOutcome::Blocked(ToolResult {
@@ -303,9 +348,8 @@ impl<'a> ToolAuthorizer<'a> {
                     });
                 }
                 let decision = if let Some(reason) = hook_ask_reason {
-                    // 若存在钩子询问，先完成钩子审批；若同时越界且未获强制许可，下文仍落强制确认。
                     let hook_dec = gate_ref
-                        .ask_hook("pre_tool_use", reason, risk, &ctx.cancel)
+                        .ask_hook("pre_tool_use", reason, eval.risk, &ctx.cancel)
                         .await;
                     if forced_outside
                         && matches!(
@@ -317,10 +361,10 @@ impl<'a> ToolAuthorizer<'a> {
                             .ask_tool_with_resources_and_policy(
                                 &call.name,
                                 &effective_args,
-                                risk,
+                                eval.risk,
                                 &ctx.cancel,
-                                Some(&resource_refs),
-                                policy_decision,
+                                Some(&ref_strs),
+                                eval.policy_decision,
                                 true,
                             )
                             .await
@@ -332,10 +376,10 @@ impl<'a> ToolAuthorizer<'a> {
                         .ask_tool_with_resources_and_policy(
                             &call.name,
                             &effective_args,
-                            risk,
+                            eval.risk,
                             &ctx.cancel,
-                            Some(&resource_refs),
-                            policy_decision,
+                            Some(&ref_strs),
+                            eval.policy_decision,
                             forced_outside,
                         )
                         .await
@@ -345,60 +389,140 @@ impl<'a> ToolAuthorizer<'a> {
                     ReviewDecision::ApproveForSession => {
                         gate_ref.allow_for_session(&call.name);
                     }
+                    ReviewDecision::ApproveEdited { edited_args } => {
+                        if effective_args.is_object() && !edited_args.is_object() {
+                            record_edited_audit(
+                                ctx.audit_log.as_ref(),
+                                &call.name,
+                                zhuye_audit::AuditOutcome::Denied,
+                                eval.risk,
+                                &call.args,
+                                &edited_args,
+                                "edited_args must be JSON object",
+                            );
+                            return block_result(
+                                &call.id,
+                                format!(
+                                    "Edited args rejected for {}: expected JSON object",
+                                    call.name
+                                ),
+                                serde_json::json!({"approval": "edited_invalid", "edited_by_user": true}),
+                            );
+                        }
+                        let prev_outside_resolved = outside_write.as_ref().map(|(_, p)| p.clone());
+                        effective_args = edited_args;
+                        let re_eval = match self
+                            .evaluate_gates(
+                                &call.name,
+                                &call.id,
+                                tool,
+                                &mut ctx,
+                                &mut effective_args,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(ev) => ev,
+                            Err(blocked) => {
+                                record_edited_audit(
+                                    ctx.audit_log.as_ref(),
+                                    &call.name,
+                                    zhuye_audit::AuditOutcome::Denied,
+                                    eval.risk,
+                                    &call.args,
+                                    &effective_args,
+                                    "re-evaluation blocked by permission or path policy",
+                                );
+                                return blocked;
+                            }
+                        };
+                        // 若修订后的写目标转移到了新的工作区外路径，必须再次确认新路径本身，防止静默切换越界目标。
+                        if let Some((ref raw_new, ref res_new)) = re_eval.outside_write
+                            && prev_outside_resolved.as_ref() != Some(res_new)
+                        {
+                            let new_refs: Vec<&str> =
+                                re_eval.resource_refs.iter().map(String::as_str).collect();
+                            let follow_dec = gate_ref
+                                .ask_tool_forced_with_resources(
+                                    &call.name,
+                                    &effective_args,
+                                    re_eval.risk,
+                                    &ctx.cancel,
+                                    &new_refs,
+                                )
+                                .await;
+                            if !matches!(follow_dec, ReviewDecision::Approve) {
+                                record_edited_audit(
+                                    ctx.audit_log.as_ref(),
+                                    &call.name,
+                                    zhuye_audit::AuditOutcome::Denied,
+                                    re_eval.risk,
+                                    &call.args,
+                                    &effective_args,
+                                    "edited outside-workspace path not approved",
+                                );
+                                return block_from_error(
+                                    &call.id,
+                                    &ToolError::PermissionDenied {
+                                        reason: format!(
+                                            "用户未批准写入修订后的工作区外路径 {raw_new}"
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                        outside_write = re_eval.outside_write;
+                        match ctx.metadata.as_object_mut() {
+                            Some(obj) => {
+                                obj.insert("edited_by_user".into(), serde_json::json!(true));
+                                obj.insert("original_args".into(), call.args.clone());
+                            }
+                            None => {
+                                ctx.metadata = serde_json::json!({
+                                    "edited_by_user": true,
+                                    "original_args": call.args,
+                                });
+                            }
+                        }
+                        record_edited_audit(
+                            ctx.audit_log.as_ref(),
+                            &call.name,
+                            zhuye_audit::AuditOutcome::Allowed,
+                            re_eval.risk,
+                            &call.args,
+                            &effective_args,
+                            "re-evaluated and approved without saving session rule",
+                        );
+                    }
                     ReviewDecision::Deny { reason } => {
                         if let Some((raw, _)) = outside_write {
                             let err = ToolError::PermissionDenied {
                                 reason: format!("用户拒绝写入工作区外路径 {raw}: {reason}"),
                             };
-                            let output = tool_error_output(&err, 0);
-                            return AuthorizationOutcome::Blocked(ToolResult {
-                                call_id: call.id.clone(),
-                                content: output.content,
-                                is_error: true,
-                                elapsed_ms: 0,
-                                metadata: output.metadata,
-                                injected_reminders: Vec::new(),
-                            });
+                            return block_from_error(&call.id, &err);
                         }
-                        return AuthorizationOutcome::Blocked(ToolResult {
-                            call_id: call.id.clone(),
-                            content: vec![ContentBlock::text(format!("Approval denied: {reason}"))],
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: serde_json::json!({"approval": "denied"}),
-                            injected_reminders: Vec::new(),
-                        });
+                        return block_result(
+                            &call.id,
+                            format!("Approval denied: {reason}"),
+                            serde_json::json!({"approval": "denied"}),
+                        );
                     }
                     ReviewDecision::RejectForSession { reason } => {
                         if let Some((raw, _)) = outside_write {
-                            // 修复原因/依据：越界写的拒绝不写入工具级 session_deny，避免连带封死工作区内的正常写操作。
                             let err = ToolError::PermissionDenied {
                                 reason: format!("用户拒绝写入工作区外路径 {raw}: {reason}"),
                             };
-                            let output = tool_error_output(&err, 0);
-                            return AuthorizationOutcome::Blocked(ToolResult {
-                                call_id: call.id.clone(),
-                                content: output.content,
-                                is_error: true,
-                                elapsed_ms: 0,
-                                metadata: output.metadata,
-                                injected_reminders: Vec::new(),
-                            });
+                            return block_from_error(&call.id, &err);
                         }
                         gate_ref.deny_for_session(call.name.clone(), reason.clone());
-                        return AuthorizationOutcome::Blocked(ToolResult {
-                            call_id: call.id.clone(),
-                            content: vec![ContentBlock::text(format!(
-                                "Approval denied (will not ask again this session): {reason}"
-                            ))],
-                            is_error: true,
-                            elapsed_ms: 0,
-                            metadata: serde_json::json!({
+                        return block_result(
+                            &call.id,
+                            format!("Approval denied (will not ask again this session): {reason}"),
+                            serde_json::json!({
                                 "approval": "denied_for_session",
                                 "tool": call.name,
                             }),
-                            injected_reminders: Vec::new(),
-                        });
+                        );
                     }
                 }
             }

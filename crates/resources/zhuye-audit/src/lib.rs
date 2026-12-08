@@ -380,6 +380,12 @@ pub struct AuditLog {
     seq: Mutex<u64>,
 }
 
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog").finish_non_exhaustive()
+    }
+}
+
 impl AuditLog {
     /// 内存 sink 构造(序号从 1 起)。测试 / 嵌入方自定义存储用。
     pub fn new(sink: std::sync::Arc<dyn AuditSink>) -> AuditLog {

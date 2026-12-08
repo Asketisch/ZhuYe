@@ -147,7 +147,7 @@ impl RecoveryPlan {
 }
 
 /// run 级 journal。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunJournal {
     records: Vec<JournalRecord>,
 }

@@ -278,7 +278,7 @@ it('公开类型与 Rust wire 值一致', () => {
   expectTypeOf<TurnComplete['status']>().toEqualTypeOf<'success' | 'max_iterations' | 'stopped' | 'token_budget_exceeded'>();
   expectTypeOf<AbortReason>().toEqualTypeOf<{ type: 'user_interrupt' } | { type: 'shutdown' } | { type: 'error'; code: string; message: string }>();
   expectTypeOf<PlanApprovalChoice>().toEqualTypeOf<'auto_mode' | 'manual_approve' | 'revise'>();
-  expectTypeOf<ReviewDecision>().toEqualTypeOf<'approve' | 'approve_for_session' | { deny: { reason: string } }>();
+  expectTypeOf<ReviewDecision>().toEqualTypeOf<'approve' | 'approve_for_session' | { approve_edited: { edited_args: Record<string, unknown> } } | { deny: { reason: string } }>();
   expectTypeOf<ToolCallOutputDelta>().toEqualTypeOf<{ type: 'tool_call_output_delta'; call_id: string; delta: string; is_stderr: boolean }>();
   // v1.10+ 思考强度阶梯含 xhigh / max / ultra(变体级 additive,旧值不变)。
   expectTypeOf<ReasoningEffort>().toEqualTypeOf<'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>();

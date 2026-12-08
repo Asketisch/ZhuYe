@@ -283,6 +283,11 @@ impl std::str::FromStr for PlanId {
 pub enum ReviewDecision {
     /// 仅批准本次调用。
     Approve,
+    /// 修订参数后仅批准本次调用（执行引擎必须重新走完整权限、路径与风险校验并记审计）。
+    ApproveEdited {
+        /// 用户修订后的工具参数。
+        edited_args: serde_json::Value,
+    },
     /// 拒绝本次调用,工具不执行;`reason` 作为错误结果反馈给模型。
     Deny {
         /// 拒绝原因;审批门在取消、中断、超时或命中拒绝规则时也会自行合成。

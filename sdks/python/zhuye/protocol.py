@@ -86,8 +86,18 @@ class ReviewDecisionDeny(TypedDict):
     deny: ReviewDecisionDenyReason
 
 
+class ReviewDecisionApproveEditedBody(TypedDict):
+    edited_args: dict[str, Any]
+
+
+class ReviewDecisionApproveEdited(TypedDict):
+    approve_edited: ReviewDecisionApproveEditedBody
+
+
 ReviewDecisionApprove = Literal["approve", "approve_for_session"]
-ReviewDecision = Union[ReviewDecisionApprove, ReviewDecisionDeny]
+ReviewDecision = Union[
+    ReviewDecisionApprove, ReviewDecisionDeny, ReviewDecisionApproveEdited
+]
 
 
 class ToolApprovalOp(TypedDict):

@@ -49,18 +49,20 @@ pub use team_preset::{
 
 pub use dag::levels_from_topo;
 /// F33:Durable execution(run 级 journal + 断点续跑 + checkpoint)。
-#[cfg(feature = "experimental")]
 pub mod durable;
 /// F32:动态工作流控制流(条件边 / 循环 / 并行竞速 / 节点策略)。
-#[cfg(feature = "experimental")]
 pub mod flow;
-#[cfg(feature = "experimental")]
+/// DAG 工作流统一执行与 JSON Checkpoint 断点恢复。
+pub mod flow_runner;
 pub use durable::{Checkpoint, JournalRecord, RecoveryAction, RecoveryPlan, RunJournal};
 pub use error::PipelineError;
-#[cfg(feature = "experimental")]
 pub use flow::{
     EdgeCondition, FlowEdge, FlowError, FlowNode, FlowSpec, LoopSpec, NodeErrorPolicy, NodePolicy,
     ParallelSpec, validate_flow, worst_case_iterations,
+};
+pub use flow_runner::{
+    FlowCheckpointState, FlowRunReport, FlowStepOutcome, execute_flow_with_checkpoint,
+    load_checkpoint_file, save_checkpoint_file,
 };
 pub use graph::DiGraph;
 pub use nodes::{

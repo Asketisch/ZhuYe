@@ -276,6 +276,10 @@ pub struct AgentConfig {
     pub sandbox_writable: Vec<PathBuf>,
     /// v1.x:`[sandbox].allow_network` 透传。
     pub sandbox_network: Option<bool>,
+    /// `[sandbox].network_allowlist` 出站域名白名单透传。
+    pub sandbox_network_allowlist: Vec<String>,
+    /// `[sandbox].strict_network` 严格出站白名单策略透传。
+    pub sandbox_strict_network: bool,
     /// 会话级 `.git` 归属快照(见 `zhuye_sandbox::GitProtectionSnapshot`)。
     /// `AgentConfig::new` 创建,整条会话(含子代理)共享同一份判定;
     /// 经 `tool_context()` 透传到每个 `ToolContext`。
@@ -413,6 +417,8 @@ pub struct InheritablePolicy {
     pub sandbox_default: Option<bool>,
     pub sandbox_writable: Vec<PathBuf>,
     pub sandbox_network: Option<bool>,
+    pub sandbox_network_allowlist: Vec<String>,
+    pub sandbox_strict_network: bool,
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
     pub sandbox_protect_git: Option<bool>,
     pub tool_env: HashMap<String, String>,
@@ -505,6 +511,8 @@ impl AgentConfig {
             sandbox_default: None,
             sandbox_writable: Vec::new(),
             sandbox_network: None,
+            sandbox_network_allowlist: Vec::new(),
+            sandbox_strict_network: false,
             git_protection: Some(zhuye_sandbox::GitProtectionSnapshot::new()),
             sandbox_protect_git: None,
             effort_model_routes: Arc::new(RwLock::new(HashMap::new())),
@@ -592,6 +600,8 @@ impl AgentConfig {
             sandbox_default: self.sandbox_default,
             sandbox_writable: self.sandbox_writable.clone(),
             sandbox_network: self.sandbox_network,
+            sandbox_network_allowlist: self.sandbox_network_allowlist.clone(),
+            sandbox_strict_network: self.sandbox_strict_network,
             git_protection: self.git_protection.clone(),
             sandbox_protect_git: self.sandbox_protect_git,
             tool_env: self.tool_env.clone(),
@@ -629,6 +639,8 @@ impl AgentConfig {
         self.sandbox_default = inherited.sandbox_default;
         self.sandbox_writable = inherited.sandbox_writable;
         self.sandbox_network = inherited.sandbox_network;
+        self.sandbox_network_allowlist = inherited.sandbox_network_allowlist;
+        self.sandbox_strict_network = inherited.sandbox_strict_network;
         self.git_protection = inherited.git_protection;
         self.sandbox_protect_git = inherited.sandbox_protect_git;
         self.tool_env = inherited.tool_env;
@@ -767,6 +779,9 @@ impl AgentConfig {
         // 框架内无任何消费方,只有桌面端自己解析)。
         ctx.os_sandbox_writable = self.sandbox_writable.clone();
         ctx.os_sandbox_network = self.sandbox_network;
+        ctx.os_sandbox_network_allowlist = self.sandbox_network_allowlist.clone();
+        ctx.os_sandbox_strict_network = self.sandbox_strict_network;
+        ctx.audit_log = self.audit_log.clone();
         ctx.git_protection = self.git_protection.clone();
         ctx.allow_git_write = self.sandbox_protect_git.map(|protect| !protect);
         // 在飞异步子代理登记表:工具侧(`call_<role>` 的 mode="async")
@@ -837,6 +852,17 @@ impl AgentConfig {
     /// v1.x:注入 `[sandbox].allow_network`。
     pub fn with_sandbox_network(mut self, allow: Option<bool>) -> Self {
         self.sandbox_network = allow;
+        self
+    }
+
+    /// 注入 `[sandbox].network_allowlist` 与 `strict_network`。
+    pub fn with_sandbox_network_allowlist(
+        mut self,
+        allowlist: Vec<String>,
+        strict_network: bool,
+    ) -> Self {
+        self.sandbox_network_allowlist = allowlist;
+        self.sandbox_strict_network = strict_network;
         self
     }
 

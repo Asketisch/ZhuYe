@@ -679,10 +679,566 @@ mod executor_tests {
             args: serde_json::json!({"text": "$9.result"}),
             bind: None,
         }]);
-        let receipt = execute_plan(&plan, |_t, _a| async { ("x".to_string(), false) })
+        let err = execute_plan(&plan, |_t, _a| async { ("x".to_string(), false) })
             .await
             .expect("execute");
-        assert!(receipt.results[0].is_error);
-        assert!(receipt.any_error);
+        assert!(err.results[0].is_error);
+        assert!(err.any_error);
+    }
+}
+
+// ── 受限 PTC 脚本运行时与会话 KV 存储（S4.3）───────────────────────────────
+
+/// 会话级 KV 键值存储（供 PTC 脚本在多次调用间复用中间态；不持久化密钥）。
+#[derive(Debug, Clone, Default)]
+pub struct CodeModeStore {
+    inner: std::sync::Arc<parking_lot::RwLock<HashMap<String, serde_json::Value>>>,
+}
+
+impl CodeModeStore {
+    /// 单实例最多允许保存的键数量。
+    pub const MAX_KEYS: usize = 256;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(&self, key: impl Into<String>, value: serde_json::Value) -> Result<(), String> {
+        let key = key.into();
+        if key.trim().is_empty() || key.len() > 128 {
+            return Err("store key 不能为空且长度不得超过 128 字节".to_string());
+        }
+        let mut map = self.inner.write();
+        if !map.contains_key(&key) && map.len() >= Self::MAX_KEYS {
+            return Err(format!("CodeModeStore 键数量超出上限 ({})", Self::MAX_KEYS));
+        }
+        map.insert(key, value);
+        Ok(())
+    }
+
+    pub fn load(&self, key: &str) -> Option<serde_json::Value> {
+        self.inner.read().get(key).cloned()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.inner.read().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+}
+
+/// 受限 PTC 脚本运行预算（防无限循环与超额工具调用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptBudget {
+    /// 允许执行的总工具调用次数上限（默认 32）。
+    #[serde(default = "default_max_steps")]
+    pub max_calls: usize,
+    /// 允许执行的总语句步数上限（默认 128）。
+    #[serde(default = "default_max_vm_steps")]
+    pub max_steps: usize,
+}
+
+fn default_max_vm_steps() -> usize {
+    128
+}
+
+impl Default for ScriptBudget {
+    fn default() -> Self {
+        Self {
+            max_calls: default_max_steps(),
+            max_steps: default_max_vm_steps(),
+        }
+    }
+}
+
+/// 受限 PTC 脚本 AST 语句（严禁文件系统 / 网络 / 环境变量直接原语；全部副作用必须经过 `call`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ScriptStmt {
+    /// 调用已注册工具（路由至 `ToolExecutionQueue`，受权限与沙箱完整约束）。
+    Call {
+        tool: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default)]
+        bind: Option<String>,
+    },
+    /// 写入会话 KV 缓存 `store(key, value)`。
+    Store {
+        key: String,
+        value: serde_json::Value,
+    },
+    /// 读取会话 KV 缓存 `load(key)` 到局部变量。
+    Load { key: String, bind: String },
+    /// 绑定局部变量。
+    Set {
+        var: String,
+        value: serde_json::Value,
+    },
+    /// 条件分支：当变量文本包含 `needle` 时走 `then_body`，否则走 `else_body`。
+    IfContains {
+        var: String,
+        needle: String,
+        #[serde(default)]
+        then_body: Vec<ScriptStmt>,
+        #[serde(default)]
+        else_body: Vec<ScriptStmt>,
+    },
+    /// 有界集合遍历（遍历字面数组或由变量引用的 JSON 数组）。
+    ForEach {
+        var: String,
+        items: serde_json::Value,
+        #[serde(default)]
+        body: Vec<ScriptStmt>,
+    },
+    /// 结束脚本并返回结果表达式。
+    Return { value: serde_json::Value },
+}
+
+/// 受限 PTC 脚本程序体。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScriptProgram {
+    #[serde(default)]
+    pub statements: Vec<ScriptStmt>,
+    #[serde(default)]
+    pub budget: ScriptBudget,
+}
+
+/// PTC 脚本执行回执。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScriptReceipt {
+    pub tool_calls: usize,
+    pub steps_executed: usize,
+    pub return_value: Option<serde_json::Value>,
+    pub step_results: Vec<StepResult>,
+    pub any_error: bool,
+}
+
+impl ScriptProgram {
+    /// 从 JSON（`ScriptProgram` 或 `CallPlan`）或受限脚本 DSL 解析程序。
+    pub fn parse_source(source: &str) -> Result<Self, PlanError> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(PlanError::Empty);
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(prog) = serde_json::from_str::<ScriptProgram>(trimmed)
+                && !prog.statements.is_empty()
+            {
+                return Ok(prog);
+            }
+            if let Ok(plan) = serde_json::from_str::<CallPlan>(trimmed) {
+                plan.validate()?;
+                let stmts = plan
+                    .steps
+                    .into_iter()
+                    .map(|s| ScriptStmt::Call {
+                        tool: s.tool,
+                        args: s.args,
+                        bind: s.bind,
+                    })
+                    .collect();
+                return Ok(ScriptProgram {
+                    statements: stmts,
+                    budget: ScriptBudget {
+                        max_calls: plan.max_steps,
+                        max_steps: plan.max_steps.saturating_mul(4).max(32),
+                    },
+                });
+            }
+        }
+        parse_dsl_lines(trimmed)
+    }
+}
+
+fn parse_dsl_lines(src: &str) -> Result<ScriptProgram, PlanError> {
+    let mut statements = Vec::new();
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("return ") {
+            let val = parse_dsl_value(rest.trim());
+            statements.push(ScriptStmt::Return { value: val });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("store ") {
+            let (key, val_str) = split_key_value_token(rest.trim()).ok_or_else(|| {
+                PlanError::UnresolvedReference {
+                    index: idx,
+                    reference: format!("invalid store syntax: {line}"),
+                }
+            })?;
+            statements.push(ScriptStmt::Store {
+                key,
+                value: parse_dsl_value(val_str),
+            });
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=')
+            && !lhs.trim().contains(' ')
+            && !lhs.trim().starts_with('{')
+        {
+            let var = lhs.trim().strip_prefix("let ").unwrap_or(lhs.trim()).trim();
+            let rhs = rhs.trim();
+            if let Some(load_arg) = rhs.strip_prefix("load ") {
+                let key = unquote_token(load_arg.trim()).to_string();
+                statements.push(ScriptStmt::Load {
+                    key,
+                    bind: var.to_string(),
+                });
+                continue;
+            }
+            if let Some(call_rest) = rhs.strip_prefix("call ") {
+                let (tool, args) = parse_dsl_call(call_rest.trim(), idx)?;
+                statements.push(ScriptStmt::Call {
+                    tool,
+                    args,
+                    bind: Some(var.to_string()),
+                });
+                continue;
+            }
+            statements.push(ScriptStmt::Set {
+                var: var.to_string(),
+                value: parse_dsl_value(rhs),
+            });
+            continue;
+        }
+        if let Some(call_rest) = line.strip_prefix("call ") {
+            let (tool, args) = parse_dsl_call(call_rest.trim(), idx)?;
+            statements.push(ScriptStmt::Call {
+                tool,
+                args,
+                bind: None,
+            });
+            continue;
+        }
+        return Err(PlanError::UnresolvedReference {
+            index: idx,
+            reference: format!("unsupported restricted script statement: {line}"),
+        });
+    }
+    if statements.is_empty() {
+        return Err(PlanError::Empty);
+    }
+    Ok(ScriptProgram {
+        statements,
+        budget: ScriptBudget::default(),
+    })
+}
+
+fn unquote_token(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+fn parse_dsl_value(s: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(s)
+        .unwrap_or_else(|_| serde_json::Value::String(unquote_token(s).to_string()))
+}
+
+fn split_key_value_token(s: &str) -> Option<(String, &str)> {
+    if let Some(after_q) = s.strip_prefix('"')
+        && let Some(end_q) = after_q.find('"')
+    {
+        let key = after_q[..end_q].to_string();
+        let rest = after_q[end_q + 1..].trim();
+        return (!rest.is_empty()).then_some((key, rest));
+    }
+    s.split_once(char::is_whitespace)
+        .map(|(k, v)| (k.trim().to_string(), v.trim()))
+}
+
+fn parse_dsl_call(rest: &str, idx: usize) -> Result<(String, serde_json::Value), PlanError> {
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let tool = parts.next().unwrap_or("").trim().to_string();
+    if tool.is_empty() {
+        return Err(PlanError::EmptyToolName { index: idx });
+    }
+    let args = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(json_str) => serde_json::from_str::<serde_json::Value>(json_str).map_err(|e| {
+            PlanError::UnresolvedReference {
+                index: idx,
+                reference: format!("invalid call JSON args ({e}): {json_str}"),
+            }
+        })?,
+        None => serde_json::json!({}),
+    };
+    Ok((tool, args))
+}
+
+struct ScriptVm<'a, F> {
+    store: &'a CodeModeStore,
+    budget: ScriptBudget,
+    vars: HashMap<String, serde_json::Value>,
+    step_results: Vec<StepResult>,
+    tool_calls: usize,
+    steps_executed: usize,
+    any_error: bool,
+    return_value: Option<serde_json::Value>,
+    execute: F,
+}
+
+impl<'a, F, Fut> ScriptVm<'a, F>
+where
+    F: Fn(String, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = (String, bool)>,
+{
+    fn resolve_var_or_json(&self, val: &serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::String(s) => {
+                if let Some(var_ref) = s.strip_prefix('$') {
+                    if let Some((root, field)) = var_ref.split_once('.') {
+                        if let Some(bound) = self.vars.get(root) {
+                            return match field {
+                                "result" | "text" | "value" => bound.clone(),
+                                _ => bound.get(field).cloned().unwrap_or(serde_json::Value::Null),
+                            };
+                        }
+                    } else if let Some(bound) = self.vars.get(var_ref) {
+                        return bound.clone();
+                    }
+                }
+                serde_json::Value::String(s.clone())
+            }
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.iter().map(|v| self.resolve_var_or_json(v)).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.resolve_var_or_json(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn exec_block<'b>(
+        &'b mut self,
+        stmts: &'b [ScriptStmt],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, PlanError>> + 'b>> {
+        Box::pin(async move {
+            for stmt in stmts {
+                if self.return_value.is_some() {
+                    return Ok(true);
+                }
+                if self.steps_executed >= self.budget.max_steps {
+                    return Err(PlanError::TooManySteps {
+                        got: self.steps_executed + 1,
+                        max: self.budget.max_steps,
+                    });
+                }
+                self.steps_executed += 1;
+
+                match stmt {
+                    ScriptStmt::Call { tool, args, bind } => {
+                        if tool.trim().is_empty() {
+                            return Err(PlanError::EmptyToolName {
+                                index: self.step_results.len(),
+                            });
+                        }
+                        if self.tool_calls >= self.budget.max_calls {
+                            return Err(PlanError::TooManySteps {
+                                got: self.tool_calls + 1,
+                                max: self.budget.max_calls,
+                            });
+                        }
+                        self.tool_calls += 1;
+                        let resolved_args = self.resolve_var_or_json(args);
+                        let (text, is_error) = (self.execute)(tool.clone(), resolved_args).await;
+                        if is_error {
+                            self.any_error = true;
+                        }
+                        let idx = self.step_results.len();
+                        if let Some(name) = bind {
+                            self.vars
+                                .insert(name.clone(), serde_json::Value::String(text.clone()));
+                        }
+                        self.vars
+                            .insert(idx.to_string(), serde_json::Value::String(text.clone()));
+                        self.step_results.push(StepResult {
+                            index: idx,
+                            tool: tool.clone(),
+                            text,
+                            is_error,
+                            skipped: false,
+                        });
+                    }
+                    ScriptStmt::Store { key, value } => {
+                        let resolved = self.resolve_var_or_json(value);
+                        self.store.store(key, resolved).map_err(|e| {
+                            PlanError::UnresolvedReference {
+                                index: self.steps_executed,
+                                reference: e,
+                            }
+                        })?;
+                    }
+                    ScriptStmt::Load { key, bind } => {
+                        let val = self.store.load(key).unwrap_or(serde_json::Value::Null);
+                        self.vars.insert(bind.clone(), val);
+                    }
+                    ScriptStmt::Set { var, value } => {
+                        let resolved = self.resolve_var_or_json(value);
+                        self.vars.insert(var.clone(), resolved);
+                    }
+                    ScriptStmt::IfContains {
+                        var,
+                        needle,
+                        then_body,
+                        else_body,
+                    } => {
+                        let haystack = match self.vars.get(var) {
+                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        let branch = if haystack.contains(needle) {
+                            then_body
+                        } else {
+                            else_body
+                        };
+                        if self.exec_block(branch).await? {
+                            return Ok(true);
+                        }
+                    }
+                    ScriptStmt::ForEach { var, items, body } => {
+                        let resolved_items = self.resolve_var_or_json(items);
+                        let list = match resolved_items {
+                            serde_json::Value::Array(arr) => arr,
+                            serde_json::Value::String(s) => s
+                                .lines()
+                                .filter(|l| !l.trim().is_empty())
+                                .map(|l| serde_json::Value::String(l.to_string()))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        for item in list {
+                            self.vars.insert(var.clone(), item);
+                            if self.exec_block(body).await? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    ScriptStmt::Return { value } => {
+                        let resolved = self.resolve_var_or_json(value);
+                        self.return_value = Some(resolved);
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+}
+
+/// 在受限 PTC 虚拟机内执行 [`ScriptProgram`]：
+/// - 所有工具调用必须经 `execute` 回调（由宿主对接 `ToolExecutionQueue`）；
+/// - 无任何直接文件系统 / 网络 / 子进程接口；
+/// - 共享 [`CodeModeStore`] 实现跨调用 `store` / `load`。
+pub async fn execute_script<F, Fut>(
+    program: &ScriptProgram,
+    store: &CodeModeStore,
+    execute: F,
+) -> Result<ScriptReceipt, PlanError>
+where
+    F: Fn(String, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = (String, bool)>,
+{
+    if program.statements.is_empty() {
+        return Err(PlanError::Empty);
+    }
+    let mut vm = ScriptVm {
+        store,
+        budget: program.budget,
+        vars: HashMap::new(),
+        step_results: Vec::new(),
+        tool_calls: 0,
+        steps_executed: 0,
+        any_error: false,
+        return_value: None,
+        execute,
+    };
+    vm.exec_block(&program.statements).await?;
+    Ok(ScriptReceipt {
+        tool_calls: vm.tool_calls,
+        steps_executed: vm.steps_executed,
+        return_value: vm.return_value,
+        step_results: vm.step_results,
+        any_error: vm.any_error,
+    })
+}
+
+#[cfg(test)]
+mod script_runtime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restricted_script_dsl_dispatches_and_persists_kv() {
+        let store = CodeModeStore::new();
+        let src = r#"
+# 第一轮调用并存入 KV
+a = call echo {"text": "hello-ptc"}
+store "last_msg" $a
+return $a
+"#;
+        let prog = ScriptProgram::parse_source(src).unwrap();
+        let receipt = execute_script(&prog, &store, |_tool, args| async move {
+            (args["text"].as_str().unwrap_or("").to_string(), false)
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.tool_calls, 1);
+        assert_eq!(
+            receipt.return_value,
+            Some(serde_json::Value::String("hello-ptc".into()))
+        );
+
+        // 第二轮跨调用从 KV load
+        let prog2 = ScriptProgram::parse_source(
+            r#"
+prev = load "last_msg"
+b = call echo {"text": "$prev"}
+return $b
+"#,
+        )
+        .unwrap();
+        let receipt2 = execute_script(&prog2, &store, |_tool, args| async move {
+            (args["text"].as_str().unwrap_or("").to_string(), false)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            receipt2.return_value,
+            Some(serde_json::Value::String("hello-ptc".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_script_enforces_loop_and_budget_bounds() {
+        let store = CodeModeStore::new();
+        let prog = ScriptProgram {
+            statements: vec![ScriptStmt::ForEach {
+                var: "item".into(),
+                items: serde_json::json!(["a", "b", "c", "d", "e"]),
+                body: vec![ScriptStmt::Call {
+                    tool: "echo".into(),
+                    args: serde_json::json!({"text": "$item"}),
+                    bind: None,
+                }],
+            }],
+            budget: ScriptBudget {
+                max_calls: 2,
+                max_steps: 20,
+            },
+        };
+        let err = execute_script(&prog, &store, |_t, a| async move {
+            (a["text"].as_str().unwrap_or("").to_string(), false)
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PlanError::TooManySteps { max: 2, .. }));
     }
 }

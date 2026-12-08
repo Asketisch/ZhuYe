@@ -6,7 +6,6 @@
 //! - [`office`]：Word / Excel / PPT / PDF 的读取与提取（F37）。
 
 pub mod child_process;
-#[cfg(feature = "experimental")]
 pub mod code_mode;
 pub mod office;
 pub mod remote;

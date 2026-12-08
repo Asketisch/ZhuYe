@@ -72,7 +72,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 7. **按需工具转发必须保留门控和审批** —— `deferred_call` 仅在入口已注册时展开 MCP 目标,目标权限与 hook 按真实工具执行;禁止嵌套转发及绕过队列的直接转发。
 8. **工具批次屏障** —— 只并发连续的安全调用,非安全调用等待之前的调用完成并阻止后续调用提前开始;结果保持输入顺序。
 9. **工具执行记录** —— 严格模式下未声明只读的工具执行前必须持久化开始记录;并发安全与无副作用是不同声明。
-10. **实验特性门控** —— `zhuye-compact` (`context_gov`)、`zhuye-hooks` (`extended`/`reviewer`)、`zhuye-memory` (`longtail`/`evolution`/`extract`/`hybrid`)、`zhuye-prompt` (`mentions`/`rules`)、`zhuye-tools` (`execution::code_mode`) 与 `zhuye-llm` (`RoleBinding`/`CapabilitySlots`) 统一经 `[features] experimental` 门控;变动需同步跑默认与 `--features experimental` 检查。
+10. **实验特性门控** —— `zhuye-compact` (`context_gov`)、`zhuye-hooks` (`extended`/`reviewer`)、`zhuye-memory` (`longtail`/`evolution`/`extract`/`hybrid`)、`zhuye-prompt` (`mentions`/`rules`) 与 `zhuye-llm` (`RoleBinding`/`CapabilitySlots`) 统一经 `[features] experimental` 门控;变动需同步跑默认与 `--features experimental` 检查。（S4.3 已将 `zhuye-tools::execution::code_mode` 晋升为常驻模块）。
 
 ## 核心文件导航
 

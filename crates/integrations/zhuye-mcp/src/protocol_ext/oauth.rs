@@ -789,9 +789,17 @@ pub enum TokenGrant {
         refresh_token: String,
         scope: Option<String>,
     },
+    /// `authorization_code` + PKCE `code_verifier`。
+    AuthorizationCode {
+        client_id: String,
+        client_secret: Option<String>,
+        code: String,
+        redirect_uri: String,
+        code_verifier: String,
+    },
 }
 
-/// 用授权码换 token(client_credentials / refresh_token)。
+/// 用授权码换 token(client_credentials / refresh_token / authorization_code+PKCE)。
 pub async fn request_token(
     http: &reqwest::Client,
     token_url: &str,
@@ -825,6 +833,22 @@ pub async fn request_token(
             }
             if let Some(scope) = scope {
                 form.push(("scope", scope.clone()));
+            }
+        }
+        TokenGrant::AuthorizationCode {
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+        } => {
+            form.push(("grant_type", "authorization_code".to_string()));
+            form.push(("client_id", client_id.clone()));
+            form.push(("code", code.clone()));
+            form.push(("redirect_uri", redirect_uri.clone()));
+            form.push(("code_verifier", code_verifier.clone()));
+            if let Some(secret) = client_secret {
+                form.push(("client_secret", secret.clone()));
             }
         }
     }
@@ -865,6 +889,277 @@ pub async fn resolve_token(
     oauth: &crate::config::McpOAuthConfig,
     resource_url: &str,
 ) -> Result<Option<String>, McpError> {
+    resolve_token_with_secrets(http, oauth, "", resource_url, None).await
+}
+
+/// 生成密码学强度随机 PKCE 挑战对（SHA-256 + base64url 无填充）。
+pub fn generate_pkce_challenge() -> PkceChallenge {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let verifier = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    PkceChallenge::from_verifier(verifier, |v| {
+        let digest = Sha256::digest(v.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+    })
+}
+
+/// 构造 Authorization Code + PKCE 授权跳转 URL。
+pub fn build_pkce_authorization_url(
+    authorization_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    scope: Option<&str>,
+    pkce: &PkceChallenge,
+) -> String {
+    let mut pairs = vec![
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("state", state),
+        ("code_challenge", pkce.challenge.as_str()),
+        ("code_challenge_method", pkce.method.as_str()),
+    ];
+    if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+        pairs.push(("scope", sc));
+    }
+    let query = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let sep = if authorization_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    format!("{authorization_url}{sep}{query}")
+}
+
+/// 本地回环 OAuth 回调监听句柄（绑定 `127.0.0.1:0` 动态端口）。
+pub struct LoopbackAuthServer {
+    listener: tokio::net::TcpListener,
+    pub redirect_uri: String,
+    expected_state: String,
+}
+
+impl LoopbackAuthServer {
+    /// 绑定本机临时回环端口，返回实际可用的 `redirect_uri`。
+    pub async fn bind(expected_state: impl Into<String>) -> Result<Self, McpError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(McpError::Spawn)?;
+        let port = listener.local_addr().map_err(McpError::Spawn)?.port();
+        Ok(Self {
+            listener,
+            redirect_uri: format!("http://127.0.0.1:{port}/callback"),
+            expected_state: expected_state.into(),
+        })
+    }
+
+    /// 等待浏览器重定向回调并校验 CSRF `state`，返回授权码 `code`。
+    pub async fn wait_for_code(self, timeout: std::time::Duration) -> Result<String, McpError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(McpError::Initialize("MCP OAuth 浏览器授权超时".into()));
+            }
+            let accepted = tokio::time::timeout(remaining, self.listener.accept())
+                .await
+                .map_err(|_| McpError::Initialize("MCP OAuth 浏览器授权超时".into()))?
+                .map_err(McpError::Spawn)?;
+            let (mut stream, _) = accepted;
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path_part = first_line.split_whitespace().nth(1).unwrap_or("/");
+            if path_part.starts_with("/favicon.ico") {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let query = path_part.split_once('?').map_or("", |(_, q)| q);
+            let mut params = BTreeMap::new();
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    params.insert(k.to_string(), url_decode(v));
+                }
+            }
+            if params.get("state").map(String::as_str) != Some(self.expected_state.as_str()) {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nOAuth state mismatch")
+                    .await;
+                return Err(McpError::AuthRequired("OAuth 回调 state 校验失败".into()));
+            }
+            if let Some(err) = params.get("error") {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nOAuth denied",
+                    )
+                    .await;
+                return Err(McpError::AuthRequired(format!("OAuth 授权被拒绝: {err}")));
+            }
+            let Some(code) = params.remove("code").filter(|c| !c.is_empty()) else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nMissing code",
+                    )
+                    .await;
+                return Err(McpError::AuthRequired("OAuth 回调缺少授权码 code".into()));
+            };
+            let html = "<html><body><h3>Authorization completed.</h3><p>You may close this window and return to ZhuYe.</p></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return Ok(code);
+        }
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 生成 MCP OAuth 在 `zhuye-secrets` 中的标准凭据键。
+pub fn oauth_secret_key(server_name: &str) -> String {
+    let sanitized: String = server_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("mcp_oauth_{sanitized}")
+}
+
+/// 将 [`OAuthToken`] 加密存储至 `zhuye-secrets`（绝不写入 config.toml 明文）。
+pub fn save_oauth_token(
+    secrets_dir: &std::path::Path,
+    server_name: &str,
+    token: &OAuthToken,
+) -> Result<(), McpError> {
+    let store = zhuye_secrets::SecretStore::open(secrets_dir)
+        .map_err(|e| McpError::Initialize(format!("打开 secrets store 失败: {e}")))?;
+    let json = serde_json::to_string(token)
+        .map_err(|e| McpError::Initialize(format!("序列化 OAuth token 失败: {e}")))?;
+    store
+        .set(&oauth_secret_key(server_name), &json)
+        .map_err(|e| McpError::Initialize(format!("保存 OAuth token 失败: {e}")))?;
+    Ok(())
+}
+
+/// 从 `zhuye-secrets` 读取已保存的 MCP OAuth token（兼容纯 token 串或 JSON 负载）。
+pub fn load_oauth_token(
+    secrets_dir: &std::path::Path,
+    server_name: &str,
+) -> Result<Option<OAuthToken>, McpError> {
+    let store = zhuye_secrets::SecretStore::open(secrets_dir)
+        .map_err(|e| McpError::Initialize(format!("打开 secrets store 失败: {e}")))?;
+    let key = oauth_secret_key(server_name);
+    let Some(raw) = store
+        .get(&key)
+        .map_err(|e| McpError::Initialize(format!("读取 OAuth token 失败: {e}")))?
+    else {
+        return Ok(None);
+    };
+    if let Ok(parsed) = serde_json::from_str::<OAuthToken>(&raw) {
+        return Ok(Some(parsed));
+    }
+    Ok(Some(OAuthToken {
+        access_token: raw,
+        refresh_token: None,
+        expires_at: None,
+        scope: None,
+    }))
+}
+
+/// 删除 `zhuye-secrets` 中存储的 MCP OAuth token。
+pub fn delete_oauth_token(
+    secrets_dir: &std::path::Path,
+    server_name: &str,
+) -> Result<bool, McpError> {
+    let store = zhuye_secrets::SecretStore::open(secrets_dir)
+        .map_err(|e| McpError::Initialize(format!("打开 secrets store 失败: {e}")))?;
+    store
+        .delete(&oauth_secret_key(server_name))
+        .map_err(|e| McpError::Initialize(format!("删除 OAuth token 失败: {e}")))
+}
+
+/// 用 PKCE Authorization Code 换取访问令牌并安全加密持久化到 `zhuye-secrets`。
+pub async fn exchange_pkce_code_and_store(
+    http: &reqwest::Client,
+    server_name: &str,
+    token_url: &str,
+    grant: &TokenGrant,
+    secrets_dir: &std::path::Path,
+) -> Result<OAuthToken, McpError> {
+    let token = request_token(http, token_url, grant).await?;
+    save_oauth_token(secrets_dir, server_name, &token)?;
+    Ok(token)
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// 解析可用 bearer token：
+/// 静态 `token` → `token_env` → `zhuye-secrets` 持久化令牌（过期自动刷新并回写）→ `refresh_token`/`client_credentials`。
+pub async fn resolve_token_with_secrets(
+    http: &reqwest::Client,
+    oauth: &crate::config::McpOAuthConfig,
+    server_name: &str,
+    resource_url: &str,
+    secrets_dir: Option<&std::path::Path>,
+) -> Result<Option<String>, McpError> {
     if let Some(token) = oauth
         .token
         .as_ref()
@@ -878,7 +1173,41 @@ pub async fn resolve_token(
     {
         return Ok(Some(value.trim().to_string()));
     }
-    // 需要换 token:必须有 client_id(或 refresh_token)。
+
+    // 检查加密存储中的用户授权令牌（支持无感 refresh_token 刷新写回）。
+    if let Some(dir) = secrets_dir
+        && !server_name.trim().is_empty()
+        && let Ok(Some(saved)) = load_oauth_token(dir, server_name)
+    {
+        let now = current_unix_secs();
+        if !saved.is_expired_at(now) {
+            return Ok(Some(saved.access_token));
+        }
+        if let Some(refresh) = saved.refresh_token.clone() {
+            let token_url = match oauth.token_url.clone().filter(|v| !v.is_empty()) {
+                Some(u) => Some(u),
+                None => discover_protected_resource(http, resource_url, None)
+                    .await
+                    .ok()
+                    .and_then(|e| e.token_url),
+            };
+            if let Some(t_url) = token_url {
+                let refreshed = request_token(
+                    http,
+                    &t_url,
+                    &TokenGrant::RefreshToken {
+                        client_id: oauth.client_id.clone(),
+                        refresh_token: refresh,
+                        scope: oauth.scope.clone(),
+                    },
+                )
+                .await?;
+                let _ = save_oauth_token(dir, server_name, &refreshed);
+                return Ok(Some(refreshed.access_token));
+            }
+        }
+    }
+
     let refresh_token = oauth
         .refresh_token
         .clone()
@@ -938,5 +1267,55 @@ mod runtime_tests {
             split_origin_path("https://h"),
             ("https://h".to_string(), String::new())
         );
+    }
+
+    #[tokio::test]
+    async fn pkce_loopback_secret_storage_and_resolve_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkce = generate_pkce_challenge();
+        assert_eq!(pkce.method, "S256");
+        assert_ne!(pkce.verifier, pkce.challenge);
+
+        let url = build_pkce_authorization_url(
+            "https://auth.example.com/authorize",
+            "cli-client",
+            "http://127.0.0.1:9999/callback",
+            "csrf-1",
+            Some("read write"),
+            &pkce,
+        );
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("state=csrf-1"));
+
+        // 测试真实 loopback 回调接收授权码与 state 校验
+        let server = LoopbackAuthServer::bind("state-xyz").await.unwrap();
+        let cb_url = format!("{}?code=auth-code-99&state=state-xyz", server.redirect_uri);
+        let client = reqwest::Client::new();
+        let wait_fut = server.wait_for_code(std::time::Duration::from_secs(5));
+        let send_fut = client.get(&cb_url).send();
+        let (code_res, http_res) = tokio::join!(wait_fut, send_fut);
+        assert_eq!(code_res.unwrap(), "auth-code-99");
+        assert!(http_res.unwrap().status().is_success());
+
+        // 加密写入 secrets 并通过 resolve_token_with_secrets 自动读出
+        let token = OAuthToken {
+            access_token: "mcp-access-secret-123".into(),
+            refresh_token: Some("mcp-refresh-123".into()),
+            expires_at: None,
+            scope: Some("read".into()),
+        };
+        save_oauth_token(dir.path(), "linear", &token).unwrap();
+        let resolved = resolve_token_with_secrets(
+            &client,
+            &crate::config::McpOAuthConfig::default(),
+            "linear",
+            "https://mcp.example.com",
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.as_deref(), Some("mcp-access-secret-123"));
+        assert!(delete_oauth_token(dir.path(), "linear").unwrap());
+        assert!(load_oauth_token(dir.path(), "linear").unwrap().is_none());
     }
 }

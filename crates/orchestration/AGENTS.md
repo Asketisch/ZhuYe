@@ -67,7 +67,7 @@
 
 ## 实验特性门控
 
-- `zhuye-subagent` (`external`/`governance`)、`zhuye-goal` (`autonomy`)、`zhuye-pipeline` (`durable`/`flow`) 与 `zhuye-task` (`task_graph`) 的零调用方前瞻模块收敛在 `#[cfg(feature = "experimental")]` 下，改动需同步检查 `--features experimental`。
+- `zhuye-subagent` (`external`/`governance`)、`zhuye-goal` (`autonomy`) 与 `zhuye-task` (`task_graph`) 的零调用方前瞻模块收敛在 `#[cfg(feature = "experimental")]` 下，改动需同步检查 `--features experimental`；`zhuye-pipeline` 的 `durable`/`flow`/`flow_runner` 已正式导出供工作流编排消费。
 
 ## 本层通用规则
 
