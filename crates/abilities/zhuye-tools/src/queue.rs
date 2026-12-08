@@ -302,9 +302,25 @@ pub struct ToolExecutionQueue {
     /// Plugin v2 双向流量变换句柄：派发工具执行前在内存中还原占位符参数。
     traffic_transforms:
         Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    /// 按会话线程隔离的溢出结果定位注册表。
+    spill_registry: Arc<crate::guards::result_budget::SpillRegistry>,
 }
 
 impl ToolExecutionQueue {
+    /// 获取队列持有的会话溢出结果定位注册表。
+    pub fn spill_registry(&self) -> Arc<crate::guards::result_budget::SpillRegistry> {
+        Arc::clone(&self.spill_registry)
+    }
+
+    /// 注入自定义溢出结果定位注册表。
+    pub fn with_spill_registry(
+        mut self,
+        registry: Arc<crate::guards::result_budget::SpillRegistry>,
+    ) -> Self {
+        self.spill_registry = registry;
+        self
+    }
+
     /// v1.x:注入工具结果预算(超长输出落盘 + 信封替换)。`None`/未调用
     /// = 历史 no-op 行为(向后兼容;core 测试与旧嵌入方零变化)。
     pub fn with_result_budget(
@@ -347,6 +363,7 @@ impl ToolExecutionQueue {
             session_permission_mode: None,
             permission_resolver: None,
             traffic_transforms: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            spill_registry: Arc::new(crate::guards::result_budget::SpillRegistry::new()),
         }
     }
 
@@ -638,6 +655,9 @@ impl ToolExecutionQueue {
         // 构造本次调用的上下文。
         let mut ctx = self.base_ctx.clone();
         ctx.call_id = call.id.clone();
+        if ctx.spill_registry.is_none() {
+            ctx.spill_registry = Some(Arc::clone(&self.spill_registry));
+        }
         // v1.4 C1:注入事件转发器(子代理进度等自定义事件)+ 父历史尾部
         // 快照快照(CallSubAgentTool 按需截取)。
         if let Some(fwd) = forwarder.as_ref() {
@@ -926,6 +946,7 @@ impl ToolExecutionQueue {
         // 带超时执行。
         // (v1.9 C1/C2:args 在 move 前留一份指纹/登记用副本。)
         let lg_args = effective_args.clone();
+        let session_id_for_locator = ctx.session_id.to_string();
         let start = Instant::now();
         let exec = tool.execute(ctx, effective_args);
         let outcome = timeout(effective_timeout, exec).await;
@@ -1168,7 +1189,13 @@ impl ToolExecutionQueue {
                 // PostToolUse hook 之前应用 —— hook 与模型看到同一份
                 // 预算后输出。未接线(None)= 历史 no-op。
                 if let Some(budget) = self.result_budget.as_ref() {
-                    crate::guards::result_budget::apply(&mut output, &call.name, &call.id, budget);
+                    crate::guards::result_budget::apply_with_locator(
+                        &mut output,
+                        &call.name,
+                        &call.id,
+                        budget,
+                        Some((&session_id_for_locator, self.spill_registry.as_ref())),
+                    );
                 }
                 // v1.9 C1/C2:登记成功输出指纹(进度证据)。
                 let success_text = output

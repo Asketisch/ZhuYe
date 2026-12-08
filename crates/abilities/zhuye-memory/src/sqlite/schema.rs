@@ -44,10 +44,14 @@ CREATE TABLE IF NOT EXISTS entry_versions (
     recorded_from TEXT    NOT NULL,
     recorded_to   TEXT,
     supersedes    INTEGER,
-    content_hash  TEXT    NOT NULL,
-    revision      INTEGER NOT NULL,
-    source        TEXT    NOT NULL,
-    reason        TEXT
+    content_hash   TEXT    NOT NULL,
+    revision       INTEGER NOT NULL,
+    source         TEXT    NOT NULL,
+    reason         TEXT,
+    source_session TEXT,
+    source_turn    TEXT,
+    read_count     INTEGER NOT NULL DEFAULT 0,
+    last_read_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_versions_entry ON entry_versions(entry_id);
 -- 单活跃不变量:同一标题同时至多一个 active 当前版本(数据库层兜底,
@@ -95,9 +99,10 @@ pub(crate) fn apply_pragmas(conn: &Connection) -> Result<(), MemoryError> {
     Ok(())
 }
 
-/// 建表 + 写入初始 meta(schema / tokenizer 版本)。幂等。
+/// 建表 + 增量迁移历史库新增的溯源与读命中列 + 写入初始 meta。幂等。
 pub(crate) fn init(conn: &Connection) -> Result<(), MemoryError> {
     conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
+    migrate_entry_versions_telemetry(conn)?;
     let mut prepared = conn
         .prepare("INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)")
         .map_err(sql_err)?;
@@ -107,6 +112,41 @@ pub(crate) fn init(conn: &Connection) -> Result<(), MemoryError> {
     prepared
         .execute(params!["tokenizer_version", TOKENIZER_VERSION.to_string()])
         .map_err(sql_err)?;
+    Ok(())
+}
+
+/// 幂等补齐 `entry_versions` 的来源溯源与读取命中遥测列（兼容升级存量 `memory.db`）。
+fn migrate_entry_versions_telemetry(conn: &Connection) -> Result<(), MemoryError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(entry_versions)")
+        .map_err(sql_err)?;
+    let existing: std::collections::HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_err)?;
+    for (col, ddl) in [
+        (
+            "source_session",
+            "ALTER TABLE entry_versions ADD COLUMN source_session TEXT",
+        ),
+        (
+            "source_turn",
+            "ALTER TABLE entry_versions ADD COLUMN source_turn TEXT",
+        ),
+        (
+            "read_count",
+            "ALTER TABLE entry_versions ADD COLUMN read_count INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "last_read_at",
+            "ALTER TABLE entry_versions ADD COLUMN last_read_at TEXT",
+        ),
+    ] {
+        if !existing.contains(col) {
+            conn.execute_batch(ddl).map_err(sql_err)?;
+        }
+    }
     Ok(())
 }
 

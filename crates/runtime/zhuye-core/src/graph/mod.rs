@@ -67,6 +67,7 @@ impl StateGraph {
     /// `state.completed_normally` 置 `true`;`model_call` 因错误 / 取消
     /// 终止时不算。
     pub async fn run(mut self) -> AgentState {
+        self.state.metrics.mark_started();
         let mut node = GraphNode::PreLoop;
         loop {
             let next = match node {

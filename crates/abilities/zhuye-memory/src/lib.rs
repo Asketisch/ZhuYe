@@ -41,7 +41,10 @@ pub use insight::persona::{
     load_preferences, save_preferences, update_preferences,
 };
 pub use insight::topics::validate_topic_name;
-pub use lifecycle::consolidate::{ConsolidateStats, Consolidator, consolidate_document};
+pub use lifecycle::consolidate::{
+    ClaimLeaseGuard, ClaimLeaseInfo, ConsolidateStats, Consolidator, active_claim_leases,
+    consolidate_document, try_acquire_claim_lease,
+};
 #[cfg(feature = "experimental")]
 pub use lifecycle::evolution::{
     CachedSolution, CandidateQueue, CandidateStatus, ErrorSolutionCache, EvolutionError,
@@ -61,6 +64,6 @@ pub use retrieval::sections::{
     MemorySection, retrieve_relevant, retrieve_relevant_arc, split_sections,
 };
 pub use sqlite::{ChangeAction, ChangeReport, EntryKind, MemoryChange, SqliteMemoryStore};
-pub use storage::editor::MemoryEditor;
+pub use storage::editor::{MemoryEditor, MemoryEntryStats};
 pub use storage::scope::{MAX_MEMORY_INJECT_CHARS, resolve_path};
 pub use store::{FileMemoryStore, InMemoryStore, MemoryStore, truncate_for_injection};

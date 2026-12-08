@@ -708,6 +708,9 @@ pub struct ToolResultsSection {
     pub preview_chars: Option<usize>,
     /// 是否落盘全文;false = 中间截断不写文件。
     pub persist: Option<bool>,
+    /// 超限落盘后是否生成按线程隔离的 Artifact 定位句柄（`SpillLocator`）。
+    #[serde(default)]
+    pub emit_locator: Option<bool>,
 }
 
 /// 工具执行记录配置。
@@ -760,6 +763,7 @@ pub struct ToolResultsSettings {
     pub max_inline_bytes: usize,
     pub preview_chars: usize,
     pub persist: bool,
+    pub emit_locator: bool,
 }
 
 impl ToolResultsSection {
@@ -770,6 +774,7 @@ impl ToolResultsSection {
             max_inline_bytes: self.max_inline_bytes.unwrap_or(max_inline),
             preview_chars: self.preview_chars.unwrap_or(preview),
             persist: self.persist.unwrap_or(true),
+            emit_locator: self.emit_locator.unwrap_or(true),
         }
     }
 }

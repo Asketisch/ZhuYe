@@ -27,6 +27,8 @@ pub struct ResultBudget {
     pub preview_chars: usize,
     /// 是否落盘全文。`false` = 超限走中间截断(保留头尾),不写文件。
     pub persist: bool,
+    /// 超限落盘后是否生成线程隔离的 `SpillLocator` 元数据与注册句柄。
+    pub emit_locator: bool,
 }
 
 impl Default for ResultBudget {
@@ -36,7 +38,171 @@ impl Default for ResultBudget {
             max_inline_bytes: 100_000,
             preview_chars: 2_000,
             persist: true,
+            emit_locator: true,
         }
+    }
+}
+
+/// 线程/会话作用域内受控的溢出文物定位句柄。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpillLocator {
+    /// 归属会话线程 ID（用于隔离跨线程/跨会话读取）。
+    pub session_id: String,
+    /// 唯一单段文件名标识（禁止任何路径分隔符与 `..`）。
+    pub artifact_id: String,
+    /// 受控落盘绝对路径。
+    pub path: PathBuf,
+    /// 全文总字节数。
+    pub total_bytes: usize,
+    /// 产出该输出的工具名称。
+    pub tool: String,
+    /// 对应的工具调用 ID。
+    pub call_id: String,
+}
+
+/// 分页读取到的溢出片段结果。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpillSlice {
+    pub artifact_id: String,
+    pub byte_offset: usize,
+    pub next_byte_offset: Option<usize>,
+    pub total_bytes: usize,
+    pub content: String,
+}
+
+/// 会话线程级 Artifact 定位注册表（供 `spill-locator` 等插件安全读取）。
+#[derive(Debug, Default)]
+pub struct SpillRegistry {
+    entries: parking_lot::RwLock<std::collections::HashMap<(String, String), SpillLocator>>,
+}
+
+impl SpillRegistry {
+    /// 单次分页读取上限（128 KiB），防止一次拉取爆上下文。
+    pub const MAX_SLICE_BYTES: usize = 128 * 1024;
+    /// 默认读取字节大小（16 KiB）。
+    pub const DEFAULT_SLICE_BYTES: usize = 16 * 1024;
+
+    /// 创建空注册表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 校验 Artifact ID：必须是非空单一正规路径段，彻底拒绝路径穿越与符号链接越界。
+    pub fn validate_artifact_id(artifact_id: &str) -> Result<(), String> {
+        if artifact_id.is_empty()
+            || artifact_id.contains('\0')
+            || artifact_id.contains('/')
+            || artifact_id.contains('\\')
+            || artifact_id.starts_with('.')
+        {
+            return Err(format!(
+                "非法 artifact_id `{artifact_id}`：禁止路径分隔符或隐藏前缀"
+            ));
+        }
+        let mut comps = Path::new(artifact_id).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(()),
+            _ => Err(format!(
+                "非法 artifact_id `{artifact_id}`：必须为单一安全文件名"
+            )),
+        }
+    }
+
+    /// 登记一条定位句柄（若 ID 不合法则忽略登记并告警）。
+    pub fn register(&self, locator: SpillLocator) {
+        if let Err(err) = Self::validate_artifact_id(&locator.artifact_id) {
+            tracing::warn!(%err, "跳过非法 SpillLocator 登记");
+            return;
+        }
+        self.entries.write().insert(
+            (locator.session_id.clone(), locator.artifact_id.clone()),
+            locator,
+        );
+    }
+
+    /// 列出指定会话线程下已登记的全部定位句柄。
+    pub fn list_for_session(&self, session_id: &str) -> Vec<SpillLocator> {
+        let mut out: Vec<SpillLocator> = self
+            .entries
+            .read()
+            .values()
+            .filter(|loc| loc.session_id == session_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
+        out
+    }
+
+    /// 在严格线程作用域内查找定位句柄并复核文件物理边界（拒绝跨会话与符号链接）。
+    pub fn lookup(
+        &self,
+        session_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<SpillLocator>, String> {
+        Self::validate_artifact_id(artifact_id)?;
+        let Some(loc) = self
+            .entries
+            .read()
+            .get(&(session_id.to_string(), artifact_id.to_string()))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let meta = std::fs::symlink_metadata(&loc.path)
+            .map_err(|e| format!("读取 artifact 元数据失败: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "拒绝读取符号链接 artifact `{}`",
+                loc.path.display()
+            ));
+        }
+        if loc.path.file_name().and_then(|s| s.to_str()) != Some(artifact_id) {
+            return Err("artifact 路径文件名校验失败".to_string());
+        }
+        Ok(Some(loc))
+    }
+
+    /// 按 UTF-8 安全字节边界分页读取溢出文件正文。
+    pub fn read_slice(
+        &self,
+        session_id: &str,
+        artifact_id: &str,
+        byte_offset: usize,
+        limit_bytes: usize,
+    ) -> Result<SpillSlice, String> {
+        let loc = self
+            .lookup(session_id, artifact_id)?
+            .ok_or_else(|| format!("当前会话线程未找到 artifact_id `{artifact_id}`"))?;
+        let text = std::fs::read_to_string(&loc.path)
+            .map_err(|e| format!("读取 artifact 正文失败: {e}"))?;
+        let total = text.len();
+        let mut start = byte_offset.min(total);
+        while start < total && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let max_len = if limit_bytes == 0 {
+            Self::DEFAULT_SLICE_BYTES
+        } else {
+            limit_bytes.min(Self::MAX_SLICE_BYTES)
+        };
+        let mut end = start.saturating_add(max_len).min(total);
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start && start < total {
+            // 至少前进一个完整 Unicode 标量字符，防止极小 limit_bytes 卡死。
+            if let Some(ch) = text[start..].chars().next() {
+                end = start + ch.len_utf8();
+            }
+        }
+        let next_byte_offset = (end < total).then_some(end);
+        Ok(SpillSlice {
+            artifact_id: artifact_id.to_string(),
+            byte_offset: start,
+            next_byte_offset,
+            total_bytes: total,
+            content: text[start..end].to_string(),
+        })
     }
 }
 
@@ -67,6 +233,18 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 /// - 落盘目录:`$ZHUYE_HOME > $HOME/.zhuye` 下 `artifacts/`(zhuye-fs
 ///   单点解析);目录不存在时自动创建,写失败退化为中间截断并 warn。
 pub fn apply(output: &mut ToolOutput, tool: &str, call_id: &str, budget: &ResultBudget) {
+    apply_with_locator(output, tool, call_id, budget, None);
+}
+
+/// 带线程作用域 [`SpillRegistry`] 的结果预算处理：在落盘并启用 `emit_locator` 时
+/// 自动生成安全定位句柄并登记到所属会话注册表。
+pub fn apply_with_locator(
+    output: &mut ToolOutput,
+    tool: &str,
+    call_id: &str,
+    budget: &ResultBudget,
+    locator_scope: Option<(&str, &SpillRegistry)>,
+) {
     if !budget.enabled {
         return;
     }
@@ -117,8 +295,16 @@ pub fn apply(output: &mut ToolOutput, tool: &str, call_id: &str, budget: &Result
     let envelope = match artifact_path.as_ref() {
         Some(path) => {
             let preview: String = full_text.chars().take(budget.preview_chars).collect();
+            let artifact_id = path
+                .file_name()
+                .map_or_default(|s| s.to_string_lossy().into_owned());
+            let locator_attr = if budget.emit_locator && !artifact_id.is_empty() {
+                format!(" artifact_id=\"{artifact_id}\"")
+            } else {
+                String::new()
+            };
             let open_tag = format!(
-                "{} path=\"{}\" bytes=\"{text_bytes}\" tool=\"{tool}\"",
+                "{} path=\"{}\" bytes=\"{text_bytes}\" tool=\"{tool}\"{locator_attr}",
                 PERSISTED_OUTPUT_OPEN,
                 path.display()
             );
@@ -164,6 +350,26 @@ pub fn apply(output: &mut ToolOutput, tool: &str, call_id: &str, budget: &Result
         }),
         |p| serde_json::json!(p.display().to_string()),
     );
+    if budget.emit_locator
+        && let Some(path) = artifact_path
+        && let Some(file_name) = path.file_name().map(|s| s.to_string_lossy().into_owned())
+    {
+        let locator = SpillLocator {
+            session_id: locator_scope.map_or_default(|(sid, _)| sid.to_string()),
+            artifact_id: file_name.clone(),
+            path,
+            total_bytes: text_bytes,
+            tool: tool.to_string(),
+            call_id: call_id.to_string(),
+        };
+        output.metadata["artifact_id"] = serde_json::json!(file_name);
+        if let Ok(val) = serde_json::to_value(&locator) {
+            output.metadata["spill_locator"] = val;
+        }
+        if let Some((_, registry)) = locator_scope {
+            registry.register(locator);
+        }
+    }
 }
 
 static ARTIFACT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -368,6 +574,7 @@ pub fn budget_for_test(max_inline_bytes: usize) -> ResultBudget {
         max_inline_bytes,
         preview_chars: 2_000,
         persist: true,
+        emit_locator: true,
     }
 }
 
@@ -573,6 +780,7 @@ mod tests {
             max_inline_bytes: 3000,
             preview_chars: 200,
             persist: false,
+            emit_locator: false,
         };
         limit_model_content(&mut content, workspace.path(), Some(&budget)).await;
         let ContentBlock::Text { text } = &content[0] else {
@@ -624,5 +832,48 @@ mod tests {
         for limit in 0..200 {
             assert!(model_tool_receipt(&input, limit, 100, "可回读").len() <= limit);
         }
+    }
+
+    #[test]
+    fn spill_locator_enforces_thread_isolation_and_blocks_path_traversal() {
+        let reg = SpillRegistry::new();
+        let mut out = make_output(&"你好世界-".repeat(800));
+        let budget = budget_for_test(200);
+        apply_with_locator(
+            &mut out,
+            "bash",
+            "call-loc-1",
+            &budget,
+            Some(("thread-a", &reg)),
+        );
+        let artifact_id = out.metadata["artifact_id"]
+            .as_str()
+            .expect("应生成 artifact_id")
+            .to_string();
+        assert!(out.metadata.get("spill_locator").is_some());
+        let envelope = match &out.content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expect text envelope: {other:?}"),
+        };
+        assert!(envelope.contains(&format!("artifact_id=\"{artifact_id}\"")));
+
+        // 同线程可读切片
+        let slice = reg
+            .read_slice("thread-a", &artifact_id, 0, 64)
+            .expect("同线程应可读");
+        assert!(!slice.content.is_empty());
+        assert!(slice.next_byte_offset.is_some());
+
+        // 跨线程隔离：thread-b 不允许读取 thread-a 的 artifact
+        assert!(
+            reg.lookup("thread-b", &artifact_id).unwrap().is_none(),
+            "跨线程不得命中"
+        );
+        assert!(reg.read_slice("thread-b", &artifact_id, 0, 64).is_err());
+
+        // 路径穿越 ID 直接被拒绝
+        assert!(SpillRegistry::validate_artifact_id("../etc/passwd").is_err());
+        assert!(SpillRegistry::validate_artifact_id("sub/file.txt").is_err());
+        assert!(reg.read_slice("thread-a", "../secret", 0, 64).is_err());
     }
 }

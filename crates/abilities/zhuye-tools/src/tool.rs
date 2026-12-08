@@ -269,6 +269,8 @@ pub struct ToolContext {
     /// 执行前由 `ToolAuthorizer` 预先完成规范化路径与越界写授权后的句柄。
     #[doc(hidden)]
     pub preauthorized_write: Option<PreauthorizedWrite>,
+    /// 按线程隔离的工具结果溢出定位注册表（供 `spill-locator` 等插件安全读取超长输出）。
+    pub spill_registry: Option<Arc<crate::guards::result_budget::SpillRegistry>>,
 }
 
 /// v1.4 C1:工具 → 引擎事件通道的转发器。`tool_exec` 在每批执行前构造
@@ -613,6 +615,7 @@ impl Default for ToolContext {
             pending_subagents: None,
             subagent_scope: false,
             preauthorized_write: None,
+            spill_registry: None,
         }
     }
 }

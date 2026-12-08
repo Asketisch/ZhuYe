@@ -8740,6 +8740,7 @@ name = "zhuye-skills"
 version = "0.1.20"
 dependencies = [
  "async-trait",
+ "chrono",
  "flate2",
  "globset",
  "parking_lot",
@@ -8747,11 +8748,13 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "zhuye-fs",
  "zhuye-llm",
  "zhuye-protocol",
  "zhuye-tools",

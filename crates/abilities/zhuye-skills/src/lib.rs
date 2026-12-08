@@ -27,6 +27,8 @@
 //! grep, glob}`。
 
 pub mod bundled;
+/// 技能候选隔离区与人工审批晋升工作流（S3.3）。
+pub mod candidates;
 pub mod catalog;
 pub mod discovery;
 pub mod loader;
@@ -39,6 +41,10 @@ pub mod scanner;
 pub mod tool;
 
 pub use bundled::{bundled_skills, merge_bundled};
+pub use candidates::{
+    CANDIDATE_META_FILE, CandidateReviewMeta, SkillCandidateRecord, SkillCandidateStatus,
+    list_candidates, promote_candidate, reject_candidate, stage_candidate,
+};
 pub use catalog::{ALWAYS_ON_TOOLS, SkillsCatalog, render_catalog};
 pub use discovery::{relativize, skill_matches_path, skills_for_path};
 pub use loader::{parse_skill_file, parse_skill_str};

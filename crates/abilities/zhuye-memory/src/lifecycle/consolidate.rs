@@ -15,11 +15,79 @@
 //! - 后台:submission_loop 每 N turns 自动 spawn(见
 //!   `AgentConfig::memory_consolidate_every`,0 = 关闭)。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use chrono::Utc;
+use parking_lot::Mutex;
 
 use crate::model::{MemoryError, MemoryScope};
 use crate::retrieval::sections::split_sections;
 use crate::store::FileMemoryStore;
+
+/// 进程内 Claim 租约元信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimLeaseInfo {
+    pub lease_key: String,
+    pub scope: MemoryScope,
+    pub agent_type: String,
+    pub holder: String,
+    pub acquired_at: String,
+}
+
+static CLAIM_LEASES: LazyLock<Mutex<HashMap<String, ClaimLeaseInfo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 进程内排他整理租约 RAII 守卫（Drop 时自动释放）。
+#[derive(Debug)]
+pub struct ClaimLeaseGuard {
+    lease_key: String,
+}
+
+impl Drop for ClaimLeaseGuard {
+    fn drop(&mut self) {
+        CLAIM_LEASES.lock().remove(&self.lease_key);
+    }
+}
+
+/// 构造作用域唯一的进程内租约键（隔离不同工作区 / 根目录）。
+pub fn build_claim_lease_key(scope: MemoryScope, agent_type: &str, scope_root: &str) -> String {
+    format!("{scope}:{agent_type}:{scope_root}")
+}
+
+/// 尝试获取进程内记忆整理排他租约；若已被其它任务持有则返回 [`MemoryError::ClaimBusy`]。
+pub fn try_acquire_claim_lease(
+    scope: MemoryScope,
+    agent_type: &str,
+    scope_root: &str,
+    holder: &str,
+) -> Result<ClaimLeaseGuard, MemoryError> {
+    let key = build_claim_lease_key(scope, agent_type, scope_root);
+    let mut guard = CLAIM_LEASES.lock();
+    if let Some(existing) = guard.get(&key) {
+        return Err(MemoryError::ClaimBusy {
+            scope: scope.to_string(),
+            agent_type: agent_type.to_string(),
+            holder: existing.holder.clone(),
+        });
+    }
+    guard.insert(
+        key.clone(),
+        ClaimLeaseInfo {
+            lease_key: key.clone(),
+            scope,
+            agent_type: agent_type.to_string(),
+            holder: holder.to_string(),
+            acquired_at: Utc::now().to_rfc3339(),
+        },
+    );
+    Ok(ClaimLeaseGuard { lease_key: key })
+}
+
+/// 查询当前进程内所有活跃的整理租约快照。
+pub fn active_claim_leases() -> Vec<ClaimLeaseInfo> {
+    CLAIM_LEASES.lock().values().cloned().collect()
+}
 
 /// v1.11 基建#8:后台整理句柄 —— bootstrap 持有具体 `FileMemoryStore`
 /// 与 agent 名,submission_loop 每 N turns 拿它 spawn 一次整理(不阻塞
@@ -52,7 +120,7 @@ impl Consolidator {
     }
 
     /// 跑一轮整理,返回每个 scope 的统计(文件缺失的 scope 无条目)。
-    /// 整理失败逐 scope 记日志不中断(后台任务,尽力而为)。
+    /// 整理失败或同进程租约已被持有时记日志跳过(后台任务,尽力而为)。
     pub fn run(&self) -> Vec<(MemoryScope, ConsolidateStats)> {
         let mut out = Vec::new();
         for scope in &self.scopes {
@@ -70,6 +138,9 @@ impl Consolidator {
                     out.push((*scope, stats));
                 }
                 Ok(None) => {}
+                Err(MemoryError::ClaimBusy { holder, .. }) => {
+                    tracing::debug!(scope = %scope, %holder, "memory consolidation skipped: claim lease busy");
+                }
                 Err(e) => {
                     tracing::warn!(scope = %scope, error = %e, "memory consolidation failed; skipped");
                 }
@@ -162,7 +233,7 @@ pub fn consolidate_document(content: &str) -> (String, ConsolidateStats) {
 }
 
 impl FileMemoryStore {
-    /// 整理某 `(scope, agent_type)` 的 MEMORY.md:有变化则原子写回,
+    /// 整理某 `(scope, agent_type)` 的 MEMORY.md:先获取进程内排他租约，有变化则原子写回,
     /// 返回统计;文件不存在 → 无操作(`None`)。Session scope 拒绝。
     pub fn consolidate(
         &self,
@@ -173,6 +244,9 @@ impl FileMemoryStore {
             return Err(MemoryError::SessionNotPersisted);
         }
         let path = self.path(scope, agent_type)?;
+        let scope_root = path.display().to_string();
+        let _claim_guard =
+            try_acquire_claim_lease(scope, agent_type, &scope_root, "file_consolidate")?;
         let current = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

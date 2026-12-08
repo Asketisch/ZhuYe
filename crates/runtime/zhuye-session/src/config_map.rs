@@ -219,6 +219,7 @@ pub fn apply_zhuye_config(
             max_inline_bytes: resolved.max_inline_bytes,
             preview_chars: resolved.preview_chars,
             persist: resolved.persist,
+            emit_locator: resolved.emit_locator,
         }));
     }
 

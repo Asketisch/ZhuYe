@@ -3,12 +3,33 @@
 //! SQLite 条目版本库(`SqliteMemoryStore` 新路径)—— 所有既有写入
 //! 口收敛到同一接口(plan §2:唯一权威写入链)。
 
+use serde::{Deserialize, Serialize};
+
 use crate::edit::{EntryWriteOptions, MemoryEntry};
 use crate::lifecycle::consolidate::ConsolidateStats;
 use crate::model::{MemoryError, MemoryScope};
 use crate::store::FileMemoryStore;
 
-/// 条目编辑抽象:列 / 写 / 删 / 整理。
+/// 条目级来源溯源与读取命中遥测统计（S3.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntryStats {
+    pub scope: MemoryScope,
+    pub key: String,
+    /// 写入该记忆条目的来源会话 ID（可选）。
+    pub source_session: Option<String>,
+    /// 写入该记忆条目的来源回合 ID（可选）。
+    pub source_turn: Option<String>,
+    /// 写入通道来源标记（例如 `"tool"` / `"import"`）。
+    pub source: String,
+    /// 记录时间（RFC3339 UTC）。
+    pub recorded_from: String,
+    /// 被检索/注回上下文的累计命中次数。
+    pub read_count: u64,
+    /// 最近一次被检索命中的时间（RFC3339 UTC）。
+    pub last_read_at: Option<String>,
+}
+
+/// 条目编辑抽象:列 / 写 / 删 / 整理 / 溯源遥测。
 pub trait MemoryEditor: Send + Sync {
     /// 列出当前全部(活跃)条目。
     fn list_entries(
@@ -42,6 +63,30 @@ pub trait MemoryEditor: Send + Sync {
         scope: MemoryScope,
         agent_type: &str,
     ) -> Result<Option<ConsolidateStats>, MemoryError>;
+
+    /// 带来源 `(session_id, turn_id)` 溯源的新增/更新入口；默认委托 [`Self::write_entry`]。
+    #[allow(clippy::too_many_arguments)]
+    fn write_entry_with_provenance(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+        key: &str,
+        value: &str,
+        opts: &EntryWriteOptions,
+        _source_session: Option<&str>,
+        _source_turn: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        self.write_entry(scope, agent_type, key, value, opts)
+    }
+
+    /// 列出条目的来源溯源与读命中遥测统计；不支持的后端返回空列表。
+    fn entry_stats(
+        &self,
+        _scope: MemoryScope,
+        _agent_type: &str,
+    ) -> Result<Vec<MemoryEntryStats>, MemoryError> {
+        Ok(Vec::new())
+    }
 }
 
 impl MemoryEditor for FileMemoryStore {
@@ -80,5 +125,28 @@ impl MemoryEditor for FileMemoryStore {
         agent_type: &str,
     ) -> Result<Option<ConsolidateStats>, MemoryError> {
         FileMemoryStore::consolidate(self, scope, agent_type)
+    }
+
+    fn write_entry_with_provenance(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+        key: &str,
+        value: &str,
+        opts: &EntryWriteOptions,
+        source_session: Option<&str>,
+        source_turn: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        FileMemoryStore::add_entry(self, scope, agent_type, key, value, opts)?;
+        self.record_entry_provenance(scope, agent_type, key, source_session, source_turn);
+        Ok(())
+    }
+
+    fn entry_stats(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+    ) -> Result<Vec<MemoryEntryStats>, MemoryError> {
+        FileMemoryStore::list_entry_stats(self, scope, agent_type)
     }
 }

@@ -12,7 +12,7 @@
 |------|-----------|
 | `src/graph/mod.rs` | `GraphNode` 四节点枚举与 `next` 转移表，`StateGraph::run` 主循环 |
 | `src/graph/nodes/` | 四个节点的实现：`pre_loop` / `model_call` / `tool_exec` / `check_stop`；`nudge` / `retry` 是节点内复用的子例程模块，**不是**图节点 |
-| `src/graph/state.rs` | `AgentState` 回合状态载体，节点间传递（`MessageHistory::seed_once` / `TurnMetrics::record_model_usage` 封装不变式） |
+| `src/graph/state.rs` | `AgentState` 回合状态载体，节点间传递（`MessageHistory::seed_once` / `TurnMetrics::record_model_usage` / `TurnMeterSnapshot` 只读计量快照封装不变式） |
 | `src/submission_loop/` | 分模块事件循环：`mod.rs`（`SessionShared`/`LoopState` 主循环）/ `turn_runner.rs`（`NodeContext`、单轮运行与 `finalize_turn` 回合内 `goal.on_turn_end` 结算）/ `input.rs` / `session_ops.rs` / `prompt_ops.rs` / `side_channel.rs` / `approval_ops.rs` |
 | `src/ledger.rs` | 会话恢复水合单一账本 `SessionLedger`（单次遍历 rollout、`mutable_memory`/`mutable_persona` 恢复与 `handle_rewind` 污染/待办/缓存同步） |
 | `src/prompt_cache.rs` | 系统提示词前缀缓存单一事实源 `PromptPrefixCache` / `PrefixKey`、原子 `invalidate()` 与有界 `patch_todo_section` |

@@ -80,6 +80,10 @@ pub struct MemoryChange {
     /// 来源标识(tool / import / import:external-edit / revive …)。
     pub source: String,
     pub reason: Option<String>,
+    /// 来源会话 ID（可选溯源）。
+    pub source_session: Option<String>,
+    /// 来源回合 ID（可选溯源）。
+    pub source_turn: Option<String>,
     /// 显式越过墓碑(须经用户授权的路径才允许置 true)。
     pub revive: bool,
 }
@@ -96,8 +100,21 @@ impl MemoryChange {
             valid_to: None,
             source: source.to_string(),
             reason: None,
+            source_session: None,
+            source_turn: None,
             revive: false,
         }
+    }
+
+    /// 附加来源 `(session_id, turn_id)` 溯源信息。
+    pub fn with_provenance(
+        mut self,
+        source_session: Option<impl Into<String>>,
+        source_turn: Option<impl Into<String>>,
+    ) -> Self {
+        self.source_session = source_session.map(Into::into);
+        self.source_turn = source_turn.map(Into::into);
+        self
     }
 }
 
@@ -131,6 +148,8 @@ struct NewVersion {
     supersedes: Option<i64>,
     source: String,
     reason: Option<String>,
+    source_session: Option<String>,
+    source_turn: Option<String>,
 }
 
 /// 活跃条目的最小快照(变更决策用)。
@@ -273,6 +292,8 @@ fn apply_one(
                     supersedes: None,
                     source: change.source.clone(),
                     reason: change.reason.clone(),
+                    source_session: change.source_session.clone(),
+                    source_turn: change.source_turn.clone(),
                 },
             )?;
             Ok(ChangeOutcome {
@@ -304,6 +325,8 @@ fn apply_one(
                     supersedes: Some(current.version_id),
                     source: change.source.clone(),
                     reason: change.reason.clone(),
+                    source_session: change.source_session.clone(),
+                    source_turn: change.source_turn.clone(),
                 },
             )?;
             Ok(ChangeOutcome {
@@ -429,8 +452,8 @@ fn insert_version(
         "INSERT INTO entry_versions(
             entry_id, title, content, kind, state,
             valid_from, valid_to, recorded_from, recorded_to, supersedes,
-            content_hash, revision, source, reason)
-         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12)",
+            content_hash, revision, source, reason, source_session, source_turn)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             v.entry_id,
             v.title,
@@ -444,6 +467,8 @@ fn insert_version(
             rev as i64,
             v.source,
             v.reason,
+            v.source_session,
+            v.source_turn,
         ],
     )
     .map_err(sql_err)?;

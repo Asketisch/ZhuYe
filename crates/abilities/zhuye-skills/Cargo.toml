@@ -9,6 +9,9 @@ description = "ZhuYe: SKILL.md scanner, loader and dynamic tool activation"
 zhuye-protocol = { workspace = true }
 zhuye-llm      = { workspace = true }
 zhuye-tools    = { workspace = true }
+zhuye-fs       = { workspace = true }
+sha2               = { workspace = true }
+chrono             = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 serde_yaml         = { workspace = true }

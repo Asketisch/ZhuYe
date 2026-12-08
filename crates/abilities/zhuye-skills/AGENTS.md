@@ -20,6 +20,7 @@ SKILL.md(带 YAML frontmatter 的 Markdown)的扫描、加载与工具激活:启
 | `src/catalog.rs` | `SkillsCatalog`:持有解析结果与激活集合;`render_catalog` 渲染索引、`active_tool_names` 过滤可见工具 |
 | `src/discovery.rs` | 路径条件激活:workspace 相对路径命中 `when_paths` glob 时自动激活 |
 | `src/bundled.rs`(+`src/bundled/*.md`) | 15 项编译期内置技能元数据,启动时可 merge 进 catalog |
+| `src/candidates.rs` | 技能候选隔离区(`skills-candidates/`)与安全审查/人工审批原子晋升(`promote_candidate`) |
 | `src/tool.rs` | `LoadSkillTool`(按名激活)+ `ReadSkillResourceTool`(读技能附属资源) |
 | `src/longtail.rs` | F58:CLI 帮助生成技能 / 输出合同 / 价值度量 / 技能链 |
 | `src/market/directory.rs` | skills.sh 目录发现:sitemap 全量索引拉本地缓存,本地字符串匹配搜索,无认证依赖 |

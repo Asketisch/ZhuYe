@@ -22,14 +22,21 @@ struct CollectedPluginSections {
 }
 
 /// 收集并按 `section_id` 确定性排序插件提示词段，区分冻结头部与尾部动态提醒。
-fn collect_plugin_prompt_sections(ctx: &NodeContext, model_spec: &str) -> CollectedPluginSections {
+fn collect_plugin_prompt_sections(
+    state: &AgentState,
+    ctx: &NodeContext,
+    model_spec: &str,
+) -> CollectedPluginSections {
     let mut contributors = ctx.env.plugin_prompt_sections.read().clone();
     contributors.sort_by(|a, b| a.section_id().cmp(b.section_id()));
     let workspace = ctx.env.current_workspace();
+    let meter_line =
+        crate::graph::state::TurnMeterSnapshot::capture(state, ctx.max_iterations, model_spec)
+            .format_line();
     let render_ctx = zhuye_prompt::PromptSectionContext {
         workspace: &workspace,
         model_spec,
-        turn_meter_line: None,
+        turn_meter_line: Some(&meter_line),
     };
     let mut core_override = None;
     let mut frozen = Vec::new();
@@ -258,7 +265,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         // 无完整 M4 上下文时（如轻量配置/单测路径），仍注入激活中的 Goal 指令段与插件提示词段，
         // 同 turn 工具回环复用 state，去重防止重复叠加。
         let model_spec = ctx.model.read().clone();
-        let plugin_sections = collect_plugin_prompt_sections(ctx, &model_spec);
+        let plugin_sections = collect_plugin_prompt_sections(state, ctx, &model_spec);
         state.frozen_sections_fingerprint = plugin_sections.frozen_fingerprint;
         state
             .system_blocks
@@ -882,7 +889,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     let prompt_set = ctx.env.resolve_prompt(&model_spec).set;
     let current_mode = ctx.env.permission_mode();
     let checklist = ctx.todos_slot.read().clone();
-    let plugin_sections = collect_plugin_prompt_sections(ctx, &model_spec);
+    let plugin_sections = collect_plugin_prompt_sections(state, ctx, &model_spec);
     state.frozen_sections_fingerprint = plugin_sections.frozen_fingerprint;
     if ctx.env.dynamic_context {
         inject_dynamic_context(state, ctx, &memory_text, checklist.as_deref()).await;

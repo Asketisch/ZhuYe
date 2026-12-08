@@ -47,6 +47,7 @@ pub use config::AgentConfig;
 pub use eval::{
     EvalExpectations, EvalOp, EvalReport, EvalScenario, FinalStatus, run_all, run_scenario,
 };
+pub use graph::state::TurnMeterSnapshot;
 pub use ledger::{HydratedSession, SessionLedger, TurnHistoryBasis};
 pub use poisoned::{
     PoisonClass, PoisonConfig, PoisonDetector, PoisonSnapshot, PoisonVerdict, TurnEvidence,

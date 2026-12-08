@@ -28,7 +28,7 @@ use rusqlite::Connection;
 use change::apply_changes as tx_apply_changes;
 pub use change::{ChangeAction, ChangeReport, EntryKind, MemoryChange};
 use project::reconcile_on_open;
-use retrieve::{CANDIDATE_CAP, pack_and_render, search_scope};
+use retrieve::{CANDIDATE_CAP, pack_and_render_with_ids, record_version_reads, search_scope};
 use schema::{init, revision as read_revision};
 
 use crate::edit::{EntryWriteOptions, MemoryEntry};
@@ -321,6 +321,7 @@ impl MemoryStore for SqliteMemoryStore {
                         let coverage = matched as f64 / query_terms.len() as f64;
                         topic_entries.push(retrieve::ScoredEntry {
                             scope: *scope,
+                            version_id: None,
                             title: if sec.title.is_empty() {
                                 format!("(topic:{topic})")
                             } else {
@@ -348,7 +349,28 @@ impl MemoryStore for SqliteMemoryStore {
         if !topic_entries.is_empty() {
             fts_batches.push(topic_entries);
         }
-        Ok(pack_and_render(fts_batches, scopes, budget))
+        let (rendered, delivered_ids) = pack_and_render_with_ids(fts_batches, scopes, budget);
+        if !delivered_ids.is_empty() {
+            for scope in scopes {
+                if matches!(scope, MemoryScope::Session) {
+                    continue;
+                }
+                let scope_ids: Vec<i64> = delivered_ids
+                    .iter()
+                    .filter(|(s, _)| s == scope)
+                    .map(|(_, vid)| *vid)
+                    .collect();
+                if !scope_ids.is_empty()
+                    && let Ok(ns) = self.namespace(*scope, agent_type)
+                {
+                    let conn = ns.lock();
+                    if let Err(e) = record_version_reads(&conn, &scope_ids, &now) {
+                        tracing::warn!(scope = %scope, error = %e, "记忆读取遥测记账失败");
+                    }
+                }
+            }
+        }
+        Ok(rendered)
     }
 
     fn revision(&self, scope: MemoryScope, agent_type: &str) -> Result<u64, MemoryError> {
@@ -383,70 +405,68 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
         value: &str,
         opts: &EntryWriteOptions,
     ) -> Result<(), MemoryError> {
-        crate::edit::validate_key(key)?;
-        if value.lines().any(|line| line.starts_with("## ")) {
-            return Err(MemoryError::HeadingInValue);
+        self.write_entry_internal(scope, agent_type, key, value, opts, None, None)
+    }
+
+    fn write_entry_with_provenance(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+        key: &str,
+        value: &str,
+        opts: &EntryWriteOptions,
+        source_session: Option<&str>,
+        source_turn: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        self.write_entry_internal(
+            scope,
+            agent_type,
+            key,
+            value,
+            opts,
+            source_session,
+            source_turn,
+        )
+    }
+
+    fn entry_stats(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+    ) -> Result<Vec<crate::storage::editor::MemoryEntryStats>, MemoryError> {
+        if matches!(scope, MemoryScope::Session) {
+            return Err(MemoryError::SessionNotPersisted);
         }
         let ns = self.namespace(scope, agent_type)?;
-        let mut conn = ns.lock();
-        let memory_md = self.memory_md_path(scope, agent_type)?;
-        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent_type)?;
-        let current = change::active_by_title(&conn, key)?;
-        // 先按旧路径同款语义构造变更(乐观锁 / create_only 校验都在
-        // 提交前完成),再一次提交 + 导出投影。
-        let ch = if opts.replace_document {
-            // 整份替换只保留给「导入产生的 (all) 单块文档」这一种形态;
-            // 结构化条目文档要求逐条写(明确错误 + 迁移指引)。
-            if key != crate::edit::WHOLE_DOCUMENT_KEY {
-                return Err(MemoryError::Invalid(format!(
-                    "key `{}` is reserved for whole-document replacement",
-                    crate::edit::WHOLE_DOCUMENT_KEY
-                )));
-            }
-            match current {
-                Some(cur) => {
-                    check_expected(&cur.content, opts)?;
-                    let mut ch = MemoryChange::add(key, value, "tool:replace-document");
-                    ch.action = ChangeAction::Update;
-                    ch
-                }
-                None => {
-                    return Err(MemoryError::Unsupported(
-                        "结构化文档不支持整份替换;逐条 write 条目".into(),
-                    ));
-                }
-            }
-        } else {
-            match current {
-                Some(cur) => {
-                    if opts.create_only {
-                        return Err(MemoryError::EntryExists {
-                            key: key.to_string(),
-                        });
-                    }
-                    check_expected(&cur.content, opts)?;
-                    let mut ch = MemoryChange::add(key, value, "tool");
-                    ch.action = ChangeAction::Update;
-                    ch
-                }
-                None => {
-                    if opts.expected_value.is_some() {
-                        // 期望基线给了但条目不存在:与旧路径同判(失配)。
-                        return Err(MemoryError::DocumentChanged);
-                    }
-                    let mut ch = MemoryChange::add(key, value, "tool");
-                    ch.revive = true; // Prompt 审批过的显式写入可越过墓碑
-                    ch
-                }
-            }
-        };
-        tx_apply_changes(&mut conn, std::slice::from_ref(&ch), None)
-            .map_err(map_unique_violation)?;
-        if let Err(e) = project::export_projection(&mut conn, &memory_md) {
-            project::mark_projection_dirty(&conn);
-            tracing::warn!(error = %e, "记忆投影导出失败(写入后)");
+        let conn = ns.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT title, source_session, source_turn, source, recorded_from, read_count, last_read_at
+                 FROM entry_versions
+                 WHERE state = 'active' AND recorded_to IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.title = entry_versions.title)
+                 ORDER BY entry_id",
+            )
+            .map_err(schema::sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::storage::editor::MemoryEntryStats {
+                    scope,
+                    key: row.get(0)?,
+                    source_session: row.get(1)?,
+                    source_turn: row.get(2)?,
+                    source: row.get(3)?,
+                    recorded_from: row.get(4)?,
+                    read_count: row.get::<_, i64>(5)?.max(0) as u64,
+                    last_read_at: row.get(6)?,
+                })
+            })
+            .map_err(schema::sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(schema::sql_err)?);
         }
-        Ok(())
+        Ok(out)
     }
 
     /// 条目删除:软失效 + 墓碑;不存在幂等成功(与旧路径一致)。
@@ -501,6 +521,14 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
         if matches!(scope, MemoryScope::Session) {
             return Err(MemoryError::SessionNotPersisted);
         }
+        let memory_md = self.memory_md_path(scope, agent_type)?;
+        let scope_root = memory_md.display().to_string();
+        let _claim_guard = crate::lifecycle::consolidate::try_acquire_claim_lease(
+            scope,
+            agent_type,
+            &scope_root,
+            "sqlite_consolidate",
+        )?;
         let count = self.active_entries(scope, agent_type)?.len();
         Ok(Some(ConsolidateStats {
             merged: 0,
@@ -508,6 +536,83 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
             sections_before: count,
             sections_after: count,
         }))
+    }
+}
+
+impl SqliteMemoryStore {
+    #[allow(clippy::too_many_arguments)]
+    fn write_entry_internal(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+        key: &str,
+        value: &str,
+        opts: &EntryWriteOptions,
+        source_session: Option<&str>,
+        source_turn: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        crate::edit::validate_key(key)?;
+        if value.lines().any(|line| line.starts_with("## ")) {
+            return Err(MemoryError::HeadingInValue);
+        }
+        let ns = self.namespace(scope, agent_type)?;
+        let mut conn = ns.lock();
+        let memory_md = self.memory_md_path(scope, agent_type)?;
+        let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent_type)?;
+        let current = change::active_by_title(&conn, key)?;
+        let ch = if opts.replace_document {
+            if key != crate::edit::WHOLE_DOCUMENT_KEY {
+                return Err(MemoryError::Invalid(format!(
+                    "key `{}` is reserved for whole-document replacement",
+                    crate::edit::WHOLE_DOCUMENT_KEY
+                )));
+            }
+            match current {
+                Some(cur) => {
+                    check_expected(&cur.content, opts)?;
+                    let mut ch = MemoryChange::add(key, value, "tool:replace-document")
+                        .with_provenance(source_session, source_turn);
+                    ch.action = ChangeAction::Update;
+                    ch
+                }
+                None => {
+                    return Err(MemoryError::Unsupported(
+                        "结构化文档不支持整份替换;逐条 write 条目".into(),
+                    ));
+                }
+            }
+        } else {
+            match current {
+                Some(cur) => {
+                    if opts.create_only {
+                        return Err(MemoryError::EntryExists {
+                            key: key.to_string(),
+                        });
+                    }
+                    check_expected(&cur.content, opts)?;
+                    let mut ch = MemoryChange::add(key, value, "tool")
+                        .with_provenance(source_session, source_turn);
+                    ch.action = ChangeAction::Update;
+                    ch
+                }
+                None => {
+                    if opts.expected_value.is_some() {
+                        return Err(MemoryError::DocumentChanged);
+                    }
+                    let mut ch = MemoryChange::add(key, value, "tool")
+                        .with_provenance(source_session, source_turn);
+                    ch.revive = true;
+                    ch
+                }
+            }
+        };
+        tx_apply_changes(&mut conn, std::slice::from_ref(&ch), None)
+            .map_err(map_unique_violation)?;
+        if let Err(e) = project::export_projection(&mut conn, &memory_md) {
+            project::mark_projection_dirty(&conn);
+            tracing::warn!(error = %e, "记忆投影导出失败(写入后)");
+        }
+        Ok(())
     }
 }
 
@@ -871,5 +976,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gated, "", "低覆盖查询不注入");
+    }
+
+    #[test]
+    fn provenance_read_telemetry_and_claim_lease_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.write_entry_with_provenance(
+            MemoryScope::Project,
+            "agent",
+            "部署架构",
+            "使用 kubernetes 部署集群",
+            &EntryWriteOptions::default(),
+            Some("sess-42"),
+            Some("turn-7"),
+        )
+        .unwrap();
+
+        let stats_before = s.entry_stats(MemoryScope::Project, "agent").unwrap();
+        assert_eq!(stats_before.len(), 1);
+        assert_eq!(stats_before[0].source_session.as_deref(), Some("sess-42"));
+        assert_eq!(stats_before[0].source_turn.as_deref(), Some("turn-7"));
+        assert_eq!(stats_before[0].read_count, 0);
+        assert!(stats_before[0].last_read_at.is_none());
+
+        let hit = s
+            .retrieve(&[MemoryScope::Project], "agent", "kubernetes 部署", 8000)
+            .unwrap();
+        assert!(hit.contains("kubernetes"));
+
+        let stats_after = s.entry_stats(MemoryScope::Project, "agent").unwrap();
+        assert_eq!(stats_after[0].read_count, 1);
+        assert!(stats_after[0].last_read_at.is_some());
+
+        // 验证进程内 Claim 租约锁对同作用域并发整理触发 ClaimBusy
+        let root_key = s
+            .memory_md_path(MemoryScope::Project, "agent")
+            .unwrap()
+            .display()
+            .to_string();
+        let guard = crate::lifecycle::consolidate::try_acquire_claim_lease(
+            MemoryScope::Project,
+            "agent",
+            &root_key,
+            "holder-1",
+        )
+        .unwrap();
+        let err = s
+            .consolidate_entries(MemoryScope::Project, "agent")
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::ClaimBusy { .. }));
+        drop(guard);
+        assert!(s.consolidate_entries(MemoryScope::Project, "agent").is_ok());
     }
 }

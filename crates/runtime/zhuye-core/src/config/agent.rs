@@ -1596,6 +1596,7 @@ mod tests {
             max_inline_bytes: 1234,
             preview_chars: 256,
             persist: true,
+            emit_locator: true,
         }));
 
         let mut child = AgentConfig::new("mock/sub", "/tmp/sub");

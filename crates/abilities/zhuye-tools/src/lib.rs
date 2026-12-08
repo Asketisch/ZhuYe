@@ -75,7 +75,7 @@ pub use zhuye_protocol::{ToolError, ToolOutput};
 /// 既有调用点。
 pub use execution::child_process;
 pub use execution::remote;
-pub use guards::result_budget;
+pub use guards::result_budget::{self, ResultBudget, SpillLocator, SpillRegistry, SpillSlice};
 
 /// v1.x 功能 6:`AgentDefinition.readonly = true` 时从可见工具集中排除的
 /// 变更类工具名。这些工具会修改文件系统 / 执行任意命令,只读 agent 不应拥有。

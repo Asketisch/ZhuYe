@@ -277,7 +277,7 @@ fn enforce_supply_chain_scan(
 ///
 /// 旧目录先 rename 成 `.old-<name>` 再整体换新 —— 替换失败时回滚,
 /// 成功后清掉 `.old`;同一 skill 的旧文件(新版本已删除的)不会残留。
-fn persist_skill_files(
+pub(crate) fn persist_skill_files(
     out_dir: &Path,
     name: &str,
     files: &[(String, Vec<u8>)],

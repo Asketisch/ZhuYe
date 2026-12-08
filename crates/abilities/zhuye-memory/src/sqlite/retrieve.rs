@@ -38,6 +38,7 @@ pub(crate) fn coverage_enough(matched: usize, total: usize) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct ScoredEntry {
     pub scope: MemoryScope,
+    pub version_id: Option<i64>,
     pub title: String,
     pub content: String,
     /// 查询词项覆盖度(0..=1)。
@@ -65,7 +66,7 @@ pub(crate) fn search_scope(
     let now_ts = canonical_ts(*now);
     let mut stmt = conn
         .prepare(
-            "SELECT v.title, v.content, bm25(entry_fts, 12.0, 1.0, 6.0) AS b
+            "SELECT v.version_id, v.title, v.content, bm25(entry_fts, 12.0, 1.0, 6.0) AS b
              FROM entry_fts
              JOIN entry_versions v ON v.version_id = entry_fts.rowid
              WHERE entry_fts MATCH ?1
@@ -80,13 +81,17 @@ pub(crate) fn search_scope(
         .map_err(sql_err)?;
     let rows = stmt
         .query_map(params![match_expr, now_ts, cap as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(sql_err)?;
 
     let mut scored: Vec<ScoredEntry> = Vec::new();
     for row in rows {
-        let (title, content) = row.map_err(sql_err)?;
+        let (version_id, title, content) = row.map_err(sql_err)?;
         // 覆盖度:查询词项出现在条目词项集合中的比例。单字 CJK 词项走
         // 原文包含计数(bigram 集合不含单字,与 unigrams 列口径对齐)。
         let combined = format!("{title} {content}");
@@ -106,6 +111,7 @@ pub(crate) fn search_scope(
         let title_hit = query_terms.iter().any(|t| title.contains(t.as_str()));
         scored.push(ScoredEntry {
             scope,
+            version_id: Some(version_id),
             title,
             content,
             coverage,
@@ -160,11 +166,21 @@ fn build_match_expr(query_terms: &[String]) -> String {
 /// (不同库的统计基线不同,原始分数不可比 —— 分路融合)。
 /// 装箱:按完整事实装箱(标题 + 正文 + 8 字符头开销),装不下的
 /// 跳过并继续尝试较短候选;总预算为 Unicode 字符数。
+#[cfg(test)]
 pub(crate) fn pack_and_render(
     per_scope: Vec<Vec<ScoredEntry>>,
     scopes: &[MemoryScope],
     budget: usize,
 ) -> String {
+    pack_and_render_with_ids(per_scope, scopes, budget).0
+}
+
+/// 跨 scope 合并 + 预算装箱 + 渲染，并返回实际装箱条目的 `(scope, version_id)`（用于读命中遥测记账）。
+pub(crate) fn pack_and_render_with_ids(
+    per_scope: Vec<Vec<ScoredEntry>>,
+    scopes: &[MemoryScope],
+    budget: usize,
+) -> (String, Vec<(MemoryScope, i64)>) {
     let mut merged: Vec<&ScoredEntry> = per_scope.iter().flatten().collect();
     let scope_order = |s: MemoryScope| scopes.iter().position(|x| *x == s).unwrap_or(usize::MAX);
     merged.sort_by(|a, b| {
@@ -188,7 +204,7 @@ pub(crate) fn pack_and_render(
         used += len;
     }
     if picked.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let multi_scope = picked
         .iter()
@@ -197,7 +213,11 @@ pub(crate) fn pack_and_render(
         .len()
         > 1;
     let mut parts: Vec<String> = Vec::new();
+    let mut delivered_ids: Vec<(MemoryScope, i64)> = Vec::new();
     for entry in picked {
+        if let Some(vid) = entry.version_id {
+            delivered_ids.push((entry.scope, vid));
+        }
         let rendered = format!("## {}\n{}", entry.title, entry.content);
         if multi_scope {
             parts.push(format!("### {} memory\n\n{}", entry.scope, rendered));
@@ -205,7 +225,30 @@ pub(crate) fn pack_and_render(
             parts.push(rendered);
         }
     }
-    parts.join("\n\n")
+    (parts.join("\n\n"), delivered_ids)
+}
+
+/// 为命中的活跃条目版本递增 `read_count` 并更新 `last_read_at`（S3.2 读遥测）。
+pub(crate) fn record_version_reads(
+    conn: &Connection,
+    version_ids: &[i64],
+    now: &chrono::DateTime<chrono::Utc>,
+) -> Result<(), MemoryError> {
+    if version_ids.is_empty() {
+        return Ok(());
+    }
+    let now_ts = canonical_ts(*now);
+    let mut stmt = conn
+        .prepare(
+            "UPDATE entry_versions
+             SET read_count = read_count + 1, last_read_at = ?1
+             WHERE version_id = ?2",
+        )
+        .map_err(sql_err)?;
+    for &vid in version_ids {
+        stmt.execute(params![now_ts, vid]).map_err(sql_err)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -337,8 +337,18 @@ impl Tool for MemoryTool {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let opts = Self::write_opts(&args, replace_document)?;
+                    let source_session = ctx.session_id.to_string();
+                    let source_turn = ctx.turn_id.to_string();
                     self.editor
-                        .write_entry(scope, agent, key, value, &opts)
+                        .write_entry_with_provenance(
+                            scope,
+                            agent,
+                            key,
+                            value,
+                            &opts,
+                            Some(&source_session),
+                            Some(&source_turn),
+                        )
                         .map_err(Self::map_err)?;
                     self.record_write(&ctx, key, value.chars().count(), 1);
                     format!(

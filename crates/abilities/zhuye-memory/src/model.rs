@@ -74,6 +74,13 @@ pub enum MemoryError {
     /// 的整文覆盖 save / 结构化文档的 replace_document)。
     #[error("memory operation unsupported in this backend: {0}")]
     Unsupported(String),
+    /// 进程内记忆合并/整理租约冲突：同一工作区作用域的整理已由另一任务持有。
+    #[error("memory claim lease busy for `{scope}:{agent_type}` (held by {holder})")]
+    ClaimBusy {
+        scope: String,
+        agent_type: String,
+        holder: String,
+    },
 }
 
 #[cfg(test)]

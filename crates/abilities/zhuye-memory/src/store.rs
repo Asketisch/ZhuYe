@@ -155,6 +155,146 @@ impl FileMemoryStore {
     ) -> Result<PathBuf, MemoryError> {
         resolve_path_with_data_dir(scope, &self.workspace, &self.user_data_dir, agent_type)
     }
+
+    fn meta_sidecar_path(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+    ) -> Result<PathBuf, MemoryError> {
+        let p = self.path(scope, agent_type)?;
+        let parent = p
+            .parent()
+            .ok_or_else(|| MemoryError::Invalid("memory 路径无父目录".into()))?;
+        Ok(parent.join(".memory-meta.json"))
+    }
+
+    fn read_sidecar(
+        path: &std::path::Path,
+    ) -> HashMap<String, crate::storage::editor::MemoryEntryStats> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return HashMap::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn write_sidecar(
+        path: &std::path::Path,
+        map: &HashMap<String, crate::storage::editor::MemoryEntryStats>,
+    ) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(map) {
+            let _ = zhuye_fs::write_atomic(path, json.as_bytes());
+        }
+    }
+
+    /// 在文件后端记录条目的 `(session_id, turn_id)` 来源溯源（best-effort 写入 sidecar）。
+    pub(crate) fn record_entry_provenance(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+        key: &str,
+        source_session: Option<&str>,
+        source_turn: Option<&str>,
+    ) {
+        if matches!(scope, MemoryScope::Session) {
+            return;
+        }
+        let Ok(meta_path) = self.meta_sidecar_path(scope, agent_type) else {
+            return;
+        };
+        let mut map = Self::read_sidecar(&meta_path);
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = map.entry(key.to_string()).or_insert_with(|| {
+            crate::storage::editor::MemoryEntryStats {
+                scope,
+                key: key.to_string(),
+                source_session: None,
+                source_turn: None,
+                source: "tool".to_string(),
+                recorded_from: now.clone(),
+                read_count: 0,
+                last_read_at: None,
+            }
+        });
+        if source_session.is_some() {
+            entry.source_session = source_session.map(str::to_string);
+        }
+        if source_turn.is_some() {
+            entry.source_turn = source_turn.map(str::to_string);
+        }
+        entry.recorded_from = now;
+        Self::write_sidecar(&meta_path, &map);
+    }
+
+    /// 在文件后端递增被检索命中的条目 `read_count` 与 `last_read_at`。
+    pub(crate) fn record_entry_reads(&self, scope: MemoryScope, agent_type: &str, keys: &[String]) {
+        if matches!(scope, MemoryScope::Session) || keys.is_empty() {
+            return;
+        }
+        let Ok(mem_path) = self.path(scope, agent_type) else {
+            return;
+        };
+        if !mem_path.exists() {
+            return;
+        }
+        let Ok(meta_path) = self.meta_sidecar_path(scope, agent_type) else {
+            return;
+        };
+        let mut map = Self::read_sidecar(&meta_path);
+        let now = chrono::Utc::now().to_rfc3339();
+        for key in keys {
+            let entry = map.entry(key.clone()).or_insert_with(|| {
+                crate::storage::editor::MemoryEntryStats {
+                    scope,
+                    key: key.clone(),
+                    source_session: None,
+                    source_turn: None,
+                    source: "file".to_string(),
+                    recorded_from: now.clone(),
+                    read_count: 0,
+                    last_read_at: None,
+                }
+            });
+            entry.read_count = entry.read_count.saturating_add(1);
+            entry.last_read_at = Some(now.clone());
+        }
+        Self::write_sidecar(&meta_path, &map);
+    }
+
+    /// 列出文件后端条目的溯源与读取命中统计。
+    pub(crate) fn list_entry_stats(
+        &self,
+        scope: MemoryScope,
+        agent_type: &str,
+    ) -> Result<Vec<crate::storage::editor::MemoryEntryStats>, MemoryError> {
+        if matches!(scope, MemoryScope::Session) {
+            return Err(MemoryError::SessionNotPersisted);
+        }
+        let entries = self.list_entries(scope, agent_type)?;
+        let sidecar = self
+            .meta_sidecar_path(scope, agent_type)
+            .map_or_default(|p| Self::read_sidecar(&p));
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                sidecar
+                    .get(&e.key)
+                    .cloned()
+                    .unwrap_or(crate::storage::editor::MemoryEntryStats {
+                        scope,
+                        key: e.key,
+                        source_session: None,
+                        source_turn: None,
+                        source: "file".to_string(),
+                        recorded_from: String::new(),
+                        read_count: 0,
+                        last_read_at: None,
+                    })
+            })
+            .collect())
+    }
 }
 
 impl MemoryStore for FileMemoryStore {
@@ -236,6 +376,30 @@ impl MemoryStore for FileMemoryStore {
         }
         out.sort();
         Ok(out)
+    }
+
+    fn retrieve(
+        &self,
+        scopes: &[MemoryScope],
+        agent_type: &str,
+        query: &str,
+        budget: usize,
+    ) -> Result<String, MemoryError> {
+        let (text, hit_keys) = crate::retrieval::sections::retrieve_relevant_with_keys(
+            self, scopes, agent_type, query, budget,
+        )?;
+        for s in scopes {
+            if matches!(s, MemoryScope::Session) {
+                continue;
+            }
+            let scope_keys: Vec<String> = hit_keys
+                .iter()
+                .filter(|(ks, _)| ks == s)
+                .map(|(_, k)| k.clone())
+                .collect();
+            self.record_entry_reads(*s, agent_type, &scope_keys);
+        }
+        Ok(text)
     }
 }
 

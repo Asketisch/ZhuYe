@@ -79,9 +79,23 @@ impl MessageHistory {
 pub struct TurnMetrics {
     total_usage: TokenUsage,
     last_llm_input_tokens: Option<u32>,
+    started_at: Option<std::time::Instant>,
 }
 
 impl TurnMetrics {
+    /// 标记回合启动时间（供 [`TurnMeterSnapshot`] 计算单回合耗时）。
+    pub fn mark_started(&mut self) {
+        if self.started_at.is_none() {
+            self.started_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 返回自本回合启动以来的已用毫秒数；未启动时为 `0`。
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started_at
+            .map_or(0, |started| started.elapsed().as_millis() as u64)
+    }
+
     /// 原子登记单次模型调用返回的用量：累加回合总用量（全字段 `saturating_add`）并刷新最新上下文水位。
     pub fn record_model_usage(&mut self, usage: &TokenUsage) {
         self.total_usage = TokenUsage {
@@ -128,6 +142,63 @@ impl TurnMetrics {
     #[cfg(test)]
     pub(crate) fn set_reported_input_tokens_for_test(&mut self, tokens: u32) {
         self.last_llm_input_tokens = Some(tokens);
+    }
+}
+
+/// 回合计量表只读快照（汇总 token、缓存命中率、估算费用与迭代进度）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnMeterSnapshot {
+    pub model_spec: String,
+    pub iteration: u32,
+    pub max_iterations: u32,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cached_tokens: u32,
+    pub cache_hit_rate_pct: Option<f64>,
+    pub estimated_cost_usd: f64,
+    pub elapsed_ms: u64,
+}
+
+impl TurnMeterSnapshot {
+    /// 从当前回合状态生成只读计量快照。
+    pub fn capture(state: &AgentState, max_iterations: u32, model_spec: &str) -> Self {
+        let usage = state.metrics.total_usage();
+        let cache_hit_rate_pct = if usage.input_tokens > 0 {
+            Some(((usage.cached_tokens as f64 / usage.input_tokens as f64) * 100.0).min(100.0))
+        } else {
+            None
+        };
+        let estimated_cost_usd = zhuye_llm::price(model_spec, usage).unwrap_or(0.0);
+        Self {
+            model_spec: model_spec.to_string(),
+            iteration: state.iteration,
+            max_iterations,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_tokens: usage.cached_tokens,
+            cache_hit_rate_pct,
+            estimated_cost_usd,
+            elapsed_ms: state.metrics.elapsed_ms(),
+        }
+    }
+
+    /// 格式化为单行紧凑状态串，供 [`zhuye_prompt::PromptSectionContext::turn_meter_line`] 注入。
+    pub fn format_line(&self) -> String {
+        let cache_str = self
+            .cache_hit_rate_pct
+            .map_or_else(|| "n/a".to_string(), |pct| format!("{pct:.1}%"));
+        format!(
+            "model={} iter={}/{} in={} out={} cached={} ({}) est_cost=${:.4} elapsed={}ms",
+            self.model_spec,
+            self.iteration,
+            self.max_iterations,
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_tokens,
+            cache_str,
+            self.estimated_cost_usd,
+            self.elapsed_ms
+        )
     }
 }
 
@@ -346,5 +417,31 @@ mod tests {
         assert_eq!(metrics.total_usage().total_tokens, 9_000);
         // 压缩器看到的上下文水位必须是单次最新上报（4_500），而非累计值（8_500）。
         assert_eq!(metrics.compaction_input_tokens(), Some(4_500));
+    }
+
+    #[test]
+    fn turn_meter_snapshot_calculates_cache_hit_rate_and_formats_line() {
+        let mut state = AgentState {
+            iteration: 2,
+            ..Default::default()
+        };
+        state.metrics.mark_started();
+        state.metrics.record_model_usage(&TokenUsage {
+            input_tokens: 2_000,
+            output_tokens: 150,
+            cached_tokens: 1_000,
+            cache_write_tokens: 0,
+            total_tokens: 2_150,
+        });
+        let snap = TurnMeterSnapshot::capture(&state, 20, "anthropic/claude-sonnet-4");
+        assert_eq!(snap.iteration, 2);
+        assert_eq!(snap.max_iterations, 20);
+        assert_eq!(snap.input_tokens, 2_000);
+        assert_eq!(snap.cached_tokens, 1_000);
+        assert_eq!(snap.cache_hit_rate_pct, Some(50.0));
+        let line = snap.format_line();
+        assert!(line.contains("iter=2/20"));
+        assert!(line.contains("50.0%"));
+        assert!(line.contains("in=2000"));
     }
 }

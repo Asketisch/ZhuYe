@@ -86,6 +86,17 @@ pub fn retrieve_relevant<T: MemoryStore + ?Sized>(
     query: &str,
     budget: usize,
 ) -> Result<String, crate::model::MemoryError> {
+    retrieve_relevant_with_keys(store, scopes, agent_type, query, budget).map(|(text, _)| text)
+}
+
+/// 带命中条目标题集合的 BM25 分节检索（供文件后端记账读命中遥测）。
+pub(crate) fn retrieve_relevant_with_keys<T: MemoryStore + ?Sized>(
+    store: &T,
+    scopes: &[MemoryScope],
+    agent_type: &str,
+    query: &str,
+    budget: usize,
+) -> Result<(String, Vec<(MemoryScope, String)>), crate::model::MemoryError> {
     // 收集全部非空 scope 正文。
     let mut non_empty: Vec<(MemoryScope, String)> = Vec::new();
     for s in scopes {
@@ -127,7 +138,7 @@ pub fn retrieve_relevant<T: MemoryStore + ?Sized>(
     }
     let has_topics = !topic_sections.is_empty();
     if non_empty.is_empty() && !has_topics {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
     // 单 scope 无标题的场景:整文件注入,等价历史行为。
     // (topic 存在时不走该捷径 —— topic 条目需要参与相关度装箱。)
@@ -135,7 +146,15 @@ pub fn retrieve_relevant<T: MemoryStore + ?Sized>(
         let full = crate::store::full_combined(non_empty.clone())?;
         // scope 标题和分隔符也占预算，空查询同样不能绕过预算。
         if full.chars().count() <= budget {
-            return Ok(full);
+            let mut keys = Vec::new();
+            for (s, body) in &non_empty {
+                for sec in split_sections(*s, body) {
+                    if !sec.title.is_empty() {
+                        keys.push((*s, sec.title));
+                    }
+                }
+            }
+            return Ok((full, keys));
         }
     }
 
@@ -224,8 +243,15 @@ pub fn retrieve_relevant<T: MemoryStore + ?Sized>(
     }
     // 还原文件顺序输出(注入稳定性:同集合同顺序,便于 prompt cache)。
     picked.sort_by_key(|(idx, _)| *idx);
+    let keys: Vec<(MemoryScope, String)> = picked
+        .iter()
+        .filter_map(|(idx, _)| {
+            let sec = &sections[*idx];
+            (!sec.title.is_empty()).then(|| (sec.scope, sec.title.clone()))
+        })
+        .collect();
     let parts: Vec<String> = picked.into_iter().map(|(_, text)| text).collect();
-    Ok(parts.join("\n\n"))
+    Ok((parts.join("\n\n"), keys))
 }
 
 /// 便捷包装:Arc store 版本(供 pre_loop 等持有 `Arc<dyn MemoryStore>`

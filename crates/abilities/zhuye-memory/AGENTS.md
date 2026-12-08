@@ -17,16 +17,16 @@ user scope,session 仅内存;检索走分节 BM25 与混合召回,写侧有确�
 | `src/store.rs` | `MemoryStore` trait + `FileMemoryStore`(Markdown)+ `InMemoryStore`(session)+ `truncate_for_injection` |
 | `src/backend.rs` | 后端选择与装配:`ZHUYE_MEMORY_BACKEND=sqlite` 显式开新模式,默认保持 Markdown 旧行为 |
 | `src/edit.rs`(+`src/edit/tests.rs`) | 条目级编辑:`## <key>` 标题块增 / 删 / 整份替换,乐观锁 + 歧义检测 |
-| `src/sqlite/` | SQLite 条目版本库(M5a):`schema`(版本表 + 墓碑 + FTS5)、`change`(事务变更端口)、`project`(MEMORY.md 投影)、`retrieve`(FTS5 检索) |
+| `src/sqlite/` | SQLite 条目版本库(M5a):`schema`(版本表 + 墓碑 + FTS5 + 来源 `source_session`/`source_turn` 溯源与 `read_count`/`last_read_at` 遥测)、`change`(事务变更端口)、`project`(MEMORY.md 投影)、`retrieve`(FTS5 检索 + 读命中记账) |
 | `src/retrieval/sections.rs` | 分节检索:MEMORY.md 按 `## 标题` 拆条目,BM25 选相关 + 最近使用(复用 zhuye-bm25) |
 | `src/retrieval/hybrid.rs` | (`experimental`) F16 混合检索:BM25 + 向量 RRF 融合,三档降级(无向量库 / 无 embedding 也能跑) |
 | `src/lifecycle/extract.rs` | (`experimental`) F17 会话结束自动提炼事实,管理去重 / 冲突 / 分层 / 衰减 / 驱逐 |
-| `src/lifecycle/consolidate.rs` | 确定性整理(同名合并 / 空条目剔除),零 LLM 成本 |
+| `src/lifecycle/consolidate.rs` | 确定性整理(同名合并 / 空条目剔除 / 进程内排他 `ClaimLeaseGuard` 租约锁),零 LLM 成本 |
 | `src/lifecycle/evolution.rs` | (`experimental`) F18 技能自进化:复盘沉淀技能候选(review 门)+ 错误-解法缓存 |
 | `src/insight/persona.rs` | F19 用户画像(偏好默认 pending 待审批)+ Persona / SOUL 注入;**已接线**:persona.toml / preferences.json 加载与组装(`load_persona_from_toml` / `load_preferences` / `save_preferences` / `compose_optional_prompt_sections`),pre_loop 每 turn 重读注入,`zhuye preference` CLI 与 `preference` 工具共用同一份文件 |
 | `src/insight/longtail.rs` | (`experimental`) F59 记忆长尾:时态边 / 证据接地 / 命名槽 / MemFS 导出 |
 | `src/insight/topics.rs` | 多文件记忆目录:`topics/<name>.md` 承载长主题,MEMORY.md 保持精炼索引 |
-| `src/storage/editor.rs` | `MemoryEditor` 写侧端口:所有写入消费方经此 trait,不感知底层是文件还是 SQLite |
+| `src/storage/editor.rs` | `MemoryEditor` 写侧端口:所有写入消费方经此 trait,支持 `(session_id, turn_id)` 来源写入(`write_entry_with_provenance`)与 `entry_stats` 遥测查询,不感知底层是文件还是 SQLite |
 | `src/storage/scope.rs` | 三 scope 路径解析(project 落 workspace、user 落 home、session 无文件) |
 
 ## 本地契约与同步点
