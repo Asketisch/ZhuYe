@@ -81,6 +81,16 @@ pub trait QuotaProvider: Send + Sync {
     /// `base_url` 是 credential 配置的 base_url(用于区分厂商 / 拼 endpoint)。
     /// `api_key` 是 credential 的 API key。
     async fn query(&self, base_url: &str, api_key: &str) -> Result<QuotaSnapshot, QuotaError>;
+
+    /// 带附加请求头（如智谱团队 `Bigmodel-Organization` / `Bigmodel-Project`）查询配额。
+    async fn query_with_headers(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        _extra_headers: &[(String, String)],
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        self.query(base_url, api_key).await
+    }
 }
 
 // ── 辅助函数(对齐 cc-switch) ────────────────────────────────────
@@ -226,33 +236,46 @@ impl QuotaProvider for KimiQuotaProvider {
 pub struct ZhipuQuotaProvider;
 
 impl ZhipuQuotaProvider {
-    /// 按 base_url 选 quota endpoint host(bigmodel.cn vs z.ai)。
+    /// 按 base_url 选 quota endpoint host(bigmodel.cn vs z.ai，本地 HTTP 回环测试保留原地址)。
     fn quota_base(base_url: &str) -> &str {
+        if base_url.starts_with("http://")
+            && let Some(rest) = base_url.strip_prefix("http://")
+            && (rest.starts_with("127.0.0.1") || rest.starts_with("localhost"))
+        {
+            return rest
+                .find('/')
+                .map_or(base_url, |idx| &base_url[.."http://".len() + idx]);
+        }
         if base_url.to_lowercase().contains("bigmodel.cn") {
             "https://open.bigmodel.cn"
         } else {
             "https://api.z.ai"
         }
     }
-}
 
-#[async_trait]
-impl QuotaProvider for ZhipuQuotaProvider {
-    async fn query(&self, base_url: &str, api_key: &str) -> Result<QuotaSnapshot, QuotaError> {
+    async fn query_internal(
+        base_url: &str,
+        api_key: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        let is_team = extra_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Bigmodel-Project") && !v.trim().is_empty());
+        let suffix = if is_team { "?type=2" } else { "" };
         let url = format!(
-            "{}/api/monitor/usage/quota/limit",
+            "{}/api/monitor/usage/quota/limit{suffix}",
             Self::quota_base(base_url)
         );
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("Authorization", api_key),
+            ("Content-Type", "application/json"),
+            ("Accept-Language", "en-US,en"),
+        ];
+        for (k, v) in extra_headers {
+            hdrs.push((k.as_str(), v.as_str()));
+        }
         // 智谱不加 Bearer 前缀!
-        let (status, body) = fetch_get(
-            &url,
-            &[
-                ("Authorization", api_key),
-                ("Content-Type", "application/json"),
-                ("Accept-Language", "en-US,en"),
-            ],
-        )
-        .await?;
+        let (status, body) = fetch_get(&url, &hdrs).await?;
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Ok(failed_snapshot(format!(
@@ -278,13 +301,15 @@ impl QuotaProvider for ZhipuQuotaProvider {
             None => return Ok(failed_snapshot("Missing 'data' field in response")),
         };
 
-        // 取 unit=3(5 小时)窗口;若无则取第一条 TOKENS_LIMIT。
+        // 取 unit=3(5 小时)窗口;兼容 TOKENS_LIMIT(个人)与 CREDIT_LIMIT(团队)。
         let limits = data.get("limits").and_then(|x| x.as_array());
         if let Some(limits) = limits {
             let mut best: Option<(f64, Option<DateTime<Utc>>)> = None;
             for item in limits {
                 let ltype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                if !ltype.eq_ignore_ascii_case("TOKENS_LIMIT") {
+                if !ltype.eq_ignore_ascii_case("TOKENS_LIMIT")
+                    && !ltype.eq_ignore_ascii_case("CREDIT_LIMIT")
+                {
                     continue;
                 }
                 let pct = item
@@ -318,104 +343,196 @@ impl QuotaProvider for ZhipuQuotaProvider {
     }
 }
 
+#[async_trait]
+impl QuotaProvider for ZhipuQuotaProvider {
+    async fn query(&self, base_url: &str, api_key: &str) -> Result<QuotaSnapshot, QuotaError> {
+        Self::query_internal(base_url, api_key, &[]).await
+    }
+
+    async fn query_with_headers(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        Self::query_internal(base_url, api_key, extra_headers).await
+    }
+}
+
 // ── MiniMax（MiniMax 国产额度）──────────────────────────────────────
 
-/// MiniMax 额度查询(`GET https://{domain}/v1/api/openplatform/coding_plan/remains`)。
+/// MiniMax 额度查询（支持标准开放平台 `/coding_plan/remains` 及 MiniMax Code `/token_plan/remains_percent`）。
 ///
-/// 响应:`{ model_remains: [{ model_name: "general", current_interval_remaining_percent, end_time }] }`
-/// `current_interval_remaining_percent` 是**剩余**百分比,反转为已用。
+/// 响应：`{ model_remains: [{ model_name: "general", current_interval_remaining_percent, end_time }] }`
+/// `current_interval_remaining_percent` 是**剩余**百分比，反转为已用。
 pub struct MinimaxQuotaProvider;
 
 impl MinimaxQuotaProvider {
-    /// 按 base_url 选域名(cn vs 国际)。
+    /// 按 base_url 选主域名（单元测试与开放平台共用）。
     fn domain(base_url: &str) -> &'static str {
         let u = base_url.to_lowercase();
-        if u.contains("api.minimax.io") {
+        if u.contains("minimax.io") {
             "api.minimax.io"
         } else {
             "api.minimaxi.com"
         }
+    }
+
+    /// 按 base_url 选配额主域与可选 M Plan 控制台主域（cn vs 国际）。
+    fn hosts(base_url: &str) -> (&'static str, Option<&'static str>) {
+        let u = base_url.to_lowercase();
+        if u.contains("agent.minimax.io") || u.contains("platform.minimax.io") {
+            ("platform.minimax.io", Some("platform.minimax.io"))
+        } else if u.contains("agent.minimax.cn")
+            || (u.contains("minimaxi.com") && u.contains("www."))
+        {
+            ("www.minimaxi.com", Some("www.minimaxi.com"))
+        } else if u.contains("minimax.io") {
+            ("api.minimax.io", Some("platform.minimax.io"))
+        } else {
+            (Self::domain(base_url), Some("www.minimaxi.com"))
+        }
+    }
+
+    async fn query_internal(
+        base_url: &str,
+        api_key: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        let (primary_host, console_host) = Self::hosts(base_url);
+        let urls = if console_host == Some(primary_host) {
+            vec![
+                format!("https://{primary_host}/backend/account/token_plan/remains_percent"),
+                format!("https://{primary_host}/v1/api/openplatform/coding_plan/remains"),
+            ]
+        } else {
+            vec![format!(
+                "https://{primary_host}/v1/api/openplatform/coding_plan/remains"
+            )]
+        };
+
+        let client = http_client();
+        let auth = format!("Bearer {api_key}");
+        let mut last_snapshot: Option<QuotaSnapshot> = None;
+
+        for (idx, url) in urls.iter().enumerate() {
+            let mut req = client
+                .get(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json");
+            for (k, v) in extra_headers {
+                req = req.header(k, v);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if idx + 1 < urls.len() {
+                        continue;
+                    }
+                    return Err(QuotaError::Network(e.to_string()));
+                }
+            };
+            let status = resp.status();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| QuotaError::BodyRead(e.to_string()))?;
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Ok(failed_snapshot(format!(
+                    "Authentication failed (HTTP {status})"
+                )));
+            }
+            if !status.is_success() {
+                last_snapshot = Some(failed_snapshot(format!("API error (HTTP {status})")));
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                last_snapshot = Some(failed_snapshot("Failed to parse MiniMax response"));
+                continue;
+            };
+            if let Some(base_resp) = v.get("base_resp") {
+                let code = base_resp
+                    .get("status_code")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                if code != 0 {
+                    let msg = base_resp
+                        .get("status_msg")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Unknown error");
+                    last_snapshot =
+                        Some(failed_snapshot(format!("API error (code {code}): {msg}")));
+                    continue;
+                }
+            }
+
+            if let Some(arr) = v.get("model_remains").and_then(|x| x.as_array()) {
+                for item in arr {
+                    let name = item
+                        .get("model_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    if name != "general" && !name.is_empty() && arr.len() > 1 {
+                        continue;
+                    }
+                    if let Some(remain_pct) = item
+                        .get("current_interval_remaining_percent")
+                        .and_then(|x| x.as_f64())
+                        .or_else(|| {
+                            let used = item
+                                .get("current_interval_usage_count")
+                                .and_then(|x| x.as_f64())?;
+                            let total = item
+                                .get("current_interval_total_count")
+                                .and_then(|x| x.as_f64())?;
+                            if total > 0.0 {
+                                Some(((total - used) / total) * 100.0)
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        let resets_at = item.get("end_time").and_then(extract_reset_time);
+                        let util = (100.0 - remain_pct).clamp(0.0, 100.0);
+                        return Ok(QuotaSnapshot {
+                            success: true,
+                            error: None,
+                            utilization: Some(util),
+                            resets_at,
+                            remaining_tokens: None,
+                            max_tokens: None,
+                            balance: None,
+                            currency: None,
+                        });
+                    }
+                }
+            }
+            last_snapshot = Some(failed_snapshot(
+                "No 'general' model_remains in MiniMax response",
+            ));
+        }
+
+        Ok(last_snapshot
+            .unwrap_or_else(|| failed_snapshot("No 'general' model_remains in MiniMax response")))
     }
 }
 
 #[async_trait]
 impl QuotaProvider for MinimaxQuotaProvider {
     async fn query(&self, base_url: &str, api_key: &str) -> Result<QuotaSnapshot, QuotaError> {
-        let url = format!(
-            "https://{}/v1/api/openplatform/coding_plan/remains",
-            Self::domain(base_url)
-        );
-        let auth = format!("Bearer {api_key}");
-        let (status, body) = fetch_get(
-            &url,
-            &[
-                ("Authorization", &auth),
-                ("Content-Type", "application/json"),
-            ],
-        )
-        .await?;
+        Self::query_internal(base_url, api_key, &[]).await
+    }
 
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Ok(failed_snapshot(format!(
-                "Authentication failed (HTTP {status})"
-            )));
-        }
-        if !status.is_success() {
-            return Ok(failed_snapshot(format!("API error (HTTP {status})")));
-        }
-        let v: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => return Ok(failed_snapshot(format!("Failed to parse response: {e}"))),
-        };
-        // 业务级错误。
-        if let Some(base_resp) = v.get("base_resp") {
-            let code = base_resp
-                .get("status_code")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(-1);
-            if code != 0 {
-                let msg = base_resp
-                    .get("status_msg")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("Unknown error");
-                return Ok(failed_snapshot(format!("API error (code {code}): {msg}")));
-            }
-        }
-
-        let model_remains = v.get("model_remains").and_then(|x| x.as_array());
-        if let Some(arr) = model_remains {
-            // 只取 model_name == "general"。
-            for item in arr {
-                let name = item
-                    .get("model_name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                if name != "general" {
-                    continue;
-                }
-                if let Some(remain_pct) = item
-                    .get("current_interval_remaining_percent")
-                    .and_then(|x| x.as_f64())
-                {
-                    let resets_at = item.get("end_time").and_then(extract_reset_time);
-                    // remaining 是剩余百分比,反转为已用。
-                    let util = 100.0 - remain_pct;
-                    return Ok(QuotaSnapshot {
-                        success: true,
-                        error: None,
-                        utilization: Some(util),
-                        resets_at,
-                        remaining_tokens: None,
-                        max_tokens: None,
-                        balance: None,
-                        currency: None,
-                    });
-                }
-            }
-        }
-        Ok(failed_snapshot(
-            "No 'general' model_remains in MiniMax response",
-        ))
+    async fn query_with_headers(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        Self::query_internal(base_url, api_key, extra_headers).await
     }
 }
 

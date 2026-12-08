@@ -13,6 +13,8 @@
 //! `HashMap<name, CredentialPool>` 池化结构,旧 `register` / `get` /
 //! `resolve` / `list` API 保留(部分 `#[deprecated]`)。
 
+/// 动态凭据解析与请求鉴权辅助。
+pub mod auth;
 /// 计费与用量记账（账号池 / 配额 / 成本账本 / 凭证冷却）。
 pub mod billing;
 /// v1.x:prompt cache 保温(cache warming)决策 —— 纯函数,零 I/O。
@@ -39,6 +41,7 @@ pub mod smart_switch;
 /// 任务树共享预算的原子预留与结算。
 pub mod task_budget;
 
+pub use auth::{AuthRequestProfile, CredentialAuthResolver, ResolvedCredentialAuth};
 pub use billing::accounts;
 pub use billing::cooldown;
 pub use billing::credential;
@@ -64,9 +67,9 @@ pub use models_dev::{
 };
 pub use policy::{Role, RoutingPolicy, SpecSlot};
 pub use providers::{
-    AihubmixQuotaProvider, AnthropicClient, AnthropicConfig, DEFAULT_MOCK_MODEL,
-    DEFAULT_MOCK_REPLY, DeepseekQuotaProvider, ENV_MOCK_SCRIPT, GoogleClient, GoogleConfig,
-    KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply, ModelPricing,
+    AihubmixQuotaProvider, AnthropicClient, AnthropicConfig, CursorClient, CursorConfig,
+    DEFAULT_MOCK_MODEL, DEFAULT_MOCK_REPLY, DeepseekQuotaProvider, ENV_MOCK_SCRIPT, GoogleClient,
+    GoogleConfig, KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply, ModelPricing,
     MoonshotQuotaProvider, NewapiQuotaProvider, NovitaQuotaProvider, OllamaClient, OllamaConfig,
     OpenAIClient, OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig,
     OpenrouterQuotaProvider, QuotaError, QuotaProvider, QuotaSnapshot, RateCard,

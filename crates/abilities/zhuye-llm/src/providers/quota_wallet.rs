@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::quota::{
-    QuotaError, QuotaProvider, QuotaSnapshot, failed_snapshot, fetch_get, parse_f64,
+    QuotaError, QuotaProvider, QuotaSnapshot, extract_reset_time, failed_snapshot, fetch_get,
+    parse_f64,
 };
 
 // ── 通用辅助 ─────────────────────────────────────────────────────
@@ -180,22 +181,79 @@ impl QuotaProvider for SiliconflowQuotaProvider {
 
 // ── StepFun(阶跃星辰)─────────────────────────────────────────────
 
-/// StepFun 余额(`GET {api.stepfun.com|.ai}/v1/accounts`,Bearer)。
+/// StepFun 余额与 Step Plan 套餐窗口查询。
 ///
-/// 响应:顶层 `{ balance }` —— `.com` CNY,`.ai` USD。
+/// - 当 `base_url` 包含 `step_plan` 时，优先查询 `GET https://{host}/step_plan/v1/usage`；
+/// - 否则查询按量钱包余额 `GET https://{host}/v1/accounts`（`.com` CNY，`.ai` USD）。
 pub struct StepfunQuotaProvider;
 
 #[async_trait]
 impl QuotaProvider for StepfunQuotaProvider {
     async fn query(&self, base_url: &str, api_key: &str) -> Result<QuotaSnapshot, QuotaError> {
-        let host = if base_url.to_lowercase().contains("stepfun.ai") {
+        let lower = base_url.to_lowercase();
+        let host = if lower.contains("stepfun.ai") {
             "api.stepfun.ai"
         } else {
             "api.stepfun.com"
         };
-        let url = format!("https://{host}/v1/accounts");
         let auth = format!("Bearer {api_key}");
-        let (status, body) = fetch_get(&url, &[("Authorization", &auth)]).await?;
+
+        if lower.contains("step_plan") {
+            let plan_url = format!("https://{host}/step_plan/v1/usage");
+            let (status, body) = fetch_get(
+                &plan_url,
+                &[
+                    ("Authorization", &auth),
+                    ("Accept", "application/json"),
+                    ("User-Agent", "StepCode/1.0.1"),
+                ],
+            )
+            .await?;
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Ok(snapshot_for_status(status));
+            }
+            if status.is_success()
+                && let Ok(v) = serde_json::from_slice::<Value>(&body)
+            {
+                let windows = v
+                    .get("quota")
+                    .and_then(|q| q.get("windows"))
+                    .and_then(Value::as_array);
+                if let Some(win) = windows.and_then(|arr| arr.first()) {
+                    let util = win
+                        .get("used_percent")
+                        .and_then(parse_f64)
+                        .or_else(|| {
+                            let tot = win.get("total").and_then(parse_f64)?;
+                            let rem = win.get("remaining").and_then(parse_f64)?;
+                            (tot > 0.0).then_some(((tot - rem) / tot) * 100.0)
+                        })
+                        .map(|u| u.clamp(0.0, 100.0));
+                    let resets_at = win.get("resets_at_ms").and_then(extract_reset_time);
+                    if util.is_some() {
+                        return Ok(QuotaSnapshot {
+                            success: true,
+                            error: None,
+                            utilization: util,
+                            resets_at,
+                            remaining_tokens: None,
+                            max_tokens: None,
+                            balance: None,
+                            currency: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let url = format!("https://{host}/v1/accounts");
+        let (status, body) = fetch_get(
+            &url,
+            &[("Authorization", &auth), ("User-Agent", "StepCode/1.0.1")],
+        )
+        .await?;
         if !status.is_success() {
             return Ok(snapshot_for_status(status));
         }

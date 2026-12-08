@@ -5,6 +5,7 @@
 //! `content_block_delta`、`message_delta`、`message_stop`)。
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +15,11 @@ use reqwest::Response;
 use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+use crate::auth::{
+    CredentialAuthResolver, HeaderAuthKind, apply_resolved_auth, resolve_endpoint_url,
+    send_with_auth_retry,
+};
 
 use crate::capabilities::Capabilities;
 use crate::client::ModelClient;
@@ -63,12 +69,23 @@ impl Default for AnthropicConfig {
 pub struct AnthropicClient {
     config: AnthropicConfig,
     http: reqwest::Client,
+    auth_resolver: Option<Arc<dyn CredentialAuthResolver>>,
 }
 
 impl AnthropicClient {
     pub fn new(config: AnthropicConfig) -> Result<Self, LlmError> {
         let http = super::stream_http_client(config.timeout)?;
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            auth_resolver: None,
+        })
+    }
+
+    /// 挂载动态凭据解析器（支持 OAuth 自动续期与动态端点覆盖）。
+    pub fn with_auth_resolver(mut self, resolver: Arc<dyn CredentialAuthResolver>) -> Self {
+        self.auth_resolver = Some(resolver);
+        self
     }
 }
 
@@ -132,46 +149,35 @@ impl ModelClient for AnthropicClient {
         let body: Value = serde_json::to_value(AnthropicRequest::from(request))
             .map_err(|e| LlmError::Internal(e.to_string()))?;
 
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        // base 已含版本段(/v1、/v4)时不再追加 /v1。
-        let url = crate::providers::join_versioned_endpoint(base, "/messages");
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        // 当使用自定义 base_url 时（非官方 Anthropic API），自动切换为
-        // `Authorization: Bearer` 认证方式以兼容第三方网关（vLLM 等）。
-        // v1.10 功能5:`api_key` 为空时**两种认证头都不发** —— 免 Key 的
-        // Anthropic 兼容端点(LM Studio / 第三方路由网关等本地网关)
-        // 与 `OpenAIClient` 的既有约定对齐(空 key = 不带 Authorization)。
-        // 此前空串也会拼出 `x-api-key: ""`,部分网关按「提供了错误凭据」
-        // 处理直接 401。
-        let is_official = self
-            .config
-            .base_url
-            .as_deref()
-            .map_or(true, |u| u.contains("api.anthropic.com"));
-        let mut req = self.http.post(&url);
-        if !self.config.api_key.is_empty() {
-            if is_official {
-                req = req.header("x-api-key", &self.config.api_key);
-            } else {
-                req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-            }
-        }
-        let response = req
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .body(body.to_string())
-            .send()
-            .await?;
+        let payload_str = body.to_string();
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let effective_base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref());
+                let is_official = effective_base.is_none_or(|u| u.contains("api.anthropic.com"));
+                let base = effective_base.unwrap_or(DEFAULT_BASE_URL);
+                let url = resolve_endpoint_url(base, "/messages", auth.request_profile);
+                let kind = if is_official {
+                    HeaderAuthKind::XApiKey
+                } else {
+                    HeaderAuthKind::Bearer
+                };
+                let req = self
+                    .http
+                    .post(&url)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .body(payload_str.clone());
+                Ok(apply_resolved_auth(req, kind, auth))
+            },
+        )
+        .await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -211,36 +217,31 @@ impl ModelClient for AnthropicClient {
         &self,
         cancel: CancellationToken,
     ) -> Result<Option<Vec<ModelInfo>>, LlmError> {
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        let url = models_endpoint(base);
-
-        let mut req = self.http.get(&url).header("Accept", "application/json");
-        // 认证头与 chat 端点同规则:官方 API 用 x-api-key,第三方网关用
-        // Bearer(见 `stream` 内的 is_official 分派);空 key 都不发。
-        let is_official = self
-            .config
-            .base_url
-            .as_deref()
-            .map_or(true, |u| u.contains("api.anthropic.com"));
-        if !self.config.api_key.is_empty() {
-            if is_official {
-                req = req.header("x-api-key", &self.config.api_key);
-            } else {
-                req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-            }
-        }
-        req = req.header("anthropic-version", ANTHROPIC_VERSION);
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let response = req.send().await?;
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let effective_base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref());
+                let is_official = effective_base.is_none_or(|u| u.contains("api.anthropic.com"));
+                let url = models_endpoint(effective_base.unwrap_or(DEFAULT_BASE_URL));
+                let kind = if is_official {
+                    HeaderAuthKind::XApiKey
+                } else {
+                    HeaderAuthKind::Bearer
+                };
+                let req = self
+                    .http
+                    .get(&url)
+                    .header("Accept", "application/json")
+                    .header("anthropic-version", ANTHROPIC_VERSION);
+                Ok(apply_resolved_auth(req, kind, auth))
+            },
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             // 404/405 = 该端点没有清单能力,诚实降级;其余状态是真实故障。

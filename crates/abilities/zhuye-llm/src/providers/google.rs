@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,6 +26,10 @@ use reqwest::Response;
 use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+use crate::auth::{
+    CredentialAuthResolver, HeaderAuthKind, apply_resolved_auth, send_with_auth_retry,
+};
 
 use crate::capabilities::Capabilities;
 use crate::client::ModelClient;
@@ -68,32 +73,23 @@ impl Default for GoogleConfig {
 pub struct GoogleClient {
     config: GoogleConfig,
     http: reqwest::Client,
+    auth_resolver: Option<Arc<dyn CredentialAuthResolver>>,
 }
 
 impl GoogleClient {
     pub fn new(config: GoogleConfig) -> Result<Self, LlmError> {
         let http = super::stream_http_client(config.timeout)?;
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            auth_resolver: None,
+        })
     }
 
-    /// 认证头分派:官方端点用 `x-goog-api-key`;第三方 Gemini 兼容网关
-    /// (`base_url` 非官方)用 `Authorization: Bearer`(与 Anthropic
-    /// provider 的 is_official 分派同口径)。`api_key` 为空时**都不发**:
-    /// 免 Key 的本地网关对「空凭据」宽容、对「非空无效 token」严格。
-    fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.config.api_key.is_empty() {
-            return req;
-        }
-        let is_official = self
-            .config
-            .base_url
-            .as_deref()
-            .is_none_or(|u| u.contains("generativelanguage.googleapis.com"));
-        if is_official {
-            req.header("x-goog-api-key", &self.config.api_key)
-        } else {
-            req.header("Authorization", format!("Bearer {}", self.config.api_key))
-        }
+    /// 挂载动态凭据解析器（支持 OAuth 自动续期与动态端点覆盖）。
+    pub fn with_auth_resolver(mut self, resolver: Arc<dyn CredentialAuthResolver>) -> Self {
+        self.auth_resolver = Some(resolver);
+        self
     }
 }
 
@@ -173,29 +169,41 @@ impl ModelClient for GoogleClient {
         let body: Value =
             serde_json::to_value(&wire).map_err(|e| LlmError::Internal(e.to_string()))?;
 
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        let model = normalize_model_id(&wire.model);
-        let url = format!(
-            "{}?alt=sse",
-            gemini_endpoint(base, &format!("/models/{model}:streamGenerateContent"))
-        );
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let req = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .body(body.to_string());
-        let response = self.auth_headers(req).send().await?;
+        let payload_str = body.to_string();
+        let model = normalize_model_id(&wire.model).to_string();
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let effective_base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref());
+                let is_official =
+                    effective_base.is_none_or(|u| u.contains("generativelanguage.googleapis.com"));
+                let base = effective_base
+                    .unwrap_or(DEFAULT_BASE_URL)
+                    .trim_end_matches('/');
+                let url = format!(
+                    "{}?alt=sse",
+                    gemini_endpoint(base, &format!("/models/{model}:streamGenerateContent"))
+                );
+                let kind = if is_official {
+                    HeaderAuthKind::XGoogApiKey
+                } else {
+                    HeaderAuthKind::Bearer
+                };
+                let req = self
+                    .http
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .body(payload_str.clone());
+                Ok(apply_resolved_auth(req, kind, auth))
+            },
+        )
+        .await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -219,20 +227,31 @@ impl ModelClient for GoogleClient {
         &self,
         cancel: CancellationToken,
     ) -> Result<Option<Vec<ModelInfo>>, LlmError> {
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        let url = gemini_endpoint(base, "/models");
-
-        let req = self.http.get(&url).header("Accept", "application/json");
-        let response = self.auth_headers(req).send().await?;
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let effective_base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref());
+                let is_official =
+                    effective_base.is_none_or(|u| u.contains("generativelanguage.googleapis.com"));
+                let base = effective_base
+                    .unwrap_or(DEFAULT_BASE_URL)
+                    .trim_end_matches('/');
+                let url = gemini_endpoint(base, "/models");
+                let kind = if is_official {
+                    HeaderAuthKind::XGoogApiKey
+                } else {
+                    HeaderAuthKind::Bearer
+                };
+                let req = self.http.get(&url).header("Accept", "application/json");
+                Ok(apply_resolved_auth(req, kind, auth))
+            },
+        )
+        .await?;
 
         let status = response.status();
         if !status.is_success() {

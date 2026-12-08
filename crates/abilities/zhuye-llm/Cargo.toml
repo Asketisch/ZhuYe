@@ -13,6 +13,7 @@ experimental = []
 base64 = "0.23"
 # models_dev:内嵌快照(api.json.gz)解压
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2   = { workspace = true }
 zhuye-protocol = { workspace = true }
 zhuye-fs       = { workspace = true }
 async-stream       = "0.3"

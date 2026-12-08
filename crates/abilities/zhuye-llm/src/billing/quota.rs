@@ -87,6 +87,8 @@ pub struct QuotaTracker {
     providers: RwLock<HashMap<CredentialKey, Arc<dyn QuotaProvider>>>,
     /// key → credential 的 base_url + api_key(厂商 API 查询需要)。
     credentials: RwLock<HashMap<CredentialKey, (String, String)>>,
+    /// key → credential 的附加请求头（如智谱团队版项目标识头）。
+    extra_headers: RwLock<HashMap<CredentialKey, Vec<(String, String)>>>,
     /// key → 最近一次有效的厂商 API 快照（仅缓存 `snapshot.success == true` 且带额度信息的快照）。
     last_snapshots: RwLock<HashMap<CredentialKey, QuotaSnapshot>>,
     /// key → 最近一次触发后台 API 刷新的时间戳（限频，防止工具循环密集群发 HTTP）。
@@ -100,6 +102,7 @@ impl Default for QuotaTracker {
             configs: RwLock::new(HashMap::new()),
             providers: RwLock::new(HashMap::new()),
             credentials: RwLock::new(HashMap::new()),
+            extra_headers: RwLock::new(HashMap::new()),
             last_snapshots: RwLock::new(HashMap::new()),
             last_api_poll_at: RwLock::new(HashMap::new()),
         }
@@ -219,6 +222,23 @@ impl QuotaTracker {
             .insert(key, (base_url.to_string(), api_key.to_string()));
     }
 
+    /// 注册 credential 的附加配额请求头（如团队组织/项目头）。
+    pub fn register_credential_headers(
+        &self,
+        provider: &str,
+        label: &str,
+        headers: Vec<(String, String)>,
+    ) {
+        if headers.is_empty() {
+            return;
+        }
+        let key = CredentialKey {
+            provider: provider.to_string(),
+            label: label.to_string(),
+        };
+        self.extra_headers.write().insert(key, headers);
+    }
+
     /// 注册厂商 quota 适配器(`check_via = Some` 时调用)。bootstrap 按
     /// `QuotaSource` 映射成对应 `QuotaProvider` 实例注入。
     pub fn register_provider(&self, provider: &str, label: &str, p: Arc<dyn QuotaProvider>) {
@@ -237,17 +257,23 @@ impl QuotaTracker {
             provider: provider.to_string(),
             label: label.to_string(),
         };
-        let (p, (base_url, api_key)) = {
+        let (p, (base_url, api_key), headers) = {
             let providers = self.providers.read();
             let p = providers.get(&key).cloned()?;
             let creds = self.credentials.read();
             let creds = creds.get(&key).cloned()?;
-            (p, creds)
+            let headers = self
+                .extra_headers
+                .read()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            (p, creds, headers)
         };
         self.last_api_poll_at
             .write()
             .insert(key.clone(), Instant::now());
-        match p.query(&base_url, &api_key).await {
+        match p.query_with_headers(&base_url, &api_key, &headers).await {
             Ok(s) => {
                 self.record_snapshot(provider, label, s.clone());
                 Some(s)

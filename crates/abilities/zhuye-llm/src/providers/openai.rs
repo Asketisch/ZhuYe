@@ -4,6 +4,7 @@
 //! (`data: {...}` 分块)并映射为 `ChatEvent`。
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +14,11 @@ use reqwest::Response;
 use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+use crate::auth::{
+    CredentialAuthResolver, HeaderAuthKind, apply_resolved_auth, resolve_endpoint_url,
+    send_with_auth_retry,
+};
 
 use crate::capabilities::Capabilities;
 use crate::client::ModelClient;
@@ -53,12 +59,23 @@ impl Default for OpenAIConfig {
 pub struct OpenAIClient {
     config: OpenAIConfig,
     http: reqwest::Client,
+    auth_resolver: Option<Arc<dyn CredentialAuthResolver>>,
 }
 
 impl OpenAIClient {
     pub fn new(config: OpenAIConfig) -> Result<Self, LlmError> {
         let http = super::stream_http_client(config.timeout)?;
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            auth_resolver: None,
+        })
+    }
+
+    /// 挂载动态凭据解析器（支持 OAuth 自动续期与动态网关地址覆盖）。
+    pub fn with_auth_resolver(mut self, resolver: Arc<dyn CredentialAuthResolver>) -> Self {
+        self.auth_resolver = Some(resolver);
+        self
     }
 }
 
@@ -104,35 +121,29 @@ impl ModelClient for OpenAIClient {
         let body: Value = serde_json::to_value(OpenAIRequest::from(request))
             .map_err(|e| LlmError::Internal(e.to_string()))?;
 
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        // base 已含版本段(/v1、/v4)时不再追加 /v1。
-        let url = crate::providers::join_versioned_endpoint(base, "/chat/completions");
-
-        let mut req = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .body(body.to_string());
-
-        // `api_key` 为空时**不**发 Authorization 头:免 Key 的 OpenAI 兼容
-        // 端点(免费模型池)对「空 Bearer」宽容、对「非空无效 token」严格,
-        // 少发一个头更稳。与 Ollama provider 的既有做法一致。
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-        }
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-        req = req.header("X-Request-Id", uuid::Uuid::new_v4().to_string());
-
-        let response = req.send().await?;
+        let payload_str = body.to_string();
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref())
+                    .unwrap_or(DEFAULT_BASE_URL);
+                let url = resolve_endpoint_url(base, "/chat/completions", auth.request_profile);
+                let req = self
+                    .http
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("X-Request-Id", uuid::Uuid::new_v4().to_string())
+                    .body(payload_str.clone());
+                Ok(apply_resolved_auth(req, HeaderAuthKind::Bearer, auth))
+            },
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             let status_code = status.as_u16();
@@ -152,26 +163,22 @@ impl ModelClient for OpenAIClient {
         &self,
         cancel: CancellationToken,
     ) -> Result<Option<Vec<ModelInfo>>, LlmError> {
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        // 与 chat 端点同一套版本段拼接规则。
-        let url = crate::providers::join_versioned_endpoint(base, "/models");
-
-        let mut req = self.http.get(&url).header("Accept", "application/json");
-        // 清单端点同样尊重「空 key 不发头」的约定(免 Key 端点)。
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-        }
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let response = req.send().await?;
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref())
+                    .unwrap_or(DEFAULT_BASE_URL);
+                let url = resolve_endpoint_url(base, "/models", auth.request_profile);
+                let req = self.http.get(&url).header("Accept", "application/json");
+                Ok(apply_resolved_auth(req, HeaderAuthKind::Bearer, auth))
+            },
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             // 端点不存在(404/405)→ 该 provider 没有清单能力,诚实降级为 None;

@@ -14,6 +14,7 @@
 
 use base64::Engine as _;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +24,11 @@ use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+use crate::auth::{
+    AuthRequestProfile, CredentialAuthResolver, HeaderAuthKind, apply_resolved_auth,
+    normalize_direct_chatgpt_responses_body, resolve_endpoint_url, send_with_auth_retry,
+};
 
 use crate::capabilities::Capabilities;
 use crate::client::ModelClient;
@@ -80,12 +86,23 @@ impl Default for OpenAIResponsesConfig {
 pub struct OpenAIResponsesClient {
     config: OpenAIResponsesConfig,
     http: reqwest::Client,
+    auth_resolver: Option<Arc<dyn CredentialAuthResolver>>,
 }
 
 impl OpenAIResponsesClient {
     pub fn new(config: OpenAIResponsesConfig) -> Result<Self, LlmError> {
         let http = super::stream_http_client(Duration::from_secs(config.timeout_secs))?;
-        Ok(Self { config, http })
+        Ok(Self {
+            config,
+            http,
+            auth_resolver: None,
+        })
+    }
+
+    /// 挂载动态凭据解析器（支持 OAuth 自动续期与直连作用域协议裁剪）。
+    pub fn with_auth_resolver(mut self, resolver: Arc<dyn CredentialAuthResolver>) -> Self {
+        self.auth_resolver = Some(resolver);
+        self
     }
 
     pub fn endpoint_path(&self) -> &'static str {
@@ -131,34 +148,32 @@ impl ModelClient for OpenAIResponsesClient {
                 .map_err(|e| LlmError::Internal(e.to_string()))?
         };
 
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        // base 已含版本段(/v1、/v4)时不再追加 /v1。
-        let url = crate::providers::join_versioned_endpoint(base, "/responses");
-
-        let mut req = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .body(body.to_string());
-
-        // 空 `api_key` 不发 Authorization 头(免 Key 端点)—— 与 openai.rs
-        // / ollama.rs 的既有约定一致。
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-        }
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-        req = req.header("X-Request-Id", uuid::Uuid::new_v4().to_string());
-
-        let response = req.send().await?;
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let mut payload_val = body.clone();
+                if auth.request_profile == AuthRequestProfile::OpenAIChatGptDirect {
+                    normalize_direct_chatgpt_responses_body(&mut payload_val);
+                }
+                let base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref())
+                    .unwrap_or(DEFAULT_BASE_URL);
+                let url = resolve_endpoint_url(base, "/responses", auth.request_profile);
+                let req = self
+                    .http
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .header("X-Request-Id", uuid::Uuid::new_v4().to_string())
+                    .body(payload_val.to_string());
+                Ok(apply_resolved_auth(req, HeaderAuthKind::Bearer, auth))
+            },
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             let status_code = status.as_u16();
@@ -177,25 +192,22 @@ impl ModelClient for OpenAIResponsesClient {
         &self,
         cancel: CancellationToken,
     ) -> Result<Option<Vec<ModelInfo>>, LlmError> {
-        let base = self
-            .config
-            .base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        // 与 responses 端点同一套版本段拼接规则。
-        let url = crate::providers::join_versioned_endpoint(base, "/models");
-
-        let mut req = self.http.get(&url).header("Accept", "application/json");
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
-        }
-
-        if cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
-        }
-
-        let response = req.send().await?;
+        let response = send_with_auth_retry(
+            &self.config.api_key,
+            self.auth_resolver.as_ref(),
+            &cancel,
+            |auth| {
+                let base = auth
+                    .base_url_override
+                    .as_deref()
+                    .or(self.config.base_url.as_deref())
+                    .unwrap_or(DEFAULT_BASE_URL);
+                let url = resolve_endpoint_url(base, "/models", auth.request_profile);
+                let req = self.http.get(&url).header("Accept", "application/json");
+                Ok(apply_resolved_auth(req, HeaderAuthKind::Bearer, auth))
+            },
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             if status == reqwest::StatusCode::NOT_FOUND

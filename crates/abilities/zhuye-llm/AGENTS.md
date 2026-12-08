@@ -91,6 +91,7 @@
 
 | 文件 | 一句话职责 |
 |---|---|
+| `src/auth.rs` | `CredentialAuthResolver` trait、`AuthRequestProfile`（`Standard`/`OpenAIChatGptDirect`/`GitHubCopilot`/`MiniMaxCode`/`XiaomiMimoApp`/`CursorConnect`）、`send_with_auth_retry`（401 单次强刷）与 Direct Responses 请求体规范化 |
 | `src/client.rs` | `ModelClient` trait 定义 |
 | `src/request.rs` | `ChatRequest` 及嵌套类型;`fold_system_messages` 内联 System 折叠 |
 | `src/cache_warming.rs` | v1.x prompt cache 保温决策(纯函数;`METADATA_WARM_REPLAY` 标记) |
@@ -104,7 +105,7 @@
 | `src/registry.rs` | 多凭据池注册表与派位 |
 | `src/policy.rs` | 角色 → spec slot 路由策略 |
 | `src/routing.rs` | 每轮动态选模 |
-| `src/providers/` | 各 provider 实现与共享 helper |
+| `src/providers/` | 各 provider 实现（含 `cursor`/`cursor_pb`/`cursor_wire` Connect+Protobuf 客户端）与共享 helper（`quota` 支持 `query_with_headers`、智谱团队 `CREDIT_LIMIT` 与 MiniMax/StepFun 套餐接口） |
 | `src/providers/mock.rs` | 离线 mock provider 契约 |
 | `src/billing/` | 计费族:`accounts` / `quota`(唯一正本 `QuotaSource` 与 `QuotaConfig`,供 `zhuye-config` 等直接复用)/ `spend` / `cooldown` / `credential` / `exhaustion`(配额追踪与成本护栏、凭据元数据与冷却、额度耗尽错误分类),`billing/mod.rs` 统一声明 |
 | `src/smart_switch.rs` | v1.12 智能切换编排器(smart-switch 门控插件能力本体):余额轮询提前冷却 / 恢复解除 / 整组耗尽汇总 |
