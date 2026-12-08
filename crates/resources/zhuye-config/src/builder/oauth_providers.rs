@@ -151,8 +151,7 @@ impl CredentialAuthResolver for MiniMaxOAuthResolver {
         let token_url = reloaded
             .endpoints
             .get("token_url")
-            .map(String::as_str)
-            .unwrap_or("https://account.minimax.cn/oauth2/token");
+            .map_or("https://account.minimax.cn/oauth2/token", String::as_str);
 
         let resp = self
             .http
