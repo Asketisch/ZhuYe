@@ -20,6 +20,23 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+/// 多账号/多模型调度策略（供 `[routing].strategy` 与 `model-routing` 消费）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    /// 粘性优先：锁定当前可用凭据/模型直至冷却或耗尽，最大化 KV-Cache 命中率。
+    #[default]
+    Sticky,
+    /// 加权轮询均衡分摊负载。
+    Rotate,
+    /// 优先选用当前剩余配额比例最高的凭据。
+    Usage,
+    /// 优先消化距离窗口重置最近的限时额度（expiry-first）。
+    ExpiryFirst,
+}
+
 /// 跨角色共享的路由策略。`Clone` 便宜(单 String + 几个 `Vec`)。
 /// `model_call` 读 `main`;摘要器构造时读 `compact.primary`。
 /// `subagent` 槽会被配置填上,运行路径不读它。
@@ -37,6 +54,10 @@ pub struct RoutingPolicy {
     pub max_attempts: u32,
     /// 429 全局默认 cooldown(credential 级 `cooldown_override` 优先)。
     pub default_cooldown_rate_limited: Duration,
+    /// 多凭据/多模型调度策略。
+    pub strategy: RoutingStrategy,
+    /// 是否启用轻量用户意图分类辅助选模。
+    pub intent_routing: bool,
 }
 
 impl Default for RoutingPolicy {
@@ -47,6 +68,8 @@ impl Default for RoutingPolicy {
             subagent: SpecSlot::default(),
             max_attempts: 10,
             default_cooldown_rate_limited: Duration::from_secs(60),
+            strategy: RoutingStrategy::Sticky,
+            intent_routing: false,
         }
     }
 }

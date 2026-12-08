@@ -16,6 +16,26 @@
 
 use std::time::Instant;
 
+/// 三元组冷却键：`(provider, credential_label, model_id)`。
+///
+/// `model_id == None` 表示凭据级全局冷却（对所有模型生效，如 `Auth` 401）；
+/// `model_id == Some(id)` 表示仅隔离该凭据下的特定模型（同 key 的其他模型继续可用）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CooldownKey {
+    pub provider: String,
+    pub label: String,
+    pub model_id: Option<String>,
+}
+
+/// 冷却错误的容错分类：永久/终态错误与可自愈的瞬时错误隔离处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CooldownErrorKind {
+    /// 瞬时故障（429 限流 / 5xx / 529 过载 / 网络断流），参与 Provider 熔断计数并在冷却后自愈。
+    Transient,
+    /// 终态语义错误（401 鉴权失败 / 余额耗尽 / 404 模型不可用 / 上下文超限），不触发全 Provider 熔断。
+    Terminal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CooldownEntry {
     pub until: Instant,
@@ -37,6 +57,8 @@ pub enum CooldownReason {
     Overloaded,
     /// 5xx:provider 端故障,中等 cooldown。
     Provider5xx { status: u16 },
+    /// 指定模型在当前凭据下不可用（例如 404 模型下线或未授权），仅冷却 `(provider, label, model_id)`。
+    ModelUnavailable { status: u16 },
     /// 半开探测标记(v1.0 暂未启用,留 Phase 4 指数退避用)。
     HalfOpenProbe,
     /// v1.x 功能 7:token plan 配额耗尽。cooldown 到窗口结束

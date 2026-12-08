@@ -15,8 +15,11 @@
 
 /// 动态凭据解析与请求鉴权辅助。
 pub mod auth;
-/// 计费与用量记账（账号池 / 配额 / 成本账本 / 凭证冷却）。
+/// 计费与用量记账（账号池 / 熔断器 / 配额 / 成本账本 / 凭证冷却）。
 pub mod billing;
+pub use billing::circuit_breaker::{
+    CircuitBreakerConfig, CircuitBreakerSnapshot, CircuitState, ProviderCircuitRegistry,
+};
 /// v1.x:prompt cache 保温(cache warming)决策 —— 纯函数,零 I/O。
 pub mod cache_warming;
 pub mod capabilities;
@@ -55,17 +58,20 @@ pub use cache_warming::{
 };
 pub use capabilities::{Capabilities, ProviderKind};
 pub use client::ModelClient;
-pub use cooldown::{CooldownEntry, CooldownReason};
+pub use cooldown::{CooldownEntry, CooldownErrorKind, CooldownKey, CooldownReason};
 pub use credential::Credential;
 pub use error::LlmError;
 pub use event::ChatEvent;
-pub use model_catalog::{DEFAULT_ALWAYS_FREE, DEFAULT_FREE_ID_PATTERNS, FreeModelRules, ModelInfo};
+pub use model_catalog::{
+    DEFAULT_ALWAYS_FREE, DEFAULT_FREE_ID_PATTERNS, FreeModelRules, FreeTierInfo, ModelInfo,
+    free_tier_hint,
+};
 pub use models_dev::{
     CACHE_TTL_SECS, DevCatalog, LEAST_WINDOW, MODELS_DEV_URL, ModelAbilities, abilities_for,
     enrich_model_info, install_catalog, refresh, refresh_if_stale, with_snapshot_catalog,
     with_test_catalog,
 };
-pub use policy::{Role, RoutingPolicy, SpecSlot};
+pub use policy::{Role, RoutingPolicy, RoutingStrategy, SpecSlot};
 pub use providers::{
     AihubmixQuotaProvider, AnthropicClient, AnthropicConfig, CursorClient, CursorConfig,
     DEFAULT_MOCK_MODEL, DEFAULT_MOCK_REPLY, DeepseekQuotaProvider, ENV_MOCK_SCRIPT, GoogleClient,

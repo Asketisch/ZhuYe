@@ -28,10 +28,14 @@ static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 use parking_lot::RwLock;
 
+use crate::billing::circuit_breaker::{
+    CircuitBreakerConfig, CircuitBreakerSnapshot, CircuitState, ProviderCircuitRegistry,
+};
 use crate::client::ModelClient;
-use crate::cooldown::{CooldownEntry, CooldownReason, compute_backoff};
+use crate::cooldown::{CooldownEntry, CooldownKey, CooldownReason, compute_backoff};
 
 pub type SharedModelRegistry = Arc<ModelRegistry>;
+type PoolCooldownKey = (String, Option<String>);
 
 /// 共享的 credential 池,每个 provider 持有一份。
 pub struct ModelRegistry {
@@ -41,8 +45,10 @@ pub struct ModelRegistry {
     catalog_generation: AtomicU64,
     /// provider 名 → 该 provider 下的 credential 池(顺序固定,不重排)。
     pools: RwLock<HashMap<String, CredentialPool>>,
-    /// provider → label → cooldown 状态(双层 map)。
-    cooldowns: RwLock<HashMap<String, HashMap<String, CooldownEntry>>>,
+    /// provider → `(label, model_id)` 冷却状态（支持凭据级与三元组模型级隔离冷却）。
+    cooldowns: RwLock<HashMap<String, HashMap<PoolCooldownKey, CooldownEntry>>>,
+    /// provider → 三态熔断器（Closed / Open / HalfOpen）。
+    circuit_breaker: ProviderCircuitRegistry,
     /// provider → weighted round-robin 游标(`Arc<AtomicUsize>` 允许
     /// 读锁外 fetch_add)。
     cursors: RwLock<HashMap<String, Arc<AtomicUsize>>>,
@@ -54,14 +60,7 @@ pub struct ModelRegistry {
 
 impl Default for ModelRegistry {
     fn default() -> Self {
-        Self {
-            instance_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
-            catalog_generation: AtomicU64::new(0),
-            pools: RwLock::new(HashMap::new()),
-            cooldowns: RwLock::new(HashMap::new()),
-            cursors: RwLock::new(HashMap::new()),
-            preferred: RwLock::new(HashMap::new()),
-        }
+        Self::with_circuit_breaker_config(CircuitBreakerConfig::default())
     }
 }
 
@@ -101,6 +100,19 @@ pub struct NextClient {
 impl ModelRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 以自定义 Provider 熔断器参数构造注册表（便于测试与精细调参）。
+    pub fn with_circuit_breaker_config(config: CircuitBreakerConfig) -> Self {
+        Self {
+            instance_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            catalog_generation: AtomicU64::new(0),
+            pools: RwLock::new(HashMap::new()),
+            cooldowns: RwLock::new(HashMap::new()),
+            circuit_breaker: ProviderCircuitRegistry::new(config),
+            cursors: RwLock::new(HashMap::new()),
+            preferred: RwLock::new(HashMap::new()),
+        }
     }
 
     /// 返回 `(instance_id, catalog_generation)`,供进程内模型清单缓存区分
@@ -188,7 +200,7 @@ impl ModelRegistry {
         }
         drop(pools);
         if let Some(cd_map) = self.cooldowns.write().get_mut(name) {
-            cd_map.remove(label);
+            cd_map.retain(|(lbl, _), _| lbl != label);
         }
         // 删的正是钉住条目时一并解除,避免残留永不命中的 preferred。
         if self.preferred.read().get(name).is_some_and(|p| p == label) {
@@ -239,6 +251,11 @@ impl ModelRegistry {
     /// 返回 `None` 表示该 provider 下所有 credential 都不可用。
     pub fn next_for(&self, spec: &str, exclude: &[Arc<dyn ModelClient>]) -> Option<NextClient> {
         let provider = Self::provider_name(spec).unwrap_or(spec);
+        let model_id = Self::model_name(spec);
+        let now = Instant::now();
+        if !self.circuit_breaker.allow_request(provider, now) {
+            return None;
+        }
         let pools = self.pools.read();
         let pool = pools.get(provider)?;
         if pool.entries.is_empty() {
@@ -246,20 +263,17 @@ impl ModelRegistry {
         }
         let cooldowns = self.cooldowns.read();
         let provider_cooldowns = cooldowns.get(provider);
-        let now = Instant::now();
 
-        // 过滤:不在 cooldown、不在 exclude
+        // 过滤:凭据级 `(label, None)`、模型级 `(label, Some(model_id))` 不在冷却中，且不在 exclude 中。
         let available: Vec<usize> = pool
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                if let Some(cd_map) = provider_cooldowns {
-                    if let Some(cd) = cd_map.get(&e.label) {
-                        if cd.is_active(now) {
-                            return false;
-                        }
-                    }
+                if let Some(cd_map) = provider_cooldowns
+                    && is_entry_cooled_at(cd_map, &e.label, Some(model_id), now)
+                {
+                    return false;
                 }
                 !exclude.iter().any(|ex| Arc::ptr_eq(ex, &e.client))
             })
@@ -344,16 +358,7 @@ impl ModelRegistry {
         })
     }
 
-    /// 把 provider 下的某 credential 标记为 cooldown。
-    ///
-    /// Phase 4 指数退避(取代 v1.0 的「无条件覆盖」):
-    /// - 旧 cooldown entry 仍在 active(`now < prev.until`):
-    ///   新 `until = now + max(2 × remaining, requested)`,cap 1h。
-    /// - 旧 entry 已过期(上轮 cooldown 自然到期):按新 `duration` 重置,
-    ///   `previous_until` 留作审计。
-    /// - 首次进 cooldown:`previous_until = None`,`until = now + duration`。
-    ///
-    /// 持写锁时间 < 1ms(pure Instant + saturating_duration_since)。
+    /// 把 `(provider, label)` 下全部模型（凭据全局键 `(label, None)`）标记为 cooldown。
     pub fn mark_cooldown(
         &self,
         provider: &str,
@@ -361,10 +366,34 @@ impl ModelRegistry {
         duration: Duration,
         reason: CooldownReason,
     ) {
+        self.mark_scoped_cooldown(provider, label, None, duration, reason);
+    }
+
+    /// 按三元组 `(provider, label, model_id)` 标记特定模型冷却，同凭据下的其他模型不受影响。
+    pub fn mark_model_cooldown(
+        &self,
+        provider: &str,
+        label: &str,
+        model_id: &str,
+        duration: Duration,
+        reason: CooldownReason,
+    ) {
+        self.mark_scoped_cooldown(provider, label, Some(model_id), duration, reason);
+    }
+
+    fn mark_scoped_cooldown(
+        &self,
+        provider: &str,
+        label: &str,
+        model_id: Option<&str>,
+        duration: Duration,
+        reason: CooldownReason,
+    ) {
         let now = Instant::now();
         let mut cd_map = self.cooldowns.write();
         let inner = cd_map.entry(provider.to_string()).or_default();
-        let (new_until, previous_until) = match inner.get(label) {
+        let key = (label.to_string(), model_id.map(str::to_string));
+        let (new_until, previous_until) = match inner.get(&key) {
             Some(prev) if prev.is_active(now) => {
                 let remaining = prev.until.saturating_duration_since(now);
                 let backoff = compute_backoff(remaining, duration);
@@ -374,7 +403,7 @@ impl ModelRegistry {
             None => (now + duration, None),
         };
         inner.insert(
-            label.to_string(),
+            key,
             CooldownEntry {
                 until: new_until,
                 reason,
@@ -383,22 +412,93 @@ impl ModelRegistry {
         );
     }
 
-    /// 清除 cooldown(成功调用后由 `model_call` 调)。
+    /// 清除凭据全局 cooldown(成功调用后由 `model_call` 调)。
     pub fn clear_cooldown(&self, provider: &str, label: &str) {
         if let Some(cd_map) = self.cooldowns.write().get_mut(provider) {
-            cd_map.remove(label);
+            cd_map.remove(&(label.to_string(), None));
         }
     }
 
-    /// v1.12 智能切换:读某池当前的冷却条目 `(label, entry)` 快照。
-    /// 供编排器判定「恢复解除冷却」(只清 QuotaExhausted 原因的条目,
-    /// 不碰 Auth / 5xx 冷却)与「整组耗尽」汇总。
+    /// 清除三元组 `(provider, label, model_id)` 的模型级冷却，并一并清理可能残留的全局冷却键。
+    pub fn clear_model_cooldown(&self, provider: &str, label: &str, model_id: &str) {
+        if let Some(cd_map) = self.cooldowns.write().get_mut(provider) {
+            cd_map.remove(&(label.to_string(), Some(model_id.to_string())));
+            cd_map.remove(&(label.to_string(), None));
+        }
+    }
+
+    /// v1.12 智能切换:读某池当前的凭据级冷却条目 `(label, entry)` 快照。
     pub fn cooldown_entries(&self, provider: &str) -> Vec<(String, CooldownEntry)> {
         let cd_map = self.cooldowns.read();
         match cd_map.get(provider) {
-            Some(inner) => inner.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Some(inner) => inner
+                .iter()
+                .filter(|((_, model), _)| model.is_none())
+                .map(|((k, _), v)| (k.clone(), v.clone()))
+                .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// 读取指定 Provider 下的全部冷却条目（同时含全局键 `model_id = None` 与三元组 `model_id = Some(...)`）。
+    pub fn model_cooldown_entries(
+        &self,
+        provider: &str,
+    ) -> Vec<(String, Option<String>, CooldownEntry)> {
+        let cd_map = self.cooldowns.read();
+        match cd_map.get(provider) {
+            Some(inner) => inner
+                .iter()
+                .map(|((lbl, model), entry)| (lbl.clone(), model.clone(), entry.clone()))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 导出全局全部冷却条目三元组视图（供健康检查 / 桌面面板展示）。
+    pub fn all_cooldowns(&self) -> Vec<(CooldownKey, CooldownEntry)> {
+        let cd_map = self.cooldowns.read();
+        let mut out = Vec::new();
+        for (provider, inner) in cd_map.iter() {
+            for ((label, model_id), entry) in inner {
+                out.push((
+                    CooldownKey {
+                        provider: provider.clone(),
+                        label: label.clone(),
+                        model_id: model_id.clone(),
+                    },
+                    entry.clone(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// 记录 Provider 请求成功，恢复对应熔断器为 `Closed`。
+    pub fn record_provider_success(&self, provider: &str) {
+        self.circuit_breaker.record_success(provider);
+    }
+
+    /// 记录 Provider 级瞬时故障；若达到阈值或处于半开探测，熔断器切入 `Open`。
+    pub fn record_provider_transient_failure(&self, provider: &str) -> CircuitState {
+        self.circuit_breaker
+            .record_transient_failure(provider, Instant::now())
+    }
+
+    /// 读取单个 Provider 当前熔断器快照。
+    pub fn circuit_breaker_snapshot(&self, provider: &str) -> CircuitBreakerSnapshot {
+        self.circuit_breaker.snapshot(provider, Instant::now())
+    }
+
+    /// 列出所有活跃/记录过的 Provider 熔断器快照。
+    pub fn all_circuit_breakers(&self) -> Vec<CircuitBreakerSnapshot> {
+        self.circuit_breaker.all_snapshots(Instant::now())
+    }
+
+    /// 重置指定 Provider 的熔断器与该 Provider 冷却状态（用于手动复位恢复）。
+    pub fn reset_circuit_breaker(&self, provider: &str) {
+        self.circuit_breaker.reset(provider);
+        self.cooldowns.write().remove(provider);
     }
 
     /// 列出某 provider 池内的**全部** client —— 不按 cooldown 过滤,
@@ -424,22 +524,24 @@ impl ModelRegistry {
     /// `healthy_clients` 等只读接口用。
     pub fn healthy_clients(&self, spec: &str) -> Vec<NextClient> {
         let provider = Self::provider_name(spec).unwrap_or(spec);
+        let model_id = spec.split_once('/').map(|(_, m)| m);
+        let now = Instant::now();
+        if !self.circuit_breaker.allow_request(provider, now) {
+            return Vec::new();
+        }
         let pools = self.pools.read();
         let Some(pool) = pools.get(provider) else {
             return Vec::new();
         };
         let cooldowns = self.cooldowns.read();
         let provider_cooldowns = cooldowns.get(provider);
-        let now = Instant::now();
         pool.entries
             .iter()
             .filter(|e| {
-                if let Some(cd_map) = provider_cooldowns {
-                    if let Some(cd) = cd_map.get(&e.label) {
-                        if cd.is_active(now) {
-                            return false;
-                        }
-                    }
+                if let Some(cd_map) = provider_cooldowns
+                    && is_entry_cooled_at(cd_map, &e.label, model_id, now)
+                {
+                    return false;
                 }
                 true
             })
@@ -449,6 +551,28 @@ impl ModelRegistry {
             })
             .collect()
     }
+}
+
+fn is_entry_cooled_at(
+    cd_map: &HashMap<PoolCooldownKey, CooldownEntry>,
+    label: &str,
+    model_id: Option<&str>,
+    now: Instant,
+) -> bool {
+    if cd_map
+        .get(&(label.to_string(), None))
+        .is_some_and(|cd| cd.is_active(now))
+    {
+        return true;
+    }
+    if let Some(model) = model_id
+        && cd_map
+            .get(&(label.to_string(), Some(model.to_string())))
+            .is_some_and(|cd| cd.is_active(now))
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -661,7 +785,11 @@ mod tests {
         );
         // 验证 previous_until 字段:读 cooldowns map 内部
         let cd_map = r.cooldowns.read();
-        let entry = cd_map.get("openai").unwrap().get("work").unwrap();
+        let entry = cd_map
+            .get("openai")
+            .unwrap()
+            .get(&("work".into(), None))
+            .unwrap();
         assert!(
             entry.previous_until.is_some(),
             "second mark 应记录 previous_until"
@@ -695,7 +823,11 @@ mod tests {
             CooldownReason::Auth,
         );
         let cd_map = r.cooldowns.read();
-        let entry = cd_map.get("openai").unwrap().get("work").unwrap();
+        let entry = cd_map
+            .get("openai")
+            .unwrap()
+            .get(&("work".into(), None))
+            .unwrap();
         let remaining = entry.until.saturating_duration_since(Instant::now());
         // remaining ≈ 3600s(Auth),不应被截到 60s
         assert!(
@@ -723,7 +855,11 @@ mod tests {
             CooldownReason::RateLimited { retry_after_ms: 0 },
         );
         let cd_map = r.cooldowns.read();
-        let entry = cd_map.get("openai").unwrap().get("work").unwrap();
+        let entry = cd_map
+            .get("openai")
+            .unwrap()
+            .get(&("work".into(), None))
+            .unwrap();
         let remaining = entry.until.saturating_duration_since(Instant::now());
         // cap 1h(3600s),不应超过
         assert!(
@@ -744,7 +880,11 @@ mod tests {
             CooldownReason::Auth,
         );
         let cd_map = r.cooldowns.read();
-        let entry = cd_map.get("openai").unwrap().get("work").unwrap();
+        let entry = cd_map
+            .get("openai")
+            .unwrap()
+            .get(&("work".into(), None))
+            .unwrap();
         assert!(entry.previous_until.is_none());
     }
 
@@ -938,5 +1078,80 @@ mod tests {
         assert_eq!(ModelRegistry::provider_name("mock/mock-1"), Some("mock"));
         assert_eq!(ModelRegistry::provider_name("claude-3"), None);
         assert_eq!(ModelRegistry::model_name("openai/gpt-4o"), "gpt-4o");
+    }
+
+    #[test]
+    fn model_scoped_cooldown_isolates_affected_model_while_keeping_sibling_models_alive() {
+        let r = ModelRegistry::new();
+        r.register_pool("openai", pool(vec![entry("k1", 1)]));
+
+        r.mark_model_cooldown(
+            "openai",
+            "k1",
+            "gpt-5",
+            Duration::from_secs(60),
+            CooldownReason::RateLimited {
+                retry_after_ms: 60_000,
+            },
+        );
+
+        assert!(
+            r.next_for("openai/gpt-5", &[]).is_none(),
+            "被三元组冷却命中的 model 必须被跳过"
+        );
+        assert_eq!(
+            r.next_for("openai/gpt-4o-mini", &[]).unwrap().label,
+            "k1",
+            "同凭据下的其他模型必须保持可用"
+        );
+
+        // 全局凭据冷却仍作用于所有模型。
+        r.mark_cooldown(
+            "openai",
+            "k1",
+            Duration::from_secs(60),
+            CooldownReason::Auth,
+        );
+        assert!(r.next_for("openai/gpt-4o-mini", &[]).is_none());
+    }
+
+    #[test]
+    fn circuit_breaker_opens_after_threshold_and_recovers_in_half_open() {
+        let r = ModelRegistry::with_circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 2,
+            base_open_duration: Duration::from_millis(30),
+            max_open_duration: Duration::from_millis(120),
+        });
+        r.register_pool("openai", pool(vec![entry("k1", 1)]));
+
+        assert_eq!(
+            r.record_provider_transient_failure("openai"),
+            CircuitState::Closed
+        );
+        assert!(r.next_for("openai/gpt-4o", &[]).is_some());
+
+        assert_eq!(
+            r.record_provider_transient_failure("openai"),
+            CircuitState::Open
+        );
+        assert!(
+            r.next_for("openai/gpt-4o", &[]).is_none(),
+            "熔断开启后 next_for 必须直接快速失败"
+        );
+
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            r.circuit_breaker_snapshot("openai").state,
+            CircuitState::HalfOpen
+        );
+        assert!(
+            r.next_for("openai/gpt-4o", &[]).is_some(),
+            "半开状态应允许单次探测"
+        );
+        r.record_provider_success("openai");
+        assert_eq!(
+            r.circuit_breaker_snapshot("openai").state,
+            CircuitState::Closed
+        );
     }
 }

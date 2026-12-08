@@ -663,6 +663,8 @@ async fn bootstrap_session(
     }
     let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
 
+    let audit_dir = zhuye_config::data_path_or_relative(&[]);
+    let audit_log = zhuye_session::open_session_audit_log(Some(&audit_dir));
     let mut cfg = zhuye_session::apply_zhuye_config(
         AgentConfig::new(model.clone(), workspace.clone()),
         &initial_cfg,
@@ -673,6 +675,7 @@ async fn bootstrap_session(
             session_id: Some(thread_id),
             prompt_selection: None,
             telemetry: telemetry_sink.clone(),
+            audit_log: Some(audit_log),
             quota_tracker: quota_tracker.clone(),
             token_budget,
             max_iterations: Some(max_iterations),

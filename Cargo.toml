@@ -132,6 +132,7 @@ zhuye-rollout     = { path = "crates/resources/zhuye-rollout" }
 zhuye-telemetry   = { path = "crates/resources/zhuye-telemetry" }
 zhuye-sandbox     = { path = "crates/resources/zhuye-sandbox" }
 zhuye-secrets     = { path = "crates/resources/zhuye-secrets" }
+zhuye-audit       = { path = "crates/resources/zhuye-audit" }
 zhuye-fs          = { path = "crates/resources/zhuye-fs" }
 zhuye-git         = { path = "crates/resources/zhuye-git" }
 zhuye-ast         = { path = "crates/resources/zhuye-ast" }

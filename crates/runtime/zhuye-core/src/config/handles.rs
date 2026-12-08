@@ -80,6 +80,7 @@ pub struct NodeRuntimeEnv {
     pub plugin_prompt_sections: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>>>>,
     pub plugin_traffic_transforms:
         Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
 
 impl NodeRuntimeEnv {
@@ -101,6 +102,7 @@ impl NodeRuntimeEnv {
             context_window_overrides: Arc::clone(&cfg.context_window_overrides),
             plugin_prompt_sections: Arc::clone(&cfg.plugin_prompt_sections),
             plugin_traffic_transforms: Arc::clone(&cfg.plugin_traffic_transforms),
+            audit_log: cfg.audit_log.clone(),
         }
     }
 

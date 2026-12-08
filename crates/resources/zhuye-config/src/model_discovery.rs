@@ -204,6 +204,7 @@ pub fn pick_free_model(
     rules
         .select(&catalog.models, section.prefer.as_deref())
         .cloned()
+        .map(enrich_free_tier_hint)
         .ok_or_else(|| {
             ConfigError::Build(format!(
                 "provider '{}' 的模型清单里没有免费模型(共 {} 条);\
@@ -212,6 +213,27 @@ pub fn pick_free_model(
                 catalog.models.len()
             ))
         })
+}
+
+/// 按 `[model_discovery]` 规则（含 `tos_avoid`）列出清单内全部可用免费模型并补充元数据。
+pub fn discover_free_pool(
+    catalog: &DiscoveredCatalog,
+    section: &ModelDiscoverySection,
+) -> Vec<ModelInfo> {
+    section
+        .rules()
+        .select_all_free(&catalog.models)
+        .into_iter()
+        .cloned()
+        .map(enrich_free_tier_hint)
+        .collect()
+}
+
+fn enrich_free_tier_hint(mut info: ModelInfo) -> ModelInfo {
+    if info.free_tier.is_none() {
+        info.free_tier = Some(zhuye_llm::free_tier_hint(&info.id));
+    }
+    info
 }
 
 /// 解析 `model = "free"` 这类运行时才知道的 model 值。

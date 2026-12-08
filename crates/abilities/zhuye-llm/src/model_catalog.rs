@@ -26,6 +26,20 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 免费模型的附加能力与合规提示信息（不依赖远端后端的客户端元信息）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeTierInfo {
+    /// 免费档位/渠道标签（如 `"free-tier"` / `"openrouter-free"` / `"community"`）。
+    #[serde(default)]
+    pub tier_label: Option<String>,
+    /// 该免费池是否在服务条款中允许将输入用于模型训练/审计（供 `[model_discovery].tos_avoid` 避险过滤）。
+    #[serde(default)]
+    pub tos_sensitive: bool,
+    /// 可选每分钟请求上限提示。
+    #[serde(default)]
+    pub rpm_limit: Option<u32>,
+}
+
 /// 一条模型清单条目(来自 provider 的模型清单端点)。
 ///
 /// 字段全部可选:provider 披露多少就填多少,**缺失不编造**。
@@ -54,6 +68,30 @@ pub struct ModelInfo {
     /// 最大输出 token。`None` = 未披露(同上,可由目录补齐)。
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// 可选免费模型元信息（速率限制提示与 ToS 敏感标记）。
+    #[serde(default)]
+    pub free_tier: Option<FreeTierInfo>,
+}
+
+/// 根据已知免费标识符推导静态免费池元数据（纯本地启发，不依赖外部中心服务器）。
+pub fn free_tier_hint(id: &str) -> FreeTierInfo {
+    let lower = id.to_ascii_lowercase();
+    let tos_sensitive = lower.contains(":free")
+        || lower.contains("/free")
+        || lower.contains("openrouter")
+        || lower.starts_with("free/");
+    let tier_label = if lower.contains(":free") {
+        Some("openrouter-free".to_string())
+    } else if lower.contains("-free") || lower.contains("/free") {
+        Some("free-pool".to_string())
+    } else {
+        Some("free-tier".to_string())
+    };
+    FreeTierInfo {
+        tier_label,
+        tos_sensitive,
+        rpm_limit: tos_sensitive.then_some(20),
+    }
 }
 
 impl ModelInfo {
@@ -76,6 +114,9 @@ pub struct FreeModelRules {
     pub always_free: Vec<String>,
     /// id 模式:命中即视为免费(子串匹配)。
     pub free_id_patterns: Vec<String>,
+    /// 若为 `true`，选择免费模型时自动剔除标注了 `tos_sensitive = true` 的免费池条目。
+    #[serde(default)]
+    pub tos_avoid: bool,
 }
 
 impl Default for FreeModelRules {
@@ -89,6 +130,7 @@ impl Default for FreeModelRules {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            tos_avoid: false,
         }
     }
 }
@@ -125,7 +167,14 @@ impl FreeModelRules {
             } else {
                 free_id_patterns
             },
+            tos_avoid: false,
         }
+    }
+
+    /// 配置是否在挑模型时跳过条款敏感（`tos_sensitive`）的免费池条目。
+    pub fn with_tos_avoid(mut self, tos_avoid: bool) -> Self {
+        self.tos_avoid = tos_avoid;
+        self
     }
 
     /// 判定一条条目是否免费。
@@ -162,15 +211,32 @@ impl FreeModelRules {
     ///
     /// `prefer` 是**偏好**而非硬过滤:优先挑 id 含该子串的免费模型;一个都
     /// 没有时回落成任意免费模型(而不是失败)。
+    /// 返回清单内按 `id` 排序的全部符合当前规则的免费条目（尊重 `tos_avoid` 过滤）。
+    pub fn select_all_free<'a>(&self, models: &'a [ModelInfo]) -> Vec<&'a ModelInfo> {
+        let mut free: Vec<&ModelInfo> = models
+            .iter()
+            .filter(|m| self.classify(m) == Some(true))
+            .filter(|m| {
+                if !self.tos_avoid {
+                    return true;
+                }
+                let tos_sensitive = m.free_tier.as_ref().map_or_else(
+                    || free_tier_hint(&m.id).tos_sensitive,
+                    |ft| ft.tos_sensitive,
+                );
+                !tos_sensitive
+            })
+            .collect();
+        free.sort_by(|a, b| a.id.cmp(&b.id));
+        free
+    }
+
     pub fn select<'a>(
         &self,
         models: &'a [ModelInfo],
         prefer: Option<&str>,
     ) -> Option<&'a ModelInfo> {
-        let free: Vec<&ModelInfo> = models
-            .iter()
-            .filter(|m| self.classify(m) == Some(true))
-            .collect();
+        let free = self.select_all_free(models);
         if free.is_empty() {
             return None;
         }
@@ -282,5 +348,28 @@ mod tests {
         let rules = FreeModelRules::default();
         let models = vec![ModelInfo::new("gpt-4o"), ModelInfo::new("claude-opus-4")];
         assert!(rules.select(&models, None).is_none());
+    }
+
+    #[test]
+    fn tos_avoid_filters_sensitive_free_tier_entries() {
+        let mut sensitive = ModelInfo::new("vendor/foo:free");
+        sensitive.is_free = Some(true);
+        sensitive.free_tier = Some(FreeTierInfo {
+            tier_label: Some("openrouter-free".into()),
+            tos_sensitive: true,
+            rpm_limit: Some(20),
+        });
+        let mut safe = ModelInfo::new("safe-free-model");
+        safe.is_free = Some(true);
+        safe.free_tier = Some(FreeTierInfo {
+            tier_label: Some("safe-tier".into()),
+            tos_sensitive: false,
+            rpm_limit: None,
+        });
+
+        let rules = FreeModelRules::default().with_tos_avoid(true);
+        let models = [sensitive, safe];
+        let picked = rules.select(&models, None).unwrap();
+        assert_eq!(picked.id, "safe-free-model");
     }
 }

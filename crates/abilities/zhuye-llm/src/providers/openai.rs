@@ -245,6 +245,9 @@ pub(crate) fn parse_model_listing(body: &Value) -> Vec<ModelInfo> {
                     .map(str::to_string),
                 supports_vision: extract_supports_vision(entry),
                 max_output_tokens: extract_max_output_tokens(entry),
+                free_tier: extract_is_free(entry)
+                    .filter(|b| *b)
+                    .map(|_| crate::model_catalog::free_tier_hint(id)),
             })
         })
         .collect()

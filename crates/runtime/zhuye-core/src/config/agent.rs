@@ -344,6 +344,8 @@ pub struct AgentConfig {
     /// Plugin v2 挂载的 LLM 双向流量变换管道（`model_call` 与 `ToolExecutionQueue` 共享）。
     pub plugin_traffic_transforms:
         Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    /// 会话级不可绕过审计日志（用于记录审批改参、凭据访问与关键系统变更）。
+    pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
 
 impl Default for AgentConfig {
@@ -426,6 +428,7 @@ pub struct InheritablePolicy {
     pub compactor: Option<Arc<zhuye_compact::Compactor>>,
     pub plugin_traffic_transforms:
         Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
 
 impl AgentConfig {
@@ -520,7 +523,14 @@ impl AgentConfig {
             )),
             plugin_prompt_sections: Arc::new(RwLock::new(Vec::new())),
             plugin_traffic_transforms: Arc::new(RwLock::new(Vec::new())),
+            audit_log: None,
         }
+    }
+
+    /// 绑定不可绕过会话审计日志句柄。
+    pub fn with_audit_log(mut self, audit_log: Option<Arc<zhuye_audit::AuditLog>>) -> Self {
+        self.audit_log = audit_log;
+        self
     }
 
     /// 注入预水合好的会话账本投影，避免 `submission_loop` 启动时重复全量 `replay()`。
@@ -596,6 +606,7 @@ impl AgentConfig {
             quota_tracker: self.quota_tracker.clone(),
             compactor: self.m4.as_ref().map(|m4| Arc::clone(&m4.compactor)),
             plugin_traffic_transforms: Arc::clone(&self.plugin_traffic_transforms),
+            audit_log: self.audit_log.clone(),
         }
     }
 
@@ -631,6 +642,7 @@ impl AgentConfig {
         self.policy = inherited.policy;
         self.quota_tracker = inherited.quota_tracker;
         self.plugin_traffic_transforms = inherited.plugin_traffic_transforms;
+        self.audit_log = inherited.audit_log;
         if let (Some(compactor), Some(m4)) = (inherited.compactor, self.m4.as_mut()) {
             m4.compactor = compactor;
         }

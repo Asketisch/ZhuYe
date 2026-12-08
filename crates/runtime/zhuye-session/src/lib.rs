@@ -13,6 +13,7 @@ pub mod m4;
 pub mod observability;
 pub mod plugins;
 pub mod queue_driver;
+pub mod security;
 pub mod side_channel;
 pub mod tools;
 
@@ -35,6 +36,10 @@ pub use plugins::{
     thread_plugin_sinks,
 };
 pub use queue_driver::start_queue_driver;
+pub use security::{
+    default_secrets_dir, in_memory_audit_log, open_session_audit_log, record_security_event,
+    resolve_secret_reference,
+};
 pub use side_channel::{
     SideChannelPostM4Hook, SideChannelSecurity, build_side_channel_driver,
     build_side_channel_factory,

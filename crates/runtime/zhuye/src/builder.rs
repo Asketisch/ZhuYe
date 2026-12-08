@@ -425,6 +425,12 @@ impl ZhuyeBuilder {
         let max_iterations =
             zhuye_core::config::max_iterations_from_env(app_cfg.active.max_iterations);
         let policy = Arc::new(app_cfg.routing_policy_with(&self.model));
+        let audit_log = if self.rollout_enabled {
+            let dir = zhuye_config::data_path_or_relative(&[]);
+            zhuye_session::open_session_audit_log(Some(&dir))
+        } else {
+            zhuye_session::in_memory_audit_log()
+        };
         let mut cfg = zhuye_session::apply_zhuye_config(
             AgentConfig::new(self.model.clone(), self.workspace.clone()),
             &app_cfg,
@@ -437,6 +443,7 @@ impl ZhuyeBuilder {
                 session_id: Some(thread_id),
                 prompt_selection: self.prompt_selection.clone(),
                 telemetry: telemetry_sink.clone(),
+                audit_log: Some(audit_log),
                 quota_tracker: quota_tracker.clone(),
                 token_budget,
                 max_iterations: Some(max_iterations),

@@ -58,6 +58,9 @@ pub struct ModelDiscoverySection {
     /// 留空则用 `zhuye_llm::DEFAULT_FREE_ID_PATTERNS`。
     #[serde(default)]
     pub free_id_patterns: Vec<String>,
+    /// 是否避开服务条款可能用于训练的免费模型池（默认 `false`）。
+    #[serde(default)]
+    pub tos_avoid: bool,
 }
 
 fn default_discovery_enabled() -> bool {
@@ -72,14 +75,16 @@ impl Default for ModelDiscoverySection {
             prefer: None,
             always_free: Vec::new(),
             free_id_patterns: Vec::new(),
+            tos_avoid: false,
         }
     }
 }
 
 impl ModelDiscoverySection {
-    /// 构造免费判定规则(留空项回落到内置默认)。
+    /// 构造免费判定规则(留空项回落到内置默认,并透传 ToS 避险开关)。
     pub fn rules(&self) -> FreeModelRules {
         FreeModelRules::new(self.always_free.clone(), self.free_id_patterns.clone())
+            .with_tos_avoid(self.tos_avoid)
     }
 }
 

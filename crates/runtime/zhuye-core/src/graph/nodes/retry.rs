@@ -165,13 +165,35 @@ pub(crate) fn isolated_server_retry_base_ms(e: &LlmError) -> Option<u64> {
     }
 }
 
+/// 区分可自愈的瞬时故障与终态语义错误（决定是否触发 Provider 级熔断计数）。
+pub(crate) fn classify_error_kind(e: &LlmError) -> zhuye_llm::CooldownErrorKind {
+    match e {
+        LlmError::RateLimited { .. }
+        | LlmError::Overloaded { .. }
+        | LlmError::Http(_)
+        | LlmError::SseParse(_)
+        | LlmError::Internal(_) => zhuye_llm::CooldownErrorKind::Transient,
+        LlmError::Provider { status, .. } if *status >= 500 => {
+            zhuye_llm::CooldownErrorKind::Transient
+        }
+        LlmError::Auth
+        | LlmError::ContextLengthExceeded { .. }
+        | LlmError::InvalidRequest { .. }
+        | LlmError::Cancelled
+        | LlmError::Provider { .. } => zhuye_llm::CooldownErrorKind::Terminal,
+    }
+}
+
 /// 根据 LLM 错误构造路由注册表 `CooldownReason`。
 pub(crate) fn build_cooldown_reason(e: &LlmError) -> zhuye_llm::CooldownReason {
     match e {
-        LlmError::RateLimited { .. } => {
-            zhuye_llm::CooldownReason::RateLimited { retry_after_ms: 0 }
-        }
+        LlmError::RateLimited { retry_after_ms } => zhuye_llm::CooldownReason::RateLimited {
+            retry_after_ms: *retry_after_ms,
+        },
         LlmError::Overloaded { .. } => zhuye_llm::CooldownReason::Overloaded,
+        LlmError::Provider { status, .. } if *status == 404 => {
+            zhuye_llm::CooldownReason::ModelUnavailable { status: *status }
+        }
         LlmError::Provider { status, .. } => {
             zhuye_llm::CooldownReason::Provider5xx { status: *status }
         }
@@ -349,6 +371,38 @@ mod tests {
                 message: "invalid parameter".into()
             }),
             "provider_4xx"
+        );
+    }
+
+    #[test]
+    fn terminal_vs_transient_error_classification() {
+        assert_eq!(
+            classify_error_kind(&LlmError::Http("reset".into())),
+            zhuye_llm::CooldownErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_kind(&LlmError::RateLimited {
+                retry_after_ms: 100
+            }),
+            zhuye_llm::CooldownErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_kind(&LlmError::Auth),
+            zhuye_llm::CooldownErrorKind::Terminal
+        );
+        assert_eq!(
+            classify_error_kind(&LlmError::ContextLengthExceeded {
+                used: 100,
+                limit: 50
+            }),
+            zhuye_llm::CooldownErrorKind::Terminal
+        );
+        assert_eq!(
+            build_cooldown_reason(&LlmError::Provider {
+                status: 404,
+                message: "model not found".into()
+            }),
+            zhuye_llm::CooldownReason::ModelUnavailable { status: 404 }
         );
     }
 

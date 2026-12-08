@@ -46,10 +46,12 @@ fn quota_state_uses_data_directory_and_explicit_override() {
     let default_path = data.join("quota-state.json");
     let records: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&default_path).unwrap()).unwrap();
-    assert_eq!(records[0]["used_tokens"], 7);
+    assert_eq!(records["version"], 2);
+    assert_eq!(records["windows"][0]["used_tokens"], 7);
     assert!(!home.join(".zhuye/quota-state.json").exists());
     run(Some(&explicit));
     let explicit_records: serde_json::Value =
         serde_json::from_slice(&std::fs::read(explicit).unwrap()).unwrap();
-    assert_eq!(explicit_records[0]["used_tokens"], 7);
+    assert_eq!(explicit_records["version"], 2);
+    assert_eq!(explicit_records["windows"][0]["used_tokens"], 7);
 }

@@ -309,6 +309,7 @@ fn parse_model_listing(body: &Value) -> Vec<ModelInfo> {
                     .and_then(Value::as_u64)
                     .filter(|v| *v > 0 && *v <= u32::MAX as u64)
                     .map(|v| v as u32),
+                free_tier: None,
             })
         })
         .collect()

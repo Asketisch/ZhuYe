@@ -56,11 +56,36 @@ pub struct QuotaCooldownDecision {
     pub window_ends_secs: u64,
 }
 
-/// (provider, label) 组合键 —— 同一 provider 下不同 credential 各自独立窗口。
+/// `(provider, label, model_id)` 组合键 —— 支持凭据级（`model_id = None`）与单模型级（`model_id = Some(...)`）独立配额窗口。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CredentialKey {
     pub provider: String,
     pub label: String,
+    pub model_id: Option<String>,
+}
+
+impl CredentialKey {
+    /// 构造凭据级全局配额键（`model_id = None`）。
+    pub fn new(provider: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            label: label.into(),
+            model_id: None,
+        }
+    }
+
+    /// 构造三元组模型级配额键 `(provider, label, model_id)`。
+    pub fn for_model(
+        provider: impl Into<String>,
+        label: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            label: label.into(),
+            model_id: Some(model_id.into()),
+        }
+    }
 }
 
 /// 单窗口的运行时状态(可变)。
@@ -184,11 +209,23 @@ impl QuotaSource {
 /// 共享句柄类型(供 `AgentConfig` / `NodeContext` 持有)。
 pub type SharedQuotaTracker = Arc<QuotaTracker>;
 
-/// v1.5 R4:持久化文件的单条窗口记录(`~/.zhuye/quota-state.json`)。
+const QUOTA_STATE_SCHEMA_VERSION: u32 = 2;
+
+/// 持久化配额状态文件 v2 包络格式（支持自动迁移无包装的 v1 历史数组格式）。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedQuotaStateFile {
+    version: u32,
+    #[serde(default)]
+    windows: Vec<PersistedWindow>,
+}
+
+/// 持久化文件的单条窗口记录(`~/.zhuye/quota-state.json`)。
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedWindow {
     provider: String,
     label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
     /// 窗口起始时刻(Unix 毫秒)。
     window_start_ms: u128,
     used_tokens: u64,
@@ -202,24 +239,32 @@ impl QuotaTracker {
     /// 注册一条 credential 的配额配置。由 bootstrap 在解析 config 后调用:
     /// 对每条声明了 `quota` 的 credential 调一次。重复注册同 key 覆盖配置。
     pub fn register(&self, provider: &str, label: &str, cfg: QuotaConfig) {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
-        self.configs.write().insert(key, cfg);
+        self.configs
+            .write()
+            .insert(CredentialKey::new(provider, label), cfg);
+    }
+
+    /// 按三元组 `(provider, label, model_id)` 注册单模型级配额窗口配置。
+    pub fn register_for_model(
+        &self,
+        provider: &str,
+        label: &str,
+        model_id: &str,
+        cfg: QuotaConfig,
+    ) {
+        self.configs
+            .write()
+            .insert(CredentialKey::for_model(provider, label, model_id), cfg);
     }
 
     /// 注册 credential 的 base_url + api_key(厂商 API 查询需要)。
     /// 由 bootstrap 在 register 之后调用。即使 `check_via = None` 也可调
     /// (无副作用,仅存档供后续切到厂商 API 时用)。
     pub fn register_credential(&self, provider: &str, label: &str, base_url: &str, api_key: &str) {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
-        self.credentials
-            .write()
-            .insert(key, (base_url.to_string(), api_key.to_string()));
+        self.credentials.write().insert(
+            CredentialKey::new(provider, label),
+            (base_url.to_string(), api_key.to_string()),
+        );
     }
 
     /// 注册 credential 的附加配额请求头（如团队组织/项目头）。
@@ -232,31 +277,24 @@ impl QuotaTracker {
         if headers.is_empty() {
             return;
         }
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
-        self.extra_headers.write().insert(key, headers);
+        self.extra_headers
+            .write()
+            .insert(CredentialKey::new(provider, label), headers);
     }
 
     /// 注册厂商 quota 适配器(`check_via = Some` 时调用)。bootstrap 按
     /// `QuotaSource` 映射成对应 `QuotaProvider` 实例注入。
     pub fn register_provider(&self, provider: &str, label: &str, p: Arc<dyn QuotaProvider>) {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
-        self.providers.write().insert(key, p);
+        self.providers
+            .write()
+            .insert(CredentialKey::new(provider, label), p);
     }
 
     /// 异步查询厂商 API 判定配额是否耗尽。`check_via = None` 或无 provider
     /// 时返回 `None`(调用方回退本地统计)。API 失败(瞬时)也返回 `None`,
     /// 让本地统计兜底;成功快照同步写入本地快照缓存供非阻塞路径消费。
     pub async fn check_via_api(&self, provider: &str, label: &str) -> Option<QuotaSnapshot> {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
+        let key = CredentialKey::new(provider, label);
         let (p, (base_url, api_key), headers) = {
             let providers = self.providers.read();
             let p = providers.get(&key).cloned()?;
@@ -298,19 +336,14 @@ impl QuotaTracker {
         if !snapshot_has_quota(&snapshot) {
             return;
         }
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
-        self.last_snapshots.write().insert(key, snapshot);
+        self.last_snapshots
+            .write()
+            .insert(CredentialKey::new(provider, label), snapshot);
     }
 
     /// 检查给定凭据是否已挂载可用的厂商 API 配额适配器与凭据对。
     pub fn has_api_provider(&self, provider: &str, label: &str) -> bool {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
+        let key = CredentialKey::new(provider, label);
         self.providers.read().contains_key(&key) && self.credentials.read().contains_key(&key)
     }
 
@@ -330,10 +363,7 @@ impl QuotaTracker {
     ) -> Option<QuotaCooldownDecision> {
         self.record_usage(provider, label, tokens);
 
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
+        let key = CredentialKey::new(provider, label);
         let cfg = self.configs.read().get(&key).cloned();
         let cfg_max_tokens = cfg.as_ref().map_or(0, |c| c.max_tokens);
         let used_tokens = self.used_tokens(provider, label).unwrap_or(0);
@@ -395,10 +425,9 @@ impl QuotaTracker {
 
     /// 该 credential 是否声明了配额(即被 register 过)。
     pub fn is_tracked(&self, provider: &str, label: &str) -> bool {
-        self.configs.read().contains_key(&CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        })
+        self.configs
+            .read()
+            .contains_key(&CredentialKey::new(provider, label))
     }
 
     /// v1.12 智能切换:列出全部「注册了厂商适配器」的凭据四元组
@@ -427,10 +456,7 @@ impl QuotaTracker {
     pub async fn poll_via_api_all(&self) -> Vec<(String, String, QuotaSnapshot)> {
         let entries = self.api_backed_credentials();
         let queries = entries.into_iter().map(|(provider, label, base_url, api_key)| async move {
-            let key = CredentialKey {
-                provider: provider.clone(),
-                label: label.clone(),
-            };
+            let key = CredentialKey::new(&provider, &label);
             let p = self.providers.read().get(&key).cloned()?;
             match p.query(&base_url, &api_key).await {
                 Ok(s) => Some((provider, label, s)),
@@ -452,10 +478,16 @@ impl QuotaTracker {
     /// 累计一次 LLM 调用的 token 用量。若窗口已过期则先重置再累加。
     /// 未注册配额的 credential 是 no-op(向后兼容)。
     pub fn record_usage(&self, provider: &str, label: &str, tokens: u64) {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
+        self.record_usage_by_key(CredentialKey::new(provider, label), tokens);
+    }
+
+    /// 按三元组 `(provider, label, model_id)` 累计模型级窗口用量；若同时存在凭据级配额则并账记录。
+    pub fn record_usage_for_model(&self, provider: &str, label: &str, model_id: &str, tokens: u64) {
+        self.record_usage_by_key(CredentialKey::for_model(provider, label, model_id), tokens);
+        self.record_usage_by_key(CredentialKey::new(provider, label), tokens);
+    }
+
+    fn record_usage_by_key(&self, key: CredentialKey, tokens: u64) {
         let cfg = {
             let configs = self.configs.read();
             match configs.get(&key) {
@@ -484,18 +516,24 @@ impl QuotaTracker {
     /// 该 credential 配额是否已耗尽(`used_tokens >= max_tokens` 且窗口未过期)。
     /// 未注册配额的 credential 永不耗尽(返回 `false`)。
     pub fn is_exhausted(&self, provider: &str, label: &str) -> bool {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
+        self.is_exhausted_by_key(&CredentialKey::new(provider, label))
+    }
+
+    /// 检查三元组 `(provider, label, model_id)` 或凭据全局键是否耗尽。
+    pub fn is_exhausted_for_model(&self, provider: &str, label: &str, model_id: &str) -> bool {
+        self.is_exhausted_by_key(&CredentialKey::for_model(provider, label, model_id))
+            || self.is_exhausted_by_key(&CredentialKey::new(provider, label))
+    }
+
+    fn is_exhausted_by_key(&self, key: &CredentialKey) -> bool {
         let (cfg, win) = {
             let configs = self.configs.read();
-            let cfg = match configs.get(&key) {
+            let cfg = match configs.get(key) {
                 Some(c) => c.clone(),
                 None => return false,
             };
             let windows = self.windows.read();
-            (cfg, windows.get(&key).cloned())
+            (cfg, windows.get(key).cloned())
         };
         let Some(win) = win else {
             return false; // 从未 record_usage,未耗尽。
@@ -505,21 +543,40 @@ impl QuotaTracker {
         if now.duration_since(win.window_start) >= Duration::from_secs(cfg.window_secs) {
             return false;
         }
-        // max_tokens = 0 = 不设本地窗口上限(v1.12 钱包类 check_via 凭据:
-        // 判定完全走厂商 API 的 balance;本地统计仅记账 —— 否则 API 瞬时
-        // 失败回退本地时 `used >= 0` 恒真,凭据会被误判耗尽)。
         if cfg.max_tokens == 0 {
             return false;
         }
         win.used_tokens >= cfg.max_tokens
     }
 
-    /// 窗口剩余时间(用于 cooldown 时长)。未注册或已过期返回 `Duration::ZERO`。
+    /// 查询凭据当前窗口剩余可用比例 `[0.0, 1.0]`（供 `usage` 策略优先选用最充裕凭据）。
+    pub fn remaining_ratio(&self, provider: &str, label: &str) -> Option<f64> {
+        let key = CredentialKey::new(provider, label);
+        if let Some(snap) = self.last_snapshots.read().get(&key)
+            && snapshot_has_quota(snap)
+            && let Some(util) = snap.utilization
+        {
+            return Some((1.0 - util / 100.0).clamp(0.0, 1.0));
+        }
+        let cfg = self.configs.read().get(&key)?.clone();
+        if cfg.max_tokens == 0 {
+            return None;
+        }
+        let used = self
+            .windows
+            .read()
+            .get(&key)
+            .filter(|w| {
+                Instant::now().duration_since(w.window_start) < Duration::from_secs(cfg.window_secs)
+            })
+            .map_or(0, |w| w.used_tokens);
+        let rem = cfg.max_tokens.saturating_sub(used) as f64;
+        Some((rem / cfg.max_tokens as f64).clamp(0.0, 1.0))
+    }
+
+    /// 窗口剩余时间(用于 cooldown 时长与 `expiry_first` 优先消化临近到期额度)。
     pub fn remaining_window(&self, provider: &str, label: &str) -> Duration {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
+        let key = CredentialKey::new(provider, label);
         let (cfg, win) = {
             let configs = self.configs.read();
             let cfg = match configs.get(&key) {
@@ -539,11 +596,23 @@ impl QuotaTracker {
 
     /// 当前窗口已用 token 快照(诊断 / 测试用)。未注册返回 `None`。
     pub fn used_tokens(&self, provider: &str, label: &str) -> Option<u64> {
-        let key = CredentialKey {
-            provider: provider.to_string(),
-            label: label.to_string(),
-        };
-        self.windows.read().get(&key).map(|w| w.used_tokens)
+        self.windows
+            .read()
+            .get(&CredentialKey::new(provider, label))
+            .map(|w| w.used_tokens)
+    }
+
+    /// 按三元组读取已用 token 快照（单测/诊断用）。
+    pub fn used_tokens_for_model(
+        &self,
+        provider: &str,
+        label: &str,
+        model_id: &str,
+    ) -> Option<u64> {
+        self.windows
+            .read()
+            .get(&CredentialKey::for_model(provider, label, model_id))
+            .map(|w| w.used_tokens)
     }
 
     /// v1.5 R4:配置持久化文件路径(env `ZHUYE_QUOTA_STATE` 覆盖,
@@ -557,8 +626,7 @@ impl QuotaTracker {
         zhuye_fs::data_dir().map(|dir| dir.join("quota-state.json"))
     }
 
-    /// v1.5 R4:把当前窗口状态写到持久化文件(原子写:临时文件 + rename)。
-    /// 未配置路径(HOME 缺失)或序列化失败为 no-op / warn。
+    /// 把当前窗口状态写到持久化文件（schema v2：含版本包络与可选 `model_id`）。
     pub fn save_state_if_configured(&self) {
         let Some(path) = Self::state_path() else {
             return;
@@ -572,12 +640,17 @@ impl QuotaTracker {
             .map(|(k, w)| PersistedWindow {
                 provider: k.provider.clone(),
                 label: k.label.clone(),
-                window_start_ms: now - w.window_start.elapsed().as_millis(),
+                model_id: k.model_id.clone(),
+                window_start_ms: now.saturating_sub(w.window_start.elapsed().as_millis()),
                 used_tokens: w.used_tokens,
             })
             .collect();
         drop(windows);
-        let Ok(json) = serde_json::to_string(&records) else {
+        let payload = PersistedQuotaStateFile {
+            version: QUOTA_STATE_SCHEMA_VERSION,
+            windows: records,
+        };
+        let Ok(json) = serde_json::to_string(&payload) else {
             return;
         };
         if let Some(parent) = path.parent() {
@@ -591,9 +664,47 @@ impl QuotaTracker {
         }
     }
 
+    /// 从 JSON 字符串反序列化配额状态，兼容 v2 包络格式与 v1 裸数组格式迁移。
+    fn load_state_from_str(&self, text: &str) -> Result<usize, serde_json::Error> {
+        let records: Vec<PersistedWindow> =
+            match serde_json::from_str::<PersistedQuotaStateFile>(text) {
+                Ok(envelope) => envelope.windows,
+                Err(_) => serde_json::from_str::<Vec<PersistedWindow>>(text)?,
+            };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let mut windows = self.windows.write();
+        let configs = self.configs.read();
+        let mut restored = 0usize;
+        for r in records {
+            let key = CredentialKey {
+                provider: r.provider.clone(),
+                label: r.label.clone(),
+                model_id: r.model_id.clone(),
+            };
+            let Some(cfg) = configs.get(&key) else {
+                continue;
+            };
+            let elapsed_ms = now_ms.saturating_sub(r.window_start_ms);
+            if elapsed_ms >= u128::from(cfg.window_secs) * 1000 {
+                continue;
+            }
+            windows.insert(
+                key,
+                QuotaWindow {
+                    window_start: Instant::now() - Duration::from_millis(elapsed_ms as u64),
+                    used_tokens: r.used_tokens,
+                },
+            );
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
     /// v1.5 R4:从持久化文件恢复窗口用量。只恢复仍「未过期」的窗口
     /// (需要对应 credential 的 window_secs —— 以 configs 中注册的为准,
-    /// 未注册 / 已过期的记录丢弃)。文件缺失或损坏为 no-op。
+    /// 未注册 / 已过期的记录丢弃)。文件缺失或损坏为 no-op，兼容迁移旧版 v1 数组。
     pub fn load_state(&self) {
         let Some(path) = Self::state_path() else {
             return;
@@ -601,42 +712,18 @@ impl QuotaTracker {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return; // 首次运行无文件,正常。
         };
-        let Ok(records) = serde_json::from_str::<Vec<PersistedWindow>>(&text) else {
-            tracing::warn!(path = %path.display(), "quota state parse failed; ignoring");
-            return;
-        };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let mut windows = self.windows.write();
-        for r in records {
-            let key = CredentialKey {
-                provider: r.provider.clone(),
-                label: r.label.clone(),
-            };
-            // 只恢复已注册且未过期的窗口。
-            let Some(cfg) = self.configs.read().get(&key).cloned() else {
-                continue;
-            };
-            let elapsed_ms = now_ms.saturating_sub(r.window_start_ms);
-            if elapsed_ms >= u128::from(cfg.window_secs) * 1000 {
-                continue; // 窗口已过期,按语义丢弃。
+        match self.load_state_from_str(&text) {
+            Ok(restored) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    restored,
+                    "quota state loaded"
+                );
             }
-            windows.insert(
-                key,
-                QuotaWindow {
-                    // 用毫秒重建 Instant 精确起点不可行 —— 以「剩余时长」
-                    // 反推:window_start = now - elapsed。
-                    window_start: Instant::now() - Duration::from_millis(elapsed_ms as u64),
-                    used_tokens: r.used_tokens,
-                },
-            );
+            Err(_) => {
+                tracing::warn!(path = %path.display(), "quota state parse failed; ignoring");
+            }
         }
-        tracing::debug!(
-            path = %path.display(),
-            restored = windows.len(),
-            "quota state loaded"
-        );
     }
 }
 
@@ -885,5 +972,31 @@ mod tests {
             let decoded: QuotaSource = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, src);
         }
+    }
+
+    #[test]
+    fn quota_state_migrates_legacy_v1_array_and_isolates_model_windows() {
+        let tracker = QuotaTracker::new();
+        tracker.register("openai", "main", cfg(3600, 1000));
+        tracker.register_for_model("openai", "main", "gpt-5", cfg(3600, 200));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let legacy_v1 = serde_json::json!([
+            {
+                "provider": "openai",
+                "label": "main",
+                "window_start_ms": now_ms.saturating_sub(5000),
+                "used_tokens": 350
+            }
+        ])
+        .to_string();
+        assert_eq!(tracker.load_state_from_str(&legacy_v1).unwrap(), 1);
+        assert_eq!(tracker.used_tokens("openai", "main"), Some(350));
+
+        tracker.record_usage_for_model("openai", "main", "gpt-5", 200);
+        assert!(tracker.is_exhausted_for_model("openai", "main", "gpt-5"));
+        assert!(!tracker.is_exhausted("openai", "main"));
     }
 }

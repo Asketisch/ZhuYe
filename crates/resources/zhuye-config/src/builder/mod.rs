@@ -420,6 +420,8 @@ impl ZhuyeConfig {
             compact: build_slot(&section.compact, "ZHUYE_COMPACT_MODEL", &active_spec),
             subagent: build_slot(&section.subagent, "ZHUYE_SUBAGENT_MODEL", &active_spec),
             max_attempts,
+            strategy: section.strategy,
+            intent_routing: section.intent_routing,
             ..RoutingPolicy::default()
         }
         // 抑制 Role 导入的 unused 警告(供 Phase 3 caller 用)

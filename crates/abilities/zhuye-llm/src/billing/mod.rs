@@ -4,6 +4,7 @@
 //! 限流、最终计入成本账本。
 //!
 //! - [`accounts`]：OAuth 登录与多账号轮换池（F31）。
+//! - [`circuit_breaker`]：Provider 级三态熔断器（`Closed` / `Open` / `HalfOpen`）。
 //! - [`credential`]：单个 API 凭证及其权重 / 冷却覆盖。
 //! - [`quota`]：token plan 的本地配额窗口追踪。
 //! - [`cooldown`]：credential 的冷却状态与指数退避。
@@ -11,6 +12,7 @@
 //! - [`exhaustion`]：额度/余额耗尽错误分类（v1.12 智能切换的判定底座）。
 
 pub mod accounts;
+pub mod circuit_breaker;
 pub mod cooldown;
 pub mod credential;
 pub mod exhaustion;

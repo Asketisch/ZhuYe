@@ -24,8 +24,8 @@ use zhuye_protocol::{
 
 use super::nudge::MAX_AUTO_CONTINUATIONS;
 use super::retry::{
-    RetryAction, build_cooldown_reason, classify_action, error_code, isolated_server_retry_base_ms,
-    outcome_code, retry_backoff_ms,
+    RetryAction, build_cooldown_reason, classify_action, classify_error_kind, error_code,
+    isolated_server_retry_base_ms, outcome_code, retry_backoff_ms,
 };
 use crate::graph::GraphNode;
 use crate::graph::nodes::persist_assistant_step;
@@ -455,6 +455,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     let mut exclude: Vec<Arc<dyn zhuye_llm::ModelClient>> = Vec::new();
     let mut tried: Vec<TriedCredential> = Vec::new();
     let mut per_cred_attempts: HashMap<usize, u32> = HashMap::new();
+    let mut last_transient_pool: Option<String> = None;
     let mut attempt: u32 = 0;
     let max_attempts = ctx.policy.max_attempts;
     let default_cooldown_rate_limited = ctx.policy.default_cooldown_rate_limited;
@@ -477,6 +478,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         // `RETRY_BUDGET_EXHAUSTED` 收场。仅约束「重试」路径:单次合法
         // 长流成功后直接 break,不受此预算影响。
         if attempt > 0 && retry_budget_exhausted(llm_call_started.elapsed()) {
+            if let Some(ref transient_pool) = last_transient_pool {
+                ctx.registry
+                    .record_provider_transient_failure(transient_pool);
+            }
             tried.push(TriedCredential {
                 label: "retry_budget".into(),
                 outcome: "retry_budget_exhausted".into(),
@@ -548,6 +553,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 }
                 // 无可用 client 且无插件切换 —— provider 未知(这正是耗尽的表现),
                 // span 的 provider 字段留空。
+                if let Some(ref transient_pool) = last_transient_pool {
+                    ctx.registry
+                        .record_provider_transient_failure(transient_pool);
+                }
                 failed(
                     tried.clone(),
                     ctx,
@@ -577,6 +586,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
         attempt += 1;
         if attempt > max_attempts {
+            if let Some(ref transient_pool) = last_transient_pool {
+                ctx.registry
+                    .record_provider_transient_failure(transient_pool);
+            }
             tried.push(TriedCredential {
                 label: label.clone(),
                 outcome: "max_attempts".into(),
@@ -636,7 +649,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         };
         let mut s = match stream_result {
             Ok(s) => {
-                ctx.registry.clear_cooldown(&pool_name, &label);
+                let model_id = zhuye_llm::ModelRegistry::model_name(&spec);
+                ctx.registry
+                    .clear_model_cooldown(&pool_name, &label, model_id);
                 std::pin::pin!(s)
             }
             Err(zhuye_llm::task_budget::BudgetedCallError::Budget(error)) => {
@@ -671,6 +686,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     exclude: &mut exclude,
                     per_cred_attempts: &mut per_cred_attempts,
                     last_error_code: &mut last_error_code,
+                    last_transient_pool: &mut last_transient_pool,
                     resolve_for_request: &resolve_for_request,
                     attempt,
                     llm_call_started,
@@ -713,6 +729,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         .await
         {
             Ok((tb, tc, usg, prov, lbl, trunc, think)) => {
+                let success_pool = zhuye_llm::ModelRegistry::provider_name(&spec).unwrap_or(&spec);
+                ctx.registry.record_provider_success(success_pool);
                 break (tb, tc, usg, prov, lbl, trunc, think, client.clone());
             }
             Err(MidstreamFailure {
@@ -728,6 +746,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     exclude: &mut exclude,
                     per_cred_attempts: &mut per_cred_attempts,
                     last_error_code: &mut last_error_code,
+                    last_transient_pool: &mut last_transient_pool,
                     resolve_for_request: &resolve_for_request,
                     attempt,
                     llm_call_started,
@@ -1414,6 +1433,7 @@ struct RetryLoopState<'a, F> {
     exclude: &'a mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
     per_cred_attempts: &'a mut HashMap<usize, u32>,
     last_error_code: &'a mut Option<String>,
+    last_transient_pool: &'a mut Option<String>,
     resolve_for_request: &'a F,
     attempt: u32,
     llm_call_started: std::time::Instant,
@@ -1441,6 +1461,7 @@ where
 {
     match action {
         RetryAction::GiveUp => {
+            *loop_state.last_transient_pool = None;
             if let Some(e) = error {
                 let outcome = outcome_code(&e).to_string();
                 loop_state.tried.push(TriedCredential {
@@ -1512,6 +1533,10 @@ where
                 .as_ref()
                 .map_or_else(|| "retry_same".to_string(), |e| outcome_code(e).to_string());
             *loop_state.last_error_code = Some(outcome.clone());
+            *loop_state.last_transient_pool = error.as_ref().and_then(|err| {
+                (classify_error_kind(err) == zhuye_llm::CooldownErrorKind::Transient)
+                    .then(|| pool_name.to_string())
+            });
             if let Some(e) = error.as_ref() {
                 loop_state.tried.push(TriedCredential {
                     label: label.to_string(),
@@ -1631,6 +1656,9 @@ where
             };
             let outcome = outcome_code(&e).to_string();
             *loop_state.last_error_code = Some(outcome.clone());
+            *loop_state.last_transient_pool = (classify_error_kind(&e)
+                == zhuye_llm::CooldownErrorKind::Transient)
+                .then(|| pool_name.to_string());
             let same_pool_alt =
                 has_same_pool_alternative(ctx, loop_state.spec, loop_state.exclude, client);
             let is_quota = matches!(action, RetryAction::QuotaExhausted { .. });
@@ -1650,14 +1678,18 @@ where
                 )
                 .await
                 {
+                    let model_id = zhuye_llm::ModelRegistry::model_name(loop_state.spec);
                     mark_cooldown_and_emit(
                         ctx,
-                        pool_name,
-                        label,
-                        cooldown,
-                        build_cooldown_reason(&e),
-                        false,
-                        &outcome,
+                        CooldownMark {
+                            pool_name,
+                            label,
+                            model_id,
+                            cooldown,
+                            reason: build_cooldown_reason(&e),
+                            is_quota: false,
+                            outcome: &outcome,
+                        },
                     )
                     .await;
                     loop_state.tried.push(TriedCredential {
@@ -1744,8 +1776,20 @@ where
             } else {
                 build_cooldown_reason(&e)
             };
-            mark_cooldown_and_emit(ctx, pool_name, label, cooldown, reason, is_quota, &outcome)
-                .await;
+            let model_id = zhuye_llm::ModelRegistry::model_name(loop_state.spec);
+            mark_cooldown_and_emit(
+                ctx,
+                CooldownMark {
+                    pool_name,
+                    label,
+                    model_id,
+                    cooldown,
+                    reason,
+                    is_quota,
+                    outcome: &outcome,
+                },
+            )
+            .await;
             loop_state.tried.push(TriedCredential {
                 label: label.to_string(),
                 outcome: outcome.clone(),
@@ -1771,17 +1815,34 @@ where
     }
 }
 
-async fn mark_cooldown_and_emit(
-    ctx: &NodeContext,
-    pool_name: &str,
-    label: &str,
+struct CooldownMark<'a> {
+    pool_name: &'a str,
+    label: &'a str,
+    model_id: &'a str,
     cooldown: Duration,
     reason: CooldownReason,
     is_quota: bool,
-    outcome: &str,
-) {
-    ctx.registry
-        .mark_cooldown(pool_name, label, cooldown, reason);
+    outcome: &'a str,
+}
+
+async fn mark_cooldown_and_emit(ctx: &NodeContext, mark: CooldownMark<'_>) {
+    let CooldownMark {
+        pool_name,
+        label,
+        model_id,
+        cooldown,
+        reason,
+        is_quota,
+        outcome,
+    } = mark;
+    // 鉴权失败（401）与无模型 ID 时冷却整个凭据；限流/过载/单模型故障隔离为三元组冷却。
+    if matches!(reason, CooldownReason::Auth) || model_id.is_empty() {
+        ctx.registry
+            .mark_cooldown(pool_name, label, cooldown, reason);
+    } else {
+        ctx.registry
+            .mark_model_cooldown(pool_name, label, model_id, cooldown, reason);
+    }
     if is_quota {
         let _ = ctx
             .event_tx

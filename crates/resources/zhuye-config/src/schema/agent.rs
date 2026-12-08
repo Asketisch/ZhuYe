@@ -27,6 +27,12 @@ pub struct RoutingSection {
     /// 自动重试,烧满才报错;调小可限制最坏情况下的空转时长。
     #[serde(default)]
     pub max_attempts: Option<u32>,
+    /// 多凭据/多模型调度策略（`sticky` / `rotate` / `usage` / `expiry_first`）。
+    #[serde(default)]
+    pub strategy: zhuye_llm::RoutingStrategy,
+    /// 是否开启基于用户首轮消息的轻量意图路由分类（默认 `false`）。
+    #[serde(default)]
+    pub intent_routing: bool,
 }
 
 /// 单角色 slot 配置。

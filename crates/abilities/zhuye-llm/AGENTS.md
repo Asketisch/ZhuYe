@@ -18,7 +18,7 @@
 - provider 实现放在 `providers/` 下,各自实现 `client.rs` 的 `ModelClient` trait;`providers/mod.rs` 只放 provider 之间共享的 helper(版本段端点拼接、SSE 响应校验)。
 - provider 对外声明的能力走 `capabilities.rs` 的 `Capabilities` 标志位(`tool_use` / `prompt_caching` / `extended_thinking` / `vision` / `json_mode` / `system_blocks`)。**`zhuye-core` 据此决定是否注入 cache breakpoint、是否启用 extended thinking、是否发送多块 system prompt** —— 标志填错,行为会在上层静默走偏。
 - provider 身份用强类型的 `ProviderKind` 表达(`Anthropic` / `OpenAI` / `Ollama` / `Google` / `Custom`),不要退回字符串比较。
-- 多凭据场景走 `registry.rs` 的 `ModelRegistry`(name → `CredentialPool`,加权轮询 + cooldown 过滤),单凭据元数据在 `billing/credential.rs`,冷却状态在 `billing/cooldown.rs`(计费族五模块由 `billing/mod.rs` 统一声明)。
+- 多凭据场景走 `registry.rs` 的 `ModelRegistry`(name → `CredentialPool`,加权轮询 + 三元组 `(provider, label, Option<model_id>)` 冷却过滤 + 按 Provider 级熔断器 `ProviderCircuitRegistry`),单凭据元数据在 `billing/credential.rs`,冷却状态在 `billing/cooldown.rs`,熔断器状态在 `billing/circuit_breaker.rs`(计费族六模块由 `billing/mod.rs` 统一声明)。
 - 端点有模型清单 API 的 provider 必须实现 `ModelClient::list_models`(trait 默认 `Ok(None)` = 诚实降级「无清单端点」):openai / responses / ollama / anthropic / google 均已实现(anthropic 走 `GET {base}/v1/models`,google 走 `GET {base}/v1beta/models`,认证头与 chat 同规则)。**404/405 返回 `Ok(None)`、其余状态如实报错**;清单发现(`zhuye-config::discovery`)依赖本能力做 `model = "free"` 解析与 `zhuye models list`,GUI 侧展示清单另有直连实现,新增/改动时两侧口径要保持一致。
 
 ### 2. 内联 System 消息折叠是发 wire 前的硬步骤
@@ -107,7 +107,7 @@
 | `src/routing.rs` | 每轮动态选模 |
 | `src/providers/` | 各 provider 实现（含 `cursor`/`cursor_pb`/`cursor_wire` Connect+Protobuf 客户端）与共享 helper（`quota` 支持 `query_with_headers`、智谱团队 `CREDIT_LIMIT` 与 MiniMax/StepFun 套餐接口） |
 | `src/providers/mock.rs` | 离线 mock provider 契约 |
-| `src/billing/` | 计费族:`accounts` / `quota`(唯一正本 `QuotaSource` 与 `QuotaConfig`,供 `zhuye-config` 等直接复用)/ `spend` / `cooldown` / `credential` / `exhaustion`(配额追踪与成本护栏、凭据元数据与冷却、额度耗尽错误分类),`billing/mod.rs` 统一声明 |
+| `src/billing/` | 计费族:`accounts` / `quota`(唯一正本 `QuotaSource` 与 `QuotaConfig`,含 v2 持久化状态与历史数组迁移)/ `spend` / `cooldown`(三元组模型级隔离与错误分类)/ `circuit_breaker`(Closed/Open/HalfOpen 熔断保护)/ `credential` / `exhaustion`,`billing/mod.rs` 统一声明 |
 | `src/smart_switch.rs` | v1.12 智能切换编排器(smart-switch 门控插件能力本体):余额轮询提前冷却 / 恢复解除 / 整组耗尽汇总 |
 
 ### 模型元数据级联(谁能给谁补缺)

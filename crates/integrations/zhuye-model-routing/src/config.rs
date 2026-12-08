@@ -77,6 +77,12 @@ pub struct ModelRoutingConfig {
     /// 可选默认主模型 spec(供离线 mock 检测使用)。
     #[serde(default)]
     pub default_model: Option<String>,
+    /// 多凭据/多模型调度策略（`sticky` / `rotate` / `usage` / `expiry_first`）。
+    #[serde(default)]
+    pub strategy: zhuye_llm::RoutingStrategy,
+    /// 是否启用轻量用户意图分类辅助选模（默认 `false`）。
+    #[serde(default)]
+    pub intent_routing: bool,
 }
 
 impl Default for ModelRoutingConfig {
@@ -91,6 +97,8 @@ impl Default for ModelRoutingConfig {
             models_dev_refresh: true,
             smart_switch_polling: true,
             default_model: None,
+            strategy: zhuye_llm::RoutingStrategy::Sticky,
+            intent_routing: false,
         }
     }
 }
@@ -117,6 +125,8 @@ impl ModelRoutingConfig {
                 &cfg.plugins.enabled_plugins,
                 &cfg.plugins.disabled_plugins,
             ),
+            strategy: cfg.routing.as_ref().map_or_default(|r| r.strategy),
+            intent_routing: cfg.routing.as_ref().is_some_and(|r| r.intent_routing),
             ..Default::default()
         };
 
@@ -187,6 +197,15 @@ impl ModelRoutingConfig {
                 self.default_model = Some(trimmed.to_string());
             }
         }
+        if let Some(strat_val) = obj.get("strategy")
+            && let Ok(parsed) =
+                serde_json::from_value::<zhuye_llm::RoutingStrategy>(strat_val.clone())
+        {
+            self.strategy = parsed;
+        }
+        if let Some(v) = obj.get("intent_routing").and_then(|v| v.as_bool()) {
+            self.intent_routing = v;
+        }
     }
 
     /// 判断 `TierRouter` 动态启发式分级是否应当生效。
@@ -213,6 +232,8 @@ impl ModelRoutingConfig {
         self.models_dev_refresh.hash(&mut h);
         self.smart_switch_polling.hash(&mut h);
         self.default_model.hash(&mut h);
+        self.strategy.hash(&mut h);
+        self.intent_routing.hash(&mut h);
         h.finish()
     }
 }

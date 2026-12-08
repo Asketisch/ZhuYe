@@ -29,6 +29,7 @@ pub struct AgentConfigOptions {
     pub session_id: Option<ThreadId>,
     pub prompt_selection: Option<PromptSelection>,
     pub telemetry: Option<Arc<TelemetrySink>>,
+    pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
     pub quota_tracker: Option<SharedQuotaTracker>,
     pub token_budget: Option<u64>,
     pub max_iterations: Option<u32>,
@@ -148,6 +149,9 @@ pub fn apply_zhuye_config(
     }
     if let Some(sink) = opts.telemetry {
         cfg = cfg.with_telemetry(Some(sink));
+    }
+    if let Some(audit_log) = opts.audit_log {
+        cfg = cfg.with_audit_log(Some(audit_log));
     }
     if let Some(cancel) = opts.cancel {
         cfg = cfg.with_cancel(cancel);
