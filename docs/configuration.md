@@ -55,6 +55,8 @@ reasoning_effort = "high"           # 思考强度:low|medium|high|max|ultra。
 `endpoint = "ollama"` 的组还支持 `keep_alive_secs` / `num_ctx` /
 `num_gpu` 三个本地推理专属字段。
 
+多账号与浏览器 OAuth 登录可使用 `[[model_group.credentials]]` 数组（凭据非空时优先使用该数组）：`api_key` 支持 `"secret://<key>"` 引用 `zhuye-secrets` 加密密库，`auth_mode` 可选 `"oauth_openai"`（OpenAI ChatGPT OAuth 自动续期）/ `"oauth_copilot"`（GitHub Copilot 会话交换），`extra_headers` 可附带额外请求头（如智谱团队版 `Bigmodel-Organization` / `Bigmodel-Project`）。
+
 ## Persona / 用户偏好([active].persona)
 
 `[active].persona`(默认开;显式 `false` 关闭)控制个性化注入:

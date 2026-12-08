@@ -103,7 +103,9 @@ pub use analytics::{
     ExporterGuard, Health, default_service_name, init_exporter, is_enabled as analytics_enabled,
     status_line as analytics_status_line,
 };
-pub use builder::{LspServerConfigShape, McpServerConfigShape};
+pub use builder::{
+    LspServerConfigShape, McpServerConfigShape, build_client_auth, default_secrets_dir,
+};
 pub use error::ConfigError;
 pub use load::{
     default_config_path, load_default, load_default_for_runtime, load_from_file,

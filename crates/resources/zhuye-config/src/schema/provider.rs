@@ -5,6 +5,8 @@
 //! `OllamaSection`)已移入 [`super::legacy`]:它们只用于读入旧配置并
 //! 迁移,不再是运行期概念。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 // ── 共享类型 ──────────────────────────────────────────────────
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub struct CredentialConfig {
     /// 必填(用户诊断标识);缺省时 builder 兜底 `"env-N"` 或 `"default"`。
     pub label: String,
-    /// 凭据密钥。
+    /// 凭据密钥（或 `secret://<key>` 密库引用）。
     ///
     /// `#[serde(default)]` —— **可以整条省略**。免 Key 的 OpenAI 兼容端点
     /// (免费模型池)是真实存在的接入形态:此前本字段是必填,GUI 的 plan
@@ -38,6 +40,13 @@ pub struct CredentialConfig {
     /// 可选的 token plan 配额声明。
     #[serde(default)]
     pub quota: Option<QuotaConfig>,
+    /// 认证模式：`None`（静态或 `secret://` API Key）、`"api_key_secret"`、
+    /// `"oauth_openai"`、`"oauth_copilot"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    /// 附加 HTTP 头（如智谱团队席位配额查询所需的 `Bigmodel-Organization` / `Bigmodel-Project`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
 }
 
 fn default_weight() -> u32 {

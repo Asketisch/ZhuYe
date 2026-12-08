@@ -19,9 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zhuye_llm::{
-    AnthropicClient, AnthropicConfig, CredentialPool, GoogleClient, GoogleConfig, ModelClient,
-    OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
-    OpenAIResponsesConfig, PoolEntry,
+    AnthropicClient, AnthropicConfig, CredentialPool, CursorClient, CursorConfig, GoogleClient,
+    GoogleConfig, ModelClient, OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig,
+    OpenAIResponsesClient, OpenAIResponsesConfig, PoolEntry,
 };
 
 use crate::error::ConfigError;
@@ -153,12 +153,12 @@ pub(crate) fn build_group_pool(
     let endpoint = group.endpoint.trim().to_ascii_lowercase();
     if !matches!(
         endpoint.as_str(),
-        "openai" | "anthropic" | "ollama" | "google"
+        "openai" | "anthropic" | "ollama" | "google" | "cursor"
     ) {
         tracing::warn!(
             group = %group.id,
             endpoint = %endpoint,
-            "模型组 endpoint 未知(可选 openai | anthropic | ollama | google),跳过该组"
+            "模型组 endpoint 未知(可选 openai | anthropic | ollama | google | cursor),跳过该组"
         );
         return Ok(None);
     }
@@ -182,6 +182,7 @@ pub(crate) fn build_group_pool(
             weight: 1,
             cooldown_override_secs: None,
             quota: None,
+            ..Default::default()
         }]
     };
     let default_timeout =
@@ -215,6 +216,7 @@ pub(crate) fn build_group_pool(
             group.temperature,
             group.max_tokens,
         )?,
+        "cursor" => build_cursor_entries(&cred_configs, base_url.as_deref(), default_timeout)?,
         "ollama" => build_ollama_entries(
             &cred_configs,
             base_url.as_deref(),
@@ -243,8 +245,9 @@ fn build_anthropic_entries(
 ) -> Result<Vec<PoolEntry>, ConfigError> {
     let mut entries = Vec::with_capacity(cred_configs.len());
     for cfg in cred_configs {
+        let (api_key, resolver) = super::oauth_resolver::build_client_auth(cfg);
         let client_cfg = AnthropicConfig {
-            api_key: cfg.api_key.clone(),
+            api_key,
             base_url: cfg
                 .base_url
                 .clone()
@@ -254,8 +257,11 @@ fn build_anthropic_entries(
             temperature,
             max_tokens,
         };
-        let client =
+        let mut client =
             AnthropicClient::new(client_cfg).map_err(|e| ConfigError::Build(e.to_string()))?;
+        if let Some(resolver) = resolver {
+            client = client.with_auth_resolver(resolver);
+        }
         entries.push(PoolEntry {
             client: Arc::new(client),
             label: effective_label(&cfg.label),
@@ -279,6 +285,7 @@ fn build_openai_entries(
 ) -> Result<Vec<PoolEntry>, ConfigError> {
     let mut entries = Vec::with_capacity(cred_configs.len());
     for cfg in cred_configs {
+        let (api_key, resolver) = super::oauth_resolver::build_client_auth(cfg);
         let base = cfg
             .base_url
             .clone()
@@ -287,26 +294,33 @@ fn build_openai_entries(
         // Completions(默认,向后兼容)。
         let client: Arc<dyn ModelClient> = if responses_api {
             let client_cfg = OpenAIResponsesConfig {
-                api_key: cfg.api_key.clone(),
+                api_key,
                 base_url: base,
                 timeout_secs: timeout.as_secs(),
                 model: default_model.to_string(),
                 temperature,
                 max_tokens,
             };
-            Arc::new(
-                OpenAIResponsesClient::new(client_cfg)
-                    .map_err(|e| ConfigError::Build(e.to_string()))?,
-            )
+            let mut client = OpenAIResponsesClient::new(client_cfg)
+                .map_err(|e| ConfigError::Build(e.to_string()))?;
+            if let Some(resolver) = resolver {
+                client = client.with_auth_resolver(resolver);
+            }
+            Arc::new(client)
         } else {
             let client_cfg = OpenAIConfig {
-                api_key: cfg.api_key.clone(),
+                api_key,
                 base_url: base,
                 timeout,
                 temperature,
                 max_tokens,
             };
-            Arc::new(OpenAIClient::new(client_cfg).map_err(|e| ConfigError::Build(e.to_string()))?)
+            let mut client =
+                OpenAIClient::new(client_cfg).map_err(|e| ConfigError::Build(e.to_string()))?;
+            if let Some(resolver) = resolver {
+                client = client.with_auth_resolver(resolver);
+            }
+            Arc::new(client)
         };
         entries.push(PoolEntry {
             client,
@@ -328,8 +342,9 @@ fn build_google_entries(
 ) -> Result<Vec<PoolEntry>, ConfigError> {
     let mut entries = Vec::with_capacity(cred_configs.len());
     for cfg in cred_configs {
+        let (api_key, resolver) = super::oauth_resolver::build_client_auth(cfg);
         let client_cfg = GoogleConfig {
-            api_key: cfg.api_key.clone(),
+            api_key,
             base_url: cfg
                 .base_url
                 .clone()
@@ -339,8 +354,11 @@ fn build_google_entries(
             temperature,
             max_tokens,
         };
-        let client =
+        let mut client =
             GoogleClient::new(client_cfg).map_err(|e| ConfigError::Build(e.to_string()))?;
+        if let Some(resolver) = resolver {
+            client = client.with_auth_resolver(resolver);
+        }
         entries.push(PoolEntry {
             client: Arc::new(client),
             label: effective_label(&cfg.label),
@@ -351,6 +369,37 @@ fn build_google_entries(
 }
 
 /// 把一批凭据条目逐个构造为 `OllamaClient` 并组装 `PoolEntry`。
+#[allow(clippy::too_many_arguments)]
+fn build_cursor_entries(
+    cred_configs: &[CredentialConfig],
+    default_base_url: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<PoolEntry>, ConfigError> {
+    let mut entries = Vec::with_capacity(cred_configs.len());
+    for cfg in cred_configs {
+        let (api_key, resolver) = super::oauth_resolver::build_client_auth(cfg);
+        let client_cfg = CursorConfig {
+            api_key,
+            base_url: cfg
+                .base_url
+                .clone()
+                .or_else(|| default_base_url.map(str::to_string)),
+            timeout,
+        };
+        let mut client =
+            CursorClient::new(client_cfg).map_err(|e| ConfigError::Build(e.to_string()))?;
+        if let Some(resolver) = resolver {
+            client = client.with_auth_resolver(resolver);
+        }
+        entries.push(PoolEntry {
+            client: Arc::new(client),
+            label: effective_label(&cfg.label),
+            weight: effective_weight(cfg.weight),
+        });
+    }
+    Ok(entries)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ollama_entries(
     cred_configs: &[CredentialConfig],
@@ -418,6 +467,7 @@ pub(crate) fn build_subagent_anthropic_pool(
             weight: 1,
             cooldown_override_secs: None,
             quota: None,
+            ..Default::default()
         }]
     };
     let default_timeout = Duration::from_secs(section.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
@@ -462,6 +512,7 @@ pub(crate) fn build_subagent_openai_pool(
             weight: 1,
             cooldown_override_secs: None,
             quota: None,
+            ..Default::default()
         }]
     };
     let default_timeout = Duration::from_secs(section.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
@@ -503,6 +554,7 @@ pub(crate) fn build_subagent_ollama_pool(
             weight: 1,
             cooldown_override_secs: None,
             quota: None,
+            ..Default::default()
         }]
     };
     let merged_timeout =

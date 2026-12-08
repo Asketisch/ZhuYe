@@ -23,8 +23,12 @@
 //! 未显式配置时返回 `None` 而非编造内置默认 —— 请求打向第三方兼容端点
 //! (stepfun / MiniMax 等)时,编造的官方模型名只会产生更难诊断的远端错误。
 
+pub(crate) mod oauth_providers;
+pub(crate) mod oauth_resolver;
 pub(crate) mod pools;
 pub(crate) mod shapes;
+
+pub use oauth_resolver::{build_client_auth, default_secrets_dir};
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -499,7 +503,16 @@ impl ZhuyeConfig {
                         .base_url
                         .clone()
                         .unwrap_or_else(|| format!("https://{provider}"));
-                    tracker.register_credential(provider, &c.label, &base_url, &c.api_key);
+                    let api_key = oauth_resolver::resolve_quota_api_key(&c.api_key);
+                    tracker.register_credential(provider, &c.label, &base_url, &api_key);
+                    if !c.extra_headers.is_empty() {
+                        let headers: Vec<(String, String)> = c
+                            .extra_headers
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        tracker.register_credential_headers(provider, &c.label, headers);
+                    }
                     if let Some(src) = q.check_via {
                         if let Some(p) = src.build_provider() {
                             tracker.register_provider(provider, &c.label, p);
@@ -553,6 +566,8 @@ fn canonical_group(raw: &str) -> Option<&'static str> {
         "ollama" | "local" => Some("ollama"),
         // Google AI(Gemini):`gemini` 是 AI Studio / 公开文档的常见别名。
         "google" | "gemini" => Some("google"),
+        // Cursor Connect + Protobuf。
+        "cursor" => Some("cursor"),
         // 离线 mock 组(e2e / SDK 集成测试用)。
         "mock" | "fake" => Some("mock"),
         _ => None,

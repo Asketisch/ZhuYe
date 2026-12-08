@@ -8073,6 +8073,8 @@ dependencies = [
 name = "zhuye-config"
 version = "0.1.19"
 dependencies = [
+ "async-trait",
+ "chrono",
  "dirs",
  "fs2",
  "notify",
@@ -8080,6 +8082,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
@@ -8091,11 +8094,13 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
  "wiremock",
  "zhuye-fs",
  "zhuye-llm",
  "zhuye-permissions",
  "zhuye-protocol",
+ "zhuye-secrets",
 ]
 
 [[package]]
