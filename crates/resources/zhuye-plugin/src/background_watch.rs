@@ -163,6 +163,7 @@ impl BackgroundWatchPlugin {
             hooks,
             tools,
             prompt_sections: Vec::new(),
+            traffic_transforms: Vec::new(),
             tasks: Vec::new(),
         }
     }
@@ -247,6 +248,8 @@ mod tests {
                 plugin_configs: HashMap::new(),
                 event_tx: None,
                 runtime_plugins: vec![Arc::new(BackgroundWatchPlugin::with_policy(policy.clone()))],
+                prompt_sections_sink: None,
+                traffic_transforms_sink: None,
             },
         )
         .await;
@@ -263,6 +266,7 @@ mod tests {
                 disabled_plugins: vec!["background-watch".into()],
                 plugin_configs: HashMap::new(),
                 updated_runtime_plugins: Vec::new(),
+                ..Default::default()
             },
         )
         .await;
@@ -288,6 +292,7 @@ mod tests {
                 disabled_plugins: Vec::new(),
                 plugin_configs: cfgs,
                 updated_runtime_plugins: Vec::new(),
+                ..Default::default()
             },
         )
         .await;

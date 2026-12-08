@@ -320,6 +320,46 @@ pub struct PluginManifest {
     /// 启用时询问用户的配置项。**敏感字段不进 settings.json,进 OS keychain**(v1)。
     #[serde(default)]
     pub user_config: BTreeMap<String, UserConfigOption>,
+
+    /// 可选桌面端 UI 固定插槽提示（仅注入预定义槽位，禁止插件注入任意原始组件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_hints: Option<PluginUiHints>,
+}
+
+/// 桌面端允许插件接入的受控固定 UI 插槽类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginUiSlot {
+    /// 扩展中心插件详情面板中的受控条目。
+    ExtensionCenter,
+    /// 输入框工具栏中的受控菜单项（例如 `/btw`）。
+    ComposerMenu,
+    /// 观测面板中的受控子页签或摘要卡片。
+    TelemetryTab,
+}
+
+/// 单个受控 UI 插槽条目声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiHintEntry {
+    /// 插槽内唯一标识（例如 `"privacy-audit"`）。
+    pub id: String,
+    /// 目标固定插槽类型。
+    pub slot: PluginUiSlot,
+    /// 用户可见标题。
+    pub label: String,
+    /// 可选简短说明。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 可选触发命令或面板路由标识（如 `"/btw"`）。
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+/// 插件声明的 UI 扩展提示集合。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiHints {
+    #[serde(default)]
+    pub entries: Vec<PluginUiHintEntry>,
 }
 
 impl PluginManifest {

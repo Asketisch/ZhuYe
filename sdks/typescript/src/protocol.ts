@@ -222,6 +222,7 @@ export type EventMsg =
   | PluginLoaded
   | QuotaExhausted
   | Routing
+  | WorkspaceChanges
   | UnknownEventMsg;
 
 export interface SessionConfigured {
@@ -713,4 +714,24 @@ export interface PromptSwitched {
   selection?: PromptSelection;
   profile?: string;
   fallback_reason?: string;
+}
+
+export interface WorkspaceChangeFile {
+  path: string;
+  kind: 'added' | 'modified' | 'deleted' | 'renamed';
+  added_lines: number;
+  deleted_lines: number;
+  presented: boolean;
+  diff_preview?: string | null;
+}
+
+/** 回合收尾的工作区变更与显式交付物摘要。 */
+export interface WorkspaceChanges {
+  type: 'workspace_changes';
+  turn_id: string;
+  workspace: string;
+  files: WorkspaceChangeFile[];
+  total_added: number;
+  total_deleted: number;
+  presented_files?: string[];
 }

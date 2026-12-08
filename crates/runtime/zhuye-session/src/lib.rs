@@ -11,6 +11,7 @@ pub mod extensions;
 pub mod hooks;
 pub mod m4;
 pub mod observability;
+pub mod plugins;
 pub mod queue_driver;
 pub mod side_channel;
 pub mod tools;
@@ -28,6 +29,10 @@ pub use hooks::{build_hook_engine, register_plan_and_edit_hooks};
 pub use m4::{M4BootstrapOptions, M4BootstrapOutput, NoopSummarizer, bootstrap_m4};
 pub use observability::{
     build_sanitizer, build_telemetry_sink, maybe_build_activity_logger, maybe_spawn_activity_logger,
+};
+pub use plugins::{
+    DefaultRuntimePluginContext, default_runtime_plugins, reload_runtime_plugins,
+    thread_plugin_sinks,
 };
 pub use queue_driver::start_queue_driver;
 pub use side_channel::{

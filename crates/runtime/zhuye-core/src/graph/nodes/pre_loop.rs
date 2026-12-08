@@ -11,6 +11,125 @@ use crate::graph::state::AgentState;
 use crate::submission_loop::NodeContext;
 
 const DYNAMIC_CONTEXT_PREFIX: &str = "<system-reminder>\n<dynamic-context ";
+const PLUGIN_REMINDERS_PREFIX: &str = "<system-reminder>\n<plugin-reminders ";
+const PLUGIN_FROZEN_MARKER: &str = "<!-- plugin-frozen-sections -->";
+
+struct CollectedPluginSections {
+    core_override: Option<String>,
+    frozen: Vec<(String, String)>,
+    dynamic: Vec<(String, String)>,
+    frozen_fingerprint: u64,
+}
+
+/// 收集并按 `section_id` 确定性排序插件提示词段，区分冻结头部与尾部动态提醒。
+fn collect_plugin_prompt_sections(ctx: &NodeContext, model_spec: &str) -> CollectedPluginSections {
+    let mut contributors = ctx.env.plugin_prompt_sections.read().clone();
+    contributors.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+    let workspace = ctx.env.current_workspace();
+    let render_ctx = zhuye_prompt::PromptSectionContext {
+        workspace: &workspace,
+        model_spec,
+        turn_meter_line: None,
+    };
+    let mut core_override = None;
+    let mut frozen = Vec::new();
+    let mut dynamic = Vec::new();
+    for contributor in contributors {
+        let Some(body) = contributor.render_with_context(&render_ctx) else {
+            continue;
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+        let id = contributor.section_id().to_string();
+        match contributor.placement() {
+            zhuye_prompt::SectionPlacement::FrozenHeader => {
+                if contributor.overrides_core_prompt() && core_override.is_none() {
+                    core_override = Some(body);
+                } else {
+                    frozen.push((id, body));
+                }
+            }
+            zhuye_prompt::SectionPlacement::DynamicReminder => {
+                dynamic.push((id, body));
+            }
+        }
+    }
+    let mut fp_input = Vec::with_capacity(frozen.len() + usize::from(core_override.is_some()));
+    if let Some(ref ov) = core_override {
+        fp_input.push(("__core_override__".to_string(), ov.clone()));
+    }
+    fp_input.extend(frozen.iter().cloned());
+    let frozen_fingerprint = zhuye_prompt::compute_sections_fingerprint(&fp_input);
+    CollectedPluginSections {
+        core_override,
+        frozen,
+        dynamic,
+        frozen_fingerprint,
+    }
+}
+
+fn format_plugin_reminders(sections: &[(String, String)]) -> Option<String> {
+    if sections.is_empty() {
+        return None;
+    }
+    let version = zhuye_prompt::compute_sections_fingerprint(sections);
+    let mut body = String::new();
+    for (id, text) in sections {
+        body.push_str(&format!(
+            "<section id=\"{id}\">\n{}\n</section>\n",
+            text.trim_end()
+        ));
+    }
+    Some(format!(
+        "{PLUGIN_REMINDERS_PREFIX}version=\"{version}\">\n{body}</plugin-reminders>\n</system-reminder>"
+    ))
+}
+
+async fn inject_plugin_dynamic_reminders(
+    state: &mut AgentState,
+    ctx: &NodeContext,
+    dynamic: &[(String, String)],
+) {
+    let Some(next) = format_plugin_reminders(dynamic) else {
+        return;
+    };
+    let latest = state
+        .messages
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            ChatMessage::User(user) => user.blocks.iter().rev().find_map(|block| match block {
+                zhuye_llm::ContentBlock::Text { text }
+                    if text.starts_with(PLUGIN_REMINDERS_PREFIX) =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            }),
+            _ => None,
+        });
+    if latest == Some(next.as_str()) {
+        return;
+    }
+    state
+        .messages
+        .messages
+        .push(ChatMessage::User(zhuye_llm::UserContent {
+            blocks: vec![zhuye_llm::ContentBlock::Text { text: next.clone() }],
+        }));
+    if let Some(recorder) = ctx.recorder.as_ref() {
+        let blocks = vec![zhuye_protocol::ContentBlock::text(next)];
+        let _ = recorder
+            .record(RolloutRecord::message(
+                ctx.turn_id,
+                zhuye_protocol::MessageRole::User,
+                serde_json::to_value(blocks).unwrap_or(serde_json::Value::Null),
+            ))
+            .await;
+    }
+}
 
 fn dynamic_context_message(memory: &str, checklist: Option<&str>) -> String {
     let data = serde_json::json!({"memory": memory, "todos": checklist.unwrap_or("")}).to_string();
@@ -72,13 +191,19 @@ pub(super) fn compose_prompt_core(
     context: &crate::graph::state::PromptCoreContext,
     set: &zhuye_prompt::PromptSet,
 ) -> String {
+    let use_plugin_override =
+        context.custom_main.is_none() && context.plugin_core_override.is_some();
     let agent_prompt = context
         .custom_main
         .as_deref()
+        .or(context.plugin_core_override.as_deref())
         .unwrap_or_else(|| set.get_or("system.main", "你是一名编码助手。"));
-    let guidance = set
-        .get("system.plan-mode")
-        .filter(|value| !zhuye_prompt::is_section_off(value));
+    let guidance = if use_plugin_override {
+        None
+    } else {
+        set.get("system.plan-mode")
+            .filter(|value| !zhuye_prompt::is_section_off(value))
+    };
     let mut core = zhuye_prompt::LayeredPrompt::compose_core_with_guidance(
         agent_prompt,
         &context.memory,
@@ -102,6 +227,14 @@ pub(super) fn compose_prompt_core(
         core.push_str(checklist);
         core.push_str("\nThis is your own working checklist — keep it up to date with the `TodoWrite` tool, and work through the remaining items.\n");
     }
+    for (id, body) in &context.plugin_frozen_sections {
+        if !body.trim().is_empty() {
+            core.push_str("\n\n<!-- plugin-section:");
+            core.push_str(id);
+            core.push_str(" -->\n");
+            core.push_str(body.trim_end());
+        }
+    }
     core
 }
 
@@ -122,8 +255,42 @@ pub(super) fn compose_prompt_core(
 /// 保持空;`model_call` 回退到 `ctx.messages`(向后兼容)。
 pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<GraphNode> {
     let Some(m4) = ctx.m4.as_ref() else {
-        // 无完整 M4 上下文时（如轻量配置/单测路径），仍注入激活中的 Goal 指令段，
-        // 避免模型失去自主推进约束。同 turn 工具回环复用 state，去重防止重复叠加。
+        // 无完整 M4 上下文时（如轻量配置/单测路径），仍注入激活中的 Goal 指令段与插件提示词段，
+        // 同 turn 工具回环复用 state，去重防止重复叠加。
+        let model_spec = ctx.model.read().clone();
+        let plugin_sections = collect_plugin_prompt_sections(ctx, &model_spec);
+        state.frozen_sections_fingerprint = plugin_sections.frozen_fingerprint;
+        state
+            .system_blocks
+            .0
+            .retain(|block| !block.text.contains(PLUGIN_FROZEN_MARKER));
+        if plugin_sections.core_override.is_some() || !plugin_sections.frozen.is_empty() {
+            let mut frozen_text = String::from(PLUGIN_FROZEN_MARKER);
+            if let Some(ref ov) = plugin_sections.core_override {
+                frozen_text.push('\n');
+                frozen_text.push_str(ov.trim_end());
+            }
+            for (id, body) in &plugin_sections.frozen {
+                frozen_text.push_str("\n\n<!-- plugin-section:");
+                frozen_text.push_str(id);
+                frozen_text.push_str(" -->\n");
+                frozen_text.push_str(body.trim_end());
+            }
+            state.system_blocks.0.insert(
+                0,
+                zhuye_llm::SystemBlock {
+                    text: frozen_text,
+                    cache_control: None,
+                    ephemeral: false,
+                },
+            );
+        }
+        if !plugin_sections.dynamic.is_empty() {
+            state
+                .messages
+                .seed_once(&ctx.messages, &mut state.compaction_summary);
+            inject_plugin_dynamic_reminders(state, ctx, &plugin_sections.dynamic).await;
+        }
         if let Some(section) = active_goal_section(ctx)
             && !state
                 .system_blocks
@@ -715,9 +882,12 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     let prompt_set = ctx.env.resolve_prompt(&model_spec).set;
     let current_mode = ctx.env.permission_mode();
     let checklist = ctx.todos_slot.read().clone();
+    let plugin_sections = collect_plugin_prompt_sections(ctx, &model_spec);
+    state.frozen_sections_fingerprint = plugin_sections.frozen_fingerprint;
     if ctx.env.dynamic_context {
         inject_dynamic_context(state, ctx, &memory_text, checklist.as_deref()).await;
     }
+    inject_plugin_dynamic_reminders(state, ctx, &plugin_sections.dynamic).await;
     let prompt_context = crate::graph::state::PromptCoreContext {
         custom_main: matches!(
             m4.active_agent_def.source,
@@ -737,6 +907,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             checklist
         },
         mode: current_mode,
+        plugin_core_override: plugin_sections.core_override,
+        plugin_frozen_sections: plugin_sections.frozen,
     };
     let core = compose_prompt_core(&prompt_context, &prompt_set);
     state.prompt_core = Some(prompt_context);
@@ -1305,5 +1477,101 @@ mod calibration_tests {
         assert_eq!(next, Some(GraphNode::ModelCall));
         assert!(state.deferred_error.is_none(), "手动压缩不得被熔断错误拦住");
         assert!(!*ctx.compaction.force_compact_next.read());
+    }
+
+    struct StubPluginSection {
+        id: &'static str,
+        placement: zhuye_prompt::SectionPlacement,
+        overrides_core: bool,
+        body: std::sync::Arc<parking_lot::RwLock<String>>,
+    }
+
+    impl zhuye_prompt::PromptSectionContributor for StubPluginSection {
+        fn section_id(&self) -> &str {
+            self.id
+        }
+
+        fn placement(&self) -> zhuye_prompt::SectionPlacement {
+            self.placement
+        }
+
+        fn overrides_core_prompt(&self) -> bool {
+            self.overrides_core
+        }
+
+        fn render_section(
+            &self,
+            _workspace: &std::path::Path,
+            _model_spec: &str,
+        ) -> Option<String> {
+            let text = self.body.read().clone();
+            (!text.is_empty()).then_some(text)
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_reminder_preserves_frozen_prefix_while_frozen_header_invalidates() {
+        let (_state, mut ctx) = test_context(1_000, 8_000);
+        let frozen_body = std::sync::Arc::new(parking_lot::RwLock::new("约束v1".to_string()));
+        let dynamic_body = std::sync::Arc::new(parking_lot::RwLock::new("动态计量1".to_string()));
+        let override_body =
+            std::sync::Arc::new(parking_lot::RwLock::new("精简主提示词".to_string()));
+        *ctx.env.plugin_prompt_sections.write() = vec![
+            std::sync::Arc::new(StubPluginSection {
+                id: "b-frozen",
+                placement: zhuye_prompt::SectionPlacement::FrozenHeader,
+                overrides_core: false,
+                body: std::sync::Arc::clone(&frozen_body),
+            }),
+            std::sync::Arc::new(StubPluginSection {
+                id: "c-dynamic",
+                placement: zhuye_prompt::SectionPlacement::DynamicReminder,
+                overrides_core: false,
+                body: std::sync::Arc::clone(&dynamic_body),
+            }),
+        ];
+
+        let core_ctx_base = crate::graph::state::PromptCoreContext {
+            custom_main: None,
+            memory: String::new(),
+            persona: None,
+            checklist: None,
+            mode: PermissionMode::Auto,
+            plugin_core_override: None,
+            plugin_frozen_sections: vec![("b-frozen".into(), "约束v1".into())],
+        };
+        let prompt_set = zhuye_prompt::PromptSet::default();
+        let core_v1 = compose_prompt_core(&core_ctx_base, &prompt_set);
+        assert!(core_v1.contains("约束v1"));
+
+        let core_ctx_override = crate::graph::state::PromptCoreContext {
+            plugin_core_override: Some(override_body.read().clone()),
+            ..core_ctx_base.clone()
+        };
+        let core_minimal = compose_prompt_core(&core_ctx_override, &prompt_set);
+        assert!(core_minimal.starts_with("精简主提示词"));
+
+        ctx.m4 = None;
+        let mut state = AgentState::default();
+        assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
+        let fp_1 = state.frozen_sections_fingerprint;
+        let sys_1 = state.system_blocks.0[0].text.clone();
+        assert_eq!(state.messages.messages.len(), 1);
+
+        // 动态段落变化时，冻结头与指纹必须完全保持不变，仅在尾部 append-only 追加提醒。
+        *dynamic_body.write() = "动态计量2".to_string();
+        assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
+        assert_eq!(state.frozen_sections_fingerprint, fp_1);
+        assert_eq!(state.system_blocks.0[0].text, sys_1);
+        assert_eq!(state.messages.messages.len(), 2);
+
+        // 动态段落未变化时再次进入 pre_loop，不重复追加提醒。
+        assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
+        assert_eq!(state.messages.messages.len(), 2);
+
+        // FrozenHeader 段落内容变更时，指纹必须改变以触发 PrefixKey 失效。
+        *frozen_body.write() = "约束v2".to_string();
+        assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
+        assert_ne!(state.frozen_sections_fingerprint, fp_1);
     }
 }

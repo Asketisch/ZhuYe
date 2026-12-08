@@ -32,6 +32,7 @@ mod stream_recovery;
 mod subagent;
 mod tool;
 mod turn;
+mod workspace;
 
 pub use agent::{
     AgentMessage, AgentMessageDelta, AgentMessageResetEvent, CompositionCategory,
@@ -82,6 +83,7 @@ pub use turn::{
     AbortReason, TaskBudgetSnapshotEvent, TokenUsage, TurnAbortedEvent, TurnCompleteEvent,
     TurnRewoundEvent, TurnStartedEvent, TurnStatus,
 };
+pub use workspace::{WorkspaceChangeFile, WorkspaceChangeKind, WorkspaceChangesEvent};
 
 /// 用于日志的稳定字符串判别值。
 pub type EventMsgDiscriminant = &'static str;
@@ -321,6 +323,8 @@ pub enum EventMsg {
     TaskBudgetSnapshot(TaskBudgetSnapshotEvent),
     /// 后台进程状态变化（启动 / 完成 / 失败 / 被终止），供桌面 UI 与无头订阅方实时跟踪。
     BackgroundTaskUpdated(BackgroundTaskEvent),
+    /// 回合收尾工作区变更与显式交付物聚合摘要（additive，由 `deliverables` 插件产出）。
+    WorkspaceChanges(WorkspaceChangesEvent),
 }
 
 impl EventMsg {
@@ -391,6 +395,7 @@ impl EventMsg {
             EventMsg::ToolExecutionUncertain(_) => "tool_execution_uncertain",
             EventMsg::TaskBudgetSnapshot(_) => "task_budget_snapshot",
             EventMsg::BackgroundTaskUpdated(_) => "background_task_updated",
+            EventMsg::WorkspaceChanges(_) => "workspace_changes",
         }
     }
 }
@@ -725,6 +730,21 @@ mod tests {
                 expected_savings_usd: Some(0.12),
                 model: Some("anthropic/claude-sonnet-5-5".into()),
                 at: SystemTime::UNIX_EPOCH,
+            }),
+            EventMsg::WorkspaceChanges(WorkspaceChangesEvent {
+                turn_id: TurnId::new(),
+                workspace: "/ws".into(),
+                files: vec![WorkspaceChangeFile {
+                    path: "src/main.rs".into(),
+                    kind: WorkspaceChangeKind::Modified,
+                    added_lines: 12,
+                    deleted_lines: 3,
+                    presented: true,
+                    diff_preview: None,
+                }],
+                total_added: 12,
+                total_deleted: 3,
+                presented_files: vec!["src/main.rs".into()],
             }),
         ];
         for v in &all {

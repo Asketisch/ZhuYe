@@ -79,11 +79,6 @@ pub fn resolve_enabled_plugins(
 #[cfg(test)]
 pub(crate) const GOAL_QUEUE_PLUGIN: &str = "goal-queue";
 
-/// v1.12 智能切换的交付插件名。门控判定与 goal-queue 同一套
-/// `bundled_plugin_enabled` 语义(默认开;`disabled_plugins` 显式禁用)。
-pub const SMART_SWITCH_PLUGIN: &str = "smart-switch";
-
-/// `goal-queue` 插件启用判定，委托 `zhuye_plugin::bundled_plugin_enabled`。
 #[cfg(test)]
 pub(crate) fn goal_queue_plugin_enabled(enabled: &[String], disabled: &[String]) -> bool {
     zhuye_plugin::bundled_plugin_enabled(GOAL_QUEUE_PLUGIN, enabled, disabled)
@@ -667,11 +662,6 @@ async fn bootstrap_session(
         t.load_state();
     }
     let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
-    let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled(
-        SMART_SWITCH_PLUGIN,
-        &enabled_plugins,
-        &initial_cfg.plugins.disabled_plugins,
-    );
 
     let mut cfg = zhuye_session::apply_zhuye_config(
         AgentConfig::new(model.clone(), workspace.clone()),
@@ -721,6 +711,7 @@ async fn bootstrap_session(
                         mutable_persona,
                         permission_mode: None,
                         tools_fingerprint: None,
+                        frozen_sections_fingerprint: None,
                     });
                 tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
             }
@@ -821,17 +812,16 @@ async fn bootstrap_session(
         mcp_manager.clone(),
     )));
 
-    let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
-        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
-            &initial_cfg,
-            Some(&model),
+    let (prompt_sections_sink, traffic_transforms_sink) =
+        zhuye_session::thread_plugin_sinks(&thread);
+    let runtime_plugins =
+        zhuye_session::default_runtime_plugins(zhuye_session::DefaultRuntimePluginContext {
+            cfg: &initial_cfg,
+            model: Some(&model),
             quota_tracker,
-        )
-        .with_smart_switch_polling(smart_switch_enabled),
-    );
-    let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
-        zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
-    );
+            enabled_plugins: &enabled_plugins,
+            background_watch_policy: Some(thread.background_watch_policy()),
+        });
     let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
         thread.hook_engine(),
@@ -846,7 +836,9 @@ async fn bootstrap_session(
             disabled_plugins: initial_cfg.plugins.disabled_plugins.clone(),
             plugin_configs: initial_cfg.plugins.config.clone(),
             event_tx: Some(reload_tx.clone()),
-            runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
+            runtime_plugins,
+            prompt_sections_sink: Some(prompt_sections_sink),
+            traffic_transforms_sink: Some(traffic_transforms_sink),
         },
     )
     .await;

@@ -26,10 +26,46 @@ use crate::commands_registry::CommandRegistry;
 use crate::config_resolver::resolve_plugin_config;
 use crate::identifier::PluginId;
 use crate::loader::{LoaderRegistries, register_with_config, scan, unregister};
-use crate::manifest::PluginManifest;
-use crate::native::{PluginMountContext, PluginToolTrust, PromptSectionContributor, RuntimePlugin};
+use crate::manifest::{PluginManifest, PluginUiHints};
+use crate::native::{
+    LlmTrafficTransform, PluginMountContext, PluginToolTrust, PromptSectionContributor,
+    RuntimePlugin,
+};
 use crate::state::PluginScope;
 use crate::{PluginManager, default_plugins_root};
+
+/// 插件提示词段对外共享写入槽（供 `zhuye-core::AgentConfig` 直接读取）。
+pub type SharedPromptSectionsSink = Arc<RwLock<Vec<Arc<dyn PromptSectionContributor>>>>;
+/// LLM 双向流量变换器对外共享写入槽（供 `zhuye-core::AgentConfig` 与 `ToolExecutionQueue` 读取）。
+pub type SharedTrafficTransformsSink = Arc<RwLock<Vec<Arc<dyn LlmTrafficTransform>>>>;
+
+/// 热重载调度模式：默认对仍在执行回合的会话延后切换代际，防止中途工具/钩子突变。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginReloadMode {
+    /// 若仍有任意会话处于回合执行中，则暂存重载等待全部在途回合收敛后原子切换代际。
+    #[default]
+    DeferredForActiveSessions,
+    /// 不等待在途回合，立即执行热重载并递增代际。
+    Immediate,
+}
+
+/// 单个会话线程当前的插件代际与在途状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGenerationState {
+    pub session_id: zhuye_protocol::ThreadId,
+    pub active_generation: u64,
+    pub pending_generation: Option<u64>,
+    pub in_flight: bool,
+}
+
+/// `reload_plugins_v2` 的调度结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginReloadOutcome {
+    /// 本次重载已立即应用到当前运行时，新代际编号为 `generation`。
+    Applied { generation: u64 },
+    /// 存在在途会话，已暂存重载并将在在途回合完成后切换至 `pending_generation`。
+    Deferred { pending_generation: u64 },
+}
 
 /// `bootstrap_plugins_v2` 的装配上下文与双轨插件选项。
 pub struct PluginBootstrapOptions {
@@ -49,20 +85,32 @@ pub struct PluginBootstrapOptions {
     pub event_tx: Option<tokio::sync::mpsc::Sender<zhuye_protocol::Event>>,
     /// 需要由插件宿主托管生命周期的进程内 `RuntimePlugin` 列表。
     pub runtime_plugins: Vec<Arc<dyn RuntimePlugin>>,
+    /// 可选同步写入的 `AgentConfig` 系统提示词段句柄。
+    pub prompt_sections_sink: Option<SharedPromptSectionsSink>,
+    /// 可选同步写入的 `AgentConfig`/`ToolExecutionQueue` 双向流量变换句柄。
+    pub traffic_transforms_sink: Option<SharedTrafficTransformsSink>,
 }
 
 /// `reload_plugins_v2` 的增量热重载选项。
+#[derive(Default)]
 pub struct PluginReloadOptions {
     pub enabled_plugins: Vec<String>,
     pub disabled_plugins: Vec<String>,
     pub plugin_configs: HashMap<String, serde_json::Value>,
     /// 热重载时替换对应 `RuntimePlugin` 实例(例如存量 `[routing]` 变化后重新构造的插件)。
     pub updated_runtime_plugins: Vec<Arc<dyn RuntimePlugin>>,
+    /// 热重载应用策略（默认对在途会话延后切换代际）。
+    pub reload_mode: PluginReloadMode,
 }
 
 struct MountedPromptSection {
     plugin_name: String,
     contributor: Arc<dyn PromptSectionContributor>,
+}
+
+struct MountedTrafficTransform {
+    plugin_name: String,
+    transform: Arc<dyn LlmTrafficTransform>,
 }
 
 struct MountedRuntimePlugin {
@@ -72,6 +120,7 @@ struct MountedRuntimePlugin {
     hook_names: Vec<String>,
     tool_names: Vec<String>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    ui_hints: Option<PluginUiHints>,
 }
 
 /// 运行时插件状态:磁盘 `PluginManager` + 进程内 `RuntimePlugin` 表 + 共享 registry。
@@ -81,8 +130,9 @@ pub struct PluginRuntime {
     enabled: HashSet<String>,
     disabled: Vec<String>,
     plugin_configs: HashMap<String, serde_json::Value>,
-    /// 已挂载磁盘插件的能力快照(按插件 id 索引,供 GUI 展示)。
+    /// 已挂载磁盘插件的能力快照与 manifest UI 提示(按插件 id 索引,供 GUI 展示)。
     capabilities: HashMap<PluginId, LoadedPlugin>,
+    disk_ui_hints: HashMap<PluginId, Option<PluginUiHints>>,
     /// `zhuye exec` 等场景的事件发射端(可选)。
     event_tx: Option<tokio::sync::mpsc::Sender<zhuye_protocol::Event>>,
     /// 进程内有状态插件上下文与实例表。
@@ -92,6 +142,15 @@ pub struct PluginRuntime {
     runtime_plugins: HashMap<String, Arc<dyn RuntimePlugin>>,
     mounted_runtime: HashMap<String, MountedRuntimePlugin>,
     prompt_sections: Arc<RwLock<Vec<MountedPromptSection>>>,
+    traffic_transforms: Arc<RwLock<Vec<MountedTrafficTransform>>>,
+    prompt_sections_sink: Option<SharedPromptSectionsSink>,
+    traffic_transforms_sink: Option<SharedTrafficTransformsSink>,
+    /// 当前已激活的全局插件装配代际编号（从 1 起单调递增）。
+    generation: u64,
+    /// 会话级代际与在途 状态表（`SessionPluginGeneration`）。
+    session_generations: HashMap<zhuye_protocol::ThreadId, SessionGenerationState>,
+    /// 仅在存在在途会话且按 `DeferredForActiveSessions` 重载时暂存的待应用载荷。
+    pending_reload: Option<PluginReloadOptions>,
 }
 
 impl Drop for PluginRuntime {
@@ -137,6 +196,16 @@ impl PluginRuntime {
         model_registry: zhuye_llm::SharedModelRegistry,
         event_tx: Option<tokio::sync::mpsc::Sender<zhuye_protocol::Event>>,
     ) -> Self {
+        let mut session_generations = HashMap::new();
+        session_generations.insert(
+            session_id,
+            SessionGenerationState {
+                session_id,
+                active_generation: 1,
+                pending_generation: None,
+                in_flight: false,
+            },
+        );
         Self {
             manager,
             registries,
@@ -144,6 +213,7 @@ impl PluginRuntime {
             disabled: Vec::new(),
             plugin_configs: HashMap::new(),
             capabilities: HashMap::new(),
+            disk_ui_hints: HashMap::new(),
             event_tx,
             workspace,
             session_id,
@@ -151,7 +221,140 @@ impl PluginRuntime {
             runtime_plugins: HashMap::new(),
             mounted_runtime: HashMap::new(),
             prompt_sections: Arc::new(RwLock::new(Vec::new())),
+            traffic_transforms: Arc::new(RwLock::new(Vec::new())),
+            prompt_sections_sink: None,
+            traffic_transforms_sink: None,
+            generation: 1,
+            session_generations,
+            pending_reload: None,
         }
+    }
+
+    /// 绑定或更新共享提示词段输出槽，并立即同步当前已挂载段落。
+    pub fn attach_prompt_sections_sink(&mut self, sink: SharedPromptSectionsSink) {
+        self.prompt_sections_sink = Some(sink);
+        self.sync_external_sinks();
+    }
+
+    /// 绑定或更新共享双向流量变换输出槽，并立即同步当前已挂载变换器。
+    pub fn attach_traffic_transforms_sink(&mut self, sink: SharedTrafficTransformsSink) {
+        self.traffic_transforms_sink = Some(sink);
+        self.sync_external_sinks();
+    }
+
+    fn sync_external_sinks(&self) {
+        if let Some(ref sink) = self.prompt_sections_sink {
+            *sink.write() = self.prompt_sections();
+        }
+        if let Some(ref sink) = self.traffic_transforms_sink {
+            *sink.write() = self.traffic_transforms();
+        }
+    }
+
+    /// 返回当前全局已生效的插件代际号。
+    pub fn current_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 判断是否存在因在途会话而延后的待应用热重载。
+    pub fn has_pending_reload(&self) -> bool {
+        self.pending_reload.is_some()
+    }
+
+    /// 读取指定会话线程的代际与在途状态快照。
+    pub fn generation_snapshot(
+        &self,
+        session_id: zhuye_protocol::ThreadId,
+    ) -> SessionGenerationState {
+        self.session_generations
+            .get(&session_id)
+            .cloned()
+            .unwrap_or(SessionGenerationState {
+                session_id,
+                active_generation: self.generation,
+                pending_generation: self.pending_reload.as_ref().map(|_| self.generation + 1),
+                in_flight: false,
+            })
+    }
+
+    /// 标记指定会话进入回合执行态，锁定其当前 `active_generation`。
+    pub fn begin_session_turn(&mut self, session_id: zhuye_protocol::ThreadId) -> u64 {
+        let pending_gen = self.pending_reload.as_ref().map(|_| self.generation + 1);
+        let entry = self
+            .session_generations
+            .entry(session_id)
+            .or_insert_with(|| SessionGenerationState {
+                session_id,
+                active_generation: self.generation,
+                pending_generation: pending_gen,
+                in_flight: false,
+            });
+        entry.in_flight = true;
+        entry.pending_generation = pending_gen;
+        entry.active_generation
+    }
+
+    /// 标记指定会话完成当前回合；若全部会话均已空闲且存在挂起热重载，则自动应用并切换代际。
+    pub async fn finish_session_turn(
+        &mut self,
+        session_id: zhuye_protocol::ThreadId,
+    ) -> Option<u64> {
+        let current_gen = self.generation;
+        if let Some(entry) = self.session_generations.get_mut(&session_id) {
+            entry.in_flight = false;
+            entry.active_generation = current_gen;
+        }
+        let any_in_flight = self.session_generations.values().any(|s| s.in_flight);
+        if any_in_flight {
+            return None;
+        }
+        if let Some(pending) = self.pending_reload.take() {
+            let applied = self.apply_reload_now(pending).await;
+            return Some(applied);
+        }
+        if let Some(entry) = self.session_generations.get_mut(&session_id) {
+            entry.pending_generation = None;
+        }
+        None
+    }
+
+    /// 根据 `reload_mode` 执行立即或延迟热重载。
+    pub async fn reload_with_mode(&mut self, opts: PluginReloadOptions) -> PluginReloadOutcome {
+        let any_in_flight = self.session_generations.values().any(|s| s.in_flight);
+        if opts.reload_mode == PluginReloadMode::DeferredForActiveSessions && any_in_flight {
+            let pending_generation = self.generation + 1;
+            for entry in self.session_generations.values_mut() {
+                if entry.in_flight {
+                    entry.pending_generation = Some(pending_generation);
+                }
+            }
+            self.pending_reload = Some(opts);
+            return PluginReloadOutcome::Deferred { pending_generation };
+        }
+        let generation = self.apply_reload_now(opts).await;
+        PluginReloadOutcome::Applied { generation }
+    }
+
+    async fn apply_reload_now(&mut self, opts: PluginReloadOptions) -> u64 {
+        for plugin in opts.updated_runtime_plugins {
+            self.register_runtime_plugin(plugin);
+        }
+        self.sync_v2(
+            &opts.enabled_plugins,
+            &opts.disabled_plugins,
+            &opts.plugin_configs,
+        )
+        .await;
+        self.generation = self.generation.saturating_add(1);
+        for entry in self.session_generations.values_mut() {
+            if !entry.in_flight {
+                entry.active_generation = self.generation;
+                entry.pending_generation = None;
+            } else {
+                entry.pending_generation = None;
+            }
+        }
+        self.generation
     }
 
     /// 注册(或替换)一个进程内 `RuntimePlugin`。
@@ -195,6 +398,7 @@ impl PluginRuntime {
                     tracing::warn!(plugin = %id, error = %e, "plugin unregister on reload failed");
                 }
                 self.capabilities.remove(&pid);
+                self.disk_ui_hints.remove(&pid);
             }
         }
 
@@ -223,6 +427,7 @@ impl PluginRuntime {
                         tracing::warn!(plugin = %id, error = %e, "plugin unregister on config reload failed");
                     }
                     self.capabilities.remove(&pid);
+                    self.disk_ui_hints.remove(&pid);
                 }
                 match self.enable_one(id).await {
                     Ok(()) => {
@@ -330,9 +535,19 @@ impl PluginRuntime {
                         });
                     }
                 }
+                if !contrib.traffic_transforms.is_empty() {
+                    let mut transforms = self.traffic_transforms.write();
+                    for transform in contrib.traffic_transforms {
+                        transforms.push(MountedTrafficTransform {
+                            plugin_name: name.to_string(),
+                            transform,
+                        });
+                    }
+                }
                 let hook_cnt = hook_names.len();
                 let tool_cnt = tool_names.len();
                 let task_cnt = contrib.tasks.len();
+                let ui_hints = plugin.ui_hints();
                 self.mounted_runtime.insert(
                     name.to_string(),
                     MountedRuntimePlugin {
@@ -342,8 +557,10 @@ impl PluginRuntime {
                         hook_names,
                         tool_names,
                         tasks: contrib.tasks,
+                        ui_hints,
                     },
                 );
+                self.sync_external_sinks();
                 tracing::info!(
                     plugin = %name,
                     hooks = hook_cnt,
@@ -374,6 +591,11 @@ impl PluginRuntime {
             let mut sections = self.prompt_sections.write();
             sections.retain(|s| s.plugin_name != name);
         }
+        {
+            let mut transforms = self.traffic_transforms.write();
+            transforms.retain(|t| t.plugin_name != name);
+        }
+        self.sync_external_sinks();
         for mut task in mounted.tasks.drain(..) {
             tokio::select! {
                 _ = &mut task => {}
@@ -389,13 +611,49 @@ impl PluginRuntime {
         self.mounted_runtime.contains_key(name)
     }
 
-    /// 获取当前已挂载插件贡献的全部系统提示词段贡献器。
+    /// 获取当前已挂载插件贡献的全部系统提示词段贡献器（按 `section_id` 确定性排序）。
     pub fn prompt_sections(&self) -> Vec<Arc<dyn PromptSectionContributor>> {
-        self.prompt_sections
+        let mut out: Vec<Arc<dyn PromptSectionContributor>> = self
+            .prompt_sections
             .read()
             .iter()
             .map(|s| Arc::clone(&s.contributor))
-            .collect()
+            .collect();
+        out.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+        out
+    }
+
+    /// 获取当前已挂载插件注册的全部 LLM 双向流量变换器（按 `transform_id` 确定性排序）。
+    pub fn traffic_transforms(&self) -> Vec<Arc<dyn LlmTrafficTransform>> {
+        let mut out: Vec<Arc<dyn LlmTrafficTransform>> = self
+            .traffic_transforms
+            .read()
+            .iter()
+            .map(|t| Arc::clone(&t.transform))
+            .collect();
+        out.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+        out
+    }
+
+    /// 汇总当前所有已挂载磁盘与进程内插件声明的桌面端固定插槽 UI 提示（按插件名排序）。
+    pub fn all_ui_hints(&self) -> Vec<(String, PluginUiHints)> {
+        let mut out = Vec::new();
+        for (id, hints) in &self.disk_ui_hints {
+            if let Some(h) = hints
+                && !h.entries.is_empty()
+            {
+                out.push((id.to_string(), h.clone()));
+            }
+        }
+        for (name, mounted) in &self.mounted_runtime {
+            if let Some(h) = &mounted.ui_hints
+                && !h.entries.is_empty()
+            {
+                out.push((name.clone(), h.clone()));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// 只读访问插件命令注册表 —— 用户输入 `/cmd args` 展开用。
@@ -502,6 +760,7 @@ impl PluginRuntime {
             return Err(msg);
         }
         self.capabilities.insert(id.clone(), loaded);
+        self.disk_ui_hints.insert(id.clone(), manifest.ui_hints);
         tracing::info!(plugin = %id_str, "plugin capabilities registered");
         if let Some(tx) = &self.event_tx {
             let msg = zhuye_protocol::EventMsg::PluginLoaded(zhuye_protocol::PluginLoadedEvent {
@@ -600,6 +859,12 @@ pub async fn bootstrap_plugins_v2(
         opts.model_registry,
         opts.event_tx,
     );
+    if let Some(sink) = opts.prompt_sections_sink {
+        rt.attach_prompt_sections_sink(sink);
+    }
+    if let Some(sink) = opts.traffic_transforms_sink {
+        rt.attach_traffic_transforms_sink(sink);
+    }
     for plugin in opts.runtime_plugins {
         rt.register_runtime_plugin(plugin);
     }
@@ -622,18 +887,15 @@ pub async fn reload_plugins(shared: &SharedPluginRuntime, enabled_list: &[String
 }
 
 /// reload 时配置段变更(Plugin v2 入口):同时同步 `enabled`、`disabled`、`plugin_configs` 与替身 `RuntimePlugin`。
-pub async fn reload_plugins_v2(shared: &SharedPluginRuntime, opts: PluginReloadOptions) {
+pub async fn reload_plugins_v2(
+    shared: &SharedPluginRuntime,
+    opts: PluginReloadOptions,
+) -> PluginReloadOutcome {
     let mut guard = shared.lock().await;
     if let Some(rt) = guard.as_mut() {
-        for plugin in opts.updated_runtime_plugins {
-            rt.register_runtime_plugin(plugin);
-        }
-        rt.sync_v2(
-            &opts.enabled_plugins,
-            &opts.disabled_plugins,
-            &opts.plugin_configs,
-        )
-        .await;
+        rt.reload_with_mode(opts).await
+    } else {
+        PluginReloadOutcome::Applied { generation: 0 }
     }
 }
 
@@ -907,5 +1169,170 @@ default = "strict"
             rt.enabled.contains(&id.to_string()),
             "修复 manifest 后同 enabled_list 再次 sync_v2 必须重试并启用"
         );
+    }
+
+    struct SinkSectionPlugin;
+
+    impl zhuye_prompt::PromptSectionContributor for SinkSectionPlugin {
+        fn section_id(&self) -> &str {
+            "sink-sec"
+        }
+
+        fn render_section(
+            &self,
+            _workspace: &std::path::Path,
+            _model_spec: &str,
+        ) -> Option<String> {
+            Some("ok".into())
+        }
+    }
+
+    struct SinkTransformPlugin;
+
+    struct SinkNoopUnmasker;
+    impl zhuye_sanitize::traffic::StreamDeltaUnmasker for SinkNoopUnmasker {
+        fn push_chunk(
+            &mut self,
+            chunk: &str,
+        ) -> Result<String, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(chunk.to_string())
+        }
+
+        fn finish(&mut self) -> Result<String, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(String::new())
+        }
+    }
+
+    impl zhuye_sanitize::traffic::LlmTrafficTransform for SinkTransformPlugin {
+        fn transform_id(&self) -> &str {
+            "sink-transform"
+        }
+
+        fn transform_outbound(
+            &self,
+            _batch: &mut zhuye_sanitize::traffic::OutboundTextBatch<'_>,
+        ) -> Result<(), zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(())
+        }
+
+        fn new_stream_unmasker(
+            &self,
+            _session_id: &str,
+        ) -> Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker> {
+            Box::new(SinkNoopUnmasker)
+        }
+
+        fn unmask_tool_args(
+            &self,
+            _session_id: &str,
+            _tool_name: &str,
+            args: &serde_json::Value,
+        ) -> Result<serde_json::Value, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(args.clone())
+        }
+    }
+
+    struct FullRuntimeDemo;
+
+    #[async_trait::async_trait]
+    impl RuntimePlugin for FullRuntimeDemo {
+        fn name(&self) -> &str {
+            "full-demo"
+        }
+
+        fn default_enabled(&self) -> bool {
+            true
+        }
+
+        fn ui_hints(&self) -> Option<PluginUiHints> {
+            Some(PluginUiHints {
+                entries: vec![crate::manifest::PluginUiHintEntry {
+                    id: "demo-tab".into(),
+                    slot: crate::manifest::PluginUiSlot::TelemetryTab,
+                    label: "演示面板".into(),
+                    description: None,
+                    command: None,
+                }],
+            })
+        }
+
+        async fn mount(&self, _ctx: PluginMountContext) -> Result<PluginContributions, String> {
+            Ok(PluginContributions {
+                prompt_sections: vec![Arc::new(SinkSectionPlugin)],
+                traffic_transforms: vec![Arc::new(SinkTransformPlugin)],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_generation_and_sinks_respect_in_flight_session_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registries, _, registry) = test_registries_and_hooks();
+        let sections_sink: SharedPromptSectionsSink = Arc::new(RwLock::new(Vec::new()));
+        let transforms_sink: SharedTrafficTransformsSink = Arc::new(RwLock::new(Vec::new()));
+        let session_id = zhuye_protocol::ThreadId::new();
+
+        let shared = bootstrap_plugins_v2(
+            registries.tools,
+            registries.hooks,
+            registries.mcp,
+            registries.skills,
+            registries.subagent_factory,
+            PluginBootstrapOptions {
+                workspace: dir.path().to_path_buf(),
+                session_id,
+                model_registry: registry,
+                enabled_plugins: Vec::new(),
+                disabled_plugins: Vec::new(),
+                plugin_configs: HashMap::new(),
+                event_tx: None,
+                runtime_plugins: vec![Arc::new(FullRuntimeDemo)],
+                prompt_sections_sink: Some(Arc::clone(&sections_sink)),
+                traffic_transforms_sink: Some(Arc::clone(&transforms_sink)),
+            },
+        )
+        .await;
+
+        assert_eq!(sections_sink.read().len(), 1);
+        assert_eq!(transforms_sink.read().len(), 1);
+
+        {
+            let mut guard = shared.lock().await;
+            let rt = guard.as_mut().unwrap();
+            assert_eq!(rt.all_ui_hints().len(), 1);
+            assert_eq!(rt.begin_session_turn(session_id), 1);
+        }
+
+        // 在途回合期间触发热禁用：必须延后应用，旧生成世代和 sink 保持原样直至回合结束。
+        let outcome = reload_plugins_v2(
+            &shared,
+            PluginReloadOptions {
+                enabled_plugins: Vec::new(),
+                disabled_plugins: vec!["full-demo".into()],
+                plugin_configs: HashMap::new(),
+                updated_runtime_plugins: Vec::new(),
+                reload_mode: PluginReloadMode::DeferredForActiveSessions,
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            PluginReloadOutcome::Deferred {
+                pending_generation: 2
+            }
+        );
+        assert_eq!(sections_sink.read().len(), 1);
+        assert_eq!(transforms_sink.read().len(), 1);
+
+        // 回合收敛完成：自动应用挂起的热重载，并同步清空两处 sink。
+        let applied_gen = {
+            let mut guard = shared.lock().await;
+            let rt = guard.as_mut().unwrap();
+            rt.finish_session_turn(session_id).await
+        };
+        assert_eq!(applied_gen, Some(2));
+        assert!(sections_sink.read().is_empty());
+        assert!(transforms_sink.read().is_empty());
     }
 }

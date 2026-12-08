@@ -339,6 +339,11 @@ pub struct AgentConfig {
     /// 会话级循环失控守卫，注入每个 `ToolContext` 由 `ToolExecutionQueue` 统一执行
     /// 重复调用与无进展检测（替代原先 `tool_exec` 中的朴素重复检测副本）。
     pub loop_guard: Arc<std::sync::Mutex<zhuye_tools::LoopGuard>>,
+    /// Plugin v2 挂载的提示词段贡献器集合（由 `PluginRuntime` 同步写入，`pre_loop` 按位置策略消费）。
+    pub plugin_prompt_sections: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>>>>,
+    /// Plugin v2 挂载的 LLM 双向流量变换管道（`model_call` 与 `ToolExecutionQueue` 共享）。
+    pub plugin_traffic_transforms:
+        Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
 }
 
 impl Default for AgentConfig {
@@ -379,6 +384,8 @@ pub struct PromptSnapshotSlot {
     pub permission_mode: Option<PermissionMode>,
     /// 捕获该快照时的可用工具集合指纹（`None` = 磁盘恢复旧记录，首次命中后按实时值重捕获）。
     pub tools_fingerprint: Option<u64>,
+    /// 捕获该快照时的插件 `FrozenHeader` 提示词段落指纹（默认 0，`None` 兼容旧记录）。
+    pub frozen_sections_fingerprint: Option<u64>,
 }
 
 /// 由父 `AgentThread` 传向子代理 / 派生线程的统一可继承策略快照。
@@ -417,6 +424,8 @@ pub struct InheritablePolicy {
     pub policy: Arc<RoutingPolicy>,
     pub quota_tracker: Option<SharedQuotaTracker>,
     pub compactor: Option<Arc<zhuye_compact::Compactor>>,
+    pub plugin_traffic_transforms:
+        Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
 }
 
 impl AgentConfig {
@@ -509,6 +518,8 @@ impl AgentConfig {
             loop_guard: Arc::new(std::sync::Mutex::new(
                 zhuye_tools::LoopGuard::with_defaults(),
             )),
+            plugin_prompt_sections: Arc::new(RwLock::new(Vec::new())),
+            plugin_traffic_transforms: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -584,6 +595,7 @@ impl AgentConfig {
             policy: self.policy.clone(),
             quota_tracker: self.quota_tracker.clone(),
             compactor: self.m4.as_ref().map(|m4| Arc::clone(&m4.compactor)),
+            plugin_traffic_transforms: Arc::clone(&self.plugin_traffic_transforms),
         }
     }
 
@@ -618,6 +630,7 @@ impl AgentConfig {
         self.effort_model_routes = inherited.effort_model_routes;
         self.policy = inherited.policy;
         self.quota_tracker = inherited.quota_tracker;
+        self.plugin_traffic_transforms = inherited.plugin_traffic_transforms;
         if let (Some(compactor), Some(m4)) = (inherited.compactor, self.m4.as_mut()) {
             m4.compactor = compactor;
         }

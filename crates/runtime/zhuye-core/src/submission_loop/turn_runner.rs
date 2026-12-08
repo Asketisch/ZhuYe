@@ -1148,6 +1148,36 @@ async fn finalize_turn(
             *shared.pending_goal_wake.lock() = true;
         }
 
+        // 在发送 TurnComplete 之前派发 TurnSettled 钩子，允许交付物/观测插件发出扩展事件（如 WorkspaceChanges）。
+        let settled_ctx = zhuye_hooks::HookContext {
+            session_id: shared.cfg.session_id.unwrap_or_default(),
+            turn_id,
+            workspace: shared.cfg.current_workspace(),
+            permission_mode: shared.cfg.permission_mode(),
+            approval_policy: None,
+        };
+        let settled_decision = shared
+            .hook_engine
+            .dispatch(&zhuye_hooks::HookEvent::TurnSettled {
+                turn_id,
+                workspace: settled_ctx.workspace.clone(),
+                summary: last_assistant_text.clone(),
+                tool_calls: final_state.turn_tool_calls,
+                ctx: settled_ctx,
+            })
+            .await
+            .resolve();
+        for payload in settled_decision.emitted_events {
+            match serde_json::from_value::<EventMsg>(payload) {
+                Ok(msg) => {
+                    let _ = turn_tx.send(Event::new(sub_id.to_string(), msg)).await;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "TurnSettled 插件发出的 EventMsg 反序列化失败，已忽略");
+                }
+            }
+        }
+
         let _ = turn_tx
             .send(Event::new(
                 sub_id.to_string(),

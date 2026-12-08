@@ -46,6 +46,8 @@ pub enum HookEventKind {
     OnModelPoolExhausted,
     /// 模型单次流式调用成功收尾后触发:允许配额/观测插件记账或通过 `CooldownCredential` 冷却凭据。
     AfterModelCall,
+    /// 回合完全收敛结算时触发（位于 `Stop` 通过后、`TurnComplete` 发出前；仅供只读聚合/交付物与遥测，区别于可拦截继续的 `Stop`）。
+    TurnSettled,
 }
 
 /// 触发 stop 的原因。
@@ -178,6 +180,14 @@ pub enum HookEvent {
         elapsed_ms: u64,
         ctx: HookContext,
     },
+    /// 回合已完全收敛结算后触发（携带 `turn_id`、工作区与本轮摘要，仅供交付物与观测插件生成只读产物）。
+    TurnSettled {
+        turn_id: TurnId,
+        workspace: std::path::PathBuf,
+        summary: String,
+        tool_calls: u32,
+        ctx: HookContext,
+    },
 }
 
 impl HookEvent {
@@ -199,6 +209,7 @@ impl HookEvent {
             HookEvent::BeforeModelCall { .. } => HookEventKind::BeforeModelCall,
             HookEvent::OnModelPoolExhausted { .. } => HookEventKind::OnModelPoolExhausted,
             HookEvent::AfterModelCall { .. } => HookEventKind::AfterModelCall,
+            HookEvent::TurnSettled { .. } => HookEventKind::TurnSettled,
         }
     }
 }
@@ -324,5 +335,30 @@ mod tests {
             let back: HookEvent = serde_json::from_str(&json).expect("应可反序列化");
             assert_eq!(back.kind(), expected_kind);
         }
+    }
+
+    /// `TurnSettled` 事件的 `kind()` 与 JSON 往返校验。
+    #[test]
+    fn turn_settled_serde_roundtrip() {
+        let tid = TurnId::new();
+        let ctx = HookContext {
+            session_id: ThreadId::new(),
+            turn_id: tid,
+            workspace: PathBuf::from("/tmp/ws"),
+            permission_mode: PermissionMode::Auto,
+            approval_policy: None,
+        };
+        let ev = HookEvent::TurnSettled {
+            turn_id: tid,
+            workspace: PathBuf::from("/tmp/ws"),
+            summary: "完成改动".into(),
+            tool_calls: 3,
+            ctx,
+        };
+        assert_eq!(ev.kind(), HookEventKind::TurnSettled);
+        let json = serde_json::to_string(&ev).expect("应可序列化");
+        assert!(json.contains("\"kind\":\"turn_settled\""), "json={json}");
+        let back: HookEvent = serde_json::from_str(&json).expect("应可反序列化");
+        assert_eq!(back.kind(), HookEventKind::TurnSettled);
     }
 }

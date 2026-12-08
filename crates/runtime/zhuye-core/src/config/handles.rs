@@ -77,6 +77,9 @@ pub struct NodeRuntimeEnv {
     pub prompt_guard: Option<Arc<zhuye_sanitize::prompt_guard::PromptGuard>>,
     pub result_budget: Option<Arc<zhuye_tools::result_budget::ResultBudget>>,
     pub context_window_overrides: Arc<RwLock<HashMap<String, u32>>>,
+    pub plugin_prompt_sections: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>>>>,
+    pub plugin_traffic_transforms:
+        Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
 }
 
 impl NodeRuntimeEnv {
@@ -96,6 +99,8 @@ impl NodeRuntimeEnv {
             prompt_guard: cfg.prompt_guard.clone(),
             result_budget: cfg.result_budget.clone(),
             context_window_overrides: Arc::clone(&cfg.context_window_overrides),
+            plugin_prompt_sections: Arc::clone(&cfg.plugin_prompt_sections),
+            plugin_traffic_transforms: Arc::clone(&cfg.plugin_traffic_transforms),
         }
     }
 

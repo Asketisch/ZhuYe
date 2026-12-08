@@ -153,6 +153,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `tool_execution_uncertain` | `session_id`, `turn_id`, `call_id`, `tool_name` | 恢复时工具执行结果未知,可能已产生副作用,不会自动重试 |
 | `task_budget_snapshot` | `task_id`, `turn_id`, `estimated_tokens`, `actual_tokens`, `reserved_tokens`, `unknown_estimated_tokens`, `unknown_calls`, `estimate_overrun_tokens`, `dispatched_subagents` | 任务树共享预算的时点快照。空闲保温结算后通过全局事件追加原任务和回合的快照。估算含后来取消的预留，同一 `task_id` 的快照不可累加 |
 | `background_task_updated` | `task_id`, `kind`, `command`, `status`, `elapsed_ms`, 可选 `exit_code` / `output_preview` / `auto_wake` | **新增(additive)**:后台进程状态变化(启动 / 完成 / 失败 / 被终止),`status ∈ pending/running/completed/failed/killed`;`exit_code` 在尚未退出或被信号中断时缺席,`output_preview` 是截断的输出尾部摘要,`auto_wake` 表示该终态是否会触发空闲期自动唤醒 LLM 续跑(缺省 false)。老客户端按未知 `type` 忽略即可 |
+| `workspace_changes` | `turn_id`, `workspace`, `files`, `total_added`, `total_deleted`, 可选 `presented_files` | **新增(additive)**:回合收尾工作区变更交付物汇总(`files[]` 含 `path` / `kind` / `added_lines` / `deleted_lines` / `presented` / 可选 `diff_preview`),在 `turn_complete` 前发出。老客户端按未知 `type` 忽略即可 |
 | `tool_execution_request` | `call_id`, `tool`, `args` | **远程工具**:请求客户端本地执行(见 §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | 等待 `tool_approval` 回执 |
 | `error` | `code`, `message`, `details?` | 会话级错误。v1.x 新增 code:`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)/ `suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)/ `steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`) |

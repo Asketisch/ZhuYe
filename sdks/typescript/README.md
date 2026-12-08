@@ -319,6 +319,7 @@ for await (const e of await agent.submit({
 | `tool_execution_uncertain` | submission | 恢复时报告结果未知的工具执行,携带原 session、turn、call 和工具名 |
 | `task_budget_snapshot` | submission 或全局 | 任务树预算时点快照。空闲保温结算后发送全局快照，同一 `task_id` 以最新读数为准 |
 | `background_task_updated` | 全局 | **新增(additive)**:后台进程状态变化(启动 / 完成 / 失败 / 终止)。`task_id` / `kind` / `command` / `status ∈ 'pending'\|'running'\|'completed'\|'failed'\|'killed'` / `elapsed_ms`;可选 `exit_code`、`output_preview`;终态 `auto_wake` 表示是否触发空闲期自动唤醒 LLM 续跑 |
+| `workspace_changes` | submission | **新增(additive)**:回合收尾工作区变更与交付物汇总(`turn_id` / `workspace` / `files[]` / `total_added` / `total_deleted` / `presented_files?`),在 `turn_complete` 前发出 |
 | `tool_execution_request` | (SDK 内部拦截) | 远程工具请求 → 本地 handler |
 | `approval_request` / `permission_bubble` | 全局 | 需要审批 → `approve()` 回应 |
 | `ask_user_question` / `ask_user_input` | 全局 | 需要用户作答 → `submit()` 回应对应 response Op |

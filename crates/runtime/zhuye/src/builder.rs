@@ -608,21 +608,17 @@ impl ZhuyeBuilder {
             });
 
         let session_tx_for_plugins = thread.session_event_sender();
-        let model_routing_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
-            zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
-                &prep.app_cfg,
-                Some(&prep.model),
-                prep.quota_tracker,
-            )
-            .with_smart_switch_polling(zhuye_plugin::bundled_plugin_enabled(
-                "smart-switch",
-                &prep.enabled_plugins,
-                &prep.app_cfg.plugins.disabled_plugins,
-            )),
-        );
-        let bg_watch_plugin: Arc<dyn zhuye_plugin::RuntimePlugin> = Arc::new(
-            zhuye_plugin::BackgroundWatchPlugin::with_policy(thread.background_watch_policy()),
-        );
+        let policy_for_plugins = thread.background_watch_policy();
+        let (prompt_sections_sink, traffic_transforms_sink) =
+            zhuye_session::thread_plugin_sinks(&thread);
+        let runtime_plugins =
+            zhuye_session::default_runtime_plugins(zhuye_session::DefaultRuntimePluginContext {
+                cfg: &prep.app_cfg,
+                model: Some(&prep.model),
+                quota_tracker: prep.quota_tracker,
+                enabled_plugins: &prep.enabled_plugins,
+                background_watch_policy: Some(policy_for_plugins),
+            });
         let plugin_runtime = bootstrap_plugins_v2(
             prep.tools,
             prep.hook_engine,
@@ -637,7 +633,9 @@ impl ZhuyeBuilder {
                 disabled_plugins: prep.app_cfg.plugins.disabled_plugins.clone(),
                 plugin_configs: prep.app_cfg.plugins.config.clone(),
                 event_tx: Some(session_tx_for_plugins),
-                runtime_plugins: vec![model_routing_plugin, bg_watch_plugin],
+                runtime_plugins,
+                prompt_sections_sink: Some(prompt_sections_sink),
+                traffic_transforms_sink: Some(traffic_transforms_sink),
             },
         )
         .await;

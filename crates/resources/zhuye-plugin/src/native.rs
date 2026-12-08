@@ -1,17 +1,25 @@
-//! Plugin v2 轨道一:进程内 `RuntimePlugin` 与 `PromptSectionContributor` 抽象。
+//! Plugin v2 轨道一:进程内 `RuntimePlugin`、`PromptSectionContributor` 与 `LlmTrafficTransform` 抽象。
 //!
 //! 与只能挂外部脚本/WASM 的声明式清单相比,`RuntimePlugin` 允许具备完整 Rust 类型系统、
 //! 后台协程与状态机的内建插件以统一契约挂载到 `PluginRuntime`,并支持通过 config 的
 //! `[plugins].disabled_plugins` / `[plugins.config.<name>]` 进行启停与热重载:
 //! - 注册 `HookEngine` 钩子(如模型生命周期 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall`)
 //! - 注册 `ToolRegistry` 工具(按 [`PluginToolTrust`] 区分内置基线与外部降权基线)
-//! - 注册 [`PromptSectionContributor`] 动态系统提示词段贡献器(供阶段四使用)
+//! - 注册 [`PromptSectionContributor`] 冻结/动态系统提示词段贡献器
+//! - 注册 [`LlmTrafficTransform`] LLM 双向流量变换器（出站脱敏 + 流式还原 + 工具参数内存中还原）
 //! - 托管随插件卸载自动 `cancel()` 的后台 `tokio::task::JoinHandle<()>`
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
+
+pub use zhuye_prompt::{
+    PromptSectionContext, PromptSectionContributor, SectionPlacement, compute_sections_fingerprint,
+};
+pub use zhuye_sanitize::traffic::{
+    LlmTrafficTransform, OutboundTextBatch, StreamDeltaUnmasker, TrafficTransformError,
+};
 
 /// 工具注册信任级别:决定挂入 `ToolRegistry` 时采用哪条 `ToolSource` 安全基线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,14 +30,6 @@ pub enum PluginToolTrust {
     Runtime,
     /// 外部第三方插件工具(`ToolSource::Plugin`,强制 `Prompt` 最低审批门限)。
     ExternalPlugin,
-}
-
-/// 系统提示词段贡献器(Plugin v2 预留槽,供后续阶段 persona / memory 插件向 pre_loop 提供动态段)。
-pub trait PromptSectionContributor: Send + Sync {
-    /// 唯一提示词段落标识(便于缓存失效键生成与热卸载清理)。
-    fn section_id(&self) -> &str;
-    /// 根据工作区与当前模型 spec 渲染本段提示词;返回 `None` 表示当前无需注入。
-    fn render_section(&self, workspace: &Path, model_spec: &str) -> Option<String>;
 }
 
 /// 传入 [`RuntimePlugin::mount`] 的运行时上下文快照。
@@ -56,6 +56,7 @@ pub struct PluginContributions {
     pub hooks: Vec<Arc<dyn zhuye_hooks::Hook>>,
     pub tools: Vec<(PluginToolTrust, Arc<dyn zhuye_tools::Tool>)>,
     pub prompt_sections: Vec<Arc<dyn PromptSectionContributor>>,
+    pub traffic_transforms: Vec<Arc<dyn LlmTrafficTransform>>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -76,6 +77,11 @@ pub trait RuntimePlugin: Send + Sync {
         0
     }
 
-    /// 挂载插件并产出其全部钩子、工具、提示词段与后台任务句柄。
+    /// 可选声明该插件希望展示在桌面端固定插槽中的受控 UI 提示。
+    fn ui_hints(&self) -> Option<crate::manifest::PluginUiHints> {
+        None
+    }
+
+    /// 挂载插件并产出其全部钩子、工具、提示词段、流量变换器与后台任务句柄。
     async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String>;
 }

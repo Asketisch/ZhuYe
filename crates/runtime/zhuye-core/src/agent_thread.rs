@@ -107,6 +107,7 @@ impl AgentThread {
         // 同源(cfg.permission_mode),保证 hook 与 gate 决策一致。
         tools_queue.set_session_permission_mode(cfg.permission_mode.clone());
         tools_queue.set_permission_resolver(cfg.permission_resolver.clone());
+        tools_queue.set_traffic_transforms(Arc::clone(&cfg.plugin_traffic_transforms));
         let tools_queue = Arc::new(tools_queue);
 
         // 启动 submission_loop(它持有 sub_rx 与扇出句柄)。
@@ -155,6 +156,20 @@ impl AgentThread {
     /// 获取插件与事件循环共享的后台进程监听策略句柄。
     pub fn background_watch_policy(&self) -> Arc<zhuye_tools::BackgroundWatchPolicy> {
         self.bg_watch_policy.clone()
+    }
+
+    /// 获取供 `PluginRuntime` 同步写入提示词段贡献器的共享句柄。
+    pub fn plugin_prompt_sections_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>>>> {
+        Arc::clone(&self.cfg.plugin_prompt_sections)
+    }
+
+    /// 获取供 `PluginRuntime` 同步写入 LLM 双向流量变换管道的共享句柄。
+    pub fn plugin_traffic_transforms_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>> {
+        Arc::clone(&self.cfg.plugin_traffic_transforms)
     }
 
     /// 提交一个 `Submission`,并获取对应的 `TurnHandle` 用于接收其事件。

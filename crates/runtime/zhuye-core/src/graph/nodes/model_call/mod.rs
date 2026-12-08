@@ -361,6 +361,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         ),
         mutable_memory: cur_memory.clone(),
         mutable_persona: cur_persona.clone(),
+        frozen_sections_fingerprint: state.frozen_sections_fingerprint,
     };
     let checklist = state
         .prompt_core
@@ -401,6 +402,36 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 先折叠才能保证下标与 provider 实际发出的数组一致。
     request.fold_system_messages();
 
+    // v1.x:TTFT 拆解 —— prepare 段(spec 解析 → 消息/工具组装 → 缓存
+    // 注入)耗时;first_byte 由流循环回填。二者随 telemetry 落库。
+    let prepare_started = std::time::Instant::now();
+    let llm_call_started = std::time::Instant::now();
+
+    // 出站双向流量变换（如隐私脱敏）：必须 fail-closed，任意变换错误立即阻止发送且不触网。
+    if let Err(err) = apply_outbound_traffic_transforms(ctx, &spec, &mut request) {
+        record_failed_model_call(
+            ctx,
+            &spec,
+            None,
+            0,
+            &err.code,
+            &Vec::new(),
+            llm_call_started,
+        );
+        state.deferred_error = Some(ErrorEvent {
+            code: "TRAFFIC_TRANSFORM_BLOCKED".into(),
+            message: format!(
+                "出站流量安全变换拦截了本次请求（{}）：{}",
+                err.code, err.message
+            ),
+            details: Some(serde_json::json!({
+                "transform_error_code": err.code,
+                "model": spec,
+            })),
+        });
+        return None;
+    }
+
     // M4:注入 cache_control 断点
     if let Some(m4) = ctx.m4.as_ref() {
         let caps = ctx
@@ -420,9 +451,6 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }
     }
 
-    // v1.x:TTFT 拆解 —— prepare 段(spec 解析 → 消息/工具组装 → 缓存
-    // 注入)耗时;first_byte 由流循环回填。二者随 telemetry 落库。
-    let prepare_started = std::time::Instant::now();
     // v1.0 多 Provider 路由:池轮询 retry loop。
     let mut exclude: Vec<Arc<dyn zhuye_llm::ModelClient>> = Vec::new();
     let mut tried: Vec<TriedCredential> = Vec::new();
@@ -430,7 +458,6 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     let mut attempt: u32 = 0;
     let max_attempts = ctx.policy.max_attempts;
     let default_cooldown_rate_limited = ctx.policy.default_cooldown_rate_limited;
-    let llm_call_started = std::time::Instant::now();
     // v1.x:TTFT 出参(每次尝试覆盖;resp_record 取成功尝试的值)。
     let mut first_byte_ms: Option<u64> = None;
 
@@ -483,7 +510,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 )
                 .await
                 {
-                    apply_pool_fallback_switch(
+                    if let Err(err) = apply_pool_fallback_switch(
                         ctx,
                         &mut spec,
                         &mut tried_specs,
@@ -492,7 +519,30 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                         &resolve_for_request,
                         sw,
                     )
-                    .await;
+                    .await
+                    {
+                        record_failed_model_call(
+                            ctx,
+                            &spec,
+                            None,
+                            attempt,
+                            &err.code,
+                            &tried,
+                            llm_call_started,
+                        );
+                        state.deferred_error = Some(ErrorEvent {
+                            code: "TRAFFIC_TRANSFORM_BLOCKED".into(),
+                            message: format!(
+                                "切换备选模型后出站流量变换拦截请求（{}）：{}",
+                                err.code, err.message
+                            ),
+                            details: Some(serde_json::json!({
+                                "transform_error_code": err.code,
+                                "model": spec,
+                            })),
+                        });
+                        return None;
+                    }
                     last_error_code = None;
                     continue;
                 }
@@ -1042,6 +1092,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             ),
             mutable_memory: cur_memory.clone(),
             mutable_persona: cur_persona.clone(),
+            frozen_sections_fingerprint: state.frozen_sections_fingerprint,
         };
         if let Some(system_json) = ctx
             .cache
@@ -1240,7 +1291,8 @@ async fn apply_pool_fallback_switch<F>(
     exclude: &mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
     resolve_for_request: &F,
     sw: PoolFallbackSwitch,
-) where
+) -> Result<(), zhuye_sanitize::traffic::TrafficTransformError>
+where
     F: Fn(&str, &mut Vec<zhuye_llm::ToolSpec>, &mut zhuye_llm::SystemBlocks),
 {
     let previous_spec = spec.clone();
@@ -1258,6 +1310,7 @@ async fn apply_pool_fallback_switch<F>(
     }
     resolve_for_request(spec, &mut request.tools, &mut request.system);
     request.fold_system_messages();
+    apply_outbound_traffic_transforms(ctx, spec, request)?;
     if let Some(caps) = ctx.registry.resolve(spec).map(|c| c.capabilities())
         && caps.prompt_caching
     {
@@ -1285,6 +1338,71 @@ async fn apply_pool_fallback_switch<F>(
             }),
         ))
         .await;
+    Ok(())
+}
+
+/// 执行插件注册的出站流量变换管道；任意插件返回 `Err` 均必须触发 fail-closed 拦截发送。
+fn apply_outbound_traffic_transforms(
+    ctx: &NodeContext,
+    spec: &str,
+    request: &mut ChatRequest,
+) -> Result<(), zhuye_sanitize::traffic::TrafficTransformError> {
+    let mut transforms = ctx.env.plugin_traffic_transforms.read().clone();
+    if transforms.is_empty() {
+        return Ok(());
+    }
+    transforms.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+    let session_id_str = ctx.session_id.to_string();
+    let turn_id_str = ctx.turn_id.to_string();
+    let provider = spec.split_once('/').map_or("", |(p, _)| p);
+
+    for transform in transforms {
+        let mut texts: Vec<&mut String> = Vec::new();
+        for block in &mut request.system.0 {
+            texts.push(&mut block.text);
+        }
+        let mut tool_args: Vec<&mut serde_json::Value> = Vec::new();
+        for msg in &mut request.messages {
+            match msg {
+                ChatMessage::System(s) => texts.push(s),
+                ChatMessage::User(uc) => {
+                    for b in &mut uc.blocks {
+                        if let zhuye_llm::ContentBlock::Text { text } = b {
+                            texts.push(text);
+                        }
+                    }
+                }
+                ChatMessage::Assistant(ac) => {
+                    if let Some(ref mut t) = ac.text {
+                        texts.push(t);
+                    }
+                    if let Some(ref mut th) = ac.thinking {
+                        texts.push(th);
+                    }
+                    for tc in &mut ac.tool_calls {
+                        tool_args.push(&mut tc.arguments);
+                    }
+                }
+                ChatMessage::Tool(tr) => {
+                    for b in &mut tr.content {
+                        if let zhuye_llm::ContentBlock::Text { text } = b {
+                            texts.push(text);
+                        }
+                    }
+                }
+            }
+        }
+        let mut batch = zhuye_sanitize::traffic::OutboundTextBatch {
+            session_id: &session_id_str,
+            turn_id: &turn_id_str,
+            model: spec,
+            provider,
+            texts,
+            tool_args,
+        };
+        transform.transform_outbound(&mut batch)?;
+    }
+    Ok(())
 }
 
 /// 单次失败尝试进入 `handle_retry_or_cooldown` 所需的可变循环状态。
@@ -1458,7 +1576,7 @@ where
                 )
                 .await
                 {
-                    apply_pool_fallback_switch(
+                    if let Err(err) = apply_pool_fallback_switch(
                         ctx,
                         loop_state.spec,
                         loop_state.tried_specs,
@@ -1467,7 +1585,30 @@ where
                         loop_state.resolve_for_request,
                         sw,
                     )
-                    .await;
+                    .await
+                    {
+                        record_failed_model_call(
+                            ctx,
+                            loop_state.spec,
+                            None,
+                            loop_state.attempt,
+                            &err.code,
+                            loop_state.tried,
+                            loop_state.llm_call_started,
+                        );
+                        state.deferred_error = Some(ErrorEvent {
+                            code: "TRAFFIC_TRANSFORM_BLOCKED".into(),
+                            message: format!(
+                                "切换备选模型后出站流量变换拦截请求（{}）：{}",
+                                err.code, err.message
+                            ),
+                            details: Some(serde_json::json!({
+                                "transform_error_code": err.code,
+                                "model": loop_state.spec,
+                            })),
+                        });
+                        return ControlFlow::Break(());
+                    }
                     *loop_state.last_error_code = None;
                     return ControlFlow::Continue(());
                 }
@@ -1534,7 +1675,7 @@ where
                         loop_state.tried,
                     )
                     .await;
-                    apply_pool_fallback_switch(
+                    if let Err(err) = apply_pool_fallback_switch(
                         ctx,
                         loop_state.spec,
                         loop_state.tried_specs,
@@ -1543,7 +1684,30 @@ where
                         loop_state.resolve_for_request,
                         sw,
                     )
-                    .await;
+                    .await
+                    {
+                        record_failed_model_call(
+                            ctx,
+                            loop_state.spec,
+                            Some(provider_name),
+                            loop_state.attempt,
+                            &err.code,
+                            loop_state.tried,
+                            loop_state.llm_call_started,
+                        );
+                        state.deferred_error = Some(ErrorEvent {
+                            code: "TRAFFIC_TRANSFORM_BLOCKED".into(),
+                            message: format!(
+                                "切换备选模型后出站流量变换拦截请求（{}）：{}",
+                                err.code, err.message
+                            ),
+                            details: Some(serde_json::json!({
+                                "transform_error_code": err.code,
+                                "model": loop_state.spec,
+                            })),
+                        });
+                        return ControlFlow::Break(());
+                    }
                     *loop_state.last_error_code = None;
                     return ControlFlow::Continue(());
                 }
@@ -1989,5 +2153,73 @@ mod tests {
             RETRY_TOTAL_BUDGET + Duration::from_millis(1)
         ));
         assert!(retry_budget_exhausted(Duration::from_secs(3600)));
+    }
+
+    struct StubNoopUnmasker(zhuye_sanitize::traffic::DelimitedPlaceholderBuffer);
+
+    impl zhuye_sanitize::traffic::StreamDeltaUnmasker for StubNoopUnmasker {
+        fn push_chunk(
+            &mut self,
+            chunk: &str,
+        ) -> Result<String, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(self.0.push_with(chunk, |_| None))
+        }
+
+        fn finish(&mut self) -> Result<String, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(self.0.finish_with(|_| None))
+        }
+    }
+
+    struct BlockingOutboundTransform;
+
+    impl zhuye_sanitize::traffic::LlmTrafficTransform for BlockingOutboundTransform {
+        fn transform_id(&self) -> &str {
+            "blocking-test"
+        }
+
+        fn transform_outbound(
+            &self,
+            _batch: &mut zhuye_sanitize::traffic::OutboundTextBatch<'_>,
+        ) -> Result<(), zhuye_sanitize::traffic::TrafficTransformError> {
+            Err(zhuye_sanitize::traffic::TrafficTransformError::new(
+                "privacy_masking_blocked",
+                "触发预设 fail-closed 拦截",
+            ))
+        }
+
+        fn new_stream_unmasker(
+            &self,
+            _session_id: &str,
+        ) -> Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker> {
+            Box::new(StubNoopUnmasker(
+                zhuye_sanitize::traffic::DelimitedPlaceholderBuffer::new("{{", "}}", 64),
+            ))
+        }
+
+        fn unmask_tool_args(
+            &self,
+            _session_id: &str,
+            _tool_name: &str,
+            args: &serde_json::Value,
+        ) -> Result<serde_json::Value, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(args.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_traffic_transform_fails_closed_before_model_call() {
+        let mut ctx = NodeContext::for_test("/tmp", "stub/model");
+        *ctx.env.plugin_traffic_transforms.write() =
+            vec![std::sync::Arc::new(BlockingOutboundTransform)];
+        ctx.messages.push(ChatMessage::User(zhuye_llm::UserContent {
+            blocks: vec![zhuye_llm::ContentBlock::Text {
+                text: "请发送密钥 sk-secret".into(),
+            }],
+        }));
+        let mut state = AgentState::default();
+        let next = model_call(&mut state, &ctx).await;
+        assert_eq!(next, None, "出站变换失败必须立即拦截，不得继续执行模型调用");
+        let err = state.deferred_error.expect("必须写入 fail-closed 错误");
+        assert_eq!(err.code, "TRAFFIC_TRANSFORM_BLOCKED");
     }
 }

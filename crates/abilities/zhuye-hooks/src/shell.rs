@@ -154,6 +154,7 @@ impl ShellHook {
                 Some(HookEventKind::OnModelPoolExhausted)
             }
             "aftermodelcall" | "after_model_call" => Some(HookEventKind::AfterModelCall),
+            "turnsettled" | "turn_settled" => Some(HookEventKind::TurnSettled),
             _ => None,
         }
     }

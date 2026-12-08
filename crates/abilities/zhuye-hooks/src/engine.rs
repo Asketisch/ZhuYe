@@ -263,6 +263,7 @@ impl HookEngine {
         let mut injected: Vec<SystemMessage> = Vec::new();
         let mut switched_model: Option<HookDecision> = None;
         let mut cooldowns: Vec<HookDecision> = Vec::new();
+        let mut emitted_events: Vec<HookDecision> = Vec::new();
         let mut permission_override = None;
 
         for d in flat {
@@ -288,6 +289,9 @@ impl HookEngine {
                 }
                 HookDecision::CooldownCredential { .. } => {
                     cooldowns.push(d);
+                }
+                HookDecision::EmitEvent(_) => {
+                    emitted_events.push(d);
                 }
                 // 修复原因：调用方依赖合并结果应用权限覆盖，丢弃会使限制失效。
                 HookDecision::PermissionOverride(mode) => permission_override = Some(mode),
@@ -345,6 +349,7 @@ impl HookEngine {
             parts.push(HookDecision::PermissionOverride(mode));
         }
         parts.extend(cooldowns);
+        parts.extend(emitted_events);
         for m in injected {
             parts.push(HookDecision::InjectMessage(m));
         }

@@ -8540,7 +8540,9 @@ dependencies = [
  "zhuye-hooks",
  "zhuye-llm",
  "zhuye-mcp",
+ "zhuye-prompt",
  "zhuye-protocol",
+ "zhuye-sanitize",
  "zhuye-skills",
  "zhuye-subagent",
  "zhuye-tools",
@@ -8648,10 +8650,12 @@ name = "zhuye-sanitize"
 version = "0.1.20"
 dependencies = [
  "once_cell",
+ "proptest",
  "regex",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

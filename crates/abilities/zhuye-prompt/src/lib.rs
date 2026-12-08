@@ -25,6 +25,7 @@ pub mod resources;
 /// F53:提示词工程(条件注入 + 就近优先 + 版本实验)。
 #[cfg(feature = "experimental")]
 pub mod rules;
+pub mod sections;
 pub mod template;
 
 pub use builder::{
@@ -46,6 +47,9 @@ pub use library::{
     init_library, library, split_spec,
 };
 pub use resources::{PromptResources, copy, prompts};
+pub use sections::{
+    PromptSectionContext, PromptSectionContributor, SectionPlacement, compute_sections_fingerprint,
+};
 pub use template::{PromptError, render, render_with};
 
 /// 收敛提示模板:当工具调用应停止、要求模型用此格式给出最终答案时,各收敛

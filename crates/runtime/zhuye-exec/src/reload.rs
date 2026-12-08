@@ -240,22 +240,18 @@ pub async fn handle_reload(
     }
 
     // Plugin v2: `[plugins]` 或 `[routing]` 段变更 → 同步磁盘插件、`disabled_plugins`、
-    // `[plugins.config.<name>]` 以及内置 `RuntimePlugin`(`model-routing`)。
+    // `[plugins.config.<name>]` 以及内置 `RuntimePlugin`。
     if diff.any(&[ConfigSection::Plugins, ConfigSection::Routing]) {
         if let Some(rt) = plugin_runtime {
             let routing_changed = diff.contains(ConfigSection::Routing);
-            let updated_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>> =
-                if routing_changed {
-                    vec![Arc::new(
-                        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(
-                            &new_cfg,
-                            Some(&agent_cfg.current_model()),
-                            agent_cfg.quota_tracker.clone(),
-                        ),
-                    )]
-                } else {
-                    Vec::new()
-                };
+            let current_model = agent_cfg.current_model();
+            let updated_runtime_plugins = zhuye_session::reload_runtime_plugins(
+                &new_cfg,
+                Some(&current_model),
+                agent_cfg.quota_tracker.clone(),
+                &new_cfg.plugins.enabled_plugins,
+                routing_changed,
+            );
             reload_plugins_v2(
                 rt,
                 PluginReloadOptions {
@@ -263,11 +259,12 @@ pub async fn handle_reload(
                     disabled_plugins: new_cfg.plugins.disabled_plugins.clone(),
                     plugin_configs: new_cfg.plugins.config.clone(),
                     updated_runtime_plugins,
+                    reload_mode: zhuye_plugin::PluginReloadMode::DeferredForActiveSessions,
                 },
             )
             .await;
             if routing_changed {
-                tracing::info!("config reload: model-routing plugin resynced from [routing]");
+                tracing::info!("config reload: runtime routing plugins resynced from [routing]");
             }
         }
     }

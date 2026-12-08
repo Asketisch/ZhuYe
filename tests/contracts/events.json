@@ -538,6 +538,25 @@
       "status": "running",
       "elapsed_ms": 120,
       "auto_wake": true
+    },
+    "workspace_changes": {
+      "type": "workspace_changes",
+      "turn_id": "550e8400-e29b-41d4-a716-446655440000",
+      "workspace": "/tmp/workspace",
+      "files": [
+        {
+          "path": "src/lib.rs",
+          "kind": "modified",
+          "added_lines": 10,
+          "deleted_lines": 2,
+          "presented": true
+        }
+      ],
+      "total_added": 10,
+      "total_deleted": 2,
+      "presented_files": [
+        "src/lib.rs"
+      ]
     }
   }
 }

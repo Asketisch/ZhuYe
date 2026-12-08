@@ -959,6 +959,31 @@ class PromptSwitched(_PromptStatusOptionalFields):
     active_layers: list[str]
 
 
+class _WorkspaceChangeFileOptionalFields(TypedDict, total=False):
+    diff_preview: str | None
+
+
+class WorkspaceChangeFile(_WorkspaceChangeFileOptionalFields):
+    path: str
+    kind: Literal["added", "modified", "deleted", "renamed"]
+    added_lines: int
+    deleted_lines: int
+    presented: bool
+
+
+class _WorkspaceChangesOptionalFields(TypedDict, total=False):
+    presented_files: list[str]
+
+
+class WorkspaceChanges(_WorkspaceChangesOptionalFields):
+    type: Literal["workspace_changes"]
+    turn_id: str
+    workspace: str
+    files: list[WorkspaceChangeFile]
+    total_added: int
+    total_deleted: int
+
+
 class UnknownEventMsg(TypedDict):
     """协议未识别的 EventMsg 降级形态。"""
 
@@ -1019,6 +1044,7 @@ EventMsg = Union[
     PluginLoaded,
     QuotaExhausted,
     Routing,
+    WorkspaceChanges,
     UnknownEventMsg,
 ]
 

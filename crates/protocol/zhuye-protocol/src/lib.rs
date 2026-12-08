@@ -55,7 +55,8 @@ pub use event_msg::{
     ThinkingDelta, ThinkingDeltaKind, TokenCountEvent, TokenUsage, ToolCallArgsDeltaEvent,
     ToolCallBeginEvent, ToolCallEndEvent, ToolCallOutputDeltaEvent, ToolExecutionRequestEvent,
     ToolExecutionUncertainEvent, TriedCredential, TurnAbortedEvent, TurnCompleteEvent,
-    TurnRewoundEvent, TurnStartedEvent, TurnStatus,
+    TurnRewoundEvent, TurnStartedEvent, TurnStatus, WorkspaceChangeFile, WorkspaceChangeKind,
+    WorkspaceChangesEvent,
 };
 pub use item::{
     ApprovalPolicy, ContentBlock, PermissionMode, PlanApprovalChoice, PlanId,

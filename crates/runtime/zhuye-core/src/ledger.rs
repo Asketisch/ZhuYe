@@ -164,6 +164,7 @@ impl SessionLedger {
                 mutable_persona: hydrated.mutable_persona.clone(),
                 permission_mode: None,
                 tools_fingerprint: None,
+                frozen_sections_fingerprint: None,
             });
             tracing::info!(model = %snap_model, "SessionLedger: prompt snapshot 已从恢复快照激活");
         }

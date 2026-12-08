@@ -34,6 +34,7 @@ pub struct PrefixKey {
     pub tools_fingerprint: u64,
     pub mutable_memory: String,
     pub mutable_persona: String,
+    pub frozen_sections_fingerprint: u64,
 }
 
 /// 统一托管前缀代际、Prompt Snapshot、压缩主前缀槽与缓存保温调度器。
@@ -163,6 +164,7 @@ impl PromptPrefixCache {
             mutable_persona: key.mutable_persona.clone(),
             permission_mode: Some(key.permission_mode),
             tools_fingerprint: Some(key.tools_fingerprint),
+            frozen_sections_fingerprint: Some(key.frozen_sections_fingerprint),
         });
         Some(system_json)
     }
@@ -184,8 +186,14 @@ fn snapshot_matches_key(snap: &PromptSnapshotSlot, key: &PrefixKey) -> bool {
     if !mode_ok {
         return false;
     }
-    snap.tools_fingerprint
+    if !snap
+        .tools_fingerprint
         .is_none_or(|saved_fp| saved_fp == key.tools_fingerprint)
+    {
+        return false;
+    }
+    snap.frozen_sections_fingerprint
+        .is_none_or(|saved_fp| saved_fp == key.frozen_sections_fingerprint)
 }
 
 /// 当快照来自磁盘旧版 `RolloutRecord::PromptSnapshot`（未单独落盘 `permission_mode` 字段）时，
@@ -285,6 +293,7 @@ mod tests {
             tools_fingerprint: PromptPrefixCache::compute_tools_fingerprint(&tools_a),
             mutable_memory: String::new(),
             mutable_persona: String::new(),
+            frozen_sections_fingerprint: 0,
         };
         let system_auto = SystemBlocks(vec![SystemBlock {
             text: "base system".into(),
@@ -313,12 +322,24 @@ mod tests {
         // 工具清单变更后同样必须错失。
         let key_tools_b = PrefixKey {
             tools_fingerprint: PromptPrefixCache::compute_tools_fingerprint(&tools_b),
-            ..key_auto
+            ..key_auto.clone()
         };
         assert!(
             cache
                 .resolve_cached_system(&key_tools_b, &system_auto, None)
                 .is_none()
+        );
+
+        // FrozenHeader 插件前缀段指纹变更后，PrefixKey 必须立即使快照失效。
+        let key_frozen_changed = PrefixKey {
+            frozen_sections_fingerprint: 42,
+            ..key_auto
+        };
+        assert!(
+            cache
+                .resolve_cached_system(&key_frozen_changed, &system_auto, None)
+                .is_none(),
+            "FrozenHeader 插件段指纹变更后绝不能继续命中旧快照"
         );
 
         // invalidate 必须原子递增代际并清空两张前缀槽位。

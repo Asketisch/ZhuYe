@@ -51,6 +51,7 @@ use regex::{Captures, Regex};
 
 pub mod guard_stats;
 pub mod prompt_guard;
+pub mod traffic;
 
 /// 默认脱敏 marker。与 `zhuye_tools::sanitize::DEFAULT_MARKER` 对齐。
 pub const DEFAULT_MARKER: &str = "[REDACTED]";

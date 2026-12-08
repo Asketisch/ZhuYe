@@ -35,10 +35,10 @@
 - **节点提前终止有三态**：自然结束（`CheckStop` 终止且**回合令牌未触发**时置 `state.completed_normally`，判定在 `GraphNode::is_natural_stop`）、取消（`CancellationToken` 触发）、错误（`model_call` / `tool_exec` 返回 `None`）。只有自然结束算正常完成，取消与错误都不置该标记 —— `CheckStop` 在等待异步子代理时被取消同样返回 `None`，不算自然完成。
 - **`NodeContext` 是回合级依赖的唯一装配点**：定义与组装都在 `src/submission_loop/turn_runner.rs`（`crate::submission_loop::NodeContext` 公开路径保持兼容）。它携带 model spec、路由策略、model registry、`HookEngine`、工具执行队列、事件通道、取消令牌、审批 gate、在飞异步子代理登记表（`pending_subagents`），并通过 `NodeRuntimeEnv`、`CompactionHandles`、`CacheHandles` 与 `PlanCoordinator` 窄化子视图注入策略与句柄，不再整颗透传 65+ 字段的 `AgentConfig`（v2 起不再携带 `quota_tracker`，配额追踪与选模切模由 `model_call` 派发 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 钩子交由插件承载）。
 - **Plan 单回合防死锁状态机集中于 `src/plan/`**：`tool_exec` 仅经 `ctx.plan`（`PlanCoordinator`）派发阻塞审批并驱动 `AgentState.plan`（`PlanTurnState`），不得反向回调 `submission_loop`；用户选 `Revise` 进入 `ReviseRequested` 后，尚未重写草稿前允许纯文本向用户索取反馈，一旦再次写出新草稿即重新武装 `check_stop` 的收尾否决守卫（仍受 `MAX_STOP_GUARD_ATTEMPTS` 上限兜底防死循环）。
-- **核心 `model_call` 的纯净单模型边界**：核心循环仅负责根据单个有效 `model_spec` 从对应 `CredentialPool` 选取凭据发起请求与同池重试；`effort_model_routes`、`SpecSlot.fallbacks`、`TierRouter` 与配额冷却逻辑全部由外部/内置插件（`model-routing`）通过 `HookEngine` 驱动，`SwitchModel` 时核心同步更新 `request.model`、提示词层与工具描述覆盖。
+- **核心 `model_call` 的纯净单模型边界**：核心循环仅负责根据单个有效 `model_spec` 从对应 `CredentialPool` 选取凭据发起请求与同池重试；`effort_model_routes`、`SpecSlot.fallbacks`、`TierRouter` 与配额冷却逻辑全部由外部/内置插件（`model-routing`）通过 `HookEngine` 驱动，`SwitchModel` 时核心同步更新 `request.model`、提示词层与工具描述覆盖。出站前串行执行 `LlmTrafficTransform` 管道（fail-closed 拦截错误），流式消费循环对 UI 增量通道实时还原占位符同时保持历史记录与 rollout 处于脱敏态；`ToolExecutionQueue` 在会话内存中还原工具参数并二次校权后再派发执行。
 - **Stop hook 否决续跑、Goal 回合内结算与共享工具守卫**：
   - `src/graph/nodes/check_stop.rs` 派发 `HookEvent::Stop`，被否决时累加尝试计数、经 `reminder::SystemReminderEnvelope` 投递提醒并回 `PreLoop` 强制续作；
-  - `src/submission_loop/turn_runner.rs` 的 `finalize_turn` 在发射 `EventMsg::TurnComplete` **之前** 调用 `goal.on_turn_end(...)`，保证协议完成事件即携带已结算的目标状态与遥测；
+  - `src/submission_loop/turn_runner.rs` 的 `finalize_turn` 在发射 `EventMsg::TurnComplete` **之前** 调用 `goal.on_turn_end(...)` 并派发 `HookEvent::TurnSettled`（透传扩展 `EventMsg` 到事件流），保证协议完成事件即携带已结算的目标状态与交付物/遥测事件；
   - `PreLoop` 压缩决策统一委托 `zhuye_compact::CompactionSession::run_step`（统一 `[0.7x, 1.0x)` 窗口与 rapid-refill）；
   - `tool_exec` 统一消费 `ToolExecutionQueue` 返回的 `post_hook_reminders`、经 `zhuye_tools::limit_model_content` 执行模型侧结果预算截断落盘，并共享 `ToolContext.loop_guard`（不再内置第二份循环签名守卫）；
   - `src/misc` 由 `#[cfg(feature = "experimental")]` 门控（`SystemReminderEnvelope` 已晋升至常驻模块 `src/reminder.rs`）。

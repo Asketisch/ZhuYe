@@ -25,6 +25,128 @@ use crate::submission_loop::NodeContext;
 /// 用短超时兜底,避免整个回合被拖住。
 const USAGE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2000);
 
+/// 按确定性排序从上下文快照加载双向流量变换插件列表。
+fn sorted_traffic_transforms(
+    ctx: &NodeContext,
+) -> Vec<std::sync::Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>> {
+    let mut transforms = ctx.env.plugin_traffic_transforms.read().clone();
+    transforms.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+    transforms
+}
+
+fn unmask_stream_chunk(
+    unmaskers: &mut [Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker>],
+    chunk: &str,
+) -> String {
+    if unmaskers.is_empty() {
+        return chunk.to_string();
+    }
+    let mut current = chunk.to_string();
+    for unmasker in unmaskers.iter_mut() {
+        match unmasker.push_chunk(&current) {
+            Ok(next) => current = next,
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code,
+                    "流式占位符还原失败，保留原文: {}",
+                    e.message
+                );
+                return current;
+            }
+        }
+    }
+    current
+}
+
+fn finish_stream_unmaskers(
+    unmaskers: &mut [Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker>],
+) -> String {
+    if unmaskers.is_empty() {
+        return String::new();
+    }
+    let mut current = String::new();
+    for unmasker in unmaskers.iter_mut() {
+        let mut stage_out = String::new();
+        if !current.is_empty() {
+            match unmasker.push_chunk(&current) {
+                Ok(s) => stage_out.push_str(&s),
+                Err(e) => {
+                    tracing::warn!(
+                        code = %e.code,
+                        "流尾占位符还原失败，保留原文: {}",
+                        e.message
+                    );
+                    stage_out.push_str(&current);
+                }
+            }
+        }
+        match unmasker.finish() {
+            Ok(tail) => stage_out.push_str(&tail),
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code,
+                    "流尾缓冲刷新失败，保留原文: {}",
+                    e.message
+                );
+            }
+        }
+        current = stage_out;
+    }
+    current
+}
+
+fn unmask_full_text(
+    transforms: &[std::sync::Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>],
+    session_id: &str,
+    text: &str,
+) -> String {
+    let mut current = text.to_string();
+    for transform in transforms {
+        match transform.unmask_text(session_id, &current) {
+            Ok(next) => current = next,
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code,
+                    "整段响应占位符还原失败，保留原文: {}",
+                    e.message
+                );
+                return current;
+            }
+        }
+    }
+    current
+}
+
+async fn flush_unmaskers_to_ui(
+    ctx: &NodeContext,
+    text_unmaskers: &mut [Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker>],
+    thinking_unmaskers: &mut [Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker>],
+) {
+    let tail_text = finish_stream_unmaskers(text_unmaskers);
+    if !tail_text.is_empty() {
+        let _ = ctx
+            .event_tx
+            .send(Event::new(
+                ctx.sub_id.clone(),
+                EventMsg::AgentMessageDelta(AgentMessageDelta { delta: tail_text }),
+            ))
+            .await;
+    }
+    let tail_thinking = finish_stream_unmaskers(thinking_unmaskers);
+    if !tail_thinking.is_empty() {
+        let _ = ctx
+            .event_tx
+            .send(Event::new(
+                ctx.sub_id.clone(),
+                EventMsg::ThinkingDelta(ThinkingDelta {
+                    delta: tail_thinking,
+                    kind: ThinkingDeltaKind::Raw,
+                }),
+            ))
+            .await;
+    }
+}
+
 /// 解析流式累积的工具参数 JSON。
 ///
 /// 空参数按空对象处理;非空但无效时保留错误,后续合成工具失败结果,
@@ -120,6 +242,17 @@ pub(crate) async fn process_stream_events(
         label,
         attempt,
     } = *attempt_ctx;
+    let session_id_str = ctx.session_id.to_string();
+    let transforms = sorted_traffic_transforms(ctx);
+    let mut text_unmaskers: Vec<Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker>> = transforms
+        .iter()
+        .map(|t| t.new_stream_unmasker(&session_id_str))
+        .collect();
+    let mut thinking_unmaskers: Vec<Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker>> =
+        transforms
+            .iter()
+            .map(|t| t.new_stream_unmasker(&session_id_str))
+            .collect();
     let started = std::time::Instant::now();
     let mut text_buf = String::new();
     let mut thinking_buf = String::new();
@@ -200,6 +333,7 @@ pub(crate) async fn process_stream_events(
             _ = ctx.cancel.cancelled() => {
                 // 终态由 submission loop 统一发送。已流出的文本在这里落盘:
                 // GiveUp 后 model_call 直接返回,走不到正常收尾的落盘点。
+                flush_unmaskers_to_ui(ctx, &mut text_unmaskers, &mut thinking_unmaskers).await;
                 if let Some(block) = preserve_interrupted_text(state, &mut text_buf) {
                     crate::graph::nodes::persist_assistant_step(ctx, std::slice::from_ref(&block))
                         .await;
@@ -210,19 +344,23 @@ pub(crate) async fn process_stream_events(
                 match evt {
                     Some(Ok(ChatEvent::ContentDelta(d))) => {
                         text_buf.push_str(&d);
-                        let _ = ctx.event_tx.send(Event::new(
-                            ctx.sub_id.clone(),
-                            EventMsg::AgentMessageDelta(AgentMessageDelta { delta: d }),
-                        )).await;
+                        let ui_delta = unmask_stream_chunk(&mut text_unmaskers, &d);
+                        if text_unmaskers.is_empty() || !ui_delta.is_empty() {
+                            let _ = ctx.event_tx.send(Event::new(
+                                ctx.sub_id.clone(),
+                                EventMsg::AgentMessageDelta(AgentMessageDelta { delta: ui_delta }),
+                            )).await;
+                        }
                     }
                     Some(Ok(ChatEvent::AgentMessage { text })) => {
                         // 非流式 provider 的整段消息:文本等价累积(历史 /
                         // rollout / CheckStop 与 delta 路径一致),整段转发
                         // 为协议 `agent_message`,不再拆 delta。
                         text_buf.push_str(&text);
+                        let ui_text = unmask_full_text(&transforms, &session_id_str, &text);
                         let _ = ctx.event_tx.send(Event::new(
                             ctx.sub_id.clone(),
-                            EventMsg::AgentMessage(AgentMessage { text }),
+                            EventMsg::AgentMessage(AgentMessage { text: ui_text }),
                         )).await;
                     }
                     Some(Ok(ChatEvent::ThinkingDelta(d))) => {
@@ -230,13 +368,16 @@ pub(crate) async fn process_stream_events(
                         // 此前该变体落入下方通配符 `Some(Ok(_)) => {}` 被静默丢弃,
                         // 导致 TUI 的 thinking 渲染(cell/adapter 已就绪)永远收不到数据。
                         thinking_buf.push_str(&d);
-                        let _ = ctx.event_tx.send(Event::new(
-                            ctx.sub_id.clone(),
-                            EventMsg::ThinkingDelta(ThinkingDelta {
-                                delta: d,
-                                kind: ThinkingDeltaKind::Raw,
-                            }),
-                        )).await;
+                        let ui_delta = unmask_stream_chunk(&mut thinking_unmaskers, &d);
+                        if thinking_unmaskers.is_empty() || !ui_delta.is_empty() {
+                            let _ = ctx.event_tx.send(Event::new(
+                                ctx.sub_id.clone(),
+                                EventMsg::ThinkingDelta(ThinkingDelta {
+                                    delta: ui_delta,
+                                    kind: ThinkingDeltaKind::Raw,
+                                }),
+                            )).await;
+                        }
                     }
                     Some(Ok(ChatEvent::ToolUseStart { id, name, input_json })) => {
                         // 整包形态(如 mock provider)的 ToolUseStart.input_json
@@ -356,6 +497,7 @@ pub(crate) async fn process_stream_events(
             // 不可重试错误(4xx / 取消 / 上下文超限):可见增量无法撤回,
             // 保留已输出文本并结束本轮,由调用方决定是否续跑(原有行为)。
             // 文本随即落盘:本分支返回后 model_call 直接结束,不会再写记录。
+            flush_unmaskers_to_ui(ctx, &mut text_unmaskers, &mut thinking_unmaskers).await;
             if let Some(block) = preserve_interrupted_text(state, &mut text_buf) {
                 crate::graph::nodes::persist_assistant_step(ctx, std::slice::from_ref(&block))
                     .await;
@@ -522,6 +664,9 @@ pub(crate) async fn process_stream_events(
         )
         .await);
     }
+
+    // 刷新跨 chunk 占位符缓冲区剩余尾部到 UI，同时保持返回历史 `text_buf`/`thinking_buf` 处于脱敏状态。
+    flush_unmaskers_to_ui(ctx, &mut text_unmaskers, &mut thinking_unmaskers).await;
 
     // Flush pending tool call.
     if let Some((id, name)) = current_tool.take() {
@@ -871,5 +1016,112 @@ mod recovery_tests {
             None,
             "鉴权错误不属于瞬态网络故障"
         );
+    }
+
+    struct StubUnmasker {
+        buf: zhuye_sanitize::traffic::DelimitedPlaceholderBuffer,
+        map: std::collections::HashMap<String, String>,
+    }
+
+    impl zhuye_sanitize::traffic::StreamDeltaUnmasker for StubUnmasker {
+        fn push_chunk(
+            &mut self,
+            chunk: &str,
+        ) -> Result<String, zhuye_sanitize::traffic::TrafficTransformError> {
+            let map = &self.map;
+            Ok(self.buf.push_with(chunk, |token| map.get(token).cloned()))
+        }
+
+        fn finish(&mut self) -> Result<String, zhuye_sanitize::traffic::TrafficTransformError> {
+            let map = &self.map;
+            Ok(self.buf.finish_with(|token| map.get(token).cloned()))
+        }
+    }
+
+    struct StubPrefixTransform;
+
+    impl zhuye_sanitize::traffic::LlmTrafficTransform for StubPrefixTransform {
+        fn transform_id(&self) -> &str {
+            "stub-mask"
+        }
+
+        fn transform_outbound(
+            &self,
+            _batch: &mut zhuye_sanitize::traffic::OutboundTextBatch<'_>,
+        ) -> Result<(), zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(())
+        }
+
+        fn new_stream_unmasker(
+            &self,
+            _session_id: &str,
+        ) -> Box<dyn zhuye_sanitize::traffic::StreamDeltaUnmasker> {
+            let mut map = std::collections::HashMap::new();
+            map.insert(
+                "{{TOKEN_1}}".to_string(),
+                "sk-real-secret-value".to_string(),
+            );
+            Box::new(StubUnmasker {
+                buf: zhuye_sanitize::traffic::DelimitedPlaceholderBuffer::new("{{", "}}", 64),
+                map,
+            })
+        }
+
+        fn unmask_tool_args(
+            &self,
+            _session_id: &str,
+            _tool_name: &str,
+            args: &serde_json::Value,
+        ) -> Result<serde_json::Value, zhuye_sanitize::traffic::TrafficTransformError> {
+            Ok(args.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_unmasker_restores_split_placeholder_for_ui_while_keeping_masked_history() {
+        let (ctx, mut rx) = super::tests::minimal_ctx();
+        *ctx.env.plugin_traffic_transforms.write() = vec![std::sync::Arc::new(StubPrefixTransform)];
+        let events: Vec<Result<ChatEvent, LlmError>> = vec![
+            Ok(ChatEvent::ContentDelta("密钥是 {{TOK".into())),
+            Ok(ChatEvent::ContentDelta("EN_1}} 结束".into())),
+            Ok(ChatEvent::ThinkingDelta("思考 {{TOKEN".into())),
+            Ok(ChatEvent::ThinkingDelta("_1}}".into())),
+            Ok(ChatEvent::MessageStop),
+        ];
+        let mut s = Box::pin(stream::iter(events));
+        let mut tried = Vec::new();
+        let mut state = AgentState::default();
+        let (text_buf, _tc, _usage, _prov, _lbl, _trunc, thinking_buf) = process_stream_events(
+            &mut s,
+            &mut tried,
+            &AttemptCtx {
+                provider_name: "mock",
+                label: "c1",
+                attempt: 1,
+            },
+            &mut state,
+            &ctx,
+            std::time::Duration::from_secs(1),
+            &mut None,
+        )
+        .await
+        .unwrap();
+
+        // 历史/落盘缓冲必须保留占位符脱敏态，防止密文写进 rollout。
+        assert_eq!(text_buf, "密钥是 {{TOKEN_1}} 结束");
+        assert_eq!(thinking_buf, "思考 {{TOKEN_1}}");
+
+        // UI 事件通道收到的增量拼合后应精确还原明文。
+        let mut ui_text = String::new();
+        let mut ui_thinking = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev.msg {
+                EventMsg::AgentMessageDelta(d) => ui_text.push_str(&d.delta),
+                EventMsg::ThinkingDelta(d) => ui_thinking.push_str(&d.delta),
+                _ => {}
+            }
+        }
+        assert_eq!(ui_text, "密钥是 sk-real-secret-value 结束");
+        assert_eq!(ui_thinking, "思考 sk-real-secret-value");
     }
 }

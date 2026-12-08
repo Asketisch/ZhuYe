@@ -189,6 +189,8 @@ pub struct AgentState {
     pub system_blocks: SystemBlocks,
     /// 前置阶段收集的核心提示词上下文，供模型路由后重新组装。
     pub prompt_core: Option<PromptCoreContext>,
+    /// 本步插件 `FrozenHeader` 提示词段落的稳定哈希指纹（用于 `PrefixKey` 缓存失效判定）。
+    pub frozen_sections_fingerprint: u64,
     /// M4:临时提醒文本(以带 `<system-reminder>` 标签的 `User` 消息
     /// 渲染)。由 `pre_loop` 设置。
     pub ephemeral_text: String,
@@ -261,6 +263,10 @@ pub struct PromptCoreContext {
     pub checklist: Option<String>,
     /// 前置阶段的权限模式。
     pub mode: zhuye_protocol::PermissionMode,
+    /// 若插件（如 `harness-profile` `minimal` 档）贡献了覆盖核心提示词的 `FrozenHeader`，则替换默认 `system.main`。
+    pub plugin_core_override: Option<String>,
+    /// 除核心覆盖外由插件贡献的其余 `FrozenHeader` 段落（按 `section_id` 确定性排序）。
+    pub plugin_frozen_sections: Vec<(String, String)>,
 }
 
 /// v1.x progress-nudge:每条 web_fetch 的 URL + 200 字符片段摘要,供

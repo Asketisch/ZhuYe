@@ -62,6 +62,8 @@ pub enum HookDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quota_notice: Option<QuotaExhaustedNotice>,
     },
+    /// 由 hook 附带下发一条协议事件（例如 `TurnSettled` 产出的 `EventMsg::WorkspaceChanges` JSON 载荷）。
+    EmitEvent(serde_json::Value),
     /// 单次 hook 调用返回的多重决策。
     Combined(Vec<HookDecision>),
 }
@@ -93,6 +95,11 @@ pub struct CooldownDirective {
 }
 
 impl HookDecision {
+    /// 将强类型协议事件封装为 [`HookDecision::EmitEvent`] 载荷。
+    pub fn emit_event(msg: &zhuye_protocol::EventMsg) -> Self {
+        Self::EmitEvent(serde_json::to_value(msg).unwrap_or(serde_json::Value::Null))
+    }
+
     /// 展平一层 `Combined`,返回所有叶子决策。
     pub fn flatten(&self) -> Vec<&HookDecision> {
         match self {
@@ -125,6 +132,8 @@ pub struct ResolvedDecision {
     pub switched_model: Option<ModelSwitchDirective>,
     /// 所有 `CooldownCredential` 叶子的凭据冷却指令(按出现序)。
     pub cooldowns: Vec<CooldownDirective>,
+    /// 所有 `EmitEvent` 叶子的序列化协议事件载荷(按出现序)。
+    pub emitted_events: Vec<serde_json::Value>,
 }
 
 impl ResolvedDecision {
@@ -200,6 +209,11 @@ impl HookDecision {
                     reason: reason.clone(),
                     quota_notice: quota_notice.clone(),
                 });
+            }
+            HookDecision::EmitEvent(ev) => {
+                if !ev.is_null() {
+                    out.emitted_events.push(ev.clone());
+                }
             }
             HookDecision::Allow => {}
         }

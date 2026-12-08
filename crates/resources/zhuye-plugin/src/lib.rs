@@ -53,17 +53,19 @@ pub use identifier::{MarketplaceName, PluginId, RESERVED_MARKETPLACE_NAMES};
 pub use manager::{InstallReport, PluginInstallFailure, PluginManager};
 pub use manifest::{
     HookSpec, MarketplaceManifest, MarketplaceSource, McpServerConfig, McpServerSpec, PluginAuthor,
-    PluginDependency, PluginManifest, PluginMarketplaceEntry, PluginRepository, UserConfigOption,
-    UserConfigType,
+    PluginDependency, PluginManifest, PluginMarketplaceEntry, PluginRepository, PluginUiHintEntry,
+    PluginUiHints, PluginUiSlot, UserConfigOption, UserConfigType,
 };
 pub use native::{
-    PluginContributions, PluginMountContext, PluginToolTrust, PromptSectionContributor,
-    RuntimePlugin,
+    LlmTrafficTransform, OutboundTextBatch, PluginContributions, PluginMountContext,
+    PluginToolTrust, PromptSectionContext, PromptSectionContributor, RuntimePlugin,
+    SectionPlacement, StreamDeltaUnmasker, TrafficTransformError, compute_sections_fingerprint,
 };
 pub use runtime::{
-    PluginBootstrapOptions, PluginReloadOptions, PluginRuntime, SharedPluginRuntime,
-    bootstrap_plugins, bootstrap_plugins_v2, empty_plugin_runtime, reload_plugins,
-    reload_plugins_v2,
+    PluginBootstrapOptions, PluginReloadMode, PluginReloadOptions, PluginReloadOutcome,
+    PluginRuntime, SessionGenerationState, SharedPluginRuntime, SharedPromptSectionsSink,
+    SharedTrafficTransformsSink, bootstrap_plugins, bootstrap_plugins_v2, empty_plugin_runtime,
+    reload_plugins, reload_plugins_v2,
 };
 pub use state::{
     InstallationEntry, InstalledPluginsFile, KnownMarketplace, KnownMarketplacesFile, PluginScope,

@@ -299,6 +299,9 @@ pub struct ToolExecutionQueue {
     /// 构造注入。应用点:成功输出的 sanitizer 之后、PostToolUse hook
     /// 之前(hook 与模型看到同一份预算后输出)。
     result_budget: Option<Arc<crate::guards::result_budget::ResultBudget>>,
+    /// Plugin v2 双向流量变换句柄：派发工具执行前在内存中还原占位符参数。
+    traffic_transforms:
+        Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
 }
 
 impl ToolExecutionQueue {
@@ -343,6 +346,7 @@ impl ToolExecutionQueue {
             provenance_mode: ProvenanceMode::Observe,
             session_permission_mode: None,
             permission_resolver: None,
+            traffic_transforms: Arc::new(parking_lot::RwLock::new(Vec::new())),
         }
     }
 
@@ -446,6 +450,16 @@ impl ToolExecutionQueue {
         resolver: Option<Arc<dyn zhuye_permissions::PermissionResolver>>,
     ) {
         self.permission_resolver = resolver;
+    }
+
+    /// 注入会话级双向流量变换句柄（`LlmTrafficTransform`），用于在 `tool.execute` 前内存中还原参数占位符。
+    pub fn set_traffic_transforms(
+        &mut self,
+        transforms: Arc<
+            parking_lot::RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>,
+        >,
+    ) {
+        self.traffic_transforms = transforms;
     }
 
     pub fn registry(&self) -> &Arc<ToolRegistry> {
@@ -697,7 +711,7 @@ impl ToolExecutionQueue {
             hook_engine: &self.hook_engine,
             permission_resolver: self.permission_resolver.as_ref(),
         };
-        let (ctx, effective_args, mut injected_reminders) =
+        let (ctx, mut effective_args, mut injected_reminders) =
             match authorizer.authorize(&call, tool.as_ref(), ctx, gate).await {
                 AuthorizationOutcome::Proceed {
                     ctx,
@@ -706,6 +720,78 @@ impl ToolExecutionQueue {
                 } => (*ctx, effective_args, pre_injected_reminders),
                 AuthorizationOutcome::Blocked(result) => return result,
             };
+        // 在工具执行前仅于会话内存中还原流量占位符参数；原值不写入 rollout 明文。
+        let transforms_snapshot: Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>> =
+            self.traffic_transforms.read().clone();
+        if !transforms_snapshot.is_empty() {
+            let sid = ctx.session_id.to_string();
+            let args_before_unmask = effective_args.clone();
+            for transform in &transforms_snapshot {
+                match transform.unmask_tool_args(&sid, &call.name, &effective_args) {
+                    Ok(unmasked) => effective_args = unmasked,
+                    Err(err) => {
+                        return ToolResult {
+                            call_id: call.id,
+                            content: vec![ContentBlock::text(format!(
+                                "工具参数还原被拦截 ({}): {}",
+                                err.code, err.message
+                            ))],
+                            is_error: true,
+                            elapsed_ms: 0,
+                            metadata: serde_json::json!({
+                                "error": "traffic_transform_unmask_failed",
+                                "code": err.code,
+                            }),
+                            injected_reminders,
+                        };
+                    }
+                }
+            }
+            // 若参数被还原且发生改变，针对真实参数再次复核工具权限与拒绝规则（防占位符夹带高危/越界语法）。
+            if effective_args != args_before_unmask {
+                let recheck_perm =
+                    tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
+                if matches!(recheck_perm, PermissionMode::Deny) {
+                    return ToolResult {
+                        call_id: call.id,
+                        content: vec![ContentBlock::text(format!(
+                            "denied by tool permission after unmask for {}",
+                            call.name
+                        ))],
+                        is_error: true,
+                        elapsed_ms: 0,
+                        metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_deny"}),
+                        injected_reminders,
+                    };
+                }
+                if let Some(resolver) = &self.permission_resolver {
+                    let ws = ctx.workspace_path();
+                    let expanded =
+                        permission_resources(tool.permission_target(&effective_args), &ws);
+                    let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+                    let decision = resolver
+                        .resolve_with_resources(
+                            &call.name,
+                            tool.permission_command(&effective_args),
+                            &refs,
+                        )
+                        .await;
+                    if decision == zhuye_permissions::RuleMatch::Deny {
+                        return ToolResult {
+                            call_id: call.id,
+                            content: vec![ContentBlock::text(format!(
+                                "denied by rule after unmask for {}",
+                                call.name
+                            ))],
+                            is_error: true,
+                            elapsed_ms: 0,
+                            metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_rule_deny"}),
+                            injected_reminders,
+                        };
+                    }
+                }
+            }
+        }
         let effective_timeout =
             resolve_effective_timeout(ctx.timeout, tool.execution_timeout(&effective_args));
 
