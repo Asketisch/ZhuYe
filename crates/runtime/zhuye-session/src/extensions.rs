@@ -231,4 +231,132 @@ pub fn mount_sync_bundled_plugins(
             });
         }
     }
+
+    // 同步路径同样按同一 `default_runtime_plugins` 清单挂载其余 Stage 2 内置运行时插件，
+    // 确保 `ZhuyeBuilder::build()` / `zhuye-py` 与 `build_async()` / headless 能力面零漂移。
+    mount_sync_default_runtime_plugins(tools, hooks, thread, cfg, enabled_plugins, model, registry);
+}
+
+fn mount_sync_default_runtime_plugins(
+    tools: &Arc<ToolRegistry>,
+    hooks: &Arc<HookEngine>,
+    thread: &Arc<AgentThread>,
+    cfg: &ZhuyeConfig,
+    enabled_plugins: &[String],
+    model: &str,
+    registry: &SharedModelRegistry,
+) {
+    let thread_cfg = thread.config();
+    let workspace = thread_cfg.current_workspace();
+    let session_id = thread_cfg.session_id.unwrap_or_default();
+    let side_channel_driver = thread_cfg.side_channel_driver.clone().map(Arc::new);
+    let recorder = thread_cfg.m4.as_ref().and_then(|m| m.recorder.clone());
+
+    let plugins =
+        crate::plugins::default_runtime_plugins(crate::plugins::DefaultRuntimePluginContext {
+            cfg,
+            model: Some(model),
+            quota_tracker: None,
+            enabled_plugins,
+            background_watch_policy: None,
+            side_channel_driver,
+            spill_registry: Some(thread.spill_registry()),
+            nested_executor: Some(thread.nested_tool_executor()),
+            memory_editor: None,
+        });
+    let skills = Arc::new(zhuye_skills::SkillsCatalog::new());
+    let factory = Arc::new(zhuye_subagent::SubAgentFactory::new(
+        session_id,
+        model.to_string(),
+        Arc::clone(registry),
+        None,
+        Arc::clone(tools),
+        thread.cancel_token().clone(),
+        recorder,
+    ));
+    let mut prompt_sections = Vec::new();
+    let mut traffic_transforms = Vec::new();
+    let waker = std::task::Waker::noop();
+
+    for plugin in plugins {
+        let name = plugin.name();
+        if matches!(name, "model-routing" | "background-watch") {
+            continue;
+        }
+        let explicitly_disabled = cfg
+            .plugins
+            .disabled_plugins
+            .iter()
+            .any(|d| d.split('@').next() == Some(name));
+        let enabled = zhuye_plugin::bundled_plugin_enabled(
+            name,
+            enabled_plugins,
+            &cfg.plugins.disabled_plugins,
+        ) || (plugin.default_enabled() && !explicitly_disabled);
+        if !enabled {
+            continue;
+        }
+        let config = cfg
+            .plugins
+            .config
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        let ctx = zhuye_plugin::PluginMountContext {
+            plugin_id: name.to_string(),
+            config,
+            workspace: workspace.clone(),
+            session_id,
+            model_registry: Arc::clone(registry),
+            tools: Arc::clone(tools),
+            hooks: Arc::clone(hooks),
+            skills: Arc::clone(&skills),
+            factory: Arc::clone(&factory),
+            event_tx: Some(thread.session_event_sender()),
+            cancel: thread.cancel_token().clone(),
+        };
+        let mut fut = std::pin::pin!(plugin.mount(ctx));
+        let mut task_cx = std::task::Context::from_waker(waker);
+        let std::task::Poll::Ready(res) = fut.as_mut().poll(&mut task_cx) else {
+            tracing::warn!(plugin = %name, "sync mount skipped pending future");
+            continue;
+        };
+        match res {
+            Ok(contrib) => {
+                for hook in contrib.hooks {
+                    hooks.register_dyn(hook);
+                }
+                for (trust, tool) in contrib.tools {
+                    match trust {
+                        zhuye_plugin::PluginToolTrust::Builtin => {
+                            tools.register_with_source(ToolSource::Builtin, tool);
+                        }
+                        zhuye_plugin::PluginToolTrust::Runtime => {
+                            tools.register_runtime_tool(tool);
+                        }
+                        zhuye_plugin::PluginToolTrust::ExternalPlugin => {
+                            tools.register_plugin_tool(name, tool);
+                        }
+                    }
+                }
+                prompt_sections.extend(contrib.prompt_sections);
+                traffic_transforms.extend(contrib.traffic_transforms);
+            }
+            Err(e) => {
+                tracing::warn!(plugin = %name, error = %e, "sync runtime plugin mount failed");
+            }
+        }
+    }
+
+    if !prompt_sections.is_empty() || !traffic_transforms.is_empty() {
+        let (sections_sink, transforms_sink) = crate::plugins::thread_plugin_sinks(thread);
+        if !prompt_sections.is_empty() {
+            prompt_sections.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+            *sections_sink.write() = prompt_sections;
+        }
+        if !traffic_transforms.is_empty() {
+            traffic_transforms.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+            *transforms_sink.write() = traffic_transforms;
+        }
+    }
 }
