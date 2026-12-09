@@ -4,8 +4,8 @@
 
 Python SDK 与 TS SDK 通过 `.github/workflows/release-sdks.yml` 自动发布:
 **tag `v*` 驱动 + OIDC Trusted Publishing(仓库 secrets 不存任何 token)**。
-CLI 二进制的发布(`release.yml` → GitHub Release)由同一条 tag 一并触发,
-两条流水线互不依赖。
+CLI 二进制与 5 个独立外部二进制插件(`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`,暂不含待重构的 `browser`)的 5 平台多架构独立压缩包附件(`release.yml` → GitHub Release + 统一 `SHA256SUMS.txt`)由同一条 tag 一并触发,各构建隔离互不依赖。
+(`memory-distill` 保留 `.github/workflows/release-plugin-memory-distill.yml` 供 `plugin-memory-distill-v*` 独立发版;其余四插件共走参数化 `.github/workflows/release-plugin.yml`,支持 `plugin-<name>-v*` tag 或手动 dispatch 独立提前/热修发版。)
 
 **四处**版本统一管理(单一版本号贯穿 Rust workspace / Python pyproject /
 Python `__version__` / TS package.json),用 `scripts/release_sdk.sh` 维护:
@@ -50,7 +50,7 @@ Publisher**,不能只登记主包。
 
 | workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
 |---|---|---|
-| `release` | 四平台 release 构建 + 分发包打包(DMG / tar.gz / zip)+ artifacts 暂存 | attach to GitHub Release |
+| `release` | 4 平台主程序分发包 + 5 个插件（`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`）各自独立的 5 平台插件包（含 `-universal.tar.gz` 通用聚合包）+ artifacts 暂存 | 合并校验生成 `SHA256SUMS.txt` 并 attach 到 GitHub Release |
 | `release-sdks` | gate、五平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与发布后验证 |
 
 - **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,main 分支上

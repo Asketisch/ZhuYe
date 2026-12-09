@@ -4,9 +4,7 @@
 
 The Python SDK and the TS SDK are published automatically by
 `.github/workflows/release-sdks.yml`: **tag `v*` driven + OIDC Trusted
-Publishing (no tokens stored in repo secrets)**. The CLI binary release
-(`release.yml` → GitHub Release) is triggered by the same tag; the two
-pipelines are independent.
+Publishing (no tokens stored in repo secrets)**. The CLI binary release and standalone multi-arch plugin archives for five external binary plugins (`memory-distill`, `kms`, `shell`, `git-tools`, and `computer-use`; `browser` excluded while being redesigned) in `release.yml` → GitHub Release (with a unified `SHA256SUMS.txt`) are triggered by the same tag with isolated build matrices (`memory-distill` keeps `.github/workflows/release-plugin-memory-distill.yml` for `plugin-memory-distill-v*`, while the other four share parameterized `.github/workflows/release-plugin.yml` for `plugin-<name>-v*` out-of-band releases or `workflow_dispatch` dry-runs).
 
 Versions are managed in **four places** (one version number across the
 Rust workspace / Python pyproject / Python `__version__` / TS
@@ -56,7 +54,7 @@ packaging:
 
 | workflow | runs in the rehearsal | tag-only steps |
 |---|---|---|
-| `release` | 4-platform release build + distribution packaging (DMG / tar.gz / zip) + artifact upload | attach to GitHub Release |
+| `release` | 4-platform main distribution packaging + 5-target independent plugin archives (`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`, each incl. `-universal.tar.gz`) + artifact upload | verify & merge `SHA256SUMS.txt` + attach to GitHub Release |
 | `release-sdks` | gate, 5-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and the post-publish verification |
 
 - **The rehearsal never publishes**: every publish step requires the ref

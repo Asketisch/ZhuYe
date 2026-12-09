@@ -310,6 +310,7 @@ provide un-bypassable audit records and at-rest key protection. Note: auditing c
 gated by the `real` feature (default is mock; real operations require explicitly enabling the feature);
 - **Git capability family** (`zhuye-git` / `zhuye-git-tools`) —
 checkpoint / rewind (tag-based snapshots, still reachable after rewinding) + branch / PR probing;
+- **On-device GGUF memory distillation** (`zhuye-memory-distill`) — gates `llama-cpp-2` behind the `local-llm` feature and distributes independently via `plugins/memory-distill` (not bundled into the main runtime binary), providing background `TurnSettled` fact extraction, write-time keyword enrichment for BM25/FTS5, and two-stage semantic consolidation;
 - **WASM component plugin host** (`zhuye-wasm`) — Wasmtime component
 model, multi-language plugin runtime; 30s deadline, no fs / network / env inheritance;
 - **Verification hook pair** (`verification` / `test_runner`) — off by default;

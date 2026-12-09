@@ -39,18 +39,19 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 | 目录 | 清单名 | id | 定位 |
 |---|---|---|---|
 | [`plugin-demo/`](../plugins/plugin-demo/) | `demo` | `demo@inline` | 全能力示例:六类 capability 各配一个最小可运行样例 |
-| [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | 屏幕 / 鼠标 / 键盘操作(xcap + enigo,需先构建二进制;macOS 需授予屏幕录制与辅助功能权限) |
+| [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | 屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 5 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限) |
 | [`browser/`](../plugins/browser/) | `browser` | `browser@inline` | 受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;需先构建二进制,见 [plugins/browser/](../plugins/browser/)) |
-| [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(需先构建二进制) |
-| [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(需先构建二进制) |
+| [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 5 平台插件包发布或从源码构建) |
+| [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 5 平台插件包发布或从源码构建) |
 | [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | 目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(门控型,默认关) |
-| [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + 洞见固化(dream)(需先构建二进制) |
+| [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + 洞见固化(dream)(独立 5 平台插件包发布或从源码构建) |
 | [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
 | [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | v1.12 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开**;关闭仅停主动轮询,请求级耗尽切换(zhuye-core)不受影响 |
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
 | [`model-routing/`](../plugins/model-routing/) | `model-routing` | `model-routing@inline` | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
+| [`memory-distill/`](../plugins/memory-distill/) | `memory-distill` | `memory-distill@inline` | 本地 GGUF 小模型写侧记忆沉淀与两阶段语义整理(独立发版插件,CLI 与桌面端共用;需构建或下载独立插件包) |
 
 ### 门控型与进程内 RuntimePlugin 插件
 
@@ -92,7 +93,7 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 
 | 命令 | 参数 / 旗标 | 作用 |
 |---|---|---|
-| `install` | `<路径或 name@marketplace>` `--scope <managed\|user\|project\|local>` | 安装。本地路径复制到 cache 并登记(默认 `user` scope,本地安装的 id 为 `name@inline`);含 `@` 的 id 走已注册 marketplace 路径(含依赖闭包) |
+| `install` | `<路径 / .tar.gz 归档 / name@marketplace>` `--scope <managed\|user\|project\|local>` | 安装。本地目录或 `.tar.gz`/`.tgz` 独立插件归档解包校验后复制到 cache 并登记(默认 `user` scope,本地安装的 id 为 `name@inline`);含 `@` 的 id 走已注册 marketplace 路径(含依赖闭包) |
 | `enable` | `<id>` | 把 id 加入启用列表(要求**先安装**;未装报 `NotInstalled`);若此前在 `disabled_plugins` 里会一并移除 |
 | `disable` | `<id>` | 从启用列表移除并写入 `disabled_plugins`(不删安装文件)—— 对默认开的门控插件(web-search / notebook)这是唯一有效关闭方式 |
 | `uninstall` | `<id>` `--scope` `--yes` | 双删:`installed_plugins.json` 与启用列表;默认 y/N 交互确认,`--yes` 跳过;`--scope` 须与安装时一致;managed scope 拒绝卸载(企业 pin) |

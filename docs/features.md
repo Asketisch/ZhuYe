@@ -278,6 +278,7 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
   门控(默认 mock,真实操作需显式启用 feature);
 - **git 能力族**(`zhuye-git` / `zhuye-git-tools`)—— checkpoint / rewind(打
   tag 的快照,回退之后依然可达)+ 分支 / PR 探测;
+- **端侧 GGUF 记忆沉淀**(`zhuye-memory-distill`)—— `local-llm` feature 门控 `llama-cpp-2`,以独立插件 `plugins/memory-distill` 分发(不随主二进制发版),负责 `TurnSettled` 后台事实沉淀、写时检索关键词富化与 BM25+小模型两阶段语义整理;
 - **WASM 组件插件宿主**(`zhuye-wasm`)—— Wasmtime 组件模型,多语言插件运行
   时;30s deadline,无 fs / 网络 / env 继承;
 - **校验双 hook**(`verification` / `test_runner`)—— 默认关;启用走双路径

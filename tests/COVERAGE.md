@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 549 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 557 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -21,8 +21,8 @@
 **新增能力断言只落能力覆盖层一处** —— 不要在 SDK 测试里重复写协议/能力断言。
 理由:SDK 自身的 bug 会把 Rust 的 bug 遮住(见 §6 已修复项 D1)。
 
-CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
-插件二进制,使已有插件链路用例在干净环境中可运行。SDK 协议文档一致性
+CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools 与 Memory Distill
+(无 local-llm feature)插件二进制,使已有插件链路用例在干净环境中可运行。SDK 协议文档一致性
 检查 `release_sdk.sh check_docs` 也在普通 CI 中执行。
 
 ⚠️ **实模型演练层不算能力覆盖** —— 它断言的是**协议形状与运行时行为**
@@ -136,6 +136,8 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | Browser 插件 shim(降级态 wire 协议全字段:initialize / tools/list 上游命名 / isError 修复指引 / stdin 关闭即退出;真机 open→snapshot→click 走捆绑二进制手动验) | F39(v0.2 起页面寻址语义归上游 agent-browser,submodule 钉版) | —(独立二进制 `zhuye-browser-server`) | — | ✅(降级 6 例 + crate 单测 12 例) | — |
 | Shell 会话插件(run → read → kill 生命周期及后台子进程清理) | I14、I16 | —(独立二进制 `zhuye-shell-server`) | — | ✅(zhuye-shell 8 例) | — |
 | Git 工作流插件(分支/PR 探测 + tag checkpoint + Stop 自动 checkpoint hook 永远退出 0) | I15 | —(独立二进制 `zhuye-git-tools-server` + `zhuye-cp-hook`) | — | ✅(zhuye-git 21 例 + git-tools 11 例) | — |
+| 端侧 GGUF 记忆沉淀插件(`memory-distill`:MCP stdio 协议与降级引导 / `TurnSettled` Hook 永远退出 0 / `[plugins.config.memory-distill]` 透传;真实 GGUF 推理走 `local-llm` feature 独立回归) | `test_memory_distill.py`(4 例:stdio 协议 5 工具、Hook fail-open、install+enable+配置透传+TurnSettled 全链路、多架构归档打包直装) | —(独立二进制 `zhuye-memory-distill-server` + `zhuye-memory-distill-hook`) | — | ✅(zhuye-memory-distill 14 单元 + 2 二进制 e2e;zhuye-plugin MCP 配置透传) | — |
+| 外部二进制插件独立多架构包(`kms` / `shell` / `git-tools` / `computer-use`:含宿主与异构架构假二进制的 `.tar.gz` 直装、`bin/<triple>/` 解析、MCP/Hook 端到端及 `zhuye-shell-server` Windows `%ComSpec%` 回退) | `test_binary_plugins_packaging.py`(4 例:kms 建库清单、shell 会话启动与列举、git-tools 摘要与 Stop `zhuye-cp-hook`、computer-use 截屏或结构化 `Unavailable`) | —(独立插件压缩包与多架构探测) | — | ✅(`zhuye-shell-server` 跨平台命令构造 4 单测 + `zhuye-plugin` 架构探测 2 单测) | — |
 | Markdown Git 指令与字面代码隔离 | —(库接口无 serve 入口) | — | — | ✅(代码块、行内代码、链接与引用定义、转义和参数校验) | — |
 | Git 后台命令输出上限与超时 | I15(大仓库截断时统计不可用) | — | — | ✅(双输出流有界读取及超时终止) | — |
 | Git checkpoint 标签失败与回退安全快照 | I15、T20、T20b(子目录快照、干净提交可回退、安全快照失败停止、拒绝覆盖忽略文件) | — | — | ✅(拒绝回退、保留普通提交及子目录回退恢复、文件与目录冲突) | — |
@@ -861,7 +863,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
 | `functional/runtime/test_smart_switch.py` | 1 条(v1.12 智能切换:402 余额耗尽分类 + 跨组 spec_fallback 成功收尾) |
-| **能力覆盖层合计** | **549 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **557 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |

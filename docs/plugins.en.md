@@ -45,18 +45,19 @@ installs the marketplace is always `inline`:
 | Directory | Manifest name | id | Purpose |
 |---|---|---|---|
 | [`plugin-demo/`](../plugins/plugin-demo/) | `demo` | `demo@inline` | Full-capability demo: one minimal runnable sample for each of the six capability types |
-| [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | Screen / mouse / keyboard control (xcap + enigo; build the binary first; on macOS grant Screen Recording and Accessibility permissions) |
+| [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | Screen / mouse / keyboard control (`--features real`: xcap + enigo; standalone 5-target plugin archives or build from source; on macOS grant Screen Recording and Accessibility permissions) |
 | [`browser/`](../plugins/browser/) | `browser` | `browser@inline` | Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; build the binary first — see [plugins/browser/](../plugins/browser/)) |
-| [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (build the binary first) |
-| [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | Resident shell session pool: launch background processes, read output incrementally, write to stdin, kill — good for REPL / dev servers (build the binary first) |
+| [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (standalone 5-target plugin archives or build from source) |
+| [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | Resident shell session pool: launch background processes, read output incrementally, write to stdin, kill — good for REPL / dev servers (standalone 5-target plugin archives or build from source) |
 | [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (gated form, off by default) |
-| [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (build the binary first) |
+| [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (standalone 5-target plugin archives or build from source) |
 | [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | The `web_search` tool (Brave API). **Gated, on by default**; disable removes the tool from the registry (unlike `[active].disallowed_tools`, which only hides it) |
 | [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | v1.12 smart-switch orchestrator: periodically polls balance/plan APIs for credentials declaring `check_via` (default 5 min), proactively cools down exhausted credentials, clears cooldown on top-up recovery, and emits `Routing{group_drained}` when a group drains. **Gated, on by default**; disabling only stops active polling without affecting per-request exhaustion failover (`zhuye-core`) |
 | [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default** |
 | [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`) |
 | [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | **Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. Gated |
 | [`model-routing/`](../plugins/model-routing/) | `model-routing` | `model-routing@inline` | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default, hot-reloadable**) |
+| [`memory-distill/`](../plugins/memory-distill/) | `memory-distill` | `memory-distill@inline` | On-device GGUF write-side memory distillation & two-stage semantic consolidation (independently released plugin shared by CLI and Desktop; build or download plugin archive first) |
 
 ### Gated and in-process RuntimePlugin plugins
 
@@ -96,7 +97,7 @@ has 5; definitions in `crates/runtime/zhuye-cli/src/main.rs`):
 
 | Command | Arguments / flags | Effect |
 |---|---|---|
-| `install` | `<path or name@marketplace>` `--scope <managed\|user\|project\|local>` | Install. A local path is copied into the cache and registered (default `user` scope; locally installed ids are `name@inline`); ids containing `@` go through a registered marketplace path (including the dependency closure) |
+| `install` | `<path / .tar.gz archive / name@marketplace>` `--scope <managed\|user\|project\|local>` | Install. A local directory or `.tar.gz`/`.tgz` standalone plugin archive is validated, unpacked, copied into the cache and registered (default `user` scope; locally installed ids are `name@inline`); ids containing `@` go through a registered marketplace path (including the dependency closure) |
 | `enable` | `<id>` | Add the id to the enabled list (requires it to be **installed** first; otherwise `NotInstalled` is reported); also removes it from `disabled_plugins` if previously disabled |
 | `disable` | `<id>` | Remove from the enabled list and write into `disabled_plugins` (installed files are not deleted) — for default-on gated plugins (web-search / notebook) this is the only effective way to turn them off |
 | `uninstall` | `<id>` `--scope` `--yes` | Double delete: `installed_plugins.json` and the enabled list; default y/N interactive confirmation, `--yes` skips it; `--scope` must match the install scope; the managed scope refuses uninstall (enterprise pin) |
