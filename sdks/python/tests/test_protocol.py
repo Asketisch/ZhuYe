@@ -580,6 +580,8 @@ def test_wire_type_annotations() -> None:
     assert set(get_args(get_type_hints(protocol.PlanApprovalOp)["choice"])) == {"auto_mode", "manual_approve", "revise"}
     assert get_type_hints(protocol.TurnAborted)["reason"] == protocol.AbortReason
     assert protocol.ReviewDecisionDeny.__required_keys__ == {"deny"}
+    assert protocol.ReviewDecisionApproveEdited.__required_keys__ == {"approve_edited"}
+    assert protocol.ReviewDecisionRejectForSession.__required_keys__ == {"reject_for_session"}
     # L143/L145/L146/L148 协议对齐断言
     assert protocol.ImageItem.__required_keys__ == {"type", "data", "mime_type"}
     assert protocol.AskUserInput.__required_keys__ == {"type", "request_id", "prompt"}

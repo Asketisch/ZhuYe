@@ -409,7 +409,8 @@ class ZhuyeAgent:
 
         `decision` 是 wire 形态的 `ReviewDecision`(serde snake_case):
         `"approve"` / `"approve_for_session"`,或
-        `{"deny": {"reason": "..."}}`。透传 wire 值,不做形状转换。
+        `{"approve_edited": {"edited_args": ...}}` / `{"deny": {"reason": "..."}}` /
+        `{"reject_for_session": {"reason": "..."}}`。透传 wire 值,不做形状转换。
         """
         self._write_submission(
             _build_submission(
