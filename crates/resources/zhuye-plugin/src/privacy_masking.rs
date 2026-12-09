@@ -184,12 +184,45 @@ impl PrivacyVault {
     }
 }
 
+/// 判断单个脱敏标记是否匹配 `[sanitize]` 产出的已脱敏形态。
+///
+/// 修复原因：此前 `raw.contains(marker)` 若遇到较短的用户自定义标记（如 `"MASK"`），
+/// 会让含该子串的真实明文密钥（如 `token=MASK_REAL_SECRET_8899`）同时绕过出站脱敏与
+/// `verify_no_secret_leak` 复检。收敛为精确字面量、`scheme://<marker>`（`DB_URL`）
+/// 以及 `[<inner>:<type_id>]`（`typed_marker`）三种合法产出形态。
+fn matches_safe_marker(raw: &str, marker: &str) -> bool {
+    if raw == marker {
+        return true;
+    }
+    if raw
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest == marker)
+    {
+        return true;
+    }
+    let inner = marker.strip_prefix('[').unwrap_or(marker);
+    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    raw.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|body| body.rsplit_once(':'))
+        .is_some_and(|(lhs, suffix)| {
+            lhs == inner
+                && !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
 fn is_already_safe_token(raw: &str, cfg: &PrivacyMaskingConfig) -> bool {
     raw.contains("{{PRIV_")
         || raw.contains("[REDACTED")
         // 用户配置的脱敏标记（如 `<MASKED_SECRET>`）已被 [sanitize] 层先行替换,
-        // 不再二次掩码(修复依据见 PrivacyMaskingConfig::safe_markers doc-comment)。
-        || cfg.safe_markers.iter().any(|marker| raw.contains(marker))
+        // 不再二次掩码(修复依据见 PrivacyMaskingConfig::safe_markers 与 matches_safe_marker)。
+        || cfg
+            .safe_markers
+            .iter()
+            .any(|marker| matches_safe_marker(raw, marker))
         || (cfg.ignore_loopback_ip && (raw == "127.0.0.1" || raw == "0.0.0.0"))
         || cfg.allowlist.iter().any(|allowed| allowed == raw)
 }
@@ -661,5 +694,42 @@ mod tests {
         transform.transform_outbound(&mut batch).unwrap();
         assert_eq!(msg, "token=<MASKED_SECRET>", "自定义 marker 不得被二次掩码");
         assert!(!msg.contains("{{PRIV_"), "marker 不应进入占位符保险库");
+    }
+
+    /// 修复回归：短字面量 `safe_markers` 不得通过子串包含放行真实密钥。
+    #[test]
+    fn short_safe_marker_does_not_bypass_real_secret_substring() {
+        let vault = Arc::new(PrivacyVault::default());
+        let mut cfg = PrivacyMaskingConfig::default();
+        cfg.safe_markers.push("MASK".to_string());
+        let transform = PrivacyTrafficTransform {
+            cfg,
+            vault: Arc::clone(&vault),
+        };
+        let mut msg =
+            "token=MASK url=postgres://MASK typed=[MASK:aws_key] secret=MASK_REAL_SECRET_8899"
+                .to_string();
+        let mut batch = OutboundTextBatch {
+            session_id: "sess-priv-short",
+            turn_id: "turn-short",
+            model: "mock/test",
+            provider: "mock",
+            texts: vec![&mut msg],
+            tool_args: Vec::new(),
+        };
+        transform.transform_outbound(&mut batch).unwrap();
+        assert!(msg.contains("token=MASK "), "精确 marker 应保留: {msg}");
+        assert!(
+            msg.contains("url=postgres://MASK "),
+            "DB_URL marker 应保留: {msg}"
+        );
+        assert!(
+            msg.contains("typed=[MASK:aws_key]"),
+            "typed marker 应保留: {msg}"
+        );
+        assert!(
+            !msg.contains("MASK_REAL_SECRET_8899") && msg.contains("secret={{PRIV_SEC_KEY_ASSIGN_"),
+            "含子串的真实密钥仍必须被掩码: {msg}"
+        );
     }
 }
