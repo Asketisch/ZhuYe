@@ -161,18 +161,51 @@ fn fingerprint_parts(system: &SystemBlocks, tools: &[ToolSpec], model: &str) -> 
     out
 }
 
+/// 判断是否为仅包含 `<system-reminder>` 提醒文本的 User 消息。
+///
+/// 修复原因：`turn-meter`（`pending_plugin_reminder`）与 `recovery_meta` 等在
+/// 请求组装阶段追加到 `messages` 尾部的 `<system-reminder>` 属于易变尾注，
+/// 会在下一迭代变化或不落持久历史；若不跳过，前缀锚点会始终落在这些尾注上，
+/// 导致消息级 `cache_control` 断点每轮失效。
+fn is_reminder_user_message(msg: &ChatMessage) -> bool {
+    let ChatMessage::User(user) = msg else {
+        return false;
+    };
+    let mut has_text = false;
+    for block in &user.blocks {
+        match block {
+            zhuye_llm::ContentBlock::Text { text } => {
+                let trimmed = text.trim_start();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !trimmed.starts_with("<system-reminder>") {
+                    return false;
+                }
+                has_text = true;
+            }
+            zhuye_llm::ContentBlock::Image { .. } => return false,
+        }
+    }
+    has_text
+}
+
 /// 查找前缀锚点 breakpoint 的消息下标。
 ///
-/// 使用 Python 风格负索引:`offset = -1` 是最后一条非 meta 消息,
+/// 使用 Python 风格负索引:`offset = -1` 是最后一条稳定非 meta 消息,
 /// `offset = -2` 是倒数第二,`offset = 0` 是第一条。`offset = -2` 是
 /// Zhuye 的「倒数第二」默认值(据此设置
 /// `DEFAULT_PREFIX_ANCHOR_OFFSET`)。
-/// 没有符合条件的非 meta 消息时返回 `None`。
+/// 跳过 `System`、`Tool` 以及仅包含 `<system-reminder>` 的临时提醒 User 消息；
+/// 没有符合条件的稳定非 meta 消息时返回 `None`。
 pub fn find_prefix_anchor(messages: &[ChatMessage], offset: i32) -> Option<usize> {
     let non_meta: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| !matches!(m, ChatMessage::System(_) | ChatMessage::Tool(_)))
+        .filter(|(_, m)| {
+            !matches!(m, ChatMessage::System(_) | ChatMessage::Tool(_))
+                && !is_reminder_user_message(m)
+        })
         .map(|(i, _)| i)
         .collect();
     if non_meta.is_empty() {
@@ -344,6 +377,26 @@ mod tests {
     fn find_prefix_anchor_none_if_no_non_meta() {
         let msgs = vec![make_system("s"), make_tool("c1", "ok")];
         assert_eq!(find_prefix_anchor(&msgs, -1), None);
+    }
+
+    #[test]
+    fn find_prefix_anchor_skips_trailing_system_reminder_user_messages() {
+        let msgs = vec![
+            make_user("真实用户输入"),
+            make_assistant("已调用工具"),
+            make_tool("c1", "ok"),
+            make_user(
+                "<system-reminder>\n<plugin-reminders version=\"v1\">\n</plugin-reminders>\n</system-reminder>",
+            ),
+        ];
+        // 锚点必须跳过尾部 `<system-reminder>` 消息，停在最后一条稳定对话消息上（下标 1）。
+        assert_eq!(find_prefix_anchor(&msgs, -1), Some(1));
+
+        let only_reminders = vec![
+            make_system("s"),
+            make_user("<system-reminder>\nonly reminder\n</system-reminder>"),
+        ];
+        assert_eq!(find_prefix_anchor(&only_reminders, -1), None);
     }
 
     #[test]

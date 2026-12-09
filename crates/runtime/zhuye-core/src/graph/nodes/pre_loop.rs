@@ -88,19 +88,21 @@ fn format_plugin_reminders(sections: &[(String, String)]) -> Option<String> {
             text.trim_end()
         ));
     }
+    // 修复原因：`u64` 十进制哈希（13–19 位）会被 `privacy-masking` 的银行卡正则
+    // `PII_BANK_CARD`（`\b\d{13,19}\b`）误掩成 `{{PRIV_PII_BANK_CARD_*}}`，浪费
+    // 保险库槽位与审计计数；加 `v` 前缀的十六进制格式永远不会触发数字 PII 误报。
     Some(format!(
-        "{PLUGIN_REMINDERS_PREFIX}version=\"{version}\">\n{body}</plugin-reminders>\n</system-reminder>"
+        "{PLUGIN_REMINDERS_PREFIX}version=\"v{version:016x}\">\n{body}</plugin-reminders>\n</system-reminder>"
     ))
 }
 
-/// 插件动态提醒(turn-meter 等)改为**请求级临时注入**:只把本步渲染结果
-/// 存入 `state.pending_plugin_reminder`,由 `model_call` 组装请求时追加到
-/// 最后一条 user 消息的文本块。不写历史、不落 rollout —— 修复依据见
-/// `AgentState::pending_plugin_reminder` 的 doc-comment。
+/// 插件动态提醒(turn-meter 等)改为**请求级临时注入**:每步重算本步渲染结果并
+/// 覆写 `state.pending_plugin_reminder`(空时置 `None` 清除上一步残留)，由
+/// `model_call` 组装请求时作为独立的尾部 user `<system-reminder>` 消息追加。
+/// 不写历史、不落 rollout —— 修复依据见 `AgentState::pending_plugin_reminder`
+/// 的 doc-comment。
 fn prepare_plugin_dynamic_reminder(state: &mut AgentState, dynamic: &[(String, String)]) {
-    if let Some(next) = format_plugin_reminders(dynamic) {
-        state.pending_plugin_reminder = Some(next);
-    }
+    state.pending_plugin_reminder = format_plugin_reminders(dynamic);
 }
 
 fn dynamic_context_message(memory: &str, checklist: Option<&str>) -> String {
@@ -257,9 +259,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                 },
             );
         }
-        if !plugin_sections.dynamic.is_empty() {
-            prepare_plugin_dynamic_reminder(state, &plugin_sections.dynamic);
-        }
+        prepare_plugin_dynamic_reminder(state, &plugin_sections.dynamic);
         if let Some(section) = active_goal_section(ctx)
             && !state
                 .system_blocks
@@ -1535,7 +1535,7 @@ mod calibration_tests {
         assert!(reminder_1.starts_with(PLUGIN_REMINDERS_PREFIX));
 
         // 动态段落变化时,冻结头与指纹必须完全保持不变,提醒文本只更新
-        // pending 槽位(由 model_call 组装请求时追加到最后一条 user 消息)。
+        // pending 槽位(由 model_call 组装请求时作为尾部 user 消息追加)。
         *dynamic_body.write() = "动态计量2".to_string();
         assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
         assert_eq!(state.frozen_sections_fingerprint, fp_1);
@@ -1557,6 +1557,11 @@ mod calibration_tests {
             state.pending_plugin_reminder.as_deref(),
             Some(expected.as_str())
         );
+
+        // 动态段落清空后再次进入 pre_loop，pending 槽位必须同步清为 None，不得残留上一步提醒。
+        *dynamic_body.write() = String::new();
+        assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
+        assert_eq!(state.pending_plugin_reminder, None);
 
         // FrozenHeader 段落内容变更时，指纹必须改变以触发 PrefixKey 失效。
         *frozen_body.write() = "约束v2".to_string();

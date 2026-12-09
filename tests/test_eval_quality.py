@@ -393,7 +393,14 @@ for line in sys.stdin:
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 messages = request["messages"]
-                prompt = json.dumps(messages[-1], ensure_ascii=False)
+                # 跳过引擎追加在请求尾部的 `<system-reminder>` 提醒（如 turn-meter），
+                # 路由判定必须命中最后一条真实对话消息。
+                real_messages = [
+                    m for m in messages
+                    if not (m.get("role") == "user"
+                            and str(m.get("content", "")).lstrip().startswith("<system-reminder>"))
+                ]
+                prompt = json.dumps(real_messages[-1] if real_messages else messages[-1], ensure_ascii=False)
                 delta, finish = {"content": "已确认"}, "stop"
                 if "对话摘要助手" in prompt:
                     summary_requests.append(request)

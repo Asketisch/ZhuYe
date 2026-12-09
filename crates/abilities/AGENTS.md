@@ -39,6 +39,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 - 叶 crate 不依赖任何其他能力 crate:`zhuye-bm25`(仅 `rankfns`)、`zhuye-sanitize`(仅 `regex` / `serde` / `sha2` / `once_cell` 等基础依赖)。
 - `zhuye-bm25` 被 `zhuye-tools`、`zhuye-memory`、`zhuye-notes` 三方共用 —— **检索能力全层只此一份**。
 - 模型工具规范按名称稳定排序;兼容 provider 的缓存读取与写入用量统一为输入 token 的子集。
+- 提示词前缀缓存锚点(`zhuye-prompt::caching::find_prefix_anchor`)跳过 `System`、`Tool` 以及仅包含 `<system-reminder>` 的临时提醒 User 消息(`turn-meter` / `recovery_meta` 等),确保消息级 `cache_control` 断点落在稳定对话历史而非每轮变化的尾部尾注上。
 - grep 的 BM25 模式按每文件语料计算分数,跨文件保留最高分的有限结果,不能在排序前按遍历顺序截断。
 - grep / glob 的目录遍历在线程池执行,并检查取消令牌,避免阻塞异步运行时。
 - grep 两种模式逐行扫描,单行超过 32 MiB 时显式报错;BM25 两遍扫描统计和评分。
