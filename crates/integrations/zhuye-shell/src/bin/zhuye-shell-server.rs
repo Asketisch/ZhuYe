@@ -25,7 +25,7 @@ fn tools_json() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string", "description": "完整命令行(经 sh -c 执行)"},
+                        "command": {"type": "string", "description": "完整命令行(Unix 经 sh -c；Windows 优先 sh 否则经 %ComSpec% /D /S /C 执行)"},
                         "cwd": {"type": "string", "description": "工作目录(默认系统临时目录)"}
                     },
                     "required": ["command"]
@@ -189,7 +189,7 @@ async fn dispatch_tool(
                     .and_then(Value::as_str)
                     .map_or_else(|| default_cwd.to_path_buf(), PathBuf::from);
                 let session = pool
-                    .run(vec!["sh".into(), "-c".into(), command], &cwd, true)
+                    .run(build_shell_argv(&command), &cwd, true)
                     .map_err(|e| format!("spawn failed: {e}"))?;
                 Ok(format!(
                     "session {} started: {} (cwd {})",
@@ -304,4 +304,99 @@ fn str_arg(args: &Value, key: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(String::from)
         .ok_or_else(|| format!("缺少 {key} 参数"))
+}
+
+/// 构造跨平台 shell 命令行 argv：
+/// - Unix（Linux / macOS）固定走 `sh -c <command>`；
+/// - Windows 若 `PATH` 存在 `sh` / `sh.exe`（如 Git Bash / MSYS2）则沿用 `sh -c`，
+///   否则回退 `%ComSpec% /D /S /C <command>`（默认 `cmd.exe`）。
+fn build_shell_argv(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let comspec = std::env::var("ComSpec")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        build_shell_argv_for(true, has_sh_on_path(), comspec.as_deref(), command)
+    }
+    #[cfg(not(windows))]
+    {
+        build_shell_argv_for(false, true, None, command)
+    }
+}
+
+fn build_shell_argv_for(
+    is_windows: bool,
+    has_sh: bool,
+    comspec: Option<&str>,
+    command: &str,
+) -> Vec<String> {
+    if !is_windows || has_sh {
+        return vec!["sh".into(), "-c".into(), command.into()];
+    }
+    // 修复原因/依据：标准 Windows 环境无 sh.exe，硬编码 `sh -c` 会直接报 spawn failed。
+    let shell_exe = comspec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cmd.exe");
+    vec![
+        shell_exe.into(),
+        "/D".into(),
+        "/S".into(),
+        "/C".into(),
+        command.into(),
+    ]
+}
+
+#[cfg(windows)]
+fn has_sh_on_path() -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os)
+        .any(|dir| dir.join("sh").is_file() || dir.join("sh.exe").is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_always_uses_sh_c() {
+        assert_eq!(
+            build_shell_argv_for(false, false, Some("cmd.exe"), "echo hi"),
+            vec!["sh", "-c", "echo hi"]
+        );
+    }
+
+    #[test]
+    fn windows_prefers_sh_when_available() {
+        assert_eq!(
+            build_shell_argv_for(true, true, Some(r"C:\Windows\System32\cmd.exe"), "echo hi"),
+            vec!["sh", "-c", "echo hi"]
+        );
+    }
+
+    #[test]
+    fn windows_falls_back_to_comspec_or_cmd_without_sh() {
+        assert_eq!(
+            build_shell_argv_for(true, false, Some(r"C:\Windows\System32\cmd.exe"), "dir"),
+            vec![r"C:\Windows\System32\cmd.exe", "/D", "/S", "/C", "dir"]
+        );
+        assert_eq!(
+            build_shell_argv_for(true, false, None, "dir"),
+            vec!["cmd.exe", "/D", "/S", "/C", "dir"]
+        );
+        assert_eq!(
+            build_shell_argv_for(true, false, Some("   "), "dir"),
+            vec!["cmd.exe", "/D", "/S", "/C", "dir"]
+        );
+    }
+
+    #[test]
+    fn build_shell_argv_host_smoke() {
+        let argv = build_shell_argv("echo ok");
+        assert_eq!(argv.last().map(String::as_str), Some("echo ok"));
+        #[cfg(not(windows))]
+        assert_eq!(argv, vec!["sh", "-c", "echo ok"]);
+    }
 }
