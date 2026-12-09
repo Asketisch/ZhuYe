@@ -373,9 +373,13 @@ jobs:
       - name: Install xcap/enigo Linux build deps
         if: runner.os == 'Linux'
         run: |
+          # 修复:ubuntu-24.04 起 libegl-dev 不再传递依赖 libgbm-dev(22.04
+          # 经 mesa 开发链隐式带上),libspa 0.10 链接行引用 -lgbm 直接
+          # 报 rust-lld "unable to find library -lgbm",须显式安装。
           sudo apt-get update && sudo apt-get install -y \
             pkg-config libclang-dev libxcb1-dev libxrandr-dev \
-            libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev
+            libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev \
+            libgbm-dev
 
       - name: Build and package computer-use plugin (real feature)
         shell: bash
