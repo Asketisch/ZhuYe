@@ -48,11 +48,11 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 | Layer | Crates | Responsibilities |
 |----|-------|------|
 | `protocol/` | `zhuye-protocol` | Base types `Submission` / `Op` / `Event` / `EventMsg` / `Item` + the `RolloutRecorder` trait. The common contract of all layers |
-| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers, `Tool` trait + built-in tools, BM25 relevance ranking, `HookEngine`, skills directory, cross-session memory, agent definitions, prompt library, compaction escalation, checkpoint recovery, session notes, output sanitization, evaluation system |
-| `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle, JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock and seccomp), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
-| `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines, goal mode |
-| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing` | MCP client (stdio / streamable-http), LSP, external integrations, streaming session backend (including cron / autopilot / queue), Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), browser control shim (proxying the agent-browser MCP), resident shell session pool, git workflow MCP server, local knowledge-base wiki, model auto-routing plugin core |
-| `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), shared session assembly (session), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
+| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers (with `ProviderCircuitRegistry`), `Tool` trait + built-in tools (including `execution::code_mode` sandboxed VM), BM25 relevance ranking, `HookEngine` (16 events / 10-variant decisions), skills catalog & candidate quarantine, cross-session memory, agent definitions, `PromptSectionContributor` & prompt library, compaction escalation, checkpoint recovery, session notes, one-way + `LlmTrafficTransform` bidirectional sanitization, evaluation system |
+| `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle (`PluginUiHints` & generation-isolated reload), JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock + seccomp with outbound domain allowlist & strict network gating), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
+| `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines (with `flow_runner` conditional flows), goal mode |
+| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing` | MCP client (stdio / streamable-http with PKCE OAuth), LSP, external integrations, streaming session backend (including cron / autopilot / queue), Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), browser control shim (proxying the agent-browser MCP), resident shell session pool, git workflow MCP server, local knowledge-base wiki, model auto-routing plugin core |
+| `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), shared session assembly (`session` with `default_runtime_plugins` & audit helper), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
 
 Layering rule: dependencies may only flow from top to bottom. `protocol` sits at the bottom; any layer
 may depend on it. `runtime` sits at the top, aggregating all layers and exposing the entry points.
@@ -92,7 +92,9 @@ statistics snapshot);
 tool call arguments);
 - `tool_call_args_delta` (streamed tool argument increments);
 - `submission_closed` (deterministic close-out for non-turn
-operations).
+operations);
+- `workspace_changes` (`WorkspaceChangesEvent`, 64 `EventMsg` variants total; settled turn deliverables and git diff summary);
+- `ReviewDecision::ApproveEdited` (parameter modification before tool execution with gate re-evaluation).
 
 For the complete wire semantics, handshake, concurrency ordering, remote tool execution flow, exit and
 error formats, see [sdks/PROTOCOL.md](../sdks/PROTOCOL.md); for the default hook behavior on serve
@@ -209,10 +211,7 @@ permission_mode slot).
 - **Sandbox**: `sandbox_override` (OS sandbox policy delivered per turn,
 passed through `ToolContext.os_sandbox` to BashTool).
 
-Capability assembly: `AgentThread::new` injects the sanitizer (output key redaction), the `HookEngine`
-(including built-in + plugin hooks), the prompt injection guard, the session-level permission_mode
-handle, and the permission resolver into `ToolExecutionQueue`; clones of `NodeContext` are then
-distributed to the individual nodes. Tool surface trimming is covered in the next section.
+Capability assembly: `AgentThread::new` works alongside `zhuye_session::default_runtime_plugins` to inject the sanitizer (output key redaction), the `HookEngine` (including built-in + plugin hooks), the prompt injection guard, `prompt_sections_sink`, `traffic_transforms_sink`, `open_session_audit_log`, the session-level permission_mode handle, and the permission resolver into `ToolExecutionQueue` and `NodeContext`, supporting generation-isolated hot reloads without tearing down active client sessions. Tool surface trimming is covered in the next section.
 
 ### Tool Surface Trimming (the schema sent to the LLM)
 

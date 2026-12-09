@@ -400,7 +400,7 @@ The full set of `ev.msg.type` variants (type definitions in
 | `error` / `stream_error` | submission | Errors (`error` is turned into an exception by `prompt()`) |
 | `shutdown_complete` | submission | Shutdown finished |
 | `submission_closed` | submission | That submission's channel is drained (termination marker for non-turn Ops) |
-| `turn_rewound` / `config_reloaded` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants: see protocol.ts |
+| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (64 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.ts` |
 | `UnknownEventMsg` form | any | Unrecognized variants degrade (`type` keeps its original value), guaranteeing forward compatibility |
 
 Parallel tool arguments from OpenAI-compatible streams, Responses and

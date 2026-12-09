@@ -121,3 +121,31 @@ block". Verdict counters on both sides flow into
 `zhuye_sanitize::guard_stats::GuardStats` (definition side in the
 registry, output side in the queue, sharing one instance), shown in the
 CLI `/status` security section.
+
+## Reversible Outbound & Streaming Privacy Masking (`privacy-masking`)
+
+Complementing the one-way tool-output and rollout redaction above, the
+engine mounts the in-process `RuntimePlugin` **`privacy-masking`** by
+default via the [`LlmTrafficTransform`](../crates/abilities/zhuye-sanitize/src/traffic.rs)
+contract:
+
+- **Outbound masking**: Before a model request leaves the process,
+  outbound text blocks and historical tool arguments are scanned against
+  `zhuye_sanitize::default_patterns` and
+  `zhuye_tools::sanitize::pii::default_pii_rules`, replacing matches with
+  in-memory session-scoped placeholders (`{{PRIV_<KIND>_<ID>}}`) while
+  respecting `allowlist` and `ignore_loopback_ip`.
+- **Streaming & tool-arg unmasking**: Each response stream uses a
+  `StreamDeltaUnmasker` backed by `DelimitedPlaceholderBuffer` to restore
+  placeholders across arbitrary SSE chunk and UTF-8 boundaries; tool
+  arguments are unmasked in memory via `unmask_tool_args` inside
+  `ToolExecutionQueue` right before execution, while persisted rollout
+  logs remain redacted.
+- **Fail-closed leak recheck**: With `block_unmasked_leak = true`
+  (default), a second outbound scan catches any remaining unmasked high-risk
+  secret and returns `TrafficTransformError` to **fail-closed** abort the
+  request.
+
+Tune these options under `[plugins.config.privacy-masking]` or unload the
+plugin via `[plugins].disabled_plugins = ["privacy-masking"]` (see
+[configuration.en.md](configuration.en.md)).

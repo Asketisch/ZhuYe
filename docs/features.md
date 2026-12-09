@@ -245,22 +245,22 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 - **TTFT 拆解** —— telemetry 记录 prepare / first_byte 毫秒;
 - **models.dev 目录后台刷新**(默认启用 `model-routing` 插件)—— 通过进程内 `RuntimePlugin` 按 24h TTL 后台刷新
   (mock / `ZHUYE_MODELS_DEV_REFRESH=0` / 禁用 `model-routing` 插件时跳过)。
-- **自动切换模型插件(`model-routing`,默认启用)** —— 封装启发式分级与迟滞防抖(`TierRouter`)、`effort` 映射、`fallbacks` 跨模型降级与 `QuotaTracker` 配额冷却,支持 `[plugins.config.model-routing]` 配置并兼容存量 `[routing.main]`,可在 `[plugins].disabled_plugins` 热禁用以回归纯核心单模型直连。
+- **自动切换模型插件(`model-routing`,默认启用)** —— 封装启发式分级与迟滞防抖(`TierRouter`)、`effort` 映射、`fallbacks` 跨模型降级、策略调度(`sticky` / `rotate` / `usage` / `expiry_first`)、轻量意图路由(`intent_routing`)、`[model_discovery].tos_avoid` 避险过滤、自适应熔断(`ProviderCircuitRegistry`)与 `QuotaTracker` 配额冷却,支持 `[plugins.config.model-routing]` 配置并兼容存量 `[routing.main]`,可在 `[plugins].disabled_plugins` 热禁用以回归纯核心单模型直连。
+- **默认进程内扩展 `RuntimePlugin` 套件（`zhuye_session::default_runtime_plugins`）** —— 默认开箱即用装配：`privacy-masking`（双向可逆脱敏）、`deliverables`（`TurnSettled` 工作区 `WorkspaceChanges` 摘要与 `present` 工具）、`btw`（旁白只读侧通道）、`arena`（多模型并行盲测对比）、`spill-locator`（`fetch_artifact` 线程作用域分页读）、`memory-curator`（并发租约巩固）、`skill-curator`（`.zhuye/skills-candidates/` 隔离审批晋升）、`turn-meter`（动态提醒槽计量）、`harness-profile`（`balanced`/`minimal`/`strict` 档位）、`code-mode`（受限脚本编排）、`workflow-dag`（条件分支/并行 DAG 执行）；支持 `PromptSectionContributor`、`LlmTrafficTransform`、`PluginUiHints` 与代际隔离热重载（`PluginReloadMode::DeferredForActiveSessions`）。
 
 ## 安全闸门(默认)
 
 三层闸门叠加,默认全部生效:
 
 - **权限模式**(`zhuye-permissions`)—— 决定哪些操作要问、哪些直接放行、
-  哪些直接禁止;`bash` 默认 Prompt 权限,`web_search` 默认 Auto;
-- **hooks**(`zhuye-hooks`)—— 15 类事件、9 种决策,能在工具执行前后以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、拦调用、插话、否决 turn 完成;
+  哪些直接禁止;`bash` 默认 Prompt 权限,`web_search` 默认 Auto;审批支持 `ApproveEdited` 参数修改再授权;
+- **hooks**(`zhuye-hooks`)—— 16 类事件、9 类具体动作 + `Combined` 决策,能在工具执行前后、回合收敛结算(`TurnSettled`)以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、附带协议事件(`EmitEvent`)、拦调用、插话、否决 turn 完成;
 - **OS 沙箱**(`zhuye-sandbox`)—— macOS 用 Seatbelt、Linux 用 Landlock
-  限写和 seccomp 限网;Linux 沙箱启用时,限制无法安装即失败关闭。
+  限写和 seccomp 限网;支持 `[sandbox].network_allowlist` 出站域名白名单与 `strict_network` 严格模式;Linux 沙箱启用时,限制无法安装即失败关闭。
   macOS 断网仍放行本机与 Unix socket;Linux 默认阻止创建和连接套接字。
 
-另有 **prompt injection guard**(F01 起默认开启)与**输出脱敏**
-(`zhuye-sanitize`,见 [docs/sanitize.md](sanitize.md)),对工具输出做密钥脱
-敏。**审计**(`zhuye-audit`)与**密钥加密存储**(`zhuye-secrets`,AES-256-GCM
+另有 **prompt injection guard**(F01 起默认开启)与**单向/双向脱敏**
+(`zhuye-sanitize` + 默认挂载的 `privacy-masking` 插件,见 [docs/sanitize.md](sanitize.md)),对工具输出、落盘 rollout 与离机 LLM 请求/流式响应做密钥与 PII 防护（命中高危明文泄漏时 fail-closed 拦截）。**审计**(`zhuye-audit`)与**密钥加密存储**(`zhuye-secrets`,AES-256-GCM
 + machine key)提供不可绕过的审计记录与密钥落盘保护。注意:审计可按
 `[telemetry].activity` 配置关闭,不是无条件每轮必落。字段级说明见
 [tools-and-hooks.md](tools-and-hooks.md)。
@@ -269,8 +269,7 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 
 - **MCP 客户端**(`zhuye-mcp`)—— stdio / streamable-http 两种传输;
   http 传输支持客户端侧 OAuth(`[mcp_servers.<name>.oauth]`:静态 token /
-  `token_env` / 客户端凭据 / refresh token,token 端点缺省时按受保护资源
-  元数据自动发现),服务端要求授权而无可用凭据时明确上报「需要授权」;
+  `token_env` / 客户端凭据 / `refresh_token` / `authorization_code` PKCE S256 + `LoopbackAuthServer` 回环回调与 `zhuye-secrets` 加密持久化和自动续期,token 端点缺省时按 RFC 9728 / RFC 8414 自动发现),服务端要求授权而无可用凭据时明确上报 `McpError::AuthRequired`;
   服务端增删工具( `notifications/tools/list_changed`)时工具注册表同步刷新;
 - **LSP**(`zhuye-lsp`)—— 语言服务器集成;激活由 `[lsp_servers]` 配置驱动
   (语义不变),另有 `lsp` 门控插件承载**粗粒度开关**(显式禁用即整体

@@ -17,12 +17,12 @@
 | 能力 | 能做什么 | 更多细节 |
 |---|---|---|
 | **一套引擎，三种用法** | 支持作为 Rust 库直接嵌入、通过命令行单轮运行，或经 Python / TypeScript SDK 常驻调用；业务代码里的函数注册后就能直接让模型调用 | [SDK 指南](docs/sdk.md) |
-| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；能按模型自动匹配提示词，并在额度耗尽或任务复杂度变化时自动切换凭据或模型档位（默认启用 `smart-switch`、`model-routing`） | [提示词](docs/prompts.md) · [模型路由](plugins/model-routing/README.md) · [智能切换](plugins/smart-switch/README.md) |
-| **长会话与成本优化** | 接近上下文上限时先本地裁剪、必要时再生成摘要；大段工具输出自动截断或落盘按需读取；支持按需开启提示词缓存保温，按预期收益自动续热 | [特性与边界](docs/features.md) · [配置说明](docs/configuration.md) |
-| **长期记忆与偏好** | 按项目、用户和 agent 隔离存放长期记忆，每轮按当前提问按需召回；agent 学到的用户偏好需经确认后才生效 | [记忆机制](#长期记忆机制) |
-| **多 Agent 编排** | 内置同步/异步子代理、互不干扰的并发侧通道，以及多角色讨论、团队任务、DAG 流水线和目标模式 | [架构详解](docs/architecture.md) |
-| **可组合插件扩展** | 单个插件可打包命令、子代理、技能、Hooks、MCP 服务与 WASM 工具并支持热重载；浏览器、桌面操作、常驻 Shell、本地知识库等可按需挂载 | [插件指南](docs/plugins.md) |
-| **三层安全护栏** | 权限审批 + Hooks 拦截改写（15 类事件、9 种决策）+ 系统级沙箱（macOS Seatbelt / Linux Landlock），配合防提示注入、输出脱敏与审计日志 | [工具与 Hooks](docs/tools-and-hooks.md) · [脱敏说明](docs/sanitize.md) |
+| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；按模型自动匹配提示词，提供策略路由（`sticky` / `rotate` / `usage` / `expiry_first`）、意图分级与自适应熔断，额度耗尽或异常时自动切换凭据/模型档位 | [提示词](docs/prompts.md) · [模型路由](plugins/model-routing/README.md) · [智能切换](plugins/smart-switch/README.md) |
+| **长会话与成本优化** | 接近上下文上限时先本地裁剪、必要时再生成摘要；超长工具输出自动截断或落盘按需按行定位读取（`spill-locator`）；支持按需开启提示词缓存保温，按预期收益自动续热 | [特性与边界](docs/features.md) · [配置说明](docs/configuration.md) |
+| **长期记忆与偏好** | 按项目、用户和 agent 隔离存放长期记忆，每轮按当前提问按需召回并支持并发租约巩固（`memory-curator`）；agent 学到的用户偏好需经确认后才生效 | [记忆机制](#长期记忆机制) |
+| **多 Agent 编排** | 内置同步/异步子代理、互不干扰的并发侧通道（含 `/btw` 旁白只读问答与盲测对比 `arena`），以及多角色讨论、团队任务、条件并行 DAG 流水线和目标模式 | [架构详解](docs/architecture.md) |
+| **可组合插件扩展** | 单个插件可打包命令、子代理、技能、Hooks、MCP 服务（HTTP 传输支持 PKCE S256 OAuth）与 WASM 工具并支持热重载；内置默认启用可逆脱敏、交付物汇总、旁白、盲测、技能策展、计量与受限代码编排等扩展插件 | [插件指南](docs/plugins.md) |
+| **三层安全护栏** | 权限审批（含参数编辑再授权 `ApproveEdited`）+ Hooks 拦截改写（16 类事件、9 类具体决策）+ 系统级沙箱（macOS Seatbelt / Linux Landlock，支持出站域名白名单与严格网络门控），配合防提示注入、出站/流式可逆脱敏与审计日志 | [工具与 Hooks](docs/tools-and-hooks.md) · [脱敏说明](docs/sanitize.md) |
 | **断点恢复与稳定协议** | 会话全程以 JSONL 落盘，支持按 ID、最近会话或序号续跑与分叉；对外采用冻结的 Protocol v0（只增不改），SDK 遇新事件自动降级 | [CLI 参考](docs/cli.md) · [协议规范](sdks/PROTOCOL.md) |
 
 ## 家族项目

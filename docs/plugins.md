@@ -54,15 +54,31 @@ README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全
 
 ### 门控型与进程内 RuntimePlugin 插件
 
-goal-queue / web-search / notebook / verify-hooks / lsp / smart-switch 是**门控型**插件;
-`model-routing` 是 Plugin v2 首款**进程内有状态 `RuntimePlugin`**:
+`BUNDLED_PLUGIN_DEFAULTS`（定义于 `crates/resources/zhuye-plugin/src/bundled.rs`，共 **20 项**）统一管理所有门控型插件与内置进程内 `RuntimePlugin` 的默认开关；禁用任一默认开启插件统一写入 `[plugins].disabled_plugins` 或执行 `zhuye plugin disable <name>`：
 
-- **默认开**(web-search / notebook / smart-switch / model-routing):空配置下开箱即用(smart-switch 在无 quota 声明时零开销);
-  关闭走 `zhuye plugin disable <id>@inline` 或 config
-  `[plugins].disabled_plugins`(其中 `model-routing` 禁用后同步撤下切模钩子并取消 `models.dev` 后台刷新协程,且支持运行中配置热重载);
-- **默认关**(goal-queue / verify-hooks / lsp):enable 后等价于原有
-  config 路径显式启用(lsp 的激活另需 `[lsp_servers]` 定义);
-- 纯工具门控型插件不热重载,进程内 `RuntimePlugin` 与磁盘声明式插件支持在 `[plugins]` / `[plugins.config.<name>]` 变更时热重载。
+- **默认开（门控型）**：`web-search`、`notebook`、`smart-switch`（可配置余额/套餐主动轮询；无 quota 声明时零开销）。
+- **默认关（门控型）**：`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`（`enable` 后按需启用对应工具或挂接）。
+- **默认开（进程内 `RuntimePlugin` 套件，由 `zhuye_session::default_runtime_plugins` 统一装配并支持配置热重载）**：
+
+| 插件名 | 能力与暴露工具 | 说明 |
+|---|---|---|
+| `model-routing` | 路由 hook、配额冷却与 `models.dev` 刷新 | 自动分级与跨模型 fallback |
+| `background-watch` | 后台防轮询引导 hook 与空闲完成唤醒 | 与 `[plugins.config.background-watch]` 联动 |
+| `privacy-masking` | `privacy_status` 与 `LlmTrafficTransform` | 出站可逆密钥/PII 替换、SSE 流式还原与二次防漏阻断 |
+| `deliverables` | `present`、`TurnSettled` → `WorkspaceChanges` | 收集工作区 git 变更与显式交付清单 |
+| `btw` | `btw`（`ComposerMenu` UI 槽位） | 基于 side-channel 的并发旁白只读问答，不污染主历史 |
+| `arena` | `arena_compare`、`arena_vote`（`ExtensionCenter` / `TelemetryTab`） | 多模型并行匿名盲测对比与胜率统计 |
+| `spill-locator` | `fetch_artifact` | 按线程与行偏移安全读取超长工具结果溢出落盘文件 |
+| `memory-curator` | `memory_curator_stats`、`memory_consolidate` | 记忆访问热度统计、租约并发锁与自动巩固策展 |
+| `skill-curator` | `skill_candidate_list` / `stage` / `review` | 维护 `.zhuye/skills-candidates/` 隔离区、供应链扫描与审批晋升到 `.zhuye/skills/` |
+| `turn-meter` | `TurnMeterSection`（`DynamicReminder`） | 回合级上下文计量与压缩压力提醒 |
+| `harness-profile` | `harness_profile_status`（`ExtensionCenter`） | 运行时切换 `balanced`（默认）/ `minimal` / `strict` 档位 |
+| `code-mode` | `code_execute`、`code_store` | 有界 VM 多步工具脚本与键值存储编排（子调用走完整审批与沙箱链路） |
+| `workflow-dag` | `workflow_run_dag`、`workflow_resume_dag` | 条件分支与并行波次工作流 DAG 断点执行引擎 |
+
+上述声明了受控 UI 提示（`PluginUiHints`）的插件，可在宿主桌面端预定义槽位（扩展中心 `ExtensionCenter` / 输入框菜单 `ComposerMenu` / 观测页签 `TelemetryTab`）渲染安全入口；所有内置插件均支持在 `[plugins.config.<name>]` 下调优或写入 `[plugins].disabled_plugins` 完整卸载。
+
+- 纯工具门控型插件（如 `web-search` / `notebook` / `goal-queue`）开关不热重载，变更需重启会话；进程内 `RuntimePlugin` 与磁盘声明式插件支持在 `[plugins]` / `[plugins.config.<name>]` 变更时热重载，默认遵循 `DeferredForActiveSessions` 等待在途回合结束后原子切换代际。
 
 ⚠️ 注意 `plugin-demo` 的目录名是 `plugin-demo`,但 manifest 的
 `name = "demo"` —— **目录名与清单名可以不同,插件 id 以清单

@@ -378,7 +378,7 @@ Unread global events are stored in a private temporary file and returned in orde
 | `side_channel_started` / `side_channel_finished` | submission / global | side-channel agent (WP9): user-initiated concurrent agent; `finished` has the three states done / cancelled / error |
 | `side_channel_status` | submission | The response to `submit_op({"type":"query_side_channels"})` (channels snapshot array) |
 | `submission_closed` | submission | That submission's channel is drained (termination marker for non-turn Ops) |
-| `turn_rewound` / `config_reloaded` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants: see protocol.py |
+| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (64 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.py` |
 | `UnknownEventMsg` form | any | Unrecognized variants degrade (`type` keeps its original value), guaranteeing forward compatibility |
 
 Parallel tool arguments from OpenAI-compatible streams, Responses and

@@ -80,11 +80,11 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
 | 层 | Crate | 职责 |
 |----|-------|------|
 | `protocol/` | zhuye-protocol | Submission / Op / EventMsg / Item + RolloutRecorder trait。所有层的公共契约 |
-| `abilities/` | llm, tools, bm25, hooks, skills, memory, agent-def, prompt, compact, recovery, notes, sanitize, eval | 能力原语:ModelClient trait + providers、Tool trait + 内置工具、BM25 检索、HookEngine、压缩 escalation、评测等 |
-| `resources/` | config, permissions, plugin, rollout, telemetry, sandbox, audit, secrets, ast, fs, git, wasm | 配置热重载、权限规则、插件 lifecycle、JSONL 持久化、tree-sitter 代码搜索、审计、加密密钥存储、共享文件原语、git 能力族、WASM 组件插件宿主 |
-| `orchestration/` | subagent, discussion, task, pipeline, goal | 多 agent 编排:子代理工厂(并发在途≤16)、讨论编排、任务/团队/squad、DAG 流水线、目标模式、side-channel(zhuye-core) |
-| `integrations/` | mcp, lsp, integration, stream, computer-use, browser, shell, git-tools, kms, model-routing | MCP 客户端(stdio/streamable-http)、LSP、流式会话后端(含 cron / autopilot)、Computer Use、浏览器控制 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体(computer-use / browser / shell / git-tools / kms / model-routing 六者是 `plugins/*` 的能力核心,不进 SDK facade) |
-| `runtime/` | core, session, exec, cli, zhuye, py | AgentThread + StateGraph、共享会话装配、headless、CLI 入口、lib facade(百余个 re-exports + Builder)、PyO3 绑定 |
+| `abilities/` | llm, tools, bm25, hooks, skills, memory, agent-def, prompt, compact, recovery, notes, sanitize, eval | 能力原语:ModelClient trait + providers(含自适应熔断)、Tool trait + 内置工具(`code_mode` 批执行沙箱)、BM25 检索、HookEngine(16 事件 / 10 决策)、压缩 escalation、出站与流式可逆脱敏、评测等 |
+| `resources/` | config, permissions, plugin, rollout, telemetry, sandbox, audit, secrets, ast, fs, git, wasm | 配置热重载(含路由策略)、权限规则、插件 lifecycle(含 UI hints 与代际热重载)、JSONL 持久化、系统沙箱(含出站域名白名单与严格网络门控)、tree-sitter 代码搜索、审计、加密密钥存储、共享文件原语、git 能力族、WASM 组件插件宿主 |
+| `orchestration/` | subagent, discussion, task, pipeline, goal | 多 agent 编排:子代理工厂(并发在途≤16)、讨论编排、任务/团队/squad、DAG 流水线(含 `flow_runner` 静态流图执行)、目标模式、side-channel(zhuye-core) |
+| `integrations/` | mcp, lsp, integration, stream, computer-use, browser, shell, git-tools, kms, model-routing | MCP 客户端(stdio/streamable-http 含 PKCE OAuth)、LSP、流式会话后端(含 cron / autopilot)、Computer Use、浏览器控制 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体(computer-use / browser / shell / git-tools / kms / model-routing 六者是 `plugins/*` 的能力核心,不进 SDK facade) |
+| `runtime/` | core, session, exec, cli, zhuye, py | AgentThread + StateGraph、共享会话装配(含 `default_runtime_plugins` 进程内默认插件套件与审计日志)、headless、CLI 入口、lib facade(百余个 re-exports + Builder)、PyO3 绑定 |
 
 ### 核心数据流
 

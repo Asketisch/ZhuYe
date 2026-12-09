@@ -207,6 +207,12 @@ tools: [bash]
 | `deny` (alias `block`) | reject, `reason` is shown to the user |
 | `ask` | escalate to human confirmation, `reason` is the question |
 | `inject` (alias `message`) | inject a system reminder (`reason` is the content) |
+| `switch_model` | switch model during `BeforeModelCall` / `OnModelPoolExhausted` with `model_spec`, optional `effort`, and `reason` |
+| `cooldown_credential` | cool down a credential (`AfterModelCall`) with `provider` / `label` / `duration_ms` and optional `quota_notice` |
+| `emit_event` | emit an auxiliary read-only protocol event (e.g. `TurnSettled` emitting `WorkspaceChanges`) via serialized `EventMsg` JSON |
+
+- **Plugin config passthrough**: when `[user_config.<key>]` is declared in the manifest and configured under `[plugins.config.<name>]`, the host fills defaults, validates types/bounds, and exports the JSON via `ZHUYE_PLUGIN_CONFIG_JSON`.
+- **Model lifecycle & turn settlement events**: `hooks.json` also accepts `before_model_call`, `on_model_pool_exhausted`, `after_model_call`, and `turn_settled`.
 
 - **fail-closed**: timeout / non-zero exit → Deny (if the guard is
   unavailable, rather reject).
@@ -252,8 +258,7 @@ no network / no environment variables.
 
 ### 4.1 Two worlds
 
-`wit/plugin.wit` (`package zhuye:plugin@0.1.0`) defines two worlds; a
-component implements whichever one it needs:
+`wit/plugin.wit` (`package zhuye:plugin@0.1.0`) and `wit/v0.2.0/plugin.wit` (`package zhuye:plugin@0.2.0`) define two worlds (host instantiates adaptively; `@0.2.0` is recommended for new components):
 
 - **`zhuye-hook`**: `handle(event) -> result<string, string>` — event
   JSON in, decision JSON out (the `decision` protocol is identical to
@@ -261,7 +266,8 @@ component implements whichever one it needs:
 - **`zhuye-tool`**: `describe() -> string` (returns the tool
   declaration JSON) + `invoke(args) -> result<string, string>` (returns
   the full protocol-layer ToolOutput wire shape: `content` / `is_error` /
-  `metadata` / `elapsed_ms`, none may be missing).
+  `metadata` / `elapsed_ms`, none may be missing);
+- **`@0.2.0` stateful `host-context`**: additionally imports `get-config()` (reads validated `[plugins.config.<name>]` JSON) and `state-get` / `state-set` / `state-delete` (bounded in-memory cross-turn KV up to 64 keys / 64 KiB shared between hooks and tools in the same plugin) while keeping the no-FS, no-network, no-env sandbox boundary. `@0.1.0` stateless components remain backward compatible.
 
 The ABI deliberately picks **JSON strings**: dynamic-language authors
 need not generate strongly typed bindings.
@@ -477,6 +483,9 @@ For the Rust part of a plugin repo:
   `[plugins.config.<name>]` (ShellHook through the `ZHUYE_PLUGIN_CONFIG_JSON`
   env var; `@0.2.0` WASM components through `get-config()`), with field
   type / bounds validated by the host; unset keys fall back to `default`.
+- **Controlled UI slots (`[ui_hints]`)**: `plugin.toml` (or `RuntimePlugin::ui_hints()`) may declare `[[ui_hints.entries]]` bound strictly to predefined host desktop slots (`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`), specifying `id`, `slot`, `label`, and optional `description` / `command`. Arbitrary UI injection is not permitted.
+- **Generation-isolated hot reload**: `reload_plugins_v2` defaults to `PluginReloadMode::DeferredForActiveSessions`; when turns are in flight, reloads stage into a pending generation (tracked per thread via `SessionGenerationState`) and swap atomically after active turns settle.
+- **In-process `RuntimePlugin` extensions**: alongside tools, hooks, and background tasks, `PluginContributions` also supports `PromptSectionContributor` (frozen/dynamic system prompt sections) and `LlmTrafficTransform` (bidirectional outbound/stream transforms with `StreamDeltaUnmasker`).
 
 ---
 

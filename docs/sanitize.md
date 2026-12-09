@@ -103,3 +103,13 @@ hook 与本层互不替代。指纹算法与 audit 日志 / rollout 一致
 (SHA-256 小写 hex),支持"哪条输入触发了哪次拦截"的跨层关联。
 两侧裁决计数进 `zhuye_sanitize::guard_stats::GuardStats`(定义侧在
 registry、输出侧在 queue,共享同一实例),CLI `/status` 安全段展示。
+
+## 出站与流式双向可逆脱敏（`privacy-masking`）
+
+除上述**单向**工具输出与落盘脱敏之外，系统还默认挂载进程内 `RuntimePlugin` **`privacy-masking`**，通过 [`LlmTrafficTransform`](../crates/abilities/zhuye-sanitize/src/traffic.rs) 契约对离机模型流量执行**会话级可逆替换**：
+
+- **出站脱敏**：请求发送前，对文本块与历史消息中的工具参数统一扫描 `zhuye_sanitize::default_patterns` 密钥规则及 `zhuye_tools::sanitize::pii::default_pii_rules` 个人敏感信息规则，替换为仅驻留内存映射表的占位符 `{{PRIV_<KIND>_<ID>}}`（`allowlist` 与可选的回环地址 `127.0.0.1` / `0.0.0.0` 按配置放行）。
+- **流式还原**：单条流式通道通过 `StreamDeltaUnmasker` 与 `DelimitedPlaceholderBuffer` 跨 SSE chunk 及 UTF-8 边界无损缓冲并还原占位符；工具派发前经 `unmask_tool_args` 在 `ToolExecutionQueue` 内存中还原真实参数，落盘 rollout 仍保留脱敏态。
+- **防漏二次复检**：`block_unmasked_leak = true`（默认）时对出站文本执行二次扫描，若仍检出未屏蔽明文密钥则触发 `TrafficTransformError` 并 **fail-closed 阻断请求**。
+
+可通过 `[plugins.config.privacy-masking]` 细粒度调节开关，或通过 `[plugins].disabled_plugins = ["privacy-masking"]` 整体卸载（详见 [configuration.md](configuration.md)）。

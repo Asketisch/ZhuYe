@@ -60,22 +60,29 @@ installs the marketplace is always `inline`:
 
 ### Gated and in-process RuntimePlugin plugins
 
-goal-queue / web-search / notebook / verify-hooks / lsp / smart-switch are **gated**
-plugins; `model-routing` is Plugin v2's first **in-process stateful
-`RuntimePlugin`**:
+`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/zhuye-plugin/src/bundled.rs`, **20 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].disabled_plugins` or `zhuye plugin disable <name>`:
 
-- **On by default** (web-search / notebook / smart-switch / model-routing): with empty
-  config, behavior is identical to before pluginization (smart-switch has zero overhead when no quota is declared); turn off via
-  `zhuye plugin disable <id>@inline` or config `[plugins].disabled_plugins`
-  (disabling `model-routing` also tears down its model-switch hooks and
-  cancels the `models.dev` background refresh task, with hot reload of the
-  running config supported);
-- **Off by default** (goal-queue / verify-hooks / lsp): enabling is
-  equivalent to the original explicit config path (lsp additionally needs
-  `[lsp_servers]` definitions);
-- pure tool-gated plugins are not hot-reloaded; the in-process
-  `RuntimePlugin` and disk-declared plugins hot-reload on
-  `[plugins]` / `[plugins.config.<name>]` changes.
+- **On by default (gated)**: `web-search`, `notebook`, `smart-switch` (active quota polling when credentials declare `check_via`; zero overhead otherwise).
+- **Off by default (gated)**: `goal-queue`, `verify-hooks`, `lsp`, `tool-defer`.
+- **On by default (in-process `RuntimePlugin` suite, assembled via `zhuye_session::default_runtime_plugins` with hot-reload support)**:
+
+| Plugin | Capabilities & Exposed Tools | Role |
+|---|---|---|
+| `model-routing` | Routing hooks, quota cooldown & `models.dev` refresh | Tiered routing & cross-model fallback |
+| `background-watch` | Anti-polling watch hooks & idle completion wake | Configured under `[plugins.config.background-watch]` |
+| `privacy-masking` | `privacy_status` & `LlmTrafficTransform` | Outbound reversible secret/PII masking, streaming unmask & fail-closed leak recheck |
+| `deliverables` | `present`, `TurnSettled` → `WorkspaceChanges` | Summarizes git workspace changes and explicit deliverables |
+| `btw` | `btw` (`ComposerMenu` UI slot) | Concurrent read-only aside Q&A via side channel without polluting main history |
+| `arena` | `arena_compare`, `arena_vote` (`ExtensionCenter` / `TelemetryTab`) | Parallel multi-model blind comparison and win-rate tallying |
+| `spill-locator` | `fetch_artifact` | Thread-scoped, line-ranged retrieval of spilled large tool outputs |
+| `memory-curator` | `memory_curator_stats`, `memory_consolidate` | Access-heat tracking, lease locking & memory consolidation |
+| `skill-curator` | `skill_candidate_list` / `stage` / `review` | Isolates `.zhuye/skills-candidates/`, scans supply-chain/secrets & promotes after approval |
+| `turn-meter` | `TurnMeterSection` (`DynamicReminder`) | Per-turn context metering and compaction pressure reminders |
+| `harness-profile` | `harness_profile_status` (`ExtensionCenter`) | Switches `balanced` (default), `minimal`, or `strict` runtime harness modes |
+| `code-mode` | `code_execute`, `code_store` | Bounded VM multi-step tool scripting with full permission/sandbox enforcement |
+| `workflow-dag` | `workflow_run_dag`, `workflow_resume_dag` | Conditional branching and parallel-wave DAG workflow execution with checkpoint resume |
+
+Plugins declaring controlled `PluginUiHints` populate predefined host desktop slots (`ExtensionCenter`, `ComposerMenu`, `TelemetryTab`). Pure tool-gated flags require a session restart, whereas in-process `RuntimePlugin`s and disk plugins hot-reload on `[plugins]` / `[plugins.config.<name>]` edits (deferring generation swaps for active sessions by default via `PluginReloadMode::DeferredForActiveSessions`).
 
 ⚠️ Note that `plugin-demo`'s directory name is `plugin-demo`, but its
 manifest says `name = "demo"` — **the directory name and the manifest name

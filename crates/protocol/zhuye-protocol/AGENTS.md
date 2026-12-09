@@ -12,10 +12,11 @@
 |------|-----------|
 | `src/op.rs` | `Op` 操作枚举（客户端 → 引擎），serde 以 `type` 标签（snake_case）编码 |
 | `src/op_prompt.rs` | `Op::PromptCommand`（`/prompt`）的 `PromptAction` 与 `PromptSelection` 三态选择策略（default / auto / manual） |
-| `src/event_msg/mod.rs` | `EventMsg` 事件枚举本体；各域负载类型拆到同目录子模块 |
+| `src/event_msg/mod.rs` | `EventMsg` 事件枚举本体（64 变体）；各域负载类型拆到同目录子模块 |
+| `src/event_msg/workspace.rs` | `WorkspaceChangesEvent` / `WorkspaceChangeFile` / `WorkspaceChangeKind`（回合收敛交付物与工作区 git 变更汇总） |
 | `src/event.rs` | `Event` 外壳：事件 id + 消息体 |
 | `src/submission.rs` | `Submission` 提交信封，一次提交的请求单元 |
-| `src/item.rs` | 会话与输入项数据类型，`ToolError` 也定义在此 |
+| `src/item.rs` | 会话与输入项数据类型，`ToolError` 与 `ReviewDecision`（含参数修改再授权 `ApproveEdited`）定义在此 |
 | `src/recorder.rs` | `RolloutRecorder` trait 与 `RolloutRecord` 持久化记录 |
 | `src/error.rs` | `ProtocolError` 协议层错误类型 |
 | `src/lib.rs` | 模块声明与对外 re-export 汇总 |

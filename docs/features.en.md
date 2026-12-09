@@ -269,10 +269,8 @@ via the `cache_warming` event; `warm_cached_tokens` can be checked against later
   the background via an in-process `RuntimePlugin` on a 24h TTL (skipped for mock /
   `ZHUYE_MODELS_DEV_REFRESH=0` / when the `model-routing` plugin is disabled);
 - **Model auto-routing plugin (`model-routing`, on by default)** — packages heuristic tiering with
-  hysteresis (`TierRouter`), `effort` mapping, `fallbacks` cross-model downgrade and `QuotaTracker`
-  quota cooldown; configurable via `[plugins.config.model-routing]` with legacy `[routing.main]`
-  compatibility, and hot-disableable via `[plugins].disabled_plugins` to return to the plain core
-  single-model direct connection.
+  hysteresis (`TierRouter`), `effort` mapping, `fallbacks` cross-model downgrade, scheduling strategies (`sticky` / `rotate` / `usage` / `expiry_first`), lightweight `intent_routing`, `[model_discovery].tos_avoid` compliance filtering, adaptive circuit breaking (`ProviderCircuitRegistry`), and `QuotaTracker` quota cooldown; configurable via `[plugins.config.model-routing]` with legacy `[routing.main]` compatibility, and hot-disableable via `[plugins].disabled_plugins`.
+- **Default in-process `RuntimePlugin` suite (`zhuye_session::default_runtime_plugins`)** — mounts `privacy-masking` (bidirectional masking), `deliverables` (`TurnSettled` → `WorkspaceChanges` + `present`), `btw` (read-only side-channel aside Q&A), `arena` (parallel blind multi-model comparison), `spill-locator` (`fetch_artifact`), `memory-curator` (lease-locked memory consolidation), `skill-curator` (`.zhuye/skills-candidates/` quarantine & review promotion), `turn-meter` (`DynamicReminder` turn meter), `harness-profile` (`balanced` / `minimal` / `strict`), `code-mode` (bounded script orchestration), and `workflow-dag` (conditional/parallel DAG checkpoints), with `PromptSectionContributor`, `LlmTrafficTransform`, `PluginUiHints`, and `PluginReloadMode::DeferredForActiveSessions` generation-isolated hot reload.
 
 ## Security Gates (default)
 
@@ -280,29 +278,27 @@ Three layers of gates stacked, all active by default:
 
 - **Permission modes** (`zhuye-permissions`) — decide which operations
 to ask about, which to let through, and which to forbid outright; `bash` defaults to Prompt permission,
-`web_search` defaults to Auto;
-- **Hooks** (`zhuye-hooks`) — 15 event types, 9 decision kinds; can
-modify arguments before/after tool execution and around model calls, switch models, cool down
-credentials, block calls, interject, and veto turn completion;
+`web_search` defaults to Auto; approval supports `ApproveEdited` parameter-edit re-authorization;
+- **Hooks** (`zhuye-hooks`) — 16 event types, 9 action decisions + `Combined`; can
+modify arguments before/after tool execution, aggregate read-only deliverables on `TurnSettled`, emit auxiliary events (`EmitEvent`), and around model calls switch models, cool down credentials, block calls, interject, and veto turn completion;
 - **OS sandbox** (`zhuye-sandbox`) — Seatbelt on macOS; Landlock for
-filesystem writes and seccomp for networking on Linux. When Linux sandboxing is
+filesystem writes and seccomp for networking on Linux; supports `[sandbox].network_allowlist` outbound domain rules and `strict_network` fail-closed gating. When Linux sandboxing is
 enabled, installation failures fail closed. macOS
 still allows local and Unix sockets; Linux blocks socket creation and connection by default.
 
-In addition, there is a **prompt injection guard** (enabled by default since F01) and **output
-sanitization** (`zhuye-sanitize`, see [docs/sanitize.md](sanitize.md)), which redact keys in tool output.
+In addition, there is a **prompt injection guard** (enabled by default since F01) and **one-way + bidirectional
+sanitization** (`zhuye-sanitize` + default-on `privacy-masking`, see [docs/sanitize.en.md](sanitize.en.md)), protecting tool outputs, rollout logs, and outbound/streaming LLM traffic with fail-closed leak checks.
 **Audit** (`zhuye-audit`) and **encrypted key storage** (`zhuye-secrets`, AES-256-GCM + machine key)
 provide un-bypassable audit records and at-rest key protection. Note: auditing can be turned off via the
 `[telemetry].activity` setting; it is not an unconditional per-turn record. Field-level details are in
-[tools-and-hooks.md](tools-and-hooks.md).
+[tools-and-hooks.en.md](tools-and-hooks.en.md).
 
 ## Integrations (requires configuration)
 
 - **MCP client** (`zhuye-mcp`) — stdio / streamable-http transports;
   the http transport supports client-side OAuth
   (`[mcp_servers.<name>.oauth]`: static token / `token_env` / client
-  credentials / refresh token, with the token endpoint discovered from the
-  protected-resource metadata when unset), reports "authorization required"
+  credentials / `refresh_token` / `authorization_code` PKCE S256 with `LoopbackAuthServer` and `zhuye-secrets` encrypted persistence, discovering endpoints via RFC 9728 & RFC 8414 when unset), reports `McpError::AuthRequired`
   explicitly when a server demands auth without usable credentials, and
   keeps the tool registry in sync when a server changes its tool list
   (`notifications/tools/list_changed`);

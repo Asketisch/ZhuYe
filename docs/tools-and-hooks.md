@@ -149,7 +149,7 @@ features.md「三层工具管控」)
 
 ## §4 Hook 事件与决策协议
 
-### §4.1 事件(15 类,`zhuye-hooks/src/event.rs`)
+### §4.1 事件(16 类,`zhuye-hooks/src/event.rs`)
 
 | 事件 | 触发点 | hook 可否决 |
 |---|---|---|
@@ -166,6 +166,7 @@ features.md「三层工具管控」)
 | `BeforeModelCall` | 模型流式调用前(Plugin v2) | 是(Deny / SwitchModel / InjectMessage) |
 | `OnModelPoolExhausted` | 当前 model_spec 凭据池全部耗尽时(Plugin v2) | 切模(SwitchModel) |
 | `AfterModelCall` | 单次模型流式调用成功后(Plugin v2) | 冷却(CooldownCredential) |
+| `TurnSettled` | 回合完全收敛结算时（`Stop` 通过后、`TurnComplete` 发出前） | 否（只读汇总，可附带 `EmitEvent`） |
 
 `HookEvent` 不携带完整 `ToolContext`(避免 tools↔hooks 循环依赖),
 需要上下文的事件提供精简 `HookContext { session_id, turn_id, workspace,
@@ -177,16 +178,16 @@ bash」)。
 `HookEvent::Stop` 的 Rust 形态不变。自动 checkpoint 缺少该字段时跳过，
 不会回退到进程目录。
 
-### §4.2 决策(9 种,`decision.rs`)
+### §4.2 决策(9 种具体动作 + `Combined`,`decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
 `InjectMessage(SystemMessage)` / `PermissionOverride(PermissionMode)` /
-`Ask { reason }`(转人工审批模态)/ `SwitchModel { model_spec, effort, reason }`(模型生命周期切换)/ `CooldownCredential { provider, label, duration_ms, reason, quota_notice }`(冷却凭据与可选配额事件)/ `Combined(Vec)`(单 hook 返回多重决策)。
+`Ask { reason }`(转人工审批模态)/ `SwitchModel { model_spec, effort, reason }`(模型生命周期切换)/ `CooldownCredential { provider, label, duration_ms, reason, quota_notice }`(冷却凭据与可选配额事件)/ `EmitEvent(json)`(附带下发只读协议事件，例如 `TurnSettled` 产出的 `EventMsg::WorkspaceChanges`)/ `Combined(Vec)`(单 hook 返回多重决策)。
 
 ### §4.3 规范化与合并优先级
 
 `Combined` 由 `HookDecision::resolve()` 递归展平,按优先级归类叶子:
-**Deny > Ask > SwitchModel(后者胜) > ModifyArgs(后者胜) > CooldownCredential(全部收集) > InjectMessage(全部收集)**。
+**Deny > Ask > SwitchModel(后者胜) > ModifyArgs(后者胜) > CooldownCredential(全部收集) > InjectMessage(全部收集) > EmitEvent(全部收集)**。
 `Allow` 不参与优先级,只表示"无动作"。
 
 展平按叶子**出现顺序** DFS 归类(栈式遍历会反转顺序,导致
@@ -320,8 +321,7 @@ Unix 前台和后台命令各自使用独立进程组。超时、用户中断、
 
 `zhuye-tools/src/approval/gate.rs`:`ask` 发出
 `EventMsg::ApprovalRequest`,等待 `Op::ToolApproval` 回执;支持
-ApproveForSession(会话内记忆)。hook 的 `Ask` 决策同样路由到此处
-(`ApprovalKind::Hook`)。
+`Approve`、`ApproveForSession`(会话内记忆)与 `ApproveEdited { edited_args }`(参数修改再授权)。选择 `ApproveEdited` 时，核心会校验参数必须为合法 JSON 对象并重新走完整权限与路径门禁（`evaluate_gates`）；若修改后的写路径越出先前授权范围则触发二次确认，且不自动写入会话免审列表。hook 的 `Ask` 决策同样路由到此处(`ApprovalKind::Hook`)。
 
 ## §8 沙箱
 
@@ -330,7 +330,7 @@ ApproveForSession(会话内记忆)。hook 的 `Ask` 决策同样路由到此处
 `zhuye-sandbox/src/os_sandbox.rs`:macOS Seatbelt(profile 级策略,
 workspace-write 默认)/ Linux Landlock(路径白名单)。bash 工具的
 OS 沙箱与权限模式正交(见 §6)。Linux 子进程默认使用 seccomp 禁止网络
-和 Unix socket 连接；`web_fetch` 另有私有网段及逐跳重定向的 SSRF 防护。
+和 Unix socket 连接；`web_fetch` / `web_search` 另有私有网段、逐跳重定向 SSRF 防护与 `[sandbox].network_allowlist` 出站域名白名单校验。当 `allow_network = true` 且 `network_allowlist` 非空时，`strict_network = true` 会在系统沙箱无法独立校验子进程域名的情况下 fail-closed 拦截受控命令。
 
 `read` 与 LSP 工具同步文档时通过固定文件句柄读取，并拒绝路径替换造成的符号链接越界；`read` 在读取时也执行字节上限。LSP server 子进程自行访问文件不受此限制，其运行环境和权限应按来源配置。
 

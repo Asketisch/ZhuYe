@@ -187,9 +187,10 @@ tools: [bash]
 | `inject`(别名 `message`) | 注入系统提醒(`reason` 即内容) |
 | `switch_model` | 模型生命周期切模(`BeforeModelCall` / `OnModelPoolExhausted`),附 `model_spec` / 可选 `effort` / `reason` |
 | `cooldown_credential` | 将凭据置入冷却(`AfterModelCall`),附 `provider` / `label` / `duration_ms` / 可选 `quota_notice` |
+| `emit_event` | 附带下发只读协议事件（如 `TurnSettled` 触发工作区交付物摘要 `WorkspaceChanges`），需配合可序列化 `EventMsg` JSON |
 
 - **插件配置透传**:manifest 声明 `[user_config.<key>]` 且用户在 `[plugins.config.<name>]` 填值后,宿主自动填充 `default` 并做类型/边界校验,结果序列化注入环境变量 `ZHUYE_PLUGIN_CONFIG_JSON`。
-- **模型生命周期事件名**:`hooks.json` 还支持 `before_model_call`、`on_model_pool_exhausted`、`after_model_call`。
+- **模型生命周期与回合结算事件名**:`hooks.json` 还支持 `before_model_call`、`on_model_pool_exhausted`、`after_model_call`、`turn_settled`。
 - **fail-closed**:超时 / 非零退出 → Deny(守卫不可用宁可拒绝)。
 - `matcher` 仅对 `PreToolUse` / `PostToolUse` 生效,支持 `*` / `?` 通配。
 - **环境变量卫生**:默认剔除名称含 secret 模式的 env
@@ -427,6 +428,9 @@ zhuye plugin enable my-formatter@my-tools
 - **`user_config`** 声明的配置经 `[plugins.config.<name>]` 注入宿主
   (ShellHook 走 `ZHUYE_PLUGIN_CONFIG_JSON` 环境变量,`@0.2.0` WASM 组件
   走 `get-config()`),字段类型 / 边界由宿主校验;未填值时回落 `default`。
+- **受控 UI 插槽（`[ui_hints]`）**：`plugin.toml`（或 `RuntimePlugin::ui_hints()`）可声明 `[[ui_hints.entries]]`，仅限挂载到宿主桌面端预定义槽位（`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`），包含 `id` / `slot` / `label` 与可选 `description` / `command`，不允许注入任意 UI 组件。
+- **代际隔离热重载**：`reload_plugins_v2` 默认使用 `PluginReloadMode::DeferredForActiveSessions`；当存在在途回合时，新变更暂存至下一个代际（通过 `SessionGenerationState` 追踪），待在途回合收敛后再原子切换，避免中途工具或钩子突变。
+- **进程内 `RuntimePlugin` 扩展面**：除 tools / hooks / 后台任务外，`PluginContributions` 还支持声明 `PromptSectionContributor`（向冻结或动态系统提示词槽贡献段落）与 `LlmTrafficTransform`（双向流量变换及 `StreamDeltaUnmasker` 跨 chunk 流式还原）。
 
 ---
 

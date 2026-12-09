@@ -43,11 +43,9 @@ stdio / streamable-http / legacy SSE。
 - **运行时托管同步(`with_runtime_sync`)**:`McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions)`
   通过内部 `Weak<McpConnectionManager>` 后台 actor 与 `sync_lock` 串行收敛 reload 及动态刷新对 `ToolRegistry` 的写入，
   并将生命周期事件（含 `Elicitation`）与服务端工具刷新直连 `host_event_tx`（`AgentThread::session_event_sender()`）及 `elicitation_waiters`；装配层可用 `has_runtime_sync()` 校验(`zhuye-exec` / `zhuye`)。
-- **未实现能力声明**:Sampling 与授权码流程的浏览器交互明确未实现,sampling 能力**不声明**。
-- **能力清单登记在 `src/lib.rs` 头部**(已实现 / 未实现),新增实现要同步改那处
-  清单;Sampling 与授权码流程的浏览器交互明确未实现,sampling 能力**不声明**。
-- **OAuth 硬规则**(`protocol_ext/oauth.rs`):server 请求授权而无凭据时报
-  `McpError::AuthRequired`(含可执行端点提示),不代跑浏览器;sampling 请求必须走审批。
+- **未实现能力声明**：Sampling 与引擎侧浏览器拉起明确未实现，`sampling` 能力**不声明**。
+- **能力清单登记在 `src/lib.rs` 头部**（已实现 / 未实现），新增实现要同步改那处清单；目前 Tools / Resources / Prompts / Elicitation 与 HTTP 客户端 OAuth（静态 token / `token_env` / `client_credentials` / `refresh_token` / PKCE S256 `authorization_code` + `LoopbackAuthServer` 回环回调 + `zhuye-secrets` token 持久化与刷新回写）均已实现。
+- **OAuth 硬规则**（`protocol_ext/oauth.rs`）：缺少 token 端点时按 RFC 9728 / RFC 8414 自动发现；server 请求授权而无凭据时返回 `McpError::AuthRequired`（含可执行端点提示），浏览器打开与系统弹窗由宿主发起，引擎提供完整 PKCE URL 与回环回调收口；sampling 请求必须走审批。
 
 ## 禁止事项
 

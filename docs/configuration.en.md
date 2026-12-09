@@ -48,6 +48,8 @@ max_attempts = 10                   # total attempt ceiling for one model call
                                     # retries). Transient errors (network /
                                     # SSE disconnect / 5xx / 429) retry inside
                                     # the engine until the budget burns out
+strategy = "sticky"                 # credential/model scheduling: sticky | rotate | usage | expiry_first
+intent_routing = false              # true = lightweight intent tiering on the first turn input
 
 [model]
 context_window = 128000             # max context length of the model (tokens); the
@@ -154,6 +156,7 @@ full text is not saved — head and tail are kept and the middle truncated.
 max_inline_bytes = 8000
 preview_chars = 2000
 persist = true
+emit_locator = true              # attach thread-scoped SpillLocator handles for fetch_artifact ranged reads
 ```
 
 ## Tool execution journaling ([tool_journal])
@@ -172,6 +175,54 @@ their non-read-only tools.
 [tool_journal]
 strict = true
 ```
+
+## Sandbox & Outbound Network Control ([sandbox])
+
+Applies to both OS-level process sandboxing (macOS Seatbelt / Linux Landlock) and in-process network tools:
+
+```toml
+[sandbox]
+# os_level = true                 # unset inherits host/CLI baseline; false = explicitly disable
+writable_dirs = []                # extra writable paths outside the workspace
+allow_network = false             # network access disabled by default
+network_allowlist = []            # when allow_network = true and non-empty, enforce allowed outbound domains
+strict_network = false            # true = fail-closed on bash if OS sandbox cannot enforce domain allowlists natively
+# protect_git = true              # None allows writes under FullAccess; Some(true) always keeps existing .git read-only
+```
+
+## Model Catalog Discovery ([model_discovery])
+
+Controls dynamic `model = "free"` selection and compliance filtering:
+
+```toml
+[model_discovery]
+enabled = true
+timeout_secs = 20
+prefer = "code"                   # substring preference (soft preference, not a hard filter)
+always_free = ["union-alpha", "big-pickle"]
+free_id_patterns = ["-free", ":free", "/free"]
+tos_avoid = false                 # true = filter out free pools whose ToS permit training/review on inputs
+```
+
+## MCP Servers & PKCE OAuth ([mcp_servers.<name>])
+
+Remote HTTP / SSE MCP servers support automatic OAuth metadata discovery and browser-based PKCE login:
+
+```toml
+[mcp_servers.my-http]
+type = "http"
+url = "https://mcp.example.com/mcp"
+
+[mcp_servers.my-http.oauth]
+# token = "..."                   # highest-priority static bearer token
+# token_env = "MY_MCP_TOKEN"      # load bearer token from an environment variable
+grant_type = "authorization_code" # client_credentials (default) | refresh_token | authorization_code
+client_id = "<client-id>"
+scope = "mcp:tools"
+# When authorization_url / token_url are omitted, endpoints are discovered via RFC 9728 and RFC 8414
+```
+
+`authorization_code` uses PKCE S256, `LoopbackAuthServer` (ephemeral `127.0.0.1:0` listener), and `zhuye-secrets` encrypted token persistence with refresh write-back; the host application launches the browser UI.
 
 ## Plugin v2 plugin configuration ([plugins.config.<name>])
 
@@ -200,7 +251,40 @@ flagship = "anthropic/claude-opus-4"
 
 The legacy `[routing.main]` (`fallbacks` / `complexity`) is bridged
 automatically as the `model-routing` base; explicit
-`[plugins.config.model-routing]` fields take precedence.
+`[plugins.config.model-routing]` fields take precedence. The other default
+in-process `RuntimePlugin`s also accept `[plugins.config.<name>]` settings
+(and any of them can be unloaded via `[plugins].disabled_plugins`):
+
+```toml
+[plugins.config.privacy-masking]
+enabled = true
+mask_secrets = true
+mask_pii = true
+ignore_loopback_ip = true         # keep 127.0.0.1 / 0.0.0.0 loopback URLs unmasked
+block_unmasked_leak = true        # fail-closed block if unmasked high-risk secrets remain outbound
+allowlist = []
+
+[plugins.config.deliverables]
+include_diff_preview = true
+max_files = 64
+max_preview_bytes = 2048
+
+[plugins.config.turn-meter]
+warn_ratio = 0.80
+show_always = true
+
+[plugins.config.harness-profile]
+profile = "balanced"              # balanced (default) | minimal | strict
+
+[plugins.config.background-watch]
+auto_wake_on_finish = true
+include_failed = true
+default_wait_timeout_ms = 120000
+kill_tool_enabled = true
+
+[plugins.config.arena]
+default_models = []               # default candidate models for arena_compare
+```
 
 ## Migrating from v1 configs
 

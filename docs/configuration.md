@@ -35,6 +35,8 @@ max_attempts = 10                   # 单次模型调用的总尝试上限(默�
                                     # 即初始 1 次 + 最多 9 次自动重试)。
                                     # 网络 / SSE 中断 / 5xx / 429 等瞬时
                                     # 错误在引擎内自动重试,烧满才报错
+strategy = "sticky"                 # 多凭据调度策略: sticky | rotate | usage | expiry_first
+intent_routing = false              # true = 基于首轮输入轻量意图分级选模
 
 [model]
 context_window = 128000             # 模型上下文最大长度(token);自适应输出
@@ -128,6 +130,7 @@ telemetry(synthetic 标记),但不进会话 token 预算、不写 rollout。Anth
 max_inline_bytes = 8000
 preview_chars = 2000
 persist = true
+emit_locator = true              # 落盘后生成按线程隔离的 SpillLocator 句柄供 fetch_artifact 分段读
 ```
 
 ## 工具执行记录([tool_journal])
@@ -142,6 +145,54 @@ persist = true
 [tool_journal]
 strict = true
 ```
+
+## 沙箱与网络控制([sandbox])
+
+系统级进程沙箱（macOS Seatbelt / Linux Landlock）及进程内网络工具共享该配置段：
+
+```toml
+[sandbox]
+# os_level = true                 # 未显式设置时遵循宿主/CLI 基线; false = 显式关闭
+writable_dirs = []                # 除工作区外的额外可写目录白名单
+allow_network = false             # 默认禁止子进程与网络工具访问外网
+network_allowlist = []            # allow_network = true 且非空时强制限域出站域名（如 ["docs.rs", "*.github.com"]）
+strict_network = false            # true = 当内核级子进程沙箱无法独立校验域名白名单时 fail-closed 拦截 bash
+# protect_git = true              # None = FullAccess 时放开已有 .git 写权限; Some(true) 始终只读保护
+```
+
+## 模型清单发现([model_discovery])
+
+控制 `model = "free"` 的动态模型挑选与合规避险规则：
+
+```toml
+[model_discovery]
+enabled = true
+timeout_secs = 20
+prefer = "code"                   # id 子串偏好（非硬过滤）
+always_free = ["union-alpha", "big-pickle"]
+free_id_patterns = ["-free", ":free", "/free"]
+tos_avoid = false                 # true = 过滤条款声明可能将输入用于训练/审计的免费池
+```
+
+## MCP 服务器与 PKCE OAuth([mcp_servers.<name>])
+
+HTTP / SSE 远程 MCP server 除静态头外，还支持客户端 OAuth 自动发现与浏览器 PKCE 登录：
+
+```toml
+[mcp_servers.my-http]
+type = "http"
+url = "https://mcp.example.com/mcp"
+
+[mcp_servers.my-http.oauth]
+# token = "..."                   # 静态 bearer token（优先级最高）
+# token_env = "MY_MCP_TOKEN"      # 从环境变量读取 bearer token
+grant_type = "authorization_code" # 可选: client_credentials（默认）| refresh_token | authorization_code
+client_id = "<client-id>"
+scope = "mcp:tools"
+# authorization_url / token_url 缺省时按 RFC 9728（受保护资源元数据）与 RFC 8414（授权服务器元数据）自动发现
+```
+
+`authorization_code` 流程内置 PKCE S256、`LoopbackAuthServer`（临时监听 `127.0.0.1:0`）及 `zhuye-secrets` 加密缓存与自动续期回写；浏览器打开与系统弹窗由宿主发起。
 
 ## 回合调度([turn_scheduling])
 
@@ -220,7 +271,40 @@ flagship = "anthropic/claude-opus-4"
 ```
 
 存量 `[routing.main]` (`fallbacks` / `complexity`) 会自动桥接为 `model-routing`
-基底,显式 `[plugins.config.model-routing]` 字段优先覆盖。
+基底,显式 `[plugins.config.model-routing]` 字段优先覆盖。其余默认进程内
+`RuntimePlugin` 同样支持 `[plugins.config.<name>]`（均可写入
+`[plugins].disabled_plugins` 整体停用）：
+
+```toml
+[plugins.config.privacy-masking]
+enabled = true
+mask_secrets = true
+mask_pii = true
+ignore_loopback_ip = true         # 保留 127.0.0.1 / 0.0.0.0 本地端点不脱敏
+block_unmasked_leak = true        # 出站二次复检命中未屏蔽密钥时 fail-closed 阻断请求
+allowlist = []
+
+[plugins.config.deliverables]
+include_diff_preview = true
+max_files = 64
+max_preview_bytes = 2048
+
+[plugins.config.turn-meter]
+warn_ratio = 0.80
+show_always = true
+
+[plugins.config.harness-profile]
+profile = "balanced"              # balanced（默认）| minimal（极简提示词）| strict（高影响工具强制审批）
+
+[plugins.config.background-watch]
+auto_wake_on_finish = true
+include_failed = true
+default_wait_timeout_ms = 120000
+kill_tool_enabled = true
+
+[plugins.config.arena]
+default_models = []               # /arena 与 arena_compare 未显式传 models 时的默认候选模型列表
+```
 
 ## 从旧配置迁移（v1 → v2）
 

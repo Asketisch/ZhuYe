@@ -175,7 +175,7 @@ standalone tool.
 
 ## §4 Hook events and the decision protocol
 
-### §4.1 Events (15 kinds, `zhuye-hooks/src/event.rs`)
+### §4.1 Events (16 kinds, `zhuye-hooks/src/event.rs`)
 
 | Event | Trigger point | Can the hook veto |
 |---|---|---|
@@ -192,6 +192,7 @@ standalone tool.
 | `BeforeModelCall` | before the streaming model call (Plugin v2) | yes (Deny / SwitchModel / InjectMessage) |
 | `OnModelPoolExhausted` | when the current model_spec's credential pool is fully exhausted (Plugin v2) | switch (SwitchModel) |
 | `AfterModelCall` | after a single streaming model call succeeds (Plugin v2) | cool down (CooldownCredential) |
+| `TurnSettled` | when the turn settles cleanly (after `Stop` passes, before `TurnComplete`) | no (read-only aggregation; may return `EmitEvent`) |
 
 `HookEvent` does not carry the full `ToolContext` (to avoid a
 tools↔hooks circular dependency); events that need context get a
@@ -204,7 +205,7 @@ When the runtime dispatches Stop, command hooks receive the current
 `workspace` as a top-level JSON field; the Rust `HookEvent::Stop` shape stays
 unchanged. Automatic checkpoints skip events without that field.
 
-### §4.2 Decisions (9 kinds, `decision.rs`)
+### §4.2 Decisions (9 action kinds + `Combined`, `decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
 `InjectMessage(SystemMessage)` / `PermissionOverride(PermissionMode)` /
@@ -212,6 +213,7 @@ unchanged. Automatic checkpoints skip events without that field.
 `SwitchModel { model_spec, effort, reason }` (model-lifecycle switch) /
 `CooldownCredential { provider, label, duration_ms, reason, quota_notice }` (cool
 down a credential, with an optional quota event) /
+`EmitEvent(json)` (attaches a read-only protocol event such as `EventMsg::WorkspaceChanges` on `TurnSettled`) /
 `Combined(Vec)` (one hook returning multiple decisions).
 
 ### §4.3 Normalization and merge priority
@@ -219,7 +221,7 @@ down a credential, with an optional quota event) /
 `Combined` is flattened recursively by `HookDecision::resolve()`,
 classifying leaves by priority: **Deny > Ask > SwitchModel (the later
 one wins) > ModifyArgs (the later one wins) > CooldownCredential (all
-collected) > InjectMessage (all collected)**. `Allow` does not
+collected) > InjectMessage (all collected) > EmitEvent (all collected)**. `Allow` does not
 participate in the priority; it only means "no action".
 
 Flattening classifies by **occurrence order** of leaves via DFS (a
@@ -389,8 +391,12 @@ guaranteed to be terminated.
 
 `zhuye-tools/src/approval/gate.rs`: `ask` emits
 `EventMsg::ApprovalRequest` and waits for the `Op::ToolApproval`
-receipt; ApproveForSession (remembered within the session) is
-supported. A hook's `Ask` decision routes here too
+receipt; `Approve`, `ApproveForSession` (remembered within the session), and
+`ApproveEdited { edited_args }` (parameter-edit re-authorization) are supported.
+On `ApproveEdited`, the authorizer validates that edited arguments remain a JSON
+object, re-runs full permission and path gates (`evaluate_gates`), requests a
+follow-up confirmation if a write target moved outside the prior approved path,
+and never silently auto-enables `allow_for_session`. A hook's `Ask` decision routes here too
 (`ApprovalKind::Hook`).
 
 ## §8 Sandboxing
@@ -400,8 +406,8 @@ supported. A hook's `Ask` decision routes here too
 `zhuye-sandbox/src/os_sandbox.rs`: macOS Seatbelt (profile-level
 policies, workspace-write default) / Linux Landlock (path whitelist).
 The OS sandbox is orthogonal to the permission mode (see §6). Linux
-subprocesses use seccomp to block network and Unix socket connections by
-default; `web_fetch` separately checks private networks and redirect hops.
+subprocess execution uses seccomp to block network and Unix socket connections by
+default; `web_fetch` / `web_search` separately check private networks, redirect hops, and `[sandbox].network_allowlist` outbound domains. When `allow_network = true` with a non-empty `network_allowlist`, `strict_network = true` fail-closes subprocess `bash` launches whenever kernel-level sandboxing cannot enforce domain filtering natively.
 
 `read` and the LSP tools use fixed file handles when syncing documents,
 and reject symlink escapes caused by path substitution; `read` also
