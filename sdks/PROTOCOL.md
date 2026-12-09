@@ -94,7 +94,7 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] ...
 |---|---|---|
 | `user_input` | `items: [{type:"text", text} | {type:"image", data, mime_type} | {type:"file", path, range?} | {type:"local_image", path} | {type:"skill", name, args?} | {type:"question_answer", request_id, answers}]`, 可选 `thread_settings` | 提交一轮对话。`local_image` 按路径读盘转内联图片;`skill` 注入正文;`question_answer` 解除挂起的 `ask_user_question` gate(与 `ask_user_question_response` 同语义),不进对话内容 |
 | `interrupt` | 可选 `child_id` | 打断当前 turn |
-| `tool_approval` | `id`, `decision` | 响应审批请求。`decision` 是 `ReviewDecision`(serde snake_case):字符串 `"approve"` / `"approve_for_session"`,或对象 `{"approve_edited":{"edited_args":{...}}}` / `{"deny":{"reason":"..."}}` |
+| `tool_approval` | `id`, `decision` | 响应审批请求。`decision` 是 `ReviewDecision`(serde snake_case):字符串 `"approve"` / `"approve_for_session"`,或对象 `{"approve_edited":{"edited_args":{...}}}` / `{"deny":{"reason":"..."}}` / `{"reject_for_session":{"reason":"..."}}` |
 | `register_tools` | `tools: [{name, description, parameters}]` | **serve-local**,注册客户端自定义工具 |
 | `tool_execution_response` | `call_id`, `output` | **serve-local**,远程工具执行回执 |
 | `shutdown` | — | 优雅退出(见 §6) |

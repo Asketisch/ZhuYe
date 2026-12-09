@@ -110,7 +110,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell 和 Git Tools
 | MCP 工具清单动态刷新 | 服务端 `notifications/tools/list_changed` 后：新工具可调用、下线工具不可见 | — | — | `test_runtime_hardening.py` + mock `MOCK_LIST_CHANGED` | — |
 | MCP 用户交互请求(elicitation) | 新建和恢复会话的宿主均收到 `mcp_elicitation` 并可回执；宿主不回执时按 TTL 以 `cancel` 了结 | — | — | `test_runtime_hardening.py`:本地 stdio 服务在工具调用中发起交互请求，覆盖回执与超时 | — |
 | MCP 资源与取消 | 本地服务资源列表、混合文本和二进制、嵌入资源逐字段传递；中断时服务端收到对应请求 ID 的取消通知 | — | — | `test_runtime_hardening.py`:stdio 资源往返 + 无响应读取取消及服务端通知 | — |
-| 审批交互(approve / deny / bubble / shell 规则) | T5–T7、shell 动态语法与只读副作用命令审批、O14(bubble)；`test_runtime_hardening.py` 覆盖动态语法宽放行仍需审批 | —(integrations 已迁能力层) | — | ✅ | — |
+| 审批交互(approve / deny / bubble / shell 规则) | T5–T7、shell 动态语法与只读副作用命令审批、O14(bubble)；`test_runtime_hardening.py` 覆盖动态语法宽放行仍需审批 | —(integrations 已迁能力层) | — | ✅(`ReviewDecision` 五变体 wire 形态:双 SDK 类型层与 README/PROTOCOL.md 收录 `approve_edited` / `reject_for_session`;authorizer 分支单测 + `sanitize_integration.rs` 字段级断言) | — |
 | 敏感路径保护(元数据只读) | 可写根内 `.git` 不可写、普通文件可写;平台无法强制时如实上报并在宿主强制要求下失败关闭；bash `metadata.path_protection` 上报 enforced/unsupported | — | — | macOS Seatbelt deny 规则真机验证;Linux 报告 `unsupported`(规则按位合并)并在 `strict_paths` 下拒绝执行；`test_runtime_hardening.py` 校验 metadata | — |
 | Linux 子进程网络沙箱 | 前台 bash 本地 TCP 禁止与显式允许 | — | — | seccomp 对 TCP/UDP/Unix socket、继承描述符、io_uring 及失败关闭；前后台策略一致；`test_runtime_hardening.py` 前台策略端到端 | aarch64 真机容器；x86_64 待实际执行 |
 | Linux 工作区外写入 | 缺失授权目录时，即使非严格且允许联网也拒绝运行 | — | — | Landlock ABI v3 真实子进程直接 truncate：外部拒绝、内部允许；符号链接越界拒绝、不同严格与网络配置下缺失授权目录禁止启动、`/dev/null` 可写；`test_runtime_hardening.py` 非严格联网失败关闭 | aarch64 真机容器；x86_64 模拟器不支持 Landlock 时验证失败关闭 |

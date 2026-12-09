@@ -119,7 +119,7 @@ Common Ops (full definitions in
 |---------|--------|-------------|
 | `user_input` | `items: [{type:"text", text} | {type:"image", data, mime_type} | {type:"file", path, range?} | {type:"local_image", path} | {type:"skill", name, args?} | {type:"question_answer", request_id, answers}]`, optional `thread_settings` | Submit one turn of conversation. `local_image` reads the file from disk by path and converts it to an inline image; `skill` injects the body; `question_answer` releases a pending `ask_user_question` gate (same semantics as `ask_user_question_response`) and does not enter the conversation content |
 | `interrupt` | optional `child_id` | Interrupt the current turn |
-| `tool_approval` | `id`, `decision` | Respond to an approval request. `decision` is a `ReviewDecision` (serde snake_case): the string `"approve"` / `"approve_for_session"`, or the object `{"approve_edited":{"edited_args":{...}}}` / `{"deny":{"reason":"..."}}` |
+| `tool_approval` | `id`, `decision` | Respond to an approval request. `decision` is a `ReviewDecision` (serde snake_case): the string `"approve"` / `"approve_for_session"`, or the object `{"approve_edited":{"edited_args":{...}}}` / `{"deny":{"reason":"..."}}` / `{"reject_for_session":{"reason":"..."}}` |
 | `register_tools` | `tools: [{name, description, parameters}]` | **serve-local**, register client-defined custom tools |
 | `tool_execution_response` | `call_id`, `output` | **serve-local**, remote tool execution receipt |
 | `shutdown` | — | Graceful exit (see §6) |

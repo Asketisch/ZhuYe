@@ -112,15 +112,19 @@ export type PlanApprovalChoice =
 /**
  * `ReviewDecision` 的 wire 形态(serde snake_case)。
  *
- * 注意是**扁平**结构而非 tagged 对象:`Approve` 序列化为裸字符串
- * `"approve"`,`Deny` 序列化为 `{"deny":{"reason":...}}`。旧版误写成
+ * 注意是**扁平**结构而非 tagged 对象:`Approve` / `ApproveForSession`
+ * 序列化为裸字符串 `"approve"` / `"approve_for_session"`,
+ * `ApproveEdited` / `Deny` / `RejectForSession` 序列化为
+ * `{"approve_edited":{"edited_args":...}}` / `{"deny":{"reason":...}}` /
+ * `{"reject_for_session":{"reason":...}}`。旧版误写成
  * `{type:'approve'}`,服务端无法反序列化,审批会永久挂起(v1.3 修复)。
  */
 export type ReviewDecision =
   | 'approve'
   | 'approve_for_session'
   | { approve_edited: { edited_args: Record<string, unknown> } }
-  | { deny: { reason: string } };
+  | { deny: { reason: string } }
+  | { reject_for_session: { reason: string } };
 
 export interface AskUserAnswer {
   answers: Answer[];

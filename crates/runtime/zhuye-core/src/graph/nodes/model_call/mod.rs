@@ -123,6 +123,18 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         ctx.messages.clone()
     };
     let last_user_text = extract_last_user_text(&messages);
+    // 插件动态提醒(turn-meter 等)请求级注入:**尾部** user `<system-reminder>`
+    // 消息(与 ephemeral_text 同型)——不写入 state.messages、不落 rollout,
+    // 也不拼入已有 user 消息(修复依据见 `AgentState::pending_plugin_reminder`
+    // doc-comment)。必须在 `extract_last_user_text` 之后:BeforeModelCall hook
+    // 的 last_user_text 等判定只应看到用户真实输入,不应被提醒文本污染。
+    // 位置必须在尾部:提醒内容逐迭代变化,若落在前缀段(如拼进先前的 user
+    // 消息)会使已发送前缀失效,违反缓存前缀稳定性纪律。
+    if let Some(reminder) = state.pending_plugin_reminder.as_deref()
+        && !reminder.trim().is_empty()
+    {
+        messages.push(crate::reminder::chat_message(reminder));
+    }
     if !state.ephemeral_text.trim().is_empty() {
         messages.push(crate::reminder::chat_message(&state.ephemeral_text));
     }

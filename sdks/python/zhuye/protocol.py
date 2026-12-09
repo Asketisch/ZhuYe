@@ -94,9 +94,20 @@ class ReviewDecisionApproveEdited(TypedDict):
     approve_edited: ReviewDecisionApproveEditedBody
 
 
+class ReviewDecisionRejectForSessionBody(TypedDict):
+    reason: str
+
+
+class ReviewDecisionRejectForSession(TypedDict):
+    reject_for_session: ReviewDecisionRejectForSessionBody
+
+
 ReviewDecisionApprove = Literal["approve", "approve_for_session"]
 ReviewDecision = Union[
-    ReviewDecisionApprove, ReviewDecisionDeny, ReviewDecisionApproveEdited
+    ReviewDecisionApprove,
+    ReviewDecisionDeny,
+    ReviewDecisionApproveEdited,
+    ReviewDecisionRejectForSession,
 ]
 
 

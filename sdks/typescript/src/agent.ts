@@ -429,7 +429,8 @@ export class ZhuyeAgent {
    *
    * `decision` 是 wire 形态的 `ReviewDecision`(serde snake_case):
    * `"approve"` / `"approve_for_session"`,或
-   * `{ deny: { reason: string } }`。与 Python SDK 一致 —— 透传 wire
+   * `{ approve_edited: { edited_args } }` / `{ deny: { reason } }` /
+   * `{ reject_for_session: { reason } }`。与 Python SDK 一致 —— 透传 wire
    * 值,不做形状转换(旧版发 `{type:'approve'}` 无法被服务端反序列化,
    * 审批会永久挂起,已修)。
    */

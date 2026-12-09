@@ -26,7 +26,10 @@ export type AbortReasonCheck = Assert<Equal<AbortReason,
 >>;
 export type PlanChoiceCheck = Assert<Equal<PlanApprovalChoice, 'auto_mode' | 'manual_approve' | 'revise'>>;
 export type ReviewDecisionCheck = Assert<Equal<ReviewDecision,
-  'approve' | 'approve_for_session' | { deny: { reason: string } }
+  'approve' | 'approve_for_session'
+  | { approve_edited: { edited_args: Record<string, unknown> } }
+  | { deny: { reason: string } }
+  | { reject_for_session: { reason: string } }
 >>;
 export type EffortCheck = Assert<Equal<ReasoningEffort, 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>>;
 export type ToolDeltaCheck = Assert<Equal<ToolCallOutputDelta,

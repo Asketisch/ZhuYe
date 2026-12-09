@@ -44,6 +44,12 @@ pub struct PrivacyMaskingConfig {
     pub allowlist: Vec<String>,
     /// 出站脱敏后若仍检出高危密钥，是否触发 fail-closed 阻断请求。
     pub block_unmasked_leak: bool,
+    /// 视为「已脱敏安全标记」的附加字面量（在内置 `{{PRIV_` / `[REDACTED` 之外）。
+    /// 修复原因：`[sanitize].marker`（如 `<MASKED_SECRET>`）先于本插件把密钥
+    /// 替换为用户自定义标记；若本插件不识别该标记，KEY_ASSIGN 等赋值形态会
+    /// 把标记当敏感值再掩一层 `{{PRIV_SEC_*}}`，用户可见的 marker 契约被破坏。
+    /// 会话装配时由 `[sanitize].marker` 自动注入。
+    pub safe_markers: Vec<String>,
 }
 
 impl Default for PrivacyMaskingConfig {
@@ -55,6 +61,7 @@ impl Default for PrivacyMaskingConfig {
             ignore_loopback_ip: true,
             allowlist: Vec::new(),
             block_unmasked_leak: true,
+            safe_markers: Vec::new(),
         }
     }
 }
@@ -87,6 +94,18 @@ impl PrivacyMaskingConfig {
         }
         if let Some(arr) = obj.get("allowlist").and_then(serde_json::Value::as_array) {
             self.allowlist = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(arr) = obj
+            .get("safe_markers")
+            .and_then(serde_json::Value::as_array)
+        {
+            self.safe_markers = arr
                 .iter()
                 .filter_map(serde_json::Value::as_str)
                 .map(str::trim)
@@ -168,6 +187,9 @@ impl PrivacyVault {
 fn is_already_safe_token(raw: &str, cfg: &PrivacyMaskingConfig) -> bool {
     raw.contains("{{PRIV_")
         || raw.contains("[REDACTED")
+        // 用户配置的脱敏标记（如 `<MASKED_SECRET>`）已被 [sanitize] 层先行替换,
+        // 不再二次掩码(修复依据见 PrivacyMaskingConfig::safe_markers doc-comment)。
+        || cfg.safe_markers.iter().any(|marker| raw.contains(marker))
         || (cfg.ignore_loopback_ip && (raw == "127.0.0.1" || raw == "0.0.0.0"))
         || cfg.allowlist.iter().any(|allowed| allowed == raw)
 }
@@ -489,11 +511,21 @@ impl Tool for PrivacyStatusTool {
 pub struct PrivacyMaskingPlugin {
     base_config: PrivacyMaskingConfig,
     vault: Arc<PrivacyVault>,
+    /// 会话装配时注入的 `[sanitize].marker`(None = 未配置/用默认 `[REDACTED]`)。
+    sanitize_marker: Option<String>,
 }
 
 impl PrivacyMaskingPlugin {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 注入 `[sanitize].marker`:自定义标记在本插件之前生效,必须纳入
+    /// 「已脱敏」识别,否则会被赋值形态密钥正则二次掩码(见
+    /// `PrivacyMaskingConfig::safe_markers` doc-comment)。
+    pub fn with_sanitize_marker(mut self, marker: Option<String>) -> Self {
+        self.sanitize_marker = marker.filter(|m| !m.trim().is_empty());
+        self
     }
 
     pub fn vault(&self) -> Arc<PrivacyVault> {
@@ -526,6 +558,13 @@ impl RuntimePlugin for PrivacyMaskingPlugin {
     async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
         let mut merged = self.base_config.clone();
         merged.apply_plugin_json_override(&ctx.config);
+        // `[sanitize].marker` 注入为安全标记:该标记先于本插件替换密钥,
+        // 不得被二次掩码(修复依据见 safe_markers doc-comment)。
+        if let Some(marker) = self.sanitize_marker.as_ref() {
+            if !merged.safe_markers.contains(marker) {
+                merged.safe_markers.push(marker.clone());
+            }
+        }
         let transform: Arc<dyn LlmTrafficTransform> = Arc::new(PrivacyTrafficTransform {
             cfg: merged,
             vault: Arc::clone(&self.vault),
@@ -595,5 +634,32 @@ mod tests {
             unmasked_arg["nested"][0],
             serde_json::json!("192.168.10.25")
         );
+    }
+
+    /// 修复回归:`[sanitize].marker`(如 `<MASKED_SECRET>`)先于本插件把密钥
+    /// 替换为标记;标记必须纳入「已脱敏」识别,否则 KEY_ASSIGN 赋值形态会把
+    /// 标记当敏感值二次掩码成 `{{PRIV_SEC_*}}`,破坏用户可见的 marker 契约。
+    #[test]
+    fn sanitize_marker_survives_outbound_masking() {
+        let vault = Arc::new(PrivacyVault::default());
+        let mut cfg = PrivacyMaskingConfig::default();
+        cfg.safe_markers.push("<MASKED_SECRET>".to_string());
+        let transform = PrivacyTrafficTransform {
+            cfg,
+            vault: Arc::clone(&vault),
+        };
+        // 模拟 [sanitize] 层已把 `token=ZHUYE_SUPER_TOKEN_8899` 替换为标记后的形态。
+        let mut msg = "token=<MASKED_SECRET>".to_string();
+        let mut batch = OutboundTextBatch {
+            session_id: "sess-priv-marker",
+            turn_id: "turn-marker",
+            model: "mock/test",
+            provider: "mock",
+            texts: vec![&mut msg],
+            tool_args: Vec::new(),
+        };
+        transform.transform_outbound(&mut batch).unwrap();
+        assert_eq!(msg, "token=<MASKED_SECRET>", "自定义 marker 不得被二次掩码");
+        assert!(!msg.contains("{{PRIV_"), "marker 不应进入占位符保险库");
     }
 }

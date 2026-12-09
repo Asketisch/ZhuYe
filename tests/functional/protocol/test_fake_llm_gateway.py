@@ -393,8 +393,26 @@ def test_多次工具调用保持模型请求前缀稳定(sandbox, serve_session
     assert first["messages"][0]["role"] == "system"
     assert first["messages"][0] == second["messages"][0] == third["messages"][0]
     assert first["tools"] == second["tools"] == third["tools"]
-    assert second["messages"][:len(first["messages"])] == first["messages"]
-    assert third["messages"][:len(second["messages"])] == second["messages"]
+
+    def _real_messages(request: dict) -> list[dict]:
+        # 断言口径更新:引擎的插件动态提醒(turn-meter)是请求级**尾部**注入,
+        # 内容逐迭代变化且不落历史 —— 比较真实对话前缀时跳过 reminder-only
+        # 的 user 消息,避免把「尾部提醒自身变化」误判为前缀漂移。
+        return [
+            m for m in request["messages"]
+            if not (m.get("role") == "user"
+                    and str(m.get("content", "")).lstrip().startswith("<system-reminder>"))
+        ]
+
+    real_first = _real_messages(first)
+    real_second = _real_messages(second)
+    real_third = _real_messages(third)
+    assert real_second[:len(real_first)] == real_first, (real_first, real_second)
+    assert real_third[:len(real_second)] == real_second, (real_second, real_third)
+    # 修复回归守卫:提醒消息是请求级尾注 —— 若它出现在下一请求里,说明被并进了
+    # 持久历史(turn-meter 逐迭代追加会把长工具回路上下文撑爆并误触 rapid-refill)。
+    if str(first["messages"][-1].get("content", "")).lstrip().startswith("<system-reminder>"):
+        assert first["messages"][-1] not in second["messages"], "提醒不得并入持久历史"
 
 
 def test_兼容网关缓存分段上报到真实事件(sandbox, serve_session, fake_llm) -> None:

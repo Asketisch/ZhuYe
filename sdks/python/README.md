@@ -191,8 +191,9 @@ if event and event["msg"]["type"] == "approval_request":
 ```
 
 `decision` 透传 wire 形态,不做形状转换:`"approve"` /
-`"approve_for_session"`,或 `{"deny": {"reason": "..."}}`(旧版
-`{"type":"approve"}` 无法被服务端反序列化,勿用)。Hook 审批使用同一
+`"approve_for_session"`,或 `{"approve_edited": {"edited_args": {...}}}` /
+`{"deny": {"reason": "..."}}` / `{"reject_for_session": {"reason": "..."}}`
+(旧版 `{"type":"approve"}` 无法被服务端反序列化,勿用)。Hook 审批使用同一
 decision 形态(serve 按事件种类自行分发)。
 
 ### 全局事件

@@ -47,7 +47,7 @@
 | `src/manifest.rs` | manifest schema 唯一权威 |
 | `src/identifier.rs` | `PluginId` / `MarketplaceName` 标识符 |
 | `src/bundled.rs` | 门控型 / 默认开关 bundled 插件判定与工具门构造(单一事实源,含 `model-routing` / `smart-switch` / `background-watch` / 扩展内建插件套件默认开启) |
-| `src/privacy_masking.rs` | `privacy-masking` 默认插件（可逆密钥/PII 出站脱敏 + 流式与工具参数还原 + 审计计数） |
+| `src/privacy_masking.rs` | `privacy-masking` 默认插件（可逆密钥/PII 出站脱敏 + 流式与工具参数还原 + 审计计数;`safe_markers` 承载 `[sanitize].marker`,自定义标记不被二次掩码) |
 | `src/spill_locator.rs` | `spill-locator` 默认插件（`fetch_artifact` 按线程作用域读取溢出工件） |
 | `src/skill_curator.rs` | `skill-curator` 默认插件（`skills-candidates/` 隔离区暂存与审批晋升） |
 | `src/turn_meter.rs` | `turn-meter` 默认插件（`DynamicReminder` 回合上下文计量提醒） |

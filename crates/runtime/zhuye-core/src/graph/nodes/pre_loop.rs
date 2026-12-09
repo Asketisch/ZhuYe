@@ -93,48 +93,13 @@ fn format_plugin_reminders(sections: &[(String, String)]) -> Option<String> {
     ))
 }
 
-async fn inject_plugin_dynamic_reminders(
-    state: &mut AgentState,
-    ctx: &NodeContext,
-    dynamic: &[(String, String)],
-) {
-    let Some(next) = format_plugin_reminders(dynamic) else {
-        return;
-    };
-    let latest = state
-        .messages
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            ChatMessage::User(user) => user.blocks.iter().rev().find_map(|block| match block {
-                zhuye_llm::ContentBlock::Text { text }
-                    if text.starts_with(PLUGIN_REMINDERS_PREFIX) =>
-                {
-                    Some(text.as_str())
-                }
-                _ => None,
-            }),
-            _ => None,
-        });
-    if latest == Some(next.as_str()) {
-        return;
-    }
-    state
-        .messages
-        .messages
-        .push(ChatMessage::User(zhuye_llm::UserContent {
-            blocks: vec![zhuye_llm::ContentBlock::Text { text: next.clone() }],
-        }));
-    if let Some(recorder) = ctx.recorder.as_ref() {
-        let blocks = vec![zhuye_protocol::ContentBlock::text(next)];
-        let _ = recorder
-            .record(RolloutRecord::message(
-                ctx.turn_id,
-                zhuye_protocol::MessageRole::User,
-                serde_json::to_value(blocks).unwrap_or(serde_json::Value::Null),
-            ))
-            .await;
+/// 插件动态提醒(turn-meter 等)改为**请求级临时注入**:只把本步渲染结果
+/// 存入 `state.pending_plugin_reminder`,由 `model_call` 组装请求时追加到
+/// 最后一条 user 消息的文本块。不写历史、不落 rollout —— 修复依据见
+/// `AgentState::pending_plugin_reminder` 的 doc-comment。
+fn prepare_plugin_dynamic_reminder(state: &mut AgentState, dynamic: &[(String, String)]) {
+    if let Some(next) = format_plugin_reminders(dynamic) {
+        state.pending_plugin_reminder = Some(next);
     }
 }
 
@@ -293,10 +258,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             );
         }
         if !plugin_sections.dynamic.is_empty() {
-            state
-                .messages
-                .seed_once(&ctx.messages, &mut state.compaction_summary);
-            inject_plugin_dynamic_reminders(state, ctx, &plugin_sections.dynamic).await;
+            prepare_plugin_dynamic_reminder(state, &plugin_sections.dynamic);
         }
         if let Some(section) = active_goal_section(ctx)
             && !state
@@ -894,7 +856,7 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     if ctx.env.dynamic_context {
         inject_dynamic_context(state, ctx, &memory_text, checklist.as_deref()).await;
     }
-    inject_plugin_dynamic_reminders(state, ctx, &plugin_sections.dynamic).await;
+    prepare_plugin_dynamic_reminder(state, &plugin_sections.dynamic);
     let prompt_context = crate::graph::state::PromptCoreContext {
         custom_main: matches!(
             m4.active_agent_def.source,
@@ -1563,18 +1525,38 @@ mod calibration_tests {
         assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
         let fp_1 = state.frozen_sections_fingerprint;
         let sys_1 = state.system_blocks.0[0].text.clone();
-        assert_eq!(state.messages.messages.len(), 1);
+        // 断言口径更新:动态提醒已改为请求级临时注入(pending_plugin_reminder),
+        // 不再写入 messages 历史 —— 此前 append 进历史会在 Stage 2 默认开启
+        // turn-meter 后逐迭代膨胀上下文并挤占「最后一条用户输入」语义
+        // (子代理 context_tail / 假 provider last-user 路由 / google wire 序列)。
+        assert_eq!(state.messages.messages.len(), 0);
+        let reminder_1 = state.pending_plugin_reminder.clone().unwrap();
+        assert!(reminder_1.contains("动态计量1"));
+        assert!(reminder_1.starts_with(PLUGIN_REMINDERS_PREFIX));
 
-        // 动态段落变化时，冻结头与指纹必须完全保持不变，仅在尾部 append-only 追加提醒。
+        // 动态段落变化时,冻结头与指纹必须完全保持不变,提醒文本只更新
+        // pending 槽位(由 model_call 组装请求时追加到最后一条 user 消息)。
         *dynamic_body.write() = "动态计量2".to_string();
         assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
         assert_eq!(state.frozen_sections_fingerprint, fp_1);
         assert_eq!(state.system_blocks.0[0].text, sys_1);
-        assert_eq!(state.messages.messages.len(), 2);
+        assert_eq!(state.messages.messages.len(), 0);
+        assert!(
+            state
+                .pending_plugin_reminder
+                .as_deref()
+                .is_some_and(|text| text.contains("动态计量2"))
+        );
 
-        // 动态段落未变化时再次进入 pre_loop，不重复追加提醒。
+        // 动态段落未变化时再次进入 pre_loop,pending 槽位内容保持一致。
         assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
-        assert_eq!(state.messages.messages.len(), 2);
+        assert_eq!(state.messages.messages.len(), 0);
+        let expected =
+            format_plugin_reminders(&[("c-dynamic".into(), "动态计量2".into())]).unwrap();
+        assert_eq!(
+            state.pending_plugin_reminder.as_deref(),
+            Some(expected.as_str())
+        );
 
         // FrozenHeader 段落内容变更时，指纹必须改变以触发 PrefixKey 失效。
         *frozen_body.write() = "约束v2".to_string();

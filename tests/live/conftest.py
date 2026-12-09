@@ -281,14 +281,23 @@ def live_gateway():
 
     def _route(request: dict, req_no: int) -> list[dict] | None:
         prompt = ""
+        # 跳过引擎合成的 `<system-reminder>` 尾部提醒消息(turn-meter / 来源说明 /
+        # hook 注入):脚本路由必须命中「最后一条真实用户输入」,否则关键词选段
+        # 会落空走到兜底应答(T2/T3 等按关键词路由的用例会拿到错误脚本)。
         for message in reversed(request.get("messages") or []):
-            if message.get("role") == "user":
-                content = message.get("content")
-                if isinstance(content, str):
-                    prompt = content
-                elif isinstance(content, list):
-                    prompt = " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
-                break
+            if message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+            else:
+                continue
+            if text.lstrip().startswith("<system-reminder>"):
+                continue
+            prompt = text
+            break
         if "限流观察" in prompt:
             # X1:确定性地触发一次 429(之后凭据进入冷却,引擎发 routing 事件)。
             return [{"type": "status", "code": 429, "retry_after": 60}]

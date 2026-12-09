@@ -262,6 +262,17 @@ pub struct AgentState {
     pub prompt_core: Option<PromptCoreContext>,
     /// 本步插件 `FrozenHeader` 提示词段落的稳定哈希指纹（用于 `PrefixKey` 缓存失效判定）。
     pub frozen_sections_fingerprint: u64,
+    /// 插件 `DynamicReminder` 段（如 turn-meter）本步渲染出的提醒文本。
+    /// **请求级临时内容**：由 `pre_loop` 设置，`model_call` 组装请求时作为
+    /// **尾部** user `<system-reminder>` 消息追加（内容逐迭代变化，必须保持
+    /// 在尾部 —— 落在前缀段会使已发送前缀失效）；不写入 `messages` 历史、
+    /// 不落 rollout。修复原因：此前作为独立 user 消息 append 进持久化历史，
+    /// Stage 2 默认开启 turn-meter 后每次迭代新增一条 —— 长工具回路上下文
+    /// 逐迭代膨胀（压缩后立即再触发压缩，误触发 rapid-refill 熔断），且提醒
+    /// 消息占据请求尾部 user 槽位，破坏「最后一条用户输入」语义（子代理
+    /// `context_tail` 窗口、假 provider 按 last-user 路由的测试网关、google
+    /// wire contents 角色序列）。
+    pub pending_plugin_reminder: Option<String>,
     /// M4:临时提醒文本(以带 `<system-reminder>` 标签的 `User` 消息
     /// 渲染)。由 `pre_loop` 设置。
     pub ephemeral_text: String,

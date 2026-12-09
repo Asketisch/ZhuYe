@@ -245,7 +245,9 @@ if (event?.msg.type === 'approval_request') {
 
 `decision` passes the wire form through verbatim, with no shape
 conversion: `'approve'` / `'approve_for_session'`, or
-`{ deny: { reason: '...' } }` (the legacy
+`{ approve_edited: { edited_args: {...} } }` /
+`{ deny: { reason: '...' } }` / `{ reject_for_session: { reason: '...' } }`
+(the legacy
 `{type:'approve'}` cannot be deserialized by the server — do not
 use it). Hook approval uses the same decision form (serve dispatches
 it by event kind).

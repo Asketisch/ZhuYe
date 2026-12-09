@@ -43,10 +43,14 @@ def _run_cron_schedule_and_fire(cx: lib.Ctx) -> None:
 
     def router(request: dict, _req_no: int):
         msgs = request.get("messages") or []
+        # 跳过引擎合成的 `<system-reminder>` 尾部提醒(turn-meter 等):脚本路由
+        # 必须命中「最后一条真实用户输入」,否则到期触发的回合会被提醒消息挤掉
+        # CRON_DUE_MARKER_77 关键词,路由进错误的 lock_step 分支。
         user_texts = [
-            lib._wire_content_text(m.get("content"))
+            text
             for m in msgs
             if m.get("role") == "user"
+            and not (text := lib._wire_content_text(m.get("content"))).lstrip().startswith("<system-reminder>")
         ]
         # 到期自动触发的回合:最后一条用户消息恰为定时 prompt(排除恢复会话历史中留存的旧记录)。
         last_user = user_texts[-1] if user_texts else ""

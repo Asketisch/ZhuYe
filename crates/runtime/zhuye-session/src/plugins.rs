@@ -57,7 +57,12 @@ pub fn default_runtime_plugins(
             .with_smart_switch_polling(smart_switch_enabled),
         ),
         // 安全脱敏、交付物汇总、旁白问答与多模型对比
-        Arc::new(zhuye_plugin::PrivacyMaskingPlugin::new()),
+        Arc::new(
+            zhuye_plugin::PrivacyMaskingPlugin::new()
+                // `[sanitize].marker` 纳入「已脱敏」识别:自定义标记先于本插件
+                // 生效,不识别会被赋值形态密钥正则二次掩码,破坏 marker 契约。
+                .with_sanitize_marker(ctx.cfg.sanitize.as_ref().and_then(|s| s.marker.clone())),
+        ),
         Arc::new(crate::bundled_plugins::DeliverablesPlugin::new()),
         Arc::new(crate::bundled_plugins::BtwPlugin::new(
             ctx.side_channel_driver,
