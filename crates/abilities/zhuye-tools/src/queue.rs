@@ -730,8 +730,7 @@ impl ToolExecutionQueue {
             if ctx.spill_registry.is_none() {
                 ctx.spill_registry = Some(Arc::clone(&self.spill_registry));
             }
-            // v1.4 C1:注入事件转发器(子代理进度等自定义事件)+ 父历史尾部
-            // 快照快照(CallSubAgentTool 按需截取)。
+            // 注入事件转发器（子代理进度等自定义事件）与父历史尾部快照（按工具上限截取）。
             if let Some(fwd) = forwarder.as_ref() {
                 let limit = tool.parent_context_limit(&call.args);
                 let history = match limit {
@@ -761,11 +760,9 @@ impl ToolExecutionQueue {
                 }
                 ctx.parent_tail_json = history;
             }
-            // v1.4 A3:注入进度转发闭包(见 `execute_all_with_progress` 文档):
-            // 工具逐段上报的输出 → `ToolCallOutputDelta` 事件。try_send 满则
-            // 丢帧(增量是预览,End 事件才是权威完整输出)。`Event.id` 用
-            // `EVENT_ID_NONE` —— 增量发生在调用中途,不与某个 Submission
-            // 绑定,客户端按 `call_id` 与 Begin/End 关联。
+            // 注入进度转发闭包：工具逐段上报的输出会生成 `ToolCallOutputDelta` 事件（`try_send`
+            // 满时丢弃增量预览，`End` 事件携带完整输出）；`Event.id` 固定为 `EVENT_ID_NONE`
+            // 以按 `call_id` 关联到 Begin/End。
             if let Some(fwd) = forwarder.as_ref() {
                 let tx = fwd.raw_sender();
                 let call_id = call.id.clone();
@@ -790,10 +787,7 @@ impl ToolExecutionQueue {
             if let Some(mode_handle) = &self.session_permission_mode {
                 ctx.permission_mode = *mode_handle.read();
             }
-            // v1.0.0-rc1+:queue 拿到 gate 后,顺手 inject 到 `ToolContext.approval`,
-            // 让 tool 内部能主动调 `gate.ask_tool(...)` 触发 per-action approval
-            // modal(典型:同 tool 不同 action 走不同权限)。`base_ctx.approval` 为 `None`
-            // 时保持 `None` —— backward-compat。
+            // 当 `base_ctx.approval` 为 `None` 时注入审批门句柄，便于工具内部按具体动作请求确认。
             if ctx.approval.is_none() {
                 ctx.approval = gate.cloned();
             }
@@ -887,10 +881,8 @@ impl ToolExecutionQueue {
             let effective_timeout =
                 resolve_effective_timeout(ctx.timeout, tool.execution_timeout(&effective_args));
 
-            // v1.9 C1/C2:循环失控守卫(执行前裁决)。
-            // 软档 → 放行 + advisory 文本(执行后前插到输出);
-            // 硬档(重复 + 无进展证据)→ 不执行,直接返回阻断错误。
-            // ctx 会被 move 进 tool.execute,守卫句柄先取出。
+            // 循环失控守卫（执行前裁决）：软阈值追加提醒文本，硬阈值直接返回阻断错误；
+            // 在 `ctx` 移交 `tool.execute` 前先保留句柄与原始参数副本。
             let loop_guard_arc = ctx.loop_guard.clone();
             let mut loop_advisory: Option<String> = None;
             if let Some(guard_arc) = &loop_guard_arc {
@@ -1015,8 +1007,7 @@ impl ToolExecutionQueue {
                 None
             };
 
-            // 带超时执行。
-            // (v1.9 C1/C2:args 在 move 前留一份指纹/登记用副本。)
+            // 带超时执行工具调用，并预先保留参数副本用于执行后循环指纹登记。
             let lg_args = effective_args.clone();
             let edited_by_user = ctx
                 .metadata
@@ -1069,8 +1060,7 @@ impl ToolExecutionQueue {
                 }
             }
 
-            // v1.9 C1/C2:执行后登记输出指纹(进度证据)。error / timeout
-            // 也登记 —— 失败输出的"每次都一样"同样是失控证据。
+            // 执行后登记输出指纹（包括失败与超时结果，用于识别无进展重复循环）。
             macro_rules! lg_record {
                 ($text:expr) => {
                     if let Some(guard_arc) = &loop_guard_arc {
@@ -1098,24 +1088,11 @@ impl ToolExecutionQueue {
                             }
                         }
                     }
-                    // v1.0.0-rc2:在 `output_clone` 之前做密钥脱敏 —— 这样
-                    // PostToolUse 钩子(LangfuseTracker / tracing 等)只看到
-                    // 脱敏后版本,密钥不会泄露到 rollout / tracing span。
-                    // 错误 / 超时分支合成的 `ContentBlock::text(...)` 不二次
-                    // 扫描 —— 那是工具错误模板,不携带真实密钥。
-                    //
-                    // Review 2026-06-30 P0-3:此分支不看 `output.is_error` —
-                    // 工具合法返回 `ToolOutput { is_error: true, content: real_data }`
-                    // (典型:Bash exit 0 但 stdout 自标 error) 仍走 sanitize。
-                    // 这是有意设计:`is_error` 是工具语义信号,不等于"内容
-                    // 可信",密钥检测对所有真实 payload 都应当生效。仅当
-                    // 外层 `Result::Err(_)` 或 timeout 触发 `Ok(Err(_))` /
-                    // `Err(_)` 分支(行 434-486)时跳过 sanitize —— 那里合成
-                    // 的错误模板文本不含真实工具数据。
+                    // 先于 `PostToolUse` 钩子与审计链路执行密钥脱敏，防止敏感内容进入 rollout 或
+                    // tracing/telemetry；即使用户工具返回 `is_error = true`，真实输出载荷仍需脱敏。
                     sanitize_output(&mut output, &self.sanitizer);
-                    // F03:PII 脱敏在密钥脱敏之后(避免 KEY_ASSIGN 吞掉邮箱等)。
-                    // Observe 档只统计并把命中数写进 metadata;Enforce 档同时改写
-                    // 正文。`Off` 直接短路径返回全零报告。
+                    // 对齐密钥脱敏之后执行 PII 脱敏，避免赋值类规则覆盖邮箱等模式。
+                    // `Observe` 档仅统计并写入 metadata，`Enforce` 档改写正文，`Off` 直接跳过。
                     let pii_report = sanitize_output_pii(&mut output, &self.sanitizer);
                     if !pii_report.is_clean() {
                         let pii_meta = serde_json::json!({
@@ -1147,11 +1124,8 @@ impl ToolExecutionQueue {
                         // 否则模型侧会把第三方元数据误认成引擎签发的来源。
                         metadata.remove("provenance");
                     }
-                    // v1.x:输入侧提示注入检测(在脱敏后、PostToolUse 前)。
-                    // `Block` → 整条输出替换为 guard 错误(注入指令不进模型
-                    // 上下文,PostToolUse 也只见替换后版本);`Review` → 正文
-                    // 原样保留,metadata 标注 verdict / 规则码 / 指纹供审计
-                    // 与上层裁决;`Allow` → 不做任何改动。
+                    // 在脱敏后、`PostToolUse` 之前执行输入侧提示注入检测：
+                    // `Block` 替换为拦截错误，`Review` 保留正文并在 metadata 记录风险摘要，`Allow` 放行。
                     if let Some(guard) = self.prompt_guard.as_ref() {
                         let scan_text = output
                             .content
@@ -1274,9 +1248,7 @@ impl ToolExecutionQueue {
                             }
                         }
                     }
-                    // v1.x:结果预算(超长输出落盘 + 信封替换)在脱敏之后、
-                    // PostToolUse hook 之前应用 —— hook 与模型看到同一份
-                    // 预算后输出。未接线(None)= 历史 no-op。
+                    // 在脱敏与检测之后、PostToolUse 之前应用输出预算截断与溢出落盘。
                     if let Some(budget) = self.result_budget.as_ref() {
                         crate::guards::result_budget::apply_with_locator(
                             &mut output,
@@ -1286,7 +1258,7 @@ impl ToolExecutionQueue {
                             Some((&session_id_for_locator, self.spill_registry.as_ref())),
                         );
                     }
-                    // v1.9 C1/C2:登记成功输出指纹(进度证据)。
+                    // 登记成功输出内容指纹，供循环失控检测判定进展。
                     let success_text = output
                         .content
                         .iter()
@@ -1311,8 +1283,7 @@ impl ToolExecutionQueue {
                         )
                         .await,
                     );
-                    // v1.9 C1/C2:advisory 前插(在脱敏后的输出前,提醒模型
-                    // 它在重复同一调用;不阻断执行)。
+                    // 若循环守卫产出软提醒文本，则前置插入最终输出内容块（不阻断执行）。
                     let mut final_content = Vec::with_capacity(output.content.len() + 1);
                     if let Some(msg) = loop_advisory.take() {
                         final_content.push(ContentBlock::text(msg));
@@ -1340,7 +1311,7 @@ impl ToolExecutionQueue {
                             self.provenance_tracker.is_tainted(key),
                         );
                     }
-                    // v1.9 C1/C2:登记失败输出指纹。
+                    // 登记失败输出指纹。
                     lg_record!(e.to_string());
                     injected_reminders.extend(
                         collect_post_hook_reminders(
@@ -1373,8 +1344,7 @@ impl ToolExecutionQueue {
                         metadata: serde_json::json!({"timeout_ms": elapsed_ms}),
                         elapsed_ms,
                     };
-                    // v1.9 C1/C2:登记超时指纹(超时文本含 elapsed,变化中 ——
-                    // 记录完整文本;相同 elapsed 才算无进展)。
+                    // 登记超时文本指纹（用于识别持续相同超时的无进展重试）。
                     lg_record!(timeout_text);
                     injected_reminders.extend(
                         collect_post_hook_reminders(

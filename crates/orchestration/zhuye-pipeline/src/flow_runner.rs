@@ -1,4 +1,4 @@
-//! DAG 工作流统一执行器与 JSON Checkpoint 断点续跑（S4.3）。
+//! DAG 工作流统一执行器与 JSON Checkpoint 断点续跑。
 //!
 //! 整合 [`FlowSpec`]（条件边）、[`levels_from_topo`]（层级并发调度）与
 //! [`RunJournal`] / [`Checkpoint`]（先写后做审计与断点恢复）。

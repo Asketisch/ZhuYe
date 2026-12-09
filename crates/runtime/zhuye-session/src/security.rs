@@ -1,4 +1,4 @@
-//! 会话级密钥访问与不可绕过审计日志接线（S2.3：`zhuye-secrets` + `zhuye-audit`）。
+//! 会话级密钥访问与不可绕过审计日志接线（基于 `zhuye-secrets` 与 `zhuye-audit`）。
 //!
 //! 为 `zhuye-exec`（headless / serve）、`zhuye`（Builder）与桌面宿主提供统一安全底座：
 //! 1. 根据会话是否启用持久化，构造文件版（`<data_dir>/audit.jsonl`）或内存版 `AuditLog`；

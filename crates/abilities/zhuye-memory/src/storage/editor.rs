@@ -10,7 +10,7 @@ use crate::lifecycle::consolidate::ConsolidateStats;
 use crate::model::{MemoryError, MemoryScope};
 use crate::store::FileMemoryStore;
 
-/// 条目级来源溯源与读取命中遥测统计（S3.2）。
+/// 条目级来源溯源与读取命中计数统计。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntryStats {
     pub scope: MemoryScope,

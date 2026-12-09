@@ -272,46 +272,49 @@ mod tests {
         let t0 = Instant::now();
 
         // 终态错误不会触发熔断计数。
-        reg.record_terminal_error("openai");
-        reg.record_terminal_error("openai");
-        reg.record_terminal_error("openai");
-        assert_eq!(reg.effective_state("openai", t0), CircuitState::Closed);
-        assert!(reg.allow_request("openai", t0));
+        reg.record_terminal_error("provider-a");
+        reg.record_terminal_error("provider-a");
+        reg.record_terminal_error("provider-a");
+        assert_eq!(reg.effective_state("provider-a", t0), CircuitState::Closed);
+        assert!(reg.allow_request("provider-a", t0));
 
         // 连续 2 次瞬时故障 → Open。
         assert_eq!(
-            reg.record_transient_failure("openai", t0),
+            reg.record_transient_failure("provider-a", t0),
             CircuitState::Closed
         );
         assert_eq!(
-            reg.record_transient_failure("openai", t0),
+            reg.record_transient_failure("provider-a", t0),
             CircuitState::Open
         );
-        assert!(!reg.allow_request("openai", t0 + Duration::from_secs(5)));
+        assert!(!reg.allow_request("provider-a", t0 + Duration::from_secs(5)));
 
         // 超时到期 → HalfOpen 放行探测。
         let t_half = t0 + Duration::from_secs(10);
         assert_eq!(
-            reg.effective_state("openai", t_half),
+            reg.effective_state("provider-a", t_half),
             CircuitState::HalfOpen
         );
-        assert!(reg.allow_request("openai", t_half));
+        assert!(reg.allow_request("provider-a", t_half));
 
         // 半开探测失败 → 指数退避重开（20s）。
         assert_eq!(
-            reg.record_transient_failure("openai", t_half),
+            reg.record_transient_failure("provider-a", t_half),
             CircuitState::Open
         );
-        assert!(!reg.allow_request("openai", t_half + Duration::from_secs(15)));
+        assert!(!reg.allow_request("provider-a", t_half + Duration::from_secs(15)));
         let t_half2 = t_half + Duration::from_secs(20);
         assert_eq!(
-            reg.effective_state("openai", t_half2),
+            reg.effective_state("provider-a", t_half2),
             CircuitState::HalfOpen
         );
 
         // 半开探测成功 → 彻底恢复 Closed。
-        reg.record_success("openai");
-        assert_eq!(reg.effective_state("openai", t_half2), CircuitState::Closed);
-        assert_eq!(reg.snapshot("openai", t_half2).consecutive_failures, 0);
+        reg.record_success("provider-a");
+        assert_eq!(
+            reg.effective_state("provider-a", t_half2),
+            CircuitState::Closed
+        );
+        assert_eq!(reg.snapshot("provider-a", t_half2).consecutive_failures, 0);
     }
 }

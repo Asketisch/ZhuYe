@@ -117,7 +117,7 @@ pub fn default_skill_dirs(workspace: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// 隔离的技能候选区目录：`skills-candidates/`（S3.3）。
+/// 隔离的技能候选区目录：`skills-candidates/`。
 ///
 /// 候选技能必须经过安全扫描与人工审批晋升后才落入 `skills/`；[`default_skill_dirs`]
 /// 明确不包含此目录，保证候选区技能在审批前绝不会被自动扫描激活。

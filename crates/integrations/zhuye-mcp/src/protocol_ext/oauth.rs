@@ -978,7 +978,15 @@ impl LoopbackAuthServer {
                 .map_err(McpError::Spawn)?;
             let (mut stream, _) = accepted;
             let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let read_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let n = match tokio::time::timeout(read_rem, stream.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) | Err(_) => continue,
+            };
+            if n == 0 {
+                // 忽略空连接或浏览器预连接探测，继续等待真实回调。
+                continue;
+            }
             let req = String::from_utf8_lossy(&buf[..n]);
             let first_line = req.lines().next().unwrap_or("");
             let path_part = first_line.split_whitespace().nth(1).unwrap_or("/");
@@ -1304,18 +1312,18 @@ mod runtime_tests {
             expires_at: None,
             scope: Some("read".into()),
         };
-        save_oauth_token(dir.path(), "linear", &token).unwrap();
+        save_oauth_token(dir.path(), "demo-mcp", &token).unwrap();
         let resolved = resolve_token_with_secrets(
             &client,
             &crate::config::McpOAuthConfig::default(),
-            "linear",
+            "demo-mcp",
             "https://mcp.example.com",
             Some(dir.path()),
         )
         .await
         .unwrap();
         assert_eq!(resolved.as_deref(), Some("mcp-access-secret-123"));
-        assert!(delete_oauth_token(dir.path(), "linear").unwrap());
-        assert!(load_oauth_token(dir.path(), "linear").unwrap().is_none());
+        assert!(delete_oauth_token(dir.path(), "demo-mcp").unwrap());
+        assert!(load_oauth_token(dir.path(), "demo-mcp").unwrap().is_none());
     }
 }

@@ -1,4 +1,4 @@
-//! Stage 2 默认开启内建 `RuntimePlugin` 套件（依赖高层会话运行时、Git、Memory 与 Pipeline）。
+//! 默认开启的内建 `RuntimePlugin` 套件（依赖高层会话运行时、Git、Memory 与 Pipeline）。
 
 pub mod arena;
 pub mod btw;

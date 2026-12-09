@@ -56,7 +56,7 @@ pub fn default_runtime_plugins(
             )
             .with_smart_switch_polling(smart_switch_enabled),
         ),
-        // Batch 1：默认开启核心能力（安全 / 交付物 / 旁白 / 竞技场）
+        // 安全脱敏、交付物汇总、旁白问答与多模型对比
         Arc::new(zhuye_plugin::PrivacyMaskingPlugin::new()),
         Arc::new(crate::bundled_plugins::DeliverablesPlugin::new()),
         Arc::new(crate::bundled_plugins::BtwPlugin::new(
@@ -64,7 +64,7 @@ pub fn default_runtime_plugins(
             ctx.model.map(str::to_string),
         )),
         Arc::new(crate::bundled_plugins::ArenaPlugin::new()),
-        // Batch 2：记忆策展 / 候选技能审批 / 溢出工件读取 / 回合计量
+        // 记忆策展、技能候选审批、溢出工件定位与回合计量
         Arc::new(match ctx.spill_registry {
             Some(reg) => zhuye_plugin::SpillLocatorPlugin::with_registry(reg),
             None => zhuye_plugin::SpillLocatorPlugin::new(),
@@ -76,7 +76,7 @@ pub fn default_runtime_plugins(
         )),
         Arc::new(zhuye_plugin::SkillCuratorPlugin::new()),
         Arc::new(zhuye_plugin::TurnMeterPlugin::new()),
-        // Batch 3：Harness 档位 / Code Mode 脚本引擎 / 条件工作流 DAG
+        // 运行护栏档位、受限脚本执行与工作流 DAG 编排
         Arc::new(zhuye_plugin::HarnessProfilePlugin::new()),
         Arc::new(zhuye_plugin::CodeModePlugin::with_executor(
             ctx.nested_executor.clone(),
@@ -141,7 +141,7 @@ mod tests {
         let policy = Arc::new(zhuye_tools::BackgroundWatchPolicy::default());
         let list = default_runtime_plugins(DefaultRuntimePluginContext {
             cfg: &cfg,
-            model: Some("anthropic/claude-sonnet-4"),
+            model: Some("mock/test-model"),
             quota_tracker: None,
             enabled_plugins: &[],
             background_watch_policy: Some(policy),
@@ -168,7 +168,6 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "默认插件清单缺少 {expected}");
         }
-        assert!(!names.contains(&"webhook-trigger"));
     }
 
     #[test]

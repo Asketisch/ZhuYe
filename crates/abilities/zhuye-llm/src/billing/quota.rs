@@ -977,15 +977,15 @@ mod tests {
     #[test]
     fn quota_state_migrates_legacy_v1_array_and_isolates_model_windows() {
         let tracker = QuotaTracker::new();
-        tracker.register("openai", "main", cfg(3600, 1000));
-        tracker.register_for_model("openai", "main", "gpt-5", cfg(3600, 200));
+        tracker.register("provider-a", "main", cfg(3600, 1000));
+        tracker.register_for_model("provider-a", "main", "model-alpha", cfg(3600, 200));
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
         let legacy_v1 = serde_json::json!([
             {
-                "provider": "openai",
+                "provider": "provider-a",
                 "label": "main",
                 "window_start_ms": now_ms.saturating_sub(5000),
                 "used_tokens": 350
@@ -993,10 +993,10 @@ mod tests {
         ])
         .to_string();
         assert_eq!(tracker.load_state_from_str(&legacy_v1).unwrap(), 1);
-        assert_eq!(tracker.used_tokens("openai", "main"), Some(350));
+        assert_eq!(tracker.used_tokens("provider-a", "main"), Some(350));
 
-        tracker.record_usage_for_model("openai", "main", "gpt-5", 200);
-        assert!(tracker.is_exhausted_for_model("openai", "main", "gpt-5"));
-        assert!(!tracker.is_exhausted("openai", "main"));
+        tracker.record_usage_for_model("provider-a", "main", "model-alpha", 200);
+        assert!(tracker.is_exhausted_for_model("provider-a", "main", "model-alpha"));
+        assert!(!tracker.is_exhausted("provider-a", "main"));
     }
 }

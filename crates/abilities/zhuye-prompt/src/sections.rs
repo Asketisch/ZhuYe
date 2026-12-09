@@ -22,7 +22,7 @@ pub enum SectionPlacement {
 pub struct PromptSectionContext<'a> {
     /// 当前工作区根目录。
     pub workspace: &'a Path,
-    /// 当前生效的模型 spec（例如 `anthropic/claude-sonnet-4`）。
+    /// 当前生效的模型 spec（格式为 `provider/model`）。
     pub model_spec: &'a str,
     /// 可选单行回合计量摘要（由 `TurnMeterSnapshot` 格式化，供计量插件直接消费）。
     pub turn_meter_line: Option<&'a str>,
@@ -102,12 +102,12 @@ mod tests {
         assert!(!s1.overrides_core_prompt());
         let ctx = PromptSectionContext {
             workspace: Path::new("/tmp"),
-            model_spec: "openai/gpt-5",
+            model_spec: "mock/test-model",
             turn_meter_line: Some("[meter] ctx=12%"),
         };
         assert_eq!(
             s1.render_with_context(&ctx).as_deref(),
-            Some("section(a) for openai/gpt-5")
+            Some("section(a) for mock/test-model")
         );
         let fp1 = compute_sections_fingerprint(&[("a".into(), "x".into())]);
         let fp2 = compute_sections_fingerprint(&[("a".into(), "x".into())]);

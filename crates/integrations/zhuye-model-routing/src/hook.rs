@@ -703,7 +703,7 @@ mod tests {
             },
         ));
         reg.register_pool(
-            "openai",
+            "provider-a",
             CredentialPool {
                 entries: vec![
                     PoolEntry {
@@ -720,7 +720,7 @@ mod tests {
             },
         );
         reg.register_pool(
-            "anthropic",
+            "provider-b",
             CredentialPool {
                 entries: vec![PoolEntry {
                     client: Arc::new(MockClient::new()),
@@ -732,7 +732,7 @@ mod tests {
 
         let tracker = Arc::new(QuotaTracker::new());
         tracker.register(
-            "openai",
+            "provider-a",
             "low_rem",
             QuotaConfig {
                 window_secs: 60,
@@ -740,9 +740,9 @@ mod tests {
                 check_via: None,
             },
         );
-        tracker.record_usage("openai", "low_rem", 90); // 剩余 10%，窗口 60s
+        tracker.record_usage("provider-a", "low_rem", 90); // 剩余 10%，窗口 60s
         tracker.register(
-            "openai",
+            "provider-a",
             "high_rem",
             QuotaConfig {
                 window_secs: 3600,
@@ -750,7 +750,7 @@ mod tests {
                 check_via: None,
             },
         );
-        tracker.record_usage("openai", "high_rem", 10); // 剩余 90%，窗口 3600s
+        tracker.record_usage("provider-a", "high_rem", 10); // 剩余 90%，窗口 3600s
 
         // 1) Usage 策略选中剩余比例更高的 high_rem。
         let hook_usage = ModelRoutingHook::new(
@@ -763,7 +763,7 @@ mod tests {
         );
         hook_usage
             .handle(&HookEvent::BeforeModelCall {
-                model_spec: "openai/gpt-5".into(),
+                model_spec: "provider-a/model-1".into(),
                 effort: ReasoningEffortMirror::Medium,
                 iteration: 0,
                 prompt_chars: 10,
@@ -774,13 +774,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(reg.preferred_label("openai").as_deref(), Some("high_rem"));
+        assert_eq!(
+            reg.preferred_label("provider-a").as_deref(),
+            Some("high_rem")
+        );
 
         // 2) ExpiryFirst 策略优先消化快过期的 60s 窗口凭据 low_rem。
         let hook_exp = ModelRoutingHook::new(
             ModelRoutingConfig {
                 strategy: RoutingStrategy::ExpiryFirst,
-                fallbacks: vec!["anthropic/claude-sonnet-4".into()],
+                fallbacks: vec!["provider-b/model-2".into()],
                 ..Default::default()
             },
             Some(Arc::clone(&reg)),
@@ -788,7 +791,7 @@ mod tests {
         );
         hook_exp
             .handle(&HookEvent::BeforeModelCall {
-                model_spec: "openai/gpt-5".into(),
+                model_spec: "provider-a/model-1".into(),
                 effort: ReasoningEffortMirror::Medium,
                 iteration: 0,
                 prompt_chars: 10,
@@ -799,13 +802,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(reg.preferred_label("openai").as_deref(), Some("low_rem"));
+        assert_eq!(
+            reg.preferred_label("provider-a").as_deref(),
+            Some("low_rem")
+        );
 
         // 3) Provider 熔断跳闸后自动切换健康 fallback。
-        reg.record_provider_transient_failure("openai");
+        reg.record_provider_transient_failure("provider-a");
         let switched = hook_exp
             .handle(&HookEvent::BeforeModelCall {
-                model_spec: "openai/gpt-5".into(),
+                model_spec: "provider-a/model-1".into(),
                 effort: ReasoningEffortMirror::Medium,
                 iteration: 0,
                 prompt_chars: 10,
@@ -820,8 +826,8 @@ mod tests {
             HookDecision::SwitchModel {
                 model_spec, reason, ..
             } => {
-                assert_eq!(model_spec, "anthropic/claude-sonnet-4");
-                assert!(reason.contains("circuit_open:openai"));
+                assert_eq!(model_spec, "provider-b/model-2");
+                assert!(reason.contains("circuit_open:provider-a"));
             }
             other => panic!("熔断 Open 后期望 SwitchModel，实际 {other:?}"),
         }

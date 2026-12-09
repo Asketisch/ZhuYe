@@ -433,7 +433,7 @@ mod tests {
             cache_write_tokens: 0,
             total_tokens: 2_150,
         });
-        let snap = TurnMeterSnapshot::capture(&state, 20, "anthropic/claude-sonnet-4");
+        let snap = TurnMeterSnapshot::capture(&state, 20, "mock/test-model");
         assert_eq!(snap.iteration, 2);
         assert_eq!(snap.max_iterations, 20);
         assert_eq!(snap.input_tokens, 2_000);

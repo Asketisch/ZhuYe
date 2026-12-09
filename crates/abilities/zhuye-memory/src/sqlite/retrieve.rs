@@ -228,7 +228,7 @@ pub(crate) fn pack_and_render_with_ids(
     (parts.join("\n\n"), delivered_ids)
 }
 
-/// 为命中的活跃条目版本递增 `read_count` 并更新 `last_read_at`（S3.2 读遥测）。
+/// 为命中的活跃条目版本递增 `read_count` 并更新 `last_read_at`（用于读取频次与新鲜度统计）。
 pub(crate) fn record_version_reads(
     conn: &Connection,
     version_ids: &[i64],

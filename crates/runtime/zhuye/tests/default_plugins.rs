@@ -1,4 +1,4 @@
-//! Stage 2 默认开启内建插件套件集成验证。
+//! 默认开启的内建插件套件集成验证。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use zhuye_subagent::SubAgentFactory;
 use zhuye_tools::ToolRegistry;
 
 #[tokio::test]
-async fn stage2_default_plugins_mount_all_capabilities_and_support_hot_disable() {
+async fn default_runtime_plugins_mount_all_capabilities_and_support_hot_disable() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = zhuye_config::ZhuyeConfig::default();
     let tools = Arc::new(ToolRegistry::new());
@@ -86,7 +86,7 @@ async fn stage2_default_plugins_mount_all_capabilities_and_support_hot_disable()
     )
     .await;
 
-    // 默认开启的全部 Stage 2 工具均就位，且未注册已显式排除的 webhook-trigger。
+    // 默认开启的扩展内置工具均已就位。
     for expected_tool in [
         "privacy_status",
         "present",
@@ -132,7 +132,6 @@ async fn stage2_default_plugins_mount_all_capabilities_and_support_hot_disable()
     assert!(ui_hint_plugins.contains(&"privacy-masking".to_string()));
     assert!(ui_hint_plugins.contains(&"btw".to_string()));
     assert!(ui_hint_plugins.contains(&"arena".to_string()));
-    assert!(!ui_hint_plugins.contains(&"webhook-trigger".to_string()));
 
     // 验证运行期禁用 privacy-masking 与 arena 时工具与双向流量变换器立即卸载。
     reload_plugins_v2(

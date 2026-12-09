@@ -402,8 +402,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 先折叠才能保证下标与 provider 实际发出的数组一致。
     request.fold_system_messages();
 
-    // v1.x:TTFT 拆解 —— prepare 段(spec 解析 → 消息/工具组装 → 缓存
-    // 注入)耗时;first_byte 由流循环回填。二者随 telemetry 落库。
+    // TTFT 拆解：记录 prepare 段（spec 解析、消息/工具组装与缓存注入）耗时，first_byte 由流循环回填。
     let prepare_started = std::time::Instant::now();
     let llm_call_started = std::time::Instant::now();
 
@@ -451,7 +450,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }
     }
 
-    // v1.0 多 Provider 路由:池轮询 retry loop。
+    // 多 Provider 路由：凭据池轮询重试循环。
     let mut exclude: Vec<Arc<dyn zhuye_llm::ModelClient>> = Vec::new();
     let mut tried: Vec<TriedCredential> = Vec::new();
     let mut per_cred_attempts: HashMap<usize, u32> = HashMap::new();
@@ -459,7 +458,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     let mut attempt: u32 = 0;
     let max_attempts = ctx.policy.max_attempts;
     let default_cooldown_rate_limited = ctx.policy.default_cooldown_rate_limited;
-    // v1.x:TTFT 出参(每次尝试覆盖;resp_record 取成功尝试的值)。
+    // 首字节到达耗时（每次尝试覆盖，最终取成功尝试的观测值）。
     let mut first_byte_ms: Option<u64> = None;
 
     let (
@@ -472,11 +471,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         thinking_buf,
         success_client,
     ) = loop {
-        // v1.10:重试总时长预算 —— `max_attempts` 限制次数,本预算限制
-        // 时间。死端点(建连超时 / 读空闲超时)下 10 次重试可空转几十
-        // 分钟,用户会误以为程序卡死;超预算即以
-        // `RETRY_BUDGET_EXHAUSTED` 收场。仅约束「重试」路径:单次合法
-        // 长流成功后直接 break,不受此预算影响。
+        // 重试总时长预算：`max_attempts` 限制次数，本预算限制总等待时长，避免失效端点长期空转。
+        // 仅约束重试路径，单次合法长流不受影响。
         if attempt > 0 && retry_budget_exhausted(llm_call_started.elapsed()) {
             if let Some(ref transient_pool) = last_transient_pool {
                 ctx.registry

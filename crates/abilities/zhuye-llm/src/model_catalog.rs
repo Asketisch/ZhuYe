@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 /// 免费模型的附加能力与合规提示信息（不依赖远端后端的客户端元信息）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreeTierInfo {
-    /// 免费档位/渠道标签（如 `"free-tier"` / `"openrouter-free"` / `"community"`）。
+    /// 免费档位或渠道标签（如 `"free-tier"` / `"colon-free"` / `"community"`）。
     #[serde(default)]
     pub tier_label: Option<String>,
     /// 该免费池是否在服务条款中允许将输入用于模型训练/审计（供 `[model_discovery].tos_avoid` 避险过滤）。
@@ -76,12 +76,10 @@ pub struct ModelInfo {
 /// 根据已知免费标识符推导静态免费池元数据（纯本地启发，不依赖外部中心服务器）。
 pub fn free_tier_hint(id: &str) -> FreeTierInfo {
     let lower = id.to_ascii_lowercase();
-    let tos_sensitive = lower.contains(":free")
-        || lower.contains("/free")
-        || lower.contains("openrouter")
-        || lower.starts_with("free/");
+    let tos_sensitive =
+        lower.contains(":free") || lower.contains("/free") || lower.starts_with("free/");
     let tier_label = if lower.contains(":free") {
-        Some("openrouter-free".to_string())
+        Some("colon-free".to_string())
     } else if lower.contains("-free") || lower.contains("/free") {
         Some("free-pool".to_string())
     } else {
@@ -355,7 +353,7 @@ mod tests {
         let mut sensitive = ModelInfo::new("vendor/foo:free");
         sensitive.is_free = Some(true);
         sensitive.free_tier = Some(FreeTierInfo {
-            tier_label: Some("openrouter-free".into()),
+            tier_label: Some("colon-free".into()),
             tos_sensitive: true,
             rpm_limit: Some(20),
         });

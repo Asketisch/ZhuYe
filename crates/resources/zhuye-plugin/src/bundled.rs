@@ -45,7 +45,7 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     // background-watch 运行时插件:background_wait / background_kill 工具、
     // 后台 bash 防轮询引导钩子与空闲期完成自动唤醒。默认开;禁用即完全卸除。
     ("background-watch", true),
-    // ── Stage 2 默认开启内建插件套件（均支持 [plugins].disabled_plugins 卸除） ──
+    // ── 默认开启的扩展内建插件套件（均支持 [plugins].disabled_plugins 卸除） ──
     // 出站可逆隐私/密钥双向脱敏、流式占位符还原与审计统计。
     ("privacy-masking", true),
     // TurnSettled 工作区 git diff 交付物摘要与 present 工具。

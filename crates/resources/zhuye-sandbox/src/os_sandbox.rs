@@ -2614,8 +2614,11 @@ mod tests {
     fn egress_allowlist_and_strict_network_behave_honestly() {
         let mut s = OsSandbox::enabled(Vec::new());
         s.allow_network = true;
-        s = s.with_network_allowlist(vec!["github.com".into()], false);
-        assert!(s.check_egress_url("https://api.github.com/repos").allowed);
+        s = s.with_network_allowlist(vec!["trusted.example.com".into()], false);
+        assert!(
+            s.check_egress_url("https://api.trusted.example.com/repos")
+                .allowed
+        );
         assert!(!s.check_egress_url("https://evil.example.com").allowed);
         assert!(matches!(
             s.network_enforcement_report(),
@@ -2625,7 +2628,7 @@ mod tests {
 
         let strict_s = s
             .clone()
-            .with_network_allowlist(vec!["github.com".into()], true);
+            .with_network_allowlist(vec!["trusted.example.com".into()], true);
         assert!(strict_s.enforce_network_policy().is_err());
 
         let win_plan = s.windows_plan(Path::new("/tmp/ws"));

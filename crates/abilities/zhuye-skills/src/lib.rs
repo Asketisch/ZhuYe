@@ -27,7 +27,7 @@
 //! grep, glob}`。
 
 pub mod bundled;
-/// 技能候选隔离区与人工审批晋升工作流（S3.3）。
+/// 技能候选隔离区与人工审批晋升工作流。
 pub mod candidates;
 pub mod catalog;
 pub mod discovery;

@@ -1083,12 +1083,12 @@ mod tests {
     #[test]
     fn model_scoped_cooldown_isolates_affected_model_while_keeping_sibling_models_alive() {
         let r = ModelRegistry::new();
-        r.register_pool("openai", pool(vec![entry("k1", 1)]));
+        r.register_pool("provider-a", pool(vec![entry("k1", 1)]));
 
         r.mark_model_cooldown(
-            "openai",
+            "provider-a",
             "k1",
-            "gpt-5",
+            "model-alpha",
             Duration::from_secs(60),
             CooldownReason::RateLimited {
                 retry_after_ms: 60_000,
@@ -1096,23 +1096,23 @@ mod tests {
         );
 
         assert!(
-            r.next_for("openai/gpt-5", &[]).is_none(),
+            r.next_for("provider-a/model-alpha", &[]).is_none(),
             "被三元组冷却命中的 model 必须被跳过"
         );
         assert_eq!(
-            r.next_for("openai/gpt-4o-mini", &[]).unwrap().label,
+            r.next_for("provider-a/model-beta", &[]).unwrap().label,
             "k1",
             "同凭据下的其他模型必须保持可用"
         );
 
         // 全局凭据冷却仍作用于所有模型。
         r.mark_cooldown(
-            "openai",
+            "provider-a",
             "k1",
             Duration::from_secs(60),
             CooldownReason::Auth,
         );
-        assert!(r.next_for("openai/gpt-4o-mini", &[]).is_none());
+        assert!(r.next_for("provider-a/model-beta", &[]).is_none());
     }
 
     #[test]
@@ -1122,35 +1122,35 @@ mod tests {
             base_open_duration: Duration::from_millis(30),
             max_open_duration: Duration::from_millis(120),
         });
-        r.register_pool("openai", pool(vec![entry("k1", 1)]));
+        r.register_pool("provider-a", pool(vec![entry("k1", 1)]));
 
         assert_eq!(
-            r.record_provider_transient_failure("openai"),
+            r.record_provider_transient_failure("provider-a"),
             CircuitState::Closed
         );
-        assert!(r.next_for("openai/gpt-4o", &[]).is_some());
+        assert!(r.next_for("provider-a/model-alpha", &[]).is_some());
 
         assert_eq!(
-            r.record_provider_transient_failure("openai"),
+            r.record_provider_transient_failure("provider-a"),
             CircuitState::Open
         );
         assert!(
-            r.next_for("openai/gpt-4o", &[]).is_none(),
+            r.next_for("provider-a/model-alpha", &[]).is_none(),
             "熔断开启后 next_for 必须直接快速失败"
         );
 
         std::thread::sleep(Duration::from_millis(35));
         assert_eq!(
-            r.circuit_breaker_snapshot("openai").state,
+            r.circuit_breaker_snapshot("provider-a").state,
             CircuitState::HalfOpen
         );
         assert!(
-            r.next_for("openai/gpt-4o", &[]).is_some(),
+            r.next_for("provider-a/model-alpha", &[]).is_some(),
             "半开状态应允许单次探测"
         );
-        r.record_provider_success("openai");
+        r.record_provider_success("provider-a");
         assert_eq!(
-            r.circuit_breaker_snapshot("openai").state,
+            r.circuit_breaker_snapshot("provider-a").state,
             CircuitState::Closed
         );
     }

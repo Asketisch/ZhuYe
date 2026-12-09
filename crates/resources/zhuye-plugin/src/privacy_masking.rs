@@ -166,20 +166,43 @@ impl PrivacyVault {
 }
 
 fn is_already_safe_token(raw: &str, cfg: &PrivacyMaskingConfig) -> bool {
-    raw.starts_with("{{PRIV_")
+    raw.contains("{{PRIV_")
         || raw.contains("[REDACTED")
         || (cfg.ignore_loopback_ip && (raw == "127.0.0.1" || raw == "0.0.0.0"))
         || cfg.allowlist.iter().any(|allowed| allowed == raw)
 }
 
-fn extract_secret_target_span(id: &str, caps: &regex::Captures<'_>) -> Option<(usize, usize)> {
-    let m = match id {
-        // KEY_ASSIGN / BEARER_TOKEN 只替换敏感值载荷，保留键名/Bearer 语法便于模型理解上下文。
-        "KEY_ASSIGN" => caps.get(4),
-        "BEARER_TOKEN" => caps.get(1),
-        _ => caps.get(0),
-    }?;
-    Some((m.start(), m.end()))
+fn replace_matches_in_string(
+    input: &str,
+    session_id: &str,
+    kind: &str,
+    cfg: &PrivacyMaskingConfig,
+    vault: &PrivacyVault,
+    mut spans: impl Iterator<Item = (usize, usize)>,
+) -> Option<String> {
+    let mut rebuilt = String::with_capacity(input.len());
+    let mut last = 0usize;
+    let mut modified = false;
+    for (start, end) in &mut spans {
+        if start >= end || start < last {
+            continue;
+        }
+        let raw = &input[start..end];
+        if is_already_safe_token(raw, cfg) {
+            continue;
+        }
+        rebuilt.push_str(&input[last..start]);
+        let ph = vault.intern(session_id, kind, raw);
+        rebuilt.push_str(&ph);
+        last = end;
+        modified = true;
+    }
+    if modified {
+        rebuilt.push_str(&input[last..]);
+        Some(rebuilt)
+    } else {
+        None
+    }
 }
 
 fn mask_with_regex(
@@ -192,51 +215,27 @@ fn mask_with_regex(
     let mut current = text.to_string();
     if is_secret {
         for pat in SECRET_PATTERNS.iter() {
-            let mut rebuilt = String::with_capacity(current.len());
-            let mut last = 0usize;
-            for caps in pat.regex().captures_iter(&current) {
-                let Some((start, end)) = extract_secret_target_span(pat.id, &caps) else {
-                    continue;
-                };
-                if start < last {
-                    continue;
-                }
-                let raw = &current[start..end];
-                if is_already_safe_token(raw, cfg) {
-                    continue;
-                }
-                rebuilt.push_str(&current[last..start]);
-                let ph = vault.intern(session_id, &format!("SEC_{}", pat.id), raw);
-                rebuilt.push_str(&ph);
-                last = end;
-            }
-            if last > 0 {
-                rebuilt.push_str(&current[last..]);
-                current = rebuilt;
+            let kind = format!("SEC_{}", pat.id);
+            let spans = pat
+                .regex()
+                .captures_iter(&current)
+                .filter_map(|caps| extract_secret_target_span(pat.id, &caps));
+            if let Some(next) =
+                replace_matches_in_string(&current, session_id, &kind, cfg, vault, spans)
+            {
+                current = next;
             }
         }
     } else {
         for rule in PII_RULES.iter() {
-            let mut rebuilt = String::with_capacity(current.len());
-            let mut last = 0usize;
-            for m in rule.regex().find_iter(&current) {
-                let start = m.start();
-                let end = m.end();
-                if start < last {
-                    continue;
-                }
-                let raw = &current[start..end];
-                if is_already_safe_token(raw, cfg) {
-                    continue;
-                }
-                rebuilt.push_str(&current[last..start]);
-                let ph = vault.intern(session_id, rule.code, raw);
-                rebuilt.push_str(&ph);
-                last = end;
-            }
-            if last > 0 {
-                rebuilt.push_str(&current[last..]);
-                current = rebuilt;
+            let spans = rule
+                .regex()
+                .find_iter(&current)
+                .map(|m| (m.start(), m.end()));
+            if let Some(next) =
+                replace_matches_in_string(&current, session_id, rule.code, cfg, vault, spans)
+            {
+                current = next;
             }
         }
     }
@@ -313,6 +312,27 @@ fn mask_json_value(
     }
 }
 
+fn extract_secret_target_span(id: &str, caps: &regex::Captures<'_>) -> Option<(usize, usize)> {
+    let m = match id {
+        // KEY_ASSIGN / BEARER_TOKEN 只替换敏感值载荷，保留键名/Bearer 语法便于模型理解上下文。
+        "KEY_ASSIGN" => caps.get(4),
+        "BEARER_TOKEN" => caps.get(1),
+        _ => caps.get(0),
+    }?;
+    Some((m.start(), m.end()))
+}
+
+fn resolve_and_count_placeholder(
+    vault: &PrivacyVault,
+    session_id: &str,
+    placeholder: &str,
+    counter: &AtomicU64,
+) -> Option<String> {
+    let raw = vault.resolve(session_id, placeholder)?;
+    counter.fetch_add(1, Ordering::Relaxed);
+    Some(raw)
+}
+
 struct PrivacyStreamUnmasker {
     session_id: String,
     vault: Arc<PrivacyVault>,
@@ -322,21 +342,23 @@ struct PrivacyStreamUnmasker {
 impl StreamDeltaUnmasker for PrivacyStreamUnmasker {
     fn push_chunk(&mut self, chunk: &str) -> Result<String, TrafficTransformError> {
         Ok(self.buf.push_with(chunk, |ph| {
-            let resolved = self.vault.resolve(&self.session_id, ph)?;
-            self.vault
-                .stream_unmasked_total
-                .fetch_add(1, Ordering::Relaxed);
-            Some(resolved)
+            resolve_and_count_placeholder(
+                &self.vault,
+                &self.session_id,
+                ph,
+                &self.vault.stream_unmasked_total,
+            )
         }))
     }
 
     fn finish(&mut self) -> Result<String, TrafficTransformError> {
         Ok(self.buf.finish_with(|ph| {
-            let resolved = self.vault.resolve(&self.session_id, ph)?;
-            self.vault
-                .stream_unmasked_total
-                .fetch_add(1, Ordering::Relaxed);
-            Some(resolved)
+            resolve_and_count_placeholder(
+                &self.vault,
+                &self.session_id,
+                ph,
+                &self.vault.stream_unmasked_total,
+            )
         }))
     }
 }
@@ -355,14 +377,10 @@ fn unmask_json_value(
         serde_json::Value::String(s) => {
             let mut buf = DelimitedPlaceholderBuffer::new("{{PRIV_", "}}", 96);
             let mut out = buf.push_with(s, |ph| {
-                let raw = vault.resolve(session_id, ph)?;
-                vault.tool_unmasked_total.fetch_add(1, Ordering::Relaxed);
-                Some(raw)
+                resolve_and_count_placeholder(vault, session_id, ph, &vault.tool_unmasked_total)
             });
             out.push_str(&buf.finish_with(|ph| {
-                let raw = vault.resolve(session_id, ph)?;
-                vault.tool_unmasked_total.fetch_add(1, Ordering::Relaxed);
-                Some(raw)
+                resolve_and_count_placeholder(vault, session_id, ph, &vault.tool_unmasked_total)
             }));
             serde_json::Value::String(out)
         }
@@ -534,11 +552,9 @@ mod tests {
             cfg: PrivacyMaskingConfig::default(),
             vault: Arc::clone(&vault),
         };
-        let mut msg =
-            "key=sk-ant-api03-1234567890abcdef1234567890 email=alice@corp.io local=127.0.0.1"
-                .to_string();
+        let mut msg = "key=AKIA0000111122223333 email=alice@corp.io local=127.0.0.1".to_string();
         let mut arg_val = serde_json::json!({
-            "token": "ghp_1234567890abcdefghij1234567890abcd",
+            "token": "Bearer secret_bearer_token_for_unit_test_1234",
             "nested": ["192.168.10.25"]
         });
         let mut batch = OutboundTextBatch {
@@ -551,7 +567,7 @@ mod tests {
         };
         transform.transform_outbound(&mut batch).unwrap();
 
-        assert!(!msg.contains("sk-ant-api03"));
+        assert!(!msg.contains("AKIA0000111122223333"));
         assert!(!msg.contains("alice@corp.io"));
         assert!(msg.contains("127.0.0.1"), "回环测试地址不应被误脱敏");
         assert!(msg.contains("{{PRIV_"));
@@ -565,7 +581,7 @@ mod tests {
         restored.push_str(&unmasker.finish().unwrap());
         assert_eq!(
             restored,
-            "key=sk-ant-api03-1234567890abcdef1234567890 email=alice@corp.io local=127.0.0.1"
+            "key=AKIA0000111122223333 email=alice@corp.io local=127.0.0.1"
         );
 
         let unmasked_arg = transform
@@ -573,7 +589,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             unmasked_arg["token"],
-            serde_json::json!("ghp_1234567890abcdefghij1234567890abcd")
+            serde_json::json!("Bearer secret_bearer_token_for_unit_test_1234")
         );
         assert_eq!(
             unmasked_arg["nested"][0],

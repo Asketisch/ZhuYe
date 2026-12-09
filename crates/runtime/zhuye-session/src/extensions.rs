@@ -232,7 +232,7 @@ pub fn mount_sync_bundled_plugins(
         }
     }
 
-    // 同步路径同样按同一 `default_runtime_plugins` 清单挂载其余 Stage 2 内置运行时插件，
+    // 同步路径同样按同一 `default_runtime_plugins` 清单挂载其余默认内置运行时插件，
     // 确保 `ZhuyeBuilder::build()` / `zhuye-py` 与 `build_async()` / headless 能力面零漂移。
     mount_sync_default_runtime_plugins(tools, hooks, thread, cfg, enabled_plugins, model, registry);
 }
