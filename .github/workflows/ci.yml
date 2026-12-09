@@ -205,9 +205,9 @@ jobs:
       - name: build zhuye binary (release)
         run: cargo build --release -p zhuye-cli
       # 这些产物缺失时对应能力用例会跳过，必须在门禁中显式构建。
-      # computer-use / browser 不启用 real feature，以覆盖无图形/无浏览器环境降级。
+      # computer-use / browser / memory-distill 不启用重依赖 feature，以覆盖无图形/无本地模型环境降级。
       - name: build plugin servers (插件能力用例需要)
-        run: cargo build --release -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins
+        run: cargo build --release -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools -p zhuye-memory-distill --bins
       - name: build mock MCP server (审批用例需要)
         run: cargo build -p zhuye-mcp
       - run: npm ci
@@ -243,7 +243,7 @@ jobs:
       - run: pip install pytest
       - name: build zhuye and plugin binaries (release)
         run: |
-          cargo build --release -p zhuye-cli -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins
+          cargo build --release -p zhuye-cli -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools -p zhuye-memory-distill --bins
           cargo build -p zhuye-mcp -p zhuye-lsp -p zhuye-eval
       - run: ./tests/run_all.sh e2e-gateway
 

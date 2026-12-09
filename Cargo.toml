@@ -62,6 +62,8 @@ members = [
     "crates/integrations/zhuye-kms",
     # model-routing:自动切换模型插件本体(TierRouter / complexity / fallbacks / quota / models.dev)。
     "crates/integrations/zhuye-model-routing",
+    # memory-distill:端侧本地 GGUF 模型记忆沉淀与语义整理插件本体(plugins/memory-distill)。
+    "crates/integrations/zhuye-memory-distill",
 
     # ── runtime ── 运行时与入口
     # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),
@@ -210,8 +212,8 @@ rankfns = "0.1"
 zhuye-bm25 = { path = "crates/abilities/zhuye-bm25" }
 # v1.0.0-rc4: `web_fetch` builtin —— HTML 转 Markdown。
 htmd        = "0.5"
-# v1.x skills.sh 市场安装:GitHub tarball 流式解包(tar+gzip,防 zip-slip)。
-# 仅 zhuye-skills 消费。
+# v1.x skills.sh 市场与独立插件包安装:tarball 流式解包(tar+gzip,防 zip-slip)。
+# zhuye-skills 与 zhuye-plugin 消费。
 tar         = "0.4"
 flate2      = "1"
 # 通用 lazy container(`WebSearchTool` 等延迟初始化的场景)。

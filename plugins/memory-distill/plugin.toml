@@ -1,0 +1,96 @@
+# 本地 GGUF 记忆沉淀与语义整理插件（独立发版，CLI 与桌面端共用）
+#
+# 使用前准备（本插件含 C++/GGUF 本地推理依赖，不随主 agent 同步分发）：
+#   1. 本地构建或下载独立插件包解压到插件目录：
+#        ./scripts/build_memory_distill_plugin.sh
+#   2. 可选下载推荐模型（或自行准备任意兼容 llama.cpp 的 GGUF 模型）：
+#        ./scripts/download_lfm_model.sh
+#   3. 安装并启用（CLI 与桌面端共享 ~/.zhuye/plugins 与 config.toml）：
+#        zhuye plugin install plugins/memory-distill --scope user
+#        zhuye plugin enable memory-distill@inline
+name = "memory-distill"
+version = "0.1.0"
+description = "端侧 GGUF 小模型记忆沉淀与语义整理插件：TurnSettled 自动沉淀、写时检索关键词富化、BM25+小模型两阶段去重冲突整理"
+license = "Apache-2.0"
+keywords = ["memory", "distill", "gguf", "local-llm", "consolidate"]
+commands = "./commands"
+mcp_servers = "./.mcp.json"
+hooks = "./hooks/hooks.json"
+
+[author]
+name = "ZhuYe"
+
+[ui_hints]
+entries = [
+    { id = "memory-distill-panel", slot = "extension_center", label = "端侧记忆沉淀与整理", description = "使用本地 GGUF 模型（推荐 LFM2.5-350M）后台沉淀对话记忆并执行两阶段语义去重", command = "/memory-review" }
+]
+
+[user_config.model_path]
+type = "file"
+title = "本地 GGUF 模型路径"
+description = "指向本地 .gguf 模型文件（支持 ~/ 与 $ZHUYE_HOME/；推荐 LFM2.5-350M-QAD-Q4_0.gguf，商业实体年营收>=1000万美元请改用 Apache-2.0 模型）"
+default = ""
+
+[user_config.write_mode]
+type = "string"
+title = "写入策略（staging / auto）"
+description = "staging：先写入待审候选箱经确认再落库（推荐）；auto：高置信度直接写库并保留墓碑保护"
+default = "staging"
+
+[user_config.auto_distill_on_turn]
+type = "boolean"
+title = "回合结束自动异步沉淀"
+description = "开启后在 TurnSettled 事件后台异步提炼事实，不阻塞对话收尾与下轮输入"
+default = true
+
+[user_config.enrich_keywords]
+type = "boolean"
+title = "写时关键词锚点富化"
+description = "沉淀或整理条目时自动生成 3~6 个中英文检索词，直接提升既有 BM25 / SQLite FTS5 召回"
+default = true
+
+[user_config.auto_consolidate_every]
+type = "number"
+title = "自动整理触发阈值（条）"
+description = "每累积新增多少条沉淀后自动跑一轮语义整理建议（0 表示关闭自动整理）"
+default = 10
+min = 0
+max = 200
+
+[user_config.min_confidence]
+type = "number"
+title = "最低沉淀置信度阈值"
+description = "低于该置信度的猜测条目会被直接过滤"
+default = 0.75
+min = 0.0
+max = 1.0
+
+[user_config.ctx_size]
+type = "number"
+title = "模型上下文窗口（tokens）"
+description = "推理上下文大小（默认 4096 内存极省，LFM2.5 最高支持 32768）"
+default = 4096
+min = 512
+max = 32768
+
+[user_config.n_gpu_layers]
+type = "number"
+title = "GPU 卸载层数"
+description = "macOS Metal 下设为 99 可全层卸载；纯 CPU 推理设 0"
+default = 99
+min = 0
+max = 256
+
+[user_config.idle_unload_secs]
+type = "number"
+title = "空闲自动卸载秒数"
+description = "模型空闲多少秒后释放权重内存，下次沉淀按需懒加载（0 = 常驻）"
+default = 600
+min = 0
+max = 86400
+
+[user_config.agent_type]
+type = "string"
+title = "目标记忆归属 Agent 名"
+description = "与 zhuye-memory 存储目录保持一致（默认 default）"
+default = "default"
