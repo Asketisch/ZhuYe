@@ -40,7 +40,7 @@ use crate::identifier::{MarketplaceName, PluginId};
 use crate::manifest::{MarketplaceManifest, PluginManifest};
 use crate::state::{InstallationEntry, InstalledPluginsFile, KnownMarketplacesFile, PluginScope};
 
-use fs_util::copy_dir_all;
+use fs_util::{copy_dir_all, unpack_tar_gz_plugin};
 
 /// `installed_plugins.json` 在 `plugins_root` 下的文件名。
 const INSTALLED_FILE: &str = "installed_plugins.json";
@@ -133,15 +133,14 @@ impl PluginManager {
         Ok(())
     }
 
-    /// 从本地路径安装 plugin。
+    /// 从本地目录或 `.tar.gz`/`.tgz` 独立插件归档安装 plugin。
     ///
     /// 流程:
-    /// 1. 在 `local_path` 下找 manifest(`plugin.toml` 或 `.claude-plugin/plugin.json`)
-    /// 2. 校验 manifest.name 符合 kebab-case
-    /// 3. 解析出 version(缺省 `"0.0.0"`)
+    /// 1. 若输入为 `.tar.gz`/`.tgz` 文件,先安全解包到临时目录并定位唯一插件根目录
+    /// 2. 在目录中找 manifest(`plugin.toml` 或 `.claude-plugin/plugin.json`)
+    /// 3. 校验 manifest.name 符合 kebab-case 与安全版本段
     /// 4. 计算 `plugin_id = "<name>@<marketplace>"`、`install_path`
-    /// 5. 复制 `local_path` 内容到 `install_path`
-    /// 6. upsert InstallationEntry,save()
+    /// 5. 复制内容到 `install_path` 并记账 `installed_plugins.json`
     ///
     /// **Phase D 改动**:`marketplace` 参数决定 plugin id 的 marketplace 段,
     /// 取代之前硬编码 `@inline`。CLI 端本地 install 仍传 `MarketplaceName::inline()`。
@@ -154,6 +153,37 @@ impl PluginManager {
         scope: PluginScope,
     ) -> Result<(PluginId, InstallationEntry)> {
         let local_path = local_path.as_ref();
+        if local_path.is_file() {
+            let lower = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+                let staging = tempfile::tempdir().map_err(|e| PluginError::StateIo {
+                    path: local_path.to_path_buf(),
+                    source: e,
+                })?;
+                let plugin_root = unpack_tar_gz_plugin(local_path, staging.path())
+                    .map_err(PluginError::Validation)?;
+                return self.install_local_dir(&plugin_root, marketplace, scope);
+            }
+            if lower.ends_with(".zip") {
+                return Err(PluginError::Validation(format!(
+                    "{} 是 .zip 压缩包；请先解压后传入目录，或直接使用同版本的 .tar.gz 归档通过 `zhuye plugin install` 直装",
+                    local_path.display()
+                )));
+            }
+        }
+        self.install_local_dir(local_path, marketplace, scope)
+    }
+
+    fn install_local_dir(
+        &mut self,
+        local_path: &Path,
+        marketplace: &MarketplaceName,
+        scope: PluginScope,
+    ) -> Result<(PluginId, InstallationEntry)> {
         let manifest_path =
             PluginManifest::find_in_dir(local_path).ok_or_else(|| PluginError::ManifestParse {
                 path: local_path.to_path_buf(),

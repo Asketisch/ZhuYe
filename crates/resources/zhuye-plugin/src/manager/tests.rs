@@ -708,3 +708,94 @@ fn install_from_marketplace_resolves_relative_paths() {
     assert!(entry.install_path.exists());
     assert!(entry.install_path.ends_with("cache/rel-mkt/demo/2.0.0"));
 }
+
+fn build_plugin_targz(path: &Path, entries: &[(&str, &[u8], u32)]) {
+    let f = fs::File::create(path).unwrap();
+    let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    for (rel, body, mode) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(*mode);
+        header.set_cksum();
+        builder.append_data(&mut header, rel, *body).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap();
+}
+
+#[test]
+fn install_local_accepts_targz_archive_and_preserves_exec_bit() {
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("memory-distill-0.1.0.tar.gz");
+    let manifest = b"name = \"memory-distill\"\nversion = \"0.1.0\"\n";
+    let dummy_bin = b"#!/bin/sh\necho ok\n";
+    build_plugin_targz(
+        &archive,
+        &[
+            ("memory-distill/plugin.toml", manifest, 0o644),
+            (
+                "memory-distill/bin/aarch64-apple-darwin/zhuye-memory-distill-server",
+                dummy_bin,
+                0o755,
+            ),
+        ],
+    );
+
+    let plugins_root = tmp.path().join("plugins");
+    let mut mgr = PluginManager::new(&plugins_root);
+    let (id, entry) = mgr
+        .install_local(&archive, &MarketplaceName::inline(), PluginScope::User)
+        .unwrap();
+    assert_eq!(id.to_string(), "memory-distill@inline");
+    let installed_bin = entry
+        .install_path
+        .join("bin/aarch64-apple-darwin/zhuye-memory-distill-server");
+    assert!(installed_bin.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&installed_bin).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "tar.gz 解包安装后应保留二进制可执行位");
+    }
+}
+
+#[test]
+fn install_local_rejects_targz_path_traversal_and_zip_hint() {
+    let tmp = TempDir::new().unwrap();
+    let traversal = tmp.path().join("evil.tar.gz");
+    let f = fs::File::create(&traversal).unwrap();
+    let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    let mut header = tar::Header::new_gnu();
+    let body = b"pwned";
+    header.set_size(body.len() as u64);
+    header.set_mode(0o644);
+    let evil_name = b"../escape.txt";
+    header.as_gnu_mut().unwrap().name[..evil_name.len()].copy_from_slice(evil_name);
+    header.set_cksum();
+    // 直接写 raw header 以绕过 builder 路径检查，验证我方解包器能拦截任意构造的 `..` 条目。
+    builder.append(&header, &body[..]).unwrap();
+    builder.into_inner().unwrap().finish().unwrap();
+
+    let plugins_root = tmp.path().join("plugins");
+    let mut mgr = PluginManager::new(&plugins_root);
+    let err = mgr
+        .install_local(&traversal, &MarketplaceName::inline(), PluginScope::User)
+        .unwrap_err();
+    assert!(
+        matches!(err, PluginError::Validation(_)),
+        "path traversal must fail validation: {err:?}"
+    );
+    assert!(!tmp.path().join("escape.txt").exists());
+
+    let fake_zip = tmp.path().join("plugin.zip");
+    fs::write(&fake_zip, b"PK\x03\x04").unwrap();
+    let zip_err = mgr
+        .install_local(&fake_zip, &MarketplaceName::inline(), PluginScope::User)
+        .unwrap_err();
+    assert!(
+        zip_err.to_string().contains(".tar.gz"),
+        "zip 报错应提示改用 .tar.gz 或先解压: {zip_err}"
+    );
+}

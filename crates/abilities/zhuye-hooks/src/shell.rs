@@ -183,10 +183,16 @@ impl ShellHook {
 
     /// 执行外部命令:事件 JSON → stdin,读 stdout/stderr,分类决策。
     async fn run_command(&self, event_json: String) -> HookDecision {
-        let mut command = tokio::process::Command::new("sh");
+        // 修复原因/依据：插件自带二进制 hook 在 Windows 无 Git Bash 环境下硬跑 `sh -c`
+        // 会直接 spawn 失败，且反斜杠路径与用户目录空格也会在 shell 展开阶段被破坏；
+        // 当整条命令可唯一解析为磁盘可执行文件（含 Windows `.exe`）时直接拉起进程，
+        // 仅对真正的 shell 脚本片段保留 `sh -c`（Windows 无 `sh` 时回退 `ComSpec`）。
+        let mut command = if let Some(bin) = resolve_direct_executable(&self.command) {
+            tokio::process::Command::new(bin)
+        } else {
+            build_shell_command(&self.command)
+        };
         command
-            .arg("-c")
-            .arg(&self.command)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::piped())
@@ -403,6 +409,74 @@ impl ShellHook {
             }
         }
     }
+}
+
+/// 若 hook 命令对应磁盘上的单个可执行路径（含路径分隔符或已存在文件/Windows `.exe`），直接返回该路径。
+fn resolve_direct_executable(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    if !(unquoted.contains('/') || unquoted.contains('\\')) {
+        return None;
+    }
+    let path = std::path::Path::new(unquoted);
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let exe = std::env::consts::EXE_SUFFIX;
+    if !exe.is_empty() && !unquoted.ends_with(exe) {
+        let with_exe = std::path::PathBuf::from(format!("{unquoted}{exe}"));
+        if with_exe.is_file() {
+            return Some(with_exe);
+        }
+    }
+    None
+}
+
+/// 构造外部 shell 命令：Unix 走 `sh -c`；Windows 优先复用 `PATH` 上的 `sh`，否则回退 `%ComSpec% /D /S /C`。
+fn build_shell_command(raw: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        if has_executable_on_path("sh") {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg(raw);
+            return cmd;
+        }
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+        let mut cmd = tokio::process::Command::new(comspec);
+        cmd.args(["/D", "/S", "/C", raw]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(raw);
+        cmd
+    }
+}
+
+#[cfg(windows)]
+fn has_executable_on_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        dir.join(name).is_file()
+            || (!std::env::consts::EXE_SUFFIX.is_empty()
+                && dir
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+                    .is_file())
+    })
 }
 
 #[async_trait]
@@ -969,6 +1043,84 @@ mod tests {
                 assert_eq!(quota_notice.as_ref().map(|q| q.max_tokens), Some(100));
             }
             other => panic!("期望 CooldownCredential,实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_direct_executable_handles_paths_spaces_and_ignores_shell_cmds() {
+        let dir = tempfile::tempdir().unwrap();
+        let space_dir = dir.path().join("dir with spaces").join("bin");
+        std::fs::create_dir_all(&space_dir).unwrap();
+        let exe = space_dir.join(format!("my-hook{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+
+        // 不带路径分隔符的裸命令走 shell，不按可执行文件命中。
+        assert!(resolve_direct_executable("cat").is_none());
+        assert!(resolve_direct_executable("sleep 5").is_none());
+        assert!(resolve_direct_executable("echo hi && cat").is_none());
+
+        let raw = exe.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_direct_executable(&raw).as_deref(),
+            Some(exe.as_path())
+        );
+        let quoted = format!("\"{raw}\"");
+        assert_eq!(
+            resolve_direct_executable(&quoted).as_deref(),
+            Some(exe.as_path())
+        );
+
+        // Windows 下不写 `.exe` 也应命中同路径 `<name>.exe`
+        if !std::env::consts::EXE_SUFFIX.is_empty() {
+            let no_ext = space_dir.join("my-hook");
+            assert_eq!(
+                resolve_direct_executable(&no_ext.to_string_lossy()).as_deref(),
+                Some(exe.as_path())
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_executable_runs_without_shell_even_with_spaces_in_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("Plugin Root With Spaces").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("distill-hook");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"inject\",\"reason\":\"direct-ok\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hook = ShellHook::new(
+            "direct-bin",
+            HookEventKind::TurnSettled,
+            None,
+            script.to_string_lossy().into_owned(),
+            Duration::from_secs(5),
+        );
+        let ev: HookEvent = serde_json::from_value(serde_json::json!({
+            "kind": "turn_settled",
+            "turn_id": "00000000-0000-0000-0000-000000000000",
+            "workspace": "/tmp",
+            "tool_calls": 0,
+            "summary": "ok",
+            "ctx": {
+                "session_id": "00000000-0000-0000-0000-000000000000",
+                "turn_id": "00000000-0000-0000-0000-000000000000",
+                "workspace": "/tmp",
+                "permission_mode": "auto"
+            }
+        }))
+        .unwrap();
+        let d = hook.handle(&ev).await.unwrap();
+        match d {
+            HookDecision::InjectMessage(msg) => assert_eq!(msg.content, "direct-ok"),
+            other => panic!("expected InjectMessage from direct binary, got {other:?}"),
         }
     }
 }

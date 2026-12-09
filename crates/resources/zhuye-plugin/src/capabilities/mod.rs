@@ -164,7 +164,7 @@ pub struct CapabilityError {
     pub message: String,
 }
 
-/// 展开能力声明里的 `${PLUGIN_ROOT}` 占位符为插件安装目录绝对路径。
+/// 展开能力声明里的 `${PLUGIN_ROOT}` 等占位符为插件安装目录与宿主环境值。
 ///
 /// 插件安装后会被复制到 `~/.zhuye/plugins/cache/...`,manifest 里写的
 /// 相对路径不再成立;命令 / hook / MCP server 的可执行入口因此约定用
@@ -172,4 +172,157 @@ pub struct CapabilityError {
 /// `${CLAUDE_PLUGIN_ROOT}` 约定)。
 pub(crate) fn expand_plugin_root(s: &str, plugin_root: &std::path::Path) -> String {
     s.replace("${PLUGIN_ROOT}", &plugin_root.to_string_lossy())
+        .replace("${PLUGIN_TARGET}", host_target_triple())
+        .replace("${PLUGIN_PLATFORM}", host_platform_slug())
+        .replace("${PLUGIN_OS}", std::env::consts::OS)
+        .replace("${PLUGIN_ARCH}", std::env::consts::ARCH)
+        .replace("${PLUGIN_EXE}", std::env::consts::EXE_SUFFIX)
+}
+
+/// 返回当前宿主对应的 Rust target triple（覆盖发布矩阵 5 目标，未知目标按 `os-arch` 拼接）。
+pub(crate) fn host_target_triple() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "aarch64-pc-windows-msvc"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+/// 返回当前宿主对应的短平台标识（与 `release-sdks.yml` 平台 slug 口径一致）。
+pub(crate) fn host_platform_slug() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "darwin-arm64"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "darwin-x64"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "linux-x64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-arm64"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "win32-x64"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "win32-arm64"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// 解析插件 `command` 中的可执行文件路径，自动兼容单平台 `bin/` 与多架构 `bin/<triple>/`。
+///
+/// 当命令以 `${PLUGIN_ROOT}/bin/<name>`（无子目录与动态变量）声明插件内置二进制时，
+/// 依次探测以下目录是否存在 `<name>` 或 `<name><EXE_SUFFIX>`：
+/// 1. `<plugin_root>/bin/<host_target_triple>/`
+/// 2. `<plugin_root>/bin/<host_platform_slug>/`
+/// 3. `<plugin_root>/bin/`（扁平回退，兼容已有插件与开发期直拷结构）
+///
+/// 若均未在磁盘找到（例如尚未编译或纯元数据单测路径），退回常规占位符展开以保持确定性。
+pub(crate) fn resolve_plugin_bin_command(raw: &str, plugin_root: &std::path::Path) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_prefix) = trimmed.strip_prefix("${PLUGIN_ROOT}/bin/") {
+        let split_at = after_prefix.find(char::is_whitespace);
+        let (bin_name, trailing) = match split_at {
+            Some(idx) => (&after_prefix[..idx], &after_prefix[idx..]),
+            None => (after_prefix, ""),
+        };
+        if !bin_name.is_empty() && !bin_name.contains(['/', '\\', '$', '{', '}', '"', '\'']) {
+            let candidates_dirs = [
+                plugin_root.join("bin").join(host_target_triple()),
+                plugin_root.join("bin").join(host_platform_slug()),
+                plugin_root.join("bin"),
+            ];
+            let exe = std::env::consts::EXE_SUFFIX;
+            for dir in candidates_dirs {
+                let mut candidates = vec![dir.join(bin_name)];
+                if !exe.is_empty() && !bin_name.ends_with(exe) {
+                    candidates.push(dir.join(format!("{bin_name}{exe}")));
+                }
+                if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+                    let p = found.to_string_lossy();
+                    return if trailing.is_empty() {
+                        p.into_owned()
+                    } else if p.contains(char::is_whitespace) {
+                        format!("\"{p}\"{trailing}")
+                    } else {
+                        format!("{p}{trailing}")
+                    };
+                }
+            }
+        }
+    }
+    expand_plugin_root(raw, plugin_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_plugin_bin_command_prefers_triple_then_slug_then_flat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dir with spaces");
+        let bin_dir = root.join("bin");
+        let slug_dir = bin_dir.join(host_platform_slug());
+        let triple_dir = bin_dir.join(host_target_triple());
+        std::fs::create_dir_all(&triple_dir).unwrap();
+        std::fs::create_dir_all(&slug_dir).unwrap();
+
+        let exe_name = format!("my-tool{}", std::env::consts::EXE_SUFFIX);
+        let flat_bin = bin_dir.join(&exe_name);
+        let slug_bin = slug_dir.join(&exe_name);
+        let triple_bin = triple_dir.join(&exe_name);
+
+        // 未生成任何二进制时回退常规占位符展开
+        assert_eq!(
+            resolve_plugin_bin_command("${PLUGIN_ROOT}/bin/my-tool", &root),
+            format!("{}/bin/my-tool", root.to_string_lossy())
+        );
+
+        std::fs::write(&flat_bin, b"flat").unwrap();
+        assert_eq!(
+            resolve_plugin_bin_command("${PLUGIN_ROOT}/bin/my-tool", &root),
+            flat_bin.to_string_lossy()
+        );
+
+        std::fs::write(&slug_bin, b"slug").unwrap();
+        assert_eq!(
+            resolve_plugin_bin_command("${PLUGIN_ROOT}/bin/my-tool", &root),
+            slug_bin.to_string_lossy()
+        );
+
+        std::fs::write(&triple_bin, b"triple").unwrap();
+        assert_eq!(
+            resolve_plugin_bin_command("${PLUGIN_ROOT}/bin/my-tool", &root),
+            triple_bin.to_string_lossy()
+        );
+
+        // 含尾随参数且路径带空格时自动加引号保护
+        assert_eq!(
+            resolve_plugin_bin_command("${PLUGIN_ROOT}/bin/my-tool --check", &root),
+            format!("\"{}\" --check", triple_bin.to_string_lossy())
+        );
+
+        // 显式使用多平台占位符时不双重拼目录
+        assert_eq!(
+            resolve_plugin_bin_command(
+                "${PLUGIN_ROOT}/bin/${PLUGIN_TARGET}/custom${PLUGIN_EXE}",
+                &root
+            ),
+            format!(
+                "{}/bin/{}/custom{}",
+                root.to_string_lossy(),
+                host_target_triple(),
+                std::env::consts::EXE_SUFFIX
+            )
+        );
+    }
 }

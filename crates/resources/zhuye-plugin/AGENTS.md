@@ -14,13 +14,14 @@
 - manifest 字段与嵌套结构(`PluginManifest`、`PluginDependency`、`McpServerSpec`、`SkillSpec`、`WasmToolSpec`、`UserConfigOption`、`PluginUiHints`)都在 `src/manifest.rs` 定义;新增字段在此加,并同步 `docs/plugin-dev-guide.md`。
 - **未知字段当前不校验**:本 crate 没有启用 `deny_unknown_fields`,顶层未知键被 serde 静默丢弃;嵌套对象(`userConfig` / `mcpServers` 等)同样没有该属性,键名写错一样不会报错,只会**静默失效**。(manifest 模块头声称「嵌套保持 strict、错拼会被 `ManifestParse` 捕获」,与实现不一致 —— 写文档时不要把它写成「设计如此」。)
 - 依赖声明 `dependencies` 支持三种字面量形态,版本后缀会被剥离;解析与环检测由 `dependency.rs` 负责。
-- `user_config` 已由 `src/config_resolver.rs` 打通:`resolve_plugin_config` 按清单声明为 `[plugins.config.<name>]` 注入 `default`、校验 `required`/`type`/`min`/`max`/`multiple` 并透过 `loader::register_with_config` 传给 `ShellHook`(`ZHUYE_PLUGIN_CONFIG_JSON`)、WASM `@0.2.0`(`host-context::get-config`)与 `RuntimePlugin::mount`。
+- `user_config` 已由 `src/config_resolver.rs` 打通:`resolve_plugin_config` 按清单声明为 `[plugins.config.<name>]` 注入 `default`、校验 `required`/`type`/`min`/`max`/`multiple` 并透过 `loader::register_with_config` 传给 MCP Server(`ZHUYE_PLUGIN_CONFIG_JSON`)、`ShellHook`(`ZHUYE_PLUGIN_CONFIG_JSON`)、WASM `@0.2.0`(`host-context::get-config`)与 `RuntimePlugin::mount`。
 - 进程内有状态插件统一接口在 `src/native.rs`(`RuntimePlugin`、`PluginMountContext`、`PluginContributions`、`PluginToolTrust`、`PromptSectionContributor` / `LlmTrafficTransform` 重导出),不依赖缓存目录复制安装即可受 `disabled_plugins` / `[plugins.config.<name>]` 热插拔管控。
 - `PluginRuntime` 维护 `SessionPluginGeneration` 会话代际状态：存在在途回合且使用 `PluginReloadMode::DeferredForActiveSessions` 时延后热重载至全员空闲后原子切换，并通过 `SharedPromptSectionsSink` / `SharedTrafficTransformsSink` 同步挂载结果到 `zhuye-core`。
 
 ### 2. 安装模型 = 缓存复制,不是链接也不是增量同步
 
-- `install_local` 的流程:找 manifest → 解析 → 构造 id 与版本 → 检查已装 → `copy_dir_all` 复制到 cache 目录(`<root>/cache/<marketplace>/<plugin>/<version>/`)→ 写 `installed_plugins.json` 条目。
+- `install_local` 的流程:若传入 `.tar.gz`/`.tgz` 压缩归档，先防 zip-slip / 拒绝软硬链接安全解包并恢复 `bin/` 可执行位，再定位唯一插件根目录 → 找 manifest → 解析 → 构造 id 与版本 → 检查已装 → `copy_dir_all` 复制到 cache 目录(`<root>/cache/<marketplace>/<plugin>/<version>/`)→ 写 `installed_plugins.json` 条目。
+- 插件二进制命令解析（`capabilities::resolve_plugin_bin_command`）：展开 `${PLUGIN_ROOT}` / `${PLUGIN_TARGET}` / `${PLUGIN_PLATFORM}` / `${PLUGIN_EXE}` 后，当声明为 `${PLUGIN_ROOT}/bin/<name>` 时优先按宿主 `bin/<target-triple>/`、其次 `bin/<platform-slug>/` 探测可执行文件，再回退扁平 `bin/`（自动补齐 Windows `.exe`），支持单包与多架构聚合包共存；`build_mcp_server_config` 并在未显式设 `ZHUYE_HOME` 时注入宿主 `zhuye_fs::data_dir()` 防止 Windows MCP 子进程落到 `%TEMP%`。
 - 插件版本只能是安全的单一路径段；安装和卸载都拒绝沿缓存符号链接或异常状态路径操作用户目录。
 - **装完就是一份独立副本**:改源目录不会反映到已装的插件上,**迭代插件必须 reinstall**。
 - 同 `(id, scope)` 重复安装 → `PluginError::AlreadyInstalled`(报错文案「插件已安装」);cache 目录已存在 → `PluginError::InstallDirConflict`。

@@ -90,7 +90,8 @@ pub async fn register(
 }
 
 /// 把 `LoadedPlugin` 挂到主程序各 registry,并把已解析校验的插件配置透传给
-/// `ShellHook` (`ZHUYE_PLUGIN_CONFIG_JSON`) 与 `@0.2.0` `WasmHook` / `WasmTool` (`host-context`)。
+/// MCP Server (`ZHUYE_PLUGIN_CONFIG_JSON`)、`ShellHook` (`ZHUYE_PLUGIN_CONFIG_JSON`)
+/// 与 `@0.2.0` `WasmHook` / `WasmTool` (`host-context`)。
 pub async fn register_with_config(
     registries: &LoaderRegistries,
     loaded: &LoadedPlugin,
@@ -181,30 +182,7 @@ pub async fn register_with_config(
 
     // 3. MCP servers —— start_server_with_namespace,异步操作。
     for mcp_loaded in &loaded.mcp_servers {
-        let cfg = McpConfig {
-            name: mcp_loaded.scoped_name.clone(),
-            transport: match mcp_loaded.transport {
-                crate::capabilities::mcp::McpTransportKind::Stdio => McpTransport::Stdio,
-                crate::capabilities::mcp::McpTransportKind::Http => McpTransport::Http,
-            },
-            command: mcp_loaded.config.command.clone(),
-            args: mcp_loaded.config.args.clone().unwrap_or_default(),
-            env: mcp_loaded
-                .config
-                .env
-                .clone()
-                .map_or_else(|| Default::default(), |m| m.into_iter().collect()),
-            url: mcp_loaded.config.url.clone(),
-            headers: mcp_loaded
-                .config
-                .headers
-                .clone()
-                .map_or_else(|| Default::default(), |m| m.into_iter().collect()),
-            timeout: std::time::Duration::from_secs(mcp_loaded.config.timeout_secs.unwrap_or(30)),
-            // 插件提供的 MCP server 不支持 OAuth 表(插件清单没有该段),
-            // 需要授权的服务端请在 config.toml 的 [mcp_servers.*.oauth] 配。
-            oauth: None,
-        };
+        let cfg = build_mcp_server_config(mcp_loaded, plugin_config.map(|_| config_json.as_str()));
         let timeout = cfg.timeout;
         match registries
             .mcp
@@ -624,6 +602,87 @@ impl std::fmt::Display for RegisterError {
     }
 }
 
+/// 构造插件 MCP Server 的启动配置，并按需注入 `ZHUYE_PLUGIN_CONFIG_JSON` 与核心运行目录 env。
+///
+/// 修复原因/依据：`ShellHook` 与 WASM 均已收到 `[plugins.config.<name>]` 解析后的配置，
+/// 此前插件托管的 MCP Server 遗漏了该透传，导致独立二进制 MCP 插件无法与 Hook 共用
+/// 同一份 `[plugins.config.<name>]` 用户配置；同时 `zhuye-mcp::transport::inject_safe_env`
+/// 会清空父环境，若不透传非敏感的 `ZHUYE_HOME` / `ZHUYE_MEMORY_BACKEND` /
+/// `ZHUYE_ROLLOUT_BASE`，隔离环境或 SQLite 模式下 MCP 插件会与主进程及 Hook 读到
+/// 不同的数据目录或后端。显式声明在 `.mcp.json` 中的同名 env 优先保留。
+fn resolve_mcp_host_zhuye_home(
+    env_zhuye_home: Option<String>,
+    fallback_data_dir: Option<std::path::PathBuf>,
+) -> Option<String> {
+    env_zhuye_home
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| fallback_data_dir.map(|p| p.to_string_lossy().into_owned()))
+}
+
+fn build_mcp_server_config(
+    mcp_loaded: &crate::capabilities::mcp::LoadedMcpServer,
+    plugin_config_json: Option<&str>,
+) -> McpConfig {
+    // 修复原因/依据：Windows 桌面与无 Git Bash 环境下常仅设 USERPROFILE 未设 HOME，
+    // `zhuye-mcp::transport::inject_safe_env` 会将缺省 `HOME` 设为 `temp_dir()`，
+    // 导致插件 MCP Server 落盘与 IPC 端点路径偏离宿主的 `%USERPROFILE%\.zhuye`；
+    // 未显式设置 `ZHUYE_HOME` 时由宿主通过 `zhuye_fs::data_dir()` 解析权威路径兜底透传。
+    let zhuye_home =
+        resolve_mcp_host_zhuye_home(std::env::var("ZHUYE_HOME").ok(), zhuye_fs::data_dir());
+    let memory_backend = std::env::var("ZHUYE_MEMORY_BACKEND").ok();
+    let rollout_base = std::env::var("ZHUYE_ROLLOUT_BASE").ok();
+    let host_vars = [
+        ("ZHUYE_HOME", zhuye_home.as_deref()),
+        ("ZHUYE_MEMORY_BACKEND", memory_backend.as_deref()),
+        ("ZHUYE_ROLLOUT_BASE", rollout_base.as_deref()),
+    ];
+    build_mcp_server_config_with_host_env(mcp_loaded, plugin_config_json, &host_vars)
+}
+
+fn build_mcp_server_config_with_host_env(
+    mcp_loaded: &crate::capabilities::mcp::LoadedMcpServer,
+    plugin_config_json: Option<&str>,
+    host_vars: &[(&str, Option<&str>)],
+) -> McpConfig {
+    let mut env: std::collections::HashMap<String, String> = mcp_loaded
+        .config
+        .env
+        .clone()
+        .map_or_else(Default::default, |m| m.into_iter().collect());
+    if let Some(cfg_json) = plugin_config_json {
+        env.entry("ZHUYE_PLUGIN_CONFIG_JSON".to_string())
+            .or_insert_with(|| cfg_json.to_string());
+    }
+    for (key, value) in host_vars {
+        if let Some(val) = value
+            && !val.trim().is_empty()
+        {
+            env.entry((*key).to_string())
+                .or_insert_with(|| val.to_string());
+        }
+    }
+    McpConfig {
+        name: mcp_loaded.scoped_name.clone(),
+        transport: match mcp_loaded.transport {
+            crate::capabilities::mcp::McpTransportKind::Stdio => McpTransport::Stdio,
+            crate::capabilities::mcp::McpTransportKind::Http => McpTransport::Http,
+        },
+        command: mcp_loaded.config.command.clone(),
+        args: mcp_loaded.config.args.clone().unwrap_or_default(),
+        env,
+        url: mcp_loaded.config.url.clone(),
+        headers: mcp_loaded
+            .config
+            .headers
+            .clone()
+            .map_or_else(Default::default, |m| m.into_iter().collect()),
+        timeout: std::time::Duration::from_secs(mcp_loaded.config.timeout_secs.unwrap_or(30)),
+        // 插件提供的 MCP server 不支持 OAuth 表(插件清单没有该段),
+        // 需要授权的服务端请在 config.toml 的 [mcp_servers.*.oauth] 配。
+        oauth: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,5 +941,96 @@ mod tests {
         assert_eq!(derive_role("foo:bar"), "foo_bar");
         assert_eq!(derive_role("a:b:c:d"), "a_b_c_d");
         assert_eq!(derive_role(&"x".repeat(50)).len(), 32);
+    }
+
+    #[test]
+    fn build_mcp_server_config_injects_plugin_config_json_without_overriding_explicit_env() {
+        let base = crate::capabilities::mcp::LoadedMcpServer {
+            scoped_name: "memory-distill:memory-distill".into(),
+            original_name: "memory-distill".into(),
+            transport: crate::capabilities::mcp::McpTransportKind::Stdio,
+            config: McpServerConfig {
+                command: Some("/tmp/server".into()),
+                ..Default::default()
+            },
+            source: crate::capabilities::mcp::McpSource::Inline,
+        };
+        let host = [
+            ("ZHUYE_HOME", Some("/tmp/zhuye-home")),
+            ("ZHUYE_MEMORY_BACKEND", Some("sqlite")),
+            ("ZHUYE_ROLLOUT_BASE", Some("")),
+        ];
+        let cfg = build_mcp_server_config_with_host_env(
+            &base,
+            Some(r#"{"write_mode":"staging"}"#),
+            &host,
+        );
+        assert_eq!(
+            cfg.env.get("ZHUYE_PLUGIN_CONFIG_JSON").map(String::as_str),
+            Some(r#"{"write_mode":"staging"}"#)
+        );
+        assert_eq!(
+            cfg.env.get("ZHUYE_HOME").map(String::as_str),
+            Some("/tmp/zhuye-home")
+        );
+        assert_eq!(
+            cfg.env.get("ZHUYE_MEMORY_BACKEND").map(String::as_str),
+            Some("sqlite")
+        );
+        assert!(
+            !cfg.env.contains_key("ZHUYE_ROLLOUT_BASE"),
+            "空白宿主机变量不应注入"
+        );
+
+        let no_cfg = build_mcp_server_config_with_host_env(&base, None, &[]);
+        assert!(!no_cfg.env.contains_key("ZHUYE_PLUGIN_CONFIG_JSON"));
+
+        let mut explicit_env = BTreeMap::new();
+        explicit_env.insert(
+            "ZHUYE_PLUGIN_CONFIG_JSON".to_string(),
+            r#"{"explicit":true}"#.to_string(),
+        );
+        explicit_env.insert("ZHUYE_HOME".to_string(), "/explicit/home".to_string());
+        let with_explicit = crate::capabilities::mcp::LoadedMcpServer {
+            config: McpServerConfig {
+                command: Some("/tmp/server".into()),
+                env: Some(explicit_env),
+                ..Default::default()
+            },
+            ..base
+        };
+        let preserved = build_mcp_server_config_with_host_env(
+            &with_explicit,
+            Some(r#"{"write_mode":"staging"}"#),
+            &host,
+        );
+        assert_eq!(
+            preserved
+                .env
+                .get("ZHUYE_PLUGIN_CONFIG_JSON")
+                .map(String::as_str),
+            Some(r#"{"explicit":true}"#)
+        );
+        assert_eq!(
+            preserved.env.get("ZHUYE_HOME").map(String::as_str),
+            Some("/explicit/home")
+        );
+        assert_eq!(
+            resolve_mcp_host_zhuye_home(
+                Some("  ".into()),
+                Some(std::path::PathBuf::from(r"C:\Users\alice\.zhuye"))
+            )
+            .as_deref(),
+            Some(r"C:\Users\alice\.zhuye"),
+            "未显式设 ZHUYE_HOME 时必须回落宿主权威 data_dir 防止 Windows MCP 漂到 TEMP"
+        );
+        assert_eq!(
+            resolve_mcp_host_zhuye_home(
+                Some("/custom/zhuye".into()),
+                Some(std::path::PathBuf::from("/fallback/.zhuye"))
+            )
+            .as_deref(),
+            Some("/custom/zhuye")
+        );
     }
 }

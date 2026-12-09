@@ -142,7 +142,7 @@ fn expand_config(cfg: McpServerConfig, plugin_root: &Path) -> McpServerConfig {
     McpServerConfig {
         command: cfg
             .command
-            .map(|c| super::expand_plugin_root(&c, plugin_root)),
+            .map(|c| super::resolve_plugin_bin_command(&c, plugin_root)),
         args: cfg.args.map(|a| {
             a.iter()
                 .map(|s| super::expand_plugin_root(s, plugin_root))

@@ -136,7 +136,7 @@ fn expand(
                 // 插件被复制进 cache 后相对路径不再成立。wasm 路径同款展开。
                 let command = cmd
                     .command
-                    .map(|c| super::expand_plugin_root(&c, plugin_root));
+                    .map(|c| super::resolve_plugin_bin_command(&c, plugin_root));
                 let wasm = cmd.wasm.map(|w| super::expand_plugin_root(&w, plugin_root));
                 let cmd_value = serde_json::json!({
                     "type": cmd.kind,

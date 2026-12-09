@@ -30,9 +30,11 @@ parking_lot        = { workspace = true }
 tokio              = { workspace = true }
 tokio-util         = { workspace = true }
 reqwest            = { workspace = true }
+tar                = { workspace = true }
+flate2             = { workspace = true }
+tempfile           = "3"
 
 [dev-dependencies]
-tempfile = "3"
 tokio         = { workspace = true }
 wiremock      = { workspace = true }
 zhuye-protocol = { workspace = true }
