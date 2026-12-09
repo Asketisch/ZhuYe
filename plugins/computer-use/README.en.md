@@ -6,21 +6,32 @@ xcap (screenshot) + enigo (mouse and keyboard). MCP tools carry the
 `Prompt` permission floor by nature; every call pops the host
 approval.
 
-## Install (three steps)
+## Install (CLI & desktop)
+
+### Option A: Download standalone plugin release archive (recommended)
+
+Download the `.tar.gz` matching your OS/architecture from GitHub Releases (published as a standalone asset with `--features real` enabled alongside `v*` and `plugin-computer-use-v*` tags across 5 targets, plus `.zip` on Windows and `-universal.tar.gz` for multi-host shared `~/.zhuye`) and install directly:
 
 ```bash
-./scripts/build_computer_use_plugin.sh             # default --features real
+zhuye plugin install ./zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz --scope user
+zhuye plugin enable computer-use@inline
+```
+
+### Option B: Build from source
+
+```bash
+./scripts/build_computer_use_plugin.sh             # enables --features real, writes plugins/computer-use/bin/<triple>/
 zhuye plugin install plugins/computer-use --scope user
 zhuye plugin enable computer-use@inline
 ```
 
-## Permission requirements
+Optional flags: `--fast`, `--target <triple>`, `--package`, `--package-universal`.
 
-- macOS: System Settings → Privacy & Security → **Screen Recording**
-  (screenshot) + **Accessibility** (keyboard and mouse).
-- Not authorized / headless / built without the `real` feature → all
-  tools uniformly return `Unavailable` (an isError message, no
-  panic).
+## Permissions & system dependencies
+
+- **macOS**: System Settings → Privacy & Security → **Screen Recording** (screenshot) + **Accessibility** (keyboard and mouse).
+- **Linux**: Building `--features real` from source requires `pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev`; running the prebuilt binary requires a desktop session and matching runtime shared libraries (X11 / Wayland / PipeWire / D-Bus).
+- **Graceful fallback**: Not authorized / headless environments without a display / builds without `--features real` uniformly return `Unavailable` (an `isError` message, no panic or crash).
 
 ## MCP tools (full name `mcp__plugin:computer-use@inline:computer__<tool>`)
 

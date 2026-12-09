@@ -5,19 +5,32 @@
 xcap(截屏)+ enigo(鼠标键盘)。MCP 工具天然 `Prompt` 权限下限,
 每次调用弹宿主审批。
 
-## 安装(三步)
+## 安装（CLI 与桌面端通用）
+
+### 方式 A：下载独立插件发布包（推荐）
+
+从 GitHub Releases（随主版本 `v*` 与插件独立版本 `plugin-computer-use-v*` 作为独立附件发布，默认启用 `real` feature：`xcap` + `enigo`）按平台下载对应 `.tar.gz`（支持 5 目标，Windows 亦提供 `.zip`；多机共享 `~/.zhuye` 可选 `-universal.tar.gz`），**可直接用归档直装**：
 
 ```bash
-./scripts/build_computer_use_plugin.sh             # 默认 --features real
+zhuye plugin install ./zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz --scope user
+zhuye plugin enable computer-use@inline
+```
+
+### 方式 B：从源码自行构建
+
+```bash
+./scripts/build_computer_use_plugin.sh             # 默认 --features real，落盘 plugins/computer-use/bin/<triple>/
 zhuye plugin install plugins/computer-use --scope user
 zhuye plugin enable computer-use@inline
 ```
 
-## 权限要求
+可选参数：`--fast`、`--target <triple>`、`--package`、`--package-universal`。
 
-- macOS:系统设置 → 隐私与安全 → **屏幕录制**(截图)+ **辅助功能**(键鼠)。
-- 未授权 / headless / 未开 `real` feature 构建 → 工具统一返回
-  `Unavailable`(isError 文案,不 panic)。
+## 权限与系统依赖
+
+- **macOS**：系统设置 → 隐私与安全 → **屏幕录制**（截图）+ **辅助功能**（键鼠）。
+- **Linux**：从源码编译 `real` feature 需开发包（`pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev`）；预编发布包运行时需桌面会话及对应共享库（X11 / Wayland / PipeWire / D-Bus）。
+- **优雅降级**：未授权 / 无图形界面的 headless 环境 / 未开 `real` feature 构建时，工具统一返回 `Unavailable`（`isError` 结构化错误，不 panic / 不崩溃）。
 
 ## MCP 工具(全名 `mcp__plugin:computer-use@inline:computer__<tool>`)
 

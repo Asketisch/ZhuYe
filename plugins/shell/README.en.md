@@ -8,13 +8,28 @@ for REPL / dev servers / watch / long tasks that need to be stopped
 mid-way. PTY (resize / raw mode) is not done (a shared gap with the
 desktop client).
 
-## Install (three steps)
+## Install (CLI & desktop)
+
+### Option A: Download standalone plugin release archive (recommended)
+
+Download the `.tar.gz` matching your OS/architecture from GitHub Releases (published as a standalone asset alongside `v*` and `plugin-shell-v*` tags across 5 targets, plus `.zip` on Windows and `-universal.tar.gz` for multi-host shared `~/.zhuye`) and install directly from the archive:
 
 ```bash
-./scripts/build_shell_plugin.sh
+zhuye plugin install ./zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz --scope user
+zhuye plugin enable shell@inline
+```
+
+On Windows, `shell_run` uses `sh -c` if `sh` is on `PATH`, or falls back to `%ComSpec% /D /S /C` (`cmd.exe`).
+
+### Option B: Build from source
+
+```bash
+./scripts/build_shell_plugin.sh                     # build binary into plugins/shell/bin/<triple>/
 zhuye plugin install plugins/shell --scope user
 zhuye plugin enable shell@inline
 ```
+
+Optional flags: `--fast`, `--target <triple>`, `--package`, `--package-universal`.
 
 ## Isolation
 

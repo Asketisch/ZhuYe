@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
-# 构建 KMS 插件二进制到 plugins/kms/bin/(装插件前必须先跑本脚本)。
+# 构建并可选打包 KMS 插件（二进制默认写至 plugins/kms/bin/<triple>/）。
+# 常用参数透传至 scripts/package_plugin.sh:
+#   ./scripts/build_kms_plugin.sh [--fast] [--target <triple>] [--package] [--package-universal]
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
 
-PROFILE="release"
-if [[ "${1:-}" == "--fast" ]]; then
-  PROFILE="release-fast"
-fi
-
-cargo build --profile "$PROFILE" -p zhuye-kms --bin zhuye-kms-server
-mkdir -p plugins/kms/bin
-cp "target/$PROFILE/zhuye-kms-server" plugins/kms/bin/zhuye-kms-server
-
-echo "构建完成:plugins/kms/bin/zhuye-kms-server"
-echo "安装:zhuye plugin install plugins/kms --scope user && zhuye plugin enable kms@inline"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "${SCRIPT_DIR}/package_plugin.sh" --plugin kms --cargo-pkg zhuye-kms --bins zhuye-kms-server "$@"

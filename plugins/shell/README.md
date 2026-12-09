@@ -6,13 +6,28 @@
 kill。适合 REPL / dev server / watch / 需要中途停止的长任务。PTY
 (resize / raw mode)不做(与桌面端共同的缺口)。
 
-## 安装(三步)
+## 安装（CLI 与桌面端通用）
+
+### 方式 A：下载独立插件发布包（推荐）
+
+从 GitHub Releases（随主版本 `v*` 与插件独立版本 `plugin-shell-v*` 作为独立附件发布）按平台下载对应 `.tar.gz`（支持 5 目标，Windows 亦提供 `.zip`；多机共享 `~/.zhuye` 可选 `-universal.tar.gz`），**可直接用归档直装**：
 
 ```bash
-./scripts/build_shell_plugin.sh
+zhuye plugin install ./zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz --scope user
+zhuye plugin enable shell@inline
+```
+
+Windows 下若 `PATH` 中有 `sh` 则走 `sh -c`，否则自动回退 `%ComSpec% /D /S /C`。
+
+### 方式 B：从源码自行构建
+
+```bash
+./scripts/build_shell_plugin.sh                     # 构建二进制到 plugins/shell/bin/<triple>/
 zhuye plugin install plugins/shell --scope user
 zhuye plugin enable shell@inline
 ```
+
+可选参数：`--fast`、`--target <triple>`、`--package`、`--package-universal`。
 
 ## 隔离
 

@@ -1,18 +1,8 @@
 #!/usr/bin/env bash
-# 构建 Git Tools 插件二进制到 plugins/git-tools/bin/。
+# 构建并可选打包 Git Tools 插件（二进制默认写至 plugins/git-tools/bin/<triple>/）。
+# 常用参数透传至 scripts/package_plugin.sh:
+#   ./scripts/build_git_tools_plugin.sh [--fast] [--target <triple>] [--package] [--package-universal]
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
 
-PROFILE="release"
-if [[ "${1:-}" == "--fast" ]]; then
-  PROFILE="release-fast"
-fi
-
-cargo build --profile "$PROFILE" -p zhuye-git-tools --bins
-mkdir -p plugins/git-tools/bin
-cp "target/$PROFILE/zhuye-git-tools-server" plugins/git-tools/bin/
-cp "target/$PROFILE/zhuye-cp-hook" plugins/git-tools/bin/
-
-echo "构建完成:plugins/git-tools/bin/{zhuye-git-tools-server,zhuye-cp-hook}"
-echo "安装:zhuye plugin install plugins/git-tools --scope user && zhuye plugin enable git-tools@inline"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "${SCRIPT_DIR}/package_plugin.sh" --plugin git-tools --cargo-pkg zhuye-git-tools --bins zhuye-git-tools-server,zhuye-cp-hook "$@"

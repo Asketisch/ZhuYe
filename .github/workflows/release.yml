@@ -1,12 +1,13 @@
 # 烛夜跨平台发布构建。
 #
 # 触发:
-#   - `git push --tags v*` → 在三个 OS 上并行构建各平台原生分发包
-#     (macOS DMG / Linux tar.gz / Windows zip),上传到 workflow run 后
-#     聚合到 GitHub Release;
+#   - `git push --tags v*` → 在多平台并行构建主程序原生分发包
+#     (macOS DMG / Linux tar.gz / Windows zip) 与独立的 `memory-distill`
+#     5 平台插件包（各平台包 + `-universal.tar.gz`），统一作为独立附件
+#     上传到同一个 GitHub Release（两者构建隔离，互不侵入二进制体积）;
 #   - push 到 main → 发版演练:同一套矩阵把编译 + 打包完整跑一遍并暂存
 #     artifacts,「attach to release」只在 tag 上执行,演练绝不发布 ——
-#     打包环节的问题(DMG、交叉编译、zip)在打 tag 之前就暴露;
+#     打包环节的问题(DMG、交叉编译、C++/CMake 插件、zip)在打 tag 之前就暴露;
 #   - Actions 手动 dispatch(仅 main)→ 同演练。
 #
 # 本地一次性构建无需此 workflow —— 直接 `scripts/build.sh --dist`。
@@ -38,8 +39,7 @@ env:
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────
-  # 矩阵覆盖三个 OS。每个 runner 只产本 OS 原生包 —— 不做交叉编译
-  # (release 阶段交叉编译 toolchain 配置复杂,各平台原生构建最稳)。
+  # 矩阵覆盖主要 OS。每个 runner 只产本目标原生包（x86_64 macOS 在 arm64 runner 上交叉编译）。
   # ─────────────────────────────────────────────────────────────────────
   # workflow_dispatch 仅允许从 main 触发;tag push(event=push)不受限。
   # 非 main dispatch 在此失败,经 needs 链级联阻断 build 与 release job。
@@ -101,11 +101,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          # 把 dist/ 下所有分发包复制到扁平 staging 目录
+          # 把 dist/ 下所有主程序分发包复制到扁平 staging 目录
           find dist -type f \( \
-            -name '*.dmg' -o \
-            -name '*.tar.gz' -o \
-            -name '*.zip' \) -print -exec cp {} artifacts/ \;
+            -name 'zhuye-*.dmg' -o \
+            -name 'zhuye-*.tar.gz' -o \
+            -name 'zhuye-*.zip' \) -print -exec cp {} artifacts/ \;
           echo "staged artifacts:"
           ls -la artifacts/
 
@@ -118,12 +118,316 @@ jobs:
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
-  # Release 上传:仅当所有矩阵 job 成功,且由 tag push 触发时运行。
+  # 独立附件：memory-distill 插件 5 平台/架构构建（依赖 isolate 到独立 job，
+  # 含 CMake + llama-cpp-2，完全不侵入主 `zhuye` CLI 二进制或 SDK 包）。
+  # ─────────────────────────────────────────────────────────────────────
+  build-memory-distill:
+    name: build-plugin memory-distill (${{ matrix.target }})
+    needs: [dispatch-guard]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            rust_target: ''
+            args: --metal
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin --cpu-only
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            rust_target: ''
+            args: --cpu-only --static-stdcxx
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            rust_target: ''
+            args: --cpu-only --static-stdcxx
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            rust_target: ''
+            args: --cpu-only
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Install CMake & Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential clang libclang-dev g++
+
+      - name: Install CMake (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake
+
+      - name: Build and package memory-distill plugin
+        shell: bash
+        run: ./scripts/build_memory_distill_plugin.sh ${{ matrix.args }} --package
+
+      - name: Upload memory-distill artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: memory-distill-${{ matrix.target }}
+          path: dist/zhuye-plugin-memory-distill-*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  assemble-memory-distill-universal:
+    name: assemble universal memory-distill plugin
+    needs: [build-memory-distill]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: raw
+          pattern: memory-distill-*
+          merge-multiple: true
+      - name: Merge bin/<triple> into universal tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p univ-stage universal-out
+          for f in raw/zhuye-plugin-memory-distill-*.tar.gz; do
+            tar -C univ-stage -xzf "$f"
+          done
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' plugins/memory-distill/plugin.toml | head -n 1)"
+          OUT="universal-out/zhuye-plugin-memory-distill-${VER}-universal.tar.gz"
+          tar -C univ-stage -czf "$OUT" memory-distill
+          (cd universal-out && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+          ls -la universal-out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-distill-universal
+          path: universal-out/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # 独立附件：Batch 1 纯 Rust 核心插件（kms / shell / git-tools）5 平台共编分包。
+  # 每个 runner 只执行 1 次 multi-package cargo build，再逐插件拆分成独立压缩包
+  # （互不混装），既省编译时间又维持独立安装/更新边界。
+  # ─────────────────────────────────────────────────────────────────────
+  build-plugins-core:
+    name: build-plugins core (${{ matrix.target }})
+    needs: [dispatch-guard]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            rust_target: ''
+            target_flag: ''
+            target_dir: target/release
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+            target_flag: '--target x86_64-apple-darwin'
+            target_dir: target/x86_64-apple-darwin/release
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            rust_target: ''
+            target_flag: ''
+            target_dir: target/release
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            rust_target: ''
+            target_flag: ''
+            target_dir: target/release
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            rust_target: ''
+            target_flag: ''
+            target_dir: target/release
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Build and split-package core plugins (kms, shell, git-tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+            if [[ "${{ matrix.rust_target }}" == "x86_64-apple-darwin" && -z "${SDKROOT:-}" ]]; then
+              export SDKROOT="$(xcrun --show-sdk-path)"
+            fi
+          fi
+          cargo build --release ${{ matrix.target_flag }} \
+            -p zhuye-kms -p zhuye-shell -p zhuye-git-tools --bins
+          for p in kms shell git-tools; do
+            ./scripts/package_plugin.sh \
+              --plugin "$p" \
+              --from-target-dir "${{ matrix.target_dir }}" \
+              --target "${{ matrix.target }}" \
+              --package
+          done
+
+      - name: Upload core plugin archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugins-core-${{ matrix.target }}
+          path: |
+            dist/zhuye-plugin-kms-*
+            dist/zhuye-plugin-shell-*
+            dist/zhuye-plugin-git-tools-*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  assemble-plugins-core-universal:
+    name: assemble universal core plugins
+    needs: [build-plugins-core]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: raw
+          pattern: plugins-core-*
+          merge-multiple: true
+      - name: Merge per-plugin bin/<triple> into independent universal archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p universal-out
+          for p in kms shell git-tools; do
+            stage="univ-stage-${p}"
+            mkdir -p "$stage"
+            for f in raw/zhuye-plugin-${p}-*.tar.gz; do
+              tar -C "$stage" -xzf "$f"
+            done
+            ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "plugins/${p}/plugin.toml" | head -n 1)"
+            out="universal-out/zhuye-plugin-${p}-${ver}-universal.tar.gz"
+            tar -C "$stage" -czf "$out" "$p"
+            (cd universal-out && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
+          done
+          ls -la universal-out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugins-core-universal
+          path: universal-out/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # 独立附件：Batch 2 OS GUI 栈插件（computer-use --features real）5 平台隔离矩阵。
+  # 与主程序 / Batch 1 隔离以免 Linux PipeWire/Wayland/XCB 头文件影响其它构建。
+  # ─────────────────────────────────────────────────────────────────────
+  build-plugin-computer-use:
+    name: build-plugin computer-use (${{ matrix.target }})
+    needs: [dispatch-guard]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            rust_target: ''
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            rust_target: ''
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            rust_target: ''
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            rust_target: ''
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Install xcap/enigo Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            pkg-config libclang-dev libxcb1-dev libxrandr-dev \
+            libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev
+
+      - name: Build and package computer-use plugin (real feature)
+        shell: bash
+        run: ./scripts/build_computer_use_plugin.sh --target "${{ matrix.target }}" --package
+
+      - name: Upload computer-use artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: computer-use-${{ matrix.target }}
+          path: dist/zhuye-plugin-computer-use-*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  assemble-plugin-computer-use-universal:
+    name: assemble universal computer-use plugin
+    needs: [build-plugin-computer-use]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: raw
+          pattern: computer-use-*
+          merge-multiple: true
+      - name: Merge bin/<triple> into universal tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p univ-stage universal-out
+          for f in raw/zhuye-plugin-computer-use-*.tar.gz; do
+            tar -C univ-stage -xzf "$f"
+          done
+          ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' plugins/computer-use/plugin.toml | head -n 1)"
+          out="universal-out/zhuye-plugin-computer-use-${ver}-universal.tar.gz"
+          tar -C univ-stage -czf "$out" computer-use
+          (cd universal-out && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
+          ls -la universal-out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: computer-use-universal
+          path: universal-out/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Release 上传:主包 + 独立插件附件均齐备且由 tag push 触发时运行。
   # 演练(main 推送 / 手动 dispatch)只暂存 artifacts,不发 Release。
   # ─────────────────────────────────────────────────────────────────────
   release:
     name: attach to release
-    needs: build
+    needs:
+      - build
+      - build-memory-distill
+      - assemble-memory-distill-universal
+      - build-plugins-core
+      - assemble-plugins-core-universal
+      - build-plugin-computer-use
+      - assemble-plugin-computer-use-universal
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
@@ -132,6 +436,25 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Verify plugin checksums and consolidate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd release-assets
+          for sumfile in *.sha256; do
+            sha256sum -c "$sumfile"
+          done
+          # 合并单文件 .sha256 为统一 SHA256SUMS.txt，保持 Release 附件列表整洁
+          rm -f *.sha256 SHA256SUMS.txt
+          files=( *.dmg *.tar.gz *.zip )
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "✗ release-assets 为空" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: List downloaded
         run: ls -la release-assets/

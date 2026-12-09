@@ -5,13 +5,26 @@
 Reuses the framework's `zhuye-git` capability family (branch / PR
 probing + tag-ified checkpoints).
 
-## Install (three steps)
+## Install (CLI & desktop)
+
+### Option A: Download standalone plugin release archive (recommended)
+
+Download the `.tar.gz` matching your OS/architecture from GitHub Releases (published as a standalone asset alongside `v*` and `plugin-git-tools-v*` tags across 5 targets, plus `.zip` on Windows and `-universal.tar.gz` for multi-host shared `~/.zhuye`) and install directly from the archive:
 
 ```bash
-./scripts/build_git_tools_plugin.sh
+zhuye plugin install ./zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz --scope user
+zhuye plugin enable git-tools@inline
+```
+
+### Option B: Build from source
+
+```bash
+./scripts/build_git_tools_plugin.sh                 # build binaries into plugins/git-tools/bin/<triple>/
 zhuye plugin install plugins/git-tools --scope user
 zhuye plugin enable git-tools@inline
 ```
+
+Optional flags: `--fast`, `--target <triple>`, `--package`, `--package-universal`.
 
 ## MCP tools (full name `mcp__plugin:git-tools@inline:git__<tool>`)
 

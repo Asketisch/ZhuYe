@@ -1,0 +1,188 @@
+name: Release Single Plugin
+
+# 通用单插件独立发布 / 热修流水线：
+# - 推送 `plugin-<name>-v*` tag（kms / shell / git-tools / computer-use）→ 产出 5 平台归档 + `-universal.tar.gz` 并创建对应 GitHub Release；
+# - Actions 手动 `workflow_dispatch` 选择插件 → Dry-Run 编译与打包，暂存 artifacts 备查（不发 Release）。
+# 注：`memory-distill` 需 CMake / GPU 特性矩阵，仍由 `release-plugin-memory-distill.yml` 独立承载。
+
+on:
+  push:
+    tags:
+      - 'plugin-kms-v*'
+      - 'plugin-shell-v*'
+      - 'plugin-git-tools-v*'
+      - 'plugin-computer-use-v*'
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: 'Plugin to build and package'
+        required: true
+        type: choice
+        default: 'kms'
+        options:
+          - kms
+          - shell
+          - git-tools
+          - computer-use
+      tag:
+        description: 'Optional release label (dry-run when triggered manually)'
+        required: false
+        default: 'manual-dry-run'
+
+env:
+  CARGO_TERM_COLOR: always
+  ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
+
+jobs:
+  resolve:
+    name: Resolve plugin target
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.meta.outputs.plugin }}
+      features: ${{ steps.meta.outputs.features }}
+    steps:
+      - name: Determine plugin & build flags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            # 约定 tag 名格式：plugin-<name>-v<semver>
+            tag="${GITHUB_REF_NAME#plugin-}"
+            plugin="${tag%-v*}"
+          else
+            plugin="${{ inputs.plugin }}"
+          fi
+          case "$plugin" in
+            kms|shell|git-tools)
+              features=""
+              ;;
+            computer-use)
+              features="--features real"
+              ;;
+            *)
+              echo "✗ 不支持的插件名: ${plugin}" >&2
+              exit 1
+              ;;
+          esac
+          echo "plugin=${plugin}" >> "$GITHUB_OUTPUT"
+          echo "features=${features}" >> "$GITHUB_OUTPUT"
+
+  build-plugin:
+    name: Build ${{ needs.resolve.outputs.plugin }} (${{ matrix.target }})
+    needs: [resolve]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            rust_target: ''
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            rust_target: ''
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            rust_target: ''
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            rust_target: ''
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Install xcap/enigo Linux build deps (computer-use only)
+        if: runner.os == 'Linux' && needs.resolve.outputs.plugin == 'computer-use'
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            pkg-config libclang-dev libxcb1-dev libxrandr-dev \
+            libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev
+
+      - name: Build and package single plugin
+        shell: bash
+        run: |
+          ./scripts/package_plugin.sh \
+            --plugin "${{ needs.resolve.outputs.plugin }}" \
+            ${{ needs.resolve.outputs.features }} \
+            --target "${{ matrix.target }}" \
+            --package
+
+      - name: Upload plugin archive artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: single-plugin-${{ needs.resolve.outputs.plugin }}-${{ matrix.target }}
+          path: dist/zhuye-plugin-${{ needs.resolve.outputs.plugin }}-*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  assemble-universal:
+    name: Assemble universal ${{ needs.resolve.outputs.plugin }} archive
+    needs: [resolve, build-plugin]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: raw
+          pattern: single-plugin-${{ needs.resolve.outputs.plugin }}-*
+          merge-multiple: true
+      - name: Merge bin/<triple> into universal tar.gz
+        shell: bash
+        env:
+          PLUGIN: ${{ needs.resolve.outputs.plugin }}
+        run: |
+          set -euo pipefail
+          mkdir -p univ-stage universal-out
+          for f in raw/zhuye-plugin-${PLUGIN}-*.tar.gz; do
+            tar -C univ-stage -xzf "$f"
+          done
+          ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "plugins/${PLUGIN}/plugin.toml" | head -n 1)"
+          out="universal-out/zhuye-plugin-${PLUGIN}-${ver}-universal.tar.gz"
+          tar -C univ-stage -czf "$out" "$PLUGIN"
+          (cd universal-out && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
+          ls -la universal-out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: single-plugin-${{ needs.resolve.outputs.plugin }}-universal
+          path: universal-out/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  publish-release:
+    name: Publish standalone plugin GitHub Release
+    needs: [resolve, build-plugin, assemble-universal]
+    if: startsWith(github.ref, 'refs/tags/plugin-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: single-plugin-${{ needs.resolve.outputs.plugin }}-*
+          merge-multiple: true
+      - name: Verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          for sumfile in *.sha256; do
+            sha256sum -c "$sumfile"
+          done
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

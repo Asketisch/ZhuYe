@@ -27,10 +27,14 @@
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `build_computer_use_plugin.sh` / `build_browser_plugin.sh` / `build_git_tools_plugin.sh` / `build_kms_plugin.sh` / `build_shell_plugin.sh` | 构建对应插件二进制(browser / kms / shell 装插件前必跑) |
+| `package_plugin.sh` | 外部二进制插件统一构建、多架构落盘(`plugins/<name>/bin/<triple>/`)、单平台包(`.tar.gz`/`.zip`)与 `-universal.tar.gz` 通用聚合打包核心(`--from-target-dir` 支持 CI 共编后拆包) |
+| `build_computer_use_plugin.sh` / `build_git_tools_plugin.sh` / `build_kms_plugin.sh` / `build_shell_plugin.sh` | 调用 `package_plugin.sh` 构建对应插件(`computer-use` 固定开启 `--features real`),透传 `--fast` / `--target` / `--package` / `--package-universal` |
+| `build_memory_distill_plugin.sh` | 构建 `memory-distill` 插件二进制(含 `cmake`/`llama-cpp-2` GPU 特性、Linux `--static-stdcxx`、多架构 `bin/<triple>/` 与 `--package` / `--package-universal`) |
+| `build_browser_plugin.sh` | 构建受控浏览器 shim 插件二进制(`browser` 待重构,暂不进 Release 多平台插件矩阵) |
+| `download_lfm_model.sh` | 按需显式下载推荐 `LFM2.5-350M-GGUF` 权重到 `~/.zhuye/models/` 并打印许可提醒与配置片段 |
 | `build_plugin_demo_wasm.sh` | 构建 plugin-demo 的 Rust WASM 组件样例 |
 
-- 5 个 `build_*_plugin.sh` 与 WASM 样例的产物都拷进对应 `plugins/<name>/bin/`;改插件源码后必须**重跑构建脚本并 reinstall**,否则装出去的仍是旧副本(「安装是缓存复制」模型)。
+- `kms` / `shell` / `git-tools` / `computer-use` / `memory-distill` 的二进制按目标写入 `plugins/<name>/bin/<triple>/`,其余未迁移脚本写到 `plugins/<name>/bin/`;改插件源码后必须**重跑构建脚本并 reinstall**,否则装出去的仍是旧副本(「安装是缓存复制」模型)。
 - WASM 样例是独立 cargo 项目(不进主 workspace 构建面),需先 `rustup target add wasm32-wasip2`。
 - `build_browser_plugin.sh` 额外捆绑上游 agent-browser(`third_party/agent-browser` submodule 已初始化时,纯 cargo 构建、产物与 LICENSE 一并拷入 `plugins/browser/bin/`);未初始化则跳过并提示兜底路径。上游是独立 crate(自带 Cargo.lock),不得加入主 workspace(`[workspace] exclude` 已钉住)。
 - **外部二进制拷贝必须原子替换**(临时名 + `mv`,见 `build_browser_plugin.sh` 的 `install_copy`):macOS 对 ad-hoc 签名二进制,运行期间被 `cp` 原地覆写会使旧 inode 签名判定失效,之后从该路径执行一律 SIGKILL(残留 daemon 未退出时重建插件曾踩此坑);`mv` 换目录项则互不影响。
