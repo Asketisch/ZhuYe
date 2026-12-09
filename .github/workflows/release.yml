@@ -344,8 +344,14 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-15
             rust_target: x86_64-apple-darwin
+          # 修复:x86_64 linux 不用 ubuntu-22.04 —— xcap → pipewire-rs 的
+          # libspa-sys 0.10 以 bindgen 按系统 SPA 头文件生成绑定,22.04 的
+          # libspa-dev 0.3.48 里 spa_param_video_raw.modifier 是 int64_t,
+          # 与 libspa 0.10.0 期望的 u64 不符直接编译失败(24.04 头文件为
+          # uint64_t,linux-arm64 实测通过);代价是插件二进制 glibc 门槛
+          # 升到 2.39(GUI 截屏插件可接受,主 CLI 仍由 22.04 保 glibc 2.35)。
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
             rust_target: ''
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm

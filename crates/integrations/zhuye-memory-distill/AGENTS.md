@@ -33,6 +33,7 @@
 ## 本地契约与同步点
 
 - **重依赖严格 feature 门控**：`llama-cpp-2` 仅在 `local-llm` feature 下启用（`default = []`）；`zhuye-memory-distill-hook` 在打包脚本中以 `--no-default-features` 单独构建，不得引入任何 C++/llama 链接。
+- **build.rs 链接补挂**：macOS + `local-llm` 时 build.rs 把 clang compiler-rt（`libclang_rt.osx.a`）补挂给链接器 —— llama.cpp Metal 后端 ObjC 的 `@available` 检查引用 `___isPlatformVersionAtLeast`，rustc `-nodefaultlibs` 链接不会自动带上它（libSystem 也不导出）；该补挂仅对 bin 目标生效，改动 build.rs 时不得移除。
 - **模型无关与许可隔离**：代码中不得硬编码特定权重路径或捆绑模型文件；默认推荐参数（`temp=0.1`、`top_k=50`、`repeat_penalty=1.05`）均可经配置覆盖。
 - **stdout 绝对纯净**：`zhuye-memory-distill-server` 启动即把 `llama.cpp` 与 `tracing` 日志导到 `stderr`，stdout 只允许出现行分隔 JSON-RPC 响应。
 - **LFM2 混合架构状态清理**：每次推理前必须调用 `ctx.clear_kv_cache()`（底层调 `llama_memory_clear(mem, true)`）清空递推/卷积与注意力状态，杜绝跨请求污染。
