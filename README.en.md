@@ -11,15 +11,9 @@
 <p align="center">
   <a href="https://github.com/Asketisch/ZhuYe/actions/workflows/ci.yml"><img src="https://github.com/Asketisch/ZhuYe/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/v/release/Asketisch/ZhuYe?style=flat-square" alt="Latest release"></a>
   <a href="#supported-platforms--architectures"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-2ea44f?style=flat-square" alt="Supported platforms"></a>
   <a href="#supported-platforms--architectures"><img src="https://img.shields.io/badge/arch-x86_64%20%7C%20arm64-2ea44f?style=flat-square" alt="Supported architectures"></a>
-  <img src="https://img.shields.io/badge/MSRV-1.89%2B-orange?style=flat-square" alt="MSRV 1.89+">
-  <img src="https://img.shields.io/badge/Python-%E2%89%A5%203.10-blue?style=flat-square" alt="Python ≥ 3.10">
-  <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2018-green?style=flat-square" alt="Node.js ≥ 18">
-  <a href="https://pypi.org/project/zhuye/"><img src="https://img.shields.io/pypi/v/zhuye?style=flat-square" alt="PyPI version"></a>
   <a href="https://pepy.tech/projects/zhuye"><img src="https://static.pepy.tech/personalized-badge/zhuye?period=total&units=international_system&left_color=grey&right_color=brightgreen&left_text=PyPI%20downloads" alt="PyPI total downloads"></a>
-  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/v/zhuye?style=flat-square" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20downloads" alt="npm total downloads"></a>
   <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/downloads/Asketisch/ZhuYe/total?style=flat-square&label=release%20downloads" alt="Release total downloads"></a>
   <a href="https://github.com/Asketisch/ZhuYe/stargazers"><img src="https://img.shields.io/github/stars/Asketisch/ZhuYe?style=flat-square&label=stars" alt="GitHub Stars"></a>
