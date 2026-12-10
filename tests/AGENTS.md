@@ -173,6 +173,9 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 ### 覆盖矩阵同步
 
 - `tests/COVERAGE.md` 的「能力 × 覆盖层」矩阵随改动同步:新增能力补一行;移除能力移到「未覆盖项」并写明原因;发现的 SDK 缺陷记入「已知缺陷」。
+- 用例计数有门禁:`tests/update_coverage_count.py --check` 校验 COVERAGE.md
+  中的计数与 pytest 实际收集数一致(常驻于 CI `docs-gate`),增删
+  `tests/functional/` 用例后必须同步刷新计数,否则门禁红。
 - 该文件第 0 节给出「谁测什么」的分层口径与规模,本篇不重复其数字。
 
 ## 禁止事项

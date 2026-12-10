@@ -42,6 +42,14 @@
   `docs/prompts.md` / `docs/prompts.en.md` 有**路径限定**的品牌名豁免
   (上游数据集格式标识符)—— 这两个文件**不得移动或改名**,否则豁免
   失效、门禁直接失败。
+- **文档门禁的 CI 落点**:上述检查与插件表 SSOT(`sync_plugin_tables.py
+  --check`,含 `docs/plugins(.en).md` 锚点块)、SDK README 的 Op 全集
+  (`release_sdk.sh check_docs`)、COVERAGE.md 计数一并常驻在
+  `.github/workflows/docs-gate.yml`(每次 push/PR 都跑);ci / release 等
+  workflow 对 docs-only 变更(仅 `**.md` 与 `docs/**`)有 `paths-ignore`
+  不触发 —— 文档漂移由 docs-gate 独立拦截。`docs/plugins(.en).md` 的
+  锚点块是**脚本生成的**,手改会被 `--check` 拦截,改内容要动
+  `plugins/catalog.toml` 后重跑脚本。
 - 行号会漂移:引用代码位置时优先写「文件 + 符号名」,少写「文件:行号」。
 
 ## 禁止事项

@@ -1,0 +1,40 @@
+# 轻量文档门禁(常驻):不受任何 paths-ignore 影响,在每次 push/PR 上运行。
+# 背景:文档相关检查原先散在 ci.yml 三个 job 里,而 ci.yml 对 docs-only 变更
+# 现已加 paths-ignore 不再触发 —— 若不拆出,SSOT 插件表 / COVERAGE.md 计数 /
+# SDK README 的 Op 全集 / 陈旧措辞这些「文档漂移即红」的门禁就会漏检。
+# 全部为纯 Python/bash 脚本检查,单 job 分钟级,重型编译矩阵不为其空转。
+name: docs-gate
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs-gate:
+    name: docs gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      # 插件表 SSOT 门禁:README(.en)/plugins/README(.en)/docs/plugins(.en)/
+      # 各插件 README 的锚点块必须与 catalog + plugin.toml 完全一致。
+      - run: python3 scripts/sync_plugin_tables.py --check
+      # catalog 同步机制自测(临时仓做正反用例,含 --check / require-latest 行为)。
+      - run: python -m unittest -v tests.test_release_catalog
+      # COVERAGE.md 能力覆盖层用例计数与 pytest 实际收集数一致。
+      - run: python tests/update_coverage_count.py --check
+      # SDK README 与双类型层的 Op 全集收录校验(原 ci.yml sdk-docs job)。
+      - run: ./scripts/release_sdk.sh check_docs
+      # 作废说法文档门禁:规则演进后旧表述残留在现状文档里即失败
+      # (历史/归档目录豁免;原 ci.yml docs-stale-phrases job)。
+      - run: python3 scripts/check_stale_doc_phrases.py

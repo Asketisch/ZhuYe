@@ -55,9 +55,11 @@ npm 侧一共发 **7 个包**:主包 `zhuye` + 6 个平台子包
 `optionalDependencies` 按平台锁定。**每个子包都要单独登记 Trusted
 Publisher**,不能只登记主包。
 
-## 发版演练(main 每次推送,不发布)
+## 发版演练(main 每次非文档推送,不发布)
 
-两条发版流水线在 **main 每次推送**时都会以演练模式完整跑一遍,用的是和 tag
+两条发版流水线在 **main 每次非文档推送**时都会以演练模式完整跑一遍(docs-only
+推送 —— 仅 `**.md` 与 `docs/**` —— 被两条流水线的 `paths-ignore` 过滤,
+不触发演练:演练抓的是构建 / 打包回归,文档变更不可能引入),用的是和 tag
 发版同一个工作流文件,所以演练通过就等于打 tag 后不会卡在构建或打包上:
 
 | workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
@@ -176,4 +178,4 @@ git push origin main                # 等 main 上这次提交的 release / rele
 2. **新增或升级独立插件版本（3 步同步）**：
    - 更新 `plugins/<dir>/plugin.toml` 的 `version`（及首次接入时在 `plugins/catalog.toml` 登记条目）；
    - 若为单独推送 `plugin-<name>-vX.Y.Z` 热修且领先于下一次主 `v*` 发布，临时将该插件在 `plugins/catalog.toml` 的 `release_tag` 设为 `"plugin-<name>-vX.Y.Z"`，避免 README 的 `releases/latest/download/...` 出现 404；下一次推主 `v*` tag 前务必重置为 `"latest"`（`scripts/create_tag.sh` 与 `scripts/release_sdk.sh tag` 均会通过 `--require-latest` 校验并拦截未归位项）；
-   - 运行 `python3 scripts/sync_plugin_tables.py` 刷新双语 README / 插件目录表格并提交（CI `runner-tests` 会执行 `--check` 校验）。
+   - 运行 `python3 scripts/sync_plugin_tables.py` 刷新双语 README / 插件目录表格并提交（CI `docs-gate` 会执行 `--check` 校验）。

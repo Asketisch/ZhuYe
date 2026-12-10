@@ -4,15 +4,27 @@ on:
   schedule:
     - cron: '23 18 * * *'
   push:
-    # main 不触发:main 默认只收 develop 合并过来的代码,在 develop 上已跑过
-    # CI,重跑是浪费;发布前终检挂在 tag 上 —— push v* tag 时全量重跑一遍。
+    # docs-only 变更(仅 **.md 与 docs/**)不触发本 workflow:文档门禁已拆分到
+    # docs-gate.yml 常驻运行,这里的重型编译矩阵不为文档改动空转。
+    # tag 推送实际必含版本 bump 等非文档文件,全量终检不受过滤影响。
     branches: [main, develop]
     tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
     branches: [main, develop]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   # nightly quality(schedule 触发)失败后需要手动重跑验证 —— 不加这个,
   # 修完只能等第二天凌晨的 cron 才知道结果。
   workflow_dispatch:
+
+# 同一分支/PR 被更新的推送取代时,旧跑自动取消;tag 全量终检不受取消影响。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,9 +46,9 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest
       # 质量门禁策略判定(P0)与差分验证器变异自测(P1)纳入调度器自检。
-      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.test_release_catalog tests.eval.test_policy tests.verification.test_differential
-      - run: python tests/update_coverage_count.py --check
-      - run: python3 scripts/sync_plugin_tables.py --check
+      # 文档相关检查(test_release_catalog / update_coverage_count /
+      # sync_plugin_tables --check)已迁至 docs-gate.yml 常驻运行。
+      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential
 
 
   # F12(gap-report §6):框架 CI 此前全 ubuntu —— Windows/macOS 上的原生
@@ -155,28 +167,6 @@ jobs:
         working-directory: sdks/python
         env:
           PYTHONPATH: .
-
-  sdk-docs:
-    name: sdk protocol documentation
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: ./scripts/release_sdk.sh check_docs
-
-  # 作废说法文档门禁:规则演进后旧表述残留在现状文档里即失败
-  # (历史/归档目录豁免;登记表见脚本头注释与 STALE_PHRASES)。
-  docs-stale-phrases:
-    name: docs stale phrases
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: python3 scripts/check_stale_doc_phrases.py
 
   # 功能覆盖门禁:能力覆盖层(Python 打真二进制,原始 wire)+ Rust CLI 参数面
   # + 双 SDK 和原生 Python 绑定。cargo test / clippy / fmt / doc 由上面的 job 覆盖,

@@ -57,12 +57,15 @@ platform via `optionalDependencies`. **Every sub-package must be
 registered as a Trusted Publisher separately** — registering only the
 main package is not enough.
 
-## Release Rehearsal (every push to main, no publish)
+## Release Rehearsal (every non-docs push to main, no publish)
 
-Both release pipelines also run on **every push to main** in rehearsal
-mode, using the same workflow files as the real tag release — so a green
-rehearsal means the tag release will not get stuck on building or
-packaging:
+Both release pipelines also run on **every non-docs push to main** in
+rehearsal mode (docs-only pushes — only `**.md` and `docs/**` — are
+filtered out by the pipelines' `paths-ignore` and do not trigger a
+rehearsal: rehearsals catch build/packaging regressions, which docs
+changes cannot introduce), using the same workflow files as the real tag
+release — so a green rehearsal means the tag release will not get stuck
+on building or packaging:
 
 | workflow | runs in the rehearsal | tag-only steps |
 |---|---|---|
@@ -207,4 +210,4 @@ As the number of prebuilt binary plugins grows, main `v*` GitHub Releases render
 2. **Adding or bumping a prebuilt plugin (3-step sync)**:
    - Update `version` in `plugins/<dir>/plugin.toml` (and register new plugins in `plugins/catalog.toml`);
    - If publishing an out-of-band `plugin-<name>-vX.Y.Z` hotfix ahead of the next main `v*` release, temporarily set `release_tag = "plugin-<name>-vX.Y.Z"` in `plugins/catalog.toml` so README download links point to that tag instead of 404ing under `/releases/latest`, and reset it to `"latest"` before cutting the next main `v*` tag (enforced by `scripts/create_tag.sh` and `scripts/release_sdk.sh tag` via `--require-latest`);
-   - Run `python3 scripts/sync_plugin_tables.py` to refresh the bilingual README and plugin catalog tables and commit (enforced in CI via `--check`).
+   - Run `python3 scripts/sync_plugin_tables.py` to refresh the bilingual README and plugin catalog tables and commit (enforced in CI via `--check` in the `docs-gate` workflow).

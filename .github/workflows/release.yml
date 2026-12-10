@@ -21,6 +21,11 @@ on:
       - main
     tags:
       - 'v*'
+    # docs-only 变更不可能引入打包回归,演练(23 个跨平台 release 编译)不必空转;
+    # tag 推送实际必含版本 bump 等非文档文件(Cargo.toml/package.json),发布路径不受过滤影响。
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:    # Actions 标签页手动触发
 
 permissions:

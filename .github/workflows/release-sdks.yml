@@ -33,6 +33,11 @@ on:
       - main
     tags:
       - 'v*'
+    # docs-only 变更不可能影响 SDK 产物与发布链,演练(6 平台 release 编译)不必空转;
+    # tag 推送实际必含版本 bump 等非文档文件,发布路径不受过滤影响。
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:    # Actions 标签页手动触发(input dry_run 默认 true)
     inputs:
       dry_run:
