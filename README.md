@@ -8,6 +8,23 @@
   <b>中文</b> · <a href="README.en.md">English</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/Asketisch/ZhuYe/actions/workflows/ci.yml"><img src="https://github.com/Asketisch/ZhuYe/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="许可证：Apache-2.0"></a>
+  <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/v/release/Asketisch/ZhuYe?style=flat-square" alt="最新发布版本"></a>
+  <a href="#系统与架构支持"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-2ea44f?style=flat-square" alt="支持平台"></a>
+  <a href="#系统与架构支持"><img src="https://img.shields.io/badge/arch-x86_64%20%7C%20arm64-2ea44f?style=flat-square" alt="支持架构"></a>
+  <img src="https://img.shields.io/badge/MSRV-1.89%2B-orange?style=flat-square" alt="最低支持 Rust 1.89+">
+  <img src="https://img.shields.io/badge/Python-%E2%89%A5%203.10-blue?style=flat-square" alt="Python ≥ 3.10">
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2018-green?style=flat-square" alt="Node.js ≥ 18">
+  <a href="https://pypi.org/project/zhuye/"><img src="https://img.shields.io/pypi/v/zhuye?style=flat-square" alt="PyPI 版本"></a>
+  <a href="https://pypi.org/project/zhuye/"><img src="https://img.shields.io/pypi/dm/zhuye?style=flat-square&label=PyPI%20downloads" alt="PyPI 月下载量"></a>
+  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/v/zhuye?style=flat-square" alt="npm 版本"></a>
+  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20downloads" alt="npm 总下载量"></a>
+  <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/downloads/Asketisch/ZhuYe/total?style=flat-square&label=release%20downloads" alt="Release 总下载量"></a>
+  <a href="https://github.com/Asketisch/ZhuYe/stargazers"><img src="https://img.shields.io/github/stars/Asketisch/ZhuYe?style=flat-square&label=stars" alt="GitHub Stars"></a>
+</p>
+
 烛夜是一个用 **Rust** 编写的 **AI agent 运行时框架**。把它嵌进你的产品后，agent 就能在你的产品里读写代码、调用工具、调度模型并协作完成复杂任务。
 
 它不是现成的终端编程助手——装好的产品是房子，烛夜是用来盖房子的框架底盘。
