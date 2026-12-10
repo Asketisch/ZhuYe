@@ -337,6 +337,15 @@ def _drive_crash_resume(case: dict, sandbox: wire.Sandbox,
             {"type": "user_input", "items": [{"type": "text", "text": "记住第一轮"}]},
             timeout=DRIVE_TIMEOUT))
         _wait_rollout_contains(sandbox.home, case["checkpoint"])
+        # 修复原因:回合终态 ledger(InputDisposition)在 TurnComplete 之后经
+        # tokio::spawn 尽力而为落盘(session_io.rs persist_rollout_best_effort),
+        # 而检查点文本随回合中的 message 记录先行落盘 —— 只等检查点就 kill,
+        # SIGKILL 可能抢在 spawn 任务执行前发生,丢掉 input_disposition 记录,
+        # debug 二进制较慢时与 release 侧产生假分歧(2026-12-10 nightly
+        # crash_resume 首现)。引擎语义本就把「有 Message 而无 InputDisposition」
+        # 视为崩溃窗口;本用例要模拟的是「完成并落盘后」的崩溃,必须等终态
+        # ledger 落盘再 kill。
+        _wait_rollout_contains(sandbox.home, "input_disposition")
         thread_id = wire.rollout_thread_id(sandbox.home)
         session.kill()
         session._proc.wait(timeout=5)
