@@ -4,7 +4,7 @@
 
 The Python SDK and the TS SDK are published automatically by
 `.github/workflows/release-sdks.yml`: **tag `v*` driven + OIDC Trusted
-Publishing (no tokens stored in repo secrets)**. The CLI binary release and standalone multi-arch plugin archives for five external binary plugins (`memory-distill`, `kms`, `shell`, `git-tools`, and `computer-use`; `browser` excluded while being redesigned) in `release.yml` → GitHub Release (with a unified `SHA256SUMS.txt`) are triggered by the same tag with isolated build matrices (`memory-distill` keeps `.github/workflows/release-plugin-memory-distill.yml` for `plugin-memory-distill-v*`, while the other four share parameterized `.github/workflows/release-plugin.yml` for `plugin-<name>-v*` out-of-band releases or `workflow_dispatch` dry-runs).
+Publishing (no tokens stored in repo secrets)**. The CLI binary release and standalone multi-arch plugin archives for five external binary plugins (`memory-distill`, `kms`, `shell`, `git-tools`, and `computer-use`; `browser` excluded while being redesigned) in `release.yml` → GitHub Release (with a unified `SHA256SUMS.txt`) are triggered by the same tag with isolated build matrices (`release-plugin-memory-distill.yml` handles `plugin-memory-distill-v*` and keeps Windows ARM64 opt-in via manual `workflow_dispatch` `include_windows_arm64` until validated on `windows-11-arm`, while the other four ship 6 targets including Windows ARM64 and share parameterized `.github/workflows/release-plugin.yml` for `plugin-<name>-v*` out-of-band releases or `workflow_dispatch` dry-runs).
 
 Versions are managed in **four places** (one version number across the
 Rust workspace / Python pyproject / Python `__version__` / TS
@@ -24,23 +24,35 @@ package.json) via `scripts/release_sdk.sh`:
 |---|---|
 | `dispatch-guard` | trigger guard (only main / tags may trigger) |
 | `gate` | four-place version consistency check + offline tests for both SDKs (mock, no network); on failure, all later jobs are skipped |
-| `binaries` | compile `zhuye-cli` release binaries for 5 platforms |
-| `npm-platform` | assemble the 5 platform sub-packages (binary + generated manifest) |
-| `pypi` | 5 platform wheels (maturin auto platform tags, embedded binary) |
+| `binaries` | compile `zhuye-cli` release binaries for 6 platforms |
+| `npm-platform` | assemble the 6 platform sub-packages (binary + generated manifest) |
+| `pypi` | 6 platform wheels (maturin auto platform tags, embedded binary) |
 | `pypi-sdist` | pure source sdist + `twine check` |
 | `pypi-publish` | upload all wheels / sdist to PyPI |
 | `npm` | publish the main `zhuye` package (injects `optionalDependencies` dynamically before publish) |
 
-The platform matrix is 5: `darwin-arm64` / `darwin-x64` / `linux-x64` /
-`linux-arm64` / `win32-x64`.
+The platform matrix is 6: `darwin-arm64` / `darwin-x64` / `linux-x64` /
+`linux-arm64` / `win32-x64` / `win32-arm64`.
+
+### Cross-Pipeline Platform, Runner & Artifact Matrix
+
+| OS + Architecture | Target Triple / SDK Slug | Main CLI (`release.yml`) | Python & TS SDKs (`release-sdks.yml`) | Core & GUI Plugins (`kms` / `shell` / `git-tools` / `computer-use`) | `memory-distill` Plugin | Runner & Libc Baseline |
+|---|---|---|---|---|---|---|
+| macOS `arm64` | `aarch64-apple-darwin` / `darwin-arm64` | `.dmg` | wheel + `zhuye-darwin-arm64` | `.tar.gz` | `.tar.gz` (`--metal`) | `macos-15` (native) |
+| macOS `x86_64` | `x86_64-apple-darwin` / `darwin-x64` | `.dmg` | wheel + `zhuye-darwin-x64` | `.tar.gz` | `.tar.gz` (`--cpu-only`) | `macos-15` (cross-compile) |
+| Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `.tar.gz` | `.tar.gz` (`--cpu-only --static-stdcxx`) | `ubuntu-22.04` (glibc ≥ 2.35) for CLI/SDK/core/`memory-distill`; `ubuntu-24.04` (glibc ≥ 2.39) for `computer-use` |
+| Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `.tar.gz` | `.tar.gz` (`--cpu-only --static-stdcxx`) | `ubuntu-24.04-arm` (glibc ≥ 2.39) |
+| Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `.tar.gz` + `.zip` | `.tar.gz` + `.zip` (`--cpu-only`) | `windows-latest` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `.tar.gz` + `.zip` | Phase 2 deferred (manual `include_windows_arm64` validation in `release-plugin-memory-distill.yml`) | `windows-11-arm` |
 
 Five artifact classes are produced: `binary-<slug>` /
 `npm-platform-<slug>` / `pypi-wheel-<slug>` / `pypi-sdist` / `npm-pack`.
 
-The npm side publishes **6 packages** in total: the main `zhuye` plus 5
+The npm side publishes **7 packages** in total: the main `zhuye` plus 6
 platform sub-packages `zhuye-<os>-<arch>`
 (`zhuye-darwin-arm64` / `zhuye-darwin-x64` / `zhuye-linux-x64` /
-`zhuye-linux-arm64` / `zhuye-win32-x64`); the main package pins them per
+`zhuye-linux-arm64` / `zhuye-win32-x64` / `zhuye-win32-arm64`); the main
+package pins them per
 platform via `optionalDependencies`. **Every sub-package must be
 registered as a Trusted Publisher separately** — registering only the
 main package is not enough.
@@ -54,8 +66,8 @@ packaging:
 
 | workflow | runs in the rehearsal | tag-only steps |
 |---|---|---|
-| `release` | 4-platform main distribution packaging + 5-target independent plugin archives (`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`, each incl. `-universal.tar.gz`) + artifact upload | verify & merge `SHA256SUMS.txt` + attach to GitHub Release |
-| `release-sdks` | gate, 5-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and the post-publish verification |
+| `release` | 6-target main distribution packaging + 6-target independent plugin archives (`kms` / `shell` / `git-tools` / `computer-use`) + 5-target `memory-distill` archives + artifact upload | verify & merge `SHA256SUMS.txt` + attach to GitHub Release |
+| `release-sdks` | gate, 6-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and the post-publish verification |
 
 - **The rehearsal never publishes**: every publish step requires the ref
   to be a `v*` tag, so it is always skipped on the `main` branch.
@@ -127,8 +139,8 @@ Then register on the npmjs.com package settings page → Trusted
 Publisher (after saving, **a successful publish must complete within
 2 days** or the registration expires and must be recreated): Owner
 `Asketisch` / Repository `ZhuYe` / Workflow `release-sdks.yml` /
-Environment `npm`. **Each of the 5 platform sub-packages
-`zhuye-<os>-<arch>` must be registered separately.**
+Environment `npm`. **Each of the 6 platform sub-packages
+`zhuye-<os>-<arch>` must be registered separately** (including `zhuye-win32-arm64`).
 
 ### Step 3: Publish
 

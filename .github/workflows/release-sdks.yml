@@ -5,7 +5,7 @@
 #
 # 触发:
 #   - `git push --tags v*` → 正式发布;
-#   - push 到 main → 发版演练:gate / 五平台二进制 / wheel / 子包组装 /
+#   - push 到 main → 发版演练:gate / 六平台二进制 / wheel / 子包组装 /
 #     dry-run 校验 / 安装冒烟全部照跑,但三个发布步骤都要求 ref 是 v* tag,
 #     演练绝不发布 —— 在打 tag 之前暴露 SDK 侧的构建与打包问题;
 #   - Actions 页手动 dispatch → 默认 dry_run=true,只做构建 + 检查 +
@@ -19,9 +19,9 @@
 #
 # 流水线结构:
 #   gate        版本一致性 + 双 SDK 离线单测
-#   binaries    5 平台编译 zhuye-cli,产物 artifact 共享给两条生态线
-#   npm-platform 5 平台子包(zhuye-<os>-<arch>,二进制 + 动态生成清单)
-#   pypi        5 平台 wheel(内嵌二进制,maturin 自动平台 tag)+ sdist
+#   binaries    6 平台编译 zhuye-cli,产物 artifact 共享给两条生态线
+#   npm-platform 6 平台子包(zhuye-<os>-<arch>,二进制 + 动态生成清单)
+#   pypi        6 平台 wheel(内嵌二进制,maturin 自动平台 tag)+ sdist
 #   npm         主包 zhuye(发布前动态注入 optionalDependencies)
 
 name: release-sdks
@@ -158,6 +158,10 @@ jobs:
             runner: windows-latest
             exe: '.exe'
             target: ''
+          - slug: win32-arm64
+            runner: windows-11-arm
+            exe: '.exe'
+            target: ''
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -217,6 +221,10 @@ jobs:
             exe: '.exe'
             os: win32
             cpu: x64
+          - slug: win32-arm64
+            exe: '.exe'
+            os: win32
+            cpu: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -335,6 +343,11 @@ jobs:
             runner: windows-latest
             exe: '.exe'
             target: ''
+          - slug: win32-arm64
+            runner: windows-11-arm
+            exe: '.exe'
+            target: ''
+            py_arch: 'arm64'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -343,6 +356,9 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          # 修复原因:Windows ARM64 runner 若未显式指定架构,部分镜像可能解析到 x64 模拟 Python
+          # 导致 maturin 产出 win_amd64 而非 win_arm64 wheel;空字符串保持其余平台默认行为。
+          architecture: ${{ matrix.py_arch || '' }}
 
       # maturin 编译 bindings-stub 需要本机 cargo
       - name: Install Rust stable
@@ -477,8 +493,8 @@ jobs:
           pip install --quiet twine
           ls -la dist/
           twine check dist/*
-          # 5 平台 wheel + 1 sdist
-          test "$(ls dist/* | wc -l)" -ge 6 || { echo "FAIL: wheel/sdist 数量不足"; exit 1; }
+          # 6 平台 wheel + 1 sdist
+          test "$(ls dist/* | wc -l)" -ge 7 || { echo "FAIL: wheel/sdist 数量不足"; exit 1; }
 
       - name: 发布到 PyPI(OIDC,无 token)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
@@ -516,7 +532,7 @@ jobs:
             const fs = require("node:fs");
             const path = "package.json";
             const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
-            const slugs = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64"];
+            const slugs = ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64", "win32-arm64"];
             pkg.optionalDependencies = Object.fromEntries(slugs.map((s) => [`zhuye-${s}`, pkg.version]));
             fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
             console.log("optionalDependencies =", JSON.stringify(pkg.optionalDependencies));

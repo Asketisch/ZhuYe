@@ -19,6 +19,15 @@ cargo test --workspace                                # 或 make test-fast + mak
 
 examples 和 e2e 都走 `ZHUYE_MODEL=mock` 离线模型，不需要 API key。
 
+## 支持的构建与测试平台
+
+| 维度 | 支持范围 | 说明 |
+|---|---|---|
+| **核心工具链** | Rust stable **1.89+**（edition 2024） | workspace MSRV 要求；运行库与 CLI 全平台同源编译 |
+| **SDK 运行时与开发门槛** | Python **≥ 3.10** / Node.js **≥ 18** | 双 SDK 均为零第三方运行时依赖 |
+| **支持编译与打包的目标** | `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | macOS 可用 `./scripts/build.sh --dist --target=x86_64-apple-darwin` 交叉编译；Windows 通过 Git Bash + MSVC 运行构建/打包脚本 |
+| **CI 跨平台回归矩阵** | `ubuntu-latest`（全量 check / fmt / clippy / nextest / docs / SDK） + `cross-platform-tests`（`macos-latest`、`windows-latest`、`windows-11-arm`） | 见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
+
 ## 编译缓存与磁盘清理
 
 - **调试符号轻量化**：根 `Cargo.toml` 已将 `dev`/`test` 下外部依赖设为 `debug = 0`，工作区 crate 默认 `debug = "line-tables-only"`（panic 仍保留精确文件与行号，体积与链接明显更轻量）；如需 `lldb` 单步查看局部变量，临时传入 `CARGO_PROFILE_DEV_DEBUG=2 cargo build ...` 即可。

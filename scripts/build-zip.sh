@@ -81,12 +81,20 @@ fi
 
 # 确定 target triple
 if [[ -z "${TARGET_TRIPLE}" ]]; then
-    OS="$(uname -s)"
-    ARCH="$(uname -m)"
-    case "$OS" in
-        MINGW*|MSYS*|CYGWIN*) TARGET_TRIPLE="${ARCH}-pc-windows-msvc" ;;
-        *)                    TARGET_TRIPLE="${ARCH}-pc-windows-msvc" ;;
-    esac
+    # 修复原因：在 windows-11-arm 等 ARM64 Windows 环境下 Git Bash 可能以 x64 模拟运行，
+    # `uname -m` 会误报 `x86_64` 或返回 `arm64`，从而将 ARM64 二进制错打包成 x86_64；
+    # 因此优先读取 `rustc -vV` 的真实 host triple，仅在无 rustc 时再回退并归一化架构名。
+    if command -v rustc >/dev/null 2>&1; then
+        TARGET_TRIPLE="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' || true)"
+    fi
+    if [[ -z "${TARGET_TRIPLE}" ]]; then
+        ARCH="$(uname -m)"
+        case "$ARCH" in
+            arm64|aarch64) ARCH="aarch64" ;;
+            x86_64|amd64)  ARCH="x86_64" ;;
+        esac
+        TARGET_TRIPLE="${ARCH}-pc-windows-msvc"
+    fi
 fi
 
 # 路径 ────────────────────────────────────────────────────────────────

@@ -22,9 +22,20 @@ npm install zhuye
 
 安装即用:主包通过 optional dependencies 自动安装当前平台的平台子包
 (`zhuye-darwin-arm64` / `zhuye-darwin-x64` / `zhuye-linux-x64` /
-`zhuye-linux-arm64` / `zhuye-win32-x64`),内嵌对应平台的 `zhuye` 二进制,
+`zhuye-linux-arm64` / `zhuye-win32-x64` / `zhuye-win32-arm64`),内嵌对应平台的 `zhuye` 二进制,
 SDK 优先解析它 —— 无需自装二进制、无需配环境变量。
 用 `npm ls zhuye-darwin-arm64`(按平台)可确认子包已落地。
+
+### 支持平台与架构
+
+| 操作系统 | CPU 架构 | `process.platform` / `arch` | 可选平台子包 | 基线说明 |
+|---|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `darwin` / `arm64` | `zhuye-darwin-arm64` | 内嵌 `zhuye` |
+| macOS | Intel (`x86_64`) | `darwin` / `x64` | `zhuye-darwin-x64` | 内嵌 `zhuye` |
+| Linux | `x86_64` | `linux` / `x64` | `zhuye-linux-x64` | glibc ≥ 2.35 |
+| Linux | `arm64` (`aarch64`) | `linux` / `arm64` | `zhuye-linux-arm64` | glibc ≥ 2.39 |
+| Windows | `x86_64` | `win32` / `x64` | `zhuye-win32-x64` | 内嵌 `zhuye.exe` |
+| Windows | `arm64` | `win32` / `arm64` | `zhuye-win32-arm64` | 内嵌 `zhuye.exe` |
 
 **二进制解析优先级**(双官方 SDK 一致):
 

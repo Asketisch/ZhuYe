@@ -11,6 +11,21 @@
 > command,
 > use `zhuye <command> --help`.
 
+## Installation & Supported Platforms
+
+Prebuilt `zhuye` CLI archives ship with every `v*` release on [GitHub Releases](https://github.com/Asketisch/ZhuYe/releases), are bundled in the Python / TypeScript SDKs (`pip install zhuye` / `npm install zhuye`), and can also be built from source (**Rust 1.89+**, edition 2024):
+
+| OS | CPU Architecture | Target Triple | GitHub Release Archive | Baseline & Build Runner |
+|---|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `.dmg` (Finder drag or `install.sh`) | Native on `macos-15` |
+| macOS | Intel (`x86_64`) | `x86_64-apple-darwin` | `.dmg` (Finder drag or `install.sh`) | Cross-compiled on `macos-15` |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | `.tar.gz` | `ubuntu-22.04` (glibc ≥ 2.35) |
+| Linux | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | `.tar.gz` | `ubuntu-24.04-arm` (glibc ≥ 2.39) |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `windows-latest` (MSVC) |
+| Windows | `arm64` | `aarch64-pc-windows-msvc` | `.zip` | `windows-11-arm` (MSVC) |
+
+- Other targets (such as Linux `musl` / Alpine): build from source with `cargo build --release -p zhuye-cli` or `./scripts/build.sh --dist`.
+
 ## Overview
 
 | Command | What it does |

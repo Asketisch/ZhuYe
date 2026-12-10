@@ -1,7 +1,7 @@
 name: Release Plugin memory-distill
 
 # 独立插件发布流水线：在推送 `plugin-memory-distill-v*` tag 或手动 dispatch 时触发，
-# 产出覆盖 5 大目标的多架构独立附件（各平台包 + `-universal.tar.gz` 通用聚合包）。
+# 产出覆盖 5 大目标的平台独立归档附件。
 on:
   push:
     tags:
@@ -12,6 +12,11 @@ on:
         description: 'Optional release tag label (dry-run when triggered manually without tag)'
         required: false
         default: 'manual-dry-run'
+      include_windows_arm64:
+        description: 'Run experimental windows-11-arm (aarch64-pc-windows-msvc) dry-run build'
+        type: boolean
+        required: false
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,40 +75,32 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
-  assemble-universal:
-    name: Assemble universal plugin archive
-    needs: build-plugin
-    runs-on: ubuntu-latest
+  # Phase 1 隔离试运行：允许手动 workflow_dispatch 勾选 include_windows_arm64 在
+  # windows-11-arm 上实测 CMake + llama-cpp-2 构建，不影响正常发版矩阵。
+  test-windows-arm64:
+    name: Build plugin (aarch64-pc-windows-msvc, experimental)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_windows_arm64 == true
+    runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: raw
-          pattern: memory-distill-*
-          merge-multiple: true
-      - name: Merge bin/<triple> into universal tar.gz
+          workspaces: '. -> target'
+      - name: Build and package memory-distill plugin (windows-11-arm)
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p univ-stage universal-out
-          for f in raw/zhuye-plugin-memory-distill-*.tar.gz; do
-            tar -C univ-stage -xzf "$f"
-          done
-          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' plugins/memory-distill/plugin.toml | head -n 1)"
-          OUT="universal-out/zhuye-plugin-memory-distill-${VER}-universal.tar.gz"
-          tar -C univ-stage -czf "$OUT" memory-distill
-          (cd universal-out && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
-          ls -la universal-out/
-      - uses: actions/upload-artifact@v7
+        run: ./scripts/build_memory_distill_plugin.sh --cpu-only --package
+      - name: Upload experimental windows-arm64 artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: memory-distill-universal
-          path: universal-out/*
+          name: memory-distill-aarch64-pc-windows-msvc
+          path: dist/zhuye-plugin-memory-distill-*
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   publish-release:
     name: Publish standalone plugin GitHub Release
-    needs: [build-plugin, assemble-universal]
+    needs: [build-plugin]
     if: startsWith(github.ref, 'refs/tags/plugin-memory-distill-v')
     runs-on: ubuntu-latest
     permissions:

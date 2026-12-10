@@ -8,6 +8,21 @@
 > **也没有 `import` 子命令**。
 > 每个命令的完整参数以 `zhuye <命令> --help` 为准。
 
+## 安装与支持平台
+
+预编译 `zhuye` 二进制在 [GitHub Releases](https://github.com/Asketisch/ZhuYe/releases) 随每个 `v*` 版本发布，亦可随 Python / TypeScript SDK（`pip install zhuye` / `npm install zhuye`）开箱自带或从源码（**Rust 1.89+**，edition 2024）编译：
+
+| 操作系统 | CPU 架构 | Target Triple | GitHub Release 归档 | 基线与构建方式 |
+|---|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `.dmg`（Finder 拖拽或 `install.sh`） | `macos-15` 原生构建 |
+| macOS | Intel (`x86_64`) | `x86_64-apple-darwin` | `.dmg`（Finder 拖拽或 `install.sh`） | `macos-15` 交叉编译 |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | `.tar.gz` | `ubuntu-22.04`（glibc ≥ 2.35） |
+| Linux | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | `.tar.gz` | `ubuntu-24.04-arm`（glibc ≥ 2.39） |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `windows-latest`（MSVC） |
+| Windows | `arm64` | `aarch64-pc-windows-msvc` | `.zip` | `windows-11-arm`（MSVC） |
+
+- 其它目标（如 Linux `musl` / Alpine）：运行 `cargo build --release -p zhuye-cli` 或 `./scripts/build.sh --dist`。
+
 ## 总览
 
 | 命令 | 干什么 |

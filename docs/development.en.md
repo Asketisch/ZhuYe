@@ -21,6 +21,15 @@ cargo test --workspace                                # or make test-fast + make
 Examples and e2e both run on the offline `ZHUYE_MODEL=mock` model — no
 API key needed.
 
+## Supported Build & Test Platforms
+
+| Dimension | Supported Scope | Notes |
+|---|---|---|
+| **Core toolchain** | Rust stable **1.89+** (edition 2024) | Workspace MSRV; single codebase compiles across all targets |
+| **SDK dev/runtime floors** | Python **≥ 3.10** / Node.js **≥ 18** | Zero runtime third-party dependencies in either SDK |
+| **Release/build targets** | `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | On macOS cross-compile Intel via `./scripts/build.sh --dist --target=x86_64-apple-darwin`; on Windows run build/packaging scripts under Git Bash + MSVC |
+| **CI regression matrix** | `ubuntu-latest` (full check / fmt / clippy / nextest / docs / SDKs) + `cross-platform-tests` (`macos-latest`, `windows-latest`, `windows-11-arm`) | Configured in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
+
 ## Build Caching & Disk Cleanup
 
 - **Lightweight debuginfo**: The root `Cargo.toml` sets `debug = 0` for external dependencies and `debug = "line-tables-only"` for workspace crates under `dev`/`test` (preserving accurate panic `file:line` traces with smaller `.rlib`s and faster linking); pass `CARGO_PROFILE_DEV_DEBUG=2` temporarily whenever variable-level `lldb` debugging is needed.

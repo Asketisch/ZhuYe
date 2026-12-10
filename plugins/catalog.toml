@@ -28,13 +28,13 @@ targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
 ]
 has_zip = true
-has_universal = true
 short_zh = "本地 Markdown 知识库（多 wiki 分页、grep 检索、dream 洞见固化）"
 short_en = "Local Markdown knowledge base (multi-wiki pagination, grep search, dream)"
-summary_zh = "本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 5 平台插件包发布,或从源码构建)"
-summary_en = "Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (standalone 5-target plugin archives or build from source)"
+summary_zh = "本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 6 平台插件包发布,或从源码构建)"
+summary_en = "Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (standalone 6-target plugin archives or build from source)"
 
 [[plugins]]
 dir = "shell"
@@ -49,13 +49,13 @@ targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
 ]
 has_zip = true
-has_universal = true
 short_zh = "常驻交互式 shell 会话池（后台启动、增量读输出、stdin 写入、kill）"
 short_en = "Resident shell session pool (background processes, incremental output, stdin, kill)"
-summary_zh = "常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 5 平台插件包发布,或从源码构建)"
-summary_en = "Resident shell session pool: launch background processes, read output incrementally, write stdin, kill — good for REPL / dev servers (standalone 5-target plugin archives or build from source)"
+summary_zh = "常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 6 平台插件包发布,或从源码构建)"
+summary_en = "Resident shell session pool: launch background processes, read output incrementally, write stdin, kill — good for REPL / dev servers (standalone 6-target plugin archives or build from source)"
 
 [[plugins]]
 dir = "git-tools"
@@ -70,13 +70,13 @@ targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
 ]
 has_zip = true
-has_universal = true
 short_zh = "git 工作流工具集（分支/PR/diff 探测、checkpoint 快照与 Stop 自动存档）"
 short_en = "Git workflow helpers (branch/PR/diff probing, checkpoint snapshots, auto-checkpoint)"
-summary_zh = "git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 5 平台插件包发布,或从源码构建)"
-summary_en = "git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (standalone 5-target plugin archives or build from source)"
+summary_zh = "git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 6 平台插件包发布,或从源码构建)"
+summary_en = "git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (standalone 6-target plugin archives or build from source)"
 
 [[plugins]]
 dir = "computer-use"
@@ -91,14 +91,16 @@ targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
 ]
 has_zip = true
-has_universal = true
 short_zh = "屏幕截取与键鼠控制（xcap + enigo，macOS 需授屏幕录制与辅助功能权限）"
 short_en = "Screen capture, mouse, and keyboard control (xcap + enigo)"
-summary_zh = "屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 5 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限)"
-summary_en = "Screen / mouse / keyboard control (`--features real`: xcap + enigo; standalone 5-target plugin archives or build from source; on macOS grant Screen Recording and Accessibility permissions)"
+summary_zh = "屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 6 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限)"
+summary_en = "Screen / mouse / keyboard control (`--features real`: xcap + enigo; standalone 6-target plugin archives or build from source; on macOS grant Screen Recording and Accessibility permissions)"
 
+# 第二阶段暂缓：memory-distill 含 llama-cpp-sys-2 C++/CMake 编译，先保留 5 平台正式矩阵，
+# Windows ARM64 在 release-plugin-memory-distill.yml 通过手动 workflow_dispatch 验证通过后再并入。
 [[plugins]]
 dir = "memory-distill"
 kind = "binary-release"
@@ -114,7 +116,6 @@ targets = [
   "x86_64-pc-windows-msvc",
 ]
 has_zip = true
-has_universal = true
 short_zh = "端侧 GGUF 小模型记忆沉淀与两阶段语义整理（推荐 LFM2.5-350M-GGUF）"
 short_en = "On-device GGUF memory distillation and two-stage semantic consolidation"
 summary_zh = "端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(`llama-cpp-2` 可选 feature 独立发版,推荐 `LFM2.5-350M-GGUF`;需构建或下载独立插件包)"

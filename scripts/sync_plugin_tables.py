@@ -116,16 +116,80 @@ def plugin_doc_rel(root_dir: Path, pdir: str, lang: str, base: str) -> str:
     return target if not base else f"{base}/{target}"
 
 
-def release_links(repo_cfg: dict, entry: dict) -> tuple[str, str]:
-    """根据 release_tag 构造（universal 直链, 所在 Release 页面链接）。"""
+def asset_download_url(repo_cfg: dict, entry: dict, filename: str) -> str:
+    """根据 release_tag 构造单文件 GitHub Release 下载直链。"""
     release_base = repo_cfg["release_url"].rstrip("/")
     tag = entry.get("release_tag", "latest")
-    univ_file = (
-        f"zhuye-plugin-{entry['dir']}-{entry['version']}-universal.tar.gz"
-    )
     if tag == "latest":
-        return f"{release_base}/latest/download/{univ_file}", f"{release_base}/latest"
-    return f"{release_base}/download/{tag}/{univ_file}", f"{release_base}/tag/{tag}"
+        return f"{release_base}/latest/download/{filename}"
+    return f"{release_base}/download/{tag}/{filename}"
+
+
+def build_platform_links(repo_cfg: dict, entry: dict) -> dict:
+    """为单个预编译插件统一构建 macOS / Linux / Windows 直链与单插件行明细。"""
+    pdir = entry["dir"]
+    ver = entry["version"]
+    prefix = f"zhuye-plugin-{pdir}-{ver}-"
+    targets = set(entry.get("targets", []))
+
+    mac_links: list[str] = []
+    linux_links: list[str] = []
+    win_links: list[str] = []
+    single_rows_zh: list[tuple[str, str, str, str]] = []
+    single_rows_en: list[tuple[str, str, str, str]] = []
+
+    for tgt, arch_short, arch_full in (
+        ("aarch64-apple-darwin", "arm64", "Apple Silicon (`arm64`)"),
+        ("x86_64-apple-darwin", "x64", "Intel (`x86_64`)"),
+    ):
+        if tgt in targets:
+            url = asset_download_url(repo_cfg, entry, f"{prefix}{tgt}.tar.gz")
+            mac_links.append(f"[{arch_short}]({url})")
+            single_rows_zh.append(("macOS", arch_full, "`.tar.gz`", f"[📦 下载]({url})"))
+            single_rows_en.append(("macOS", arch_full, "`.tar.gz`", f"[📦 Download]({url})"))
+
+    for tgt, arch_short, arch_full in (
+        ("x86_64-unknown-linux-gnu", "x64", "`x86_64`"),
+        ("aarch64-unknown-linux-gnu", "arm64", "`arm64` (`aarch64`)"),
+    ):
+        if tgt in targets:
+            url = asset_download_url(repo_cfg, entry, f"{prefix}{tgt}.tar.gz")
+            linux_links.append(f"[{arch_short}]({url})")
+            single_rows_zh.append(("Linux", arch_full, "`.tar.gz`", f"[📦 下载]({url})"))
+            single_rows_en.append(("Linux", arch_full, "`.tar.gz`", f"[📦 Download]({url})"))
+
+    has_zip = entry.get("has_zip", True)
+    for win_tgt, arch_label, arch_full in (
+        ("x86_64-pc-windows-msvc", "x64", "`x86_64`"),
+        ("aarch64-pc-windows-msvc", "arm64", "`arm64`"),
+    ):
+        if win_tgt not in targets:
+            continue
+        tar_url = asset_download_url(repo_cfg, entry, f"{prefix}{win_tgt}.tar.gz")
+        if has_zip:
+            zip_url = asset_download_url(repo_cfg, entry, f"{prefix}{win_tgt}.zip")
+            win_links.append(f"{arch_label}: [tar.gz]({tar_url}) / [zip]({zip_url})")
+            single_rows_zh.append(
+                ("Windows", arch_full, "`.tar.gz` / `.zip`", f"[📦 .tar.gz]({tar_url}) · [.zip]({zip_url})")
+            )
+            single_rows_en.append(
+                ("Windows", arch_full, "`.tar.gz` / `.zip`", f"[📦 .tar.gz]({tar_url}) · [.zip]({zip_url})")
+            )
+        else:
+            win_links.append(f"{arch_label}: [tar.gz]({tar_url})")
+            single_rows_zh.append(("Windows", arch_full, "`.tar.gz`", f"[📦 下载]({tar_url})"))
+            single_rows_en.append(("Windows", arch_full, "`.tar.gz`", f"[📦 Download]({tar_url})"))
+
+    release_base = repo_cfg["release_url"].rstrip("/")
+    standalone_prefix = entry.get("standalone_tag_prefix", f"plugin-{pdir}-v")
+    return {
+        "mac": " · ".join(mac_links) or "—",
+        "linux": " · ".join(linux_links) or "—",
+        "windows": " · ".join(win_links) or "—",
+        "standalone_url": f"{release_base}?q={standalone_prefix}",
+        "rows_zh": single_rows_zh,
+        "rows_en": single_rows_en,
+    }
 
 
 def format_kind_badge(entry: dict, lang: str) -> str:
@@ -149,40 +213,40 @@ def render_root_prebuilt(root_dir: Path, repo_cfg: dict, plugins: list[dict], la
 
     if lang == "zh":
         lines = [
-            "| 插件 | 版本 | 源码路径 | 预编译包 (Release) | 说明 |",
-            "|---|---|---|---|---|",
+            "| 插件 | 版本 | 源码路径 | macOS | Linux | Windows | 说明 |",
+            "|---|---|---|---|---|---|---|",
         ]
         for p in prebuilt:
             doc_href = plugin_doc_rel(root_dir, p["dir"], "zh", "plugins")
             crate = p["source_crate"]
             crate_name = Path(crate).name
-            univ_url, page_url = release_links(repo_cfg, p)
+            links = build_platform_links(repo_cfg, p)
             lines.append(
                 f"| [**{p['manifest_name']}**]({doc_href}) | `{p['version']}` | "
                 f"[`plugins/{p['dir']}/`](plugins/{p['dir']}/) · [`{crate_name}`]({crate}) | "
-                f"[📦 Universal]({univ_url}) · [全部平台]({page_url}) | {p['short_zh']} |"
+                f"{links['mac']} | {links['linux']} | {links['windows']} | {p['short_zh']} |"
             )
         lines.extend(
             [
                 "",
-                f"> 仓库共含 **{total_count}** 个插件目录（除上述 {len(prebuilt)} 个独立预编译插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 {builtin_count} 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。",
+                f"> 仓库共含 **{total_count}** 个插件目录（除上述 {len(prebuilt)} 个预编译独立插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 {builtin_count} 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。",
             ]
         )
         return "\n".join(lines)
 
     lines = [
-        "| Plugin | Version | Source | Prebuilt Package (Release) | Description |",
-        "|---|---|---|---|---|",
+        "| Plugin | Version | Source | macOS | Linux | Windows | Description |",
+        "|---|---|---|---|---|---|---|",
     ]
     for p in prebuilt:
         doc_href = plugin_doc_rel(root_dir, p["dir"], "en", "plugins")
         crate = p["source_crate"]
         crate_name = Path(crate).name
-        univ_url, page_url = release_links(repo_cfg, p)
+        links = build_platform_links(repo_cfg, p)
         lines.append(
             f"| [**{p['manifest_name']}**]({doc_href}) | `{p['version']}` | "
             f"[`plugins/{p['dir']}/`](plugins/{p['dir']}/) · [`{crate_name}`]({crate}) | "
-            f"[📦 Universal]({univ_url}) · [All Targets]({page_url}) | {p['short_en']} |"
+            f"{links['mac']} | {links['linux']} | {links['windows']} | {p['short_en']} |"
         )
     lines.extend(
         [
@@ -198,7 +262,6 @@ def render_plugins_readme(root_dir: Path, repo_cfg: dict, plugins: list[dict], l
     prebuilt = [p for p in plugins if p["kind"] == "binary-release"]
     local_or_ex = [p for p in plugins if p["kind"] in ("binary-local", "example")]
     builtin = [p for p in plugins if p["kind"] in ("gated", "runtime-plugin")]
-    release_base = repo_cfg["release_url"].rstrip("/")
 
     if lang == "zh":
         lines = [
@@ -206,20 +269,18 @@ def render_plugins_readme(root_dir: Path, repo_cfg: dict, plugins: list[dict], l
             "",
             "### 1. 预编译独立分发插件（GitHub Release 直装）",
             "",
-            "| 目录 | 清单名 (id) | 源码实现 | 版本 | Release 下载 | 定位 |",
-            "|---|---|---|---|---|---|",
+            "| 插件目录 (id) | 源码实现 | 版本 | macOS | Linux | Windows | 独立发布 | 定位 |",
+            "|---|---|---|---|---|---|---|---|",
         ]
         for p in prebuilt:
             pdir = p["dir"]
             crate = p["source_crate"]
-            univ_url, page_url = release_links(repo_cfg, p)
-            prefix = p.get("standalone_tag_prefix", f"plugin-{pdir}-v")
-            standalone_url = f"{release_base}?q={prefix}"
+            links = build_platform_links(repo_cfg, p)
             lines.append(
-                f"| [`{pdir}/`]({pdir}/) | `{p['manifest_name']}` | "
+                f"| [`{pdir}/`]({pdir}/) (`{p['manifest_name']}@inline`) | "
                 f"[`{crate}`](../{crate}) | `{p['version']}` | "
-                f"[📦 Universal]({univ_url}) · [全部平台]({page_url}) · [独立版]({standalone_url}) | "
-                f"{p['summary_zh']} |"
+                f"{links['mac']} | {links['linux']} | {links['windows']} | "
+                f"[独立版]({links['standalone_url']}) | {p['summary_zh']} |"
             )
 
         lines.extend(
@@ -270,20 +331,18 @@ def render_plugins_readme(root_dir: Path, repo_cfg: dict, plugins: list[dict], l
         "",
         "### 1. Prebuilt Standalone Plugins (GitHub Release)",
         "",
-        "| Directory | Manifest (id) | Source Crate | Version | Release Download | Purpose |",
-        "|---|---|---|---|---|---|",
+        "| Plugin Dir (id) | Source Crate | Version | macOS | Linux | Windows | Standalone | Purpose |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for p in prebuilt:
         pdir = p["dir"]
         crate = p["source_crate"]
-        univ_url, page_url = release_links(repo_cfg, p)
-        prefix = p.get("standalone_tag_prefix", f"plugin-{pdir}-v")
-        standalone_url = f"{release_base}?q={prefix}"
+        links = build_platform_links(repo_cfg, p)
         lines.append(
-            f"| [`{pdir}/`]({pdir}/) | `{p['manifest_name']}` | "
+            f"| [`{pdir}/`]({pdir}/) (`{p['manifest_name']}@inline`) | "
             f"[`{crate}`](../{crate}) | `{p['version']}` | "
-            f"[📦 Universal]({univ_url}) · [All Targets]({page_url}) · [Standalone]({standalone_url}) | "
-            f"{p['summary_en']} |"
+            f"{links['mac']} | {links['linux']} | {links['windows']} | "
+            f"[Standalone]({links['standalone_url']}) | {p['summary_en']} |"
         )
 
     lines.extend(
@@ -347,8 +406,10 @@ def render_docs_plugins(repo_cfg: dict, plugins: list[dict], lang: str) -> str:
             crate = p["source_crate"]
             kind = p["kind"]
             if kind == "binary-release":
-                univ_url, page_url = release_links(repo_cfg, p)
-                dist_cell = f"[📦 Universal]({univ_url}) / [Release]({page_url}) / 源码构建"
+                links = build_platform_links(repo_cfg, p)
+                dist_cell = (
+                    f"macOS: {links['mac']} / Linux: {links['linux']} / Win: {links['windows']}"
+                )
             elif kind == "binary-local":
                 script = p.get("build_script", "")
                 dist_cell = f"本地构建 ([`{Path(script).name}`](../{script}))" if script else "本地构建"
@@ -377,8 +438,10 @@ def render_docs_plugins(repo_cfg: dict, plugins: list[dict], lang: str) -> str:
         crate = p["source_crate"]
         kind = p["kind"]
         if kind == "binary-release":
-            univ_url, page_url = release_links(repo_cfg, p)
-            dist_cell = f"[📦 Universal]({univ_url}) / [Release]({page_url}) / build from source"
+            links = build_platform_links(repo_cfg, p)
+            dist_cell = (
+                f"macOS: {links['mac']} / Linux: {links['linux']} / Win: {links['windows']}"
+            )
         elif kind == "binary-local":
             script = p.get("build_script", "")
             dist_cell = f"Local build ([`{Path(script).name}`](../{script}))" if script else "Local build"
@@ -390,6 +453,28 @@ def render_docs_plugins(repo_cfg: dict, plugins: list[dict], lang: str) -> str:
             f"| [`{pdir}/`](../plugins/{pdir}/) | `{mname}` | `{mname}@inline` | "
             f"[`{Path(crate).name}`](../{crate}) | {dist_cell} | {p['summary_en']} |"
         )
+    return "\n".join(lines)
+
+
+def render_single_plugin_downloads(repo_cfg: dict, entry: dict, lang: str) -> str:
+    """渲染单个预编译插件 README(.en).md 的各平台直链下载表。"""
+    links = build_platform_links(repo_cfg, entry)
+    ver = entry["version"]
+    if lang == "zh":
+        lines = [
+            f"| 平台 | 架构 | 格式 | 下载链接（当前版本 `v{ver}`） |",
+            "|---|---|---|---|",
+        ]
+        for os_label, arch_label, fmt_label, dl_cell in links["rows_zh"]:
+            lines.append(f"| {os_label} | {arch_label} | {fmt_label} | {dl_cell} |")
+        return "\n".join(lines)
+
+    lines = [
+        f"| OS | Architecture | Format | Download (`v{ver}`) |",
+        "|---|---|---|---|",
+    ]
+    for os_label, arch_label, fmt_label, dl_cell in links["rows_en"]:
+        lines.append(f"| {os_label} | {arch_label} | {fmt_label} | {dl_cell} |")
     return "\n".join(lines)
 
 
@@ -457,6 +542,23 @@ def sync_all(root_dir: Path, *, check_only: bool, require_latest: bool) -> list[
             render_docs_plugins(repo_cfg, plugins, "en"),
         ),
     ]
+    for p in plugins:
+        if p["kind"] == "binary-release":
+            pdir = p["dir"]
+            targets.append(
+                (
+                    root_dir / "plugins" / pdir / "README.md",
+                    "PLUGIN_DOWNLOADS_ZH",
+                    render_single_plugin_downloads(repo_cfg, p, "zh"),
+                )
+            )
+            targets.append(
+                (
+                    root_dir / "plugins" / pdir / "README.en.md",
+                    "PLUGIN_DOWNLOADS_EN",
+                    render_single_plugin_downloads(repo_cfg, p, "en"),
+                )
+            )
 
     changed: list[Path] = []
     for path, marker, generated in targets:

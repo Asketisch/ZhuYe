@@ -12,7 +12,19 @@ Plugins install into `~/.zhuye/plugins/cache/` and read `[plugins.config.memory-
 
 ### Option A: Prebuilt Standalone Plugin Archive (Recommended)
 
-Download the standalone release asset matching your OS/architecture from GitHub Releases (published alongside main `v*` releases and standalone `plugin-memory-distill-v*` releases for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`, plus a combined `-universal.tar.gz` for shared multi-arch homes; Windows also ships a `.zip`), and install directly from the `.tar.gz` archive:
+Download the standalone release asset matching your OS/architecture from GitHub Releases (published alongside main `v*` releases and standalone `plugin-memory-distill-v*` releases for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`; Windows also ships a `.zip`), and install directly from the `.tar.gz` archive:
+
+<!-- BEGIN:PLUGIN_DOWNLOADS_EN -->
+| OS | Architecture | Format | Download (`v0.1.0`) |
+|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) |
+| macOS | Intel (`x86_64`) | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-apple-darwin.tar.gz) |
+| Linux | `x86_64` | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux | `arm64` (`aarch64`) | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-unknown-linux-gnu.tar.gz) |
+| Windows | `x86_64` | `.tar.gz` / `.zip` | [📦 .tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.tar.gz) · [.zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.zip) |
+<!-- END:PLUGIN_DOWNLOADS_EN -->
+
+> Note: Windows `arm64` (`aarch64-pc-windows-msvc`) is in Phase 2 validation (tested via manual `workflow_dispatch` `include_windows_arm64` in [`.github/workflows/release-plugin-memory-distill.yml`](../../.github/workflows/release-plugin-memory-distill.yml)) and is not yet included in official Release assets; on Windows ARM64, please follow Option B (Build from Source) below.
 
 ```bash
 zhuye plugin install ./zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz --scope user
@@ -31,7 +43,7 @@ zhuye plugin install plugins/memory-distill --scope user
 zhuye plugin enable memory-distill@inline
 ```
 
-Flags: `--fast`, `--target <triple>`, `--cuda`, `--vulkan`, `--cpu-only`, `--static-stdcxx`, `--mock`, `--package` (produces standalone archives under `dist/`), `--package-universal` (bundles all built `bin/<triple>/` folders into `dist/...-universal.tar.gz`).
+Flags: `--fast`, `--target <triple>`, `--cuda`, `--vulkan`, `--cpu-only`, `--static-stdcxx`, `--mock`, `--package` (produces standalone archives under `dist/`).
 
 ## Model Setup & Configuration
 

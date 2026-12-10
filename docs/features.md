@@ -311,6 +311,17 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 
 ## 边界与限制
 
+### 平台与架构支持对比
+
+| 操作系统 | CPU 架构 | 预编译 CLI / SDK | 预编译二进制插件 | OS 级进程沙箱现状 |
+|---|---|---|---|---|
+| **macOS** | `arm64`（Apple Silicon）/ `x86_64`（Intel） | 全支持（`.dmg` + Wheel + npm 子包） | 全部 5 个（`memory-distill` `arm64` 含 Metal、`x86_64` 为 CPU 版） | **Seatbelt** 完整支持（含可写根内敏感子路径只读 deny） |
+| **Linux** | `x86_64` / `aarch64`（`arm64`） | 全支持（`.tar.gz` + Wheel + npm 子包；`x86_64` CLI/SDK 为 glibc ≥ 2.35，`aarch64` 与 `computer-use` 为 glibc ≥ 2.39） | 全部 5 个 | **Landlock ABI v3 + seccomp**（支持 `x86_64` / `aarch64`；敏感读与嵌套只读见下方说明） |
+| **Windows** | `x86_64` / `arm64` | 全支持（`.zip` + `win_amd64` / `win_arm64` Wheel + npm 子包） | `kms` / `shell` / `git-tools` / `computer-use` 均支持；`memory-distill` 当前仅含 `x86_64`（`arm64` 处于第二阶段验证） | 原生执行；**OS 文件/网络沙箱暂未接入 `bash`**（见下方说明） |
+| **其它（如 Linux `musl`）** | 视工具链而定 | 从源码编译（Rust 1.89+），SDK 通过 `ZHUYE_BIN` / `PATH` 回退 | 从源码按目标构建 | 依赖宿主内核能力 |
+
+### 已知边界
+
 - 这个仓库的二进制没有 TUI 子命令。交互界面在
   [Zhuye-TUI](https://cnb.cool/Demon1019/Zhuye-CLI) 仓库。
 - Linux 的 Landlock 当前不限制敏感读取；**可写根内的嵌套敏感路径也无法

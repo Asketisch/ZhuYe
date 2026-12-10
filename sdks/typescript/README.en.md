@@ -31,11 +31,22 @@ npm install zhuye
 Works out of the box: the main package auto-installs the current
 platform's sub-package (`zhuye-darwin-arm64` /
 `zhuye-darwin-x64` / `zhuye-linux-x64` / `zhuye-linux-arm64` /
-`zhuye-win32-x64`) via optional dependencies, which embeds the
+`zhuye-win32-x64` / `zhuye-win32-arm64`) via optional dependencies, which embeds the
 `zhuye` binary for the corresponding platform; the SDK resolves it
 first — no binary to install yourself, no environment variables to
 configure. You can confirm the sub-package is in place with
 `npm ls zhuye-darwin-arm64` (per platform).
+
+### Supported Platforms & Architectures
+
+| OS | CPU Architecture | `process.platform` / `arch` | Platform Sub-Package | Baseline |
+|---|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `darwin` / `arm64` | `zhuye-darwin-arm64` | Embedded `zhuye` |
+| macOS | Intel (`x86_64`) | `darwin` / `x64` | `zhuye-darwin-x64` | Embedded `zhuye` |
+| Linux | `x86_64` | `linux` / `x64` | `zhuye-linux-x64` | glibc ≥ 2.35 |
+| Linux | `arm64` (`aarch64`) | `linux` / `arm64` | `zhuye-linux-arm64` | glibc ≥ 2.39 |
+| Windows | `x86_64` | `win32` / `x64` | `zhuye-win32-x64` | Embedded `zhuye.exe` |
+| Windows | `arm64` | `win32` / `arm64` | `zhuye-win32-arm64` | Embedded `zhuye.exe` |
 
 **Binary resolution priority** (identical in both official SDKs):
 

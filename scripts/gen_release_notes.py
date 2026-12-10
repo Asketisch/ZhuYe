@@ -33,6 +33,7 @@ CLI_TARGET_SPECS: list[tuple[str, str, str, str]] = [
     ("x86_64-unknown-linux-gnu.tar.gz", "Linux", "`x86_64`", "`.tar.gz`"),
     ("aarch64-unknown-linux-gnu.tar.gz", "Linux", "`aarch64`", "`.tar.gz`"),
     ("x86_64-pc-windows-msvc.zip", "Windows", "`x86_64`", "`.zip`"),
+    ("aarch64-pc-windows-msvc.zip", "Windows", "`arm64`", "`.zip`"),
 ]
 
 # 插件矩阵中的目标平台标签（短标签使 GitHub 表格列宽紧凑）。
@@ -42,6 +43,7 @@ PLUGIN_TARGET_ORDER: list[tuple[str, str]] = [
     ("x86_64-unknown-linux-gnu", "Linux (`x86_64`)"),
     ("aarch64-unknown-linux-gnu", "Linux (`arm64`)"),
     ("x86_64-pc-windows-msvc", "Windows (`x86_64`)"),
+    ("aarch64-pc-windows-msvc", "Windows (`arm64`)"),
 ]
 
 
@@ -160,8 +162,8 @@ def render_main_body(
 
     missing: list[str] = []
     plugin_rows: list[str] = [
-        "| Plugin | Ver | Source | Universal (推荐) | macOS | Linux | Windows |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Plugin | Ver | Source | macOS | Linux | Windows |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
 
     for p in release_plugins:
@@ -174,12 +176,6 @@ def render_main_body(
         crate_rel = p["source_crate"]
         crate_name = Path(crate_rel).name
         source_cell = f"[`{crate_name}`]({tree_url(repo, tag, crate_rel)})"
-
-        if p.get("has_universal", True):
-            univ_file = require_asset(assets, f"{prefix}universal.tar.gz", missing)
-            univ_cell = f"[📦 Universal]({download_url(repo, tag, univ_file)})"
-        else:
-            univ_cell = "—"
 
         mac_links: list[str] = []
         for tgt, label in (
@@ -200,16 +196,27 @@ def render_main_body(
                 linux_links.append(f"[{label}]({download_url(repo, tag, fn)})")
 
         win_links: list[str] = []
-        win_tgt = "x86_64-pc-windows-msvc"
-        if win_tgt in targets:
+        has_zip = p.get("has_zip", True)
+        for win_tgt, arch_label in (
+            ("x86_64-pc-windows-msvc", "x64"),
+            ("aarch64-pc-windows-msvc", "arm64"),
+        ):
+            if win_tgt not in targets:
+                continue
             fn_tar = require_asset(assets, f"{prefix}{win_tgt}.tar.gz", missing)
-            win_links.append(f"[tar.gz]({download_url(repo, tag, fn_tar)})")
-            if p.get("has_zip", True):
+            if has_zip:
                 fn_zip = require_asset(assets, f"{prefix}{win_tgt}.zip", missing)
-                win_links.append(f"[zip]({download_url(repo, tag, fn_zip)})")
+                win_links.append(
+                    f"{arch_label}: [tar.gz]({download_url(repo, tag, fn_tar)}) / "
+                    f"[zip]({download_url(repo, tag, fn_zip)})"
+                )
+            else:
+                win_links.append(
+                    f"{arch_label}: [tar.gz]({download_url(repo, tag, fn_tar)})"
+                )
 
         plugin_rows.append(
-            f"| {plugin_cell} | `{ver}` | {source_cell} | {univ_cell} | "
+            f"| {plugin_cell} | `{ver}` | {source_cell} | "
             f"{' · '.join(mac_links) or '—'} | "
             f"{' · '.join(linux_links) or '—'} | "
             f"{' · '.join(win_links) or '—'} |"
@@ -222,8 +229,9 @@ def render_main_body(
         )
 
     first_plugin = release_plugins[0]
+    first_target = first_plugin["targets"][0]
     sample_archive = (
-        f"zhuye-plugin-{first_plugin['dir']}-{first_plugin['version']}-universal.tar.gz"
+        f"zhuye-plugin-{first_plugin['dir']}-{first_plugin['version']}-{first_target}.tar.gz"
     )
     sha_text = collect_sha256_text(assets_dir, sha256sums_path)
 
@@ -245,12 +253,13 @@ def render_main_body(
         [
             "### Prebuilt Plugins (`📦 插件预编译包`)",
             "",
-            "> 多架构 / 共享配置目录推荐下载 **📦 Universal**（内含全平台 `bin/<triple>/`，"
-            "可直接通过 `zhuye plugin install <archive>.tar.gz --scope user` 安装）；"
-            "单机最小体积可按平台选 `.tar.gz`（Windows `.zip` 需先手动解压后传入目录）。",
+            "> 请按当前系统的 OS 与 CPU 架构直接下载对应的 `.tar.gz`，"
+            "随后执行 `zhuye plugin install <archive>.tar.gz --scope user` 即可直装"
+            "（Windows `.zip` 需先手动解压后传入目录）。",
             ">",
-            "> Grab **📦 Universal** for multi-arch setups (`zhuye plugin install <archive>.tar.gz --scope user`). "
-            "Windows `.zip` archives must be extracted before installing.",
+            "> Download the `.tar.gz` matching your OS and CPU architecture and install directly "
+            "via `zhuye plugin install <archive>.tar.gz --scope user` "
+            "(Windows `.zip` archives must be extracted before installing).",
             "",
             *plugin_rows,
             "",
@@ -262,7 +271,7 @@ def render_main_body(
             "<summary>Quick Install & SHA256SUMS</summary>",
             "",
             "```bash",
-            "# 下载插件 .tar.gz（或 -universal.tar.gz）后直接安装并启用：",
+            "# 下载本机对应平台/架构的 .tar.gz 后直接安装并启用：",
             f"zhuye plugin install ./{sample_archive} --scope user",
             f"zhuye plugin enable {first_plugin['manifest_name']}@inline",
             "```",
@@ -296,15 +305,9 @@ def render_plugin_body(
     missing: list[str] = []
 
     rows: list[str] = [
-        "| Variant / Target | Format | Download |",
+        "| Target | Format | Download |",
         "| --- | --- | --- |",
     ]
-    if plugin.get("has_universal", True):
-        univ = require_asset(assets, f"{prefix}universal.tar.gz", missing)
-        rows.append(
-            f"| Universal (All Supported Platforms) | `.tar.gz` | "
-            f"[📦 Download]({download_url(repo, tag, univ)}) |"
-        )
 
     for tgt, label in PLUGIN_TARGET_ORDER:
         if tgt not in targets:
@@ -312,7 +315,9 @@ def render_plugin_body(
         fn_tar = require_asset(assets, f"{prefix}{tgt}.tar.gz", missing)
         links = [f"[📦 .tar.gz]({download_url(repo, tag, fn_tar)})"]
         fmt = "`.tar.gz`"
-        if tgt == "x86_64-pc-windows-msvc" and plugin.get("has_zip", True):
+        if tgt in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc") and plugin.get(
+            "has_zip", True
+        ):
             fn_zip = require_asset(assets, f"{prefix}{tgt}.zip", missing)
             links.append(f"[.zip]({download_url(repo, tag, fn_zip)})")
             fmt = "`.tar.gz` / `.zip`"
@@ -325,7 +330,8 @@ def render_plugin_body(
 
     sha_text = collect_sha256_text(assets_dir, sha256sums_path)
     crate_rel = plugin["source_crate"]
-    univ_name = f"{prefix}universal.tar.gz"
+    sample_target = plugin["targets"][0]
+    sample_archive = f"{prefix}{sample_target}.tar.gz"
     lines: list[str] = [
         f"## Plugin Release: `{plugin['manifest_name']}` (`v{ver}`)",
         "",
@@ -342,7 +348,7 @@ def render_plugin_body(
         *rows,
         "",
         "```bash",
-        f"zhuye plugin install ./{univ_name} --scope user",
+        f"zhuye plugin install ./{sample_archive} --scope user",
         f"zhuye plugin enable {plugin['manifest_name']}@inline",
         "```",
         "",

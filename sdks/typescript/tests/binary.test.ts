@@ -18,18 +18,19 @@ import {
 } from '../src/index.js';
 
 describe('platformPackageName 平台映射表', () => {
-  it('五平台矩阵与发布矩阵一一对应', () => {
+  it('六平台矩阵与发布矩阵一一对应', () => {
     expect(platformPackageName('darwin', 'arm64')).toBe('zhuye-darwin-arm64');
     expect(platformPackageName('darwin', 'x64')).toBe('zhuye-darwin-x64');
     expect(platformPackageName('linux', 'x64')).toBe('zhuye-linux-x64');
     expect(platformPackageName('linux', 'arm64')).toBe('zhuye-linux-arm64');
     expect(platformPackageName('win32', 'x64')).toBe('zhuye-win32-x64');
+    expect(platformPackageName('win32', 'arm64')).toBe('zhuye-win32-arm64');
   });
 
-  it('不在矩阵中的平台返回 null(如 linux ia32 / freebsd)', () => {
+  it('不在矩阵中的平台返回 null(如 linux ia32 / freebsd / win32 ia32)', () => {
     expect(platformPackageName('linux', 'ia32')).toBeNull();
     expect(platformPackageName('freebsd', 'x64')).toBeNull();
-    expect(platformPackageName('win32', 'arm64')).toBeNull();
+    expect(platformPackageName('win32', 'ia32')).toBeNull();
   });
 });
 

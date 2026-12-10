@@ -28,10 +28,21 @@ pip install zhuye
 ```
 
 Works out of the box: PyPI provides platform wheels (macOS arm64 /
-x86_64, Linux x86_64 / aarch64 glibc, Windows x86_64) with the
+x86_64, Linux x86_64 / aarch64 glibc, Windows x86_64 / arm64) with the
 `zhuye` binary for the corresponding platform embedded; the SDK
 resolves it first — no binary to install yourself, no environment
 variables to configure.
+
+### Supported Platforms & Architectures
+
+| OS | CPU Architecture | Target Triple | Wheel Packaging & Baseline |
+|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | Native `arm64` wheel |
+| macOS | Intel (`x86_64`) | `x86_64-apple-darwin` | `x86_64` wheel |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | glibc wheel (glibc ≥ 2.35) |
+| Linux | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | glibc wheel (glibc ≥ 2.39) |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `win_amd64` wheel (embeds `zhuye.exe`) |
+| Windows | `arm64` | `aarch64-pc-windows-msvc` | `win_arm64` wheel (embeds `zhuye.exe`) |
 
 **Binary resolution priority** (identical in both official SDKs):
 

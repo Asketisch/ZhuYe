@@ -345,6 +345,17 @@ Design in [docs/PLAN_MODE.md](PLAN_MODE.md).
 
 ## Boundaries and Limitations
 
+### Platform & Architecture Support
+
+| OS | CPU Architecture | Prebuilt CLI / SDK | Prebuilt Binary Plugins | OS Sandbox Status |
+|---|---|---|---|---|
+| **macOS** | `arm64` (Apple Silicon) / `x86_64` (Intel) | Supported (`.dmg` + Wheel + npm sub-package) | All 5 (`memory-distill` ships Metal on `arm64`, CPU-only on `x86_64`) | Full **Seatbelt** isolation (including nested read-only deny rules) |
+| **Linux** | `x86_64` / `aarch64` (`arm64`) | Supported (`.tar.gz` + Wheel + npm sub-package; `x86_64` CLI/SDK targets glibc ≥ 2.35, `aarch64` & `computer-use` target glibc ≥ 2.39) | All 5 | **Landlock ABI v3 + seccomp** (`x86_64` / `aarch64`; see nested-path caveat below) |
+| **Windows** | `x86_64` / `arm64` | Supported (`.zip` + `win_amd64` / `win_arm64` Wheel + npm sub-package) | `kms` / `shell` / `git-tools` / `computer-use` on both; `memory-distill` ships `x86_64` only (`arm64` in Phase 2 validation) | Native execution; **OS file/network sandbox not yet wired into `bash`** (see below) |
+| **Other (e.g. Linux `musl`)** | Toolchain-dependent | Build from source (Rust 1.89+); SDKs fall back via `ZHUYE_BIN` / `PATH` | Build from source | Depends on host kernel support |
+
+### Known Boundaries
+
 - This repository's binary has no TUI subcommand. The interactive
 interface lives in the [Zhuye-TUI](https://cnb.cool/Demon1019/Zhuye-CLI) repository.
 - Linux Landlock does not protect sensitive reads, and it cannot force nested

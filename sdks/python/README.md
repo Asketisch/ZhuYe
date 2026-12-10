@@ -20,8 +20,19 @@ pip install zhuye
 ```
 
 安装即用:PyPI 提供平台 wheel(macOS arm64 / x86_64,Linux x86_64 /
-aarch64 glibc,Windows x86_64),内嵌对应平台的 `zhuye` 二进制,SDK
+aarch64 glibc,Windows x86_64 / arm64),内嵌对应平台的 `zhuye` 二进制,SDK
 优先解析它 —— 无需自装二进制、无需配环境变量。
+
+### 支持平台与架构
+
+| 操作系统 | CPU 架构 | Target Triple | Wheel 形态与基线 |
+|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | 原生 `arm64` wheel |
+| macOS | Intel (`x86_64`) | `x86_64-apple-darwin` | `x86_64` wheel |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | glibc wheel（glibc ≥ 2.35） |
+| Linux | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | glibc wheel（glibc ≥ 2.39） |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `win_amd64` wheel（内置 `zhuye.exe`） |
+| Windows | `arm64` | `aarch64-pc-windows-msvc` | `win_arm64` wheel（内置 `zhuye.exe`） |
 
 **二进制解析优先级**(双官方 SDK 一致):
 

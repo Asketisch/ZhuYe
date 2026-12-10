@@ -74,6 +74,19 @@ options.bin(ZhuyeAgentOptions 显式传入)
 开箱即用;从本仓库开发时,用 `options.bin` 或 `ZHUYE_BIN` 指向
 `target/debug/zhuye` 即可。
 
+### 支持平台与架构
+
+| 操作系统 | CPU 架构 | Target Triple | Python SDK Wheel (`pip install zhuye`) | TypeScript SDK 子包 (`npm install zhuye`) | 最低环境要求 |
+|---|---|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | 原生 `arm64` wheel | `zhuye-darwin-arm64` | Python ≥ 3.10 / Node ≥ 18 |
+| macOS | Intel (`x86_64`) | `x86_64-apple-darwin` | 交叉编译 `x86_64` wheel | `zhuye-darwin-x64` | Python ≥ 3.10 / Node ≥ 18 |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | `x86_64` glibc wheel | `zhuye-linux-x64` | glibc ≥ 2.35（`ubuntu-22.04` 构建） |
+| Linux | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | `aarch64` glibc wheel | `zhuye-linux-arm64` | glibc ≥ 2.39（`ubuntu-24.04-arm` 构建） |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `win_amd64` wheel | `zhuye-win32-x64` | 原生 `zhuye.exe` |
+| Windows | `arm64` | `aarch64-pc-windows-msvc` | `win_arm64` wheel | `zhuye-win32-arm64` | 原生 `zhuye.exe`（`windows-11-arm`） |
+
+其它平台（如 Linux `musl` / Alpine 或 FreeBSD）不随包附带二进制，可通过 [GitHub Releases](https://github.com/Asketisch/ZhuYe/releases) 或 `make build`（Rust 1.89+）产出 `zhuye` 后置于 `PATH` 或通过 `options.bin` / `ZHUYE_BIN` 指定。
+
 ## Python
 
 `sdks/python`,纯 stdlib 零依赖,Python ≥ 3.10,含 `py.typed`:

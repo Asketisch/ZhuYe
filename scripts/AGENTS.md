@@ -27,9 +27,9 @@
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `package_plugin.sh` | 外部二进制插件统一构建、多架构落盘(`plugins/<name>/bin/<triple>/`)、单平台包(`.tar.gz`/`.zip`)与 `-universal.tar.gz` 通用聚合打包核心(`--from-target-dir` 支持 CI 共编后拆包) |
-| `build_computer_use_plugin.sh` / `build_git_tools_plugin.sh` / `build_kms_plugin.sh` / `build_shell_plugin.sh` | 调用 `package_plugin.sh` 构建对应插件(`computer-use` 固定开启 `--features real`),透传 `--fast` / `--target` / `--package` / `--package-universal` |
-| `build_memory_distill_plugin.sh` | 构建 `memory-distill` 插件二进制(含 `cmake`/`llama-cpp-2` GPU 特性、Linux `--static-stdcxx`、多架构 `bin/<triple>/` 与 `--package` / `--package-universal`) |
+| `package_plugin.sh` | 外部二进制插件统一构建、多架构落盘(`plugins/<name>/bin/<triple>/`)与单平台包(`.tar.gz`/`.zip`)打包核心(`--from-target-dir` 支持 CI 共编后拆包) |
+| `build_computer_use_plugin.sh` / `build_git_tools_plugin.sh` / `build_kms_plugin.sh` / `build_shell_plugin.sh` | 调用 `package_plugin.sh` 构建对应插件(`computer-use` 固定开启 `--features real`),透传 `--fast` / `--target` / `--package` |
+| `build_memory_distill_plugin.sh` | 构建 `memory-distill` 插件二进制(含 `cmake`/`llama-cpp-2` GPU 特性、Linux `--static-stdcxx`、多架构 `bin/<triple>/` 与 `--package`) |
 | `build_browser_plugin.sh` | 构建受控浏览器 shim 插件二进制(`browser` 待重构,暂不进 Release 多平台插件矩阵) |
 | `download_lfm_model.sh` | 按需显式下载推荐 `LFM2.5-350M-GGUF` 权重到 `~/.zhuye/models/` 并打印许可提醒与配置片段 |
 | `build_plugin_demo_wasm.sh` | 构建 plugin-demo 的 Rust WASM 组件样例 |

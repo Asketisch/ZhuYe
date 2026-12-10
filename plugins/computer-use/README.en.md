@@ -10,7 +10,18 @@ approval.
 
 ### Option A: Download standalone plugin release archive (recommended)
 
-Download the `.tar.gz` matching your OS/architecture from GitHub Releases (published as a standalone asset with `--features real` enabled alongside `v*` and `plugin-computer-use-v*` tags across 5 targets, plus `.zip` on Windows and `-universal.tar.gz` for multi-host shared `~/.zhuye`) and install directly:
+Download the `.tar.gz` matching your OS/architecture from GitHub Releases (published as a standalone asset with `--features real` enabled alongside `v*` and `plugin-computer-use-v*` tags across 6 targets, plus `.zip` on Windows) and install directly:
+
+<!-- BEGIN:PLUGIN_DOWNLOADS_EN -->
+| OS | Architecture | Format | Download (`v0.1.0`) |
+|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) |
+| macOS | Intel (`x86_64`) | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-apple-darwin.tar.gz) |
+| Linux | `x86_64` | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux | `arm64` (`aarch64`) | `.tar.gz` | [📦 Download](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-unknown-linux-gnu.tar.gz) |
+| Windows | `x86_64` | `.tar.gz` / `.zip` | [📦 .tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.tar.gz) · [.zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.zip) |
+| Windows | `arm64` | `.tar.gz` / `.zip` | [📦 .tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.tar.gz) · [.zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.zip) |
+<!-- END:PLUGIN_DOWNLOADS_EN -->
 
 ```bash
 zhuye plugin install ./zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz --scope user
@@ -25,7 +36,7 @@ zhuye plugin install plugins/computer-use --scope user
 zhuye plugin enable computer-use@inline
 ```
 
-Optional flags: `--fast`, `--target <triple>`, `--package`, `--package-universal`.
+Optional flags: `--fast`, `--target <triple>`, `--package`.
 
 ## Permissions & system dependencies
 

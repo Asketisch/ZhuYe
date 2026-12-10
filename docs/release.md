@@ -4,7 +4,7 @@
 
 Python SDK 与 TS SDK 通过 `.github/workflows/release-sdks.yml` 自动发布:
 **tag `v*` 驱动 + OIDC Trusted Publishing(仓库 secrets 不存任何 token)**。
-CLI 二进制与 5 个独立外部二进制插件(`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`,暂不含待重构的 `browser`)的 5 平台多架构独立压缩包附件(`release.yml` → GitHub Release + 统一 `SHA256SUMS.txt`)由同一条 tag 一并触发,各构建隔离互不依赖。
+CLI 二进制与 5 个独立外部二进制插件(`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`,暂不含待重构的 `browser`)的多平台独立压缩包附件(`release.yml` → GitHub Release + 统一 `SHA256SUMS.txt`；其中 CLI 与 `kms` / `shell` / `git-tools` / `computer-use` 覆盖 6 目标含 Windows ARM64，`memory-distill` 暂保留 5 目标并通过 `release-plugin-memory-distill.yml` 手动 `include_windows_arm64` 验证后并入)由同一条 tag 一并触发,各构建隔离互不依赖。
 (`memory-distill` 保留 `.github/workflows/release-plugin-memory-distill.yml` 供 `plugin-memory-distill-v*` 独立发版;其余四插件共走参数化 `.github/workflows/release-plugin.yml`,支持 `plugin-<name>-v*` tag 或手动 dispatch 独立提前/热修发版。)
 
 **四处**版本统一管理(单一版本号贯穿 Rust workspace / Python pyproject /
@@ -24,22 +24,34 @@ Python `__version__` / TS package.json),用 `scripts/release_sdk.sh` 维护:
 |---|---|
 | `dispatch-guard` | 触发面守卫(只有 main / tag 可触发) |
 | `gate` | 四处版本一致性校验 + 双 SDK 离线测试(mock,无网络);失败则后续 job 全不执行 |
-| `binaries` | 5 平台编译 `zhuye-cli` release 二进制 |
-| `npm-platform` | 5 平台子包组装(binary + 动态生成 manifest) |
-| `pypi` | 5 平台 wheel(maturin 自动平台 tag,内嵌二进制) |
+| `binaries` | 6 平台编译 `zhuye-cli` release 二进制 |
+| `npm-platform` | 6 平台子包组装(binary + 动态生成 manifest) |
+| `pypi` | 6 平台 wheel(maturin 自动平台 tag,内嵌二进制) |
 | `pypi-sdist` | 纯源码 sdist + `twine check` |
 | `pypi-publish` | 统一上传所有 wheel / sdist 到 PyPI |
 | `npm` | 主包 `zhuye` 发布(发布前动态注入 `optionalDependencies`) |
 
-平台矩阵是 5 个:`darwin-arm64` / `darwin-x64` / `linux-x64` /
-`linux-arm64` / `win32-x64`。
+平台矩阵是 6 个:`darwin-arm64` / `darwin-x64` / `linux-x64` /
+`linux-arm64` / `win32-x64` / `win32-arm64`。
+
+### 全流水线平台、Runner 与产物矩阵
+
+| 系统 + 架构 | Target Triple / SDK Slug | 主 CLI（`release.yml`） | 双 SDK（`release-sdks.yml`） | 核心/GUI 插件（`kms` / `shell` / `git-tools` / `computer-use`） | `memory-distill` 插件 | 构建 Runner 与系统基线 |
+|---|---|---|---|---|---|---|
+| macOS `arm64` | `aarch64-apple-darwin` / `darwin-arm64` | `.dmg` | wheel + `zhuye-darwin-arm64` | `.tar.gz` | `.tar.gz`（`--metal`） | `macos-15`（原生） |
+| macOS `x86_64` | `x86_64-apple-darwin` / `darwin-x64` | `.dmg` | wheel + `zhuye-darwin-x64` | `.tar.gz` | `.tar.gz`（`--cpu-only`） | `macos-15`（交叉编译） |
+| Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `.tar.gz` | `.tar.gz`（`--cpu-only --static-stdcxx`） | CLI/SDK/核心/`memory-distill` 用 `ubuntu-22.04`（glibc ≥ 2.35）；`computer-use` 用 `ubuntu-24.04`（glibc ≥ 2.39） |
+| Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `.tar.gz` | `.tar.gz`（`--cpu-only --static-stdcxx`） | `ubuntu-24.04-arm`（glibc ≥ 2.39） |
+| Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `.tar.gz` + `.zip` | `.tar.gz` + `.zip`（`--cpu-only`） | `windows-latest` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `.tar.gz` + `.zip` | 第二阶段暂缓（`release-plugin-memory-distill.yml` 手动 `include_windows_arm64` 验证） | `windows-11-arm` |
 
 产出 artifact 共 5 类:`binary-<slug>` / `npm-platform-<slug>` /
 `pypi-wheel-<slug>` / `pypi-sdist` / `npm-pack`。
 
-npm 侧一共发 **6 个包**:主包 `zhuye` + 5 个平台子包
+npm 侧一共发 **7 个包**:主包 `zhuye` + 6 个平台子包
 `zhuye-<os>-<arch>`(`zhuye-darwin-arm64` / `zhuye-darwin-x64` /
-`zhuye-linux-x64` / `zhuye-linux-arm64` / `zhuye-win32-x64`),主包通过
+`zhuye-linux-x64` / `zhuye-linux-arm64` / `zhuye-win32-x64` /
+`zhuye-win32-arm64`),主包通过
 `optionalDependencies` 按平台锁定。**每个子包都要单独登记 Trusted
 Publisher**,不能只登记主包。
 
@@ -50,8 +62,8 @@ Publisher**,不能只登记主包。
 
 | workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
 |---|---|---|
-| `release` | 4 平台主程序分发包 + 5 个插件（`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`）各自独立的 5 平台插件包（含 `-universal.tar.gz` 通用聚合包）+ artifacts 暂存 | 合并校验生成 `SHA256SUMS.txt` 并 attach 到 GitHub Release |
-| `release-sdks` | gate、五平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与发布后验证 |
+| `release` | 6 目标主程序分发包 + 4 个插件（`kms` / `shell` / `git-tools` / `computer-use`）6 平台插件包 + `memory-distill` 5 平台插件包 + artifacts 暂存 | 合并校验生成 `SHA256SUMS.txt` 并 attach 到 GitHub Release |
+| `release-sdks` | gate、六平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与发布后验证 |
 
 - **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,main 分支上
   一律跳过。
@@ -108,7 +120,7 @@ npm publish                        # 首版手动发布
 然后在 npmjs.com 包设置页 → Trusted Publisher 登记(保存后 **2 天内必须完成
 一次成功发布**,否则配置过期需重建):Owner `Asketisch` / Repository
 `ZhuYe` / Workflow `release-sdks.yml` / Environment `npm`。
-**5 个平台子包 `zhuye-<os>-<arch>` 各自都要登记一遍**。
+**6 个平台子包 `zhuye-<os>-<arch>` 各自都要登记一遍**（新增 `zhuye-win32-arm64` 亦需独立登记）。
 
 ### 第 3 步:发布
 

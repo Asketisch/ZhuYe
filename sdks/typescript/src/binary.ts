@@ -12,7 +12,7 @@ import { join } from 'node:path';
 const PLATFORM_PACKAGES: Record<string, Record<string, string>> = {
   darwin: { arm64: 'zhuye-darwin-arm64', x64: 'zhuye-darwin-x64' },
   linux: { arm64: 'zhuye-linux-arm64', x64: 'zhuye-linux-x64' },
-  win32: { x64: 'zhuye-win32-x64' },
+  win32: { x64: 'zhuye-win32-x64', arm64: 'zhuye-win32-arm64' },
 };
 
 const EXE_SUFFIX = process.platform === 'win32' ? '.exe' : '';

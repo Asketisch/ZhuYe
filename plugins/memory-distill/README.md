@@ -12,7 +12,19 @@
 
 ### 方式 A：下载独立插件发布包（推荐，免本地 CMake 编译）
 
-从 GitHub Releases（随主版本 `v*` 与插件独立版本 `plugin-memory-distill-v*` 同步作为独立附件发布）按本机平台/架构下载对应的 `.tar.gz`（支持 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`，Windows 亦提供 `.zip`；多机器/容器共享 `~/.zhuye` 可下载 `-universal.tar.gz` 通用聚合包），**可直接用归档直装**：
+从 GitHub Releases（随主版本 `v*` 与插件独立版本 `plugin-memory-distill-v*` 同步作为独立附件发布）按本机平台/架构下载对应的 `.tar.gz`（支持 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`，Windows 亦提供 `.zip`），**可直接用归档直装**：
+
+<!-- BEGIN:PLUGIN_DOWNLOADS_ZH -->
+| 平台 | 架构 | 格式 | 下载链接（当前版本 `v0.1.0`） |
+|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `.tar.gz` | [📦 下载](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) |
+| macOS | Intel (`x86_64`) | `.tar.gz` | [📦 下载](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-apple-darwin.tar.gz) |
+| Linux | `x86_64` | `.tar.gz` | [📦 下载](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux | `arm64` (`aarch64`) | `.tar.gz` | [📦 下载](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-unknown-linux-gnu.tar.gz) |
+| Windows | `x86_64` | `.tar.gz` / `.zip` | [📦 .tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.tar.gz) · [.zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.zip) |
+<!-- END:PLUGIN_DOWNLOADS_ZH -->
+
+> 说明：Windows `arm64`（`aarch64-pc-windows-msvc`）当前处于第二阶段实验验证期（[`.github/workflows/release-plugin-memory-distill.yml`](../../.github/workflows/release-plugin-memory-distill.yml) 需手动触发 `include_windows_arm64` 验证），暂未纳入正式 Release 附件；如需在 Windows ARM64 设备使用，请参考下方「方式 B：从源码自行构建」。
 
 ```bash
 zhuye plugin install ./zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz --scope user
@@ -31,7 +43,7 @@ zhuye plugin install plugins/memory-distill --scope user
 zhuye plugin enable memory-distill@inline
 ```
 
-可选构建参数：`--fast`（快速编译）、`--target <triple>`（指定/交叉编译目标）、`--cuda`、`--vulkan`、`--cpu-only`、`--static-stdcxx`（Linux 静态链接 `libstdc++`）、`--mock`、`--package`（打独立平台归档到 `dist/`）、`--package-universal`（合并所有已建架构到 `dist/...-universal.tar.gz`）。
+可选构建参数：`--fast`（快速编译）、`--target <triple>`（指定/交叉编译目标）、`--cuda`、`--vulkan`、`--cpu-only`、`--static-stdcxx`（Linux 静态链接 `libstdc++`）、`--mock`、`--package`（打独立平台归档到 `dist/`）。
 
 ## 准备本地模型与配置
 

@@ -42,7 +42,7 @@ def _stage_temp_repo(tmp_dir: Path) -> Path:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(manifest, dst)
 
-    # 复制插件 README（供 plugin_doc_rel 判断英版文件是否存在）与占位的源码/脚本路径。
+    # 复制全部插件 README（含 5 个预编译插件的下载表与 plugin_doc_rel 回退判定）。
     for readme in (ROOT / "plugins").glob("*/README*.md"):
         dst = tmp_dir / readme.relative_to(ROOT)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -67,20 +67,66 @@ def _stage_temp_repo(tmp_dir: Path) -> Path:
 class ReleaseCatalogTest(unittest.TestCase):
     """覆盖 catalog 注册表、双语表格同步门禁与 Release 下载表生成逻辑。"""
 
-    def test_当前仓库表格与catalog完全对齐(self) -> None:
+    def test_当前仓库表格与catalog完全对齐且含全平台直链(self) -> None:
         changed = sync_plugin_tables.sync_all(
             ROOT, check_only=True, require_latest=True
         )
         self.assertEqual(changed, [])
+
+        _, plugins = sync_plugin_tables.load_validated_catalog(ROOT)
+        prebuilt = [p for p in plugins if p["kind"] == "binary-release"]
+        doc_texts = [
+            (ROOT / rel).read_text(encoding="utf-8")
+            for rel in (
+                "README.md",
+                "README.en.md",
+                "plugins/README.md",
+                "plugins/README.en.md",
+                "docs/plugins.md",
+                "docs/plugins.en.md",
+            )
+        ]
+        for text in doc_texts:
+            self.assertNotIn("-universal.tar.gz", text)
+            for p in prebuilt:
+                ver = p["version"]
+                for tgt in p["targets"]:
+                    self.assertIn(
+                        f"zhuye-plugin-{p['dir']}-{ver}-{tgt}.tar.gz", text
+                    )
+                if p.get("has_zip", True):
+                    for win_tgt in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+                        if win_tgt in p["targets"]:
+                            self.assertIn(
+                                f"zhuye-plugin-{p['dir']}-{ver}-{win_tgt}.zip",
+                                text,
+                            )
+
+        for p in prebuilt:
+            pdir = p["dir"]
+            ver = p["version"]
+            for name in ("README.md", "README.en.md"):
+                sub_text = (ROOT / "plugins" / pdir / name).read_text(encoding="utf-8")
+                self.assertNotIn("-universal.tar.gz", sub_text)
+                for tgt in p["targets"]:
+                    self.assertIn(
+                        f"zhuye-plugin-{pdir}-{ver}-{tgt}.tar.gz", sub_text
+                    )
 
     def test_篡改文档标记区会被check拦截且支持release_tag覆写(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _stage_temp_repo(Path(tmp))
 
             # 1) 篡改 README.md 标记区，--check 必须报错
+            # 修复原因:README.md 标记区上方可能出现插件名（如系统/架构支持表），直接 replace("kms", ..., 1)
+            # 会改到标记区外而漏测漂移拦截，因此显式定位到预编译插件表格标记区内行。
             readme = repo / "README.md"
             readme.write_text(
-                readme.read_text(encoding="utf-8").replace("kms", "broken-kms", 1),
+                readme.read_text(encoding="utf-8").replace(
+                    "| [**kms**](plugins/kms/README.md)",
+                    "| [**broken-kms**](plugins/kms/README.md)",
+                    1,
+                ),
                 encoding="utf-8",
             )
             res = subprocess.run(
@@ -104,7 +150,7 @@ class ReleaseCatalogTest(unittest.TestCase):
                 text=True,
             )
 
-            # 3) 独立插件热修覆写 release_tag 时：链接改指向 tag，常规 --check 通过，但 --require-latest 阻断
+            # 3) 独立插件热修覆写 release_tag 时：全部平台链接改指向 tag，--check 通过而 --require-latest 阻断
             cat_path = repo / "plugins/catalog.toml"
             cat_text = cat_path.read_text(encoding="utf-8")
             cat_path.write_text(
@@ -118,10 +164,16 @@ class ReleaseCatalogTest(unittest.TestCase):
                 text=True,
             )
             updated_readme = readme.read_text(encoding="utf-8")
-            self.assertIn(
-                "https://github.com/Asketisch/ZhuYe/releases/download/plugin-kms-v0.1.1/zhuye-plugin-kms-",
-                updated_readme,
-            )
+            for suffix in (
+                "aarch64-apple-darwin.tar.gz",
+                "x86_64-unknown-linux-gnu.tar.gz",
+                "x86_64-pc-windows-msvc.zip",
+            ):
+                self.assertIn(
+                    f"https://github.com/Asketisch/ZhuYe/releases/download/plugin-kms-v0.1.1/zhuye-plugin-kms-",
+                    updated_readme,
+                )
+                self.assertIn(suffix, updated_readme)
             req_latest = subprocess.run(
                 [
                     sys.executable,
@@ -146,7 +198,9 @@ class ReleaseCatalogTest(unittest.TestCase):
                 "zhuye-0.1.21-arm64-apple-darwin.dmg",
                 "zhuye-0.1.21-x86_64-apple-darwin.dmg",
                 "zhuye-0.1.21-x86_64-unknown-linux-gnu.tar.gz",
+                "zhuye-0.1.21-aarch64-unknown-linux-gnu.tar.gz",
                 "zhuye-0.1.21-x86_64-pc-windows-msvc.zip",
+                "zhuye-0.1.21-aarch64-pc-windows-msvc.zip",
             ]
             for fn in cli_names:
                 (assets_dir / fn).write_text("cli\n", encoding="utf-8")
@@ -156,13 +210,11 @@ class ReleaseCatalogTest(unittest.TestCase):
                 for tgt in p["targets"]:
                     (assets_dir / f"{prefix}{tgt}.tar.gz").write_text("p\n", encoding="utf-8")
                 if p.get("has_zip", True):
-                    (assets_dir / f"{prefix}x86_64-pc-windows-msvc.zip").write_text(
-                        "zip\n", encoding="utf-8"
-                    )
-                if p.get("has_universal", True):
-                    (assets_dir / f"{prefix}universal.tar.gz").write_text(
-                        "univ\n", encoding="utf-8"
-                    )
+                    for win_tgt in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+                        if win_tgt in p["targets"]:
+                            (assets_dir / f"{prefix}{win_tgt}.zip").write_text(
+                                "zip\n", encoding="utf-8"
+                            )
             sums = assets_dir / "SHA256SUMS.txt"
             sums.write_text("0" * 64 + "  zhuye-0.1.21-arm64-apple-darwin.dmg\n", encoding="utf-8")
 
@@ -189,6 +241,8 @@ class ReleaseCatalogTest(unittest.TestCase):
                 text=True,
             )
             body = out_md.read_text(encoding="utf-8")
+            self.assertNotIn("-universal.tar.gz", body)
+            self.assertIn("| Plugin | Ver | Source | macOS | Linux | Windows |", body)
             urls = re.findall(
                 r"https://github\.com/Asketisch/ZhuYe/releases/download/v0\.1\.21/([^\s\)]+)",
                 body,
@@ -199,9 +253,15 @@ class ReleaseCatalogTest(unittest.TestCase):
                 self.assertIn(linked_file, existing)
             for p in prebuilt:
                 self.assertIn(f"**{p['manifest_name']}**", body)
+            self.assertIn("zhuye-0.1.21-aarch64-pc-windows-msvc.zip", body)
+            self.assertIn("zhuye-plugin-kms-", body)
+            self.assertIn("aarch64-pc-windows-msvc.zip", body)
 
-            # 删掉一个预期资产，脚本必须 fail-closed 报错
-            (assets_dir / f"zhuye-plugin-kms-{prebuilt[0]['version']}-universal.tar.gz").unlink()
+            # 删掉一个预期平台归档，脚本必须 fail-closed 报错
+            (
+                assets_dir
+                / f"zhuye-plugin-kms-{prebuilt[0]['version']}-aarch64-apple-darwin.tar.gz"
+            ).unlink()
             failed = subprocess.run(
                 [
                     sys.executable,
@@ -220,7 +280,7 @@ class ReleaseCatalogTest(unittest.TestCase):
             )
             self.assertNotEqual(failed.returncode, 0)
 
-    def test_单插件独立发布正文生成与防劫持latest配置(self) -> None:
+    def test_单插件独立发布正文生成与防劫持latest和无universal配置(self) -> None:
         _, plugins = sync_plugin_tables.load_validated_catalog(ROOT)
         kms = next(p for p in plugins if p["dir"] == "kms")
         ver = kms["version"]
@@ -231,12 +291,11 @@ class ReleaseCatalogTest(unittest.TestCase):
                 fn = f"zhuye-plugin-kms-{ver}-{tgt}.tar.gz"
                 (artifacts / fn).write_text("p\n", encoding="utf-8")
                 (artifacts / f"{fn}.sha256").write_text(f"{'a'*64}  {fn}\n", encoding="utf-8")
-            (artifacts / f"zhuye-plugin-kms-{ver}-x86_64-pc-windows-msvc.zip").write_text(
-                "z\n", encoding="utf-8"
-            )
-            (artifacts / f"zhuye-plugin-kms-{ver}-universal.tar.gz").write_text(
-                "u\n", encoding="utf-8"
-            )
+            for win_tgt in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+                if win_tgt in kms["targets"]:
+                    (artifacts / f"zhuye-plugin-kms-{ver}-{win_tgt}.zip").write_text(
+                        "z\n", encoding="utf-8"
+                    )
 
             out_md = Path(tmp) / "plugin-body.md"
             subprocess.run(
@@ -260,10 +319,13 @@ class ReleaseCatalogTest(unittest.TestCase):
             )
             text = out_md.read_text(encoding="utf-8")
             self.assertIn(f"## Plugin Release: `kms` (`v{ver}`)", text)
-            self.assertIn(f"zhuye-plugin-kms-{ver}-universal.tar.gz", text)
+            self.assertNotIn("-universal.tar.gz", text)
+            self.assertIn(f"zhuye-plugin-kms-{ver}-aarch64-apple-darwin.tar.gz", text)
+            self.assertIn(f"zhuye-plugin-kms-{ver}-aarch64-pc-windows-msvc.tar.gz", text)
+            self.assertIn(f"zhuye-plugin-kms-{ver}-aarch64-pc-windows-msvc.zip", text)
             self.assertIn("SHA256 Checksums", text)
 
-        # 验证三个发布 workflow 均已接入 body_path 与正确的 make_latest 策略
+        # 验证发布 workflow 均已接入 body_path、正确 make_latest、无 universal 聚合且覆盖 Windows ARM64
         for wf in (
             ".github/workflows/release-plugin.yml",
             ".github/workflows/release-plugin-memory-distill.yml",
@@ -271,10 +333,36 @@ class ReleaseCatalogTest(unittest.TestCase):
             content = (ROOT / wf).read_text(encoding="utf-8")
             self.assertIn("make_latest: 'false'", content, wf)
             self.assertIn("body_path: release-body.md", content, wf)
+            self.assertNotIn("assemble-universal", content, wf)
+            self.assertNotIn("-universal.tar.gz", content, wf)
+            self.assertIn("windows-11-arm", content, wf)
+
+        md_wf = (ROOT / ".github/workflows/release-plugin-memory-distill.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("include_windows_arm64", md_wf)
 
         main_wf = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("make_latest: 'true'", main_wf)
         self.assertIn("body_path: release-body.md", main_wf)
+        self.assertNotRegex(main_wf, r"assemble-.*universal")
+        self.assertNotIn("-universal.tar.gz", main_wf)
+        self.assertIn("windows-11-arm", main_wf)
+        self.assertIn("ubuntu-24.04-arm", main_wf)
+        self.assertIn("linux-arm64", main_wf)
+        self.assertIn("aarch64-pc-windows-msvc", main_wf)
+
+        sdks_wf = (ROOT / ".github/workflows/release-sdks.yml").read_text(encoding="utf-8")
+        self.assertIn("win32-arm64", sdks_wf)
+        self.assertIn("windows-11-arm", sdks_wf)
+
+        ci_wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("windows-11-arm", ci_wf)
+
+        by_dir = {p["dir"]: p for p in plugins}
+        for pdir in ("kms", "shell", "git-tools", "computer-use"):
+            self.assertIn("aarch64-pc-windows-msvc", by_dir[pdir]["targets"], pdir)
+        self.assertNotIn("aarch64-pc-windows-msvc", by_dir["memory-distill"]["targets"])
         if importlib.util.find_spec("yaml") is not None:
             import yaml
 

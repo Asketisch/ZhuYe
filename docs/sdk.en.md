@@ -85,6 +85,19 @@ the embedded binary and work out of the box; when developing from
 this repository, point `options.bin` or `ZHUYE_BIN` at
 `target/debug/zhuye`.
 
+### Supported Platforms & Architectures
+
+| OS | CPU Architecture | Target Triple | Python SDK Wheel (`pip install zhuye`) | TypeScript SDK Sub-package (`npm install zhuye`) | Notes & Baseline |
+|---|---|---|---|---|---|
+| macOS | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | Native `arm64` wheel | `zhuye-darwin-arm64` | Python ≥ 3.10 / Node ≥ 18 |
+| macOS | Intel (`x86_64`) | `x86_64-apple-darwin` | Cross-compiled `x86_64` wheel | `zhuye-darwin-x64` | Python ≥ 3.10 / Node ≥ 18 |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | `x86_64` glibc wheel | `zhuye-linux-x64` | glibc ≥ 2.35 (`ubuntu-22.04`) |
+| Linux | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | `aarch64` glibc wheel | `zhuye-linux-arm64` | glibc ≥ 2.39 (`ubuntu-24.04-arm`) |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `win_amd64` wheel | `zhuye-win32-x64` | Embedded `zhuye.exe` |
+| Windows | `arm64` | `aarch64-pc-windows-msvc` | `win_arm64` wheel | `zhuye-win32-arm64` | Embedded `zhuye.exe` (`windows-11-arm`) |
+
+Other targets (such as Linux `musl` / Alpine or BSD) have no pre-bundled binary: build `zhuye` from source with Rust 1.89+ (`make build`) or download a matching archive from [GitHub Releases](https://github.com/Asketisch/ZhuYe/releases), then expose it on `PATH` or pass `options.bin` / `ZHUYE_BIN`.
+
 ## Python
 
 `sdks/python`: pure stdlib, zero dependencies, Python ≥ 3.10, ships

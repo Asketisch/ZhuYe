@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # ── scripts/package_plugin.sh ──────────────────────────────────────────
 # 独立二进制插件统一构建、多架构落盘（plugins/<name>/bin/<triple>/）
-# 与独立归档（dist/zhuye-plugin-<name>-<ver>-<triple>.tar.gz / .zip /
-# -universal.tar.gz）打包脚本。
+# 与独立归档（dist/zhuye-plugin-<name>-<ver>-<triple>.tar.gz / .zip）打包脚本。
 #
 # 支持两种工作模式:
 #   1) 独立构建 + 安装/打包:
@@ -10,8 +9,6 @@
 #      ./scripts/package_plugin.sh --plugin computer-use --features real --package
 #   2) 仅从已构建目录分包（供 CI 单 runner 共编多 crate 后逐插件分包）:
 #      ./scripts/package_plugin.sh --plugin kms --from-target-dir target/release --target x86_64-unknown-linux-gnu --package
-#   3) 仅聚合多架构通用包（扫描 plugins/<name>/bin/<triple>/）:
-#      ./scripts/package_plugin.sh --plugin kms --universal-only
 #
 # 所有归档均为单插件独立压缩包，绝不混装其它插件文件。
 # ────────────────────────────────────────────────────────────────────────
@@ -38,13 +35,11 @@ usage() {
   --target <triple>           目标 rustc triple（默认使用当前宿主架构）
   --fast                      使用 release-fast profile（默认 release）
   --package                   打包单平台独立归档 dist/zhuye-plugin-<name>-<ver>-<triple>.tar.gz（Windows 附带 .zip）及 .sha256
-  --package-universal         汇总 plugins/<name>/bin/<triple>/ 下全部已建架构打 -universal.tar.gz 及 .sha256
-  --universal-only            跳过编译与单平台安装，仅执行 --package-universal
   -h, --help                  显示本帮助
 
 示例:
   ./scripts/package_plugin.sh --plugin kms
-  ./scripts/package_plugin.sh --plugin git-tools --fast --package --package-universal
+  ./scripts/package_plugin.sh --plugin git-tools --fast --package
   ./scripts/package_plugin.sh --plugin shell --from-target-dir target/x86_64-unknown-linux-gnu/release --target x86_64-unknown-linux-gnu --package
 EOF
 }
@@ -58,8 +53,6 @@ FROM_TARGET_DIR=""
 TARGET=""
 PROFILE="release"
 DO_PACKAGE=false
-DO_PACKAGE_UNIVERSAL=false
-UNIVERSAL_ONLY=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -77,8 +70,6 @@ while [[ $# -gt 0 ]]; do
     --target=*)           TARGET="${1#*=}"; shift ;;
     --fast)               PROFILE="release-fast"; shift ;;
     --package)            DO_PACKAGE=true; shift ;;
-    --package-universal)  DO_PACKAGE_UNIVERSAL=true; shift ;;
-    --universal-only)     UNIVERSAL_ONLY=true; DO_PACKAGE_UNIVERSAL=true; shift ;;
     -h|--help)            usage; exit 0 ;;
     *)                    echo "未知参数: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -203,6 +194,8 @@ detect_host_triple() {
     Linux-x86_64) echo "x86_64-unknown-linux-gnu" ;;
     Linux-aarch64|Linux-arm64) echo "aarch64-unknown-linux-gnu" ;;
     MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) echo "x86_64-pc-windows-msvc" ;;
+    MINGW*-aarch64|MINGW*-arm64|MSYS*-aarch64|MSYS*-arm64|CYGWIN*-aarch64|CYGWIN*-arm64)
+      echo "aarch64-pc-windows-msvc" ;;
     *)
       echo "✗ 无法推算宿主 target triple，请显式指定 --target <triple>" >&2
       exit 1
@@ -211,88 +204,86 @@ detect_host_triple() {
 }
 
 # ── 步骤 1：编译并原子落盘到 plugins/<name>/bin/<triple>/ ─────────────────
-if ! $UNIVERSAL_ONLY; then
-  if [[ -z "$BINS_CSV" ]]; then
-    echo "✗ 必须指定 --bins <b1,b2,...>（未内置插件 '${PLUGIN}' 的二进制清单）" >&2
+if [[ -z "$BINS_CSV" ]]; then
+  echo "✗ 必须指定 --bins <b1,b2,...>（未内置插件 '${PLUGIN}' 的二进制清单）" >&2
+  exit 1
+fi
+
+HOST_TRIPLE=""
+if [[ -z "$TARGET" || -z "$FROM_TARGET_DIR" ]]; then
+  HOST_TRIPLE="$(detect_host_triple)"
+fi
+if [[ -z "$TARGET" ]]; then
+  TARGET="$HOST_TRIPLE"
+fi
+
+EXE_SUFFIX=""
+if [[ "$TARGET" == *-windows-* ]]; then
+  EXE_SUFFIX=".exe"
+fi
+
+if [[ -n "$FROM_TARGET_DIR" ]]; then
+  SOURCE_BIN_DIR="$FROM_TARGET_DIR"
+  echo "[package_plugin] 复用已构建目录: ${SOURCE_BIN_DIR} (plugin=${PLUGIN}, target=${TARGET})"
+else
+  if [[ -z "$CARGO_PKG" ]]; then
+    echo "✗ 未指定 --from-target-dir 时必须传入 --cargo-pkg <pkg>" >&2
     exit 1
   fi
 
-  HOST_TRIPLE=""
-  if [[ -z "$TARGET" || -z "$FROM_TARGET_DIR" ]]; then
-    HOST_TRIPLE="$(detect_host_triple)"
-  fi
-  if [[ -z "$TARGET" ]]; then
-    TARGET="$HOST_TRIPLE"
-  fi
-
-  EXE_SUFFIX=""
-  if [[ "$TARGET" == *-windows-* ]]; then
-    EXE_SUFFIX=".exe"
-  fi
-
-  if [[ -n "$FROM_TARGET_DIR" ]]; then
-    SOURCE_BIN_DIR="$FROM_TARGET_DIR"
-    echo "[package_plugin] 复用已构建目录: ${SOURCE_BIN_DIR} (plugin=${PLUGIN}, target=${TARGET})"
+  CARGO_ARGS=(build --profile "$PROFILE" -p "$CARGO_PKG")
+  if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
+    CARGO_ARGS+=(--target "$TARGET")
+    TARGET_SUBDIR="${TARGET}/"
   else
-    if [[ -z "$CARGO_PKG" ]]; then
-      echo "✗ 未指定 --from-target-dir 时必须传入 --cargo-pkg <pkg>" >&2
-      exit 1
-    fi
-
-    CARGO_ARGS=(build --profile "$PROFILE" -p "$CARGO_PKG")
-    if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
-      CARGO_ARGS+=(--target "$TARGET")
-      TARGET_SUBDIR="${TARGET}/"
-    else
-      TARGET_SUBDIR=""
-    fi
-
-    if [[ -n "$FEATURES" ]]; then
-      CARGO_ARGS+=(--features "$FEATURES")
-    fi
-
-    # 解析二进制列表并在多 bin crate 下用 --bins（单 bin crate 用 --bin 更精准）
-    IFS=',' read -r -a BIN_ARRAY <<< "$BINS_CSV"
-    if [[ ${#BIN_ARRAY[@]} -eq 1 ]]; then
-      CARGO_ARGS+=(--bin "${BIN_ARRAY[0]}")
-    else
-      for b in "${BIN_ARRAY[@]}"; do
-        CARGO_ARGS+=(--bin "$b")
-      done
-    fi
-
-    # 统一 macOS 最低部署目标版本，确保交叉编译产物兼容 macOS 11+
-    if [[ "$TARGET" == *-apple-darwin* ]]; then
-      export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
-      if [[ "$TARGET" != "$HOST_TRIPLE" && -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
-        export SDKROOT="$(xcrun --show-sdk-path)"
-      fi
-    fi
-
-    echo "[package_plugin] cargo ${CARGO_ARGS[*]}"
-    cargo "${CARGO_ARGS[@]}"
-
-    SOURCE_BIN_DIR="${ROOT}/target/${TARGET_SUBDIR}${PROFILE}"
+    TARGET_SUBDIR=""
   fi
 
-  DEST_BIN_DIR="${PLUGIN_DIR}/bin/${TARGET}"
-  mkdir -p "$DEST_BIN_DIR"
+  if [[ -n "$FEATURES" ]]; then
+    CARGO_ARGS+=(--features "$FEATURES")
+  fi
 
+  # 解析二进制列表并在多 bin crate 下用 --bins（单 bin crate 用 --bin 更精准）
   IFS=',' read -r -a BIN_ARRAY <<< "$BINS_CSV"
-  for b in "${BIN_ARRAY[@]}"; do
-    SRC_BIN="${SOURCE_BIN_DIR}/${b}${EXE_SUFFIX}"
-    if [[ ! -f "$SRC_BIN" ]]; then
-      echo "✗ 缺少编译产物: ${SRC_BIN}" >&2
-      exit 1
+  if [[ ${#BIN_ARRAY[@]} -eq 1 ]]; then
+    CARGO_ARGS+=(--bin "${BIN_ARRAY[0]}")
+  else
+    for b in "${BIN_ARRAY[@]}"; do
+      CARGO_ARGS+=(--bin "$b")
+    done
+  fi
+
+  # 统一 macOS 最低部署目标版本，确保交叉编译产物兼容 macOS 11+
+  if [[ "$TARGET" == *-apple-darwin* ]]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+    if [[ "$TARGET" != "$HOST_TRIPLE" && -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+      export SDKROOT="$(xcrun --show-sdk-path)"
     fi
-    DST_BIN="${DEST_BIN_DIR}/${b}${EXE_SUFFIX}"
-    TMP_BIN="${DST_BIN}.tmp.$$"
-    cp "$SRC_BIN" "$TMP_BIN"
-    chmod 0755 "$TMP_BIN"
-    mv -f "$TMP_BIN" "$DST_BIN"
-    echo "[package_plugin] 已落盘: plugins/${PLUGIN}/bin/${TARGET}/${b}${EXE_SUFFIX}"
-  done
+  fi
+
+  echo "[package_plugin] cargo ${CARGO_ARGS[*]}"
+  cargo "${CARGO_ARGS[@]}"
+
+  SOURCE_BIN_DIR="${ROOT}/target/${TARGET_SUBDIR}${PROFILE}"
 fi
+
+DEST_BIN_DIR="${PLUGIN_DIR}/bin/${TARGET}"
+mkdir -p "$DEST_BIN_DIR"
+
+IFS=',' read -r -a BIN_ARRAY <<< "$BINS_CSV"
+for b in "${BIN_ARRAY[@]}"; do
+  SRC_BIN="${SOURCE_BIN_DIR}/${b}${EXE_SUFFIX}"
+  if [[ ! -f "$SRC_BIN" ]]; then
+    echo "✗ 缺少编译产物: ${SRC_BIN}" >&2
+    exit 1
+  fi
+  DST_BIN="${DEST_BIN_DIR}/${b}${EXE_SUFFIX}"
+  TMP_BIN="${DST_BIN}.tmp.$$"
+  cp "$SRC_BIN" "$TMP_BIN"
+  chmod 0755 "$TMP_BIN"
+  mv -f "$TMP_BIN" "$DST_BIN"
+  echo "[package_plugin] 已落盘: plugins/${PLUGIN}/bin/${TARGET}/${b}${EXE_SUFFIX}"
+done
 
 # ── 步骤 2：打包单平台独立归档 ───────────────────────────────────────────
 if $DO_PACKAGE; then
@@ -331,43 +322,5 @@ if $DO_PACKAGE; then
   fi
 
   rm -rf "$STAGE"
-  trap - EXIT
-fi
-
-# ── 步骤 3：聚合多架构通用包 (-universal.tar.gz) ─────────────────────────
-if $DO_PACKAGE_UNIVERSAL; then
-  mkdir -p "${ROOT}/dist"
-  STAGE_UNIV="$(mktemp -d "${TMPDIR:-/tmp}/zhuye-univ-${PLUGIN}.XXXXXX")"
-  trap 'rm -rf "$STAGE_UNIV"' EXIT
-
-  PKG_ROOT="${STAGE_UNIV}/${PLUGIN}"
-  mkdir -p "${PKG_ROOT}/bin"
-  copy_plugin_assets "$PKG_ROOT"
-
-  # 仅收集 bin/<triple>/ 子目录（忽略历史平铺文件与 .gitignore）
-  TRIPLE_COUNT=0
-  if [[ -d "${PLUGIN_DIR}/bin" ]]; then
-    for triple_dir in "${PLUGIN_DIR}/bin"/*; do
-      [[ -d "$triple_dir" ]] || continue
-      triple_name="$(basename "$triple_dir")"
-      mkdir -p "${PKG_ROOT}/bin/${triple_name}"
-      cp -R "${triple_dir}/." "${PKG_ROOT}/bin/${triple_name}/"
-      find "${PKG_ROOT}/bin/${triple_name}" -type f -exec chmod 0755 {} +
-      find "${PKG_ROOT}/bin/${triple_name}" -name '.DS_Store' -delete
-      TRIPLE_COUNT=$((TRIPLE_COUNT + 1))
-    done
-  fi
-
-  if [[ "$TRIPLE_COUNT" -eq 0 ]]; then
-    echo "✗ plugins/${PLUGIN}/bin/ 下未发现任何 <triple>/ 目录，无法打 universal 包" >&2
-    exit 1
-  fi
-
-  OUT_UNIV="${ROOT}/dist/zhuye-plugin-${PLUGIN}-${VERSION}-universal.tar.gz"
-  COPYFILE_DISABLE=1 tar -C "$STAGE_UNIV" -czf "$OUT_UNIV" "$PLUGIN"
-  write_sha256 "$OUT_UNIV"
-  echo "[package_plugin] 已打包通用聚合包（含 ${TRIPLE_COUNT} 个平台）: dist/$(basename "$OUT_UNIV") (+ .sha256)"
-
-  rm -rf "$STAGE_UNIV"
   trap - EXIT
 fi
