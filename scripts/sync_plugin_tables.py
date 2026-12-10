@@ -206,16 +206,55 @@ def format_kind_badge(entry: dict, lang: str) -> str:
 
 
 def render_root_prebuilt(root_dir: Path, repo_cfg: dict, plugins: list[dict], lang: str) -> str:
-    """渲染根 README(.en).md 的精简预编译插件索引表。"""
+    """渲染根 README(.en).md 的预编译插件索引:速查表 + <details> 折叠的全平台直链完整矩阵。"""
     prebuilt = [p for p in plugins if p["kind"] == "binary-release"]
     total_count = len(plugins)
     builtin_count = sum(1 for p in plugins if p["kind"] in ("gated", "runtime-plugin"))
 
+    # 速查表快捷下载候选:优先 macOS arm64 tar.gz,目标缺失时按常见桌面平台回退。
+    # 仅作首屏单一直链入口,全平台直链仍由下方折叠完整矩阵提供;两处共用
+    # asset_download_url,release_tag 热修覆写时链接同步指向 tag,不会出现口径漂移。
+    quick_candidates = (
+        ("aarch64-apple-darwin", "tar.gz", "tar.gz（macOS arm64）", "tar.gz (macOS arm64)"),
+        ("x86_64-apple-darwin", "tar.gz", "tar.gz（macOS x64）", "tar.gz (macOS x64)"),
+        ("x86_64-unknown-linux-gnu", "tar.gz", "tar.gz（Linux x64）", "tar.gz (Linux x64)"),
+        ("x86_64-pc-windows-msvc", "zip", "zip（Windows x64）", "zip (Windows x64)"),
+    )
+
+    def quick_link(entry: dict) -> str:
+        prefix = f"zhuye-plugin-{entry['dir']}-{entry['version']}-"
+        targets = set(entry.get("targets", []))
+        for tgt, ext, label_zh, label_en in quick_candidates:
+            if tgt in targets:
+                url = asset_download_url(repo_cfg, entry, f"{prefix}{tgt}.{ext}")
+                return f"[{label_zh if lang == 'zh' else label_en}]({url})"
+        # 防御:binary-release 条目强制声明 targets,正常不会走到;极端配置下宁可退化为
+        # 占位符也不生成指向不存在资产的直链(与发布链 fail-closed 口径一致)
+        return "—"
+
     if lang == "zh":
         lines = [
-            "| 插件 | 版本 | 源码路径 | macOS | Linux | Windows | 说明 |",
-            "|---|---|---|---|---|---|---|",
+            "| 插件 | 版本 | 说明 | 快捷下载 |",
+            "|---|---|---|---|",
         ]
+        for p in prebuilt:
+            doc_href = plugin_doc_rel(root_dir, p["dir"], "zh", "plugins")
+            lines.append(
+                f"| [**{p['manifest_name']}**]({doc_href}) | `{p['version']}` | "
+                f"{p['short_zh']} | {quick_link(p)} |"
+            )
+        # 折叠完整矩阵:沿用旧版 7 列结构(源码路径 + 全平台直链),信息零丢失;
+        # details/summary 前后必须留空行,GitHub 才会在折叠块内渲染 markdown 表格。
+        lines.extend(
+            [
+                "",
+                "<details>",
+                "<summary>全部平台下载直链矩阵（源码路径 · macOS / Linux / Windows）</summary>",
+                "",
+                "| 插件 | 版本 | 源码路径 | macOS | Linux | Windows | 说明 |",
+                "|---|---|---|---|---|---|---|",
+            ]
+        )
         for p in prebuilt:
             doc_href = plugin_doc_rel(root_dir, p["dir"], "zh", "plugins")
             crate = p["source_crate"]
@@ -229,15 +268,34 @@ def render_root_prebuilt(root_dir: Path, repo_cfg: dict, plugins: list[dict], la
         lines.extend(
             [
                 "",
+                "</details>",
+                "",
                 f"> 仓库共含 **{total_count}** 个插件目录（除上述 {len(prebuilt)} 个预编译独立插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 {builtin_count} 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。",
             ]
         )
         return "\n".join(lines)
 
+    # 英文分支,与中文分支同构。
     lines = [
-        "| Plugin | Version | Source | macOS | Linux | Windows | Description |",
-        "|---|---|---|---|---|---|---|",
+        "| Plugin | Version | Description | Quick Download |",
+        "|---|---|---|---|",
     ]
+    for p in prebuilt:
+        doc_href = plugin_doc_rel(root_dir, p["dir"], "en", "plugins")
+        lines.append(
+            f"| [**{p['manifest_name']}**]({doc_href}) | `{p['version']}` | "
+            f"{p['short_en']} | {quick_link(p)} |"
+        )
+    lines.extend(
+        [
+            "",
+            "<details>",
+            "<summary>Full download matrix (source paths · macOS / Linux / Windows)</summary>",
+            "",
+            "| Plugin | Version | Source | macOS | Linux | Windows | Description |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
     for p in prebuilt:
         doc_href = plugin_doc_rel(root_dir, p["dir"], "en", "plugins")
         crate = p["source_crate"]
@@ -250,6 +308,8 @@ def render_root_prebuilt(root_dir: Path, repo_cfg: dict, plugins: list[dict], la
         )
     lines.extend(
         [
+            "",
+            "</details>",
             "",
             f"> The repository includes **{total_count}** plugin directories in total (the {len(prebuilt)} prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and {builtin_count} gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.",
         ]

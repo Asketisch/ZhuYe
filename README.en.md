@@ -34,7 +34,19 @@ It is not a ready-made terminal coding assistant — a finished product is the h
 
 ## Supported Platforms & Architectures
 
-| OS | CPU Architecture | Target Triple | Standalone CLI ([Releases](https://github.com/Asketisch/ZhuYe/releases)) | Python / TS SDK | Prebuilt Plugins | Runtime & OS Sandbox Notes |
+| Platform | Standalone CLI ([Releases](https://github.com/Asketisch/ZhuYe/releases)) | Python / TS SDK | Sandbox & Minimum Runtime |
+|---|---|---|---|
+| **macOS** Apple Silicon (`arm64`) | `.dmg` | Wheel (`arm64`) · `zhuye-darwin-arm64` | Full **Seatbelt** sandbox |
+| **macOS** Intel (`x86_64`) | `.dmg` | Wheel (`x86_64`) · `zhuye-darwin-x64` | Full **Seatbelt** sandbox |
+| **Linux** `x86_64` | `.tar.gz` | Wheel (`x86_64`) · `zhuye-linux-x64` | **Landlock ABI v3 + seccomp**; glibc ≥ 2.35 |
+| **Linux** `arm64` | `.tar.gz` | Wheel (`aarch64`) · `zhuye-linux-arm64` | **Landlock ABI v3 + seccomp**; glibc ≥ 2.39 |
+| **Windows** `x86_64` | `.zip` | Wheel (`win_amd64`) · `zhuye-win32-x64` | Native execution; **bash OS file/network sandbox not yet wired** |
+| **Windows** `arm64` | `.zip` | Wheel (`win_arm64`) · `zhuye-win32-arm64` | Native execution; **bash OS file/network sandbox not yet wired** |
+
+<details>
+<summary>Full matrix (Target Triple · prebuilt plugin coverage · build notes · sandbox details)</summary>
+
+| OS | CPU Architecture | Target Triple | Standalone CLI | Python / TS SDK | Prebuilt Plugins | Runtime & OS Sandbox Notes |
 |---|---|---|---|---|---|---|
 | **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `.dmg` | Wheel (`arm64`) · `zhuye-darwin-arm64` | All 5 (`memory-distill` with Metal) | Full **Seatbelt** sandbox support (including nested deny rules) |
 | **macOS** | Intel (`x86_64`) | `x86_64-apple-darwin` | `.dmg` (`macos-15` cross-build) | Wheel (`x86_64`) · `zhuye-darwin-x64` | All 5 (`memory-distill` `--cpu-only`) | Full **Seatbelt** sandbox support |
@@ -43,14 +55,27 @@ It is not a ready-made terminal coding assistant — a finished product is the h
 | **Windows** | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `win_amd64` Wheel · `zhuye-win32-x64` | All 5 (`.tar.gz` + `.zip`) | Native execution; **bash OS file/network sandbox not yet wired** (use macOS / Linux for hard isolation) |
 | **Windows** | `arm64` | `aarch64-pc-windows-msvc` | `.zip` (`windows-11-arm`) | `win_arm64` Wheel · `zhuye-win32-arm64` | `kms` / `shell` / `git-tools` / `computer-use` (`.tar.gz` + `.zip`); `memory-distill` in Phase 2 validation | Native execution; **bash OS file/network sandbox not yet wired** |
 
+</details>
+
 - **Other targets (e.g., Linux `musl` / Alpine)**: Build from source with **Rust 1.89+** (edition 2024) via `make build` or `scripts/build.sh --release`; when no bundled binary exists, both SDKs fall back along `options.bin` → `ZHUYE_BIN` → `zhuye` on `PATH`.
 - **SDK host runtimes**: **Python ≥ 3.10** (Python SDK) and **Node.js ≥ 18** (TypeScript SDK). See [docs/cli.en.md](docs/cli.en.md), [docs/sdk.en.md](docs/sdk.en.md), and [docs/features.en.md](docs/features.en.md) for details.
 
 ## Prebuilt Plugins & Extensions
 
-The standalone binary plugins below ship with every GitHub Release as per-platform/per-architecture archives (directly installable via `zhuye plugin install <archive>.tar.gz --scope user`; extract Windows `.zip` archives before installing), or can be built directly from source:
+The standalone binary plugins below ship with every GitHub Release as per-platform/per-architecture archives (directly installable via `zhuye plugin install <archive>.tar.gz --scope user`; extract Windows `.zip` archives before installing); direct links for all platforms and source paths are in the collapsible matrix below, or the plugins can be built directly from source:
 
 <!-- BEGIN:PLUGIN_PREBUILT_EN -->
+| Plugin | Version | Description | Quick Download |
+|---|---|---|---|
+| [**kms**](plugins/kms/README.en.md) | `0.1.0` | Local Markdown knowledge base (multi-wiki pagination, grep search, dream) | [tar.gz (macOS arm64)](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-apple-darwin.tar.gz) |
+| [**shell**](plugins/shell/README.en.md) | `0.1.0` | Resident shell session pool (background processes, incremental output, stdin, kill) | [tar.gz (macOS arm64)](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz) |
+| [**git-tools**](plugins/git-tools/README.en.md) | `0.1.0` | Git workflow helpers (branch/PR/diff probing, checkpoint snapshots, auto-checkpoint) | [tar.gz (macOS arm64)](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz) |
+| [**computer-use**](plugins/computer-use/README.en.md) | `0.1.0` | Screen capture, mouse, and keyboard control (xcap + enigo) | [tar.gz (macOS arm64)](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) |
+| [**memory-distill**](plugins/memory-distill/README.en.md) | `0.1.0` | On-device GGUF memory distillation and two-stage semantic consolidation | [tar.gz (macOS arm64)](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) |
+
+<details>
+<summary>Full download matrix (source paths · macOS / Linux / Windows)</summary>
+
 | Plugin | Version | Source | macOS | Linux | Windows | Description |
 |---|---|---|---|---|---|---|
 | [**kms**](plugins/kms/README.en.md) | `0.1.0` | [`plugins/kms/`](plugins/kms/) · [`zhuye-kms`](crates/integrations/zhuye-kms) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.zip) | Local Markdown knowledge base (multi-wiki pagination, grep search, dream) |
@@ -58,6 +83,8 @@ The standalone binary plugins below ship with every GitHub Release as per-platfo
 | [**git-tools**](plugins/git-tools/README.en.md) | `0.1.0` | [`plugins/git-tools/`](plugins/git-tools/) · [`zhuye-git-tools`](crates/integrations/zhuye-git-tools) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.zip) | Git workflow helpers (branch/PR/diff probing, checkpoint snapshots, auto-checkpoint) |
 | [**computer-use**](plugins/computer-use/README.en.md) | `0.1.0` | [`plugins/computer-use/`](plugins/computer-use/) · [`zhuye-computer-use`](crates/integrations/zhuye-computer-use) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.zip) | Screen capture, mouse, and keyboard control (xcap + enigo) |
 | [**memory-distill**](plugins/memory-distill/README.en.md) | `0.1.0` | [`plugins/memory-distill/`](plugins/memory-distill/) · [`zhuye-memory-distill`](crates/integrations/zhuye-memory-distill) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.zip) | On-device GGUF memory distillation and two-stage semantic consolidation |
+
+</details>
 
 > The repository includes **15** plugin directories in total (the 5 prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and 8 gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.
 <!-- END:PLUGIN_PREBUILT_EN -->
