@@ -1,0 +1,286 @@
+"""插件目录 SSOT 同步与 Release 下载矩阵生成脚本的自检单元测试。"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import gen_release_notes  # noqa: E402
+import sync_plugin_tables  # noqa: E402
+
+
+def _stage_temp_repo(tmp_dir: Path) -> Path:
+    """在临时目录构建最小可运行仓库副本，隔离验证表格修改与 release_tag 覆写。"""
+    for rel in (
+        "README.md",
+        "README.en.md",
+        "plugins/README.md",
+        "plugins/README.en.md",
+        "docs/plugins.md",
+        "docs/plugins.en.md",
+        "plugins/catalog.toml",
+        ".github/workflows/release.yml",
+    ):
+        src = ROOT / rel
+        dst = tmp_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    for manifest in (ROOT / "plugins").glob("*/plugin.toml"):
+        rel = manifest.relative_to(ROOT)
+        dst = tmp_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest, dst)
+
+    # 复制插件 README（供 plugin_doc_rel 判断英版文件是否存在）与占位的源码/脚本路径。
+    for readme in (ROOT / "plugins").glob("*/README*.md"):
+        dst = tmp_dir / readme.relative_to(ROOT)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(readme, dst)
+
+    _, entries = sync_plugin_tables.load_validated_catalog(ROOT)
+    for entry in entries:
+        src_crate = tmp_dir / entry["source_crate"]
+        if (ROOT / entry["source_crate"]).is_dir():
+            src_crate.mkdir(parents=True, exist_ok=True)
+        else:
+            src_crate.parent.mkdir(parents=True, exist_ok=True)
+            src_crate.write_text("// stub\n", encoding="utf-8")
+        script = entry.get("build_script", "")
+        if script:
+            sp = tmp_dir / script
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    return tmp_dir
+
+
+class ReleaseCatalogTest(unittest.TestCase):
+    """覆盖 catalog 注册表、双语表格同步门禁与 Release 下载表生成逻辑。"""
+
+    def test_当前仓库表格与catalog完全对齐(self) -> None:
+        changed = sync_plugin_tables.sync_all(
+            ROOT, check_only=True, require_latest=True
+        )
+        self.assertEqual(changed, [])
+
+    def test_篡改文档标记区会被check拦截且支持release_tag覆写(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _stage_temp_repo(Path(tmp))
+
+            # 1) 篡改 README.md 标记区，--check 必须报错
+            readme = repo / "README.md"
+            readme.write_text(
+                readme.read_text(encoding="utf-8").replace("kms", "broken-kms", 1),
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "sync_plugin_tables.py"), "--check", "--root", str(repo)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+            # 2) 运行同步后，--check 恢复通过
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "sync_plugin_tables.py"), "--root", str(repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "sync_plugin_tables.py"), "--check", "--root", str(repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # 3) 独立插件热修覆写 release_tag 时：链接改指向 tag，常规 --check 通过，但 --require-latest 阻断
+            cat_path = repo / "plugins/catalog.toml"
+            cat_text = cat_path.read_text(encoding="utf-8")
+            cat_path.write_text(
+                cat_text.replace('release_tag = "latest"', 'release_tag = "plugin-kms-v0.1.1"', 1),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "sync_plugin_tables.py"), "--root", str(repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            updated_readme = readme.read_text(encoding="utf-8")
+            self.assertIn(
+                "https://github.com/Asketisch/ZhuYe/releases/download/plugin-kms-v0.1.1/zhuye-plugin-kms-",
+                updated_readme,
+            )
+            req_latest = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "sync_plugin_tables.py"),
+                    "--check",
+                    "--require-latest",
+                    "--root",
+                    str(repo),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(req_latest.returncode, 0)
+
+    def test_主发布下载矩阵链接全部匹配真实资产且缺包fail_closed(self) -> None:
+        _, plugins = sync_plugin_tables.load_validated_catalog(ROOT)
+        prebuilt = [p for p in plugins if p["kind"] == "binary-release"]
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp) / "release-assets"
+            assets_dir.mkdir()
+            cli_names = [
+                "zhuye-0.1.21-arm64-apple-darwin.dmg",
+                "zhuye-0.1.21-x86_64-apple-darwin.dmg",
+                "zhuye-0.1.21-x86_64-unknown-linux-gnu.tar.gz",
+                "zhuye-0.1.21-x86_64-pc-windows-msvc.zip",
+            ]
+            for fn in cli_names:
+                (assets_dir / fn).write_text("cli\n", encoding="utf-8")
+
+            for p in prebuilt:
+                prefix = f"zhuye-plugin-{p['dir']}-{p['version']}-"
+                for tgt in p["targets"]:
+                    (assets_dir / f"{prefix}{tgt}.tar.gz").write_text("p\n", encoding="utf-8")
+                if p.get("has_zip", True):
+                    (assets_dir / f"{prefix}x86_64-pc-windows-msvc.zip").write_text(
+                        "zip\n", encoding="utf-8"
+                    )
+                if p.get("has_universal", True):
+                    (assets_dir / f"{prefix}universal.tar.gz").write_text(
+                        "univ\n", encoding="utf-8"
+                    )
+            sums = assets_dir / "SHA256SUMS.txt"
+            sums.write_text("0" * 64 + "  zhuye-0.1.21-arm64-apple-darwin.dmg\n", encoding="utf-8")
+
+            out_md = Path(tmp) / "release-body.md"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "gen_release_notes.py"),
+                    "--mode",
+                    "main",
+                    "--tag",
+                    "v0.1.21",
+                    "--repo",
+                    "Asketisch/ZhuYe",
+                    "--assets-dir",
+                    str(assets_dir),
+                    "--sha256sums",
+                    str(sums),
+                    "--out",
+                    str(out_md),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            body = out_md.read_text(encoding="utf-8")
+            urls = re.findall(
+                r"https://github\.com/Asketisch/ZhuYe/releases/download/v0\.1\.21/([^\s\)]+)",
+                body,
+            )
+            self.assertGreater(len(urls), 10)
+            existing = {f.name for f in assets_dir.iterdir() if f.is_file()}
+            for linked_file in urls:
+                self.assertIn(linked_file, existing)
+            for p in prebuilt:
+                self.assertIn(f"**{p['manifest_name']}**", body)
+
+            # 删掉一个预期资产，脚本必须 fail-closed 报错
+            (assets_dir / f"zhuye-plugin-kms-{prebuilt[0]['version']}-universal.tar.gz").unlink()
+            failed = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "gen_release_notes.py"),
+                    "--mode",
+                    "main",
+                    "--tag",
+                    "v0.1.21",
+                    "--assets-dir",
+                    str(assets_dir),
+                    "--out",
+                    str(out_md),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+
+    def test_单插件独立发布正文生成与防劫持latest配置(self) -> None:
+        _, plugins = sync_plugin_tables.load_validated_catalog(ROOT)
+        kms = next(p for p in plugins if p["dir"] == "kms")
+        ver = kms["version"]
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = Path(tmp) / "artifacts"
+            artifacts.mkdir()
+            for tgt in kms["targets"]:
+                fn = f"zhuye-plugin-kms-{ver}-{tgt}.tar.gz"
+                (artifacts / fn).write_text("p\n", encoding="utf-8")
+                (artifacts / f"{fn}.sha256").write_text(f"{'a'*64}  {fn}\n", encoding="utf-8")
+            (artifacts / f"zhuye-plugin-kms-{ver}-x86_64-pc-windows-msvc.zip").write_text(
+                "z\n", encoding="utf-8"
+            )
+            (artifacts / f"zhuye-plugin-kms-{ver}-universal.tar.gz").write_text(
+                "u\n", encoding="utf-8"
+            )
+
+            out_md = Path(tmp) / "plugin-body.md"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "gen_release_notes.py"),
+                    "--mode",
+                    "plugin",
+                    "--plugin",
+                    "kms",
+                    "--tag",
+                    f"plugin-kms-v{ver}",
+                    "--assets-dir",
+                    str(artifacts),
+                    "--out",
+                    str(out_md),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            text = out_md.read_text(encoding="utf-8")
+            self.assertIn(f"## Plugin Release: `kms` (`v{ver}`)", text)
+            self.assertIn(f"zhuye-plugin-kms-{ver}-universal.tar.gz", text)
+            self.assertIn("SHA256 Checksums", text)
+
+        # 验证三个发布 workflow 均已接入 body_path 与正确的 make_latest 策略
+        for wf in (
+            ".github/workflows/release-plugin.yml",
+            ".github/workflows/release-plugin-memory-distill.yml",
+        ):
+            content = (ROOT / wf).read_text(encoding="utf-8")
+            self.assertIn("make_latest: 'false'", content, wf)
+            self.assertIn("body_path: release-body.md", content, wf)
+
+        main_wf = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("make_latest: 'true'", main_wf)
+        self.assertIn("body_path: release-body.md", main_wf)
+        if importlib.util.find_spec("yaml") is not None:
+            import yaml
+
+            for wf_path in (ROOT / ".github/workflows").glob("*.yml"):
+                yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

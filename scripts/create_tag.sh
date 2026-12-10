@@ -90,6 +90,11 @@ versions_consistent || die "四处版本不一致 —— 先修复后再发版:
   Python __version__: $(py_init_version)
   TS SDK:         $(ts_version)"
 
+# 主版本发版前确保 README / 插件目录表格已同步且不存在独立 tag 覆写，
+# 避免新 Release 成为 latest 后文档里的插件下载链接仍指向旧 tag 或缺失版本。
+python3 "$ROOT/scripts/sync_plugin_tables.py" --check --require-latest \
+  || die "插件目录表格未同步或存在非 latest 的 release_tag 覆写 —— 请修复并同步后再打 tag。"
+
 CUR="$(cargo_version)"
 
 # ── 2. 计算目标版本 ------------------------------------------------------

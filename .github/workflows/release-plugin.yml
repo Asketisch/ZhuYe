@@ -167,6 +167,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -180,9 +188,22 @@ jobs:
           for sumfile in *.sha256; do
             sha256sum -c "$sumfile"
           done
+      - name: Generate plugin Release body
+        shell: bash
+        run: |
+          python3 scripts/gen_release_notes.py \
+            --mode plugin \
+            --plugin "${{ needs.resolve.outputs.plugin }}" \
+            --tag "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --assets-dir artifacts \
+            --out release-body.md
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
+          body_path: release-body.md
           generate_release_notes: true
+          # 固定 false：防止独立插件 tag 发布抢占仓库 /releases/latest（应始终指向主 v* 发布）。
+          make_latest: 'false'
           fail_on_unmatched_files: true

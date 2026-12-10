@@ -441,6 +441,14 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -469,9 +477,22 @@ jobs:
       - name: List downloaded
         run: ls -la release-assets/
 
+      - name: Generate Release download matrix body
+        shell: bash
+        run: |
+          python3 scripts/gen_release_notes.py \
+            --mode main \
+            --tag "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --assets-dir release-assets \
+            --sha256sums release-assets/SHA256SUMS.txt \
+            --out release-body.md
+
       - name: Attach to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
+          body_path: release-body.md
           generate_release_notes: true
+          make_latest: 'true'
           fail_on_unmatched_files: true

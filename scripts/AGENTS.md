@@ -65,6 +65,8 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 |---|---|
 | `release_sdk.sh` | SDK 发布辅助:`check` / `check_docs` / `bump` / `tag` |
 | `create_tag.sh` | 一站式发版:校验 + 四处版本 bump + 提交 + 打 tag + 推送 |
+| `gen_release_notes.py` | 扫描待上传资产与 `plugins/catalog.toml` 生成 GitHub Release 分类下载矩阵正文(`main` / `plugin` 双模式,缺包 fail-closed) |
+| `sync_plugin_tables.py` | 以 `plugins/catalog.toml` + `plugins/*/plugin.toml` 为 SSOT 同步/校验 `README(.en).md`、`plugins/README(.en).md`、`docs/plugins(.en).md` 的双语插件表格(`--check` / `--require-latest`) |
 
 - 版本四处同步:`Cargo.toml`(workspace package 版本)/ `sdks/python/pyproject.toml` / `sdks/python/zhuye/__init__.py`(`__version__`)/ `sdks/typescript/package.json`。
 - `check_docs` 从 `zhuye-protocol` 源码提取 Op 全集,校验双 SDK README 与类型层收录齐全;解析口径以 [crates/protocol/zhuye-protocol/AGENTS.md](../crates/protocol/zhuye-protocol/AGENTS.md) 为准,本篇不重复。

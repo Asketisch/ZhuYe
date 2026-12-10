@@ -242,6 +242,9 @@ cmd_tag() {
   is_semver "$ver" || die "非法 semver:$ver"
 
   check_consistency
+  # 主版本发版前校验插件表格已与 catalog/plugin.toml 对齐且 release_tag 已归位 latest。
+  python3 "$ROOT/scripts/sync_plugin_tables.py" --check --require-latest \
+    || die "插件目录表格未同步或存在非 latest 的 release_tag 覆写 —— 请修复并同步后再打 tag。"
   local cur
   cur="$(cargo_version)"
   [ "$cur" = "$ver" ] || die "本地版本为 $cur,与待打 tag v$ver 不一致 —— 先 bump $ver 并提交。"

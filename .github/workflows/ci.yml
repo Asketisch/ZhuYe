@@ -34,8 +34,9 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest
       # 质量门禁策略判定(P0)与差分验证器变异自测(P1)纳入调度器自检。
-      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential
+      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.test_release_catalog tests.eval.test_policy tests.verification.test_differential
       - run: python tests/update_coverage_count.py --check
+      - run: python3 scripts/sync_plugin_tables.py --check
 
 
   # F12(gap-report §6):框架 CI 此前全 ubuntu —— Windows/macOS 上的原生
