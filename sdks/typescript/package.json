@@ -3,7 +3,7 @@
   "version": "0.1.21",
   "description": "ZhuYe Agent SDK for TypeScript: spawn `zhuye serve` and drive it over JSONL stdio.",
   "author": "ZhuYe Agent Contributors",
-  "homepage": "https://github.com/Asketisch/ZhuYe#readme",
+  "homepage": "https://zhuye.info",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Asketisch/ZhuYe.git"

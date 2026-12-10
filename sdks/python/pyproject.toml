@@ -10,7 +10,7 @@ authors = [{ name = "ZhuYe Contributors" }]
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/Asketisch/ZhuYe"
+Homepage = "https://zhuye.info"
 Repository = "https://github.com/Asketisch/ZhuYe"
 Issues = "https://github.com/Asketisch/ZhuYe/issues"
 
