@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Python-%E2%89%A5%203.10-blue?style=flat-square" alt="Python ≥ 3.10">
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2018-green?style=flat-square" alt="Node.js ≥ 18">
   <a href="https://pypi.org/project/zhuye/"><img src="https://img.shields.io/pypi/v/zhuye?style=flat-square" alt="PyPI 版本"></a>
-  <a href="https://pypi.org/project/zhuye/"><img src="https://img.shields.io/pypi/dm/zhuye?style=flat-square&label=PyPI%20downloads" alt="PyPI 月下载量"></a>
+  <a href="https://pepy.tech/projects/zhuye"><img src="https://static.pepy.tech/personalized-badge/zhuye?period=total&units=international_system&left_color=grey&right_color=brightgreen&left_text=PyPI%20downloads" alt="PyPI 总下载量"></a>
   <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/v/zhuye?style=flat-square" alt="npm 版本"></a>
   <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20downloads" alt="npm 总下载量"></a>
   <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/downloads/Asketisch/ZhuYe/total?style=flat-square&label=release%20downloads" alt="Release 总下载量"></a>
