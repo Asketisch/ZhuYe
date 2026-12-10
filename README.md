@@ -32,6 +32,22 @@
 | ZhuYe-CLI | 跑在终端内的ZhuYe Harness | https://github.com/Asketisch/ZhuYe-CLI |
 | ZhuYe-Desktop | 跨平台的桌面端 ZhuYe Harness | https://github.com/Asketisch/ZhuYe-Desktop |
 
+## 预编译插件与扩展
+
+以下独立二进制插件随每次 GitHub Release 自动产出 5 平台归档与跨平台聚合包（`-universal.tar.gz`），支持 `zhuye plugin install <archive>.tar.gz --scope user` 直装；各插件亦可从对应源码目录自行构建：
+
+<!-- BEGIN:PLUGIN_PREBUILT_ZH -->
+| 插件 | 版本 | 源码路径 | 预编译包 (Release) | 说明 |
+|---|---|---|---|---|
+| [**kms**](plugins/kms/README.md) | `0.1.0` | [`plugins/kms/`](plugins/kms/) · [`zhuye-kms`](crates/integrations/zhuye-kms) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-universal.tar.gz) · [全部平台](https://github.com/Asketisch/ZhuYe/releases/latest) | 本地 Markdown 知识库（多 wiki 分页、grep 检索、dream 洞见固化） |
+| [**shell**](plugins/shell/README.md) | `0.1.0` | [`plugins/shell/`](plugins/shell/) · [`zhuye-shell`](crates/integrations/zhuye-shell) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-universal.tar.gz) · [全部平台](https://github.com/Asketisch/ZhuYe/releases/latest) | 常驻交互式 shell 会话池（后台启动、增量读输出、stdin 写入、kill） |
+| [**git-tools**](plugins/git-tools/README.md) | `0.1.0` | [`plugins/git-tools/`](plugins/git-tools/) · [`zhuye-git-tools`](crates/integrations/zhuye-git-tools) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-universal.tar.gz) · [全部平台](https://github.com/Asketisch/ZhuYe/releases/latest) | git 工作流工具集（分支/PR/diff 探测、checkpoint 快照与 Stop 自动存档） |
+| [**computer-use**](plugins/computer-use/README.md) | `0.1.0` | [`plugins/computer-use/`](plugins/computer-use/) · [`zhuye-computer-use`](crates/integrations/zhuye-computer-use) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-universal.tar.gz) · [全部平台](https://github.com/Asketisch/ZhuYe/releases/latest) | 屏幕截取与键鼠控制（xcap + enigo，macOS 需授屏幕录制与辅助功能权限） |
+| [**memory-distill**](plugins/memory-distill/README.md) | `0.1.0` | [`plugins/memory-distill/`](plugins/memory-distill/) · [`zhuye-memory-distill`](crates/integrations/zhuye-memory-distill) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-universal.tar.gz) · [全部平台](https://github.com/Asketisch/ZhuYe/releases/latest) | 端侧 GGUF 小模型记忆沉淀与两阶段语义整理（推荐 LFM2.5-350M-GGUF） |
+
+> 仓库共含 **15** 个插件目录（除上述 5 个独立预编译插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 8 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。
+<!-- END:PLUGIN_PREBUILT_ZH -->
+
 ## 快速开始与三种用法
 
 > 环境要求：从源码构建需要 **Rust 1.89+**（edition 2024）；如果只使用 Python / TypeScript SDK，直接安装对应包即可（内置二进制）。

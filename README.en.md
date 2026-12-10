@@ -32,6 +32,22 @@ It is not a ready-made terminal coding assistant — a finished product is the h
 | ZhuYe-CLI | A ZhuYe harness that runs inside the terminal | https://github.com/Asketisch/ZhuYe-CLI |
 | ZhuYe-Desktop | A cross-platform desktop ZhuYe harness | https://github.com/Asketisch/ZhuYe-Desktop |
 
+## Prebuilt Plugins & Extensions
+
+The standalone binary plugins below ship with every GitHub Release across 5 targets plus a multi-arch `-universal.tar.gz` archive (directly installable via `zhuye plugin install <archive>.tar.gz --scope user`), or can be built directly from source:
+
+<!-- BEGIN:PLUGIN_PREBUILT_EN -->
+| Plugin | Version | Source | Prebuilt Package (Release) | Description |
+|---|---|---|---|---|
+| [**kms**](plugins/kms/README.en.md) | `0.1.0` | [`plugins/kms/`](plugins/kms/) · [`zhuye-kms`](crates/integrations/zhuye-kms) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) | Local Markdown knowledge base (multi-wiki pagination, grep search, dream) |
+| [**shell**](plugins/shell/README.en.md) | `0.1.0` | [`plugins/shell/`](plugins/shell/) · [`zhuye-shell`](crates/integrations/zhuye-shell) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) | Resident shell session pool (background processes, incremental output, stdin, kill) |
+| [**git-tools**](plugins/git-tools/README.en.md) | `0.1.0` | [`plugins/git-tools/`](plugins/git-tools/) · [`zhuye-git-tools`](crates/integrations/zhuye-git-tools) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) | Git workflow helpers (branch/PR/diff probing, checkpoint snapshots, auto-checkpoint) |
+| [**computer-use**](plugins/computer-use/README.en.md) | `0.1.0` | [`plugins/computer-use/`](plugins/computer-use/) · [`zhuye-computer-use`](crates/integrations/zhuye-computer-use) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) | Screen capture, mouse, and keyboard control (xcap + enigo) |
+| [**memory-distill**](plugins/memory-distill/README.en.md) | `0.1.0` | [`plugins/memory-distill/`](plugins/memory-distill/) · [`zhuye-memory-distill`](crates/integrations/zhuye-memory-distill) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) | On-device GGUF memory distillation and two-stage semantic consolidation |
+
+> The repository includes **15** plugin directories in total (the 5 prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and 8 gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.
+<!-- END:PLUGIN_PREBUILT_EN -->
+
 ## Quick Start & Three Usage Modes
 
 > Requirements: Building from source requires **Rust 1.89+** (edition 2024). If you only need the Python or TypeScript SDK, install the package directly (pre-built binaries are bundled).

@@ -1,0 +1,225 @@
+# 仓库插件目录注册表（单一事实源 / SSOT）。
+#
+# 维护规则：
+# 1. plugins/ 下每个含 plugin.toml 的子目录必须在此登记一条 [[plugins]]；
+# 2. 插件的 manifest name 与 version 不在此重复声明，一律由脚本直接从
+#    plugins/<dir>/plugin.toml 读取，避免版本多处抄写引发漂移；
+# 3. 增删插件、变更源码归属或调整分发形态后，运行：
+#      python3 scripts/sync_plugin_tables.py
+#    同步更新 README(.en).md、plugins/README(.en).md 与 docs/plugins(.en).md；
+#    CI 与发版脚本会执行 `--check` 强制校验一致性。
+
+[repo]
+github = "Asketisch/ZhuYe"
+release_url = "https://github.com/Asketisch/ZhuYe/releases"
+
+# ── 1. 预编译独立分发插件（随主 v* 与独立 plugin-<name>-v* 发布多平台归档） ──
+
+[[plugins]]
+dir = "kms"
+kind = "binary-release"
+source_crate = "crates/integrations/zhuye-kms"
+release_tag = "latest"
+standalone_tag_prefix = "plugin-kms-v"
+build_script = "scripts/build_kms_plugin.sh"
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+]
+has_zip = true
+has_universal = true
+short_zh = "本地 Markdown 知识库（多 wiki 分页、grep 检索、dream 洞见固化）"
+short_en = "Local Markdown knowledge base (multi-wiki pagination, grep search, dream)"
+summary_zh = "本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 5 平台插件包发布,或从源码构建)"
+summary_en = "Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (standalone 5-target plugin archives or build from source)"
+
+[[plugins]]
+dir = "shell"
+kind = "binary-release"
+source_crate = "crates/integrations/zhuye-shell"
+release_tag = "latest"
+standalone_tag_prefix = "plugin-shell-v"
+build_script = "scripts/build_shell_plugin.sh"
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+]
+has_zip = true
+has_universal = true
+short_zh = "常驻交互式 shell 会话池（后台启动、增量读输出、stdin 写入、kill）"
+short_en = "Resident shell session pool (background processes, incremental output, stdin, kill)"
+summary_zh = "常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 5 平台插件包发布,或从源码构建)"
+summary_en = "Resident shell session pool: launch background processes, read output incrementally, write stdin, kill — good for REPL / dev servers (standalone 5-target plugin archives or build from source)"
+
+[[plugins]]
+dir = "git-tools"
+kind = "binary-release"
+source_crate = "crates/integrations/zhuye-git-tools"
+release_tag = "latest"
+standalone_tag_prefix = "plugin-git-tools-v"
+build_script = "scripts/build_git_tools_plugin.sh"
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+]
+has_zip = true
+has_universal = true
+short_zh = "git 工作流工具集（分支/PR/diff 探测、checkpoint 快照与 Stop 自动存档）"
+short_en = "Git workflow helpers (branch/PR/diff probing, checkpoint snapshots, auto-checkpoint)"
+summary_zh = "git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 5 平台插件包发布,或从源码构建)"
+summary_en = "git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (standalone 5-target plugin archives or build from source)"
+
+[[plugins]]
+dir = "computer-use"
+kind = "binary-release"
+source_crate = "crates/integrations/zhuye-computer-use"
+release_tag = "latest"
+standalone_tag_prefix = "plugin-computer-use-v"
+build_script = "scripts/build_computer_use_plugin.sh"
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+]
+has_zip = true
+has_universal = true
+short_zh = "屏幕截取与键鼠控制（xcap + enigo，macOS 需授屏幕录制与辅助功能权限）"
+short_en = "Screen capture, mouse, and keyboard control (xcap + enigo)"
+summary_zh = "屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 5 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限)"
+summary_en = "Screen / mouse / keyboard control (`--features real`: xcap + enigo; standalone 5-target plugin archives or build from source; on macOS grant Screen Recording and Accessibility permissions)"
+
+[[plugins]]
+dir = "memory-distill"
+kind = "binary-release"
+source_crate = "crates/integrations/zhuye-memory-distill"
+release_tag = "latest"
+standalone_tag_prefix = "plugin-memory-distill-v"
+build_script = "scripts/build_memory_distill_plugin.sh"
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+]
+has_zip = true
+has_universal = true
+short_zh = "端侧 GGUF 小模型记忆沉淀与两阶段语义整理（推荐 LFM2.5-350M-GGUF）"
+short_en = "On-device GGUF memory distillation and two-stage semantic consolidation"
+summary_zh = "端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(`llama-cpp-2` 可选 feature 独立发版,推荐 `LFM2.5-350M-GGUF`;需构建或下载独立插件包)"
+summary_en = "On-device GGUF write-side memory distillation & two-stage semantic consolidation (`llama-cpp-2` optional feature, independently packaged, recommended `LFM2.5-350M-GGUF`; build or download plugin archive first)"
+
+# ── 2. 本地构建与示例插件（暂未纳入 Release 预编译矩阵） ────────────────────
+
+[[plugins]]
+dir = "browser"
+kind = "binary-local"
+source_crate = "crates/integrations/zhuye-browser"
+build_script = "scripts/build_browser_plugin.sh"
+short_zh = "受控浏览器 shim（attach 本机浏览器 + 代理 agent-browser MCP；待重构暂未入 Release）"
+short_en = "Controlled browser shim (local browser attach + agent-browser MCP; local build only)"
+summary_zh = "受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;待重构暂未入 Release,需先构建二进制)"
+summary_en = "Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; excluded from Release while being redesigned, build the binary first)"
+
+[[plugins]]
+dir = "plugin-demo"
+kind = "example"
+source_crate = "plugins/plugin-demo/wasm"
+build_script = "scripts/build_plugin_demo_wasm.sh"
+short_zh = "全能力示例插件（commands / 子代理 / 技能 / hook / MCP / WASM 六类样例）"
+short_en = "Full-capability demo (commands / sub-agents / skills / hooks / MCP / WASM)"
+summary_zh = "全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`)"
+summary_en = "Full-capability demo: one minimal runnable sample for each of the six capability types (directory `plugin-demo`, manifest `demo`)"
+
+# ── 3. 门控型与进程内运行时插件（能力随主二进制内置，按启用列表开关） ──────────
+
+[[plugins]]
+dir = "web-search"
+kind = "gated"
+source_crate = "crates/abilities/zhuye-tools/src/builtins/web/web_search.rs"
+default_enabled = true
+short_zh = "`web_search` 工具（Brave API，门控型默认开）"
+short_en = "`web_search` tool (Brave API; gated, on by default)"
+summary_zh = "`web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏)"
+summary_en = "The `web_search` tool (Brave API). **Gated, on by default**; disable removes the tool from the registry (unlike `[active].disallowed_tools`, which only hides it)"
+
+[[plugins]]
+dir = "notebook"
+kind = "gated"
+source_crate = "crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs"
+default_enabled = true
+short_zh = "`notebook_edit` 工具（Jupyter cell 级编辑，门控型默认开）"
+short_en = "`notebook_edit` tool (Jupyter cell editing; gated, on by default)"
+summary_zh = "`notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开**"
+summary_en = "The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default**"
+
+[[plugins]]
+dir = "smart-switch"
+kind = "gated"
+source_crate = "crates/abilities/zhuye-llm/src/smart_switch.rs"
+default_enabled = true
+short_zh = "智能切换编排器（余额/套餐主动轮询、提前冷却与恢复解除，门控型默认开）"
+short_en = "Smart-switch orchestrator (active quota polling & cooldown control; gated, on by default)"
+summary_zh = "智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开**"
+summary_en = "Smart-switch orchestrator: periodically polls balance/plan APIs for credentials declaring `check_via` (default 5 min), proactively cools down exhausted credentials, clears cooldown on top-up recovery, and emits `Routing{group_drained}` when a group drains. **Gated, on by default**"
+
+[[plugins]]
+dir = "goal-queue"
+kind = "gated"
+source_crate = "crates/orchestration/zhuye-goal"
+default_enabled = false
+short_zh = "目标模式 `goal` 与 FIFO 队列模式 `queue` 工具（门控型默认关）"
+short_en = "Goal mode & FIFO queue tools (`goal` / `queue`; gated, off by default)"
+summary_zh = "目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(**门控型,默认关**)"
+summary_en = "Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (**gated, off by default**)"
+
+[[plugins]]
+dir = "verify-hooks"
+kind = "gated"
+source_crate = "crates/abilities/zhuye-hooks/src/builtins"
+default_enabled = false
+short_zh = "`verification` / `test_runner` 校验双 hook 插件启用路径（门控型默认关）"
+short_en = "Plugin enable path for `verification` / `test_runner` hooks (gated, off by default)"
+summary_zh = "`verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价)"
+summary_en = "Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`)"
+
+[[plugins]]
+dir = "lsp"
+kind = "gated"
+source_crate = "crates/integrations/zhuye-lsp"
+default_enabled = false
+short_zh = "LSP 集成粗粒度开关与文档（由 `[lsp_servers]` 配置驱动激活）"
+short_en = "Coarse switch and docs for LSP integration (`[lsp_servers]` driven)"
+summary_zh = "LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型**"
+summary_en = "**Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. **Gated**"
+
+[[plugins]]
+dir = "model-routing"
+kind = "runtime-plugin"
+source_crate = "crates/integrations/zhuye-model-routing"
+default_enabled = true
+short_zh = "自动切换模型（TierRouter 分级、`effort` 映射、`fallbacks`、配额冷却，默认开）"
+short_en = "Model auto-routing (`TierRouter`, `effort`, `fallbacks`, quota cooldown; on by default)"
+summary_zh = "自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**)"
+summary_en = "Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default, hot-reloadable**)"
+
+[[plugins]]
+dir = "background-watch"
+kind = "runtime-plugin"
+source_crate = "crates/resources/zhuye-plugin/src/background_watch.rs"
+default_enabled = true
+short_zh = "后台进程完成事件监听（`background_wait` / `background_kill` 与空闲唤醒，默认开）"
+short_en = "Event-driven background process watcher (`background_wait` / `background_kill`; on by default)"
+summary_zh = "后台进程完成事件监听插件:事件驱动 `background_wait` / `background_kill` 工具、防轮询提示钩子与空闲期自动唤醒续跑(**进程内 RuntimePlugin,默认开,支持热重载**)"
+summary_en = "Event-driven background process watcher: `background_wait` / `background_kill` tools, anti-polling hook, and idle completion auto-wake (**in-process RuntimePlugin, on by default, hot-reloadable**)"

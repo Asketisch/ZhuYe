@@ -24,22 +24,41 @@ install / enable / marketplace / troubleshooting see
 
 ## Existing plugins
 
-| Directory name | Manifest name (id) | Purpose |
-|---|---|---|
-| [`plugin-demo/`](plugin-demo/) | `demo` | Full-capability demo: one minimal runnable sample for each of the six capability types (commands / sub-agents / skills / hooks / MCP / WASM) |
-| [`computer-use/`](computer-use/) | `computer-use` | Screen / mouse / keyboard control (`--features real`: xcap + enigo; released as standalone 5-target archives, or build from source) |
-| [`browser/`](browser/) | `browser` | Controlled browser (shim attaches the local browser + proxies agent-browser MCP, optional pinned submodule bundle; build the binary first) |
-| [`git-tools/`](git-tools/) | `git-tools` | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (released as standalone 5-target archives, or build from source) |
-| [`shell/`](shell/) | `shell` | Resident shell session pool: launch processes / read output incrementally / write stdin / kill (released as standalone 5-target archives, or build from source) |
-| [`goal-queue/`](goal-queue/) | `goal-queue` | Goal mode (the goal tool) + FIFO queue mode (the queue tool; gated form, off by default) |
-| [`kms/`](kms/) | `kms` | Local Markdown knowledge base: multi-wiki pagination + grep search + dream consolidation (released as standalone 5-target archives, or build from source) |
-| [`web-search/`](web-search/) | `web-search` | The `web_search` tool (Brave API; gated form, **on by default**) |
-| [`smart-switch/`](smart-switch/) | `smart-switch` | Smart-switch orchestrator: active balance/plan polling + proactive cooldown + top-up recovery + `GroupDrained` group signal (gated form, **on by default**) |
-| [`notebook/`](notebook/) | `notebook` | The `notebook_edit` tool (Jupyter cell editing; gated form, **on by default**) |
-| [`verify-hooks/`](verify-hooks/) | `verify-hooks` | Plugin enable path for the verification / test_runner hook pair (gated, off by default, dual path) |
-| [`lsp/`](lsp/) | `lsp` | LSP integration coarse switch and docs (gated; activation is driven by `[lsp_servers]` config) |
-| [`model-routing/`](model-routing/) | `model-routing` | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default**) |
-| [`memory-distill/`](memory-distill/) | `memory-distill` | On-device GGUF memory distillation & two-stage semantic consolidation (`llama-cpp-2` optional feature, independently packaged; recommended `LFM2.5-350M-GGUF`; background `TurnSettled` extraction + write-time keyword enrichment + staging review) |
+<!-- BEGIN:PLUGIN_CATALOG_EN -->
+The repository contains **15** plugin directories, grouped by distribution and runtime model:
+
+### 1. Prebuilt Standalone Plugins (GitHub Release)
+
+| Directory | Manifest (id) | Source Crate | Version | Release Download | Purpose |
+|---|---|---|---|---|---|
+| [`kms/`](kms/) | `kms` | [`crates/integrations/zhuye-kms`](../crates/integrations/zhuye-kms) | `0.1.0` | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) · [Standalone](https://github.com/Asketisch/ZhuYe/releases?q=plugin-kms-v) | Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (standalone 5-target plugin archives or build from source) |
+| [`shell/`](shell/) | `shell` | [`crates/integrations/zhuye-shell`](../crates/integrations/zhuye-shell) | `0.1.0` | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) · [Standalone](https://github.com/Asketisch/ZhuYe/releases?q=plugin-shell-v) | Resident shell session pool: launch background processes, read output incrementally, write stdin, kill — good for REPL / dev servers (standalone 5-target plugin archives or build from source) |
+| [`git-tools/`](git-tools/) | `git-tools` | [`crates/integrations/zhuye-git-tools`](../crates/integrations/zhuye-git-tools) | `0.1.0` | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) · [Standalone](https://github.com/Asketisch/ZhuYe/releases?q=plugin-git-tools-v) | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (standalone 5-target plugin archives or build from source) |
+| [`computer-use/`](computer-use/) | `computer-use` | [`crates/integrations/zhuye-computer-use`](../crates/integrations/zhuye-computer-use) | `0.1.0` | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) · [Standalone](https://github.com/Asketisch/ZhuYe/releases?q=plugin-computer-use-v) | Screen / mouse / keyboard control (`--features real`: xcap + enigo; standalone 5-target plugin archives or build from source; on macOS grant Screen Recording and Accessibility permissions) |
+| [`memory-distill/`](memory-distill/) | `memory-distill` | [`crates/integrations/zhuye-memory-distill`](../crates/integrations/zhuye-memory-distill) | `0.1.0` | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-universal.tar.gz) · [All Targets](https://github.com/Asketisch/ZhuYe/releases/latest) · [Standalone](https://github.com/Asketisch/ZhuYe/releases?q=plugin-memory-distill-v) | On-device GGUF write-side memory distillation & two-stage semantic consolidation (`llama-cpp-2` optional feature, independently packaged, recommended `LFM2.5-350M-GGUF`; build or download plugin archive first) |
+
+### 2. Local-Build & Example Plugins
+
+| Directory | Manifest (id) | Source Crate | Build Script | Purpose |
+|---|---|---|---|---|
+| [`browser/`](browser/) | `browser` | [`crates/integrations/zhuye-browser`](../crates/integrations/zhuye-browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; excluded from Release while being redesigned, build the binary first) |
+| [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/build_plugin_demo_wasm.sh) | Full-capability demo: one minimal runnable sample for each of the six capability types (directory `plugin-demo`, manifest `demo`) |
+
+### 3. Gated & In-Process Runtime Plugins
+
+| Directory | Manifest (id) | Source Crate | Kind / Default | Purpose |
+|---|---|---|---|---|
+| [`web-search/`](web-search/) | `web-search` | [`crates/abilities/zhuye-tools/src/builtins/web/web_search.rs`](../crates/abilities/zhuye-tools/src/builtins/web/web_search.rs) | Gated (**on by default**) | The `web_search` tool (Brave API). **Gated, on by default**; disable removes the tool from the registry (unlike `[active].disallowed_tools`, which only hides it) |
+| [`notebook/`](notebook/) | `notebook` | [`crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs`](../crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs) | Gated (**on by default**) | The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default** |
+| [`smart-switch/`](smart-switch/) | `smart-switch` | [`crates/abilities/zhuye-llm/src/smart_switch.rs`](../crates/abilities/zhuye-llm/src/smart_switch.rs) | Gated (**on by default**) | Smart-switch orchestrator: periodically polls balance/plan APIs for credentials declaring `check_via` (default 5 min), proactively cools down exhausted credentials, clears cooldown on top-up recovery, and emits `Routing{group_drained}` when a group drains. **Gated, on by default** |
+| [`goal-queue/`](goal-queue/) | `goal-queue` | [`crates/orchestration/zhuye-goal`](../crates/orchestration/zhuye-goal) | Gated (off by default) | Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (**gated, off by default**) |
+| [`verify-hooks/`](verify-hooks/) | `verify-hooks` | [`crates/abilities/zhuye-hooks/src/builtins`](../crates/abilities/zhuye-hooks/src/builtins) | Gated (off by default) | Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`) |
+| [`lsp/`](lsp/) | `lsp` | [`crates/integrations/zhuye-lsp`](../crates/integrations/zhuye-lsp) | Gated (off by default) | **Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. **Gated** |
+| [`model-routing/`](model-routing/) | `model-routing` | [`crates/integrations/zhuye-model-routing`](../crates/integrations/zhuye-model-routing) | In-process `RuntimePlugin` (**on by default**) | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default, hot-reloadable**) |
+| [`background-watch/`](background-watch/) | `background-watch` | [`crates/resources/zhuye-plugin/src/background_watch.rs`](../crates/resources/zhuye-plugin/src/background_watch.rs) | In-process `RuntimePlugin` (**on by default**) | Event-driven background process watcher: `background_wait` / `background_kill` tools, anti-polling hook, and idle completion auto-wake (**in-process RuntimePlugin, on by default, hot-reloadable**) |
+
+> Additional built-in `RuntimePlugin`s compiled directly into the engine without `plugins/` subdirectories (`privacy-masking`, `deliverables`, `btw`, `arena`, `code-mode`, etc.) are documented in [`docs/plugins.en.md`](../docs/plugins.en.md).
+<!-- END:PLUGIN_CATALOG_EN -->
 
 ⚠️ **The directory name and the manifest name need not be the same**:
 the manifest's `name` is required and is used to form the plugin id
@@ -49,6 +68,7 @@ example: the directory name is `plugin-demo`, the manifest name is
 
 ## Conventions
 
+- **Catalog SSOT**: when adding/removing a plugin or changing source paths, update [`catalog.toml`](catalog.toml) and run `python3 scripts/sync_plugin_tables.py` to refresh bilingual tables (checked in CI via `--check`).
 - Binary plugins place executables under `bin/<triple>/` (with flat
   `bin/` fallback; `.mcp.json` / hooks reference `${PLUGIN_ROOT}/bin/<name>`
   and the loader resolves the host target automatically); `bin/` contents are

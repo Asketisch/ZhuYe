@@ -32,26 +32,27 @@
 
 ## 仓库内置插件
 
-仓库自带 13 个插件,集中在 [`plugins/`](../plugins/) 目录(约定见其
-README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全名;
-本地安装时 marketplace 固定为 `inline`:
+<!-- BEGIN:DOCS_PLUGINS_ZH -->
+仓库自带 **15** 个插件目录,集中在 [`plugins/`](../plugins/) 目录(约定见其 README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全名;本地安装时 marketplace 固定为 `inline`:
 
-| 目录 | 清单名 | id | 定位 |
-|---|---|---|---|
-| [`plugin-demo/`](../plugins/plugin-demo/) | `demo` | `demo@inline` | 全能力示例:六类 capability 各配一个最小可运行样例 |
-| [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | 屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 5 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限) |
-| [`browser/`](../plugins/browser/) | `browser` | `browser@inline` | 受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;需先构建二进制,见 [plugins/browser/](../plugins/browser/)) |
-| [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 5 平台插件包发布或从源码构建) |
-| [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 5 平台插件包发布或从源码构建) |
-| [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | 目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(门控型,默认关) |
-| [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + 洞见固化(dream)(独立 5 平台插件包发布或从源码构建) |
-| [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
-| [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | v1.12 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开**;关闭仅停主动轮询,请求级耗尽切换(zhuye-core)不受影响 |
-| [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
-| [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
-| [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
-| [`model-routing/`](../plugins/model-routing/) | `model-routing` | `model-routing@inline` | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
-| [`memory-distill/`](../plugins/memory-distill/) | `memory-distill` | `memory-distill@inline` | 本地 GGUF 小模型写侧记忆沉淀与两阶段语义整理(独立发版插件,CLI 与桌面端共用;需构建或下载独立插件包) |
+| 目录 | 清单名 | id | 源码实现 | 分发 / 获取 | 定位 |
+|---|---|---|---|---|---|
+| [`kms/`](../plugins/kms/) | `kms` | `kms@inline` | [`zhuye-kms`](../crates/integrations/zhuye-kms) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-universal.tar.gz) / [Release](https://github.com/Asketisch/ZhuYe/releases/latest) / 源码构建 | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 5 平台插件包发布,或从源码构建) |
+| [`shell/`](../plugins/shell/) | `shell` | `shell@inline` | [`zhuye-shell`](../crates/integrations/zhuye-shell) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-universal.tar.gz) / [Release](https://github.com/Asketisch/ZhuYe/releases/latest) / 源码构建 | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 5 平台插件包发布,或从源码构建) |
+| [`git-tools/`](../plugins/git-tools/) | `git-tools` | `git-tools@inline` | [`zhuye-git-tools`](../crates/integrations/zhuye-git-tools) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-universal.tar.gz) / [Release](https://github.com/Asketisch/ZhuYe/releases/latest) / 源码构建 | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 5 平台插件包发布,或从源码构建) |
+| [`computer-use/`](../plugins/computer-use/) | `computer-use` | `computer-use@inline` | [`zhuye-computer-use`](../crates/integrations/zhuye-computer-use) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-universal.tar.gz) / [Release](https://github.com/Asketisch/ZhuYe/releases/latest) / 源码构建 | 屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 5 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限) |
+| [`memory-distill/`](../plugins/memory-distill/) | `memory-distill` | `memory-distill@inline` | [`zhuye-memory-distill`](../crates/integrations/zhuye-memory-distill) | [📦 Universal](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-universal.tar.gz) / [Release](https://github.com/Asketisch/ZhuYe/releases/latest) / 源码构建 | 端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(`llama-cpp-2` 可选 feature 独立发版,推荐 `LFM2.5-350M-GGUF`;需构建或下载独立插件包) |
+| [`browser/`](../plugins/browser/) | `browser` | `browser@inline` | [`zhuye-browser`](../crates/integrations/zhuye-browser) | 本地构建 ([`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh)) | 受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;待重构暂未入 Release,需先构建二进制) |
+| [`plugin-demo/`](../plugins/plugin-demo/) | `demo` | `demo@inline` | [`wasm`](../plugins/plugin-demo/wasm) | 仓库内置示例 | 全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`) |
+| [`web-search/`](../plugins/web-search/) | `web-search` | `web-search@inline` | [`web_search.rs`](../crates/abilities/zhuye-tools/src/builtins/web/web_search.rs) | 门控型（**默认开**） | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
+| [`notebook/`](../plugins/notebook/) | `notebook` | `notebook@inline` | [`notebook_edit.rs`](../crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs) | 门控型（**默认开**） | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
+| [`smart-switch/`](../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | [`smart_switch.rs`](../crates/abilities/zhuye-llm/src/smart_switch.rs) | 门控型（**默认开**） | 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开** |
+| [`goal-queue/`](../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`zhuye-goal`](../crates/orchestration/zhuye-goal) | 门控型（默认关） | 目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(**门控型,默认关**) |
+| [`verify-hooks/`](../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | [`builtins`](../crates/abilities/zhuye-hooks/src/builtins) | 门控型（默认关） | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
+| [`lsp/`](../plugins/lsp/) | `lsp` | `lsp@inline` | [`zhuye-lsp`](../crates/integrations/zhuye-lsp) | 门控型（默认关） | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
+| [`model-routing/`](../plugins/model-routing/) | `model-routing` | `model-routing@inline` | [`zhuye-model-routing`](../crates/integrations/zhuye-model-routing) | 进程内 `RuntimePlugin`（**默认开**） | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
+| [`background-watch/`](../plugins/background-watch/) | `background-watch` | `background-watch@inline` | [`background_watch.rs`](../crates/resources/zhuye-plugin/src/background_watch.rs) | 进程内 `RuntimePlugin`（**默认开**） | 后台进程完成事件监听插件:事件驱动 `background_wait` / `background_kill` 工具、防轮询提示钩子与空闲期自动唤醒续跑(**进程内 RuntimePlugin,默认开,支持热重载**) |
+<!-- END:DOCS_PLUGINS_ZH -->
 
 ### 门控型与进程内 RuntimePlugin 插件
 
