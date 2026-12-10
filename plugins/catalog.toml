@@ -134,6 +134,16 @@ summary_zh = "受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 
 summary_en = "Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; excluded from Release while being redesigned, build the binary first)"
 
 [[plugins]]
+dir = "code-search"
+kind = "binary-local"
+source_crate = "crates/integrations/zhuye-code-search"
+build_script = "scripts/build_code_search_plugin.sh"
+short_zh = "高性能代码索引检索 shim（兼容 coidx HTTP/MCP，支持远程与本机双模式）"
+short_en = "Persistent code index search shim (coidx-compatible HTTP/MCP, remote + local modes)"
+summary_zh = "持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制）"
+summary_en = "Persistent code index search enhancement (coidx-compatible): Remote HTTP + Local stdio dual-mode trigram/Tree-sitter symbol, multi-repo, and multi-branch search (build the shim binary first)"
+
+[[plugins]]
 dir = "plugin-demo"
 kind = "example"
 source_crate = "plugins/plugin-demo/wasm"

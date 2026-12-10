@@ -97,7 +97,7 @@ The standalone binary plugins below ship with every GitHub Release as per-platfo
 
 </details>
 
-> The repository includes **15** plugin directories in total (the 5 prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and 8 gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.
+> The repository includes **16** plugin directories in total (the 5 prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and 8 gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.
 <!-- END:PLUGIN_PREBUILT_EN -->
 
 ## Quick Start & Three Usage Modes

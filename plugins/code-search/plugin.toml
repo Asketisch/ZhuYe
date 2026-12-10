@@ -1,0 +1,77 @@
+# Code Search 插件 —— 高性能代码索引检索增强（兼容 coidx HTTP / MCP）。
+#
+# 构建与安装（本机执行）：
+#   ./scripts/build_code_search_plugin.sh [--coidx-bin-dir /path/to/coidx/target/release]
+#   zhuye plugin install plugins/code-search --scope user
+#   zhuye plugin enable code-search@inline
+#
+# 配置（写入 ~/.zhuye/config.toml 的 [plugins.config.code-search]）：
+#   base_url = "http://127.0.0.1:43210"   # 连接远程 coidx-http-server（全平台可用）
+#   default_repo = "group/repo"           # 可选默认仓库
+name = "code-search"
+version = "0.1.0"
+description = "高性能代码索引检索插件（兼容 coidx）：支持远程共享索引与本机 trigram 索引、布尔/正则/符号查询、多仓库与多分支浏览"
+license = "Apache-2.0"
+keywords = ["code-search", "index", "trigram", "coidx", "symbols"]
+commands = "./commands"
+skills = "./skills"
+mcp_servers = "./.mcp.json"
+
+[author]
+name = "ZhuYe"
+
+[ui_hints]
+entries = [
+    { id = "code-search-panel", slot = "extension_center", label = "代码索引检索", description = "基于持久化 trigram 与 Tree-sitter 索引的跨仓/多分支代码与符号检索（兼容 coidx）", command = "/code-search" }
+]
+
+[user_config.mode]
+type = "string"
+title = "运行模式（auto / remote / local）"
+description = "auto：配置了 base_url 优先走远程，否则探测本机 coidx-mcp-server；remote：强制远程 HTTP；local：强制本机索引代理"
+default = "auto"
+
+[user_config.base_url]
+type = "string"
+title = "远程检索服务地址"
+description = "远程 coidx-http-server 地址（例如 http://127.0.0.1:43210）；留空则读取 ZHUYE_COIDX_URL / COIDX_BASE_URL 或回退 local 模式"
+default = ""
+
+[user_config.admin_token]
+type = "string"
+title = "远程管理令牌（可选）"
+description = "列举远程分支列表（/api/admin/branches）时使用，只读检索无需配置；也支持环境变量 COIDX_ADMIN_TOKEN"
+sensitive = true
+default = ""
+
+[user_config.default_repo]
+type = "string"
+title = "默认仓库名（可选）"
+description = "查询未显式指定 repo 时自动注入精确过滤（例如 group/repo）"
+default = ""
+
+[user_config.default_branch]
+type = "string"
+title = "默认分支名（可选）"
+description = "查询未显式指定 branch 时自动注入分支过滤"
+default = ""
+
+[user_config.index_dir]
+type = "directory"
+title = "本机索引目录（local 模式）"
+description = "留空默认使用 $ZHUYE_HOME/code-search/index（启动时自动创建）"
+default = ""
+
+[user_config.bin_dir]
+type = "directory"
+title = "本机 coidx 二进制目录（local 模式可选）"
+description = "包含 coidx-mcp-server 与 coidx-build-index 的目录；留空按 ZHUYE_COIDX_BIN_DIR → 插件 bin/ → PATH 顺序探测"
+default = ""
+
+[user_config.timeout_secs]
+type = "number"
+title = "单次查询超时（秒）"
+description = "远程 HTTP 查询超时时间，范围 5..=300 秒"
+default = 30
+min = 5
+max = 300

@@ -64,6 +64,8 @@ members = [
     "crates/integrations/zhuye-model-routing",
     # memory-distill:端侧本地 GGUF 模型记忆沉淀与语义整理插件本体(plugins/memory-distill)。
     "crates/integrations/zhuye-memory-distill",
+    # code-search:高性能代码索引检索插件本体(plugins/code-search,兼容 coidx)。
+    "crates/integrations/zhuye-code-search",
 
     # ── runtime ── 运行时与入口
     # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),

@@ -1,0 +1,32 @@
+[package]
+name = "zhuye-code-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: 代码索引检索插件 shim(支持远程 HTTP 检索与本地 coidx MCP 代理;plugins/code-search 的能力本体)"
+
+# 设计说明:仅做远程 HTTP 客户端与本地子进程 stdio MCP 代理,不引入重型
+# 索引编译依赖(如 vendored-libgit2 / 12 套 tree-sitter / protoc),保持
+# 插件轻量化与全平台构建兼容性。
+[dependencies]
+base64        = "0.23"
+regex         = { workspace = true }
+reqwest       = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+tokio         = { workspace = true }
+url           = { workspace = true }
+zhuye-fs      = { workspace = true }
+zhuye-protocol = { workspace = true }
+
+[[bin]]
+name = "zhuye-code-search-server"
+path = "src/bin/zhuye-code-search-server.rs"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = { workspace = true }
+
+[lints]
+workspace = true

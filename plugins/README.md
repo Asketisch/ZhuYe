@@ -32,7 +32,7 @@ zhuye plugin enable <清单名>@inline
 ## 现有插件
 
 <!-- BEGIN:PLUGIN_CATALOG_ZH -->
-仓库共含 **15** 个插件目录，按分发与运行形态分为三类：
+仓库共含 **16** 个插件目录，按分发与运行形态分为三类：
 
 ### 1. 预编译独立分发插件（GitHub Release 直装）
 
@@ -49,6 +49,7 @@ zhuye plugin enable <清单名>@inline
 | 目录 | 清单名 (id) | 源码实现 | 构建脚本 | 定位 |
 |---|---|---|---|---|
 | [`browser/`](browser/) | `browser` | [`crates/integrations/zhuye-browser`](../crates/integrations/zhuye-browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | 受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;待重构暂未入 Release,需先构建二进制) |
+| [`code-search/`](code-search/) | `code-search` | [`crates/integrations/zhuye-code-search`](../crates/integrations/zhuye-code-search) | [`build_code_search_plugin.sh`](../scripts/build_code_search_plugin.sh) | 持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制） |
 | [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/build_plugin_demo_wasm.sh) | 全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`) |
 
 ### 3. 门控型与进程内运行时插件

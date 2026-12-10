@@ -36,7 +36,7 @@ install / enable / marketplace / troubleshooting see
 ## Existing plugins
 
 <!-- BEGIN:PLUGIN_CATALOG_EN -->
-The repository contains **15** plugin directories, grouped by distribution and runtime model:
+The repository contains **16** plugin directories, grouped by distribution and runtime model:
 
 ### 1. Prebuilt Standalone Plugins (GitHub Release)
 
@@ -53,6 +53,7 @@ The repository contains **15** plugin directories, grouped by distribution and r
 | Directory | Manifest (id) | Source Crate | Build Script | Purpose |
 |---|---|---|---|---|
 | [`browser/`](browser/) | `browser` | [`crates/integrations/zhuye-browser`](../crates/integrations/zhuye-browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; excluded from Release while being redesigned, build the binary first) |
+| [`code-search/`](code-search/) | `code-search` | [`crates/integrations/zhuye-code-search`](../crates/integrations/zhuye-code-search) | [`build_code_search_plugin.sh`](../scripts/build_code_search_plugin.sh) | Persistent code index search enhancement (coidx-compatible): Remote HTTP + Local stdio dual-mode trigram/Tree-sitter symbol, multi-repo, and multi-branch search (build the shim binary first) |
 | [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/build_plugin_demo_wasm.sh) | Full-capability demo: one minimal runnable sample for each of the six capability types (directory `plugin-demo`, manifest `demo`) |
 
 ### 3. Gated & In-Process Runtime Plugins

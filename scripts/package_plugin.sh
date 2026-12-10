@@ -23,7 +23,7 @@ usage() {
 
 必选参数:
   --plugin <name>             插件目录名（plugins/<name>/），内置映射支持:
-                              kms / shell / git-tools / computer-use
+                              kms / shell / git-tools / computer-use / code-search
 
 可选覆盖（非内置插件名时必传 --bins 与 --cargo-pkg 或 --from-target-dir）:
   --cargo-pkg <pkg>           Cargo package 名（传给 cargo build -p）
@@ -106,6 +106,10 @@ resolve_builtin_defaults() {
       CARGO_PKG="${CARGO_PKG:-zhuye-computer-use}"
       BINS_CSV="${BINS_CSV:-zhuye-computer-use-server}"
       ;;
+    code-search)
+      CARGO_PKG="${CARGO_PKG:-zhuye-code-search}"
+      BINS_CSV="${BINS_CSV:-zhuye-code-search-server}"
+      ;;
     *)
       ;;
   esac
@@ -134,7 +138,7 @@ copy_plugin_assets() {
       cp "${PLUGIN_DIR}/${opt_file}" "${dst_root}/${opt_file}"
     fi
   done
-  for opt_dir in commands hooks; do
+  for opt_dir in commands hooks skills agents; do
     if [[ -d "${PLUGIN_DIR}/${opt_dir}" ]]; then
       cp -R "${PLUGIN_DIR}/${opt_dir}" "${dst_root}/${opt_dir}"
     fi

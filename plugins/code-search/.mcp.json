@@ -1,0 +1,6 @@
+{
+  "code-search": {
+    "command": "${PLUGIN_ROOT}/bin/zhuye-code-search-server",
+    "timeout_secs": 60
+  }
+}

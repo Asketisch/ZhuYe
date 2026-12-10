@@ -97,7 +97,7 @@
 
 </details>
 
-> 仓库共含 **15** 个插件目录（除上述 5 个预编译独立插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 8 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。
+> 仓库共含 **16** 个插件目录（除上述 5 个预编译独立插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 8 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。
 <!-- END:PLUGIN_PREBUILT_ZH -->
 
 ## 快速开始与三种用法

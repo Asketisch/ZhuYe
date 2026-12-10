@@ -1,4 +1,4 @@
-**何时读我:** 当你要改动 MCP 客户端、LSP 客户端、流式会话后端(定时 / 自动驾驶 / 队列)、Computer Use、浏览器控制、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、端侧记忆沉淀或安全扫描/通知时读本篇 —— 本层 11 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` / `zhuye-memory-distill` 已有独立篇(见速览表链接),其余 7 个 crate 的本地契约以本篇为准。
+**何时读我:** 当你要改动 MCP 客户端、LSP 客户端、流式会话后端(定时 / 自动驾驶 / 队列)、Computer Use、浏览器控制、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、端侧记忆沉淀、代码索引检索 shim 或安全扫描/通知时读本篇 —— 本层 12 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` / `zhuye-memory-distill` 已有独立篇(见速览表链接),其余 8 个 crate 的本地契约以本篇为准。
 
 # crates/integrations/ —— 外部系统接入层
 
@@ -8,7 +8,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 ## crate 职责速览表
 
-本层 11 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` / `zhuye-memory-distill` 有独立篇(见链接),其余 7 个 crate **没有独立篇**,下表只定位,细则见后续小节。
+本层 12 个 crate 中 `zhuye-mcp` / `zhuye-lsp` / `zhuye-kms` / `zhuye-memory-distill` 有独立篇(见链接),其余 8 个 crate **没有独立篇**,下表只定位,细则见后续小节。
 
 | crate | 一句话职责 | 本地契约在哪 |
 |---|---|---|
@@ -23,6 +23,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 | `zhuye-kms` | 本地知识库 wiki(grep 检索 + dream 固化),`plugins/kms` 的能力本体 | [zhuye-kms/](zhuye-kms/AGENTS.md) |
 | `zhuye-model-routing` | 自动切换模型插件(`plugins/model-routing` 本体):`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、`QuotaTracker` 冷却、`SmartSwitchController` 轮询与 `models.dev` 后台刷新 | `plugins/model-routing/` + `RuntimePlugin` |
 | `zhuye-memory-distill` | 端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(`plugins/memory-distill` 本体,`local-llm` feature 门控 `llama-cpp-2`) | [zhuye-memory-distill/](zhuye-memory-distill/AGENTS.md) |
+| `zhuye-code-search` | 代码索引检索 shim(`plugins/code-search` 本体):Remote HTTP 检索与 Local stdio `coidx-mcp-server` 代理 | 代码索引检索 |
 
 ## 本层本地契约
 
@@ -123,6 +124,12 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 - 专职写侧沉淀(`TurnSettled` 后台入队 + rollout 读取 + GBNF 约束抽取 + 写时关键词富化)与两阶段语义整理(`zhuye-bm25` 预聚簇 + 350M 合并/冲突裁决),读侧仍走既有 BM25 / FTS5,零新增在线延迟。
 - 重依赖 `llama-cpp-2` 由 `local-llm` feature 门控(默认关闭),`zhuye-memory-distill-server` + `zhuye-memory-distill-hook` 由 `plugins/memory-distill` 独立打包发版,CLI 与桌面端共用,不进 SDK facade。
 
+### 代码索引检索(`zhuye-code-search`)
+
+- 作为独立插件 `plugins/code-search` 的能力本体，提供轻量级 MCP stdio shim `zhuye-code-search-server`，不引入重型索引内核编译依赖，不进 SDK facade。
+- 支持三种运行态：`Remote`（调用远程 `coidx-http-server` REST API，全平台可用）、`Local`（自动创建 `$ZHUYE_HOME/code-search/index` 并双向代理本机 `coidx-mcp-server`，同时自动注入 `annotations.readOnlyHint`、隐藏无 `gitserver` 的 `file_log`/`diff`、括号包裹默认 `repo`/`branch` 过滤）与 `Degraded`（返回标准 `isError: true` + 可操作修复指引，不阻断宿主启动）。
+- 显式 `mode = "remote"` 缺 `base_url` 或显式 `bin_dir` 找不到二进制时必须报对应错误进降级态，不得静默切换或回退路径；URL 禁止内嵌 `user:pass@` 明文凭据，`admin_token` 仅向 `/api/admin/*` 携带并在日志与报错文本中脱敏。
+
 ## 层内依赖约定
 
 - 本层 crate 原则上**互不依赖**:要组合能力由上层(runtime)接线,不要在层内互相 import。已知例外(复用安全基线,不引入业务耦合):`zhuye-git-tools` → `zhuye-git`(resources 层能力族)。(`zhuye-browser` → `zhuye-computer-use` 的旧例外已随 v0.2 shim 化移除 —— browser 不再做 AX 映射,`BrowserSecurity` 约束收进 shim 自身逻辑。)
@@ -134,7 +141,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 - wire 变体只在 `crates/protocol/zhuye-protocol` 定义;本层不得自定义协议变体,需要新能力先在协议层加变体。
 - 对外暴露的能力走 `Tool` trait 并注册进工具注册表,不要绕过注册表直接调用。
-- `zhuye-computer-use` / `zhuye-browser` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` / `zhuye-model-routing` / `zhuye-memory-distill` 是 `plugins/*` 的能力本体:按插件形态挂载,不进 SDK facade。
+- `zhuye-computer-use` / `zhuye-browser` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` / `zhuye-model-routing` / `zhuye-memory-distill` / `zhuye-code-search` 是 `plugins/*` 的能力本体:按插件形态挂载,不进 SDK facade。
 - `zhuye-stream` 的 `cron` / `autopilot` / `queue` 属引擎内建能力(由 `zhuye` 门面再导出),与插件形态分开处理。
 
 ## 本层通用规则
