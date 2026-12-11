@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -17,13 +18,11 @@ use zhuye_hooks::{HookEngine, HookEvent};
 use zhuye_llm::{ChatMessage, SharedModelRegistry};
 use zhuye_protocol::{Event, Submission, TurnId};
 use zhuye_tools::{
-    ApprovalWaiters, AskUserInputWaiters, AskUserQuestionWaiters, PlanApprovalGate,
-    ToolExecutionQueue, ToolRegistry,
+    ApprovalWaiters, AskUserInputWaiters, AskUserQuestionWaiters, ToolExecutionQueue, ToolRegistry,
 };
 
 use crate::background_tasks::BackgroundTaskQueue;
 use crate::config::AgentConfig;
-use crate::plan::PlanCoordinator;
 use crate::session_io::{SessionSeq, fan_out_session};
 use crate::steering_queue::SteeringQueue;
 
@@ -37,13 +36,9 @@ mod turn_runner;
 pub use turn_runner::NodeContext;
 pub(crate) use turn_runner::task_budget_snapshot;
 
-/// 队列驱动器提交 `Op::EnterGoalMode` 时附带的来源标记：仅由 `queue_driver` 接管多轮续跑，避免与主循环自驱动重复派发。
-pub(super) const QUEUE_GOAL_DRIVER_SOURCE: &str = "__queue_goal_driver__";
 /// 直连 `/goal` 自动续跑内部派发回合的 `Submission::id` 前缀与来源标记。
 pub(super) const GOAL_AUTO_CONTINUE_ID_PREFIX: &str = "goal-cont-";
 pub(super) const GOAL_AUTO_CONTINUE_SOURCE: &str = "__goal_auto_continue__";
-/// 直连 `/goal` 单会话连续自动续跑安全轮次上限（与 token 预算 / 3-strike / Esc 中断共同防失控）。
-pub(super) const MAX_STANDALONE_GOAL_TURNS: u32 = 16;
 
 /// 会话级不可变共享句柄，供各个 Op 分发分支与异步回合任务安全借用。
 pub(super) struct SessionShared {
@@ -59,7 +54,6 @@ pub(super) struct SessionShared {
     pub user_input_waiters: AskUserInputWaiters,
     pub session_allow: Arc<Mutex<HashSet<String>>>,
     pub poison_detector: Arc<Mutex<crate::poisoned::PoisonDetector>>,
-    pub plan_approval_gate: Arc<PlanApprovalGate>,
     pub steering_queue: Arc<Mutex<SteeringQueue>>,
     pub active_turns: Arc<Mutex<HashMap<TurnId, CancellationToken>>>,
     pub approval_enabled: bool,
@@ -69,12 +63,29 @@ pub(super) struct SessionShared {
     pub session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
     pub session_seq: Arc<SessionSeq>,
     pub serial_done_tx: mpsc::UnboundedSender<()>,
-    /// 直连 `/goal` 回合未达成时挂起等待自动发起下一轮续跑的标志。
-    pub pending_goal_wake: Arc<Mutex<bool>>,
-    /// 唤醒 `submission_loop` 检查并派发直连 `/goal` 续跑回合的通知通道。
-    pub goal_wake_tx: tokio::sync::watch::Sender<u64>,
+    /// 插件或扩展挂起的跨回合自动续跑指令队列。
+    pub pending_scheduled_turns: Arc<Mutex<VecDeque<zhuye_hooks::ScheduledTurnDirective>>>,
+    /// 通用扩展续跑唤醒通道。
+    pub turn_wake_tx: tokio::sync::watch::Sender<u64>,
+    /// 当前会话是否已有持久化的首行 `SessionMeta` / 历史条目。
+    pub persisted_session: Arc<AtomicBool>,
     /// 上一回合因凭据冷却/重试耗尽失败时暂停后台进程自动唤醒，避免紧跟着空转连环失败。
     pub suppress_auto_bg_wake: Arc<Mutex<bool>>,
+    /// 宿主会话提交通道发送端（可选，`AgentThread` 注入后通过 `CoreExtensionHostBridge` 开放给插件）。
+    pub sub_tx: Option<mpsc::Sender<Submission>>,
+}
+
+/// 由 [`crate::agent_thread::AgentThread`] 预构建并注入事件循环的跨线程共享句柄集合。
+pub(crate) struct LoopSharedHandles {
+    pub session_id: zhuye_protocol::ThreadId,
+    pub session_seq: Arc<SessionSeq>,
+    pub steering_queue: Arc<Mutex<SteeringQueue>>,
+    pub pending_scheduled_turns: Arc<Mutex<VecDeque<zhuye_hooks::ScheduledTurnDirective>>>,
+    pub turn_wake_tx: tokio::sync::watch::Sender<u64>,
+    pub turn_wake_rx: tokio::sync::watch::Receiver<u64>,
+    pub persisted_session: Arc<AtomicBool>,
+    pub active_turns: Arc<Mutex<HashMap<TurnId, CancellationToken>>>,
+    pub sub_tx: Option<mpsc::Sender<Submission>>,
 }
 
 impl SessionShared {
@@ -84,19 +95,26 @@ impl SessionShared {
         fan_out_session(&self.session_subs, &self.session_seq, &ev);
     }
 
-    /// 构造与当前会话共享 gate / 广播句柄的 Plan 模式协调器。
-    pub(super) fn plan_coordinator(&self) -> PlanCoordinator {
-        PlanCoordinator::from_config(
-            Arc::clone(&self.plan_approval_gate),
-            Arc::clone(&self.session_subs),
-            Arc::clone(&self.session_seq),
-            &self.cfg,
-        )
-    }
-
     /// 会话元数据是否已写入 rollout（首次首轮完成或恢复自已有会话）。
     pub(super) fn has_persisted_session(&self, state: &LoopState) -> bool {
         state.session_emitted || self.existing_session
+    }
+
+    /// 构造供插件 `PluginOpHandler` 使用的宿主能力桥接器。
+    pub(super) fn host_bridge(&self) -> Arc<dyn zhuye_tools::extension::ExtensionHostBridge> {
+        Arc::new(crate::agent_thread::CoreExtensionHostBridge {
+            cfg: self.cfg.clone(),
+            session_id: self.session_id,
+            turn_subs: Arc::clone(&self.turn_subs),
+            session_subs: Arc::clone(&self.session_subs),
+            session_seq: Arc::clone(&self.session_seq),
+            steering_queue: Arc::clone(&self.steering_queue),
+            pending_scheduled_turns: Arc::clone(&self.pending_scheduled_turns),
+            turn_wake_tx: self.turn_wake_tx.clone(),
+            persisted_session: Arc::clone(&self.persisted_session),
+            active_turns: Arc::clone(&self.active_turns),
+            sub_tx: self.sub_tx.clone(),
+        })
     }
 }
 
@@ -120,6 +138,46 @@ pub(super) struct LoopState {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn submission_loop(
+    sub_rx: mpsc::Receiver<Submission>,
+    turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
+    session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    cfg: AgentConfig,
+    registry: SharedModelRegistry,
+    tools: Arc<ToolRegistry>,
+    tools_queue: Arc<ToolExecutionQueue>,
+    background_tasks: Arc<BackgroundTaskQueue>,
+    bg_watch_policy: Arc<zhuye_tools::BackgroundWatchPolicy>,
+) {
+    let session_id = cfg.session_id.unwrap_or_default();
+    let (turn_wake_tx, turn_wake_rx) = tokio::sync::watch::channel(0u64);
+    let handles = LoopSharedHandles {
+        session_id,
+        session_seq: Arc::new(SessionSeq::new(0)),
+        steering_queue: Arc::new(Mutex::new(SteeringQueue::new())),
+        pending_scheduled_turns: Arc::new(Mutex::new(VecDeque::new())),
+        turn_wake_tx,
+        turn_wake_rx,
+        persisted_session: Arc::new(AtomicBool::new(false)),
+        active_turns: Arc::new(Mutex::new(HashMap::new())),
+        sub_tx: None,
+    };
+    submission_loop_with_handles(
+        sub_rx,
+        turn_subs,
+        session_subs,
+        cfg,
+        registry,
+        tools,
+        tools_queue,
+        background_tasks,
+        bg_watch_policy,
+        handles,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submission_loop_with_handles(
     mut sub_rx: mpsc::Receiver<Submission>,
     turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
     session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
@@ -131,6 +189,7 @@ pub async fn submission_loop(
     tools_queue: Arc<ToolExecutionQueue>,
     background_tasks: Arc<BackgroundTaskQueue>,
     bg_watch_policy: Arc<zhuye_tools::BackgroundWatchPolicy>,
+    handles: LoopSharedHandles,
 ) {
     // Hook engine 由 `tools_queue` 持有(M6)。此处不构造它;
     // queue 提供 `register_hook` 供调用方扩展。
@@ -151,19 +210,8 @@ pub async fn submission_loop(
     // turn 结束时喂证据;判定中毒 → 向客户端发带 `session_poisoned`
     // code 的 Error 事件,宿主据此退役本会话(新开会话迁移 notes/memory)。
     let poison_detector = Arc::new(Mutex::new(crate::poisoned::PoisonDetector::with_defaults()));
-    // v1.x Plan mode:全局 `PlanApprovalGate` 持有所有 pending plan 切换
-    // 请求的 oneshot。`Op::EnterPlanMode` / `Op::ExitPlanMode` 注册 waiter
-    // 然后 emit `PlanRequest` / `PlanReady` 等待 TUI 回执;`Op::PlanApproval`
-    // 投递决策后由 `complete_plan_approval` 唤醒 waiter。
-    // 包裹在 `Arc` 内,让 `tool_exec` 节点(`NodeContext`)可以共享同一份
-    // gate 状态(原 `PlanApprovalGate` 不实现 `Clone`)。
-    // v1.12:注入会话级挂起交互注册表,plan 审批进入
-    // `pending_interactions()` 查询面(与工具审批同表)。
-    let plan_approval_gate = Arc::new(
-        PlanApprovalGate::new().with_pending_registry(cfg.approval_context.pending.clone()),
-    );
     // P2:session 级 steering 队列与后台任务注入队列。
-    let steering_queue = Arc::new(Mutex::new(SteeringQueue::new()));
+    let steering_queue = handles.steering_queue;
     // v1.4 A1:在飞回合表 —— turn 级取消令牌的登记处。每个 UserInput
     // turn spawn 前登记(turn_id → 从会话令牌派生的 child_token),
     // turn 任务退出时注销。`Op::Interrupt`(不带 child_id)对表中所有
@@ -171,8 +219,7 @@ pub async fn submission_loop(
     // (模型流 / bash 击杀 / 审批等待都监听该令牌)—— 此前 Interrupt
     // 只发事件不取消,正在跑的 turn 打不断。会话级 `Op::Shutdown` 走
     // `cfg.cancel.cancel()`(父令牌),级联所有 child_token,不经本表。
-    let active_turns: Arc<Mutex<HashMap<TurnId, CancellationToken>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let active_turns = handles.active_turns;
     // 是否安装回合级 ApprovalGate。M6 v0:通过 `AgentConfig.approvals`
     // 标志(由 TUI / lib facade 设置)或 `ZHUYE_APPROVALS=1` 环境变量
     // 显式开启。headless `zhuye-exec` 保持关闭,让既有 JSONL 路径
@@ -187,11 +234,14 @@ pub async fn submission_loop(
     // v1.x:`session_id` 优先用外部注入(`cfg.session_id`),否则回退到内部
     // 新分配(历史行为)。外部注入让 recorder 文件名、`SessionMeta.session_id`
     // 与 `SessionConfigured` 报告的 id 三者一致(TUI / 持久化场景需要)。
-    let session_id = cfg.session_id.unwrap_or_default();
+    let session_id = handles.session_id;
     let todos_slot = cfg.todos_slot.clone();
     let todo_persistence = Arc::new(tokio::sync::Mutex::new(()));
     let boot_hydration = crate::ledger::SessionLedger::open(&cfg).await;
     let existing_session = boot_hydration.as_ref().is_some_and(|h| h.existing_session);
+    if existing_session {
+        handles.persisted_session.store(true, Ordering::Release);
+    }
     let _ = hook_engine
         .dispatch(&HookEvent::SessionStart {
             session_id,
@@ -203,7 +253,7 @@ pub async fn submission_loop(
     // (`fan_out_session` / `fan_out_session_reliable`)统一 stamp,客户端
     // 据此检测缺口;per-turn 专属流不赋号(`seq = 0`)。`Arc` 包装以便
     // 进入 spawn 的转发任务 / plan waiter。
-    let session_seq = Arc::new(SessionSeq::new(0));
+    let session_seq = handles.session_seq;
     // v1.x 保温:开启时挂事件出口 —— forwarder 把调度器的
     // `CacheWarming` 事件 stamp seq 后扇出到 session 订阅者
     // (与 side-channel 转发任务同形;channel 满则 try_send 丢帧,
@@ -222,8 +272,10 @@ pub async fn submission_loop(
 
     let mut bg_watch_rx = background_tasks.subscribe();
     let (serial_done_tx, mut serial_done_rx) = mpsc::unbounded_channel();
-    let pending_goal_wake = Arc::new(Mutex::new(false));
-    let (goal_wake_tx, mut goal_wake_rx) = tokio::sync::watch::channel(0u64);
+    let pending_scheduled_turns = handles.pending_scheduled_turns;
+    let turn_wake_tx = handles.turn_wake_tx;
+    let mut turn_wake_rx = handles.turn_wake_rx;
+    let persisted_session = handles.persisted_session;
     let suppress_auto_bg_wake = Arc::new(Mutex::new(false));
     let shared = Arc::new(SessionShared {
         cfg,
@@ -238,7 +290,6 @@ pub async fn submission_loop(
         user_input_waiters,
         session_allow,
         poison_detector,
-        plan_approval_gate,
         steering_queue,
         active_turns,
         approval_enabled,
@@ -248,9 +299,11 @@ pub async fn submission_loop(
         session_subs,
         session_seq,
         serial_done_tx,
-        pending_goal_wake,
-        goal_wake_tx,
+        pending_scheduled_turns,
+        turn_wake_tx,
+        persisted_session,
         suppress_auto_bg_wake,
+        sub_tx: handles.sub_tx,
     });
     let mut state = LoopState {
         todos_slot,
@@ -311,14 +364,14 @@ pub async fn submission_loop(
                 && !state.serial_running
                 && shared.active_turns.lock().is_empty()
                 && !shared.cfg.cancel.is_cancelled()
-                && let Some(goal_sub) = take_goal_wake_submission(
+                && let Some(sched_sub) = take_scheduled_turn_submission(
                     &shared,
                     &state,
-                    &mut goal_wake_rx,
+                    &mut turn_wake_rx,
                     state.session_workspace.clone(),
                 )
             {
-                (goal_sub, None)
+                (sched_sub, None)
             } else {
                 tokio::select! {
                     done = serial_done_rx.recv(), if state.serial_running => {
@@ -351,17 +404,17 @@ pub async fn submission_loop(
                             continue;
                         }
                     }
-                    changed = goal_wake_rx.changed(), if !state.input_closed && !state.serial_running => {
+                    changed = turn_wake_rx.changed(), if !state.input_closed && !state.serial_running => {
                         if changed.is_err() || !shared.active_turns.lock().is_empty() {
                             continue;
                         }
-                        if let Some(goal_sub) = take_goal_wake_submission(
+                        if let Some(sched_sub) = take_scheduled_turn_submission(
                             &shared,
                             &state,
-                            &mut goal_wake_rx,
+                            &mut turn_wake_rx,
                             state.session_workspace.clone(),
                         ) {
-                            (goal_sub, None)
+                            (sched_sub, None)
                         } else {
                             continue;
                         }
@@ -406,6 +459,10 @@ pub async fn submission_loop(
             } => {
                 if !sub.id.starts_with(GOAL_AUTO_CONTINUE_ID_PREFIX)
                     && !sub.id.starts_with("bg-wake-")
+                    && !sub
+                        .source_command
+                        .as_deref()
+                        .is_some_and(|src| src.starts_with("__"))
                 {
                     state.last_turn_settings = thread_settings.clone();
                     // 用户手动发起新输入时解除之前因凭据/重试耗尽触发的后台自动唤醒抑制
@@ -458,15 +515,28 @@ pub async fn submission_loop(
             | zhuye_protocol::Op::HookApproval { id, decision } => {
                 approval_ops::handle_tool_or_hook_approval(&shared, id, decision).await;
             }
-            zhuye_protocol::Op::EnterPlanMode { task } => {
-                session_ops::handle_enter_plan_mode(&shared, &state, turn_tx.clone(), sub.id, task)
+            ref op @ (zhuye_protocol::Op::EnterPlanMode { .. }
+            | zhuye_protocol::Op::ExitPlanMode
+            | zhuye_protocol::Op::PlanApproval { .. }) => {
+                if !try_dispatch_plugin_op(
+                    &shared,
+                    &state,
+                    &sub.id,
+                    sub.source_command.as_deref(),
+                    &turn_tx,
+                    op,
+                )
+                .await
+                {
+                    emit_plugin_disabled_error(
+                        &shared,
+                        &sub.id,
+                        &turn_tx,
+                        "plan-mode",
+                        op.discriminant(),
+                    )
                     .await;
-            }
-            zhuye_protocol::Op::ExitPlanMode => {
-                session_ops::handle_exit_plan_mode(&shared, &state, turn_tx.clone(), sub.id).await;
-            }
-            zhuye_protocol::Op::PlanApproval { id, choice } => {
-                approval_ops::handle_plan_approval(&shared, id, choice).await;
+                }
             }
             zhuye_protocol::Op::SetEffort { effort } => {
                 session_ops::handle_set_effort(&shared, effort);
@@ -486,26 +556,48 @@ pub async fn submission_loop(
             zhuye_protocol::Op::CyclePermissionMode => {
                 session_ops::handle_cycle_permission_mode(&shared, &state);
             }
-            zhuye_protocol::Op::EnterGoalMode {
-                goal,
-                verify_command,
-                token_budget,
-            } => {
-                session_ops::handle_enter_goal_mode(
+            ref op @ (zhuye_protocol::Op::EnterGoalMode { .. }
+            | zhuye_protocol::Op::ExitGoalMode) => {
+                if !try_dispatch_plugin_op(
                     &shared,
-                    &turn_tx,
-                    goal,
-                    verify_command,
-                    token_budget,
+                    &state,
+                    &sub.id,
                     sub.source_command.as_deref(),
+                    &turn_tx,
+                    op,
                 )
-                .await;
+                .await
+                {
+                    emit_plugin_disabled_error(
+                        &shared,
+                        &sub.id,
+                        &turn_tx,
+                        "goal-mode",
+                        op.discriminant(),
+                    )
+                    .await;
+                }
             }
-            zhuye_protocol::Op::ExitGoalMode => {
-                session_ops::handle_exit_goal_mode(&shared);
-            }
-            zhuye_protocol::Op::PromptCommand { action } => {
-                prompt_ops::handle_prompt_command(&shared, &state, sub.id, &turn_tx, action).await;
+            ref op @ zhuye_protocol::Op::PromptCommand { .. } => {
+                if !try_dispatch_plugin_op(
+                    &shared,
+                    &state,
+                    &sub.id,
+                    sub.source_command.as_deref(),
+                    &turn_tx,
+                    op,
+                )
+                .await
+                {
+                    emit_plugin_disabled_error(
+                        &shared,
+                        &sub.id,
+                        &turn_tx,
+                        "smart-prompt",
+                        op.discriminant(),
+                    )
+                    .await;
+                }
             }
             zhuye_protocol::Op::RescanExtensions { skills, commands } => {
                 prompt_ops::handle_rescan_extensions(&shared, sub.id, &turn_tx, skills, commands)
@@ -513,6 +605,11 @@ pub async fn submission_loop(
             }
             zhuye_protocol::Op::QueryGuardStats => {
                 prompt_ops::handle_query_guard_stats(&shared, sub.id, &turn_tx).await;
+            }
+            zhuye_protocol::Op::QueryPlugins => {
+                let cap = shared.cfg.plugin_capabilities_snapshot();
+                let ev = Event::new(sub.id, zhuye_protocol::EventMsg::PluginState(cap));
+                shared.emit_both(&turn_tx, ev).await;
             }
             // v1.3 SDK:`RegisterTools` / `ToolExecutionResponse` 是 serve
             // 模式的**进程内控制 Op**,由 `zhuye serve` 的 stdin 循环就
@@ -566,33 +663,87 @@ fn effective_continuation_settings(
     settings
 }
 
-/// 若直连 `/goal` 挂起了续跑唤醒信号且目标仍处于活跃可自驱动状态，取出并构造续跑 `Submission`。
-fn take_goal_wake_submission(
+/// 若扩展钩子 (`TurnSettled::ScheduleNextTurn` / `wake_turn`) 挂起了续跑指令且取消令牌未触发，弹出首条指令构造续跑 `Submission`。
+fn take_scheduled_turn_submission(
     shared: &SessionShared,
     state: &LoopState,
-    goal_wake_rx: &mut tokio::sync::watch::Receiver<u64>,
+    turn_wake_rx: &mut tokio::sync::watch::Receiver<u64>,
     workspace: Option<String>,
 ) -> Option<Submission> {
-    let _ = goal_wake_rx.borrow_and_update();
-    let mut pending = shared.pending_goal_wake.lock();
-    if !*pending {
+    let _ = turn_wake_rx.borrow_and_update();
+    if shared.cfg.cancel.is_cancelled() {
+        shared.pending_scheduled_turns.lock().clear();
         return None;
     }
-    *pending = false;
-    drop(pending);
-    let active_standalone = shared
-        .cfg
-        .goal
-        .read()
-        .as_ref()
-        .is_some_and(|g| !g.is_externally_driven() && g.is_active());
-    if !active_standalone {
-        return None;
-    }
+    let directive = shared.pending_scheduled_turns.lock().pop_front()?;
     let settings = effective_continuation_settings(shared, state);
-    Some(input::build_goal_continuation_submission(
-        workspace, settings,
+    Some(input::build_scheduled_turn_submission(
+        directive, workspace, settings,
     ))
+}
+
+/// 尝试将控制面 `Op` 分发给已挂载的插件 `PluginOpHandler`；命中并处理完毕返回 `true`。
+pub(super) async fn try_dispatch_plugin_op(
+    shared: &SessionShared,
+    state: &LoopState,
+    sub_id: &str,
+    source_command: Option<&str>,
+    turn_tx: &mpsc::Sender<Event>,
+    op: &zhuye_protocol::Op,
+) -> bool {
+    let handler = shared
+        .cfg
+        .plugin_op_handlers
+        .read()
+        .get(op.discriminant())
+        .cloned();
+    let Some(handler) = handler else {
+        return false;
+    };
+    let op_ctx = zhuye_tools::extension::PluginOpContext {
+        sub_id: sub_id.to_string(),
+        source_command: source_command.map(str::to_string),
+        has_persisted_session: shared.has_persisted_session(state),
+        turn_tx: turn_tx.clone(),
+        host: shared.host_bridge(),
+    };
+    if let Err(err) = handler.handle_op(op, &op_ctx).await {
+        let ev = Event::new(
+            sub_id,
+            zhuye_protocol::EventMsg::Error(zhuye_protocol::ErrorEvent {
+                code: "plugin_op_failed".into(),
+                message: err,
+                details: Some(serde_json::json!({
+                    "op": op.discriminant(),
+                    "handler_id": handler.handler_id(),
+                })),
+            }),
+        );
+        shared.emit_both(turn_tx, ev).await;
+    }
+    true
+}
+
+/// 当扩展对应的内嵌插件被禁用且无处理器接管时，返回结构化 `plugin_disabled` 错误事件。
+pub(super) async fn emit_plugin_disabled_error(
+    shared: &SessionShared,
+    sub_id: &str,
+    turn_tx: &mpsc::Sender<Event>,
+    plugin_id: &str,
+    op_kind: &str,
+) {
+    let ev = Event::new(
+        sub_id,
+        zhuye_protocol::EventMsg::Error(zhuye_protocol::ErrorEvent {
+            code: "plugin_disabled".into(),
+            message: format!("插件 `{plugin_id}` 未启用，无法处理 `{op_kind}` 控制指令"),
+            details: Some(serde_json::json!({
+                "plugin": plugin_id,
+                "op": op_kind,
+            })),
+        }),
+    );
+    shared.emit_both(turn_tx, ev).await;
 }
 
 /// 将无独立消费端的事件通道统一转接到会话广播订阅者，并自动写入单调序号。
@@ -642,10 +793,7 @@ pub(super) mod test_support {
         let user_input_waiters = cfg.approval_context.user_input_waiters.clone();
         let session_allow = cfg.approval_context.session_allow.clone();
         let session_id = cfg.session_id.unwrap_or_default();
-        let (pending_goal_wake, (goal_wake_tx, _goal_wake_rx)) = (
-            Arc::new(Mutex::new(false)),
-            tokio::sync::watch::channel(0u64),
-        );
+        let (turn_wake_tx, _turn_wake_rx) = tokio::sync::watch::channel(0u64);
         let shared = Arc::new(SessionShared {
             cfg,
             registry: Arc::new(zhuye_llm::ModelRegistry::new()),
@@ -659,7 +807,6 @@ pub(super) mod test_support {
             user_input_waiters,
             session_allow,
             poison_detector: Arc::new(Mutex::new(crate::poisoned::PoisonDetector::with_defaults())),
-            plan_approval_gate: Arc::new(PlanApprovalGate::new()),
             steering_queue: Arc::new(Mutex::new(SteeringQueue::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             approval_enabled: false,
@@ -669,9 +816,11 @@ pub(super) mod test_support {
             session_subs: Arc::new(Mutex::new(vec![sub_ev_tx])),
             session_seq: Arc::new(SessionSeq::new(0)),
             serial_done_tx,
-            pending_goal_wake,
-            goal_wake_tx,
+            pending_scheduled_turns: Arc::new(Mutex::new(VecDeque::new())),
+            turn_wake_tx,
+            persisted_session: Arc::new(AtomicBool::new(false)),
             suppress_auto_bg_wake: Arc::new(Mutex::new(false)),
+            sub_tx: None,
         });
         let state = LoopState {
             todos_slot,

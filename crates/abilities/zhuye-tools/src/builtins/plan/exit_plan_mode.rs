@@ -55,6 +55,10 @@ impl Tool for ExitPlanModeTool {
         true
     }
 
+    fn always_visible(&self) -> bool {
+        true
+    }
+
     fn required_permission(&self) -> PermissionMode {
         PermissionMode::Auto
     }

@@ -117,11 +117,6 @@ pub fn register_builtin_tools_with_gates(
     tools.register(Arc::new(builtins::DeleteTool));
     tools.register(Arc::new(builtins::GrepTool));
     tools.register(Arc::new(builtins::GlobTool));
-    // Plan mode 控制面(EnterPlanMode / ExitPlanMode / PlanWrite 必须同
-    // 注册,否则 LLM 看到 schema 却找不到实现 → "tool not found")。
-    tools.register(Arc::new(builtins::EnterPlanModeTool));
-    tools.register(Arc::new(builtins::ExitPlanModeTool));
-    tools.register(Arc::new(builtins::PlanWriteTool));
     // worktree 隔离会话。
     tools.register(Arc::new(builtins::EnterWorktreeTool));
     tools.register(Arc::new(builtins::ExitWorktreeTool));
@@ -162,8 +157,8 @@ pub fn register_builtin_tools_with_gates(
     }
 }
 
-/// 内置工具数量(门控全开时的总数;清单变更时同步更新测试期望)。
-pub const BUILTIN_TOOL_COUNT: usize = 28;
+/// 内置工具数量(门控全开时的总数，已剔除由 `plan-mode` 插件托管的 3 个规划工具；清单变更时同步更新测试期望)。
+pub const BUILTIN_TOOL_COUNT: usize = 25;
 
 /// 无条件内置工具数(不含门控项)。
 pub const UNGATED_BUILTIN_TOOL_COUNT: usize = BUILTIN_TOOL_COUNT - 3;
@@ -211,9 +206,6 @@ mod tests {
             "delete_file",
             "grep",
             "glob",
-            "EnterPlanMode",
-            "ExitPlanMode",
-            "PlanWrite",
             "EnterWorktree",
             "ExitWorktree",
             "ast",

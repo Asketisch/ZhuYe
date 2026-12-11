@@ -149,6 +149,14 @@ pub struct PromptResolution {
 }
 
 impl PromptSet {
+    /// 仅解析内嵌基础 `default.md` 提示词集（供未挂载 `smart-prompt` 插件的纯核心基座使用）。
+    pub fn embedded_default() -> Self {
+        let mut set = Self::default();
+        set.layers.push("default".to_string());
+        set.extend_from(parse_sections(EMBEDDED_DEFAULT_PROMPTS));
+        set
+    }
+
     /// 取 section(不含 `##` 标题)。缺失时返回 None。
     pub fn get(&self, key: &str) -> Option<&str> {
         self.sections.get(key).map(String::as_str)

@@ -33,6 +33,8 @@ pub struct DefaultRuntimePluginContext<'a> {
     pub nested_executor: Option<Arc<dyn NestedToolExecutor>>,
     /// 记忆条目编辑器句柄（可选，供 `memory-curator` 统计与并发巩固）。
     pub memory_editor: Option<Arc<dyn MemoryEditor>>,
+    /// 会话启动/恢复期显式传入的提示词选择（供 `smart-prompt` 在同步/异步路径初始化）。
+    pub initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
 }
 
 /// 生成供 `bootstrap_plugins_v2` 挂载的全部内置进程内 `RuntimePlugin` 清单。
@@ -42,8 +44,9 @@ pub struct DefaultRuntimePluginContext<'a> {
 pub fn default_runtime_plugins(
     ctx: DefaultRuntimePluginContext<'_>,
 ) -> Vec<Arc<dyn RuntimePlugin>> {
-    let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled(
+    let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled_with_profile(
         "smart-switch",
+        ctx.cfg.plugins.profile,
         ctx.enabled_plugins,
         &ctx.cfg.plugins.disabled_plugins,
     );
@@ -56,7 +59,22 @@ pub fn default_runtime_plugins(
             )
             .with_smart_switch_polling(smart_switch_enabled),
         ),
-        // 安全脱敏、交付物汇总、旁白问答与多模型对比
+        // 规划模式、目标自驱、智能提示词、安全脱敏、交付物汇总、旁白问答与多模型对比
+        Arc::new(crate::bundled_plugins::PlanModePlugin::new()),
+        Arc::new(
+            crate::bundled_plugins::GoalModePlugin::new().with_default_max_turns(
+                ctx.cfg
+                    .goal
+                    .as_ref()
+                    .and_then(|g| g.max_turns)
+                    .filter(|n| *n > 0),
+            ),
+        ),
+        Arc::new(
+            crate::bundled_plugins::SmartPromptPlugin::new()
+                .with_default_selection(ctx.cfg.prompts.clone())
+                .with_initial_selection(ctx.initial_prompt_selection.clone()),
+        ),
         Arc::new(
             zhuye_plugin::PrivacyMaskingPlugin::new()
                 // `[sanitize].marker` 纳入「已脱敏」识别:自定义标记先于本插件
@@ -100,27 +118,37 @@ pub fn default_runtime_plugins(
 
 /// `reload_plugins_v2` 专用的插件实例增量重建入口。
 ///
-/// 当 `[routing]` 等外部配置段变更导致无状态 config-hash 变化时，重建受影响的路由插件实例；
-/// 其它插件通过 `[plugins.config.<name>]` 与禁启用 diff 由 `PluginRuntime` 自动热重挂。
+/// 当 `[routing]` 或 `[prompts]` 等外部配置段变更导致无状态 config-hash 变化时，
+/// 重建受影响的路由或提示词插件实例；其它插件通过 `[plugins.config.<name>]` 与禁启用 diff
+/// 由 `PluginRuntime` 自动热重挂。
 pub fn reload_runtime_plugins(
     cfg: &ZhuyeConfig,
     model: Option<&str>,
     quota_tracker: Option<SharedQuotaTracker>,
     enabled_plugins: &[String],
     routing_changed: bool,
+    prompts_changed: bool,
 ) -> Vec<Arc<dyn RuntimePlugin>> {
-    if !routing_changed {
-        return Vec::new();
+    let mut rebuilt: Vec<Arc<dyn RuntimePlugin>> = Vec::new();
+    if routing_changed {
+        let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled_with_profile(
+            "smart-switch",
+            cfg.plugins.profile,
+            enabled_plugins,
+            &cfg.plugins.disabled_plugins,
+        );
+        rebuilt.push(Arc::new(
+            zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(cfg, model, quota_tracker)
+                .with_smart_switch_polling(smart_switch_enabled),
+        ));
     }
-    let smart_switch_enabled = zhuye_plugin::bundled_plugin_enabled(
-        "smart-switch",
-        enabled_plugins,
-        &cfg.plugins.disabled_plugins,
-    );
-    vec![Arc::new(
-        zhuye_model_routing::ModelRoutingPlugin::from_zhuye_config(cfg, model, quota_tracker)
-            .with_smart_switch_polling(smart_switch_enabled),
-    )]
+    if prompts_changed {
+        rebuilt.push(Arc::new(
+            crate::bundled_plugins::SmartPromptPlugin::new()
+                .with_default_selection(cfg.prompts.clone()),
+        ));
+    }
+    rebuilt
 }
 
 /// 从 `AgentThread` 提取插件提示词段与双向流量变换器写入句柄，供 `PluginBootstrapOptions` 绑定。
@@ -134,6 +162,42 @@ pub fn thread_plugin_sinks(
         thread.plugin_prompt_sections_handle(),
         thread.plugin_traffic_transforms_handle(),
     )
+}
+
+/// 从 `AgentThread` 与 `ZhuyeConfig` 构造完整 `RuntimePluginExtras`，
+/// 一次性接通 `PluginProfile`、宿主能力桥接、审批/权限锁及全套扩展 SPI 写入槽。
+pub fn thread_runtime_plugin_extras(
+    thread: &AgentThread,
+    cfg: &ZhuyeConfig,
+) -> zhuye_plugin::RuntimePluginExtras {
+    thread_runtime_plugin_extras_with_selection(thread, cfg, None)
+}
+
+/// 在 [`thread_runtime_plugin_extras`] 基础上显式注入启动/恢复期提示词选择策略。
+pub fn thread_runtime_plugin_extras_with_selection(
+    thread: &AgentThread,
+    cfg: &ZhuyeConfig,
+    initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+) -> zhuye_plugin::RuntimePluginExtras {
+    let tcfg = thread.config();
+    zhuye_plugin::RuntimePluginExtras {
+        profile: cfg.plugins.profile,
+        host_bridge: Some(thread.host_bridge()),
+        approval_context: Some(Arc::new(tcfg.approval_context.clone())),
+        permission_mode: Some(Arc::clone(&tcfg.permission_mode)),
+        sinks: zhuye_plugin::RuntimePluginSinks {
+            prompt_transforms: Some(thread.plugin_prompt_transforms_handle()),
+            tool_spec_transforms: Some(thread.plugin_tool_spec_transforms_handle()),
+            post_tool_settlements: Some(thread.plugin_post_tool_settlements_handle()),
+            op_handlers: Some(thread.plugin_op_handlers_handle()),
+            state_snapshots: Some(thread.plugin_state_snapshots_handle()),
+            mode_listeners: Some(thread.plugin_mode_listeners_handle()),
+            interrupt_listeners: Some(thread.plugin_interrupt_listeners_handle()),
+            capabilities: Some(thread.plugin_capabilities_handle()),
+        },
+        extra_prompt_dirs: tcfg.m4.as_ref().map_or_default(|m| m.prompt_dirs.clone()),
+        initial_prompt_selection,
+    }
 }
 
 #[cfg(test)]
@@ -154,9 +218,13 @@ mod tests {
             spill_registry: None,
             nested_executor: None,
             memory_editor: None,
+            initial_prompt_selection: None,
         });
         let names: Vec<&str> = list.iter().map(|p| p.name()).collect();
         for expected in [
+            "plan-mode",
+            "goal-mode",
+            "smart-prompt",
             "model-routing",
             "background-watch",
             "privacy-masking",
@@ -176,11 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn reload_runtime_plugins_only_rebuilds_when_routing_changed() {
+    fn reload_runtime_plugins_rebuilds_only_affected_plugins() {
         let cfg = ZhuyeConfig::default();
-        assert!(reload_runtime_plugins(&cfg, None, None, &[], false).is_empty());
-        let rebuilt = reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], true);
+        assert!(reload_runtime_plugins(&cfg, None, None, &[], false, false).is_empty());
+        let rebuilt = reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], true, false);
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0].name(), "model-routing");
+        let rebuilt_prompts = reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], false, true);
+        assert_eq!(rebuilt_prompts.len(), 1);
+        assert_eq!(rebuilt_prompts[0].name(), "smart-prompt");
     }
 }

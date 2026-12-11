@@ -84,8 +84,12 @@ pub struct ZhuyeBuilder {
     cancel: Option<CancellationToken>,
     /// 插件挂载列表:`Some(list)` = 显式启用;`None` = 按
     /// `~/.zhuye/config.toml` 的 `[plugins].enabled_plugins`。
-    /// 仅 [`ZhuyeBuilder::build_async`] 消费(挂载是异步操作)。
+    /// 仅 [`ZhuyeBuilder::build_async`] 与同步内置插件装载消费。
     plugins: Option<Vec<String>>,
+    /// 额外禁用的插件 id 列表（与 `[plugins].disabled_plugins` 合并）。
+    disabled_plugins: Vec<String>,
+    /// 可选插件装配预设覆盖（`Standard` | `Pure`）。
+    plugin_profile: Option<zhuye_protocol::PluginProfile>,
     /// 额外提示词目录(v1.6)。`None` = 只用内嵌默认 + `~/.zhuye/prompts/`;
     /// `Some(dir)` = 额外扫描该目录下的 `*.md` 模型层(优先级最高,
     /// 覆盖同名层)。TUI / GUI 用它把自带提示词包挂进运行时。
@@ -127,6 +131,8 @@ impl std::fmt::Debug for ZhuyeBuilder {
             .field("approvals", &self.approvals)
             .field("plan_mode", &self.plan_mode)
             .field("plugins", &self.plugins)
+            .field("disabled_plugins", &self.disabled_plugins)
+            .field("plugin_profile", &self.plugin_profile)
             .field("extra_tools", &self.extra_tools.len())
             .field("extra_hooks", &self.extra_hooks.len())
             .field("skills_dirs", &self.skills_dirs)
@@ -147,6 +153,8 @@ impl ZhuyeBuilder {
             plan_mode: false,
             cancel: None,
             plugins: None,
+            disabled_plugins: Vec::new(),
+            plugin_profile: None,
             prompts_dir: None,
             prompt_selection: None,
             telemetry: TelemetryChoice::Auto,
@@ -210,6 +218,18 @@ impl ZhuyeBuilder {
     /// 不阻塞启动。
     pub fn with_plugins(mut self, enabled: Option<Vec<String>>) -> Self {
         self.plugins = enabled;
+        self
+    }
+
+    /// 显式追加禁用的插件 id 列表（与 `[plugins].disabled_plugins` 合并生效）。
+    pub fn with_disabled_plugins(mut self, disabled: Vec<String>) -> Self {
+        self.disabled_plugins = disabled;
+        self
+    }
+
+    /// 指定插件装配预设档位（`PluginProfile::Standard` 默认全开；`PluginProfile::Pure` 纯净基座）。
+    pub fn with_plugin_profile(mut self, profile: zhuye_protocol::PluginProfile) -> Self {
+        self.plugin_profile = Some(profile);
         self
     }
 
@@ -352,12 +372,40 @@ impl ZhuyeBuilder {
 
     /// 同步构造公共前置材料（`build()` 与 `build_async()` 共用唯一路径，消除双侧漂移）。
     fn prepare_sync_session(self) -> Result<PreparedSyncSession, BuilderError> {
-        let app_cfg = zhuye_config::load_default_for_runtime()?;
-        let registry = build_registry_from_env(&self.model)?;
+        let mut app_cfg = zhuye_config::load_default_for_runtime()?;
+        if let Some(profile) = self.plugin_profile {
+            app_cfg.plugins.profile = profile;
+        }
+        for id in &self.disabled_plugins {
+            let trimmed = id.trim();
+            if !trimmed.is_empty()
+                && !app_cfg
+                    .plugins
+                    .disabled_plugins
+                    .iter()
+                    .any(|existing| existing == trimmed)
+            {
+                app_cfg.plugins.disabled_plugins.push(trimmed.to_string());
+            }
+        }
         let enabled_plugins = self
             .plugins
             .clone()
             .unwrap_or_else(|| app_cfg.plugins.enabled_plugins.clone());
+        // 修复原因/依据：与 `headless::bootstrap_common` 保持一致的 Fail-closed 契约；
+        // 当 `.plan_mode(true)` 与禁用 `plan-mode` 或 `Pure` 预设冲突时立即拒绝构建，
+        // 避免构造出没有 `PlanModeGate` 拦截的伪只读会话。
+        if self.plan_mode
+            && !zhuye_plugin::bundled_plugin_enabled_with_profile(
+                "plan-mode",
+                app_cfg.plugins.profile,
+                &enabled_plugins,
+                &app_cfg.plugins.disabled_plugins,
+            )
+        {
+            return Err(BuilderError::PlanModePluginDisabled);
+        }
+        let registry = build_registry_from_env(&self.model)?;
         let gates = bundled_gates_for(&app_cfg, self.plugins.as_deref());
         let tools = default_tool_registry(gates);
         for t in &self.extra_tools {
@@ -431,6 +479,7 @@ impl ZhuyeBuilder {
         } else {
             zhuye_session::in_memory_audit_log()
         };
+        let validation_dirs = m4_out.deps.prompt_dirs.clone();
         let mut cfg = zhuye_session::apply_zhuye_config(
             AgentConfig::new(self.model.clone(), self.workspace.clone()),
             &app_cfg,
@@ -441,7 +490,6 @@ impl ZhuyeBuilder {
                 approvals: Some(self.approvals),
                 cancel: Some(cancel.clone()),
                 session_id: Some(thread_id),
-                prompt_selection: self.prompt_selection.clone(),
                 telemetry: telemetry_sink.clone(),
                 audit_log: Some(audit_log),
                 quota_tracker: quota_tracker.clone(),
@@ -460,7 +508,7 @@ impl ZhuyeBuilder {
                 apply_permissions: true,
             },
         );
-        validate_prompt_selection(&cfg, self.prompt_selection.as_ref())?;
+        validate_prompt_selection(&validation_dirs, self.prompt_selection.as_ref())?;
 
         let sanitizer = zhuye_session::build_sanitizer(app_cfg.sanitize.as_ref());
         let side_channel_driver = zhuye_session::build_side_channel_driver(
@@ -496,6 +544,7 @@ impl ZhuyeBuilder {
 
     /// 消费 builder 构造一个 [`Zhuye`]。
     pub fn build(self) -> Result<Zhuye, BuilderError> {
+        let initial_prompt_selection = self.prompt_selection.clone();
         let prep = self.prepare_sync_session()?;
         let thread = Arc::new(AgentThread::new(
             prep.cfg,
@@ -506,7 +555,7 @@ impl ZhuyeBuilder {
         ));
         zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
         let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
-        zhuye_session::mount_sync_bundled_plugins(
+        zhuye_session::mount_sync_bundled_plugins_with_selection(
             &prep.tools,
             &prep.hook_engine,
             &thread,
@@ -515,8 +564,8 @@ impl ZhuyeBuilder {
             &prep.model,
             &prep.registry,
             prep.quota_tracker,
+            initial_prompt_selection,
         );
-        let goal_slot = thread.config().goal.clone();
         let _cron = zhuye_session::wire_cron_scheduler(
             &prep.tools,
             &thread,
@@ -525,12 +574,12 @@ impl ZhuyeBuilder {
             prep.rollout_enabled,
             false,
         );
-        zhuye_session::wire_goal_queue_plugin(
+        zhuye_session::wire_goal_queue_plugin_with_profile(
+            prep.app_cfg.plugins.profile,
             &prep.enabled_plugins,
             &prep.app_cfg.plugins.disabled_plugins,
             &prep.tools,
             &thread,
-            goal_slot,
             prep.thread_id,
             prep.rollout_enabled,
         );
@@ -544,6 +593,7 @@ impl ZhuyeBuilder {
     /// [`ZhuyeBuilder::build`] 的异步完整版:在共享同步前置之上额外挂载
     /// MCP manager、`SubAgentFactory` 与已启用插件。
     pub async fn build_async(self) -> Result<Zhuye, BuilderError> {
+        let initial_prompt_selection = self.prompt_selection.clone();
         let mut prep = self.prepare_sync_session()?;
 
         let parent_recorder = prep.cfg.m4.as_ref().and_then(|m| m.recorder.clone());
@@ -581,7 +631,6 @@ impl ZhuyeBuilder {
         ));
         let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
         zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
-        let goal_slot = thread.config().goal.clone();
         let _cron = zhuye_session::wire_cron_scheduler(
             &prep.tools,
             &thread,
@@ -590,12 +639,12 @@ impl ZhuyeBuilder {
             prep.rollout_enabled,
             false,
         );
-        zhuye_session::wire_goal_queue_plugin(
+        zhuye_session::wire_goal_queue_plugin_with_profile(
+            prep.app_cfg.plugins.profile,
             &prep.enabled_plugins,
             &prep.app_cfg.plugins.disabled_plugins,
             &prep.tools,
             &thread,
-            goal_slot,
             prep.thread_id,
             prep.rollout_enabled,
         );
@@ -618,6 +667,11 @@ impl ZhuyeBuilder {
         let policy_for_plugins = thread.background_watch_policy();
         let (prompt_sections_sink, traffic_transforms_sink) =
             zhuye_session::thread_plugin_sinks(&thread);
+        let plugin_extras = zhuye_session::thread_runtime_plugin_extras_with_selection(
+            &thread,
+            &prep.app_cfg,
+            initial_prompt_selection.clone(),
+        );
         let runtime_plugins =
             zhuye_session::default_runtime_plugins(zhuye_session::DefaultRuntimePluginContext {
                 cfg: &prep.app_cfg,
@@ -629,6 +683,7 @@ impl ZhuyeBuilder {
                 spill_registry: Some(thread.spill_registry()),
                 nested_executor: Some(thread.nested_tool_executor()),
                 memory_editor: None,
+                initial_prompt_selection,
             });
         let plugin_runtime = bootstrap_plugins_v2(
             prep.tools,
@@ -647,6 +702,7 @@ impl ZhuyeBuilder {
                 runtime_plugins,
                 prompt_sections_sink: Some(prompt_sections_sink),
                 traffic_transforms_sink: Some(traffic_transforms_sink),
+                extra: plugin_extras,
             },
         )
         .await;
@@ -719,6 +775,11 @@ impl Zhuye {
         &self.plugin_runtime
     }
 
+    /// 返回当前会话已装配插件的启用/禁用状态快照（含 `profile` 与各 bundled 插件态）。
+    pub fn plugin_capabilities(&self) -> zhuye_protocol::PluginsConfiguredEvent {
+        self.thread.plugin_capabilities()
+    }
+
     /// 借用底层的 thread。
     pub fn thread(&self) -> &AgentThread {
         &self.thread
@@ -757,17 +818,18 @@ impl Zhuye {
 
 /// 校验显式提示词方案在提示词库中确实存在。
 fn validate_prompt_selection(
-    cfg: &AgentConfig,
+    prompt_dirs: &[std::path::PathBuf],
     selection: Option<&zhuye_protocol::PromptSelection>,
 ) -> Result<(), BuilderError> {
-    if let Some(zhuye_protocol::PromptSelection::Manual { profile }) = selection
-        && !cfg
-            .prompt_library
-            .read()
-            .available_layers()
-            .contains(profile)
-    {
-        return Err(BuilderError::PromptProfileNotFound(profile.clone()));
+    if let Some(zhuye_protocol::PromptSelection::Manual { profile }) = selection {
+        let dir_refs: Vec<&Path> = prompt_dirs.iter().map(|p| p.as_path()).collect();
+        let legacy = zhuye_config::data_dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("prompts.md")).ok());
+        let lib = zhuye_prompt::PromptLibrary::scan_dirs(&dir_refs)
+            .with_legacy_overrides(legacy.as_deref());
+        if !lib.available_layers().contains(profile) {
+            return Err(BuilderError::PromptProfileNotFound(profile.clone()));
+        }
     }
     Ok(())
 }
@@ -909,7 +971,11 @@ fn bundled_gates_for(
         || app_cfg.plugins.enabled_plugins.clone(),
         <[String]>::to_vec,
     );
-    zhuye_plugin::bundled_tool_gates(&enabled, &app_cfg.plugins.disabled_plugins)
+    zhuye_plugin::bundled_tool_gates_with_profile(
+        app_cfg.plugins.profile,
+        &enabled,
+        &app_cfg.plugins.disabled_plugins,
+    )
 }
 
 /// [`ZhuyeBuilder::build`] / [`ZhuyeBuilder::build_async`] 的失败原因。
@@ -930,6 +996,9 @@ pub enum BuilderError {
     /// 显式指定的提示词方案不存在。
     #[error("prompt profile not found: {0}")]
     PromptProfileNotFound(String),
+    /// 请求启动 Plan 模式但 `plan-mode` 插件已被禁用（或处于 Pure 基座模式且未放行）。
+    #[error("plan mode requested, but the 'plan-mode' plugin is disabled by configuration/profile")]
+    PlanModePluginDisabled,
 }
 
 #[cfg(test)]
@@ -1526,9 +1595,7 @@ mod tests {
     #[test]
     fn default_tool_registry_has_all_builtins_plus_plan_tools_plus_ast_plus_web() {
         // 内置清单收编至 zhuye_tools::register_builtin_tools(单一事实源,
-        // 与 exec / serve 共用)。全量 27 个(含 AskUser / ToolSearch /
-        // Checkpoint / Rewind 等此前门面缺失的 9 个,以及 bash 后台任务
-        // 配套的 background_status)。
+        // 与 exec / serve 共用)。纯内核基础工具全开共 25 个（plan 工具已迁移至 `plan-mode` 插件）。
         let r = default_tool_registry(zhuye_tools::BundledToolGates::all_on());
         let names = r.list();
         assert_eq!(
@@ -1539,9 +1606,9 @@ mod tests {
         assert!(names.contains(&"bash".into()));
         assert!(names.contains(&"background_status".to_string()));
         assert!(names.contains(&"read".into()));
-        assert!(names.contains(&"EnterPlanMode".to_string()));
-        assert!(names.contains(&"ExitPlanMode".to_string()));
-        assert!(names.contains(&"PlanWrite".to_string()));
+        assert!(!names.contains(&"EnterPlanMode".to_string()));
+        assert!(!names.contains(&"ExitPlanMode".to_string()));
+        assert!(!names.contains(&"PlanWrite".to_string()));
         assert!(names.contains(&"EnterWorktree".to_string()));
         assert!(names.contains(&"ExitWorktree".to_string()));
         assert!(names.contains(&"ast".to_string()));
@@ -1714,29 +1781,33 @@ mod tests {
         assert!(matches!(ev.msg, EventMsg::SessionConfigured(_)));
     }
 
-    /// Plan mode 控制面工具必须注册到 default_tool_registry。
-    /// 此前 `default_tool_registry` 只注册了 `EnterPlanMode` / `ExitPlanMode`,
-    /// 没注册 `PlanWriteTool` —— 但 `ALWAYS_ON_TOOLS` 含 `PlanWrite`,
-    /// LLM 收到 schema 后调用,queue.rs 查 ToolRegistry 报 "tool not found"。
-    /// 本测试三件套同时断言,任一漏注册即失败,防回归。
-    #[test]
-    fn default_tool_registry_includes_plan_mode_tools() {
-        let r = default_tool_registry(zhuye_tools::BundledToolGates::all_on());
+    /// 默认装配（含默认开启的 `plan-mode` 插件）必须把 Plan 模式控制面三件套注册到线程工具表，
+    /// 而纯内核 `default_tool_registry` 本身不再硬编码绑定它们。
+    #[tokio::test]
+    async fn default_tool_registry_includes_plan_mode_tools() {
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+        let raw = default_tool_registry(zhuye_tools::BundledToolGates::all_on());
+        assert!(
+            raw.get("PlanWrite").is_none(),
+            "纯内核工具表不应硬编码 PlanWrite"
+        );
+
+        let agent = Zhuye::builder("mock").without_rollout().build().unwrap();
+        let r = agent.thread().tools();
         let names = r.list();
         assert!(
             names.iter().any(|n| n == "PlanWrite"),
-            "default_tool_registry 必须注册 PlanWriteTool(否则 LLM 看到 schema 但 registry 找不到实现);got: {names:?}"
+            "挂载 plan-mode 插件后必须注册 PlanWriteTool;got: {names:?}"
         );
         assert!(
             names.iter().any(|n| n == "EnterPlanMode"),
-            "default_tool_registry 必须注册 EnterPlanModeTool;got: {names:?}"
+            "挂载 plan-mode 插件后必须注册 EnterPlanModeTool;got: {names:?}"
         );
         assert!(
             names.iter().any(|n| n == "ExitPlanMode"),
-            "default_tool_registry 必须注册 ExitPlanModeTool;got: {names:?}"
+            "挂载 plan-mode 插件后必须注册 ExitPlanModeTool;got: {names:?}"
         );
-        // PlanWrite 的 required_permission 必须是 Auto(免审批),否则 LLM
-        // 调它会被审批层卡住,违背 Plan mode 设计意图。
         let planwrite = r
             .get("PlanWrite")
             .expect("PlanWrite must be registered")
@@ -1940,5 +2011,90 @@ mod tests {
             m4.skills.get("builder-skill").is_some(),
             "with_skills_dir 应追加挂载(同名以既有为准)"
         );
+    }
+
+    #[tokio::test]
+    async fn plan_mode_with_disabled_plugin_or_pure_profile_fails_closed() {
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+
+        let err_disabled = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .plan_mode(true)
+            .with_disabled_plugins(vec!["plan-mode".into()])
+            .build()
+            .expect_err("禁用 plan-mode 时启用 plan_mode 必须失败");
+        assert!(matches!(err_disabled, BuilderError::PlanModePluginDisabled));
+
+        let err_pure = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .plan_mode(true)
+            .with_plugin_profile(zhuye_protocol::PluginProfile::Pure)
+            .build()
+            .expect_err("pure 预设关闭 plan-mode 时启用 plan_mode 必须失败");
+        assert!(matches!(err_pure, BuilderError::PlanModePluginDisabled));
+
+        let ok_whitelisted = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .plan_mode(true)
+            .with_plugin_profile(zhuye_protocol::PluginProfile::Pure)
+            .with_plugins(Some(vec!["plan-mode".into()]))
+            .build()
+            .expect("pure 预设下显式放行 plan-mode 应允许启动 plan_mode");
+        let cap = ok_whitelisted.plugin_capabilities();
+        assert_eq!(cap.profile, "pure");
+        assert!(cap.active_plugins.iter().any(|p| p == "plan-mode"));
+    }
+
+    #[tokio::test]
+    async fn pure_profile_disables_default_plugins_unless_whitelisted() {
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+
+        let pure_agent = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .with_plugin_profile(zhuye_protocol::PluginProfile::Pure)
+            .build_async()
+            .await
+            .expect("pure build_async");
+        let cap = pure_agent.plugin_capabilities();
+        assert_eq!(cap.profile, "pure");
+        assert!(!cap.active_plugins.iter().any(|p| p == "plan-mode"));
+        assert!(!cap.active_plugins.iter().any(|p| p == "goal-mode"));
+        assert!(!cap.active_plugins.iter().any(|p| p == "smart-prompt"));
+        let tools = pure_agent.thread().tools().list();
+        for excluded in [
+            "EnterPlanMode",
+            "ExitPlanMode",
+            "PlanWrite",
+            "goal",
+            "web_search",
+        ] {
+            assert!(
+                !tools.iter().any(|t| t == excluded),
+                "pure 基座不应注册插件工具 {excluded}: {tools:?}"
+            );
+        }
+
+        let whitelisted = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .with_plugin_profile(zhuye_protocol::PluginProfile::Pure)
+            .with_plugins(Some(vec!["goal-mode".into()]))
+            .build_async()
+            .await
+            .expect("pure + goal-mode whitelist");
+        let tools_w = whitelisted.thread().tools().list();
+        assert!(tools_w.iter().any(|t| t == "goal"));
+        assert!(!tools_w.iter().any(|t| t == "EnterPlanMode"));
     }
 }

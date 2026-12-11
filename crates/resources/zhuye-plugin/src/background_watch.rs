@@ -165,6 +165,7 @@ impl BackgroundWatchPlugin {
             prompt_sections: Vec::new(),
             traffic_transforms: Vec::new(),
             tasks: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -250,6 +251,7 @@ mod tests {
                 runtime_plugins: vec![Arc::new(BackgroundWatchPlugin::with_policy(policy.clone()))],
                 prompt_sections_sink: None,
                 traffic_transforms_sink: None,
+                extra: Default::default(),
             },
         )
         .await;
@@ -314,6 +316,7 @@ mod tests {
                 elapsed_ms: 5,
             },
             elapsed_ms: 5,
+            args: None,
         };
         assert_eq!(hook.handle(&fg).await.unwrap(), HookDecision::Allow);
 
@@ -326,6 +329,7 @@ mod tests {
                 elapsed_ms: 1,
             },
             elapsed_ms: 1,
+            args: None,
         };
         assert!(matches!(
             hook.handle(&bg).await.unwrap(),

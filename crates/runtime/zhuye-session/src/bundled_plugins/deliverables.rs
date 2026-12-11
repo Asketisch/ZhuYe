@@ -461,6 +461,11 @@ mod tests {
                 workspace: dir.path().to_path_buf(),
                 summary: "done".into(),
                 tool_calls: 1,
+                termination_reason: String::new(),
+                total_tokens: 0,
+                had_error: false,
+                final_assistant_text: String::new(),
+                executed_tools: Vec::new(),
                 ctx: zhuye_hooks::HookContext {
                     session_id: zhuye_protocol::ThreadId::new(),
                     turn_id: tid,

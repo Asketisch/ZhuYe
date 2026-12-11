@@ -97,6 +97,7 @@ mod tests {
                 elapsed_ms: 0,
             },
             elapsed_ms: 0,
+            args: None,
         }
     }
 
@@ -154,6 +155,7 @@ mod tests {
                 elapsed_ms: 0,
             },
             elapsed_ms: 0,
+            args: None,
         };
         assert_eq!(h.handle(&e).await.unwrap(), HookDecision::Allow);
     }

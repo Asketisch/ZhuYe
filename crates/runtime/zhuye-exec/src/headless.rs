@@ -31,6 +31,24 @@ use crate::runtime_config::{
     apply_coordinator_from_config, build_sanitizer, build_telemetry_sink, init_tracing,
 };
 
+/// CLI / serve 通用的插件装配预设枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliPluginProfile {
+    /// 标准模式（默认开启全部非实验默认插件）。
+    Standard,
+    /// 纯净基座模式（仅保留纯净基座与显式启用插件）。
+    Pure,
+}
+
+impl From<CliPluginProfile> for zhuye_protocol::PluginProfile {
+    fn from(v: CliPluginProfile) -> Self {
+        match v {
+            CliPluginProfile::Standard => Self::Standard,
+            CliPluginProfile::Pure => Self::Pure,
+        }
+    }
+}
+
 /// headless bootstrap 的公共参数(exec / serve 各自的 args 投影)。
 #[derive(Debug, Clone, Default)]
 pub struct HeadlessArgs {
@@ -56,6 +74,10 @@ pub struct HeadlessArgs {
     /// 空 = 按 config 的 `[plugins].enabled_plugins` 挂载(默认);
     /// 非空 = **显式覆盖**配置(SDK 嵌入方按需精确加载,不读全局开关)。
     pub plugins: Option<Vec<String>>,
+    /// 命令行追加禁用的插件 id 列表(`--disable-plugin <id>`)，与 config 禁用表合并。
+    pub disable_plugins: Vec<String>,
+    /// 命令行指定的插件预设档位覆盖（`standard` | `pure`）。
+    pub plugin_profile: Option<zhuye_protocol::PluginProfile>,
 }
 
 /// 解析插件挂载列表:显式 `--plugin` 覆盖优先,否则用 config。
@@ -138,7 +160,25 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     // 0. 尽早加载配置,让 `init_tracing` 能按 [analytics] 决定是否启用 OTLP。
     let config_path = zhuye_config::default_config_path()
         .ok_or_else(|| anyhow::anyhow!("HOME unset; cannot locate config directory"))?;
-    let initial_cfg = zhuye_config::load_default_for_runtime()?;
+    let mut initial_cfg = zhuye_config::load_default_for_runtime()?;
+    if let Some(profile) = args.plugin_profile {
+        initial_cfg.plugins.profile = profile;
+    }
+    for id in &args.disable_plugins {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && !initial_cfg
+                .plugins
+                .disabled_plugins
+                .iter()
+                .any(|existing| existing == trimmed)
+        {
+            initial_cfg
+                .plugins
+                .disabled_plugins
+                .push(trimmed.to_string());
+        }
+    }
     init_tracing(initial_cfg.analytics.as_ref());
 
     // `[sanitize]` 段接到 queue 的脱敏 pass;失败 → warn + fallback 默认。
@@ -151,6 +191,21 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     // 插件 hook),AgentThread 与 TaskManager 共享同一份（委托 `zhuye_session`）。
     let plugin_enabled_ids = resolve_enabled_plugins(args, &initial_cfg);
     let plugin_disabled_ids = initial_cfg.plugins.disabled_plugins.clone();
+    // 修复原因/依据：`plan-mode` 已抽为可关闭插件，若调用方显式请求 `--plan-mode` 但
+    // 当前插件开关或 `pure` 预设已禁用 `plan-mode`，必须 Fail-closed 拒绝启动，
+    // 防止退化为无 `PlanModeGate` 拦截的伪只读状态。
+    if args.plan_mode
+        && !zhuye_plugin::bundled_plugin_enabled_with_profile(
+            "plan-mode",
+            initial_cfg.plugins.profile,
+            &plugin_enabled_ids,
+            &plugin_disabled_ids,
+        )
+    {
+        anyhow::bail!(
+            "--plan-mode 要求启用 'plan-mode' 插件，但当前配置（disabled_plugins 或 pure profile）已将其禁用"
+        );
+    }
     let hook_engine = zhuye_session::build_hook_engine(
         &initial_cfg,
         args.hooks_explicit_only,
@@ -219,7 +274,11 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
         .as_ref()
         .and_then(|s| s.resolved())
         .map(|r| r.max_questions as u32);
-    let gates = zhuye_plugin::bundled_tool_gates(&plugin_enabled_ids, &plugin_disabled_ids);
+    let gates = zhuye_plugin::bundled_tool_gates_with_profile(
+        initial_cfg.plugins.profile,
+        &plugin_enabled_ids,
+        &plugin_disabled_ids,
+    );
     let tools = zhuye_session::default_tool_registry(ask_uq_max, gates);
     // F01:guard 接到注册表 —— 后续 MCP / plugin / runtime 工具注册时扫描定义。
     tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
@@ -673,7 +732,6 @@ async fn bootstrap_session(
             approvals: None,
             cancel: Some(cancel),
             session_id: Some(thread_id),
-            prompt_selection: None,
             telemetry: telemetry_sink.clone(),
             audit_log: Some(audit_log),
             quota_tracker: quota_tracker.clone(),
@@ -738,7 +796,6 @@ async fn bootstrap_session(
     factory.set_rollout_base(zhuye_rollout::path::default_base());
 
     let cfg_for_reload = cfg.clone();
-    let goal_slot = cfg.goal.clone();
     let thread = Arc::new(AgentThread::new(
         cfg,
         registry.clone(),
@@ -795,13 +852,13 @@ async fn bootstrap_session(
         })),
     )
     .await;
-    let _lsp_manager = bootstrap_lsp(
-        &initial_cfg,
-        reload_tx.clone(),
-        tools.clone(),
-        initial_cfg.plugins.is_disabled("lsp"),
-    )
-    .await;
+    let lsp_disabled = initial_cfg.plugins.is_disabled("lsp")
+        || (initial_cfg.plugins.profile == zhuye_protocol::PluginProfile::Pure
+            && !enabled_plugins
+                .iter()
+                .any(|e| e.split('@').next() == Some("lsp")));
+    let _lsp_manager =
+        bootstrap_lsp(&initial_cfg, reload_tx.clone(), tools.clone(), lsp_disabled).await;
     tools.register(Arc::new(zhuye_mcp::ListMcpResourcesTool::new(
         mcp_manager.clone(),
     )));
@@ -817,6 +874,16 @@ async fn bootstrap_session(
 
     let (prompt_sections_sink, traffic_transforms_sink) =
         zhuye_session::thread_plugin_sinks(&thread);
+    let resumed_prompt_selection = resume
+        .as_ref()
+        .and_then(|b| b.hydrated.as_ref())
+        .and_then(|h| h.prompt_selection.clone())
+        .flatten();
+    let plugin_extras = zhuye_session::thread_runtime_plugin_extras_with_selection(
+        &thread,
+        &initial_cfg,
+        resumed_prompt_selection.clone(),
+    );
     let runtime_plugins =
         zhuye_session::default_runtime_plugins(zhuye_session::DefaultRuntimePluginContext {
             cfg: &initial_cfg,
@@ -828,6 +895,7 @@ async fn bootstrap_session(
             spill_registry: Some(thread.spill_registry()),
             nested_executor: Some(thread.nested_tool_executor()),
             memory_editor: None,
+            initial_prompt_selection: resumed_prompt_selection,
         });
     let plugin_runtime = bootstrap_plugins_v2(
         tools.clone(),
@@ -846,6 +914,7 @@ async fn bootstrap_session(
             runtime_plugins,
             prompt_sections_sink: Some(prompt_sections_sink),
             traffic_transforms_sink: Some(traffic_transforms_sink),
+            extra: plugin_extras,
         },
     )
     .await;
@@ -873,12 +942,12 @@ async fn bootstrap_session(
         );
     }
 
-    zhuye_session::wire_goal_queue_plugin(
+    zhuye_session::wire_goal_queue_plugin_with_profile(
+        initial_cfg.plugins.profile,
         &enabled_plugins,
         &initial_cfg.plugins.disabled_plugins,
         &tools,
         &thread,
-        goal_slot,
         thread_id,
         true,
     );

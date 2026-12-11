@@ -11,7 +11,6 @@ use zhuye_protocol::{
 
 use super::turn_runner::abort_queued_turns;
 use super::{LoopState, SessionShared};
-use crate::plan::{FALLBACK_PLAN_MARKDOWN, read_latest_plan_file};
 use crate::session_io::{apply_permission_mode_change, fan_out_session};
 
 /// `/compact` 请求排队到下一回合 `pre_loop` 执行，并发出即时确认事件。
@@ -75,16 +74,11 @@ pub(super) async fn handle_interrupt(
     }
 
     abort_queued_turns(&mut state.pending, AbortReason::UserInterrupt).await;
-    // 用户主动中断时撤销直连 Goal 的自动续跑；若为直连模式一并退出，避免后续正常对话误续触发校验。
-    *shared.pending_goal_wake.lock() = false;
-    let should_exit_standalone_goal = shared
-        .cfg
-        .goal
-        .read()
-        .as_ref()
-        .is_some_and(|g| !g.is_externally_driven());
-    if should_exit_standalone_goal {
-        handle_exit_goal_mode(shared);
+    // 用户主动中断时清空待触发的扩展自动续跑队列，并通知中断监听器清理状态（如直连 goal-mode）。
+    shared.pending_scheduled_turns.lock().clear();
+    let listeners = shared.cfg.plugin_interrupt_listeners.read().clone();
+    for listener in listeners {
+        listener.on_interrupt(None);
     }
     // v1.4 A1:真中断 —— 对所有在飞回合的 turn 级令牌执行 cancel。
     let cancelled: Vec<TurnId> = {
@@ -158,9 +152,7 @@ pub(super) async fn handle_shutdown(
     abort_queued_turns(&mut state.pending, AbortReason::Shutdown).await;
     // 先触发取消令牌:任何正在 graph.run() 里跑的 turn 都会收到取消信号并尽快收尾。
     shared.cfg.cancel.cancel();
-    // v1.x 修复:Shutdown 时清空在途 plan 审批 waiter。
-    shared.plan_approval_gate.cancel_all();
-    // v1.6:SessionEnd hook —— 显式关闭路径(与 SessionStart 配对)。
+    // v1.6:SessionEnd hook —— 显式关闭路径(与 SessionStart 配对)，并通知已挂载插件清理在途交互（如 Plan waiter）。
     let _ = shared
         .hook_engine
         .dispatch(&HookEvent::SessionEnd {
@@ -201,40 +193,6 @@ pub(super) fn handle_kill_background_task(shared: &SessionShared, task_id: Strin
     if !killed {
         tracing::debug!(%task_id, "kill_background_task: unknown or terminal task");
     }
-}
-
-/// 请求进入 Plan 模式（经由 `PlanCoordinator` 与工具路径共享同源状态机）。
-pub(super) async fn handle_enter_plan_mode(
-    shared: &SessionShared,
-    state: &LoopState,
-    turn_tx: mpsc::Sender<Event>,
-    sub_id: String,
-    task: String,
-) {
-    shared
-        .plan_coordinator()
-        .dispatch_request(turn_tx, sub_id, task, shared.has_persisted_session(state))
-        .await;
-}
-
-/// 提交 Plan 计划等待审批（优先读取 `.zhuye/plan/` 最新计划文件，回退内置模板）。
-pub(super) async fn handle_exit_plan_mode(
-    shared: &SessionShared,
-    state: &LoopState,
-    turn_tx: mpsc::Sender<Event>,
-    sub_id: String,
-) {
-    let markdown = read_latest_plan_file(&shared.cfg.current_workspace())
-        .unwrap_or_else(|| FALLBACK_PLAN_MARKDOWN.to_string());
-    shared
-        .plan_coordinator()
-        .dispatch_ready(
-            turn_tx,
-            sub_id,
-            markdown,
-            shared.has_persisted_session(state),
-        )
-        .await;
 }
 
 /// v1.x S4:`/effort` 调节下一轮 `model_call` 的 thinking effort 并失效缓存保温。
@@ -289,7 +247,13 @@ fn apply_mode_and_cancel_plans(
     state: &LoopState,
     target: zhuye_protocol::PermissionMode,
 ) {
-    shared.plan_approval_gate.cancel_all();
+    let from = shared.cfg.permission_mode();
+    if from != target {
+        let listeners = shared.cfg.plugin_mode_listeners.read().clone();
+        for listener in listeners {
+            listener.on_permission_mode_changing(from, target);
+        }
+    }
     let prefix_cache = crate::prompt_cache::PromptPrefixCache::from_config(&shared.cfg);
     apply_permission_mode_change(
         &shared.cfg.permission_mode,
@@ -301,70 +265,6 @@ fn apply_mode_and_cancel_plans(
         &shared.turn_subs,
         shared.has_persisted_session(state),
     );
-}
-
-/// v1.2 P1:进入目标模式 —— 装配 `GoalController`；无可用 LLM client 时诚实报错。
-pub(super) async fn handle_enter_goal_mode(
-    shared: &SessionShared,
-    turn_tx: &mpsc::Sender<Event>,
-    goal: String,
-    verify_command: Option<String>,
-    token_budget: Option<u64>,
-    source_command: Option<&str>,
-) {
-    let mut spec = shared
-        .cfg
-        .policy
-        .resolve(zhuye_llm::policy::Role::Main)
-        .primary
-        .clone();
-    if spec.is_empty() {
-        spec = shared.cfg.current_model();
-    }
-    let Some(nc) = shared.registry.next_for(&spec, &[]) else {
-        // 如实上报 error 事件，避免前端「目标模式」指示亮起而后端实际未激活。
-        tracing::warn!("goal: no LLM client available for verification");
-        let ev = Event::new(
-            zhuye_protocol::EVENT_ID_NONE,
-            EventMsg::Error(zhuye_protocol::ErrorEvent {
-                code: "GOAL_NO_CLIENT".into(),
-                message: "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
-                    .into(),
-                details: None,
-            }),
-        );
-        shared.emit_both(turn_tx, ev).await;
-        return;
-    };
-    let verify_model = spec
-        .split_once('/')
-        .map_or(spec.as_str(), |(_, m)| m)
-        .to_string();
-    let externally_driven = source_command == Some(super::QUEUE_GOAL_DRIVER_SOURCE);
-    let controller = Arc::new(
-        zhuye_goal::GoalController::new(
-            &goal,
-            verify_command,
-            token_budget,
-            nc.client.clone(),
-            shared.cfg.cancel.clone(),
-            shared.cfg.telemetry.clone(),
-        )
-        .with_model(verify_model)
-        .with_external_driver(externally_driven),
-    );
-    *shared.pending_goal_wake.lock() = false;
-    *shared.cfg.goal.write() = Some(controller);
-    tracing::info!(goal = %goal, externally_driven, "goal mode entered");
-}
-
-/// 退出目标模式并清空控制器状态。
-pub(super) fn handle_exit_goal_mode(shared: &SessionShared) {
-    *shared.pending_goal_wake.lock() = false;
-    if let Some(c) = shared.cfg.goal.write().take() {
-        c.clear();
-    }
-    tracing::info!("goal mode exited");
 }
 
 /// v1.3 安全基线:legacy `PermissionMode::Bypass` 仅因序列化兼容保留，入口一律降级为 `Prompt`。

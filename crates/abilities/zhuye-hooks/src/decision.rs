@@ -64,8 +64,37 @@ pub enum HookDecision {
     },
     /// 由 hook 附带下发一条协议事件（例如 `TurnSettled` 产出的 `EventMsg::WorkspaceChanges` JSON 载荷）。
     EmitEvent(serde_json::Value),
+    /// 在 `BeforeModelCall` 中按名隐藏当前步骤可见工具，并可声明在收尾步保留受控工具。
+    FilterTools {
+        #[serde(default)]
+        hide: Vec<String>,
+        #[serde(default)]
+        preserve_on_wrapup: bool,
+    },
+    /// 在 `PostToolUse` 中改写或补充工具输出内容与可选扩展 metadata。
+    RewriteToolOutput {
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<serde_json::Value>,
+    },
+    /// 在 `TurnSettled` 收尾后请求入队下一轮续跑输入并可选触发唤醒事件。
+    ScheduleNextTurn {
+        input: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        emit_wake: bool,
+    },
     /// 单次 hook 调用返回的多重决策。
     Combined(Vec<HookDecision>),
+}
+
+/// 从 `HookDecision::ScheduleNextTurn` 提取的下一轮续跑指令。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledTurnDirective {
+    pub input: String,
+    pub reason: String,
+    pub emit_wake: bool,
 }
 
 /// 配额耗尽事件的附加元数据(供 `AfterModelCall` 触发 `QuotaExhausted` 协议事件)。
@@ -134,6 +163,14 @@ pub struct ResolvedDecision {
     pub cooldowns: Vec<CooldownDirective>,
     /// 所有 `EmitEvent` 叶子的序列化协议事件载荷(按出现序)。
     pub emitted_events: Vec<serde_json::Value>,
+    /// 所有 `FilterTools` 要求当前调用隐藏的工具名（按出现序去重保留）。
+    pub hidden_tools: Vec<String>,
+    /// 任一 `FilterTools` 声明在 `force_final_answer` 阶段仍需保留工具架构。
+    pub preserve_tools_on_wrapup: bool,
+    /// 若任一 `RewriteToolOutput` 生效，保留最后一个覆写输出文本与可选 metadata。
+    pub rewritten_tool_output: Option<(String, Option<serde_json::Value>)>,
+    /// 所有 `ScheduleNextTurn` 请求入队与唤醒的续跑指令（按出现序）。
+    pub scheduled_next_turns: Vec<ScheduledTurnDirective>,
 }
 
 impl ResolvedDecision {
@@ -214,6 +251,37 @@ impl HookDecision {
                 if !ev.is_null() {
                     out.emitted_events.push(ev.clone());
                 }
+            }
+            HookDecision::FilterTools {
+                hide,
+                preserve_on_wrapup,
+            } => {
+                for tool_name in hide {
+                    if !out
+                        .hidden_tools
+                        .iter()
+                        .any(|existing| existing == tool_name)
+                    {
+                        out.hidden_tools.push(tool_name.clone());
+                    }
+                }
+                if *preserve_on_wrapup {
+                    out.preserve_tools_on_wrapup = true;
+                }
+            }
+            HookDecision::RewriteToolOutput { output, metadata } => {
+                out.rewritten_tool_output = Some((output.clone(), metadata.clone()));
+            }
+            HookDecision::ScheduleNextTurn {
+                input,
+                reason,
+                emit_wake,
+            } => {
+                out.scheduled_next_turns.push(ScheduledTurnDirective {
+                    input: input.clone(),
+                    reason: reason.clone(),
+                    emit_wake: *emit_wake,
+                });
             }
             HookDecision::Allow => {}
         }
@@ -384,5 +452,41 @@ mod tests {
         assert_eq!(r.cooldowns[0].label, "k1");
         assert!(r.cooldowns[0].quota_notice.is_some());
         assert_eq!(r.cooldowns[1].label, "k2");
+    }
+
+    #[test]
+    fn resolve_filter_tools_rewrite_and_schedule_next_turn() {
+        let d = HookDecision::Combined(vec![
+            HookDecision::FilterTools {
+                hide: vec!["write".into(), "edit".into()],
+                preserve_on_wrapup: false,
+            },
+            HookDecision::FilterTools {
+                hide: vec!["edit".into(), "delete_file".into()],
+                preserve_on_wrapup: true,
+            },
+            HookDecision::RewriteToolOutput {
+                output: "Plan approved".into(),
+                metadata: Some(serde_json::json!({"approved": true})),
+            },
+            HookDecision::ScheduleNextTurn {
+                input: "continue next step".into(),
+                reason: "goal_unmet".into(),
+                emit_wake: true,
+            },
+        ]);
+        let r = d.resolve();
+        assert_eq!(r.hidden_tools, vec!["write", "edit", "delete_file"]);
+        assert!(r.preserve_tools_on_wrapup);
+        assert_eq!(
+            r.rewritten_tool_output,
+            Some((
+                "Plan approved".into(),
+                Some(serde_json::json!({"approved": true}))
+            ))
+        );
+        assert_eq!(r.scheduled_next_turns.len(), 1);
+        assert!(r.scheduled_next_turns[0].emit_wake);
+        assert_eq!(r.scheduled_next_turns[0].input, "continue next step");
     }
 }

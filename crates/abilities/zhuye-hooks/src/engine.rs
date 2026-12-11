@@ -264,6 +264,10 @@ impl HookEngine {
         let mut switched_model: Option<HookDecision> = None;
         let mut cooldowns: Vec<HookDecision> = Vec::new();
         let mut emitted_events: Vec<HookDecision> = Vec::new();
+        let mut hidden_tools: Vec<String> = Vec::new();
+        let mut preserve_on_wrapup = false;
+        let mut rewritten_output: Option<HookDecision> = None;
+        let mut scheduled_turns: Vec<HookDecision> = Vec::new();
         let mut permission_override = None;
 
         for d in flat {
@@ -292,6 +296,23 @@ impl HookEngine {
                 }
                 HookDecision::EmitEvent(_) => {
                     emitted_events.push(d);
+                }
+                HookDecision::FilterTools {
+                    hide,
+                    preserve_on_wrapup: preserve,
+                } => {
+                    for name in hide {
+                        if !hidden_tools.iter().any(|existing| existing == &name) {
+                            hidden_tools.push(name);
+                        }
+                    }
+                    preserve_on_wrapup |= preserve;
+                }
+                HookDecision::RewriteToolOutput { .. } => {
+                    rewritten_output = Some(d);
+                }
+                HookDecision::ScheduleNextTurn { .. } => {
+                    scheduled_turns.push(d);
                 }
                 // 修复原因：调用方依赖合并结果应用权限覆盖，丢弃会使限制失效。
                 HookDecision::PermissionOverride(mode) => permission_override = Some(mode),
@@ -350,6 +371,16 @@ impl HookEngine {
         }
         parts.extend(cooldowns);
         parts.extend(emitted_events);
+        if !hidden_tools.is_empty() || preserve_on_wrapup {
+            parts.push(HookDecision::FilterTools {
+                hide: hidden_tools,
+                preserve_on_wrapup,
+            });
+        }
+        if let Some(rw) = rewritten_output {
+            parts.push(rw);
+        }
+        parts.extend(scheduled_turns);
         for m in injected {
             parts.push(HookDecision::InjectMessage(m));
         }

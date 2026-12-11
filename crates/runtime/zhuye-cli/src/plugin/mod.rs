@@ -144,124 +144,209 @@ fn render_install_report(report: &zhuye_plugin::InstallReport, marketplace: &str
     }
 }
 
-/// `zhuye plugin list` —— 表格列出已装 + 是否启用。
+/// `zhuye plugin list` —— 表格列出已装外部插件与内建 bundled 插件（含启用状态与 profile）。
 pub fn list() -> anyhow::Result<()> {
     let (mgr, cfg) = load_manager_and_config()?;
     let enabled: HashSet<String> = cfg.plugins.enabled_plugins.iter().cloned().collect();
     let rows = mgr.list_with_enabled(&enabled);
     if rows.is_empty() {
+        // 修复原因/依据:保留既有 `no plugins installed` 短语供 `tests/rust/cli_modules.sh` 校验外部安装列表为空。
         println!("(no plugins installed; run `zhuye plugin install <path>` to add one)");
-        return Ok(());
-    }
-    println!(
-        "{:<28}  {:<8}  {:<8}  {:<10}  {:<10}  installed_path",
-        "id", "scope", "version", "status", "updated"
-    );
-    for (id, entry, on) in rows {
-        let status = if on { "enabled" } else { "installed" };
-        let updated = entry.last_updated.format("%Y-%m-%d");
+    } else {
         println!(
-            "{:<28}  {:<8}  {:<8}  {:<10}  {:<10}  {}",
-            id,
-            scope_label(entry.scope),
-            entry.version,
-            status,
-            updated,
-            entry.install_path.display()
+            "{:<28}  {:<8}  {:<8}  {:<10}  {:<10}  installed_path",
+            "id", "scope", "version", "status", "updated"
         );
+        for (id, entry, on) in rows {
+            let disabled = cfg.plugins.is_disabled(id.name());
+            let status = if disabled {
+                "disabled"
+            } else if on {
+                "enabled"
+            } else {
+                "installed"
+            };
+            let updated = entry.last_updated.format("%Y-%m-%d");
+            println!(
+                "{:<28}  {:<8}  {:<8}  {:<10}  {:<10}  {}",
+                id,
+                scope_label(entry.scope),
+                entry.version,
+                status,
+                updated,
+                entry.install_path.display()
+            );
+        }
+    }
+    println!();
+    println!("Builtin bundled plugins (profile={}):", cfg.plugins.profile);
+    println!(
+        "{:<20}  {:<10}  {:<10}  {:<10}",
+        "name", "default", "status", "source"
+    );
+    for &(name, default_on) in zhuye_plugin::BUNDLED_PLUGIN_DEFAULTS {
+        let active = zhuye_plugin::bundled_plugin_enabled_with_profile(
+            name,
+            cfg.plugins.profile,
+            &cfg.plugins.enabled_plugins,
+            &cfg.plugins.disabled_plugins,
+        );
+        let status = if active {
+            "enabled"
+        } else if cfg.plugins.is_disabled(name) {
+            "disabled"
+        } else {
+            "off"
+        };
+        let def_label = if default_on { "on" } else { "off" };
+        println!("{:<20}  {:<10}  {:<10}  builtin", name, def_label, status);
     }
     Ok(())
 }
 
-/// `zhuye plugin info <id>` —— 单条详细(对齐 `zhuye mcp show`)。
+/// `zhuye plugin info <id>` —— 单条详细(支持已装插件与内建 bundled 插件)。
 pub fn info(id_str: &str) -> anyhow::Result<()> {
     let (mgr, cfg) = load_manager_and_config()?;
-    let id = parse_id(id_str)?;
-    let Some(entry) = mgr.lookup_entry(&id) else {
-        return Err(anyhow!("plugin '{id}' not installed"));
-    };
-    let enabled = cfg.plugins.is_enabled(id.as_str());
-    let enabled_at = cfg
-        .plugins
-        .enabled_plugins
-        .iter()
-        .find(|p| *p == id.as_str())
-        .cloned()
-        .unwrap_or_default();
-    println!("id            : {id}");
-    println!("scope         : {}", scope_label(entry.scope));
-    println!("version       : {}", entry.version);
-    println!(
-        "status        : {}",
-        if enabled { "enabled" } else { "installed" }
-    );
-    println!("install_path  : {}", entry.install_path.display());
-    println!(
-        "installed_at  : {}",
-        entry.installed_at.format("%Y-%m-%d %H:%M:%SZ")
-    );
-    println!(
-        "last_updated  : {}",
-        entry.last_updated.format("%Y-%m-%d %H:%M:%SZ")
-    );
-    if enabled {
-        println!("enabled_in    : config.toml#plugins.enabled_plugins");
-        println!("  └─ entry    : {enabled_at}");
-    } else {
-        println!("enabled_in    : (not in config.toml#plugins.enabled_plugins)");
+    let target = parse_id_or_bundled(id_str)?;
+    if let Some(entry) = target.full_id.as_ref().and_then(|id| mgr.lookup_entry(id)) {
+        let id = target.full_id.as_ref().expect("checked");
+        let enabled = cfg.plugins.is_enabled(id.as_str());
+        let enabled_at = cfg
+            .plugins
+            .enabled_plugins
+            .iter()
+            .find(|p| *p == id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        println!("id            : {id}");
+        println!("scope         : {}", scope_label(entry.scope));
+        println!("version       : {}", entry.version);
+        println!(
+            "status        : {}",
+            if enabled { "enabled" } else { "installed" }
+        );
+        println!("install_path  : {}", entry.install_path.display());
+        println!(
+            "installed_at  : {}",
+            entry.installed_at.format("%Y-%m-%d %H:%M:%SZ")
+        );
+        println!(
+            "last_updated  : {}",
+            entry.last_updated.format("%Y-%m-%d %H:%M:%SZ")
+        );
+        if enabled {
+            println!("enabled_in    : config.toml#plugins.enabled_plugins");
+            println!("  └─ entry    : {enabled_at}");
+        } else {
+            println!("enabled_in    : (not in config.toml#plugins.enabled_plugins)");
+        }
+        return Ok(());
     }
-    Ok(())
+    if zhuye_plugin::is_bundled_plugin(&target.short_name) {
+        let name = &target.short_name;
+        let default_on = zhuye_plugin::bundled_plugin_default_on(name);
+        let active = zhuye_plugin::bundled_plugin_enabled_with_profile(
+            name,
+            cfg.plugins.profile,
+            &cfg.plugins.enabled_plugins,
+            &cfg.plugins.disabled_plugins,
+        );
+        println!("id              : {name}@builtin");
+        println!("scope           : builtin");
+        println!("profile         : {}", cfg.plugins.profile);
+        println!("default_enabled : {default_on}");
+        println!(
+            "status          : {}",
+            if active { "enabled" } else { "disabled" }
+        );
+        println!("explicit_disable: {}", cfg.plugins.is_disabled(name));
+        return Ok(());
+    }
+    Err(anyhow!("plugin '{}' not installed", target.display))
 }
 
-/// `zhuye plugin enable <id>` —— 写 ZhuyeConfig.plugins.enabled_plugins;
-/// 若此前被显式禁用(默认开的门控插件),同时从 disabled_plugins 移除。
+/// `zhuye plugin enable <id>` —— 启用已安装插件或内建 bundled 插件；
+/// 自动按插件短名清理 `disabled_plugins` 中的残留禁用条目。
 pub fn enable(id_str: &str) -> anyhow::Result<()> {
     let (mgr, mut cfg) = load_manager_and_config()?;
-    let id = parse_id(id_str)?;
-    // 校验 installed(否则 enable 一个不存在的 plugin 没意义)。
-    if mgr.lookup_entry(&id).is_none() {
+    let target = parse_id_or_bundled(id_str)?;
+    let is_bundled = zhuye_plugin::is_bundled_plugin(&target.short_name);
+    let installed = target
+        .full_id
+        .as_ref()
+        .is_some_and(|id| mgr.lookup_entry(id).is_some());
+    // 非内建且未在磁盘安装，拒绝 enable。
+    if !installed && !is_bundled {
         return Err(anyhow!(
-            "plugin '{id}' not installed; run `zhuye plugin install <path>` first"
+            "plugin '{}' not installed; run `zhuye plugin install <path>` first",
+            target.display
         ));
     }
-    let key = id.to_string();
+
     let mut changed = false;
-    if !cfg.plugins.enabled_plugins.iter().any(|p| p == &key) {
-        cfg.plugins.enabled_plugins.push(key.clone());
-        changed = true;
-    }
-    // 门控插件可能先被 disable(进了 disabled_plugins)再 enable ——
-    // 从禁用表移除,恢复默认/启用语义。
+    // 修复原因/依据：此前只按完整 `<name>@<marketplace>` 删除 `disabled_plugins`，若用户在
+    // config.toml 中手写了裸名 `plan-mode`，`enable plan-mode@builtin` 会留下禁用残留。
     let before_disabled = cfg.plugins.disabled_plugins.len();
-    cfg.plugins.disabled_plugins.retain(|p| p != &key);
+    cfg.plugins
+        .disabled_plugins
+        .retain(|p| p.split('@').next() != Some(target.short_name.as_str()));
     if cfg.plugins.disabled_plugins.len() != before_disabled {
         changed = true;
     }
+
+    let need_enabled_entry = installed
+        || !zhuye_plugin::bundled_plugin_default_on(&target.short_name)
+        || cfg.plugins.profile == zhuye_protocol::PluginProfile::Pure;
+    if need_enabled_entry {
+        let entry_key = target
+            .full_id
+            .as_ref()
+            .map_or_else(|| target.short_name.clone(), ToString::to_string);
+        let already = if is_bundled {
+            cfg.plugins
+                .enabled_plugins
+                .iter()
+                .any(|p| p.split('@').next() == Some(target.short_name.as_str()))
+        } else {
+            cfg.plugins.enabled_plugins.iter().any(|p| p == &entry_key)
+        };
+        if !already {
+            cfg.plugins.enabled_plugins.push(entry_key);
+            changed = true;
+        }
+    }
+
     if changed {
         save_config(&cfg)?;
     }
-    println!("enabled {id} (added to config.toml#plugins.enabled_plugins)");
+    println!("enabled {} (config.toml updated)", target.display);
     println!("Restart `zhuye exec` to load capabilities.");
     Ok(())
 }
 
-/// `zhuye plugin disable <id>` —— 从 enabled_plugins 移除;**仅对门控型
-/// bundled 插件**(web-search / notebook / goal-queue 等,查
-/// `is_bundled_plugin`)同时写入 disabled_plugins —— 对默认开插件仅移出
-/// enabled 是 no-op(默认开不依赖 enabled 列表)。marketplace / 第三方
-/// 插件保持旧语义:只从 enabled 移除,不留禁用痕迹。
+/// `zhuye plugin disable <id>` —— 按短名清理 `enabled_plugins`，对所有内建 bundled
+/// 插件（支持裸名与 `<name>@builtin`）写入 `disabled_plugins` 实现明确关闭。
 pub fn disable(id_str: &str) -> anyhow::Result<()> {
     let (_mgr, mut cfg) = load_manager_and_config()?;
-    let id = parse_id(id_str)?;
-    let key = id.to_string();
+    let target = parse_id_or_bundled(id_str)?;
+    let is_bundled = zhuye_plugin::is_bundled_plugin(&target.short_name);
+
     let before = cfg.plugins.enabled_plugins.len();
-    cfg.plugins.enabled_plugins.retain(|p| p != &key);
+    if is_bundled {
+        cfg.plugins
+            .enabled_plugins
+            .retain(|p| p.split('@').next() != Some(target.short_name.as_str()));
+    } else if let Some(id) = &target.full_id {
+        let key = id.to_string();
+        cfg.plugins.enabled_plugins.retain(|p| p != &key);
+    }
     let removed_from_enabled = cfg.plugins.enabled_plugins.len() != before;
-    // 仅门控插件写入显式禁用表(幂等);非门控插件写禁用表没有判定
-    // 消费方,只会在卸载后的 config dump 里留残迹。
-    let added_to_disabled = if zhuye_plugin::is_bundled_plugin(id.name()) {
-        if !cfg.plugins.disabled_plugins.iter().any(|p| p == &key) {
-            cfg.plugins.disabled_plugins.push(key);
+
+    let added_to_disabled = if is_bundled {
+        if !cfg.plugins.is_disabled(&target.short_name) {
+            cfg.plugins
+                .disabled_plugins
+                .push(target.storage_disable_key.clone());
             true
         } else {
             false
@@ -273,12 +358,18 @@ pub fn disable(id_str: &str) -> anyhow::Result<()> {
         save_config(&cfg)?;
     }
     if added_to_disabled {
-        // 门控插件默认开:不依赖 enabled 列表,靠 disabled_plugins 关闭。
-        println!("disabled {id} (added to config.toml#plugins.disabled_plugins)");
+        // 门控与内建插件默认开:靠 disabled_plugins 关闭。
+        println!(
+            "disabled {} (added to config.toml#plugins.disabled_plugins)",
+            target.display
+        );
     } else if removed_from_enabled {
-        println!("disabled {id} (removed from enabled_plugins)");
+        println!("disabled {} (removed from enabled_plugins)", target.display);
     } else {
-        println!("{id} was not in config.toml#plugins.enabled_plugins (no-op)");
+        println!(
+            "{} was not in config.toml#plugins.enabled_plugins (no-op)",
+            target.display
+        );
     }
     println!("Restart `zhuye exec` to unload capabilities.");
     Ok(())
@@ -363,6 +454,35 @@ fn format_marketplace_source(src: &zhuye_plugin::manifest::MarketplaceSource) ->
 /// 应本地 install 与 builtin 插件,是合法的 plugin id 形态。
 fn parse_id(s: &str) -> anyhow::Result<PluginId> {
     PluginId::parse_user_input(s).map_err(|e| anyhow!("invalid plugin id '{s}': {e}"))
+}
+
+struct ParsedPluginTarget {
+    full_id: Option<PluginId>,
+    short_name: String,
+    display: String,
+    storage_disable_key: String,
+}
+
+/// 解析 `<name>@<marketplace>` 或裸内建插件名（如 `"plan-mode"`）。
+fn parse_id_or_bundled(s: &str) -> anyhow::Result<ParsedPluginTarget> {
+    if !s.contains('@') && zhuye_plugin::is_bundled_plugin(s) {
+        let full_id = PluginId::parse_user_input(&format!("{s}@builtin")).ok();
+        return Ok(ParsedPluginTarget {
+            full_id,
+            short_name: s.to_string(),
+            display: s.to_string(),
+            storage_disable_key: s.to_string(),
+        });
+    }
+    let id = parse_id(s)?;
+    let short_name = id.name().to_string();
+    let display = id.to_string();
+    Ok(ParsedPluginTarget {
+        storage_disable_key: display.clone(),
+        full_id: Some(id),
+        short_name,
+        display,
+    })
 }
 
 /// 把 scope enum 格式化为 short label。

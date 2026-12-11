@@ -307,6 +307,9 @@ pub enum Op {
         /// 要终止的后台任务 id（如 `bg-...`）。
         task_id: String,
     },
+
+    /// 查询当前会话的插件启用状态与 profile 配置（应答为 `EventMsg::PluginState`）。
+    QueryPlugins,
 }
 
 /// v1.3 SDK:客户端注册的自定义工具声明(spec 由客户端提供,
@@ -362,6 +365,7 @@ impl Op {
             Op::CancelSideChannel { .. } => "cancel_side_channel",
             Op::QuerySideChannels { .. } => "query_side_channels",
             Op::KillBackgroundTask { .. } => "kill_background_task",
+            Op::QueryPlugins => "query_plugins",
         }
     }
 }

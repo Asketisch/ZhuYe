@@ -21,7 +21,6 @@ pub mod ledger;
 /// F63/F64/F65:引擎杂项(dry-run / 截止时间 / 通知栈 / ADR / 人话错误)。
 #[cfg(feature = "experimental")]
 pub mod misc;
-pub mod plan;
 pub mod poisoned;
 /// 请求级系统提示词前缀缓存与原子失效协调器。
 pub mod prompt_cache;

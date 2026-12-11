@@ -92,6 +92,9 @@ impl Tool for FloorEnforcingTool {
     fn parameters_schema(&self) -> serde_json::Value {
         self.inner.parameters_schema()
     }
+    fn always_visible(&self) -> bool {
+        self.inner.always_visible()
+    }
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
     }
@@ -455,6 +458,16 @@ impl ToolRegistry {
         let mut names: Vec<_> = self.tools.read().keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// 收集当前注册表中声明 `always_visible() == true` 的全部工具名。
+    pub fn always_visible_names(&self) -> std::collections::HashSet<String> {
+        self.tools
+            .read()
+            .iter()
+            .filter(|&(_, (_, tool))| tool.always_visible())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// v1.1.0 Phase 4:批量注册工具,排除 `excluded` 列表里的工具名。

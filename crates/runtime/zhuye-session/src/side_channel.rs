@@ -135,6 +135,7 @@ pub fn build_side_channel_factory(
                 Some(build_sanitizer(cfg.sanitize.as_ref())),
                 None,
             );
+            crate::extensions::mount_side_channel_plugins(&thread, &cfg, &model, &registry);
             thread.register_hook(InheritedPlanGate::new(security.parent_mode.clone()));
             Ok(thread)
         },

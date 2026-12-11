@@ -48,7 +48,8 @@ pub use library::{
 };
 pub use resources::{PromptResources, copy, prompts};
 pub use sections::{
-    PromptSectionContext, PromptSectionContributor, SectionPlacement, compute_sections_fingerprint,
+    ActivePromptPolicySnapshot, PromptSectionContext, PromptSectionContributor, PromptTransform,
+    PromptTransformContext, SectionPlacement, ToolSpecTransform, compute_sections_fingerprint,
 };
 pub use template::{PromptError, render, render_with};
 

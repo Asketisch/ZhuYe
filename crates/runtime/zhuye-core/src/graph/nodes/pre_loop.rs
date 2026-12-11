@@ -1,9 +1,7 @@
 //! `pre_loop` 节点 — M4:完整的 turn 前置流水线。
 
 use zhuye_llm::ChatMessage;
-use zhuye_protocol::{
-    AbortReason, ContextCompactedStrategy, Event, EventMsg, PermissionMode, RolloutRecord,
-};
+use zhuye_protocol::{ContextCompactedStrategy, Event, EventMsg, PermissionMode, RolloutRecord};
 use zhuye_recovery::{MetaKind, RecoveryEntry};
 
 use crate::graph::GraphNode;
@@ -19,6 +17,7 @@ struct CollectedPluginSections {
     frozen: Vec<(String, String)>,
     dynamic: Vec<(String, String)>,
     frozen_fingerprint: u64,
+    suppresses_default_final: bool,
 }
 
 /// 收集并按 `section_id` 确定性排序插件提示词段，区分冻结头部与尾部动态提醒。
@@ -26,6 +25,8 @@ fn collect_plugin_prompt_sections(
     state: &AgentState,
     ctx: &NodeContext,
     model_spec: &str,
+    visible_tools: &[String],
+    previous_abort_reason: Option<zhuye_protocol::AbortReason>,
 ) -> CollectedPluginSections {
     let mut contributors = ctx.env.plugin_prompt_sections.read().clone();
     contributors.sort_by(|a, b| a.section_id().cmp(b.section_id()));
@@ -37,11 +38,21 @@ fn collect_plugin_prompt_sections(
         workspace: &workspace,
         model_spec,
         turn_meter_line: Some(&meter_line),
+        permission_mode: ctx.env.permission_mode(),
+        visible_tools,
+        iteration: state.iteration as usize,
+        max_iterations: ctx.max_iterations as usize,
+        previous_abort_reason,
+        turn_id: Some(ctx.turn_id),
     };
     let mut core_override = None;
     let mut frozen = Vec::new();
     let mut dynamic = Vec::new();
+    let mut suppresses_default_final = false;
     for contributor in contributors {
+        if contributor.suppresses_default_final_ephemeral(&render_ctx) {
+            suppresses_default_final = true;
+        }
         let Some(body) = contributor.render_with_context(&render_ctx) else {
             continue;
         };
@@ -73,6 +84,7 @@ fn collect_plugin_prompt_sections(
         frozen,
         dynamic,
         frozen_fingerprint,
+        suppresses_default_final,
     }
 }
 
@@ -165,31 +177,22 @@ pub(super) fn compose_prompt_core(
     context: &crate::graph::state::PromptCoreContext,
     set: &zhuye_prompt::PromptSet,
 ) -> String {
-    let use_plugin_override =
-        context.custom_main.is_none() && context.plugin_core_override.is_some();
     let agent_prompt = context
         .custom_main
         .as_deref()
         .or(context.plugin_core_override.as_deref())
         .unwrap_or_else(|| set.get_or("system.main", "你是一名编码助手。"));
-    let guidance = if use_plugin_override {
-        None
-    } else {
-        set.get("system.plan-mode")
-            .filter(|value| !zhuye_prompt::is_section_off(value))
-    };
     let mut core = zhuye_prompt::LayeredPrompt::compose_core_with_guidance(
         agent_prompt,
         &context.memory,
-        guidance,
+        None,
     );
-    // v1.x F19:Persona / 用户偏好段 —— 用户显式声明,插在 Plan Mode /
-    // Memory 等运行时段之前,权威顺序靠前表达(见 append_persona_section
-    // 的锚点文档)。空段(无文件、无 active 偏好)no-op。
+    // v1.x F19:Persona / 用户偏好段 —— 用户显式声明,插在动态与模式段之前。
     if let Some(persona) = context.persona.as_deref() {
         zhuye_prompt::append_persona_section(&mut core, persona);
     }
-    if guidance.is_some() {
+    // 核心仅处理 Ask (`PermissionMode::Prompt`) 模式指引；`Plan` 模式规则已迁入 `plan-mode` 插件。
+    if matches!(context.mode, PermissionMode::Prompt) {
         zhuye_prompt::append_active_mode_section_with_set(&mut core, context.mode, set);
     }
     if let Some(checklist) = context
@@ -232,7 +235,15 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         // 无完整 M4 上下文时（如轻量配置/单测路径），仍注入激活中的 Goal 指令段与插件提示词段，
         // 同 turn 工具回环复用 state，去重防止重复叠加。
         let model_spec = ctx.model.read().clone();
-        let plugin_sections = collect_plugin_prompt_sections(state, ctx, &model_spec);
+        let mut fallback_tools = ctx.tools_queue.registry().list();
+        fallback_tools.sort();
+        let plugin_sections = collect_plugin_prompt_sections(
+            state,
+            ctx,
+            &model_spec,
+            &fallback_tools,
+            ctx.take_last_abort_reason(),
+        );
         state.frozen_sections_fingerprint = plugin_sections.frozen_fingerprint;
         state
             .system_blocks
@@ -260,19 +271,6 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             );
         }
         prepare_plugin_dynamic_reminder(state, &plugin_sections.dynamic);
-        if let Some(section) = active_goal_section(ctx)
-            && !state
-                .system_blocks
-                .0
-                .iter()
-                .any(|block| block.text.contains("## Goal Mode Active"))
-        {
-            state.system_blocks.0.push(zhuye_llm::SystemBlock {
-                text: format!("<system-reminder>{section}</system-reminder>"),
-                cache_control: None,
-                ephemeral: true,
-            });
-        }
         return Some(GraphNode::ModelCall);
     };
 
@@ -848,10 +846,38 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // `BuiltinDefault` 时用提示词库解析 `system.main`,用户自定义
     // (`.zhuye/agents/*.md`)则原文不动。
     let model_spec = ctx.model.read().clone();
-    let prompt_set = ctx.env.resolve_prompt(&model_spec).set;
+    let prompt_set = zhuye_prompt::PromptSet::embedded_default();
     let current_mode = ctx.env.permission_mode();
     let checklist = ctx.todos_slot.read().clone();
-    let plugin_sections = collect_plugin_prompt_sections(state, ctx, &model_spec);
+    let mut effective = m4.skills.active_tool_names();
+    effective.extend(ctx.tools_queue.registry().external_tool_names());
+    effective.extend(ctx.tools_queue.registry().always_visible_names());
+    for entry_tool in ["tool_search", "deferred_call"] {
+        effective.insert(entry_tool.to_string());
+    }
+    if matches!(current_mode, PermissionMode::Prompt) {
+        effective.remove("write");
+        effective.remove("edit");
+    }
+    let def = &m4.active_agent_def;
+    if !def.tools.is_empty() {
+        effective.retain(|t| def.tools.iter().any(|x| x == t));
+    }
+    if !def.disallowed_tools.is_empty() {
+        effective.retain(|t| !def.disallowed_tools.iter().any(|x| x == t));
+    }
+    if def.readonly {
+        effective.retain(|t| !zhuye_tools::READONLY_DENYLIST.contains(&t.as_str()));
+    }
+    let mut visible_tool_names: Vec<String> = effective.iter().cloned().collect();
+    visible_tool_names.sort();
+    let plugin_sections = collect_plugin_prompt_sections(
+        state,
+        ctx,
+        &model_spec,
+        &visible_tool_names,
+        ctx.take_last_abort_reason(),
+    );
     state.frozen_sections_fingerprint = plugin_sections.frozen_fingerprint;
     if ctx.env.dynamic_context {
         inject_dynamic_context(state, ctx, &memory_text, checklist.as_deref()).await;
@@ -879,60 +905,32 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
         plugin_core_override: plugin_sections.core_override,
         plugin_frozen_sections: plugin_sections.frozen,
     };
-    let core = compose_prompt_core(&prompt_context, &prompt_set);
+    let has_custom_agent_prompt =
+        prompt_context.custom_main.is_some() || prompt_context.plugin_core_override.is_some();
+    let base_main_prompt = prompt_set.get_or("system.main", "你是一名编码助手。");
+    let mut core = compose_prompt_core(&prompt_context, &prompt_set);
+    {
+        let mut transforms = ctx.env.plugin_prompt_transforms.read().clone();
+        transforms.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+        if !transforms.is_empty() {
+            let ws = ctx.env.current_workspace();
+            let tctx = zhuye_prompt::PromptTransformContext {
+                workspace: &ws,
+                model_spec: &model_spec,
+                permission_mode: current_mode,
+                is_facade_main: false,
+                has_custom_agent_prompt,
+                base_main_prompt,
+            };
+            for tf in transforms {
+                core = tf.transform_system_prompt(&tctx, core);
+            }
+        }
+    }
     state.prompt_core = Some(prompt_context);
     let ephemeral_skills = m4.skills.render_for_system_prompt();
-    // 保持 ephemeral system block 内仅携带静态轮次上限，禁止放入逐迭代递增的
-    // `state.iteration` —— 每步改写 `system` 会使所有 LLM 前缀缓存完全失效；
-    // 临近上限时的当前步数收口提醒由 `tool_exec` 经 append-only 尾部 User 消息注入（nudge.rs）。
     let reminder = format!("Max iterations per turn: {}", ctx.max_iterations);
-    let mut effective = m4.skills.active_tool_names();
-    // v1.x:外部工具(MCP / LSP / plugin / serve 远程)注册即对 LLM 可见 ——
-    // 用户显式接入的工具不应被 skills catalog 的 always_on 白名单挡住
-    // (GUI 的 MCP/LSP 全部走 Runtime/Mcp 源;CLI 的 MCP 走 Mcp 源,同受益)。
-    // 只并集不删减:Builtin 集仍由 catalog 策略(curated)管理。
-    effective.extend(ctx.tools_queue.registry().external_tool_names());
-    // v1.x:入口型 builtin 工具恒可见。修复原因:tool_search(搜索工具的
-    // 入口)与 deferred_call(tool-defer 门控插件的调用入口)都不在 skills
-    // catalog 的 always_on curated 表 —— 模型永远看不到「找工具 / 调按需
-    // 加载工具」的入口,deferred 工具目录公告形同虚设。未注册时
-    // `list_specs` 的 contains 过滤自然消失,恒并无副作用。
-    for entry_tool in ["tool_search", "deferred_call"] {
-        effective.insert(entry_tool.to_string());
-    }
-
-    // v1.x Plan mode：从 LLM 可见工具集中移除通用 `write` / `edit`，强制 LLM
-    // 使用 `PlanWrite`（`required_permission = Auto`，审批层跳过）。否则 LLM
-    // 在「用 write」与「用 PlanWrite」的矛盾 prompt 下倾向选 write，而 write 的
-    // `required_permission = Prompt` 会让审批层独立弹窗 —— 即使 `PlanModeGate`
-    // hook 放行了 `.zhuye/plan/` 路径也救不了，因为审批层只看
-    // `required_permission`、不看 hook 决策。Plan mode 是只读规划阶段，本就
-    // 不应允许 write/edit 任意路径；`PlanWrite` 内置 `.zhuye/plan/` 路径
-    // 强制，语义更窄、更安全。`PlanModeGate` hook 的 `.zhuye/plan/` 特例
-    // 保留作防御性兜底（万一未来有 skill 把 write 显式加回 always_on）。
-    //
-    // v1.x 询问档语义升级：Prompt 模式同为只读探索档（`AskModeGate` 判定：
-    // 写类工具直接拒绝），同样从可见工具集移除 write/edit —— 模型不再
-    // 浪费轮次尝试注定被拒的调用。
-    if matches!(current_mode, PermissionMode::Plan | PermissionMode::Prompt) {
-        effective.remove("write");
-        effective.remove("edit");
-    }
-
-    // v1.x 功能 6:AgentDefinition 工具硬性过滤(配置了才生效,否则全工具)。
-    // 在 skills 过滤之后叠加,语义:白名单 ∩、黑名单 −、readonly 排除变更类。
-    // `tools` / `disallowed_tools` / `readonly` 全空 → 不过滤(向后兼容)。
-    let def = &m4.active_agent_def;
-    if !def.tools.is_empty() {
-        effective.retain(|t| def.tools.iter().any(|x| x == t));
-    }
-    if !def.disallowed_tools.is_empty() {
-        effective.retain(|t| !def.disallowed_tools.iter().any(|x| x == t));
-    }
-    if def.readonly {
-        effective.retain(|t| !zhuye_tools::READONLY_DENYLIST.contains(&t.as_str()));
-    }
-    let tool_specs: Vec<zhuye_llm::ToolSpec> = ctx
+    let mut tool_specs: Vec<zhuye_llm::ToolSpec> = ctx
         .tools_queue
         .registry()
         .list_specs()
@@ -956,48 +954,21 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
             }
         })
         .collect();
+    {
+        let mut spec_transforms = ctx.env.plugin_tool_spec_transforms.read().clone();
+        spec_transforms.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+        for tf in spec_transforms {
+            tool_specs = tf.transform_tool_specs(&model_spec, tool_specs);
+        }
+    }
     // v1.6:模型层工具描述覆盖 —— `tool.<name>` section 存在时替换
     // description(落点在 spec 组装处,Tool trait 与外部工具不受影响)。
-    let mut ephemeral = zhuye_prompt::LayeredPrompt::compose_ephemeral_with_mode(
+    let ephemeral = zhuye_prompt::LayeredPrompt::compose_ephemeral_neutral(
         &tool_specs,
         &ephemeral_skills,
         &reminder,
-        current_mode,
+        plugin_sections.suppresses_default_final,
     );
-    // v1.x Plan mode:previous-turn hint。`take_last_abort_reason()` 一次性
-    // 消费最近一次中断原因(用户 Esc / 自然 turn 失败);若消费到
-    // `UserInterrupt` 且当前 mode 是 Plan,则在 ephemeral block 里追加
-    // `## Previous Turn` 段,提示 LLM 「上轮被中断,在 Plan mode 下应该
-    // 收尾并调 ExitPlanMode」。take-once 保证只对紧邻的下一个 turn 注
-    // 入一次,不会持续唠叨。
-    if let Some(AbortReason::UserInterrupt) = ctx.take_last_abort_reason()
-        && matches!(current_mode, PermissionMode::Plan)
-    {
-        append_ephemeral_section(
-            &mut ephemeral,
-            "\n## Previous Turn\n\
-             Your previous turn was interrupted by the user (Esc/Stop).\n\
-             In Plan mode, this usually means the user wants you to wrap up:\n\
-             call `ExitPlanMode` with your findings as a Markdown plan.\n",
-        );
-    }
-
-    if matches!(current_mode, PermissionMode::Plan) {
-        let plan_dir = ctx.env.current_workspace().join(".zhuye/plan");
-        append_ephemeral_section(
-            &mut ephemeral,
-            &format!(
-                "\n## Plan Mode Active\n\
-                 Your plan file directory: {}\n\
-                 Pass a `.md` filename as `path` to `PlanWrite`; it lands in this directory automatically.\n",
-                plan_dir.display(),
-            ),
-        );
-    }
-
-    if let Some(section) = active_goal_section(ctx) {
-        append_ephemeral_section(&mut ephemeral, &section);
-    }
 
     // 把 core 前置为 system block(比 System message 更清爽
     // —— Anthropic 等 provider 偏好 `system` 数组以支持缓存)。
@@ -1070,45 +1041,6 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     }
 
     Some(GraphNode::ModelCall)
-}
-
-/// 构建当前激活 Goal 模式的提示词片段；未启用或已离开 Active 状态时返回 `None`。
-fn active_goal_section(ctx: &NodeContext) -> Option<String> {
-    let goal_state = ctx.goal.as_ref()?.snapshot()?;
-    if goal_state.status != zhuye_goal::GoalStatus::Active {
-        return None;
-    }
-    let verify_line = goal_state
-        .verify_command
-        .as_deref()
-        .filter(|cmd| !cmd.trim().is_empty())
-        .map_or_else(String::new, |cmd| {
-            format!("\nRequired verify command: `{cmd}`")
-        });
-    Some(format!(
-        "\n## Goal Mode Active\n\
-         Active objective: {}{verify_line}\n\
-         Goal turn: {}\n\
-         You are executing autonomously in Goal mode: perform the actual code edits, builds, \
-         and verification directly. Do NOT stop after only writing an analysis or plan or asking \
-         whether to proceed unless genuinely blocked by an external constraint. If this turn approaches \
-         its single-turn tool-step limit, summarize completed edits, verified checks, and exact remaining \
-         work instead of writing a fake FINAL ANSWER; when this turn finishes, an independent verifier \
-         checks completion and automatically continues until the goal is met.\n",
-        goal_state.goal,
-        goal_state.turn_count + 1,
-    ))
-}
-
-/// 在 `ephemeral` 提示词闭合 `</system-reminder>` 标签前追加激活模式段落（保持外层标签闭合）。
-fn append_ephemeral_section(ephemeral: &mut String, section: &str) {
-    if let Some(close_tag_pos) = ephemeral.find("</system-reminder>") {
-        let mut next = String::with_capacity(ephemeral.len() + section.len());
-        next.push_str(&ephemeral[..close_tag_pos]);
-        next.push_str(section);
-        next.push_str(&ephemeral[close_tag_pos..]);
-        *ephemeral = next;
-    }
 }
 
 /// v1.4 A2:单 turn 允许注入的回合中途转向消息总数上限。

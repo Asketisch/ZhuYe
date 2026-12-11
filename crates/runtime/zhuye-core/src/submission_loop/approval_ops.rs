@@ -24,37 +24,6 @@ pub(super) async fn handle_tool_or_hook_approval(
     }
 }
 
-/// 处理 Plan 模式审批回复（`Op::PlanApproval`）。
-pub(super) async fn handle_plan_approval(
-    shared: &SessionShared,
-    plan_id_str: String,
-    choice: zhuye_protocol::PlanApprovalChoice,
-) {
-    // v1.x Plan mode:`Op::PlanApproval` 由 TUI 在 modal 上按 1/2/3 后
-    // 发出,把选择投递给对应 `PlanId` 的 waiter。`id` 是 String
-    // (序列化稳定),parse 到 `PlanId` 才能查到 waiter。
-    match plan_id_str.parse::<zhuye_protocol::PlanId>() {
-        Ok(plan_id) => {
-            // 修复原因/依据(L85):此前直接调用 free function `complete_plan_approval` 绕过
-            // `PlanApprovalGate::complete`,导致 pending_interactions 注册表条目在完成后不移除。
-            let mut resolved = shared.plan_approval_gate.complete(plan_id, choice);
-            if !resolved && let Some(driver) = shared.cfg.side_channel_driver.as_ref() {
-                resolved = driver.resolve_plan(&plan_id_str, choice).await;
-            }
-            if !resolved {
-                tracing::debug!(plan_id = %plan_id, "plan approval reply arrived but no waiter; dropping");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                plan_id = %plan_id_str,
-                error = %e,
-                "malformed plan_id in Op::PlanApproval; dropping"
-            );
-        }
-    }
-}
-
 /// 处理结构化问答回复（`Op::AskUserQuestionResponse`）。
 pub(super) async fn handle_ask_user_question_response(
     shared: &SessionShared,
@@ -119,24 +88,11 @@ pub(super) fn handle_mcp_elicitation_response(
 mod tests {
     use super::*;
     use crate::submission_loop::test_support::new_harness;
-    use zhuye_protocol::{PlanApprovalChoice, ReviewDecision};
+    use zhuye_protocol::ReviewDecision;
 
     #[tokio::test]
-    async fn plan_and_tool_approvals_resolve_registered_waiters() {
+    async fn tool_approvals_resolve_registered_waiters() {
         let (shared, _, _, _, _) = new_harness(".");
-
-        // 畸形 id 不 panic，直接安全丢弃。
-        handle_plan_approval(
-            &shared,
-            "not-a-uuid".into(),
-            PlanApprovalChoice::ManualApprove,
-        )
-        .await;
-
-        let plan_id = zhuye_protocol::PlanId::new();
-        let plan_rx = shared.plan_approval_gate.register(plan_id);
-        handle_plan_approval(&shared, plan_id.to_string(), PlanApprovalChoice::AutoMode).await;
-        assert_eq!(plan_rx.await.unwrap(), PlanApprovalChoice::AutoMode);
 
         let (app_tx, app_rx) = tokio::sync::oneshot::channel();
         shared

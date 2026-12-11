@@ -93,6 +93,9 @@ pub enum HookEvent {
         tool: String,
         result: ToolOutput,
         elapsed_ms: u64,
+        /// 可选只读工具调用参数摘要（供插件拦截器感知调用参数，如 `PlanWrite`/`TodoWrite`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<serde_json::Value>,
     },
     /// 工具返回错误(或超时)后触发。
     PostToolUseFailure {
@@ -157,6 +160,15 @@ pub enum HookEvent {
         last_user_text: String,
         needs_tools: bool,
         recent_failures: u32,
+        /// 本次模型调用可见的工具名清单（供插件在 `BeforeModelCall` 中按需隐藏特定工具）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        visible_tools: Vec<String>,
+        /// 当前回合允许的最大迭代步数上限（供模式插件在收尾步协同约束）。
+        #[serde(default)]
+        max_iterations: u32,
+        /// 是否已进入强制总结/收尾步（为 `true` 时，插件可返回 `FilterTools { preserve_on_wrapup: true, .. }` 保留收尾工具）。
+        #[serde(default)]
+        force_final_answer: bool,
         ctx: HookContext,
     },
     /// 当前 `model_spec` 的凭据池全部耗尽/冷却时触发:允许路由插件返回跨模型降级 `SwitchModel`。
@@ -180,12 +192,27 @@ pub enum HookEvent {
         elapsed_ms: u64,
         ctx: HookContext,
     },
-    /// 回合已完全收敛结算后触发（携带 `turn_id`、工作区与本轮摘要，仅供交付物与观测插件生成只读产物）。
+    /// 回合已完全收敛结算后触发（携带 `turn_id`、工作区与本轮摘要，仅供交付物、目标验真与观测插件消费）。
     TurnSettled {
         turn_id: TurnId,
         workspace: std::path::PathBuf,
         summary: String,
         tool_calls: u32,
+        /// 本回合结束原因（如 `"completed"`、`"max_iterations"`、`"aborted"`、`"error"`）。
+        #[serde(default)]
+        termination_reason: String,
+        /// 本回合累计消耗 token 总量。
+        #[serde(default)]
+        total_tokens: u64,
+        /// 本回合是否在结束前发生错误。
+        #[serde(default)]
+        had_error: bool,
+        /// 本回合末助手输出文本（截断供验真或审计用）。
+        #[serde(default)]
+        final_assistant_text: String,
+        /// 本回合内成功/尝试执行的工具名清单（供目标无进展判定等插件消费）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        executed_tools: Vec<String>,
         ctx: HookContext,
     },
 }
@@ -295,6 +322,9 @@ mod tests {
                     last_user_text: "重构架构".into(),
                     needs_tools: true,
                     recent_failures: 0,
+                    visible_tools: Vec::new(),
+                    max_iterations: 0,
+                    force_final_answer: false,
                     ctx: ctx.clone(),
                 },
                 HookEventKind::BeforeModelCall,
@@ -353,6 +383,11 @@ mod tests {
             workspace: PathBuf::from("/tmp/ws"),
             summary: "完成改动".into(),
             tool_calls: 3,
+            termination_reason: "completed".into(),
+            total_tokens: 150,
+            had_error: false,
+            final_assistant_text: "已完成".into(),
+            executed_tools: vec!["bash".into()],
             ctx,
         };
         assert_eq!(ev.kind(), HookEventKind::TurnSettled);

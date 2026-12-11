@@ -538,7 +538,9 @@ fn dump_effective_config(cfg: &zhuye_config::ZhuyeConfig) -> serde_json::Value {
         "mcp_servers": mcp,
         "lsp_servers": cfg.lsp_servers.servers.len(),
         "plugins": {
+            "profile": cfg.plugins.profile.as_str(),
             "enabled_plugins": cfg.plugins.enabled_plugins,
+            "disabled_plugins": cfg.plugins.disabled_plugins,
             "marketplaces": cfg.plugins.marketplaces.keys().cloned().collect::<Vec<_>>(),
         },
         "sandbox": json!({

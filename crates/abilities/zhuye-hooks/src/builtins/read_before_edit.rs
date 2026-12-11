@@ -328,6 +328,7 @@ mod tests {
             tool: tool.into(),
             result,
             elapsed_ms: 0,
+            args: None,
         }
     }
 

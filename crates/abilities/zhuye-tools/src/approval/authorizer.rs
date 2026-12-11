@@ -606,16 +606,33 @@ fn writable_target_for_preauth<'a>(
     }
 }
 
-/// 派发 `PostToolUse` / `PostToolUseFailure` 钩子并提取 `InjectMessage` 文本。
-pub(crate) async fn collect_post_hook_reminders(
+/// `PostToolUse` / `PostToolUseFailure` 钩子派发汇总结果。
+pub(crate) struct PostHookOutcome {
+    pub injected_reminders: Vec<String>,
+    pub emitted_events: Vec<serde_json::Value>,
+    pub rewritten_output: Option<(String, Option<serde_json::Value>)>,
+}
+
+/// 派发 `PostToolUse` / `PostToolUseFailure` 钩子，附带可选 `HookContext`，
+/// 提取系统提醒、旁路事件与工具结果改写指令。
+pub(crate) async fn dispatch_post_tool_hooks(
     hook_engine: &HookEngine,
     event: &HookEvent,
-) -> Vec<String> {
-    let resolved = hook_engine.dispatch(event).await.resolve();
-    resolved
+    context: Option<&zhuye_hooks::HookContext>,
+) -> PostHookOutcome {
+    let resolved = hook_engine
+        .dispatch_with_context(event, context)
+        .await
+        .resolve();
+    let injected_reminders = resolved
         .injected
         .into_iter()
         .map(|m| m.content)
         .filter(|s| !s.trim().is_empty())
-        .collect()
+        .collect();
+    PostHookOutcome {
+        injected_reminders,
+        emitted_events: resolved.emitted_events,
+        rewritten_output: resolved.rewritten_tool_output,
+    }
 }

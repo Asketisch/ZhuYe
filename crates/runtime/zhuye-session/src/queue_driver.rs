@@ -2,24 +2,32 @@
 //!
 //! 职责划分：
 //! - `zhuye-stream::QueueScheduler` 只负责纯持久化 FIFO 存储与原子认领/结清；
-//! - 本模块在 `runtime` 层直接持有 `Arc<AgentThread>` 与共享 `GoalController` 槽，
-//!   在 `TurnComplete` 到达时立即读取已由 `turn_runner::finalize_turn` 回合内结清的
-//!   目标状态，实现事件驱动的串行目标推进与单任务 `ExitGoalMode` 生命周期隔离。
+//! - 本模块在 `runtime` 层直接持有 `Arc<AgentThread>`，通过扩展快照 SPI (`goal-mode:driver`)
+//!   读取已由 `GoalModePlugin::TurnSettled` 在 `TurnComplete` 前结清的目标状态，
+//!   实现事件驱动的串行目标推进与单任务 `ExitGoalMode` 生命周期隔离。
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use zhuye_core::AgentThread;
-use zhuye_goal::{GoalController, GoalStatus};
+use zhuye_goal::GoalStatus;
 use zhuye_protocol::{EventMsg, Op, Submission};
 use zhuye_stream::{
     MAX_GOAL_TURNS_PER_TASK, QueueDriverHandle, QueueScheduler, QueueTask, QueueTaskGoal,
     watch_turn_terminal,
 };
 
-type GoalSlot = Arc<RwLock<Option<Arc<GoalController>>>>;
+use crate::bundled_plugins::GoalDriverSnapshot;
+
+/// 通过 `AgentThread` 扩展快照 SPI 读取当前 Goal 驱动态（未挂载 `goal-mode` 时返回默认空值）。
+fn read_driver_goal_snapshot(thread: &AgentThread) -> GoalDriverSnapshot {
+    thread
+        .plugin_snapshot_provider("goal-mode:driver")
+        .and_then(|p| p.snapshot_any())
+        .and_then(|any| any.downcast_ref::<GoalDriverSnapshot>().cloned())
+        .unwrap_or_default()
+}
 
 /// 在 `runtime` 层启动基于真实 `AgentThread` 的 FIFO + 目标多轮队列驱动器。
 ///
@@ -28,7 +36,6 @@ type GoalSlot = Arc<RwLock<Option<Arc<GoalController>>>>;
 pub fn start_queue_driver(
     scheduler: Arc<QueueScheduler>,
     thread: Arc<AgentThread>,
-    goal_slot: GoalSlot,
     tick_secs: u64,
     cancel: CancellationToken,
 ) -> QueueDriverHandle {
@@ -47,13 +54,7 @@ pub fn start_queue_driver(
                 break;
             }
             while let Some(task) = scheduler.claim_next_task() {
-                run_claimed_task(
-                    Arc::clone(&scheduler),
-                    Arc::clone(&thread),
-                    Arc::clone(&goal_slot),
-                    task,
-                )
-                .await;
+                run_claimed_task(Arc::clone(&scheduler), Arc::clone(&thread), task).await;
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -66,7 +67,6 @@ pub fn start_queue_driver(
 async fn run_claimed_task(
     scheduler: Arc<QueueScheduler>,
     thread: Arc<AgentThread>,
-    goal_slot: GoalSlot,
     task: QueueTask,
 ) {
     let task_id = task.id.clone();
@@ -77,7 +77,7 @@ async fn run_claimed_task(
             scheduler.settle_durably(&task_id, ok, note).await;
         }
         Some(goal) => {
-            run_goal_task(scheduler, thread, goal_slot, task_id, task.prompt, goal).await;
+            run_goal_task(scheduler, thread, task_id, task.prompt, goal).await;
         }
     }
 }
@@ -85,7 +85,6 @@ async fn run_claimed_task(
 async fn run_goal_task(
     scheduler: Arc<QueueScheduler>,
     thread: Arc<AgentThread>,
-    goal_slot: GoalSlot,
     task_id: String,
     prompt: String,
     goal: QueueTaskGoal,
@@ -133,10 +132,10 @@ async fn run_goal_task(
         }
         turns_seen += 1;
 
-        // `turn_runner::finalize_turn` 已在发送 `TurnComplete` 之前完成 `goal.on_turn_end` 校验，
-        // 此处直接同步读取权威控制器状态，无需任何跨层探针或轮询等待。
-        let controller = goal_slot.read().clone();
-        if let Some(err) = controller.as_ref().and_then(|c| c.last_verify_error()) {
+        // `GoalModePlugin::TurnSettled` 已在发送 `TurnComplete` 之前完成 `goal.on_turn_end` 校验，
+        // 此处直接通过扩展快照 SPI 读取权威状态，无需跨层探针或轮询等待。
+        let snap = read_driver_goal_snapshot(&thread);
+        if let Some(err) = snap.last_verify_error {
             // 修复原因/依据：此前校验报错时 GoalController 仍维持 Active，驱动侧盲推最多 16 轮
             // 无上下文续跑；检测到校验错误后立即退出目标模式并结清失败。
             submit_exit_goal(&thread).await;
@@ -146,9 +145,9 @@ async fn run_goal_task(
             return;
         }
 
-        let (status, controller_turns) = match controller.as_ref().and_then(|c| c.snapshot()) {
+        let (status, controller_turns) = match snap.state {
             Some(state) => (Some(state.status), state.turn_count),
-            None => (controller.as_ref().and_then(|c| c.outcome()), 0),
+            None => (snap.outcome, 0),
         };
 
         match status {
@@ -236,6 +235,22 @@ mod tests {
     use zhuye_stream::QueueTaskStatus;
     use zhuye_tools::ToolRegistry;
 
+    fn mount_goal_plugin(thread: &Arc<AgentThread>, registry: Arc<ModelRegistry>) {
+        let cfg = zhuye_config::ZhuyeConfig::default();
+        let hooks = thread.hook_engine();
+        let tools = Arc::clone(thread.tools());
+        crate::mount_sync_bundled_plugins(
+            &tools,
+            &hooks,
+            thread,
+            &cfg,
+            &[],
+            "mock/mock-1",
+            &registry,
+            None,
+        );
+    }
+
     fn build_thread(script: Vec<MockReply>) -> Arc<AgentThread> {
         let ws = tempfile::tempdir().unwrap();
         let registry = Arc::new(ModelRegistry::new());
@@ -251,13 +266,15 @@ mod tests {
             },
         );
         let cfg = AgentConfig::new("mock/mock-1", ws.keep());
-        Arc::new(AgentThread::new(
+        let thread = Arc::new(AgentThread::new(
             cfg,
-            registry,
+            Arc::clone(&registry),
             Arc::new(ToolRegistry::new()),
             None,
             None,
-        ))
+        ));
+        mount_goal_plugin(&thread, registry);
+        thread
     }
 
     async fn wait_for(f: impl Fn() -> bool) {
@@ -292,14 +309,8 @@ mod tests {
             Some(thread.submission_sender()),
             ThreadId::new(),
         ));
-        let goal_slot = thread.config().goal.clone();
-        let _handle = start_queue_driver(
-            Arc::clone(&sched),
-            Arc::clone(&thread),
-            Arc::clone(&goal_slot),
-            1,
-            cancel.clone(),
-        );
+        let _handle =
+            start_queue_driver(Arc::clone(&sched), Arc::clone(&thread), 1, cancel.clone());
 
         sched
             .enqueue_goal("完成目标A", None, Some(10_000), Some("g1".into()))
@@ -313,7 +324,7 @@ mod tests {
         })
         .await;
         assert!(
-            goal_slot.read().is_none(),
+            thread.goal_snapshot().is_none(),
             "goal 任务收尾后应退出 goal 模式"
         );
         cancel.cancel();
@@ -337,14 +348,8 @@ mod tests {
             Some(thread.submission_sender()),
             ThreadId::new(),
         ));
-        let goal_slot = thread.config().goal.clone();
-        let _handle = start_queue_driver(
-            Arc::clone(&sched),
-            Arc::clone(&thread),
-            goal_slot,
-            1,
-            cancel.clone(),
-        );
+        let _handle =
+            start_queue_driver(Arc::clone(&sched), Arc::clone(&thread), 1, cancel.clone());
 
         sched.enqueue_goal("目标甲", None, None, None).unwrap();
         sched.enqueue_goal("目标乙", None, None, None).unwrap();
@@ -376,14 +381,8 @@ mod tests {
             Some(thread.submission_sender()),
             ThreadId::new(),
         ));
-        let goal_slot = thread.config().goal.clone();
-        let _handle = start_queue_driver(
-            Arc::clone(&sched),
-            Arc::clone(&thread),
-            Arc::clone(&goal_slot),
-            1,
-            cancel.clone(),
-        );
+        let _handle =
+            start_queue_driver(Arc::clone(&sched), Arc::clone(&thread), 1, cancel.clone());
 
         sched
             .enqueue_goal("校验异常目标", None, None, None)
@@ -399,7 +398,10 @@ mod tests {
             })
         })
         .await;
-        assert!(goal_slot.read().is_none(), "校验失败结清后应退出目标模式");
+        assert!(
+            thread.goal_snapshot().is_none(),
+            "校验失败结清后应退出目标模式"
+        );
         cancel.cancel();
     }
 
@@ -411,23 +413,19 @@ mod tests {
         let cfg = AgentConfig::new("missing/model", ws.keep());
         let thread = Arc::new(AgentThread::new(
             cfg,
-            registry,
+            Arc::clone(&registry),
             Arc::new(ToolRegistry::new()),
             None,
             None,
         ));
+        mount_goal_plugin(&thread, registry);
         let cancel = thread.cancel_token().clone();
         let sched = Arc::new(QueueScheduler::new(
             Some(thread.submission_sender()),
             ThreadId::new(),
         ));
-        let _handle = start_queue_driver(
-            Arc::clone(&sched),
-            Arc::clone(&thread),
-            thread.config().goal.clone(),
-            1,
-            cancel.clone(),
-        );
+        let _handle =
+            start_queue_driver(Arc::clone(&sched), Arc::clone(&thread), 1, cancel.clone());
 
         sched
             .enqueue_goal("缺客户端目标", None, None, None)

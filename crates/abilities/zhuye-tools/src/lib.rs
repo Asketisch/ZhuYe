@@ -17,6 +17,8 @@ pub mod builtins;
 pub mod checkpoint;
 /// 执行形态(批量调用 / 进程组 / 跨进程工具 / 文档读取)。
 pub mod execution;
+/// 插件运行期扩展 SPI（Op 路由 / 工具结算 / 状态快照 / 宿主桥接）。
+pub mod extension;
 /// 守卫与预算(参数修复 / 循环守卫 / 输出预算 / 网络加固)。
 pub mod guards;
 /// 挂起交互(人工输入 / plan 审批 / 异步子代理登记表)。

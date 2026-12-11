@@ -63,6 +63,7 @@ async fn default_runtime_plugins_mount_all_capabilities_and_support_hot_disable(
             spill_registry: None,
             nested_executor: None,
             memory_editor: None,
+            initial_prompt_selection: None,
         });
 
     let shared = bootstrap_plugins_v2(
@@ -82,6 +83,7 @@ async fn default_runtime_plugins_mount_all_capabilities_and_support_hot_disable(
             runtime_plugins,
             prompt_sections_sink: Some(Arc::clone(&sections_sink)),
             traffic_transforms_sink: Some(Arc::clone(&transforms_sink)),
+            extra: Default::default(),
         },
     )
     .await;

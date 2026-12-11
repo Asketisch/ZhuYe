@@ -250,8 +250,6 @@ pub struct AgentState {
     /// 下次再进 `model_call` 入口安全阀时据此**真正终止**。一次性 flag,
     /// 保证不会无限续作。由 `AgentState::default` 每 turn 重置。
     pub force_final_answer: bool,
-    /// v1.x 计划收尾守卫状态机：封装写草稿 / 派发 `ExitPlanMode` / `Revise` 重排与否决计数。
-    pub plan: crate::plan::PlanTurnState,
     /// M4:本回合 LLM 可见的工具,按 `always_on ∪ active_skills` 过滤。
     /// 由 `pre_loop` 设置、`model_call` 读取。未配置 M4 依赖时为空。
     pub effective_tools: Vec<ToolSpec>,
@@ -313,6 +311,8 @@ pub struct AgentState {
     pub turn_tool_errors: u32,
     /// v1.9 C3:本 turn 工具超时数(结果 metadata 带 `timeout_ms`)。
     pub turn_tool_timeouts: u32,
+    /// 本回合已结算的工具名序列（供 `TurnSettled` 等插件判定进展）。
+    pub executed_tools: Vec<String>,
     /// v1.x:记忆检索的 turn 级缓存(截断后的注入文本)。`AgentState` 每
     /// turn 新建,天然 turn 作用域:turn 内查询固定(`ctx.messages` 不变),
     /// BM25 检索 + MEMORY.md 读盘每 turn 一次即可,不为每次 model_call

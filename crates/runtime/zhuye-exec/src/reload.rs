@@ -126,9 +126,6 @@ pub async fn handle_reload(
         return Err(format!("apply_to_registry failed: {e}"));
     }
     let sections_changed = diff.section_names();
-    if diff.contains(ConfigSection::Prompts) {
-        *agent_cfg.prompt_default.write() = new_cfg.prompts.clone();
-    }
     // `model = "free"` 这类运行时才知道的值要在**这里**重新解析 —— 配置
     // 改的可能是 `[model_discovery]` 规则,或 provider 换了(清单跟着变)。
     // 解析失败 → 本轮 reload 报错(保留旧 model),不静默沿用旧值。
@@ -239,11 +236,16 @@ pub async fn handle_reload(
         }
     }
 
-    // Plugin v2: `[plugins]` 或 `[routing]` 段变更 → 同步磁盘插件、`disabled_plugins`、
+    // Plugin v2: `[plugins]`、`[routing]` 或 `[prompts]` 段变更 → 同步磁盘插件、`disabled_plugins`、
     // `[plugins.config.<name>]` 以及内置 `RuntimePlugin`。
-    if diff.any(&[ConfigSection::Plugins, ConfigSection::Routing]) {
+    if diff.any(&[
+        ConfigSection::Plugins,
+        ConfigSection::Routing,
+        ConfigSection::Prompts,
+    ]) {
         if let Some(rt) = plugin_runtime {
             let routing_changed = diff.contains(ConfigSection::Routing);
+            let prompts_changed = diff.contains(ConfigSection::Prompts);
             let current_model = agent_cfg.current_model();
             let updated_runtime_plugins = zhuye_session::reload_runtime_plugins(
                 &new_cfg,
@@ -251,6 +253,7 @@ pub async fn handle_reload(
                 agent_cfg.quota_tracker.clone(),
                 &new_cfg.plugins.enabled_plugins,
                 routing_changed,
+                prompts_changed,
             );
             reload_plugins_v2(
                 rt,
@@ -258,6 +261,7 @@ pub async fn handle_reload(
                     enabled_plugins: new_cfg.plugins.enabled_plugins.clone(),
                     disabled_plugins: new_cfg.plugins.disabled_plugins.clone(),
                     plugin_configs: new_cfg.plugins.config.clone(),
+                    profile: Some(new_cfg.plugins.profile),
                     updated_runtime_plugins,
                     reload_mode: zhuye_plugin::PluginReloadMode::DeferredForActiveSessions,
                 },

@@ -821,3 +821,25 @@ description = "round trip"
     assert_eq!(m.name, "x");
     assert_eq!(m.version.as_deref(), Some("2.0.0"));
 }
+
+/// 验证 CLI 直接识别内建 bundled 插件的 list / info / disable / enable（含裸名清理）。
+#[test]
+fn bundled_plugin_list_info_disable_enable_round_trip() {
+    let home = TempDir::new().unwrap();
+    let _guard = lock_home(home.path());
+
+    // 1. list / info 直接支持内建默认开启插件（不要求 installed_plugins.json）。
+    list().unwrap();
+    info("plan-mode").unwrap();
+    info("smart-prompt@builtin").unwrap();
+
+    // 2. 裸名 disable 将其写入 disabled_plugins。
+    disable("plan-mode").unwrap();
+    let cfg = load_default();
+    assert!(cfg.plugins.is_disabled("plan-mode"));
+
+    // 3. 带 @builtin 后缀 enable 应彻底清除裸名禁用残留，并恢复启用。
+    enable("plan-mode@builtin").unwrap();
+    let cfg2 = load_default();
+    assert!(!cfg2.plugins.is_disabled("plan-mode"));
+}

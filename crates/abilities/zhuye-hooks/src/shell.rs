@@ -989,6 +989,9 @@ mod tests {
                 last_user_text: "hello".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: ctx.clone(),
             })
             .await

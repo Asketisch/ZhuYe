@@ -20,7 +20,7 @@ use zhuye_skills::SkillsCatalog;
 use zhuye_subagent::SubAgentFactory;
 use zhuye_tools::ToolRegistry;
 
-use crate::bundled::bundled_plugin_default_on;
+use crate::bundled::{bundled_plugin_default_on, compute_plugin_capabilities_snapshot};
 use crate::capabilities::LoadedPlugin;
 use crate::commands_registry::CommandRegistry;
 use crate::config_resolver::resolve_plugin_config;
@@ -28,8 +28,10 @@ use crate::identifier::PluginId;
 use crate::loader::{LoaderRegistries, register_with_config, scan, unregister};
 use crate::manifest::{PluginManifest, PluginUiHints};
 use crate::native::{
-    LlmTrafficTransform, PluginMountContext, PluginToolTrust, PromptSectionContributor,
-    RuntimePlugin,
+    ExtensionHostBridge, ExtensionSnapshotProvider, LlmTrafficTransform, PermissionModeListener,
+    PluginMountContext, PluginOpHandler, PluginToolTrust, PostToolSettlement,
+    PromptSectionContributor, PromptTransform, RuntimePlugin, SessionInterruptListener,
+    ToolSpecTransform,
 };
 use crate::state::PluginScope;
 use crate::{PluginManager, default_plugins_root};
@@ -38,6 +40,55 @@ use crate::{PluginManager, default_plugins_root};
 pub type SharedPromptSectionsSink = Arc<RwLock<Vec<Arc<dyn PromptSectionContributor>>>>;
 /// LLM 双向流量变换器对外共享写入槽（供 `zhuye-core::AgentConfig` 与 `ToolExecutionQueue` 读取）。
 pub type SharedTrafficTransformsSink = Arc<RwLock<Vec<Arc<dyn LlmTrafficTransform>>>>;
+/// 插件系统提示词变换器共享写入槽（如 `smart-prompt`）。
+pub type SharedPromptTransformsSink = Arc<RwLock<Vec<Arc<dyn PromptTransform>>>>;
+/// 插件工具规格变换器共享写入槽（如 `smart-prompt`）。
+pub type SharedToolSpecTransformsSink = Arc<RwLock<Vec<Arc<dyn ToolSpecTransform>>>>;
+/// 工具结算拦截器共享写入槽（如 `plan-mode` 拦截 `EnterPlanMode`/`ExitPlanMode`）。
+pub type SharedPostToolSettlementsSink = Arc<RwLock<Vec<Arc<dyn PostToolSettlement>>>>;
+/// 控制面 `Op` 路由表共享写入槽（按 `Op::discriminant()` 映射）。
+pub type SharedOpHandlersSink = Arc<RwLock<HashMap<String, Arc<dyn PluginOpHandler>>>>;
+/// 插件扩展状态快照表共享写入槽（按 `extension_id` 映射）。
+pub type SharedSnapshotProvidersSink =
+    Arc<RwLock<HashMap<String, Arc<dyn ExtensionSnapshotProvider>>>>;
+/// 权限模式切换监听器共享写入槽。
+pub type SharedModeListenersSink = Arc<RwLock<Vec<Arc<dyn PermissionModeListener>>>>;
+/// 会话中断监听器共享写入槽。
+pub type SharedInterruptListenersSink = Arc<RwLock<Vec<Arc<dyn SessionInterruptListener>>>>;
+/// 当前生效插件能力快照共享写入槽（供 `SessionConfigured` 握手前置广播与 `Op::QueryPlugins` 读取）。
+pub type SharedPluginCapabilitiesSink = Arc<RwLock<zhuye_protocol::PluginsConfiguredEvent>>;
+
+/// 聚合各类扩展能力写回 `AgentThread` / `AgentConfig` 的可选共享槽。
+#[derive(Clone, Default)]
+pub struct RuntimePluginSinks {
+    pub prompt_transforms: Option<SharedPromptTransformsSink>,
+    pub tool_spec_transforms: Option<SharedToolSpecTransformsSink>,
+    pub post_tool_settlements: Option<SharedPostToolSettlementsSink>,
+    pub op_handlers: Option<SharedOpHandlersSink>,
+    pub state_snapshots: Option<SharedSnapshotProvidersSink>,
+    pub mode_listeners: Option<SharedModeListenersSink>,
+    pub interrupt_listeners: Option<SharedInterruptListenersSink>,
+    pub capabilities: Option<SharedPluginCapabilitiesSink>,
+}
+
+/// 传入 `PluginBootstrapOptions` 的扩展装配上下文（默认全缺省，兼容既有测试与轻量调用方）。
+#[derive(Clone, Default)]
+pub struct RuntimePluginExtras {
+    /// 插件装配预设（`Standard` / `Pure`）。
+    pub profile: zhuye_protocol::PluginProfile,
+    /// 可选宿主桥接器（由 `zhuye-core` 实现并注入）。
+    pub host_bridge: Option<Arc<dyn ExtensionHostBridge>>,
+    /// 共享审批上下文（`plan-mode` 据此注册交互记录到 `pending_interactions()`）。
+    pub approval_context: Option<Arc<zhuye_tools::ApprovalContext>>,
+    /// 会话共享权限模式读写锁。
+    pub permission_mode: Option<Arc<RwLock<zhuye_protocol::PermissionMode>>>,
+    /// 各扩展能力写入槽集合。
+    pub sinks: RuntimePluginSinks,
+    /// 额外提示词覆盖目录（透传给 `smart-prompt`）。
+    pub extra_prompt_dirs: Vec<PathBuf>,
+    /// 初始显式提示词方案（透传给 `smart-prompt`）。
+    pub initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+}
 
 /// 热重载调度模式：默认对仍在执行回合的会话延后切换代际，防止中途工具/钩子突变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +140,8 @@ pub struct PluginBootstrapOptions {
     pub prompt_sections_sink: Option<SharedPromptSectionsSink>,
     /// 可选同步写入的 `AgentConfig`/`ToolExecutionQueue` 双向流量变换句柄。
     pub traffic_transforms_sink: Option<SharedTrafficTransformsSink>,
+    /// 扩展预设、宿主桥接与 SPI 写入槽（`Default::default()` 时退化为仅挂载基础贡献）。
+    pub extra: RuntimePluginExtras,
 }
 
 /// `reload_plugins_v2` 的增量热重载选项。
@@ -97,6 +150,8 @@ pub struct PluginReloadOptions {
     pub enabled_plugins: Vec<String>,
     pub disabled_plugins: Vec<String>,
     pub plugin_configs: HashMap<String, serde_json::Value>,
+    /// 可选更新预设模式（`Some(Pure)` / `Some(Standard)`）；`None` 时保持当前预设。
+    pub profile: Option<zhuye_protocol::PluginProfile>,
     /// 热重载时替换对应 `RuntimePlugin` 实例(例如存量 `[routing]` 变化后重新构造的插件)。
     pub updated_runtime_plugins: Vec<Arc<dyn RuntimePlugin>>,
     /// 热重载应用策略（默认对在途会话延后切换代际）。
@@ -113,12 +168,48 @@ struct MountedTrafficTransform {
     transform: Arc<dyn LlmTrafficTransform>,
 }
 
+struct MountedPromptTransform {
+    plugin_name: String,
+    transform: Arc<dyn PromptTransform>,
+}
+
+struct MountedToolSpecTransform {
+    plugin_name: String,
+    transform: Arc<dyn ToolSpecTransform>,
+}
+
+struct MountedPostToolSettlement {
+    plugin_name: String,
+    settlement: Arc<dyn PostToolSettlement>,
+}
+
+struct MountedOpHandler {
+    plugin_name: String,
+    handler: Arc<dyn PluginOpHandler>,
+}
+
+struct MountedStateSnapshot {
+    plugin_name: String,
+    provider: Arc<dyn ExtensionSnapshotProvider>,
+}
+
+struct MountedModeListener {
+    plugin_name: String,
+    listener: Arc<dyn PermissionModeListener>,
+}
+
+struct MountedInterruptListener {
+    plugin_name: String,
+    listener: Arc<dyn SessionInterruptListener>,
+}
+
 struct MountedRuntimePlugin {
     config: serde_json::Value,
     config_fingerprint: u64,
     cancel: CancellationToken,
     hook_names: Vec<String>,
     tool_names: Vec<String>,
+    always_on_tool_names: Vec<String>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     ui_hints: Option<PluginUiHints>,
 }
@@ -143,8 +234,23 @@ pub struct PluginRuntime {
     mounted_runtime: HashMap<String, MountedRuntimePlugin>,
     prompt_sections: Arc<RwLock<Vec<MountedPromptSection>>>,
     traffic_transforms: Arc<RwLock<Vec<MountedTrafficTransform>>>,
+    prompt_transforms: Arc<RwLock<Vec<MountedPromptTransform>>>,
+    tool_spec_transforms: Arc<RwLock<Vec<MountedToolSpecTransform>>>,
+    post_tool_settlements: Arc<RwLock<Vec<MountedPostToolSettlement>>>,
+    op_handlers: Arc<RwLock<Vec<MountedOpHandler>>>,
+    state_snapshots: Arc<RwLock<Vec<MountedStateSnapshot>>>,
+    mode_listeners: Arc<RwLock<Vec<MountedModeListener>>>,
+    interrupt_listeners: Arc<RwLock<Vec<MountedInterruptListener>>>,
     prompt_sections_sink: Option<SharedPromptSectionsSink>,
     traffic_transforms_sink: Option<SharedTrafficTransformsSink>,
+    profile: zhuye_protocol::PluginProfile,
+    last_enabled_list: Vec<String>,
+    host_bridge: Option<Arc<dyn ExtensionHostBridge>>,
+    approval_context: Option<Arc<zhuye_tools::ApprovalContext>>,
+    permission_mode: Option<Arc<RwLock<zhuye_protocol::PermissionMode>>>,
+    extra_sinks: RuntimePluginSinks,
+    extra_prompt_dirs: Vec<PathBuf>,
+    initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
     /// 当前已激活的全局插件装配代际编号（从 1 起单调递增）。
     generation: u64,
     /// 会话级代际与在途 状态表（`SessionPluginGeneration`）。
@@ -222,8 +328,23 @@ impl PluginRuntime {
             mounted_runtime: HashMap::new(),
             prompt_sections: Arc::new(RwLock::new(Vec::new())),
             traffic_transforms: Arc::new(RwLock::new(Vec::new())),
+            prompt_transforms: Arc::new(RwLock::new(Vec::new())),
+            tool_spec_transforms: Arc::new(RwLock::new(Vec::new())),
+            post_tool_settlements: Arc::new(RwLock::new(Vec::new())),
+            op_handlers: Arc::new(RwLock::new(Vec::new())),
+            state_snapshots: Arc::new(RwLock::new(Vec::new())),
+            mode_listeners: Arc::new(RwLock::new(Vec::new())),
+            interrupt_listeners: Arc::new(RwLock::new(Vec::new())),
             prompt_sections_sink: None,
             traffic_transforms_sink: None,
+            profile: zhuye_protocol::PluginProfile::Standard,
+            last_enabled_list: Vec::new(),
+            host_bridge: None,
+            approval_context: None,
+            permission_mode: None,
+            extra_sinks: RuntimePluginSinks::default(),
+            extra_prompt_dirs: Vec::new(),
+            initial_prompt_selection: None,
             generation: 1,
             session_generations,
             pending_reload: None,
@@ -242,12 +363,107 @@ impl PluginRuntime {
         self.sync_external_sinks();
     }
 
+    /// 绑定扩展上下文与扩展写回槽集合（在 `bootstrap_plugins_v2` 装配期间注入）。
+    pub fn apply_extras(&mut self, extras: RuntimePluginExtras) {
+        self.profile = extras.profile;
+        self.host_bridge = extras.host_bridge;
+        self.approval_context = extras.approval_context;
+        self.permission_mode = extras.permission_mode;
+        self.extra_sinks = extras.sinks;
+        self.extra_prompt_dirs = extras.extra_prompt_dirs;
+        self.initial_prompt_selection = extras.initial_prompt_selection;
+        self.sync_external_sinks();
+    }
+
     fn sync_external_sinks(&self) {
         if let Some(ref sink) = self.prompt_sections_sink {
             *sink.write() = self.prompt_sections();
         }
         if let Some(ref sink) = self.traffic_transforms_sink {
             *sink.write() = self.traffic_transforms();
+        }
+        if let Some(ref sink) = self.extra_sinks.prompt_transforms {
+            let mut list: Vec<Arc<dyn PromptTransform>> = self
+                .prompt_transforms
+                .read()
+                .iter()
+                .map(|m| Arc::clone(&m.transform))
+                .collect();
+            list.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+            *sink.write() = list;
+        }
+        if let Some(ref sink) = self.extra_sinks.tool_spec_transforms {
+            let mut list: Vec<Arc<dyn ToolSpecTransform>> = self
+                .tool_spec_transforms
+                .read()
+                .iter()
+                .map(|m| Arc::clone(&m.transform))
+                .collect();
+            list.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+            *sink.write() = list;
+        }
+        if let Some(ref sink) = self.extra_sinks.post_tool_settlements {
+            let mut list: Vec<Arc<dyn PostToolSettlement>> = self
+                .post_tool_settlements
+                .read()
+                .iter()
+                .map(|m| Arc::clone(&m.settlement))
+                .collect();
+            list.sort_by(|a, b| a.settlement_id().cmp(b.settlement_id()));
+            *sink.write() = list;
+        }
+        if let Some(ref sink) = self.extra_sinks.op_handlers {
+            let mut map = HashMap::new();
+            for item in self.op_handlers.read().iter() {
+                for kind in item.handler.op_kinds() {
+                    map.insert((*kind).to_string(), Arc::clone(&item.handler));
+                }
+            }
+            *sink.write() = map;
+        }
+        if let Some(ref sink) = self.extra_sinks.state_snapshots {
+            let mut map = HashMap::new();
+            for item in self.state_snapshots.read().iter() {
+                map.insert(
+                    item.provider.extension_id().to_string(),
+                    Arc::clone(&item.provider),
+                );
+            }
+            *sink.write() = map;
+        }
+        if let Some(ref sink) = self.extra_sinks.mode_listeners {
+            let mut list: Vec<Arc<dyn PermissionModeListener>> = self
+                .mode_listeners
+                .read()
+                .iter()
+                .map(|m| Arc::clone(&m.listener))
+                .collect();
+            list.sort_by(|a, b| a.listener_id().cmp(b.listener_id()));
+            *sink.write() = list;
+        }
+        if let Some(ref sink) = self.extra_sinks.interrupt_listeners {
+            let mut list: Vec<Arc<dyn SessionInterruptListener>> = self
+                .interrupt_listeners
+                .read()
+                .iter()
+                .map(|m| Arc::clone(&m.listener))
+                .collect();
+            list.sort_by(|a, b| a.listener_id().cmp(b.listener_id()));
+            *sink.write() = list;
+        }
+        if let Some(ref sink) = self.extra_sinks.capabilities {
+            let extra_ids: Vec<&str> = self
+                .mounted_runtime
+                .keys()
+                .map(|s| s.as_str())
+                .chain(self.enabled.iter().map(|s| s.as_str()))
+                .collect();
+            *sink.write() = compute_plugin_capabilities_snapshot(
+                self.profile,
+                &self.last_enabled_list,
+                &self.disabled,
+                extra_ids,
+            );
         }
     }
 
@@ -336,6 +552,9 @@ impl PluginRuntime {
     }
 
     async fn apply_reload_now(&mut self, opts: PluginReloadOptions) -> u64 {
+        if let Some(profile) = opts.profile {
+            self.profile = profile;
+        }
         for plugin in opts.updated_runtime_plugins {
             self.register_runtime_plugin(plugin);
         }
@@ -377,6 +596,7 @@ impl PluginRuntime {
         disabled_list: &[String],
         plugin_configs: &HashMap<String, serde_json::Value>,
     ) {
+        self.last_enabled_list = enabled_list.to_vec();
         self.disabled = disabled_list.to_vec();
         let configs_changed = &self.plugin_configs != plugin_configs;
         self.plugin_configs = plugin_configs.clone();
@@ -446,8 +666,10 @@ impl PluginRuntime {
         // 插件被误记为已启用,后续 sync_v2 会误归入 still_enabled 而永不重试;仅登记真正成功的条目。
         self.enabled = active_enabled;
 
-        // 2. 进程内 `RuntimePlugin`:按 `disabled > enabled > default_enabled` 与配置变更热插拔。
+        // 2. 进程内 `RuntimePlugin`:按 `disabled > enabled > profile > default_enabled` 与配置变更热插拔。
         self.sync_runtime_plugins(enabled_list, disabled_list).await;
+        // 即使没有进程内插件重挂（例如仅门控工具/外部列表变更），也刷新一次能力快照与全部外部槽。
+        self.sync_external_sinks();
     }
 
     async fn sync_runtime_plugins(&mut self, enabled_list: &[String], disabled_list: &[String]) {
@@ -456,10 +678,18 @@ impl PluginRuntime {
             let Some(plugin) = self.runtime_plugins.get(&name).cloned() else {
                 continue;
             };
-            let should_enable = !is_entry_disabled(&name, disabled_list)
-                && (is_entry_matching(enabled_list, &name)
-                    || plugin.default_enabled()
-                    || bundled_plugin_default_on(&name));
+            let should_enable = if is_entry_disabled(&name, disabled_list) {
+                false
+            } else if is_entry_matching(enabled_list, &name) {
+                true
+            } else {
+                match self.profile {
+                    zhuye_protocol::PluginProfile::Standard => {
+                        plugin.default_enabled() || bundled_plugin_default_on(&name)
+                    }
+                    zhuye_protocol::PluginProfile::Pure => false,
+                }
+            };
 
             if !should_enable {
                 if self.mounted_runtime.contains_key(&name) {
@@ -509,6 +739,11 @@ impl PluginRuntime {
             factory: Arc::clone(&self.registries.subagent_factory),
             event_tx: self.event_tx.clone(),
             cancel: cancel.clone(),
+            host_bridge: self.host_bridge.clone(),
+            approval_context: self.approval_context.clone(),
+            permission_mode: self.permission_mode.clone(),
+            extra_prompt_dirs: self.extra_prompt_dirs.clone(),
+            initial_prompt_selection: self.initial_prompt_selection.clone(),
         };
         match plugin.mount(ctx).await {
             Ok(contrib) => {
@@ -518,8 +753,13 @@ impl PluginRuntime {
                     self.registries.hooks.register_dyn(hook);
                 }
                 let mut tool_names = Vec::with_capacity(contrib.tools.len());
+                let mut always_on_tool_names = Vec::new();
                 for (trust, tool) in contrib.tools {
-                    tool_names.push(tool.name().to_string());
+                    let tname = tool.name().to_string();
+                    if tool.always_visible() {
+                        always_on_tool_names.push(tname.clone());
+                    }
+                    tool_names.push(tname);
                     match trust {
                         PluginToolTrust::Builtin => self.registries.tools.register(tool),
                         PluginToolTrust::Runtime => {
@@ -530,12 +770,80 @@ impl PluginRuntime {
                         }
                     }
                 }
+                if !always_on_tool_names.is_empty() {
+                    self.registries
+                        .skills
+                        .add_always_on_tools(always_on_tool_names.clone());
+                }
                 if !contrib.prompt_sections.is_empty() {
                     let mut sections = self.prompt_sections.write();
                     for contributor in contrib.prompt_sections {
                         sections.push(MountedPromptSection {
                             plugin_name: name.to_string(),
                             contributor,
+                        });
+                    }
+                }
+                if !contrib.prompt_transforms.is_empty() {
+                    let mut transforms = self.prompt_transforms.write();
+                    for transform in contrib.prompt_transforms {
+                        transforms.push(MountedPromptTransform {
+                            plugin_name: name.to_string(),
+                            transform,
+                        });
+                    }
+                }
+                if !contrib.tool_spec_transforms.is_empty() {
+                    let mut transforms = self.tool_spec_transforms.write();
+                    for transform in contrib.tool_spec_transforms {
+                        transforms.push(MountedToolSpecTransform {
+                            plugin_name: name.to_string(),
+                            transform,
+                        });
+                    }
+                }
+                if !contrib.post_tool_settlements.is_empty() {
+                    let mut settlements = self.post_tool_settlements.write();
+                    for settlement in contrib.post_tool_settlements {
+                        settlements.push(MountedPostToolSettlement {
+                            plugin_name: name.to_string(),
+                            settlement,
+                        });
+                    }
+                }
+                if !contrib.op_handlers.is_empty() {
+                    let mut handlers = self.op_handlers.write();
+                    for handler in contrib.op_handlers {
+                        handlers.push(MountedOpHandler {
+                            plugin_name: name.to_string(),
+                            handler,
+                        });
+                    }
+                }
+                if !contrib.state_snapshots.is_empty() {
+                    let mut snapshots = self.state_snapshots.write();
+                    for provider in contrib.state_snapshots {
+                        snapshots.push(MountedStateSnapshot {
+                            plugin_name: name.to_string(),
+                            provider,
+                        });
+                    }
+                }
+                if !contrib.mode_listeners.is_empty() {
+                    let mut listeners = self.mode_listeners.write();
+                    for listener in contrib.mode_listeners {
+                        listeners.push(MountedModeListener {
+                            plugin_name: name.to_string(),
+                            listener,
+                        });
+                    }
+                }
+                if !contrib.interrupt_listeners.is_empty() {
+                    let mut listeners = self.interrupt_listeners.write();
+                    for listener in contrib.interrupt_listeners {
+                        listeners.push(MountedInterruptListener {
+                            plugin_name: name.to_string(),
+                            listener,
                         });
                     }
                 }
@@ -560,6 +868,7 @@ impl PluginRuntime {
                         cancel,
                         hook_names,
                         tool_names,
+                        always_on_tool_names,
                         tasks: contrib.tasks,
                         ui_hints,
                     },
@@ -591,15 +900,53 @@ impl PluginRuntime {
         for tool_name in &mounted.tool_names {
             self.registries.tools.unregister(tool_name);
         }
+        if !mounted.always_on_tool_names.is_empty() {
+            self.registries
+                .skills
+                .remove_always_on_tools(mounted.always_on_tool_names.iter().map(|s| s.as_str()));
+        }
         {
             let mut sections = self.prompt_sections.write();
             sections.retain(|s| s.plugin_name != name);
+        }
+        {
+            let mut transforms = self.prompt_transforms.write();
+            transforms.retain(|t| t.plugin_name != name);
+        }
+        {
+            let mut transforms = self.tool_spec_transforms.write();
+            transforms.retain(|t| t.plugin_name != name);
+        }
+        {
+            let mut settlements = self.post_tool_settlements.write();
+            settlements.retain(|s| s.plugin_name != name);
+        }
+        {
+            let mut handlers = self.op_handlers.write();
+            handlers.retain(|h| h.plugin_name != name);
+        }
+        {
+            let mut snapshots = self.state_snapshots.write();
+            snapshots.retain(|s| s.plugin_name != name);
+        }
+        {
+            let mut listeners = self.mode_listeners.write();
+            listeners.retain(|l| l.plugin_name != name);
+        }
+        {
+            let mut listeners = self.interrupt_listeners.write();
+            listeners.retain(|l| l.plugin_name != name);
         }
         {
             let mut transforms = self.traffic_transforms.write();
             transforms.retain(|t| t.plugin_name != name);
         }
         self.sync_external_sinks();
+        // 修复原因/依据:热卸载带 PromptSection/PromptTransform 的插件（如 `smart-prompt`）
+        // 时若不清宿主提示词缓存，下一轮仍会复用旧系统提示词快照。
+        if let Some(host) = &self.host_bridge {
+            host.invalidate_prompt_cache();
+        }
         for mut task in mounted.tasks.drain(..) {
             tokio::select! {
                 _ = &mut task => {}
@@ -869,6 +1216,7 @@ pub async fn bootstrap_plugins_v2(
     if let Some(sink) = opts.traffic_transforms_sink {
         rt.attach_traffic_transforms_sink(sink);
     }
+    rt.apply_extras(opts.extra);
     for plugin in opts.runtime_plugins {
         rt.register_runtime_plugin(plugin);
     }
@@ -1110,6 +1458,9 @@ default = "strict"
             last_user_text: "hi".into(),
             needs_tools: false,
             recent_failures: 0,
+            visible_tools: Vec::new(),
+            max_iterations: 0,
+            force_final_answer: false,
             ctx: zhuye_hooks::HookContext {
                 session_id: zhuye_protocol::ThreadId::new(),
                 turn_id: zhuye_protocol::TurnId::new(),
@@ -1294,6 +1645,7 @@ default = "strict"
                 runtime_plugins: vec![Arc::new(FullRuntimeDemo)],
                 prompt_sections_sink: Some(Arc::clone(&sections_sink)),
                 traffic_transforms_sink: Some(Arc::clone(&transforms_sink)),
+                extra: Default::default(),
             },
         )
         .await;
@@ -1315,6 +1667,7 @@ default = "strict"
                 enabled_plugins: Vec::new(),
                 disabled_plugins: vec!["full-demo".into()],
                 plugin_configs: HashMap::new(),
+                profile: None,
                 updated_runtime_plugins: Vec::new(),
                 reload_mode: PluginReloadMode::DeferredForActiveSessions,
             },

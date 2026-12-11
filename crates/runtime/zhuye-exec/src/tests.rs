@@ -59,6 +59,8 @@ fn ephemeral_tasks_field_is_bool_with_default_false() {
         full_auto: false,
         auto_root: false,
         images: Vec::new(),
+        disable_plugins: Vec::new(),
+        plugin_profile: None,
     };
     assert!(assert_field(&on));
     // 默认 false 命中 FileTaskStore 持久化分支
@@ -885,4 +887,36 @@ async fn handle_reload_reports_model_window_sections_and_bumps_cache_generation(
         }
         other => panic!("expected ConfigReloaded, got {other:?}"),
     }
+}
+
+/// `--plan-mode` 与 `--disable-plugin plan-mode` / `--plugin-profile pure` 冲突时必须 Fail-closed。
+#[tokio::test]
+async fn plan_mode_conflicts_with_disabled_plugin_or_pure_profile() {
+    let args_disabled = crate::ExecArgs {
+        plan_mode: true,
+        prompt: Some("plan".into()),
+        disable_plugins: vec!["plan-mode".into()],
+        ..Default::default()
+    };
+    let err = crate::async_main(args_disabled)
+        .await
+        .expect_err("禁用 plan-mode 时启用 --plan-mode 必须报错");
+    assert!(
+        err.to_string().contains("plan-mode"),
+        "错误信息应指明 plan-mode 冲突: {err}"
+    );
+
+    let args_pure = crate::ExecArgs {
+        plan_mode: true,
+        prompt: Some("plan".into()),
+        plugin_profile: Some(crate::headless::CliPluginProfile::Pure),
+        ..Default::default()
+    };
+    let err_pure = crate::async_main(args_pure)
+        .await
+        .expect_err("pure 预设下启用 --plan-mode 必须报错");
+    assert!(
+        err_pure.to_string().contains("plan-mode"),
+        "错误信息应指明 pure 预设下缺少 plan-mode: {err_pure}"
+    );
 }

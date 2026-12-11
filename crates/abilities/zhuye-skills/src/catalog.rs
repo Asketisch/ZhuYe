@@ -12,8 +12,8 @@ use crate::loader::parse_skill_file;
 use crate::model::{SkillError, SkillMeta};
 use crate::scanner::scan_skills_dirs;
 
-/// 默认 "always-on" 工具名。即使没有激活任何 skill,
-/// 这些工具也对 LLM 可见。
+/// 默认 "always-on" 核心基础工具名。即使没有激活任何 skill,
+/// 这些核心工具也对 LLM 可见。
 ///
 /// 包含 `web_fetch` / `web_search`:二者在 registry 中注册但此前不在
 /// always_on,导致默认 agent 看不到 web 工具、只能退而用 `bash` + `curl`
@@ -23,15 +23,9 @@ use crate::scanner::scan_skills_dirs;
 /// 看不到、无法解析 png/jpg 附件(图片里的代码/图表/棋盘等),只能回答
 /// "I don't know"。纳入默认可见集。
 ///
-/// v1.x Plan mode:包含 `EnterPlanMode` / `ExitPlanMode` / `PlanWrite`
-/// 三个控制面工具。它们已在 ToolRegistry 注册,且 `PlanModeGate` hook
-/// 把它们列入「Plan mode 下放行」白名单(设计上跨 mode 可用),但此前
-/// 不在 always_on,导致 `pre_loop` 的 `effective_tools` 过滤把它们移除,
-/// LLM 拿不到 function schema —— prompt 反复要求「调 PlanWrite →
-/// ExitPlanMode」,LLM 却只能输出纯文本(FINAL ANSWER),触发不了
-/// `tool_exec.rs` 的 plan 派发分支,不 emit `PlanReady`/`PlanDraftUpdated`,
-/// TUI 也就不弹审批条、不渲染 plan。纳入 always_on 后,链路完整:
-/// LLM 调 PlanWrite 写盘 → 调 ExitPlanMode → `PlanReady` → TUI 弹审批。
+/// 注：模式类插件工具（如 `EnterPlanMode` / `ExitPlanMode` / `PlanWrite`）
+/// 不再硬编码在此静态常量中，而是由工具自身 `Tool::always_visible()` 标记并在
+/// 插件挂载/卸载时通过 `add_always_on_tools` / `remove_always_on_tools` 动态同步。
 pub const ALWAYS_ON_TOOLS: &[&str] = &[
     "bash",
     "read",
@@ -42,9 +36,6 @@ pub const ALWAYS_ON_TOOLS: &[&str] = &[
     "web_fetch",
     "web_search",
     "image_view",
-    "EnterPlanMode",
-    "ExitPlanMode",
-    "PlanWrite",
     // v1.4 D3:渐进披露第三级 —— 附属资源按需读取,常驻可见。
     "read_skill_resource",
     // v1.5 R2:bash 后台任务的状态查询面与事件驱动等待/终止工具
@@ -52,11 +43,7 @@ pub const ALWAYS_ON_TOOLS: &[&str] = &[
     "background_status",
     "background_wait",
     "background_kill",
-    // v1.x 修复:「工具受限无法弹窗」—— ask 三工具与 PlanWrite 同构:
-    // 系统提示词(system.plan-mode,全模式注入)要求「用 ask_user_question
-    // 提问」,但三者不在 always_on 时被 pre_loop 的 curated 过滤从 wire
-    // 工具集移除 —— 模型找不到工具,用 tool_search 搜又被 PlanModeGate
-    // 拒绝,只能退化纯文本提问(实测 session 7bf1393b)。三者为零副作用的
+    // v1.x 修复:「工具受限无法弹窗」—— ask 三工具为零副作用的
     // 用户交互工具(required_permission = Auto;PlanModeGate / ask_mode
     // 白名单均已放行),全模式常驻安全;request_human_input 非并发,由
     // 工具队列串行化覆盖。
@@ -202,6 +189,14 @@ impl SkillsCatalog {
         let mut g = self.always_on.write();
         for n in names {
             g.insert(n);
+        }
+    }
+
+    /// 插件热卸载或被禁用时从动态 always-on 可见集移除指定工具名。
+    pub fn remove_always_on_tools<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut g = self.always_on.write();
+        for n in names {
+            g.remove(n);
         }
     }
 
@@ -426,27 +421,25 @@ mod tests {
         assert!(active.contains("call_explorer"));
     }
 
-    // v1.x Plan mode 防回归:三个 plan 控制面工具必须始终对 LLM 可见,
-    // 否则 pre_loop 过滤掉它们后 LLM 拿不到 function schema,只能输出
-    // 纯文本(FINAL ANSWER),触发不了 PlanReady / PlanDraftUpdated 事件,
-    // TUI 不弹审批条、不渲染 plan。详见 `ALWAYS_ON_TOOLS` 文档注释。
+    // 插件控制面工具不应写死在静态 ALWAYS_ON_TOOLS 中，而应在插件挂载时按需动态增删。
     #[test]
-    fn always_on_tools_includes_plan_control_plane() {
+    fn static_always_on_excludes_plugin_plan_tools_and_supports_remove() {
         for name in ["EnterPlanMode", "ExitPlanMode", "PlanWrite"] {
             assert!(
-                ALWAYS_ON_TOOLS.contains(&name),
-                "ALWAYS_ON_TOOLS 必须包含 {name},否则 LLM 在 Plan mode 下无法调用"
+                !ALWAYS_ON_TOOLS.contains(&name),
+                "插件工具 {name} 不应再硬编码在静态 ALWAYS_ON_TOOLS"
             );
         }
-        // active_tool_names() 也应同步包含(SkillsCatalog::new 把常量灌进 always_on)。
         let cat = SkillsCatalog::new();
-        let active = cat.active_tool_names();
-        for name in ["EnterPlanMode", "ExitPlanMode", "PlanWrite"] {
-            assert!(
-                active.contains(name),
-                "active_tool_names() 必须包含 {name},否则 pre_loop 过滤后会丢 schema"
-            );
-        }
+        assert!(!cat.active_tool_names().contains("EnterPlanMode"));
+        cat.add_always_on_tools(vec![
+            "EnterPlanMode".to_string(),
+            "ExitPlanMode".to_string(),
+        ]);
+        assert!(cat.active_tool_names().contains("EnterPlanMode"));
+        cat.remove_always_on_tools(["EnterPlanMode"]);
+        assert!(!cat.active_tool_names().contains("EnterPlanMode"));
+        assert!(cat.active_tool_names().contains("ExitPlanMode"));
     }
 
     #[test]

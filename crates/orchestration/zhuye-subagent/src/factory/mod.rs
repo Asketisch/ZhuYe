@@ -410,21 +410,33 @@ impl SubAgentFactory {
         if !spec.system_prompt.trim().is_empty() {
             return spec.system_prompt.clone();
         }
-        let (library, selection) = match self.parent_config.lock().as_ref() {
-            Some(parent) => (
-                parent.prompt_library.read().clone(),
-                parent.current_prompt_selection(),
-            ),
-            // 无父配置(测试 / 独立构造的 factory):仅内嵌默认层。
-            None => (
-                Arc::new(zhuye_prompt::PromptLibrary::embedded()),
-                zhuye_protocol::PromptSelection::default(),
-            ),
-        };
         let key = format!("subagent.{}", spec.role);
-        library
-            .resolve_selection(child_model, &selection)
-            .set
+        let plugin_policy = self
+            .parent_config
+            .lock()
+            .as_ref()
+            .and_then(|parent| {
+                parent
+                    .plugin_state_snapshots
+                    .read()
+                    .get("smart-prompt")
+                    .cloned()
+            })
+            .and_then(|provider| provider.snapshot_any())
+            .and_then(|any| {
+                any.downcast_ref::<zhuye_prompt::ActivePromptPolicySnapshot>()
+                    .cloned()
+            });
+        if let Some(policy) = plugin_policy {
+            return policy
+                .library
+                .resolve_selection(child_model, &policy.selection)
+                .set
+                .get_or(&key, SUBAGENT_PROMPT_FALLBACK)
+                .to_string();
+        }
+        // `smart-prompt` 插件未挂载时，使用纯静态基础默认文案（不按子模型厂商自适应）。
+        zhuye_prompt::PromptSet::embedded_default()
             .get_or(&key, SUBAGENT_PROMPT_FALLBACK)
             .to_string()
     }
@@ -896,12 +908,18 @@ impl SubAgentFactory {
             None,
             None,
         ));
-        // v1.x 修复:子代理注册 PlanModeGate。cfg.permission_mode 继承父级
-        // (可能为 Plan),此前子代理的 hook engine 为空 —— 即使父会话
-        // (CLI)带 gate,子代理内只剩 pre_loop 的 write/edit 裁剪,bash 写
-        // 命令 / ast replace 等穿透只读边界。gate 按当前 mode 判定,父会话
-        // 非 Plan 时对子代理无副作用。
-        child_thread.register_hook(zhuye_hooks::builtins::PlanModeGate::default_mode());
+        // 仅当父会话未显式禁用 `plan-mode` 插件时为子代理挂载只读门控（无插件能力快照的单测默认保留兼容）。
+        let plan_mode_disabled = self.parent_config.lock().as_ref().is_some_and(|p| {
+            p.has_plugin_capabilities()
+                && p.plugin_capabilities
+                    .read()
+                    .disabled_plugins
+                    .iter()
+                    .any(|d| d == "plan-mode")
+        });
+        if !plan_mode_disabled {
+            child_thread.register_hook(zhuye_hooks::builtins::PlanModeGate::default_mode());
+        }
 
         // 子 agent 以单条 User 消息接收 system prompt + role 标签 + user prompt;
         // 筛选出的父级历史由 preload 前置。

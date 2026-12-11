@@ -32,7 +32,6 @@ zhuye-recovery = { workspace = true }
 zhuye-permissions = { workspace = true }
 zhuye-telemetry = { workspace = true }
 zhuye-audit     = { workspace = true }
-zhuye-goal      = { workspace = true }
 async-trait        = { workspace = true }
 futures            = { workspace = true }
 parking_lot        = { workspace = true }

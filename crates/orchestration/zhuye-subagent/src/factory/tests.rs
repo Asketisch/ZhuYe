@@ -897,10 +897,33 @@ fn build_spawn_user_input_skips_footer_when_disabled() {
 /// system_prompt 原文不动。
 #[test]
 fn resolve_role_prompt_switches_with_child_model() {
+    use std::any::Any;
+    use zhuye_prompt::{ActivePromptPolicySnapshot, PromptLibrary};
     use zhuye_protocol::PromptSelection;
+    use zhuye_tools::extension::ExtensionSnapshotProvider;
+
+    struct StaticSmartPromptSnapshot(ActivePromptPolicySnapshot);
+    impl ExtensionSnapshotProvider for StaticSmartPromptSnapshot {
+        fn extension_id(&self) -> &str {
+            "smart-prompt"
+        }
+        fn snapshot_any(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+            Some(Arc::new(self.0.clone()))
+        }
+        fn snapshot_json(&self) -> Option<serde_json::Value> {
+            None
+        }
+    }
+
     let workspace = tempfile::tempdir().expect("tempdir");
     let cfg = AgentConfig::new("mock/main", workspace.path());
-    *cfg.prompt_selection.write() = Some(PromptSelection::Auto);
+    cfg.plugin_state_snapshots.write().insert(
+        "smart-prompt".into(),
+        Arc::new(StaticSmartPromptSnapshot(ActivePromptPolicySnapshot {
+            library: Arc::new(PromptLibrary::embedded()),
+            selection: PromptSelection::Auto,
+        })),
+    );
     let factory = dummy_factory();
     factory.set_parent_config(cfg);
     let spec = dummy_spec("explorer");

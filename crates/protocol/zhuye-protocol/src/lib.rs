@@ -15,6 +15,7 @@ pub mod bash_command;
 pub mod error;
 pub mod event;
 pub mod event_msg;
+pub mod goal;
 pub mod mcp_elicitation {
     //! MCP elicitation 的公共载荷重导出。
     pub use crate::event_msg::{
@@ -38,25 +39,30 @@ pub use event::{EVENT_ID_NONE, Event, MAX_STEER_INPUT_BYTES};
 pub use event_msg::{
     AbortReason, AgentMessage, AgentMessageDelta, AgentMessageResetEvent, ApprovalKind,
     ApprovalRequestEvent, AskUserInputEvent, BackgroundTaskEvent, BackgroundTaskStatusMirror,
-    CacheWarmingAction, CacheWarmingEvent, CacheWarmingPhase, CollabFinishedEvent,
-    CollabMessageEvent, CollabStartedEvent, CompositionCategory, CompositionCategoryId,
-    ConfigReloadedEvent, ContextCompactedEvent, ContextCompactedStrategy, ContextCompositionEvent,
-    ErrorEvent, EventMsg, ExtensionsRescannedEvent, GuardStatsEvent, InteractionKind,
-    InteractionOutcome, InteractionResolvedEvent, LspServerFailedEvent, LspServerStartedEvent,
-    McpElicitationEvent, McpElicitationField, McpElicitationFieldKind, McpElicitationKind,
-    McpElicitationResponse, McpServerFailedEvent, McpServerStartedEvent, McpToolInvokedEvent,
-    McpTransportMirror, PendingInteraction, PermissionBubbleEvent, PermissionModeChangedEvent,
-    PlanApprovedEvent, PlanDraftUpdatedEvent, PlanReadyEvent, PlanRejectedEvent, PlanRequestEvent,
-    PlanStepEvent, PlanStepStatus, PluginLoadedEvent, PromptGroup, PromptListEvent,
-    PromptSwitchedEvent, PromptVariantRef, QuotaExhaustedEvent, RoutingEvent, RoutingEventKind,
-    SideChannelEvent, SideChannelInfo, SideChannelStatusMirror, SideChannelStatusSnapshot,
-    StreamErrorEvent, StreamRecoveryEvent, SubagentProgressEvent, SubagentProgressKind,
-    SubagentRunStateMirror, SubagentStatusEvent, SubagentStatusSnapshot, TaskBudgetSnapshotEvent,
-    ThinkingDelta, ThinkingDeltaKind, TokenCountEvent, TokenUsage, ToolCallArgsDeltaEvent,
-    ToolCallBeginEvent, ToolCallEndEvent, ToolCallOutputDeltaEvent, ToolExecutionRequestEvent,
+    BundledPluginStatus, CacheWarmingAction, CacheWarmingEvent, CacheWarmingPhase,
+    CollabFinishedEvent, CollabMessageEvent, CollabStartedEvent, CompositionCategory,
+    CompositionCategoryId, ConfigReloadedEvent, ContextCompactedEvent, ContextCompactedStrategy,
+    ContextCompositionEvent, ErrorEvent, EventMsg, ExtensionsRescannedEvent, GuardStatsEvent,
+    InteractionKind, InteractionOutcome, InteractionResolvedEvent, LspServerFailedEvent,
+    LspServerStartedEvent, McpElicitationEvent, McpElicitationField, McpElicitationFieldKind,
+    McpElicitationKind, McpElicitationResponse, McpServerFailedEvent, McpServerStartedEvent,
+    McpToolInvokedEvent, McpTransportMirror, PendingInteraction, PermissionBubbleEvent,
+    PermissionModeChangedEvent, PlanApprovedEvent, PlanDraftUpdatedEvent, PlanReadyEvent,
+    PlanRejectedEvent, PlanRequestEvent, PlanStepEvent, PlanStepStatus, PluginLoadedEvent,
+    PluginProfile, PluginsConfiguredEvent, PromptGroup, PromptListEvent, PromptSwitchedEvent,
+    PromptVariantRef, QuotaExhaustedEvent, RoutingEvent, RoutingEventKind, SideChannelEvent,
+    SideChannelInfo, SideChannelStatusMirror, SideChannelStatusSnapshot, StreamErrorEvent,
+    StreamRecoveryEvent, SubagentProgressEvent, SubagentProgressKind, SubagentRunStateMirror,
+    SubagentStatusEvent, SubagentStatusSnapshot, TaskBudgetSnapshotEvent, ThinkingDelta,
+    ThinkingDeltaKind, TokenCountEvent, TokenUsage, ToolCallArgsDeltaEvent, ToolCallBeginEvent,
+    ToolCallEndEvent, ToolCallOutputDeltaEvent, ToolExecutionRequestEvent,
     ToolExecutionUncertainEvent, TriedCredential, TurnAbortedEvent, TurnCompleteEvent,
     TurnRewoundEvent, TurnStartedEvent, TurnStatus, WorkspaceChangeFile, WorkspaceChangeKind,
     WorkspaceChangesEvent,
+};
+pub use goal::{
+    BLOCKED_THRESHOLD, DEFAULT_TOKEN_BUDGET, GoalState, GoalStatus, GoalStopReason, GoalTurnRecord,
+    GoalVerdict, NO_PROGRESS_THRESHOLD,
 };
 pub use item::{
     ApprovalPolicy, ContentBlock, PermissionMode, PlanApprovalChoice, PlanId,

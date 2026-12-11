@@ -67,14 +67,15 @@ pub use zhuye_llm::{
 // ── 协议(Protocol)───────────────────────────────────────────────────────
 pub use zhuye_protocol::{
     AbortReason, AgentMessage, AgentMessageDelta, AgentMessageResetEvent, ApprovalKind,
-    ApprovalRequestEvent, ContentBlock, ContextCompactedEvent, ContextCompactedStrategy,
-    ErrorEvent, Event, EventMsg, MessageRole, ModelUsage, NullRecorder, Op, PromptAction,
-    PromptListEvent, PromptSelection, PromptSwitchedEvent, ProtocolError, ReviewDecision,
-    RiskLevel, RolloutError, RolloutRecord, RolloutRecorder, SandboxPolicy, SessionConfiguredEvent,
-    SessionInfo, SessionStats, StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId,
-    TokenCountEvent, TokenUsage, ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase,
-    ToolExecutionUncertainEvent, ToolOutput, TurnAbortedEvent, TurnCompleteEvent, TurnId,
-    TurnStartedEvent, TurnStatus, UserInputItem,
+    ApprovalRequestEvent, BundledPluginStatus, ContentBlock, ContextCompactedEvent,
+    ContextCompactedStrategy, ErrorEvent, Event, EventMsg, MessageRole, ModelUsage, NullRecorder,
+    Op, PluginProfile, PluginsConfiguredEvent, PromptAction, PromptListEvent, PromptSelection,
+    PromptSwitchedEvent, ProtocolError, ReviewDecision, RiskLevel, RolloutError, RolloutRecord,
+    RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionInfo, SessionStats,
+    StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId, TokenCountEvent, TokenUsage,
+    ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase, ToolExecutionUncertainEvent,
+    ToolOutput, TurnAbortedEvent, TurnCompleteEvent, TurnId, TurnStartedEvent, TurnStatus,
+    UserInputItem,
 };
 
 // ── Tools ──────────────────────────────────────────────────────────────────

@@ -18,12 +18,6 @@ use super::m4::M4Deps;
 /// `AgentThread` 的运行时配置。
 #[derive(Clone)]
 pub struct AgentConfig {
-    /// 当前会话的提示词库快照。
-    pub prompt_library: Arc<RwLock<Arc<zhuye_prompt::PromptLibrary>>>,
-    /// 当前会话的提示词选择覆盖。
-    pub prompt_selection: Arc<RwLock<Option<zhuye_protocol::PromptSelection>>>,
-    /// 新会话默认提示词选择。
-    pub prompt_default: Arc<RwLock<zhuye_protocol::PromptSelection>>,
     /// 默认 model spec(如 `"openai/gpt-4o"`、`"anthropic/claude-3-5-sonnet-latest"`)。
     ///
     /// v0.2.2 起改为 `Arc<RwLock<String>>`:`zhuye-exec` 的热重载 task 会在
@@ -140,10 +134,6 @@ pub struct AgentConfig {
     /// `submission_loop` 通过共享句柄读到新值。可被 `AgentDefinition.max_turns`
     /// / `SubAgentSpec.max_turns` 进一步收紧(取 `min`)。
     pub max_iterations: Arc<RwLock<u32>>,
-    /// 目标模式单会话连续自动续跑轮次上限；`None` 时回退
-    /// [`crate::submission_loop::MAX_STANDALONE_GOAL_TURNS`]（16 轮）。
-    /// 由 `[goal].max_turns` 解析并支持热重载，不重建会话线程。
-    pub goal_max_turns: Arc<RwLock<Option<u32>>>,
     /// v1.2 P1-12:当前 model 的上下文窗口大小(token)。引擎在
     /// `SessionConfigured` 时用 `zhuye_llm::context_window_for` 算出后写入
     /// (热重载切 model 后刷新)。`get_context_remaining` 工具读它做分母。
@@ -168,18 +158,6 @@ pub struct AgentConfig {
     /// `zhuye-tui` 在 bootstrap 时按 `[telemetry]` 配置构造。
     /// `None` = telemetry 关闭(测试 / 旧调用方)。
     pub telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
-    /// v1.2 P1:目标模式 controller(参考同类 agent 的 `/goal` 设计)。
-    /// `None` = 目标模式未激活;`/goal <obj>` 时由 submission_loop 构造。
-    /// turn 结束后 `on_turn_end` 自校验。未完成则把续作文本推进
-    /// steering 队列,等下一条 `UserInput` 合并,不自行提交新回合。
-    ///
-    /// **共享槽**(`Arc<RwLock<..>>`):`AgentConfig` 会被 clone 进 submission
-    /// loop(`let cfg_c = cfg.clone()`),普通字段在 clone 上改**回不到**
-    /// `AgentThread` —— 此前目标模式的 enter/exit 只活在 loop 的副本里,
-    /// 线程侧永远看不到 controller,GUI 也因此只能靠前端投影猜「目标模式
-    /// 是否活跃」。共享槽让线程侧能读到**权威**状态
-    /// (`AgentThread::goal_snapshot()`)。
-    pub goal: Arc<RwLock<Option<Arc<zhuye_goal::GoalController>>>>,
     /// 会话级「当前 todo 清单」槽 —— 渲染好的紧凑文本(注入给模型)。
     ///
     /// `TodoWrite` 把清单写进 `ToolOutput.metadata.todos` —— 那是**输出
@@ -348,6 +326,27 @@ pub struct AgentConfig {
     /// Plugin v2 挂载的 LLM 双向流量变换管道（`model_call` 与 `ToolExecutionQueue` 共享）。
     pub plugin_traffic_transforms:
         Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    /// Plugin v2 挂载的系统提示词冻结前缀变换器集合（如 `smart-prompt`）。
+    pub plugin_prompt_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptTransform>>>>,
+    /// Plugin v2 挂载的工具规格列表变换器集合（如 `smart-prompt`）。
+    pub plugin_tool_spec_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::ToolSpecTransform>>>>,
+    /// Plugin v2 挂载的工具结算拦截器集合（在 `ToolCallEnd` 之后、历史落库之前运行）。
+    pub plugin_post_tool_settlements:
+        Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::PostToolSettlement>>>>,
+    /// Plugin v2 挂载的控制面 `Op` 处理器映射（按 `Op::discriminant()` 路由）。
+    pub plugin_op_handlers:
+        Arc<RwLock<HashMap<String, Arc<dyn zhuye_tools::extension::PluginOpHandler>>>>,
+    /// Plugin v2 挂载的扩展只读状态快照提供者映射（按 `extension_id` 索引，供 `AgentThread::goal_snapshot` 等读取）。
+    pub plugin_state_snapshots:
+        Arc<RwLock<HashMap<String, Arc<dyn zhuye_tools::extension::ExtensionSnapshotProvider>>>>,
+    /// Plugin v2 挂载的权限模式切换监听器集合。
+    pub plugin_mode_listeners:
+        Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::PermissionModeListener>>>>,
+    /// Plugin v2 挂载的会话中断监听器集合（由 `Op::Interrupt` 触发）。
+    pub plugin_interrupt_listeners:
+        Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::SessionInterruptListener>>>>,
+    /// 当前会话生效的插件能力快照（由 `PluginRuntime` 写入，供握手广播与 `Op::QueryPlugins` 返回）。
+    pub plugin_capabilities: Arc<RwLock<zhuye_protocol::PluginsConfiguredEvent>>,
     /// 会话级不可绕过审计日志（用于记录审批改参、凭据访问与关键系统变更）。
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
@@ -397,16 +396,13 @@ pub struct PromptSnapshotSlot {
 /// 由父 `AgentThread` 传向子代理 / 派生线程的统一可继承策略快照。
 ///
 /// 子代理仍保留自己的工作区、M4 依赖、rollout recorder、串口历史及状态槽，
-/// 仅继承安全、提示词解析、工具环境、预算与路由相关策略。
+/// 仅继承安全、工具环境、预算与路由相关策略。
 #[derive(Clone)]
 pub struct InheritablePolicy {
     pub strict_tool_journal: bool,
     pub provenance_tracker: Arc<zhuye_tools::sanitize::provenance::TaintTracker>,
     pub provenance_mode: zhuye_tools::sanitize::provenance::ProvenanceMode,
     pub dynamic_context: bool,
-    pub prompt_library: Arc<RwLock<Arc<zhuye_prompt::PromptLibrary>>>,
-    pub prompt_selection: Arc<RwLock<Option<zhuye_protocol::PromptSelection>>>,
-    pub prompt_default: Arc<RwLock<zhuye_protocol::PromptSelection>>,
     pub approvals: bool,
     pub approval_context: ApprovalContext,
     pub permission_mode: Arc<RwLock<PermissionMode>>,
@@ -434,6 +430,8 @@ pub struct InheritablePolicy {
     pub compactor: Option<Arc<zhuye_compact::Compactor>>,
     pub plugin_traffic_transforms:
         Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    pub plugin_prompt_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptTransform>>>>,
+    pub plugin_tool_spec_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::ToolSpecTransform>>>>,
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
 
@@ -454,11 +452,6 @@ impl AgentConfig {
             zhuye_compact::RapidRefillGuard::new(),
         ));
         Self {
-            prompt_library: Arc::new(RwLock::new(Arc::new(
-                zhuye_prompt::PromptLibrary::embedded(),
-            ))),
-            prompt_selection: Arc::new(RwLock::new(None)),
-            prompt_default: Arc::new(RwLock::new(zhuye_protocol::PromptSelection::default())),
             model: Arc::new(RwLock::new(model.into())),
             permission_mode: Arc::new(RwLock::new(PermissionMode::Auto)),
             approval_policy: Arc::new(RwLock::new(None)),
@@ -488,14 +481,12 @@ impl AgentConfig {
             session_usage: Arc::new(RwLock::new(zhuye_protocol::TokenUsage::default())),
             token_budget: Arc::new(RwLock::new(None)),
             max_iterations: Arc::new(RwLock::new(DEFAULT_MAX_ITERATIONS)),
-            goal_max_turns: Arc::new(RwLock::new(None)),
             context_window_size: Arc::new(RwLock::new(None)),
             last_context_tokens: Arc::new(RwLock::new(None)),
             context_window_overrides: Arc::new(RwLock::new(HashMap::new())),
             force_compact_next: Arc::new(RwLock::new(false)),
             compact_focus: Arc::new(RwLock::new(None)),
             telemetry: None,
-            goal: Arc::new(RwLock::new(None)),
             todos_slot: Arc::new(RwLock::new(None)),
             quota_tracker: None,
             tool_env: HashMap::new(),
@@ -531,6 +522,16 @@ impl AgentConfig {
             )),
             plugin_prompt_sections: Arc::new(RwLock::new(Vec::new())),
             plugin_traffic_transforms: Arc::new(RwLock::new(Vec::new())),
+            plugin_prompt_transforms: Arc::new(RwLock::new(Vec::new())),
+            plugin_tool_spec_transforms: Arc::new(RwLock::new(Vec::new())),
+            plugin_post_tool_settlements: Arc::new(RwLock::new(Vec::new())),
+            plugin_op_handlers: Arc::new(RwLock::new(HashMap::new())),
+            plugin_state_snapshots: Arc::new(RwLock::new(HashMap::new())),
+            plugin_mode_listeners: Arc::new(RwLock::new(Vec::new())),
+            plugin_interrupt_listeners: Arc::new(RwLock::new(Vec::new())),
+            plugin_capabilities: Arc::new(RwLock::new(
+                zhuye_protocol::PluginsConfiguredEvent::default(),
+            )),
             audit_log: None,
         }
     }
@@ -587,9 +588,6 @@ impl AgentConfig {
             provenance_tracker: self.provenance_tracker.clone(),
             provenance_mode: self.provenance_mode,
             dynamic_context: self.dynamic_context,
-            prompt_library: self.prompt_library.clone(),
-            prompt_selection: self.prompt_selection.clone(),
-            prompt_default: self.prompt_default.clone(),
             approvals: self.approvals,
             approval_context: self.approval_context.clone(),
             permission_mode: self.permission_mode.clone(),
@@ -616,6 +614,8 @@ impl AgentConfig {
             quota_tracker: self.quota_tracker.clone(),
             compactor: self.m4.as_ref().map(|m4| Arc::clone(&m4.compactor)),
             plugin_traffic_transforms: Arc::clone(&self.plugin_traffic_transforms),
+            plugin_prompt_transforms: Arc::clone(&self.plugin_prompt_transforms),
+            plugin_tool_spec_transforms: Arc::clone(&self.plugin_tool_spec_transforms),
             audit_log: self.audit_log.clone(),
         }
     }
@@ -626,9 +626,6 @@ impl AgentConfig {
         self.provenance_tracker = inherited.provenance_tracker;
         self.provenance_mode = inherited.provenance_mode;
         self.dynamic_context = inherited.dynamic_context;
-        self.prompt_library = inherited.prompt_library;
-        self.prompt_selection = inherited.prompt_selection;
-        self.prompt_default = inherited.prompt_default;
         self.approvals = inherited.approvals;
         self.approval_context = inherited.approval_context;
         self.permission_mode = inherited.permission_mode;
@@ -654,6 +651,8 @@ impl AgentConfig {
         self.policy = inherited.policy;
         self.quota_tracker = inherited.quota_tracker;
         self.plugin_traffic_transforms = inherited.plugin_traffic_transforms;
+        self.plugin_prompt_transforms = inherited.plugin_prompt_transforms;
+        self.plugin_tool_spec_transforms = inherited.plugin_tool_spec_transforms;
         self.audit_log = inherited.audit_log;
         if let (Some(compactor), Some(m4)) = (inherited.compactor, self.m4.as_mut()) {
             m4.compactor = compactor;
@@ -747,6 +746,19 @@ impl AgentConfig {
         *self.workspace.write() = path.into();
     }
 
+    /// 当前会话的插件能力配置快照。
+    pub fn plugin_capabilities_snapshot(&self) -> zhuye_protocol::PluginsConfiguredEvent {
+        self.plugin_capabilities.read().clone()
+    }
+
+    /// 是否由插件宿主注入了有效的插件能力状态（用于区分裸 `AgentThread::new` 单测与完整会话挂载）。
+    pub fn has_plugin_capabilities(&self) -> bool {
+        let cap = self.plugin_capabilities.read();
+        !cap.bundled_plugins.is_empty()
+            || !cap.active_plugins.is_empty()
+            || !cap.disabled_plugins.is_empty()
+    }
+
     /// 读取 worktree 会话状态。
     pub fn worktree_state(&self) -> Option<SessionWorktreeState> {
         self.worktree.read().clone()
@@ -798,33 +810,8 @@ impl AgentConfig {
 
     /// 设置 M4 依赖。由 `zhuye-exec` 启动时调用。
     pub fn with_m4(mut self, m4: M4Deps) -> Self {
-        let dirs: Vec<&std::path::Path> = m4.prompt_dirs.iter().map(|p| p.as_path()).collect();
-        let legacy = zhuye_config::data_dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join("prompts.md")).ok());
-        let library =
-            zhuye_prompt::PromptLibrary::scan_dirs(&dirs).with_legacy_overrides(legacy.as_deref());
-        *self.prompt_library.write() = Arc::new(library);
-        *self.prompt_default.write() = zhuye_config::load_default().prompts;
         self.m4 = Some(m4);
         self
-    }
-
-    /// 解析当前会话和实际模型使用的提示词。
-    pub fn resolve_prompt(&self, spec: &str) -> zhuye_prompt::PromptResolution {
-        super::handles::resolve_prompt_with(
-            &self.prompt_library,
-            &self.prompt_selection,
-            &self.prompt_default,
-            spec,
-        )
-    }
-
-    /// 返回当前会话生效的提示词选择。
-    pub fn current_prompt_selection(&self) -> zhuye_protocol::PromptSelection {
-        self.prompt_selection
-            .read()
-            .clone()
-            .unwrap_or_else(|| self.prompt_default.read().clone())
     }
 
     /// v1.x:注入 `[sandbox]` 解析出的 OS 沙箱默认开关(见
@@ -1085,22 +1072,6 @@ impl AgentConfig {
     /// v1.x:全局迭代上限快照(`submission_loop` 构造 `NodeContext` 时读)。
     pub fn current_max_iterations(&self) -> u32 {
         *self.max_iterations.read()
-    }
-
-    /// 设置直连 `/goal` 最大自动续跑轮次（`None` 或 `Some(0)` 回退默认上限）。
-    pub fn with_goal_max_turns(self, max_turns: Option<u32>) -> Self {
-        *self.goal_max_turns.write() = max_turns.filter(|n| *n > 0);
-        self
-    }
-
-    /// 热重载更新直连 `/goal` 最大自动续跑轮次。
-    pub fn set_goal_max_turns(&self, max_turns: Option<u32>) {
-        *self.goal_max_turns.write() = max_turns.filter(|n| *n > 0);
-    }
-
-    /// 读取当前配置的直连 `/goal` 最大续跑轮次（`None` 时走默认 16 轮）。
-    pub fn current_goal_max_turns(&self) -> Option<u32> {
-        *self.goal_max_turns.read()
     }
 
     /// v1.2 P1-12(已有-B):设置 `/compact` 强制标志(由 `Op::Compact` 调)。
@@ -1555,17 +1526,6 @@ mod tests {
             5,
             "clone 必须能观察到 max_iterations 写入"
         );
-    }
-
-    #[test]
-    fn agent_config_goal_max_turns_filters_zero_and_shares_via_clone() {
-        let cfg = AgentConfig::new("anthropic/x", "/tmp").with_goal_max_turns(Some(0));
-        assert_eq!(cfg.current_goal_max_turns(), None);
-        let cfg2 = cfg.clone();
-        cfg.set_goal_max_turns(Some(24));
-        assert_eq!(cfg2.current_goal_max_turns(), Some(24));
-        cfg.set_goal_max_turns(Some(0));
-        assert_eq!(cfg2.current_goal_max_turns(), None);
     }
 
     // ── v1.x:session_id 注入(让 TUI / 持久化 caller 预分配 id) ──────

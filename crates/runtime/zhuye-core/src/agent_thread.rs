@@ -1,7 +1,8 @@
 //! `AgentThread` — 持有 submission 通道,以及每 turn / 每 session 的事件分发。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -12,7 +13,11 @@ use zhuye_protocol::{Event, Submission};
 use zhuye_tools::{Sanitizer, ToolExecutionQueue, ToolRegistry};
 
 use crate::config::AgentConfig;
-use crate::submission_loop::submission_loop;
+use crate::session_io::{
+    SessionSeq, fan_out_session, fan_out_session_reliable, persist_rollout_best_effort,
+};
+use crate::steering_queue::{SteeringPriority, SteeringQueue};
+use crate::submission_loop::{LoopSharedHandles, submission_loop_with_handles};
 use crate::turn::TurnHandle;
 
 /// 单个 session 事件订阅者的容量。生命周期事件(`SessionConfigured`、
@@ -41,6 +46,13 @@ pub struct AgentThread {
     /// 除逐回合 channel 外也在这里扇出,让 TUI 无需绑定某个
     /// submission 也能收到它们。
     session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    session_id: zhuye_protocol::ThreadId,
+    session_seq: Arc<SessionSeq>,
+    steering_queue: Arc<Mutex<SteeringQueue>>,
+    pending_scheduled_turns: Arc<Mutex<VecDeque<zhuye_hooks::ScheduledTurnDirective>>>,
+    turn_wake_tx: tokio::sync::watch::Sender<u64>,
+    persisted_session: Arc<AtomicBool>,
+    active_turns: Arc<Mutex<HashMap<zhuye_protocol::TurnId, CancellationToken>>>,
 }
 
 impl AgentThread {
@@ -69,6 +81,8 @@ impl AgentThread {
             Arc::new(Mutex::new(HashMap::new()));
         let session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>> = Arc::new(Mutex::new(Vec::new()));
         let mut base_ctx = cfg.shared_tool_context();
+        let session_id = cfg.session_id.unwrap_or_default();
+        base_ctx.session_id = session_id;
         base_ctx.cancel = cfg.cancel.clone();
         // v1.5 R2:后台任务队列 + 桥 —— bash 的 run_in_background 经
         // `TaskSpawner` 落到这里;完成的输出由 submission_loop 在 turn
@@ -110,6 +124,24 @@ impl AgentThread {
         tools_queue.set_traffic_transforms(Arc::clone(&cfg.plugin_traffic_transforms));
         let tools_queue = Arc::new(tools_queue);
 
+        let session_seq = Arc::new(SessionSeq::new(0));
+        let steering_queue = Arc::new(Mutex::new(SteeringQueue::new()));
+        let pending_scheduled_turns = Arc::new(Mutex::new(VecDeque::new()));
+        let (turn_wake_tx, turn_wake_rx) = tokio::sync::watch::channel(0u64);
+        let persisted_session = Arc::new(AtomicBool::new(false));
+        let active_turns = Arc::new(Mutex::new(HashMap::new()));
+        let loop_handles = LoopSharedHandles {
+            session_id,
+            session_seq: Arc::clone(&session_seq),
+            steering_queue: Arc::clone(&steering_queue),
+            pending_scheduled_turns: Arc::clone(&pending_scheduled_turns),
+            turn_wake_tx: turn_wake_tx.clone(),
+            turn_wake_rx,
+            persisted_session: Arc::clone(&persisted_session),
+            active_turns: Arc::clone(&active_turns),
+            sub_tx: Some(sub_tx.clone()),
+        };
+
         // 启动 submission_loop(它持有 sub_rx 与扇出句柄)。
         let turn_subs_c = turn_subs.clone();
         let session_subs_c = session_subs.clone();
@@ -120,7 +152,7 @@ impl AgentThread {
         let background_for_loop = background_tasks.clone();
         let bg_policy_for_loop = bg_watch_policy.clone();
         tokio::spawn(async move {
-            submission_loop(
+            submission_loop_with_handles(
                 sub_rx,
                 turn_subs_c,
                 session_subs_c,
@@ -130,6 +162,7 @@ impl AgentThread {
                 tools_queue_for_loop,
                 background_for_loop,
                 bg_policy_for_loop,
+                loop_handles,
             )
             .await;
         });
@@ -145,6 +178,13 @@ impl AgentThread {
             bg_watch_policy,
             turn_subs,
             session_subs,
+            session_id,
+            session_seq,
+            steering_queue,
+            pending_scheduled_turns,
+            turn_wake_tx,
+            persisted_session,
+            active_turns,
         }
     }
 
@@ -170,6 +210,91 @@ impl AgentThread {
         &self,
     ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>> {
         Arc::clone(&self.cfg.plugin_traffic_transforms)
+    }
+
+    /// 获取供 `PluginRuntime` 写入系统提示词冻结前缀变换器的共享句柄。
+    pub fn plugin_prompt_transforms_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_prompt::PromptTransform>>>> {
+        Arc::clone(&self.cfg.plugin_prompt_transforms)
+    }
+
+    /// 获取供 `PluginRuntime` 写入工具规格列表变换器的共享句柄。
+    pub fn plugin_tool_spec_transforms_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_prompt::ToolSpecTransform>>>> {
+        Arc::clone(&self.cfg.plugin_tool_spec_transforms)
+    }
+
+    /// 获取供 `PluginRuntime` 写入工具结果后置结算拦截器的共享句柄。
+    pub fn plugin_post_tool_settlements_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_tools::extension::PostToolSettlement>>>> {
+        Arc::clone(&self.cfg.plugin_post_tool_settlements)
+    }
+
+    /// 获取供 `PluginRuntime` 写入控制面 `Op` 路由表的共享句柄。
+    pub fn plugin_op_handlers_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<HashMap<String, Arc<dyn zhuye_tools::extension::PluginOpHandler>>>>
+    {
+        Arc::clone(&self.cfg.plugin_op_handlers)
+    }
+
+    /// 获取供 `PluginRuntime` 写入扩展只读状态快照提供者的共享句柄。
+    pub fn plugin_state_snapshots_handle(
+        &self,
+    ) -> Arc<
+        parking_lot::RwLock<
+            HashMap<String, Arc<dyn zhuye_tools::extension::ExtensionSnapshotProvider>>,
+        >,
+    > {
+        Arc::clone(&self.cfg.plugin_state_snapshots)
+    }
+
+    /// 获取供 `PluginRuntime` 写入权限模式变更监听器的共享句柄。
+    pub fn plugin_mode_listeners_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_tools::extension::PermissionModeListener>>>>
+    {
+        Arc::clone(&self.cfg.plugin_mode_listeners)
+    }
+
+    /// 获取供 `PluginRuntime` 写入会话中断监听器的共享句柄。
+    pub fn plugin_interrupt_listeners_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_tools::extension::SessionInterruptListener>>>>
+    {
+        Arc::clone(&self.cfg.plugin_interrupt_listeners)
+    }
+
+    /// 获取供 `PluginRuntime` 同步写入生效插件能力快照的共享句柄。
+    pub fn plugin_capabilities_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<zhuye_protocol::PluginsConfiguredEvent>> {
+        Arc::clone(&self.cfg.plugin_capabilities)
+    }
+
+    /// 返回当前生效插件能力配置快照（用于 `serve` 握手播报与查询）。
+    pub fn plugin_capabilities(&self) -> zhuye_protocol::PluginsConfiguredEvent {
+        self.cfg.plugin_capabilities_snapshot()
+    }
+
+    /// 返回向内嵌运行时插件开放的受控宿主能力桥接器。
+    pub fn host_bridge(&self) -> Arc<dyn zhuye_tools::extension::ExtensionHostBridge> {
+        Arc::new(CoreExtensionHostBridge {
+            cfg: self.cfg.clone(),
+            session_id: self.session_id,
+            turn_subs: Arc::clone(&self.turn_subs),
+            session_subs: Arc::clone(&self.session_subs),
+            session_seq: Arc::clone(&self.session_seq),
+            steering_queue: Arc::clone(&self.steering_queue),
+            pending_scheduled_turns: Arc::clone(&self.pending_scheduled_turns),
+            turn_wake_tx: self.turn_wake_tx.clone(),
+            persisted_session: Arc::clone(&self.persisted_session),
+            active_turns: Arc::clone(&self.active_turns),
+            sub_tx: Some(self.sub_tx.clone()),
+        })
     }
 
     /// 提交一个 `Submission`,并获取对应的 `TurnHandle` 用于接收其事件。
@@ -243,13 +368,35 @@ impl AgentThread {
         zhuye_tools::approval::pending_snapshot(&self.cfg.approval_context.pending)
     }
 
+    /// 返回指定扩展 ID 挂载的只读状态快照提供者（供 `queue_driver` 等运行时扩展查询）。
+    pub fn plugin_snapshot_provider(
+        &self,
+        extension_id: &str,
+    ) -> Option<Arc<dyn zhuye_tools::extension::ExtensionSnapshotProvider>> {
+        self.cfg
+            .plugin_state_snapshots
+            .read()
+            .get(extension_id)
+            .cloned()
+    }
+
     /// 当前目标模式状态快照(权威值)—— `None` = 没有活跃目标。
     ///
-    /// GUI 此前只能靠前端投影猜「目标模式是否活跃」(协议无 goal 事件),
-    /// 答不出「跑到第几轮 / LM 判定是什么 / 累计多少 token / 被什么卡住」。
-    /// 本方法把 `GoalController` 里的 `GoalState` 原样交出去。
-    pub fn goal_snapshot(&self) -> Option<zhuye_goal::GoalState> {
-        self.cfg.goal.read().as_ref().and_then(|c| c.snapshot())
+    /// 通过扩展快照 SPI (`goal-mode`) 投影为 `zhuye_protocol::GoalState` DTO，
+    /// 保持 Desktop 与 SDK 下游端口稳定不变；禁用 `goal-mode` 插件时始终返回 `None`。
+    pub fn goal_snapshot(&self) -> Option<zhuye_protocol::GoalState> {
+        let provider = self.plugin_snapshot_provider("goal-mode")?;
+        if let Some(any) = provider.snapshot_any()
+            && let Some(state) = any.downcast_ref::<zhuye_protocol::GoalState>()
+        {
+            return Some(state.clone());
+        }
+        if let Some(val) = provider.snapshot_json()
+            && let Ok(state) = serde_json::from_value::<zhuye_protocol::GoalState>(val)
+        {
+            return Some(state);
+        }
+        None
     }
 
     pub fn registry(&self) -> &SharedModelRegistry {
@@ -283,5 +430,189 @@ impl AgentThread {
 
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
+    }
+}
+
+/// [`zhuye_tools::extension::ExtensionHostBridge`] 的核心实现，向运行期插件受控开放会话读写与广播能力。
+pub(crate) struct CoreExtensionHostBridge {
+    pub(crate) cfg: AgentConfig,
+    pub(crate) session_id: zhuye_protocol::ThreadId,
+    pub(crate) turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
+    pub(crate) session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    pub(crate) session_seq: Arc<SessionSeq>,
+    pub(crate) steering_queue: Arc<Mutex<SteeringQueue>>,
+    pub(crate) pending_scheduled_turns: Arc<Mutex<VecDeque<zhuye_hooks::ScheduledTurnDirective>>>,
+    pub(crate) turn_wake_tx: tokio::sync::watch::Sender<u64>,
+    pub(crate) persisted_session: Arc<AtomicBool>,
+    pub(crate) active_turns: Arc<Mutex<HashMap<zhuye_protocol::TurnId, CancellationToken>>>,
+    pub(crate) sub_tx: Option<mpsc::Sender<Submission>>,
+}
+
+impl zhuye_tools::extension::ExtensionHostBridge for CoreExtensionHostBridge {
+    fn session_id(&self) -> zhuye_protocol::ThreadId {
+        self.session_id
+    }
+
+    fn current_workspace(&self) -> std::path::PathBuf {
+        self.cfg.current_workspace()
+    }
+
+    fn current_model(&self) -> String {
+        self.cfg.current_model()
+    }
+
+    fn main_model_spec(&self) -> String {
+        let primary = self
+            .cfg
+            .policy
+            .resolve(zhuye_llm::policy::Role::Main)
+            .primary
+            .clone();
+        if primary.is_empty() {
+            self.cfg.current_model()
+        } else {
+            primary
+        }
+    }
+
+    fn permission_mode(&self) -> zhuye_protocol::PermissionMode {
+        self.cfg.permission_mode()
+    }
+
+    fn set_permission_mode<'a>(
+        &'a self,
+        target: zhuye_protocol::PermissionMode,
+        sub_id: Option<&'a str>,
+        persist_rollout: bool,
+    ) -> zhuye_tools::extension::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let from = self.cfg.permission_mode();
+            if from == target {
+                return;
+            }
+            let listeners = self.cfg.plugin_mode_listeners.read().clone();
+            for listener in listeners {
+                listener.on_permission_mode_changing(from, target);
+            }
+            *self.cfg.permission_mode.write() = target;
+            self.cfg.invalidate_prompt_cache();
+            let ev = Event::new(
+                sub_id.unwrap_or(zhuye_protocol::EVENT_ID_NONE),
+                zhuye_protocol::EventMsg::PermissionModeChanged(
+                    zhuye_protocol::PermissionModeChangedEvent { from, to: target },
+                ),
+            );
+            fan_out_session_reliable(&self.session_subs, &self.session_seq, &ev).await;
+            {
+                let guard = self.turn_subs.lock();
+                for tx in guard.values() {
+                    let _ = tx.try_send(ev.clone());
+                }
+            }
+            if persist_rollout {
+                let recorder = self.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref());
+                persist_rollout_best_effort(recorder, || {
+                    zhuye_protocol::RolloutRecord::PermissionModeChanged {
+                        from,
+                        to: target,
+                        at: chrono::Utc::now(),
+                    }
+                });
+            }
+            tracing::info!(?from, to = ?target, "permission mode changed via host bridge");
+        })
+    }
+
+    fn invalidate_prompt_cache(&self) {
+        let _ = self.cfg.invalidate_prompt_cache();
+    }
+
+    fn recorder(&self) -> Option<Arc<dyn zhuye_protocol::RolloutRecorder>> {
+        self.cfg.m4.as_ref().and_then(|m| m.recorder.clone())
+    }
+
+    fn has_persisted_session(&self) -> bool {
+        self.persisted_session.load(Ordering::Acquire)
+    }
+
+    fn emit_session_event(&self, event: Event) {
+        fan_out_session(&self.session_subs, &self.session_seq, &event);
+    }
+
+    fn emit_session_event_reliable<'a>(
+        &'a self,
+        event: Event,
+    ) -> zhuye_tools::extension::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            fan_out_session_reliable(&self.session_subs, &self.session_seq, &event).await;
+        })
+    }
+
+    fn emit_turn_and_session<'a>(
+        &'a self,
+        turn_tx: &'a mpsc::Sender<Event>,
+        event: Event,
+    ) -> zhuye_tools::extension::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = turn_tx.send(event.clone()).await;
+            fan_out_session_reliable(&self.session_subs, &self.session_seq, &event).await;
+        })
+    }
+
+    fn prompt_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.cfg
+            .m4
+            .as_ref()
+            .map_or_default(|m| m.prompt_dirs.clone())
+    }
+
+    fn cancel_token(&self) -> CancellationToken {
+        self.cfg.cancel.clone()
+    }
+
+    fn push_steering_text(&self, text: String, _source_command: Option<String>) {
+        self.steering_queue.lock().push(
+            SteeringPriority::Attachment,
+            vec![zhuye_protocol::UserInputItem::Text { text }],
+        );
+    }
+
+    fn wake_turn(&self, source: &str) {
+        self.pending_scheduled_turns
+            .lock()
+            .push_back(zhuye_hooks::ScheduledTurnDirective {
+                input: String::new(),
+                reason: source.to_string(),
+                emit_wake: true,
+            });
+        self.turn_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn resolve_side_channel_plan<'a>(
+        &'a self,
+        plan_id: &'a str,
+        choice: zhuye_protocol::PlanApprovalChoice,
+    ) -> zhuye_tools::extension::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            match self.cfg.side_channel_driver.as_ref() {
+                Some(driver) => driver.resolve_plan(plan_id, choice).await,
+                None => false,
+            }
+        })
+    }
+
+    fn telemetry_sink_any(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.cfg
+            .telemetry
+            .clone()
+            .map(|sink| sink as Arc<dyn std::any::Any + Send + Sync>)
+    }
+
+    fn active_turn_ids(&self) -> Vec<zhuye_protocol::TurnId> {
+        self.active_turns.lock().keys().copied().collect()
+    }
+
+    fn submission_sender(&self) -> Option<mpsc::Sender<Submission>> {
+        self.sub_tx.clone()
     }
 }

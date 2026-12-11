@@ -146,11 +146,6 @@ impl SessionLedger {
         {
             *cfg.todos_slot.write() = Some(checklist.clone());
         }
-        if cfg.prompt_selection.read().is_none()
-            && let Some(selection) = &hydrated.prompt_selection
-        {
-            *cfg.prompt_selection.write() = selection.clone();
-        }
         let model = cfg.current_model();
         if let Some((snap_model, snap_system)) = &hydrated.prompt_snapshot
             && *snap_model == model
@@ -288,7 +283,6 @@ impl SessionLedger {
             if dropped > 0 {
                 *boot_cache = None;
                 cfg.preload_messages.write().clear();
-                *cfg.prompt_selection.write() = None;
                 match Self::replay_and_hydrate(rec.as_ref(), session_id).await {
                     Ok(hydrated) => {
                         Self::apply_hydrated_to_config(&hydrated, cfg, true);

@@ -8,7 +8,6 @@ use zhuye_protocol::{ContentBlock, Event, EventMsg, ToolCallEndEvent};
 use super::nudge::{WEB_HISTORY_CAP, maybe_inject_progress_nudge_with_set, url_host};
 use crate::graph::GraphNode;
 use crate::graph::state::{AgentState, WebFetchEntry};
-use crate::plan::maybe_emit_plan_draft_updated;
 use crate::submission_loop::NodeContext;
 
 /// `tool_exec` — 经 queue 分发 tool_use blocks 并把结果追加进
@@ -128,13 +127,21 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
         }
     }
     // 修复原因/依据(L104):下方 `state.latest_content.clear()` 会清空本步模型输出块，
-    // 此前 ExitPlanMode 回退时读到已被清空的 `&state.latest_content` 导致文本 plan 恒丢失。
-    // 仅当本批含 ExitPlanMode 调用时预先保留本步助手输出快照，本步本身已由 model_call 持久化。
-    let step_blocks_for_plan = if call_meta.values().any(|(name, _)| name == "ExitPlanMode") {
+    // 当存在注册的后置结算插件时预先保留本步助手输出快照，供其提取上下文摘要。
+    let mut settlements = ctx.env.plugin_post_tool_settlements.read().clone();
+    settlements.sort_by(|a, b| a.settlement_id().cmp(b.settlement_id()));
+    let step_blocks_snapshot = if !settlements.is_empty() {
         state.latest_content.clone()
     } else {
         Vec::new()
     };
+    let assistant_text_blocks: Vec<String> = step_blocks_snapshot
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
     state.latest_content.clear();
     let mut stop_turn_requested = false;
     let mut provenance_labels = Vec::new();
@@ -188,6 +195,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
             .get(&r.call_id)
             .cloned()
             .unwrap_or(("unknown".into(), serde_json::Value::Null));
+        state.executed_tools.push(tool_name.clone());
         // 为 wire 协议发出 ToolCallEnd。
         let _ = ctx
             .event_tx
@@ -214,36 +222,25 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
                 }),
             ))
             .await;
-        // v1.x Plan mode:LLM 调 `EnterPlanModeTool` / `ExitPlanModeTool`
-        // 时由 `PlanCoordinator` 统一接管派发、阻断与决策信号回写。
-        if matches!(tool_name.as_str(), "EnterPlanMode" | "ExitPlanMode")
-            && let Some(plan) = ctx.plan.as_ref()
-        {
-            plan.handle_plan_tool_result(
-                &tool_name,
-                &args,
-                &mut r,
-                &step_blocks_for_plan,
-                &ctx.event_tx,
-                &ctx.sub_id,
-                &ctx.cancel,
-                &mut state.plan,
-            )
-            .await;
-        }
-        // v1.x Plan mode 草稿预览:写盘到 `.zhuye/plan/` 后即时 emit
-        // `PlanDraftUpdated` 并推进 `PlanTurnState::on_draft_written`。
-        if !r.is_error
-            && maybe_emit_plan_draft_updated(
-                &tool_name,
-                &args,
-                &ctx.env.current_workspace(),
-                &ctx.event_tx,
-                &ctx.sub_id,
-            )
-            .await
-        {
-            state.plan.on_draft_written();
+        // 触发插件注册的工具后置结算拦截器（在 ToolCallEnd 之后、限流与历史入库之前）。
+        if !settlements.is_empty() {
+            let settlement_ctx = zhuye_tools::extension::PostToolSettlementContext {
+                turn_id: ctx.turn_id,
+                session_id: ctx.session_id,
+                sub_id: &ctx.sub_id,
+                tool_name: &tool_name,
+                args: &args,
+                assistant_text_blocks: &assistant_text_blocks,
+                workspace: &ctx.env.current_workspace(),
+                turn_tx: &ctx.event_tx,
+                turn_cancel: &ctx.cancel,
+                has_persisted_session: ctx
+                    .persisted_session
+                    .load(std::sync::atomic::Ordering::Acquire),
+            };
+            for settlement in &settlements {
+                settlement.settle_tool_result(&settlement_ctx, &mut r).await;
+            }
         }
         // v1.2 P1:写本地 telemetry —— tool.call.ended span。best-effort。
         if let Some(sink) = ctx.telemetry.as_ref()
@@ -492,24 +489,10 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     if stop_turn_requested {
         return Some(GraphNode::CheckStop);
     }
-    // v1.x progress-nudge:本轮所有工具执行完后,根据 web_fetch 次数 / 域名
-    // 重复 / 迭代剩余注入结构化「已收集事实」+「请立即作答」提示。这是循环
-    // 检测器(同签名)之外的额外机制,处理两类真实失败模式:① 不同 URL 但同
-    // 主题重复检索无法收敛;② 多步推理跑满迭代却没产出 `FINAL ANSWER:`
-    // (GAIA 截断类失败的主因)。已重新启用,原注释「暂禁用」作废。
-    let prompt_set = ctx.env.resolve_prompt(&ctx.model.read()).set;
-    let goal_active = ctx.goal.as_ref().is_some_and(|g| {
-        g.snapshot()
-            .is_some_and(|s| s.status == zhuye_goal::GoalStatus::Active)
-    });
-    // v1.x:Plan 模式下 nudge 的收尾指令指向 ExitPlanMode，Goal 模式指向检查点总结。
-    maybe_inject_progress_nudge_with_set(
-        state,
-        ctx.max_iterations,
-        &prompt_set,
-        ctx.env.permission_mode(),
-        goal_active,
-    );
+    // 收尾阶段迭代余量提醒已下沉到 `model_call` 的 `BeforeModelCall` 之后（便于 `plan-mode`/`goal-mode`
+    // 插件接管措辞）；此处仅检测多源抓取循环 nudge，避免插件模式下冲突输出 `FINAL ANSWER:`。
+    let prompt_set = zhuye_prompt::PromptSet::embedded_default();
+    maybe_inject_progress_nudge_with_set(state, ctx.max_iterations, &prompt_set, false);
     // 工具执行完毕后回到 PreLoop → ModelCall,让模型基于工具结果继续推理。
     // 此前返回 CheckStop 会让默认 Stop hook(无拒绝)直接终止 turn,
     // 导致 agent 在首次工具调用后即停、无法多步工作(M2 多步回退 bug)。

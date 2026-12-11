@@ -15,10 +15,15 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub use zhuye_prompt::{
-    PromptSectionContext, PromptSectionContributor, SectionPlacement, compute_sections_fingerprint,
+    ActivePromptPolicySnapshot, PromptSectionContext, PromptSectionContributor, PromptTransform,
+    PromptTransformContext, SectionPlacement, ToolSpecTransform, compute_sections_fingerprint,
 };
 pub use zhuye_sanitize::traffic::{
     LlmTrafficTransform, OutboundTextBatch, StreamDeltaUnmasker, TrafficTransformError,
+};
+pub use zhuye_tools::extension::{
+    ExtensionHostBridge, ExtensionSnapshotProvider, PermissionModeListener, PluginOpContext,
+    PluginOpHandler, PostToolSettlement, PostToolSettlementContext, SessionInterruptListener,
 };
 
 /// 工具注册信任级别:决定挂入 `ToolRegistry` 时采用哪条 `ToolSource` 安全基线。
@@ -56,6 +61,16 @@ pub struct PluginMountContext {
     pub event_tx: Option<tokio::sync::mpsc::Sender<zhuye_protocol::Event>>,
     /// 插件实例专属取消令牌:disable / 热重载卸载 / 会话结束时由宿主触发 `cancel()`。
     pub cancel: CancellationToken,
+    /// 可选宿主会话桥接器（由 `zhuye-core` 实现，允许插件读写模式、发事件、推进转向与唤醒回合）。
+    pub host_bridge: Option<Arc<dyn ExtensionHostBridge>>,
+    /// 可选共享审批上下文（`plan-mode` 插件据此把审批写入 `pending_interactions()` 权威表）。
+    pub approval_context: Option<Arc<zhuye_tools::ApprovalContext>>,
+    /// 可选会话共享权限模式读写锁。
+    pub permission_mode: Option<Arc<parking_lot::RwLock<zhuye_protocol::PermissionMode>>>,
+    /// 宿主要求额外加载的外置提示词扫描目录（兼容 `ZhuyeBuilder::with_prompts_dir`）。
+    pub extra_prompt_dirs: Vec<PathBuf>,
+    /// 宿主会话启动期指定的显式提示词方案（兼容 `--prompt-profile` / `with_prompt_selection`）。
+    pub initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
 }
 
 /// 插件挂载后向宿主交回的实体集合(卸载时由 `PluginRuntime` 自动反注册并取消协程)。
@@ -64,6 +79,13 @@ pub struct PluginContributions {
     pub hooks: Vec<Arc<dyn zhuye_hooks::Hook>>,
     pub tools: Vec<(PluginToolTrust, Arc<dyn zhuye_tools::Tool>)>,
     pub prompt_sections: Vec<Arc<dyn PromptSectionContributor>>,
+    pub prompt_transforms: Vec<Arc<dyn PromptTransform>>,
+    pub tool_spec_transforms: Vec<Arc<dyn ToolSpecTransform>>,
+    pub post_tool_settlements: Vec<Arc<dyn PostToolSettlement>>,
+    pub op_handlers: Vec<Arc<dyn PluginOpHandler>>,
+    pub state_snapshots: Vec<Arc<dyn ExtensionSnapshotProvider>>,
+    pub mode_listeners: Vec<Arc<dyn PermissionModeListener>>,
+    pub interrupt_listeners: Vec<Arc<dyn SessionInterruptListener>>,
     pub traffic_transforms: Vec<Arc<dyn LlmTrafficTransform>>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }

@@ -22,7 +22,7 @@ use zhuye_protocol::{
     TriedCredential,
 };
 
-use super::nudge::MAX_AUTO_CONTINUATIONS;
+use super::nudge::{MAX_AUTO_CONTINUATIONS, MAX_ITERATIONS_REMAINING_THRESHOLD};
 use super::retry::{
     RetryAction, build_cooldown_reason, classify_action, classify_error_kind, error_code,
     isolated_server_retry_base_ms, outcome_code, retry_backoff_ms,
@@ -63,48 +63,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         state.force_final_answer = true;
         state.hit_max_iterations = true;
         state.iteration = ctx.max_iterations;
-        // v1.x:提醒文案按模式选择 —— Plan 模式的收口动作是 ExitPlanMode
-        // (且本轮保留该工具可执行,见下方 force_final_answer 分支);其余
-        // 模式维持「无工具 + FINAL ANSWER 模板」。Plan 模式仍发全量工具
-        // (plan 文件可能还没写,模型需要 PlanWrite)。
-        let plan_mode = *ctx.env.permission_mode.read() == zhuye_protocol::PermissionMode::Plan;
-        let goal_active = !plan_mode
-            && ctx.goal.as_ref().is_some_and(|g| {
-                g.snapshot()
-                    .is_some_and(|s| s.status == zhuye_goal::GoalStatus::Active)
-            });
-        let reminder = if plan_mode {
-            "You have reached the maximum number of tool-use steps \
-             for this task. Finish the planning flow NOW: if the plan file has been \
-             written with PlanWrite, call ExitPlanMode immediately to submit it for \
-             approval; otherwise write a concise plan with PlanWrite first and then \
-             call ExitPlanMode. Do NOT answer with a text summary."
-                .to_string()
-        } else if goal_active {
-            "You have reached the tool-step limit for this single turn. Tools are paused \
-             for this turn-boundary wrap-up; do NOT output a FINAL ANSWER stub or claim completion \
-             if items remain. Concretely summarize what edits/verifications succeeded and list \
-             exact remaining items so Goal mode can verify and continue in the next turn."
-                .to_string()
-        } else {
-            format!(
-                "You have reached the maximum number of \
-                   tool-use steps for this task. You can no longer use any tools. Based \
-                   ONLY on the information you have already gathered, give your final \
-                   answer right now using the template: {}. Do not say you cannot answer \
-                   — provide your best answer.",
-                zhuye_prompt::FINAL_ANSWER_TEMPLATE
-            )
-        };
-        state
-            .messages
-            .messages
-            .push(crate::reminder::chat_message(&reminder));
         tracing::info!(
             iteration = state.iteration,
             max_iterations = ctx.max_iterations,
-            plan_mode,
-            "max_iterations reached; forcing final flow"
+            "max_iterations reached; forcing wrap-up flow"
         );
     }
 
@@ -153,12 +115,16 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     zhuye_protocol::PermissionMode::Plan | zhuye_protocol::PermissionMode::Prompt
                 )
         });
-    let needs_tools = !state.force_final_answer
-        && if effective_tools_ready {
-            !state.effective_tools.is_empty()
-        } else {
-            !ctx.tools_queue.registry().list().is_empty()
-        };
+    let visible_tools: Vec<String> = if effective_tools_ready {
+        state
+            .effective_tools
+            .iter()
+            .map(|t| t.name().to_string())
+            .collect()
+    } else {
+        ctx.tools_queue.registry().list()
+    };
+    let needs_tools = !state.force_final_answer && !visible_tools.is_empty();
     let prompt_chars = estimate_prompt_chars(&messages);
     let before_decision = ctx
         .hook_engine
@@ -170,6 +136,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             last_user_text,
             needs_tools,
             recent_failures: 0,
+            visible_tools,
+            max_iterations: ctx.max_iterations,
+            force_final_answer: state.force_final_answer,
             ctx: build_hook_ctx(ctx),
         })
         .await
@@ -223,7 +192,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             current_effort = new_effort;
         }
     }
-    for msg in before_decision.injected {
+    for msg in &before_decision.injected {
         if !msg.content.trim().is_empty() {
             messages.push(ChatMessage::User(zhuye_llm::UserContent {
                 blocks: vec![zhuye_llm::ContentBlock::Text {
@@ -232,23 +201,55 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             }));
         }
     }
+    // 迭代预算与强制收尾提醒：若扩展钩子未接管收尾文案（如 `plan-mode` / `goal-mode`），
+    // 核心路径再按默认模式注入收尾提醒，防止模型在插件模式下收到冲突的 `FINAL ANSWER:` 指令。
+    if !before_decision.preserve_tools_on_wrapup && before_decision.injected.is_empty() {
+        if state.force_final_answer {
+            let default_wrapup = format!(
+                "You have reached the maximum number of \
+                   tool-use steps for this task. You can no longer use any tools. Based \
+                   ONLY on the information you have already gathered, give your final \
+                   answer right now using the template: {}. Do not say you cannot answer \
+                   — provide your best answer.",
+                zhuye_prompt::FINAL_ANSWER_TEMPLATE
+            );
+            messages.push(crate::reminder::chat_message(&default_wrapup));
+        } else if state.iteration > 1
+            && state.turn_tool_calls > 0
+            && ctx.max_iterations > 0
+            && ctx
+                .max_iterations
+                .saturating_sub(state.iteration.saturating_sub(1))
+                <= MAX_ITERATIONS_REMAINING_THRESHOLD
+        {
+            let prev_step = state.iteration.saturating_sub(1);
+            let vars = serde_json::json!({
+                "iteration": prev_step,
+                "max_iterations": ctx.max_iterations,
+                "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
+            });
+            let set = zhuye_prompt::PromptSet::embedded_default();
+            let tpl = set.get_or(
+                "runtime.nudge-final",
+                "You are on iteration {{ iteration }}/{{ max_iterations }} and are about to run out of turns. \
+                 Stop calling tools NOW. Give your final answer immediately using the \
+                 template: {{ final_answer_template }}. Base it on the information you \
+                 already have — do not attempt any further tool calls.",
+            );
+            let text = zhuye_prompt::render(tpl, &vars).unwrap_or_else(|_| tpl.to_string());
+            let msg = crate::reminder::chat_message(&text);
+            state.messages.messages.push(msg.clone());
+            messages.push(msg);
+        }
+    }
 
     // 记录本次 model_call 已尝试过的全部 model_spec,防止 OnModelPoolExhausted 插件切换成环。
     let mut tried_specs: Vec<String> = vec![spec.clone()];
     let mut last_error_code: Option<String> = None;
     let current_mode = ctx.env.permission_mode();
-    let plan_mode = current_mode == zhuye_protocol::PermissionMode::Plan;
     let mut tools: Vec<zhuye_llm::ToolSpec> = if state.force_final_answer {
-        // v1.x 修复:Plan 模式下保留 ExitPlanMode。最后一轮清空全部工具会
-        // 把唯一的计划提交出口也清掉 —— 调研耗尽迭代预算的 plan 永远无法
-        // 经 PlanReady 提交,只能纯文本收尾(违背 plan 收尾指引)。
-        //
-        // v1.x 再修复:plan 文件可能还没写(只有 ExitPlanMode 时模型无法
-        // 满足「先写后交」前置),因此 Plan 模式强制收尾轮发**全量工具**,
-        // 且下方把 force_final_answer 的工具调用路由进 ToolExec —— 此前
-        // 直接 `CheckStop`,ExitPlanMode 调用只进历史永不执行,
-        // 「保留 ExitPlanMode」是死功能。
-        if plan_mode {
+        // 收尾阶段：若插件通过 `FilterTools::preserve_on_wrapup` 声明保留工具，则按全量注册表兜底（如 Plan 提交 ExitPlanMode）。
+        if before_decision.preserve_tools_on_wrapup {
             ctx.tools_queue
                 .registry()
                 .list_specs()
@@ -292,8 +293,16 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             })
             .collect()
     };
+    if !before_decision.hidden_tools.is_empty() {
+        let hidden: std::collections::HashSet<&str> = before_decision
+            .hidden_tools
+            .iter()
+            .map(String::as_str)
+            .collect();
+        tools.retain(|tool| !hidden.contains(tool.name()));
+    }
     if state.force_final_answer
-        && plan_mode
+        && before_decision.preserve_tools_on_wrapup
         && let Some(m4) = &ctx.m4
     {
         // 强制收尾虽扩大工具目录，也必须保留用户配置的硬性限制。
@@ -342,23 +351,45 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         .as_ref()
         .and_then(|c| c.persona.clone())
         .unwrap_or_default();
-    let prompt_library = ctx.env.prompt_library.read().clone();
-    let selection = ctx.env.current_prompt_selection();
+    let prompt_transforms = ctx.env.plugin_prompt_transforms.clone();
+    let tool_spec_transforms = ctx.env.plugin_tool_spec_transforms.clone();
+    let current_ws = ctx.env.current_workspace();
+    let base_prompt_set = zhuye_prompt::PromptSet::embedded_default();
     let resolve_for_request =
         |spec: &str, tools: &mut Vec<zhuye_llm::ToolSpec>, system: &mut zhuye_llm::SystemBlocks| {
-            let resolved = prompt_library.resolve_selection(spec, &selection);
             *tools = base_tools.clone();
-            for tool in tools.iter_mut() {
-                let zhuye_llm::ToolSpec::Function { name, .. } = &*tool;
-                if builtin_names.contains(name) {
-                    zhuye_prompt::apply_model_overrides(std::slice::from_mut(tool), &resolved.set);
+            {
+                let mut tfs = tool_spec_transforms.read().clone();
+                tfs.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+                for tf in tfs {
+                    let owned = std::mem::take(tools);
+                    *tools = tf.transform_tool_specs(spec, owned);
                 }
             }
             *system = base_system.clone();
             if let Some(context) = prompt_core.as_ref()
                 && let Some(block) = system.0.first_mut()
             {
-                block.text = super::pre_loop::compose_prompt_core(context, &resolved.set);
+                let has_custom_agent_prompt =
+                    context.custom_main.is_some() || context.plugin_core_override.is_some();
+                let base_main_prompt = base_prompt_set.get_or("system.main", "你是一名编码助手。");
+                let mut text = super::pre_loop::compose_prompt_core(context, &base_prompt_set);
+                let mut ptfs = prompt_transforms.read().clone();
+                ptfs.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));
+                if !ptfs.is_empty() {
+                    let tctx = zhuye_prompt::PromptTransformContext {
+                        workspace: &current_ws,
+                        model_spec: spec,
+                        permission_mode: current_mode,
+                        is_facade_main: false,
+                        has_custom_agent_prompt,
+                        base_main_prompt,
+                    };
+                    for tf in ptfs {
+                        text = tf.transform_system_prompt(&tctx, text);
+                    }
+                }
+                block.text = text;
             }
         };
     let mut system = base_system.clone();
@@ -1163,11 +1194,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     }
 
     if state.force_final_answer {
-        // v1.x:Plan 模式下强制收尾轮的工具调用要真执行(ExitPlanMode →
-        // PlanReady → 审批);其余模式维持「调用即终止」(安全阀兜底)。
-        // `iteration` 已被入口安全阀钳在 max_iterations,不会再触发下一轮
-        // 强制收尾的提醒叠加。
-        if plan_mode && !tool_calls.is_empty() {
+        // 插件若通过 `FilterTools::preserve_on_wrapup` 声明受控收尾期保留工具，则路由至 `ToolExec` 真执行；
+        // 否则维持安全阀「不再执行新工具调用」并进入 `CheckStop`。
+        if before_decision.preserve_tools_on_wrapup && !tool_calls.is_empty() {
             return Some(GraphNode::ToolExec);
         }
         return Some(GraphNode::CheckStop);

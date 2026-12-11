@@ -59,30 +59,7 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }
     }
 
-    // v1.x 计划收尾守卫:Plan 模式下 plan 文件已写（包括 Revise 后再次重写草稿）
-    // 而 ExitPlanMode 未调用时,否决「纯文本收尾」并逼模型立即调 ExitPlanMode
-    // (上限 2 次,防死循环;实测 session 889c3bd0)。
-    if let Some(attempt) = state
-        .plan
-        .try_veto_text_completion(ctx.env.permission_mode())
-    {
-        tracing::warn!(
-            attempt,
-            "plan stop guard: plan written but ExitPlanMode not called; vetoing text completion"
-        );
-        let set = ctx.env.resolve_prompt(&ctx.model.read()).set;
-        let nudge = set.get_or(
-            "runtime.nudge-plan-submit",
-            "The plan file has been written with PlanWrite but ExitPlanMode has NOT been              called yet. Call ExitPlanMode NOW to submit the plan for user approval. Do not \
-             output any other content.",
-        );
-        state
-            .messages
-            .messages
-            .push(crate::reminder::chat_message(nudge));
-        return Some(GraphNode::PreLoop);
-    }
-
+    // Stop hook 可通过 `Stop` 事件否决纯文本完成（例如 `plan-mode` 或 `verification` 守卫）。
     let decision = ctx
         .hook_engine
         .dispatch_with_context(

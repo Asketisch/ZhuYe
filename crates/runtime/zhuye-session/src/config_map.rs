@@ -14,7 +14,7 @@ use zhuye_permissions::{
     ChainedPermissionStore, FilePermissionStore, HeuristicYoloClassifier, InMemoryPermissionStore,
     PermissionResolver, PermissionStore, StorePermissionResolver,
 };
-use zhuye_protocol::{PermissionMode, PromptSelection, ThreadId};
+use zhuye_protocol::{PermissionMode, ThreadId};
 use zhuye_sanitize::guard_stats::GuardStats;
 use zhuye_sanitize::prompt_guard::PromptGuard;
 use zhuye_telemetry::TelemetrySink;
@@ -27,7 +27,6 @@ pub struct AgentConfigOptions {
     pub approvals: Option<bool>,
     pub cancel: Option<CancellationToken>,
     pub session_id: Option<ThreadId>,
-    pub prompt_selection: Option<PromptSelection>,
     pub telemetry: Option<Arc<TelemetrySink>>,
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
     pub quota_tracker: Option<SharedQuotaTracker>,
@@ -142,14 +141,6 @@ pub fn apply_zhuye_config(
     if let Some(max_iter) = opts.max_iterations {
         cfg = cfg.with_max_iterations(max_iter);
     }
-    if let Some(goal_turns) = zhuye_cfg
-        .goal
-        .as_ref()
-        .and_then(|g| g.max_turns)
-        .filter(|n| *n > 0)
-    {
-        cfg = cfg.with_goal_max_turns(Some(goal_turns));
-    }
     if let Some(tracker) = opts.quota_tracker {
         cfg = cfg.with_quota_tracker(Some(tracker));
     }
@@ -173,9 +164,6 @@ pub fn apply_zhuye_config(
     }
     if let Some(slot) = opts.compact_prefix_slot {
         cfg = cfg.with_compact_main_prefix_slot(slot);
-    }
-    if let Some(sel) = opts.prompt_selection {
-        *cfg.prompt_selection.write() = Some(sel);
     }
 
     cfg = cfg

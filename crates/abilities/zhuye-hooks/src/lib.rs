@@ -25,7 +25,7 @@ pub use abort::HookAbortSignal;
 pub use bash_classify::{BashCommandClass, classify_command};
 pub use decision::{
     CooldownDirective, HookDecision, ModelSwitchDirective, QuotaExhaustedNotice, ResolvedDecision,
-    SystemMessage,
+    ScheduledTurnDirective, SystemMessage,
 };
 pub use engine::HookEngine;
 pub use event::{HookContext, HookEvent, HookEventKind, StopReason};

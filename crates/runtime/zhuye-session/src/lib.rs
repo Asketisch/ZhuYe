@@ -24,8 +24,9 @@ pub use config_map::{
 };
 pub use coordinator::{apply_coordinator_from_config, configure_plugin_subagents};
 pub use extensions::{
-    mount_sync_bundled_plugins, register_session_m4_tools, session_side_channel_post_m4_hook,
-    wire_cron_scheduler, wire_goal_queue_plugin,
+    mount_sync_bundled_plugins, mount_sync_bundled_plugins_with_selection,
+    register_session_m4_tools, session_side_channel_post_m4_hook, wire_cron_scheduler,
+    wire_goal_queue_plugin, wire_goal_queue_plugin_with_profile,
 };
 pub use hooks::{build_hook_engine, register_plan_and_edit_hooks};
 pub use m4::{M4BootstrapOptions, M4BootstrapOutput, NoopSummarizer, bootstrap_m4};
@@ -34,7 +35,7 @@ pub use observability::{
 };
 pub use plugins::{
     DefaultRuntimePluginContext, default_runtime_plugins, reload_runtime_plugins,
-    thread_plugin_sinks,
+    thread_plugin_sinks, thread_runtime_plugin_extras, thread_runtime_plugin_extras_with_selection,
 };
 pub use queue_driver::start_queue_driver;
 pub use security::{

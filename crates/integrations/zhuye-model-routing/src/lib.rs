@@ -211,6 +211,7 @@ impl RuntimePlugin for ModelRoutingPlugin {
             prompt_sections: Vec::new(),
             traffic_transforms: Vec::new(),
             tasks,
+            ..Default::default()
         })
     }
 }
@@ -290,6 +291,7 @@ mod tests {
                 runtime_plugins: vec![plugin],
                 prompt_sections_sink: None,
                 traffic_transforms_sink: None,
+                extra: Default::default(),
             },
         )
         .await;
@@ -377,6 +379,9 @@ mod tests {
             last_user_text: "plan".into(),
             needs_tools: false,
             recent_failures: 0,
+            visible_tools: Vec::new(),
+            max_iterations: 0,
+            force_final_answer: false,
             ctx: zhuye_hooks::HookContext {
                 session_id: ThreadId::new(),
                 turn_id: zhuye_protocol::TurnId::new(),

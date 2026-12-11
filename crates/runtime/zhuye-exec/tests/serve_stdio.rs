@@ -496,3 +496,61 @@ impl zhuye_tools::Tool for TestEchoTool {
         })
     }
 }
+
+#[tokio::test]
+async fn serve_handshake_emits_plugins_configured_before_session_configured_and_query_plugins() {
+    let thread = minimal_thread(vec![]);
+    *thread.plugin_capabilities_handle().write() = zhuye_protocol::PluginsConfiguredEvent {
+        profile: "standard".into(),
+        active_plugins: vec![
+            "plan-mode".into(),
+            "goal-mode".into(),
+            "smart-prompt".into(),
+        ],
+        disabled_plugins: vec!["goal-queue".into()],
+        bundled_plugins: vec![zhuye_protocol::BundledPluginStatus {
+            name: "plan-mode".into(),
+            default_enabled: true,
+            enabled: true,
+            disabled_explicitly: false,
+        }],
+    };
+    let (mut w, mut rx, serve_task) = start_serve(thread).await;
+
+    let first = tokio::time::timeout(WAIT, rx.recv())
+        .await
+        .expect("plugins_configured arrives")
+        .expect("channel open");
+    assert!(
+        matches!(
+            &first.msg,
+            EventMsg::PluginsConfigured(p)
+                if p.profile == "standard" && p.active_plugins.iter().any(|x| x == "plan-mode")
+        ),
+        "首条握手事件应为 PluginsConfigured, got {:?}",
+        first.msg
+    );
+
+    let second = tokio::time::timeout(WAIT, rx.recv())
+        .await
+        .expect("session_configured arrives")
+        .expect("channel open");
+    assert!(
+        matches!(second.msg, EventMsg::SessionConfigured(_)),
+        "第二条握手事件应为 SessionConfigured, got {:?}",
+        second.msg
+    );
+
+    send_sub(&mut w, &Submission::with_id("q-1", Op::QueryPlugins)).await;
+    let state = expect_event(&mut rx, |m| matches!(m, EventMsg::PluginState(_))).await;
+    let EventMsg::PluginState(ps) = state else {
+        unreachable!()
+    };
+    assert_eq!(ps.profile, "standard");
+    assert!(ps.active_plugins.iter().any(|x| x == "smart-prompt"));
+    let _closed = expect_event(&mut rx, |m| matches!(m, EventMsg::SubmissionClosed)).await;
+
+    send_sub(&mut w, &Submission::with_id("s-1", Op::Shutdown)).await;
+    let _ = expect_event(&mut rx, |m| matches!(m, EventMsg::ShutdownComplete)).await;
+    serve_task.await.unwrap().unwrap();
+}

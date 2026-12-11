@@ -48,7 +48,7 @@ use tracing::warn;
 
 use zhuye_protocol::{AskUserAnswer, ReviewDecision};
 
-pub(crate) use authorizer::{AuthorizationOutcome, ToolAuthorizer, collect_post_hook_reminders};
+pub(crate) use authorizer::{AuthorizationOutcome, ToolAuthorizer, dispatch_post_tool_hooks};
 pub use gate::ApprovalGate;
 pub use pending::{
     PendingLease, PendingRegistry, new_pending_registry, pending_register, pending_resolve,

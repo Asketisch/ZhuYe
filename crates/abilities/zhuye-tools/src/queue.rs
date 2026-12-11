@@ -25,7 +25,7 @@ use zhuye_protocol::{ContentBlock, PermissionMode, ToolError, ToolOutput};
 mod journal_tests;
 
 use crate::approval::{
-    ApprovalGate, AuthorizationOutcome, ToolAuthorizer, collect_post_hook_reminders,
+    ApprovalGate, AuthorizationOutcome, ToolAuthorizer, dispatch_post_tool_hooks,
 };
 use crate::registry::ToolRegistry;
 use crate::sanitize::provenance::{Provenance, ProvenanceMode, TaintTracker};
@@ -1007,8 +1007,15 @@ impl ToolExecutionQueue {
                 None
             };
 
-            // 带超时执行工具调用，并预先保留参数副本用于执行后循环指纹登记。
+            // 带超时执行工具调用，并预先保留参数与钩子上下文供执行后派发。
             let lg_args = effective_args.clone();
+            let post_hook_ctx = zhuye_hooks::HookContext {
+                session_id: ctx.session_id,
+                turn_id: ctx.turn_id,
+                workspace: ctx.workspace.read().clone(),
+                permission_mode: ctx.permission_mode,
+                approval_policy: ctx.approval_policy,
+            };
             let edited_by_user = ctx
                 .metadata
                 .get("edited_by_user")
@@ -1226,16 +1233,21 @@ impl ToolExecutionQueue {
                                     );
                                 }
                                 let blocked_clone = blocked.clone();
-                                injected_reminders.extend(
-                                    collect_post_hook_reminders(
-                                        &self.hook_engine,
-                                        &HookEvent::PostToolUse {
-                                            tool: call.name.clone(),
-                                            result: blocked_clone,
-                                            elapsed_ms,
-                                        },
-                                    )
-                                    .await,
+                                let post = dispatch_post_tool_hooks(
+                                    &self.hook_engine,
+                                    &HookEvent::PostToolUse {
+                                        tool: call.name.clone(),
+                                        result: blocked_clone,
+                                        elapsed_ms,
+                                        args: Some(lg_args.clone()),
+                                    },
+                                    Some(&post_hook_ctx),
+                                )
+                                .await;
+                                injected_reminders.extend(post.injected_reminders);
+                                forward_emitted_hook_events(
+                                    forwarder.as_deref(),
+                                    post.emitted_events,
                                 );
                                 return ToolResult {
                                     call_id: call.id,
@@ -1271,18 +1283,42 @@ impl ToolExecutionQueue {
                     lg_record!(success_text);
                     let output_clone = output.clone();
                     // 修复原因/依据：此前此处用 `let _ = hook_engine.dispatch(&PostToolUse)` 丢弃返回值，
-                    // 导致 `BackgroundWatchHook` 与 `TestRunnerHook` 的 `InjectMessage` 在生产中静默失效。
-                    injected_reminders.extend(
-                        collect_post_hook_reminders(
-                            &self.hook_engine,
-                            &HookEvent::PostToolUse {
-                                tool: call.name.clone(),
-                                result: output_clone,
-                                elapsed_ms,
-                            },
-                        )
-                        .await,
-                    );
+                    // 导致 `BackgroundWatchHook` 与 `TestRunnerHook` 的 `InjectMessage` 在生产中静默失效；
+                    // 现携带完整参数、上下文与改写/旁路事件回执。
+                    let post = dispatch_post_tool_hooks(
+                        &self.hook_engine,
+                        &HookEvent::PostToolUse {
+                            tool: call.name.clone(),
+                            result: output_clone,
+                            elapsed_ms,
+                            args: Some(lg_args),
+                        },
+                        Some(&post_hook_ctx),
+                    )
+                    .await;
+                    injected_reminders.extend(post.injected_reminders);
+                    forward_emitted_hook_events(forwarder.as_deref(), post.emitted_events);
+                    if let Some((rewritten_text, extra_meta)) = post.rewritten_output {
+                        if let Some(ContentBlock::Text { text }) = output
+                            .content
+                            .iter_mut()
+                            .find(|b| matches!(b, ContentBlock::Text { .. }))
+                        {
+                            *text = rewritten_text;
+                        } else {
+                            output.content.push(ContentBlock::Text {
+                                text: rewritten_text,
+                            });
+                        }
+                        if let Some(serde_json::Value::Object(extra_obj)) = extra_meta {
+                            match output.metadata.as_object_mut() {
+                                Some(obj) => obj.extend(extra_obj),
+                                None => {
+                                    output.metadata = serde_json::Value::Object(extra_obj);
+                                }
+                            }
+                        }
+                    }
                     // 若循环守卫产出软提醒文本，则前置插入最终输出内容块（不阻断执行）。
                     let mut final_content = Vec::with_capacity(output.content.len() + 1);
                     if let Some(msg) = loop_advisory.take() {
@@ -1313,17 +1349,18 @@ impl ToolExecutionQueue {
                     }
                     // 登记失败输出指纹。
                     lg_record!(e.to_string());
-                    injected_reminders.extend(
-                        collect_post_hook_reminders(
-                            &self.hook_engine,
-                            &HookEvent::PostToolUseFailure {
-                                tool: call.name.clone(),
-                                error: tool_error,
-                                elapsed_ms,
-                            },
-                        )
-                        .await,
-                    );
+                    let post = dispatch_post_tool_hooks(
+                        &self.hook_engine,
+                        &HookEvent::PostToolUseFailure {
+                            tool: call.name.clone(),
+                            error: tool_error,
+                            elapsed_ms,
+                        },
+                        Some(&post_hook_ctx),
+                    )
+                    .await;
+                    injected_reminders.extend(post.injected_reminders);
+                    forward_emitted_hook_events(forwarder.as_deref(), post.emitted_events);
                     ToolResult {
                         call_id: call.id,
                         content: output.content,
@@ -1346,17 +1383,18 @@ impl ToolExecutionQueue {
                     };
                     // 登记超时文本指纹（用于识别持续相同超时的无进展重试）。
                     lg_record!(timeout_text);
-                    injected_reminders.extend(
-                        collect_post_hook_reminders(
-                            &self.hook_engine,
-                            &HookEvent::PostToolUseFailure {
-                                tool: call.name.clone(),
-                                error: tool_error,
-                                elapsed_ms,
-                            },
-                        )
-                        .await,
-                    );
+                    let post = dispatch_post_tool_hooks(
+                        &self.hook_engine,
+                        &HookEvent::PostToolUseFailure {
+                            tool: call.name.clone(),
+                            error: tool_error,
+                            elapsed_ms,
+                        },
+                        Some(&post_hook_ctx),
+                    )
+                    .await;
+                    injected_reminders.extend(post.injected_reminders);
+                    forward_emitted_hook_events(forwarder.as_deref(), post.emitted_events);
                     ToolResult {
                         call_id: call.id,
                         content: output.content,
@@ -1368,6 +1406,22 @@ impl ToolExecutionQueue {
                 }
             }
         })
+    }
+}
+
+/// 将 `PostToolUse` / `PostToolUseFailure` 钩子通过 `EmitEvent` 产出的载荷转为协议事件转发给宿主。
+fn forward_emitted_hook_events(
+    forwarder: Option<&crate::tool::ToolEventForwarder>,
+    events: Vec<serde_json::Value>,
+) {
+    let Some(fwd) = forwarder else {
+        return;
+    };
+    for raw in events {
+        match serde_json::from_value::<zhuye_protocol::EventMsg>(raw) {
+            Ok(msg) => fwd.forward(msg),
+            Err(e) => warn!(error = %e, "忽略格式无效的 PostToolUse EmitEvent 载荷"),
+        }
     }
 }
 

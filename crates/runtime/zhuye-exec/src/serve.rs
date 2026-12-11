@@ -78,6 +78,17 @@ pub struct ServeArgs {
     /// 据此按需精确加载;未传维持配置驱动。
     #[arg(long = "plugin", value_name = "ID")]
     pub plugins: Vec<String>,
+    /// 显式禁用的插件 id（可多次传入，如 `--disable-plugin plan-mode`）。
+    #[arg(long = "disable-plugin", value_name = "ID")]
+    pub disable_plugins: Vec<String>,
+    /// 插件装配预设档位（`standard` 默认全开；`pure` 仅留纯净基座与显式启用插件）。
+    #[arg(
+        long = "plugin-profile",
+        alias = "profile",
+        value_enum,
+        value_name = "PROFILE"
+    )]
+    pub plugin_profile: Option<crate::headless::CliPluginProfile>,
 }
 
 impl From<&ServeArgs> for HeadlessArgs {
@@ -94,6 +105,8 @@ impl From<&ServeArgs> for HeadlessArgs {
             hooks_explicit_only: true,
             // --plugin 显式列表:非空时覆盖 config 的 enabled_plugins。
             plugins: (!a.plugins.is_empty()).then(|| a.plugins.clone()),
+            disable_plugins: a.disable_plugins.clone(),
+            plugin_profile: a.plugin_profile.map(Into::into),
         }
     }
 }
@@ -168,6 +181,14 @@ where
     // (submission_loop 的 `!session_emitted` 分支),若依赖它,客户端
     // "等握手再发首条输入"会死锁。core 的首发在下方两条转发路径里
     // 被跳过,wire 上只出现本条。
+    // 握手事件:serve 启动即按约先 emit `plugins_configured` 再 emit `session_configured`，
+    // 让 Desktop / CLI / SDK 在就绪握手完成的瞬间即可同步获取启用/禁用插件快照；
+    // 既有调用方仅等待 `session_configured` 时同样完全向后兼容。
+    if thread.config().has_plugin_capabilities() {
+        let cap = thread.plugin_capabilities();
+        sink.send(Event::new(EVENT_ID_NONE, EventMsg::PluginsConfigured(cap)))
+            .await?;
+    }
     {
         let ev = proactive_session_configured(&thread);
         sink.send(ev).await?;
@@ -198,18 +219,27 @@ where
                 // 由启动时的主动发射覆盖。此处跳过两者,避免重复。
                 if matches!(
                     ev.msg,
-                    EventMsg::ShutdownComplete | EventMsg::SessionConfigured(_)
+                    EventMsg::ShutdownComplete
+                        | EventMsg::SessionConfigured(_)
+                        | EventMsg::PluginsConfigured(_)
                 ) {
                     continue;
                 }
-                // 侧通道请求的同步应答已由提交专属通道转发;
-                // 全局终态(id 为空)仍须从会话通道发送。
+                // 修复原因/依据：带 submission id 的同步应答（SideChannel / PluginState /
+                // Error / PromptList / PromptSwitched）已由 per-submission 通道先于
+                // `submission_closed` 转发；若 session 广播转发器重复写出同一事件，
+                // 在 Tokio 调度竞态下会出现 `['error', 'submission_closed', 'error']`。
+                // 全局广播（id 为空）仍经此处统一写出。
                 if ev.id != EVENT_ID_NONE
                     && matches!(
                         ev.msg,
                         EventMsg::SideChannelStarted(_)
                             | EventMsg::SideChannelFinished(_)
                             | EventMsg::SideChannelStatus(_)
+                            | EventMsg::PluginState(_)
+                            | EventMsg::Error(_)
+                            | EventMsg::PromptList(_)
+                            | EventMsg::PromptSwitched(_)
                     )
                 {
                     continue;
@@ -310,8 +340,11 @@ where
                         let sink5 = sink.clone();
                         tokio::spawn(async move {
                             while let Some(ev) = handle.next().await {
-                                // SessionConfigured 同时走 session 扇出通道,此处跳过避免重复。
-                                if matches!(ev.msg, EventMsg::SessionConfigured(_)) {
+                                // SessionConfigured / PluginsConfigured 已在握手阶段先发或走 session 扇出通道，此处跳过避免重复。
+                                if matches!(
+                                    ev.msg,
+                                    EventMsg::SessionConfigured(_) | EventMsg::PluginsConfigured(_)
+                                ) {
                                     continue;
                                 }
                                 if sink5.send(ev).await.is_err() {
@@ -334,10 +367,11 @@ where
                 let sink4 = sink.clone();
                 tokio::spawn(async move {
                     while let Some(ev) = handle.next().await {
-                        // SessionConfigured 同时走 session 扇出通道(见
-                        // submission_loop),由 session 转发 task 统一写出;
-                        // 此处跳过避免重复。
-                        if matches!(ev.msg, EventMsg::SessionConfigured(_)) {
+                        // SessionConfigured / PluginsConfigured 已在握手阶段先发或走 session 扇出通道，此处跳过避免重复。
+                        if matches!(
+                            ev.msg,
+                            EventMsg::SessionConfigured(_) | EventMsg::PluginsConfigured(_)
+                        ) {
                             continue;
                         }
                         if sink4.send(ev).await.is_err() {

@@ -68,6 +68,13 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     ("code-mode", true),
     // 条件分支 / 并行波次工作流 DAG 断点执行引擎。
     ("workflow-dag", true),
+    // ── Phase 1 从核心抽离的模式与智能适配插件（均默认开启，可配置关闭） ──
+    // Plan 只读规划模式：EnterPlanMode/ExitPlanMode/PlanWrite 工具、PlanModeGate、审批协调与停止守卫。
+    ("plan-mode", true),
+    // Goal 目标自驱模式：Goal 工具、Op::EnterGoalMode/ExitGoalMode、TurnSettled 验真与自动续跑。
+    ("goal-mode", true),
+    // Smart Prompt 模型提示词适配：多厂商提示词层、模型变体、工具描述覆写与 /prompt 命令路由。
+    ("smart-prompt", true),
 ];
 
 /// 查 bundled 插件的默认开关;未登记的名字一律默认关(保守)。
@@ -87,16 +94,39 @@ pub fn is_bundled_plugin(name: &str) -> bool {
     BUNDLED_PLUGIN_DEFAULTS.iter().any(|(n, _)| *n == name)
 }
 
-/// 门控型 bundled 插件的统一启用判定。
+/// 门控型与内置插件的统一启用判定（`Standard` 预设，兼容既有调用方）。
 ///
 /// `enabled` / `disabled` 通常来自 `resolve_enabled_plugins` 与
 /// `cfg.plugins.disabled_plugins`(`--plugin` 显式覆盖不隐含关闭默认开
 /// 插件 —— builtin 行为保持不变,关闭走 disabled 列表)。
 pub fn bundled_plugin_enabled(name: &str, enabled: &[String], disabled: &[String]) -> bool {
+    bundled_plugin_enabled_with_profile(
+        name,
+        zhuye_protocol::PluginProfile::Standard,
+        enabled,
+        disabled,
+    )
+}
+
+/// 结合 [`zhuye_protocol::PluginProfile`]（`Standard` / `Pure`）的统一内置插件启用判定。
+///
+/// 判定优先级：`disabled_plugins` > `enabled_plugins` > `profile`（`Pure` 时非白名单默认插件全部关闭）> `BUNDLED_PLUGIN_DEFAULTS`。
+pub fn bundled_plugin_enabled_with_profile(
+    name: &str,
+    profile: zhuye_protocol::PluginProfile,
+    enabled: &[String],
+    disabled: &[String],
+) -> bool {
     if disabled.iter().any(|id| id.split('@').next() == Some(name)) {
         return false;
     }
-    enabled.iter().any(|id| id.split('@').next() == Some(name)) || bundled_plugin_default_on(name)
+    if enabled.iter().any(|id| id.split('@').next() == Some(name)) {
+        return true;
+    }
+    match profile {
+        zhuye_protocol::PluginProfile::Standard => bundled_plugin_default_on(name),
+        zhuye_protocol::PluginProfile::Pure => false,
+    }
 }
 
 /// 由插件启用/禁用列表构造 builtin 工具注册门(exec / serve / lib
@@ -105,10 +135,72 @@ pub fn bundled_tool_gates(
     enabled: &[String],
     disabled: &[String],
 ) -> zhuye_tools::BundledToolGates {
+    bundled_tool_gates_with_profile(zhuye_protocol::PluginProfile::Standard, enabled, disabled)
+}
+
+/// 结合 [`zhuye_protocol::PluginProfile`] 构造 builtin 工具注册门。
+pub fn bundled_tool_gates_with_profile(
+    profile: zhuye_protocol::PluginProfile,
+    enabled: &[String],
+    disabled: &[String],
+) -> zhuye_tools::BundledToolGates {
     zhuye_tools::BundledToolGates::new()
-        .web_search(bundled_plugin_enabled("web-search", enabled, disabled))
-        .notebook_edit(bundled_plugin_enabled("notebook", enabled, disabled))
-        .tool_defer(bundled_plugin_enabled("tool-defer", enabled, disabled))
+        .web_search(bundled_plugin_enabled_with_profile(
+            "web-search",
+            profile,
+            enabled,
+            disabled,
+        ))
+        .notebook_edit(bundled_plugin_enabled_with_profile(
+            "notebook", profile, enabled, disabled,
+        ))
+        .tool_defer(bundled_plugin_enabled_with_profile(
+            "tool-defer",
+            profile,
+            enabled,
+            disabled,
+        ))
+}
+
+/// 计算当前生效插件能力快照，供会话握手 `EventMsg::PluginsConfigured` 与 `Op::QueryPlugins` 输出。
+pub fn compute_plugin_capabilities_snapshot<'a>(
+    profile: zhuye_protocol::PluginProfile,
+    enabled: &[String],
+    disabled: &[String],
+    extra_active_ids: impl IntoIterator<Item = &'a str>,
+) -> zhuye_protocol::PluginsConfiguredEvent {
+    let mut active_plugins = Vec::new();
+    let mut disabled_out: Vec<String> = Vec::new();
+    let mut bundled_plugins = Vec::with_capacity(BUNDLED_PLUGIN_DEFAULTS.len());
+    for &(name, default_enabled) in BUNDLED_PLUGIN_DEFAULTS {
+        let disabled_explicitly = disabled.iter().any(|id| id.split('@').next() == Some(name));
+        let on = bundled_plugin_enabled_with_profile(name, profile, enabled, disabled);
+        if on {
+            active_plugins.push(name.to_string());
+        } else {
+            disabled_out.push(name.to_string());
+        }
+        bundled_plugins.push(zhuye_protocol::BundledPluginStatus {
+            name: name.to_string(),
+            default_enabled,
+            enabled: on,
+            disabled_explicitly,
+        });
+    }
+    for extra in extra_active_ids {
+        let short = extra.split('@').next().unwrap_or(extra);
+        if !disabled.iter().any(|d| d.split('@').next() == Some(short))
+            && !active_plugins.iter().any(|a| a == extra || a == short)
+        {
+            active_plugins.push(extra.to_string());
+        }
+    }
+    zhuye_protocol::PluginsConfiguredEvent {
+        profile: profile.as_str().to_string(),
+        active_plugins,
+        disabled_plugins: disabled_out,
+        bundled_plugins,
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +232,9 @@ mod tests {
             "harness-profile",
             "code-mode",
             "workflow-dag",
+            "plan-mode",
+            "goal-mode",
+            "smart-prompt",
         ] {
             assert!(bundled_plugin_default_on(name), "{name} 应默认启用");
         }
@@ -187,6 +282,35 @@ mod tests {
         let gates = bundled_tool_gates(&[], &["notebook".to_string()]);
         assert!(gates.web_search);
         assert!(!gates.notebook_edit);
+    }
+
+    #[test]
+    fn pure_profile_disables_default_plugins_unless_explicitly_enabled() {
+        use zhuye_protocol::PluginProfile;
+        assert!(!bundled_plugin_enabled_with_profile(
+            "plan-mode",
+            PluginProfile::Pure,
+            &[],
+            &[]
+        ));
+        assert!(!bundled_plugin_enabled_with_profile(
+            "goal-mode",
+            PluginProfile::Pure,
+            &[],
+            &[]
+        ));
+        assert!(bundled_plugin_enabled_with_profile(
+            "plan-mode",
+            PluginProfile::Pure,
+            &["plan-mode".into()],
+            &[]
+        ));
+        assert!(!bundled_plugin_enabled_with_profile(
+            "plan-mode",
+            PluginProfile::Pure,
+            &["plan-mode".into()],
+            &["plan-mode".into()]
+        ));
     }
 }
 

@@ -442,6 +442,47 @@ impl LayeredPrompt {
             zhuye_protocol::PermissionMode::Auto,
         )
     }
+
+    /// 拼装模式中立的 ephemeral 提示词块；当扩展插件已在尾部注入专有工作流约束时，
+    /// 通过 `suppress_default_final = true` 省略默认的「用纯文本作答」收尾段，避免指令冲突。
+    pub fn compose_ephemeral_neutral(
+        tools: &[ToolSpec],
+        skills_catalog: &str,
+        reminder: &str,
+        suppress_default_final: bool,
+    ) -> String {
+        if !suppress_default_final {
+            return Self::compose_ephemeral(tools, skills_catalog, reminder);
+        }
+        let mut out = String::with_capacity(256);
+        out.push_str(EPHEMERAL_PREFIX);
+        out.push('\n');
+        out.push_str("## Active Tools\n");
+        if tools.is_empty() {
+            out.push_str("(none)\n");
+        } else {
+            for t in tools {
+                let ToolSpec::Function { name, .. } = t;
+                out.push_str("- ");
+                out.push_str(name);
+                out.push('\n');
+            }
+        }
+        out.push('\n');
+        if !skills_catalog.trim().is_empty() {
+            out.push_str("## Skills\n");
+            out.push_str(skills_catalog.trim());
+            out.push('\n');
+            out.push('\n');
+        }
+        if !reminder.trim().is_empty() {
+            out.push_str("## Reminder\n");
+            out.push_str(reminder.trim());
+            out.push('\n');
+        }
+        out.push_str("</system-reminder>");
+        out
+    }
 }
 
 /// 持有一个 `CacheBreakDetector`,产出已注入 cache breakpoint 的

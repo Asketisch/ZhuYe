@@ -73,6 +73,10 @@ impl Tool for PlanWriteTool {
         false
     }
 
+    fn always_visible(&self) -> bool {
+        true
+    }
+
     fn required_permission(&self) -> PermissionMode {
         // Auto → 审批层 tool_requires_prompt = false,Plan mode 下不弹窗。
         PermissionMode::Auto

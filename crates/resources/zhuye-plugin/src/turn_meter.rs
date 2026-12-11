@@ -141,18 +141,12 @@ mod tests {
         };
         assert_eq!(sec.placement(), SectionPlacement::DynamicReminder);
         let p = std::path::PathBuf::from("/tmp");
-        let empty = PromptSectionContext {
-            workspace: &p,
-            model_spec: "mock/test",
-            turn_meter_line: None,
-        };
+        let empty = PromptSectionContext::minimal(&p, "mock/test");
         assert!(sec.render_with_context(&empty).is_none());
 
-        let populated = PromptSectionContext {
-            workspace: &p,
-            model_spec: "mock/test",
-            turn_meter_line: Some("[TurnMeter] iter=2 tools=4 ctx=42% compact=false elapsed=120ms"),
-        };
+        let mut populated = PromptSectionContext::minimal(&p, "mock/test");
+        populated.turn_meter_line =
+            Some("[TurnMeter] iter=2 tools=4 ctx=42% compact=false elapsed=120ms");
         let rendered = sec.render_with_context(&populated).unwrap();
         assert!(rendered.contains("iter=2"));
         assert!(rendered.contains("ctx=42%"));

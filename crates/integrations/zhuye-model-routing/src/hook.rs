@@ -422,6 +422,9 @@ mod tests {
                 last_user_text: "fix typo".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await
@@ -459,6 +462,9 @@ mod tests {
                 last_user_text: "请帮我重构整个模块架构".into(),
                 needs_tools: true,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await
@@ -479,6 +485,9 @@ mod tests {
                 last_user_text: "fix typo".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await
@@ -496,6 +505,9 @@ mod tests {
                 last_user_text: "format file".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await
@@ -770,6 +782,9 @@ mod tests {
                 last_user_text: "hi".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await
@@ -798,6 +813,9 @@ mod tests {
                 last_user_text: "hi".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await
@@ -818,6 +836,9 @@ mod tests {
                 last_user_text: "hi".into(),
                 needs_tools: false,
                 recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
                 ctx: test_ctx(),
             })
             .await

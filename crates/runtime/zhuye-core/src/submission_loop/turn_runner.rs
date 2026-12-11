@@ -17,7 +17,6 @@ use super::{LoopState, SessionShared};
 use crate::config::{CacheHandles, CompactionHandles, M4Deps, NodeRuntimeEnv};
 use crate::graph::StateGraph;
 use crate::graph::state::AgentState;
-use crate::plan::PlanCoordinator;
 use crate::session_io::persist_rollout_best_effort;
 
 /// 传递给每个图节点的轻量 clone 的回合级上下文。
@@ -76,16 +75,14 @@ pub struct NodeContext {
     pub compaction: CompactionHandles,
     /// Prompt 缓存代际、保温与 Prompt Snapshot 句柄。
     pub cache: CacheHandles,
-    /// v1.x Plan 模式协调器（替代 `plan_approval_gate`/`plan_session_subs`/`session_seq`）。
-    pub plan: Option<PlanCoordinator>,
-    /// 上一回合中断原因（take-once，在 Plan 模式注入 `## Previous Turn` 提示）。
+    /// 上一回合中断原因（take-once，经 `PromptSectionContext` 透传给插件）。
     pub last_abort_reason: Arc<parking_lot::RwLock<Option<AbortReason>>>,
     /// v1.4 C1:子代理状态上报槽（主会话为 `None`）。
     pub subagent_status: Option<Arc<crate::subagent_registry::SubagentStatusSlot>>,
     /// 工具账本严格记录策略标志。
     pub strict_tool_journal: bool,
-    /// 回合启动时的 Goal 控制器快照句柄（供 `pre_loop` 在激活时向模型注入 Goal 执行约束）。
-    pub goal: Option<Arc<zhuye_goal::GoalController>>,
+    /// 当前会话是否已经打开并持久化首条记录。
+    pub persisted_session: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl NodeContext {
@@ -141,11 +138,10 @@ impl NodeContext {
             env: NodeRuntimeEnv::from_config(&cfg),
             compaction: CompactionHandles::from_config(&cfg),
             cache: CacheHandles::from_config(&cfg),
-            plan: None,
             last_abort_reason: Arc::clone(&cfg.last_abort_reason),
             subagent_status: None,
             strict_tool_journal: false,
-            goal: None,
+            persisted_session: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -242,9 +238,9 @@ pub(super) async fn handle_user_input(
     let _turn_enter = turn_span.enter();
 
     // P2:合并 steering 队列与未投递的已完成/失败后台任务结果。
-    if !sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX) {
+    if !sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX) && !sub_id.starts_with("sched-") {
         // 用户手动发起了新回合（将顺带消费 steering_queue），取消之前挂起的自动续跑触发。
-        *shared.pending_goal_wake.lock() = false;
+        shared.pending_scheduled_turns.lock().clear();
     }
     let mut steering_items = Vec::new();
     {
@@ -328,15 +324,6 @@ pub(super) async fn handle_user_input(
     let serial_history_turn = Arc::clone(&state.serial_history);
     let mut boot_hydration_turn = state.boot_hydration.take();
 
-    // 目标模式按「回合派发时已激活」采样:EnterGoalMode 与本条输入在同一条
-    // submission 通道上有序(队列 driver 先发 EnterGoalMode 再发 objective),
-    // goal turn 必然采样到已激活;而回合进行中到达的 EnterGoalMode 不再回溯
-    // 作用于本回合收尾。修复原因/依据:队列 driver 在 `queue start` 工具执行
-    // 时立即出队注入,EnterGoalMode 会在主回合进行中生效,主回合收尾被误做
-    // goal 校验(2026-12-05 CI:mock 脚本行被校验调用错位消费,校验连环
-    // parse 失败,探针停摆,任务卡 Running 直至测试超时)。
-    let goal_armed_at_start = shared.cfg.goal.read().is_some();
-
     // 修复原因/依据(L87):此前 `UserPromptSubmit` 与 rollout replay 在 `submission_loop`
     // 主循环同步 `.await`,缓慢或阻塞的 user-prompt hook 会卡死整个接收循环,导致
     // `Op::Interrupt` / `Op::Shutdown` / 审批回执全量失效;统一迁入 spawned 回合任务并
@@ -406,7 +393,6 @@ pub(super) async fn handle_user_input(
             &serial_history_turn,
             task_budget.as_deref(),
             turn_span_guard.as_ref(),
-            goal_armed_at_start,
         )
         .await;
     });
@@ -437,6 +423,14 @@ async fn emit_session_configured_if_needed(
         EventMsg::SessionConfigured(sc),
     );
     shared.emit_both(turn_tx, ev).await;
+    if shared.cfg.has_plugin_capabilities() {
+        let cap = shared.cfg.plugin_capabilities_snapshot();
+        let plugin_ev = Event::new(
+            zhuye_protocol::EVENT_ID_NONE,
+            EventMsg::PluginsConfigured(cap),
+        );
+        shared.emit_both(turn_tx, plugin_ev).await;
+    }
 
     if let Some(rec) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()) {
         let ws = state.session_workspace.clone().or_else(|| {
@@ -455,12 +449,11 @@ async fn emit_session_configured_if_needed(
                 workspace: ws,
             })
             .await;
-        let selection = shared.cfg.prompt_selection.read().clone();
-        let _ = rec
-            .record(RolloutRecord::PromptSelectionChanged { selection })
-            .await;
     }
     state.session_emitted = true;
+    shared
+        .persisted_session
+        .store(true, std::sync::atomic::Ordering::Release);
 
     let initial_mode = shared.cfg.permission_mode();
     if initial_mode != zhuye_protocol::PermissionMode::Auto {
@@ -472,6 +465,14 @@ async fn emit_session_configured_if_needed(
             }),
         );
         shared.emit_both(turn_tx, ev).await;
+        if shared.cfg.has_plugin_capabilities() {
+            let cap = shared.cfg.plugin_capabilities_snapshot();
+            let plugin_ev = Event::new(
+                zhuye_protocol::EVENT_ID_NONE,
+                EventMsg::PluginsConfigured(cap),
+            );
+            shared.emit_both(turn_tx, plugin_ev).await;
+        }
         // v1.x 修复:初始模式通告同步落盘,保证 `--resume` / GUI bind 能还原权限模式。
         persist_rollout_best_effort(
             shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref()),
@@ -581,8 +582,8 @@ async fn cancel_before_turn_start(
 ) {
     shared.hook_engine.rollback_prompt_submit(hook_ctx);
     shared.active_turns.lock().remove(&turn_id);
-    if *shared.pending_goal_wake.lock() {
-        shared.goal_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+    if !shared.pending_scheduled_turns.lock().is_empty() {
+        shared.turn_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
     shared.background_tasks.notify_signal();
     let reason = if shared.cfg.cancel.is_cancelled() {
@@ -766,11 +767,10 @@ fn build_node_context(
         env: NodeRuntimeEnv::from_config(&shared.cfg),
         compaction: CompactionHandles::from_config(&shared.cfg),
         cache: CacheHandles::from_config(&shared.cfg),
-        plan: Some(shared.plan_coordinator()),
         last_abort_reason: Arc::clone(&shared.cfg.last_abort_reason),
         subagent_status: shared.cfg.subagent_status.clone(),
         strict_tool_journal: shared.cfg.strict_tool_journal,
-        goal: shared.cfg.goal.read().clone(),
+        persisted_session: Arc::clone(&shared.persisted_session),
         approval_gate: turn_approval_enabled.then(|| {
             let g = ApprovalGate::with_state(
                 turn_tx.clone(),
@@ -851,7 +851,6 @@ async fn finalize_turn(
     serial_history: &parking_lot::Mutex<Vec<ChatMessage>>,
     task_budget: Option<&zhuye_llm::task_budget::TaskBudget>,
     turn_span_guard: Option<&zhuye_telemetry::TurnSpan>,
-    goal_armed_at_start: bool,
 ) {
     if let Some(budget) = task_budget {
         let _ = turn_tx
@@ -921,8 +920,8 @@ async fn finalize_turn(
             slot.set_iteration(final_state.iteration);
             slot.add_tokens(raw_turn_tokens);
         }
-        // Goal 预算按「非缓存输入 + 输出」计费，排除高占比 KV 缓存重读。
-        let goal_turn_tokens = goal_effective_tokens(&turn_usage_snapshot);
+        // 计费有效 token：排除高占比 KV 缓存重读并修复历史未折叠计数。
+        let effective_tokens = effective_turn_tokens(&turn_usage_snapshot);
         let last_assistant_text = final_state
             .latest_content
             .iter()
@@ -1006,149 +1005,7 @@ async fn finalize_turn(
             }
         }
 
-        // 修复原因/依据：此前先发送 `TurnComplete` 再执行 `goal.on_turn_end`，
-        // 导致消费 `TurnComplete` 的驱动方读到未结算的目标状态（被迫 150ms 轮询），
-        // 且下回合用户输入可能抢在 continuation 压入 steering 队列前抵达。
-        // 在发送 `TurnComplete` 之前完成目标自校验，使协议终态即真实结算边界。
-        let mut wake_standalone_goal = false;
-        let goal = if goal_armed_at_start {
-            shared.cfg.goal.read().clone()
-        } else {
-            None
-        };
-        if let Some(goal) = goal {
-            let goal_token_budget = goal.snapshot().and_then(|s| s.token_budget);
-            let work_context = if last_assistant_text.trim().is_empty() {
-                format!(
-                    "(本轮未生成正文总结；共执行 {} 次工具调用，迭代 {}/{})",
-                    final_state.turn_tool_calls,
-                    final_state.iteration,
-                    shared.cfg.current_max_iterations(),
-                )
-            } else {
-                last_assistant_text.clone()
-            };
-            match goal
-                .on_turn_end_with_signals(
-                    &work_context,
-                    goal_turn_tokens,
-                    Some(final_state.turn_tool_calls),
-                )
-                .await
-            {
-                Ok(tr) => {
-                    if let Some(prompt) = tr.continuation_prompt {
-                        let items = zhuye_goal::continuation_to_items(&prompt);
-                        shared
-                            .steering_queue
-                            .lock()
-                            .push(crate::steering_queue::SteeringPriority::Attachment, items);
-                        let standalone_still_armed = !goal.is_externally_driven()
-                            && !final_state.budget_exceeded
-                            && !shared.cfg.cancel.is_cancelled()
-                            && shared.cfg.goal.read().is_some();
-                        if standalone_still_armed {
-                            let turns_done = tr.turn_count;
-                            let goal_max_turns = shared
-                                .cfg
-                                .current_goal_max_turns()
-                                .unwrap_or(super::MAX_STANDALONE_GOAL_TURNS);
-                            if turns_done >= goal_max_turns {
-                                // 达到单会话安全上限时主动退出并明确报错，防止无休止循环。
-                                if let Some(c) = shared.cfg.goal.write().take() {
-                                    c.clear();
-                                }
-                                let _ = turn_tx
-                                    .send(Event::new(
-                                        sub_id.to_string(),
-                                        EventMsg::Error(ErrorEvent {
-                                            code: "GOAL_TURN_CAP".into(),
-                                            message: format!(
-                                                "Goal 已达自动续跑轮次上限 ({goal_max_turns} 轮) 并停止，请检查当前结果或手动继续"
-                                            ),
-                                            details: Some(serde_json::json!({
-                                                "turns_done": turns_done,
-                                                "cap": goal_max_turns,
-                                                "tokens_used": tr.tokens_used,
-                                            })),
-                                        }),
-                                    ))
-                                    .await;
-                            } else {
-                                wake_standalone_goal = true;
-                            }
-                        }
-                    } else if !goal.is_externally_driven() {
-                        // 直连 `/goal` 已进入 Complete / Blocked / BudgetLimited 终态：同步清空 cfg.goal 槽。
-                        shared.cfg.goal.write().take();
-                        // 非 Complete 终态必须在 TurnComplete 前发射显式错误，避免静默清空 goal 状态。
-                        if let Some(stop_reason) = tr.stop_reason {
-                            let err = goal_stop_error_event(stop_reason, &tr, goal_token_budget);
-                            let _ = turn_tx
-                                .send(Event::new(sub_id.to_string(), EventMsg::Error(err)))
-                                .await;
-                        }
-                    }
-                    if let Some(sink) = &shared.cfg.telemetry {
-                        sink.record_goal_event(
-                            Some(&turn_id.to_string()),
-                            "goal.turn.verified",
-                            zhuye_telemetry::Level::Info,
-                            serde_json::json!({
-                                "verdict": match &tr.verdict {
-                                    zhuye_goal::GoalVerdict::Met { .. } => "met",
-                                    zhuye_goal::GoalVerdict::Unmet { .. } => "unmet",
-                                    zhuye_goal::GoalVerdict::Blocked { .. } => "blocked",
-                                },
-                                "status": tr.status.as_str(),
-                                "goal_turn": tr.turn_count,
-                                "turn_iterations": final_state.iteration,
-                                "tokens_used": goal_turn_tokens,
-                                "goal_tokens_total": tr.tokens_used,
-                            }),
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "goal verification failed; stopping auto continuation");
-                    let turns_done = goal.snapshot().map_or(0, |s| s.turn_count);
-                    if !goal.is_externally_driven() {
-                        if let Some(c) = shared.cfg.goal.write().take() {
-                            c.clear();
-                        }
-                    }
-                    let _ = turn_tx
-                        .send(Event::new(
-                            sub_id.to_string(),
-                            EventMsg::Error(ErrorEvent {
-                                code: "GOAL_VERIFY_FAILED".into(),
-                                message: format!("Goal 自动校验失败，已停止自动续跑: {e}"),
-                                details: None,
-                            }),
-                        ))
-                        .await;
-                    if let Some(sink) = &shared.cfg.telemetry {
-                        sink.record_goal_event(
-                            Some(&turn_id.to_string()),
-                            "goal.turn.verify_error",
-                            zhuye_telemetry::Level::Warn,
-                            serde_json::json!({
-                                "error": e.to_string(),
-                                "goal_turn": turns_done,
-                                "turn_iterations": final_state.iteration,
-                                "tokens_used": goal_turn_tokens,
-                            }),
-                        );
-                    }
-                }
-            }
-        }
-
-        if wake_standalone_goal {
-            *shared.pending_goal_wake.lock() = true;
-        }
-
-        // 在发送 TurnComplete 之前派发 TurnSettled 钩子，允许交付物/观测插件发出扩展事件（如 WorkspaceChanges）。
+        // 在发送 TurnComplete 之前派发 TurnSettled 钩子，允许目标/交付物/观测插件完成自校验、排程续跑并广播扩展事件。
         let settled_ctx = zhuye_hooks::HookContext {
             session_id: shared.cfg.session_id.unwrap_or_default(),
             turn_id,
@@ -1163,10 +1020,29 @@ async fn finalize_turn(
                 workspace: settled_ctx.workspace.clone(),
                 summary: last_assistant_text.clone(),
                 tool_calls: final_state.turn_tool_calls,
+                termination_reason: match status {
+                    TurnStatus::Success => "completed".to_string(),
+                    TurnStatus::MaxIterations => "max_iterations".to_string(),
+                    TurnStatus::TokenBudgetExceeded => "token_budget_exceeded".to_string(),
+                    TurnStatus::Stopped => "stopped".to_string(),
+                },
+                total_tokens: effective_tokens,
+                had_error: final_state.turn_tool_errors > 0 || final_state.deferred_error.is_some(),
+                final_assistant_text: last_assistant_text.clone(),
+                executed_tools: final_state.executed_tools.clone(),
                 ctx: settled_ctx,
             })
             .await
             .resolve();
+        for directive in settled_decision.scheduled_next_turns {
+            if !final_state.budget_exceeded && !shared.cfg.cancel.is_cancelled() {
+                let should_wake = directive.emit_wake;
+                shared.pending_scheduled_turns.lock().push_back(directive);
+                if should_wake {
+                    shared.turn_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                }
+            }
+        }
         for payload in settled_decision.emitted_events {
             match serde_json::from_value::<EventMsg>(payload) {
                 Ok(msg) => {
@@ -1265,8 +1141,8 @@ async fn finalize_turn(
     }
 
     shared.active_turns.lock().remove(&turn_id);
-    if *shared.pending_goal_wake.lock() {
-        shared.goal_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+    if !shared.pending_scheduled_turns.lock().is_empty() {
+        shared.turn_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
     shared.background_tasks.notify_signal();
     // v1.x:输入守恒 ledger —— turn 终态处置显式落盘。
@@ -1328,77 +1204,13 @@ fn resolve_allow_git_write(
     }
 }
 
-/// 计算计入 Goal 预算的有效 token：先归一化历史未折叠缓存分段，再扣除缓存重读 `cached_tokens`，
-/// 仅计入非缓存输入与输出 token。
-fn goal_effective_tokens(usage: &zhuye_protocol::TokenUsage) -> u64 {
+/// 计算单回合有效计费 token：先归一化历史未折叠缓存分段，再扣除缓存重读 `cached_tokens`。
+fn effective_turn_tokens(usage: &zhuye_protocol::TokenUsage) -> u64 {
     let normalized = usage.repair_unfolded_cache_segments();
     let non_cached_input = normalized
         .input_tokens
         .saturating_sub(normalized.cached_tokens);
     u64::from(non_cached_input).saturating_add(u64::from(normalized.output_tokens))
-}
-
-/// 为非 Complete 的 Goal 终止态构造明确的错误事件。
-fn goal_stop_error_event(
-    reason: zhuye_goal::GoalStopReason,
-    tr: &zhuye_goal::TurnResult,
-    token_budget: Option<u64>,
-) -> ErrorEvent {
-    let remaining: Vec<String> = match &tr.verdict {
-        zhuye_goal::GoalVerdict::Unmet { remaining } => remaining.clone(),
-        _ => Vec::new(),
-    };
-    let remaining_suffix = if remaining.is_empty() {
-        String::new()
-    } else {
-        format!("；未完成项：{}", remaining.join("；"))
-    };
-    match reason {
-        zhuye_goal::GoalStopReason::BudgetLimited => ErrorEvent {
-            code: "GOAL_BUDGET_EXCEEDED".into(),
-            message: format!(
-                "Goal 有效 token 消耗已达预算上限（{} / {}），已停止自动续跑{}",
-                tr.tokens_used,
-                token_budget.map_or_else(|| "?".into(), |b| b.to_string()),
-                remaining_suffix,
-            ),
-            details: Some(serde_json::json!({
-                "tokens_used": tr.tokens_used,
-                "token_budget": token_budget,
-                "turn_count": tr.turn_count,
-                "remaining": remaining,
-            })),
-        },
-        zhuye_goal::GoalStopReason::RepeatedBlocker => {
-            let blocker = match &tr.verdict {
-                zhuye_goal::GoalVerdict::Blocked { reason } => reason.as_str(),
-                _ => "未知阻塞原因",
-            };
-            ErrorEvent {
-                code: "GOAL_BLOCKED".into(),
-                message: format!("Goal 连续多次遇到相同阻塞，已停止自动续跑：{blocker}"),
-                details: Some(serde_json::json!({
-                    "reason": blocker,
-                    "turn_count": tr.turn_count,
-                    "tokens_used": tr.tokens_used,
-                })),
-            }
-        }
-        zhuye_goal::GoalStopReason::NoProgress => ErrorEvent {
-            code: "GOAL_NO_PROGRESS".into(),
-            message: format!(
-                "Goal 连续 {} 轮未执行工具且未达成目标，已停止自动续跑（避免无工具空转）{}",
-                zhuye_goal::NO_PROGRESS_THRESHOLD,
-                remaining_suffix,
-            ),
-            details: Some(serde_json::json!({
-                "no_progress_threshold": zhuye_goal::NO_PROGRESS_THRESHOLD,
-                "turn_count": tr.turn_count,
-                "tokens_used": tr.tokens_used,
-                "remaining": remaining,
-            })),
-        },
-    }
 }
 
 #[cfg(test)]
@@ -1437,7 +1249,7 @@ mod poison_evidence_tests {
     }
 
     #[test]
-    fn goal_effective_tokens_excludes_cached_reads_and_repairs_legacy_unfolded() {
+    fn effective_turn_tokens_excludes_cached_reads_and_repairs_legacy_unfolded() {
         // 标准已折叠口径（同 e98c3a44 实测）：input=1,264,876（含 cached=1,175,616）+ output=14,310
         let folded = zhuye_protocol::TokenUsage {
             input_tokens: 1_264_876,
@@ -1446,7 +1258,7 @@ mod poison_evidence_tests {
             cache_write_tokens: 0,
             total_tokens: 1_279_186,
         };
-        assert_eq!(goal_effective_tokens(&folded), 103_570);
+        assert_eq!(effective_turn_tokens(&folded), 103_570);
 
         // 历史未折叠 Anthropic 口径（cached + cache_write > input_tokens）
         let legacy = zhuye_protocol::TokenUsage {
@@ -1456,6 +1268,6 @@ mod poison_evidence_tests {
             cache_write_tokens: 2_000,
             total_tokens: 1_500,
         };
-        assert_eq!(goal_effective_tokens(&legacy), 3_500);
+        assert_eq!(effective_turn_tokens(&legacy), 3_500);
     }
 }

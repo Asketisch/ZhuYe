@@ -40,8 +40,9 @@ pub mod turn_meter;
 
 pub use background_watch::{BackgroundWatchConfig, BackgroundWatchPlugin};
 pub use bundled::{
-    BUNDLED_PLUGIN_DEFAULTS, bundled_plugin_default_on, bundled_plugin_enabled, bundled_tool_gates,
-    is_bundled_plugin,
+    BUNDLED_PLUGIN_DEFAULTS, bundled_plugin_default_on, bundled_plugin_enabled,
+    bundled_plugin_enabled_with_profile, bundled_tool_gates, bundled_tool_gates_with_profile,
+    compute_plugin_capabilities_snapshot, is_bundled_plugin,
 };
 pub use capabilities::{
     CapabilityError, LoadedPlugin,
@@ -65,16 +66,22 @@ pub use manifest::{
     PluginUiHints, PluginUiSlot, UserConfigOption, UserConfigType,
 };
 pub use native::{
-    LlmTrafficTransform, OutboundTextBatch, PluginContributions, PluginMountContext,
-    PluginToolTrust, PromptSectionContext, PromptSectionContributor, RuntimePlugin,
-    SectionPlacement, StreamDeltaUnmasker, TrafficTransformError, compute_sections_fingerprint,
+    ActivePromptPolicySnapshot, ExtensionHostBridge, ExtensionSnapshotProvider,
+    LlmTrafficTransform, OutboundTextBatch, PermissionModeListener, PluginContributions,
+    PluginMountContext, PluginOpContext, PluginOpHandler, PluginToolTrust, PostToolSettlement,
+    PostToolSettlementContext, PromptSectionContext, PromptSectionContributor, PromptTransform,
+    PromptTransformContext, RuntimePlugin, SectionPlacement, StreamDeltaUnmasker,
+    ToolSpecTransform, TrafficTransformError, compute_sections_fingerprint,
 };
 pub use privacy_masking::{PrivacyMaskingConfig, PrivacyMaskingPlugin, PrivacyVault};
 pub use runtime::{
     PluginBootstrapOptions, PluginReloadMode, PluginReloadOptions, PluginReloadOutcome,
-    PluginRuntime, SessionGenerationState, SharedPluginRuntime, SharedPromptSectionsSink,
-    SharedTrafficTransformsSink, bootstrap_plugins, bootstrap_plugins_v2, empty_plugin_runtime,
-    reload_plugins, reload_plugins_v2,
+    PluginRuntime, RuntimePluginExtras, RuntimePluginSinks, SessionGenerationState,
+    SharedInterruptListenersSink, SharedModeListenersSink, SharedOpHandlersSink,
+    SharedPluginCapabilitiesSink, SharedPluginRuntime, SharedPostToolSettlementsSink,
+    SharedPromptSectionsSink, SharedPromptTransformsSink, SharedSnapshotProvidersSink,
+    SharedToolSpecTransformsSink, SharedTrafficTransformsSink, bootstrap_plugins,
+    bootstrap_plugins_v2, empty_plugin_runtime, reload_plugins, reload_plugins_v2,
 };
 pub use skill_curator::SkillCuratorPlugin;
 pub use spill_locator::{FetchArtifactTool, SpillLocatorPlugin};

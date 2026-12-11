@@ -48,6 +48,10 @@ impl Tool for EnterPlanModeTool {
         true
     }
 
+    fn always_visible(&self) -> bool {
+        true
+    }
+
     /// v1.x:Plan mode 控制面工具自身使用 `Auto`,因为它不修改任何文件,
     /// 只是请求一次 mode 切换。Plan mode gate (`PlanModeGate` builtin
     /// hook)会把它列入白名单,允许在 Plan 模式下调(虽然语义上无意义)。

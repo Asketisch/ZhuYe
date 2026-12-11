@@ -105,6 +105,17 @@ pub struct ExecArgs {
     /// png/jpeg/gif/webp/bmp,单张 ≤10MiB。与 `--resume`/`-c`/`-r` 互斥。
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<String>,
+    /// 显式禁用的插件 id（可多次传入，如 `--disable-plugin plan-mode`）。
+    #[arg(long = "disable-plugin", value_name = "ID")]
+    pub disable_plugins: Vec<String>,
+    /// 插件装配预设档位（`standard` 默认全开；`pure` 仅留纯净基座与显式启用插件）。
+    #[arg(
+        long = "plugin-profile",
+        alias = "profile",
+        value_enum,
+        value_name = "PROFILE"
+    )]
+    pub plugin_profile: Option<crate::headless::CliPluginProfile>,
 }
 
 /// `--plan-mode` 下"计划生成失败"的退出码。
@@ -302,6 +313,8 @@ async fn async_main(args: ExecArgs) -> anyhow::Result<i32> {
         // exec 无 --plugin 旗标:保持 config 驱动(显式插件加载是
         // SDK 嵌入(serve)场景的能力)。
         plugins: None,
+        disable_plugins: args.disable_plugins.clone(),
+        plugin_profile: args.plugin_profile.map(Into::into),
     };
     let common = headless::bootstrap_common(&hargs).await?;
     let resume_thread_id_str = headless::resolve_resume_thread_id(

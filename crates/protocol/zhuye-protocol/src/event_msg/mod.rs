@@ -26,6 +26,7 @@ mod mcp;
 mod mcp_elicitation;
 mod plan;
 mod plugin;
+mod plugins;
 mod routing;
 mod side_channel;
 mod stream_recovery;
@@ -66,6 +67,7 @@ pub use plan::{
     PlanRejectedEvent, PlanRequestEvent, PlanStepEvent, PlanStepStatus,
 };
 pub use plugin::{PluginLoadedEvent, QuotaExhaustedEvent};
+pub use plugins::{BundledPluginStatus, PluginProfile, PluginsConfiguredEvent};
 pub use routing::{RoutingEvent, RoutingEventKind};
 pub use side_channel::{
     SideChannelEvent, SideChannelInfo, SideChannelStatusMirror, SideChannelStatusSnapshot,
@@ -325,6 +327,10 @@ pub enum EventMsg {
     BackgroundTaskUpdated(BackgroundTaskEvent),
     /// 回合收尾工作区变更与显式交付物聚合摘要（additive，由 `deliverables` 插件产出）。
     WorkspaceChanges(WorkspaceChangesEvent),
+    /// 会话握手/初始化时广播当前生效的插件配置与能力开关快照。
+    PluginsConfigured(PluginsConfiguredEvent),
+    /// `Op::QueryPlugins` 的应答：返回当前生效与禁用的插件列表。
+    PluginState(PluginsConfiguredEvent),
 }
 
 impl EventMsg {
@@ -396,6 +402,8 @@ impl EventMsg {
             EventMsg::TaskBudgetSnapshot(_) => "task_budget_snapshot",
             EventMsg::BackgroundTaskUpdated(_) => "background_task_updated",
             EventMsg::WorkspaceChanges(_) => "workspace_changes",
+            EventMsg::PluginsConfigured(_) => "plugins_configured",
+            EventMsg::PluginState(_) => "plugin_state",
         }
     }
 }
@@ -746,6 +754,8 @@ mod tests {
                 total_deleted: 3,
                 presented_files: vec!["src/main.rs".into()],
             }),
+            EventMsg::PluginsConfigured(PluginsConfiguredEvent::default()),
+            EventMsg::PluginState(PluginsConfiguredEvent::default()),
         ];
         for v in &all {
             assert!(!v.discriminant().is_empty());

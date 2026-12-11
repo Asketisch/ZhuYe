@@ -12,23 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
-use zhuye_protocol::{PermissionMode, PromptSelection};
+use zhuye_protocol::PermissionMode;
 
 use super::agent::{AgentConfig, CompactPrefixSlot, PromptSnapshotSlot};
-
-/// 解析外置提示词库的单源实现（[`AgentConfig`] 与 [`NodeRuntimeEnv`] 共用）。
-pub(crate) fn resolve_prompt_with(
-    library: &RwLock<Arc<zhuye_prompt::PromptLibrary>>,
-    selection: &RwLock<Option<PromptSelection>>,
-    default_selection: &RwLock<PromptSelection>,
-    spec: &str,
-) -> zhuye_prompt::PromptResolution {
-    let resolved_selection = selection
-        .read()
-        .clone()
-        .unwrap_or_else(|| default_selection.read().clone());
-    library.read().resolve_selection(spec, &resolved_selection)
-}
 
 /// 按归一化最长前缀规则匹配上下文窗口覆盖表（[`AgentConfig`] 与 [`NodeRuntimeEnv`] 共用）。
 pub(crate) fn lookup_context_window_override(
@@ -66,9 +52,6 @@ pub(crate) fn lookup_context_window_override(
 pub struct NodeRuntimeEnv {
     pub workspace: Arc<RwLock<PathBuf>>,
     pub permission_mode: Arc<RwLock<PermissionMode>>,
-    pub prompt_library: Arc<RwLock<Arc<zhuye_prompt::PromptLibrary>>>,
-    pub prompt_selection: Arc<RwLock<Option<PromptSelection>>>,
-    pub prompt_default: Arc<RwLock<PromptSelection>>,
     pub dynamic_context: bool,
     pub tool_defer_enabled: bool,
     pub deferred_dir_announced: Arc<Mutex<Option<u64>>>,
@@ -80,6 +63,10 @@ pub struct NodeRuntimeEnv {
     pub plugin_prompt_sections: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>>>>,
     pub plugin_traffic_transforms:
         Arc<RwLock<Vec<Arc<dyn zhuye_sanitize::traffic::LlmTrafficTransform>>>>,
+    pub plugin_prompt_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptTransform>>>>,
+    pub plugin_tool_spec_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::ToolSpecTransform>>>>,
+    pub plugin_post_tool_settlements:
+        Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::PostToolSettlement>>>>,
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
 
@@ -89,9 +76,6 @@ impl NodeRuntimeEnv {
         Self {
             workspace: Arc::clone(&cfg.workspace),
             permission_mode: Arc::clone(&cfg.permission_mode),
-            prompt_library: Arc::clone(&cfg.prompt_library),
-            prompt_selection: Arc::clone(&cfg.prompt_selection),
-            prompt_default: Arc::clone(&cfg.prompt_default),
             dynamic_context: cfg.dynamic_context,
             tool_defer_enabled: cfg.tool_defer_enabled,
             deferred_dir_announced: Arc::clone(&cfg.deferred_dir_announced),
@@ -102,6 +86,9 @@ impl NodeRuntimeEnv {
             context_window_overrides: Arc::clone(&cfg.context_window_overrides),
             plugin_prompt_sections: Arc::clone(&cfg.plugin_prompt_sections),
             plugin_traffic_transforms: Arc::clone(&cfg.plugin_traffic_transforms),
+            plugin_prompt_transforms: Arc::clone(&cfg.plugin_prompt_transforms),
+            plugin_tool_spec_transforms: Arc::clone(&cfg.plugin_tool_spec_transforms),
+            plugin_post_tool_settlements: Arc::clone(&cfg.plugin_post_tool_settlements),
             audit_log: cfg.audit_log.clone(),
         }
     }
@@ -114,24 +101,6 @@ impl NodeRuntimeEnv {
     /// 当前会话权限模式快照。
     pub fn permission_mode(&self) -> PermissionMode {
         *self.permission_mode.read()
-    }
-
-    /// 解析当前生效的提示词选择方案。
-    pub fn current_prompt_selection(&self) -> PromptSelection {
-        self.prompt_selection
-            .read()
-            .clone()
-            .unwrap_or_else(|| self.prompt_default.read().clone())
-    }
-
-    /// 按模型 spec 解析外置提示词库，并与当前会话 [`PromptSelection`] 对齐。
-    pub fn resolve_prompt(&self, spec: &str) -> zhuye_prompt::PromptResolution {
-        resolve_prompt_with(
-            &self.prompt_library,
-            &self.prompt_selection,
-            &self.prompt_default,
-            spec,
-        )
     }
 
     /// 按归一化最长前缀规则查找模型的自定义上下文窗口覆盖值。

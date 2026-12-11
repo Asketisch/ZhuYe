@@ -22,5 +22,7 @@
   "stream_error": {"type": "stream_error", "code": "RATE_LIMITED", "message": "限流", "retry_in_ms": 100,
     "provider": "openai", "credential_label": "work", "tried": [{"label": "work", "outcome": "rate_limited"}]},
   "background_task_updated": {"type": "background_task_updated", "task_id": "bg-1", "kind": "bash", "command": "cargo build", "status": "completed", "exit_code": 0, "elapsed_ms": 1200, "output_preview": "Finished", "auto_wake": true},
-  "workspace_changes": {"type": "workspace_changes", "turn_id": "550e8400-e29b-41d4-a716-446655440000", "workspace": "/tmp/workspace", "files": [{"path": "src/lib.rs", "kind": "modified", "added_lines": 10, "deleted_lines": 2, "presented": true, "diff_preview": "@@ -1 +1 @@\n+ok"}], "total_added": 10, "total_deleted": 2, "presented_files": ["src/lib.rs"]}
+  "workspace_changes": {"type": "workspace_changes", "turn_id": "550e8400-e29b-41d4-a716-446655440000", "workspace": "/tmp/workspace", "files": [{"path": "src/lib.rs", "kind": "modified", "added_lines": 10, "deleted_lines": 2, "presented": true, "diff_preview": "@@ -1 +1 @@\n+ok"}], "total_added": 10, "total_deleted": 2, "presented_files": ["src/lib.rs"]},
+  "plugins_configured": {"type": "plugins_configured", "profile": "standard", "active_plugins": ["plan-mode", "goal-mode", "smart-prompt"], "disabled_plugins": ["tool-defer"], "bundled_plugins": [{"name": "plan-mode", "default_enabled": true, "enabled": true, "disabled_explicitly": false}]},
+  "plugin_state": {"type": "plugin_state", "profile": "pure", "active_plugins": [], "disabled_plugins": ["plan-mode"], "bundled_plugins": [{"name": "plan-mode", "default_enabled": true, "enabled": false, "disabled_explicitly": true}]}
 }

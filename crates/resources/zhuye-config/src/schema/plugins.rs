@@ -39,21 +39,26 @@ pub enum PluginMarketplaceKind {
     Url,
 }
 
+pub use zhuye_protocol::PluginProfile;
+
 /// `[plugins]` 段 —— 描述已启用的 plugin 与已知的 marketplace 源。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PluginsSection {
+    /// 插件装配预设：`standard`（默认开启全部非实验默认插件）| `pure`（关闭非基座默认插件）。
+    #[serde(default)]
+    pub profile: PluginProfile,
     #[serde(default)]
     pub enabled_plugins: Vec<String>,
     /// 显式禁用列表(`[plugins].disabled_plugins`,条目形如
-    /// `name@marketplace` 或裸 `name`)。仅作用于**默认开启的 bundled
-    /// 门控插件**(web-search / notebook 等,清单见 `zhuye-plugin`
-    /// `BUNDLED_PLUGIN_DEFAULTS`):写入即让对应工具不进注册表
-    /// (tools 面消失、tool_search 搜不到)。
+    /// `name@marketplace` 或裸 `name`)。统一管控所有默认开启的
+    /// bundled 插件(含 `RuntimePlugin` 与门控工具插件,清单见
+    /// `zhuye-plugin::BUNDLED_PLUGIN_DEFAULTS`):写入即关闭对应能力
+    /// 与工具(tools 面消失、tool_search 搜不到)。
     ///
     /// 与 `[active].disallowed_tools`(工具名级可见性过滤,工具已注册
     /// 仅 LLM 不可见)**粒度不同、互不替代**:前者是插件级注册开关,
-    /// 后者是工具级可见性裁剪;三层叠加顺序 = 注册门控 → 可见性过滤
-    /// → 执行期审批。空 = 无禁用(additive,存量配置零影响)。
+    /// 后者是工具级可见性裁剪;优先级为
+    /// `enabled_plugins`(针对 Pure 放行)与 `disabled_plugins > profile > default_enabled`。
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
     #[serde(default)]

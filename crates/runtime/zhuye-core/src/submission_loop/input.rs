@@ -151,28 +151,42 @@ pub(super) fn build_background_wake_submission(
     })
 }
 
-/// 构造直连 `/goal` 未达标后自动进入下一轮执行的内部 `Submission`。
-pub(super) fn build_goal_continuation_submission(
+/// 构造由扩展钩子 (`TurnSettled` / `wake_turn`) 触发的自动续跑 `Submission`。
+pub(super) fn build_scheduled_turn_submission(
+    directive: zhuye_hooks::ScheduledTurnDirective,
     workspace: Option<String>,
     thread_settings: zhuye_protocol::ThreadSettingsOverrides,
 ) -> Submission {
+    let reason = directive.reason.trim();
+    let is_goal = reason.starts_with("goal-cont");
+    let prefix = if reason.is_empty() {
+        "sched"
+    } else if is_goal {
+        "goal-cont"
+    } else {
+        reason
+    };
+    let source_command = if is_goal {
+        super::GOAL_AUTO_CONTINUE_SOURCE.to_string()
+    } else {
+        format!("__{prefix}__")
+    };
+    let items = if directive.input.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![UserInputItem::Text {
+            // 内部自动续跑指令必须包裹在 <system-reminder> 中，避免回放/标题被误认作用户发言
+            text: crate::reminder::wrap_inline(&directive.input),
+        }]
+    };
     Submission {
-        id: format!(
-            "{}{}",
-            super::GOAL_AUTO_CONTINUE_ID_PREFIX,
-            uuid::Uuid::new_v4()
-        ),
+        id: format!("{prefix}-{}", uuid::Uuid::new_v4()),
         op: zhuye_protocol::Op::UserInput {
-            items: vec![UserInputItem::Text {
-                // 内部自动续跑指令必须包裹在 <system-reminder> 中，避免回放/标题被误认作用户发言
-                text: crate::reminder::wrap_inline(
-                    "继续推进并执行当前目标（上一轮校验尚未达成目标，请基于事实状态继续完成改动与验证）。",
-                ),
-            }],
+            items,
             thread_settings,
         },
         trace: None,
-        source_command: Some(super::GOAL_AUTO_CONTINUE_SOURCE.to_string()),
+        source_command: Some(source_command),
         workspace,
         client_user_message_id: None,
     }

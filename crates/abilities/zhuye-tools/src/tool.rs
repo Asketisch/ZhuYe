@@ -48,6 +48,11 @@ pub trait Tool: Send + Sync {
     /// 描述入参的 JSON Schema。
     fn parameters_schema(&self) -> serde_json::Value;
 
+    /// 该工具是否声明为无需激活 skill 即可始终向模型暴露 schema（例如核心基础工具或模式控制面工具）。
+    fn always_visible(&self) -> bool {
+        false
+    }
+
     /// 若该工具的多次调用(以及与其他 concurrency-safe 工具)能安全并行
     /// 执行则返回 `true`。只读工具返回 `true`;有副作用的工具(文件变更、
     /// 网络、执行命令)返回 `false`。
