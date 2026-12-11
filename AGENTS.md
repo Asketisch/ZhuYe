@@ -11,7 +11,7 @@
 - **命名约定**:目录名 = Cargo 包名 = 功能名(`crates/abilities/llm` → `cargo build -p llm`),不带品牌前缀;
   每个 crate 的 `[lib] name` 固定为 `zhuye_<功能>`(如包 `core` → `use zhuye_core::…`),门面包 `facade` 的
   lib 名为 `zhuye`(`use zhuye::…`)。**新增 crate 必须显式写 `[lib] name`**(裸包名 `core` 等与标准库 /
-  常见 crate 同名,默认 lib 名会冲突)。旧路径/旧包名对照见 [docs/development/development.md](docs/development/development.md)
+  常见 crate 同名,默认 lib 名会冲突)。详见 [docs/development/development.md](docs/development/development.md)
 
 ## AGENTS.md 体系导航
 

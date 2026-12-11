@@ -21,77 +21,9 @@ examples 和 e2e 都走 `ZHUYE_MODEL=mock` 离线模型，不需要 API key。
 
 `Makefile` 常用目标：`build`（release）、`run`、`headless`、`check`、`check-fast C=<crate>`、`test`、`test-fast`、`test-doc`、`test-changed`、`dist`、`dist-dry`、`dmg`、`gc`、`gc-deep`（注意 `make install` 调用 `scripts/build.sh` 时未传 `--install`，安装二进制请直接运行 `./scripts/build.sh --install`）。
 
-## crate 命名与旧路径对照
+## crate 命名约定
 
 crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate 的 `[lib] name` 固定为 `zhuye_<功能>`（门面包 `facade` 的 lib 名为 `zhuye`），因此 Rust 源码里的 `use zhuye_core::…` / `use zhuye::…` 不受包名影响。新增 crate 必须显式写 `[lib] name`（裸包名如 `core` 与标准库同名，默认 lib 名会冲突）。二进制名（`zhuye`、`zhuye-*-server` 等）、Python 分发名 `zhuye-py` / 模块 `zhuye_py` 不变。
-
-| 旧目录 | 新目录 | 包名 | lib 名(不变) |
-|---|---|---|---|
-| `crates/protocol/zhuye-protocol` | `crates/protocol/protocol` | `zhuye-protocol` → `protocol` | `zhuye_protocol` |
-| `crates/abilities/zhuye-agent-def` | `crates/abilities/agent-def` | `zhuye-agent-def` → `agent-def` | `zhuye_agent_def` |
-| `crates/abilities/zhuye-bm25` | `crates/abilities/bm25` | `zhuye-bm25` → `bm25` | `zhuye_bm25` |
-| `crates/abilities/zhuye-compact` | `crates/abilities/compact` | `zhuye-compact` → `compact` | `zhuye_compact` |
-| `crates/abilities/zhuye-eval` | `crates/abilities/eval` | `zhuye-eval` → `eval` | `zhuye_eval` |
-| `crates/abilities/zhuye-hooks` | `crates/abilities/hooks` | `zhuye-hooks` → `hooks` | `zhuye_hooks` |
-| `crates/abilities/zhuye-llm` | `crates/abilities/llm` | `zhuye-llm` → `llm` | `zhuye_llm` |
-| `crates/abilities/zhuye-memory` | `crates/abilities/memory` | `zhuye-memory` → `memory` | `zhuye_memory` |
-| `crates/abilities/zhuye-notes` | `crates/abilities/notes` | `zhuye-notes` → `notes` | `zhuye_notes` |
-| `crates/abilities/zhuye-prompt` | `crates/abilities/prompt` | `zhuye-prompt` → `prompt` | `zhuye_prompt` |
-| `crates/abilities/zhuye-recovery` | `crates/abilities/recovery` | `zhuye-recovery` → `recovery` | `zhuye_recovery` |
-| `crates/abilities/zhuye-sanitize` | `crates/abilities/sanitize` | `zhuye-sanitize` → `sanitize` | `zhuye_sanitize` |
-| `crates/abilities/zhuye-skills` | `crates/abilities/skills` | `zhuye-skills` → `skills` | `zhuye_skills` |
-| `crates/abilities/zhuye-tools` | `crates/abilities/tools` | `zhuye-tools` → `tools` | `zhuye_tools` |
-| `crates/resources/zhuye-ast` | `crates/resources/ast` | `zhuye-ast` → `ast` | `zhuye_ast` |
-| `crates/resources/zhuye-audit` | `crates/resources/audit` | `zhuye-audit` → `audit` | `zhuye_audit` |
-| `crates/resources/zhuye-config` | `crates/resources/config` | `zhuye-config` → `config` | `zhuye_config` |
-| `crates/resources/zhuye-fs` | `crates/resources/fs` | `zhuye-fs` → `fs` | `zhuye_fs` |
-| `crates/resources/zhuye-git` | `crates/resources/git` | `zhuye-git` → `git` | `zhuye_git` |
-| `crates/resources/zhuye-permissions` | `crates/resources/permissions` | `zhuye-permissions` → `permissions` | `zhuye_permissions` |
-| `crates/resources/zhuye-plugin` | `crates/resources/plugin` | `zhuye-plugin` → `plugin` | `zhuye_plugin` |
-| `crates/resources/zhuye-rollout` | `crates/resources/rollout` | `zhuye-rollout` → `rollout` | `zhuye_rollout` |
-| `crates/resources/zhuye-sandbox` | `crates/resources/sandbox` | `zhuye-sandbox` → `sandbox` | `zhuye_sandbox` |
-| `crates/resources/zhuye-secrets` | `crates/resources/secrets` | `zhuye-secrets` → `secrets` | `zhuye_secrets` |
-| `crates/resources/zhuye-telemetry` | `crates/resources/telemetry` | `zhuye-telemetry` → `telemetry` | `zhuye_telemetry` |
-| `crates/resources/zhuye-wasm` | `crates/resources/wasm` | `zhuye-wasm` → `wasm` | `zhuye_wasm` |
-| `crates/orchestration/zhuye-discussion` | `crates/orchestration/discussion` | `zhuye-discussion` → `discussion` | `zhuye_discussion` |
-| `crates/orchestration/zhuye-goal` | `crates/orchestration/goal` | `zhuye-goal` → `goal` | `zhuye_goal` |
-| `crates/orchestration/zhuye-pipeline` | `crates/orchestration/pipeline` | `zhuye-pipeline` → `pipeline` | `zhuye_pipeline` |
-| `crates/orchestration/zhuye-subagent` | `crates/orchestration/subagent` | `zhuye-subagent` → `subagent` | `zhuye_subagent` |
-| `crates/orchestration/zhuye-task` | `crates/orchestration/task` | `zhuye-task` → `task` | `zhuye_task` |
-| `crates/integrations/zhuye-browser` | `crates/integrations/browser` | `zhuye-browser` → `browser` | `zhuye_browser` |
-| `crates/integrations/zhuye-code-search` | `crates/integrations/code-search` | `zhuye-code-search` → `code-search` | `zhuye_code_search` |
-| `crates/integrations/zhuye-computer-use` | `crates/integrations/computer-use` | `zhuye-computer-use` → `computer-use` | `zhuye_computer_use` |
-| `crates/integrations/zhuye-git-tools` | `crates/integrations/git-tools` | `zhuye-git-tools` → `git-tools` | `zhuye_git_tools` |
-| `crates/integrations/zhuye-integration` | `crates/integrations/integration` | `zhuye-integration` → `integration` | `zhuye_integration` |
-| `crates/integrations/zhuye-kms` | `crates/integrations/kms` | `zhuye-kms` → `kms` | `zhuye_kms` |
-| `crates/integrations/zhuye-lsp` | `crates/integrations/lsp` | `zhuye-lsp` → `lsp` | `zhuye_lsp` |
-| `crates/integrations/zhuye-mcp` | `crates/integrations/mcp` | `zhuye-mcp` → `mcp` | `zhuye_mcp` |
-| `crates/integrations/zhuye-memory-distill` | `crates/integrations/memory-distill` | `zhuye-memory-distill` → `memory-distill` | `zhuye_memory_distill` |
-| `crates/integrations/zhuye-model-routing` | `crates/integrations/model-routing` | `zhuye-model-routing` → `model-routing` | `zhuye_model_routing` |
-| `crates/integrations/zhuye-shell` | `crates/integrations/shell` | `zhuye-shell` → `shell` | `zhuye_shell` |
-| `crates/integrations/zhuye-stream` | `crates/integrations/stream` | `zhuye-stream` → `stream` | `zhuye_stream` |
-| `crates/runtime/zhuye-cli` | `crates/runtime/cli` | `zhuye-cli` → `cli` | `zhuye_cli` |
-| `crates/runtime/zhuye-core` | `crates/runtime/core` | `zhuye-core` → `core` | `zhuye_core` |
-| `crates/runtime/zhuye-exec` | `crates/runtime/exec` | `zhuye-exec` → `exec` | `zhuye_exec` |
-| `crates/runtime/zhuye` | `crates/runtime/facade` | `zhuye` → `facade` | `zhuye` |
-| `crates/runtime/zhuye-py` | `crates/runtime/py` | `zhuye-py` → `py` | `zhuye_py` |
-| `crates/runtime/zhuye-session` | `crates/runtime/session` | `zhuye-session` → `session` | `zhuye_session` |
-
-下游项目（以 submodule `zhuye-agent` 依赖本仓库）升级指针时，只需改根 `Cargo.toml`，Rust 源码无需改动。Cargo 不支持嵌套 workspace，本仓库各 crate 以 `llm = { workspace = true }` 这样的裸包名键向**下游根**的 `[workspace.dependencies]` 继承依赖，所以每个 crate 要有两条：下游自己用的旧键（补 `package`、换路径）+ 供内部继承的新包名键（同路径、同 features）：
-
-```toml
-# 旧
-zhuye-llm = { path = "zhuye-agent/crates/abilities/zhuye-llm", features = ["experimental"] }
-# 新:旧键保留,extern 标识符仍是 zhuye_llm
-zhuye-llm = { package = "llm", path = "zhuye-agent/crates/abilities/llm", features = ["experimental"] }
-# 新:裸包名键,供 zhuye-agent 内部 crate 继承
-llm       = { path = "zhuye-agent/crates/abilities/llm", features = ["experimental"] }
-# 门面:lib 名仍是 zhuye
-zhuye     = { package = "facade", path = "zhuye-agent/crates/runtime/facade" }
-facade    = { path = "zhuye-agent/crates/runtime/facade" }
-```
-
-可用 `python3 scripts/migrate_downstream_paths.py --check <下游仓库路径>` 预览、去掉 `--check` 执行批量改写。
 
 ## 支持的构建与测试平台
 
