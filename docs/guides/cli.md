@@ -165,7 +165,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 ## 独立二进制与退出码
 
 - **ZhuYe-CLI / ZhuYe-Desktop**:交互界面位于独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) 与 [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop),核心仓库的 `zhuye`
-  不含 `tui` 子命令;下游兼容端口保留情况与增量接线见 [sdk.md](sdk.md#下游项目cli--desktop接线契约)。
+  不含 `tui` 子命令。
 - **`exec` 退出码**:`0` = 成功(headless Plan Mode 下完成 `ExitPlanMode` 且 `ManualApprove`,或 `Op::Interrupt` 退出亦为 `0`);`1` = 运行出错;`122` = headless Plan Mode 阻塞(未调 `ExitPlanMode` 直接文本结束或 `Revise` 拒审;见 [plan-mode.md](../architecture/plan-mode.md))。
 
 ## 全局参数与环境

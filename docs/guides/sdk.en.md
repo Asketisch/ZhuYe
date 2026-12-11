@@ -298,18 +298,6 @@ Type discriminators are snake_case.
   `"unknown"`); old SDKs against a new serve don't crash; your own
   event handling logic should still tolerate unknown `type`s.
 
-## Downstream Wiring Reference (CLI & Desktop)
-
-After extracting `plan-mode`, `goal-mode`, and `smart-prompt` into default-ON (`default_enabled = true`) bundled plugins alongside `PluginProfile::Standard` / `PluginProfile::Pure`, **all existing public ports remain 100% compatible** so standalone `ZhuYe-CLI` and `ZhuYe-Desktop` continue working out of the box under default configuration:
-
-| Port / Surface | Compatibility | Details |
-|---|---|---|
-| `zhuye serve` stdio JSONL & `SessionConfiguredEvent` | **Preserved** | Handshake emits `plugins_configured` then `session_configured` without altering `SessionConfiguredEvent`; Python `next_global_event()` and TS `nextGlobalEvent()` still return `session_configured` first |
-| `zhuye` Rust facade & `ZhuyeBuilder` | **Preserved** | `plan_mode()`, `with_prompts_dir()`, `with_prompt_selection()`, `with_plugins()`, `zhuye::{PromptLibrary, PromptSet, init_library, library, split_spec}`, `AgentThread::goal_snapshot()` (`Option<GoalState>`), and `AgentThread::pending_interactions()` keep their exact signatures; additive `with_disabled_plugins()`, `with_plugin_profile()`, and `Zhuye::plugin_capabilities()` allow session-level overrides |
-| `zhuye exec --plan-mode` | **Preserved** | Exit code `122` is unchanged under default-ON `plan-mode`; explicitly conflicting `plan_mode` + disabled `plan-mode` / `pure` profile fails closed at startup (`BuilderError::PlanModePluginDisabled`) |
-| Disabled interactive `Op`s | **Fail-closed** | Sending `enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command` while its plugin is disabled returns `error(code = "plugin_disabled")` followed cleanly by `submission_closed` |
-| Direct internal callers (non-facade) | **Migrated** | Downstreams bypassing the facade via `zhuye_core::plan::*`, `thread.config().goal`, `thread.config().prompt_library`, or asserting `BUILTIN_TOOL_COUNT == 28` should migrate to standard `Op`s, `AgentThread::goal_snapshot()`, `ZhuyeBuilder`, and the `25` core-tool baseline |
-
 ## Offline Testing & Resume
 
 ```bash

@@ -189,7 +189,7 @@ publishing see [overview.en.md](../plugins/overview.en.md) and
   separate [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) and
   [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)
   repositories; the `zhuye` binary in this framework repo has no `tui`
-  subcommand. Downstream port preservation and incremental wiring details are in [sdk.en.md](sdk.en.md#downstream-wiring-reference-cli--desktop).
+  subcommand.
 - **`exec` exit codes**: `0` = success (also `0` when headless Plan
   Mode reaches `ExitPlanMode` with `ManualApprove` or ends cleanly via
   `Op::Interrupt`); `1` = execution / turn error; `122` = headless Plan

@@ -248,18 +248,6 @@ stderr 是日志(不污染事件流)。类型判别符 snake_case。
   固定 `"unknown"`),旧 SDK 配新 serve 不崩;你自己的事件处理逻辑
   仍应容忍未知 `type`。
 
-## 下游项目（CLI & Desktop）接线契约
-
-在 `plan-mode`、`goal-mode`、`smart-prompt` 抽离为默认开启的内置插件（`default_enabled = true`）并引入 `PluginProfile::Standard` / `PluginProfile::Pure` 后，**既有对外标准端口 100% 保留**，两个独立下游仓库（`ZhuYe-CLI` 与 `ZhuYe-Desktop`）在默认配置下升级即可直接工作：
-
-| 端口 / 接口 | 兼容策略 | 说明 |
-|---|---|---|
-| `zhuye serve` stdio JSONL & `SessionConfiguredEvent` | **向后兼容保留** | 握手按序先发 `plugins_configured` 再发 `session_configured`，`SessionConfiguredEvent` 字段不变；Python `next_global_event()` / TS `nextGlobalEvent()` 仍以 `session_configured` 为首条全局事件 |
-| `zhuye` Rust 门面与 `ZhuyeBuilder` | **签名 100% 保留** | `plan_mode()`、`with_prompts_dir()`、`with_prompt_selection()`、`with_plugins()` 签名不变；继续导出 `PromptLibrary` / `PromptSet` / `init_library` / `library` / `split_spec`、`AgentThread::goal_snapshot()`（`Option<GoalState>`）与 `AgentThread::pending_interactions()`；新增 `with_disabled_plugins()`、`with_plugin_profile()`、`Zhuye::plugin_capabilities()` |
-| `zhuye exec --plan-mode` | **行为与退出码保留** | 默认开启时未产出 `PlanReady` 仍退出 `122`；若禁用 `plan-mode` 或置 `pure` 未白名单，启动期 fail-closed 拒启（Builder 返回 `BuilderError::PlanModePluginDisabled`） |
-| 禁用态提交交互 `Op` | **Fail-closed** | 向已禁用插件发送 `enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`，返回单次 `error(code = "plugin_disabled")` + `submission_closed`，不会卡死或静默吞掉 |
-| 内部直连迁移（仅非门面调用方） | **已解耦** | 绕过门面直调 `zhuye_core::plan::*`、`thread.config().goal`、`thread.config().prompt_library` 或硬编码 `BUILTIN_TOOL_COUNT == 28` 的代码，需改走标准 `Op`、`AgentThread::goal_snapshot()`、`ZhuyeBuilder` 与 `25` 核工具基数 |
-
 ## 离线联调与恢复
 
 ```bash
