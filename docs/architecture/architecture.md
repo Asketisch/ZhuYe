@@ -18,7 +18,7 @@
   rollout 等,产出可进程内驱动一个 `AgentThread` 的 handle;`zhuye` 库把
   各层 crate 的关键类型平铺 re-export 出去(百余个公开名),宿主进程直接
   依赖它即可。
-- **headless CLI(`zhuye exec`)** —— 薄 CLI 入口,由 `zhuye-cli` crate 产出
+- **headless CLI(`zhuye exec`)** —— 薄 CLI 入口,由 `cli` crate 产出
   单一 `zhuye` 二进制。**不含 `tui` 子命令**(独立终端与桌面客户端见
   [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) 与
   [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop))。跑一轮就退出:
@@ -27,9 +27,9 @@
 - **serve 协议入口(`zhuye serve`)** —— 常驻 stdio JSONL 会话服务,一个进程
   = 一个常驻 `AgentThread`,多轮共享内存状态。Python / TypeScript SDK 都
   构建在这套协议之上(见 [sdks/PROTOCOL.md](../../sdks/PROTOCOL.md))。
-- **PyO3 绑定(`zhuye-py` crate)** —— 走独立 crate,不进 `zhuye` 库门面,供
+- **PyO3 绑定(`py` crate)** —— 走独立 crate,不进 `zhuye` 库门面,供
   Python 宿主直接链接。
-- **WASM 插件宿主 / 扩展插件本体** —— `zhuye-wasm` 位于 `resources` 层提供进程内
+- **WASM 插件宿主 / 扩展插件本体** —— `wasm` 位于 `resources` 层提供进程内
   组件宿主;`git-tools` / `computer-use` / `shell` / `kms` / `memory-distill` /
   `browser` / `code-search` / `model-routing` 等扩展能力本体位于 `integrations` 层,
   均**不进** SDK facade,按插件形态挂载。
@@ -45,7 +45,7 @@ workspace 共 **49 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 
 | 层 | Crate | 职责 |
 |----|-------|------|
-| `protocol/` | `zhuye-protocol` | `Submission` / `Op` / `Event` / `EventMsg` / `Item` 基础类型 + `RolloutRecorder` trait。所有层的公共契约 |
+| `protocol/` | `protocol` | `Submission` / `Op` / `Event` / `EventMsg` / `Item` 基础类型 + `RolloutRecorder` trait。所有层的公共契约 |
 | `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | 能力原语:`ModelClient` trait + providers(含 `ProviderCircuitRegistry` 自适应熔断)、`Tool` trait + 内置工具(`execution::code_mode` 有界脚本编排模块供 `CodeModePlugin` 挂载)、BM25 相关性排序、`HookEngine`(16 事件/13 变体决策)、skills 目录与候选隔离区、跨会话记忆、Agent 定义、`PromptSectionContributor` 与提示词库、压缩 escalation、断点恢复、会话笔记、单向与 `LlmTrafficTransform` 双向脱敏、评测体系 |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | 配置热重载、权限规则、插件 lifecycle(含 `PluginUiHints` 与代际隔离热重载)、JSONL 持久化、可观测性遥测、OS 沙箱(macOS Seatbelt / Linux Landlock 与 seccomp + 出站域名白名单与严格网络门控)、审计日志、密钥加密存储、共享文件原语(原子写)、git 能力族(checkpoint/branch/指令解析)、tree-sitter AST 搜索、WASM 组件插件宿主 |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | 多 agent 编排:子代理工厂(并发在途 ≤16)、角色讨论、任务/团队/squad 委派、DAG 流水线(含 `flow_runner` 条件流执行)、目标模式 |
@@ -99,16 +99,16 @@ hook 默认不启用)见该文档 §3.1。
 
 ## 4. 一轮执行与状态转移
 
-引擎的处理没有黑魔法。`AgentThread`(`zhuye-core`)持有 `Submission` 的
+引擎的处理没有黑魔法。`AgentThread`(`core`)持有 `Submission` 的
 `mpsc` 通道并 `tokio::spawn` 启动 `submission_loop`;`submission_loop` 循环
 接收 `Submission` 分派 `Op`,其中 `UserInput` 分支构造并运行 4 节点
-`StateGraph`(`crates/runtime/zhuye-core/src/agent_thread.rs`、`AgentThread::new`
+`StateGraph`(`crates/runtime/core/src/agent_thread.rs`、`AgentThread::new`
 与 `submission_loop/{mod.rs, turn_runner.rs, session_ops.rs, approval_ops.rs,
 input.rs, prompt_ops.rs, side_channel.rs}`)。
 
 `StateGraph` 走 **4 节点**:`PreLoop → ModelCall → (ToolExec → PreLoop)* →
 CheckStop`。转移由 `GraphNode::next(has_tool_calls)` 用枚举 + match 手写,
-不引入 petgraph(`crates/runtime/zhuye-core/src/graph/mod.rs`):
+不引入 petgraph(`crates/runtime/core/src/graph/mod.rs`):
 
 - `PreLoop` → `ModelCall`(无条件)
 - `ModelCall` 有工具调用 → `ToolExec`;无工具调用 → `CheckStop`
@@ -170,7 +170,7 @@ max-iteration 安全阀兜底防止无限续跑。
   `failed` 和 `partial`。
 - **路由与摘要。** `model_call` 消费 `Role::Main` 的 primary,并与默认挂载的
   `ModelRoutingPlugin`(`BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` 生命周期 hook)
-  协同完成分级、跨模型 `fallbacks` 与凭据 `QuotaTracker` 冷却。构造摘要器(`zhuye-compact::LlmSummarizer`)时把
+  协同完成分级、跨模型 `fallbacks` 与凭据 `QuotaTracker` 冷却。构造摘要器(`compact::LlmSummarizer`)时把
   `Role::Compact` 的 primary 拷进 `model_name`,只对该单 spec 调用而不读取 compact 的 fallbacks。
   子代理用启动时的主模型,或 `[subagent_models]` 的独立 registry。
 - **上下文恢复与防毒化。** 活跃文件只在 `compact_triggered`(任意非 Noop 压缩)时重读;
@@ -252,7 +252,7 @@ enabled / disabled 列表与 `profile` 控制,禁用后不进注册表)
   错误类型下沉到公共契约层。
 - **错误处理**:`thiserror` / `anyhow` 是约定而非排他规则 —— 库 crate 用
   `thiserror`(错误类型显式),应用层(exec/cli)用 `anyhow`(错误链传
-  播);zhuye-core 两者都用。
+  播);core 两者都用。
 - **MSRV 与 edition**:Rust stable,**MSRV 1.89**、`edition = "2024"`(安全
   依赖面要求,见根 Cargo.toml `workspace.package`)。
 - **JSONL stdout,日志 stderr**:`zhuye exec | jq` 不破坏 —— 事件流与诊断
@@ -266,18 +266,18 @@ enabled / disabled 列表与 `profile` 控制,禁用后不进注册表)
   释)。
 ## 门面映射
 
-`zhuye` 库门面(`crates/runtime/zhuye/src/lib.rs`)向上汇聚了各底层 crate 的核心类型,宿主只依赖 `zhuye` 即可直接导入:
+`zhuye` 库门面(`crates/runtime/facade/src/lib.rs`)向上汇聚了各底层 crate 的核心类型,宿主只依赖 `zhuye` 即可直接导入:
 
 | 门面模块 / 导出组 | 来源 crate | 核心导出举例 |
 |---|---|---|
-| 构建器与核心线程 | `zhuye-core`、`zhuye` | `Zhuye`、`ZhuyeBuilder`、`AgentThread`、`AgentConfig`、`TurnHandle`、`SideChannelDriver` |
-| 协议契约 | `zhuye-protocol` | `Submission`、`Op`、`Event`、`EventMsg`、`PermissionMode`、`ReviewDecision` |
-| 模型与任务预算 | `zhuye-llm` | `ModelClient`、`ModelRegistry`、`ProviderKind`、`RateCard`、`TaskBudget` |
-| 工具与 Hooks | `zhuye-tools`、`zhuye-hooks` | `Tool`、`ToolRegistry`、`ToolOutput`、`ProvenanceMode`、`HookEngine`、`HookDecision` |
-| 上下文与记忆 / 提示词 | `zhuye-memory`、`zhuye-skills`、`zhuye-prompt`、`zhuye-compact`、`zhuye-agent-def` | `MemoryStore`、`SkillsCatalog`、`PromptLibrary`、`Compactor`、`AgentDefinition` |
-| 持久化、遥测与审计 | `zhuye-rollout`、`zhuye-telemetry` | `JsonlRolloutWriter`、`replay`、`TelemetrySink`、`ActivityLogger` |
-| 编排与调度 | `zhuye-subagent`、`zhuye-discussion`、`zhuye-task`、`zhuye-stream` | `SubAgentFactory`、`DiscussionOrchestrator`、`TaskManager`、`CronScheduler`、`QueueScheduler` |
+| 构建器与核心线程 | `core`、`zhuye` | `Zhuye`、`ZhuyeBuilder`、`AgentThread`、`AgentConfig`、`TurnHandle`、`SideChannelDriver` |
+| 协议契约 | `protocol` | `Submission`、`Op`、`Event`、`EventMsg`、`PermissionMode`、`ReviewDecision` |
+| 模型与任务预算 | `llm` | `ModelClient`、`ModelRegistry`、`ProviderKind`、`RateCard`、`TaskBudget` |
+| 工具与 Hooks | `tools`、`hooks` | `Tool`、`ToolRegistry`、`ToolOutput`、`ProvenanceMode`、`HookEngine`、`HookDecision` |
+| 上下文与记忆 / 提示词 | `memory`、`skills`、`prompt`、`compact`、`agent-def` | `MemoryStore`、`SkillsCatalog`、`PromptLibrary`、`Compactor`、`AgentDefinition` |
+| 持久化、遥测与审计 | `rollout`、`telemetry` | `JsonlRolloutWriter`、`replay`、`TelemetrySink`、`ActivityLogger` |
+| 编排与调度 | `subagent`、`discussion`、`task`、`stream` | `SubAgentFactory`、`DiscussionOrchestrator`、`TaskManager`、`CronScheduler`、`QueueScheduler` |
 
 - **facade 导出数量不写死**:`zhuye` 库门面的 re-export 数量随版本持续变
-  化,上表只作结构映射;`zhuye-stream` 的 cron / autopilot / 队列类型已通过
-  facade re-export(`crates/runtime/zhuye/src/lib.rs`)。
+  化,上表只作结构映射;`stream` 的 cron / autopilot / 队列类型已通过
+  facade re-export(`crates/runtime/facade/src/lib.rs`)。

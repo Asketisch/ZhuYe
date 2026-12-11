@@ -10,11 +10,11 @@
 
 | crate | 一句话职责 | 本地契约在哪 |
 |-------|-----------|-----------|
-| `zhuye-protocol` | 客户端与引擎之间的公共契约：`Submission` / `Op` / `Event` / `EventMsg` / `Item` 与 `RolloutRecorder` trait | [zhuye-protocol/AGENTS.md](zhuye-protocol/AGENTS.md) |
+| `protocol` | 客户端与引擎之间的公共契约：`Submission` / `Op` / `Event` / `EventMsg` / `Item` 与 `RolloutRecorder` trait | [protocol/AGENTS.md](protocol/AGENTS.md) |
 
 ## 层内依赖约定
 
-- 本层当前只有一个 crate；`zhuye-protocol` 不依赖仓库内任何其他 crate（见其 `Cargo.toml`），因此它不可能反向引用上层。
+- 本层当前只有一个 crate；`protocol` 不依赖仓库内任何其他 crate（见其 `Cargo.toml`），因此它不可能反向引用上层。
 - 反向依赖是禁止的：协议层不得出现 abilities / resources / orchestration / integrations / runtime 层的任何类型。
 - 新增「多个上层都要用」的共享类型时，优先放本层——`ToolError` 就是这么定义的，用来打断 tools ↔ hooks 的循环依赖。
 - 只有跨层复用的东西才配进本层；只在一个上层内部流转的类型留在那个上层。
@@ -36,7 +36,7 @@
 
 1. **协议 v0 已冻结**：只允许 additive 新增变体，既有变体不可改字段名、改类型、改语义。
 2. **枚举形态就是门禁输入**：`scripts/release_sdk.sh` 的 `check_docs` 会解析 `Op` 的变体全集，解析不到就 FAIL。改动 `Op` 枚举形态前先读该脚本的解析规则。
-3. 新增 Op / EventMsg 变体后的完整同步链路（双 SDK 类型层、双 README 协议表、`sdks/PROTOCOL.md`）写在 [zhuye-protocol/AGENTS.md](zhuye-protocol/AGENTS.md)，本篇不重复。
+3. 新增 Op / EventMsg 变体后的完整同步链路（双 SDK 类型层、双 README 协议表、`sdks/PROTOCOL.md`）写在 [protocol/AGENTS.md](protocol/AGENTS.md)，本篇不重复。
 4. 改本层后必跑 `./scripts/release_sdk.sh check_docs`——文档落后协议会在发布前直接失败。
 5. 注释与文档一律中文；库 crate 的错误类型用 `thiserror`。
 

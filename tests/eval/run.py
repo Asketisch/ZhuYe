@@ -339,7 +339,7 @@ class _EvalGateway:
 
     - **摘要调用单独应答**:压缩摘要器也调模型 —— 其请求带全套 tools、
       system 是数组,唯一可靠特征是**最后一条 user 消息**以
-      「你是一个专业的对话摘要助手」开头(`zhuye-compact` 的
+      「你是一个专业的对话摘要助手」开头(`compact` 的
       SUMMARIZE_PROMPT_FULL)。识别后回一段摘要文本,不消耗主流程脚本行
       —— 因此网关模式可以保持低压缩阈值(1000),让压缩路径真实执行;
       mock 模式做不到这点,只能把阈值调到 100 万躲开压缩;
@@ -613,7 +613,7 @@ def run_one(case: dict, binary: Path, model: str, base_url: str, key: str, desti
 
 
 def score(scorer: Path, results: list[dict]) -> None:
-    """复用 zhuye-eval 判断回复和工具预算,合并客观验收。"""
+    """复用 eval 判断回复和工具预算,合并客观验收。"""
     cases = []
     outputs = {}
     for i, result in enumerate(results):

@@ -28,7 +28,7 @@
 
 ## 核心内置工具(默认)
 
-引擎自带 **22 个无条件核心内置工具 + 3 个门控插件工具**(`zhuye-tools`
+引擎自带 **22 个无条件核心内置工具 + 3 个门控插件工具**(`tools`
 的单一注册清单,exec / serve / lib 门面三条路径共用):
 
 无条件注册(22):
@@ -62,7 +62,7 @@
 | 定义期·可见性过滤 | `[active] tools` / `[active].disallowed_tools`(工具名级) | 工具已注册,仅 **LLM 不可见**(白名单 ∩ / 黑名单 ∪,可与 agent 文件 frontmatter 组合) |
 | 执行期·审批 | 权限规则 / floor(操作级) | 决定能否执行;`bash` 默认 Prompt,`web_search` 默认 Auto |
 
-门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **23 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `zhuye-plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
+门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **23 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
 
 ## 形态判断(主循环 vs 插件)
 
@@ -78,7 +78,7 @@
   「编排五原语」);
 - **第二问:能否以插件形式存在?** 插件能力槽:commands / 子代理 /
   hooks / skills / MCP servers / WASM 工具(manifest 权威在
-  `crates/resources/zhuye-plugin/src/manifest.rs`,开发指南见
+  `crates/resources/plugin/src/manifest.rs`,开发指南见
   [dev-guide.md](../plugins/dev-guide.md))。
 
 决策矩阵:
@@ -86,8 +86,8 @@
 | 第一问(主循环?) | 第二问(槽可承载?) | 形态 |
 |---|---|---|
 | 是(或属两类内置例外) | — | 内置,理由写进 commit / PR |
-| 否 | 能 | **必须插件**(外部接入 / 领域特定 / 可启停 / 第三方可定制);先例:`zhuye-computer-use` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` 作为 `plugins/*` 能力本体挂载、不进 SDK facade |
-| 否 | 能,但须保持原工具名 / 审批 / 默认行为(外部用法零影响) | **门控型插件**:能力本体留引擎 crate,注册由插件启用状态门控(判定单一事实源 `zhuye-plugin::bundled_plugin_enabled`,默认开关表 `BUNDLED_PLUGIN_DEFAULTS`);先例:`goal-queue`、`web-search`、`notebook`、`verify-hooks`、`lsp` |
+| 否 | 能 | **必须插件**(外部接入 / 领域特定 / 可启停 / 第三方可定制);先例:`computer-use` / `shell` / `git-tools` / `kms` 作为 `plugins/*` 能力本体挂载、不进 SDK facade |
+| 否 | 能,但须保持原工具名 / 审批 / 默认行为(外部用法零影响) | **门控型插件**:能力本体留引擎 crate,注册由插件启用状态门控(判定单一事实源 `plugin::bundled_plugin_enabled`,默认开关表 `BUNDLED_PLUGIN_DEFAULTS`);先例:`goal-queue`、`web-search`、`notebook`、`verify-hooks`、`lsp` |
 | 否 | 不能(需引擎内部状态) | goal-queue 式引擎侧特例装配,或先扩展插件系统再承载;理由必须写明 |
 
 拿不准时先做插件。
@@ -124,7 +124,7 @@ LLM 不可见)→ 执行期审批(权限规则 / floor);三层正交,不要混�
 - `ast` —— tree-sitter 重依赖,现内置支持结构化检索与 `CodeGraph` 依赖图 / `RenamePlan` 重构校验,后续按 feature-gate 演进而非插件化;
 - 厂商 quota provider(13 个实现:Aihubmix / DeepSeek / Kimi / Minimax / Moonshot / Newapi / Novita / OpenRouter / SiliconFlow / StepFun / Zenmux / ZhipuBalance / Zhipu)—— `ModelRegistry` / `QuotaTracker` 进程内机制,供 SDK 门面 re-export;
 - `langfuse_tracker` hook —— 插件 hook 槽(shell / WASM)无法承载 OTLP/HTTP 上报,需先扩展插件 hook 形态(列路线图);
-- `zhuye-eval` —— 独立评测工具(`zhuye-eval-score` 二进制),非 agent 运行时能力,不插件化。
+- `eval` —— 独立评测工具(`zhuye-eval-score` 二进制),非 agent 运行时能力,不插件化。
 - Persona / 用户偏好(F19,`persona.toml` + `preferences.json` +
   `preference` 工具 + `zhuye preference` 子命令)—— 注入点在 StateGraph
   PreLoop 的 system prompt 组装;插件 hook 只能注入 user 消息,做不了
@@ -141,11 +141,11 @@ LLM 不可见)→ 执行期审批(权限规则 / floor);三层正交,不要混�
 
 | 原语 | crate | 说明 |
 |------|-------|------|
-| 子代理 | `zhuye-subagent` | 子代理工厂,并发在途 ≤16;可用独立模型 registry |
-| 角色讨论 | `zhuye-discussion` | 多角色讨论编排,消息总线 + 收敛判定 |
-| 任务/团队 | `zhuye-task` | 声明式任务、团队 / squad 委派 |
-| 流水线 | `zhuye-pipeline` | DAG 流水线;`Abort` / `ContinueCollect` 失败策略 |
-| 目标模式 | `zhuye-goal` | `EnterGoalMode` 后每轮 `on_turn_end` 自校验 + 续作 |
+| 子代理 | `subagent` | 子代理工厂,并发在途 ≤16;可用独立模型 registry |
+| 角色讨论 | `discussion` | 多角色讨论编排,消息总线 + 收敛判定 |
+| 任务/团队 | `task` | 声明式任务、团队 / squad 委派 |
+| 流水线 | `pipeline` | DAG 流水线;`Abort` / `ContinueCollect` 失败策略 |
+| 目标模式 | `goal` | `EnterGoalMode` 后每轮 `on_turn_end` 自校验 + 续作 |
 
 子代理的 `call_<role>` 支持两种派发模式:`mode="sync"`(默认)父回合阻塞
 等子代理结束并直接拿到结果;`mode="async"` 立即返回占位回执,子代理在后台
@@ -160,7 +160,7 @@ LLM 不可见)→ 执行期审批(权限规则 / floor);三层正交,不要混�
 worktree 时,派发返回具体错误。异步 Builder 的插件子代理继承父会话的工具记录策略,
 开启 rollout 时在同一根目录各自落盘。
 
-side-channel 让用户发起的并发 agent 与主轮次并行互不干扰(由 `zhuye-core`
+side-channel 让用户发起的并发 agent 与主轮次并行互不干扰(由 `core`
 承接)。
 
 ## 上下文管理(默认)
@@ -168,21 +168,21 @@ side-channel 让用户发起的并发 agent 与主轮次并行互不干扰(由 `
 快到上下文上限时先在本地裁剪(逐级 escalation),实在压不下去才调用摘要
 模型重写一遍;压缩完再把还活跃的文件读回来。相关原语:
 
-- **压缩 escalation**(`zhuye-compact`)—— 按输入 token 阈值逐级升级策略;
-- **跨会话记忆**(`zhuye-memory`)—— `memory` 工具让模型把经验写进跨会话
+- **压缩 escalation**(`compact`)—— 按输入 token 阈值逐级升级策略;
+- **跨会话记忆**(`memory`)—— `memory` 工具让模型把经验写进跨会话
   记忆,按 scope 隔离;
-- **skills 目录**(`zhuye-skills`)—— 可复用的技能包;
-- **会话笔记**(`zhuye-notes`)—— 每轮 `pre_loop` 注入,`model_call` 追加进
+- **skills 目录**(`skills`)—— 可复用的技能包;
+- **会话笔记**(`notes`)—— 每轮 `pre_loop` 注入,`model_call` 追加进
   消息;
-- **BM25 相关性排序**(`zhuye-bm25`)—— 本地检索排序,不依赖模型;
-- **提示词库外置**(`zhuye-prompt`)—— 提示词按选择策略外置与匹配,见
+- **BM25 相关性排序**(`bm25`)—— 本地检索排序,不依赖模型;
+- **提示词库外置**(`prompt`)—— 提示词按选择策略外置与匹配,见
   [prompts.md](../specs/prompts.md);除主 agent system prompt 与工具描述外,
   **子代理角色提示词**(`subagent.<role>`,硬编码 explorer 及未写正文的
   自定义角色)在启用模型匹配(`auto` / `manual`)时同样按子代理实际模型解析。
 
 ## 个性化:Persona / 用户偏好(默认)
 
-`zhuye-memory` 的 F19 接线:两条互补的「用户声明 → system prompt」通道,
+`memory` 的 F19 接线:两条互补的「用户声明 → system prompt」通道,
 都注入 core prompt(pre_loop 组装,插在 `## Plan Mode` / `## Agent Memory`
 之前;用户显式声明靠前表达权威顺序):
 
@@ -207,11 +207,11 @@ side-channel 让用户发起的并发 agent 与主轮次并行互不干扰(由 `
 
 空闲期 / 回合内以一条廉价重放请求(`max_tokens=1`)刷新 provider prompt
 cache 的 TTL,让交互间隙(读输出、跑验证)之后的第一条真实消息命中缓存。
-决策是纯函数(`zhuye-llm::cache_warming`,与 pi 同构):期望节省
+决策是纯函数(`llm::cache_warming`,与 pi 同构):期望节省
 `= 延续概率 × miss成本 − 保温成本 ≥ 阈值` 才发,ZhuYe 用**真实命中回执**
 (`cached_tokens` 观测)做门控与成本精化。默认关闭 —— 保温是引擎自发
 花钱的行为,`[cache_warming] enabled = true` 显式开启。调度在
-`zhuye-core::cache_warming`:同凭据重放、代际失效(rewind / compact /
+`core::cache_warming`:同凭据重放、代际失效(rewind / compact /
 model / effort / tools / prompt 切换任一变更即弃)、零污染不变式(不写
 rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)。
 状态经 `cache_warming` 事件可见,`warm_cached_tokens` 可与后续
@@ -223,8 +223,8 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 - **流锚点恢复** —— 可重试流错误(断流 / 网络 / 5xx)已有可见增量时,
   从安全锚点重开而非整段重来;丢弃的尾部以 `StreamRecoveryDiscarded`
   留痕(resume 不回放),恢复过程经 `stream_recovery_*` 四事件可观察;
-- **压缩 rapid-refill 熔断与核心稳健性** —— 只有校准水位降到触发阈值以下才登记锚点。「压缩 → 立即填满」连续 3 次即收口(`compact_rapid_refill`)；配合 `SessionLedger`（统一水合历史）、`PromptPrefixCache`（前缀缓存与原子失效）、`PoisonDetector`（病态循环探测）、工具端 `arg_repair` / `LoopGuard` / `web_guard`、以及 `zhuye-llm` 的 `TaskBudget` / `output_budget` / `schema_fold` 保障复杂会话稳定性；
-- **Office 文档提取**(`zhuye-tools::execution::office`) —— 提供 `DocumentKind` / `ExtractionPlan` 解析办公文档结构;
+- **压缩 rapid-refill 熔断与核心稳健性** —— 只有校准水位降到触发阈值以下才登记锚点。「压缩 → 立即填满」连续 3 次即收口(`compact_rapid_refill`)；配合 `SessionLedger`（统一水合历史）、`PromptPrefixCache`（前缀缓存与原子失效）、`PoisonDetector`（病态循环探测）、工具端 `arg_repair` / `LoopGuard` / `web_guard`、以及 `llm` 的 `TaskBudget` / `output_budget` / `schema_fold` 保障复杂会话稳定性；
+- **Office 文档提取**(`tools::execution::office`) —— 提供 `DocumentKind` / `ExtractionPlan` 解析办公文档结构;
 - **空结果防护** —— provider 自证零产出的正常结束判为可疑
   (`suspicious_empty_model_result`),details 持久化原始归因;
 - **工具结果预算** —— 宿主接收原始输出,模型上下文超限时按配置截断或在工作区落盘供读回;
@@ -243,37 +243,37 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 
 三层闸门叠加,默认全部生效:
 
-- **权限模式**(`zhuye-permissions`)—— 决定哪些操作要问、哪些直接放行、
+- **权限模式**(`permissions`)—— 决定哪些操作要问、哪些直接放行、
   哪些直接禁止;`bash` 默认 Prompt 权限,`web_search` 默认 Auto;审批支持 `ApproveEdited` 参数修改再授权与 `RejectForSession`;
-- **hooks**(`zhuye-hooks`)—— 16 类事件、12 类具体动作 + `Combined` 决策(共 13 变体),能在工具执行前后、回合收敛结算(`TurnSettled`)以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、附带协议事件(`EmitEvent`)、隐藏工具(`FilterTools`)、改写工具输出(`RewriteToolOutput`)、调度续跑(`ScheduleNextTurn`)、拦调用、插话、否决 turn 完成;
-- **OS 沙箱**(`zhuye-sandbox`)—— macOS 用 Seatbelt、Linux 用 Landlock
+- **hooks**(`hooks`)—— 16 类事件、12 类具体动作 + `Combined` 决策(共 13 变体),能在工具执行前后、回合收敛结算(`TurnSettled`)以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、附带协议事件(`EmitEvent`)、隐藏工具(`FilterTools`)、改写工具输出(`RewriteToolOutput`)、调度续跑(`ScheduleNextTurn`)、拦调用、插话、否决 turn 完成;
+- **OS 沙箱**(`sandbox`)—— macOS 用 Seatbelt、Linux 用 Landlock
   限写和 seccomp 限网;支持 `[sandbox].network_allowlist` 出站域名白名单、`strict_network` 严格网络门控、`[sandbox].protect_git` 保护 `.git` 与 `UntrustedGate` 不可信来源门禁;Linux 沙箱启用时,限制无法安装即失败关闭。
   macOS 断网仍放行本机与 Unix socket;Linux 默认阻止创建和连接套接字。
 
 另有 **prompt injection guard**(F01 起默认开启)与**单向/双向脱敏**
-(`zhuye-sanitize` + 默认挂载的 `privacy-masking` 插件,见 [sanitize.md](../specs/sanitize.md)),对工具输出、落盘 rollout 与离机 LLM 请求/流式响应做密钥与 PII 防护（命中高危明文泄漏时 fail-closed 拦截）。**审计**(`zhuye-audit`)与**密钥加密存储**(`zhuye-secrets`,AES-256-GCM
+(`sanitize` + 默认挂载的 `privacy-masking` 插件,见 [sanitize.md](../specs/sanitize.md)),对工具输出、落盘 rollout 与离机 LLM 请求/流式响应做密钥与 PII 防护（命中高危明文泄漏时 fail-closed 拦截）。**审计**(`audit`)与**密钥加密存储**(`secrets`,AES-256-GCM
 + machine key)提供不可绕过的审计记录与密钥落盘保护。注意:审计可按
 `[telemetry].activity` 配置关闭,不是无条件每轮必落。字段级说明见
 [tools-and-hooks.md](../specs/tools-and-hooks.md)。
 
 ## 集成(需配置)
 
-- **MCP 客户端**(`zhuye-mcp`)—— stdio / streamable-http 两种传输;
+- **MCP 客户端**(`mcp`)—— stdio / streamable-http 两种传输;
   http 传输支持客户端侧 OAuth(`[mcp_servers.<name>.oauth]`:静态 token /
-  `token_env` / 客户端凭据 / `refresh_token` / `authorization_code` PKCE S256 + `LoopbackAuthServer` 回环回调与 `zhuye-secrets` 加密持久化和自动续期,token 端点缺省时按 RFC 9728 / RFC 8414 自动发现),服务端要求授权而无可用凭据时明确上报 `McpError::AuthRequired`;
+  `token_env` / 客户端凭据 / `refresh_token` / `authorization_code` PKCE S256 + `LoopbackAuthServer` 回环回调与 `secrets` 加密持久化和自动续期,token 端点缺省时按 RFC 9728 / RFC 8414 自动发现),服务端要求授权而无可用凭据时明确上报 `McpError::AuthRequired`;
   服务端增删工具( `notifications/tools/list_changed`)时工具注册表同步刷新;
-- **LSP**(`zhuye-lsp`)—— 语言服务器集成;激活由 `[lsp_servers]` 配置驱动
+- **LSP**(`lsp`)—— 语言服务器集成;激活由 `[lsp_servers]` 配置驱动
   (语义不变),另有 `lsp` 门控插件承载**粗粒度开关**(显式禁用即整体
   关闭,见 [plugins/lsp/](../../plugins/lsp/));
-- **受控浏览器接口**(`zhuye-browser`)—— 提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 代理 shim,配合桌面端 CEF 扩展或自研后端使用([plugins/browser/](../../plugins/browser/));
-- **代码索引检索**(`zhuye-code-search`)—— 兼容 `coidx` 的 Remote HTTP / Local stdio 代码索引检索插件([plugins/code-search/](../../plugins/code-search/));
-- **本地 Markdown 知识库**(`zhuye-kms`)—— 多 wiki 分页、grep 检索与 dream 洞见固化,随 6 平台预编译独立插件分发([plugins/kms/](../../plugins/kms/));
-- **computer-use**(`zhuye-computer-use`)—— 截屏 / 键鼠,`real` feature
+- **受控浏览器接口**(`browser`)—— 提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 代理 shim,配合桌面端 CEF 扩展或自研后端使用([plugins/browser/](../../plugins/browser/));
+- **代码索引检索**(`code-search`)—— 兼容 `coidx` 的 Remote HTTP / Local stdio 代码索引检索插件([plugins/code-search/](../../plugins/code-search/));
+- **本地 Markdown 知识库**(`kms`)—— 多 wiki 分页、grep 检索与 dream 洞见固化,随 6 平台预编译独立插件分发([plugins/kms/](../../plugins/kms/));
+- **computer-use**(`computer-use`)—— 截屏 / 键鼠,`real` feature
   门控(默认 mock,真实操作需显式启用 feature);
-- **git 能力族**(`zhuye-git` / `zhuye-git-tools`)—— checkpoint / rewind(打
+- **git 能力族**(`git` / `git-tools`)—— checkpoint / rewind(打
   tag 的快照,回退之后依然可达)+ 分支 / PR 探测;
-- **端侧 GGUF 记忆沉淀**(`zhuye-memory-distill`)—— `local-llm` feature 门控 `llama-cpp-2`,以独立插件 `plugins/memory-distill` 分发(不随主二进制发版),负责 `TurnSettled` 后台事实沉淀、写时检索关键词富化与 BM25+小模型两阶段语义整理;
-- **WASM 组件插件宿主**(`zhuye-wasm`)—— Wasmtime 组件模型,多语言插件运行
+- **端侧 GGUF 记忆沉淀**(`memory-distill`)—— `local-llm` feature 门控 `llama-cpp-2`,以独立插件 `plugins/memory-distill` 分发(不随主二进制发版),负责 `TurnSettled` 后台事实沉淀、写时检索关键词富化与 BM25+小模型两阶段语义整理;
+- **WASM 组件插件宿主**(`wasm`)—— Wasmtime 组件模型,多语言插件运行
   时;30s deadline,无 fs / 网络 / env 继承;
 - **校验双 hook**(`verification` / `test_runner`)—— 默认关;启用走双路径
   (等价):config `[hooks] enabled` 显式列出,或安装启用 `verify-hooks`
@@ -288,12 +288,12 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 
 ## 常驻 shell 会话池(需配置)
 
-`zhuye-shell` 维护一组常驻 shell 会话,避免每条 `bash` 调用都新建进程,适
+`shell` 维护一组常驻 shell 会话,避免每条 `bash` 调用都新建进程,适
 合频繁短命令的场景。
 
 ## cron / autopilot(需配置)
 
-`zhuye-stream` 提供真实定时调度(cron,5 字段表达式解析)与 autopilot(自动
+`stream` 提供真实定时调度(cron,5 字段表达式解析)与 autopilot(自动
 推进);任务跨重启持久化。仅在 serve 上配置 cron 表达式 / autopilot 策略后
 生效。
 

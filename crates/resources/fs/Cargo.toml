@@ -1,0 +1,23 @@
+[package]
+name = "fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: 共享文件系统原语(保留 symlink 的原子写)"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_fs"
+
+[dependencies]
+tempfile = "3"
+dirs = "5"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

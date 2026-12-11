@@ -82,7 +82,7 @@ cli_core_exec() {
     # 2d. plan-mode 旗标(mock 下文本回复,不触发写工具)
     #     约定:请求了 Plan mode 但 turn 结束仍**未见 PlanReady** → 计划生成
     #     失败,按 docs/architecture/plan-mode.md 以 122 退出(供调用方判断重试)。
-    #     见 crates/runtime/zhuye-exec/src/lib.rs:PLAN_MODE_EXIT_CODE。
+    #     见 crates/runtime/exec/src/lib.rs:PLAN_MODE_EXIT_CODE。
     env ZHUYE_MODEL=mock "$ZHUYE_BIN" exec --plan-mode "计划一下" >/dev/null 2>&1
     tcase "exec --plan-mode 未产出计划退出 122" test $? -eq 122
 

@@ -52,7 +52,7 @@ echo "── 真实 LLM 调用路径 · 网关门禁(本地假 provider,真实 H
 if [ -z "${ZHUYE_BIN:-}" ]; then
     BIN="$ROOT/target/release/zhuye"
     if [ ! -x "$BIN" ]; then
-        echo "  [FAIL] 缺少 release 二进制:$BIN(先执行 cargo build --release -p zhuye-cli)" >&2
+        echo "  [FAIL] 缺少 release 二进制:$BIN(先执行 cargo build --release -p cli)" >&2
         exit 1
     fi
     export ZHUYE_BIN="$BIN"
@@ -62,22 +62,22 @@ fi
 BIN_DIR="$(dirname "$ZHUYE_BIN")"
 for srv in zhuye-kms-server zhuye-computer-use-server zhuye-browser-server zhuye-shell-server zhuye-git-tools-server zhuye-cp-hook; do
     if [ ! -x "$BIN_DIR/$srv" ]; then
-        echo "  [FAIL] 缺少插件服务二进制:$BIN_DIR/$srv(先执行 cargo build --release -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins)" >&2
+        echo "  [FAIL] 缺少插件服务二进制:$BIN_DIR/$srv(先执行 cargo build --release -p kms -p computer-use -p browser -p shell -p git-tools --bins)" >&2
         exit 1
     fi
 done
 if [ ! -x "$ROOT/target/debug/mock_mcp_server" ] && [ ! -x "$BIN_DIR/mock_mcp_server" ]; then
     echo "  [BUILD] 构建 mock_mcp_server …"
-    cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-mcp --quiet || exit 2
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p mcp --quiet || exit 2
 fi
 if [ ! -x "$ROOT/target/debug/mock_lsp_server" ] && [ ! -x "$BIN_DIR/mock_lsp_server" ]; then
     echo "  [BUILD] 构建 mock_lsp_server …"
-    cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-lsp --bin mock_lsp_server --quiet || exit 2
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p lsp --bin mock_lsp_server --quiet || exit 2
 fi
 SCORER="$ROOT/target/debug/zhuye-eval-score"
 if [ ! -x "$SCORER" ]; then
     echo "  [BUILD] 构建 zhuye-eval-score …"
-    cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-eval --bin zhuye-eval-score --quiet || exit 2
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p eval --bin zhuye-eval-score --quiet || exit 2
 fi
 
 # ── 1. CLI agent 端到端演练(87 场景,真实 wire)───────────────────────────

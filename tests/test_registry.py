@@ -52,17 +52,17 @@ TASKS: dict[str, dict] = {
     # ---- Runtime 单元与组件(PLAN §2.2,A-U01~A-U20) ----
     "agent.unit.engine": {
         # A-U01~A-U08:引擎回路、取消、并发 —— cargo 单测承担
-        "command": ["cargo", "test", "-p", "zhuye-core"],
+        "command": ["cargo", "test", "-p", "core"],
         "note": "A-U01~A-U08:StateGraph 引擎单元测试",
     },
     "agent.unit.context": {
         # A-U11~A-U15:上下文组装 / 裁剪 / 压缩 / prompt 开关
-        "command": ["cargo", "test", "-p", "zhuye-compact", "-p", "zhuye-prompt"],
+        "command": ["cargo", "test", "-p", "compact", "-p", "prompt"],
         "note": "A-U11~A-U15:压缩与 prompt crate 单元测试",
     },
     "agent.unit.config": {
         # A-U16~A-U18:配置优先级 / 热更新 / 计量
-        "command": ["cargo", "test", "-p", "zhuye-config"],
+        "command": ["cargo", "test", "-p", "config"],
         "note": "A-U16~A-U18:配置 crate 单元测试",
     },
 
@@ -75,12 +75,12 @@ TASKS: dict[str, dict] = {
     },
     "agent.contract.event": {
         # A-C01~A-C08 的事件形状底线:Rust enum ↔ 全变体样本 ↔ serde roundtrip
-        "command": ["cargo", "test", "-p", "zhuye-protocol", "--test", "event_contract"],
+        "command": ["cargo", "test", "-p", "protocol", "--test", "event_contract"],
         "note": "EventMsg 50 个已完成变体的全量线格式契约",
     },
     "agent.contract.properties": {
         # 协议信封与 Op 的属性测试:随机文本 / 序列形状下 serde 往返不漂移
-        "command": ["cargo", "test", "-p", "zhuye-protocol", "--test", "protocol_properties"],
+        "command": ["cargo", "test", "-p", "protocol", "--test", "protocol_properties"],
         "note": "Op / Submission / Event 属性往返",
     },
     "agent.contract.cli": {
@@ -139,19 +139,19 @@ TASKS: dict[str, dict] = {
     },
     "agent.fault": {
         "command": [
-            "cargo", "test", "-p", "zhuye-rollout", "--test", "resume_loads_history",
+            "cargo", "test", "-p", "rollout", "--test", "resume_loads_history",
             "record_fails_on",
         ],
         "note": "A-R02~A-R11 只读目录与真实 ENOSPC 磁盘满故障",
     },
     "agent.fault.lock": {
-        "command": ["cargo", "test", "-p", "zhuye-task", "--test", "file_store_lock_contention"],
+        "command": ["cargo", "test", "-p", "task", "--test", "file_store_lock_contention"],
         "note": "跨 FileTaskStore 并发锁竞争:ID 唯一且任务不互相覆盖",
     },
 
     # ---- Provider 与网络契约(PLAN §2.3,A-P01~A-P14) ----
     "agent.contract.provider": {
-        "command": ["cargo", "test", "-p", "zhuye-llm"],
+        "command": ["cargo", "test", "-p", "llm"],
         "note": "A-P01~A-P06:provider 请求转换与流式解析单元测试",
     },
     "agent.integration.provider": {
@@ -197,7 +197,7 @@ TASKS: dict[str, dict] = {
         "timeout_s": 3600,
     },
     "agent.fuzz": {
-        "command": ["cargo", "test", "-p", "zhuye-protocol", "--test", "event_mutation_fuzz"],
+        "command": ["cargo", "test", "-p", "protocol", "--test", "event_mutation_fuzz"],
         "note": "A-Q07:协议事件确定性变异 + 万级可配置多种子多重变异",
     },
     "agent.performance": {

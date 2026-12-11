@@ -2,7 +2,7 @@
 
 <p align="center">  <b>中文</b> · <a href="README.en.md">English</a>  </p>
 
-复用框架 `zhuye-git` 能力族(分支/PR 探测 + tag 化 checkpoint)。
+复用框架 `git` 能力族(分支/PR 探测 + tag 化 checkpoint)。
 
 ## 安装（CLI 与桌面端通用）
 

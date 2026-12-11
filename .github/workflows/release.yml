@@ -255,7 +255,7 @@ jobs:
             fi
           fi
           cargo build --release ${{ matrix.target_flag }} \
-            -p zhuye-kms -p zhuye-shell -p zhuye-git-tools --bins
+            -p kms -p shell -p git-tools --bins
           for p in kms shell git-tools; do
             ./scripts/package_plugin.sh \
               --plugin "$p" \

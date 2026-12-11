@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 : "${ZHUYE_EVAL_API_KEY:?需要设置真实模型凭据}"
 : "${ZHUYE_EVAL_MODE:=observe}"
 : "${ZHUYE_EVAL_POLICY:=$ROOT/tests/eval/policy.json}"
-cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-eval --bin zhuye-eval-score
+cargo build --manifest-path "$ROOT/Cargo.toml" -p eval --bin zhuye-eval-score
 EVAL_ARGS=(--policy "$ZHUYE_EVAL_POLICY")
 if [[ -n "${ZHUYE_EVAL_INPUT_PRICE:-}" ]]; then
     EVAL_ARGS+=(--input-price "$ZHUYE_EVAL_INPUT_PRICE")

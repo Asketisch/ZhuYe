@@ -33,7 +33,7 @@ if [[ -z "${OPENAI_API_KEY:-}" && -z "${ANTHROPIC_API_KEY:-}" ]]; then
     exit 2
 fi
 
-CONFIG="crates/orchestration/zhuye-discussion/examples/discussion.toml"
+CONFIG="crates/orchestration/discussion/examples/discussion.toml"
 TRANSCRIPT="$(mktemp)"
 LOG="$(mktemp)"
 trap 'rm -f "$TRANSCRIPT" "$LOG"' EXIT
@@ -44,8 +44,8 @@ if [[ ! -f "$CONFIG" ]]; then
 fi
 
 # ── 2. release build(若已 build 则快速通过) ─────────────────────────────
-echo "[smoke] cargo build --release -p zhuye-cli ..."
-cargo build --release -p zhuye-cli 2>&1 | tail -5
+echo "[smoke] cargo build --release -p cli ..."
+cargo build --release -p cli 2>&1 | tail -5
 
 BIN="$ROOT/target/release/zhuye"
 if [[ ! -x "$BIN" ]]; then

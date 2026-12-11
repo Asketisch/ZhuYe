@@ -14,7 +14,7 @@ latency, and cost before and after changes.
 | Fixed task set | `tests/eval/cases.json` | 18 tasks covering fixes, merges, long-context recovery, untrusted files, batched read/write, isolation failures, interrupt recovery, and concurrent turns; writes `sha256` into the report |
 | Runner | `tests/eval/run.py` | Runs baseline vs. candidate binaries under the same model and prompt profile in interleaved adjacent pairs, recording outcomes, latency, tokens, tool calls, and traces |
 | Verifier | `tests/eval/run.py` (`verify`) | **Never trusts model self-reports**: runs independent external programs to verify artifacts and protected files |
-| Scorer | `crates/abilities/zhuye-eval` (`zhuye-eval-score`) | Library supports both `EvalRunner::deterministic_only()` and `EvalRunner::with_judge(LlmJudge)`; the `zhuye-eval-score` binary runs `deterministic_only()` assertions |
+| Scorer | `crates/abilities/eval` (`zhuye-eval-score`) | Library supports both `EvalRunner::deterministic_only()` and `EvalRunner::with_judge(LlmJudge)`; the `zhuye-eval-score` binary runs `deterministic_only()` assertions |
 | Quality gate | `tests/eval/policy.json` + `tests/eval/eval_policy.py` | Pure-function verdict covering success-rate regression, per-case regression, latency/token regression, and sample count |
 
 ## Offline & Gateway Self-Checks (No Credentials, Zero Cost, CI-Ready)

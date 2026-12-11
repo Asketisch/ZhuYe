@@ -37,7 +37,7 @@ examples_e2e() {
     # "rustup could not choose a version of cargo to run"。
     # 回到仓库根构建,rust-toolchain.toml 生效。
     if ! (cd "$ROOT" && RUSTUP_HOME="$build_rustup_home" CARGO_HOME="$build_cargo_home" \
-          cargo build --release -p zhuye --examples --quiet); then
+          cargo build --release -p facade --examples --quiet); then
         tcase "examples 构建成功" false
         return 1
     fi

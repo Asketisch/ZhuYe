@@ -19,7 +19,7 @@
      「模型响应数据」—— zhuye 走完整真实的 Provider + reqwest + SSE 解析
      与缓存/路由链路,零 token、零外网,纳入 CI `e2e-gateway` 门禁。
 
-协议要点(与 zhuye-protocol 对齐):
+协议要点(与 protocol 对齐):
 - Submission: `{"id": <客户端生成>, "op": {"type": <snake_case>, ...}}`
 - Event:      `{"id": <关联 submission id>, "msg": {"type": ..., ...}}`
 - 生命周期事件的 id 为空串;turn 的事件带触发它的 UserInput 的 id

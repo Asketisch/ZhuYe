@@ -5,12 +5,12 @@
 This plugin provides the **browser control interface layer** for ZhuYe. The core framework does not bundle a third-party browser automation repository:
 
 - **Use the Desktop CEF Extension**: The companion desktop application (`ZhuYe-Desktop`) ships a precision CEF-based browser control extension.
-- **Build or Connect Your Own Backend**: Implement the `BrowserBackend` trait in `crates/integrations/zhuye-browser`, or point the `zhuye-browser-server` MCP stdio shim to an external compatible browser MCP server.
+- **Build or Connect Your Own Backend**: Implement the `BrowserBackend` trait in `crates/integrations/browser`, or point the `zhuye-browser-server` MCP stdio shim to an external compatible browser MCP server.
 
 ## Architecture & Discovery Contract
 
 ```
-Host (zhuye-mcp client, tool names mcp__plugin:browser:*)
+Host (mcp client, tool names mcp__plugin:browser:*)
   └─ stdio: bin/zhuye-browser-server (interface shim)
        ├─ 1. Discovery / local browser: read $ZHUYE_HOME/browser-profile/DevToolsActivePort
        │     to attach a running instance (shared cross-repo contract with desktop CEF /

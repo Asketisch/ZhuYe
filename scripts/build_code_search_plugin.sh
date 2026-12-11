@@ -97,4 +97,4 @@ if [[ -n "$COIDX_BIN_DIR" ]]; then
   done
 fi
 
-"${SCRIPT_DIR}/package_plugin.sh" --plugin code-search --cargo-pkg zhuye-code-search --bins zhuye-code-search-server "${PASS_ARGS[@]}"
+"${SCRIPT_DIR}/package_plugin.sh" --plugin code-search --cargo-pkg code-search --bins zhuye-code-search-server "${PASS_ARGS[@]}"

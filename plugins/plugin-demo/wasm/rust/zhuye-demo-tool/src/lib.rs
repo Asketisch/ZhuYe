@@ -1,7 +1,7 @@
 //! 社区样例:Rust 实现 `zhuye:plugin/zhuye-tool` 世界(echo 工具)。
 
 wit_bindgen::generate!({
-    path: "../../../../../crates/resources/zhuye-wasm/wit",
+    path: "../../../../../crates/resources/wasm/wit",
     world: "zhuye:plugin/zhuye-tool@0.1.0",
 });
 

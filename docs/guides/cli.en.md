@@ -3,7 +3,7 @@
 <p align="center">  <a href="cli.md">中文</a> · <b>English</b>  </p>
 
 > Full list and usage of the subcommands of the `zhuye` binary. The
-> single `zhuye` binary is produced by the `zhuye-cli` crate and has
+> single `zhuye` binary is produced by the `cli` crate and has
 > 23 top-level subcommands, **no `tui` subcommand** (the TUI has been
 > split out into the separate repository
 > [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) / [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)), and **no
@@ -24,7 +24,7 @@ Prebuilt `zhuye` CLI archives ship with every `v*` release on [GitHub Releases](
 | Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `windows-latest` (MSVC) |
 | Windows | `arm64` | `aarch64-pc-windows-msvc` | `.zip` | `windows-11-arm` (MSVC) |
 
-- Other targets (such as Linux `musl` / Alpine): build from source with `cargo build --release -p zhuye-cli` or `./scripts/build.sh --dist`.
+- Other targets (such as Linux `musl` / Alpine): build from source with `cargo build --release -p cli` or `./scripts/build.sh --dist`.
 
 ## Overview
 

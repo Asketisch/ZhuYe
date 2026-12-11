@@ -3,7 +3,7 @@
 直接驱动 `zhuye serve` 原始 JSONL wire(不经过任何 SDK)。门控型插件
 (形态见根 AGENTS.md「形态判断」决策矩阵第三行):能力本体留引擎
 crate,注册由插件启用状态决定,判定单一事实源是
-`zhuye-plugin::bundled_plugin_enabled`(默认开关表 BUNDLED_PLUGIN_DEFAULTS)。
+`plugin::bundled_plugin_enabled`(默认开关表 BUNDLED_PLUGIN_DEFAULTS)。
 
 覆盖:
 - G1 默认态零变化(金测试):空 `[plugins]` 配置下 web_search /

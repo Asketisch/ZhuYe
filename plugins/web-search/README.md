@@ -8,7 +8,7 @@
 按「形态判断铁律」,web_search 绑定 Brave 第三方 API,属外部系统接入,
 应插件化;但它此前是无条件内置工具,为保外部用法零影响(工具名 /
 审批 / 默认可用性不变),采用**门控型**(先例 `goal-queue`):工具本体
-留在引擎 crate(`zhuye-tools`),注册与否由本插件启用状态决定。
+留在引擎 crate(`tools`),注册与否由本插件启用状态决定。
 
 - **默认开启**(`BUNDLED_PLUGIN_DEFAULTS`):空配置下行为与插件化之前
   完全一致。
@@ -37,6 +37,6 @@ zhuye plugin enable web-search@inline
 
 ## 后续演进
 
-`zhuye-tools/src/guards/web_guard.rs` 的多后端 failover 链
+`tools/src/guards/web_guard.rs` 的多后端 failover 链
 (DuckDuckGo 免 key / SearXNG / Brave / Tavily / Custom)已预铺设,
 后续作为本插件的能力演进项迁入(多后端聚合 / 免 key 降级)。

@@ -53,7 +53,7 @@
 - `e2e.sh` 的步骤数以脚本内 `step "N/13 ..."` 为准,增删步骤时同步改这个计数。
 **数据目录隔离契约**:凡会跑引擎进程(example / `exec` / `serve` / discussion)的
 mock 冒烟,必须把 `ZHUYE_HOME` 指向一次性临时目录(`mktemp -d` + trap 清理;
-`ZHUYE_HOME` 优先级高于 `$HOME/.zhuye`,见 `zhuye-config::paths`)—— 引擎默认
+`ZHUYE_HOME` 优先级高于 `$HOME/.zhuye`,见 `config::paths`)—— 引擎默认
 recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下「只有 meta、
 无用户消息」的壳会话,污染桌面端(TUI / GUI)的会话列表(实测 2026-11:一天 8 个
 8 位 ID 空条目)。例外:`discussion_smoke.sh` 走真实 provider 配置,隔离会破坏
@@ -70,7 +70,7 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 | `sync_plugin_tables.py` | 以 `plugins/catalog.toml` + `plugins/*/plugin.toml` 为 SSOT 同步/校验 16 个锚点块:`README(.en).md`(根 README 块为「速查表 + `<details>` 折叠完整矩阵」结构,其余均为完整表格)、`plugins/README(.en).md`、`docs/plugins/overview(.en).md` 与 5 个预编译插件各自 `plugins/<dir>/README(.en).md` 的下载块(`--check` / `--require-latest`) |
 
 - 版本四处同步:`Cargo.toml`(workspace package 版本)/ `sdks/python/pyproject.toml` / `sdks/python/zhuye/__init__.py`(`__version__`)/ `sdks/typescript/package.json`。
-- `check_docs` 从 `zhuye-protocol` 源码提取 Op 全集,校验双 SDK README 与类型层收录齐全;解析口径以 [crates/protocol/zhuye-protocol/AGENTS.md](../crates/protocol/zhuye-protocol/AGENTS.md) 为准,本篇不重复。
+- `check_docs` 从 `protocol` 源码提取 Op 全集,校验双 SDK README 与类型层收录齐全;解析口径以 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md) 为准,本篇不重复。
 - `release_sdk.sh tag` 要求:本地版本已等于目标版本、工作区干净、当前分支是 main;推送 `v*` tag 触发两条流水线(`release.yml` 发 CLI、`release-sdks.yml` 发双 SDK),**公开发布且不可撤回**。
 - 两条发版流水线(`release.yml` / `release-sdks.yml`)在 **main 每次非文档推送**上都会以演练模式完整跑一遍(构建 + 打包 + dry-run 校验 + 安装冒烟;docs-only 推送 —— 仅 `**.md` / `docs/**` —— 被 `paths-ignore` 过滤,演练抓的是构建 / 打包回归,文档变更不可能引入):发布步骤一律以 ref 是 `v*` tag 为条件,演练不发布;main 上被更新提交取代的演练会被取消(`concurrency`),tag 发版与手动 dispatch 不受影响。打 tag 前先看 main 当前提交的两条演练是否全绿。
 - `create_tag.sh` 是更前置的一站式脚本(自己做校验 + bump + 提交),`release_sdk.sh tag` 只管「版本已就绪」之后的打 tag 与推送;两者触发同样的两条流水线。**测试阶段只跑 `check` / `bump`,不跑 `tag`,也不跑 `create_tag.sh`。**
@@ -97,9 +97,9 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `check_prompt_sources.py` | 对比提示词方案固定版与上游分支(`zhuye-prompt/prompts/sources.json` 登记来源),产出维护者审核报告 |
+| `check_prompt_sources.py` | 对比提示词方案固定版与上游分支(`prompt/prompts/sources.json` 登记来源),产出维护者审核报告 |
 
-- 以 `python3 scripts/check_prompt_sources.py` 运行,依赖 `gh` CLI;由 CI `.github/workflows/prompt-sources.yml` 定期调用,**只产出报告不自动改文件** —— 是否跟随上游由维护者决定,更新文案时同步 `sources.json` 的 sha256(见 abilities 层篇 `zhuye-prompt` 条目)。
+- 以 `python3 scripts/check_prompt_sources.py` 运行,依赖 `gh` CLI;由 CI `.github/workflows/prompt-sources.yml` 定期调用,**只产出报告不自动改文件** —— 是否跟随上游由维护者决定,更新文案时同步 `sources.json` 的 sha256(见 abilities 层篇 `prompt` 条目)。
 
 ### 门禁
 
@@ -109,15 +109,15 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 | `check_stale_doc_phrases.py` | 作废说法门禁:现状文档命中已作废表述即失败 |
 
 - 两者均以 `python3 scripts/<name>.py` 运行;`check_brand_names.py` 还要扫描提交信息,需完整克隆(`git fetch --unshallow`)。品牌名登记表在 `BRAND_PATTERNS`,豁免字面量在 `EXEMPT_PATTERNS` —— **豁免必须窄到具体字面量**,不得放宽成整类;`scripts/e2e.sh` 的「品牌残留扫描」一步会调用它(只扫工作树,不扫历史)。
-- 另有**路径限定豁免** `EXEMPT_SCOPED_PATTERNS`(路径前缀 + 字面量):同一批字面量只在登记路径内不作数,作用域外照旧拦下。当前只登记提示词两级目录(`crates/abilities/zhuye-prompt/`、协议 config 文档注释与 `docs/specs/prompts*.md`)—— 那里出现的是上游公开数据集的目录名 / 展示名与**发给模型的策展正文**(格式标识符,非归属表述)。新增路径限定豁免必须写明依据,并确认作用域外的同名品牌仍会被拦下。
+- 另有**路径限定豁免** `EXEMPT_SCOPED_PATTERNS`(路径前缀 + 字面量):同一批字面量只在登记路径内不作数,作用域外照旧拦下。当前只登记提示词两级目录(`crates/abilities/prompt/`、协议 config 文档注释与 `docs/specs/prompts*.md`)—— 那里出现的是上游公开数据集的目录名 / 展示名与**发给模型的策展正文**(格式标识符,非归属表述)。新增路径限定豁免必须写明依据,并确认作用域外的同名品牌仍会被拦下。
 
 ### 模型目录快照
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `fetch-models-dev.sh` | 拉取 models.dev api.json 生成 zhuye-llm 内嵌快照(`assets/api.json.gz` + `.meta` 抓取时刻) |
+| `fetch-models-dev.sh` | 拉取 models.dev api.json 生成 llm 内嵌快照(`assets/api.json.gz` + `.meta` 抓取时刻) |
 
-- 产物是**原始 api.json 的 gzip**(不做字段裁剪),与运行时拉取零格式漂移 —— 聚合 / 投票都在 Rust 加载期完成(`zhuye-llm/src/models_dev.rs`);快照明显过期(新模型上线 / 发版前)时手动跑,只写 crate `assets/` 不碰宿主状态。
+- 产物是**原始 api.json 的 gzip**(不做字段裁剪),与运行时拉取零格式漂移 —— 聚合 / 投票都在 Rust 加载期完成(`llm/src/models_dev.rs`);快照明显过期(新模型上线 / 发版前)时手动跑,只写 crate `assets/` 不碰宿主状态。
 - `.meta`(unix 秒)参与「磁盘缓存 vs 内嵌快照取新」判定,删了它等价于把快照视为远古。
 
 ### 开发辅助(非脚本)

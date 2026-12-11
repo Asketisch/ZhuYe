@@ -68,10 +68,10 @@ is_semver() {
 # sdks/python/README.md 与 sdks/typescript/README.md 是 PyPI / npm 页面
 # 渲染的正式文档:协议每新增一个 Op(additive 也算),两份 README 的 Op 表
 # 与两个 SDK 类型层必须同步收录,否则发布出去的文档就是错的。本检查从
-# zhuye-protocol 源码提取 Op 变体(CamelCase → snake_case wire 名),逐一
+# protocol 源码提取 Op 变体(CamelCase → snake_case wire 名),逐一
 # 校验四处收录情况 —— 文档过期会在发布前直接失败,而不是等用户发现。
 cmd_check_docs() {
-  python3 - "$ROOT/crates/protocol/zhuye-protocol/src/op.rs" \
+  python3 - "$ROOT/crates/protocol/protocol/src/op.rs" \
     "$ROOT/sdks/python/README.md" "$ROOT/sdks/typescript/README.md" \
     "$ROOT/sdks/python/zhuye/protocol.py" "$ROOT/sdks/typescript/src/protocol.ts" <<'PYEOF'
 import pathlib, re, sys
@@ -149,7 +149,7 @@ cmd_check() {
   "$venv/bin/twine" check "$OUT_DIR/python"/*
   echo "产物:$OUT_DIR/python"
   echo "注:本地产物不含内嵌二进制(平台 wheel 由 release-sdks.yml 的"
-  echo "    pypi matrix 内嵌 zhuye-cli 产物后产出);本地仅验证元数据。"
+  echo "    pypi matrix 内嵌 cli 产物后产出);本地仅验证元数据。"
 
   # TS 侧:npm ci 保证与 lock 一致,pack --dry-run 预览发布文件清单(不写文件)
   echo

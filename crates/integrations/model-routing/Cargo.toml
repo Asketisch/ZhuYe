@@ -1,0 +1,34 @@
+[package]
+name = "model-routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: 自动切换模型插件(TierRouter 分级、effort 映射、跨模型 fallbacks、配额冷却与 models.dev 刷新)"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_model_routing"
+
+[dependencies]
+async-trait    = { workspace = true }
+chrono         = { workspace = true }
+parking_lot    = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+tokio          = { workspace = true }
+tokio-util     = { workspace = true }
+tracing        = { workspace = true }
+config   = { workspace = true }
+hooks    = { workspace = true }
+llm      = { workspace = true }
+plugin   = { workspace = true }
+protocol = { workspace = true }
+
+[dev-dependencies]
+tempfile    = "3"
+toml        = { workspace = true }
+mcp   = { workspace = true }
+tools = { workspace = true }
+
+[lints]
+workspace = true

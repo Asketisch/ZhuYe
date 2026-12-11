@@ -1,7 +1,7 @@
 # web_search 门控插件 —— Brave Search API 的 Web 搜索工具。
 #
 # 形态:门控型(goal-queue 先例)—— 工具本体(web_search)留在引擎
-# crate(zhuye-tools),注册与否由本插件的启用状态决定。**默认开启**
+# crate(tools),注册与否由本插件的启用状态决定。**默认开启**
 # (BUNDLED_PLUGIN_DEFAULTS 表),即升级用户行为不变:工具名 web_search、
 # 审批下限 Auto、默认可用性均保持原样。
 #

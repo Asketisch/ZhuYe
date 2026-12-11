@@ -89,7 +89,7 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 - **plan_rejected 可能晚于所在 submission 的 submission_closed 到达**:
   用 `wait_any` 轮询全量事件,不要 collect 单条 submission。
 - **goal 校验器每个回合结束消耗一次模型调用**(判定 JSON 见
-  `zhuye-goal/src/verifier.rs` 的 parse_verdict),脚本要预留占位行。
+  `goal/src/verifier.rs` 的 parse_verdict),脚本要预留占位行。
 - **resume 的 mock 脚本独立从头消耗**,跨进程场景每个进程写各自脚本;
   强杀前要等目标记录确实落盘(持久化并发,事件先于记录)。
 - 执行前已被证伪的假设不要复活:permission mode `prompt` 的只读拒绝

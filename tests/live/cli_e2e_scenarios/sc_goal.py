@@ -1,6 +1,6 @@
 """goal 组场景:目标模式(goal mode)的自校验闭环。
 
-引擎事实(与 zhuye-goal / zhuye-core 对齐,改动需同步改本文件):
+引擎事实(与 goal / core 对齐,改动需同步改本文件):
 
 - `Op::EnterGoalMode {goal, verify_command, token_budget}` 建立
   `GoalController`;无 LLM client 时发 `GOAL_NO_CLIENT` 错误事件

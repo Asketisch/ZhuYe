@@ -92,5 +92,5 @@ max = 86400
 [user_config.agent_type]
 type = "string"
 title = "目标记忆归属 Agent 名"
-description = "与 zhuye-memory 存储目录保持一致（默认 default）"
+description = "与 memory 存储目录保持一致（默认 default）"
 default = "default"

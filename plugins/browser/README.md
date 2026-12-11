@@ -5,12 +5,12 @@
 本插件为烛夜提供**浏览器控制接口层**，主仓不再捆绑第三方浏览器实现：
 
 - **直接使用桌面端扩展**：桌面端应用（`ZhuYe-Desktop`）已基于 **CEF** 实现精准的浏览器控制扩展，可直接在桌面端使用；
-- **自定义或外部后端接入**：开发者可基于 `crates/integrations/zhuye-browser` 中的 `BrowserBackend` trait 自行扩展，或通过 `zhuye-browser-server`（MCP stdio shim）接入外部兼容浏览器 MCP 服务。
+- **自定义或外部后端接入**：开发者可基于 `crates/integrations/browser` 中的 `BrowserBackend` trait 自行扩展，或通过 `zhuye-browser-server`（MCP stdio shim）接入外部兼容浏览器 MCP 服务。
 
 ## 架构与发现契约
 
 ```
-宿主 (zhuye-mcp 客户端, 工具名 mcp__plugin:browser:*)
+宿主 (mcp 客户端, 工具名 mcp__plugin:browser:*)
   └─ stdio: bin/zhuye-browser-server (接口 shim)
        ├─ ① 发现 / 确保实例: 读 $ZHUYE_HOME/browser-profile/DevToolsActivePort
        │    attach 已运行实例（与桌面端 CEF / browser_backend 共享契约：谁先启动谁持有）；
@@ -22,7 +22,7 @@
 ```
 
 - **发现契约**：`$ZHUYE_HOME/browser-profile/DevToolsActivePort`（首行端口、次行 browser ws 路径）是桌面端与本接口插件共享的发现契约，可用 `ZHUYE_BROWSER_EXECUTABLE` 覆盖浏览器路径。
-- **Rust 接口**：库集成方可直接依赖 `zhuye-browser` 中的 `BrowserBackend` trait、`BrowserCapability`、`BrowserStatus` 与 `UnavailableBrowserBackend`。
+- **Rust 接口**：库集成方可直接依赖 `browser` 中的 `BrowserBackend` trait、`BrowserCapability`、`BrowserStatus` 与 `UnavailableBrowserBackend`。
 
 ## 构建与安装（接口 shim）
 

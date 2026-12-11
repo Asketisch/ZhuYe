@@ -1,6 +1,6 @@
 """cache 组场景:prompt cache 的命中与保温。
 
-引擎事实(与 zhuye-llm / zhuye-core 对齐,改动需同步改本文件):
+引擎事实(与 llm / core 对齐,改动需同步改本文件):
 
 - 用量口径:`TokenCount.input_tokens` 含 `cached_tokens` /
   `cache_write_tokens` 两个**子片段**(Anthropic 线缆的 input 不含缓存

@@ -43,7 +43,7 @@ STALE_PHRASES: list[tuple[str, str]] = [
     (r"(?:共|has)\s*\*{0,2}4[5-8]\s*(?:个 crate|crates)\*{0,2}", "workspace crate 计数已演进(49),旧计数 45-48 已作废"),
     # 已移除目录与旧文件路径
     (r"third_party/agent-browser", "third_party/agent-browser submodule 已移除，现状文档不得再引用"),
-    (r"(?:^|\s|`)wit/(?:plugin\.wit|README(?:\.en)?\.md)", "wit/ 已归位至 crates/resources/zhuye-wasm/wit/ 与 docs/plugins/dev-guide(.en).md"),
+    (r"(?:^|\s|`)wit/(?:plugin\.wit|README(?:\.en)?\.md)", "wit/ 已归位至 crates/resources/wasm/wit/ 与 docs/plugins/dev-guide(.en).md"),
     # serve 握手旧语义
     (r"serve\s*进程一问一答", "serve 握手语义已演进(session_configured 主动下发),旧表述作废"),
 ]

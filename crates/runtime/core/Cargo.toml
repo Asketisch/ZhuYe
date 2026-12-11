@@ -1,0 +1,72 @@
+[package]
+name = "core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: AgentThread, StateGraph and ThreadManager"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_core"
+
+[features]
+default = []
+experimental = []
+
+[dependencies]
+protocol = { workspace = true }
+llm      = { workspace = true }
+tools    = { workspace = true }
+# v1.5 R2:后台 bash 与前台 BashTool 同等沙箱(Seatbelt / Landlock +
+# 严格 fail-closed),杜绝「run_in_background 绕过 OS 沙箱」的逃逸口。
+sandbox  = { workspace = true }
+sanitize = { workspace = true }
+hooks    = { workspace = true }
+compact  = { workspace = true }
+memory   = { workspace = true }
+skills   = { workspace = true }
+agent-def = { workspace = true }
+prompt   = { workspace = true }
+config   = { workspace = true }
+# v1.11 基建#9:pre_loop 读用户级 `~/.zhuye/AGENTS.md` 时解析数据目录
+# (`ZHUYE_HOME` / `HOME`),与 config `data_path_or_relative` 同源。
+fs       = { workspace = true }
+notes    = { workspace = true }
+recovery = { workspace = true }
+permissions = { workspace = true }
+telemetry = { workspace = true }
+audit     = { workspace = true }
+async-trait        = { workspace = true }
+futures            = { workspace = true }
+parking_lot        = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+thiserror          = { workspace = true }
+tokio              = { workspace = true }
+tokio-util         = { workspace = true }
+tracing            = { workspace = true }
+uuid               = { workspace = true }
+anyhow             = { workspace = true }
+chrono             = { workspace = true }
+# v1.9 C3:中毒会话判定的输出指纹(SHA-256,与 prompt_guard/audit 同算法)。
+sha2               = { workspace = true }
+
+[dev-dependencies]
+async-stream = "0.3"
+tempfile = "3"
+# v1.4:全链路集成测试(full_link.rs)需要子代理工厂 —— Cargo 允许
+# dev-dependency 与被测 crate 的正常依赖成环(subagent 依赖 core)。
+subagent = { workspace = true }
+memory = { workspace = true }
+compact = { workspace = true }
+prompt = { workspace = true }
+agent-def = { workspace = true }
+notes = { workspace = true }
+recovery = { workspace = true }
+model-routing = { workspace = true }
+# `test-util`:重试类测试用 `start_paused = true` 让指数退避的真实
+# sleep 即时推进(v1.10 退避封顶 10s,不暂停时钟的退避测试要跑分钟级)。
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
+
+[lints]
+workspace = true

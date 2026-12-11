@@ -96,7 +96,7 @@ for line in sys.stdin:
     def test_中断前后审批计划且副作用只发生一次(self):
         binary = Path(os.environ.get("ZHUYE_BIN", ROOT / "target/debug/zhuye"))
         if not binary.is_file():
-            self.skipTest("需要先构建 zhuye-cli")
+            self.skipTest("需要先构建 cli")
         case = next(case for case in json.loads(quality.CASES.read_text()) if case["kind"] == "interrupted_tool")
         offline_script = quality.offline_script
 
@@ -329,7 +329,7 @@ for line in sys.stdin:
     def test_真实进程和本地模型网关批准计划后完成修复(self):
         binary = Path(os.environ.get("ZHUYE_BIN", ROOT / "target/debug/zhuye"))
         if not binary.is_file():
-            self.skipTest("需要先构建 zhuye-cli")
+            self.skipTest("需要先构建 cli")
         requests = []
 
         class Gateway(BaseHTTPRequestHandler):
@@ -382,7 +382,7 @@ for line in sys.stdin:
     def test_真二进制压缩摘要经重启传入后续请求(self):
         binary = Path(os.environ.get("ZHUYE_BIN", ROOT / "target/debug/zhuye"))
         if not binary.is_file():
-            self.skipTest("需要先构建 zhuye-cli")
+            self.skipTest("需要先构建 cli")
         case = next(case for case in json.loads(quality.CASES.read_text()) if case["kind"] == "resume")
         expected = {key: case[key] for key in ("code", "color", "priority")}
         marker = "摘要中保留的核验标识"

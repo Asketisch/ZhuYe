@@ -59,9 +59,9 @@ def test_默认入口各层只运行一次且不跳过工作区(runner_tree) -> 
         "functional|0", "rust|0", "sdk-python|0", "sdk-ts|0", "native-python|0",
     ]
     builds = (root / "cargo.log").read_text().splitlines()
-    assert any("-p zhuye-cli" in line for line in builds)
-    assert any("-p zhuye-kms" in line and "-p zhuye-shell" in line and "-p zhuye-browser" in line for line in builds)
-    assert any("-p zhuye-mcp" in line for line in builds)
+    assert any("-p cli" in line for line in builds)
+    assert any("-p kms" in line and "-p shell" in line and "-p browser" in line for line in builds)
+    assert any("-p mcp" in line for line in builds)
 
 
 def test_功能门禁跳过标志不泄漏到后续rust套件(runner_tree) -> None:

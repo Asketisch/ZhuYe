@@ -7,7 +7,7 @@
 #   2. 多轮 prompt 保持上下文(mock 脚本逐行消耗,两轮回复不同文本);
 #   3. 自定义工具注册 → LLM 调用 → SDK 本地执行 → 回执 → turn 完成。
 #
-# 前置:`cargo build --release -p zhuye-cli`(target/release/zhuye)。
+# 前置:`cargo build --release -p cli`(target/release/zhuye)。
 # SDK 测试套件(sdks/*/tests)用 Node mock serve;本脚本补"真二进制"
 # 这一环,两份覆盖互补。TS SDK 零运行时依赖,dist 产物可被 node 直接
 # import,无需 npm install。
@@ -16,7 +16,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/target/release/zhuye"
-[ -x "$BIN" ] || { echo "FAIL: $BIN not built (cargo build --release -p zhuye-cli)"; exit 1; }
+[ -x "$BIN" ] || { echo "FAIL: $BIN not built (cargo build --release -p cli)"; exit 1; }
 
 TS_BIN="$ROOT/sdks/typescript"
 [ -f "$TS_BIN/dist/index.js" ] || ( cd "$TS_BIN" && npm run build --silent )
@@ -27,7 +27,7 @@ trap 'rm -rf "$TMP"' EXIT
 # 引擎进程沙箱:SDK spawn 的是真 `zhuye serve` 二进制,默认 recorder 会把
 # mock 会话写进真实 `$HOME/.zhuye/sessions/`,留下污染桌面端会话列表的
 # 壳会话(实测 2026-11)。`ZHUYE_HOME` 优先级高于 `$HOME/.zhuye`
-# (zhuye-config::paths),整体隔离进本脚本的临时目录(随 trap 一并清理)。
+# (config::paths),整体隔离进本脚本的临时目录(随 trap 一并清理)。
 export ZHUYE_HOME="$TMP/zhuye-home"
 
 # mock 脚本 A(多轮):第 1 轮文本 "first-reply",第 2 轮 "second-reply"。

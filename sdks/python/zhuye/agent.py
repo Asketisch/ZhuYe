@@ -218,7 +218,7 @@ def _is_terminal(msg: dict[str, Any]) -> bool:
 def _bundled_binary(package_dir: Optional[Path] = None) -> Optional[str]:
     """随包安装的内嵌 `zhuye` 二进制路径;未内嵌时返回 None。
 
-    平台 wheel 由 CI 构建:先把 zhuye-cli 编译产物拷到包目录 `bin/` 下
+    平台 wheel 由 CI 构建:先把 cli 编译产物拷到包目录 `bin/` 下
     再打包(maturin),`pip install zhuye` 后开箱即用。源码运行(本仓库)
     无此目录 → 返回 None,spawn 链回退 PATH 上的 `zhuye`。
 

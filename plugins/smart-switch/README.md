@@ -1,7 +1,7 @@
 # smart-switch(智能切换)
 
 模型组额度耗尽的智能切换编排器 —— 门控型 bundled 插件,能力本体在
-`crates/abilities/zhuye-llm/src/smart_switch.rs`,默认启用。
+`crates/abilities/llm/src/smart_switch.rs`,默认启用。
 
 ## 做什么
 
@@ -20,7 +20,7 @@
 ## 不做什么
 
 请求级的耗尽切换(错误体耗尽分类 → 长冷却 → spec fallback)是
-`zhuye-core` model_call 的常驻行为,不受本插件门控 —— 关闭本插件只是
+`core` model_call 的常驻行为,不受本插件门控 —— 关闭本插件只是
 失去**主动轮询**面,被动切换照常工作。
 
 ## 配置入口

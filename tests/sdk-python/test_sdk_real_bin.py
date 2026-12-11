@@ -386,7 +386,7 @@ def test_K9_plugins选项_显式加载并上报PluginLoaded(env_home: Path) -> N
     """`plugins=["demo@inline"]` 经 `--plugin` 传给 serve,启动时上报
     `plugin_loaded` 全局事件(覆盖 config,而非配置驱动)。
 
-    依据:crates/runtime/zhuye-exec/src/headless.rs resolve_enabled_plugins、
+    依据:crates/runtime/exec/src/headless.rs resolve_enabled_plugins、
     sdks/python/zhuye/agent.py _serve_args。
     """
     import os

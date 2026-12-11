@@ -1,18 +1,18 @@
 r"""memory 组场景:记忆注入(默认 Markdown 后端 + 审计记录 + 写读回流)。
 
-引擎事实(与 zhuye-memory / zhuye-core / zhuye-exec 对齐,改动需同步改本文件):
+引擎事实(与 memory / core / exec 对齐,改动需同步改本文件):
 
-- 注入门控:agent 定义 `memory:` 作用域声明才注入(zhuye-agent-def,
+- 注入门控:agent 定义 `memory:` 作用域声明才注入(agent-def,
   默认 `memory: []` 不注入)。作用域文件:
   project = `<workspace>/.zhuye/agent-memory/<agent>/MEMORY.md`,
   user = `$ZHUYE_HOME/agent-memory/<agent>/MEMORY.md`。
 - 注入路径:pre_loop 每 turn 以最后一条 user 文本为查询 BM25 检索
   (8000 字符预算;装得下时整文件注入),多作用域各包一层
   `### <scope> memory` 小节头,总标题 `## Agent Memory`
-  (zhuye-memory/src/store.rs 的 combine + builder MEMORY_HEADER)。
+  (memory/src/store.rs 的 combine + builder MEMORY_HEADER)。
 - 审计:检索非空时每 turn 落一条 rollout `memory_access` 记录
   (op="read"、scope 为逗号拼接的作用域、agent_type、chars);
-  memory 工具 write 落一条 op="write"(zhuye-session/src/tools/memory.rs)。
+  memory 工具 write 落一条 op="write"(session/src/tools/memory.rs)。
 - 写读回流:`memory` 工具 write 回执文首
   `memory entry \`<key>\` written (<scope> scope, N chars)`,metadata
   {action:"write", scope, agent_type};MEMORY.md 落 `## <key>` 块;

@@ -46,7 +46,7 @@ mkdir -p "$(dirname "$LOG")"
 # 会话列表(实测 2026-11:一天 8 个 8 位 ID 空条目)。只对会跑引擎进程的步骤
 # (3 / 4 / 9 / 12,13 经 sdk_smoke.sh 自带沙箱)按步注入 `ZHUYE_HOME` ——
 # 不能全局 export:步骤 5 的 workspace 测试含断言 `$HOME/.zhuye/sessions`
-# 形态的用例(zhuye-rollout `default_base_unchanged`),步骤 10 / 11 自管
+# 形态的用例(rollout `default_base_unchanged`),步骤 10 / 11 自管
 # HOME 隔离且断言 `$HOME/.zhuye` 路径,全局注入会破坏它们。
 E2E_HOME="$(mktemp -d)"
 trap 'rm -rf "$E2E_HOME"' EXIT
@@ -77,7 +77,7 @@ step "3/13 5 examples (mock provider, offline)" \
             echo "--- example: $ex"
             case "$ex" in
                 # headless_run 需要一个 prompt 参数(见
-                # crates/runtime/zhuye/examples/headless_run.rs:缺失即报
+                # crates/runtime/facade/examples/headless_run.rs:缺失即报
                 # "usage: headless_run <prompt>")。`--` 之后的参数透传给 example。
                 headless_run)
                     ZHUYE_MODEL=mock cargo run --quiet --release --example "$ex" -- "hello from e2e"
@@ -153,7 +153,7 @@ provider = "anthropic"
 api_key = "sk-initial"
 EOF
         # 跑一个内联小测试,覆盖 ConfigWatcher。
-        cargo test --quiet -p zhuye-exec --test config_reload 2>&1 | tail -10
+        cargo test --quiet -p exec --test config_reload 2>&1 | tail -10
         rm -rf "$TMPDIR"
     '
 
@@ -165,11 +165,11 @@ step "9/13 discussion smoke (M9)" \
         # 9a. `zhuye discussion --help` 输出 Run / Ls
         ./target/release/zhuye discussion --help | grep -iE "run|ls" >/dev/null || { echo "FAIL: discussion --help missing Run/Ls"; exit 1; }
         # 9b. `zhuye discussion run -c <toml>` 跑通,输出 transcript + JSON result
-        ./target/release/zhuye discussion run -c crates/orchestration/zhuye-discussion/examples/discussion.toml 2>&1 | grep -E "outcome|rounds_completed" >/dev/null || { echo "FAIL: discussion run missing outcome"; exit 1; }
+        ./target/release/zhuye discussion run -c crates/orchestration/discussion/examples/discussion.toml 2>&1 | grep -E "outcome|rounds_completed" >/dev/null || { echo "FAIL: discussion run missing outcome"; exit 1; }
         # 9c. discussion_demo example 跑通,输出 Started/Finished 事件
-        cargo run --quiet -p zhuye --example discussion_demo 2>&1 | grep -E "started|finished" >/dev/null || { echo "FAIL: discussion_demo missing started/finished"; exit 1; }
+        cargo run --quiet -p facade --example discussion_demo 2>&1 | grep -E "started|finished" >/dev/null || { echo "FAIL: discussion_demo missing started/finished"; exit 1; }
         # 9d. subagent 嵌套深度 3 集成测试通过(不写死用例数,避免测试增删误报)
-        cargo test --quiet -p zhuye-discussion --test subagent_nested_depth 2>&1 | tail -3 | grep -E "test result: ok" >/dev/null || { echo "FAIL: subagent_nested_depth integration test"; exit 1; }
+        cargo test --quiet -p discussion --test subagent_nested_depth 2>&1 | tail -3 | grep -E "test result: ok" >/dev/null || { echo "FAIL: subagent_nested_depth integration test"; exit 1; }
         echo "[ok] discussion smoke all green"
     '
 

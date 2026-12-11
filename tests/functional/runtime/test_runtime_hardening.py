@@ -68,7 +68,7 @@ _DEFAULT_ELICITATION = {
 
 def _require_mock_mcp() -> None:
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp --bin mock_mcp_server)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp --bin mock_mcp_server)")
 
 
 def _mcp_ready(session: Any, server: str):

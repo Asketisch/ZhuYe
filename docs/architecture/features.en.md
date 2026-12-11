@@ -33,7 +33,7 @@ all go through the same `ToolExecutionQueue`.
 ## Core Built-in Tools (default)
 
 The engine ships with **22 unconditional core built-in tools plus 3 gated plugin tools** (a single
-registration list in `zhuye-tools`, shared by the exec / serve / lib facade paths):
+registration list in `tools`, shared by the exec / serve / lib facade paths):
 
 Unconditional (22):
 
@@ -67,7 +67,7 @@ There are three orthogonal "off" entries, from coarse to fine:
 | Definition · visibility filter | `[active] tools` / `[active].disallowed_tools` (tool-name-level) | The tool stays registered but is **invisible to the LLM** (allowlist ∩ / blocklist ∪, composable with agent-file frontmatter) |
 | Execution · approval | permission rules / floors (operation-level) | Decides whether a call may run; `bash` defaults to Prompt, `web_search` to Auto |
 
-The gated/bundled plugin enable judgment and default table (`BUNDLED_PLUGIN_DEFAULTS`, **23 entries** total; `bundled_plugin_enabled_with_profile`: explicit disable > explicit enable > `profile == Pure` disables non-whitelisted defaults > default) live in `zhuye-plugin`. Setting `[plugins].profile = "pure"` (or CLI `--plugin-profile pure`) strips default non-base plugins cleanly back to core loop + core tools + skills + MCP + hooks unless explicitly listed in `enabled_plugins` / `--plugin`. Switching gated tool/hook plugins requires a session restart, whereas the **16** default in-process `RuntimePlugin`s (including `plan-mode`, `goal-mode`, and `smart-prompt`) hot-reload via `reload_plugins_v2`.
+The gated/bundled plugin enable judgment and default table (`BUNDLED_PLUGIN_DEFAULTS`, **23 entries** total; `bundled_plugin_enabled_with_profile`: explicit disable > explicit enable > `profile == Pure` disables non-whitelisted defaults > default) live in `plugin`. Setting `[plugins].profile = "pure"` (or CLI `--plugin-profile pure`) strips default non-base plugins cleanly back to core loop + core tools + skills + MCP + hooks unless explicitly listed in `enabled_plugins` / `--plugin`. Switching gated tool/hook plugins requires a session restart, whereas the **16** default in-process `RuntimePlugin`s (including `plan-mode`, `goal-mode`, and `smart-prompt`) hot-reload via `reload_plugins_v2`.
 
 ## Form Judgment (main loop vs plugin)
 
@@ -84,7 +84,7 @@ answer two questions first and record the answers in the commit message or PR de
   (precedent: multi-agent orchestration, see "Five Orchestration Primitives" below);
 - **Question 2: can it live in a plugin?** Plugin capability slots: commands / sub-agents /
   hooks / skills / MCP servers / WASM tools (manifest authority in
-  `crates/resources/zhuye-plugin/src/manifest.rs`; see
+  `crates/resources/plugin/src/manifest.rs`; see
   [dev-guide.en.md](../plugins/dev-guide.en.md) for the dev guide).
 
 Decision matrix:
@@ -92,8 +92,8 @@ Decision matrix:
 | Q1 (main loop?) | Q2 (slot can carry it?) | Form |
 |---|---|---|
 | Yes (or one of the two built-in exceptions) | — | Built-in, rationale in the commit / PR |
-| No | Yes | **Must be a plugin** (external integration / domain-specific / toggleable / third-party customizable); precedent: `zhuye-computer-use` / `zhuye-shell` / `zhuye-git-tools` / `zhuye-kms` mounted as `plugins/*` capability cores, not in the SDK facade |
-| No | Yes, but the original tool name / approval / default behavior must be preserved (zero impact on external usage) | **Gated plugin**: capability core stays in an engine crate, registration gated by the plugin's enabled state (single source of truth `zhuye-plugin::bundled_plugin_enabled`, default table `BUNDLED_PLUGIN_DEFAULTS`); precedent: `goal-queue`, `web-search`, `notebook`, `verify-hooks`, `lsp` |
+| No | Yes | **Must be a plugin** (external integration / domain-specific / toggleable / third-party customizable); precedent: `computer-use` / `shell` / `git-tools` / `kms` mounted as `plugins/*` capability cores, not in the SDK facade |
+| No | Yes, but the original tool name / approval / default behavior must be preserved (zero impact on external usage) | **Gated plugin**: capability core stays in an engine crate, registration gated by the plugin's enabled state (single source of truth `plugin::bundled_plugin_enabled`, default table `BUNDLED_PLUGIN_DEFAULTS`); precedent: `goal-queue`, `web-search`, `notebook`, `verify-hooks`, `lsp` |
 | No | No (needs engine-internal state) | goal-queue-style engine-side special assembly, or extend the plugin system first; the rationale must be stated |
 
 When in doubt, build a plugin first.
@@ -134,7 +134,7 @@ capabilities **kept built-in** and why:
 - the `langfuse_tracker` hook — the plugin hook slots (shell / WASM) cannot
   carry OTLP/HTTP export; requires extending the plugin hook form first
   (on the roadmap);
-- `zhuye-eval` — a standalone evaluation tool (the `zhuye-eval-score` binary),
+- `eval` — a standalone evaluation tool (the `zhuye-eval-score` binary),
   not an agent-runtime capability; not pluginized.
 
 ## Multiple LLM Providers (default)
@@ -154,11 +154,11 @@ primitives is its own crate:
 
 | Primitive | Crate | Notes |
 |------|-------|------|
-| Sub-agent | `zhuye-subagent` | Sub-agent factory, concurrent in-flight ≤ 16; can use an independent model registry |
-| Role discussion | `zhuye-discussion` | Multi-role discussion orchestration, message bus + convergence decision |
-| Task/team | `zhuye-task` | Declarative tasks, team / squad delegation |
-| Pipeline | `zhuye-pipeline` | DAG pipeline; `Abort` / `ContinueCollect` failure policies |
-| Goal mode | `zhuye-goal` | After `EnterGoalMode`, each turn's `on_turn_end` self-check + continuation |
+| Sub-agent | `subagent` | Sub-agent factory, concurrent in-flight ≤ 16; can use an independent model registry |
+| Role discussion | `discussion` | Multi-role discussion orchestration, message bus + convergence decision |
+| Task/team | `task` | Declarative tasks, team / squad delegation |
+| Pipeline | `pipeline` | DAG pipeline; `Abort` / `ContinueCollect` failure policies |
+| Goal mode | `goal` | After `EnterGoalMode`, each turn's `on_turn_end` self-check + continuation |
 
 A sub-agent's `call_<role>` supports two dispatch modes. `mode="sync"` (default) blocks the
 parent turn until the sub-agent finishes and returns its result directly. `mode="async"` returns
@@ -177,7 +177,7 @@ fails. Plugin sub-agents inherit their parent session’s tool journaling policy
 write separate session records under the same root when rollout is enabled.
 
 The side-channel lets user-initiated concurrent agents run in parallel with the main turn without
-interfering with each other (carried by `zhuye-core`).
+interfering with each other (carried by `core`).
 
 ## Context Management (default)
 
@@ -185,16 +185,16 @@ Approaching the context limit, it first trims locally (step-by-step escalation);
 cannot be squeezed does it call the summarization model to rewrite; after compaction, still-active files
 are read back in. Related primitives:
 
-- **Compaction escalation** (`zhuye-compact`) — upgrades the strategy
+- **Compaction escalation** (`compact`) — upgrades the strategy
 by the level calibrated from the same model report; trimming that stays at or above the trigger is not a successful compaction;
-- **Cross-session memory** (`zhuye-memory`) — the `memory` tool lets
+- **Cross-session memory** (`memory`) — the `memory` tool lets
 the model write experience into cross-session memory, isolated by scope;
-- **Skills directory** (`zhuye-skills`) — reusable skill packs;
-- **Session notes** (`zhuye-notes`) — injected on every
+- **Skills directory** (`skills`) — reusable skill packs;
+- **Session notes** (`notes`) — injected on every
 `pre_loop`, appended into the message by `model_call`;
-- **BM25 relevance ranking** (`zhuye-bm25`) — local retrieval ranking,
+- **BM25 relevance ranking** (`bm25`) — local retrieval ranking,
 no model dependency;
-- **External prompt library** (`zhuye-prompt`) — prompts externalized
+- **External prompt library** (`prompt`) — prompts externalized
   and matched per model, see [docs/specs/prompts.en.md](../specs/prompts.en.md); besides the main agent system prompt and
   tool descriptions, **sub-agent role prompts** (`subagent.<role>`, hard-coded explorer and custom
   roles without dedicated copy) follow the active prompt selection strategy too (`default` vs `auto` across 11 groups / 36 catalog variants) — resolved at spawn
@@ -202,7 +202,7 @@ no model dependency;
 
 ## Personalization: Persona / User Preferences (default)
 
-F19 wiring of `zhuye-memory`: two complementary "user statement → system prompt" channels, both
+F19 wiring of `memory`: two complementary "user statement → system prompt" channels, both
 injected into the core prompt (assembled in pre_loop, inserted before `## Plan Mode` /
 `## Agent Memory`; explicit user statements come first to express authority order):
 
@@ -230,12 +230,12 @@ another.
 
 During idle periods / within a turn, a cheap replay request (`max_tokens=1`) refreshes the provider
 prompt cache TTL so the first real message after an interactive gap (reading output, running
-verification) hits the cache. The decision is a pure function (`zhuye-llm::cache_warming`):
+verification) hits the cache. The decision is a pure function (`llm::cache_warming`):
 expected savings `= continuation probability × miss cost − warming cost ≥ threshold` before sending,
 with ZhuYe using **real hit receipts** (`cached_tokens` observation) for gating and cost refinement.
 Off by default — warming is the engine spending money on its own initiative;
 `[cache_warming] enabled = true` opts in explicitly. Scheduling lives in
-`zhuye-core::cache_warming`: same-credential replay, generation invalidation (rewind / compact /
+`core::cache_warming`: same-credential replay, generation invalidation (rewind / compact /
 model / effort / tools / prompt switch — any change discards), zero-pollution invariant (no rollout
 writes, not in session_usage, no TokenCount, does not feed CacheBreakDetector). Status is visible
 via the `cache_warming` event; `warm_cached_tokens` can be checked against later
@@ -274,44 +274,44 @@ via the `cache_warming` event; `warm_cached_tokens` can be checked against later
 
 Three layers of gates stacked, all active by default:
 
-- **Permission modes** (`zhuye-permissions`) — decide which operations
+- **Permission modes** (`permissions`) — decide which operations
 to ask about, which to let through, and which to forbid outright; `bash` defaults to Prompt permission,
 `web_search` defaults to Auto; approval supports `ApproveEdited` parameter-edit re-authorization;
-- **Hooks** (`zhuye-hooks`) — 16 event types, 12 action decisions + `Combined` (13 variants total); can
+- **Hooks** (`hooks`) — 16 event types, 12 action decisions + `Combined` (13 variants total); can
 modify arguments before/after tool execution, filter tools (`FilterTools`), rewrite tool outputs (`RewriteToolOutput`), schedule next turns (`ScheduleNextTurn`), aggregate read-only deliverables on `TurnSettled`, emit auxiliary events (`EmitEvent`), and around model calls switch models, cool down credentials, block calls, interject, and veto turn completion;
-- **OS sandbox** (`zhuye-sandbox`) — Seatbelt on macOS; Landlock for
+- **OS sandbox** (`sandbox`) — Seatbelt on macOS; Landlock for
 filesystem writes and seccomp for networking on Linux; supports `[sandbox].network_allowlist` outbound domain rules and `strict_network` fail-closed gating. When Linux sandboxing is
 enabled, installation failures fail closed. macOS
 still allows local and Unix sockets; Linux blocks socket creation and connection by default.
 
 In addition, there is a **prompt injection guard** (enabled by default since F01) and **one-way + bidirectional
-sanitization** (`zhuye-sanitize` + default-on `privacy-masking`, see [docs/specs/sanitize.en.md](../specs/sanitize.en.md)), protecting tool outputs, rollout logs, and outbound/streaming LLM traffic with fail-closed leak checks.
-**Audit** (`zhuye-audit`) and **encrypted key storage** (`zhuye-secrets`, AES-256-GCM + machine key)
+sanitization** (`sanitize` + default-on `privacy-masking`, see [docs/specs/sanitize.en.md](../specs/sanitize.en.md)), protecting tool outputs, rollout logs, and outbound/streaming LLM traffic with fail-closed leak checks.
+**Audit** (`audit`) and **encrypted key storage** (`secrets`, AES-256-GCM + machine key)
 provide un-bypassable audit records and at-rest key protection. Note: auditing can be turned off via the
 `[telemetry].activity` setting; it is not an unconditional per-turn record. Field-level details are in
 [tools-and-hooks.en.md](../specs/tools-and-hooks.en.md).
 
 ## Integrations (requires configuration)
 
-- **MCP client** (`zhuye-mcp`) — stdio / streamable-http transports;
+- **MCP client** (`mcp`) — stdio / streamable-http transports;
   the http transport supports client-side OAuth
   (`[mcp_servers.<name>.oauth]`: static token / `token_env` / client
-  credentials / `refresh_token` / `authorization_code` PKCE S256 with `LoopbackAuthServer` and `zhuye-secrets` encrypted persistence, discovering endpoints via RFC 9728 & RFC 8414 when unset), reports `McpError::AuthRequired`
+  credentials / `refresh_token` / `authorization_code` PKCE S256 with `LoopbackAuthServer` and `secrets` encrypted persistence, discovering endpoints via RFC 9728 & RFC 8414 when unset), reports `McpError::AuthRequired`
   explicitly when a server demands auth without usable credentials, and
   keeps the tool registry in sync when a server changes its tool list
   (`notifications/tools/list_changed`);
-- **LSP** (`zhuye-lsp`) — language server integration; activation is driven by
+- **LSP** (`lsp`) — language server integration; activation is driven by
   `[lsp_servers]` config (semantics unchanged), with the `lsp` gated plugin
   carrying a **coarse switch** (explicit disable turns it fully off — see
   [plugins/lsp/](../../plugins/lsp/));
-- **Computer-use** (`zhuye-computer-use`) — screenshot / keyboard-mouse,
+- **Computer-use** (`computer-use`) — screenshot / keyboard-mouse,
 gated by the `real` feature (default is mock; real operations require explicitly enabling the feature);
-- **Git capability family** (`zhuye-git` / `zhuye-git-tools`) —
+- **Git capability family** (`git` / `git-tools`) —
 checkpoint / rewind (tag-based snapshots, still reachable after rewinding) + branch / PR probing;
-- **On-device GGUF memory distillation** (`zhuye-memory-distill`) — gates `llama-cpp-2` behind the `local-llm` feature and distributes independently via `plugins/memory-distill` (not bundled into the main runtime binary), providing background `TurnSettled` fact extraction, write-time keyword enrichment for BM25/FTS5, and two-stage semantic consolidation;
-- **Local wiki knowledge base** (`zhuye-kms`) — distributes via `plugins/kms` as an independent plugin MCP server + REST/WebSocket wiki knowledge base;
-- **Browser control & code search shims** (`zhuye-browser` / `zhuye-code-search`) — `zhuye-browser` preserves the browser control interface/discovery shim so external desktop or extension hosts can plug in directly, while `zhuye-code-search` + `plugins/code-search` integrate local code-index search;
-- **WASM component plugin host** (`zhuye-wasm`) — Wasmtime component
+- **On-device GGUF memory distillation** (`memory-distill`) — gates `llama-cpp-2` behind the `local-llm` feature and distributes independently via `plugins/memory-distill` (not bundled into the main runtime binary), providing background `TurnSettled` fact extraction, write-time keyword enrichment for BM25/FTS5, and two-stage semantic consolidation;
+- **Local wiki knowledge base** (`kms`) — distributes via `plugins/kms` as an independent plugin MCP server + REST/WebSocket wiki knowledge base;
+- **Browser control & code search shims** (`browser` / `code-search`) — `browser` preserves the browser control interface/discovery shim so external desktop or extension hosts can plug in directly, while `code-search` + `plugins/code-search` integrate local code-index search;
+- **WASM component plugin host** (`wasm`) — Wasmtime component
 model, multi-language plugin runtime; 30s deadline, no fs / network / env inheritance;
 - **Verification hook pair** (`verification` / `test_runner`) — off by default;
   enable via either equivalent path: list them explicitly in config `[hooks]
@@ -328,12 +328,12 @@ statistics.
 
 ## Resident Shell Session Pool (requires configuration)
 
-`zhuye-shell` maintains a pool of resident shell sessions, avoiding creating a new process for every
+`shell` maintains a pool of resident shell sessions, avoiding creating a new process for every
 `bash` call; suitable for frequent short-command scenarios.
 
 ## cron / autopilot (requires configuration)
 
-`zhuye-stream` provides real scheduled cron (5-field expression parsing) and autopilot (automatic
+`stream` provides real scheduled cron (5-field expression parsing) and autopilot (automatic
 advancement); tasks persist across restarts. Only takes effect after a cron expression / autopilot policy
 is configured on serve.
 

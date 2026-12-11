@@ -69,7 +69,7 @@ zhuye exec "/my-first:hello 烛夜"     # → 你好,烛夜!这是来自插件�
 
 ### 1.3 `plugin.toml` Manifest 字段表与占位符
 
-顶层 manifest schema 定义于 `crates/resources/zhuye-plugin/src/manifest.rs`：
+顶层 manifest schema 定义于 `crates/resources/plugin/src/manifest.rs`：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -198,7 +198,7 @@ tools: [bash]
 }
 ```
 
-**执行协议**(权威定义:`crates/abilities/zhuye-hooks/src/shell.rs`):
+**执行协议**(权威定义:`crates/abilities/hooks/src/shell.rs`):
 
 - 事件 JSON(含 `kind` / 工具名 / 参数 / 结果)写入子进程 **stdin**;
 - 子进程 **stdout** 返回决策 JSON,`decision` 字段:
@@ -251,7 +251,7 @@ WASM 是面向社区的**进程内插件形态**:任何语言按一份契约产�
 
 ### 4.1 两种世界与版本策略
 
-[`crates/resources/zhuye-wasm/wit/plugin.wit`](../../crates/resources/zhuye-wasm/wit/plugin.wit)（`package zhuye:plugin@0.1.0`）与 [`crates/resources/zhuye-wasm/wit/v0.2.0/plugin.wit`](../../crates/resources/zhuye-wasm/wit/v0.2.0/plugin.wit)（`package zhuye:plugin@0.2.0`）共同定义以下两个世界，宿主自适应实例化（推荐新组件使用 `@0.2.0`）：
+[`crates/resources/wasm/wit/plugin.wit`](../../crates/resources/wasm/wit/plugin.wit)（`package zhuye:plugin@0.1.0`）与 [`crates/resources/wasm/wit/v0.2.0/plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit)（`package zhuye:plugin@0.2.0`）共同定义以下两个世界，宿主自适应实例化（推荐新组件使用 `@0.2.0`）：
 
 - **`zhuye-hook`**：`handle(event) -> result<string, string>` —— 事件 JSON 进，决策 JSON 出（支持 `action` 或 shell 兼容键 `decision`，以及 WASM 扩展 `modify_args`）；
 - **`zhuye-tool`**：`describe() -> string`（返回工具声明 JSON）+ `invoke(args) -> result<string, string>`（返回 `ToolOutput` JSON：`content` / `is_error` 必填，`metadata` 缺省补 `{}`、`elapsed_ms` 由宿主计时，二者可省略）；
@@ -289,8 +289,8 @@ wit-bindgen = "0.40"
 
 ```rust
 wit_bindgen::generate!({
-    // path 指向仓库内的 WIT 契约目录（crates/resources/zhuye-wasm/wit 或其 v0.2.0 子目录）；分发时拷贝同结构即可
-    path: "path/to/crates/resources/zhuye-wasm/wit",
+    // path 指向仓库内的 WIT 契约目录（crates/resources/wasm/wit 或其 v0.2.0 子目录）；分发时拷贝同结构即可
+    path: "path/to/crates/resources/wasm/wit",
     world: "zhuye:plugin/zhuye-hook@0.1.0",
 });
 
@@ -431,8 +431,8 @@ zhuye plugin enable my-formatter@my-tools
 插件仓库的 Rust 部分建议:
 
 - 纯函数(参数替换、状态机、解析)用 **property-based 测试**
-  (`proptest`)探索手写用例盲区 —— 本仓 `zhuye-protocol` / `zhuye-tools`
-  / `zhuye-compact` 各有现成范例(`mod proptests`);
+  (`proptest`)探索手写用例盲区 —— 本仓 `protocol` / `tools`
+  / `compact` 各有现成范例(`mod proptests`);
 - 覆盖率用 `cargo llvm-cov --summary-only`(基线 80%+);
 - hook 决策 JSON 请按 §3.4 的字段表写**正反用例**(非法 JSON / 非零退出
   / 超时 → fail-closed `Deny`;合法 JSON 对象缺 `decision` 默认 `Allow`)。
@@ -449,7 +449,7 @@ zhuye plugin enable my-formatter@my-tools
   `@0.2.0` WASM 组件走 `get-config()`),字段类型 / 边界由宿主校验;未填值时
   回落 `default`（标有 `sensitive = true` 的字段会原文透传）。
 - **受控 UI 插槽（`[ui_hints]`）**：`plugin.toml`（或 `RuntimePlugin::ui_hints()`）可声明 `[[ui_hints.entries]]`，仅限挂载到宿主桌面端预定义槽位（`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`），包含 `id` / `slot` / `label` 与可选 `description` / `command`，不允许注入任意 UI 组件。
-- **代际隔离热重载**：`reload_plugins_v2` 在 `zhuye-plugin` 中默认实现 `PluginReloadMode::DeferredForActiveSessions` 与 `SessionGenerationState`；由于核心会话循环尚未接入 `begin_session_turn` / `finish_session_turn`，当前热重载会在变更时立即切换。
+- **代际隔离热重载**：`reload_plugins_v2` 在 `plugin` 中默认实现 `PluginReloadMode::DeferredForActiveSessions` 与 `SessionGenerationState`；由于核心会话循环尚未接入 `begin_session_turn` / `finish_session_turn`，当前热重载会在变更时立即切换。
 - **进程内 `RuntimePlugin` 扩展面**：除 tools / hooks / 后台任务外，`PluginContributions` 还支持声明 `PromptSectionContributor`（向冻结或动态系统提示词槽贡献段落）、`LlmTrafficTransform`（双向流量变换及 `StreamDeltaUnmasker` 跨 chunk 流式还原）、`InteractionSource`（挂起人机交互水合源，如 `PlanModePlugin`）、`GoalSnapshotSource`（只读目标状态快照，如 `GoalModePlugin`）、`OpHandler`（协议 `Op` 插件分派处理器）以及 `PromptCacheInvalidator` / `prompt_tool_descriptions` 提示词工具描述覆写接口；`bundled_plugin_enabled_with_profile` 统一判定 `[plugins].profile`（`standard` / `pure`）下的启用决策。
 
 ---
@@ -460,5 +460,5 @@ zhuye plugin enable my-formatter@my-tools
 - marketplace 发布:[`marketplace.md`](marketplace.md)
 - 完整样例插件:[`plugins/plugin-demo/`](../../plugins/plugin-demo/)(五类目录能力 + WASM 组件,
   `scripts/build_plugin_demo_wasm.sh` 一键构建)
-- WASM 契约：[`@0.1.0 plugin.wit`](../../crates/resources/zhuye-wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/zhuye-wasm/wit/v0.2.0/plugin.wit)（规范与版本策略见本文第 4 节）
-- hook 决策协议权威:[`crates/abilities/zhuye-hooks/src/shell.rs`](../../crates/abilities/zhuye-hooks/src/shell.rs)
+- WASM 契约：[`@0.1.0 plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit)（规范与版本策略见本文第 4 节）
+- hook 决策协议权威:[`crates/abilities/hooks/src/shell.rs`](../../crates/abilities/hooks/src/shell.rs)

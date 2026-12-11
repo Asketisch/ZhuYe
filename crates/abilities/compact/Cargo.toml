@@ -1,0 +1,41 @@
+[package]
+name = "compact"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: context compaction strategies (microcompact / smart_prune / summarize / hybrid)"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_compact"
+
+[features]
+default = []
+# v1.4 D1:真实分词器(tiktoken-rs)。默认关闭 —— 词表内嵌数据会
+# 增加编译产物体积;需要精确 token 计数的构建显式开启。
+tokenizer = ["dep:tiktoken-rs"]
+experimental = []
+
+[dependencies]
+tiktoken-rs = { workspace = true, optional = true }
+protocol = { workspace = true }
+llm      = { workspace = true }
+prompt   = { workspace = true }
+memory   = { workspace = true }
+telemetry = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+thiserror          = { workspace = true }
+async-trait        = { workspace = true }
+tokio              = { workspace = true }
+chrono            = { workspace = true }
+tokio-util         = { workspace = true }
+futures            = { workspace = true }
+tracing            = { workspace = true }
+parking_lot        = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = { workspace = true }

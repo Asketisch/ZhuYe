@@ -10,7 +10,7 @@
 #     build_factory 从配置引导 registry(mock 可离线命中)→ 全链可跑通;
 #     CLI 新增 --input k=v 注入模板输入。
 #   - discussion 的 concurrent 模式受 SubAgentFactory 深度上限约束
-#     (见 crates/orchestration/zhuye-discussion/src/llm.rs「已知限制」);
+#     (见 crates/orchestration/discussion/src/llm.rs「已知限制」);
 #     无 provider 时 CLI 降级 run_noop(offline / CI 友好)→ 退出 0。
 #
 # 用法:由 tests/rust/run.sh source;也可独立执行。
@@ -23,7 +23,7 @@ require_binary
 ensure_mock_mcp_server() {
     MOCK_SRV="$ROOT/target/debug/mock_mcp_server"
     if [ ! -x "$MOCK_SRV" ]; then
-        cargo build -p zhuye-mcp --bin mock_mcp_server --quiet || return 1
+        cargo build -p mcp --bin mock_mcp_server --quiet || return 1
     fi
     [ -x "$MOCK_SRV" ]
 }
@@ -238,7 +238,7 @@ cli_modules_discussion() {
     make_isolated_env
     trap cleanup_isolated_env RETURN
 
-    local cfg="$ROOT/crates/orchestration/zhuye-discussion/examples/discussion.toml"
+    local cfg="$ROOT/crates/orchestration/discussion/examples/discussion.toml"
 
     # 无 provider(隔离 HOME 无 key、无 ZHUYE_MODEL)→ 降级 run_noop:
     # 状态机跑通、transcript 为空、Result JSON 仍带 outcome / rounds_completed。

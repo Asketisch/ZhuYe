@@ -1,6 +1,6 @@
 """hooks 组场景:插件 hook 在真实回合里做决定(deny / Stop 否决 / 注入门 / fail-closed)。
 
-引擎事实(与 zhuye-plugin / zhuye-hooks / zhuye-tools / zhuye-core 对齐,
+引擎事实(与 plugin / hooks / tools / core 对齐,
 改动需同步改本文件):
 
 - 外部 hook 只经插件承载:plugin.toml `hooks = "./hooks.json"`,事件键
@@ -10,13 +10,13 @@
   空输出 / 非 JSON = allow。`${PLUGIN_ROOT}` 展开,timeout 秒(默认 60)。
 - **fail-closed**:非零退出 → Deny(文案 `hook '<name>' failed (exit N):
   <stderr 摘要>`);超时 → Deny(`hook '<name>' timed out after Nms`)
-  (zhuye-hooks/src/shell.rs)。
-- PreToolUse Deny 的工具回执(zhuye-tools/src/queue.rs):is_error=true、
+  (hooks/src/shell.rs)。
+- PreToolUse Deny 的工具回执(tools/src/queue.rs):is_error=true、
   elapsed_ms=0、output.metadata == {"hook":"deny"}、text
   `Denied by hook: <reason>`;工具不执行(无副作用)。
 - Stop Deny 否决收尾:回到 PreLoop 再调一次模型(消耗脚本行);stdin
   的 `attempt` 从 **0** 起(dispatch 带 `state.stop_hook_attempts`,deny
-  后才 +1),hook 可按 attempt 放行(zhuye-core check_stop)。**纯 Deny
+  后才 +1),hook 可按 attempt 放行(core check_stop)。**纯 Deny
   不携带注入**:给模型的「为什么被否决」要靠另一个 hook 回 inject 决定,
   两者合并成 `Combined([InjectMessage, Deny])` —— reason 才作为
   `<system-reminder>` user 消息进下一轮请求(check_stop 只投递
@@ -24,7 +24,7 @@
 - UserPromptSubmit Deny:不调模型直接收口 —— `error` 事件
   code="prompt_rejected"(message 带 hook reason)+ `turn_aborted`
   (reason.code 同);Inject 决定把文本追加进本轮 user 输入
-  (zhuye-core/src/submission_loop.rs)。
+  (core/src/submission_loop.rs)。
 - 插件加载:`plugin install <dir> --scope user` 落
   `$ZHUYE_HOME/plugins/`,启用名单 `[plugins].enabled_plugins =
   ["<name>@inline"]`;加载成功发全局 `plugin_loaded`

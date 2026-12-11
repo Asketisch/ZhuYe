@@ -1,6 +1,6 @@
 """interact 组场景:人机交互(中断 / 转向 / 提问 / 审批)。
 
-引擎事实(与 zhuye-core / zhuye-tools 对齐,改动需同步改本文件):
+引擎事实(与 core / tools 对齐,改动需同步改本文件):
 
 - `Op::Interrupt`:取消在飞 turn 的取消令牌 → turn 任务发**一条**
   `turn_aborted`(reason = user_interrupt),不发 turn_complete;空闲时

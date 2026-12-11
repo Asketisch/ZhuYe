@@ -1,0 +1,30 @@
+[package]
+name = "browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: 浏览器控制接口与扩展接入 shim（BrowserBackend 接口 + DevToolsActivePort 发现 + 外部 MCP 代理）"
+
+# 修复原因：本 crate 仅保留浏览器控制抽象接口（BrowserBackend trait）、
+# 本机浏览器发现契约（DevToolsActivePort）与外部 MCP stdio 扩展代理 shim；
+# 已移除 third_party/agent-browser submodule，不再捆绑第三方页面实现，
+# 用户可接入桌面端（ZhuYe-Desktop）CEF 扩展或自行实现后端，无网络栈重依赖。
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_browser"
+
+[dependencies]
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+thiserror    = { workspace = true }
+config = { workspace = true }
+
+[[bin]]
+name = "zhuye-browser-server"
+path = "src/bin/zhuye-browser-server.rs"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

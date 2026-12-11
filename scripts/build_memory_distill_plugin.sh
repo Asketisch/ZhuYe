@@ -133,11 +133,11 @@ if [[ "$TARGET_TRIPLE" == *"apple-darwin"* ]]; then
 fi
 
 echo "── 1/2 构建轻量 Hook 二进制 ($TARGET_TRIPLE, 零 llama-cpp-2 依赖) ──"
-cargo build --profile "$PROFILE" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p zhuye-memory-distill --no-default-features --bin zhuye-memory-distill-hook
+cargo build --profile "$PROFILE" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p memory-distill --no-default-features --bin zhuye-memory-distill-hook
 
 echo "── 2/2 构建常驻 MCP Server ($TARGET_TRIPLE, mode=$([ "$USE_MOCK" -eq 1 ] && echo mock || echo "local-llm:$ACCEL")) ──"
 if [[ "$USE_MOCK" -eq 1 ]]; then
-  cargo build --profile "$PROFILE" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p zhuye-memory-distill --no-default-features --bin zhuye-memory-distill-server
+  cargo build --profile "$PROFILE" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p memory-distill --no-default-features --bin zhuye-memory-distill-server
 else
   FEATURES="local-llm"
   if [[ "$ACCEL" != "cpu" ]]; then
@@ -146,7 +146,7 @@ else
   if [[ "$STATIC_STDCXX" -eq 1 ]]; then
     FEATURES="$FEATURES,static-stdcxx"
   fi
-  cargo build --profile "$PROFILE" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p zhuye-memory-distill --features "$FEATURES" --bin zhuye-memory-distill-server
+  cargo build --profile "$PROFILE" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -p memory-distill --features "$FEATURES" --bin zhuye-memory-distill-server
 fi
 
 BIN_DEST="plugins/memory-distill/bin/${TARGET_TRIPLE}"

@@ -1,6 +1,6 @@
 """ext 组场景:扩展能力(子代理 / 后台任务 / 远程工具 / 管理面 Op)。
 
-引擎事实(与 zhuye-subagent / zhuye-tools / zhuye-exec 对齐):
+引擎事实(与 subagent / tools / exec 对齐):
 
 - 子代理:LLM 侧工具名是 `call_<role>`(如 `call_explorer`);子代理跑
   在独立会话里(自己的模型调用 —— 会消耗 mock 脚本行!),进度经
@@ -10,7 +10,7 @@
   iteration, total_tokens, ...}]};
 - 子代理 spec 来源优先级:config `[[subagents]]` > 工作区
   `.zhuye/subagents/*.md` > `$ZHUYE_HOME/subagents/*.md` > 内置
-  `explorer`(zhuye-exec/src/bootstrap.rs)。文件式 spec 的 frontmatter
+  `explorer`(exec/src/bootstrap.rs)。文件式 spec 的 frontmatter
   必带 `name` + `role`(正文是 system_prompt 兜底);同步结果的
   `tool_call_end` metadata 带 {subagent_role, session_id, activeWorkers},
   子会话 rollout 的 session_meta 带 `parent_session_id`,父 rollout 落

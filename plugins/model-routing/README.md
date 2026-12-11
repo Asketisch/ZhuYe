@@ -1,6 +1,6 @@
 # `model-routing` 插件
 
-内置默认启用的**自动切换模型**插件（能力本体位于 [`crates/integrations/zhuye-model-routing/`](../../crates/integrations/zhuye-model-routing/)）。
+内置默认启用的**自动切换模型**插件（能力本体位于 [`crates/integrations/model-routing/`](../../crates/integrations/model-routing/)）。
 
 ## 提供能力
 

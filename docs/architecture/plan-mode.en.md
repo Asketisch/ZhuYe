@@ -4,10 +4,10 @@
 
 > This document describes the Plan mode protocol and implementation
 > contract of ZhuYe. Related source:
-> `crates/abilities/zhuye-tools/src/builtins/plan/{enter_plan_mode,exit_plan_mode,plan_write}.rs`,
-> `crates/abilities/zhuye-hooks/src/builtins/plan_mode_gate.rs`,
-> `crates/protocol/zhuye-protocol/src/event_msg/plan.rs`,
-> `crates/runtime/zhuye-session/src/bundled_plugins/plan_mode.rs` (`PlanModePlugin` hosting tools, gate hooks, coordinator, draft guard, and `OpHandler`), plus `zhuye-core` SPI (`InteractionSource` / read-only enforcement).
+> `crates/abilities/tools/src/builtins/plan/{enter_plan_mode,exit_plan_mode,plan_write}.rs`,
+> `crates/abilities/hooks/src/builtins/plan_mode_gate.rs`,
+> `crates/protocol/protocol/src/event_msg/plan.rs`,
+> `crates/runtime/session/src/bundled_plugins/plan_mode.rs` (`PlanModePlugin` hosting tools, gate hooks, coordinator, draft guard, and `OpHandler`), plus `core` SPI (`InteractionSource` / read-only enforcement).
 
 ## 1. Purpose
 

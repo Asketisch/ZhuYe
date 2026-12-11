@@ -2,7 +2,7 @@
 # 插件化开启路径。
 #
 # 形态:门控型(goal-queue 先例)—— hook 本体留在引擎 crate
-# (zhuye-hooks),默认关(与原语义一致:config [hooks] 未显式列出 =
+# (hooks),默认关(与原语义一致:config [hooks] 未显式列出 =
 # 不启用)。**双路径启用**(任一即可):
 #   1. config 路径(原有,不变):~/.zhuye/config.toml [hooks]
 #      enabled = ["verification", "test_runner"]

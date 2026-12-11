@@ -1,0 +1,26 @@
+[package]
+name = "protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: Submission/Op/EventMsg/Item data structures"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_protocol"
+
+[dependencies]
+serde      = { workspace = true }
+serde_json = { workspace = true }
+schemars   = { workspace = true }
+uuid       = { workspace = true }
+thiserror  = { workspace = true }
+async-trait = { workspace = true }
+chrono      = { workspace = true }
+
+[dev-dependencies]
+tokio    = { workspace = true, features = ["macros", "rt"] }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

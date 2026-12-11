@@ -6,7 +6,7 @@
   "source_commit": "cb8c056",
   "source_note": "fix(approval): Ask/Deny 工作模式压过只读 bash 捷径 ── 承诺不被击穿。回归表现:printf 这类只读捷径在 Ask/Deny 档被静默执行,不弹审批也不拒绝。",
   "case_file": "bash_readonly_gate.json",
-  "trigger_paths": ["crates/abilities/zhuye-tools/**", "crates/runtime/**"],
+  "trigger_paths": ["crates/abilities/tools/**", "crates/runtime/**"],
   "oracle": "Prompt 档只读放行、Deny 档拒绝执行、Auto 档放行(三档工具结果依次 放行/拒绝/放行),且任何档位都不弹审批(e82aa4e 起询问档为只读探索语义)。差分投影中 approvals/tools/files 任一漂移即为分歧。",
   "approved_differences": [],
   "control": true

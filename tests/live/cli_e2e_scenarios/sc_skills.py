@@ -1,10 +1,10 @@
 """skills 组场景:技能激活(目录索引 / 工具集变宽)与附属资源读取。
 
-引擎事实(与 zhuye-skills / zhuye-prompt 对齐,改动需同步改本文件):
+引擎事实(与 skills / prompt 对齐,改动需同步改本文件):
 
 - 文件技能:`<workspace>/.zhuye/skills/<name>/SKILL.md`,frontmatter 必带
   `name` + `description`;`tools:` 声明**激活后才可见**的内置工具
-  (zhuye-skills/src/catalog.rs)。扫描结果进 ephemeral 块的 `## Skills`
+  (skills/src/catalog.rs)。扫描结果进 ephemeral 块的 `## Skills`
   索引,渲染格式 `- **<name>**: <desc>[ [+tools: a, b]][ (active)]`
   (builder.rs / catalog.rs render_catalog)。
 - 渐进披露三级:索引 → `load_skill {name}`(回执 text 是 JSON

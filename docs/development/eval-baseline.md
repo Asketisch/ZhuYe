@@ -12,7 +12,7 @@
 | 固定任务集 | `tests/eval/cases.json` | 18 条任务:修复、合并、长上下文恢复、不可信文件、同批读写、隔离失败、中断恢复与并发回合;带 `sha256` 指纹写进报告 |
 | 运行器 | `tests/eval/run.py` | 同一模型、同一提示词方案下跑「基线二进制 vs 候选二进制」,相邻执行每对同任务样本并轮换先后,记录结果、延迟、token、工具调用及失败轨迹 |
 | 验收器 | `tests/eval/run.py`(`verify`) | **不信模型自述**:独立跑外部程序验证产物与受保护文件 |
-| 评分器 | `crates/abilities/zhuye-eval`(`zhuye-eval-score`) | 库支持 `EvalRunner::deterministic_only()` 与 `EvalRunner::with_judge(LlmJudge)`；CLI 二进制 `zhuye-eval-score` 固定走 `deterministic_only()` 确定性断言 |
+| 评分器 | `crates/abilities/eval`(`zhuye-eval-score`) | 库支持 `EvalRunner::deterministic_only()` 与 `EvalRunner::with_judge(LlmJudge)`；CLI 二进制 `zhuye-eval-score` 固定走 `deterministic_only()` 确定性断言 |
 | 质量门禁 | `tests/eval/policy.json` + `tests/eval/eval_policy.py` | 纯函数判定:成功率退化 / 整例退化 / 耗时或 token 回退 / 样本量 |
 
 ## 离线与网关自检(无凭据、无费用、CI 可跑)

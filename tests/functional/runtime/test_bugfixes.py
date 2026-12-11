@@ -10,7 +10,7 @@
 - mock 无脚本回退文案自带「mock 固定回复」可辨识标记。
 
 `ZHUYE_MODEL` 的 provider 前缀剥离与 base_url 版本段拼接分别落在
-zhuye-config / zhuye-llm 的 crate 单测 —— CLI 面不展示解析后模型、
+config / llm 的 crate 单测 —— CLI 面不展示解析后模型、
 serve 离线路径打不到真实网关,功能层无观测点。
 
 运行:tests/run_all.sh functional,或
@@ -403,7 +403,7 @@ def test_无脚本时默认回复自带mock标记(serve_session) -> None:
     assert "mock 固定回复" in text, f"默认回复应带可辨识标记: {text}"
 
 
-# `ZHUYE_MODEL` 的 provider 前缀剥离落在 `zhuye-config` crate 单测:
+# `ZHUYE_MODEL` 的 provider 前缀剥离落在 `config` crate 单测:
 # `strip_known_provider_prefix`(前缀剥离矩阵)与 `resolve_model_inner`
 # 注入 env 的组合断言(见该 crate 的测试)。
 

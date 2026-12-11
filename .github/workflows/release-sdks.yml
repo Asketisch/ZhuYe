@@ -19,7 +19,7 @@
 #
 # 流水线结构:
 #   gate        版本一致性 + 双 SDK 离线单测
-#   binaries    6 平台编译 zhuye-cli,产物 artifact 共享给两条生态线
+#   binaries    6 平台编译 cli,产物 artifact 共享给两条生态线
 #   npm-platform 6 平台子包(zhuye-<os>-<arch>,二进制 + 动态生成清单)
 #   pypi        6 平台 wheel(内嵌二进制,maturin 自动平台 tag)+ sdist
 #   npm         主包 zhuye(发布前动态注入 optionalDependencies)
@@ -60,7 +60,7 @@ concurrency:
 # 平台 tag 由 maturin 按构建宿主自动生成。
 # ─────────────────────────────────────────────────────────────────────
 env:
-  ZHUYE_CLI_PACKAGE: zhuye-cli
+  ZHUYE_CLI_PACKAGE: cli
   # 演练(main 推送 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
   ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
@@ -181,7 +181,7 @@ jobs:
         with:
           workspaces: '. -> target'
 
-      - name: 编译 zhuye-cli(release)
+      - name: 编译 cli(release)
         run: cargo build --release -p ${{ env.ZHUYE_CLI_PACKAGE }} ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
 
       - name: 上传二进制产物

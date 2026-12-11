@@ -8,7 +8,7 @@
   "case_file": "write_default_mode.json",
   "trigger_paths": [
     "crates/runtime/**",
-    "crates/abilities/zhuye-tools/**"
+    "crates/abilities/tools/**"
   ],
   "oracle": "默认档不出现 approval_request,write 直接执行,out.txt 内容为脚本指定值。候选多弹/不执行均为分歧。",
   "approved_differences": [],

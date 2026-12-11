@@ -53,14 +53,14 @@ else
     TIMEOUT="${ZHUYE_E2E_TIMEOUT:-900}"
 fi
 if [ ! -x "$BIN" ] && [ "$GATEWAY" = "1" ]; then
-    echo "  [FAIL] 网关模式需要可执行二进制:$BIN(先执行 cargo build --release -p zhuye-cli)" >&2
+    echo "  [FAIL] 网关模式需要可执行二进制:$BIN(先执行 cargo build --release -p cli)" >&2
     exit 1
 fi
 if [ ! -x "$BIN" ]; then
-    echo "  未找到 $BIN,执行 cargo build -p zhuye-cli …"
-    if ! (cd "$ROOT" && cargo build -p zhuye-cli -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins && cargo build -p zhuye-mcp) > "$WORK/cli-e2e-build.log" 2>&1; then
+    echo "  未找到 $BIN,执行 cargo build -p cli …"
+    if ! (cd "$ROOT" && cargo build -p cli -p kms -p computer-use -p browser -p shell -p git-tools --bins && cargo build -p mcp) > "$WORK/cli-e2e-build.log" 2>&1; then
         tail -30 "$WORK/cli-e2e-build.log" | sed 's/^/         │ /'
-        tcase "构建 zhuye-cli 与插件二进制" false
+        tcase "构建 cli 与插件二进制" false
         tfinish
         exit 1
     fi
@@ -78,13 +78,13 @@ if [ "$GATEWAY" != "1" ]; then
         fi
     done
     if [ "$NEED_PLUGIN_BUILD" = "1" ]; then
-        (cd "$ROOT" && cargo build -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools --bins --quiet) || exit 1
+        (cd "$ROOT" && cargo build -p kms -p computer-use -p browser -p shell -p git-tools --bins --quiet) || exit 1
     fi
     if [ ! -x "$ROOT/target/debug/mock_mcp_server" ] && [ ! -x "$ROOT/target/release/mock_mcp_server" ]; then
-        (cd "$ROOT" && cargo build -p zhuye-mcp --quiet) || exit 1
+        (cd "$ROOT" && cargo build -p mcp --quiet) || exit 1
     fi
     if [ ! -x "$ROOT/target/debug/mock_lsp_server" ] && [ ! -x "$ROOT/target/release/mock_lsp_server" ]; then
-        (cd "$ROOT" && cargo build -p zhuye-lsp --bin mock_lsp_server --quiet) || exit 1
+        (cd "$ROOT" && cargo build -p lsp --bin mock_lsp_server --quiet) || exit 1
     fi
 fi
 

@@ -26,7 +26,7 @@
 | `agent.contract.properties` | `Op` / `Submission` / `Event` 随机属性往返 | 映射 proptest |
 | `agent.contract.cli` | headless CLI 参数面 | 映射 Rust/CLI 套件 |
 | `agent.integration.*` | 工具、审批、扩展、编排、持久化 | 映射能力层与专项冒烟 |
-| `agent.contract.provider` | provider 请求与流解析 | 映射 `zhuye-llm` 单测 |
+| `agent.contract.provider` | provider 请求与流解析 | 映射 `llm` 单测 |
 | `agent.integration.provider` | 代理、TLS 与真实端点矩阵 | 条件项 |
 | `sdk.*` | TS/Python 纯逻辑、真二进制、PyO3 | 映射 SDK 与原生绑定层 |
 | `agent.security` | 权限、路径、凭据隔离 | 映射能力层安全断言 |

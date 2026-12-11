@@ -1,6 +1,6 @@
 """guard 组场景:边界与策略(OS 沙箱 / hook 门控 / 回合级审批策略)。
 
-引擎事实(与 zhuye-sandbox / zhuye-hooks / zhuye-core 对齐):
+引擎事实(与 sandbox / hooks / core 对齐):
 
 - OS 沙箱:配置 `[sandbox].os_level = true` 时 bash 在 macOS Seatbelt
   下执行 —— 只有 workspace(与 `writable_dirs`)可写,其余路径写入被

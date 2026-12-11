@@ -4,7 +4,7 @@
 
 An independently distributed plugin (not bundled into the main `zhuye` runtime binary), shared across both the CLI and Desktop app. It pairs `llama-cpp-2` with a small local GGUF model (recommended: `LiquidAI/LFM2.5-350M-GGUF`, ~209 MiB) to asynchronously distill durable facts after turns settle, enrich entries with bilingual search keywords at write time, and run two-stage BM25 + LLM semantic deduplication/conflict detection.
 
-**Zero read-path latency**: online retrieval remains deterministic via ZhuYe's built-in `zhuye-bm25` / SQLite FTS5 engine, directly benefiting from the keyword anchors added at write time.
+**Zero read-path latency**: online retrieval remains deterministic via ZhuYe's built-in `bm25` / SQLite FTS5 engine, directly benefiting from the keyword anchors added at write time.
 
 ## Installation (CLI & Desktop Shared)
 

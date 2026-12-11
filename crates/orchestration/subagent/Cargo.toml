@@ -1,0 +1,44 @@
+[package]
+name = "subagent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: Tool-per-Agent subagent factory"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_subagent"
+
+[features]
+default = []
+experimental = []
+
+[dependencies]
+protocol  = { workspace = true }
+prompt    = { workspace = true }
+hooks    = { workspace = true }
+llm       = { workspace = true }
+tools     = { workspace = true }
+core      = { workspace = true }
+config    = { workspace = true }
+rollout   = { workspace = true }
+skills    = { workspace = true }
+recovery  = { workspace = true }
+telemetry = { workspace = true }
+async-trait         = { workspace = true }
+chrono              = { workspace = true }
+parking_lot         = { workspace = true }
+tokio               = { workspace = true }
+tokio-util          = { workspace = true }
+thiserror           = { workspace = true }
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+serde_yaml          = { workspace = true }
+tracing             = { workspace = true }
+uuid                = { workspace = true }
+futures             = { workspace = true }
+
+[dev-dependencies]
+tempfile            = "3"
+[lints]
+workspace = true

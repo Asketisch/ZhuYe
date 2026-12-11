@@ -3,7 +3,7 @@
 <p align="center">  <b>中文</b> · <a href="configuration.en.md">English</a>  </p>
 
 > 配置文件、热重载与环境变量。完整配置项的字段定义见
-> [`zhuye-config`](../../crates/resources/zhuye-config/src/schema/mod.rs)。
+> [`config`](../../crates/resources/config/src/schema/mod.rs)。
 
 ## 配置文件
 
@@ -58,7 +58,7 @@ reasoning_effort = "high"           # 思考强度:low|medium|high|max|ultra。
 `num_gpu` 三个本地推理专属字段，默认 `timeout_secs = 120`（高于标准 HTTP
 组的 60 秒）。`endpoint = "cursor"` 的组走原生 `CursorClient`。
 
-多账号与 OAuth 登录可使用 `[[model_group.credentials]]` 数组（凭据非空时优先使用该数组）：支持可选 `label`、`weight`、`api_key = "secret://<key>"`（从 `zhuye-secrets` 加密密库解析）、`auth_mode`（`oauth_openai` / `oauth_copilot` / `oauth_minimax` / `oauth_mimo` / `oauth_cursor` / `api_key_secret`）及自定义 `extra_headers`（如智谱团队版 `Bigmodel-Organization` / `Bigmodel-Project`）。可用 `[active].credential = "<label>"` 钉住主条目（仅 cooldown 时 failover；组级隐式 `api_key` 的 label 固定为 `"default"`）。
+多账号与 OAuth 登录可使用 `[[model_group.credentials]]` 数组（凭据非空时优先使用该数组）：支持可选 `label`、`weight`、`api_key = "secret://<key>"`（从 `secrets` 加密密库解析）、`auth_mode`（`oauth_openai` / `oauth_copilot` / `oauth_minimax` / `oauth_mimo` / `oauth_cursor` / `api_key_secret`）及自定义 `extra_headers`（如智谱团队版 `Bigmodel-Organization` / `Bigmodel-Project`）。可用 `[active].credential = "<label>"` 钉住主条目（仅 cooldown 时 failover；组级隐式 `api_key` 的 label 固定为 `"default"`）。
 
 ## Persona / 用户偏好([active].persona)
 
@@ -124,7 +124,7 @@ telemetry(synthetic 标记),但不进会话 token 预算、不写 rollout。Anth
 
 ## 工具结果预算([tool_results])
 
-宿主事件保留工具的原始结果；`ToolExecutionQueue` 通过 `ResultBudget`（`zhuye-config` 默认值：`max_inline_bytes = 100_000`、`preview_chars = 2_000`、`persist = true`、`emit_locator = true`）调用 `apply_with_locator` 溢出落盘到 `$ZHUYE_HOME/artifacts/<call_id>.txt`，在 `emit_locator = true` 时登记按线程隔离的 `SpillLocator` 句柄供 `fetch_artifact` 分段读取。在模型边界（`tool_exec` / `check_stop`）处，`limit_model_content` 另将送入模型上下文与会话记录的文本统一控制在 `min(max_inline_bytes, 12 KiB)` 以内，超限写往工作区 `.zhuye/spill/` 并交由 `read` 按字节分页读回（该模型边界路径不使用 `emit_locator`）。`persist = false` 时不保存全文，改为保留首尾并截断中间。
+宿主事件保留工具的原始结果；`ToolExecutionQueue` 通过 `ResultBudget`（`config` 默认值：`max_inline_bytes = 100_000`、`preview_chars = 2_000`、`persist = true`、`emit_locator = true`）调用 `apply_with_locator` 溢出落盘到 `$ZHUYE_HOME/artifacts/<call_id>.txt`，在 `emit_locator = true` 时登记按线程隔离的 `SpillLocator` 句柄供 `fetch_artifact` 分段读取。在模型边界（`tool_exec` / `check_stop`）处，`limit_model_content` 另将送入模型上下文与会话记录的文本统一控制在 `min(max_inline_bytes, 12 KiB)` 以内，超限写往工作区 `.zhuye/spill/` 并交由 `read` 按字节分页读回（该模型边界路径不使用 `emit_locator`）。`persist = false` 时不保存全文，改为保留首尾并截断中间。
 
 ```toml
 [tool_results]
@@ -193,7 +193,7 @@ scope = "mcp:tools"
 # authorization_url / token_url 缺省时按 RFC 9728（受保护资源元数据）与 RFC 8414（授权服务器元数据）自动发现
 ```
 
-`authorization_code` 流程内置 PKCE S256、`LoopbackAuthServer`（临时监听 `127.0.0.1:0`）及 `zhuye-secrets` 加密缓存与自动续期回写；浏览器打开与系统弹窗由宿主发起。
+`authorization_code` 流程内置 PKCE S256、`LoopbackAuthServer`（临时监听 `127.0.0.1:0`）及 `secrets` 加密缓存与自动续期回写；浏览器打开与系统弹窗由宿主发起。
 
 ## 回合调度([turn_scheduling])
 

@@ -1,12 +1,12 @@
 //! 社区样例:Rust 实现 `zhuye:plugin/zhuye-hook` 世界。
 //!
 //! 决策 JSON 协议与 shell hook 的 stdout 一致(`decision` 字段,权威
-//! 定义见 `crates/resources/zhuye-wasm/wit/plugin.wit` 注释与 crates/abilities/zhuye-hooks/src/
+//! 定义见 `crates/resources/wasm/wit/plugin.wit` 注释与 crates/abilities/hooks/src/
 //! shell.rs)。本样例对 PostToolUse 一律 Allow,并对 bash 工具注入一条
 //! 提醒,演示 `inject` 决策的进程内形态。
 
 wit_bindgen::generate!({
-    path: "../../../../../crates/resources/zhuye-wasm/wit",
+    path: "../../../../../crates/resources/wasm/wit",
     world: "zhuye:plugin/zhuye-hook@0.1.0",
 });
 

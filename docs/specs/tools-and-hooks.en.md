@@ -2,15 +2,15 @@
 
 <p align="center">  <a href="tools-and-hooks.md">中文</a> · <b>English</b>  </p>
 
-> This is the design-contract document for the `zhuye-tools` /
-> `zhuye-hooks` crates; source doc-comments reference sections of this
+> This is the design-contract document for the `tools` /
+> `hooks` crates; source doc-comments reference sections of this
 > page in `§N.M` form. Behavior is defined by the code — where this
 > document and the code disagree, treat it as a doc bug; feel free to
 > fix the docs or file an issue.
 
 ## §1 Tool overview and registry layering
 
-The `Tool` trait (`zhuye-tools/src/tool.rs`) is the common contract of
+The `Tool` trait (`tools/src/tool.rs`) is the common contract of
 all tools: `name` / `description` / `parameters_schema` (JSON Schema
 2020-12) / `is_concurrency_safe` / `execute(ctx, args)`.
 
@@ -51,7 +51,7 @@ There are 25 core built-in tools (`BUILTIN_TOOL_COUNT` = 22 unconditional +
 **unconditionally registered** tools — with every gate and optional bundled plugin off, the registry holds
 these 22 base tools), registered
 uniformly by `register_builtin_tools`, implemented in
-`crates/abilities/zhuye-tools/src/builtins/` (`ast` lives in `zhuye-ast` and is registered at startup; `memory` / `preference` / `cron` / `queue` live in `zhuye-session`; `EnterPlanMode` / `ExitPlanMode` / `PlanWrite` register via the default-ON `PlanModePlugin`; `goal` registers via `GoalModePlugin`, alongside built-in `RuntimePlugin` tools `background_wait`, `background_kill`, `code_execute`, `code_store`, `fetch_artifact`, `privacy_status`, `present`, `arena_compare`, `arena_vote`, `memory_curator_*`, `skill_candidate_*`, `harness_profile_status`, and `workflow_*`). The core
+`crates/abilities/tools/src/builtins/` (`ast` lives in `ast` and is registered at startup; `memory` / `preference` / `cron` / `queue` live in `session`; `EnterPlanMode` / `ExitPlanMode` / `PlanWrite` register via the default-ON `PlanModePlugin`; `goal` registers via `GoalModePlugin`, alongside built-in `RuntimePlugin` tools `background_wait`, `background_kill`, `code_execute`, `code_store`, `fetch_artifact`, `privacy_status`, `present`, `arena_compare`, `arena_vote`, `memory_curator_*`, `skill_candidate_*`, `harness_profile_status`, and `workflow_*`). The core
 registration list = 22 unconditional + 3 gated plugin tools (`web_search` /
 `notebook_edit` on by default, `deferred_call` off by default; controllable
 wholesale via `[plugins]` profile and enabled/disabled lists — see [features.en.md](../architecture/features.en.md)
@@ -86,7 +86,7 @@ worktree family is PascalCase**, everything else is snake_case.
 | `EnterPlanMode` / `ExitPlanMode` / `PlanWrite` | the control plane of the read-only plan mode |
 | `EnterWorktree` / `ExitWorktree` | enter / exit a temporary git worktree |
 | `checkpoint` / `rewind` | git snapshots: create / roll back a `zhuye-checkpoint` snapshot (§10) |
-| `ast` | tree-sitter AST code structure search, reference lookup, `CodeGraph`, and `RenamePlan` (`zhuye-ast`, registered by runtime) |
+| `ast` | tree-sitter AST code structure search, reference lookup, `CodeGraph`, and `RenamePlan` (`ast`, registered by runtime) |
 | `preference` | read/record user-preference hypotheses into `$ZHUYE_HOME/preferences.json` (`pending` until confirmed via `zhuye preference accept`) |
 
 Common conventions:
@@ -98,7 +98,7 @@ Common conventions:
 - tool output is uniformly `ToolOutput { content, is_error, metadata,
   elapsed_ms }`. **Each tool has its own truncation ceiling** (see the
   table below); there is no uniform 16 KiB truncation; 16 KiB is the
-  per-field on-disk ceiling for rollout JSONL (`zhuye-rollout`) and is
+  per-field on-disk ceiling for rollout JSONL (`rollout`) and is
   unrelated to tool output.
 
 | Tool | Ceiling | Beyond it |
@@ -110,7 +110,7 @@ Common conventions:
 | `web_fetch` | body 5 MiB / markdown 50,000 bytes | reports `body_truncated` / a markdown truncation marker |
 | `web_search` | body 2 MiB / output 8,000 bytes | accumulates entry by entry until the cap, then stops |
 
-Inside `ToolExecutionQueue`, `ResultBudget` (`zhuye-config` defaults: `max_inline_bytes = 100_000`, `preview_chars = 2_000`, `persist = true`, `emit_locator = true`) calls `apply_with_locator` to spill overflow to `$ZHUYE_HOME/artifacts/<call_id>.txt` and register `SpillLocator` handles for `fetch_artifact`. Separately, at the model context boundary (`tool_exec` / `check_stop`), `limit_model_content` caps tool/subagent text entering model history and rollout at `min(max_inline_bytes, 12 KiB)`, replacing larger text with an 8 KiB preview and a path under `.zhuye/spill/` for `read`.
+Inside `ToolExecutionQueue`, `ResultBudget` (`config` defaults: `max_inline_bytes = 100_000`, `preview_chars = 2_000`, `persist = true`, `emit_locator = true`) calls `apply_with_locator` to spill overflow to `$ZHUYE_HOME/artifacts/<call_id>.txt` and register `SpillLocator` handles for `fetch_artifact`. Separately, at the model context boundary (`tool_exec` / `check_stop`), `limit_model_content` caps tool/subagent text entering model history and rollout at `min(max_inline_bytes, 12 KiB)`, replacing larger text with an 8 KiB preview and a path under `.zhuye/spill/` for `read`.
 The host receives the original `tool_call_end` output; model history and resumed
 history receive the capped preview. A failed spill is reported explicitly, and
 image blocks are not subject to this text budget.
@@ -145,7 +145,7 @@ Per-tool details:
   defaults to 500ms).
 - §2.4 `grep`: `ignore::WalkBuilder` traversal + regex; the sorting
   argument is `rank`, taking `regex` (default) / `bm25` (mirrors
-  `zhuye-bm25`). Output is paths relative to the workspace.
+  `bm25`). Output is paths relative to the workspace.
 - §2.5 `glob`: pattern / path; also walks the ignore tree (respecting
   .gitignore). The current implementation strips a leading `*.` and does
   **path substring / suffix matching** (not full glob syntax), sorting by
@@ -156,7 +156,7 @@ standalone tool.
 
 ## §3 Tool execution queue and concurrency model
 
-`ToolExecutionQueue` (`zhuye-tools/src/queue.rs`):
+`ToolExecutionQueue` (`tools/src/queue.rs`):
 
 - consecutive tools with `is_concurrency_safe() == true` (`read` / `grep` / `glob` / `web_search`, etc.) run concurrently; unsafe tools (`bash` / `write` / `edit`, as well as `web_fetch` which returns `is_concurrency_safe() == false`) act as barriers, waiting for preceding tools and completing before subsequent tools start; results preserve submission order;
 - the queue consumes hook decisions: a PreToolUse `Deny` becomes an
@@ -168,7 +168,7 @@ standalone tool.
 
 ## §4 Hook events and the decision protocol
 
-### §4.1 Events (16 kinds, `zhuye-hooks/src/event.rs`)
+### §4.1 Events (16 kinds, `hooks/src/event.rs`)
 
 | Event | Trigger point | Can the hook veto |
 |---|---|---|
@@ -242,7 +242,7 @@ distinguishes "never read" / "stale (mtime drift)".
 
 ## §5 Built-in hooks and the config schema
 
-Built-in hooks (`zhuye-hooks/src/builtins/`):
+Built-in hooks (`hooks/src/builtins/`):
 
 - §5.1 `SearchBudgetHook`: a per-turn PreToolUse budget defaulting to
   `max_calls = 20` across `["grep", "glob", "read"]` (`turn_id`-scoped);
@@ -278,12 +278,12 @@ search_tools = ["grep", "glob"]
 
 [hooks.verification]
 run_on_stop = true
-test_command = "cargo test -p zhuye-core --lib"
+test_command = "cargo test -p core --lib"
 ```
 
 Available subsections: `search_budget` / `test_runner` /
 `plan_completion` / `verification` / `langfuse_tracker` /
-`read_before_edit`. (`HooksConfig` in `zhuye-hooks/src/config.rs` is the
+`read_before_edit`. (`HooksConfig` in `hooks/src/config.rs` is the
 hooks-side mirror of the same field set, without `read_before_edit`;
 that field only exists on the config crate's `HooksSection`.)
 
@@ -319,7 +319,7 @@ applies to events carrying a tool name (`PreToolUse` / `PostToolUse` /
 
 ## §6 Permission modes & Policy v2
 
-7 protocol enum variants (defined in `zhuye-protocol`): active cycle is
+7 protocol enum variants (defined in `protocol`): active cycle is
 `Auto → Prompt → Plan` (`Deny` / `AcceptEdits` / `Bubble` / `Bypass` are
 **deprecated** legacy variants kept for wire/rollout compatibility;
 `SetPermissionMode(Bypass)` downgrades to `Prompt`, while unattended
@@ -330,7 +330,7 @@ tools and `Risky`/`Dangerous` bash, and presents the approval modal only
 for remaining/external/MCP tools (`FloorEnforcingTool` allows `Prompt |
 Plan | AcceptEdits` to satisfy external-tool Prompt floor).
 
-`zhuye-permissions` adds **Policy v2** (`policy.rs`: `PolicyEngine` with
+`permissions` adds **Policy v2** (`policy.rs`: `PolicyEngine` with
 `Precedence` `DenyWins`/`FirstMatch`/`LastMatch`, `RiskLabel` + hard
 `deny_labels`, `ControlPlaneSelfProtection`, stable `DecisionReason`,
 `UnspecifiedDefault`, and `unattended` downgrade from `Ask` to `Deny`),
@@ -392,8 +392,8 @@ latter two). **Every security checkpoint must use
 the `dangerous_bash` baseline, the risk grading, and the Plan mode
 determination all silently stop working.
 
-This function lives in `zhuye-protocol` because `zhuye-tools` and
-`zhuye-hooks` have a one-way dependency, and a normalization shared by
+This function lives in `protocol` because `tools` and
+`hooks` have a one-way dependency, and a normalization shared by
 both sides cannot sit in either layer (same reason as `ToolError`).
 
 ### Bash child process lifecycle
@@ -407,7 +407,7 @@ guaranteed to be terminated.
 
 ## §7 Approval gate (ApprovalGate)
 
-`zhuye-tools/src/approval/gate.rs`: public entry points are `ask_tool`,
+`tools/src/approval/gate.rs`: public entry points are `ask_tool`,
 `ask_tool_forced`, `ask_hook`, `ask_question`, `ask_user`, and
 `ask_user_opts`. `ask_tool` / `ask_hook` emit
 `EventMsg::ApprovalRequest` and wait for the `Op::ToolApproval`
@@ -424,7 +424,7 @@ auto-enables `allow_for_session`. A hook's `Ask` decision routes here via
 
 ### §8.1 OS-level sandbox (Seatbelt / Landlock)
 
-`zhuye-sandbox/src/os_sandbox.rs`: macOS Seatbelt (profile-level
+`sandbox/src/os_sandbox.rs`: macOS Seatbelt (profile-level
 policies, workspace-write default) / Linux Landlock (path whitelist).
 The OS sandbox is orthogonal to the permission mode (see §6). Linux
 subprocess execution uses seccomp to block network and Unix socket connections by
@@ -502,7 +502,7 @@ mode, see [plan-mode.en.md](../architecture/plan-mode.en.md).
 
 ## §10 git capability family and checkpoint (absorbed from the client, WP8/17)
 
-### §10.1 Snapshot semantics (zhuye-git::checkpoint)
+### §10.1 Snapshot semantics (git::checkpoint)
 
 - **Tag-ified**: every snapshot from `CheckpointTool::create` /
   `RewindTool` is a commit with a `zhuye-checkpoint:` subject plus a
@@ -533,7 +533,7 @@ mode, see [plan-mode.en.md](../architecture/plan-mode.en.md).
   checkpoint failure must not cause an infinite continuation loop
   (failure details go to stderr).
 
-### §10.3 Assistant output directives (zhuye-git::directives)
+### §10.3 Assistant output directives (git::directives)
 
 Inline directives of the form
 `::git-{stage,commit,create-branch,push,create-pr}{cwd=…}` are stripped

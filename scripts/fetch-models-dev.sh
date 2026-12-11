@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 拉取 models.dev api.json 并生成 zhuye-llm 内嵌快照。
+# 拉取 models.dev api.json 并生成 llm 内嵌快照。
 #
-# 产物两个,都落在 crates/abilities/zhuye-llm/assets/:
+# 产物两个,都落在 crates/abilities/llm/assets/:
 #   - api.json.gz      原始 api.json 的 gzip(口径与运行时拉取完全一致,
 #                      聚合/投票在 Rust 加载期完成,快照与缓存共用
 #                      DevCatalog::parse_api 一条解析路径,不存在格式漂移)
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="$ROOT/crates/abilities/zhuye-llm/assets"
+OUT_DIR="$ROOT/crates/abilities/llm/assets"
 URL="${MODELS_DEV_URL:-https://models.dev/api.json}"
 
 mkdir -p "$OUT_DIR"

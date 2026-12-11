@@ -63,7 +63,7 @@ Gemini CLI / DeepSeek / GLM / Grok / MiniMax / Step / MiMo),二级是该工具
 登记在 `archive_collection` + `archive_files` 段,漂移检测互不干扰。
 
 ```text
-crates/abilities/zhuye-prompt/prompts/tools/
+crates/abilities/prompt/prompts/tools/
 ├── claude-code/   # 13 个模型档:opus-4.6 … fable-5.2
 ├── codex/         # 9 个模型/人格档:gpt-5.5, gpt-5.6, gpt-6-[astra|luna|sol], …
 ├── kimi/          # kimi-2.6, kimi-3

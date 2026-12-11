@@ -507,7 +507,7 @@ describe('TS SDK 绑定层 × 真二进制', () => {
   it('K10: plugins 选项显式加载插件并上报 plugin_loaded', async () => {
     // `plugins: ['demo@inline']` 经 --plugin 传给 serve(覆盖 config,
     // 而非配置驱动);启动时上报 plugin_loaded 全局事件。
-    // 依据:crates/runtime/zhuye-exec/src/headless.rs resolve_enabled_plugins、
+    // 依据:crates/runtime/exec/src/headless.rs resolve_enabled_plugins、
     // sdks/typescript/src/agent.ts serveArgs。
     const pluginDir = join(ROOT, 'plugins', 'plugin-demo');
     if (!existsSync(pluginDir)) {

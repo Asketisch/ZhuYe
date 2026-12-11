@@ -25,7 +25,7 @@ package.json) via `scripts/release_sdk.sh`:
 |---|---|
 | `dispatch-guard` | trigger guard (only main / tags may trigger) |
 | `gate` | four-place version consistency check + offline tests for both SDKs (mock, no network); on failure, all later jobs are skipped |
-| `binaries` | compile `zhuye-cli` release binaries for 6 platforms |
+| `binaries` | compile `cli` release binaries for 6 platforms |
 | `npm-platform` | assemble the 6 platform sub-packages (binary + generated manifest) |
 | `pypi` | 6 platform wheels (maturin auto platform tags, embedded binary) |
 | `pypi-sdist` | pure source sdist + `twine check` |

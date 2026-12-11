@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# tests/rust/env_lock_stress.sh —— env 竞态回归压测(zhuye-config)。
+# tests/rust/env_lock_stress.sh —— env 竞态回归压测(config)。
 #
 # 背景(`44ae3da` 修复的回归门禁):
-#   zhuye-config 的测试进程里,load.rs 的 zhuye_home_redirects_config_load
+#   config 的测试进程里,load.rs 的 zhuye_home_redirects_config_load
 #   并发改写 ZHUYE_HOME;paths.rs 的 data_path_appends_subdirectories 要
 #   **读两次** env(data_dir + data_path 内部各一次)。改写用的是函数局部
 #   锁,锁不住 paths.rs 的读者 —— 两次读取落在并发改写的前后两侧时断言
@@ -57,7 +57,7 @@ env_lock_stress() {
     local fails=0
     start_load
     for i in $(seq 1 "$RUNS"); do
-        if cargo test -p zhuye-config --lib --quiet; then
+        if cargo test -p config --lib --quiet; then
             # 每 5 轮报一次进度,避免 CI 长时间静默。
             if [ $((i % 5)) -eq 0 ]; then
                 echo "  …… $i/$RUNS 轮通过"
@@ -69,12 +69,12 @@ env_lock_stress() {
     done
     stop_load
     if [ "$fails" -gt 0 ]; then
-        echo "  zhuye-config lib 压测:$RUNS 轮中失败 $fails 轮"
+        echo "  config lib 压测:$RUNS 轮中失败 $fails 轮"
         return 1
     fi
 }
 
-tcase "zhuye-config env 竞态压测(连跑 ${RUNS} 轮,全过才算过)" env_lock_stress
+tcase "config env 竞态压测(连跑 ${RUNS} 轮,全过才算过)" env_lock_stress
 
 tfinish "env_lock_stress.sh" || exit 1
 exit 0

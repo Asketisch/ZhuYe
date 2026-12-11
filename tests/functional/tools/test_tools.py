@@ -198,7 +198,7 @@ def test_T1_内置工具调用(serve_session, mock_script) -> None:
 def test_T2_模型调未注册工具_错误输出(serve_session, mock_script) -> None:
     """模型调不存在的工具 → tool_call_end(is_error=true,含 `tool not found`)。
 
-    依据:crates/abilities/zhuye-tools/src/queue.rs:296-304。
+    依据:crates/abilities/tools/src/queue.rs:296-304。
     """
     require_binary()
     script = mock_script(
@@ -222,7 +222,7 @@ def test_T2_模型调未注册工具_错误输出(serve_session, mock_script) ->
 def test_T3_远程工具往返(serve_session, mock_script) -> None:
     """register_tools → 模型调用 → `tool_execution_request`(全局)→ 回执 → tool_call_end。
 
-    依据:crates/abilities/zhuye-tools/src/execution/remote.rs:66-110;
+    依据:crates/abilities/tools/src/execution/remote.rs:66-110;
     sdks/PROTOCOL.md §5(远程工具执行流)。
 
     注意 call_id 的两套语义:`tool_execution_request.call_id` 是桥生成的
@@ -330,12 +330,12 @@ def test_T4_远程工具失败回执(serve_session, mock_script) -> None:
 def test_T5_工具审批全链路(serve_session, mock_script, sandbox) -> None:
     """MCP 工具(Prompt 权限)→ approval_request → 回执 → 工具真执行 → turn_complete。
 
-    依据:crates/runtime/zhuye-core/src/submission_loop.rs:173-180
+    依据:crates/runtime/core/src/submission_loop.rs:173-180
     (ZHUYE_APPROVALS=1 开启 gate)。
     """
     require_binary()
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
     sandbox.write_config(
         f'\n[mcp_servers.fsx]\ntype = "stdio"\ncommand = "{MOCK_MCP}"\n'
     )
@@ -386,11 +386,11 @@ def test_T5_工具审批全链路(serve_session, mock_script, sandbox) -> None:
 def test_T6_审批deny_工具不执行(serve_session, mock_script, sandbox) -> None:
     """审批回 deny → 工具**未执行**,tool_call_end(is_error=true),turn 仍收尾。
 
-    依据:crates/abilities/zhuye-tools/src/approval/mod.rs:96-110。
+    依据:crates/abilities/tools/src/approval/mod.rs:96-110。
     """
     require_binary()
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
     sandbox.write_config(
         f'\n[mcp_servers.fsx]\ntype = "stdio"\ncommand = "{MOCK_MCP}"\n'
     )
@@ -842,8 +842,8 @@ def test_T11_memory工具读写删全链路(serve_session, mock_script, sandbox)
     MEMORY.md 落盘形态(`## <key>` 块)、读回内容、删除后条目消失,
     以及 rollout 的 MemoryAccess::Write 审计记录(字段级)。
 
-    依据:crates/abilities/zhuye-memory/src/edit.rs(条目级编辑)+
-    crates/runtime/zhuye-exec/src/memory_tool.rs(工具面)。
+    依据:crates/abilities/memory/src/edit.rs(条目级编辑)+
+    crates/runtime/exec/src/memory_tool.rs(工具面)。
     """
     import json
 
@@ -917,7 +917,7 @@ def test_T12_sandbox配置下沉显式关闭与env逃生口(serve_session, mock_
     `Some(false)`,用户关不掉);env `ZHUYE_SANDBOX_OS_LEVEL=1` 仍可临时
     覆盖回来(逃生口)。
 
-    依据:crates/resources/zhuye-sandbox/src/os_sandbox.rs
+    依据:crates/resources/sandbox/src/os_sandbox.rs
     `resolve_enabled`(env > config > 基线)+ headless 的
     `AgentConfig.sandbox_default` 注入(取代 unsafe set_var 桥接)。
     """
@@ -946,7 +946,7 @@ def test_T12_sandbox配置下沉显式关闭与env逃生口(serve_session, mock_
     # 故验证 config 下沉管道需同时打开显式逃生口
     # ZHUYE_UNTRUSTED_ALLOW_BARE=1 —— 闸门放行(BareByOverride)后,
     # Some(false) 的关闭语义才对这条 bash 生效。逃生口缺省时该场景
-    # 写入会被强制沙箱拒绝(S2 的正确行为,见 zhuye-sandbox::untrusted)。
+    # 写入会被强制沙箱拒绝(S2 的正确行为,见 sandbox::untrusted)。
     sandbox.write_config('\n[sandbox]\nos_level = false\n')
     with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script),
                             "ZHUYE_SANDBOX_STRICT": "0",

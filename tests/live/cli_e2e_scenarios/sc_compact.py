@@ -1,6 +1,6 @@
 """compact 组场景:上下文压缩的机制回归。
 
-引擎事实(与 zhuye-compact / zhuye-core 对齐,改动需同步改本文件):
+引擎事实(与 compact / core 对齐,改动需同步改本文件):
 
 - 触发阈值 = 模型上下文窗口 × `[compact].trigger_ratio`(默认 0.85);
   比较量 = max(最近一次 LLM 上报 input_tokens, 本地估算);

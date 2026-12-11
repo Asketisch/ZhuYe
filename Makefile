@@ -8,7 +8,7 @@ GC_DAYS ?= 7
 
 ## build: 以 release 模式编译(等价于 scripts/build.sh --dry)
 build:
-	cargo build --release -p zhuye-cli
+	cargo build --release -p cli
 
 ## run: 构建并打印 CLI 帮助(本仓库二进制无 TUI 子命令,TUI 在 Zhuye-CLI 仓库)
 run: build
@@ -54,7 +54,7 @@ test-changed:
 check:
 	cargo check --workspace
 
-## check-fast: 快速类型检查单个 crate(示例:make check-fast C=zhuye-core)
+## check-fast: 快速类型检查单个 crate(示例:make check-fast C=core)
 check-fast:
 	cargo check -p $(C)
 

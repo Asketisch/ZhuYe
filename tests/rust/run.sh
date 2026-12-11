@@ -6,7 +6,7 @@
 #   2. cli_core.sh          核心 CLI 端到端(exec/serve/session/traces/login/config)
 #   3. cli_modules.sh       模块 CLI 端到端(mcp/lsp/plugin/task/pipeline/discussion/...)
 #   4. examples_e2e.sh      zhuye 库 examples 冒烟
-#   5. env_lock_stress.sh   zhuye-config env 竞态回归压测(44ae3da 门禁)
+#   5. env_lock_stress.sh   config env 竞态回归压测(44ae3da 门禁)
 #  (tools_drive.sh 已迁入 functional/test_tools.py T30–T38,见 §9 迁移路线)
 #
 # `ZHUYE_SKIP_WORKSPACE=1` 时跳过第 1 步(cargo test / clippy / fmt / doc)
@@ -25,7 +25,7 @@ cd "$ROOT"
 # release 二进制不存在则构建(幂等)
 if [ ! -x "$ZHUYE_BIN" ]; then
     echo "── 构建 release 二进制 ──"
-    cargo build --release -p zhuye-cli --quiet || exit 2
+    cargo build --release -p cli --quiet || exit 2
 fi
 
 TOTAL_RC=0
@@ -63,7 +63,7 @@ bash "$HERE/examples_e2e.sh" || TOTAL_RC=1
 
 echo
 echo "════════════════════════════════════════════════"
-echo "  5/5 zhuye-config env 竞态回归压测"
+echo "  5/5 config env 竞态回归压测"
 echo "════════════════════════════════════════════════"
 bash "$HERE/env_lock_stress.sh" || TOTAL_RC=1
 

@@ -1,0 +1,31 @@
+[package]
+name = "prompt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: layered system prompt and Anthropic cache_control injection"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_prompt"
+
+[features]
+default = []
+experimental = []
+
+[dependencies]
+protocol = { workspace = true }
+config   = { workspace = true }
+llm      = { workspace = true }
+minijinja          = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+sha1               = "0.10"
+thiserror          = { workspace = true }
+tracing            = { workspace = true }
+
+[dev-dependencies]
+tempfile           = "3"
+
+[lints]
+workspace = true

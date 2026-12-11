@@ -14,7 +14,7 @@
 SDK 通过 spawn `zhuye serve` 子进程工作。开发自源码时先编出二进制:
 
 ```bash
-cargo build -p zhuye-cli
+cargo build -p cli
 ZHUYE_BIN="$PWD/target/debug/zhuye" ZHUYE_MODEL=mock python3 -c \
   "from zhuye import ZhuyeAgent; print(ZhuyeAgent.spawn().prompt('hello')); ..."
 ```
@@ -163,7 +163,7 @@ await agent.close();
 
 ## Native Python 绑定(PyO3:`zhuye-py`)
 
-除基于 `zhuye serve` 子进程的 `zhuye` Python SDK(`sdks/python`)外,`crates/runtime/zhuye-py` 提供原生 PyO3 扩展模块 `zhuye_py`，无需子进程即可直接嵌入 Rust 引擎:
+除基于 `zhuye serve` 子进程的 `zhuye` Python SDK(`sdks/python`)外,`crates/runtime/py` 提供原生 PyO3 扩展模块 `zhuye_py`，无需子进程即可直接嵌入 Rust 引擎:
 
 - **`ZhuyeBuilder(model)`**:`workspace` / `approvals` / `plan_mode` / `plugins` / `prompts_dir` / `prompt_profile` / `describe` / `build`
 - **`Zhuye`**:`model` / `workspace` / `approvals_enabled` / `run(prompt)`

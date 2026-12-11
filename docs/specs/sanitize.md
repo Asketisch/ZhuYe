@@ -2,9 +2,9 @@
 
 <p align="center">  <b>中文</b> · <a href="sanitize.en.md">English</a>  </p>
 
-> 实现见 `zhuye-tools/src/sanitize/mod.rs` 与
-> `zhuye-sanitize`(独立 pattern 库);配置 schema 见
-> `zhuye-config/src/schema/mod.rs::SanitizeSection`。
+> 实现见 `tools/src/sanitize/mod.rs` 与
+> `sanitize`(独立 pattern 库);配置 schema 见
+> `config/src/schema/mod.rs::SanitizeSection`。
 
 ## 1. 目的
 
@@ -70,7 +70,7 @@ pii = "observe"              # "off" | "observe"(默认) | "enforce"(正文改�
 ## 4. 应用点
 
 - 工具输出进上下文前(`ToolOutput` 序列化路径);
-- rollout JSONL 写盘前（**先做密钥脱敏，再对超 16 KiB 的字符串字段截断**，见 `zhuye-rollout/src/redact.rs`）；
+- rollout JSONL 写盘前（**先做密钥脱敏，再对超 16 KiB 的字符串字段截断**，见 `rollout/src/redact.rs`）；
 - 遥测日志 `~/.zhuye/traces/log/` 与 LLM trace(`~/.zhuye/traces/model-io/`)写盘前。
 
 密钥**来源**侧的防护是另一层:MCP 子进程 `env_clear()` 只传白名单
@@ -79,7 +79,7 @@ env;credential 支持 env 引用而非明文落 config。两层叠加 —— 来
 
 ## 5. 提示注入检测(config.toml `[prompt_guard]`)
 
-与上面的**输出侧**密钥脱敏互补,`zhuye-sanitize::prompt_guard` 在**不可信
+与上面的**输出侧**密钥脱敏互补,`sanitize::prompt_guard` 在**不可信
 文本进入模型上下文之前**做注入扫描。**F01 起默认开启**(此前为 opt-in)。
 两个运行时接线点:
 
@@ -117,7 +117,7 @@ registry、输出侧在 queue,共享同一实例),通过 `Op::QueryGuardStats` �
 
 ## 出站与流式双向可逆脱敏（`privacy-masking`）
 
-除上述**单向**工具输出与落盘脱敏之外，系统还默认挂载进程内 `RuntimePlugin` **`privacy-masking`**，通过 [`LlmTrafficTransform`](../../crates/abilities/zhuye-sanitize/src/traffic.rs) 契约对离机模型流量执行**会话级可逆替换**（单会话映射表上限 **4096** 条，可用 `privacy_status` 工具查看状态，并用 `safe_markers` 免除自定义 `[sanitize].marker` 被二次掩码）：
+除上述**单向**工具输出与落盘脱敏之外，系统还默认挂载进程内 `RuntimePlugin` **`privacy-masking`**，通过 [`LlmTrafficTransform`](../../crates/abilities/sanitize/src/traffic.rs) 契约对离机模型流量执行**会话级可逆替换**（单会话映射表上限 **4096** 条，可用 `privacy_status` 工具查看状态，并用 `safe_markers` 免除自定义 `[sanitize].marker` 被二次掩码）：
 
 - **出站脱敏**：请求发送前，对文本块与历史消息中的工具参数统一扫描 `zhuye_sanitize::default_patterns` 密钥规则及 `zhuye_tools::sanitize::pii::default_pii_rules` 个人敏感信息规则，替换为仅驻留内存映射表的占位符 `{{PRIV_<KIND>_<ID>}}`（`allowlist` 与 `ignore_loopback_ip = true` 时的回环地址 `127.0.0.1` / `0.0.0.0` 按配置放行）。
 - **流式还原**：单条流式通道通过 `StreamDeltaUnmasker` 与 `DelimitedPlaceholderBuffer` 跨 SSE chunk 及 UTF-8 边界无损缓冲并还原占位符；工具派发前经 `unmask_tool_args` 在 `ToolExecutionQueue` 内存中还原真实参数，落盘 rollout 仍保留脱敏态。

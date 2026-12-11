@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 # maturin 形式依赖:pyproject 的 bindings=bin 要求 manifest 里有个 bin
-# target 才能构建。真正的平台二进制由 CI 从 zhuye-cli 编译后拷入
+# target 才能构建。真正的平台二进制由 CI 从 cli 编译后拷入
 # zhuye/bin/ 作为包数据(见 release-sdks.yml 的 pypi job),不经过这里
 # —— 本 stub 只为让 maturin 满意,产物是 venv scripts 里的一个无害
 # 占位文件,刻意保持最小。

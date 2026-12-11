@@ -74,7 +74,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       # Windows 上文件锁(code 5)对并发 cargo 进程敏感 —— 单线程测试进程。
-      - run: cargo test -p zhuye-tools -p zhuye-config -p zhuye-core -p zhuye-rollout --lib
+      - run: cargo test -p tools -p config -p core -p rollout --lib
 
   check:
     name: cargo check
@@ -194,13 +194,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y jq
       - run: pip install pytest maturin
       - name: build zhuye binary (release)
-        run: cargo build --release -p zhuye-cli
+        run: cargo build --release -p cli
       # 这些产物缺失时对应能力用例会跳过，必须在门禁中显式构建。
       # computer-use / browser / memory-distill 不启用重依赖 feature，以覆盖无图形/无本地模型环境降级。
       - name: build plugin servers (插件能力用例需要)
-        run: cargo build --release -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools -p zhuye-memory-distill -p zhuye-code-search --bins
+        run: cargo build --release -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
       - name: build mock MCP server (审批用例需要)
-        run: cargo build -p zhuye-mcp
+        run: cargo build -p mcp
       - run: npm ci
         working-directory: sdks/typescript
       - run: ./tests/run_all.sh functional
@@ -234,8 +234,8 @@ jobs:
       - run: pip install pytest
       - name: build zhuye and plugin binaries (release)
         run: |
-          cargo build --release -p zhuye-cli -p zhuye-kms -p zhuye-computer-use -p zhuye-browser -p zhuye-shell -p zhuye-git-tools -p zhuye-memory-distill -p zhuye-code-search --bins
-          cargo build -p zhuye-mcp -p zhuye-lsp -p zhuye-eval
+          cargo build --release -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
+          cargo build -p mcp -p lsp -p eval
       - run: ./tests/run_all.sh e2e-gateway
 
   nightly-quality:
@@ -249,13 +249,13 @@ jobs:
         with:
           workspaces: '. -> target'
       - name: Build release runtime
-        run: cargo build --release -p zhuye-cli --locked
+        run: cargo build --release -p cli --locked
       - name: Run sustained protocol fuzz
-        run: ZHUYE_FUZZ_CASES=100000 cargo test -p zhuye-protocol --test event_mutation_fuzz --locked
+        run: ZHUYE_FUZZ_CASES=100000 cargo test -p protocol --test event_mutation_fuzz --locked
       - name: Run storage fault matrix
-        run: cargo test -p zhuye-rollout --test resume_loads_history record_fails_on --locked
+        run: cargo test -p rollout --test resume_loads_history record_fails_on --locked
       - name: Run lock contention
-        run: cargo test -p zhuye-task --test file_store_lock_contention --locked
+        run: cargo test -p task --test file_store_lock_contention --locked
       - name: Run performance baseline
         run: BENCH_RUNS=10 ./scripts/bench.sh
       - name: Run env lock soak
@@ -263,7 +263,7 @@ jobs:
       # 核心语义差分(P1):同一提交的 release/debug 两个二进制对 5 个事故
       # 回放场景重放,零分歧预期 —— 验证差分链路本身在 CI 环境可跑且全绿。
       - name: Build debug runtime (差分候选)
-        run: cargo build -p zhuye-cli
+        run: cargo build -p cli
       - name: Run semantic differential (事故回放)
         env:
           ZHUYE_DIFF: "1"

@@ -7,72 +7,72 @@ exclude = [
 ]
 members = [
     # ── protocol ── 底层契约(被所有层依赖)
-    "crates/protocol/zhuye-protocol",
+    "crates/protocol/protocol",
 
     # ── abilities ── 能力原语层
-    "crates/abilities/zhuye-llm",
-    "crates/abilities/zhuye-tools",
-    "crates/abilities/zhuye-bm25",
-    "crates/abilities/zhuye-hooks",
-    "crates/abilities/zhuye-skills",
-    "crates/abilities/zhuye-memory",
-    "crates/abilities/zhuye-agent-def",
-    "crates/abilities/zhuye-prompt",
-    "crates/abilities/zhuye-compact",
-    "crates/abilities/zhuye-recovery",
-    "crates/abilities/zhuye-notes",
-    "crates/abilities/zhuye-sanitize",
-    "crates/abilities/zhuye-eval",
+    "crates/abilities/llm",
+    "crates/abilities/tools",
+    "crates/abilities/bm25",
+    "crates/abilities/hooks",
+    "crates/abilities/skills",
+    "crates/abilities/memory",
+    "crates/abilities/agent-def",
+    "crates/abilities/prompt",
+    "crates/abilities/compact",
+    "crates/abilities/recovery",
+    "crates/abilities/notes",
+    "crates/abilities/sanitize",
+    "crates/abilities/eval",
 
     # ── resources ── 配置/权限/插件/可观测性
-    "crates/resources/zhuye-config",
-    "crates/resources/zhuye-permissions",
-    "crates/resources/zhuye-plugin",
-    "crates/resources/zhuye-rollout",
-    "crates/resources/zhuye-telemetry",
-    "crates/resources/zhuye-sandbox",
-    "crates/resources/zhuye-audit",
-    "crates/resources/zhuye-secrets",
-    "crates/resources/zhuye-fs",
-    "crates/resources/zhuye-git",
-    "crates/resources/zhuye-ast",
-    "crates/resources/zhuye-wasm",
+    "crates/resources/config",
+    "crates/resources/permissions",
+    "crates/resources/plugin",
+    "crates/resources/rollout",
+    "crates/resources/telemetry",
+    "crates/resources/sandbox",
+    "crates/resources/audit",
+    "crates/resources/secrets",
+    "crates/resources/fs",
+    "crates/resources/git",
+    "crates/resources/ast",
+    "crates/resources/wasm",
 
     # ── orchestration ── 多 agent 编排层
-    "crates/orchestration/zhuye-subagent",
-    "crates/orchestration/zhuye-discussion",
-    "crates/orchestration/zhuye-task",
-    "crates/orchestration/zhuye-pipeline",
-    "crates/orchestration/zhuye-goal",
+    "crates/orchestration/subagent",
+    "crates/orchestration/discussion",
+    "crates/orchestration/task",
+    "crates/orchestration/pipeline",
+    "crates/orchestration/goal",
 
     # ── integrations ── 外部协议/平台集成
-    "crates/integrations/zhuye-mcp",
-    "crates/integrations/zhuye-lsp",
-    "crates/integrations/zhuye-integration",
-    "crates/integrations/zhuye-stream",
-    "crates/integrations/zhuye-computer-use",
-    "crates/integrations/zhuye-browser",
-    "crates/integrations/zhuye-shell",
-    "crates/integrations/zhuye-git-tools",
+    "crates/integrations/mcp",
+    "crates/integrations/lsp",
+    "crates/integrations/integration",
+    "crates/integrations/stream",
+    "crates/integrations/computer-use",
+    "crates/integrations/browser",
+    "crates/integrations/shell",
+    "crates/integrations/git-tools",
     # kms:本地知识库 wiki,plugins/kms 的能力本体(plugins/* 能力核心
     # 不进 SDK facade,与 computer-use/shell/git-tools 同款归位)。
-    "crates/integrations/zhuye-kms",
+    "crates/integrations/kms",
     # model-routing:自动切换模型插件本体(TierRouter / complexity / fallbacks / quota / models.dev)。
-    "crates/integrations/zhuye-model-routing",
+    "crates/integrations/model-routing",
     # memory-distill:端侧本地 GGUF 模型记忆沉淀与语义整理插件本体(plugins/memory-distill)。
-    "crates/integrations/zhuye-memory-distill",
+    "crates/integrations/memory-distill",
     # code-search:高性能代码索引检索插件本体(plugins/code-search,兼容 coidx)。
-    "crates/integrations/zhuye-code-search",
+    "crates/integrations/code-search",
 
     # ── runtime ── 运行时与入口
     # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),
     # 核心仓库的 `zhuye` 二进制不再含 TUI 子命令。TUI 二进制由 Zhuye-TUI 仓库提供。
-    "crates/runtime/zhuye-core",
-    "crates/runtime/zhuye-session",
-    "crates/runtime/zhuye-exec",
-    "crates/runtime/zhuye-cli",
-    "crates/runtime/zhuye",
-    "crates/runtime/zhuye-py",
+    "crates/runtime/core",
+    "crates/runtime/session",
+    "crates/runtime/exec",
+    "crates/runtime/cli",
+    "crates/runtime/facade",
+    "crates/runtime/py",
 ]
 
 [workspace.package]
@@ -110,56 +110,56 @@ manual_div_ceil    = { level = "allow", priority = 10 }
 
 [workspace.dependencies]
 # ── protocol ── 底层契约
-zhuye-protocol = { path = "crates/protocol/zhuye-protocol" }
+protocol = { path = "crates/protocol/protocol" }
 
 # ── abilities ── 能力原语层
-zhuye-llm        = { path = "crates/abilities/zhuye-llm" }
-zhuye-tools      = { path = "crates/abilities/zhuye-tools" }
-zhuye-hooks      = { path = "crates/abilities/zhuye-hooks" }
-zhuye-skills     = { path = "crates/abilities/zhuye-skills" }
-zhuye-memory     = { path = "crates/abilities/zhuye-memory" }
-zhuye-agent-def  = { path = "crates/abilities/zhuye-agent-def" }
-zhuye-prompt     = { path = "crates/abilities/zhuye-prompt" }
-zhuye-compact    = { path = "crates/abilities/zhuye-compact" }
-zhuye-recovery   = { path = "crates/abilities/zhuye-recovery" }
-zhuye-notes      = { path = "crates/abilities/zhuye-notes" }
-zhuye-sanitize   = { path = "crates/abilities/zhuye-sanitize" }
+llm        = { path = "crates/abilities/llm" }
+tools      = { path = "crates/abilities/tools" }
+hooks      = { path = "crates/abilities/hooks" }
+skills     = { path = "crates/abilities/skills" }
+memory     = { path = "crates/abilities/memory" }
+agent-def  = { path = "crates/abilities/agent-def" }
+prompt     = { path = "crates/abilities/prompt" }
+compact    = { path = "crates/abilities/compact" }
+recovery   = { path = "crates/abilities/recovery" }
+notes      = { path = "crates/abilities/notes" }
+sanitize   = { path = "crates/abilities/sanitize" }
 
 # ── resources ── 配置/权限/插件/可观测性
-zhuye-config      = { path = "crates/resources/zhuye-config" }
-zhuye-permissions = { path = "crates/resources/zhuye-permissions" }
-zhuye-plugin      = { path = "crates/resources/zhuye-plugin" }
-zhuye-rollout     = { path = "crates/resources/zhuye-rollout" }
-zhuye-telemetry   = { path = "crates/resources/zhuye-telemetry" }
-zhuye-sandbox     = { path = "crates/resources/zhuye-sandbox" }
-zhuye-secrets     = { path = "crates/resources/zhuye-secrets" }
-zhuye-audit       = { path = "crates/resources/zhuye-audit" }
-zhuye-fs          = { path = "crates/resources/zhuye-fs" }
-zhuye-git         = { path = "crates/resources/zhuye-git" }
-zhuye-ast         = { path = "crates/resources/zhuye-ast" }
-zhuye-wasm        = { path = "crates/resources/zhuye-wasm" }
+config      = { path = "crates/resources/config" }
+permissions = { path = "crates/resources/permissions" }
+plugin      = { path = "crates/resources/plugin" }
+rollout     = { path = "crates/resources/rollout" }
+telemetry   = { path = "crates/resources/telemetry" }
+sandbox     = { path = "crates/resources/sandbox" }
+secrets     = { path = "crates/resources/secrets" }
+audit       = { path = "crates/resources/audit" }
+fs          = { path = "crates/resources/fs" }
+git         = { path = "crates/resources/git" }
+ast         = { path = "crates/resources/ast" }
+wasm        = { path = "crates/resources/wasm" }
 
 # ── orchestration ── 多 agent 编排层
-zhuye-subagent    = { path = "crates/orchestration/zhuye-subagent" }
-zhuye-discussion  = { path = "crates/orchestration/zhuye-discussion" }
-zhuye-task        = { path = "crates/orchestration/zhuye-task" }
-zhuye-pipeline    = { path = "crates/orchestration/zhuye-pipeline" }
-zhuye-goal        = { path = "crates/orchestration/zhuye-goal" }
+subagent    = { path = "crates/orchestration/subagent" }
+discussion  = { path = "crates/orchestration/discussion" }
+task        = { path = "crates/orchestration/task" }
+pipeline    = { path = "crates/orchestration/pipeline" }
+goal        = { path = "crates/orchestration/goal" }
 
 # ── integrations ── 外部协议/平台集成
-# 注:zhuye-computer-use 不在此表 —— 它是被独立插件二进制消费的叶子 crate,
+# 注:computer-use 不在此表 —— 它是被独立插件二进制消费的叶子 crate,
 # 无 workspace 内依赖方(v0.2 起 browser 也不再依赖它,层内依赖例外已清零)。
-zhuye-mcp           = { path = "crates/integrations/zhuye-mcp" }
-zhuye-lsp           = { path = "crates/integrations/zhuye-lsp" }
-zhuye-integration   = { path = "crates/integrations/zhuye-integration" }
-zhuye-stream        = { path = "crates/integrations/zhuye-stream" }
-zhuye-model-routing = { path = "crates/integrations/zhuye-model-routing" }
+mcp           = { path = "crates/integrations/mcp" }
+lsp           = { path = "crates/integrations/lsp" }
+integration   = { path = "crates/integrations/integration" }
+stream        = { path = "crates/integrations/stream" }
+model-routing = { path = "crates/integrations/model-routing" }
 
 # ── runtime ── 运行时与入口
-zhuye-core    = { path = "crates/runtime/zhuye-core" }
-zhuye-session = { path = "crates/runtime/zhuye-session" }
-zhuye-exec    = { path = "crates/runtime/zhuye-exec" }
-zhuye      = { path = "crates/runtime/zhuye" }
+core    = { path = "crates/runtime/core" }
+session = { path = "crates/runtime/session" }
+exec    = { path = "crates/runtime/exec" }
+facade      = { path = "crates/runtime/facade" }
 
 # 公共外部依赖
 tokio              = { version = "1", features = ["full"] }
@@ -190,7 +190,7 @@ rmcp               = { version = "=3.10.0", features = [
     "transport-streamable-http-client-reqwest",
 ] }
 
-# LSP (v0.5) — 只取类型,JSON-RPC peer 自己在 `zhuye-lsp/transport.rs` 手写
+# LSP (v0.5) — 只取类型,JSON-RPC peer 自己在 `lsp/transport.rs` 手写
 # (对齐项目风格:mock_mcp_server 也是自己手写 JSON-RPC)。
 lsp-types         = { version = "=0.97", default-features = false }
 globset           = "0.4"
@@ -208,19 +208,19 @@ ignore  = "0.4"
 similar = "2"
 regex   = "1"
 rankfns = "0.1"
-zhuye-bm25 = { path = "crates/abilities/zhuye-bm25" }
+bm25 = { path = "crates/abilities/bm25" }
 # v1.0.0-rc4: `web_fetch` builtin —— HTML 转 Markdown。
 htmd        = "0.5"
 # v1.x skills.sh 市场与独立插件包安装:tarball 流式解包(tar+gzip,防 zip-slip)。
-# zhuye-skills 与 zhuye-plugin 消费。
+# skills 与 plugin 消费。
 tar         = "0.4"
 flate2      = "1"
 # 通用 lazy container(`WebSearchTool` 等延迟初始化的场景)。
 once_cell   = "1"
-# v1.9:输入侧提示注入检测(zhuye-sanitize::prompt_guard)的 SHA-256 指纹,
-# 与审计日志(zhuye-audit)的指纹算法保持一致。
+# v1.9:输入侧提示注入检测(sanitize::prompt_guard)的 SHA-256 指纹,
+# 与审计日志(audit)的指纹算法保持一致。
 sha2        = "0.11"
-# v1.9 S8:密钥加密存储(zhuye-secrets)。AES-256-GCM 认证加密 +
+# v1.9 S8:密钥加密存储(secrets)。AES-256-GCM 认证加密 +
 # HKDF-SHA256 每条目派生(per-entry salt),getrandom 由 aes-gcm 默认
 # feature 提供(Nonce/Key 生成用 OsRng)。
 aes-gcm     = "0.11"

@@ -232,7 +232,7 @@ def test_审批开启时MCP工具审批照走输出仍被拦(serve_session, mock
     批准后工具真执行,输出进上下文前仍被 guard 拦截(权限与 guard 两层独立)。"""
     require_binary()
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
     sandbox.write_config(
         f'\n[mcp_servers.fsx]\ntype = "stdio"\ncommand = "{MOCK_MCP}"\n'
     )

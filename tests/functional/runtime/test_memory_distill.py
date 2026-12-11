@@ -42,7 +42,7 @@ def _plugin_bin(name: str) -> Path:
     zhuye_bin = Path(os.environ.get("ZHUYE_BIN", str(ZHUYE_BIN))).resolve()
     target = zhuye_bin.parent / name
     if not target.is_file():
-        pytest.skip(f"缺少插件二进制:{target}(先跑 tests/run_all.sh 或 cargo build -p zhuye-memory-distill --bins)")
+        pytest.skip(f"缺少插件二进制:{target}(先跑 tests/run_all.sh 或 cargo build -p memory-distill --bins)")
     return target
 
 

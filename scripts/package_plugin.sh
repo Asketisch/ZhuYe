@@ -91,23 +91,23 @@ fi
 resolve_builtin_defaults() {
   case "$PLUGIN" in
     kms)
-      CARGO_PKG="${CARGO_PKG:-zhuye-kms}"
+      CARGO_PKG="${CARGO_PKG:-kms}"
       BINS_CSV="${BINS_CSV:-zhuye-kms-server}"
       ;;
     shell)
-      CARGO_PKG="${CARGO_PKG:-zhuye-shell}"
+      CARGO_PKG="${CARGO_PKG:-shell}"
       BINS_CSV="${BINS_CSV:-zhuye-shell-server}"
       ;;
     git-tools)
-      CARGO_PKG="${CARGO_PKG:-zhuye-git-tools}"
+      CARGO_PKG="${CARGO_PKG:-git-tools}"
       BINS_CSV="${BINS_CSV:-zhuye-git-tools-server,zhuye-cp-hook}"
       ;;
     computer-use)
-      CARGO_PKG="${CARGO_PKG:-zhuye-computer-use}"
+      CARGO_PKG="${CARGO_PKG:-computer-use}"
       BINS_CSV="${BINS_CSV:-zhuye-computer-use-server}"
       ;;
     code-search)
-      CARGO_PKG="${CARGO_PKG:-zhuye-code-search}"
+      CARGO_PKG="${CARGO_PKG:-code-search}"
       BINS_CSV="${BINS_CSV:-zhuye-code-search-server}"
       ;;
     *)

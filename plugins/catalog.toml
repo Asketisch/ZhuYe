@@ -18,7 +18,7 @@ release_url = "https://github.com/Asketisch/ZhuYe/releases"
 [[plugins]]
 dir = "kms"
 kind = "binary-release"
-source_crate = "crates/integrations/zhuye-kms"
+source_crate = "crates/integrations/kms"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-kms-v"
 build_script = "scripts/build_kms_plugin.sh"
@@ -39,7 +39,7 @@ summary_en = "Local Markdown knowledge base: multi-wiki pagination + grep search
 [[plugins]]
 dir = "shell"
 kind = "binary-release"
-source_crate = "crates/integrations/zhuye-shell"
+source_crate = "crates/integrations/shell"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-shell-v"
 build_script = "scripts/build_shell_plugin.sh"
@@ -60,7 +60,7 @@ summary_en = "Resident shell session pool: launch background processes, read out
 [[plugins]]
 dir = "git-tools"
 kind = "binary-release"
-source_crate = "crates/integrations/zhuye-git-tools"
+source_crate = "crates/integrations/git-tools"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-git-tools-v"
 build_script = "scripts/build_git_tools_plugin.sh"
@@ -81,7 +81,7 @@ summary_en = "git workflow: branch / PR / diff probing + checkpoint snapshots + 
 [[plugins]]
 dir = "computer-use"
 kind = "binary-release"
-source_crate = "crates/integrations/zhuye-computer-use"
+source_crate = "crates/integrations/computer-use"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-computer-use-v"
 build_script = "scripts/build_computer_use_plugin.sh"
@@ -104,7 +104,7 @@ summary_en = "Screen / mouse / keyboard control (`--features real`: xcap + enigo
 [[plugins]]
 dir = "memory-distill"
 kind = "binary-release"
-source_crate = "crates/integrations/zhuye-memory-distill"
+source_crate = "crates/integrations/memory-distill"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-memory-distill-v"
 build_script = "scripts/build_memory_distill_plugin.sh"
@@ -126,7 +126,7 @@ summary_en = "On-device GGUF write-side memory distillation & two-stage semantic
 [[plugins]]
 dir = "browser"
 kind = "binary-local"
-source_crate = "crates/integrations/zhuye-browser"
+source_crate = "crates/integrations/browser"
 build_script = "scripts/build_browser_plugin.sh"
 short_zh = "浏览器控制接口与发现 shim（DevToolsActivePort 契约 + 外部 MCP / 桌面 CEF 扩展接入面）"
 short_en = "Browser control interface & discovery shim (`DevToolsActivePort` + external MCP / desktop CEF extension)"
@@ -136,7 +136,7 @@ summary_en = "Controlled browser interface: `BrowserBackend` trait, cross-repo `
 [[plugins]]
 dir = "code-search"
 kind = "binary-local"
-source_crate = "crates/integrations/zhuye-code-search"
+source_crate = "crates/integrations/code-search"
 build_script = "scripts/build_code_search_plugin.sh"
 short_zh = "高性能代码索引检索 shim（兼容 coidx HTTP/MCP，支持远程与本机双模式）"
 short_en = "Persistent code index search shim (coidx-compatible HTTP/MCP, remote + local modes)"
@@ -158,7 +158,7 @@ summary_en = "Full-capability demo: one minimal runnable sample for each of the 
 [[plugins]]
 dir = "web-search"
 kind = "gated"
-source_crate = "crates/abilities/zhuye-tools/src/builtins/web/web_search.rs"
+source_crate = "crates/abilities/tools/src/builtins/web/web_search.rs"
 default_enabled = true
 short_zh = "`web_search` 工具（Brave API，门控型默认开）"
 short_en = "`web_search` tool (Brave API; gated, on by default)"
@@ -168,7 +168,7 @@ summary_en = "The `web_search` tool (Brave API). **Gated, on by default**; disab
 [[plugins]]
 dir = "notebook"
 kind = "gated"
-source_crate = "crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs"
+source_crate = "crates/abilities/tools/src/builtins/fs/notebook_edit.rs"
 default_enabled = true
 short_zh = "`notebook_edit` 工具（Jupyter cell 级编辑，门控型默认开）"
 short_en = "`notebook_edit` tool (Jupyter cell editing; gated, on by default)"
@@ -178,7 +178,7 @@ summary_en = "The `notebook_edit` tool (Jupyter cell editing). **Gated, on by de
 [[plugins]]
 dir = "smart-switch"
 kind = "gated"
-source_crate = "crates/abilities/zhuye-llm/src/smart_switch.rs"
+source_crate = "crates/abilities/llm/src/smart_switch.rs"
 default_enabled = true
 short_zh = "智能切换编排器（余额/套餐主动轮询、提前冷却与恢复解除，门控型默认开）"
 short_en = "Smart-switch orchestrator (active quota polling & cooldown control; gated, on by default)"
@@ -188,7 +188,7 @@ summary_en = "Smart-switch orchestrator: periodically polls balance/plan APIs fo
 [[plugins]]
 dir = "goal-queue"
 kind = "gated"
-source_crate = "crates/orchestration/zhuye-goal"
+source_crate = "crates/orchestration/goal"
 default_enabled = false
 short_zh = "FIFO 队列模式 `queue` 工具与队列 driver（门控型默认关；常规 `goal` 由 `goal-mode` 托管）"
 short_en = "FIFO queue mode tool & driver (`queue`; gated, off by default; core `goal` lives in `goal-mode`)"
@@ -198,7 +198,7 @@ summary_en = "FIFO queue mode: enabling registers the `queue` tool and starts th
 [[plugins]]
 dir = "verify-hooks"
 kind = "gated"
-source_crate = "crates/abilities/zhuye-hooks/src/builtins"
+source_crate = "crates/abilities/hooks/src/builtins"
 default_enabled = false
 short_zh = "`verification` / `test_runner` 校验双 hook 插件启用路径（门控型默认关）"
 short_en = "Plugin enable path for `verification` / `test_runner` hooks (gated, off by default)"
@@ -208,7 +208,7 @@ summary_en = "Plugin enable path for the `verification` / `test_runner` hook pai
 [[plugins]]
 dir = "lsp"
 kind = "gated"
-source_crate = "crates/integrations/zhuye-lsp"
+source_crate = "crates/integrations/lsp"
 default_enabled = false
 short_zh = "LSP 集成粗粒度开关与文档（由 `[lsp_servers]` 配置驱动激活）"
 short_en = "Coarse switch and docs for LSP integration (`[lsp_servers]` driven)"
@@ -218,7 +218,7 @@ summary_en = "**Coarse switch** and docs for the LSP integration: activation is 
 [[plugins]]
 dir = "model-routing"
 kind = "runtime-plugin"
-source_crate = "crates/integrations/zhuye-model-routing"
+source_crate = "crates/integrations/model-routing"
 default_enabled = true
 short_zh = "自动切换模型（TierRouter 分级、`effort` 映射、`fallbacks`、配额冷却，默认开）"
 short_en = "Model auto-routing (`TierRouter`, `effort`, `fallbacks`, quota cooldown; on by default)"
@@ -228,7 +228,7 @@ summary_en = "Model auto-routing plugin: `TierRouter` heuristic tiering with hys
 [[plugins]]
 dir = "background-watch"
 kind = "runtime-plugin"
-source_crate = "crates/resources/zhuye-plugin/src/background_watch.rs"
+source_crate = "crates/resources/plugin/src/background_watch.rs"
 default_enabled = true
 short_zh = "后台进程完成事件监听（`background_wait` / `background_kill` 与空闲唤醒，默认开）"
 short_en = "Event-driven background process watcher (`background_wait` / `background_kill`; on by default)"

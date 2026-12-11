@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "crates/abilities/zhuye-prompt/prompts/sources.json"
+MANIFEST = ROOT / "crates/abilities/prompt/prompts/sources.json"
 
 
 def gh_api(endpoint: str, *, raw: bool = False) -> bytes:

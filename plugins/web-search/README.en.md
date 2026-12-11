@@ -11,7 +11,7 @@ third-party API (external system integration) and should be a plugin; but it
 was previously an unconditional builtin, so to keep external usage
 byte-compatible (tool name / approval / default availability unchanged) it
 uses the **gated** form (precedent: `goal-queue`): the tool body stays in an
-engine crate (`zhuye-tools`), and whether it registers is decided by this
+engine crate (`tools`), and whether it registers is decided by this
 plugin's enable state.
 
 - **On by default** (`BUNDLED_PLUGIN_DEFAULTS`): with empty config,
@@ -40,6 +40,6 @@ zhuye plugin enable web-search@inline
 
 ## Future work
 
-The multi-backend failover chain in `zhuye-tools/src/guards/web_guard.rs`
+The multi-backend failover chain in `tools/src/guards/web_guard.rs`
 (keyless DuckDuckGo / SearXNG / Brave / Tavily / custom) is pre-wired and
 will migrate into this plugin as its capability evolves.

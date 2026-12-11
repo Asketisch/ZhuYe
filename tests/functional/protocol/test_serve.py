@@ -48,7 +48,7 @@ pytestmark = pytest.mark.usefixtures("sandbox")
 def test_D1_握手事件字段完整(serve_session, mock_script) -> None:
     """serve 启动即主动 emit 全局 `session_configured`(id=="")。
 
-    依据:crates/runtime/zhuye-exec/src/serve.rs:417-433
+    依据:crates/runtime/exec/src/serve.rs:417-433
     """
     require_binary()
     script = mock_script(['{"type":"text","text":"hi"}'])
@@ -802,7 +802,7 @@ def test_A13_side_channel启动查询取消(serve_session, mock_script) -> None:
     `query_side_channels` → `side_channel_status`(含该 id);
     `cancel_side_channel` → `side_channel_finished`(cancelled)。
 
-    依据:crates/runtime/zhuye-core/src/side_channel/(registry + driver)
+    依据:crates/runtime/core/src/side_channel/(registry + driver)
     + submission_loop 的三个 Op 分支。
     """
     require_binary()
@@ -1165,7 +1165,7 @@ def test_A14_activity审计落盘(serve_session, mock_script, sandbox) -> None:
     """一轮对话后 `~/.zhuye/activity/activity.jsonl` 落盘:
     `turnStarted` / `turnComplete` 记录(camelCase 字段级)。
 
-    依据:crates/resources/zhuye-telemetry/src/activity.rs(ActivityLogger
+    依据:crates/resources/telemetry/src/activity.rs(ActivityLogger
     + pump_events)+ headless 的 subscribe_session 接线。
     """
     require_binary()

@@ -31,7 +31,7 @@
     },
     {
       "id": "REL-CORE-004",
-      "trigger_paths": ["crates/integrations/**", "crates/abilities/zhuye-llm/**"],
+      "trigger_paths": ["crates/integrations/**", "crates/abilities/llm/**"],
       "task_ids": ["agent.integration.provider"],
       "reason": "provider / 外部集成行为需真 wire 层验证",
       "source": "工作区验证增强计划 P3",

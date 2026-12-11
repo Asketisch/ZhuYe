@@ -22,16 +22,16 @@ plugins / prompt library / telemetry / rollout and produces a handle that can dr
 in-process. The `zhuye` library flattens and re-exports the key types of each layer crate (a hundred-plus
 public names); a host process just depends on it directly.
 - **Headless CLI (`zhuye exec`)** — a thin CLI entry, emitted by the
-`zhuye-cli` crate as a single `zhuye` binary. It **does not include a `tui` subcommand** (standalone terminal and desktop harnesses live in [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) and [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop)). It runs
+`cli` crate as a single `zhuye` binary. It **does not include a `tui` subcommand** (standalone terminal and desktop harnesses live in [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) and [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop)). It runs
 one turn and exits: events are written as a JSONL stream to stdout, tracing logs go to stderr, so `zhuye
 exec | jq` is not polluted by logs.
 - **Serve protocol entry (`zhuye serve`)** — a resident stdio JSONL
 session service; one process = one resident `AgentThread`, with in-memory state shared across multiple
 turns. Both the Python / TypeScript SDKs are built on this protocol (see
 [sdks/PROTOCOL.en.md](../../sdks/PROTOCOL.en.md)).
-- **PyO3 bindings (`zhuye-py` crate)** — a separate crate, not part of the
+- **PyO3 bindings (`py` crate)** — a separate crate, not part of the
 `zhuye` library facade, for Python hosts to link directly.
-- **WASM plugin host / extension plugin backends** — `zhuye-wasm` lives in the `resources` layer to provide the in-process component host; extension cores (`git-tools`, `computer-use`, `shell`, `kms`, `memory-distill`, `browser`, `code-search`, `model-routing`) live in the `integrations` layer, do **not** enter the SDK facade, and are mounted as plugins.
+- **WASM plugin host / extension plugin backends** — `wasm` lives in the `resources` layer to provide the in-process component host; extension cores (`git-tools`, `computer-use`, `shell`, `kms`, `memory-distill`, `browser`, `code-search`, `model-routing`) live in the `integrations` layer, do **not** enter the SDK facade, and are mounted as plugins.
 
 In one sentence: the engine is a library; the binaries are just a thin shell around it.
 
@@ -44,7 +44,7 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 
 | Layer | Crates | Responsibilities |
 |----|-------|------|
-| `protocol/` | `zhuye-protocol` | Base types `Submission` / `Op` / `Event` / `EventMsg` / `Item` + the `RolloutRecorder` trait. The common contract of all layers |
+| `protocol/` | `protocol` | Base types `Submission` / `Op` / `Event` / `EventMsg` / `Item` + the `RolloutRecorder` trait. The common contract of all layers |
 | `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers (with `ProviderCircuitRegistry`), `Tool` trait + built-in tools (including bounded script orchestration in `execution::code_mode` mounted by `CodeModePlugin`), BM25 relevance ranking, `HookEngine` (16 events / 13-variant decisions), skills catalog & candidate quarantine, cross-session memory, agent definitions, `PromptSectionContributor` & prompt library, compaction escalation, checkpoint recovery, session notes, one-way + `LlmTrafficTransform` bidirectional sanitization, evaluation system |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle (`PluginUiHints` & generation-isolated reload), JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock + seccomp with outbound domain allowlist & strict network gating), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines (with `flow_runner` conditional flows), goal mode |
@@ -100,16 +100,16 @@ error formats, see [sdks/PROTOCOL.en.md](../../sdks/PROTOCOL.en.md); for the def
 
 ## 4. A Single Turn and State Transitions
 
-The engine's processing has no black magic. `AgentThread` (`zhuye-core`) holds the `mpsc` channel of
+The engine's processing has no black magic. `AgentThread` (`core`) holds the `mpsc` channel of
 `Submission` and `tokio::spawn`s the `submission_loop`; `submission_loop` loops receiving `Submission`,
 dispatching the `Op`, and the `UserInput` branch constructs and runs the 4-node `StateGraph`
-(`crates/runtime/zhuye-core/src/agent_thread.rs` `AgentThread::new` and
+(`crates/runtime/core/src/agent_thread.rs` `AgentThread::new` and
 `submission_loop/{mod.rs, turn_runner.rs, session_ops.rs, approval_ops.rs,
 input.rs, prompt_ops.rs, side_channel.rs}`).
 
 `StateGraph` runs **4 nodes**: `PreLoop → ModelCall → (ToolExec → PreLoop)* → CheckStop`. Transitions are
 hand-written as an enum + match via `GraphNode::next(has_tool_calls)`; no petgraph is introduced
-(`crates/runtime/zhuye-core/src/graph/mod.rs`):
+(`crates/runtime/core/src/graph/mod.rs`):
 
 - `PreLoop` → `ModelCall` (unconditional)
 - `ModelCall` with tool calls → `ToolExec`; without tool calls →
@@ -169,7 +169,7 @@ exhaustion, after which the `TurnHandle` closes.
 - **Pipeline failure policy.** Neither `Abort` nor `ContinueCollect`
 ends the loop early. Downstream of a failed node is uniformly `skipped`; independent branches keep
 running. The overall status is `failed` and `partial` respectively.
-- **Routing and summarization.** `model_call` consumes `Role::Main` primary and cooperates with the default `ModelRoutingPlugin` lifecycle hooks (`BeforeModelCall`, `OnModelPoolExhausted`, `AfterModelCall`) for tier routing, cross-model `fallbacks`, and `QuotaTracker` credential cooldowns. When building `zhuye-compact::LlmSummarizer`, `Role::Compact` primary is copied into `model_name` and resolved directly without reading compact's fallbacks. Sub-agents use the startup primary model or the independent `[subagent_models]` registry.
+- **Routing and summarization.** `model_call` consumes `Role::Main` primary and cooperates with the default `ModelRoutingPlugin` lifecycle hooks (`BeforeModelCall`, `OnModelPoolExhausted`, `AfterModelCall`) for tier routing, cross-model `fallbacks`, and `QuotaTracker` credential cooldowns. When building `compact::LlmSummarizer`, `Role::Compact` primary is copied into `model_name` and resolved directly without reading compact's fallbacks. Sub-agents use the startup primary model or the independent `[subagent_models]` registry.
 - **Context recovery & poison guarding.** Active files are re-read only on `compact_triggered` (any non-Noop compaction). `SessionLedger` reconstructs visible history cleanly on resume/hydration; sub-agent registration and session notes are injected on every `pre_loop`; `PromptPrefixCache` manages system-prompt prefix caching and atomic invalidation; `PoisonDetector`, `ReasonCode`/`ContinuityNotice`, and `SystemReminderEnvelope` govern loop-poisoning guards and structured reminders.
 
 ## 5. Node Context and Capability Assembly
@@ -242,7 +242,7 @@ this framework and black-box agent loops.
 `HookEvent::PostToolUseFailure` to carry it), sinking the error type down into the common contract layer.
 - **Error handling**: `thiserror` / `anyhow` are a convention, not an
 exclusive rule — library crates use `thiserror` (explicit error types), the application layer (exec/cli)
-uses `anyhow` (error chain propagation); zhuye-core uses both.
+uses `anyhow` (error chain propagation); core uses both.
 - **MSRV and edition**: Rust stable, **MSRV 1.89**,
 `edition = "2024"` (security dependency surface requirement, see `workspace.package` in the root
 Cargo.toml).
@@ -258,17 +258,17 @@ fast local iteration; `[profile.dev]` deliberately disables incremental (see the
 Cargo.toml).
 ## Facade Mapping
 
-The `zhuye` library facade (`crates/runtime/zhuye/src/lib.rs`) re-exports key primitives from every lower layer so Rust hosts only need a single dependency:
+The `zhuye` library facade (`crates/runtime/facade/src/lib.rs`) re-exports key primitives from every lower layer so Rust hosts only need a single dependency:
 
 | Export group | Source crate(s) | Representative types |
 |---|---|---|
-| Builder & thread runtime | `zhuye-core`, `zhuye` | `Zhuye`, `ZhuyeBuilder`, `AgentThread`, `AgentConfig`, `TurnHandle`, `SideChannelDriver` |
-| Protocol contracts | `zhuye-protocol` | `Submission`, `Op`, `Event`, `EventMsg`, `PermissionMode`, `ReviewDecision` |
-| Models & task budget | `zhuye-llm` | `ModelClient`, `ModelRegistry`, `ProviderKind`, `RateCard`, `TaskBudget` |
-| Tools & Hooks | `zhuye-tools`, `zhuye-hooks` | `Tool`, `ToolRegistry`, `ToolOutput`, `ProvenanceMode`, `HookEngine`, `HookDecision` |
-| Context, memory & prompts | `zhuye-memory`, `zhuye-skills`, `zhuye-prompt`, `zhuye-compact`, `zhuye-agent-def` | `MemoryStore`, `SkillsCatalog`, `PromptLibrary`, `Compactor`, `AgentDefinition` |
-| Rollout, telemetry & audit | `zhuye-rollout`, `zhuye-telemetry` | `JsonlRolloutWriter`, `replay`, `TelemetrySink`, `ActivityLogger` |
-| Orchestration & scheduling | `zhuye-subagent`, `zhuye-discussion`, `zhuye-task`, `zhuye-stream` | `SubAgentFactory`, `DiscussionOrchestrator`, `TaskManager`, `CronScheduler`, `QueueScheduler` |
+| Builder & thread runtime | `core`, `zhuye` | `Zhuye`, `ZhuyeBuilder`, `AgentThread`, `AgentConfig`, `TurnHandle`, `SideChannelDriver` |
+| Protocol contracts | `protocol` | `Submission`, `Op`, `Event`, `EventMsg`, `PermissionMode`, `ReviewDecision` |
+| Models & task budget | `llm` | `ModelClient`, `ModelRegistry`, `ProviderKind`, `RateCard`, `TaskBudget` |
+| Tools & Hooks | `tools`, `hooks` | `Tool`, `ToolRegistry`, `ToolOutput`, `ProvenanceMode`, `HookEngine`, `HookDecision` |
+| Context, memory & prompts | `memory`, `skills`, `prompt`, `compact`, `agent-def` | `MemoryStore`, `SkillsCatalog`, `PromptLibrary`, `Compactor`, `AgentDefinition` |
+| Rollout, telemetry & audit | `rollout`, `telemetry` | `JsonlRolloutWriter`, `replay`, `TelemetrySink`, `ActivityLogger` |
+| Orchestration & scheduling | `subagent`, `discussion`, `task`, `stream` | `SubAgentFactory`, `DiscussionOrchestrator`, `TaskManager`, `CronScheduler`, `QueueScheduler` |
 
 - **The facade export count is not pinned down**: the number of
-re-exports in the `zhuye` library facade keeps changing across versions; the table above summarizes the module mapping, and the cron / autopilot / queue types of `zhuye-stream` are re-exported in `crates/runtime/zhuye/src/lib.rs`.
+re-exports in the `zhuye` library facade keeps changing across versions; the table above summarizes the module mapping, and the cron / autopilot / queue types of `stream` are re-exported in `crates/runtime/facade/src/lib.rs`.

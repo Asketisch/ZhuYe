@@ -40,7 +40,7 @@ pytestmark = pytest.mark.usefixtures("sandbox")
 def test_P1_rollout记录集(serve_session, mock_script, sandbox) -> None:
     """会话 JSONL:首行 `session_meta` + 每轮的 user/assistant `message`。
 
-    依据:crates/resources/zhuye-rollout/src/writer.rs(首行 = SessionMeta
+    依据:crates/resources/rollout/src/writer.rs(首行 = SessionMeta
     是索引契约)。
     """
     require_binary()
@@ -102,7 +102,7 @@ def test_P2_权限模式轨迹落盘(serve_session, mock_script, sandbox) -> Non
 def test_P3_rewind_物理截断并备份(serve_session, mock_script, sandbox) -> None:
     """rewind → 被回退的 turn 记录从 JSONL 中消失,并留下 `.rewind-<ts>.bak` 备份。
 
-    依据:crates/resources/zhuye-rollout/src/writer.rs:254(备份)、
+    依据:crates/resources/rollout/src/writer.rs:254(备份)、
     :309-334(按 cut 点物理截断)。
     """
     require_binary()
@@ -195,7 +195,7 @@ def test_P6_标题精化_block数组与自定义名合并(serve_session, mock_sc
     """`zhuye session show` 的 Title 字段:block 数组 content 提取 text 块,
     自定义名(`session rename`)优先于派生标题。
 
-    依据:crates/resources/zhuye-rollout/src/index/mod.rs
+    依据:crates/resources/rollout/src/index/mod.rs
     `extract_message_text`(block 数组)/ `resolve_display_title`(合并口径)。
     此前 block 数组走 `to_string()`,标题是整段 JSON 序列化串。
     """
@@ -272,7 +272,7 @@ def test_P7_导出稿含Usage段与模型级拆分(serve_session, mock_script, s
     """`zhuye session export` 输出完整转写稿:对话内容 + 文末 Usage 段
     (per-model 表 / token 总量),不再走 4000 字符截断的 Pill 预览版。
 
-    依据:crates/resources/zhuye-rollout/src/export.rs
+    依据:crates/resources/rollout/src/export.rs
     `render_transcript` / `render_usage_section`(收编自 ZhuYe-Desktop)。
     """
     require_binary()
@@ -346,7 +346,7 @@ def test_P8_cron任务跨进程持久化(serve_session, mock_script, sandbox) ->
     """mock 调 `cron create` → job 落 `~/.zhuye/cron/<thread_id>.json`;
     `--resume` 同一 thread id 重启后 `cron list` 仍列出该 job(字段级)。
 
-    依据:crates/integrations/zhuye-stream/src/cron.rs `with_store` /
+    依据:crates/integrations/stream/src/cron.rs `with_store` /
     `store_path_for`(此前 docstring 承诺落盘但代码无 fs 写入,进程退出
     即丢)。
     """
@@ -640,7 +640,7 @@ def test_P15_autopilot到期注入真实回合(serve_session, mock_script, sandb
     ap_dir = sandbox.home / ".zhuye" / "autopilot"
     ap_dir.mkdir(parents=True)
     config_path = ap_dir / "config.json"
-    # camelCase 序列化口径(与 zhuye-stream AutopilotConfig 一致)。
+    # camelCase 序列化口径(与 stream AutopilotConfig 一致)。
     config_path.write_text(json.dumps({
         "enabled": True,
         "schedule": "* * * * *",

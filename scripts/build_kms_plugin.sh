@@ -5,4 +5,4 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec "${SCRIPT_DIR}/package_plugin.sh" --plugin kms --cargo-pkg zhuye-kms --bins zhuye-kms-server "$@"
+exec "${SCRIPT_DIR}/package_plugin.sh" --plugin kms --cargo-pkg kms --bins zhuye-kms-server "$@"

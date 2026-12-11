@@ -1,0 +1,57 @@
+[package]
+name = "facade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: top-level library facade (pub use re-exports)"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye"
+
+[dependencies]
+core       = { workspace = true }
+session    = { workspace = true }
+protocol   = { workspace = true }
+llm        = { workspace = true }
+tools      = { workspace = true }
+hooks      = { workspace = true }
+ast        = { workspace = true }
+memory     = { workspace = true }
+skills     = { workspace = true }
+agent-def  = { workspace = true }
+compact    = { workspace = true }
+rollout    = { workspace = true }
+telemetry  = { workspace = true }
+subagent   = { workspace = true }
+discussion = { workspace = true }
+config     = { workspace = true }
+prompt     = { workspace = true }
+recovery   = { workspace = true }
+notes      = { workspace = true }
+task       = { workspace = true }
+mcp        = { workspace = true }
+plugin        = { workspace = true }
+model-routing = { workspace = true }
+# v1.x:cron / autopilot 进 facade(SDK 消费者免直依赖 integrations 层)。
+stream     = { workspace = true }
+# WP13:build()/build_async() 的 [sandbox] 装配(OsSandbox::resolve)。
+sandbox    = { workspace = true }
+async-trait          = { workspace = true }
+thiserror            = { workspace = true }
+tokio                = { workspace = true }
+tokio-util           = { workspace = true }
+futures              = { workspace = true }
+parking_lot          = { workspace = true }
+tracing              = { workspace = true }
+uuid                 = { workspace = true }
+
+[dev-dependencies]
+anyhow     = { workspace = true }
+tokio      = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio-util = { workspace = true }
+serde_json = { workspace = true }
+tempfile   = "3"
+plugin = { workspace = true }
+[lints]
+workspace = true

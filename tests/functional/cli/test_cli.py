@@ -118,9 +118,9 @@ def test_C4_doctor与version(sandbox) -> None:
 def test_C5_session_search_跨会话全文搜索(sandbox, serve_session, mock_script) -> None:
     """`session search <词>` 跨会话命中消息内容;`--json` 每行一个 JSON 对象。
 
-    依据:crates/resources/zhuye-rollout/src/search.rs(大小写不敏感子串
+    依据:crates/resources/rollout/src/search.rs(大小写不敏感子串
     匹配、按 mtime 最近活跃优先、命中片段过 redact_string);
-    crates/runtime/zhuye-cli/src/session.rs 的 `search`。
+    crates/runtime/cli/src/session.rs 的 `search`。
     """
     require_binary()
     needle = "needle-in-a-haystack"
@@ -181,7 +181,7 @@ def test_C6_exec_退出码映射(
 ) -> None:
     """`exec` 的退出码映射矩阵。
 
-    依据:crates/runtime/zhuye-exec/src/lib.rs 的 `exit_code_for`
+    依据:crates/runtime/exec/src/lib.rs 的 `exit_code_for`
     (Error / 非 Success 的 TurnComplete / TurnAborted → 1)与
     `finish_plan_mode`(plan mode 未见 PlanReady → 122)。
     """
@@ -213,8 +213,8 @@ def test_C7_hooks启停持久化(sandbox) -> None:
     """`zhuye hooks disable/enable` 写 `[hooks].disabled` 并生效:
     disable 后该 hook 不再 veto Stop(会话可正常收尾),enable 后恢复。
 
-    依据:crates/abilities/zhuye-hooks/src/config.rs `build_engine` 的
-    disabled apply + crates/runtime/zhuye-cli/src/hooks.rs。
+    依据:crates/abilities/hooks/src/config.rs `build_engine` 的
+    disabled apply + crates/runtime/cli/src/hooks.rs。
     """
     require_binary()
     # 沙箱默认 `[hooks] enabled = []`(关全部重 hook);本用例显式启用
@@ -512,7 +512,7 @@ def test_C12_mcp双传输与registry(sandbox) -> None:
 
     require_binary()
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
 
     p = run_cli(sandbox, "mcp", "add", "fsx", "--command", str(MOCK_MCP))
     assert p.returncode == 0, p.stderr

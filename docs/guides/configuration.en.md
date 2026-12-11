@@ -4,7 +4,7 @@
 
 > Configuration files, hot reload, and environment variables. Field
 > definitions for the full config schema live in
-> [`zhuye-config`](../../crates/resources/zhuye-config/src/schema/mod.rs).
+> [`config`](../../crates/resources/config/src/schema/mod.rs).
 
 ## Configuration File
 
@@ -69,7 +69,7 @@ HTTP default). Groups with `endpoint = "cursor"` connect via `CursorClient`.
 
 Each group supports multi-credential pools via `[[model_group.credentials]]`
 with optional `label`, `weight`, `secret://...` encrypted references
-resolved from `zhuye-secrets`, custom `extra_headers`, and `auth_mode`
+resolved from `secrets`, custom `extra_headers`, and `auth_mode`
 (`oauth_openai` / `oauth_copilot` / `oauth_minimax` / `oauth_mimo` /
 `oauth_cursor` / `api_key_secret`). Set `[active].credential = "<label>"`
 to pin a primary entry (failing over only on cooldown; implicit group
@@ -147,7 +147,7 @@ section takes effect immediately (disabling cancels in-flight warming).
 ## Tool result budget ([tool_results])
 
 The host event keeps the tool's raw result; `ToolExecutionQueue` enforces
-`ResultBudget` (`zhuye-config` defaults: `max_inline_bytes = 100_000`,
+`ResultBudget` (`config` defaults: `max_inline_bytes = 100_000`,
 `preview_chars = 2_000`, `persist = true`, `emit_locator = true`) via
 `apply_with_locator`, spilling overflow to `$ZHUYE_HOME/artifacts/<call_id>.txt`
 and attaching thread-scoped `SpillLocator` handles when `emit_locator = true`.
@@ -229,7 +229,7 @@ scope = "mcp:tools"
 # When authorization_url / token_url are omitted, endpoints are discovered via RFC 9728 and RFC 8414
 ```
 
-`authorization_code` uses PKCE S256, `LoopbackAuthServer` (ephemeral `127.0.0.1:0` listener), and `zhuye-secrets` encrypted token persistence with refresh write-back; the host application launches the browser UI.
+`authorization_code` uses PKCE S256, `LoopbackAuthServer` (ephemeral `127.0.0.1:0` listener), and `secrets` encrypted token persistence with refresh write-back; the host application launches the browser UI.
 
 ## Plugin v2 plugin configuration ([plugins.config.<name>])
 

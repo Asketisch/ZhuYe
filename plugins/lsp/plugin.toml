@@ -1,6 +1,6 @@
 # LSP 门控插件 —— 语言服务器集成(lsp 工具)的粗粒度开关与文档载体。
 #
-# 形态:门控型(goal-queue 先例)—— LSP 本体(zhuye-lsp crate +
+# 形态:门控型(goal-queue 先例)—— LSP 本体(lsp crate +
 # exec 装配)留在引擎,激活**始终需要 [lsp_servers] 配置**(config
 # 路径,语义不变;没有 server 定义时插件启用也无事可做)。本插件
 # 承载:

@@ -3,11 +3,15 @@
 烛夜（ZhuYe）— Rust 编写的 AI agent 运行时**框架**:4 节点 StateGraph 引擎、内置工具 + hooks、
 多 LLM provider、MCP/LSP 集成、JSONL rollout 持久化。本仓库是**纯框架层**:
 主接口为 `zhuye` 库门面(Builder + 130+ re-exports)与 Rust / Python 集成入口;
-`zhuye-cli` 只是附带产出的薄 headless CLI 入口(单一 `zhuye` 二进制,
+`cli` 只是附带产出的薄 headless CLI 入口(单一 `zhuye` 二进制,
 **不含** `tui` 子命令)。
 
 - Rust stable,edition 2024,MSRV 1.89(安全依赖面要求)
 - 49 crate workspace,按 6 层分组于 `crates/<layer>/<crate>/`
+- **命名约定**:目录名 = Cargo 包名 = 功能名(`crates/abilities/llm` → `cargo build -p llm`),不带品牌前缀;
+  每个 crate 的 `[lib] name` 固定为 `zhuye_<功能>`(如包 `core` → `use zhuye_core::…`),门面包 `facade` 的
+  lib 名为 `zhuye`(`use zhuye::…`)。**新增 crate 必须显式写 `[lib] name`**(裸包名 `core` 等与标准库 /
+  常见 crate 同名,默认 lib 名会冲突)。旧路径/旧包名对照见 [docs/development/development.md](docs/development/development.md)
 
 ## AGENTS.md 体系导航
 
@@ -16,36 +20,36 @@
 
 | 想了解什么 | 读哪个 AGENTS.md |
 |---|---|
-| 协议契约:Op / EventMsg / Item / Submission | [crates/protocol/](crates/protocol/AGENTS.md) · [zhuye-protocol/](crates/protocol/zhuye-protocol/AGENTS.md) |
-| 能力原语:模型 / 工具 / hook / 提示词 / 检索 | [crates/abilities/](crates/abilities/AGENTS.md) · [zhuye-llm/](crates/abilities/zhuye-llm/AGENTS.md) · [zhuye-tools/](crates/abilities/zhuye-tools/AGENTS.md) · [zhuye-hooks/](crates/abilities/zhuye-hooks/AGENTS.md) |
-| 资源层:配置 / 权限 / 插件 / 持久化 / 文件 | [crates/resources/](crates/resources/AGENTS.md) · [zhuye-plugin/](crates/resources/zhuye-plugin/AGENTS.md) |
+| 协议契约:Op / EventMsg / Item / Submission | [crates/protocol/](crates/protocol/AGENTS.md) · [protocol/](crates/protocol/protocol/AGENTS.md) |
+| 能力原语:模型 / 工具 / hook / 提示词 / 检索 | [crates/abilities/](crates/abilities/AGENTS.md) · [llm/](crates/abilities/llm/AGENTS.md) · [tools/](crates/abilities/tools/AGENTS.md) · [hooks/](crates/abilities/hooks/AGENTS.md) |
+| 资源层:配置 / 权限 / 插件 / 持久化 / 文件 | [crates/resources/](crates/resources/AGENTS.md) · [plugin/](crates/resources/plugin/AGENTS.md) |
 | 多 agent 编排:子代理 / 讨论 / 任务 / 流水线 / 目标 | [crates/orchestration/](crates/orchestration/AGENTS.md) |
 | 外部集成:MCP / LSP / computer-use / browser / shell / git | [crates/integrations/](crates/integrations/AGENTS.md) |
-| 运行时与入口:StateGraph / headless / CLI / facade / PyO3 | [crates/runtime/](crates/runtime/AGENTS.md) · [zhuye-core/](crates/runtime/zhuye-core/AGENTS.md) · [zhuye-exec/](crates/runtime/zhuye-exec/AGENTS.md) · [zhuye-cli/](crates/runtime/zhuye-cli/AGENTS.md) |
+| 运行时与入口:StateGraph / headless / CLI / facade / PyO3 | [crates/runtime/](crates/runtime/AGENTS.md) · [core/](crates/runtime/core/AGENTS.md) · [exec/](crates/runtime/exec/AGENTS.md) · [cli/](crates/runtime/cli/AGENTS.md) |
 | 构建 · 发布 · 冒烟 · 插件打包脚本 | [scripts/](scripts/AGENTS.md) |
 | 双 SDK:Python / TypeScript | [sdks/](sdks/AGENTS.md) |
 | 测试分层与覆盖矩阵 | [tests/](tests/AGENTS.md) |
-| 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md)(外链) · [zhuye-wasm/wit/](crates/resources/zhuye-wasm/wit/plugin.wit) |
+| 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md)(外链) · [wasm/wit/](crates/resources/wasm/wit/plugin.wit) |
 | 架构与系统说明 / 正式文档 | [docs/](docs/AGENTS.md) · [architecture.md](docs/architecture/architecture.md) · [features.md](docs/architecture/features.md) · [dev-guide.md](docs/plugins/dev-guide.md)(含 WASM/WIT 规范) · [README 文档表](README.md)(外链) |
 
 ## 常用命令
 
 ```bash
 # 构建(dev / release)
-cargo build -p zhuye-cli                # 产出 target/debug/zhuye
-make build                                # release 等价:cargo build --release -p zhuye-cli
+cargo build -p cli                # 产出 target/debug/zhuye
+make build                                # release 等价:cargo build --release -p cli
 
 # 类型检查
 cargo check --workspace                   # 或 make check
-make check-fast C=zhuye-core            # 单 crate 快查
+make check-fast C=core            # 单 crate 快查
 
 # 测试
 cargo test --workspace                    # 全量(CI 用 --all-targets)
 make test-fast                            # cargo nextest --all-targets(需已安装 cargo-nextest)
 make test-doc                             # 全 workspace 文档测试(与 test-fast 互补)
 make test-changed                         # nextest 只跑自 HEAD 起受变更影响的测试
-cargo test -p zhuye-core <test_name>    # 单个测试
-cargo test -p zhuye-tools -p zhuye-hooks    # 多 crate
+cargo test -p core <test_name>    # 单个测试
+cargo test -p tools -p hooks    # 多 crate
 ./tests/run_all.sh functional             # 功能覆盖门禁(能力覆盖层 + Rust 参数面 + 双 SDK 绑定层)
 ./tests/run_all.sh functional-layer       # 只跑能力覆盖层(Python 打真二进制,原始 wire)
 
@@ -77,16 +81,16 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
 
 | 层 | Crate | 职责 |
 |----|-------|------|
-| `protocol/` | zhuye-protocol | Submission / Op / EventMsg / Item + RolloutRecorder trait。所有层的公共契约 |
+| `protocol/` | protocol | Submission / Op / EventMsg / Item + RolloutRecorder trait。所有层的公共契约 |
 | `abilities/` | llm, tools, bm25, hooks, skills, memory, agent-def, prompt, compact, recovery, notes, sanitize, eval | 能力原语:ModelClient trait + providers(含自适应熔断)、Tool trait + 内置工具(`code_mode` 批执行沙箱)、BM25 检索、HookEngine(16 事件 / 13 变体决策)、压缩 escalation、出站与流式可逆脱敏、评测等 |
 | `resources/` | config, permissions, plugin, rollout, telemetry, sandbox, audit, secrets, ast, fs, git, wasm | 配置热重载(含路由策略)、权限规则、插件 lifecycle(含 UI hints 与代际热重载)、JSONL 持久化、系统沙箱(含出站域名白名单与严格网络门控)、tree-sitter 代码搜索、审计、加密密钥存储、共享文件原语、git 能力族、WASM 组件插件宿主 |
-| `orchestration/` | subagent, discussion, task, pipeline, goal | 多 agent 编排:子代理工厂(并发在途≤16)、讨论编排、任务/团队/squad、DAG 流水线(含 `flow_runner` 静态流图执行)、目标模式、side-channel(zhuye-core) |
+| `orchestration/` | subagent, discussion, task, pipeline, goal | 多 agent 编排:子代理工厂(并发在途≤16)、讨论编排、任务/团队/squad、DAG 流水线(含 `flow_runner` 静态流图执行)、目标模式、side-channel(core) |
 | `integrations/` | mcp, lsp, integration, stream, computer-use, browser, shell, git-tools, kms, model-routing, memory-distill, code-search | MCP 客户端(stdio/streamable-http 含 PKCE OAuth)、LSP、流式会话后端(含 cron / autopilot)、Computer Use、浏览器控制接口与发现 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体、端侧 GGUF 记忆沉淀与语义整理插件本体、代码索引检索 shim(后八者是 `plugins/*` 的能力核心,不进 SDK facade) |
 | `runtime/` | core, session, exec, cli, zhuye, py | AgentThread + StateGraph（纯核 SPI）、共享会话装配(含 `default_runtime_plugins` 托管 `plan-mode`/`goal-mode`/`smart-prompt` 等 16 项默认开启内置插件与 `PluginProfile`)、headless、CLI 入口、lib facade(百余个 re-exports + Builder)、PyO3 绑定 |
 
 ### 核心数据流
 
-- `AgentThread`(zhuye-core)消费 `Submission`(mpsc 通道),`submission_loop` 驱动
+- `AgentThread`(core)消费 `Submission`(mpsc 通道),`submission_loop` 驱动
   4 节点 `StateGraph`:**PreLoop → ModelCall → (ToolExec → PreLoop)\* → CheckStop**。
   模型不再发工具调用时经 CheckStop 结束 turn(Stop hook 可否决强制续跑)。
 - `NodeContext` 携带回合级依赖:model registry、RoutingPolicy、HookEngine、
@@ -95,7 +99,7 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
   Event 以 JSONL 流写 stdout、tracing 日志走 stderr(`zhuye exec | jq` 不被破坏)。
 - 关键设计决策:
   - **Protocol v0 已冻结**:新增 Op/EventMsg 变体 = non-breaking,不可改动既有变体
-  - `ToolError` 定义在 zhuye-protocol,用于打破 tools ↔ hooks 循环依赖
+  - `ToolError` 定义在 protocol,用于打破 tools ↔ hooks 循环依赖
   - StateGraph 用 enum + match 手写转移,不引入 petgraph
   - 错误处理:库 crate 用 `thiserror`,应用层(exec/cli)用 `anyhow`
 
@@ -140,7 +144,7 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
      是 PyPI / npm 页面渲染的正式文档 —— Op / EventMsg 参考表、API 参考
      必须随协议与公开行为一起更新(additive 新变体也要进表);wire 语义
      变化同步改 `sdks/PROTOCOL.md`;
-   - **文档门禁**:`./scripts/release_sdk.sh check_docs` 从 `zhuye-protocol`
+   - **文档门禁**:`./scripts/release_sdk.sh check_docs` 从 `protocol`
      源码提取 Op 全集,自动校验双 README 与双类型层(`zhuye/protocol.py` /
      `src/protocol.ts`)收录齐全 —— 文档落后协议会在 `check` / `tag`
      发布前直接失败。
@@ -154,12 +158,12 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
    | 代码改动 | 同步更新 |
    |---|---|
    | 新增 / 移除 crate 或层 | 新建 / 删除该篇 + 更新所在层篇速览表 + 更新根导航表 |
-   | 协议 Op / EventMsg / 变体 | `crates/protocol/` + `zhuye-protocol/` |
-   | 内置工具 / provider / mock / hook 事件与决策 | `crates/abilities/` + `zhuye-tools/` `zhuye-llm/` `zhuye-hooks/` |
-   | 插件 manifest / 能力 / 安装模型 | `crates/resources/` + `zhuye-plugin/` |
-   | StateGraph / NodeContext / side-channel | `crates/runtime/` + `zhuye-core/` |
-   | exec/serve 参数 / 退出码 / 恢复 | `crates/runtime/` + `zhuye-exec/` |
-   | CLI 子命令 / 参数面 | `crates/runtime/` + `zhuye-cli/` |
+   | 协议 Op / EventMsg / 变体 | `crates/protocol/` + `protocol/` |
+   | 内置工具 / provider / mock / hook 事件与决策 | `crates/abilities/` + `tools/` `llm/` `hooks/` |
+   | 插件 manifest / 能力 / 安装模型 | `crates/resources/` + `plugin/` |
+   | StateGraph / NodeContext / side-channel | `crates/runtime/` + `core/` |
+   | exec/serve 参数 / 退出码 / 恢复 | `crates/runtime/` + `exec/` |
+   | CLI 子命令 / 参数面 | `crates/runtime/` + `cli/` |
    | 编排原语(子代理 / 讨论 / 流水线 / 任务 / 目标) | `crates/orchestration/`(+ 对应 crate 篇若有) |
    | 外部集成(MCP / LSP / computer-use / browser / shell / git) | `crates/integrations/`(+ 对应 crate 篇若有) |
    | 脚本新增 / 移除 / 行为变更 | `scripts/` 速览表 |

@@ -325,7 +325,7 @@ def test_V11_rescan_extensions_skills重扫回执字段级(serve_session, mock_s
 def test_V12_wasm插件_工具与hook字段级(sandbox, mock_script) -> None:
     """WASM 插件(多语言生态):Rust 组件的 tool 注册与 hook 注册。
 
-    依据:zhuye-wasm(WasmTool/WasmHook)+ manifest [[wasm_tools]] +
+    依据:wasm(WasmTool/WasmHook)+ manifest [[wasm_tools]] +
     hooks.json wasm 条目 + loader wasm 分支。样例产物随插件入库
     (重建用 scripts/build_plugin_demo_wasm.sh)。断言字段级:demo_echo
     的 tool_call_end 回显输入文本(is_error=false,覆盖注册 → 模型可见

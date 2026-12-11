@@ -90,8 +90,8 @@ if [[ -n "${CUSTOM_BINARY}" ]]; then
     SOURCE_BIN="${CUSTOM_BINARY}"
 elif [[ "${DO_REBUILD}" == true ]]; then
     SOURCE_BIN="${REPO_ROOT}/target/release/${APP_NAME}"
-    echo "→ cargo build --release -p zhuye-cli ..."
-    (cd "${REPO_ROOT}" && cargo build --release -p zhuye-cli)
+    echo "→ cargo build --release -p cli ..."
+    (cd "${REPO_ROOT}" && cargo build --release -p cli)
 else
     SOURCE_BIN="${REPO_ROOT}/target/release/${APP_NAME}"
 fi

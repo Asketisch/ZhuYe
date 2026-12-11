@@ -28,7 +28,7 @@ install_copy() {
   cp "$src" "$dst.tmp.install" && mv -f "$dst.tmp.install" "$dst"
 }
 
-cargo build --profile "$PROFILE" -p zhuye-browser --bin zhuye-browser-server
+cargo build --profile "$PROFILE" -p browser --bin zhuye-browser-server
 mkdir -p plugins/browser/bin
 install_copy "target/$PROFILE/zhuye-browser-server$EXE" "plugins/browser/bin/zhuye-browser-server$EXE"
 

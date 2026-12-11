@@ -11,7 +11,7 @@ Per the "form judgment" iron rule, Jupyter cell editing is domain-specific
 (data science) and should be a plugin; to keep external usage
 byte-compatible (tool name / hook integration / default availability
 unchanged) it uses the **gated** form (precedent: `goal-queue`): the tool
-body stays in an engine crate (`zhuye-tools`), decided by this plugin's
+body stays in an engine crate (`tools`), decided by this plugin's
 enable state, **on by default**.
 
 ## Two ways to turn it off (different granularity)

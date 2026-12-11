@@ -1,6 +1,6 @@
 """session 组场景:会话生命周期(续作 / 回退 / 限额)。
 
-引擎事实(与 zhuye-core / zhuye-exec 对齐,改动需同步改本文件):
+引擎事实(与 core / exec 对齐,改动需同步改本文件):
 
 - 续作:`zhuye serve --resume <session_id>` 从 rollout 回放历史并预载
   (`preload_messages`),`session_configured` 事件带**同一个**

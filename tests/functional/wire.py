@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ZHUYE_BIN = Path(
     os.environ.get("ZHUYE_BIN", str(ROOT / "target/release/zhuye"))
 )
-# MCP 审批用例需要的 mock stdio server(由 `cargo build -p zhuye-mcp` 产出)。
+# MCP 审批用例需要的 mock stdio server(由 `cargo build -p mcp` 产出)。
 MOCK_MCP = ROOT / "target/debug/mock_mcp_server"
 
 # 终结一条 submission 事件流的事件类型(见 sdks/PROTOCOL.md §3)。
@@ -508,7 +508,7 @@ def require_binary() -> None:
     import pytest
 
     if not ZHUYE_BIN.is_file():
-        pytest.skip(f"{ZHUYE_BIN} 不存在;先执行 cargo build --release -p zhuye-cli")
+        pytest.skip(f"{ZHUYE_BIN} 不存在;先执行 cargo build --release -p cli")
 
 
 def mock_mcp_available() -> bool:

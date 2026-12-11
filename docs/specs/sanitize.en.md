@@ -2,9 +2,9 @@
 
 <p align="center">  <a href="sanitize.md">中文</a> · <b>English</b>  </p>
 
-> Implementation in `zhuye-tools/src/sanitize/mod.rs` and
-> `zhuye-sanitize` (standalone pattern library); config schema in
-> `zhuye-config/src/schema/mod.rs::SanitizeSection`.
+> Implementation in `tools/src/sanitize/mod.rs` and
+> `sanitize` (standalone pattern library); config schema in
+> `config/src/schema/mod.rs::SanitizeSection`.
 
 ## 1. Purpose
 
@@ -79,7 +79,7 @@ spans are replaced with `marker`).
 ## 4. Application Points
 
 - tool output before it enters context (the `ToolOutput` serialization path);
-- rollout JSONL before it is written (**sanitized first, then string fields over 16 KiB truncated**, see `zhuye-rollout/src/redact.rs`);
+- rollout JSONL before it is written (**sanitized first, then string fields over 16 KiB truncated**, see `rollout/src/redact.rs`);
 - telemetry logs (`~/.zhuye/traces/log/`) and LLM I/O trace (`~/.zhuye/traces/model-io/`) before writing.
 
 Protection on the **source** side of secrets is a separate layer: MCP
@@ -90,7 +90,7 @@ stack — no leakage at the source + a safety net at the exit.
 ## 5. Prompt Injection Detection (config.toml `[prompt_guard]`)
 
 Complementary to the **output-side** secret sanitization above,
-`zhuye-sanitize::prompt_guard` scans for injection **before untrusted
+`sanitize::prompt_guard` scans for injection **before untrusted
 text enters the model context**. **Enabled by default since F01**
 (earlier it was opt-in). Two runtime wiring points:
 
@@ -141,7 +141,7 @@ UIs (such as `/status`).
 
 Complementing the one-way tool-output and rollout redaction above, the
 engine mounts the in-process `RuntimePlugin` **`privacy-masking`** by
-default via the [`LlmTrafficTransform`](../../crates/abilities/zhuye-sanitize/src/traffic.rs)
+default via the [`LlmTrafficTransform`](../../crates/abilities/sanitize/src/traffic.rs)
 contract (per-session mapping vault capped at **4096** entries; inspect
 status via the `privacy_status` tool and exempt custom
 `[sanitize].marker` values via `[plugins.config.privacy-masking].safe_markers`):

@@ -80,7 +80,7 @@ git 和 jq。入口默认通过 Cargo 更新二进制;功能层还会构建导�
 | `functional/run.sh` | 能力覆盖层入口 |
 | `rust/run.sh` | Rust 套件入口(依次调下面五个;`ZHUYE_SKIP_WORKSPACE=1` 跳过第 1 步) |
 | `rust/workspace_tests.sh` | `cargo test --workspace` + clippy `-D warnings` + fmt + doc |
-| `rust/env_lock_stress.sh` | zhuye-config **env 竞态回归门禁**:①结构门禁(确定性)校验改 env / 读 env 测试同持 `paths::ENV_LOCK`;②行为压测满载连跑 N 轮(`ZHUYE_ENV_STRESS_RUNS`,默认 20)采样调度器。竞态窗口微秒级,确定性保证由①承担,②负责 CI 满载下的概率放大(`44ae3da` 门禁) |
+| `rust/env_lock_stress.sh` | config **env 竞态回归门禁**:①结构门禁(确定性)校验改 env / 读 env 测试同持 `paths::ENV_LOCK`;②行为压测满载连跑 N 轮(`ZHUYE_ENV_STRESS_RUNS`,默认 20)采样调度器。竞态窗口微秒级,确定性保证由①承担,②负责 CI 满载下的概率放大(`44ae3da` 门禁) |
 | `rust/cli_core.sh` | 核心 CLI:exec(单轮/工具/plan-mode/resume)、serve(握手/远程工具/interrupt)、session、traces、login、config、doctor、version、update |
 | `rust/cli_modules.sh` | 模块 CLI:mcp、lsp、plugin、task+team、pipeline、discussion、security、workspace |
 | `rust/examples_e2e.sh` | `zhuye` 库 6 个 examples 冒烟(headless_run / custom_tool / multi_turn / custom_provider / hook_listener / discussion_demo) |
@@ -157,7 +157,7 @@ python3 tests/runner.py run --suite release --artifact <产物路径>
 `python3 tests/runner.py run --task agent.quality`。每版本默认各跑 12 个
 合成任务三次,比较客观成功次数、工具调用、token 和耗时;`report.json`
 与逐次事件轨迹写入 `target/eval-quality`。真实模型结果仅作观察,上游
-故障单列基础设施错误;无需模型评分,确定性回复断言使用 `zhuye-eval`。
+故障单列基础设施错误;无需模型评分,确定性回复断言使用 `eval`。
 可直接调用 `tests/eval/run.py --help` 配置输出目录及 token 单价。
 `ZHUYE_EVAL_MODEL` 填接口接受的模型 ID(不含 `openai/` 路由前缀)。
 代码修复任务的外部验证器在系统沙箱中执行模型生成的代码,禁用网络并

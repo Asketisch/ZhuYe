@@ -39,7 +39,7 @@ pytestmark = pytest.mark.usefixtures("sandbox")
 def test_O1_子代理调用(serve_session, mock_script) -> None:
     """模型调 `call_explorer` → 子代理执行 → 回执进历史,turn 正常收尾。
 
-    依据:crates/orchestration/zhuye-subagent/src/spec.rs:31-32
+    依据:crates/orchestration/subagent/src/spec.rs:31-32
     (工具名 = `call_<role>`);bootstrap.rs:286(无自定义 spec 时回退硬编码
     explorer)。
     """
@@ -341,7 +341,7 @@ def test_O11_mcp生命周期与in_turn调用(serve_session, mock_script, sandbox
     from wire import MOCK_MCP
 
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
     require_binary()
     sandbox.write_config(
         f'\n[mcp_servers.fsx]\ntype = "stdio"\ncommand = "{MOCK_MCP}"\n'
@@ -435,7 +435,7 @@ def test_O14_bubble模式自动放行(serve_session, mock_script, sandbox) -> No
     from wire import MOCK_MCP
 
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
     require_binary()
     sandbox.write_config(f'\n[mcp_servers.fsx]\ntype = "stdio"\ncommand = "{MOCK_MCP}"\n')
     script = mock_script([

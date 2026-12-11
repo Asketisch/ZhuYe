@@ -1,0 +1,29 @@
+[package]
+name = "integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: 集成层 stub 与安全扫描(cargo audit、通知 webhook、ACP 等)"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_integration"
+
+[dependencies]
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+tokio            = { workspace = true }
+tracing          = { workspace = true }
+thiserror        = { workspace = true }
+reqwest          = { workspace = true, optional = true }
+
+[features]
+default = []
+# 启用后 `WebhookNotifier` 可真正 POST webhook URL。
+webhook = ["dep:reqwest"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

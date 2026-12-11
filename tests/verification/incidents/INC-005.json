@@ -8,7 +8,7 @@
   "case_file": "tool_error_recovery.json",
   "trigger_paths": [
     "crates/runtime/**",
-    "crates/abilities/zhuye-tools/**"
+    "crates/abilities/tools/**"
   ],
   "oracle": "tool_call_end 序列为 [read is_error=true, write is_error=false];result.json 落盘;回合成功收尾。",
   "approved_differences": [],

@@ -1,6 +1,6 @@
 """能力覆盖层 · v1.11 F5:大输出溢出落盘(spill)与 read 读回路径。
 
-覆盖(gap-report F5,`crates/abilities/zhuye-tools/src/builtins/bash.rs`):
+覆盖(gap-report F5,`crates/abilities/tools/src/builtins/bash.rs`):
 - 超过 `OUTPUT_LIMIT`(100 KiB)的 bash 输出 → 工具文本截断 + 落盘标记
   `[已捕获输出已落盘: <path>]`,路径必须在 **workspace 内**
   `<workspace>/.zhuye/spill/`(v1.11 修复点:原 /tmp 路径被 read 工具的

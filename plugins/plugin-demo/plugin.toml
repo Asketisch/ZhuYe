@@ -22,7 +22,7 @@ hooks = "./hooks/hooks.json"
 mcp_servers = "./.mcp.json"
 
 # ── WASM 组件工具(v1.x C3;产物经 scripts/build_plugin_demo_wasm.sh 构建)──
-# 组件按 crates/resources/zhuye-wasm/wit/plugin.wit 的 zhuye-tool 世界实现,宿主进程内实例化。
+# 组件按 crates/resources/wasm/wit/plugin.wit 的 zhuye-tool 世界实现,宿主进程内实例化。
 # 样例产物 bin/*.wasm 随插件入库(可直接安装体验);改源码后用
 # scripts/build_plugin_demo_wasm.sh 重建。产物缺失时该工具注册仅
 # warn,不影响其余能力。

@@ -2,7 +2,7 @@
 
 <p align="center">  <a href="README.md">中文</a> · <b>English</b>  </p>
 
-Reuses the framework's `zhuye-git` capability family (branch / PR
+Reuses the framework's `git` capability family (branch / PR
 probing + tag-ified checkpoints).
 
 ## Install (CLI & desktop)

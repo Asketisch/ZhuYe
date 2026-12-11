@@ -11,7 +11,7 @@ python3 -m maturin --version >/dev/null || {
 TEMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEMP_DIR"' EXIT
 python3 -m venv "$TEMP_DIR/venv"
-python3 -m maturin build --manifest-path "$ROOT/crates/runtime/zhuye-py/Cargo.toml" \
+python3 -m maturin build --manifest-path "$ROOT/crates/runtime/py/Cargo.toml" \
     --interpreter "$TEMP_DIR/venv/bin/python" --out "$TEMP_DIR/wheels"
 "$TEMP_DIR/venv/bin/python" -m pip install --no-index --no-deps "$TEMP_DIR"/wheels/*.whl
 unset PYTHONPATH

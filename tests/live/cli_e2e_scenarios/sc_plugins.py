@@ -1,6 +1,6 @@
 """plugins 组场景:插件携带的 agents / skills / commands 能力被真实调用。
 
-引擎事实(与 zhuye-plugin / zhuye-subagent / zhuye-skills 对齐,改动需同步
+引擎事实(与 plugin / subagent / skills 对齐,改动需同步
 改本文件):
 
 - 清单:plugin.toml(kebab-case name;id = `<name>@inline`)声明
@@ -8,7 +8,7 @@
   `plugin install <dir> --scope user` 拷入 `$ZHUYE_HOME/plugins/cache/`,
   启用名单 `[plugins].enabled_plugins = ["<name>@inline"]`。
 - 加载回执:全局 `plugin_loaded` {plugin, scope, version, skill_count,
-  command_count} 事件(zhuye-plugin/src/runtime.rs,id 为空串的扇出事件,
+  command_count} 事件(plugin/src/runtime.rs,id 为空串的扇出事件,
   不在任何 turn 切片里 —— 用 s.events 全量找)。
 - 插件 agent:agents/*.md 的 frontmatter `name` + `description`(正文是
   system prompt),加载成 SubAgentSpec —— role 由插件全名
@@ -18,7 +18,7 @@
 - 插件 skill:skills/<dir>/SKILL.md 的 frontmatter `name` **不加命名空间**
   进 catalog(catalog.rs add_plugin_skills),`load_skill` 直呼其名。
 - 斜杠命令展开(`/plugin:cmd`)由 crate 层测试覆盖
-  (zhuye-exec/tests/plugin_e2e.rs),wire 上不重复断言;本场景只验
+  (exec/tests/plugin_e2e.rs),wire 上不重复断言;本场景只验
   command_count 计数。
 
 mock 脚本行序:父调用 call_suite_reviewer → 子代理回复(独立会话消耗

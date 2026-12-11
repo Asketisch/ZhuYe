@@ -113,13 +113,13 @@ EXEMPT_PATTERNS: list[tuple[str, str]] = [
 # 两者都是**格式标识符 / 发给模型的内容**,不是对本项目来源的归属表述。
 EXEMPT_SCOPED_PATTERNS: list[tuple[str, str, str]] = [
     (
-        "crates/abilities/zhuye-prompt/",
+        "crates/abilities/prompt/",
         r"(?i)claude[-_ ]code|\bcodex\b",
         "提示词目录子树 —— 上游数据集的工具 id / 展示名与英文策展正文"
         "(格式标识符 + 发给模型的内容)",
     ),
     (
-        "crates/protocol/zhuye-protocol/src/event_msg/config.rs",
+        "crates/protocol/protocol/src/event_msg/config.rs",
         r"(?i)claude[-_ ]code|\bcodex\b",
         "协议文档注释里的提示词目录标识符(与目录登记同源)",
     ),

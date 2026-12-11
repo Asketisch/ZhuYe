@@ -46,7 +46,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ! -x "$BIN" ]; then
-    echo "FAIL: $BIN 不存在;先执行 cargo build --release -p zhuye-cli" >&2
+    echo "FAIL: $BIN 不存在;先执行 cargo build --release -p cli" >&2
     exit 2
 fi
 

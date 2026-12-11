@@ -25,7 +25,7 @@ Python `__version__` / TS package.json),用 `scripts/release_sdk.sh` 维护:
 |---|---|
 | `dispatch-guard` | 触发面守卫(只有 main / tag 可触发) |
 | `gate` | 四处版本一致性校验 + 双 SDK 离线测试(mock,无网络);失败则后续 job 全不执行 |
-| `binaries` | 6 平台编译 `zhuye-cli` release 二进制 |
+| `binaries` | 6 平台编译 `cli` release 二进制 |
 | `npm-platform` | 6 平台子包组装(binary + 动态生成 manifest) |
 | `pypi` | 6 平台 wheel(maturin 自动平台 tag,内嵌二进制) |
 | `pypi-sdist` | 纯源码 sdist + `twine check` |

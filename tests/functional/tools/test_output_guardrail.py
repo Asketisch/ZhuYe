@@ -161,7 +161,7 @@ def test_审批批准后输出仍走PII通道(serve_session, mock_script, sandbo
     """ZHUYE_APPROVALS=1 + MCP echo:批准 → 执行 → PII 仍扫描并上报。"""
     require_binary()
     if not MOCK_MCP.is_file():
-        pytest.skip("mock_mcp_server 未构建(cargo build -p zhuye-mcp)")
+        pytest.skip("mock_mcp_server 未构建(cargo build -p mcp)")
     _write_config(
         sandbox,
         f'[mcp_servers.fsx]\ntype = "stdio"\ncommand = "{MOCK_MCP}"\n',

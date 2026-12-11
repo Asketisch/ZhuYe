@@ -18,7 +18,7 @@ The SDKs work by spawning a `zhuye serve` subprocess. When developing
 from source, build the binary first:
 
 ```bash
-cargo build -p zhuye-cli
+cargo build -p cli
 ZHUYE_BIN="$PWD/target/debug/zhuye" ZHUYE_MODEL=mock python3 -c \
   "from zhuye import ZhuyeAgent; print(ZhuyeAgent.spawn().prompt('hello')); ..."
 ```
@@ -179,7 +179,7 @@ Public exports (`sdks/typescript/src/index.ts`): `ZhuyeAgent`,
 ## Native Python Bindings (PyO3: `zhuye-py`)
 
 In addition to the subprocess-based `zhuye` Python SDK (`sdks/python`),
-`crates/runtime/zhuye-py` compiles a native PyO3 extension module
+`crates/runtime/py` compiles a native PyO3 extension module
 (`zhuye_py`) directly embedding the Rust engine without spawning a
 subprocess:
 

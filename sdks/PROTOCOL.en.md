@@ -27,9 +27,9 @@ unknown `"type"` values).
 
 | Surface | Carrier | Defined in |
 |---------|---------|------------|
-| Submission (Op) | the mpsc channel from client → AgentThread; on `zhuye serve`, one JSON per stdin line | `crates/protocol/zhuye-protocol/src/op.rs` |
-| Event (EventMsg) | AgentThread → client; on serve, one JSON per stdout line | `crates/protocol/zhuye-protocol/src/event_msg/` |
-| RolloutRecord | persisted JSONL (`~/.zhuye/sessions/YYYY/MM/DD/<thread>.jsonl`) | `crates/protocol/zhuye-protocol/src/recorder.rs` |
+| Submission (Op) | the mpsc channel from client → AgentThread; on `zhuye serve`, one JSON per stdin line | `crates/protocol/protocol/src/op.rs` |
+| Event (EventMsg) | AgentThread → client; on serve, one JSON per stdout line | `crates/protocol/protocol/src/event_msg/` |
+| RolloutRecord | persisted JSONL (`~/.zhuye/sessions/YYYY/MM/DD/<thread>.jsonl`) | `crates/protocol/protocol/src/recorder.rs` |
 
 All three share the `ThreadId` / `TurnId` newtypes and the basic
 types `ContentBlock` / `ToolError` (`item.rs`).
@@ -46,7 +46,7 @@ types `ContentBlock` / `ToolError` (`item.rs`).
 - serve's SDK extensions (e.g. `submission_closed`) are individually
   annotated with their introducing version in this document;
 - The persisted form of `RolloutRecord` is in
-  `crates/protocol/zhuye-protocol/src/recorder.rs`:
+  `crates/protocol/protocol/src/recorder.rs`:
   `SessionMeta` (first record) / `Message` / `Compaction`
   (resume replays compaction boundaries) / `Fork` (fork marker) /
   `Checkpoint` / `DiscussionTranscript` / `TokenCount` (token /
@@ -112,7 +112,7 @@ no API key, no network.
   line.
 
 Common Ops (full definitions in
-`crates/protocol/zhuye-protocol/src/op.rs`):
+`crates/protocol/protocol/src/op.rs`):
 
 | op.type | Fields | Description |
 |---------|--------|-------------|

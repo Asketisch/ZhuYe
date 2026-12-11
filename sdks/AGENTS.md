@@ -58,7 +58,7 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 
 ### 发布文档与门禁
 
-- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/zhuye-protocol/src/op.rs` 提取 Op 全集(当前 30 种含 `query_plugins`),校验四处收录:`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
+- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/protocol/src/op.rs` 提取 Op 全集(当前 30 种含 `query_plugins`),校验四处收录:`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
 - 英文版 `sdks/python/README.en.md`、`sdks/typescript/README.en.md` **不在门禁范围**,但改了协议仍要同步翻译。
 - 协议变更属 additive 时,新变体同样要进两份 README 的 Op 表与两个类型层,否则发布前直接失败。
 
@@ -70,7 +70,7 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 
 ## 禁止事项
 
-- 不在 SDK 内自行新增或改写 wire 变体名 —— 变体集由 `crates/protocol/zhuye-protocol` 唯一定义。
+- 不在 SDK 内自行新增或改写 wire 变体名 —— 变体集由 `crates/protocol/protocol` 唯一定义。
 - 不让 SDK 直接依赖 Rust 内部 crate:SDK 只经 `zhuye serve` 子进程 + JSONL 交互(Python wheel 走 maturin `bindings = "bin"` + `sdks/python/bindings-stub`;TS 走 npm 平台子包)。
 - 不解析或改写 `zhuye serve` 的 stdout 非协议内容:stdout 承载协议 JSONL,tracing 走 stderr。
 - 不在 SDK 侧硬编码协议版本号或服务端行为细节,这类事实以 `sdks/PROTOCOL.md` 与协议层源码为准。

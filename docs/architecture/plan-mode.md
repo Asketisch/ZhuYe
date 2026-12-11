@@ -3,10 +3,10 @@
 <p align="center">  <b>中文</b> · <a href="plan-mode.en.md">English</a>  </p>
 
 > 本文描述烛夜的 Plan mode(计划模式)协议与实现契约。
-> 相关源码:`crates/abilities/zhuye-tools/src/builtins/plan/{enter_plan_mode,exit_plan_mode,plan_write}.rs`、
-> `crates/abilities/zhuye-hooks/src/builtins/plan_mode_gate.rs`、
-> `crates/protocol/zhuye-protocol/src/event_msg/plan.rs`、
-> `crates/runtime/zhuye-session/src/bundled_plugins/plan_mode.rs`（`PlanModePlugin` 承载工具注册、门控 hook、审批协调、草稿状态与 `OpHandler`）与 `zhuye-core` SPI（`InteractionSource` / `StateGraph` 只读边界）。
+> 相关源码:`crates/abilities/tools/src/builtins/plan/{enter_plan_mode,exit_plan_mode,plan_write}.rs`、
+> `crates/abilities/hooks/src/builtins/plan_mode_gate.rs`、
+> `crates/protocol/protocol/src/event_msg/plan.rs`、
+> `crates/runtime/session/src/bundled_plugins/plan_mode.rs`（`PlanModePlugin` 承载工具注册、门控 hook、审批协调、草稿状态与 `OpHandler`）与 `core` SPI（`InteractionSource` / `StateGraph` 只读边界）。
 
 ## 1. 目的
 

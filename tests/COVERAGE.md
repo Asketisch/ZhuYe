@@ -38,9 +38,9 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 基础通信(握手/单轮/多轮/事件流/终态/工具参数增量/整段消息) | D1–D5、D9–D10、D13 | cli_core | K1–K2、K5 | ✅(build/build_async 对齐断言) | L1–L4 |
 | EventMsg 全变体线格式 | —(逐场景事件断言见能力层) | — | 双 SDK 共用最小及可选字段样本,验证透传和未知字段 | ✅(`tests/contracts/events.json` 62 变体 + 完整字段样本 + serde roundtrip) | — |
 | 同回合缓存前缀与兼容缓存用量 | `test_fake_llm_gateway.py`:多次工具调用的 system/tools 和消息前缀稳定,兼容缓存读取/写入字段进入 token_count | — | — | ✅(工具注册顺序及同回合请求快照) | — |
-| Prompt cache 保温(排程/重放/观测门控/零污染/脚本行不消耗) | `tests/functional/runtime/test_cache_warming.py`(默认关闭零行为、scheduled/executed 字段级、`no_cache_hits` 决策跳过、rollout 零新增、第二轮脚本行不被偷) | — | 双 SDK `CacheWarming` 类型 + README 事件表 | ✅(zhuye-llm `evaluate` 表驱动 + mock `warm_replay` 旁路;zhuye-core 调度器 8 条:重放形状/取消/代际 stale/关闭 no-op/scheduled 事件/不可重放/事件字段/父令牌级联) | — |
+| Prompt cache 保温(排程/重放/观测门控/零污染/脚本行不消耗) | `tests/functional/runtime/test_cache_warming.py`(默认关闭零行为、scheduled/executed 字段级、`no_cache_hits` 决策跳过、rollout 零新增、第二轮脚本行不被偷) | — | 双 SDK `CacheWarming` 类型 + README 事件表 | ✅(llm `evaluate` 表驱动 + mock `warm_replay` 旁路;core 调度器 8 条:重放形状/取消/代际 stale/关闭 no-op/scheduled 事件/不可重放/事件字段/父令牌级联) | — |
 | 流锚点恢复(可重试流错误 + 可见增量 → 丢弃留痕 + 4 恢复事件 + 瞬态分类) | mock 流错误场景隐含覆盖(v1.10 重试);wire 层 `tests/sse_timeline.rs`(时间线吐帧 / 中途断流 TCP) | — | `StreamRecovery` 类型 + README 事件表 | ✅(`stream.rs` recovery_tests:事件序 / discarded 字符数 / 瞬态分类;协议 serde roundtrip) | — |
-| 压缩 rapid-refill 熔断(窗口 3 步 / 连续 3 次 → `compact_rapid_refill`) | — | — | — | ✅(`zhuye-compact/src/refill.rs` 表驱动 5 条:窗口/升级/清零/同步号) | — |
+| 压缩 rapid-refill 熔断(窗口 3 步 / 连续 3 次 → `compact_rapid_refill`) | — | — | — | ✅(`compact/src/refill.rs` 表驱动 5 条:窗口/升级/清零/同步号) | — |
 | 空/可疑模型结果防护(0 输出 + input>0 → `suspicious_empty_model_result`) | — | — | — | ✅(守卫条件单测随 core lib) | — |
 | Steer 输入字节上限(200KB wire 实测 → `steer_input_too_large`) | — | — | — | ✅(协议常量 + 分支条件) | — |
 | 工具结果预算(宿主原始结果、模型侧头尾预览及偏移、工作区溢出或中间截断；bash 分流丢弃标记) | ✅(`test_spill_readback.py` / `test_v1x_reliability.py`) | — | — | ✅(`result_budget.rs` 边界与非文本保护) | — |
@@ -54,7 +54,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | provider 能力回归矩阵(文本/工具/JSON/上下文锚定 4 维考卷) | — | — | — | — | `tests/live/test_live_provider_matrix.py`(ZHUYE_LIVE 门控,默认 skip) |
 | models.dev 目录后台刷新(24h TTL / mock 与 ZHUYE_MODELS_DEV_REFRESH=0 跳过) | mock 模型零网络 | — | — | ✅(headless spawn_models_dev_refresh 分支) | — |
 | 协议信封与 Op 随机往返 | — | — | — | ✅(proptest:Op / Submission / Event serde) | — |
-| 真实任务效果与版本比较 | 本地网关驱动真进程的评分设施自检 | — | — | ✅(zhuye-eval 评分器) | `agent.quality`:12 个合成任务、默认三次重复、客观产物验收及失败轨迹;需显式启用 |
+| 真实任务效果与版本比较 | 本地网关驱动真进程的评分设施自检 | — | — | ✅(eval 评分器) | `agent.quality`:12 个合成任务、默认三次重复、客观产物验收及失败轨迹;需显式启用 |
 | 质量门禁判定(observe/enforce) | — | — | — | ✅(`tests/eval/eval_policy.py` 纯函数 + `test_policy.py` 合成报告 24 条;退化可阻断、infra 不误判) | — |
 | 已修复事故回放与语义差分(Ask/Deny 击穿 / 重定向写 / 默认档语义 / 崩溃恢复 / 工具错误恢复) | `agent.contract.differential`:新旧二进制重放同一 mock 输入,比较回合终态/工具序列/审批/文件副作用/事件类型;INC-002 独立验证重定向写在双防线下都被挡下(Prompt 硬拒绝 + Auto 审批拒绝、不落盘,e82aa4e 询问档只读语义口径);INC-001 独立验证三档 放行/拒绝/放行 且全程不弹审批;需 ZHUYE_DIFF=1 | — | — | ✅(`tests/verification/test_differential.py`:9 类变异及两版同错必被抓 + 语料自洽) | — |
 | Protocol v0 加变体的差分批准通道(wire 事件类型 + rollout 记录类型) | — | — | — | ✅(`event:<TYPE>` / `rollout:<TYPE>` 逐条批准:未批准的新类型必被抓、基线丢失不可豁免、剔除已批准类型后顺序与条数仍严格) | — |
@@ -77,7 +77,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | Anthropic 流内错误和提前断流 | 本地网关模拟过载、限流及终态前断流,断言凭证切换和后续对话 | — | — | ✅ | — |
 | 真实 HTTP 限流后凭证切换及下一轮 | 场景测试(本地网关返回 429、备用凭证及后续上下文) | — | — | 路由策略与 provider 单测 | 可选实模型演练 |
 | OpenAI Chat Completions 全引擎语义网关 | 共享 `gateway.py` 脚本队列(`test_fake_llm_gateway.py` 13 条):两轮文本与第二轮 payload(裸 host:port 补 `/v1`、空 key 免 Authorization 头)、工具调用全链路回执配对、参数分片逐段转发聚合、HTTP 429 切备用凭证、双凭证烧尽 `ALL_CREDENTIALS_EXHAUSTED` 收场、anthropic 方言 Bearer + `/v1/messages` 往返冒烟 | — | — | ✅(`openai_wiremock` / `anthropic_wiremock` 覆盖同形解析) | — |
-| Google AI(Gemini)provider(`endpoint = "google"`) | 共享 `gateway.py` google 方言(`test_google_provider_wire.py` 2 条):模型名走 URL path(`?alt=sse`)不在 body、空 key 双认证头全不发 / 自定义 base_url 走 Bearer、systemInstruction.parts 顶层 system、contents 仅 user/model 两种 role、工具调用全链路 functionResponse 按**工具名**配对 | ✅(`zhuye login google`/`gemini` 别名断言随 login 单测;`endpoint` 参数面随能力层) | — | ✅(`google.rs` 26 条单元 + `google_wiremock.rs` 11 条:SSE 逐帧解析 / usage cached⊆input / MAX_TOKENS 截断 / 流内错误帧 / 清单剥 `models/` 前缀;zhuye-config builder 分派 3 条) | — |
+| Google AI(Gemini)provider(`endpoint = "google"`) | 共享 `gateway.py` google 方言(`test_google_provider_wire.py` 2 条):模型名走 URL path(`?alt=sse`)不在 body、空 key 双认证头全不发 / 自定义 base_url 走 Bearer、systemInstruction.parts 顶层 system、contents 仅 user/model 两种 role、工具调用全链路 functionResponse 按**工具名**配对 | ✅(`zhuye login google`/`gemini` 别名断言随 login 单测;`endpoint` 参数面随能力层) | — | ✅(`google.rs` 26 条单元 + `google_wiremock.rs` 11 条:SSE 逐帧解析 / usage cached⊆input / MAX_TOKENS 截断 / 流内错误帧 / 清单剥 `models/` 前缀;config builder 分派 3 条) | — |
 | plan 生命周期与多次修订(场景①) | `test_plan_lifecycle.py` 15 条:进入→批准→执行补齐续跑断言(A1)、同回合连续 3 次打回(id 配对/期间只读/最终执行,A2)、跨回合打回反馈轮(A3)、改写文本+反馈进入修订请求与 plan 期工具表裁剪(A4)、manual_approve→prompt 只读语义(A5)、进入方向三选择(A6)、非 plan 模式直接提交合法(A7)、markdown 回退链 args 环+fallback(A8)、规划期结构化澄清(A9)、PlanWrite 路径校验(A10)、草稿事件不阻塞(A11)、幂等回执(A12) | — | — | ✅(`plan_approval_signal.rs` 6 条 + plan_mode_gate 25 条) | — |
 | plan 重入与长会话(场景②) | `test_plan_reentry.py` 12 条:执行完成→再入 plan→新 plan 获批执行且非陈旧快照(B1)、三周期含打回+rollout 模式轨迹(B2)、四种重入路径等价(B3)、周期间手动强制压缩后重入(before_tokens=u32::MAX + smart_prune 实测钉住,B4)、周期间 rewind(对话回退/模式/快照不动,B6)、执行中打断→再入不重放(B7)、周期间 set_effort/模型覆盖(B8)、调研触顶 max_iterations 终态(B9)、草稿未提交 check_stop 注入 nudge 后放行(B10) | — | — | ✅(compact 策略与 resume 单测) | live `plan_*` / `compact_*` 场景 |
 | plan 审批挂起期并发 | `test_plan_pending_approval.py` 11 条:挂起期 interrupt 可重提(C1)、切模式作废挂起审批且不悬挂(C2)、shutdown 干净收场(C3)、迟到/重复/未知 id 回执幂等丢弃(C4)、旧 plan_id 批准不得命中新 plan(C5)、挂起期并发新回合互不污染(C6)、compact/rewind 注入后批准续跑(C7)、强杀→resume 审批不重发历史成对(C8) | — | — | ✅(`plan_approval_signal.rs` cancel/shutdown 分支) | — |
@@ -128,17 +128,17 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 持久化(rollout / 截断 / 索引 / 标题 / 导出 / cron store / cron 触发 / autopilot) | P1–P15、C13(session 生命周期) | — | — | ✅ | P1–P2 |
 | 循环守卫参数预览脱敏与停滞阻断(库调用方注入) | —(CLI 未暴露配置) | — | — | ✅(提醒、阻断、进展后再次停滞及零长度窗口) | — |
 | 独立审计库(跨进程记录、顺序与损坏文件保护) | —(库接口无 serve 入口) | — | — | ✅(多进程及自定义 sink) | — |
-| 加密密钥存储(CLI 接线 + 损坏字段处理) | C19(secrets 全链路) | — | — | ✅(zhuye-secrets) | — |
+| 加密密钥存储(CLI 接线 + 损坏字段处理) | C19(secrets 全链路) | — | — | ✅(secrets) | — |
 | 文件权限规则并发持久化 | —(库接口无 serve 入口) | — | — | ✅(多实例并发更新) | — |
-| Autopilot 调度(首次到期 / 并发占位 / 发送失败) | — | — | — | ✅(zhuye-stream) | — |
-| KMS 知识库插件(install → serve --plugin → MCP 读写 → 磁盘落盘) | I12 | —(独立二进制 `zhuye-kms-server`) | — | ✅(zhuye-kms 28 例) | — |
+| Autopilot 调度(首次到期 / 并发占位 / 发送失败) | — | — | — | ✅(stream) | — |
+| KMS 知识库插件(install → serve --plugin → MCP 读写 → 磁盘落盘) | I12 | —(独立二进制 `zhuye-kms-server`) | — | ✅(kms 28 例) | — |
 | Computer Use 插件(headless 降级及无效输入拒绝;真机截屏走 real feature 手动验) | I13、I23 | —(独立二进制 `zhuye-computer-use-server`) | — | ✅(降级 2 例) | — |
 | Browser 接口插件 shim(降级态 wire 协议全字段:initialize / tools/list / isError 接入指引 / stdin 关闭即退出;Rust `BrowserBackend` 接口与 `DevToolsActivePort` 契约) | `test_browser_shim.py` (6 例) | —(独立二进制 `zhuye-browser-server`) | — | ✅(降级 6 例 + crate 单测 16 例) | — |
-| Shell 会话插件(run → read → kill 生命周期及后台子进程清理) | I14、I16 | —(独立二进制 `zhuye-shell-server`) | — | ✅(zhuye-shell 8 例) | — |
-| Git 工作流插件(分支/PR 探测 + tag checkpoint + Stop 自动 checkpoint hook 永远退出 0) | I15 | —(独立二进制 `zhuye-git-tools-server` + `zhuye-cp-hook`) | — | ✅(zhuye-git 21 例 + git-tools 11 例) | — |
-| 端侧 GGUF 记忆沉淀插件(`memory-distill`:MCP stdio 协议与降级引导 / `TurnSettled` Hook 永远退出 0 / `[plugins.config.memory-distill]` 透传;真实 GGUF 推理走 `local-llm` feature 独立回归) | `test_memory_distill.py`(4 例:stdio 协议 5 工具、Hook fail-open、install+enable+配置透传+TurnSettled 全链路、多架构归档打包直装) | —(独立二进制 `zhuye-memory-distill-server` + `zhuye-memory-distill-hook`) | — | ✅(zhuye-memory-distill 14 单元 + 2 二进制 e2e;zhuye-plugin MCP 配置透传) | — |
-| 代码索引检索插件(`code-search`:Remote HTTP / Local stdio `coidx-mcp-server` 代理 / 降级态 wire / `[plugins.config.code-search]` 透传与真 `coidx` 本地建库联调) | `test_code_search_plugin.py`(4 例:降级态 8 工具及 `readOnlyHint`、Remote mock HTTP 7 工具及 base64 行解码、install+enable+serve 透传调通、Local 真 `coidx` 自动建目录→建库→搜索→符号→读切片) | —(独立二进制 `zhuye-code-search-server`) | — | ✅(zhuye-code-search 15 单元:配置路由/wiremock HTTP/Local 协议改写/降级态) | — |
-| 外部二进制插件独立多架构包(`kms` / `shell` / `git-tools` / `computer-use`:含宿主与异构架构假二进制的 `.tar.gz` 直装、`bin/<triple>/` 解析、MCP/Hook 端到端及 `zhuye-shell-server` Windows `%ComSpec%` 回退) | `test_binary_plugins_packaging.py`(4 例:kms 建库清单、shell 会话启动与列举、git-tools 摘要与 Stop `zhuye-cp-hook`、computer-use 截屏或结构化 `Unavailable`) | —(独立插件压缩包与多架构探测) | — | ✅(`zhuye-shell-server` 跨平台命令构造 4 单测 + `zhuye-plugin` 架构探测 2 单测) | — |
+| Shell 会话插件(run → read → kill 生命周期及后台子进程清理) | I14、I16 | —(独立二进制 `zhuye-shell-server`) | — | ✅(shell 8 例) | — |
+| Git 工作流插件(分支/PR 探测 + tag checkpoint + Stop 自动 checkpoint hook 永远退出 0) | I15 | —(独立二进制 `zhuye-git-tools-server` + `zhuye-cp-hook`) | — | ✅(git 21 例 + git-tools 11 例) | — |
+| 端侧 GGUF 记忆沉淀插件(`memory-distill`:MCP stdio 协议与降级引导 / `TurnSettled` Hook 永远退出 0 / `[plugins.config.memory-distill]` 透传;真实 GGUF 推理走 `local-llm` feature 独立回归) | `test_memory_distill.py`(4 例:stdio 协议 5 工具、Hook fail-open、install+enable+配置透传+TurnSettled 全链路、多架构归档打包直装) | —(独立二进制 `zhuye-memory-distill-server` + `zhuye-memory-distill-hook`) | — | ✅(memory-distill 14 单元 + 2 二进制 e2e;plugin MCP 配置透传) | — |
+| 代码索引检索插件(`code-search`:Remote HTTP / Local stdio `coidx-mcp-server` 代理 / 降级态 wire / `[plugins.config.code-search]` 透传与真 `coidx` 本地建库联调) | `test_code_search_plugin.py`(4 例:降级态 8 工具及 `readOnlyHint`、Remote mock HTTP 7 工具及 base64 行解码、install+enable+serve 透传调通、Local 真 `coidx` 自动建目录→建库→搜索→符号→读切片) | —(独立二进制 `zhuye-code-search-server`) | — | ✅(code-search 15 单元:配置路由/wiremock HTTP/Local 协议改写/降级态) | — |
+| 外部二进制插件独立多架构包(`kms` / `shell` / `git-tools` / `computer-use`:含宿主与异构架构假二进制的 `.tar.gz` 直装、`bin/<triple>/` 解析、MCP/Hook 端到端及 `zhuye-shell-server` Windows `%ComSpec%` 回退) | `test_binary_plugins_packaging.py`(4 例:kms 建库清单、shell 会话启动与列举、git-tools 摘要与 Stop `zhuye-cp-hook`、computer-use 截屏或结构化 `Unavailable`) | —(独立插件压缩包与多架构探测) | — | ✅(`zhuye-shell-server` 跨平台命令构造 4 单测 + `plugin` 架构探测 2 单测) | — |
 | Markdown Git 指令与字面代码隔离 | —(库接口无 serve 入口) | — | — | ✅(代码块、行内代码、链接与引用定义、转义和参数校验) | — |
 | Git 后台命令输出上限与超时 | I15(大仓库截断时统计不可用) | — | — | ✅(双输出流有界读取及超时终止) | — |
 | Git checkpoint 标签失败与回退安全快照 | I15、T20、T20b(子目录快照、干净提交可回退、安全快照失败停止、拒绝覆盖忽略文件) | — | — | ✅(拒绝回退、保留普通提交及子目录回退恢复、文件与目录冲突) | — |
@@ -147,9 +147,9 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 队列持久化故障 | `test_goal_queue.py`(只读文件时入队、清空与启动报错，列表和磁盘保持一致) | — | — | ✅(删除、派发和终态重试) | — |
 | 插件 Hook 持久化禁用及恢复 | C8 | — | — | ✅(延迟注册及重新注册) | — |
 | 插件显式加载(`serve --plugin` 覆盖 config) | I7 | — | K9(Python)/ K10(TS,plugins) | — | — |
-| 门控型 bundled 插件(默认态零变化金测试 / disabled_plugins 注册门控 / disallowed_tools 分层叠加 / verify-hooks 双路径 Stop 否决续作) | G1–G4(`test_gated_plugins.py`) | — | — | ✅(zhuye-plugin bundled 3 例 + zhuye-tools builtin 门控 2 例 + zhuye-hooks enable_hook_names 1 例 + headless goal_queue 判定 2 例) | — |
-| Plugin v2 底座与 `model-routing` 插件(`RuntimePlugin` 热插拔 / `[plugins.config.model-routing]` `TierRouter` + 迟滞 / `disabled_plugins` 关闭降级与刷新 / 外部 `before_model_call` `ShellHook` 切模 / WIT `@0.2.0` 有界 KV / `user_config` 校验) | `test_complexity_routing.py` + `test_model_routing_plugin.py` | — | — | ✅(`zhuye-hooks` + `zhuye-wasm` KV + `zhuye-plugin` runtime + `zhuye-model-routing` 7 例 + `zhuye-core` unhooked + `zhuye-exec` `routing_e2e`) | — |
-| 默认内置插件化与 `PluginProfile`(`standard` / `pure` 预设、`plan-mode`/`goal-mode`/`smart-prompt` 可配置关闭、握手 `plugins_configured`、`query_plugins`、禁用态 `plugin_disabled` fail-closed 与 `--plan-mode` 冲突拒启) | P1–P6(`test_plugin_profiles.py`) | P6(`zhuye plugin list/info/enable/disable`) | K13(Python + TS + mock 层) | ✅(`zhuye-plugin` bundled_with_profile / `zhuye-session` bundled_plugins + `smart_prompt_e2e` / `zhuye` builder / `zhuye-exec` `serve_stdio` / `zhuye-cli` `plugin::tests`) | — |
+| 门控型 bundled 插件(默认态零变化金测试 / disabled_plugins 注册门控 / disallowed_tools 分层叠加 / verify-hooks 双路径 Stop 否决续作) | G1–G4(`test_gated_plugins.py`) | — | — | ✅(plugin bundled 3 例 + tools builtin 门控 2 例 + hooks enable_hook_names 1 例 + headless goal_queue 判定 2 例) | — |
+| Plugin v2 底座与 `model-routing` 插件(`RuntimePlugin` 热插拔 / `[plugins.config.model-routing]` `TierRouter` + 迟滞 / `disabled_plugins` 关闭降级与刷新 / 外部 `before_model_call` `ShellHook` 切模 / WIT `@0.2.0` 有界 KV / `user_config` 校验) | `test_complexity_routing.py` + `test_model_routing_plugin.py` | — | — | ✅(`hooks` + `wasm` KV + `plugin` runtime + `model-routing` 7 例 + `core` unhooked + `exec` `routing_e2e`) | — |
+| 默认内置插件化与 `PluginProfile`(`standard` / `pure` 预设、`plan-mode`/`goal-mode`/`smart-prompt` 可配置关闭、握手 `plugins_configured`、`query_plugins`、禁用态 `plugin_disabled` fail-closed 与 `--plan-mode` 冲突拒启) | P1–P6(`test_plugin_profiles.py`) | P6(`zhuye plugin list/info/enable/disable`) | K13(Python + TS + mock 层) | ✅(`plugin` bundled_with_profile / `session` bundled_plugins + `smart_prompt_e2e` / `zhuye` builder / `exec` `serve_stdio` / `cli` `plugin::tests`) | — |
 | Python SDK 选项位置参数兼容性 | — | — | ✅(原参数顺序及新增插件选项的 SDK 单测) | — | — |
 | TS prompt 本地超时 | —(仅客户端行为) | — | ✅(慢握手、慢写入、并发及迟到事件、非法超时值) | — | — |
 | Rust Builder 旧版 `with_defaults` 构造链、取消和会话订阅 | —(库接口无 serve 入口) | — | — | ✅(公开接口集成测试;mock 离线运行构造、线程 ID、取消与订阅用例) | — |
@@ -159,23 +159,23 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 编排(子代理/讨论/任务/团队/squad 委派/流水线/goal) | O1–O10、C15(task/team)、C18(pipeline/discussion) | cli_modules | — | ✅(squad / actor、跨进程认领与任务并发更新) | — |
 | CLI 能力面与深度参数面 | C1–C9、C10–C19(原 cli_deep.sh 194 断言迁入 + secrets 接线) | —(四份深度套件已全部迁入能力层) | — | — | — |
 | 模型发现(清单接口 / 免费判定 / 动态 model) | — | models_* | — | ✅ | — |
-| 模型计价(费率表公开 / 费率卡 / cost 聚合) | — | — | — | zhuye-llm pricing(6 例) | — |
-| git 能力族(checkpoint tag+安全快照 / 分支 PR 探测 / 指令解析) | — | — | — | zhuye-git(16 例)+ zhuye-tools builtin_tools(1 例) | — |
+| 模型计价(费率表公开 / 费率卡 / cost 聚合) | — | — | — | llm pricing(6 例) | — |
+| git 能力族(checkpoint tag+安全快照 / 分支 PR 探测 / 指令解析) | — | — | — | git(16 例)+ tools builtin_tools(1 例) | — |
 | 缺陷修复回归(预算耗尽显性化 / 配置隔离 / 工具裁切 / 提示词关闭 / mock 显性化) | ✔(12 条,见 `test_bugfixes.py`) | config(show 的 ZHUYE_HOME 断言) | — | ✅(provider 层非 SSE 校验 / 版本段拼接 / 采样参数默认值有 wiremock 回归) | — |
 | 提示词选择与会话恢复 | A12(默认、手动、智能回退、无效方案、重扫及恢复) | — | — | ✅(提示词解析与请求组装) | — |
 | 模型自动输出预算与配置优先级 | ✔(本地 HTTP 网关断言模型、输出字段、中文输入余量,见 `test_bugfixes.py`) | — | — | ✅(模型上限、余量、未知型号及请求体) | — |
-| 提示注入检测库(凭据外传规则) | —(尚无运行时入口) | — | — | ✅(zhuye-sanitize 检测及误报边界) | — |
+| 提示注入检测库(凭据外传规则) | —(尚无运行时入口) | — | — | ✅(sanitize 检测及误报边界) | — |
 | v1.10 功能:goal+队列插件 / 上下文窗口 / 思考强度分级 / 空 key | V1–V10 | — | ✅(effort 阶梯字面量双侧断言) | ✅(llm 能力表钳制 / override 表 / builder 免 key / queue 调度) | — |
-| v1.11 基建#9:AGENTS.md 默认读取(内置 UserPromptSubmit hook 注入 `## Project Instructions`) | ✔(4 条,见 `test_agents_md.py`:默认注入 / 用户级+项目级顺序 / `[active] agents_md=false` 关闭 / 无文件不注入空段) | —(serve 内部行为,非 CLI 参数) | —(无 Op/EventMsg 变更) | ✅(zhuye-prompt 段落插桩 3 例;zhuye-exec builtin_hooks 8 例:来源标注 / 空白与缺失 / 超长截断 / 合并顺序 / 单源与双缺失 / hook 首轮注入次轮放行 / 无文件不注入 / 跨会话召回 hook 命中·空查询·排除自身;zhuye-config 三态解析 3 例 None/false/true) | live `persona_agents_md` |
-| v1.x F19:个性化接线(Persona 档案注入 / 用户偏好审批门 / `preference` 内置工具) | ✔(4 条,见 `test_persona_preferences.py`:persona.toml 注入 system / `[active] persona=false` 关闭 / observe 落 pending 且不注入 / CLI accept 后**同会话下一回合**注入 + reject·forget 落盘) | —(无新 CLI 参数面;`preference` 子命令读写 `preferences.json`) | —(无新 Op/EventMsg 变体) | ✅(zhuye-memory persona 单测 13 例 + 文件助手 3 例;zhuye-prompt 段序单测 3 例;zhuye-exec preference 工具 2 例;快照可变段新鲜度由功能层用例回归) | live `persona_agents_md` / `persona_profile_and_prefs` |
-| v1.11 基建#11:显式完全托管模式(`exec/serve --full-auto`/`--yolo`,Bubble 启动 + 初始模式通告 + Prompt 工具 bubble 自动批准) | ✔(5 条,见 `test_full_auto.py`:启动通告 / 别名等效 / ZHUYE_APPROVALS=1 下 write 免阻塞自动批准 / 默认不发通告 / 与 --plan-mode 互斥) | ✅(clap 互斥由用例 5 直接驱动) | —(复用既有 PermissionModeChanged / PermissionBubble 事件,无新变体) | ✅(zhuye-exec headless `initial_permission_mode` 纯函数 1 例:三分支与 full_auto>plan_mode 优先级;zhuye-core `with_initial_permission_mode` Bubble 例;submission_loop 通告分支由功能层覆盖) | — |
-| v1.11 基建#6:队列支持多 goal(`queue add_goal` + 事件驱动 `zhuye-session::queue_driver` 驱动目标模式执行) | ✔(2 条,见 `test_goal_queue.py`:单 goal EnterGoalMode→met→ExitGoalMode→done 字段级 / 两 goal 严格串行 started_at 先后) | —(工具参数面) | —(无新 Op/EventMsg 变体;复用 EnterGoalMode/ExitGoalMode) | ✅(zhuye-session queue_driver / zhuye-stream 调度队列与 watch_turn_terminal / queue_tool add_goal / zhuye-goal in-turn 结算与 outcome 记忆) | — |
+| v1.11 基建#9:AGENTS.md 默认读取(内置 UserPromptSubmit hook 注入 `## Project Instructions`) | ✔(4 条,见 `test_agents_md.py`:默认注入 / 用户级+项目级顺序 / `[active] agents_md=false` 关闭 / 无文件不注入空段) | —(serve 内部行为,非 CLI 参数) | —(无 Op/EventMsg 变更) | ✅(prompt 段落插桩 3 例;exec builtin_hooks 8 例:来源标注 / 空白与缺失 / 超长截断 / 合并顺序 / 单源与双缺失 / hook 首轮注入次轮放行 / 无文件不注入 / 跨会话召回 hook 命中·空查询·排除自身;config 三态解析 3 例 None/false/true) | live `persona_agents_md` |
+| v1.x F19:个性化接线(Persona 档案注入 / 用户偏好审批门 / `preference` 内置工具) | ✔(4 条,见 `test_persona_preferences.py`:persona.toml 注入 system / `[active] persona=false` 关闭 / observe 落 pending 且不注入 / CLI accept 后**同会话下一回合**注入 + reject·forget 落盘) | —(无新 CLI 参数面;`preference` 子命令读写 `preferences.json`) | —(无新 Op/EventMsg 变体) | ✅(memory persona 单测 13 例 + 文件助手 3 例;prompt 段序单测 3 例;exec preference 工具 2 例;快照可变段新鲜度由功能层用例回归) | live `persona_agents_md` / `persona_profile_and_prefs` |
+| v1.11 基建#11:显式完全托管模式(`exec/serve --full-auto`/`--yolo`,Bubble 启动 + 初始模式通告 + Prompt 工具 bubble 自动批准) | ✔(5 条,见 `test_full_auto.py`:启动通告 / 别名等效 / ZHUYE_APPROVALS=1 下 write 免阻塞自动批准 / 默认不发通告 / 与 --plan-mode 互斥) | ✅(clap 互斥由用例 5 直接驱动) | —(复用既有 PermissionModeChanged / PermissionBubble 事件,无新变体) | ✅(exec headless `initial_permission_mode` 纯函数 1 例:三分支与 full_auto>plan_mode 优先级;core `with_initial_permission_mode` Bubble 例;submission_loop 通告分支由功能层覆盖) | — |
+| v1.11 基建#6:队列支持多 goal(`queue add_goal` + 事件驱动 `session::queue_driver` 驱动目标模式执行) | ✔(2 条,见 `test_goal_queue.py`:单 goal EnterGoalMode→met→ExitGoalMode→done 字段级 / 两 goal 严格串行 started_at 先后) | —(工具参数面) | —(无新 Op/EventMsg 变体;复用 EnterGoalMode/ExitGoalMode) | ✅(session queue_driver / stream 调度队列与 watch_turn_terminal / queue_tool add_goal / goal in-turn 结算与 outcome 记忆) | — |
 | v1.11 基建#8:deepagents 式记忆(topic 多文件 wiki / consolidate 去重 / 跨会话笔记召回 / 后台自动整理) | ✔(5 条,见 `test_memory_v11.py`:topic 工具全链路含落盘路径 / consolidate 合并统计 / 跨会话召回含原文 / 零相关不注入 / env 节流后台整理) | —(工具参数面) | —(无新 Op/EventMsg 变体;召回经既有 system-reminder 通道) | ✅(zhuye-memory topics 5 例 + consolidate 7 例;zhuye-notes recall 6 例;memory_tool topic/consolidate 4 例;MetaKind 新变体;zhuye-exec headless 节流 env 解析 1 例:缺省 / 0 关闭 / 非法回退 / 上限钳制 / 空白容忍) | live `memory_scopes_inject` / `memory_write_recall_roundtrip` |
-| v1.11 M5a:SQLite 记忆后端(`ZHUYE_MEMORY_BACKEND=sqlite`:条目版本库 / FTS5 中文检索 / MEMORY.md 投影 / 墓碑防复活 / notes workspace 归属) | ✔(4 条,见 `test_memory_v11.py`:sqlite 中文检索与投影含跨进程 system 注入 / 删除后投影不复活 / 笔记归属召回 / 同会话人工编辑后继续写入并召回) | —(工具参数面:memory 工具 schema 未变,行为经环境变量切换) | —(无新 Op/EventMsg 变体;MemoryAccess 审计复用既有 record) | ✅(zhuye-memory sqlite 回归覆盖外部编辑合并、跨实例并发写入、冲突时保留投影与墓碑) | —(默认关闭,`ZHUYE_MEMORY_BACKEND=sqlite` 显式启用;后端切换不改协议) |
+| v1.11 M5a:SQLite 记忆后端(`ZHUYE_MEMORY_BACKEND=sqlite`:条目版本库 / FTS5 中文检索 / MEMORY.md 投影 / 墓碑防复活 / notes workspace 归属) | ✔(4 条,见 `test_memory_v11.py`:sqlite 中文检索与投影含跨进程 system 注入 / 删除后投影不复活 / 笔记归属召回 / 同会话人工编辑后继续写入并召回) | —(工具参数面:memory 工具 schema 未变,行为经环境变量切换) | —(无新 Op/EventMsg 变体;MemoryAccess 审计复用既有 record) | ✅(memory sqlite 回归覆盖外部编辑合并、跨实例并发写入、冲突时保留投影与墓碑) | —(默认关闭,`ZHUYE_MEMORY_BACKEND=sqlite` 显式启用;后端切换不改协议) |
 | v1.11 基建#13:GitHub topic 插件发现(`marketplace discover --topic`,默认 zhuye-plugin) | ✔(2 条,见 `test_plugin_discover.py`:参数面字段级 / 网络解析链路条件跑) | ✅(clap 参数面由用例 1 直接驱动) | —(纯 CLI 展示面,无 Op/EventMsg) | ✅(zhuye-plugin discover 4 例:空 topic 拒绝 / URL 构造与 limit 钳制 0→1·超限→100 / 响应全字段解析与空白描述过滤·topics 缺省 / 坏 JSON 与空清单;非 2xx 错误映射为网络路径,由条件网络用例覆盖) | — |
-| v1.11 桌面#3:复杂度分级路由(`[routing.main.complexity]` effort 档位→模型映射,model_call 自动选模型) | ✔(2 条,见 `test_complexity_routing.py`:low 档命中映射模型 / 未配置档位回退 primary / 无映射模型不变) | —(config 参数面,由 zhuye-config 单测承担) | —(无新 Op/EventMsg 变体;复用 SetEffort) | ✅(zhuye-config 复杂度解析 2 例:非空档位提取 / 空白丢弃;zhuye-core `effort_model_route` 查表 1 例:命中 / 未配置 / 空表 / Clone 共享 RwLock 热重载可见;ReasoningEffortMirror 增 Hash derive) | — |
-| v1.11 F6:组合透明性(`zhuye doctor --dump-config` 生效配置 JSON 快照,密钥脱敏) | ✔(2 条,见 `test_dump_config.py`:空配置结构 + 密钥值不出现在整份 JSON / anthropic 段生效反映 provider·model_spec·凭据 label·has_api_key;runner 门禁下的 env 隔离口径见用例内注释) | ✅(doctor 子命令参数面) | —(CLI 只读诊断面,无 Op/EventMsg) | ✅(zhuye-cli doctor 2 例:凭据脱敏只出布尔·条目无 api_key 字段·段级与池双路径 / 路由与 complexity 档位映射·无 routing 段不 panic) | — |
-| v1.11 F5:大输出溢出落盘(spill)与读回路径 | ✔(2 条,见 `test_spill_readback.py`:stdout+stderr 合并超限 → 已捕获内容落盘 + 分流丢弃标记 / 模型回执首尾与 UTF-8 偏移 / 恢复后分页重建落盘文本) | —(工具内部行为) | —(无 Op/EventMsg 变更) | ✅(zhuye-tools bash 1 例:oversized_output_spilled_to_disk 含路径不变量与截断标记) | — |
+| v1.11 桌面#3:复杂度分级路由(`[routing.main.complexity]` effort 档位→模型映射,model_call 自动选模型) | ✔(2 条,见 `test_complexity_routing.py`:low 档命中映射模型 / 未配置档位回退 primary / 无映射模型不变) | —(config 参数面,由 config 单测承担) | —(无新 Op/EventMsg 变体;复用 SetEffort) | ✅(config 复杂度解析 2 例:非空档位提取 / 空白丢弃;core `effort_model_route` 查表 1 例:命中 / 未配置 / 空表 / Clone 共享 RwLock 热重载可见;ReasoningEffortMirror 增 Hash derive) | — |
+| v1.11 F6:组合透明性(`zhuye doctor --dump-config` 生效配置 JSON 快照,密钥脱敏) | ✔(2 条,见 `test_dump_config.py`:空配置结构 + 密钥值不出现在整份 JSON / anthropic 段生效反映 provider·model_spec·凭据 label·has_api_key;runner 门禁下的 env 隔离口径见用例内注释) | ✅(doctor 子命令参数面) | —(CLI 只读诊断面,无 Op/EventMsg) | ✅(cli doctor 2 例:凭据脱敏只出布尔·条目无 api_key 字段·段级与池双路径 / 路由与 complexity 档位映射·无 routing 段不 panic) | — |
+| v1.11 F5:大输出溢出落盘(spill)与读回路径 | ✔(2 条,见 `test_spill_readback.py`:stdout+stderr 合并超限 → 已捕获内容落盘 + 分流丢弃标记 / 模型回执首尾与 UTF-8 偏移 / 恢复后分页重建落盘文本) | —(工具内部行为) | —(无 Op/EventMsg 变更) | ✅(tools bash 1 例:oversized_output_spilled_to_disk 含路径不变量与截断标记) | — |
 
 ## 2. 能力覆盖层明细(`tests/functional/`)
 
@@ -436,7 +436,7 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
   结算,零 150ms 轮询,TurnComplete / TurnAborted / 通道关闭三类终态都结清)
   —— 曾用 Stop hook 作唯一信号,绕过 check_stop 的结束路径(凭证耗尽 /
   预算耗尽 / Interrupt)会让 active 永久卡 Running;该路径的单测在
-  `zhuye-stream::queue::tests` 与 `zhuye-session::queue_driver::tests`;
+  `stream::queue::tests` 与 `session::queue_driver::tests`;
 - **V8 goal 工具**:`goal status` 报未激活;`goal enter` 提交 Op(输出
   回显目标)、无 `GOAL_NO_CLIENT` 错误;
 ### 缺陷修复回归(`test_bugfixes.py`)
@@ -465,7 +465,7 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
   单测 `strip_known_provider_prefix` + CLI `config show` 有效模型联动)。
 - provider 层的 **P-11**(非 SSE 响应显式报错)/ **P-16**(base_url 版本段
   拼接)/ **P-12**(temperature / max_tokens 段配置)落在
-  `zhuye-llm` 的 wiremock 回归(openai_non_sse_* / join_endpoint_* /
+  `llm` 的 wiremock 回归(openai_non_sse_* / join_endpoint_* /
   openai_config_temperature_*),不在离线 serve 套件(无真实网关)。
 
 ### V 组补:v1.x WASM 插件(多语言生态,`test_v110.py`)
@@ -480,9 +480,9 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
   `scripts/build_plugin_demo_wasm.sh`)。宿主-组件契约闭环(allow /
   inject / matcher 不命中 Allow / 超时 Deny / describe / invoke)与
   决策协议双键兼容(`action` / `decision`、`block` / `message` 别名)、
-  工具输出缺省字段(`metadata` / `elapsed_ms` 可省)由 `zhuye-wasm`
+  工具输出缺省字段(`metadata` / `elapsed_ms` 可省)由 `wasm`
   单测覆盖;hooks.json `wasm` 字段存活与 `${PLUGIN_ROOT}` 展开由
-  `zhuye-plugin::capabilities::hooks` 单测覆盖。
+  `plugin::capabilities::hooks` 单测覆盖。
 
 ### C 组 CLI 能力面(`test_cli.py`)
 `serve` 三个恢复入口 / `exec` 输出每行是合法 JSON 且含 turn 事件 /
@@ -879,7 +879,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 
 | `rust/cli_modules.sh` | 46 断言 |
 | `rust/examples_e2e.sh` | 10 断言 |
-| `rust/env_lock_stress.sh` | zhuye-config env 竞态回归门禁,两层:①**结构门禁**(确定性)`paths::env_lock_discipline_is_structurally_enforced` 用 include_str 机械校验改 env 与读 env 测试同持 `paths::ENV_LOCK`,破坏状态实证确定性失败;②**行为压测**(概率放大)满载连跑 20 轮 lib 二进制采样调度器(`44ae3da`) |
+| `rust/env_lock_stress.sh` | config env 竞态回归门禁,两层:①**结构门禁**(确定性)`paths::env_lock_discipline_is_structurally_enforced` 用 include_str 机械校验改 env 与读 env 测试同持 `paths::ENV_LOCK`,破坏状态实证确定性失败;②**行为压测**(概率放大)满载连跑 20 轮 lib 二进制采样调度器(`44ae3da`) |
 | 另有 cargo test --workspace / clippy / fmt / doc | 既有基线 |
 
 ## 8. 未覆盖项(诚实清单)

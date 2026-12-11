@@ -1,8 +1,8 @@
 r"""persona 组场景:个性化(AGENTS.md 注入 + Persona 档案 + 偏好审批门)。
 
-引擎事实(与 zhuye-exec / zhuye-memory / zhuye-prompt 对齐,改动需同步改本文件):
+引擎事实(与 exec / memory / prompt 对齐,改动需同步改本文件):
 
-- AGENTS.md:`AgentsMdHook`(zhuye-exec/src/builtin_hooks.rs)在会话首轮
+- AGENTS.md:`AgentsMdHook`(exec/src/builtin_hooks.rs)在会话首轮
   UserPromptSubmit 注入 `## Project Instructions` 段(<system-reminder>
   包裹的 user 消息):用户级 `$ZHUYE_HOME/AGENTS.md` 在前、项目级
   `<workspace>/AGENTS.md` 在后,各带 `Source: <路径>` 行;开关

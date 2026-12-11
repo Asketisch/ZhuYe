@@ -1,0 +1,56 @@
+[package]
+name = "memory-distill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: 本地端侧 GGUF 小模型记忆沉淀与语义整理引擎（plugins/memory-distill 的能力本体）"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_memory_distill"
+
+[features]
+default = []
+# 真实本地推理引擎：依赖 CMake + C++17 + bindgen；默认关闭以免拖慢全仓编译，构建插件发布包时启用。
+local-llm = ["dep:llama-cpp-2"]
+metal = ["local-llm", "llama-cpp-2/metal"]
+cuda = ["local-llm", "llama-cpp-2/cuda"]
+vulkan = ["local-llm", "llama-cpp-2/vulkan"]
+openmp = ["local-llm", "llama-cpp-2/openmp"]
+static-stdcxx = ["local-llm", "llama-cpp-2/static-stdcxx"]
+
+[dependencies]
+protocol = { workspace = true }
+memory   = { workspace = true }
+bm25     = { workspace = true }
+rollout  = { workspace = true }
+sanitize = { workspace = true }
+config   = { workspace = true }
+fs       = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+thiserror      = { workspace = true }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio          = { workspace = true }
+parking_lot    = { workspace = true }
+chrono         = { workspace = true }
+uuid           = { workspace = true }
+sha2           = { workspace = true }
+
+# 端侧 GGUF 推理：开启 common（json_schema_to_grammar / GBNF）与 sampler（采样链）。
+llama-cpp-2 = { version = "0.1.161", optional = true, features = ["common", "sampler"] }
+
+[[bin]]
+name = "zhuye-memory-distill-server"
+path = "src/bin/zhuye-memory-distill-server.rs"
+
+[[bin]]
+name = "zhuye-memory-distill-hook"
+path = "src/bin/zhuye-memory-distill-hook.rs"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -21,9 +21,9 @@ non-breaking,客户端必须容忍未知 `"type"`)。
 
 | 面 | 载体 | 定义位置 |
 |---|---|---|
-| Submission(Op) | 客户端 → AgentThread 的 mpsc 通道;`zhuye serve` 上为 stdin 每行一个 JSON | `crates/protocol/zhuye-protocol/src/op.rs` |
-| Event(EventMsg) | AgentThread → 客户端;serve 上为 stdout 每行一个 JSON | `crates/protocol/zhuye-protocol/src/event_msg/` |
-| RolloutRecord | 持久化 JSONL(`~/.zhuye/sessions/YYYY/MM/DD/<thread>.jsonl`) | `crates/protocol/zhuye-protocol/src/recorder.rs` |
+| Submission(Op) | 客户端 → AgentThread 的 mpsc 通道;`zhuye serve` 上为 stdin 每行一个 JSON | `crates/protocol/protocol/src/op.rs` |
+| Event(EventMsg) | AgentThread → 客户端;serve 上为 stdout 每行一个 JSON | `crates/protocol/protocol/src/event_msg/` |
+| RolloutRecord | 持久化 JSONL(`~/.zhuye/sessions/YYYY/MM/DD/<thread>.jsonl`) | `crates/protocol/protocol/src/recorder.rs` |
 
 三者共享 `ThreadId` / `TurnId` newtype 与 `ContentBlock` / `ToolError`
 等基础类型(`item.rs`)。
@@ -35,7 +35,7 @@ non-breaking,客户端必须容忍未知 `"type"`)。
   复用旧名;
 - 改动既有变体字段属 breaking,禁止;
 - serve 的 SDK 扩展(如 `submission_closed`)在本文单独标注引入版本;
-- `RolloutRecord` 的持久化形态见 `crates/protocol/zhuye-protocol/src/recorder.rs`:
+- `RolloutRecord` 的持久化形态见 `crates/protocol/protocol/src/recorder.rs`:
   `SessionMeta`(首条)/ `Message` / `Compaction`(可选 `context_snapshot` 用于恢复压缩后的模型消息；旧记录无此字段时兼容回放)/
   `Fork`(分叉标记)/ `Checkpoint` / `DiscussionTranscript` /
   `TokenCount`(token / 成本索引)。文件 256 KiB 轮转 ×3,单条 16 KiB
@@ -89,7 +89,7 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--pl
 - **坏行不终止会话**:JSON 解析失败时 serve emit `id=""` 的
   `error` 事件(`code: "invalid_submission"`),继续读下一行。
 
-常用 Op(完整定义见 `crates/protocol/zhuye-protocol/src/op.rs`):
+常用 Op(完整定义见 `crates/protocol/protocol/src/op.rs`):
 
 | op.type | 字段 | 说明 |
 |---|---|---|

@@ -38,7 +38,7 @@ pytestmark = pytest.mark.usefixtures("sandbox")
 def test_R1_resume_按thread_id恢复会话(serve_session, mock_script, sandbox) -> None:
     """`zhuye serve --resume <thread id>` → 恢复会话并**续写同一份** rollout。
 
-    依据:crates/runtime/zhuye-exec/src/serve.rs:57-65(headless.rs:602-748)。
+    依据:crates/runtime/exec/src/serve.rs:57-65(headless.rs:602-748)。
     关键实现细节:`--resume` 的参数取**会话文件名**里的 thread id ——
     `session_configured.session_id` 与它是两个不同的 uuid。
     """
@@ -194,7 +194,7 @@ def test_R4_进程崩溃_客户端靠EOF感知断开(serve_session, mock_script)
 def test_R5_stdin_EOF_优雅退出(serve_session, mock_script) -> None:
     """stdin EOF 等价于 shutdown:进程退出码 0。
 
-    依据:sdks/PROTOCOL.md §6、crates/runtime/zhuye-exec/src/serve.rs:194-202。
+    依据:sdks/PROTOCOL.md §6、crates/runtime/exec/src/serve.rs:194-202。
     """
     require_binary()
     script = mock_script(['{"type":"text","text":"x"}'])
@@ -214,7 +214,7 @@ def test_R5_stdin_EOF_优雅退出(serve_session, mock_script) -> None:
 def test_X1_坏行不终止会话(serve_session, mock_script) -> None:
     """写入非法 JSON → 全局 error(invalid_submission)→ 会话存活,下一轮正常。
 
-    依据:crates/runtime/zhuye-exec/src/serve.rs:207-224、sdks/PROTOCOL.md §2。
+    依据:crates/runtime/exec/src/serve.rs:207-224、sdks/PROTOCOL.md §2。
     """
     require_binary()
     script = mock_script(
@@ -298,7 +298,7 @@ def test_X3_工具名撞内置被拒(serve_session, mock_script) -> None:
 def test_X4_远程工具超时_以错误输出收尾(serve_session, mock_script) -> None:
     """不回执 → 超时后工具以错误输出收尾(is_error + `timed out`),turn 不挂死。
 
-    依据:crates/abilities/zhuye-tools/src/execution/remote.rs:96-103。
+    依据:crates/abilities/tools/src/execution/remote.rs:96-103。
     """
     require_binary()
     script = mock_script(

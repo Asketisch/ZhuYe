@@ -1,0 +1,38 @@
+[package]
+name = "discussion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZhuYe: multi-agent DiscussionOrchestrator"
+
+# 包名已去 zhuye- 前缀;lib 名固定为旧标识符,Rust 源码与下游 `use` 路径不变。
+[lib]
+name = "zhuye_discussion"
+
+[dependencies]
+protocol  = { workspace = true }
+llm       = { workspace = true }
+tools     = { workspace = true }
+core      = { workspace = true }
+prompt    = { workspace = true }
+subagent  = { workspace = true }
+config    = { workspace = true }
+async-trait         = { workspace = true }
+parking_lot         = { workspace = true }
+tokio               = { workspace = true }
+tokio-util          = { workspace = true }
+thiserror           = { workspace = true }
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+toml                = { workspace = true }
+tracing             = { workspace = true }
+uuid                = { workspace = true }
+futures             = { workspace = true }
+
+[dev-dependencies]
+tempfile            = "3"
+# 仅测试桩(RolloutRecorder 的测试实现)使用;生产代码不依赖。
+anyhow              = { workspace = true }
+
+[lints]
+workspace = true

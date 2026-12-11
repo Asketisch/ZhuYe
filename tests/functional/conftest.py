@@ -109,7 +109,7 @@ def sandbox(tmp_path: Path, request) -> Iterator[Sandbox]:
 def mock_script(tmp_path: Path) -> Callable[[list[str]], Path]:
     """写 mock provider 脚本:JSONL,每行一次模型回复。
 
-    行格式(见 crates/abilities/zhuye-llm/src/providers/mock.rs):
+    行格式(见 crates/abilities/llm/src/providers/mock.rs):
     `{"type":"text","text":"..."}` / `{"type":"tool_call","name":"t","args":{}}`
     """
 

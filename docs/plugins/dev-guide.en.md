@@ -78,7 +78,7 @@ zhuye exec "/my-first:hello ZhuYe"     # → Hello, ZhuYe! This message comes fr
 
 ### 1.3 Manifest Fields (`plugin.toml`) & Placeholders
 
-Full top-level manifest schema (`crates/resources/zhuye-plugin/src/manifest.rs`):
+Full top-level manifest schema (`crates/resources/plugin/src/manifest.rs`):
 
 | Field | Type | Description |
 |---|---|---|
@@ -223,7 +223,7 @@ Release steps: ... (the body enters model context once load_skill is called)
 ```
 
 **Execution protocol** (authoritative definition:
-`crates/abilities/zhuye-hooks/src/shell.rs`):
+`crates/abilities/hooks/src/shell.rs`):
 
 - the event JSON (containing `kind` / tool name / args / result) is
   written to the subprocess's **stdin**;
@@ -289,7 +289,7 @@ no network / no environment variables.
 
 ### 4.1 Two worlds & versioning policy
 
-[`crates/resources/zhuye-wasm/wit/plugin.wit`](../../crates/resources/zhuye-wasm/wit/plugin.wit) (`package zhuye:plugin@0.1.0`) and [`crates/resources/zhuye-wasm/wit/v0.2.0/plugin.wit`](../../crates/resources/zhuye-wasm/wit/v0.2.0/plugin.wit) (`package zhuye:plugin@0.2.0`) define the two worlds (host instantiates adaptively; `@0.2.0` is recommended for new components):
+[`crates/resources/wasm/wit/plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) (`package zhuye:plugin@0.1.0`) and [`crates/resources/wasm/wit/v0.2.0/plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit) (`package zhuye:plugin@0.2.0`) define the two worlds (host instantiates adaptively; `@0.2.0` is recommended for new components):
 
 - **`zhuye-hook`**: `handle(event) -> result<string, string>` — event JSON in, decision JSON out (supports `action` or shell-compatible `decision`, plus WASM-only `modify_args` with `args`);
 - **`zhuye-tool`**: `describe() -> string` (returns the tool declaration JSON) + `invoke(args) -> result<string, string>` (returns JSON `ToolOutput` with `content` and `is_error`; `metadata` defaults to `{}` and `elapsed_ms` is timed by the host if omitted);
@@ -327,8 +327,8 @@ wit-bindgen = "0.40"
 
 ```rust
 wit_bindgen::generate!({
-    // path points to the repository's WIT contract directory (crates/resources/zhuye-wasm/wit or its v0.2.0 subdir); copy the same structure for standalone distribution
-    path: "path/to/crates/resources/zhuye-wasm/wit",
+    // path points to the repository's WIT contract directory (crates/resources/wasm/wit or its v0.2.0 subdir); copy the same structure for standalone distribution
+    path: "path/to/crates/resources/wasm/wit",
     world: "zhuye:plugin/zhuye-hook@0.1.0",
 });
 
@@ -478,8 +478,8 @@ For the Rust part of a plugin repo:
 
 - use **property-based tests** (`proptest`) for pure functions (argument
   substitution, state machines, parsers) to explore the blind spots of
-  hand-written cases — `zhuye-protocol` / `zhuye-tools` /
-  `zhuye-compact` in this repo each have ready-made examples
+  hand-written cases — `protocol` / `tools` /
+  `compact` in this repo each have ready-made examples
   (`mod proptests`);
 - coverage via `cargo llvm-cov --summary-only` (baseline 80%+);
 - write **positive and negative cases** per the §3.4 decision-field
@@ -503,7 +503,7 @@ For the Rust part of a plugin repo:
   unset keys fall back to `default` (note `sensitive = true` values are
   passed unredacted to these plugin handlers).
 - **Controlled UI slots (`[ui_hints]`)**: `plugin.toml` (or `RuntimePlugin::ui_hints()`) may declare `[[ui_hints.entries]]` bound strictly to predefined host desktop slots (`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`), specifying `id`, `slot`, `label`, and optional `description` / `command`. Arbitrary UI injection is not permitted.
-- **Generation-isolated hot reload**: `reload_plugins_v2` defaults to `PluginReloadMode::DeferredForActiveSessions` with `SessionGenerationState` staging in `zhuye-plugin`. Note that session turn hooks (`begin_session_turn` / `finish_session_turn`) are not yet wired into `zhuye-core` / `zhuye-exec`, so hot reloads currently swap immediately rather than deferring mid-turn.
+- **Generation-isolated hot reload**: `reload_plugins_v2` defaults to `PluginReloadMode::DeferredForActiveSessions` with `SessionGenerationState` staging in `plugin`. Note that session turn hooks (`begin_session_turn` / `finish_session_turn`) are not yet wired into `core` / `exec`, so hot reloads currently swap immediately rather than deferring mid-turn.
 - **In-process `RuntimePlugin` extensions**: alongside tools, hooks, and background tasks, `PluginContributions` also supports `PromptSectionContributor` (frozen/dynamic system prompt sections), `LlmTrafficTransform` (bidirectional outbound/stream transforms with `StreamDeltaUnmasker`), `InteractionSource` (pending interaction hydration, e.g. `PlanModePlugin`), `GoalSnapshotSource` (read-only goal snapshot, e.g. `GoalModePlugin`), protocol `OpHandler` hooks, and `PromptCacheInvalidator` / `prompt_tool_descriptions`; `bundled_plugin_enabled_with_profile` evaluates enablement uniformly across `[plugins].profile` (`standard` / `pure`).
 
 ---
@@ -515,5 +515,5 @@ For the Rust part of a plugin repo:
 - Complete sample plugin: [`plugins/plugin-demo/`](../../plugins/plugin-demo/) (five directory-declared
   capabilities + a WASM component, one-click build via
   `scripts/build_plugin_demo_wasm.sh`)
-- WASM contract: [`@0.1.0 plugin.wit`](../../crates/resources/zhuye-wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/zhuye-wasm/wit/v0.2.0/plugin.wit) (spec and versioning policy in §4 above)
-- Authoritative hook decision protocol: [`crates/abilities/zhuye-hooks/src/shell.rs`](../../crates/abilities/zhuye-hooks/src/shell.rs)
+- WASM contract: [`@0.1.0 plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit) (spec and versioning policy in §4 above)
+- Authoritative hook decision protocol: [`crates/abilities/hooks/src/shell.rs`](../../crates/abilities/hooks/src/shell.rs)

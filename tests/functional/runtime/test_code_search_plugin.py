@@ -53,7 +53,7 @@ def _plugin_bin(name: str) -> Path:
     target = zhuye_bin.parent / name
     if not target.is_file():
         pytest.skip(
-            f"缺少插件二进制:{target}(先跑 tests/run_all.sh 或 cargo build -p zhuye-code-search --bins)"
+            f"缺少插件二进制:{target}(先跑 tests/run_all.sh 或 cargo build -p code-search --bins)"
         )
     return target
 

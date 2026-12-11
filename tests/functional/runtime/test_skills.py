@@ -29,7 +29,7 @@ from wire import (
 
 pytestmark = pytest.mark.usefixtures("sandbox")
 
-# 断言用的内置 skill 名与正文稳定标记(crates/abilities/zhuye-skills/src/bundled/)。
+# 断言用的内置 skill 名与正文稳定标记(crates/abilities/skills/src/bundled/)。
 _BUNDLED_NAME = "code-review"
 _BUNDLED_MARKER = "thorough code reviewer"
 
@@ -84,7 +84,7 @@ def _load_skill(
 def test_SK1_默认关闭内置skill(serve_session, mock_script) -> None:
     """默认配置 → 内置 skill 不在 catalog,load_skill 报 `skill not found`。
 
-    依据:crates/runtime/zhuye-exec/src/bootstrap.rs(`cfg.active.bundled_skills`
+    依据:crates/runtime/exec/src/bootstrap.rs(`cfg.active.bundled_skills`
     门控 `merge_bundled`)。框架层默认不注入 15 项编码向内置 skill。
     """
     _load_skill(serve_session, mock_script, _BUNDLED_NAME, "", expect_error=True)

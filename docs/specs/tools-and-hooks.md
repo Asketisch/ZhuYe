@@ -2,13 +2,13 @@
 
 <p align="center">  <b>中文</b> · <a href="tools-and-hooks.en.md">English</a>  </p>
 
-> 本文是 `zhuye-tools` / `zhuye-hooks` 两个 crate 的设计契约文档,
+> 本文是 `tools` / `hooks` 两个 crate 的设计契约文档,
 > 源码 doc-comment 以 `§N.M` 形式引用本文章节。行为以代码为准,本文
 > 与代码不一致时视为文档 bug,欢迎修文档或提 issue。
 
 ## §1 工具总览与注册表分层
 
-`Tool` trait(`zhuye-tools/src/tool.rs`)是所有工具的公共契约:
+`Tool` trait(`tools/src/tool.rs`)是所有工具的公共契约:
 `name` / `description` / `parameters_schema`(JSON Schema 2020-12)/
 `is_concurrency_safe` / `execute(ctx, args)`。
 
@@ -41,7 +41,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 
 核心内置工具共 25 个(`BUILTIN_TOOL_COUNT` = 22 无条件 + 3 门控插件工具),
 `register_builtin_tools` 统一注册,
-实现在 `crates/abilities/zhuye-tools/src/builtins/`(`ast` 由运行时注册自 `zhuye-ast`，`memory` / `preference` / `cron` / `queue` 位于 `zhuye-session`，`EnterPlanMode` / `ExitPlanMode` / `PlanWrite` 由默认开启的 `PlanModePlugin` 注册，`goal` 由默认开启的 `GoalModePlugin` 注册，另由默认 `RuntimePlugin` 挂载 `background_wait`、`background_kill`、`code_execute`、`code_store`、`fetch_artifact`、`privacy_status`、`present`、`arena_compare`、`arena_vote`、`memory_curator_*`、`skill_candidate_*`、`harness_profile_status`、`workflow_*`）。`UNGATED_BUILTIN_TOOL_COUNT`
+实现在 `crates/abilities/tools/src/builtins/`(`ast` 由运行时注册自 `ast`，`memory` / `preference` / `cron` / `queue` 位于 `session`，`EnterPlanMode` / `ExitPlanMode` / `PlanWrite` 由默认开启的 `PlanModePlugin` 注册，`goal` 由默认开启的 `GoalModePlugin` 注册，另由默认 `RuntimePlugin` 挂载 `background_wait`、`background_kill`、`code_execute`、`code_store`、`fetch_artifact`、`privacy_status`、`present`、`arena_compare`、`arena_vote`、`memory_curator_*`、`skill_candidate_*`、`harness_profile_status`、`workflow_*`）。`UNGATED_BUILTIN_TOOL_COUNT`
 = 22 是**无条件注册的工具数**(不含门控项;门控与非基座默认插件全关时注册表中的基础核心工具即这 22 个)。核心注册清单 = 22 个无条件 + 3 个门控
 插件工具(`web_search` / `notebook_edit` 默认开,`deferred_call` 默认关,
 可经 `[plugins]` 的 profile / enabled / disabled 列表整体控制 —— 见
@@ -62,7 +62,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 | `notebook_edit` | `.ipynb` 单元的增删改查(门控:notebook 插件,默认开) |
 | `deferred_call` | MCP 工具的门控转发入口(门控:tool-defer 插件,默认关);queue 派发前展开成真实工具调用,审批 / hook / 权限 floor 按真实工具走 |
 | `memory` | 持久记忆读写:list / read / write / remove(`## <key>` 条目块,project / user 双 scope;写 Prompt、读 Auto)。存 `MEMORY.md`,与 pre_loop 注入同源 |
-| `preference` | 用户偏好观察与列举(`observe` / `list`,写 Prompt、读 Auto):`observe` 把偏好记为 `pending` 落 `$ZHUYE_HOME/preferences.json`,**不注入**;用户 `zhuye preference accept` 确认后才进 system prompt(`zhuye-session` 注册,与 `memory` 同层) |
+| `preference` | 用户偏好观察与列举(`observe` / `list`,写 Prompt、读 Auto):`observe` 把偏好记为 `pending` 落 `$ZHUYE_HOME/preferences.json`,**不注入**;用户 `zhuye preference accept` 确认后才进 system prompt(`session` 注册,与 `memory` 同层) |
 | `image_view` | 把本地图片作为多模态内容块返回 |
 | `echo` | 原样回显入参(纯函数,可并发) |
 | `brief` | 把附件 / 长上下文摘要成 briefing 块 |
@@ -77,7 +77,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 | `EnterPlanMode` / `ExitPlanMode` / `PlanWrite` | 只读规划模式的控制面 |
 | `EnterWorktree` / `ExitWorktree` | 进 / 出临时 git worktree |
 | `checkpoint` / `rewind` | git 快照:建 / 回退 `zhuye-checkpoint` 快照(§10) |
-| `ast` | tree-sitter AST 结构搜索、引用检索、`CodeGraph` 与 `RenamePlan`（`zhuye-ast`，运行时注册） |
+| `ast` | tree-sitter AST 结构搜索、引用检索、`CodeGraph` 与 `RenamePlan`（`ast`，运行时注册） |
 
 通用约定:
 
@@ -86,7 +86,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
   `ReadBeforeEditHook`(§5)校验"先读后写";
 - 工具输出统一 `ToolOutput { content, is_error, metadata, elapsed_ms }`。
   **各工具有各自的截断上限**(见下表),没有统一的 16 KiB 截断;
-  16 KiB 是 rollout JSONL 单字段的落盘上限(`zhuye-rollout`),与工具
+  16 KiB 是 rollout JSONL 单字段的落盘上限(`rollout`),与工具
   输出无关。
 
 | 工具 | 上限 | 超出后 |
@@ -98,7 +98,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 | `web_fetch` | body 5 MiB / markdown 50,000 字节 | 报告 `body_truncated` / markdown 截断标记 |
 | `web_search` | body 2 MiB / 输出 8,000 字节 | 逐条累积到上限即停 |
 
-`ToolExecutionQueue` 内通过 `ResultBudget`（`zhuye-config` 默认 `max_inline_bytes = 100_000`、`preview_chars = 2_000`、`persist = true`、`emit_locator = true`）调用 `apply_with_locator` 落盘到 `$ZHUYE_HOME/artifacts/<call_id>.txt` 并登记 `SpillLocator` 句柄供 `fetch_artifact` 分段读取；另在模型上下文边界（`tool_exec` / `check_stop`）由 `limit_model_content` 将文本统一截断到 `min(max_inline_bytes, 12 KiB)`：超过时保留最多 8 KiB 头尾预览，并把全文写入工作区 `.zhuye/spill/` 供 `read` 字节分页读回；回执标注原文字节数和头尾偏移，提示文字计入预算。上游可能已截断，回读不代表源输出完整。
+`ToolExecutionQueue` 内通过 `ResultBudget`（`config` 默认 `max_inline_bytes = 100_000`、`preview_chars = 2_000`、`persist = true`、`emit_locator = true`）调用 `apply_with_locator` 落盘到 `$ZHUYE_HOME/artifacts/<call_id>.txt` 并登记 `SpillLocator` 句柄供 `fetch_artifact` 分段读取；另在模型上下文边界（`tool_exec` / `check_stop`）由 `limit_model_content` 将文本统一截断到 `min(max_inline_bytes, 12 KiB)`：超过时保留最多 8 KiB 头尾预览，并把全文写入工作区 `.zhuye/spill/` 供 `read` 字节分页读回；回执标注原文字节数和头尾偏移，提示文字计入预算。上游可能已截断，回读不代表源输出完整。
 宿主收到的 `tool_call_end` 保持工具原始输出;模型历史与恢复历史使用同一
 预览和路径。写入失败时明确提示无法读回,图片块不受此文本预算影响。
 溢出文件在 Unix 上以仅所有者可读写权限创建；其他平台目前会报告保存失败。
@@ -121,7 +121,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
   `if path.is_absolute()` 把相对 `..` 穿越整个漏掉)。
 - §2.3 `edit`:`old_string` 精确匹配;多处命中报错;**不支持** `replace_all`(计划中的补齐项)。并发 mtime 漂移检查由前置 `ReadBeforeEditHook` 承担（默认漂移容差 500ms）。
 - §2.4 `grep`:`ignore::WalkBuilder` 遍历 + regex;排序参数是 `rank`,
-  取值 `regex`(默认)/ `bm25`(反射 `zhuye-bm25`)。输出为相对
+  取值 `regex`(默认)/ `bm25`(反射 `bm25`)。输出为相对
   workspace 的路径。
 - §2.5 `glob`:pattern / path;同样走 ignore 树(尊重 .gitignore)。
   当前实现剥掉开头的 `*.` 后做**路径子串/后缀匹配**(不是真 glob),排序按 mtime 倒序 +
@@ -131,7 +131,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 
 ## §3 工具执行队列与并发模型
 
-`ToolExecutionQueue`(`zhuye-tools/src/queue.rs`):
+`ToolExecutionQueue`(`tools/src/queue.rs`):
 
 - 连续的 `is_concurrency_safe() == true` 工具(`read` / `grep` / `glob` / `web_search` 等)
   并发执行;unsafe 工具(`bash` / `write` / `edit` 以及 `is_concurrency_safe() == false` 的 `web_fetch`)作为屏障,等待前面的工具完成后独占执行,
@@ -143,7 +143,7 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 
 ## §4 Hook 事件与决策协议
 
-### §4.1 事件(16 类,`zhuye-hooks/src/event.rs`)
+### §4.1 事件(16 类,`hooks/src/event.rs`)
 
 | 事件 | 触发点 | hook 可否决 |
 |---|---|---|
@@ -199,7 +199,7 @@ bash」)。
 
 ## §5 内置 Hook 与配置 schema
 
-内置 hook(`zhuye-hooks/src/builtins/`):
+内置 hook(`hooks/src/builtins/`):
 
 - §5.1 `SearchBudgetHook`:单 turn 内 `["grep", "glob", "read"]` 累计预算(默认 `max_calls = 20`，按 `turn_id` 隔离),超限返回 **`Deny`**。
 - §5.2 `TestRunnerHook`:`PostToolUse` 钩子,扫描 `bash` 输出中的失败特征(`FAILED` / `panicked at` / `error[E` / `error: ` / `AssertionError` / `Traceback` 等)并注入 `InjectMessage`(`<system-reminder>`),不主动重跑测试命令。
@@ -226,12 +226,12 @@ search_tools = ["grep", "glob"]
 
 [hooks.verification]
 run_on_stop = true
-test_command = "cargo test -p zhuye-core --lib"
+test_command = "cargo test -p core --lib"
 ```
 
 可用子节:`search_budget` / `test_runner` / `plan_completion` /
 `verification` / `langfuse_tracker` / `read_before_edit`。
-(`zhuye-hooks/src/config.rs` 的 `HooksConfig` 是同一批字段的 hooks 侧
+(`hooks/src/config.rs` 的 `HooksConfig` 是同一批字段的 hooks 侧
 镜像,不含 `read_before_edit`;该字段只在 config crate 的
 `HooksSection` 上。)
 
@@ -251,9 +251,9 @@ timeout }`(`timeout` 是 `Duration`,不是毫秒数);`event` 接受驼峰、
 
 ## §6 权限模式与 Policy v2
 
-7 个协议枚举变体(定义于 `zhuye-protocol`):活跃循环为 `Auto → Prompt → Plan`(`Deny` / `AcceptEdits` / `Bubble` / `Bypass` 为**已弃用**兼容变体; `SetPermissionMode(Bypass)` 自动降级为 `Prompt`,无人值守越权已拆至回合级 `ApprovalPolicy` / `SandboxPolicy`)。**`PermissionMode::Prompt`** 下,`ApprovalGate` 对只读工具与 `Safe` bash(`risk != High`)自动放行,对文件编辑工具与 `Risky` / `Dangerous` bash 直接拒绝,仅对其余/外部/MCP 工具弹窗询问(`FloorEnforcingTool` 仅认可 `Prompt | Plan | AcceptEdits` 满足外部工具 Prompt 基线)。
+7 个协议枚举变体(定义于 `protocol`):活跃循环为 `Auto → Prompt → Plan`(`Deny` / `AcceptEdits` / `Bubble` / `Bypass` 为**已弃用**兼容变体; `SetPermissionMode(Bypass)` 自动降级为 `Prompt`,无人值守越权已拆至回合级 `ApprovalPolicy` / `SandboxPolicy`)。**`PermissionMode::Prompt`** 下,`ApprovalGate` 对只读工具与 `Safe` bash(`risk != High`)自动放行,对文件编辑工具与 `Risky` / `Dangerous` bash 直接拒绝,仅对其余/外部/MCP 工具弹窗询问(`FloorEnforcingTool` 仅认可 `Prompt | Plan | AcceptEdits` 满足外部工具 Prompt 基线)。
 
-`zhuye-permissions` 另提供 **Policy v2**(`policy.rs`:`PolicyEngine` 含 `Precedence` `DenyWins`/`FirstMatch`/`LastMatch`、`RiskLabel` + 硬拒 `deny_labels`、`ControlPlaneSelfProtection`、稳定 `DecisionReason`、`UnspecifiedDefault` 与 `unattended`),正交于 `ApprovalPolicy`(`Auto` / `AutoApprove` / `FullAccess` / `Deny`)与 `SandboxPolicy`(`WorkspaceOnly` / `ReadOnly` / `FullAccess`),并配套精确名 + `tool_glob` + bash `shell_pattern` 与 `classify_command` 三级风险分类。
+`permissions` 另提供 **Policy v2**(`policy.rs`:`PolicyEngine` 含 `Precedence` `DenyWins`/`FirstMatch`/`LastMatch`、`RiskLabel` + 硬拒 `deny_labels`、`ControlPlaneSelfProtection`、稳定 `DecisionReason`、`UnspecifiedDefault` 与 `unattended`),正交于 `ApprovalPolicy`(`Auto` / `AutoApprove` / `FullAccess` / `Deny`)与 `SandboxPolicy`(`WorkspaceOnly` / `ReadOnly` / `FullAccess`),并配套精确名 + `tool_glob` + bash `shell_pattern` 与 `classify_command` 三级风险分类。
 只读自动放行遇到未解析的展开、转义或重定向时会请求审批；支持脚本、
 写入参数或网络副作用的程序也不会仅凭程序名被视为只读。
 
@@ -297,8 +297,8 @@ action 而变**:
 否则模型发 `{"command": "rm -rf /"}` 时,`shell_pattern` 规则(含 Deny)、
 `dangerous_bash` 基线、风险等级、Plan mode 判定全部静默失效。
 
-该函数放在 `zhuye-protocol` 是因为 `zhuye-tools` 与
-`zhuye-hooks` 是单向依赖,而被两边共用的规范化不能放在任一层
+该函数放在 `protocol` 是因为 `tools` 与
+`hooks` 是单向依赖,而被两边共用的规范化不能放在任一层
 (与 `ToolError` 同一理由)。
 
 ### bash 子进程生命周期
@@ -307,7 +307,7 @@ Unix 前台和后台命令各自使用独立进程组。超时、用户中断、
 
 ## §7 审批门(ApprovalGate)
 
-`zhuye-tools/src/approval/gate.rs`:公开入口包括 `ask_tool`、`ask_tool_forced`、`ask_hook`、`ask_question`、`ask_user`、`ask_user_opts`。`ask_tool` / `ask_hook` 发出
+`tools/src/approval/gate.rs`:公开入口包括 `ask_tool`、`ask_tool_forced`、`ask_hook`、`ask_question`、`ask_user`、`ask_user_opts`。`ask_tool` / `ask_hook` 发出
 `EventMsg::ApprovalRequest`,等待 `Op::ToolApproval` 回执;支持
 `Approve`、`ApproveForSession`(会话内记忆)、`ApproveEdited { edited_args }`(参数修改再授权)、`Deny` 与 `RejectForSession`(会话期记住拒审)。选择 `ApproveEdited` 时，核心会校验参数必须为合法 JSON 对象并重新走完整权限与路径门禁（`evaluate_gates`）；若修改后的写路径越出先前授权范围则触发二次确认，且不自动写入会话免审列表。hook 的 `Ask` 决策通过 `ask_hook` 路由到此处(`ApprovalKind::Hook`)。
 
@@ -315,7 +315,7 @@ Unix 前台和后台命令各自使用独立进程组。超时、用户中断、
 
 ### §8.1 OS 级沙箱(Seatbelt / Landlock)
 
-`zhuye-sandbox/src/os_sandbox.rs`:macOS Seatbelt(profile 级策略,
+`sandbox/src/os_sandbox.rs`:macOS Seatbelt(profile 级策略,
 workspace-write 默认)/ Linux Landlock(路径白名单)。bash 工具的
 OS 沙箱与权限模式正交(见 §6)。Linux 子进程默认使用 seccomp 禁止网络
 和 Unix socket 连接；`web_fetch` 校验私有网段、DNS rebinding 钉定、逐跳重定向 SSRF 防护与 `[sandbox].network_allowlist`，而 `web_search` 仅针对 Brave 端点校验 `[sandbox].network_allowlist`。当 `allow_network = true` 且 `network_allowlist` 非空时，`strict_network = true` 会在系统沙箱无法独立校验子进程域名的情况下 fail-closed 拦截受控命令；`UntrustedGate`(`ForceSandbox`)可对不可信来源 bash 命令强制进沙箱。
@@ -369,7 +369,7 @@ Linux 默认在 Landlock 外叠加 seccomp，阻止新建/连接套接字、关�
 
 ## §10 git 能力族与 checkpoint(收编自客户端,WP8/17)
 
-### §10.1 快照语义(zhuye-git::checkpoint)
+### §10.1 快照语义(git::checkpoint)
 
 - **tag 化**:`CheckpointTool::create` / `RewindTool` 的每个快照都是
   `zhuye-checkpoint:` subject 提交 + 完整 SHA `zhuye-cp/<sha>` tag。tag 在
@@ -391,7 +391,7 @@ Linux 默认在 Landlock 外叠加 seccomp，阻止新建/连接套接字、关�
   而 Stop 的 Deny 语义是否决完成、强制续跑;checkpoint 失败不能造成
   无限续跑循环(失败详情走 stderr)。
 
-### §10.3 assistant 输出指令(zhuye-git::directives)
+### §10.3 assistant 输出指令(git::directives)
 
 `::git-{stage,commit,create-branch,push,create-pr}{cwd=…}` 行内指令由
 渲染层剥离成结构化动作;`::code-comment{title body file …}` 重写为可见

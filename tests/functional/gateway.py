@@ -6,7 +6,7 @@
 
 - **脚本队列语义**:每条脚本 = 一次 POST 请求的响应,按序消耗;语义条目
   的词汇表与进程内 mock(`ZHUYE_MOCK_SCRIPT`,见
-  `crates/abilities/zhuye-llm/src/providers/mock.rs` 的 `MockReply`)
+  `crates/abilities/llm/src/providers/mock.rs` 的 `MockReply`)
   保持一致 —— 同一份语义脚本既能喂进程内 mock 也能喂 wire 网关;
 - **原始帧逃生舱**:`status`(HTTP 状态码 + Retry-After)、`raw`
   (任意响应体原样回放)、`in_stream_error`(200 SSE + 流内 error 帧)

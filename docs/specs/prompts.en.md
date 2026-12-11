@@ -74,7 +74,7 @@ the full official product repos daily), registered under the
 stays independent.
 
 ```text
-crates/abilities/zhuye-prompt/prompts/tools/
+crates/abilities/prompt/prompts/tools/
 ├── claude-code/   # 13 model tiers: opus-4.6 … fable-5.2
 ├── codex/         # 9 model/persona tiers: gpt-5.5, gpt-5.6, gpt-6-[astra|luna|sol], …
 ├── kimi/          # kimi-2.6, kimi-3
@@ -291,7 +291,7 @@ let sub = Submission::with_id("ui-2", Op::PromptCommand {
 ## Runtime Sequence
 
 1. the entry point
-   (`zhuye_session::bootstrap_m4`, called by both `zhuye-exec` and the
+   (`zhuye_session::bootstrap_m4`, called by both `exec` and the
    `zhuye` lib facade `m4_bootstrap::build_default_m4_with_prompts`) scans
    `<ws>/.zhuye/prompts` + `~/.zhuye/prompts` + Builder-added
    directories and calls `init_library` to assemble the process-level

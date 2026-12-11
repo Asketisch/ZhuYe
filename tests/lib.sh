@@ -164,7 +164,7 @@ make_mock_script() {
 # require_binary:确认 release 二进制存在,否则提示构建命令后退出。
 require_binary() {
     if [ ! -x "$ZHUYE_BIN" ]; then
-        echo "FAIL: $ZHUYE_BIN 不存在;先执行 cargo build --release -p zhuye-cli" >&2
+        echo "FAIL: $ZHUYE_BIN 不存在;先执行 cargo build --release -p cli" >&2
         exit 2
     fi
 }

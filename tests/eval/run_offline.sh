@@ -12,9 +12,9 @@ OUT="${ZHUYE_EVAL_OFFLINE_OUTPUT:-$(mktemp -d "${TMPDIR:-/tmp}/zhuye-eval-offlin
 SCORER="$ROOT/target/debug/zhuye-eval-score"
 BIN="${ZHUYE_BIN:-$ROOT/target/release/zhuye}"
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p zhuye-eval --bin zhuye-eval-score --quiet
+cargo build --manifest-path "$ROOT/Cargo.toml" -p eval --bin zhuye-eval-score --quiet
 if [ ! -x "$BIN" ]; then
-    cargo build --manifest-path "$ROOT/Cargo.toml" --release -p zhuye-cli --quiet
+    cargo build --manifest-path "$ROOT/Cargo.toml" --release -p cli --quiet
 fi
 
 python3 "$ROOT/tests/eval/run.py" \

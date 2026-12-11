@@ -5,7 +5,7 @@
 引擎工具回路 → 事件输出的整条链,在共享 gateway.py 的 google 方言上做
 字段级断言。零 token、零外网,CI 可跑。
 
-钉住的三条 wire 行为(与 `crates/abilities/zhuye-llm/src/providers/google.rs`
+钉住的三条 wire 行为(与 `crates/abilities/llm/src/providers/google.rs`
 的单元 / wiremock 断言互补 —— 这里断言的是**引擎真实发出的请求**):
 - 模型名在 URL path(`/v1beta/models/<model>:streamGenerateContent?alt=sse`),
   不在请求体;

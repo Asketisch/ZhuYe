@@ -3,7 +3,7 @@
 <p align="center">  <b>中文</b> · <a href="cli.en.md">English</a>  </p>
 
 > `zhuye` 二进制的子命令全量一览与用法。单一 `zhuye` 二进制由
-> `zhuye-cli` crate 产出,共 23 个顶层子命令,**不含 `tui` 子命令**
+> `cli` crate 产出,共 23 个顶层子命令,**不含 `tui` 子命令**
 > (TUI 已拆至独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) /
 > [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)),
 > **也没有 `import` 子命令**。
@@ -22,7 +22,7 @@
 | Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `windows-latest`（MSVC） |
 | Windows | `arm64` | `aarch64-pc-windows-msvc` | `.zip` | `windows-11-arm`（MSVC） |
 
-- 其它目标（如 Linux `musl` / Alpine）：运行 `cargo build --release -p zhuye-cli` 或 `./scripts/build.sh --dist`。
+- 其它目标（如 Linux `musl` / Alpine）：运行 `cargo build --release -p cli` 或 `./scripts/build.sh --dist`。
 
 ## 总览
 
