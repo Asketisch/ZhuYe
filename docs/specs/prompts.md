@@ -145,7 +145,7 @@ TUI/GUI(`/prompt` 命令,协议级 `Op::PromptCommand`)可在会话运行中
 | 模式 | `system.plan-mode` | Plan mode 规则手册(compose_core 注入;覆盖为 `off` 可整段关闭,见下) |
 | 模式 | `runtime.active-mode` | Plan mode「当前状态」告知段(覆盖为 `off` 可关闭) |
 | 模式 | `runtime.active-mode-ask` | Prompt（Ask）模式只读边界告知段（覆盖为 `off` 可关闭） |
-| 工具 | `tool.<name>` | 内置工具 description,如 `tool.read` / `tool.bash`(28 个核心内置工具中覆盖 23 个，不含 `memory` / `deferred_call` / `background_status` / `checkpoint` / `rewind`) |
+| 工具 | `tool.<name>` | 内置工具 description,如 `tool.read` / `tool.bash`(25 个核心内置工具与 `plan-mode` 插件工具中覆盖 23 个，不含 `memory` / `deferred_call` / `background_status` / `checkpoint` / `rewind`；模型适配覆写与 `prompt_command` 由默认开启的 `smart-prompt` 插件托管) |
 | 运行时 | `runtime.nudge-loop` | 重复调用工具时的 loop 提醒 |
 | 运行时 | `runtime.nudge-final` | 迭代预算耗尽的收口提醒 |
 | 运行时 | `runtime.nudge-final-plan` / `plan-tail` / `plan-submit` | Plan Mode 迭代上限、尾部引导与提交提醒 |

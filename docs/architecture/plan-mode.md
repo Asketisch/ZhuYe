@@ -6,7 +6,7 @@
 > 相关源码:`crates/abilities/zhuye-tools/src/builtins/plan/{enter_plan_mode,exit_plan_mode,plan_write}.rs`、
 > `crates/abilities/zhuye-hooks/src/builtins/plan_mode_gate.rs`、
 > `crates/protocol/zhuye-protocol/src/event_msg/plan.rs`、
-> `crates/runtime/zhuye-core/src/{submission_loop/approval_ops.rs,plan/coordinator.rs,plan/turn_state.rs}`。
+> `crates/runtime/zhuye-session/src/bundled_plugins/plan_mode.rs`（`PlanModePlugin` 承载工具注册、门控 hook、审批协调、草稿状态与 `OpHandler`）与 `zhuye-core` SPI（`InteractionSource` / `StateGraph` 只读边界）。
 
 ## 1. 目的
 
@@ -65,10 +65,10 @@
 
 `--plan-mode` 的强制力来自 `PlanModeGate`(PreToolUse hook 把白名单外工具 blanket-deny)与 `pre_loop` 对 `write`/`edit` schema 的裁剪,**不是** `PermissionMode::Plan` 本身 —— 后者只让审批层与编排层识别当前状态。所有入口都会同时配置模式并注册 `PlanModeGate`:
 
-| 入口 | permission mode | PlanModeGate |
+| 入口 | permission mode | PlanModeGate（来自 `plan-mode` 默认开启内置插件） |
 |---|---|---|
-| `zhuye exec` / `serve` | `headless::bootstrap_session`(`bootstrap_normal` / `bootstrap_resumed`) | `zhuye_session::register_plan_and_edit_hooks`(全线程无条件注册) |
-| `ZhuyeBuilder::plan_mode(true)` / `zhuye-py` | `zhuye::builder` / `zhuye_py`(转调 `build_async`) | 同上 |
+| `zhuye exec` / `serve` | `headless::bootstrap_session`(`bootstrap_normal` / `bootstrap_resumed`) | `zhuye_session::default_runtime_plugins` → `PlanModePlugin`(默认启用;若禁用或设 `profile = "pure"` 且同时传入 `--plan-mode` 则启动即 fail-closed 报错，运行时 `Op::EnterPlanMode`/`PlanApproval` 返回 `Error(code = "plugin_disabled")` + `submission_closed`) |
+| `ZhuyeBuilder::plan_mode(true)` / `zhuye-py` | `zhuye::builder` / `zhuye_py`(转调 `build_async`) | 同上(冲突时返回 `BuilderError::PlanModePluginDisabled`) |
 
 ## 7. 设计原则(为什么这样切)
 

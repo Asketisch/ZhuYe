@@ -45,7 +45,7 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 | Layer | Crates | Responsibilities |
 |----|-------|------|
 | `protocol/` | `zhuye-protocol` | Base types `Submission` / `Op` / `Event` / `EventMsg` / `Item` + the `RolloutRecorder` trait. The common contract of all layers |
-| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers (with `ProviderCircuitRegistry`), `Tool` trait + built-in tools (including bounded script orchestration in `execution::code_mode` mounted by `CodeModePlugin`), BM25 relevance ranking, `HookEngine` (16 events / 10-variant decisions), skills catalog & candidate quarantine, cross-session memory, agent definitions, `PromptSectionContributor` & prompt library, compaction escalation, checkpoint recovery, session notes, one-way + `LlmTrafficTransform` bidirectional sanitization, evaluation system |
+| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers (with `ProviderCircuitRegistry`), `Tool` trait + built-in tools (including bounded script orchestration in `execution::code_mode` mounted by `CodeModePlugin`), BM25 relevance ranking, `HookEngine` (16 events / 13-variant decisions), skills catalog & candidate quarantine, cross-session memory, agent definitions, `PromptSectionContributor` & prompt library, compaction escalation, checkpoint recovery, session notes, one-way + `LlmTrafficTransform` bidirectional sanitization, evaluation system |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle (`PluginUiHints` & generation-isolated reload), JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock + seccomp with outbound domain allowlist & strict network gating), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines (with `flow_runner` conditional flows), goal mode |
 | `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing`, `memory-distill`, `code-search` | MCP client (stdio / streamable-http with PKCE OAuth), LSP, external integrations, streaming session backend (including cron / autopilot / queue), Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), browser control interface & extension shim, resident shell session pool, git workflow MCP server, local knowledge-base wiki, model auto-routing plugin core, on-device GGUF memory distillation plugin core, code index search shim |
@@ -90,7 +90,8 @@ tool call arguments);
 - `tool_call_args_delta` (streamed tool argument increments);
 - `submission_closed` (deterministic close-out for non-turn
 operations);
-- `workspace_changes` (`WorkspaceChangesEvent`, 64 `EventMsg` variants total; settled turn deliverables and git diff summary);
+- `workspace_changes` (`WorkspaceChangesEvent`; settled turn deliverables and git diff summary);
+- `QueryPlugins` / `PluginsConfigured` / `PluginState` (30 `Op` / 66 `EventMsg` variants total; handshake snapshot & live query of effective plugins and `PluginProfile`);
 - `ReviewDecision::ApproveEdited` (parameter modification before tool execution with gate re-evaluation).
 
 For the complete wire semantics, handshake, concurrency ordering, remote tool execution flow, exit and
@@ -164,7 +165,7 @@ exhaustion, after which the `TurnHandle` closes.
 
 ### Real consumption points of orchestration, routing, and recovery
 
-- **Goal continuation.** After `EnterGoalMode`, each `finalize_turn` calls `GoalController::on_turn_end_with_signals` **before** emitting `EventMsg::TurnComplete` for in-turn settlement and telemetry. When incomplete, continuation text is pushed to `steering_queue`: queue-driven goal mode (`__queue_goal_driver__`) waits for the driver to submit the next `UserInput`, whereas standalone `/goal` sets `wake_standalone_goal` so `submission_loop` **automatically submits continuation turns** (`goal-cont-*`, capped by `MAX_STANDALONE_GOAL_TURNS = 16` or `[goal].max_turns` with `GOAL_TURN_CAP`).
+- **Goal continuation.** When the default-ON `goal-mode` plugin is active, after `EnterGoalMode` each `finalize_turn` advances `GoalController::on_turn_end_with_signals` via `GoalModePlugin`'s turn-settlement/stop hooks and `GoalSnapshotSource` **before** emitting `EventMsg::TurnComplete`. When incomplete, continuation text is pushed to `steering_queue`: queue-driven goal mode (`__queue_goal_driver__`) waits for the driver to submit the next `UserInput`, whereas standalone `/goal` sets `wake_standalone_goal` so `submission_loop` **automatically submits continuation turns** (`goal-cont-*`, capped by `MAX_STANDALONE_GOAL_TURNS = 16` or `[goal].max_turns` with `GOAL_TURN_CAP`).
 - **Pipeline failure policy.** Neither `Abort` nor `ContinueCollect`
 ends the loop early. Downstream of a failed node is uniformly `skipped`; independent branches keep
 running. The overall status is `failed` and `partial` respectively.
@@ -191,27 +192,26 @@ without confirmation), `last_abort_reason`.
 session tokens), `token_budget` (hard cap; `model_call` returns None early once the cumulative total
 exceeds the threshold).
 - **Compaction, caching & runtime env**: `env` (`NodeRuntimeEnv`, compact runtime view replacing the 65+ field `AgentConfig`), `compaction` (`CompactionHandles`, holding `force_compact_next` and rapid-refill anchors), `cache` (`CacheHandles`), `steering_queue`, `todos_slot`, `todo_persistence`.
-- **Observability, sub-agents & goal**: `telemetry` (`TelemetrySink`, None =
-off), `goal` (goal mode controller, self-check at turn end + continuation), `recorder`
-(`RolloutRecorder`), `pending_subagents`, `subagent_status`.
-- **Plan mode**: `plan` (`Option<PlanCoordinator>`, consolidating approval coordination and session fan-out in place of raw `plan_approval_gate`/`plan_session_subs`).
+- **Observability, sub-agents & interaction sources**: `telemetry` (`TelemetrySink`, None = off), `goal_snapshot_source` (`Option<Arc<dyn GoalSnapshotSource>>`, registered by `GoalModePlugin` for `AgentThread::goal_snapshot()`), `interaction_source` (`Option<Arc<dyn InteractionSource>>`, registered by `PlanModePlugin` for `AgentThread::pending_interactions()`), `recorder` (`RolloutRecorder`), `pending_subagents`, `subagent_status`.
+- **Plan mode & Prompt SPI**: Plan tools, `PlanModeGate`, `PlanCoordinator`, and `PlanModeOpHandler` are hosted by `PlanModePlugin`; prompt library / selection and tool description overrides are hosted by `SmartPromptPlugin` via `PromptSectionContributor`, `SmartPromptOpHandler`, and `PromptCacheInvalidator` (all three default-ON, strippable via `profile = "pure"` or `disabled_plugins`).
 - **Sandbox and policies**: `sandbox_override` (OS sandbox policy), `allow_git_write`, `approval_policy`, `sandbox_policy` (per-turn overrides forwarded to sub-agents).
 
-Capability assembly: `AgentThread::new` works alongside `zhuye_session::default_runtime_plugins` to inject the sanitizer (output key redaction), the `HookEngine` (including built-in + plugin hooks), the prompt injection guard, `prompt_sections_sink`, `traffic_transforms_sink`, `open_session_audit_log`, the session-level permission_mode handle, and the permission resolver into `ToolExecutionQueue` and `NodeContext`, mounting all 13 default in-process `RuntimePlugin`s (`model-routing`, `background-watch`, `privacy-masking`, etc., plus `smart-switch` polling). Tool surface trimming is covered in the next section.
+Capability assembly: `AgentThread::new` works alongside `zhuye_session::default_runtime_plugins` to inject the sanitizer (output key redaction), the `HookEngine` (including built-in + plugin hooks), the prompt injection guard, `prompt_sections_sink`, `traffic_transforms_sink`, `open_session_audit_log`, the session-level permission_mode handle, and the permission resolver into `ToolExecutionQueue` and `NodeContext`, mounting all 16 default in-process `RuntimePlugin`s (`plan-mode`, `goal-mode`, `smart-prompt`, `model-routing`, `background-watch`, `privacy-masking`, etc., plus `smart-switch` polling), governed by `[plugins].profile` (`standard` | `pure`) and `[plugins].disabled_plugins`. Tool surface trimming is covered in the next section.
 
 ### Tool Surface Trimming (the schema sent to the LLM)
 
 The tool schema sent to the LLM is produced by `ToolRegistry::list_specs()` and then filtered by PreLoop
-— unregistered or trimmed tools **never enter the prompt at all**. The core built-in tools number **28**
-(`BUILTIN_TOOL_COUNT`) = 25 unconditional + 3 gated plugin tools (`web_search` / `notebook_edit`
-default on, `deferred_call` default off; controlled via the `[plugins]` enabled / disabled lists —
+— unregistered or trimmed tools **never enter the prompt at all**. The core built-in tools number **25**
+(`BUILTIN_TOOL_COUNT`) = 22 unconditional + 3 gated plugin tools (`web_search` / `notebook_edit`
+default on, `deferred_call` default off; controlled via `[plugins]` profile and enabled/disabled lists —
 disabled tools do not enter the registry) (`builtin_tools.rs`; the three paths exec / serve / lib
 facade share this one registration list): `echo`, `bash`, `background_status`, `read`, `write`, `edit`,
-`delete_file`, `grep`, `glob`, `EnterPlanMode`, `ExitPlanMode`, `PlanWrite`, `EnterWorktree`,
-`ExitWorktree`, `ast`, `web_fetch`, `web_search`, `ask_user_question`, `ask_user`,
-`request_human_input`, `tool_search`, `image_view`, `notebook_edit`, `deferred_call`, `brief`,
-`get_context_remaining`, `checkpoint`, `rewind`. Note: this is the core registration list, **not
-the full set** — orchestration, cron, and plugins can register more tools.
+`delete_file`, `grep`, `glob`, `EnterWorktree`, `ExitWorktree`, `ast`, `web_fetch`, `web_search`,
+`ask_user_question`, `ask_user`, `request_human_input`, `tool_search`, `image_view`, `notebook_edit`,
+`deferred_call`, `brief`, `get_context_remaining`, `checkpoint`, `rewind` (`EnterPlanMode`,
+`ExitPlanMode`, and `PlanWrite` now register via `PlanModePlugin`; `goal` registers via
+`GoalModePlugin`). Note: this is the core registration list, **not the full set** — orchestration,
+cron, and plugins can register more tools.
 
 Trimming has three entry points, divided by "who it faces":
 

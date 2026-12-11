@@ -48,7 +48,7 @@
 | [`web-search/`](../../plugins/web-search/) | `web-search` | `web-search@inline` | [`web_search.rs`](../../crates/abilities/zhuye-tools/src/builtins/web/web_search.rs) | 门控型（**默认开**） | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
 | [`notebook/`](../../plugins/notebook/) | `notebook` | `notebook@inline` | [`notebook_edit.rs`](../../crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs) | 门控型（**默认开**） | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
 | [`smart-switch/`](../../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | [`smart_switch.rs`](../../crates/abilities/zhuye-llm/src/smart_switch.rs) | 门控型（**默认开**） | 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开** |
-| [`goal-queue/`](../../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`zhuye-goal`](../../crates/orchestration/zhuye-goal) | 门控型（默认关） | 目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(**门控型,默认关**) |
+| [`goal-queue/`](../../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`zhuye-goal`](../../crates/orchestration/zhuye-goal) | 门控型（默认关） | FIFO 队列模式:启用后注册 `queue` 工具并启动队列 driver(**门控型,默认关**;常规自验证目标循环已由默认开启的 `goal-mode` 内置插件提供) |
 | [`verify-hooks/`](../../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | [`builtins`](../../crates/abilities/zhuye-hooks/src/builtins) | 门控型（默认关） | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
 | [`lsp/`](../../plugins/lsp/) | `lsp` | `lsp@inline` | [`zhuye-lsp`](../../crates/integrations/zhuye-lsp) | 门控型（默认关） | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
 | [`model-routing/`](../../plugins/model-routing/) | `model-routing` | `model-routing@inline` | [`zhuye-model-routing`](../../crates/integrations/zhuye-model-routing) | 进程内 `RuntimePlugin`（**默认开**） | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
@@ -68,15 +68,18 @@
 
 ### 门控型与进程内 RuntimePlugin 插件
 
-`BUNDLED_PLUGIN_DEFAULTS`（定义于 `crates/resources/zhuye-plugin/src/bundled.rs`，共 **20 项**）统一管理所有门控型插件与内置进程内 `RuntimePlugin` 的默认开关；禁用任一默认开启插件统一写入 `[plugins].disabled_plugins` 或执行 `zhuye plugin disable <name>`：
+`BUNDLED_PLUGIN_DEFAULTS`（定义于 `crates/resources/zhuye-plugin/src/bundled.rs`，共 **23 项**）统一管理所有门控型插件与内置进程内 `RuntimePlugin` 的默认开关；可通过 `[plugins].profile`（`"standard"` 默认全开启 / `"pure"` 纯基座内核）、`[plugins].disabled_plugins`、CLI 旗标 `--plugin-profile` / `--disable-plugin` 或 `zhuye plugin disable <name>` 关闭（内置插件无需预先 `install` 即可直接 `list` / `info` / `enable` / `disable`）：
 
 - **默认开（门控型）**：`web-search`、`notebook`、`smart-switch`（可配置余额/套餐主动轮询；无 quota 声明时零开销）。
-- **默认关（门控型）**：`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`（`BUNDLED_PLUGIN_DEFAULTS` 进程内门控项，无独立 `plugins/tool-defer/` 目录；`enable` 后按需启用对应工具或挂接）。
-- **默认开（进程内 `RuntimePlugin` 套件，由 `zhuye_session::default_runtime_plugins` 统一装配并支持配置热重载）**：
+- **默认关（门控型）**：`goal-queue`（FIFO `queue` 队列与 driver，与常规 `goal-mode` 分离）、`verify-hooks`、`lsp`、`tool-defer`（`BUNDLED_PLUGIN_DEFAULTS` 进程内门控项，无独立 `plugins/tool-defer/` 目录；`enable` 后按需启用对应工具或挂接）。
+- **默认开（进程内 `RuntimePlugin` 套件，由 `zhuye_session::default_runtime_plugins` 统一装配并支持配置热重载，共 16 项）**：
 
 | 插件名 | 能力与暴露工具 | 说明 |
 |---|---|---|
 | `model-routing` | 路由 hook、配额冷却与 `models.dev` 刷新 | 自动分级与跨模型 fallback |
+| `plan-mode` | `EnterPlanMode` / `ExitPlanMode` / `PlanWrite`、`PlanModeGate` / `PlanCompletionHook`、`PlanCoordinator` 与 `PlanModeOpHandler` | 只读规划模式闭环与审批协调；禁用后 `--plan-mode` 启动 fail-closed、`Op::EnterPlanMode`/`PlanApproval` 返回 `plugin_disabled` |
+| `goal-mode` | `goal`、`GoalModeOpHandler` 与回合结算/停止验证挂钩 | 自验证长期目标循环（3-strike 与预算封顶）；禁用后 `Op::EnterGoalMode`/`ExitGoalMode` 返回 `plugin_disabled` |
+| `smart-prompt` | `SmartPromptOpHandler` 与工具/模型 prompt 层选择覆写 | 按模型适配的提示词版本选择、`tool.*` 描述覆写与提示词缓存失效联动；禁用时回退内置默认文案且 `Op::PromptCommand` 返回 `plugin_disabled` |
 | `background-watch` | 后台防轮询引导 hook 与空闲完成唤醒 | 与 `[plugins.config.background-watch]` 联动 |
 | `privacy-masking` | `privacy_status` 与 `LlmTrafficTransform` | 出站可逆密钥/PII 替换、SSE 流式还原与二次防漏阻断 |
 | `deliverables` | `present`、`TurnSettled` → `WorkspaceChanges` | 收集工作区 git 变更与显式交付清单 |
@@ -90,8 +93,9 @@
 | `code-mode` | `code_execute`、`code_store` | 有界 VM 多步工具脚本与键值存储编排（子调用走完整审批与沙箱链路） |
 | `workflow-dag` | `workflow_run_dag`、`workflow_resume_dag` | 条件分支与并行波次工作流 DAG 断点执行引擎 |
 
-上述 12 个声明了受控 UI 提示（`PluginUiHints`）的默认插件（上表除 `background-watch` 外的全部默认 `RuntimePlugin`）可在宿主桌面端预定义槽位（扩展中心 `ExtensionCenter` / 输入框菜单 `ComposerMenu` / 观测页签 `TelemetryTab`）渲染安全入口；所有内置插件均支持在 `[plugins.config.<name>]` 下调优或写入 `[plugins].disabled_plugins` 完整卸载。
+上述 12 个声明了受控 UI 提示（`PluginUiHints`）的默认插件（上表除 `plan-mode`、`goal-mode`、`smart-prompt`、`background-watch` 外的默认 `RuntimePlugin`）可在宿主桌面端预定义槽位（扩展中心 `ExtensionCenter` / 输入框菜单 `ComposerMenu` / 观测页签 `TelemetryTab`）渲染安全入口；所有内置插件均支持在 `[plugins.config.<name>]` 下调优或写入 `[plugins].disabled_plugins` 完整卸载。
 
+- **插件预设档位（`[plugins].profile`）**：`"standard"`（默认）开启所有默认内置与门控插件；`"pure"`（纯粹基座内核）将非 `[plugins].enabled_plugins` / `--plugin` 显式白名单内的默认 `RuntimePlugin` 与默认门控插件（如 `web-search` / `notebook` / `smart-switch` / `plan-mode` / `goal-mode` / `smart-prompt`）统一置为关闭，仅保留纯 Agent Loop + 基础核心工具 + Skill + MCP + Hook。
 - 纯工具门控型插件与 `smart-switch` 的 `enabled_plugins` 开关变更需重启会话；进程内 `RuntimePlugin` 与磁盘声明式插件支持在 `[plugins]` / `[plugins.config.<name>]` 变更时热重载。注意 `PluginRuntime` 虽实现了 `PluginReloadMode::DeferredForActiveSessions` 状态机，但核心会话循环尚未接入 `begin_session_turn` / `finish_session_turn`，当前热重载会在变更后立即切换。
 
 ⚠️ 注意 `plugin-demo` 的目录名是 `plugin-demo`,但 manifest 的

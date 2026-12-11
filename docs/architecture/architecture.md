@@ -46,7 +46,7 @@ workspace 共 **49 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 | 层 | Crate | 职责 |
 |----|-------|------|
 | `protocol/` | `zhuye-protocol` | `Submission` / `Op` / `Event` / `EventMsg` / `Item` 基础类型 + `RolloutRecorder` trait。所有层的公共契约 |
-| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | 能力原语:`ModelClient` trait + providers(含 `ProviderCircuitRegistry` 自适应熔断)、`Tool` trait + 内置工具(`execution::code_mode` 有界脚本编排模块供 `CodeModePlugin` 挂载)、BM25 相关性排序、`HookEngine`(16 事件/10 变体决策)、skills 目录与候选隔离区、跨会话记忆、Agent 定义、`PromptSectionContributor` 与提示词库、压缩 escalation、断点恢复、会话笔记、单向与 `LlmTrafficTransform` 双向脱敏、评测体系 |
+| `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | 能力原语:`ModelClient` trait + providers(含 `ProviderCircuitRegistry` 自适应熔断)、`Tool` trait + 内置工具(`execution::code_mode` 有界脚本编排模块供 `CodeModePlugin` 挂载)、BM25 相关性排序、`HookEngine`(16 事件/13 变体决策)、skills 目录与候选隔离区、跨会话记忆、Agent 定义、`PromptSectionContributor` 与提示词库、压缩 escalation、断点恢复、会话笔记、单向与 `LlmTrafficTransform` 双向脱敏、评测体系 |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | 配置热重载、权限规则、插件 lifecycle(含 `PluginUiHints` 与代际隔离热重载)、JSONL 持久化、可观测性遥测、OS 沙箱(macOS Seatbelt / Linux Landlock 与 seccomp + 出站域名白名单与严格网络门控)、审计日志、密钥加密存储、共享文件原语(原子写)、git 能力族(checkpoint/branch/指令解析)、tree-sitter AST 搜索、WASM 组件插件宿主 |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | 多 agent 编排:子代理工厂(并发在途 ≤16)、角色讨论、任务/团队/squad 委派、DAG 流水线(含 `flow_runner` 条件流执行)、目标模式 |
 | `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing`, `memory-distill`, `code-search` | MCP 客户端(stdio / streamable-http 含 PKCE OAuth)、LSP、外部集成、流式会话后端(含 cron / autopilot / 队列)、Computer Use(截屏/键鼠,`real` feature 门控)、浏览器控制接口与扩展接入 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体、端侧 GGUF 记忆沉淀插件本体、代码索引检索 shim |
@@ -89,7 +89,8 @@ lib 门面 / SDK:
 - `ToolCallEndEvent` 新增可选 `args` 字段(带出工具调用参数);
 - `tool_call_args_delta`(流式工具参数增量);
 - `submission_closed`(非 turn 操作确定性收尾)；
-- `workspace_changes`（`WorkspaceChangesEvent`，共 64 个 `EventMsg` 变体；回合收敛交付物与工作区 git diff 汇总）；
+- `workspace_changes`（`WorkspaceChangesEvent`，回合收敛交付物与工作区 git diff 汇总）；
+- `QueryPlugins` / `PluginsConfigured` / `PluginState`（30 个 `Op` / 66 个 `EventMsg` 变体；握手广播与实时查询当前生效插件与 `PluginProfile` 快照）；
 - `ReviewDecision::ApproveEdited`（工具审批前修改参数并重跑门禁检验）。
 
 完整 wire 语义、握手、并发顺序、远程工具执行流、退出与错误格式见
@@ -160,8 +161,7 @@ max-iteration 安全阀兜底防止无限续跑。
 
 ### 编排、路由、恢复的实际消费点
 
-- **目标续作。** `EnterGoalMode` 之后,每轮 `finalize_turn` 在发射 `EventMsg::TurnComplete` **之前**
-  先调用 `GoalController::on_turn_end_with_signals` 完成回合内结算与遥测上报。未完成时续作文本推进
+- **目标续作。** 启用默认插件 `goal-mode` 并经 `EnterGoalMode` 启动后,每轮 `finalize_turn` 在发射 `EventMsg::TurnComplete` **之前**通过 `GoalSnapshotSource` / `GoalModePlugin` 挂钩推进 `GoalController::on_turn_end_with_signals` 完成回合内结算与遥测上报。未完成时续作文本推进
   `steering_queue`:队列驱动模式(`__queue_goal_driver__`)等待宿主/队列投递下一条 `UserInput`;
   独立直连 `/goal` 模式则设置 `wake_standalone_goal`,由 `submission_loop` 自动提交下一轮
   `goal-cont-*` 续作回合(受 `MAX_STANDALONE_GOAL_TURNS = 16` 或 `[goal].max_turns` 安全上限保护)。
@@ -201,31 +201,27 @@ max-iteration 安全阀兜底防止无限续跑。
   `AgentConfig`)、`compaction`(`CompactionHandles`,内含 `force_compact_next`
   与 rapid-refill 锚点)、`cache`(`CacheHandles`,前缀缓存与保温句柄)、
   `steering_queue`、`todos_slot`、`todo_persistence`。
-- **可观测、子代理与目标**:`telemetry`(`TelemetrySink`,None = 关闭)、`goal`
-  (目标模式 controller,turn 结束自校验 + 续作)、`recorder`(`RolloutRecorder`)、
-  `pending_subagents`、`subagent_status`。
-- **Plan mode**:`plan`(`Option<PlanCoordinator>`,整合审批协调与会话级扇出,
-  替代旧的独立 `plan_approval_gate`/`plan_session_subs`)。
+- **可观测、子代理与交互状态**:`telemetry`(`TelemetrySink`,None = 关闭)、`goal_snapshot_source`(`Option<Arc<dyn GoalSnapshotSource>>`,由 `GoalModePlugin` 注册供 `AgentThread::goal_snapshot()` 只读查询)、`interaction_source`(`Option<Arc<dyn InteractionSource>>`,供 `PlanModePlugin` 聚合挂起规划审批)、`recorder`(`RolloutRecorder`)、`pending_subagents`、`subagent_status`。
+- **Plan mode 与 Prompt SPI**:规划工具 / `PlanModeGate` / `PlanCoordinator` 与 `PlanModeOpHandler` 由 `PlanModePlugin` 托管;提示词库、模型策略与工具描述覆写通过 `PromptSectionContributor` / `SmartPromptOpHandler` / `PromptCacheInvalidator` 由 `SmartPromptPlugin` 托管(三者默认开启,`profile = "pure"` 或 `disabled_plugins` 时可完整剥离)。
 - **沙箱与策略**:`sandbox_override`(OS 沙箱策略)、`allow_git_write`、
   `approval_policy`、`sandbox_policy`(每 turn 覆盖并透传给子代理)。
 
-能力装配:`AgentThread::new` 与 `zhuye_session::default_runtime_plugins` 协同将 sanitizer(输出密钥脱敏)、`HookEngine`(含 builtin + 插件 hook)、prompt injection guard、`prompt_sections_sink`、`traffic_transforms_sink`、`open_session_audit_log`、会话级 permission_mode 句柄与 permission resolver 注入 `ToolExecutionQueue` 与 `NodeContext`;默认装配包含 `model-routing`、`background-watch`、`privacy-masking` 等 13 个进程内 `RuntimePlugin`(及 `smart-switch` 门控编排),支持热重载时按需平滑更新。工具面裁剪见下节。
+能力装配:`AgentThread::new` 与 `zhuye_session::default_runtime_plugins` 协同将 sanitizer(输出密钥脱敏)、`HookEngine`(含 builtin + 插件 hook)、prompt injection guard、`prompt_sections_sink`、`traffic_transforms_sink`、`open_session_audit_log`、会话级 permission_mode 句柄与 permission resolver 注入 `ToolExecutionQueue` 与 `NodeContext`;默认装配包含 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 个进程内 `RuntimePlugin`(及 `smart-switch` 门控编排),并受 `[plugins].profile`（`standard` / `pure`）与 `[plugins].disabled_plugins` 控制,支持热重载时按需平滑更新。工具面裁剪见下节。
 
 ### 工具面裁剪(发给 LLM 的 schema)
 
 发给 LLM 的工具 schema 由 `ToolRegistry::list_specs()` 产出后再经 PreLoop
-过滤 —— 未注册或被裁剪的工具**根本不进 prompt**。核心内置工具共 **28 个**
-(`BUILTIN_TOOL_COUNT`)= 25 无条件 + 3 门控插件工具(`web_search` /
+过滤 —— 未注册或被裁剪的工具**根本不进 prompt**。核心内置工具共 **25 个**
+(`BUILTIN_TOOL_COUNT`)= 22 无条件 + 3 门控插件工具(`web_search` /
 `notebook_edit` 默认开,`deferred_call` 默认关;可经 `[plugins]` 的
-enabled / disabled 列表控制,禁用后不进注册表)
+enabled / disabled 列表与 `profile` 控制,禁用后不进注册表)
 (`builtin_tools.rs`,三条路径 exec / serve / lib facade 共用这一份注册
 清单):`echo`、`bash`、`background_status`、`read`、`write`、`edit`、
-`delete_file`、`grep`、`glob`、`EnterPlanMode`、`ExitPlanMode`、
-`PlanWrite`、`EnterWorktree`、`ExitWorktree`、`ast`、`web_fetch`、
-`web_search`、`ask_user_question`、`ask_user`、`request_human_input`、
-`tool_search`、`image_view`、`notebook_edit`、`deferred_call`、`brief`、
-`get_context_remaining`、`checkpoint`、`rewind`。注意:这是核心注册
-清单,**不是全集** —— 编排、cron、插件可再注册其他工具。
+`delete_file`、`grep`、`glob`、`EnterWorktree`、`ExitWorktree`、`ast`、
+`web_fetch`、`web_search`、`ask_user_question`、`ask_user`、
+`request_human_input`、`tool_search`、`image_view`、`notebook_edit`、
+`deferred_call`、`brief`、`get_context_remaining`、`checkpoint`、
+`rewind`(`EnterPlanMode` / `ExitPlanMode` / `PlanWrite` 已随 `PlanModePlugin` 注册，`goal` 随 `GoalModePlugin` 注册)。注意:这是核心注册清单,**不是全集** —— 编排、cron、插件可再注册其他工具。
 
 裁剪有三层入口,按"面向谁"划分:
 

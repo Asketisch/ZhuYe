@@ -65,7 +65,9 @@ prompt 被忽略,恢复优先)。
 | `-r <N>` | 按序号恢复(1-indexed,newest first) |
 | `--agent <NAME>` | Agent 定义名(`~/.zhuye/agents/` 与 `{workspace}/.zhuye/agents/`,默认 `default`) |
 | `--prompt-profile <PROFILE>` | 本次会话的提示词方案:`default`(烛夜默认文案)/ `auto`(按模型选已评测方案)/ 方案标识(固定用指定层,如 `claude`);等价会话内 `/prompt select`,方案库见 [prompts.md](../specs/prompts.md) |
-| `--plan-mode` | 启动即进入 Plan mode(只读;与 `--full-auto` 互斥) |
+| `--plan-mode` | 启动即进入 Plan mode(只读;与 `--full-auto` 互斥;若禁用 `plan-mode` 或 `--plugin-profile pure` 且未白名单包含则启动即 fail-closed 报错) |
+| `--disable-plugin <ID>` | 显式禁用默认/门控或已装插件,可多次传入(如 `--disable-plugin smart-prompt`) |
+| `--plugin-profile <PROFILE>` | 插件预设档位:`standard`(默认全开启套件)/ `pure`(仅保留纯基座内核 + 非插件核心能力;别名 `--profile`) |
 | `--full-auto` / `--yolo` | 完全托管:以 `PermissionMode::Bubble` 启动,非高危工具自动批准,高危仍强制人工确认 |
 | `--ephemeral-tasks` | 任务不持久化(内存 store) |
 | `--ephemeral-teams` | 团队不持久化(内存 store) |
@@ -90,7 +92,9 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 | `--resume` / `-c` / `-r` | 恢复三选一,同 exec |
 | `--full-auto` / `--yolo`、`--plan-mode` | 同 exec,两者互斥 |
 | `--ephemeral-tasks` / `--ephemeral-teams` / `--auto-root` | 同 exec |
-| `--plugin <ID>` | 显式启用的插件 id,可多次;传入时**覆盖** config 的 `[plugins].enabled_plugins`,SDK 嵌入方据此精确加载 |
+| `--plugin <ID>` | 显式启用的插件 id,可多次;传入时**覆盖** config 的 `[plugins].enabled_plugins`,SDK 嵌入方据此精确加载(`--plugin-profile pure` 下亦作启用白名单) |
+| `--disable-plugin <ID>` | 显式禁用的插件 id,可多次传入 |
+| `--plugin-profile <PROFILE>` | 插件预设:`standard`(默认)/ `pure`(纯基座内核;别名 `--profile`) |
 
 与 `exec` 的差异:serve **没有** prompt 位置参数、`--image` 与 `--prompt-profile`（运行中请通过 `Op::PromptCommand` 切换提示词方案）。
 
@@ -99,7 +103,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 `zhuye plugin install <路径或 name@marketplace>`(`--scope` 支持 `user` /
 `project` / `local` / `managed`;本地安装 ID 为 `name@inline`)、`list`、
 `info <id>`、`enable <id>`、`disable <id>`、`uninstall <id> [--scope ...]
---yes`、`show <id>`。
+--yes`、`show <id>`。其中 `BUNDLED_PLUGIN_DEFAULTS` 登记的 **23 项**内置与门控插件（如 `plan-mode`、`goal-mode`、`smart-prompt`、`web-search`、`notebook` 等）无需预先 `install` 即可直接 `list`（标注 `[builtin]`）/ `info` / `enable` / `disable`（写入 `[plugins].disabled_plugins`）。
 
 `zhuye plugin marketplace` 管理插件市场:`add <名> --from
 <github|git|url|file|directory>`(`--repo` / `--url` / `--ref` / `--sha` /
@@ -161,7 +165,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 ## 独立二进制与退出码
 
 - **ZhuYe-CLI / ZhuYe-Desktop**:交互界面位于独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) 与 [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop),核心仓库的 `zhuye`
-  不含 `tui` 子命令。
+  不含 `tui` 子命令;下游兼容端口保留情况与增量接线见 [sdk.md](sdk.md#下游项目cli--desktop接线契约)。
 - **`exec` 退出码**:`0` = 成功(headless Plan Mode 下完成 `ExitPlanMode` 且 `ManualApprove`,或 `Op::Interrupt` 退出亦为 `0`);`1` = 运行出错;`122` = headless Plan Mode 阻塞(未调 `ExitPlanMode` 直接文本结束或 `Revise` 拒审;见 [plan-mode.md](../architecture/plan-mode.md))。
 
 ## 全局参数与环境

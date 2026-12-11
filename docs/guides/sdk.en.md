@@ -129,12 +129,14 @@ Public API (`sdks/python/zhuye/__init__.py`): `ZhuyeAgent`,
 `ZhuyeAgentOptions`, `ToolHandler`, `ToolOutput`, `ContentBlock`,
 `Op`, `Submission`, `Event`, `EventMsg`, `UnknownEventMsg`,
 `RemoteToolSpec`, `PromptSelection`, `PromptList`, `PromptSwitched`,
+`PluginProfile`, `PluginsConfigured`, `PluginState`, `QueryPluginsOp`,
 `McpElicitation`, `McpElicitationKind`, `McpElicitationField`,
 `EVENT_ID_NONE`. Main `ZhuyeAgent` methods: `spawn(options)` /
 `from_popen(proc)` / `register_tool` / `submit(text)` (blocking event
 iterator) / `submit_op(op)` / `prompt(text)` (aggregated text) /
 `interrupt` / `approve` / `respond_mcp_elicitation` /
-`next_global_event` / `close`.
+`query_plugins` / `next_global_event` / `close` (plus the
+`plugins_configured` property).
 
 ## TypeScript
 
@@ -170,8 +172,9 @@ Public exports (`sdks/typescript/src/index.ts`): `ZhuyeAgent`,
 `McpElicitationField`, `EVENT_ID_NONE`). Main `ZhuyeAgent` methods:
 `spawn(options)` / `fromStdio(stdin, stdout)` / `registerTool` /
 `submit(text | op, opts)` (async event iterator) / `prompt` /
-`interrupt` / `approve` / `respondMcpElicitation` /
-`nextGlobalEvent` / `close`, plus the `childProcess` getter.
+`interrupt` / `approve` / `respondMcpElicitation` / `waitReady` /
+`queryPlugins` / `nextGlobalEvent` / `close`, plus the
+`pluginsConfigured` and `childProcess` getters.
 
 ## Native Python Bindings (PyO3: `zhuye-py`)
 
@@ -242,12 +245,27 @@ Shared capabilities of both SDKs:
   V11).
 
 ```python
-# Load plugins on demand (if not installed, nothing is loaded at all, zero impact)
-agent = ZhuyeAgent.spawn(ZhuyeAgentOptions(plugins=["demo@inline"]))
+# Load plugins on demand, disable defaults, or switch to the pure core profile
+agent = ZhuyeAgent.spawn(
+    ZhuyeAgentOptions(
+        plugins=["demo@inline"],
+        disabled_plugins=["goal-mode"],
+        plugin_profile="standard",  # or "pure"
+    )
+)
+caps = agent.plugins_configured  # cached at handshake without shifting next_global_event()
+live = agent.query_plugins()     # live query via Op::QueryPlugins
 ```
 
 ```ts
-await ZhuyeAgent.spawn({ plugins: ['demo@inline'] });
+const agent = await ZhuyeAgent.spawn({
+  plugins: ['demo@inline'],
+  disabledPlugins: ['goal-mode'],
+  pluginProfile: 'standard', // or 'pure'
+});
+await agent.waitReady();     // preserves spawn()'s deferred-handshake-error contract
+console.log(agent.pluginsConfigured);
+const live = await agent.queryPlugins();
 ```
 
 ## Protocol Overview
@@ -256,26 +274,41 @@ serve wire format: one `Submission` per stdin line, one `Event` per
 stdout line, stderr is logging (does not pollute the event stream).
 Type discriminators are snake_case.
 
-- **Op (client → serve)**: 29 kinds — the core ones include
+- **Op (client → serve)**: 30 kinds — the core ones include
   `user_input`, `compact`, `interrupt`, `rewind`, `shutdown`,
   `tool_approval`, `steer`, `register_tools`,
-  `tool_execution_response`, `kill_background_task`, plus the plan / goal / permission /
-  side-channel / prompt / elicitation / guard-stats interaction families.
-- **EventMsg (serve → client)**: 64 kinds — turn lifecycle
+  `tool_execution_response`, `kill_background_task`, `query_plugins`,
+  plus the plan / goal / permission / side-channel / prompt /
+  elicitation / guard-stats interaction families.
+- **EventMsg (serve → client)**: 66 kinds — turn lifecycle
   (`turn_started` / `turn_complete` / `turn_aborted`), incremental
   streams (`agent_message_delta` / `thinking_delta`), tool calls
   (`tool_call_begin` / `tool_call_args_delta` / `tool_call_end` /
   `tool_execution_request`), approval and questioning
   (`approval_request` / `ask_user_question` / `permission_bubble`),
   orchestration (`subagent_progress` / `side_channel_*` /
-  `background_task_updated`), integrations (`mcp_server_started` /
-  `lsp_server_failed` / `plan_ready` / `workspace_changes` …).
+  `background_task_updated`), plugin handshake & state
+  (`plugins_configured` / `plugin_state`), integrations
+  (`mcp_server_started` / `lsp_server_failed` / `plan_ready` /
+  `workspace_changes` …).
 - For the full field-level reference (including the JSON shape of
   each variant) see [sdks/PROTOCOL.en.md](../../sdks/PROTOCOL.en.md).
 - **Unknown event degradation**: the SDK passes unknown `type`s
   through verbatim as open types (not rewriting them into a fixed
   `"unknown"`); old SDKs against a new serve don't crash; your own
   event handling logic should still tolerate unknown `type`s.
+
+## Downstream Wiring Reference (CLI & Desktop)
+
+After extracting `plan-mode`, `goal-mode`, and `smart-prompt` into default-ON (`default_enabled = true`) bundled plugins alongside `PluginProfile::Standard` / `PluginProfile::Pure`, **all existing public ports remain 100% compatible** so standalone `ZhuYe-CLI` and `ZhuYe-Desktop` continue working out of the box under default configuration:
+
+| Port / Surface | Compatibility | Details |
+|---|---|---|
+| `zhuye serve` stdio JSONL & `SessionConfiguredEvent` | **Preserved** | Handshake emits `plugins_configured` then `session_configured` without altering `SessionConfiguredEvent`; Python `next_global_event()` and TS `nextGlobalEvent()` still return `session_configured` first |
+| `zhuye` Rust facade & `ZhuyeBuilder` | **Preserved** | `plan_mode()`, `with_prompts_dir()`, `with_prompt_selection()`, `with_plugins()`, `zhuye::{PromptLibrary, PromptSet, init_library, library, split_spec}`, `AgentThread::goal_snapshot()` (`Option<GoalState>`), and `AgentThread::pending_interactions()` keep their exact signatures; additive `with_disabled_plugins()`, `with_plugin_profile()`, and `Zhuye::plugin_capabilities()` allow session-level overrides |
+| `zhuye exec --plan-mode` | **Preserved** | Exit code `122` is unchanged under default-ON `plan-mode`; explicitly conflicting `plan_mode` + disabled `plan-mode` / `pure` profile fails closed at startup (`BuilderError::PlanModePluginDisabled`) |
+| Disabled interactive `Op`s | **Fail-closed** | Sending `enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command` while its plugin is disabled returns `error(code = "plugin_disabled")` followed cleanly by `submission_closed` |
+| Direct internal callers (non-facade) | **Migrated** | Downstreams bypassing the facade via `zhuye_core::plan::*`, `thread.config().goal`, `thread.config().prompt_library`, or asserting `BUILTIN_TOOL_COUNT == 28` should migrate to standard `Op`s, `AgentThread::goal_snapshot()`, `ZhuyeBuilder`, and the `25` core-tool baseline |
 
 ## Offline Testing & Resume
 

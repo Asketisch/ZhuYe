@@ -15,8 +15,8 @@
 - **未知字段当前不校验**:本 crate 没有启用 `deny_unknown_fields`,顶层未知键被 serde 静默丢弃;嵌套对象(`userConfig` / `mcpServers` 等)同样没有该属性,键名写错一样不会报错,只会**静默失效**。(manifest 模块头声称「嵌套保持 strict、错拼会被 `ManifestParse` 捕获」,与实现不一致 —— 写文档时不要把它写成「设计如此」。)
 - 依赖声明 `dependencies` 支持三种字面量形态,版本后缀会被剥离;解析与环检测由 `dependency.rs` 负责。
 - `user_config` 已由 `src/config_resolver.rs` 打通:`resolve_plugin_config` 按清单声明为 `[plugins.config.<name>]` 注入 `default`、校验 `required`/`type`/`min`/`max`/`multiple` 并透过 `loader::register_with_config` 传给 MCP Server(`ZHUYE_PLUGIN_CONFIG_JSON`)、`ShellHook`(`ZHUYE_PLUGIN_CONFIG_JSON`)、WASM `@0.2.0`(`host-context::get-config`)与 `RuntimePlugin::mount`。
-- 进程内有状态插件统一接口在 `src/native.rs`(`RuntimePlugin`、`PluginMountContext`、`PluginContributions`、`PluginToolTrust`、`PromptSectionContributor` / `LlmTrafficTransform` 重导出),不依赖缓存目录复制安装即可受 `disabled_plugins` / `[plugins.config.<name>]` 热插拔管控。
-- `PluginRuntime` 维护 `SessionPluginGeneration` 会话代际状态：存在在途回合且使用 `PluginReloadMode::DeferredForActiveSessions` 时延后热重载至全员空闲后原子切换，并通过 `SharedPromptSectionsSink` / `SharedTrafficTransformsSink` 同步挂载结果到 `zhuye-core`。
+- 进程内有状态插件统一接口在 `src/native.rs`(`RuntimePlugin`、`PluginMountContext`、`PluginContributions`、`PluginToolTrust`、`PromptSectionContributor`、`LlmTrafficTransform`、`InteractionSource`、`GoalSnapshotSource`、`PromptCacheInvalidator` 与 `OpHandler`),不依赖缓存目录复制安装即可受 `profile` / `disabled_plugins` / `[plugins.config.<name>]` 热插拔管控。
+- `PluginRuntime` 维护 `SessionPluginGeneration` 会话代际状态：存在在途回合且使用 `PluginReloadMode::DeferredForActiveSessions` 时延后热重载至全员空闲后原子切换，`unmount_runtime_plugin` 时同步清理提示词工具描述覆写并触发 `PromptCacheInvalidator`，并通过 `SharedPromptSectionsSink` / `SharedTrafficTransformsSink` / `SharedOpHandlersSink` 同步挂载结果到 `zhuye-core`。
 
 ### 2. 安装模型 = 缓存复制,不是链接也不是增量同步
 
@@ -35,11 +35,11 @@
 - `loader::register` / `loader::unregister` 负责真接到各 registry(工具 / hook / MCP / 技能 / 子代理 / 命令表)。
 - 能力类别共六类:五个 loader 文件(`capabilities/agents.rs`、`commands.rs`、`hooks.rs`、`mcp.rs`、`skills.rs`)+ WASM 组件工具(manifest `[[wasm_tools]]`,扫描在 `capabilities/mod.rs`,进程内实例化在 `loader.rs`;未启用 `wasm` feature 时跳过并告警)。
 
-### 4. 门控型 bundled 插件的判定单一事实源在 `src/bundled.rs`
+### 4. 门控型与内置默认 bundled 插件的判定单一事实源在 `src/bundled.rs`
 
 - 门控型(根 AGENTS.md 形态判断决策矩阵第三行):能力本体留引擎 crate,注册与否由插件启用状态决定 —— 用于「默认开启且必须保持原工具名 / 审批 / 行为」的能力(外部用法零影响)。
-- `bundled_plugin_enabled(name, enabled, disabled)`:显式禁用 > 显式启用 > `BUNDLED_PLUGIN_DEFAULTS` 默认开关;`bundled_tool_gates(enabled, disabled)` 是「插件名 → builtin 工具门」映射的**唯一维护处**,新增门控插件时同步默认表与该函数。
-- 判定不依赖插件安装(纯名字比对),也**不热重载**(与 `reload_plugins` 的挂载热重载不同);goal-queue 的引擎侧 gate 同样委托此判定。
+- `bundled_plugin_enabled_with_profile(name, profile, enabled, disabled)`(兼容旧封装 `bundled_plugin_enabled`):显式禁用 > 显式启用 > `PluginProfile::Pure` 关闭非白名单默认插件 > `BUNDLED_PLUGIN_DEFAULTS`(共 23 项，含默认开启的 `plan-mode`、`goal-mode`、`smart-prompt`) 默认开关;`bundled_tool_gates_with_profile(profile, enabled, disabled)` 是「插件名 → builtin 工具门」映射的**唯一维护处**,新增门控插件时同步默认表与该函数。
+- 判定不依赖插件安装(纯名字比对，支持 bare 名与 `@builtin` 后缀)；门控工具门不热重载，`RuntimePlugin` 支持 `[plugins]` 热重挂。
 
 ## 核心文件导航
 

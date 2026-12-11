@@ -504,7 +504,7 @@ For the Rust part of a plugin repo:
   passed unredacted to these plugin handlers).
 - **Controlled UI slots (`[ui_hints]`)**: `plugin.toml` (or `RuntimePlugin::ui_hints()`) may declare `[[ui_hints.entries]]` bound strictly to predefined host desktop slots (`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`), specifying `id`, `slot`, `label`, and optional `description` / `command`. Arbitrary UI injection is not permitted.
 - **Generation-isolated hot reload**: `reload_plugins_v2` defaults to `PluginReloadMode::DeferredForActiveSessions` with `SessionGenerationState` staging in `zhuye-plugin`. Note that session turn hooks (`begin_session_turn` / `finish_session_turn`) are not yet wired into `zhuye-core` / `zhuye-exec`, so hot reloads currently swap immediately rather than deferring mid-turn.
-- **In-process `RuntimePlugin` extensions**: alongside tools, hooks, and background tasks, `PluginContributions` also supports `PromptSectionContributor` (frozen/dynamic system prompt sections) and `LlmTrafficTransform` (bidirectional outbound/stream transforms with `StreamDeltaUnmasker`).
+- **In-process `RuntimePlugin` extensions**: alongside tools, hooks, and background tasks, `PluginContributions` also supports `PromptSectionContributor` (frozen/dynamic system prompt sections), `LlmTrafficTransform` (bidirectional outbound/stream transforms with `StreamDeltaUnmasker`), `InteractionSource` (pending interaction hydration, e.g. `PlanModePlugin`), `GoalSnapshotSource` (read-only goal snapshot, e.g. `GoalModePlugin`), protocol `OpHandler` hooks, and `PromptCacheInvalidator` / `prompt_tool_descriptions`; `bundled_plugin_enabled_with_profile` evaluates enablement uniformly across `[plugins].profile` (`standard` / `pure`).
 
 ---
 

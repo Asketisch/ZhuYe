@@ -39,14 +39,12 @@ Plugin / Mcp),floor 是 `Auto`:远程工具跑在客户端自己的进程里,本
 
 ## §2 内置工具契约
 
-核心内置工具共 28 个(`BUILTIN_TOOL_COUNT` = 25 无条件 + 3 门控插件工具),
+核心内置工具共 25 个(`BUILTIN_TOOL_COUNT` = 22 无条件 + 3 门控插件工具),
 `register_builtin_tools` 统一注册,
-实现在 `crates/abilities/zhuye-tools/src/builtins/`(`ast` 由调用方注入,
-`ast` 由运行时注册自 `zhuye-ast`，`memory` / `preference` / `cron` / `goal` / `queue` 位于 `zhuye-session`，另由默认 `RuntimePlugin` 挂载 `background_wait`、`background_kill`、`code_execute`、`code_store`、`fetch_artifact`、`privacy_status`、`present`、`arena_compare`、`arena_vote`、`memory_curator_*`、`skill_candidate_*`、`harness_profile_status`、`workflow_*`）。`UNGATED_BUILTIN_TOOL_COUNT`
-= 25 是**无条件注册的工具数**(不含门控项;门控全关时注册表中的内置工具
-即这 25 个)。核心注册清单 = 25 个无条件 + 3 个门控
+实现在 `crates/abilities/zhuye-tools/src/builtins/`(`ast` 由运行时注册自 `zhuye-ast`，`memory` / `preference` / `cron` / `queue` 位于 `zhuye-session`，`EnterPlanMode` / `ExitPlanMode` / `PlanWrite` 由默认开启的 `PlanModePlugin` 注册，`goal` 由默认开启的 `GoalModePlugin` 注册，另由默认 `RuntimePlugin` 挂载 `background_wait`、`background_kill`、`code_execute`、`code_store`、`fetch_artifact`、`privacy_status`、`present`、`arena_compare`、`arena_vote`、`memory_curator_*`、`skill_candidate_*`、`harness_profile_status`、`workflow_*`）。`UNGATED_BUILTIN_TOOL_COUNT`
+= 22 是**无条件注册的工具数**(不含门控项;门控与非基座默认插件全关时注册表中的基础核心工具即这 22 个)。核心注册清单 = 22 个无条件 + 3 个门控
 插件工具(`web_search` / `notebook_edit` 默认开,`deferred_call` 默认关,
-可经 `[plugins]` 的 enabled / disabled 列表整体控制 —— 见
+可经 `[plugins]` 的 profile / enabled / disabled 列表整体控制 —— 见
 [features.md](../architecture/features.md)「三层工具管控」)
 —— 编排 / cron / 插件 / MCP / SDK 远程工具还会再注册,不是运行时可见
 工具的全集。
@@ -174,11 +172,11 @@ bash」)。
 `HookEvent::Stop` 的 Rust 形态不变。自动 checkpoint 缺少该字段时跳过，
 不会回退到进程目录。
 
-### §4.2 决策(9 种具体动作 + `Combined`,`decision.rs`)
+### §4.2 决策(12 种具体动作 + `Combined`,共 13 变体,`decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
 `InjectMessage(SystemMessage)` / `PermissionOverride(PermissionMode)` /
-`Ask { reason }`(转人工审批模态)/ `SwitchModel { model_spec, effort, reason }`(模型生命周期切换)/ `CooldownCredential { provider, label, duration_ms, reason, quota_notice }`(冷却凭据与可选配额事件)/ `EmitEvent(json)`(附带下发只读协议事件，例如 `TurnSettled` 产出的 `EventMsg::WorkspaceChanges`)/ `Combined(Vec)`(单 hook 返回多重决策)。
+`Ask { reason }`(转人工审批模态)/ `SwitchModel { model_spec, effort, reason }`(模型生命周期切换)/ `CooldownCredential { provider, label, duration_ms, reason, quota_notice }`(冷却凭据与可选配额事件)/ `EmitEvent(json)`(附带下发只读协议事件，例如 `TurnSettled` 产出的 `EventMsg::WorkspaceChanges`)/ `FilterTools { hide, preserve_on_wrapup }`(在 `BeforeModelCall` 中隐藏工具并在收尾保留指定工具)/ `RewriteToolOutput { output, metadata }`(在 `PostToolUse` 改写输出)/ `ScheduleNextTurn { input, reason, emit_wake }`(在 `TurnSettled` 后调度下一轮续跑)/ `Combined(Vec)`(单 hook 返回多重决策)。
 
 ### §4.3 规范化与合并优先级
 

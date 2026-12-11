@@ -21,7 +21,8 @@
 
 ### 双 SDK 同构(`sdks/python/` 与 `sdks/typescript/`)
 
-- `sdks/python/zhuye/agent.py` ↔ `sdks/typescript/src/agent.ts`:两边的公开 API、选项字段、事件语义逐项对齐。**改一边必须看另一边**,不要只改一处。
+- `sdks/python/zhuye/agent.py` ↔ `sdks/typescript/src/agent.ts`:两边的公开 API（含 `ZhuyeAgentOptions.disabled_plugins` / `plugin_profile` ↔ `disabledPlugins` / `pluginProfile`、`plugins_configured` ↔ `pluginsConfigured`、TS `waitReady()`、`query_plugins()` ↔ `queryPlugins()`）、选项字段、事件语义逐项对齐。**改一边必须看另一边**,不要只改一处。
+- 握手兼容约束:`zhuye serve` 在 `session_configured` **之前**发射 `plugins_configured`;两套 SDK 必须在后台消费握手事件时将其缓存到 `agent.plugins_configured` / `agent.pluginsConfigured`,同时保持 `next_global_event()` / `nextGlobalEvent()` 首次仍返回 `session_configured`,不改变既有 K9/K11/K12 队列顺序;且 TS `spawn()` 维持异步不阻塞等待 `ready`（握手错误仍在首次调用暴露,读取 `pluginsConfigured` 前可先 `await agent.waitReady()`）。
 - 类型层同样成对:`sdks/python/zhuye/protocol.py` ↔ `sdks/typescript/src/protocol.ts`。
 - 两侧零运行时第三方依赖(Python 仅标准库,TS 仅 Node 内置模块);新增依赖前先确认真有必要。
 - 全局事件未消费时写入私有临时文件,按顺序逐条读取,排空后回收文件内容;不能为控制内存而静默丢弃审批或未知事件,写入失败须由读取接口报告。
@@ -57,7 +58,7 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 
 ### 发布文档与门禁
 
-- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/zhuye-protocol/src/op.rs` 提取 Op 全集,校验四处收录:`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
+- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/zhuye-protocol/src/op.rs` 提取 Op 全集(当前 30 种含 `query_plugins`),校验四处收录:`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
 - 英文版 `sdks/python/README.en.md`、`sdks/typescript/README.en.md` **不在门禁范围**,但改了协议仍要同步翻译。
 - 协议变更属 additive 时,新变体同样要进两份 README 的 Op 表与两个类型层,否则发布前直接失败。
 

@@ -46,15 +46,15 @@ gating.
 
 ## §2 Built-in tool contracts
 
-There are 28 core built-in tools (`BUILTIN_TOOL_COUNT` = 25 unconditional +
-3 gated plugin tools; `UNGATED_BUILTIN_TOOL_COUNT` = 25 is the count of
-**unconditionally registered** tools — with every gate off, the registry holds
-exactly these 25), registered
+There are 25 core built-in tools (`BUILTIN_TOOL_COUNT` = 22 unconditional +
+3 gated plugin tools; `UNGATED_BUILTIN_TOOL_COUNT` = 22 is the count of
+**unconditionally registered** tools — with every gate and optional bundled plugin off, the registry holds
+these 22 base tools), registered
 uniformly by `register_builtin_tools`, implemented in
-`crates/abilities/zhuye-tools/src/builtins/` (`ast` lives in `zhuye-ast` and is registered at startup; `memory` / `preference` / `cron` / `goal` / `queue` live in `zhuye-session`, alongside built-in `RuntimePlugin` tools `background_wait`, `background_kill`, `code_execute`, `code_store`, `fetch_artifact`, `privacy_status`, `present`, `arena_compare`, `arena_vote`, `memory_curator_*`, `skill_candidate_*`, `harness_profile_status`, and `workflow_*`). The core
-registration list = 25 unconditional + 3 gated plugin tools (`web_search` /
+`crates/abilities/zhuye-tools/src/builtins/` (`ast` lives in `zhuye-ast` and is registered at startup; `memory` / `preference` / `cron` / `queue` live in `zhuye-session`; `EnterPlanMode` / `ExitPlanMode` / `PlanWrite` register via the default-ON `PlanModePlugin`; `goal` registers via `GoalModePlugin`, alongside built-in `RuntimePlugin` tools `background_wait`, `background_kill`, `code_execute`, `code_store`, `fetch_artifact`, `privacy_status`, `present`, `arena_compare`, `arena_vote`, `memory_curator_*`, `skill_candidate_*`, `harness_profile_status`, and `workflow_*`). The core
+registration list = 22 unconditional + 3 gated plugin tools (`web_search` /
 `notebook_edit` on by default, `deferred_call` off by default; controllable
-wholesale via the `[plugins]` enabled / disabled lists — see [features.en.md](../architecture/features.en.md)
+wholesale via `[plugins]` profile and enabled/disabled lists — see [features.en.md](../architecture/features.en.md)
 "Three-Layer Tool Control") — orchestration / cron / plugin / MCP / SDK
 remote tools get registered on top; it is not the full set of
 runtime-visible tools. The names come in two camps: **the plan /
@@ -199,7 +199,7 @@ Whenever the runtime dispatches a `ShellHook` for any event carrying a
 field alongside the Rust `HookEvent` fields. Automatic checkpoints skip
 events without that field.
 
-### §4.2 Decisions (9 action kinds + `Combined`, `decision.rs`)
+### §4.2 Decisions (12 action kinds + `Combined`, 13 variants total, `decision.rs`)
 
 `Allow` / `Deny { reason }` / `ModifyArgs(json)` /
 `InjectMessage(SystemMessage)` / `PermissionOverride(PermissionMode)` /
@@ -208,6 +208,9 @@ events without that field.
 `CooldownCredential { provider, label, duration_ms, reason, quota_notice }` (cool
 down a credential, with an optional quota event) /
 `EmitEvent(json)` (attaches a read-only protocol event such as `EventMsg::WorkspaceChanges` on `TurnSettled`) /
+`FilterTools { hide, preserve_on_wrapup }` (hides tools on `BeforeModelCall` with optional wrap-up preservation) /
+`RewriteToolOutput { output, metadata }` (rewrites tool output in `PostToolUse`) /
+`ScheduleNextTurn { input, reason, emit_wake }` (schedules a follow-up turn after `TurnSettled`) /
 `Combined(Vec)` (one hook returning multiple decisions).
 
 ### §4.3 Normalization and merge priority

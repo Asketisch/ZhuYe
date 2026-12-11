@@ -117,11 +117,13 @@ agent.close()
 `ZhuyeAgentOptions`、`ToolHandler`、`ToolOutput`、`ContentBlock`、
 `Op`、`Submission`、`Event`、`EventMsg`、`UnknownEventMsg`、
 `RemoteToolSpec`、`PromptSelection`、`PromptList`、`PromptSwitched`、
+`PluginProfile`、`PluginsConfigured`、`PluginState`、`QueryPluginsOp`、
 `McpElicitation`、`McpElicitationKind`、`McpElicitationField`、
 `EVENT_ID_NONE`。`ZhuyeAgent` 主要方法:`spawn(options)` /
 `from_popen(proc)` / `register_tool` / `submit(text)`(阻塞事件迭代器)/
 `submit_op(op)` / `prompt(text)`(聚合文本)/ `interrupt` / `approve` /
-`respond_mcp_elicitation` / `next_global_event` / `close`。
+`respond_mcp_elicitation` / `query_plugins` / `next_global_event` /
+`close`（另有属性 `plugins_configured`）。
 
 ## TypeScript
 
@@ -155,8 +157,9 @@ await agent.close();
 `PromptSwitched`、`McpElicitation*`、`EVENT_ID_NONE` 等)。
 `ZhuyeAgent` 主要方法:`spawn(options)` / `fromStdio(stdin, stdout)` /
 `registerTool` / `submit(text | op, opts)`(异步事件迭代器)/ `prompt` /
-`interrupt` / `approve` / `respondMcpElicitation` / `nextGlobalEvent` /
-`close`,另有 `childProcess` getter。
+`interrupt` / `approve` / `respondMcpElicitation` / `waitReady` /
+`queryPlugins` / `nextGlobalEvent` /
+`close`,另有 `pluginsConfigured` 与 `childProcess` getter。
 
 ## Native Python 绑定(PyO3:`zhuye-py`)
 
@@ -195,12 +198,27 @@ await agent.close();
   能力覆盖层(tests/functional V11)。
 
 ```python
-# 按需加载插件(不装则完全不加载,零影响)
-agent = ZhuyeAgent.spawn(ZhuyeAgentOptions(plugins=["demo@inline"]))
+# 按需加载插件 / 切换纯基座预设 / 显式禁用内置插件
+agent = ZhuyeAgent.spawn(
+    ZhuyeAgentOptions(
+        plugins=["demo@inline"],
+        disabled_plugins=["goal-mode"],
+        plugin_profile="standard",  # 或 "pure"
+    )
+)
+caps = agent.plugins_configured        # 握手阶段已缓存，不改变 next_global_event() 首条顺序
+live = agent.query_plugins()           # 运行期实时查询
 ```
 
 ```ts
-await ZhuyeAgent.spawn({ plugins: ['demo@inline'] });
+const agent = await ZhuyeAgent.spawn({
+  plugins: ['demo@inline'],
+  disabledPlugins: ['goal-mode'],
+  pluginProfile: 'standard', // 或 'pure'
+});
+await agent.waitReady();               // 不改变 spawn() 首次调用才抛握手错误的契约
+console.log(agent.pluginsConfigured);
+const live = await agent.queryPlugins();
 ```
 
 ## 协议速览
@@ -208,18 +226,20 @@ await ZhuyeAgent.spawn({ plugins: ['demo@inline'] });
 serve 线格式:stdin 每行一个 `Submission`,stdout 每行一个 `Event`,
 stderr 是日志(不污染事件流)。类型判别符 snake_case。
 
-- **Op(客户端 → serve)**:29 种 —— 核心如 `user_input`、`compact`、
+- **Op(客户端 → serve)**:30 种 —— 核心如 `user_input`、`compact`、
   `interrupt`、`rewind`、`shutdown`、`tool_approval`、`steer`、
-  `register_tools`、`tool_execution_response`、`kill_background_task`,
+  `register_tools`、`tool_execution_response`、`kill_background_task`、
+  `query_plugins`,
   以及 plan / goal / permission / side-channel / prompt / elicitation /
   guard-stats 等交互族。
-- **EventMsg(serve → 客户端)**:64 种 —— turn 生命周期
+- **EventMsg(serve → 客户端)**:66 种 —— turn 生命周期
   (`turn_started` / `turn_complete` / `turn_aborted`)、增量流
   (`agent_message_delta` / `thinking_delta`)、工具调用
   (`tool_call_begin` / `tool_call_args_delta` / `tool_call_end` /
   `tool_execution_request`)、审批与提问(`approval_request` /
   `ask_user_question` / `permission_bubble`)、编排
   (`subagent_progress` / `side_channel_*` / `background_task_updated`)、
+  插件握手与查询(`plugins_configured` / `plugin_state`)、
   集成(`mcp_server_started` / `lsp_server_failed` / `plan_ready` /
   `workspace_changes` …)。
 - 完整字段级参考(含每种变体的 JSON 形状)见
@@ -227,6 +247,18 @@ stderr 是日志(不污染事件流)。类型判别符 snake_case。
 - **未知事件降级**:SDK 把未知 `type` 按开放类型原样透传(不改成
   固定 `"unknown"`),旧 SDK 配新 serve 不崩;你自己的事件处理逻辑
   仍应容忍未知 `type`。
+
+## 下游项目（CLI & Desktop）接线契约
+
+在 `plan-mode`、`goal-mode`、`smart-prompt` 抽离为默认开启的内置插件（`default_enabled = true`）并引入 `PluginProfile::Standard` / `PluginProfile::Pure` 后，**既有对外标准端口 100% 保留**，两个独立下游仓库（`ZhuYe-CLI` 与 `ZhuYe-Desktop`）在默认配置下升级即可直接工作：
+
+| 端口 / 接口 | 兼容策略 | 说明 |
+|---|---|---|
+| `zhuye serve` stdio JSONL & `SessionConfiguredEvent` | **向后兼容保留** | 握手按序先发 `plugins_configured` 再发 `session_configured`，`SessionConfiguredEvent` 字段不变；Python `next_global_event()` / TS `nextGlobalEvent()` 仍以 `session_configured` 为首条全局事件 |
+| `zhuye` Rust 门面与 `ZhuyeBuilder` | **签名 100% 保留** | `plan_mode()`、`with_prompts_dir()`、`with_prompt_selection()`、`with_plugins()` 签名不变；继续导出 `PromptLibrary` / `PromptSet` / `init_library` / `library` / `split_spec`、`AgentThread::goal_snapshot()`（`Option<GoalState>`）与 `AgentThread::pending_interactions()`；新增 `with_disabled_plugins()`、`with_plugin_profile()`、`Zhuye::plugin_capabilities()` |
+| `zhuye exec --plan-mode` | **行为与退出码保留** | 默认开启时未产出 `PlanReady` 仍退出 `122`；若禁用 `plan-mode` 或置 `pure` 未白名单，启动期 fail-closed 拒启（Builder 返回 `BuilderError::PlanModePluginDisabled`） |
+| 禁用态提交交互 `Op` | **Fail-closed** | 向已禁用插件发送 `enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`，返回单次 `error(code = "plugin_disabled")` + `submission_closed`，不会卡死或静默吞掉 |
+| 内部直连迁移（仅非门面调用方） | **已解耦** | 绕过门面直调 `zhuye_core::plan::*`、`thread.config().goal`、`thread.config().prompt_library` 或硬编码 `BUILTIN_TOOL_COUNT == 28` 的代码，需改走标准 `Op`、`AgentThread::goal_snapshot()`、`ZhuyeBuilder` 与 `25` 核工具基数 |
 
 ## 离线联调与恢复
 

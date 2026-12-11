@@ -190,10 +190,10 @@ dir = "goal-queue"
 kind = "gated"
 source_crate = "crates/orchestration/zhuye-goal"
 default_enabled = false
-short_zh = "目标模式 `goal` 与 FIFO 队列模式 `queue` 工具（门控型默认关）"
-short_en = "Goal mode & FIFO queue tools (`goal` / `queue`; gated, off by default)"
-summary_zh = "目标模式 + FIFO 队列模式:启用后注册 `goal` / `queue` 工具并启动队列 driver(**门控型,默认关**)"
-summary_en = "Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (**gated, off by default**)"
+short_zh = "FIFO 队列模式 `queue` 工具与队列 driver（门控型默认关；常规 `goal` 由 `goal-mode` 托管）"
+short_en = "FIFO queue mode tool & driver (`queue`; gated, off by default; core `goal` lives in `goal-mode`)"
+summary_zh = "FIFO 队列模式:启用后注册 `queue` 工具并启动队列 driver(**门控型,默认关**;常规自验证目标循环已由默认开启的 `goal-mode` 内置插件提供)"
+summary_en = "FIFO queue mode: enabling registers the `queue` tool and starts the queue driver (**gated, off by default**; standard self-verified goal loop lives in the default-ON `goal-mode` plugin)"
 
 [[plugins]]
 dir = "verify-hooks"

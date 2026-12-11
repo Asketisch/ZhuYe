@@ -241,7 +241,8 @@ via `[plugins].disabled_plugins`:
 
 ```toml
 [plugins]
-disabled_plugins = [] # e.g. ["model-routing"] to turn off auto model switching and models.dev refresh entirely
+profile = "standard"  # "standard" (default-ON suite) | "pure" (core base + basic tools + skills + mcp + hooks only)
+disabled_plugins = [] # e.g. ["plan-mode", "goal-mode", "smart-prompt", "model-routing"] to unload any default plugin
 
 [plugins.config.model-routing]
 auto_tier = true
@@ -435,8 +436,9 @@ There are three orthogonal "off" entries, from coarse to fine (see
 
 ```toml
 [plugins]
-enabled_plugins  = ["git-tools@inline"]   # authoritative enable list (name@marketplace)
-disabled_plugins = ["web-search@inline"]  # explicit disable of gated plugins (see below)
+profile          = "standard"             # "standard" (default-ON) | "pure" (strip non-whitelisted default plugins)
+enabled_plugins  = ["git-tools@inline"]   # authoritative enable list (name@marketplace; also whitelist under pure)
+disabled_plugins = ["web-search@inline"]  # explicit disable of bundled/gated plugins (beats enabled_plugins)
 
 [active]
 tools             = []                    # allowlist: non-empty intersects the LLM-visible set
@@ -445,7 +447,7 @@ disallowed_tools  = ["web_search"]        # blocklist: excludes from the LLM-vis
 
 | Layer | Entry | Effect |
 |---|---|---|
-| Assembly · registration gate | `[plugins].disabled_plugins` | **Plugin-level**: gated-plugin tools (web-search / notebook, on by default) are **not registered** — `tool_search` cannot find them, calls get tool not found. Equivalent command: `zhuye plugin disable <id>` |
+| Assembly · profile & registration gate | `[plugins].profile` / `disabled_plugins` | **Plugin-level**: under `profile = "pure"` or `disabled_plugins` (`plan-mode`, `goal-mode`, `smart-prompt`, `web-search`, `notebook`), gated/bundled tools & hooks do not register — `tool_search` cannot find them and disabled plugin Ops return `plugin_disabled`. Equivalent command: `zhuye plugin disable <id>` |
 | Definition · visibility filter | `[active] tools` / `disallowed_tools` | **Tool-name-level**: the tool stays registered but is invisible to the LLM (composable with `.zhuye/agents/*.md` frontmatter) |
 | Execution · approval | permission rules / floors | **Operation-level**: decides whether a call may run |
 

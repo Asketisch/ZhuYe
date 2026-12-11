@@ -256,7 +256,8 @@ enabled = false
 
 ```toml
 [plugins]
-disabled_plugins = [] # 例如 ["model-routing"] 彻底关闭自动切模与 models.dev 刷新
+profile = "standard"  # "standard"(默认,开启全量默认/门控套件) | "pure"(仅核心基座+基础工具+skill+mcp+hook)
+disabled_plugins = [] # 例如 ["plan-mode", "goal-mode", "smart-prompt", "model-routing"] 按需禁用任一默认插件
 
 [plugins.config.model-routing]
 auto_tier = true
@@ -383,8 +384,9 @@ v1 的固定接入段 `[anthropic]` / `[openai]` / `[ollama]` **仍可读入** �
 
 ```toml
 [plugins]
-enabled_plugins  = ["git-tools@inline"]   # 启用权威表(name@marketplace 全名)
-disabled_plugins = ["web-search@inline"]  # 门控插件显式禁用(见下)
+profile          = "standard"             # "standard"(默认全开) | "pure"(剥离非白名单默认插件)
+enabled_plugins  = ["git-tools@inline"]   # 启用权威表(name@marketplace 全名;Pure 下也作白名单)
+disabled_plugins = ["web-search@inline"]  # 内置/门控插件显式禁用(优先级高于 enabled_plugins)
 
 [active]
 tools             = []                    # 工具白名单:非空时 LLM 可见工具集 ∩
@@ -393,7 +395,7 @@ disallowed_tools  = ["web_search"]        # 工具黑名单:LLM 可见工具集�
 
 | 层 | 入口 | 效果 |
 |---|---|---|
-| 装配期·注册门控 | `[plugins].disabled_plugins` | **插件级**:门控插件(web-search / notebook 等默认开插件)的工具不进注册表 —— `tool_search` 搜不到、调用报 tool not found。等价命令:`zhuye plugin disable <id>` |
+| 装配期·预设与注册门控 | `[plugins].profile` / `disabled_plugins` | **插件级**:设 `profile = "pure"` 或把插件加入 `disabled_plugins`(如 `plan-mode` / `goal-mode` / `smart-prompt` / `web-search` / `notebook`),工具与规则挂钩均不注入注册表 —— `tool_search` 搜不到、调用报 tool not found 或 `plugin_disabled`。等价命令:`zhuye plugin disable <id>` |
 | 定义期·可见性过滤 | `[active] tools` / `disallowed_tools` | **工具名级**:工具已注册,仅 LLM 不可见(可与 `.zhuye/agents/*.md` frontmatter 组合) |
 | 执行期·审批 | 权限规则 / floor | **操作级**:决定能否执行 |
 

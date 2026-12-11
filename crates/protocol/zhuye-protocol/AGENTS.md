@@ -10,9 +10,10 @@
 
 | 文件 | 一句话职责 |
 |------|-----------|
-| `src/op.rs` | `Op` 操作枚举（客户端 → 引擎），serde 以 `type` 标签（snake_case）编码 |
+| `src/op.rs` | `Op` 操作枚举（客户端 → 引擎，30 变体含 `QueryPlugins`），serde 以 `type` 标签（snake_case）编码 |
 | `src/op_prompt.rs` | `Op::PromptCommand`（`/prompt`）的 `PromptAction` 与 `PromptSelection` 三态选择策略（default / auto / manual） |
-| `src/event_msg/mod.rs` | `EventMsg` 事件枚举本体（64 变体）；各域负载类型拆到同目录子模块 |
+| `src/event_msg/mod.rs` | `EventMsg` 事件枚举本体（66 变体含 `PluginsConfigured` / `PluginState`）；各域负载类型拆到同目录子模块 |
+| `src/event_msg/plugins.rs` | `PluginProfile` / `BundledPluginStatus` / `PluginsConfiguredEvent`（插件预设与启停快照）；另在 `src/item.rs` 导出 `GoalState` / `GoalStatus` / `GoalTurnRecord` DTO |
 | `src/event_msg/workspace.rs` | `WorkspaceChangesEvent` / `WorkspaceChangeFile` / `WorkspaceChangeKind`（回合收敛交付物与工作区 git 变更汇总） |
 | `src/event.rs` | `Event` 外壳：事件 id + 消息体 |
 | `src/submission.rs` | `Submission` 提交信封，一次提交的请求单元 |

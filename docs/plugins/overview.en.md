@@ -53,7 +53,7 @@ The repo ships **16** plugin directories under [`plugins/`](../../plugins/) (con
 | [`web-search/`](../../plugins/web-search/) | `web-search` | `web-search@inline` | [`web_search.rs`](../../crates/abilities/zhuye-tools/src/builtins/web/web_search.rs) | Gated (**on by default**) | The `web_search` tool (Brave API). **Gated, on by default**; disable removes the tool from the registry (unlike `[active].disallowed_tools`, which only hides it) |
 | [`notebook/`](../../plugins/notebook/) | `notebook` | `notebook@inline` | [`notebook_edit.rs`](../../crates/abilities/zhuye-tools/src/builtins/fs/notebook_edit.rs) | Gated (**on by default**) | The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default** |
 | [`smart-switch/`](../../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | [`smart_switch.rs`](../../crates/abilities/zhuye-llm/src/smart_switch.rs) | Gated (**on by default**) | Smart-switch orchestrator: periodically polls balance/plan APIs for credentials declaring `check_via` (default 5 min), proactively cools down exhausted credentials, clears cooldown on top-up recovery, and emits `Routing{group_drained}` when a group drains. **Gated, on by default** |
-| [`goal-queue/`](../../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`zhuye-goal`](../../crates/orchestration/zhuye-goal) | Gated (off by default) | Goal mode + FIFO queue mode: enabling registers the `goal` / `queue` tools and starts the queue driver (**gated, off by default**) |
+| [`goal-queue/`](../../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`zhuye-goal`](../../crates/orchestration/zhuye-goal) | Gated (off by default) | FIFO queue mode: enabling registers the `queue` tool and starts the queue driver (**gated, off by default**; standard self-verified goal loop lives in the default-ON `goal-mode` plugin) |
 | [`verify-hooks/`](../../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | [`builtins`](../../crates/abilities/zhuye-hooks/src/builtins) | Gated (off by default) | Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`) |
 | [`lsp/`](../../plugins/lsp/) | `lsp` | `lsp@inline` | [`zhuye-lsp`](../../crates/integrations/zhuye-lsp) | Gated (off by default) | **Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. **Gated** |
 | [`model-routing/`](../../plugins/model-routing/) | `model-routing` | `model-routing@inline` | [`zhuye-model-routing`](../../crates/integrations/zhuye-model-routing) | In-process `RuntimePlugin` (**on by default**) | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default, hot-reloadable**) |
@@ -73,15 +73,18 @@ The **5 prebuilt standalone plugins** above package executables under `bin/<targ
 
 ### Gated and in-process RuntimePlugin plugins
 
-`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/zhuye-plugin/src/bundled.rs`, **20 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].disabled_plugins` or `zhuye plugin disable <name>`:
+`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/zhuye-plugin/src/bundled.rs`, **23 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].profile` (`"standard"` default-on suite vs `"pure"` pure core base), `[plugins].disabled_plugins`, CLI flags `--plugin-profile` / `--disable-plugin`, or `zhuye plugin disable <name>` (bundled plugins support `list` / `info` / `enable` / `disable` directly without a prior `install`):
 
 - **On by default (gated)**: `web-search`, `notebook`, `smart-switch` (active quota polling when credentials declare `check_via`; zero overhead otherwise).
-- **Off by default (gated)**: `goal-queue`, `verify-hooks`, `lsp`, `tool-defer` (in-process `BUNDLED_PLUGIN_DEFAULTS` entry with no standalone `plugins/tool-defer/` directory).
-- **On by default (in-process `RuntimePlugin` suite, assembled via `zhuye_session::default_runtime_plugins` with hot-reload support)**:
+- **Off by default (gated)**: `goal-queue` (FIFO `queue` tool + queue driver, separate from `goal-mode`), `verify-hooks`, `lsp`, `tool-defer` (in-process `BUNDLED_PLUGIN_DEFAULTS` entry with no standalone `plugins/tool-defer/` directory).
+- **On by default (in-process `RuntimePlugin` suite, 16 plugins assembled via `zhuye_session::default_runtime_plugins` with hot-reload support)**:
 
 | Plugin | Capabilities & Exposed Tools | Role |
 |---|---|---|
 | `model-routing` | Routing hooks, quota cooldown & `models.dev` refresh | Tiered routing & cross-model fallback |
+| `plan-mode` | `EnterPlanMode` / `ExitPlanMode` / `PlanWrite`, `PlanModeGate` / `PlanCompletionHook`, `PlanCoordinator`, `PlanModeOpHandler` | Read-only planning loop & approval coordination; when disabled, `--plan-mode` fails closed at startup and `Op::EnterPlanMode`/`PlanApproval` return `plugin_disabled` |
+| `goal-mode` | `goal`, `GoalModeOpHandler`, turn-settlement & stop-verification hooks | Self-verified multi-turn goal loop (`3-strike` & budget cap); when disabled, `Op::EnterGoalMode`/`ExitGoalMode` return `plugin_disabled` |
+| `smart-prompt` | `SmartPromptOpHandler` & model/tool prompt overrides | Model-matched prompt profile selection, `tool.*` description overrides, and prompt cache invalidation; falls back to embedded defaults when disabled and returns `plugin_disabled` on `Op::PromptCommand` |
 | `background-watch` | Anti-polling watch hooks & idle completion wake | Configured under `[plugins.config.background-watch]` |
 | `privacy-masking` | `privacy_status` & `LlmTrafficTransform` | Outbound reversible secret/PII masking, streaming unmask & fail-closed leak recheck |
 | `deliverables` | `present`, `TurnSettled` → `WorkspaceChanges` | Summarizes git workspace changes and explicit deliverables |
@@ -95,7 +98,10 @@ The **5 prebuilt standalone plugins** above package executables under `bin/<targ
 | `code-mode` | `code_execute`, `code_store` | Bounded VM multi-step tool scripting with full permission/sandbox enforcement |
 | `workflow-dag` | `workflow_run_dag`, `workflow_resume_dag` | Conditional branching and parallel-wave DAG workflow execution with checkpoint resume |
 
-All 12 UI-annotated default `RuntimePlugin`s (`PluginUiHints`, every default runtime plugin above except `background-watch`) populate predefined host desktop slots (`ExtensionCenter`, `ComposerMenu`, `TelemetryTab`). Pure tool-gated flags and `smart-switch` `enabled_plugins` changes require a session restart, whereas in-process `RuntimePlugin`s and disk plugins hot-reload on `[plugins]` / `[plugins.config.<name>]` edits. (While `PluginRuntime` implements `PluginReloadMode::DeferredForActiveSessions`, session turn hooks `begin_session_turn` / `finish_session_turn` are not yet wired into the core loop, so reloads swap immediately.)
+All 12 UI-annotated default `RuntimePlugin`s (`PluginUiHints`, every default runtime plugin above except `plan-mode`, `goal-mode`, `smart-prompt`, and `background-watch`) populate predefined host desktop slots (`ExtensionCenter`, `ComposerMenu`, `TelemetryTab`).
+
+- **Plugin profile presets (`[plugins].profile`)**: `"standard"` (default) enables all default-ON runtime and gated plugins; `"pure"` strips all default bundled/gated capabilities not explicitly listed in `[plugins].enabled_plugins` / `--plugin`, leaving pure Agent Loop + unconditional core tools + skills + MCP + hooks.
+- Pure tool-gated flags and `smart-switch` `enabled_plugins` changes require a session restart, whereas in-process `RuntimePlugin`s and disk plugins hot-reload on `[plugins]` / `[plugins.config.<name>]` edits. (While `PluginRuntime` implements `PluginReloadMode::DeferredForActiveSessions`, session turn hooks `begin_session_turn` / `finish_session_turn` are not yet wired into the core loop, so reloads swap immediately.)
 
 ⚠️ Note that `plugin-demo`'s directory name is `plugin-demo`, but its
 manifest says `name = "demo"` — **the directory name and the manifest name

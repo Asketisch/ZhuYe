@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 561 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 567 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -149,6 +149,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 插件显式加载(`serve --plugin` 覆盖 config) | I7 | — | K9(Python)/ K10(TS,plugins) | — | — |
 | 门控型 bundled 插件(默认态零变化金测试 / disabled_plugins 注册门控 / disallowed_tools 分层叠加 / verify-hooks 双路径 Stop 否决续作) | G1–G4(`test_gated_plugins.py`) | — | — | ✅(zhuye-plugin bundled 3 例 + zhuye-tools builtin 门控 2 例 + zhuye-hooks enable_hook_names 1 例 + headless goal_queue 判定 2 例) | — |
 | Plugin v2 底座与 `model-routing` 插件(`RuntimePlugin` 热插拔 / `[plugins.config.model-routing]` `TierRouter` + 迟滞 / `disabled_plugins` 关闭降级与刷新 / 外部 `before_model_call` `ShellHook` 切模 / WIT `@0.2.0` 有界 KV / `user_config` 校验) | `test_complexity_routing.py` + `test_model_routing_plugin.py` | — | — | ✅(`zhuye-hooks` + `zhuye-wasm` KV + `zhuye-plugin` runtime + `zhuye-model-routing` 7 例 + `zhuye-core` unhooked + `zhuye-exec` `routing_e2e`) | — |
+| 默认内置插件化与 `PluginProfile`(`standard` / `pure` 预设、`plan-mode`/`goal-mode`/`smart-prompt` 可配置关闭、握手 `plugins_configured`、`query_plugins`、禁用态 `plugin_disabled` fail-closed 与 `--plan-mode` 冲突拒启) | P1–P6(`test_plugin_profiles.py`) | P6(`zhuye plugin list/info/enable/disable`) | K13(Python + TS + mock 层) | ✅(`zhuye-plugin` bundled_with_profile / `zhuye-session` bundled_plugins + `smart_prompt_e2e` / `zhuye` builder / `zhuye-exec` `serve_stdio` / `zhuye-cli` `plugin::tests`) | — |
 | Python SDK 选项位置参数兼容性 | — | — | ✅(原参数顺序及新增插件选项的 SDK 单测) | — | — |
 | TS prompt 本地超时 | —(仅客户端行为) | — | ✅(慢握手、慢写入、并发及迟到事件、非法超时值) | — | — |
 | Rust Builder 旧版 `with_defaults` 构造链、取消和会话订阅 | —(库接口无 serve 入口) | — | — | ✅(公开接口集成测试;mock 离线运行构造、线程 ID、取消与订阅用例) | — |
@@ -862,15 +863,16 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
 | `functional/runtime/test_smart_switch.py` | 1 条(v1.12 智能切换:402 余额耗尽分类 + 跨组 spec_fallback 成功收尾) |
-| **能力覆盖层合计** | **561 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| `functional/runtime/test_plugin_profiles.py` | 6 条(P1–P6:握手顺序与 `query_plugins` / 禁用隐藏工具与 `plugin_disabled` / `pure` 基座剥离 / `--plan-mode` 冲突保护 / `exec` 退出码 122 / CLI bundled 插件启停) |
+| **能力覆盖层合计** | **567 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |
 | `live/test_live_provider_matrix.py` | 4 条(M1–M4) |
 | `live/cli_e2e_scenarios/` | 19 组 87 场景(377 项检查;双轨架构:`ZHUYE_LIVE=1` 真模型 / `ZHUYE_E2E_GATEWAY=1` 本地模型数据网关) |
 | **实模型演练层合计** | **16 条**(默认 SKIP,需 `ZHUYE_LIVE=1`;cli_e2e 87 场景另计) |
-| `sdk-python/test_sdk_real_bin.py` | 19 条(K 组) |
-| `sdk-ts/real-bin.test.mjs` | 19 条(K 组;K10 编号与 Python 侧历史含义不同) |
+| `sdk-python/test_sdk_real_bin.py` | 20 条(K 组) |
+| `sdk-ts/real-bin.test.mjs` | 20 条(K 组;K10 编号与 Python 侧历史含义不同) |
 | `native-python/test_native.py` | 2 条(真实 wheel、同步调用及线程行为) |
 | `rust/cli_core.sh` | 72 断言 |
 

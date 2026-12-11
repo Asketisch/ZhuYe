@@ -68,7 +68,9 @@ resume takes precedence).
 | `-r <N>` | resume by ordinal (1-indexed, newest first) |
 | `--agent <NAME>` | agent definition name (`~/.zhuye/agents/` and `{workspace}/.zhuye/agents/`, default `default`) |
 | `--prompt-profile <PROFILE>` | prompt profile selection for this session: `default` (ZhuYe default copy) / `auto` (model-matched catalog variant) / explicit layer profile id (e.g. `claude`), equivalent to `/prompt select`; see [prompts.en.md](../specs/prompts.en.md) |
-| `--plan-mode` | start in Plan mode (read-only; mutually exclusive with `--full-auto`) |
+| `--plan-mode` | start in Plan mode (read-only; mutually exclusive with `--full-auto`; fails closed at startup if `plan-mode` is disabled or stripped by `--plugin-profile pure` without whitelist) |
+| `--disable-plugin <ID>` | explicitly disable a bundled, gated, or installed plugin (repeatable, e.g. `--disable-plugin smart-prompt`) |
+| `--plugin-profile <PROFILE>` | plugin profile preset: `standard` (default-ON suite) / `pure` (pure core base only; alias `--profile`) |
 | `--full-auto` / `--yolo` | fully delegated: starts with `PermissionMode::Bubble`, non-high-risk tools are approved automatically, high-risk tools still require manual confirmation |
 | `--ephemeral-tasks` | tasks are not persisted (in-memory store) |
 | `--ephemeral-teams` | teams are not persisted (in-memory store) |
@@ -94,7 +96,9 @@ session. The Python / TS SDKs both wrap this (see
 | `--resume` / `-c` / `-r` | the three resume options, same as exec |
 | `--full-auto` / `--yolo`, `--plan-mode` | same as exec; the two are mutually exclusive |
 | `--ephemeral-tasks` / `--ephemeral-teams` / `--auto-root` | same as exec |
-| `--plugin <ID>` | plugin id to enable explicitly, may be given multiple times; when passed, **overrides** the config's `[plugins].enabled_plugins`, so SDK embedders load precisely |
+| `--plugin <ID>` | plugin id to enable explicitly, may be given multiple times; when passed, **overrides** the config's `[plugins].enabled_plugins`, so SDK embedders load precisely (also acts as whitelist under `--plugin-profile pure`) |
+| `--disable-plugin <ID>` | plugin id to disable explicitly (repeatable) |
+| `--plugin-profile <PROFILE>` | plugin preset: `standard` (default) / `pure` (pure core base; alias `--profile`) |
 
 Difference from `exec`: `serve` has **no** prompt positional argument,
 no `--image`, and no `--prompt-profile` (switch prompt profiles over
@@ -105,7 +109,7 @@ the live session via `Op::PromptCommand`).
 `zhuye plugin install <path or name@marketplace>` (`--scope` supports
 `user` / `project` / `local` / `managed`; local path installs get id
 `name@inline`), `list`, `info <id>`, `enable <id>`, `disable <id>`,
-`uninstall <id> [--scope ...] --yes`, `show <id>`.
+`uninstall <id> [--scope ...] --yes`, `show <id>`. All **23** bundled and gated entries in `BUNDLED_PLUGIN_DEFAULTS` (`plan-mode`, `goal-mode`, `smart-prompt`, `web-search`, `notebook`, etc.) support `list` (tagged `[builtin]`), `info`, `enable`, and `disable` directly without a prior `install`.
 
 `zhuye plugin marketplace` manages plugin marketplaces: `add <name>
 --from <github|git|url|file|directory>` (`--repo`, `--url`, `--ref`,
@@ -185,7 +189,7 @@ publishing see [overview.en.md](../plugins/overview.en.md) and
   separate [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) and
   [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)
   repositories; the `zhuye` binary in this framework repo has no `tui`
-  subcommand.
+  subcommand. Downstream port preservation and incremental wiring details are in [sdk.en.md](sdk.en.md#downstream-wiring-reference-cli--desktop).
 - **`exec` exit codes**: `0` = success (also `0` when headless Plan
   Mode reaches `ExitPlanMode` with `ManualApprove` or ends cleanly via
   `Op::Interrupt`); `1` = execution / turn error; `122` = headless Plan

@@ -32,15 +32,15 @@ all go through the same `ToolExecutionQueue`.
 
 ## Core Built-in Tools (default)
 
-The engine ships with **25 unconditional core built-in tools plus 3 gated plugin tools** (a single
+The engine ships with **22 unconditional core built-in tools plus 3 gated plugin tools** (a single
 registration list in `zhuye-tools`, shared by the exec / serve / lib facade paths):
 
-Unconditional (25):
+Unconditional (22):
 
 `echo`, `bash`, `background_status`, `read`, `write`, `edit`, `delete_file`, `grep`, `glob`,
-`EnterPlanMode`, `ExitPlanMode`, `PlanWrite`, `EnterWorktree`, `ExitWorktree`, `ast`, `web_fetch`,
+`EnterWorktree`, `ExitWorktree`, `ast`, `web_fetch`,
 `ask_user_question`, `ask_user`, `request_human_input`, `tool_search`, `image_view`,
-`brief`, `get_context_remaining`, `checkpoint`, `rewind`.
+`brief`, `get_context_remaining`, `checkpoint`, `rewind` (`EnterPlanMode`, `ExitPlanMode`, and `PlanWrite` moved into the default-ON `plan-mode` bundled plugin and can be disabled via `[plugins].disabled_plugins` or `--plugin-profile pure`).
 
 Gated plugin tools (default state noted below; can be disabled wholesale — see "Three-Layer Tool
 Control" below):
@@ -67,10 +67,7 @@ There are three orthogonal "off" entries, from coarse to fine:
 | Definition · visibility filter | `[active] tools` / `[active].disallowed_tools` (tool-name-level) | The tool stays registered but is **invisible to the LLM** (allowlist ∩ / blocklist ∪, composable with agent-file frontmatter) |
 | Execution · approval | permission rules / floors (operation-level) | Decides whether a call may run; `bash` defaults to Prompt, `web_search` to Auto |
 
-The gated-plugin enable judgment and default table (`20` entries, not all shown here) live in `zhuye-plugin`
-(`BUNDLED_PLUGIN_DEFAULTS` / `bundled_plugin_enabled`; explicit disable > explicit
-enable > default). Switching `disabled_plugins` takes effect via runtime hot-reload, whereas updating `enabled_plugins` is **not hot-reloaded** — restart the session
-after changing it.
+The gated/bundled plugin enable judgment and default table (`BUNDLED_PLUGIN_DEFAULTS`, **23 entries** total; `bundled_plugin_enabled_with_profile`: explicit disable > explicit enable > `profile == Pure` disables non-whitelisted defaults > default) live in `zhuye-plugin`. Setting `[plugins].profile = "pure"` (or CLI `--plugin-profile pure`) strips default non-base plugins cleanly back to core loop + core tools + skills + MCP + hooks unless explicitly listed in `enabled_plugins` / `--plugin`. Switching gated tool/hook plugins requires a session restart, whereas the **16** default in-process `RuntimePlugin`s (including `plan-mode`, `goal-mode`, and `smart-prompt`) hot-reload via `reload_plugins_v2`.
 
 ## Form Judgment (main loop vs plugin)
 
@@ -121,9 +118,9 @@ follow-up is charged to the current task-tree budget.
 Per the root AGENTS.md "form judgment (main loop vs plugin)" iron rule, the
 capabilities **kept built-in** and why:
 
-- File family / bash family / Plan-mode trio / ask_user family / `tool_search` /
+- File family / bash family / ask_user family / `tool_search` /
   `get_context_remaining` — main-loop essentials (StateGraph flow, approval
-  side-channel, context governance depend on them directly);
+  side-channel, context governance depend on them directly; the Plan-mode trio, Goal self-verified loop, and smart prompt selection have been extracted into the default-ON `plan-mode`, `goal-mode`, and `smart-prompt` plugins);
 - `checkpoint` / `rewind` / worktree tools — depend on the engine recorder and
   rollout truncation (engine-internal state via ToolContext); the workspace-side
   snapshot already ships in the git-tools plugin — the builtin pair carries the
@@ -271,7 +268,7 @@ via the `cache_warming` event; `warm_cached_tokens` can be checked against later
   `ZHUYE_MODELS_DEV_REFRESH=0` / when the `model-routing` plugin is disabled);
 - **Model auto-routing plugin (`model-routing`, on by default)** — packages heuristic tiering with
   hysteresis (`TierRouter`), `effort` mapping, `fallbacks` cross-model downgrade, scheduling strategies (`sticky` / `rotate` / `usage` / `expiry_first`), lightweight `intent_routing`, `[model_discovery].tos_avoid` compliance filtering, adaptive circuit breaking (`ProviderCircuitRegistry`), and `QuotaTracker` quota cooldown; configurable via `[plugins.config.model-routing]` with legacy `[routing.main]` compatibility, and hot-disableable via `[plugins].disabled_plugins`;
-- **Default in-process `RuntimePlugin` suite (`zhuye_session::default_runtime_plugins`)** — mounts `privacy-masking` (bidirectional masking), `deliverables` (`TurnSettled` → `WorkspaceChanges` + `present`), `btw` (read-only side-channel aside Q&A), `arena` (parallel blind multi-model comparison), `spill-locator` (`fetch_artifact`), `memory-curator` (lease-locked memory consolidation), `skill-curator` (`.zhuye/skills-candidates/` quarantine & review promotion), `turn-meter` (`DynamicReminder` turn meter), `harness-profile` (`balanced` / `minimal` / `strict`), `code-mode` (bounded script orchestration), `workflow-dag` (conditional/parallel DAG checkpoints), `background-watch` (background task watcher), and `smart-switch` (heuristic mid-session model switching), with `PromptSectionContributor`, `LlmTrafficTransform`, `PluginUiHints`, and `PluginReloadMode::DeferredForActiveSessions` generation-isolated hot reload.
+- **Default in-process `RuntimePlugin` suite (`zhuye_session::default_runtime_plugins`, 16 plugins)** — alongside `plan-mode` (`EnterPlanMode`/`ExitPlanMode`/`PlanWrite`, `PlanModeGate`, `PlanCoordinator`, `PlanModeOpHandler`), `goal-mode` (`goal`, `GoalController` self-verified continuation, `GoalModeOpHandler`), `smart-prompt` (`SmartPromptOpHandler`, per-model prompt overrides & cache invalidation), and `model-routing` / `background-watch`, mounts `privacy-masking` (bidirectional masking), `deliverables` (`TurnSettled` → `WorkspaceChanges` + `present`), `btw` (read-only side-channel aside Q&A), `arena` (parallel blind multi-model comparison), `spill-locator` (`fetch_artifact`), `memory-curator` (lease-locked memory consolidation), `skill-curator` (`.zhuye/skills-candidates/` quarantine & review promotion), `turn-meter` (`DynamicReminder` turn meter), `harness-profile` (`balanced` / `minimal` / `strict`), `code-mode` (bounded script orchestration), `workflow-dag` (conditional/parallel DAG checkpoints), and `smart-switch` (polling / credential cooldown), with `PromptSectionContributor`, `LlmTrafficTransform`, `PluginUiHints`, `InteractionSource`, `GoalSnapshotSource`, and `PluginReloadMode::DeferredForActiveSessions` generation-isolated hot reload. Switch to `--plugin-profile pure` / `[plugins].profile = "pure"` to strip back to pure core base.
 
 ## Security Gates (default)
 
@@ -280,8 +277,8 @@ Three layers of gates stacked, all active by default:
 - **Permission modes** (`zhuye-permissions`) — decide which operations
 to ask about, which to let through, and which to forbid outright; `bash` defaults to Prompt permission,
 `web_search` defaults to Auto; approval supports `ApproveEdited` parameter-edit re-authorization;
-- **Hooks** (`zhuye-hooks`) — 16 event types, 9 action decisions + `Combined`; can
-modify arguments before/after tool execution, aggregate read-only deliverables on `TurnSettled`, emit auxiliary events (`EmitEvent`), and around model calls switch models, cool down credentials, block calls, interject, and veto turn completion;
+- **Hooks** (`zhuye-hooks`) — 16 event types, 12 action decisions + `Combined` (13 variants total); can
+modify arguments before/after tool execution, filter tools (`FilterTools`), rewrite tool outputs (`RewriteToolOutput`), schedule next turns (`ScheduleNextTurn`), aggregate read-only deliverables on `TurnSettled`, emit auxiliary events (`EmitEvent`), and around model calls switch models, cool down credentials, block calls, interject, and veto turn completion;
 - **OS sandbox** (`zhuye-sandbox`) — Seatbelt on macOS; Landlock for
 filesystem writes and seccomp for networking on Linux; supports `[sandbox].network_allowlist` outbound domain rules and `strict_network` fail-closed gating. When Linux sandboxing is
 enabled, installation failures fail closed. macOS

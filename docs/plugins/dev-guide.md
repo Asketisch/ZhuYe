@@ -450,7 +450,7 @@ zhuye plugin enable my-formatter@my-tools
   回落 `default`（标有 `sensitive = true` 的字段会原文透传）。
 - **受控 UI 插槽（`[ui_hints]`）**：`plugin.toml`（或 `RuntimePlugin::ui_hints()`）可声明 `[[ui_hints.entries]]`，仅限挂载到宿主桌面端预定义槽位（`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`），包含 `id` / `slot` / `label` 与可选 `description` / `command`，不允许注入任意 UI 组件。
 - **代际隔离热重载**：`reload_plugins_v2` 在 `zhuye-plugin` 中默认实现 `PluginReloadMode::DeferredForActiveSessions` 与 `SessionGenerationState`；由于核心会话循环尚未接入 `begin_session_turn` / `finish_session_turn`，当前热重载会在变更时立即切换。
-- **进程内 `RuntimePlugin` 扩展面**：除 tools / hooks / 后台任务外，`PluginContributions` 还支持声明 `PromptSectionContributor`（向冻结或动态系统提示词槽贡献段落）与 `LlmTrafficTransform`（双向流量变换及 `StreamDeltaUnmasker` 跨 chunk 流式还原）。
+- **进程内 `RuntimePlugin` 扩展面**：除 tools / hooks / 后台任务外，`PluginContributions` 还支持声明 `PromptSectionContributor`（向冻结或动态系统提示词槽贡献段落）、`LlmTrafficTransform`（双向流量变换及 `StreamDeltaUnmasker` 跨 chunk 流式还原）、`InteractionSource`（挂起人机交互水合源，如 `PlanModePlugin`）、`GoalSnapshotSource`（只读目标状态快照，如 `GoalModePlugin`）、`OpHandler`（协议 `Op` 插件分派处理器）以及 `PromptCacheInvalidator` / `prompt_tool_descriptions` 提示词工具描述覆写接口；`bundled_plugin_enabled_with_profile` 统一判定 `[plugins].profile`（`standard` / `pure`）下的启用决策。
 
 ---
 

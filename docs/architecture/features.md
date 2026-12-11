@@ -28,17 +28,16 @@
 
 ## 核心内置工具(默认)
 
-引擎自带 **25 个无条件核心内置工具 + 3 个门控插件工具**(`zhuye-tools`
+引擎自带 **22 个无条件核心内置工具 + 3 个门控插件工具**(`zhuye-tools`
 的单一注册清单,exec / serve / lib 门面三条路径共用):
 
-无条件注册(25):
+无条件注册(22):
 
 `echo`、`bash`、`background_status`、`read`、`write`、`edit`、`delete_file`、
-`grep`、`glob`、`EnterPlanMode`、`ExitPlanMode`、`PlanWrite`、
-`EnterWorktree`、`ExitWorktree`、`ast`、`web_fetch`、
+`grep`、`glob`、`EnterWorktree`、`ExitWorktree`、`ast`、`web_fetch`、
 `ask_user_question`、`ask_user`、`request_human_input`、`tool_search`、
 `image_view`、`brief`、`get_context_remaining`、
-`checkpoint`、`rewind`。
+`checkpoint`、`rewind`（原规划三件 `EnterPlanMode` / `ExitPlanMode` / `PlanWrite` 已抽入默认开启的 `plan-mode` 内置插件，可用 `[plugins].disabled_plugins` 或 `--plugin-profile pure` 关闭）。
 
 门控插件工具(默认开关见下,可整体禁用,见下方「三层工具管控」):
 
@@ -63,7 +62,7 @@
 | 定义期·可见性过滤 | `[active] tools` / `[active].disallowed_tools`(工具名级) | 工具已注册,仅 **LLM 不可见**(白名单 ∩ / 黑名单 ∪,可与 agent 文件 frontmatter 组合) |
 | 执行期·审批 | 权限规则 / floor(操作级) | 决定能否执行;`bash` 默认 Prompt,`web_search` 默认 Auto |
 
-门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **20 项** / `bundled_plugin_enabled` 判定优先级:显式禁用 > 显式启用 > 默认开关)定义在 `zhuye-plugin`。其中纯工具/Hook 门控(如 `web-search`、`notebook`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(如 `model-routing`、`background-watch`、`privacy-masking` 等)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
+门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **23 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `zhuye-plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
 
 ## 形态判断(主循环 vs 插件)
 
@@ -114,9 +113,9 @@ LLM 不可见)→ 执行期审批(权限规则 / floor);三层正交,不要混�
 按上文「形态判断(主循环 vs 插件)」铁律逐项过审后,**保留内置**
 的能力与理由:
 
-- 文件族 / bash 族 / Plan mode 三件 / ask_user 族 / `tool_search` /
+- 文件族 / bash 族 / ask_user 族 / `tool_search` /
   `get_context_remaining` —— 主循环必需(StateGraph 流转、审批 side-channel、
-  上下文治理直接依赖);
+  上下文治理直接依赖;Plan mode 三件套、Goal 自驱循环与模型提示词层已抽入默认开启的 `plan-mode` / `goal-mode` / `smart-prompt` 内置插件,可在保留默认体验的同时按需关闭);
 - `checkpoint` / `rewind` / worktree 工具 —— 依赖引擎 recorder 与 rollout
   截断(经 ToolContext 的引擎内部状态),且 workspace 侧快照已由 git-tools
   插件提供,内置版承载「会话回退」语义,二者不混;
@@ -237,7 +236,8 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
   (mock / `ZHUYE_MODELS_DEV_REFRESH=0` / 禁用 `model-routing` 插件时跳过);
 - **自动切换模型插件(`model-routing`,默认启用)** —— 封装启发式分级与迟滞防抖(`TierRouter`)、`effort` 映射、`fallbacks` 跨模型降级、策略调度(`sticky` / `rotate` / `usage` / `expiry_first`)、轻量意图路由(`intent_routing`)、`[model_discovery].tos_avoid` 避险过滤、自适应熔断(`ProviderCircuitRegistry`)与 `QuotaTracker` 配额冷却,支持 `[plugins.config.model-routing]` 配置并兼容存量 `[routing.main]`,可在 `[plugins].disabled_plugins` 热禁用以回归纯核心单模型直连;
 - **智能切换(`smart-switch`,门控默认启用)** —— 对声明了 `check_via` 的凭据按 5 分钟周期主动轮询余额/套餐 API,提前冷却耗尽凭据并在充值后自动解除;
-- **默认进程内扩展 `RuntimePlugin` 套件（`zhuye_session::default_runtime_plugins`）** —— 共 13 个默认启用插件：除 `model-routing` 与 `background-watch`（`background_wait`/`background_kill`、防轮询钩子与空闲完成自动唤醒）外，还装配 `privacy-masking`（双向可逆脱敏 + `privacy_status`）、`deliverables`（`TurnSettled` → `WorkspaceChanges` + `present`）、`btw`（旁白只读侧通道）、`arena`（多模型并行盲测对比）、`spill-locator`（`fetch_artifact` 线程作用域按字节分页读）、`memory-curator`（并发租约巩固）、`skill-curator`（`.zhuye/skills-candidates/` 隔离审批晋升）、`turn-meter`（动态提醒槽计量）、`harness-profile`（`balanced`/`minimal`/`strict` 档位）、`code-mode`（`code_execute`/`code_store` 有界脚本编排）、`workflow-dag`（条件分支/并行 DAG 执行）；支持 `PromptSectionContributor`、`LlmTrafficTransform`、`PluginUiHints`。
+- **默认进程内扩展 `RuntimePlugin` 套件（`zhuye_session::default_runtime_plugins`）** —— 共 16 个默认启用插件：除 `model-routing`、`background-watch`（`background_wait`/`background_kill`、防轮询钩子与空闲完成自动唤醒）与新抽出的 `plan-mode`（`EnterPlanMode`/`ExitPlanMode`/`PlanWrite` + `PlanModeGate` + `PlanCoordinator` + `PlanModeOpHandler`）、`goal-mode`（`goal` + `GoalController` 自验证续作 + `GoalModeOpHandler`）、`smart-prompt`（`SmartPromptOpHandler` + 工具/模型级提示词层覆写与缓存失效钩子）外，还装配 `privacy-masking`（双向可逆脱敏 + `privacy_status`）、`deliverables`（`TurnSettled` → `WorkspaceChanges` + `present`）、`btw`（旁白只读侧通道）、`arena`（多模型并行盲测对比）、`spill-locator`（`fetch_artifact` 线程作用域按字节分页读）、`memory-curator`（并发租约巩固）、`skill-curator`（`.zhuye/skills-candidates/` 隔离审批晋升）、`turn-meter`（动态提醒槽计量）、`harness-profile`（`balanced`/`minimal`/`strict` 档位）、`code-mode`（`code_execute`/`code_store` 有界脚本编排）、`workflow-dag`（条件分支/并行 DAG 执行）；支持 `PromptSectionContributor`、`LlmTrafficTransform`、`PluginUiHints`、`InteractionSource`、`GoalSnapshotSource` 与协议 `OpHandler`。
+  可通过 `[plugins].profile = "pure"` 或 `--plugin-profile pure` 一键退回纯基座内核。
 
 ## 安全闸门(默认)
 
@@ -245,7 +245,7 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
 
 - **权限模式**(`zhuye-permissions`)—— 决定哪些操作要问、哪些直接放行、
   哪些直接禁止;`bash` 默认 Prompt 权限,`web_search` 默认 Auto;审批支持 `ApproveEdited` 参数修改再授权与 `RejectForSession`;
-- **hooks**(`zhuye-hooks`)—— 16 类事件、9 类具体动作 + `Combined` 决策,能在工具执行前后、回合收敛结算(`TurnSettled`)以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、附带协议事件(`EmitEvent`)、拦调用、插话、否决 turn 完成;
+- **hooks**(`zhuye-hooks`)—— 16 类事件、12 类具体动作 + `Combined` 决策(共 13 变体),能在工具执行前后、回合收敛结算(`TurnSettled`)以及模型调用前/池耗尽/调用后改参数、切模型、冷却凭据、附带协议事件(`EmitEvent`)、隐藏工具(`FilterTools`)、改写工具输出(`RewriteToolOutput`)、调度续跑(`ScheduleNextTurn`)、拦调用、插话、否决 turn 完成;
 - **OS 沙箱**(`zhuye-sandbox`)—— macOS 用 Seatbelt、Linux 用 Landlock
   限写和 seccomp 限网;支持 `[sandbox].network_allowlist` 出站域名白名单、`strict_network` 严格网络门控、`[sandbox].protect_git` 保护 `.git` 与 `UntrustedGate` 不可信来源门禁;Linux 沙箱启用时,限制无法安装即失败关闭。
   macOS 断网仍放行本机与 Unix socket;Linux 默认阻止创建和连接套接字。

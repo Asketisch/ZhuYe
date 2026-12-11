@@ -173,7 +173,7 @@ manages prompt layers while the session is running, no restart needed:
 | mode | `system.plan-mode` | Plan mode rules handbook (injected by compose_core; overriding to `off` turns the section off entirely, see below) |
 | mode | `runtime.active-mode` | Plan mode "current state" notice segment (overriding to `off` turns it off) |
 | mode | `runtime.active-mode-ask` | Prompt (Ask) mode read-only boundary notice segment (overriding to `off` turns it off) |
-| tools | `tool.<name>` | builtin tool descriptions, e.g. `tool.read` / `tool.bash` (23 of 28 core builtin tools; omits `memory`, `deferred_call`, `background_status`, `checkpoint`, `rewind`) |
+| tools | `tool.<name>` | builtin tool descriptions, e.g. `tool.read` / `tool.bash` (23 `tool.*` overrides across the 25 core builtin tools + `plan-mode` tools; omits `memory`, `deferred_call`, `background_status`, `checkpoint`, `rewind`; model-matched overrides and `prompt_command` are hosted by the default-ON `smart-prompt` plugin) |
 | runtime | `runtime.nudge-loop` | loop reminder when a tool is called repeatedly |
 | runtime | `runtime.nudge-final` | closing reminder when the iteration budget is exhausted |
 | runtime | `runtime.nudge-final-plan` / `plan-tail` / `plan-submit` | Plan Mode iteration-limit, tail-guidance, and submit nudges |

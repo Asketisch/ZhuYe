@@ -7,7 +7,7 @@
 > `crates/abilities/zhuye-tools/src/builtins/plan/{enter_plan_mode,exit_plan_mode,plan_write}.rs`,
 > `crates/abilities/zhuye-hooks/src/builtins/plan_mode_gate.rs`,
 > `crates/protocol/zhuye-protocol/src/event_msg/plan.rs`,
-> `crates/runtime/zhuye-core/src/{submission_loop/approval_ops.rs,plan/coordinator.rs,plan/turn_state.rs}`.
+> `crates/runtime/zhuye-session/src/bundled_plugins/plan_mode.rs` (`PlanModePlugin` hosting tools, gate hooks, coordinator, draft guard, and `OpHandler`), plus `zhuye-core` SPI (`InteractionSource` / read-only enforcement).
 
 ## 1. Purpose
 
@@ -79,10 +79,10 @@ from the LLM schema, **not** from `PermissionMode::Plan` alone — the latter
 only signals the active mode to approvals and orchestration. All entry points
 configure both together:
 
-| Entry point | permission mode | PlanModeGate |
+| Entry point | permission mode | PlanModeGate (hosted by default-ON `plan-mode` bundled plugin) |
 |---|---|---|
-| `zhuye exec` / `serve` | `headless::bootstrap_session` (`bootstrap_normal` / `bootstrap_resumed`) | `zhuye_session::register_plan_and_edit_hooks` (registered unconditionally on every thread) |
-| `ZhuyeBuilder::plan_mode(true)` / `zhuye-py` | `zhuye::builder` / `zhuye_py` (delegating to `build_async`) | same as above |
+| `zhuye exec` / `serve` | `headless::bootstrap_session` (`bootstrap_normal` / `bootstrap_resumed`) | `zhuye_session::default_runtime_plugins` → `PlanModePlugin` (on by default; `--plan-mode` fails closed at startup if `plan-mode` is disabled or stripped by `profile = "pure"`, and runtime `Op::EnterPlanMode`/`PlanApproval` return `Error(code = "plugin_disabled")` + `submission_closed`) |
+| `ZhuyeBuilder::plan_mode(true)` / `zhuye-py` | `zhuye::builder` / `zhuye_py` (delegating to `build_async`) | same as above (returns `BuilderError::PlanModePluginDisabled` on conflict) |
 
 ## 7. Design Principles (Why It Is Cut This Way)
 
