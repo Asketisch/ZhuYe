@@ -36,6 +36,17 @@ use crate::schema::ZhuyeConfig;
 /// debounce 窗口 —— 编辑器保存通常触发多次 fs 事件(先 truncate 再 write)。
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// 重载后叠加在磁盘配置之上的覆盖层(CLI 启动参数等运行时覆盖)。
+///
+/// 修复原因/依据:`--disable-plugin` / `--plugin-profile` 只在启动时写进内存里的
+/// `initial` 配置,磁盘上并没有。watcher 的 `try_reload` 拿「磁盘配置」与
+/// 「含 CLI 覆盖的 initial」做 `!=` 比较,二者必然不等,于是 60s polling tick
+/// 或 `.zhuye/` 目录内任意 fs 事件都会广播一次「伪变更」,热重载随后用不含 CLI
+/// 覆盖的磁盘配置把被 `--disable-plugin` 禁用的插件重新挂回来(表现为运行
+/// 一分钟后 `/prompt list` 在 smart-prompt 已禁用时仍正常应答)。重载时先套
+/// 同一份覆盖层再比较,CLI 覆盖就不会被磁盘配置冲掉。
+pub type ConfigOverlay = std::sync::Arc<dyn Fn(&mut ZhuyeConfig) + Send + Sync>;
+
 /// polling 兜底周期 —— FSEvents 漏事件时仍能检测配置变更(v0.2.1 引入)。
 const POLL_FALLBACK: Duration = Duration::from_secs(60);
 
@@ -67,6 +78,17 @@ impl ConfigWatcher {
         initial: ZhuyeConfig,
         poll_interval: Duration,
     ) -> Result<Self, ConfigError> {
+        Self::spawn_with_overlay(path, initial, poll_interval, None)
+    }
+
+    /// 同 `spawn`,并在每次重载后把 `overlay` 叠加到磁盘配置上再比较 / 广播,
+    /// 使 CLI 启动参数等运行时覆盖在热重载后依旧生效(见 [`ConfigOverlay`])。
+    pub fn spawn_with_overlay(
+        path: PathBuf,
+        initial: ZhuyeConfig,
+        poll_interval: Duration,
+        overlay: Option<ConfigOverlay>,
+    ) -> Result<Self, ConfigError> {
         let (cfg_tx, cfg_rx) = watch::channel(initial);
         let (fs_tx, fs_rx) = mpsc::channel::<()>();
 
@@ -84,7 +106,13 @@ impl ConfigWatcher {
             .watch(&parent, RecursiveMode::NonRecursive)
             .map_err(|e| ConfigError::Watch(e.to_string()))?;
 
-        let task = tokio::spawn(run_debounce_loop(fs_rx, path, cfg_tx, poll_interval));
+        let task = tokio::spawn(run_debounce_loop(
+            fs_rx,
+            path,
+            cfg_tx,
+            poll_interval,
+            overlay,
+        ));
 
         Ok(Self {
             rx: cfg_rx,
@@ -111,6 +139,7 @@ async fn run_debounce_loop(
     path: PathBuf,
     cfg_tx: watch::Sender<ZhuyeConfig>,
     poll_interval: Duration,
+    overlay: Option<ConfigOverlay>,
 ) {
     // std mpsc -> tokio mpsc 桥接,放在 blocking thread 避免阻塞 reactor。
     let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -141,20 +170,28 @@ async fn run_debounce_loop(
                 }
                 tokio::time::sleep(DEBOUNCE).await;
                 while async_rx.try_recv().is_ok() {}
-                try_reload(&path, &cfg_tx, "fs").await;
+                try_reload(&path, &cfg_tx, "fs", overlay.as_ref()).await;
             }
             // polling 兜底:周期 reload;结构变化才广播。
             _ = poll.tick() => {
-                try_reload(&path, &cfg_tx, "poll").await;
+                try_reload(&path, &cfg_tx, "poll", overlay.as_ref()).await;
             }
         }
     }
 }
 
 /// 尝试 reload 配置并在内容变化时广播。`source` 仅用于 log 区分 fs/poll 路径。
-async fn try_reload(path: &Path, cfg_tx: &watch::Sender<ZhuyeConfig>, source: &str) {
+async fn try_reload(
+    path: &Path,
+    cfg_tx: &watch::Sender<ZhuyeConfig>,
+    source: &str,
+    overlay: Option<&ConfigOverlay>,
+) {
     match crate::load::load_from_file(path) {
-        Ok(new_cfg) => {
+        Ok(mut new_cfg) => {
+            if let Some(apply) = overlay {
+                apply(&mut new_cfg);
+            }
             // 修复原因/依据:此前用 `format!("{cfg:?}")` 算 hash 去重。`ZhuyeConfig`
             // 含 `HashMap` 字段(如 `[mcp_servers.<name>.env]`),每次重新解析都会分配
             // 新随机 seed 的 `HashMap`,2 个以上 key 时约 50% 概率输出不同遍历序;
@@ -392,11 +429,49 @@ mod tests {
         let _ = rx.borrow_and_update();
 
         for i in 0..20 {
-            try_reload(&path, &cfg_tx, "test").await;
+            try_reload(&path, &cfg_tx, "test", None).await;
             assert!(
                 !rx.has_changed().unwrap(),
                 "第 {i} 次 reload 等价配置不应触发变更通知"
             );
         }
+    }
+
+    /// 回归保护:initial 含 CLI 覆盖(磁盘没有)时,套同一份 overlay 的重载
+    /// 不得产生虚假变更通知,也不得把 CLI 覆盖冲掉。
+    #[tokio::test(flavor = "current_thread")]
+    async fn overlay_keeps_cli_overrides_across_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+
+        let overlay: ConfigOverlay = std::sync::Arc::new(|cfg: &mut ZhuyeConfig| {
+            cfg.plugins.disabled_plugins.push("smart-prompt".into());
+        });
+        let mut initial = crate::load::load_from_file(&path).unwrap();
+        overlay(&mut initial);
+        let (cfg_tx, mut rx) = watch::channel(initial);
+        let _ = rx.borrow_and_update();
+
+        // 无 overlay:磁盘配置缺 CLI 覆盖 → 误判变更(旧缺陷的复现)。
+        try_reload(&path, &cfg_tx, "test", None).await;
+        assert!(rx.has_changed().unwrap(), "无 overlay 时应复现虚假变更");
+        let _ = rx.borrow_and_update();
+
+        // 有 overlay:不变更,且 CLI 禁用项仍在。
+        let (cfg_tx, mut rx) = watch::channel({
+            let mut c = crate::load::load_from_file(&path).unwrap();
+            overlay(&mut c);
+            c
+        });
+        let _ = rx.borrow_and_update();
+        try_reload(&path, &cfg_tx, "test", Some(&overlay)).await;
+        assert!(!rx.has_changed().unwrap(), "套 overlay 后不应有虚假变更");
+        assert!(
+            rx.borrow()
+                .plugins
+                .disabled_plugins
+                .contains(&"smart-prompt".to_string())
+        );
     }
 }

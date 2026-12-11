@@ -138,7 +138,7 @@ pub use schema::{
     ToolJournalSection, TuiNotificationsSection, TurnSchedulingSection, VerificationSection,
     VoiceSection, WebSearchSection, ZhuyeConfig, parse_permission_entry,
 };
-pub use watch::{ConfigWatcher, WatcherHandle};
+pub use watch::{ConfigOverlay, ConfigWatcher, WatcherHandle};
 
 /// 配置目录的默认相对名（位于 `$HOME` 下）。
 pub const DEFAULT_CONFIG_DIR: &str = ".zhuye";

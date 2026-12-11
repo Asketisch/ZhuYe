@@ -260,7 +260,34 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
             anyhow::anyhow!("failed to create config dir {}: {e}", parent.display())
         })?;
     }
-    let watcher = ConfigWatcher::spawn(config_path.clone(), initial_cfg.clone()).map_err(|e| {
+    // 修复原因/依据:`--plugin-profile` / `--disable-plugin` 只存在于内存里的
+    // `initial_cfg`,磁盘配置没有;watcher 重载若不再套一遍,60s polling 或任意
+    // fs 事件就会用磁盘配置把被 CLI 禁用的插件热重载回来(smart-prompt 禁用后
+    // `/prompt list` 仍正常应答)。这里把同样的 CLI 覆盖作为 overlay 交给 watcher。
+    let cli_plugin_profile = args.plugin_profile;
+    let cli_disable_plugins: Vec<String> = args
+        .disable_plugins
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let overlay: zhuye_config::ConfigOverlay = std::sync::Arc::new(move |cfg| {
+        if let Some(profile) = cli_plugin_profile {
+            cfg.plugins.profile = profile;
+        }
+        for id in &cli_disable_plugins {
+            if !cfg.plugins.disabled_plugins.iter().any(|e| e == id) {
+                cfg.plugins.disabled_plugins.push(id.clone());
+            }
+        }
+    });
+    let watcher = ConfigWatcher::spawn_with_overlay(
+        config_path.clone(),
+        initial_cfg.clone(),
+        std::time::Duration::from_secs(60),
+        Some(overlay),
+    )
+    .map_err(|e| {
         anyhow::anyhow!(
             "failed to spawn config watcher at {}: {e}",
             config_path.display()

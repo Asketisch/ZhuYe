@@ -77,7 +77,7 @@
 | `config/src/schema/model_group.rs` | 模型组(`[[model_group]]`)schema:**唯一的模型接入单元**,组 id 即模型 spec 前缀与池名;`endpoint` 支持 openai / anthropic / ollama / google / cursor |
 | `config/src/schema/legacy.rs` | v1 固定接入段(`[anthropic]` / `[openai]` / `[ollama]`)schema:仅用于读入旧配置并迁移,不参与序列化 |
 | `config/src/load.rs` | 配置加载 + **v1→v2 迁移**(旧固定段 → 等价模型组,幂等;`load_from_str` / `load_from_file` / `load_default` 全跑迁移) |
-| `config/src/watch.rs` | 配置热重载监听 |
+| `config/src/watch.rs` | 配置热重载监听(`spawn_with_overlay` 把 CLI 覆盖如 `--disable-plugin` 叠加到重载结果,防被磁盘配置冲掉) |
 | `config/src/builder/` | 配置 → ModelRegistry 的装配(只认模型组,池名 = 组 id;`pools.rs` 建池含 `CursorClient`、`oauth_resolver.rs` + `oauth_providers.rs` 解析 `secret://` / OpenAI ChatGPT / Copilot / MiniMax / 小米 MiMo / Cursor 凭据 + `shapes.rs` MCP/LSP 形状;非法/重复组 id warn 跳过) |
 | `secrets/src/oauth.rs` | OAuth 凭据加密负载(`OAuthSecretPayload` / `OAuthSecretKind`)与 `secret://<key>` URI 存取、跨进程锁命名与删除 |
 | `config/src/migration.rs` | v1→v2 迁移:旧固定段(`[anthropic]`/`[openai]`/`[ollama]`)→ 等价模型组,`[active].provider` → `[active].group`,`[subagent_providers]` → `[subagent_models]`;幂等 |
