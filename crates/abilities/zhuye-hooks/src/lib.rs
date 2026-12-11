@@ -1,6 +1,6 @@
 //! `zhuye-hooks` —— Hook trait、HookEngine、12 类事件、7 种决策、内置 hook。
 //!
-//! 协议参见 `docs/tools-and-hooks.md §4`。`PermissionMode` 从
+//! 协议参见 `docs/specs/tools-and-hooks.md §4`。`PermissionMode` 从
 //! `zhuye-protocol` 再导出(其实际定义位于该 crate,以打破
 //! `zhuye-tools` ↔ `zhuye-hooks` 的依赖循环)。
 

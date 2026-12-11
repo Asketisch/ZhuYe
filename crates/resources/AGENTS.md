@@ -59,7 +59,7 @@
 
 1. **数据目录只有一个解析点** —— 用户数据目录由 `zhuye_fs::data_dir()` 解析:优先取环境变量 `ZHUYE_HOME`(非空),否则取 `HOME`,再兜底为 `~/.zhuye`;解析逻辑集中在 `resolve_data_dir` 一个函数里。新增需要落盘的资源一律用它取根目录,**不要在别处自己拼 `~/.zhuye`**。(zhuye-fs 无独立篇,故留在本篇)
 2. **写文件走原子替换** —— 需要「完整内容替换式写入」的地方统一走 `zhuye-fs` 的原子写:先写同目录临时文件再 rename,写入任一步失败保留原文件、临时文件不残留;目标是 symlink 时写它指向的真实目标而非替换链接本身,只读目标直接拒绝。**不要引入第二份「原子写」实现**。
-3. **配置 schema 只有一个定义处** —— 配置字段结构集中在 `zhuye-config` 的 `schema/` 子模块;新增或改动配置段时,schema 与 `docs/configuration.md` 同步更新,不要在消费 crate 里另写一份解析逻辑。(zhuye-config 无独立篇,故留在本篇)
+3. **配置 schema 只有一个定义处** —— 配置字段结构集中在 `zhuye-config` 的 `schema/` 子模块;新增或改动配置段时,schema 与 `docs/guides/configuration.md` 同步更新,不要在消费 crate 里另写一份解析逻辑。(zhuye-config 无独立篇,故留在本篇)
 4. **插件状态三文件各司其职** —— `installed_plugins.json` 描述「装了什么」(插件 cache 目录内),`~/.zhuye/config.toml` 的 `enabled_plugins` 描述「启用什么」,`~/.zhuye/managed-settings.json` 由企业策略 pin 住不可改的 managed 插件;三者不一致时报配置漂移。插件自身契约见 [zhuye-plugin/](zhuye-plugin/AGENTS.md)。
 5. **skill 扫描目录清单只有一个定义处** —— `zhuye-config/src/paths.rs::default_skill_dirs` 是 skill 目录链(`.zhuye/skills` ×2 + 业界通用 `.agents/skills` ×2,顺序即同名优先级)的唯一出口:两处 bootstrap(exec / m4)与 GUI 列表命令都消费它,不要在消费方自拼 skill 目录名。`.agents/skills` 是外部生态通用目录(非烛夜私有),故不走 `ZHUYE_HOME` 重定向；隔离候选区目录由 `default_skill_candidates_dir` 返回(`skills-candidates/`)，严禁纳入 `default_skill_dirs` 自动激活。
 6. **shell 放行规则不能解释动态语法** —— `zhuye-permissions` 的 shell glob 命中含展开、重定向或其他未解析语法的命令时,将 Allow 降为 Ask;默认策略仍使 Deny 优先。不得将 glob 命中当作 shell 语义解析。
@@ -88,11 +88,11 @@
 | `zhuye-sandbox/src/os_sandbox.rs` | OS 沙箱(Seatbelt / Landlock):Seatbelt 限写并拒绝敏感读,关网时仍放行 localhost 与 Unix socket;Linux Landlock ABI v3 限写和截断但不限制敏感读,默认经 seccomp 禁止套接字连接,只要沙箱启用安装失败即拒绝执行(不受 strict 和网络开关影响)。状态报告须区分后端及不可用情况 |
 | `zhuye-sandbox/src/os_sandbox.rs`(敏感路径) | `path_protection_report()` 逐条给出受保护路径是否**真的**只读:可写根外 = 默认拒绝(`EnforcedByDefault`);可写根内 = macOS Seatbelt deny 规则(`Enforced`)/ Linux Landlock 无法撤销(`Unsupported` —— 规则按位合并,内核拒绝空掩码)。`strict_paths`(= `ZHUYE_SANDBOX_STRICT_PATHS=1`)时不可强制的显式要求会让 bash 失败关闭 |
 | `zhuye-ast/src/lib.rs` | tree-sitter 代码搜索工具入口 |
-| `zhuye-wasm/src/lib.rs` | WASM 组件宿主入口 |
+| `zhuye-wasm/src/lib.rs` | WASM 组件宿主入口（WIT 契约定义在 `zhuye-wasm/wit/` 下 `@0.1.0` 与 `v0.2.0/`） |
 
 ## 深入阅读
 
-- [docs/configuration.md](../../docs/configuration.md) —— 配置段与环境变量的完整说明
-- [docs/plugins.md](../../docs/plugins.md) —— 插件体系总览
-- [docs/plugin-dev-guide.md](../../docs/plugin-dev-guide.md) —— 插件开发指南
-- [docs/architecture.md](../../docs/architecture.md) —— 全局分层与数据流
+- [docs/guides/configuration.md](../../docs/guides/configuration.md) —— 配置段与环境变量的完整说明
+- [docs/plugins/overview.md](../../docs/plugins/overview.md) —— 插件体系总览
+- [docs/plugins/dev-guide.md](../../docs/plugins/dev-guide.md) —— 插件开发指南
+- [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— 全局分层与数据流

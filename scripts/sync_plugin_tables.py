@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """从 plugins/catalog.toml 与各插件 plugin.toml 同步或校验双语插件表格。
 
-设计目的：仓库在 README(.en).md、plugins/README(.en).md 与 docs/plugins(.en).md
+设计目的：仓库在 README(.en).md、plugins/README(.en).md 与 docs/plugins/overview(.en).md
 中均维护插件目录与下载入口。若纯手工维护，新增插件或插件升级 version 时极易
 产生计数漂移与下载链接 404。本脚本以 plugins/catalog.toml + plugins/*/plugin.toml
 作为唯一事实源，采用 HTML 注释标记区（<!-- BEGIN:... --> / <!-- END:... -->）
@@ -270,7 +270,7 @@ def render_root_prebuilt(root_dir: Path, repo_cfg: dict, plugins: list[dict], la
                 "",
                 "</details>",
                 "",
-                f"> 仓库共含 **{total_count}** 个插件目录（除上述 {len(prebuilt)} 个预编译独立插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 {builtin_count} 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。",
+                f"> 仓库共含 **{total_count}** 个插件目录（除上述 {len(prebuilt)} 个预编译独立插件外，另含本地构建的 `browser`、`code-search`、示例 `plugin-demo` 与 {builtin_count} 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins/overview.md](docs/plugins/overview.md)。",
             ]
         )
         return "\n".join(lines)
@@ -311,7 +311,7 @@ def render_root_prebuilt(root_dir: Path, repo_cfg: dict, plugins: list[dict], la
             "",
             "</details>",
             "",
-            f"> The repository includes **{total_count}** plugin directories in total (the {len(prebuilt)} prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and {builtin_count} gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.",
+            f"> The repository includes **{total_count}** plugin directories in total (the {len(prebuilt)} prebuilt standalone plugins above plus local-build `browser`, `code-search`, `plugin-demo`, and {builtin_count} gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins/overview.en.md](docs/plugins/overview.en.md) for the complete catalog.",
         ]
     )
     return "\n".join(lines)
@@ -381,7 +381,7 @@ def render_plugins_readme(root_dir: Path, repo_cfg: dict, plugins: list[dict], l
         lines.extend(
             [
                 "",
-                "> 其余仅随引擎内置、无独立 `plugins/` 子目录的 `RuntimePlugin` 套件（如 `privacy-masking` / `deliverables` / `btw` / `arena` / `code-mode` 等）与完整开关列表见 [`docs/plugins.md`](../docs/plugins.md)。",
+                "> 其余仅随引擎内置、无独立 `plugins/` 子目录的 `RuntimePlugin` 套件（如 `privacy-masking` / `deliverables` / `btw` / `arena` / `code-mode` 等）与完整开关列表见 [`docs/plugins/overview.md`](../docs/plugins/overview.md)。",
             ]
         )
         return "\n".join(lines)
@@ -443,17 +443,17 @@ def render_plugins_readme(root_dir: Path, repo_cfg: dict, plugins: list[dict], l
     lines.extend(
         [
             "",
-            "> Additional built-in `RuntimePlugin`s compiled directly into the engine without `plugins/` subdirectories (`privacy-masking`, `deliverables`, `btw`, `arena`, `code-mode`, etc.) are documented in [`docs/plugins.en.md`](../docs/plugins.en.md).",
+            "> Additional built-in `RuntimePlugin`s compiled directly into the engine without `plugins/` subdirectories (`privacy-masking`, `deliverables`, `btw`, `arena`, `code-mode`, etc.) are documented in [`docs/plugins/overview.en.md`](../docs/plugins/overview.en.md).",
         ]
     )
     return "\n".join(lines)
 
 
 def render_docs_plugins(repo_cfg: dict, plugins: list[dict], lang: str) -> str:
-    """渲染 docs/plugins(.en).md 的「仓库内置插件」全量目录表。"""
+    """渲染 docs/plugins/overview(.en).md 的「仓库内置插件」全量目录表。"""
     if lang == "zh":
         lines = [
-            f"仓库自带 **{len(plugins)}** 个插件目录,集中在 [`plugins/`](../plugins/) 目录(约定见其 "
+            f"仓库自带 **{len(plugins)}** 个插件目录,集中在 [`plugins/`](../../plugins/) 目录(约定见其 "
             "README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全名;"
             "本地安装时 marketplace 固定为 `inline`:",
             "",
@@ -472,19 +472,19 @@ def render_docs_plugins(repo_cfg: dict, plugins: list[dict], lang: str) -> str:
                 )
             elif kind == "binary-local":
                 script = p.get("build_script", "")
-                dist_cell = f"本地构建 ([`{Path(script).name}`](../{script}))" if script else "本地构建"
+                dist_cell = f"本地构建 ([`{Path(script).name}`](../../{script}))" if script else "本地构建"
             elif kind == "example":
                 dist_cell = "仓库内置示例"
             else:
                 dist_cell = format_kind_badge(p, "zh")
             lines.append(
-                f"| [`{pdir}/`](../plugins/{pdir}/) | `{mname}` | `{mname}@inline` | "
-                f"[`{Path(crate).name}`](../{crate}) | {dist_cell} | {p['summary_zh']} |"
+                f"| [`{pdir}/`](../../plugins/{pdir}/) | `{mname}` | `{mname}@inline` | "
+                f"[`{Path(crate).name}`](../../{crate}) | {dist_cell} | {p['summary_zh']} |"
             )
         return "\n".join(lines)
 
     lines = [
-        f"The repo ships **{len(plugins)}** plugin directories under [`plugins/`](../plugins/) "
+        f"The repo ships **{len(plugins)}** plugin directories under [`plugins/`](../../plugins/) "
         "(conventions in its README). The \"id\" column below is the full "
         "`name@marketplace` name used for enabling / uninstalling; for local "
         "installs the marketplace is always `inline`:",
@@ -504,14 +504,14 @@ def render_docs_plugins(repo_cfg: dict, plugins: list[dict], lang: str) -> str:
             )
         elif kind == "binary-local":
             script = p.get("build_script", "")
-            dist_cell = f"Local build ([`{Path(script).name}`](../{script}))" if script else "Local build"
+            dist_cell = f"Local build ([`{Path(script).name}`](../../{script}))" if script else "Local build"
         elif kind == "example":
             dist_cell = "Bundled example"
         else:
             dist_cell = format_kind_badge(p, "en")
         lines.append(
-            f"| [`{pdir}/`](../plugins/{pdir}/) | `{mname}` | `{mname}@inline` | "
-            f"[`{Path(crate).name}`](../{crate}) | {dist_cell} | {p['summary_en']} |"
+            f"| [`{pdir}/`](../../plugins/{pdir}/) | `{mname}` | `{mname}@inline` | "
+            f"[`{Path(crate).name}`](../../{crate}) | {dist_cell} | {p['summary_en']} |"
         )
     return "\n".join(lines)
 
@@ -592,12 +592,12 @@ def sync_all(root_dir: Path, *, check_only: bool, require_latest: bool) -> list[
             render_plugins_readme(root_dir, repo_cfg, plugins, "en"),
         ),
         (
-            root_dir / "docs" / "plugins.md",
+            root_dir / "docs" / "plugins" / "overview.md",
             "DOCS_PLUGINS_ZH",
             render_docs_plugins(repo_cfg, plugins, "zh"),
         ),
         (
-            root_dir / "docs" / "plugins.en.md",
+            root_dir / "docs" / "plugins" / "overview.en.md",
             "DOCS_PLUGINS_EN",
             render_docs_plugins(repo_cfg, plugins, "en"),
         ),

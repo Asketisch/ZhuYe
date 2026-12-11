@@ -4,7 +4,7 @@
 
 ## 层定位
 
-仓库最底的一层，也是唯一的一层契约层：这里只定义各层共用的**数据类型与 trait**，不含任何运行时行为（不跑事件循环、不碰 IO）。`docs/architecture.md` §3「协议与会话生命周期」是这一层的完整系统说明。
+仓库最底的一层，也是唯一的一层契约层：这里只定义各层共用的**数据类型与 trait**，不含任何运行时行为（不跑事件循环、不碰 IO）。`docs/architecture/architecture.md` §3「协议与会话生命周期」是这一层的完整系统说明。
 
 ## crate 速览
 
@@ -42,5 +42,5 @@
 
 ## 深入阅读
 
-- [docs/architecture.md](../../docs/architecture.md) —— §3 协议与会话生命周期、§2 workspace 六层分层
+- [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— §3 协议与会话生命周期、§2 workspace 六层分层
 - [sdks/PROTOCOL.md](../../sdks/PROTOCOL.md) —— wire 语义与双 SDK 的对应关系

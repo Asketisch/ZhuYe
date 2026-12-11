@@ -409,10 +409,10 @@ npm 页面不解析仓库内相对路径):
 
 | 文档 | 内容 |
 |---|---|
-| [能力总览与边界](https://github.com/Asketisch/ZhuYe/blob/main/docs/features.md) | 引擎能做什么 / 不能做什么 |
-| [配置与环境变量](https://github.com/Asketisch/ZhuYe/blob/main/docs/configuration.md) | `config.toml` 全项、热重载、env 清单 |
-| [SDK 接入详解](https://github.com/Asketisch/ZhuYe/blob/main/docs/sdk.md) | 会话服务、远程工具协议、离线联调 |
-| [工具与 hooks](https://github.com/Asketisch/ZhuYe/blob/main/docs/tools-and-hooks.md) | 内置工具、hook 事件、权限模式、沙箱 |
+| [能力总览与边界](https://github.com/Asketisch/ZhuYe/blob/main/docs/architecture/features.md) | 引擎能做什么 / 不能做什么 |
+| [配置与环境变量](https://github.com/Asketisch/ZhuYe/blob/main/docs/guides/configuration.md) | `config.toml` 全项、热重载、env 清单 |
+| [SDK 接入详解](https://github.com/Asketisch/ZhuYe/blob/main/docs/guides/sdk.md) | 会话服务、远程工具协议、离线联调 |
+| [工具与 hooks](https://github.com/Asketisch/ZhuYe/blob/main/docs/specs/tools-and-hooks.md) | 内置工具、hook 事件、权限模式、沙箱 |
 | [wire 协议](https://github.com/Asketisch/ZhuYe/blob/main/sdks/PROTOCOL.md) | serve 的 JSONL 协议定义(冻结 v0) |
 
 ## 许可证

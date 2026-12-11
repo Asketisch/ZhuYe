@@ -1,6 +1,6 @@
 //! `HookEngine` 的 TOML 配置加载器。
 //!
-//! 配置 schema 参见 `docs/tools-and-hooks.md §5.5`。
+//! 配置 schema 参见 `docs/specs/tools-and-hooks.md §5.5`。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

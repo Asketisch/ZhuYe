@@ -33,7 +33,7 @@ or a public PR, to avoid malicious exploitation before a patch is released.
 
 Contact the maintainers privately through any of the following:
 
-- **Email**: `security@zhuye-agent.dev`
+- **Email**: `song.jobmail@gmail.com`
 - **Subject prefix**: `[SECURITY]` (to ease mail filtering)
 - **Encryption** (optional): the maintainers' GPG public key is not
 currently distributed with the repository; you may request it in your email

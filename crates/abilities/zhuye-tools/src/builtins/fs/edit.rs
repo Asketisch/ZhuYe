@@ -1,6 +1,6 @@
 //! `edit` — find-and-replace edit (unique match required).
 //!
-//! See `docs/tools-and-hooks.md §2.4`.
+//! See `docs/specs/tools-and-hooks.md §2.4`.
 
 use async_trait::async_trait;
 use serde_json::Value;

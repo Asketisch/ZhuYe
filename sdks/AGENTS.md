@@ -78,6 +78,6 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 ## 深入阅读
 
 - [PROTOCOL.md](PROTOCOL.md) —— serve wire 语义的权威说明
-- [docs/sdk.md](../docs/sdk.md) —— SDK 接入指南与三种用法总览
+- [docs/guides/sdk.md](../docs/guides/sdk.md) —— SDK 接入指南与三种用法总览
 - [python/README.md](python/README.md) / [typescript/README.md](typescript/README.md) —— PyPI / npm 发布页正式文档
 - [scripts/release_sdk.sh](../scripts/release_sdk.sh) —— 版本一致性校验与 `check_docs` 文档门禁

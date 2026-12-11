@@ -6,7 +6,7 @@
 #    plugins/<dir>/plugin.toml 读取，避免版本多处抄写引发漂移；
 # 3. 增删插件、变更源码归属或调整分发形态后，运行：
 #      python3 scripts/sync_plugin_tables.py
-#    同步更新 README(.en).md、plugins/README(.en).md 与 docs/plugins(.en).md；
+#    同步更新 README(.en).md、plugins/README(.en).md 与 docs/plugins/overview(.en).md；
 #    CI 与发版脚本会执行 `--check` 强制校验一致性。
 
 [repo]
@@ -128,10 +128,10 @@ dir = "browser"
 kind = "binary-local"
 source_crate = "crates/integrations/zhuye-browser"
 build_script = "scripts/build_browser_plugin.sh"
-short_zh = "受控浏览器 shim（attach 本机浏览器 + 代理 agent-browser MCP；待重构暂未入 Release）"
-short_en = "Controlled browser shim (local browser attach + agent-browser MCP; local build only)"
-summary_zh = "受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;待重构暂未入 Release,需先构建二进制)"
-summary_en = "Controlled browser: attach the local browser + proxy the agent-browser MCP tool surface (navigate / snapshot / click / fill / screenshot / tabs; excluded from Release while being redesigned, build the binary first)"
+short_zh = "浏览器控制接口与发现 shim（DevToolsActivePort 契约 + 外部 MCP / 桌面 CEF 扩展接入面）"
+short_en = "Browser control interface & discovery shim (`DevToolsActivePort` + external MCP / desktop CEF extension)"
+summary_zh = "受控浏览器接口:提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 接入 shim(页面能力由桌面端 CEF 扩展或外部自研后端承载,需先构建 shim 二进制)"
+summary_en = "Controlled browser interface: `BrowserBackend` trait, cross-repo `DevToolsActivePort` discovery contract, and external MCP proxy shim (actual page control is provided by desktop CEF extension or user backend; build the shim binary first)"
 
 [[plugins]]
 dir = "code-search"

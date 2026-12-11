@@ -1,7 +1,7 @@
 //! `test_runner` —— PostToolUse hook,监测 `bash` 工具输出中的测试失败
 //! 特征,并注入 `<system-reminder>` 要求模型修复根本原因。
 //!
-//! 参见 `docs/tools-and-hooks.md §5.2`。
+//! 参见 `docs/specs/tools-and-hooks.md §5.2`。
 
 use async_trait::async_trait;
 

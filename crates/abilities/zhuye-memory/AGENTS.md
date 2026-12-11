@@ -72,4 +72,4 @@ user scope,session 仅内存;检索走分节 BM25 与混合召回,写侧有确�
 ## 深入阅读
 
 - [crates/abilities/AGENTS.md](../AGENTS.md) —— 本层契约(含记忆存储契约与 BM25 共用)
-- [docs/features.md](../../../docs/features.md) —— 跨会话记忆的产品定位
+- [docs/architecture/features.md](../../../docs/architecture/features.md) —— 跨会话记忆的产品定位

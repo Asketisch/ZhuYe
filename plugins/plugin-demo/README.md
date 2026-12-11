@@ -12,7 +12,7 @@ capability 各配一个最小可运行样例的演示插件(五类目录声明 +
 | skills | `skills/demo-skill/SKILL.md` | 模型可 `load_skill` 激活的演示技能 |
 | hooks | `hooks/hooks.json` | 每次工具调用后在 stderr 打一行日志(shell hook);`wasm` 条目为进程内组件 hook(PostToolUse 注入提醒) |
 | mcp_servers | `.mcp.json` + `servers/echo_server.py` | `mcp__plugin:demo@inline:echo__echo` 回显工具 |
-| wasm_tools | `bin/*.wasm`(构建产物,不入库) | `demo_echo` 进程内工具 + WASM hook(组件实现 `wit/plugin.wit` 世界) |
+| wasm_tools | `bin/*.wasm`(构建产物,不入库) | `demo_echo` 进程内工具 + WASM hook(组件实现 `crates/resources/zhuye-wasm/wit/plugin.wit` 世界) |
 
 ## 安装与启用
 

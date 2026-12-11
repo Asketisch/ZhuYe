@@ -28,7 +28,7 @@ grep 两种模式逐行扫描,单行超过 32 MiB 时显式报错;BM25 两遍扫
 |---|---|
 | 计数常量 | `src/builtin_tools.rs` 的 `BUILTIN_TOOL_COUNT`(全开门控时的总数)与 `UNGATED_BUILTIN_TOOL_COUNT`(无条件数) |
 | 计数断言 | 同文件 `tests` 模块的 `registers_the_full_builtin_set` / `gates_off_skip_plugin_tools_only` |
-| 权威清单 | `docs/tools-and-hooks.md` §2「内置工具契约」的名称与用途表 |
+| 权威清单 | `docs/specs/tools-and-hooks.md` §2「内置工具契约」的名称与用途表 |
 
 注册入口是 `register_builtin_tools`(全开,等价 `register_builtin_tools_with_gates(_, _, _, BundledToolGates::all_on())`),它统一注册核心内置工具;该清单只是**核心注册清单**,不是运行时可见工具的全集(编排 / cron / 插件 / MCP / SDK 远程工具会另外注册)。
 
@@ -53,7 +53,7 @@ grep 两种模式逐行扫描,单行超过 32 MiB 时显式报错;BM25 两遍扫
 Linux 前台 bash 的网络策略必须与后台 bash 同源；只要启用沙箱，安装失败不得裸执行。
 Unix 前后台命令共用 `child_process::GroupedChild`：取消、超时或执行任务被丢弃时先终止独立进程组，再回收直接子进程；主动脱组的后代及 Windows 进程树不在此机制保证范围。
 按字节截断必须走 `zhuye_protocol::truncate_str` / `truncate_string_in_place` 做 char 边界对齐 —— CJK 一个汉字 3 字节,直接 `String::truncate` / byte-slice 会在非边界处 panic。
-**改动任一工具的输出上限时,`docs/tools-and-hooks.md` §2 的上限表必须同步**;两者是同一份口径的两个落点。
+**改动任一工具的输出上限时,`docs/specs/tools-and-hooks.md` §2 的上限表必须同步**;两者是同一份口径的两个落点。
 
 - `ToolRegistry::list_specs` 按工具名稳定排序,避免不同注册顺序导致模型请求前缀漂移。
 
@@ -126,6 +126,6 @@ Unix 前后台命令共用 `child_process::GroupedChild`：取消、超时或执
 
 ## 深入阅读
 
-- [docs/tools-and-hooks.md](../../../docs/tools-and-hooks.md) —— 内置工具契约、事件与决策协议、队列模型、审批门、沙箱(本 crate 的系统级说明)
-- [docs/architecture.md](../../../docs/architecture.md) —— 工具在 StateGraph 中的位置
-- [docs/development.md](../../../docs/development.md) —— 改动流程与验证矩阵
+- [docs/specs/tools-and-hooks.md](../../../docs/specs/tools-and-hooks.md) —— 内置工具契约、事件与决策协议、队列模型、审批门、沙箱(本 crate 的系统级说明)
+- [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— 工具在 StateGraph 中的位置
+- [docs/development/development.md](../../../docs/development/development.md) —— 改动流程与验证矩阵

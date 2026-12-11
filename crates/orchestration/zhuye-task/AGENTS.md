@@ -66,4 +66,4 @@
 ## 深入阅读
 
 - [crates/orchestration/AGENTS.md](../AGENTS.md) —— 本层「任务与团队」节与依赖约定
-- [docs/features.md](../../../docs/features.md) —— 任务 / 团队编排的产品定位
+- [docs/architecture/features.md](../../../docs/architecture/features.md) —— 任务 / 团队编排的产品定位

@@ -13,8 +13,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0"></a>
   <a href="#supported-platforms--architectures"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-2ea44f?style=flat-square" alt="Supported platforms"></a>
   <a href="#supported-platforms--architectures"><img src="https://img.shields.io/badge/arch-x86_64%20%7C%20arm64-2ea44f?style=flat-square" alt="Supported architectures"></a>
-  <a href="https://pepy.tech/projects/zhuye"><img src="https://static.pepy.tech/personalized-badge/zhuye?period=total&units=international_system&left_color=grey&right_color=brightgreen&left_text=PyPI%20downloads" alt="PyPI total downloads"></a>
-  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20downloads" alt="npm total downloads"></a>
+  <a href="https://pepy.tech/projects/zhuye"><img src="https://static.pepy.tech/personalized-badge/zhuye?period=total&units=international_system&left_color=grey&right_color=brightgreen&left_text=PyPI%20installs" alt="PyPI installs"></a>
+  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20installs" alt="npm installs"></a>
   <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/downloads/Asketisch/ZhuYe/total?style=flat-square&label=release%20downloads" alt="Release total downloads"></a>
   <a href="https://github.com/Asketisch/ZhuYe/stargazers"><img src="https://img.shields.io/github/stars/Asketisch/ZhuYe?style=flat-square&label=stars" alt="GitHub Stars"></a>
 </p>
@@ -27,14 +27,14 @@ It is not a ready-made terminal coding assistant — a finished product is the h
 
 | Capability | What It Does | Details |
 |---|---|---|
-| **One Engine, Three Modes** | Embed directly as a Rust library, run single turns via CLI, or drive long-running sessions via Python / TypeScript SDKs; host-language functions become LLM-callable tools on registration | [SDK Guide](docs/sdk.en.md) |
-| **Multi-Model & Smart Routing** | Native support for Anthropic, OpenAI, Ollama, Google AI (Gemini), and OpenAI-compatible gateways; picks model-tuned prompts, supports routing strategies (`sticky` / `rotate` / `usage` / `expiry_first`), intent tiering, and adaptive circuit breaking, and swaps exhausted credentials/fallbacks | [Prompts](docs/prompts.en.md) · [Model Routing](plugins/model-routing/README.md) · [Smart Switch](plugins/smart-switch/README.md) |
-| **Context & Cost Control** | Prunes locally near the context limit and escalates to model summarization only when needed; truncates or offloads large tool outputs with line-ranged retrieval (`spill-locator`); optional prompt-cache warming driven by expected cost savings | [Features & Boundaries](docs/features.en.md) · [Configuration](docs/configuration.en.md) |
+| **One Engine, Three Modes** | Embed directly as a Rust library, run single turns via CLI, or drive long-running sessions via Python / TypeScript SDKs; host-language functions become LLM-callable tools on registration | [SDK Guide](docs/guides/sdk.en.md) |
+| **Multi-Model & Smart Routing** | Native support for Anthropic, OpenAI, Ollama, Google AI (Gemini), and OpenAI-compatible gateways; picks model-tuned prompts, supports routing strategies (`sticky` / `rotate` / `usage` / `expiry_first`), intent tiering, and adaptive circuit breaking, and swaps exhausted credentials/fallbacks | [Prompts](docs/specs/prompts.en.md) · [Model Routing](plugins/model-routing/README.md) · [Smart Switch](plugins/smart-switch/README.md) |
+| **Context & Cost Control** | Prunes locally near the context limit and escalates to model summarization only when needed; truncates or offloads large tool outputs with byte-ranged retrieval (`spill-locator`); optional prompt-cache warming driven by expected cost savings | [Features & Boundaries](docs/architecture/features.en.md) · [Configuration](docs/guides/configuration.en.md) |
 | **Long-Term Memory & Preferences** | Isolates project and user memories per agent, recalls relevant entries per turn, and coordinates lease-based consolidation (`memory-curator`); learned user preferences stay pending until confirmed | [How Memory Works](#how-long-term-memory-works) |
-| **Multi-Agent Orchestration** | Built-in sync/async sub-agents, isolated concurrent side channels (including read-only `/btw` aside Q&A and blind multi-model comparison `arena`), role discussions, team tasks, conditional/parallel DAG pipelines, and goal mode | [Architecture](docs/architecture.en.md) |
-| **Composable Plugin System** | Bundle commands, sub-agents, skills, hooks, MCP servers (with PKCE S256 OAuth over HTTP), and WASM tools in one hot-reloadable plugin; includes default-on bundled runtime plugins for reversible privacy masking, deliverables, aside Q&A, blind comparison, skill curation, turn metering, and bounded script orchestration | [Plugin Guide](docs/plugins.en.md) |
-| **Three-Layer Safety Gates** | Permission approvals (including parameter-edit re-authorization `ApproveEdited`) + hooks (16 event types, 9 action decisions + `Combined`) + OS-level sandboxing (macOS Seatbelt / Linux Landlock with outbound domain allowlist & strict network mode), paired with prompt-injection guards, reversible outbound/stream masking, and audit logs | [Tools & Hooks](docs/tools-and-hooks.en.md) · [Sanitization](docs/sanitize.en.md) |
-| **Session Resume & Stable Protocol** | Full JSONL session logs with resume/fork by ID, latest session, or ordinal; frozen Protocol v0 evolves additively so SDKs handle new events gracefully | [CLI Reference](docs/cli.en.md) · [Protocol Spec](sdks/PROTOCOL.md) |
+| **Multi-Agent Orchestration** | Built-in sync/async sub-agents, isolated concurrent side channels (including read-only `/btw` aside Q&A and blind multi-model comparison `arena`), role discussions, team tasks, conditional/parallel DAG pipelines, and goal mode | [Architecture](docs/architecture/architecture.en.md) |
+| **Composable Plugin System** | Bundle commands, sub-agents, skills, hooks, MCP servers (with PKCE S256 OAuth over HTTP), and WASM tools in one hot-reloadable plugin; includes default-on bundled runtime plugins for reversible privacy masking, deliverables, aside Q&A, blind comparison, skill curation, turn metering, and bounded script orchestration | [Plugin Guide](docs/plugins/overview.en.md) |
+| **Three-Layer Safety Gates** | Permission approvals (including parameter-edit re-authorization `ApproveEdited`) + hooks (16 event types, 9 action decisions + `Combined`) + OS-level sandboxing (macOS Seatbelt / Linux Landlock with outbound domain allowlist & strict network mode), paired with prompt-injection guards, reversible outbound/stream masking, and audit logs | [Tools & Hooks](docs/specs/tools-and-hooks.en.md) · [Sanitization](docs/specs/sanitize.en.md) |
+| **Session Resume & Stable Protocol** | Full JSONL session logs with resume/fork by ID, latest session, or ordinal; frozen Protocol v0 evolves additively so SDKs handle new events gracefully | [CLI Reference](docs/guides/cli.en.md) · [Protocol Spec](sdks/PROTOCOL.en.md) |
 
 ## Family Projects
 
@@ -69,7 +69,7 @@ It is not a ready-made terminal coding assistant — a finished product is the h
 </details>
 
 - **Other targets (e.g., Linux `musl` / Alpine)**: Build from source with **Rust 1.89+** (edition 2024) via `make build` or `scripts/build.sh --release`; when no bundled binary exists, both SDKs fall back along `options.bin` → `ZHUYE_BIN` → `zhuye` on `PATH`.
-- **SDK host runtimes**: **Python ≥ 3.10** (Python SDK) and **Node.js ≥ 18** (TypeScript SDK). See [docs/cli.en.md](docs/cli.en.md), [docs/sdk.en.md](docs/sdk.en.md), and [docs/features.en.md](docs/features.en.md) for details.
+- **SDK host runtimes**: **Python ≥ 3.10** (Python SDK) and **Node.js ≥ 18** (TypeScript SDK). See [docs/guides/cli.en.md](docs/guides/cli.en.md), [docs/guides/sdk.en.md](docs/guides/sdk.en.md), and [docs/architecture/features.en.md](docs/architecture/features.en.md) for details.
 
 ## Prebuilt Plugins & Extensions
 
@@ -97,7 +97,7 @@ The standalone binary plugins below ship with every GitHub Release as per-platfo
 
 </details>
 
-> The repository includes **16** plugin directories in total (the 5 prebuilt standalone plugins above plus local-build `browser`, `plugin-demo`, and 8 gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins.en.md](docs/plugins.en.md) for the complete catalog.
+> The repository includes **16** plugin directories in total (the 5 prebuilt standalone plugins above plus local-build `browser`, `code-search`, `plugin-demo`, and 8 gated/in-process plugins). See [plugins/README.en.md](plugins/README.en.md) and [docs/plugins/overview.en.md](docs/plugins/overview.en.md) for the complete catalog.
 <!-- END:PLUGIN_PREBUILT_EN -->
 
 ## Quick Start & Three Usage Modes
@@ -163,7 +163,7 @@ for ev in agent.submit("How is the weather in Beijing?"):
 agent.close()
 ```
 
-See [docs/sdk.en.md](docs/sdk.en.md) for complete SDK integration details.
+See [docs/guides/sdk.en.md](docs/guides/sdk.en.md) for complete SDK integration details.
 
 ## How Long-Term Memory Works
 
@@ -209,21 +209,28 @@ bash tests/eval/run_quality.sh
 
 | Category | Document | Contents |
 |---|---|---|
-| Usage | [docs/cli.en.md](docs/cli.en.md) | CLI subcommands and flags |
-| Usage | [docs/sdk.en.md](docs/sdk.en.md) | Python / TypeScript SDKs and remote tool protocol |
-| Usage | [docs/configuration.en.md](docs/configuration.en.md) | `config.toml`, hot reload, and environment variables |
-| Features | [docs/features.en.md](docs/features.en.md) | Full capability list, defaults, and known boundaries |
-| Features | [docs/tools-and-hooks.en.md](docs/tools-and-hooks.en.md) | Built-in tools, permissions, and hook specifications |
-| Features | [docs/prompts.en.md](docs/prompts.en.md) | Model-aware prompt matching and overrides |
-| Features | [docs/plugins.en.md](docs/plugins.en.md) | Built-in plugins, manifests, and WASM sandboxing |
-| Features | [docs/plugin-dev-guide.en.md](docs/plugin-dev-guide.en.md) | Plugin development guide |
-| Architecture | [docs/architecture.en.md](docs/architecture.en.md) | 6-layer workspace, protocol contracts, and state graph |
-| Security | [docs/sanitize.en.md](docs/sanitize.en.md) | Secret redaction rules for tool outputs |
+| Usage | [docs/guides/cli.en.md](docs/guides/cli.en.md) | CLI subcommands and flags |
+| Usage | [docs/guides/sdk.en.md](docs/guides/sdk.en.md) | Python / TypeScript SDKs, PyO3, and remote tool protocol |
+| Usage | [docs/guides/configuration.en.md](docs/guides/configuration.en.md) | `config.toml`, hot reload, and environment variables |
+| Features | [docs/architecture/features.en.md](docs/architecture/features.en.md) | Full capability list, defaults, and known boundaries |
+| Features | [docs/specs/tools-and-hooks.en.md](docs/specs/tools-and-hooks.en.md) | Built-in tools, permissions, and hook specifications |
+| Features | [docs/specs/prompts.en.md](docs/specs/prompts.en.md) | Model-aware prompt matching and overrides |
+| Architecture | [docs/architecture/architecture.en.md](docs/architecture/architecture.en.md) | 6-layer workspace, protocol contracts, and state graph |
+| Architecture | [docs/architecture/plan-mode.en.md](docs/architecture/plan-mode.en.md) | Plan mode protocol and read-only gate design |
+| Plugins | [docs/plugins/overview.en.md](docs/plugins/overview.en.md) | Built-in plugins, state model, and troubleshooting |
+| Plugins | [docs/plugins/dev-guide.en.md](docs/plugins/dev-guide.en.md) | Plugin development guide (manifest & WASM/WIT specs) |
+| Plugins | [docs/plugins/marketplace.en.md](docs/plugins/marketplace.en.md) | Plugin marketplace format and distribution |
+| Security | [docs/specs/sanitize.en.md](docs/specs/sanitize.en.md) | Secret/PII redaction, Prompt Guard, and privacy masking |
 | Security | [SECURITY.en.md](SECURITY.en.md) | Security policy and vulnerability reporting |
-| Development | [docs/development.en.md](docs/development.en.md) | Development, testing, and toolchain environments |
-| Development | [docs/release.en.md](docs/release.en.md) | Release pipeline for CLI, plugins, and SDKs (PyPI / npm) |
-| Development | [docs/eval-baseline.md](docs/eval-baseline.md) | Real-task evaluation baseline and comparison (Chinese) |
+| Development | [docs/development/development.en.md](docs/development/development.en.md) | Development, testing, and toolchain environments |
+| Development | [docs/development/release.en.md](docs/development/release.en.md) | Release pipeline for CLI, plugins, and SDKs (PyPI / npm) |
+| Development | [docs/development/eval-baseline.en.md](docs/development/eval-baseline.en.md) | Real-task evaluation baseline and comparison |
 
 ## License
 
 This project (including the engine, CLI, and Python / TypeScript SDKs) is licensed under [Apache-2.0](LICENSE). Repository: <https://github.com/Asketisch/ZhuYe>.
+
+## Contact & Security
+
+- **Email**: `song.jobmail@gmail.com`
+- **Vulnerability Disclosure**: Please do not report security issues in public Issues/PRs; see [SECURITY.en.md](SECURITY.en.md)

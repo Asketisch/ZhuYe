@@ -13,7 +13,7 @@ A demo plugin with one minimal runnable sample for each capability
 | skills | `skills/demo-skill/SKILL.md` | a demo skill the model can activate via `load_skill` |
 | hooks | `hooks/hooks.json` | logs one line to stderr after every tool call (shell hook); the `wasm` entry is an in-process component hook (injects a reminder on PostToolUse) |
 | mcp_servers | `.mcp.json` + `servers/echo_server.py` | the `mcp__plugin:demo@inline:echo__echo` echo tool |
-| wasm_tools | `bin/*.wasm` (build artifacts, not checked in) | the `demo_echo` in-process tool + a WASM hook (the component implements the `wit/plugin.wit` world) |
+| wasm_tools | `bin/*.wasm` (build artifacts, not checked in) | the `demo_echo` in-process tool + a WASM hook (the component implements the `crates/resources/zhuye-wasm/wit/plugin.wit` world) |
 
 ## Install and enable
 

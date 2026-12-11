@@ -56,5 +56,5 @@
 
 ## 深入阅读
 
-- [docs/architecture.md](../../../docs/architecture.md) —— §3 协议与会话生命周期、§3 的 v0 冻结与 additive 规则
+- [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— §3 协议与会话生命周期、§3 的 v0 冻结与 additive 规则
 - [sdks/PROTOCOL.md](../../../sdks/PROTOCOL.md) —— wire 语义与双 SDK 的对应关系

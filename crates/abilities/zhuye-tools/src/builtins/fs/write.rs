@@ -1,6 +1,6 @@
 //! `write` —— 写文本文件(自动 mkdir,返回 unified diff)。
 //!
-//! 详见 `docs/tools-and-hooks.md §2.3`。
+//! 详见 `docs/specs/tools-and-hooks.md §2.3`。
 
 use crate::sandbox::PinnedWrite;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};

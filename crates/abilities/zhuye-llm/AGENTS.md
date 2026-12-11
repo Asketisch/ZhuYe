@@ -34,7 +34,7 @@
 | 同步点 | 落点 |
 |---|---|
 | 凭据写入入口 | `zhuye login` 子命令的 provider 枚举(`crates/runtime/zhuye-cli/src/commands/login.rs`) |
-| 配置段 | `docs/configuration.md` 的 provider 段说明 + `zhuye-config` 的 schema |
+| 配置段 | `docs/guides/configuration.md` 的 provider 段说明 + `zhuye-config` 的 schema |
 | 模型清单入口 | `zhuye models` 子命令(`crates/runtime/zhuye-cli/src/commands/models.rs`) |
 
 ### 4. mock provider 是离线门禁的基础设施,不得静默变更
@@ -48,7 +48,7 @@
 - 脚本路径不存在 / 读取失败 / 全部行解析失败时,**首次模型调用显式报错**,不静默降级。
 - **v1.x 唯一例外**:带 `metadata["warm_replay"]="true"` 标记的合成请求(prompt cache 保温重放,见 `src/cache_warming.rs`)**不消耗脚本行**,也不触发 config_error —— 保温是引擎自发的额外调用,照常 pop 脚本会破坏「脚本行 ↔ 真实模型调用」的一一对应。仍进 `recorded_requests()` 供断言。真实 provider 忽略未知 metadata 键,wire 不受影响。
 
-改动这个文件时,以上契约必须原样保住;确需调整要同步 `docs/cli.md` 与相关冒烟脚本。
+改动这个文件时,以上契约必须原样保住;确需调整要同步 `docs/guides/cli.md` 与相关冒烟脚本。
 
 ### 5. prompt cache 保温决策是纯函数(数字在此,调度在 core)
 
@@ -131,6 +131,6 @@
 
 ## 深入阅读
 
-- [docs/configuration.md](../../../docs/configuration.md) —— provider 配置段与环境变量
-- [docs/architecture.md](../../../docs/architecture.md) —— 模型调用在 StateGraph 中的位置
-- [docs/cli.md](../../../docs/cli.md) —— `login` / `models` 子命令的参数面
+- [docs/guides/configuration.md](../../../docs/guides/configuration.md) —— provider 配置段与环境变量
+- [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— 模型调用在 StateGraph 中的位置
+- [docs/guides/cli.md](../../../docs/guides/cli.md) —— `login` / `models` 子命令的参数面

@@ -13,7 +13,7 @@
 
 - `src/event.rs` 定义事件种类(`HookEventKind`),`src/decision.rs` 定义决策种类(`HookDecision`)。
 - 两者都是**对外可观察**的：shell hook 以 JSON 形式收事件、回决策，插件 hook 与 `RuntimePlugin` 也走同一套；因此**既有变体的语义不可改动**，新增只能是 additive（目前已扩至 16 类事件与 10 种变体/`9+Combined` 决策：含模型生命周期三事件 `BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall`、回合收敛结算只读事件 `TurnSettled`，以及决策 `SwitchModel` / `CooldownCredential` / 协议事件旁路 `EmitEvent`）。
-- 新增变体时同步：`docs/tools-and-hooks.md` §4.1（事件表）与 §4.2（决策表）、以及双 SDK 遇到未知变体时的降级路径（未知变体要能降级不崩）。
+- 新增变体时同步：`docs/specs/tools-and-hooks.md` §4.1（事件表）与 §4.2（决策表）、以及双 SDK 遇到未知变体时的降级路径（未知变体要能降级不崩）。
 - 同一事件下多个 hook 返回的决策由 `HookEngine::merge` 按文档 §4.3 的优先级合并（**Deny > Ask > SwitchModel（后者胜） > ModifyArgs > CooldownCredential（全部收集） > InjectMessage（全部收集） > EmitEvent（全部收集）**）；`Combined` 递归展开，权限覆盖保留最后一项；`PostToolUse` 的 `InjectMessage` 提醒由 `zhuye_tools::ToolAuthorizer` 统一采集并交由 `tool_exec` 注入上下文。
 - 实验模块 `extended` / `reviewer` 收敛在 `#[cfg(feature = "experimental")]` 下，改动时需同步验证 `--features experimental`。
 
@@ -29,7 +29,7 @@
 
 ### 3. 内置 hook 与启用语义
 
-- 内置 hook 实现放在 `src/builtins/`;各自的配置段在 `[hooks]` 下(如 `[hooks.search_budget]`),schema 见 `docs/tools-and-hooks.md` §5.5。
+- 内置 hook 实现放在 `src/builtins/`;各自的配置段在 `[hooks]` 下(如 `[hooks.search_budget]`),schema 见 `docs/specs/tools-and-hooks.md` §5.5。
 - `read_before_edit` 的路径解析与文件工具一致，绝对路径和 `..` 不能被错误拼接；成功读取缺少 mtime 时清除旧记录，分页读取也需报告 mtime。
 - **`builtins::ask_mode` 不是 hook**,是询问档(`PermissionMode::Prompt`)的工具判定共享函数(`classify_ask_mode_tool`:只读工具与 Safe bash → Allow,写类工具与 Risky/Dangerous bash → Deny,其余 FallThrough)——消费方是 `zhuye-tools` 审批门的 Prompt 臂,不注册进 HookEngine。
 - `HooksConfig.enabled` 为 `None` 表示**全部启用**;调用方可收紧这一默认 —— 例如 serve 嵌入场景通过 `hooks_explicit_only`(定义在 `crates/runtime/zhuye-exec/src/headless.rs`)把「未配置 = 全部启用」收紧为「未配置 = 不启用任何内置 hook」,显式列出的照常启用。**这是调用方的选择,不是本 crate 的默认行为**,改默认值前先确认 serve 场景的意图。
@@ -57,6 +57,6 @@
 
 ## 深入阅读
 
-- [docs/tools-and-hooks.md](../../../docs/tools-and-hooks.md) —— hook 事件 / 决策协议、内置 hook 与配置 schema、权限模式、审批门(本 crate 的系统级说明)
-- [docs/plugin-dev-guide.md](../../../docs/plugin-dev-guide.md) —— 插件 `hooks.json` 与 shell hook 的写法
-- [docs/configuration.md](../../../docs/configuration.md) —— `[hooks]` 配置段与环境变量
+- [docs/specs/tools-and-hooks.md](../../../docs/specs/tools-and-hooks.md) —— hook 事件 / 决策协议、内置 hook 与配置 schema、权限模式、审批门(本 crate 的系统级说明)
+- [docs/plugins/dev-guide.md](../../../docs/plugins/dev-guide.md) —— 插件 `hooks.json` 与 shell hook 的写法
+- [docs/guides/configuration.md](../../../docs/guides/configuration.md) —— `[hooks]` 配置段与环境变量

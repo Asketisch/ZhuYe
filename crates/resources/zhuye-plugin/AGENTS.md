@@ -11,7 +11,7 @@
 
 ### 1. manifest schema 的唯一权威在 `src/manifest.rs`
 
-- manifest 字段与嵌套结构(`PluginManifest`、`PluginDependency`、`McpServerSpec`、`SkillSpec`、`WasmToolSpec`、`UserConfigOption`、`PluginUiHints`)都在 `src/manifest.rs` 定义;新增字段在此加,并同步 `docs/plugin-dev-guide.md`。
+- manifest 字段与嵌套结构(`PluginManifest`、`PluginDependency`、`McpServerSpec`、`SkillSpec`、`WasmToolSpec`、`UserConfigOption`、`PluginUiHints`)都在 `src/manifest.rs` 定义;新增字段在此加,并同步 `docs/plugins/dev-guide.md`。
 - **未知字段当前不校验**:本 crate 没有启用 `deny_unknown_fields`,顶层未知键被 serde 静默丢弃;嵌套对象(`userConfig` / `mcpServers` 等)同样没有该属性,键名写错一样不会报错,只会**静默失效**。(manifest 模块头声称「嵌套保持 strict、错拼会被 `ManifestParse` 捕获」,与实现不一致 —— 写文档时不要把它写成「设计如此」。)
 - 依赖声明 `dependencies` 支持三种字面量形态,版本后缀会被剥离;解析与环检测由 `dependency.rs` 负责。
 - `user_config` 已由 `src/config_resolver.rs` 打通:`resolve_plugin_config` 按清单声明为 `[plugins.config.<name>]` 注入 `default`、校验 `required`/`type`/`min`/`max`/`multiple` 并透过 `loader::register_with_config` 传给 MCP Server(`ZHUYE_PLUGIN_CONFIG_JSON`)、`ShellHook`(`ZHUYE_PLUGIN_CONFIG_JSON`)、WASM `@0.2.0`(`host-context::get-config`)与 `RuntimePlugin::mount`。
@@ -73,7 +73,7 @@
 
 ## 深入阅读
 
-- [docs/plugin-dev-guide.md](../../../docs/plugin-dev-guide.md) —— manifest 字段表、目录布局、hook / 命令 / agent 写法
-- [docs/plugins.md](../../../docs/plugins.md) —— 插件体系总览与生命周期
-- [docs/plugin-marketplace.md](../../../docs/plugin-marketplace.md) —— marketplace 清单与拉取
+- [docs/plugins/dev-guide.md](../../../docs/plugins/dev-guide.md) —— manifest 字段表、目录布局、hook / 命令 / agent 写法
+- [docs/plugins/overview.md](../../../docs/plugins/overview.md) —— 插件体系总览与生命周期
+- [docs/plugins/marketplace.md](../../../docs/plugins/marketplace.md) —— marketplace 清单与拉取
 - [crates/resources/AGENTS.md](../AGENTS.md) —— 资源层的定位与本层通用规则

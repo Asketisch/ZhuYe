@@ -4,7 +4,7 @@
 
 The official SDK for driving [ZhuYe Agent](https://github.com/Asketisch/ZhuYe)
 directly from Node.js / TypeScript projects; the API mirrors the
-[Python version](../python/README.md). Under the hood it spawns a
+[Python version](../python/README.en.md). Under the hood it spawns a
 `zhuye serve` subprocess and speaks the JSONL stdio protocol:
 **works out of the box** (platform sub-packages with embedded
 binaries are installed automatically per platform), **zero runtime
@@ -474,8 +474,8 @@ tests/sdk-ts/real-bin.test.mjs`).
 ## Protocol & Version Compatibility
 
 - The wire protocol between the SDK and `zhuye serve` is in
-  [`../PROTOCOL.md`](../PROTOCOL.md) (online:
-  [GitHub](https://github.com/Asketisch/ZhuYe/blob/main/sdks/PROTOCOL.md)).
+  [`../PROTOCOL.en.md`](../PROTOCOL.en.md) (online:
+  [GitHub](https://github.com/Asketisch/ZhuYe/blob/main/sdks/PROTOCOL.en.md)).
 - Protocol v0 is frozen: new Op / EventMsg variants from the Rust
   core are additive; the SDK degrades unrecognized variants to
   `UnknownEventMsg` and passes them through verbatim without
@@ -491,11 +491,11 @@ paths):
 
 | Document | Content |
 |---|---|
-| [Capability overview & boundaries](https://github.com/Asketisch/ZhuYe/blob/main/docs/features.md) | What the engine can / cannot do |
-| [Configuration & environment variables](https://github.com/Asketisch/ZhuYe/blob/main/docs/configuration.md) | Every `config.toml` entry, hot reload, env list |
-| [SDK integration in depth](https://github.com/Asketisch/ZhuYe/blob/main/docs/sdk.md) | Session server, remote tool protocol, offline debugging |
-| [Tools & hooks](https://github.com/Asketisch/ZhuYe/blob/main/docs/tools-and-hooks.md) | Built-in tools, hook events, permission modes, sandbox |
-| [Wire protocol](https://github.com/Asketisch/ZhuYe/blob/main/sdks/PROTOCOL.md) | The serve JSONL protocol definition (frozen v0) |
+| [Capability overview & boundaries](https://github.com/Asketisch/ZhuYe/blob/main/docs/architecture/features.en.md) | What the engine can / cannot do |
+| [Configuration & environment variables](https://github.com/Asketisch/ZhuYe/blob/main/docs/guides/configuration.en.md) | Every `config.toml` entry, hot reload, env list |
+| [SDK integration in depth](https://github.com/Asketisch/ZhuYe/blob/main/docs/guides/sdk.en.md) | Session server, remote tool protocol, offline debugging |
+| [Tools & hooks](https://github.com/Asketisch/ZhuYe/blob/main/docs/specs/tools-and-hooks.en.md) | Built-in tools, hook events, permission modes, sandbox |
+| [Wire protocol](https://github.com/Asketisch/ZhuYe/blob/main/sdks/PROTOCOL.en.md) | The serve JSONL protocol definition (frozen v0) |
 
 ## License
 

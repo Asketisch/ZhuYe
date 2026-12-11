@@ -191,7 +191,7 @@ impl Sanitizer {
         &self.inner.marker
     }
 
-    /// 已注册的 pattern 数量(供 `/hooks ls` 与 `docs/sanitize.md` 展示)。
+    /// 已注册的 pattern 数量(供 `/hooks ls` 与 `docs/specs/sanitize.md` 展示)。
     pub fn pattern_count(&self) -> usize {
         self.inner.patterns.len()
     }
@@ -199,7 +199,7 @@ impl Sanitizer {
 
 /// 配置镜像,对应 TOML `[sanitize]` 段。所有字段 `Option` —— 缺省即默认。
 ///
-/// 详见 `docs/sanitize.md` 与 `zhuye-config/src/schema.rs::SanitizeSection`。
+/// 详见 `docs/specs/sanitize.md` 与 `zhuye-config/src/schema.rs::SanitizeSection`。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SanitizeConfig {
     /// `false` 显式关闭脱敏(等同 [`Sanitizer::disabled`])。

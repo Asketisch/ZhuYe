@@ -1,6 +1,6 @@
 //! `glob` —— 查找匹配 glob 模式的文件。
 //!
-//! 详见 `docs/tools-and-hooks.md §2.6`。M3 v0 用 `ignore::WalkBuilder`
+//! 详见 `docs/specs/tools-and-hooks.md §2.6`。M3 v0 用 `ignore::WalkBuilder`
 //! 遍历 workspace;`pattern` 在相对路径上做子串匹配(v0 阶段为节省成本,
 //! 完整的 globset 匹配推迟到 v1)。
 

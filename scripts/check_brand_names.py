@@ -124,12 +124,12 @@ EXEMPT_SCOPED_PATTERNS: list[tuple[str, str, str]] = [
         "协议文档注释里的提示词目录标识符(与目录登记同源)",
     ),
     (
-        "docs/prompts.md",
+        "docs/specs/prompts.md",
         r"(?i)claude[-_ ]code|\bcodex\b",
         "提示词目录文档里的工具 id / 展示名(与目录登记同源)",
     ),
     (
-        "docs/prompts.en.md",
+        "docs/specs/prompts.en.md",
         r"(?i)claude[-_ ]code|\bcodex\b",
         "提示词目录英文文档里的工具 id / 展示名(与目录登记同源)",
     ),

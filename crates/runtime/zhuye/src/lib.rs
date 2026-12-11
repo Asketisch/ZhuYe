@@ -25,7 +25,7 @@
 //!    }
 //!    ```
 //!
-//! 门面映射关系见 `docs/architecture.md` 的「门面映射」一节。
+//! 门面映射关系见 `docs/architecture/architecture.md` 的「门面映射」一节。
 
 // 门面是对外 SDK 形象:本 crate 内新定义的 pub item 缺文档即告警
 // (re-export 不受影响,沿用来源 crate 的文档)。

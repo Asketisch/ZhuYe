@@ -30,14 +30,14 @@
 | `package_plugin.sh` | 外部二进制插件统一构建、多架构落盘(`plugins/<name>/bin/<triple>/`)与单平台包(`.tar.gz`/`.zip`)打包核心(`--from-target-dir` 支持 CI 共编后拆包) |
 | `build_computer_use_plugin.sh` / `build_git_tools_plugin.sh` / `build_kms_plugin.sh` / `build_shell_plugin.sh` | 调用 `package_plugin.sh` 构建对应插件(`computer-use` 固定开启 `--features real`),透传 `--fast` / `--target` / `--package` |
 | `build_memory_distill_plugin.sh` | 构建 `memory-distill` 插件二进制(含 `cmake`/`llama-cpp-2` GPU 特性、Linux `--static-stdcxx`、多架构 `bin/<triple>/` 与 `--package`) |
-| `build_browser_plugin.sh` | 构建受控浏览器 shim 插件二进制(`browser` 待重构,暂不进 Release 多平台插件矩阵) |
+| `build_browser_plugin.sh` | 构建受控浏览器接口插件 shim 二进制（`zhuye-browser-server`，不含第三方实现） |
 | `build_code_search_plugin.sh` | 构建代码索引检索 shim 二进制(`zhuye-code-search-server`),支持 `--coidx-bin-dir` 原子捆绑本机 `coidx` 工具链 |
 | `download_lfm_model.sh` | 按需显式下载推荐 `LFM2.5-350M-GGUF` 权重到 `~/.zhuye/models/` 并打印许可提醒与配置片段 |
 | `build_plugin_demo_wasm.sh` | 构建 plugin-demo 的 Rust WASM 组件样例 |
 
 - `kms` / `shell` / `git-tools` / `computer-use` / `memory-distill` 的二进制按目标写入 `plugins/<name>/bin/<triple>/`,其余未迁移脚本写到 `plugins/<name>/bin/`;改插件源码后必须**重跑构建脚本并 reinstall**,否则装出去的仍是旧副本(「安装是缓存复制」模型)。
 - WASM 样例是独立 cargo 项目(不进主 workspace 构建面),需先 `rustup target add wasm32-wasip2`。
-- `build_browser_plugin.sh` 额外捆绑上游 agent-browser(`third_party/agent-browser` submodule 已初始化时,纯 cargo 构建、产物与 LICENSE 一并拷入 `plugins/browser/bin/`);未初始化则跳过并提示兜底路径。上游是独立 crate(自带 Cargo.lock),不得加入主 workspace(`[workspace] exclude` 已钉住)。
+- `build_browser_plugin.sh` 只构建本仓的 `zhuye-browser-server` 接口 shim 二进制并原子拷入 `plugins/browser/bin/`（不再捆绑第三方浏览器实现）。
 - **外部二进制拷贝必须原子替换**(临时名 + `mv`,见 `build_browser_plugin.sh` 的 `install_copy`):macOS 对 ad-hoc 签名二进制,运行期间被 `cp` 原地覆写会使旧 inode 签名判定失效,之后从该路径执行一律 SIGKILL(残留 daemon 未退出时重建插件曾踩此坑);`mv` 换目录项则互不影响。
 
 ### 冒烟与端到端
@@ -67,7 +67,7 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 | `release_sdk.sh` | SDK 发布辅助:`check` / `check_docs` / `bump` / `tag` |
 | `create_tag.sh` | 一站式发版:校验 + 四处版本 bump + 提交 + 打 tag + 推送 |
 | `gen_release_notes.py` | 扫描待上传资产与 `plugins/catalog.toml` 生成 GitHub Release 分类下载矩阵正文(`main` / `plugin` 双模式,缺包 fail-closed) |
-| `sync_plugin_tables.py` | 以 `plugins/catalog.toml` + `plugins/*/plugin.toml` 为 SSOT 同步/校验 16 个锚点块:`README(.en).md`(根 README 块为「速查表 + `<details>` 折叠完整矩阵」结构,其余均为完整表格)、`plugins/README(.en).md`、`docs/plugins(.en).md` 与 5 个预编译插件各自 `plugins/<dir>/README(.en).md` 的下载块(`--check` / `--require-latest`) |
+| `sync_plugin_tables.py` | 以 `plugins/catalog.toml` + `plugins/*/plugin.toml` 为 SSOT 同步/校验 16 个锚点块:`README(.en).md`(根 README 块为「速查表 + `<details>` 折叠完整矩阵」结构,其余均为完整表格)、`plugins/README(.en).md`、`docs/plugins/overview(.en).md` 与 5 个预编译插件各自 `plugins/<dir>/README(.en).md` 的下载块(`--check` / `--require-latest`) |
 
 - 版本四处同步:`Cargo.toml`(workspace package 版本)/ `sdks/python/pyproject.toml` / `sdks/python/zhuye/__init__.py`(`__version__`)/ `sdks/typescript/package.json`。
 - `check_docs` 从 `zhuye-protocol` 源码提取 Op 全集,校验双 SDK README 与类型层收录齐全;解析口径以 [crates/protocol/zhuye-protocol/AGENTS.md](../crates/protocol/zhuye-protocol/AGENTS.md) 为准,本篇不重复。
@@ -109,7 +109,7 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 | `check_stale_doc_phrases.py` | 作废说法门禁:现状文档命中已作废表述即失败 |
 
 - 两者均以 `python3 scripts/<name>.py` 运行;`check_brand_names.py` 还要扫描提交信息,需完整克隆(`git fetch --unshallow`)。品牌名登记表在 `BRAND_PATTERNS`,豁免字面量在 `EXEMPT_PATTERNS` —— **豁免必须窄到具体字面量**,不得放宽成整类;`scripts/e2e.sh` 的「品牌残留扫描」一步会调用它(只扫工作树,不扫历史)。
-- 另有**路径限定豁免** `EXEMPT_SCOPED_PATTERNS`(路径前缀 + 字面量):同一批字面量只在登记路径内不作数,作用域外照旧拦下。当前只登记提示词两级目录(`crates/abilities/zhuye-prompt/`、协议 config 文档注释与 `docs/prompts*.md`)—— 那里出现的是上游公开数据集的目录名 / 展示名与**发给模型的策展正文**(格式标识符,非归属表述)。新增路径限定豁免必须写明依据,并确认作用域外的同名品牌仍会被拦下。
+- 另有**路径限定豁免** `EXEMPT_SCOPED_PATTERNS`(路径前缀 + 字面量):同一批字面量只在登记路径内不作数,作用域外照旧拦下。当前只登记提示词两级目录(`crates/abilities/zhuye-prompt/`、协议 config 文档注释与 `docs/specs/prompts*.md`)—— 那里出现的是上游公开数据集的目录名 / 展示名与**发给模型的策展正文**(格式标识符,非归属表述)。新增路径限定豁免必须写明依据,并确认作用域外的同名品牌仍会被拦下。
 
 ### 模型目录快照
 
@@ -135,7 +135,7 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 
 ## 深入阅读
 
-- [docs/release.md](../docs/release.md) —— SDK 发布流程、流水线与正式发布清单
-- [docs/development.md](../docs/development.md) —— 开发流程与验证矩阵
-- [docs/plugin-dev-guide.md](../docs/plugin-dev-guide.md) —— 插件构建产物与安装模型
-- [docs/cli.md](../docs/cli.md) —— CLI 参数面
+- [docs/development/release.md](../docs/development/release.md) —— SDK 发布流程、流水线与正式发布清单
+- [docs/development/development.md](../docs/development/development.md) —— 开发流程与验证矩阵
+- [docs/plugins/dev-guide.md](../docs/plugins/dev-guide.md) —— 插件构建产物与安装模型
+- [docs/guides/cli.md](../docs/guides/cli.md) —— CLI 参数面

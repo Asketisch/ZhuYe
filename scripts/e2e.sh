@@ -120,9 +120,8 @@ step "6/13 clippy + fmt" \
     '
 
 # 8. (M7) 品牌残留 grep —— 必须为空。
-#    迁移文档(docs/migration-m6-to-m7.md)与 CLAUDE.md 的 M7 进度行
-#    作为映射元数据合法引用旧名;排除之。
-#    e2e.sh 自身也含要扫的字面量(作为 scan 实现),必须 exclude 自己。
+#    历史迁移映射仅限脚本排除清单；e2e.sh 自身也含要扫的字面量(作为
+#    scan 实现),必须 exclude 自己。
 step "7/13 brand residual scan (legacy names)" \
     bash -c '
         if grep -rn "pureagent\|PureAgent\|PUREAGENT_" \

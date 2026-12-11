@@ -43,7 +43,7 @@ pub trait Hook: Send + Sync {
 }
 
 /// hook 级别错误。引擎默认将 hook 错误视为 `Deny`(fail-closed,
-/// 详见 `docs/tools-and-hooks.md` 验收准则)。
+/// 详见 `docs/specs/tools-and-hooks.md` 验收准则)。
 #[derive(Debug, Error)]
 pub enum HookError {
     #[error("{0}")]

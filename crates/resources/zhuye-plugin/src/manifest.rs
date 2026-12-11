@@ -311,8 +311,8 @@ pub struct PluginManifest {
     #[serde(default, alias = "mcpServers")]
     pub mcp_servers: McpServerSpec,
 
-    /// v1.x C3:WASM 组件工具(多语言插件生态)。组件按 `wit/plugin.wit`
-    /// 的 `zhuye-tool` 世界实现;运行时经 zhuye-wasm 进程内实例化。
+    /// v1.x C3:WASM 组件工具(多语言插件生态)。组件按
+    /// `crates/resources/zhuye-wasm/wit/plugin.wit` 的 `zhuye-tool` 世界实现;运行时经 zhuye-wasm 进程内实例化。
     /// 旧 zhuye 对本字段静默忽略(向后兼容)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wasm_tools: Vec<WasmToolSpec>,

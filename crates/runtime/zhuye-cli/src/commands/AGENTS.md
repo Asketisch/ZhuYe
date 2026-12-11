@@ -34,7 +34,7 @@
 
 - **一文件一子命令**：实现文件名 = 子命令名，`pub(crate)` 可见性，只被 main.rs 分发，不向外暴露库接口。
 - **分发逻辑在 `src/main.rs`**：`enum Command` 变体、clap 参数与 dispatch match 都在那里；本目录只放实现函数，子命令之间不互相调用。
-- **新增子命令必须两处登记**：① 本目录新增文件并在 `mod.rs` 声明；② `src/main.rs` 加 `enum Command` 变体与 dispatch 分支。之后按 crate 篇同步 `docs/cli.md` 与 `tests/functional/` 用例。
+- **新增子命令必须两处登记**：① 本目录新增文件并在 `mod.rs` 声明；② `src/main.rs` 加 `enum Command` 变体与 dispatch 分支。之后按 crate 篇同步 `docs/guides/cli.md` 与 `tests/functional/` 用例。
 
 ## 边界
 
@@ -44,4 +44,4 @@
 ## 深入阅读
 
 - [crate 篇](../../AGENTS.md) —— 子命令同步点与禁止事项
-- [docs/cli.md](../../../../../docs/cli.md) —— `zhuye` 二进制子命令全量一览
+- [docs/guides/cli.md](../../../../../docs/guides/cli.md) —— `zhuye` 二进制子命令全量一览

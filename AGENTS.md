@@ -7,7 +7,7 @@
 **不含** `tui` 子命令)。
 
 - Rust stable,edition 2024,MSRV 1.89(安全依赖面要求)
-- 48 crate workspace,按 6 层分组于 `crates/<layer>/<crate>/`
+- 49 crate workspace,按 6 层分组于 `crates/<layer>/<crate>/`
 
 ## AGENTS.md 体系导航
 
@@ -25,10 +25,8 @@
 | 构建 · 发布 · 冒烟 · 插件打包脚本 | [scripts/](scripts/AGENTS.md) |
 | 双 SDK:Python / TypeScript | [sdks/](sdks/AGENTS.md) |
 | 测试分层与覆盖矩阵 | [tests/](tests/AGENTS.md) |
-| 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md)(外链) |
-| 外部项目 submodule(third_party/;钉版 / 升级 / 构建规矩) | [scripts/](scripts/AGENTS.md) · [plugins/browser/NOTICE.md](plugins/browser/NOTICE.md) |
-| WIT 组件接口 | [wit/README.md](wit/README.md)(外链) |
-| 架构与系统说明 / 正式文档 | [docs/](docs/AGENTS.md) · [architecture.md](docs/architecture.md) · [features.md](docs/features.md) · [README 文档表](README.md)(外链) |
+| 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md)(外链) · [zhuye-wasm/wit/](crates/resources/zhuye-wasm/wit/plugin.wit) |
+| 架构与系统说明 / 正式文档 | [docs/](docs/AGENTS.md) · [architecture.md](docs/architecture/architecture.md) · [features.md](docs/architecture/features.md) · [dev-guide.md](docs/plugins/dev-guide.md)(含 WASM/WIT 规范) · [README 文档表](README.md)(外链) |
 
 ## 常用命令
 
@@ -67,7 +65,7 @@ cargo doc --no-deps
 make dist                                 # DMG / tar.gz / zip 到 dist/
 make gc                                   # 清 incremental/examples/tmp 与 >7 天过期构建单元(适配 Cargo 1.100 v2 build-dir)
 
-# SDK 发布(PyPI / npm,详见 docs/release.md)
+# SDK 发布(PyPI / npm,详见 docs/development/release.md)
 ./scripts/release_sdk.sh check            # 版本一致性 + 双包构建检查(dry-run,不发布)
 ```
 
@@ -83,7 +81,7 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
 | `abilities/` | llm, tools, bm25, hooks, skills, memory, agent-def, prompt, compact, recovery, notes, sanitize, eval | 能力原语:ModelClient trait + providers(含自适应熔断)、Tool trait + 内置工具(`code_mode` 批执行沙箱)、BM25 检索、HookEngine(16 事件 / 10 决策)、压缩 escalation、出站与流式可逆脱敏、评测等 |
 | `resources/` | config, permissions, plugin, rollout, telemetry, sandbox, audit, secrets, ast, fs, git, wasm | 配置热重载(含路由策略)、权限规则、插件 lifecycle(含 UI hints 与代际热重载)、JSONL 持久化、系统沙箱(含出站域名白名单与严格网络门控)、tree-sitter 代码搜索、审计、加密密钥存储、共享文件原语、git 能力族、WASM 组件插件宿主 |
 | `orchestration/` | subagent, discussion, task, pipeline, goal | 多 agent 编排:子代理工厂(并发在途≤16)、讨论编排、任务/团队/squad、DAG 流水线(含 `flow_runner` 静态流图执行)、目标模式、side-channel(zhuye-core) |
-| `integrations/` | mcp, lsp, integration, stream, computer-use, browser, shell, git-tools, kms, model-routing, memory-distill | MCP 客户端(stdio/streamable-http 含 PKCE OAuth)、LSP、流式会话后端(含 cron / autopilot)、Computer Use、浏览器控制 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体、端侧 GGUF 记忆沉淀与语义整理插件本体(后七者是 `plugins/*` 的能力核心,不进 SDK facade) |
+| `integrations/` | mcp, lsp, integration, stream, computer-use, browser, shell, git-tools, kms, model-routing, memory-distill, code-search | MCP 客户端(stdio/streamable-http 含 PKCE OAuth)、LSP、流式会话后端(含 cron / autopilot)、Computer Use、浏览器控制接口与发现 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体、端侧 GGUF 记忆沉淀与语义整理插件本体、代码索引检索 shim(后八者是 `plugins/*` 的能力核心,不进 SDK facade) |
 | `runtime/` | core, session, exec, cli, zhuye, py | AgentThread + StateGraph、共享会话装配(含 `default_runtime_plugins` 进程内默认插件套件与审计日志)、headless、CLI 入口、lib facade(百余个 re-exports + Builder)、PyO3 绑定 |
 
 ### 核心数据流
@@ -107,7 +105,7 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
 
 1. **形态判断(主循环 vs 插件)** —— 所有功能开发(新能力、扩展 / 行为变更、
    bug 修复引入新行为)动手前先回答两问(是否主循环?能否插件承载?)并过
-   决策矩阵,细则与决策矩阵见 [docs/features.md](docs/features.md)
+   决策矩阵,细则与决策矩阵见 [docs/architecture/features.md](docs/architecture/features.md)
    「形态判断(主循环 vs 插件)」一节;答案写进 commit message 或 PR 描述,
    拿不准时先做插件。判断口径与 features.md 的「默认启用 / 需配置 / 需插件」三段结构对齐。
 2. **品牌名门禁** —— 仓库内(代码 / 文档 / 配置 / **提交信息**)不得出现

@@ -55,4 +55,4 @@ SKILL.md(带 YAML frontmatter 的 Markdown)的扫描、加载与工具激活:启
 ## 深入阅读
 
 - [crates/abilities/AGENTS.md](../AGENTS.md) —— 本层定位与 skills 速览行
-- [docs/features.md](../../../docs/features.md) —— skills 目录的产品定位
+- [docs/architecture/features.md](../../../docs/architecture/features.md) —— skills 目录的产品定位

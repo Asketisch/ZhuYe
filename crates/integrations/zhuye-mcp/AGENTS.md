@@ -57,5 +57,5 @@ stdio / streamable-http / legacy SSE。
 
 ## 深入阅读
 
-- [docs/architecture.md](../../../docs/architecture.md) —— §5 节点上下文与能力装配
+- [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— §5 节点上下文与能力装配
 - [crates/integrations/AGENTS.md](../AGENTS.md) —— 本层通用规则(env 隔离 / 工具命名)

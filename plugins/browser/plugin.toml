@@ -1,19 +1,15 @@
-# Browser 插件 —— 受控浏览器(shim attach 本机浏览器 + 代理 agent-browser MCP)。
+# Browser 插件 —— 浏览器控制接口与扩展接入层（DevToolsActivePort 发现契约 + 外部 MCP 代理 shim）。
 #
-# 使用前必须先构建二进制(装插件 = 授权任意代码执行;本插件可启动本地
-# 浏览器实例并驱动网页交互,请仅在信任的环境安装):
-#   ./scripts/build_browser_plugin.sh            # shim 必建;submodule 已初始化则捆绑上游二进制
+# 本插件仅保留浏览器控制标准接口与发现契约，不再内置第三方浏览器子模块：
+# - 桌面端应用（ZhuYe-Desktop）已提供基于 CEF 的浏览器控制实现，可直接作为扩展使用；
+# - 或使用自研/外部兼容 MCP server（通过 ZHUYE_BROWSER_MCP_BIN 指定或放入 PATH）。
+#
+# 本地构建与安装接口 shim：
+#   ./scripts/build_browser_plugin.sh
 #   zhuye plugin install plugins/browser --scope user
 #   zhuye plugin enable browser@inline
-#
-# 被控端为本机 Chrome/Edge/Chromium(可用 ZHUYE_BROWSER_EXECUTABLE 覆盖),
-# 以隔离 profile($ZHUYE_HOME/browser-profile)运行,不触碰用户主 profile;
-# 上游 agent-browser 经 AGENT_BROWSER_CDP attach 该实例,连接失败只报错、
-# 不回退自启/下载浏览器(「不下载」原则的根基,已对照上游源码确认)。
-# 页面工具面来自上游(`agent_browser_*`);上游缺失时 shim 降级应答
-# (isError + 可操作安装提示),不 panic。
 name = "browser"
 version = "0.2.0"
-description = "Browser:导航 / 可及性快照 / 点击 / 填写 / 按键 / 滚动 / 截图 / 多标签(本机浏览器 attach + agent-browser 工具面)"
-keywords = ["browser", "cdp", "automation"]
+description = "Browser: 浏览器控制接口插件（DevToolsActivePort 发现契约 + 外部 MCP / 桌面端 CEF 扩展接入面）"
+keywords = ["browser", "cdp", "interface", "cef"]
 mcp_servers = "./.mcp.json"

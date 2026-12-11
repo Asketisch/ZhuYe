@@ -56,4 +56,4 @@
 ## 深入阅读
 
 - [crates/integrations/AGENTS.md](../AGENTS.md) —— 本层定位与「KMS 知识库」契约节
-- [docs/plugin-dev-guide.md](../../../docs/plugin-dev-guide.md) —— 插件挂载形态
+- [docs/plugins/dev-guide.md](../../../docs/plugins/dev-guide.md) —— 插件挂载形态

@@ -30,7 +30,7 @@
 
 请通过以下任一方式私下联系维护者:
 
-- **邮箱**:`security@zhuye-agent.dev`
+- **邮箱**:`song.jobmail@gmail.com`
 - **主题前缀**:`[SECURITY]`(便于邮件过滤)
 - **加密**(可选):维护者 GPG 公钥暂未随仓库分发,可在邮件中索取
 

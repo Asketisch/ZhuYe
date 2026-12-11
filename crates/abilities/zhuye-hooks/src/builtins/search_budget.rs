@@ -1,7 +1,7 @@
 //! `search_budget` —— PreToolUse hook,限制每 turn 内搜索类工具的调用
 //! 次数(默认 20)。
 //!
-//! 参见 `docs/tools-and-hooks.md §5.1`。
+//! 参见 `docs/specs/tools-and-hooks.md §5.1`。
 
 use std::collections::HashSet;
 use std::sync::Mutex;

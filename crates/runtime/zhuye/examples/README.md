@@ -45,4 +45,4 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-门面完整映射见 `docs/architecture.md`。
+门面完整映射见 `docs/architecture/architecture.md`。

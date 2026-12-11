@@ -17,9 +17,9 @@
 
 ## 本地契约与同步点
 
-- **`enum Command`（`src/main.rs`）是 CLI 参数面的唯一权威**：子命令集合、旗标名、互斥关系、帮助文案都从这里出。`docs/cli.md` 的总览表是它的文档投影，不是另一份事实源。
+- **`enum Command`（`src/main.rs`）是 CLI 参数面的唯一权威**：子命令集合、旗标名、互斥关系、帮助文案都从这里出。`docs/guides/cli.md` 的总览表是它的文档投影，不是另一份事实源。
 - `doctor` 展示静态可解析模型的窗口、压缩阈值及来源；未解析模型应明确说明阈值尚未确定（Postgres 连通性探针随 `experimental = ["zhuye-stream/experimental"]` 门控）。
-- **新增子命令的同步点**：① `src/commands/` 新增实现文件并在其 `mod.rs` 登记 + `src/main.rs` 的 `enum Command` 变体与 dispatch 分支；② `docs/cli.md` 的总览表与对应小节；③ `tests/functional/` 下的参数面用例（能力面统一用 Python 写）；④ 若因此新增了 crate，补 runtime 层篇的 crate 速览导航。
+- **新增子命令的同步点**：① `src/commands/` 新增实现文件并在其 `mod.rs` 登记 + `src/main.rs` 的 `enum Command` 变体与 dispatch 分支；② `docs/guides/cli.md` 的总览表与对应小节；③ `tests/functional/` 下的参数面用例（能力面统一用 Python 写）；④ 若因此新增了 crate，补 runtime 层篇的 crate 速览导航。
 - **clap 外壳与逻辑下沉的分工**：`exec` / `serve` 的参数结构与业务逻辑都在 `zhuye-exec`，本 crate 只做投影与转发；工具类子命令在本 crate 内直接实现——17 个落 `src/commands/`（速览见其子目录篇），`plugin` 族落 `src/plugin/`。
 - **本二进制不含 `tui` 子命令**：交互式 TUI 已拆至独立仓库，这里只提供 headless 与工具类子命令。
 - **`marketplace remove` 的缓存删除不可逆**：目录来源是用户原目录，必须保留；其他来源仅能清理插件根目录下该市场的预期缓存，并拒绝异常注册路径和符号链接。改动时保留危险行为提示注释。
@@ -37,11 +37,11 @@
 ## 注意事项
 
 - `src/main.rs` 的 `Cli` 结构带全局 `--cwd` 参数，在 dispatch 之前用 `set_current_dir` 应用；子命令内部再读 `current_dir()` 才是一致的。
-- 新增或删除子命令后，`docs/cli.md` 的总览表与 `tests/functional/test_cli.py` 要同步更新，别只改代码。
+- 新增或删除子命令后，`docs/guides/cli.md` 的总览表与 `tests/functional/test_cli.py` 要同步更新，别只改代码。
 - CLI 层只做参数解析与转发，库能力一律经 `zhuye` 门面的 re-export 引用，不要在 CLI 里重复实现。
 - 注释与文档一律中文；应用层错误用 `anyhow`。
 
 ## 深入阅读
 
-- [docs/cli.md](../../../docs/cli.md) —— `zhuye` 二进制子命令全量一览
-- [docs/architecture.md](../../../docs/architecture.md) —— §1 框架边界与入口
+- [docs/guides/cli.md](../../../docs/guides/cli.md) —— `zhuye` 二进制子命令全量一览
+- [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— §1 框架边界与入口

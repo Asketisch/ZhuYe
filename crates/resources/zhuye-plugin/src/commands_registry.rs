@@ -202,7 +202,7 @@ fn substitute_args(body: &str, args: &str) -> String {
     let positionals: Vec<&str> = args.split_whitespace().collect();
 
     // 正文没有任何占位符且参数非空:参数以空行追加在末尾(对齐主流
-    // harness 的 slash command 惯例,写入 docs/plugins.md)。
+    // harness 的 slash command 惯例,写入 docs/plugins/overview.md)。
     let has_placeholder =
         body.contains("$ARGUMENTS") || (1..=9).any(|i| body.contains(&format!("${i}")));
     if !has_placeholder {

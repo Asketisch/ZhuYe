@@ -4,7 +4,7 @@
 //! 注意:此工具**仅发起请求**,实际 `PermissionMode::Plan` 切换由
 //! `submission_loop` 在用户审批通过后完成(Phase 4 落地)。
 //!
-//! 设计要点(参见 `docs/PLAN_MODE.md` 草案):
+//! 设计要点(参见 `docs/architecture/plan-mode.md` 草案):
 //! - `required_permission = Auto`:agent 可在任意 mode 下发起请求
 //! - `is_concurrency_safe = true`:无副作用,可并发
 //! - v1.x:`PlanModeGate` 在 Plan 模式下 **deny** `EnterPlanMode`(若 LLM

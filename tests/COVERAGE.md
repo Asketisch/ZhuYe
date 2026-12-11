@@ -105,7 +105,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 远程工具(注册/往返/失败/超时/MCP 图片) | T3–T4、T21、T23、X4 | —(serve_ops 已迁能力层) | K3、K8、K13(双 SDK 图片) | ✅ | — |
 | MCP 对端断开 | 工具调用时子进程退出：错误结果及回合完成 | — | — | `test_runtime_hardening.py`:真实 stdio 子进程断开后共享取消信号触发 | — |
 | MCP 初始化超时 | 无响应服务在握手或首次列工具时超时，失败事件含服务名、错误和重试标志，会话可继续；HTTP 失败不虚报重试 | — | — | `test_runtime_hardening.py`:本地子进程分别阻塞 initialize 和 tools/list；HTTP 超时不虚报重试 | — |
-| 评测流水线离线自检 | 固定 12 条真实任务在 mock provider 下跑通沙箱 / 验收 / 评分 / 门禁全链路,产出成功率、耗时、工具调用与前后差值 | — | — | `tests/eval/run_offline.sh`(并入 functional 套件);真模型基线见 docs/eval-baseline.md | — |
+| 评测流水线离线自检 | 固定 12 条真实任务在 mock provider 下跑通沙箱 / 验收 / 评分 / 门禁全链路,产出成功率、耗时、工具调用与前后差值 | — | — | `tests/eval/run_offline.sh`(并入 functional 套件);真模型基线见 docs/development/eval-baseline.md | — |
 | MCP 客户端 OAuth(http) | 本地 HTTP 服务要求 Bearer:凭据齐备时自动发现端点并换 token、握手成功;无凭据时明确上报「需要授权」 | — | — | 本地 HTTP 服务(裸 TCP)验证元数据发现 → token 端点 → 带 token 握手 | — |
 | MCP 工具清单动态刷新 | 服务端 `notifications/tools/list_changed` 后：新工具可调用、下线工具不可见 | — | — | `test_runtime_hardening.py` + mock `MOCK_LIST_CHANGED` | — |
 | MCP 用户交互请求(elicitation) | 新建和恢复会话的宿主均收到 `mcp_elicitation` 并可回执；宿主不回执时按 TTL 以 `cancel` 了结 | — | — | `test_runtime_hardening.py`:本地 stdio 服务在工具调用中发起交互请求，覆盖回执与超时 | — |
@@ -133,7 +133,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | Autopilot 调度(首次到期 / 并发占位 / 发送失败) | — | — | — | ✅(zhuye-stream) | — |
 | KMS 知识库插件(install → serve --plugin → MCP 读写 → 磁盘落盘) | I12 | —(独立二进制 `zhuye-kms-server`) | — | ✅(zhuye-kms 28 例) | — |
 | Computer Use 插件(headless 降级及无效输入拒绝;真机截屏走 real feature 手动验) | I13、I23 | —(独立二进制 `zhuye-computer-use-server`) | — | ✅(降级 2 例) | — |
-| Browser 插件 shim(降级态 wire 协议全字段:initialize / tools/list 上游命名 / isError 修复指引 / stdin 关闭即退出;真机 open→snapshot→click 走捆绑二进制手动验) | F39(v0.2 起页面寻址语义归上游 agent-browser,submodule 钉版) | —(独立二进制 `zhuye-browser-server`) | — | ✅(降级 6 例 + crate 单测 12 例) | — |
+| Browser 接口插件 shim(降级态 wire 协议全字段:initialize / tools/list / isError 接入指引 / stdin 关闭即退出;Rust `BrowserBackend` 接口与 `DevToolsActivePort` 契约) | `test_browser_shim.py` (6 例) | —(独立二进制 `zhuye-browser-server`) | — | ✅(降级 6 例 + crate 单测 16 例) | — |
 | Shell 会话插件(run → read → kill 生命周期及后台子进程清理) | I14、I16 | —(独立二进制 `zhuye-shell-server`) | — | ✅(zhuye-shell 8 例) | — |
 | Git 工作流插件(分支/PR 探测 + tag checkpoint + Stop 自动 checkpoint hook 永远退出 0) | I15 | —(独立二进制 `zhuye-git-tools-server` + `zhuye-cp-hook`) | — | ✅(zhuye-git 21 例 + git-tools 11 例) | — |
 | 端侧 GGUF 记忆沉淀插件(`memory-distill`:MCP stdio 协议与降级引导 / `TurnSettled` Hook 永远退出 0 / `[plugins.config.memory-distill]` 透传;真实 GGUF 推理走 `local-llm` feature 独立回归) | `test_memory_distill.py`(4 例:stdio 协议 5 工具、Hook fail-open、install+enable+配置透传+TurnSettled 全链路、多架构归档打包直装) | —(独立二进制 `zhuye-memory-distill-server` + `zhuye-memory-distill-hook`) | — | ✅(zhuye-memory-distill 14 单元 + 2 二进制 e2e;zhuye-plugin MCP 配置透传) | — |
@@ -662,10 +662,8 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
   答案),但原 turn 的模型请求里工具结果是 `[interrupted] 工具回执缺失`
   占位(A9 探针实测),与「内联与专用 Op 同语义」的口径不完全一致;
   专用 Op `ask_user_question_response` 无此现象。
-- **文档漂移**:`docs/PLAN_MODE.md` §4 的选项(批准/拒绝/中止)与
-  `PlanApprovalChoice` 三值枚举(auto_mode/manual_approve/revise)不符;
-  `PlanReady` 事件注释写「审批通过后切回 Prompt」,实际由 choice 决定
-  (auto_mode→AcceptEdits);Python SDK `EventMsg` Union 缺
+- **已对齐（原文档漂移已随本次整理修复）**：`docs/architecture/plan-mode.md` §4 的选项、
+  `PlanReady` 事件语义已对齐 `PlanApprovalChoice` 三值枚举(`auto_mode`/`manual_approve`/`revise`)；Python SDK `EventMsg` Union 缺
   7 个变体、Op Union 缺 `QueryGuardStatsOp`(见 sdks 侧清单)。
 
 ### 已修复或经复核排除
@@ -764,7 +762,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
   `default_config_path`),配置与数据目录同一套 `ZHUYE_HOME` 语义。
 - **P-08**:`## system.plan-mode` / `## runtime.active-mode` 覆盖为
   `off`(或 none/disabled/false)即整段关闭 —— 非编码场景不再每请求背
-  ~2.3KB 编码代理人格(docs/prompts.md 已记载)。
+  ~2.3KB 编码代理人格(docs/specs/prompts.md 已记载)。
 - **P-09**:新增 `[active] tools` / `[active] disallowed_tools` 主 agent
   工具裁切(与 `.zhuye/agents/*.md` 同语义:白名单 ∩ / 黑名单 ∪),
   serve / SDK 接入方无需写 agent 文件即可摘掉内置工具。
@@ -796,7 +794,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
   改动会波及 resume 与 cache 语义;已在缺陷修复回归组记录口径,依赖消息边界的
   网关(prompt cache / 审计重放)若有强诉求再立项。
 - **P-17(适配层职责,不修)**:api_key 走 TOML / env 的转义责任在
-  接入方(zhuye 不代写 config.toml);docs/sdk.md 已补充结构化接入提示。
+  接入方(zhuye 不代写 config.toml);docs/guides/sdk.md 已补充结构化接入提示。
 
 ### 实模型层观测到的上游限制(非 Zhuye 缺陷)
 

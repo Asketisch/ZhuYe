@@ -14,9 +14,9 @@ zhuye plugin install plugins/<目录名> --scope user
 zhuye plugin enable <清单名>@inline
 ```
 
-插件机制说明(清单格式、六类 capability、`${PLUGIN_ROOT}` 展开、热重载)
-见 [`docs/plugins.md`](../docs/plugins.md);安装 / 启用 / marketplace /
-排障等使用向内容见 [`docs/plugins.md`](../docs/plugins.md)。
+插件开发与作者规范(manifest 字段、六类 capability、`${PLUGIN_ROOT}` 展开、WASM/WIT 契约)
+见 [`docs/plugins/dev-guide.md`](../docs/plugins/dev-guide.md);安装 / 启用 / marketplace /
+排障等使用向内容见 [`docs/plugins/overview.md`](../docs/plugins/overview.md)。
 
 ## 支持的平台与架构（预编译插件）
 
@@ -48,7 +48,7 @@ zhuye plugin enable <清单名>@inline
 
 | 目录 | 清单名 (id) | 源码实现 | 构建脚本 | 定位 |
 |---|---|---|---|---|
-| [`browser/`](browser/) | `browser` | [`crates/integrations/zhuye-browser`](../crates/integrations/zhuye-browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | 受控浏览器:attach 本机浏览器 + 代理 agent-browser MCP 工具面(导航 / 快照 / 点击 / 填写 / 截图 / 多标签;待重构暂未入 Release,需先构建二进制) |
+| [`browser/`](browser/) | `browser` | [`crates/integrations/zhuye-browser`](../crates/integrations/zhuye-browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | 受控浏览器接口:提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 接入 shim(页面能力由桌面端 CEF 扩展或外部自研后端承载,需先构建 shim 二进制) |
 | [`code-search/`](code-search/) | `code-search` | [`crates/integrations/zhuye-code-search`](../crates/integrations/zhuye-code-search) | [`build_code_search_plugin.sh`](../scripts/build_code_search_plugin.sh) | 持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制） |
 | [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/build_plugin_demo_wasm.sh) | 全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`) |
 
@@ -65,7 +65,7 @@ zhuye plugin enable <清单名>@inline
 | [`model-routing/`](model-routing/) | `model-routing` | [`crates/integrations/zhuye-model-routing`](../crates/integrations/zhuye-model-routing) | 进程内 `RuntimePlugin`（**默认开**） | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
 | [`background-watch/`](background-watch/) | `background-watch` | [`crates/resources/zhuye-plugin/src/background_watch.rs`](../crates/resources/zhuye-plugin/src/background_watch.rs) | 进程内 `RuntimePlugin`（**默认开**） | 后台进程完成事件监听插件:事件驱动 `background_wait` / `background_kill` 工具、防轮询提示钩子与空闲期自动唤醒续跑(**进程内 RuntimePlugin,默认开,支持热重载**) |
 
-> 其余仅随引擎内置、无独立 `plugins/` 子目录的 `RuntimePlugin` 套件（如 `privacy-masking` / `deliverables` / `btw` / `arena` / `code-mode` 等）与完整开关列表见 [`docs/plugins.md`](../docs/plugins.md)。
+> 其余仅随引擎内置、无独立 `plugins/` 子目录的 `RuntimePlugin` 套件（如 `privacy-masking` / `deliverables` / `btw` / `arena` / `code-mode` 等）与完整开关列表见 [`docs/plugins/overview.md`](../docs/plugins/overview.md)。
 <!-- END:PLUGIN_CATALOG_ZH -->
 
 ⚠️ **目录名与清单名不必相同**:manifest 的 `name` 必填,并用于构成
@@ -77,5 +77,5 @@ zhuye plugin enable <清单名>@inline
 
 - **目录索引单一事实源**：新增 / 删除插件或调整源码路径后，同步更新 [`catalog.toml`](catalog.toml) 并运行 `python3 scripts/sync_plugin_tables.py` 刷新双语表格（CI 会运行 `--check` 校验）。
 - 二进制类插件把可执行文件放 `bin/<triple>/`(或兼容 `bin/`),`.mcp.json` / hooks 用
-  `${PLUGIN_ROOT}/bin/<name>` 引用(加载时自动按当前平台/架构解析),`bin/` 内容由构建脚本生成、不入库;除 `browser` 暂不纳入外,`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use` 均在 GitHub Release 提供独立多平台 `.tar.gz`/`.zip` 附件（其中 `kms` / `shell` / `git-tools` / `computer-use` 支持 6 目标含 Windows ARM64，`memory-distill` 支持 5 目标）,可用 `zhuye plugin install <archive>.tar.gz` 直装。
+  `${PLUGIN_ROOT}/bin/<name>` 引用(加载时自动按当前平台/架构解析),`bin/` 内容由构建脚本生成、不入库;除 `browser`（纯接口与扩展接入 shim）与 `code-search` 外,`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use` 均在 GitHub Release 提供独立多平台 `.tar.gz`/`.zip` 附件（其中 `kms` / `shell` / `git-tools` / `computer-use` 支持 6 目标含 Windows ARM64，`memory-distill` 支持 5 目标）,可用 `zhuye plugin install <archive>.tar.gz` 直装。
 - 纯声明资源(commands / skills / agents / hooks)直接放对应子目录。

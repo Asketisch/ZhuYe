@@ -1,18 +1,16 @@
-//! shim 核心逻辑(纯函数,单测覆盖):定位上游 agent-browser 二进制、
+//! shim 核心逻辑（纯函数，单测覆盖）：定位外部兼容浏览器 MCP 二进制、
 //! 组装子进程命令与环境、降级态 MCP 应答。
 //!
-//! ## 上游接入契约(对照 v0.45.0 源码确认)
+//! ## 外部兼容后端接入契约
 //!
-//! - `agent-browser mcp` 子命令**只接受** `--tools` / `--config` 选项;
-//!   attach 端点是全局状态,必须走 `AGENT_BROWSER_CDP` env(或全局
-//!   `--cdp` flag / 配置文件)。走 env 的原因:MCP server 内部把每个工具
-//!   调用委托给本二进制的 `--json` 子进程,env 会被完整继承,而 argv 上
-//!   的全局 flag 不会透传给委托调用 —— env 是唯一能把「attach 语义」
-//!   贯穿到每个工具调用的通道;
-//! - 上游 daemon 对 cdp 端点连接失败**只报错,不回退自启浏览器**
-//!   (native/browser.rs `connect_cdp` 直接返回 Err;自启路径只在未配置
-//!   cdp 时走)—— 这是「不下载浏览器」原则成立的根基;
-//! - 端点值接受端口号或 `ws://` URL,统一给全量 URL 免除歧义。
+//! - 主包不再捆绑第三方页面实现，而是通过标准 MCP stdio 接口对外开放接入：
+//!   可通过 `ZHUYE_BROWSER_MCP_BIN`（或兼容旧变量 `ZHUYE_AGENT_BROWSER`）
+//!   显式指定外部兼容 MCP server 可执行文件，或接入 `ZhuYe-Desktop` CEF 扩展；
+//! - 对采用 `agent-browser` 协议形态的外部 MCP 后端，其 `mcp` 子命令只接受
+//!   `--tools` / `--config` 选项，attach 端点与 session 必须走
+//!   `AGENT_BROWSER_CDP` / `AGENT_BROWSER_SESSION` 环境变量，确保内部委托子进程
+//!   完整继承 attach 语义；
+//! - 端点值接受端口号或 `ws://` URL，统一给全量 URL 免除歧义。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,16 +20,17 @@ use serde_json::{Value, json};
 use crate::BrowserError;
 use crate::chrome;
 
-/// 上游二进制定位的 env 覆盖。
+/// 通用外部浏览器 MCP 后端定位 env（优先级最高）。
+pub const BROWSER_MCP_ENV: &str = "ZHUYE_BROWSER_MCP_BIN";
+/// 兼容旧配置的外部浏览器后端定位 env。
 pub const AGENT_BROWSER_ENV: &str = "ZHUYE_AGENT_BROWSER";
-/// 上游识别的 attach 端点 env(上游 flags.rs 从此处读 cdp)。
+/// 外部后端识别的 attach 端点 env。
 pub const CDP_ENV: &str = "AGENT_BROWSER_CDP";
-/// 上游识别的 session env(上游 flags.rs 从此处读 session;daemon socket
-/// 按 session 命名,是 daemon 身份的唯一键)。
+/// 外部后端识别的 session env（daemon socket 按 session 命名）。
 pub const SESSION_ENV: &str = "AGENT_BROWSER_SESSION";
-/// 上游二进制文件名(Windows 下补 `.exe`)。
+/// 默认外部兼容后端可执行文件名（Windows 下补 `.exe`）。
 pub const UPSTREAM_BIN: &str = "agent-browser";
-/// 降级态 MCP 协议版本(与宿主 zhuye-mcp 客户端既有协商兼容)。
+/// 降级态 MCP 协议版本（与宿主 zhuye-mcp 客户端既有协商兼容）。
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// 本 shim 实例的上游 session 名(`zhuye-` 前缀隔离用户自用会话;附 PID
@@ -57,38 +56,42 @@ pub fn upstream_session_name() -> String {
         .clone()
 }
 
-/// 定位上游 agent-browser 可执行文件。
+/// 定位外部兼容浏览器 MCP 可执行文件。
 ///
-/// 顺序:env 覆盖 → 本二进制同目录(插件 `bin/` 随包捆绑,构建脚本从
-/// submodule 产出)→ PATH(brew/npm 安装兜底)。找不到返回 None。
+/// 顺序：`ZHUYE_BROWSER_MCP_BIN` → `ZHUYE_AGENT_BROWSER` → 本二进制同目录 → `PATH`。
+/// 找不到返回 `None`。
 pub fn locate_upstream_binary() -> Option<PathBuf> {
-    let custom = std::env::var_os(AGENT_BROWSER_ENV);
+    let primary = std::env::var_os(BROWSER_MCP_ENV);
+    let legacy = std::env::var_os(AGENT_BROWSER_ENV);
     let self_exe = std::env::current_exe().ok();
     let path_env = std::env::var_os("PATH");
-    locate_upstream_binary_with(custom.as_deref(), self_exe.as_deref(), path_env.as_deref())
+    locate_upstream_binary_with(
+        primary.as_deref(),
+        legacy.as_deref(),
+        self_exe.as_deref(),
+        path_env.as_deref(),
+    )
 }
 
-/// 纯函数版上游二进制探测(便于单测在不改全局环境变量下覆盖三条路径)。
+/// 纯函数版外部后端探测（便于单测在不改全局环境变量下覆盖全部路径）。
 ///
-/// 修复原因:此前 PATH 探测按 `std::path::MAIN_SEPARATOR_STR` 拆分,
-/// 复用 [`chrome::find_in_path_list`] 后改为 `std::env::split_paths`,
-/// 消除平台分隔符错误与重复实现。
+/// 修复原因：此前 PATH 探测按 `std::path::MAIN_SEPARATOR_STR` 拆分，
+/// 复用 [`chrome::find_in_path_list`] 后改为 `std::env::split_paths`，
+/// 消除平台分隔符错误与重复实现；同时支持通用 `ZHUYE_BROWSER_MCP_BIN` 与
+/// 兼容 `ZHUYE_AGENT_BROWSER` 双 env。
 fn locate_upstream_binary_with(
-    custom_env: Option<&std::ffi::OsStr>,
+    primary_env: Option<&std::ffi::OsStr>,
+    legacy_env: Option<&std::ffi::OsStr>,
     self_exe: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-    if let Some(custom) = custom_env {
+    if let Some(custom) = primary_env.or(legacy_env) {
         let path = PathBuf::from(custom);
-        // env 指向的路径不存在 → 视为配置错误,直接放弃探测(与浏览器
-        // env 覆盖同一口径:显式配置错了就该报错,不静默换路)。
+        // 显式 env 指向的路径不存在 → 视为配置错误，直接放弃探测（不静默回退）。
         return path.is_file().then_some(path);
     }
     let name = format!("{UPSTREAM_BIN}{exe_suffix}");
-    // 与本 shim 同目录(插件 bin/ 捆绑布局)。current_exe 在三个平台均可靠;
-    // 开发期 `cargo run` 时同目录是 target/(只有装进插件目录才捆绑上游),
-    // 找不到自然落到 PATH 兜底。
     if let Some(dir) = self_exe.and_then(Path::parent) {
         let sibling = dir.join(&name);
         if sibling.is_file() {
@@ -157,15 +160,15 @@ impl DegradeReason {
                  或设置 {env}=<浏览器可执行文件路径>。",
                 env = chrome::BROWSER_EXECUTABLE_ENV,
             ),
-            // 修复原因:三种获取路径全部列出,失败提示必须可操作
-            // (插件 bin/ 捆绑是默认期望,PATH 与 env 是显式兜底)。
+            // 修复原因：移除 third_party/agent-browser submodule 后，降级文案引导用户
+            // 接入桌面端 CEF 扩展或自定义外部兼容 MCP 后端，不再提示初始化 submodule。
             DegradeReason::UpstreamMissing => format!(
-                "browser 不可用:agent-browser 二进制未找到。修复路径(任选其一):\
-                 ① 构建捆绑版 —— git submodule update --init --depth 1 \
-                 third_party/agent-browser 后运行 scripts/build_browser_plugin.sh;\
-                 ② PATH 安装(brew install agent-browser 或 npm i -g agent-browser);\
-                 ③ 设置 {env}=<agent-browser 可执行文件路径>。",
-                env = AGENT_BROWSER_ENV,
+                "browser 接口未接入外部后端实现。修复路径(任选其一):\
+                 ① 在桌面端应用（ZhuYe-Desktop）中使用内置 CEF 浏览器扩展;\
+                 ② 设置 {primary_env}=<外部兼容浏览器 MCP 可执行文件路径>（兼容 {legacy_env}）;\
+                 ③ 将兼容后端（如 agent-browser）安装到 PATH。",
+                primary_env = BROWSER_MCP_ENV,
+                legacy_env = AGENT_BROWSER_ENV,
             ),
         }
     }
@@ -353,16 +356,20 @@ mod tests {
         assert_eq!(response["isError"], true, "{response}");
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(
+            text.contains(BROWSER_MCP_ENV),
+            "提示应含主 env 覆盖: {text}"
+        );
+        assert!(
             text.contains(AGENT_BROWSER_ENV),
-            "提示应含 env 覆盖: {text}"
+            "提示应含兼容 env 覆盖: {text}"
         );
         assert!(
-            text.contains("build_browser_plugin.sh"),
-            "提示应含构建路径: {text}"
+            text.contains("ZhuYe-Desktop"),
+            "提示应含桌面端 CEF 扩展指引: {text}"
         );
         assert!(
-            text.contains("third_party/agent-browser"),
-            "提示应含 submodule 初始化: {text}"
+            !text.contains("third_party/agent-browser"),
+            "提示不应再引用已移除的 third_party submodule: {text}"
         );
     }
 
@@ -417,13 +424,28 @@ mod tests {
         std::fs::write(&path_bin, b"from-path").unwrap();
         let joined_path = std::env::join_paths([dir_path.path()]).unwrap();
 
+        let dir_primary = tempfile::tempdir().unwrap();
+        let primary_bin = dir_primary.path().join("desktop-browser-mcp");
+        std::fs::write(&primary_bin, b"primary").unwrap();
+
         let dir_custom = tempfile::tempdir().unwrap();
         let custom_bin = dir_custom.path().join("custom-browser");
         std::fs::write(&custom_bin, b"custom").unwrap();
 
-        // 1) 显式 env 优先级最高;指向不存在文件时不静默回退到 sibling/PATH。
+        // 1) 主 env（ZHUYE_BROWSER_MCP_BIN）优先级最高；其次兼容 env（ZHUYE_AGENT_BROWSER）；
+        // 指向不存在文件时不静默回退到 sibling/PATH。
         assert_eq!(
             locate_upstream_binary_with(
+                Some(primary_bin.as_os_str()),
+                Some(custom_bin.as_os_str()),
+                Some(&fake_self),
+                Some(&joined_path),
+            ),
+            Some(primary_bin)
+        );
+        assert_eq!(
+            locate_upstream_binary_with(
+                None,
                 Some(custom_bin.as_os_str()),
                 Some(&fake_self),
                 Some(&joined_path),
@@ -434,6 +456,7 @@ mod tests {
         assert_eq!(
             locate_upstream_binary_with(
                 Some(missing.as_os_str()),
+                None,
                 Some(&fake_self),
                 Some(&joined_path),
             ),
@@ -442,7 +465,7 @@ mod tests {
 
         // 2) 无 env 时优先取同目录捆绑。
         assert_eq!(
-            locate_upstream_binary_with(None, Some(&fake_self), Some(&joined_path)),
+            locate_upstream_binary_with(None, None, Some(&fake_self), Some(&joined_path)),
             Some(sibling_bin)
         );
 
@@ -450,7 +473,7 @@ mod tests {
         let dir_empty = tempfile::tempdir().unwrap();
         let empty_self = dir_empty.path().join("zhuye-browser-server");
         assert_eq!(
-            locate_upstream_binary_with(None, Some(&empty_self), Some(&joined_path)),
+            locate_upstream_binary_with(None, None, Some(&empty_self), Some(&joined_path)),
             Some(path_bin)
         );
     }

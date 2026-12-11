@@ -4,7 +4,7 @@
 
 ## 层定位
 
-中上层的**多 agent 编排**层：把「一个模型 + 一套工具」的单元扩成多个 agent 的协作结构。五个原语各自独立成 crate，互不吞并。`docs/features.md` 的「编排五原语」一节是这一层的系统说明。
+中上层的**多 agent 编排**层：把「一个模型 + 一套工具」的单元扩成多个 agent 的协作结构。五个原语各自独立成 crate，互不吞并。`docs/architecture/features.md` 的「编排五原语」一节是这一层的系统说明。
 
 ## crate 速览
 
@@ -22,7 +22,7 @@
 
 - 依赖方向：`zhuye-task` → `zhuye-subagent`；`zhuye-pipeline` → `zhuye-task` + `zhuye-subagent`；`zhuye-discussion` → `zhuye-subagent`；`zhuye-goal` 不依赖本层其他 crate。
 - 禁止反向依赖：`zhuye-subagent` 不得引用 task / pipeline / discussion / goal——它是本层的公共底座，被其余四个复用。
-- 依赖事实以各 crate 的 `Cargo.toml` 为准，`docs/architecture.md` §2 的分层示意是理想模型；`zhuye-core` 正常依赖目前仅 `zhuye-goal`，`zhuye-subagent` 只出现在 `zhuye-core` 的 dev-dependencies(测试装配用)，改动前先看实况。
+- 依赖事实以各 crate 的 `Cargo.toml` 为准，`docs/architecture/architecture.md` §2 的分层示意是理想模型；`zhuye-core` 正常依赖目前仅 `zhuye-goal`，`zhuye-subagent` 只出现在 `zhuye-core` 的 dev-dependencies(测试装配用)，改动前先看实况。
 
 ## 跨层边界
 
@@ -79,5 +79,5 @@
 
 ## 深入阅读
 
-- [docs/features.md](../../docs/features.md) —— 「编排五原语」一节
-- [docs/architecture.md](../../docs/architecture.md) —— §2 workspace 六层分层、§4 一轮执行与状态转移
+- [docs/architecture/features.md](../../docs/architecture/features.md) —— 「编排五原语」一节
+- [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— §2 workspace 六层分层、§4 一轮执行与状态转移

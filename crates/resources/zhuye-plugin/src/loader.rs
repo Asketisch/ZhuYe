@@ -345,7 +345,7 @@ pub async fn register_with_config(
     }
 
     // 5. WASM 组件工具(v1.x C3):进程内实例化(zhuye-wasm)。组件
-    // 按 wit/plugin.wit 的 zhuye-tool 世界实现;加载失败显式报错
+    // 按 crates/resources/zhuye-wasm/wit/plugin.wit 的 zhuye-tool 世界实现;加载失败显式报错
     // (RegisterError),不注册半成品。工具经 ToolSource::Plugin(id)
     // 注册 —— 卸载走精确反注册(B1 粒度化)。
     for wt in &loaded.wasm_tools {

@@ -13,8 +13,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="许可证：Apache-2.0"></a>
   <a href="#系统与架构支持"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-2ea44f?style=flat-square" alt="支持平台"></a>
   <a href="#系统与架构支持"><img src="https://img.shields.io/badge/arch-x86_64%20%7C%20arm64-2ea44f?style=flat-square" alt="支持架构"></a>
-  <a href="https://pepy.tech/projects/zhuye"><img src="https://static.pepy.tech/personalized-badge/zhuye?period=total&units=international_system&left_color=grey&right_color=brightgreen&left_text=PyPI%20downloads" alt="PyPI 总下载量"></a>
-  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20downloads" alt="npm 总下载量"></a>
+  <a href="https://pepy.tech/projects/zhuye"><img src="https://static.pepy.tech/personalized-badge/zhuye?period=total&units=international_system&left_color=grey&right_color=brightgreen&left_text=PyPI%20installs" alt="PyPI 安装量"></a>
+  <a href="https://www.npmjs.com/package/zhuye"><img src="https://img.shields.io/npm/dt/zhuye?style=flat-square&label=npm%20installs" alt="npm 安装量"></a>
   <a href="https://github.com/Asketisch/ZhuYe/releases/latest"><img src="https://img.shields.io/github/downloads/Asketisch/ZhuYe/total?style=flat-square&label=release%20downloads" alt="Release 总下载量"></a>
   <a href="https://github.com/Asketisch/ZhuYe/stargazers"><img src="https://img.shields.io/github/stars/Asketisch/ZhuYe?style=flat-square&label=stars" alt="GitHub Stars"></a>
 </p>
@@ -27,14 +27,14 @@
 
 | 能力 | 能做什么 | 更多细节 |
 |---|---|---|
-| **一套引擎，三种用法** | 支持作为 Rust 库直接嵌入、通过命令行单轮运行，或经 Python / TypeScript SDK 常驻调用；业务代码里的函数注册后就能直接让模型调用 | [SDK 指南](docs/sdk.md) |
-| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；按模型自动匹配提示词，提供策略路由（`sticky` / `rotate` / `usage` / `expiry_first`）、意图分级与自适应熔断，额度耗尽或异常时自动切换凭据/模型档位 | [提示词](docs/prompts.md) · [模型路由](plugins/model-routing/README.md) · [智能切换](plugins/smart-switch/README.md) |
-| **长会话与成本优化** | 接近上下文上限时先本地裁剪、必要时再生成摘要；超长工具输出自动截断或落盘按需按行定位读取（`spill-locator`）；支持按需开启提示词缓存保温，按预期收益自动续热 | [特性与边界](docs/features.md) · [配置说明](docs/configuration.md) |
+| **一套引擎，三种用法** | 支持作为 Rust 库直接嵌入、通过命令行单轮运行，或经 Python / TypeScript SDK 常驻调用；业务代码里的函数注册后就能直接让模型调用 | [SDK 指南](docs/guides/sdk.md) |
+| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；按模型自动匹配提示词，提供策略路由（`sticky` / `rotate` / `usage` / `expiry_first`）、意图分级与自适应熔断，额度耗尽或异常时自动切换凭据/模型档位 | [提示词](docs/specs/prompts.md) · [模型路由](plugins/model-routing/README.md) · [智能切换](plugins/smart-switch/README.md) |
+| **长会话与成本优化** | 接近上下文上限时先本地裁剪、必要时再生成摘要；超长工具输出自动截断或落盘按需按行定位读取（`spill-locator`）；支持按需开启提示词缓存保温，按预期收益自动续热 | [特性与边界](docs/architecture/features.md) · [配置说明](docs/guides/configuration.md) |
 | **长期记忆与偏好** | 按项目、用户和 agent 隔离存放长期记忆，每轮按当前提问按需召回并支持并发租约巩固（`memory-curator`）；agent 学到的用户偏好需经确认后才生效 | [记忆机制](#长期记忆机制) |
-| **多 Agent 编排** | 内置同步/异步子代理、互不干扰的并发侧通道（含 `/btw` 旁白只读问答与盲测对比 `arena`），以及多角色讨论、团队任务、条件并行 DAG 流水线和目标模式 | [架构详解](docs/architecture.md) |
-| **可组合插件扩展** | 单个插件可打包命令、子代理、技能、Hooks、MCP 服务（HTTP 传输支持 PKCE S256 OAuth）与 WASM 工具并支持热重载；内置默认启用可逆脱敏、交付物汇总、旁白、盲测、技能策展、计量与受限代码编排等扩展插件 | [插件指南](docs/plugins.md) |
-| **三层安全护栏** | 权限审批（含参数编辑再授权 `ApproveEdited`）+ Hooks 拦截改写（16 类事件、9 类具体决策）+ 系统级沙箱（macOS Seatbelt / Linux Landlock，支持出站域名白名单与严格网络门控），配合防提示注入、出站/流式可逆脱敏与审计日志 | [工具与 Hooks](docs/tools-and-hooks.md) · [脱敏说明](docs/sanitize.md) |
-| **断点恢复与稳定协议** | 会话全程以 JSONL 落盘，支持按 ID、最近会话或序号续跑与分叉；对外采用冻结的 Protocol v0（只增不改），SDK 遇新事件自动降级 | [CLI 参考](docs/cli.md) · [协议规范](sdks/PROTOCOL.md) |
+| **多 Agent 编排** | 内置同步/异步子代理、互不干扰的并发侧通道（含 `/btw` 旁白只读问答与盲测对比 `arena`），以及多角色讨论、团队任务、条件并行 DAG 流水线和目标模式 | [架构详解](docs/architecture/architecture.md) |
+| **可组合插件扩展** | 单个插件可打包命令、子代理、技能、Hooks、MCP 服务（HTTP 传输支持 PKCE S256 OAuth）与 WASM 工具并支持热重载；内置默认启用可逆脱敏、交付物汇总、旁白、盲测、技能策展、计量与受限代码编排等扩展插件 | [插件指南](docs/plugins/overview.md) |
+| **三层安全护栏** | 权限审批（含参数编辑再授权 `ApproveEdited`）+ Hooks 拦截改写（16 类事件、9 类具体决策）+ 系统级沙箱（macOS Seatbelt / Linux Landlock，支持出站域名白名单与严格网络门控），配合防提示注入、出站/流式可逆脱敏与审计日志 | [工具与 Hooks](docs/specs/tools-and-hooks.md) · [脱敏说明](docs/specs/sanitize.md) |
+| **断点恢复与稳定协议** | 会话全程以 JSONL 落盘，支持按 ID、最近会话或序号续跑与分叉；对外采用冻结的 Protocol v0（只增不改），SDK 遇新事件自动降级 | [CLI 参考](docs/guides/cli.md) · [协议规范](sdks/PROTOCOL.md) |
 
 ## 家族项目
 
@@ -69,7 +69,7 @@
 </details>
 
 - **其它系统与架构（如 Linux `musl` / Alpine）**：可使用 **Rust 1.89+**（edition 2024）从源码构建（`make build` 或 `scripts/build.sh --release`）；SDK 未命中预置二进制时按 `options.bin` → `ZHUYE_BIN` → `PATH` 回退加载本机 `zhuye`。
-- **SDK 宿主运行时门槛**：Python SDK 需 **Python ≥ 3.10**；TypeScript SDK 需 **Node.js ≥ 18**。更多分发与沙箱细节见 [docs/cli.md](docs/cli.md)、[docs/sdk.md](docs/sdk.md) 与 [docs/features.md](docs/features.md)。
+- **SDK 宿主运行时门槛**：Python SDK 需 **Python ≥ 3.10**；TypeScript SDK 需 **Node.js ≥ 18**。更多分发与沙箱细节见 [docs/guides/cli.md](docs/guides/cli.md)、[docs/guides/sdk.md](docs/guides/sdk.md) 与 [docs/architecture/features.md](docs/architecture/features.md)。
 
 ## 预编译插件与扩展
 
@@ -97,7 +97,7 @@
 
 </details>
 
-> 仓库共含 **16** 个插件目录（除上述 5 个预编译独立插件外，另含本地构建的 `browser`、示例 `plugin-demo` 与 8 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins.md](docs/plugins.md)。
+> 仓库共含 **16** 个插件目录（除上述 5 个预编译独立插件外，另含本地构建的 `browser`、`code-search`、示例 `plugin-demo` 与 8 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins/overview.md](docs/plugins/overview.md)。
 <!-- END:PLUGIN_PREBUILT_ZH -->
 
 ## 快速开始与三种用法
@@ -163,7 +163,7 @@ for ev in agent.submit("北京天气如何?"):
 agent.close()
 ```
 
-更多 SDK 用法与协议细节见 [docs/sdk.md](docs/sdk.md)。
+更多 SDK 用法与协议细节见 [docs/guides/sdk.md](docs/guides/sdk.md)。
 
 ## 长期记忆机制
 
@@ -209,21 +209,28 @@ bash tests/eval/run_quality.sh
 
 | 分类 | 文档 | 内容 |
 |---|---|---|
-| 用法 | [docs/cli.md](docs/cli.md) | CLI 子命令与参数参考 |
-| 用法 | [docs/sdk.md](docs/sdk.md) | Python / TypeScript SDK 接入与自定义工具协议 |
-| 用法 | [docs/configuration.md](docs/configuration.md) | `config.toml` 配置项、热重载与环境变量 |
-| 能力 | [docs/features.md](docs/features.md) | 完整特性清单、默认开关与已知边界 |
-| 能力 | [docs/tools-and-hooks.md](docs/tools-and-hooks.md) | 内置工具、权限审批与 Hooks 规范 |
-| 能力 | [docs/prompts.md](docs/prompts.md) | 按模型自动切换提示词与自定义覆盖 |
-| 能力 | [docs/plugins.md](docs/plugins.md) | 插件使用（内置插件清单、manifest、WASM 沙箱） |
-| 能力 | [docs/plugin-dev-guide.md](docs/plugin-dev-guide.md) | 插件开发指南 |
-| 架构 | [docs/architecture.md](docs/architecture.md) | 架构详解（6 层目录、协议契约、状态转移） |
-| 安全 | [docs/sanitize.md](docs/sanitize.md) | 工具输出中的密钥脱敏规则 |
+| 用法 | [docs/guides/cli.md](docs/guides/cli.md) | CLI 子命令与参数参考 |
+| 用法 | [docs/guides/sdk.md](docs/guides/sdk.md) | Python / TypeScript SDK、PyO3 与自定义工具协议 |
+| 用法 | [docs/guides/configuration.md](docs/guides/configuration.md) | `config.toml` 配置项、热重载与环境变量 |
+| 能力 | [docs/architecture/features.md](docs/architecture/features.md) | 完整特性清单、默认开关与已知边界 |
+| 能力 | [docs/specs/tools-and-hooks.md](docs/specs/tools-and-hooks.md) | 内置工具、权限审批与 Hooks 规范 |
+| 能力 | [docs/specs/prompts.md](docs/specs/prompts.md) | 按模型匹配提示词与自定义覆盖 |
+| 架构 | [docs/architecture/architecture.md](docs/architecture/architecture.md) | 架构详解（6 层目录、协议契约、状态转移） |
+| 架构 | [docs/architecture/plan-mode.md](docs/architecture/plan-mode.md) | Plan mode 协议与只读门禁设计 |
+| 插件 | [docs/plugins/overview.md](docs/plugins/overview.md) | 插件使用（内置插件清单、状态与排障） |
+| 插件 | [docs/plugins/dev-guide.md](docs/plugins/dev-guide.md) | 插件开发指南（含 manifest 与 WASM/WIT 规范） |
+| 插件 | [docs/plugins/marketplace.md](docs/plugins/marketplace.md) | 插件市场格式与发布分发 |
+| 安全 | [docs/specs/sanitize.md](docs/specs/sanitize.md) | 输出脱敏、PII、Prompt Guard 与可逆隐私屏蔽 |
 | 安全 | [SECURITY.md](SECURITY.md) | 安全策略与漏洞报告流程 |
-| 研发 | [docs/development.md](docs/development.md) | 开发、测试与工具链环境 |
-| 研发 | [docs/release.md](docs/release.md) | CLI、插件与双 SDK 发版矩阵（PyPI / npm） |
-| 研发 | [docs/eval-baseline.md](docs/eval-baseline.md) | 真实任务评测基线与前后对比 |
+| 研发 | [docs/development/development.md](docs/development/development.md) | 开发、测试与工具链环境 |
+| 研发 | [docs/development/release.md](docs/development/release.md) | CLI、插件与双 SDK 发版矩阵（PyPI / npm） |
+| 研发 | [docs/development/eval-baseline.md](docs/development/eval-baseline.md) | 真实任务评测基线与前后对比 |
 
 ## 许可
 
 本项目（含引擎、CLI 与 Python / TypeScript SDK）均采用 [Apache-2.0](LICENSE) 协议。仓库地址：<https://github.com/Asketisch/ZhuYe>。
+
+## 联系与安全
+
+- **联系邮箱**：`song.jobmail@gmail.com`
+- **安全漏洞披露**：请勿公开提交 Issue / PR，详见 [SECURITY.md](SECURITY.md)

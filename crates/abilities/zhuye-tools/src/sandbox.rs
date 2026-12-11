@@ -11,7 +11,7 @@
 //! - [`resolve_sandbox_path`](旧的工作区墙)保留给 LSP 等仍按工作区
 //!   收敛的集成。
 //!
-//! 详见 `docs/tools-and-hooks.md §8.1`。
+//! 详见 `docs/specs/tools-and-hooks.md §8.1`。
 
 use std::path::{Component, Path, PathBuf};
 

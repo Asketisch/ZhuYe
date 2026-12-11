@@ -39,7 +39,7 @@ non-breaking,客户端必须容忍未知 `"type"`)。
   `SessionMeta`(首条)/ `Message` / `Compaction`(可选 `context_snapshot` 用于恢复压缩后的模型消息；旧记录无此字段时兼容回放)/
   `Fork`(分叉标记)/ `Checkpoint` / `DiscussionTranscript` /
   `TokenCount`(token / 成本索引)。文件 256 KiB 轮转 ×3,单条 16 KiB
-  截断 + 密钥脱敏(见 [docs/sanitize.md](../docs/sanitize.md));
+  截断 + 密钥脱敏(见 [docs/specs/sanitize.md](../docs/specs/sanitize.md));
   `truncate_after` 支持 rewind 物理截断(先写 `.bak`)。
 - `tool_execution` 记录含 `session_id`、`turn_id`、`call_id`、
   `tool_name`、`phase` 和可选 `is_error`;独立 `.tool-journal` 账本

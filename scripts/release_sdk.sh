@@ -11,7 +11,7 @@
 # ⚠️ tag 子命令会同时触发两条发布流水线(推 v* tag 即生效):
 #   - release.yml      → CLI 二进制(DMG / tar.gz / zip)发布到 GitHub Release
 #   - release-sdks.yml → Python SDK 发 PyPI、TS SDK 发 npm
-#     (需先完成平台侧 Trusted Publishing 配置,见 docs/release.md)
+#     (需先完成平台侧 Trusted Publishing 配置,见 docs/development/release.md)
 # 测试阶段请只用 check / bump,不要 tag。
 #
 # 包名不写死在本脚本:一律从 pyproject.toml / package.json 读取,

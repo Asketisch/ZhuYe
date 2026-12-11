@@ -4,7 +4,7 @@
 //!
 //! profile 目录 = `$ZHUYE_HOME/browser-profile`(经 `zhuye-config::paths`,
 //! 与桌面 browser_backend 同一发现契约:谁先启动谁持有,后到方 attach;
-//! attach 到上游 agent-browser 的方式见 [`crate::shim`])。
+//! attach 到外部浏览器后端的方式见 [`crate::shim`])。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

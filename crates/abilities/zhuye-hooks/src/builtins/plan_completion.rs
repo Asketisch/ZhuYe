@@ -1,7 +1,7 @@
 //! `plan_completion` —— Stop hook,在允许 turn 以 `AgentDecision` 原因
 //! 结束前要求显式验证。
 //!
-//! 参见 `docs/tools-and-hooks.md §5.3`。
+//! 参见 `docs/specs/tools-and-hooks.md §5.3`。
 
 use async_trait::async_trait;
 

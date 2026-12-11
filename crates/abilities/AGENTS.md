@@ -91,7 +91,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 
 ## 深入阅读
 
-- [docs/tools-and-hooks.md](../../docs/tools-and-hooks.md) —— 工具与 hook 的完整系统说明(内置工具契约、事件 / 决策协议、队列模型)
-- [docs/prompts.md](../../docs/prompts.md) —— 提示词体系与外置资源
-- [docs/configuration.md](../../docs/configuration.md) —— 与本层能力相关的配置段
-- [docs/architecture.md](../../docs/architecture.md) —— 全局分层与数据流
+- [docs/specs/tools-and-hooks.md](../../docs/specs/tools-and-hooks.md) —— 工具与 hook 的完整系统说明(内置工具契约、事件 / 决策协议、队列模型)
+- [docs/specs/prompts.md](../../docs/specs/prompts.md) —— 提示词体系与外置资源
+- [docs/guides/configuration.md](../../docs/guides/configuration.md) —— 与本层能力相关的配置段
+- [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— 全局分层与数据流

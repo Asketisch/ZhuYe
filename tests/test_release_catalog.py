@@ -26,8 +26,8 @@ def _stage_temp_repo(tmp_dir: Path) -> Path:
         "README.en.md",
         "plugins/README.md",
         "plugins/README.en.md",
-        "docs/plugins.md",
-        "docs/plugins.en.md",
+        "docs/plugins/overview.md",
+        "docs/plugins/overview.en.md",
         "plugins/catalog.toml",
         ".github/workflows/release.yml",
     ):
@@ -82,8 +82,8 @@ class ReleaseCatalogTest(unittest.TestCase):
                 "README.en.md",
                 "plugins/README.md",
                 "plugins/README.en.md",
-                "docs/plugins.md",
-                "docs/plugins.en.md",
+                "docs/plugins/overview.md",
+                "docs/plugins/overview.en.md",
             )
         ]
         for text in doc_texts:

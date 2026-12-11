@@ -4,7 +4,7 @@
 
 ## 层定位
 
-integrations 是六层分层中的**外部系统接入层**:把本机子进程、远端 HTTP 端点与外部会话文件包装成框架内可用的能力(工具、调度器、导入器)。依赖方向自上而下 —— 本层向下依赖 `protocol` / `abilities` / `resources`,由上方 `runtime` 层消费;`orchestration` 与本层互不依赖。分层与依赖方向的全貌见 [docs/architecture.md](../../docs/architecture.md)。
+integrations 是六层分层中的**外部系统接入层**:把本机子进程、远端 HTTP 端点与外部会话文件包装成框架内可用的能力(工具、调度器、导入器)。依赖方向自上而下 —— 本层向下依赖 `protocol` / `abilities` / `resources`,由上方 `runtime` 层消费;`orchestration` 与本层互不依赖。分层与依赖方向的全貌见 [docs/architecture/architecture.md](../../docs/architecture/architecture.md)。
 
 ## crate 职责速览表
 
@@ -17,7 +17,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 | `zhuye-integration` | 安全扫描(cargo audit 包装)与 Webhook 通知 | 外部集成 |
 | `zhuye-stream` | 流式会话后端:cron 定时 / autopilot 自动驾驶 / FIFO 队列 / 工作区同步 | 流式后端 |
 | `zhuye-computer-use` | Computer Use:截屏与键鼠输入,含 a11y 寻址与动作后验 | Computer Use |
-| `zhuye-browser` | 浏览器控制 shim:确保本机浏览器 + 代理 agent-browser MCP(源码 submodule 钉版) | 浏览器控制 |
+| `zhuye-browser` | 浏览器控制接口与扩展接入 shim：`BrowserBackend` trait + `DevToolsActivePort` 发现契约 + 外部 MCP 代理 | 浏览器控制 |
 | `zhuye-shell` | 常驻 shell 会话池:启动进程 / 增量读 / 写 stdin / kill | 常驻 shell |
 | `zhuye-git-tools` | git 工作流 MCP server 协议层:分支摘要 / checkpoint 快照 | git 工作流 |
 | `zhuye-kms` | 本地知识库 wiki(grep 检索 + dream 固化),`plugins/kms` 的能力本体 | [zhuye-kms/](zhuye-kms/AGENTS.md) |
@@ -74,31 +74,16 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 ### 浏览器控制(`zhuye-browser`)
 
-- 定位(v0.2 起):**shim**,不再自己说 CDP —— CDP 页面能力整体交给上游
-  agent-browser(源码以 `third_party/agent-browser` submodule 钉住 release
-  tag;升级 = 显式 bump 指针,不并入 workspace、不链接其代码,交互面只有
-  stdio MCP + env)。工具面由上游定义(`agent_browser_*`,30+ 个,以
-  `tools/list` 为准),shim 只在降级态给静态 8 工具表。
-- 三步职责不得拆散(`src/shim.rs` + `src/bin/zhuye-browser-server.rs`):
-  ① 确保本机浏览器(attach `$ZHUYE_HOME/browser-profile/DevToolsActivePort`
-  残留实例 → 死端口则启动新实例,隔离 profile + 仅回环);② 定位上游
-  (`ZHUYE_AGENT_BROWSER` → 同目录捆绑 → PATH);③ spawn `agent-browser mcp`
-  并 stdio 双向行代理。
-- **attach 端点与 session 必须走 env**(`AGENT_BROWSER_CDP` /
-  `AGENT_BROWSER_SESSION`),不得搬上 argv:上游 MCP server 把每个工具调用
-  委托给本二进制的子进程,只有 env 能贯穿;session 用 `zhuye-p<pid>-t<secs>`
-  独立命名 —— 上游 daemon 按 session 复用且身份不含 cdp 端点,复用默认
-  session 会拿到残留 daemon 记住的旧浏览器(表现为 connection refused)。
-- **不下载浏览器**:上游对 cdp 连接失败只报错、不回退自启/下载浏览器
-  (对照上游源码确认);本 crate 与脚本都不得引入浏览器下载路径。
-- 上游缺失 / 浏览器不可用时降级应答(静态 tools/list + isError 可操作
-  提示),**不 panic**;三种上游获取路径(捆绑 / PATH / env)必须全部
-  出现在提示里。
-- `DevToolsActivePort` 仍是桌面 browser_backend 共享的发现契约(跨仓);
-  attach 到桌面拉起的实例时 shim 持空壳句柄,Drop 不回收。
-- 权限下限为 `Prompt`(宿主审批),不得降级为静默放行。F39 快照绑定模型
-  此后仅服务 computer-use 的 OS 通道;browser 通道的元素引用语义(`ref=eN`
-  + 快照绑定)由上游实现并随 submodule 指针演进。
+- 定位:**纯接口与外部扩展接入层** —— 不捆绑第三方页面实现。对外提供两层接入面：
+  1. Rust 接口（`src/backend.rs`）：`BrowserBackend` trait、`BrowserCapability`、`BrowserStatus` 与默认降级实现 `UnavailableBrowserBackend`；
+  2. MCP stdio 接口 shim（`src/shim.rs` + `src/bin/zhuye-browser-server.rs`）：供 `plugins/browser` 接入桌面端（`ZhuYe-Desktop`）CEF 扩展、自研兼容 MCP 后端或外部 PATH 安装的 `agent-browser`。
+- 三步接入流程不得拆散（`src/shim.rs` + `src/bin/zhuye-browser-server.rs`）：
+  ① 确保本机浏览器（attach `$ZHUYE_HOME/browser-profile/DevToolsActivePort` 残留实例 → 死端口则启动新实例，隔离 profile + 仅回环）；② 定位外部后端（`ZHUYE_BROWSER_MCP_BIN` → `ZHUYE_AGENT_BROWSER` → 同目录可执行文件 → `PATH`）；③ spawn 外部 MCP 并做 stdio 双向行代理。
+- **attach 端点与 session 必须走 env**（`AGENT_BROWSER_CDP` / `AGENT_BROWSER_SESSION`），不得搬上 argv；session 用 `zhuye-p<pid>-t<secs>` 独立命名，防残留 daemon 把已回收旧实例发给新会话。
+- **不下载浏览器**：本 crate 与脚本均不得引入浏览器发行版下载路径。
+- 外部后端缺失 / 浏览器不可用时降级应答（静态 `tools/list` + `isError` 可操作接入指引，含桌面端 CEF 扩展、`ZHUYE_BROWSER_MCP_BIN` / `ZHUYE_AGENT_BROWSER` 与 PATH 路径），**不 panic**。
+- `DevToolsActivePort` 是与桌面端（`ZhuYe-Desktop` CEF / `browser_backend`）跨仓共享的发现契约；attach 到桌面端拉起的实例时 shim 持空壳句柄，Drop 不回收。
+- 权限下限为 `Prompt`（宿主审批），不得降级为静默放行。F39 快照绑定模型仅服务 `zhuye-computer-use` 的 OS 通道。
 
 ### 常驻 shell(`zhuye-shell`)
 
@@ -155,7 +140,7 @@ integrations 是六层分层中的**外部系统接入层**:把本机子进程�
 
 ## 深入阅读
 
-- [docs/architecture.md](../../docs/architecture.md) —— 六层分层、依赖方向与本层职责
-- [docs/plugins.md](../../docs/plugins.md) —— 插件机制:本层能力本体如何挂载
-- [docs/cli.md](../../docs/cli.md) —— CLI 子命令边界与独立二进制
+- [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— 六层分层、依赖方向与本层职责
+- [docs/plugins/overview.md](../../docs/plugins/overview.md) —— 插件机制:本层能力本体如何挂载
+- [docs/guides/cli.md](../../docs/guides/cli.md) —— CLI 子命令边界与独立二进制
 - [crates/protocol/zhuye-protocol/src/op.rs](../../crates/protocol/zhuye-protocol/src/op.rs) —— wire 变体的唯一定义处

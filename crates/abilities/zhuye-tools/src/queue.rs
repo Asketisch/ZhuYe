@@ -1,6 +1,6 @@
 //! `ToolExecutionQueue` —— 一批工具调用与 hook 集成的执行队列。
 //!
-//! 协议说明见 `docs/tools-and-hooks.md §3`。非安全工具是顺序屏障;
+//! 协议说明见 `docs/specs/tools-and-hooks.md §3`。非安全工具是顺序屏障;
 //! 屏障之间连续的并发安全工具通过 `futures::future::join_all` 并行执行。
 //!
 //! 队列需要 `HookEngine`(M2+);可通过 `HookEngine::new()` 构造默认的空操作引擎。

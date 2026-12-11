@@ -1,6 +1,6 @@
 //! `grep` —— 全 workspace 正则搜索。
 //!
-//! 详见 `docs/tools-and-hooks.md §2.5`。M3 v0 用 `ignore::WalkBuilder`
+//! 详见 `docs/specs/tools-and-hooks.md §2.5`。M3 v0 用 `ignore::WalkBuilder`
 //! 遍历 workspace(遵守 `.gitignore`);结果按 `path:line:match` 行格式输出。
 //!
 //! v1.1.0 P1 `bm25-search`:`rank=bm25` 时对 `pattern` 做 BM25 相关性排序,

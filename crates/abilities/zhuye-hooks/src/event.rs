@@ -1,6 +1,6 @@
 //! `HookEvent` —— 引擎派发的 12 类事件。
 //!
-//! 参见 `docs/tools-and-hooks.md §4.1`。注意:`HookEvent` **不**直接
+//! 参见 `docs/specs/tools-and-hooks.md §4.1`。注意:`HookEvent` **不**直接
 //! 携带 `ToolContext`(后者位于 `zhuye-tools`),以避免依赖循环。
 //! 需要上下文的 hook 可读取此处暴露的精简字段
 //! (workspace、session_id、turn_id、permission_mode、approval_policy)。

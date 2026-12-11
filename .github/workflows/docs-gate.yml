@@ -26,7 +26,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest
-      # 插件表 SSOT 门禁:README(.en)/plugins/README(.en)/docs/plugins(.en)/
+      # 插件表 SSOT 门禁:README(.en)/plugins/README(.en)/docs/plugins/overview(.en)/
       # 各插件 README 的锚点块必须与 catalog + plugin.toml 完全一致。
       - run: python3 scripts/sync_plugin_tables.py --check
       # catalog 同步机制自测(临时仓做正反用例,含 --check / require-latest 行为)。

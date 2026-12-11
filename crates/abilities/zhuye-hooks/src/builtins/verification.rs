@@ -1,7 +1,7 @@
 //! `verification` —— Stop hook,运行 shell 命令(如 `cargo test`),
 //! 若失败则否决 turn 完成。
 //!
-//! 参见 `docs/tools-and-hooks.md §5.4`。
+//! 参见 `docs/specs/tools-and-hooks.md §5.4`。
 //!
 //! M3 v0:直接调用 `tokio::process::Command`(不经过 `ToolExecutionQueue`,
 //! 以避免 hook 的递归派发)。最长 5 分钟。

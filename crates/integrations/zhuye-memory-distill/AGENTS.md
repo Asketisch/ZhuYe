@@ -50,5 +50,5 @@
 ## 深入阅读
 
 - [crates/integrations/AGENTS.md](../AGENTS.md) —— 外部系统接入层契约
-- [docs/features.md](../../../docs/features.md) —— 形态判断决策矩阵
+- [docs/architecture/features.md](../../../docs/architecture/features.md) —— 形态判断决策矩阵
 - [plugins/memory-distill/README.md](../../../plugins/memory-distill/README.md) —— 安装、独立发布与模型许可说明

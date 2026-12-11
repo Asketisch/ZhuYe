@@ -1,13 +1,13 @@
 //! `zhuye-wasm` —— WASM 组件插件宿主(wasmtime 组件模型)。
 //!
 //! 面向社区插件生态:任何语言(Rust / TypeScript / Python / Go …)按
-//! `wit/plugin.wit` 契约产出单个 `.wasm` 组件,经 plugin manifest 声明
-//! 后由本 crate 进程内实例化 —— 零子进程、零 JSON-RPC 样板。
+//! `crates/resources/zhuye-wasm/wit/plugin.wit` 契约产出单个 `.wasm` 组件,
+//! 经 plugin manifest 声明后由本 crate 进程内实例化 —— 零子进程、零 JSON-RPC 样板。
 //!
 //! ## 关键设计
 //!
 //! - **JSON 字符串 ABI**:进出均为 JSON 文本(契约见 wit 注释与
-//!   docs/plugins.md),动态语言作者无需生成强类型绑定。
+//!   docs/plugins/dev-guide.md),动态语言作者无需生成强类型绑定。
 //! - **确定性超时**:进程级单例 `Engine` 开启 epoch 中断,后台线程
 //!   定期推进 epoch;每次调用按 [`DEFAULT_CALL_DEADLINE`] 设定
 //!   deadline,超时立即截断,绝不 panic 主进程。
@@ -43,25 +43,25 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 const EPOCH_TICK_MS: u64 = 10;
 
 wasmtime::component::bindgen!({
-    path: "../../../wit",
+    path: "wit",
     world: "zhuye:plugin/zhuye-hook@0.1.0",
 });
 
 wasmtime::component::bindgen!({
-    path: "../../../wit",
+    path: "wit",
     world: "zhuye:plugin/zhuye-tool@0.1.0",
 });
 
 mod wit_v2_hook {
     wasmtime::component::bindgen!({
-        path: "../../../wit/v0.2.0",
+        path: "wit/v0.2.0",
         world: "zhuye:plugin/zhuye-hook@0.2.0",
     });
 }
 
 mod wit_v2_tool {
     wasmtime::component::bindgen!({
-        path: "../../../wit/v0.2.0",
+        path: "wit/v0.2.0",
         world: "zhuye:plugin/zhuye-tool@0.2.0",
     });
 }
@@ -319,7 +319,7 @@ impl std::fmt::Debug for WasmHook {
 
 /// 决策 JSON → [`HookDecision`]。
 ///
-/// 协议兼容两套字段(wit 注释与 docs/plugins.md 承诺「与 shell hook 的
+/// 协议兼容两套字段(wit 注释与 docs/plugins/overview.md 承诺「与 shell hook 的
 /// stdout 协议逐字段一致」,宿主必须兑现):
 /// - 决策键:`action`(wasm 原生)或 `decision`(shell 协议);
 /// - 取值:`allow` / `ok` / 缺省 / 未知 → Allow(hook 未表达拒绝,与

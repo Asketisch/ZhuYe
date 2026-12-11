@@ -4,7 +4,7 @@
 
 ## 层定位
 
-仓库最顶的入口层：把下层的协议、能力、资源、编排、集成装配成**可运行的入口**（库门面 / headless 二进制 / 常驻 serve / CLI）。完整系统说明见 `docs/architecture.md` §1「框架边界与入口」与 §4「一轮执行与状态转移」。
+仓库最顶的入口层：把下层的协议、能力、资源、编排、集成装配成**可运行的入口**（库门面 / headless 二进制 / 常驻 serve / CLI）。完整系统说明见 `docs/architecture/architecture.md` §1「框架边界与入口」与 §4「一轮执行与状态转移」。
 
 ## crate 速览
 
@@ -65,5 +65,5 @@
 
 ## 深入阅读
 
-- [docs/architecture.md](../../docs/architecture.md) —— §1 框架边界与入口、§4 一轮执行与状态转移、§5 节点上下文与能力装配
-- [docs/cli.md](../../docs/cli.md) —— `zhuye` 二进制子命令总览
+- [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— §1 框架边界与入口、§4 一轮执行与状态转移、§5 节点上下文与能力装配
+- [docs/guides/cli.md](../../docs/guides/cli.md) —— `zhuye` 二进制子命令总览

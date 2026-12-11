@@ -46,4 +46,4 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-The full facade mapping lives in `docs/architecture.md`.
+The full facade mapping lives in `docs/architecture/architecture.en.md`.

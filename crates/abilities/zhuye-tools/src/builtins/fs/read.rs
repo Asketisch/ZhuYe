@@ -1,6 +1,6 @@
 //! `read` —— 读取文本文件(带行号、二进制检测与截断)。
 //!
-//! 详见 `docs/tools-and-hooks.md §2.2`。
+//! 详见 `docs/specs/tools-and-hooks.md §2.2`。
 
 use std::io::{Read, Seek, SeekFrom};
 

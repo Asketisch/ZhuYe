@@ -1,16 +1,16 @@
-//! `zhuye-browser-server` — 浏览器控制插件的 MCP stdio **shim**。
+//! `zhuye-browser-server` — 浏览器控制接口插件的 MCP stdio **shim**。
 //!
-//! 职责(三步,任一步失败转入降级态):
-//! 1. 确保本机浏览器(attach 已运行实例 / 隔离 profile 启动 headless 新实例,
-//!    见 `zhuye_browser::shim::ensure_browser`);
-//! 2. 定位上游 agent-browser 二进制(env 覆盖 → 同目录捆绑 → PATH);
-//! 3. spawn `agent-browser mcp`(attach 端点走 `AGENT_BROWSER_CDP` env)
-//!    并做 **stdio 双向行代理** —— 上游日志一律 stderr,stdout 只走协议行。
+//! 职责（三步，任一步未接入外部实现则转入受控降级态）：
+//! 1. 确保本机浏览器（attach 已运行实例 / 隔离 profile 启动 headless 新实例，
+//!    见 `zhuye_browser::shim::ensure_browser`）；
+//! 2. 定位外部兼容浏览器 MCP 二进制（`ZHUYE_BROWSER_MCP_BIN` →
+//!    `ZHUYE_AGENT_BROWSER` → 同目录 → `PATH`）；
+//! 3. spawn 外部 MCP 子进程（attach 端点走 `AGENT_BROWSER_CDP` env）
+//!    并做 **stdio 双向行代理** —— 日志一律 stderr，stdout 只走协议行。
 //!
-//! 降级态:shim 自己应答 MCP(initialize / tools/list / tools/call /
-//! ping),所有工具调用返回 isError + 可操作修复提示 —— **不 panic**
-//! (与 computer-use 同范式:宿主在上游缺失 / 未装浏览器时拿到
-//! 结构化失败,而不是 server 拉不起来)。
+//! 降级态：shim 自己应答 MCP（initialize / tools/list / tools/call /
+//! ping），所有工具调用返回 `isError` + 接入指引（桌面端 `ZhuYe-Desktop` CEF 扩展
+//! 或外部自定义后端），**不 panic**。
 //!
 //! wire 形态:line-delimited JSON-RPC 2.0 over stdio(MCP stdio 惯例)。
 

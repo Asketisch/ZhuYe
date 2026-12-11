@@ -30,20 +30,20 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 - **工具执行恢复**：启动和恢复均装配 `[tool_journal].strict`;恢复读取未结清工具记录并交给 core 通知宿主,不自动重放。
 - **子代理隔离装配**：coordinator 启用时要求 worktree 隔离;Git 根目录解析失败后拒绝派发并返回原因。关闭模式时清除隔离设置。
 - **`--prompt-profile` 三态提示词方案**（`ExecArgs::prompt_profile` + `src/lib.rs` 的 `apply_prompt_profile`）：取值 `default` / `auto` / 方案标识，映射 `PromptSelection` 后在会话装配前以一条 `Op::PromptCommand { Select }` 提交生效；与 resume 输入不互斥，仅设定本会话的提示词选择。方案库与来源登记见 abilities 层篇 `zhuye-prompt` 条目。
-- **`PLAN_MODE_EXIT_CODE`**（`src/lib.rs`）：`--plan-mode` 下计划未产出时的退出码，`docs/PLAN_MODE.md` 对它有明文承诺，改它要同步文档与依赖该码值的调用方脚本。
+- **`PLAN_MODE_EXIT_CODE`**（`src/lib.rs`）：`--plan-mode` 下计划未产出时的退出码，`docs/architecture/plan-mode.md` 对它有明文承诺，改它要同步文档与依赖该码值的调用方脚本。
 - **hooks 启用口径**由 `HeadlessArgs::hooks_explicit_only`（`src/headless.rs`）决定：serve 侧收紧为 `true`（内置 hook 需在配置段显式列出才启用），exec / 库侧保持 `false`（未配置即全部启用）。
 - **门控型 / 进程内 bundled 插件的装配接线**（`src/headless.rs` `bootstrap_common` / `bootstrap_session` 与 `src/reload.rs`）：builtin 注册经 `zhuye_plugin::bundled_tool_gates(enabled, disabled)` 构造 `BundledToolGates` 传入 `register_builtin_tools_with_gates`（web-search / notebook 默认开，关闭 = 不注册）；`verify-hooks` 在 explicit-only 收紧之后经 `enable_hook_names` 注入；`lsp` 走 `bootstrap_lsp` 的 `lsp_plugin_disabled` 粗粒度开关；`goal-queue` 与共享五扩展工具（`cron` / `goal` / `memory` / `preference` / `queue`，已整体迁入 `zhuye-session` 并从 `zhuye_session` re-export）经 `zhuye_session::extensions` 与 `zhuye_session::start_queue_driver` 对齐装配；包括 `model-routing` 在内的默认进程内 `RuntimePlugin` 套件通过 `zhuye_session::default_runtime_plugins` 装配，并在 `bootstrap_session` / `reload` 时接入 `prompt_sections_sink`、`traffic_transforms_sink`、`zhuye_session::open_session_audit_log` 与 `zhuye_session::reload_runtime_plugins` 同步启停及更新配置。
 - 队列工具向模型返回持久化失败，不得把失败的入队、删除、清空或模式切换描述为成功。
 - **telemetry 与 activity 开关**：sink 由 `src/runtime_config.rs` 的 `build_telemetry_sink` 构造；activity 审计是否落 `~/.zhuye/activity/activity.jsonl` 由配置段的 `activity` 开关决定（父开关 `enabled` 关闭时一并关闭）。
 - **MCP elicitation 桥接**（`src/bootstrap.rs` `bootstrap_m6`）：服务端请求转成全局 `EventMsg::McpElicitation`，回执 waiter 登记在 `AgentConfig.approval_context.mcp_elicitations`（与父子代理共享同一张表）。登记必须**先于**发事件，否则宿主极快回执会丢；宿主不回执时按 TTL（默认 300s，`ZHUYE_MCP_ELICITATION_TTL_SECS` 可调）以 `cancel` 了结（fail-closed）。
-- 改了参数面或事件形状，同步 `docs/cli.md` 的子命令总览表与 `tests/functional/` 下的能力用例。
+- 改了参数面或事件形状，同步 `docs/guides/cli.md` 的子命令总览表与 `tests/functional/` 下的能力用例。
 
 ## 禁止事项
 
 1. 不要把日志、调试信息或提示文本写到 stdout——stdout 只允许出现 JSONL 事件流。
 2. 不要绕过 `HeadlessArgs` 另起一条装配分支——exec 与 serve 必须共用同一层装配，否则两条路径的行为会漂移。
 3. 不要在 `zhuye-exec` 里引用 `zhuye-cli`，也不要把 CLI 层的解析逻辑搬进来。
-4. 不要改 `PLAN_MODE_EXIT_CODE` 而不同步 `docs/PLAN_MODE.md` 与依赖它的脚本。
+4. 不要改 `PLAN_MODE_EXIT_CODE` 而不同步 `docs/architecture/plan-mode.md` 与依赖它的脚本。
 5. 不要把 serve 侧的内置 hook 恢复成默认全开——收紧是刻意的，嵌入方的宿主工作目录里跑验证命令既慢又不可预期。
 6. 不要用 `print!` / `println!` 往 stdout 打任何非事件内容。
 
@@ -56,6 +56,6 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 
 ## 深入阅读
 
-- [docs/architecture.md](../../../docs/architecture.md) —— §1 框架边界与入口、§4 一轮执行与状态转移
-- [docs/cli.md](../../../docs/cli.md) —— `exec` / `serve` 的对外参数说明
-- [docs/PLAN_MODE.md](../../../docs/PLAN_MODE.md) —— Plan mode 流程与退出码承诺
+- [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— §1 框架边界与入口、§4 一轮执行与状态转移
+- [docs/guides/cli.md](../../../docs/guides/cli.md) —— `exec` / `serve` 的对外参数说明
+- [docs/architecture/plan-mode.md](../../../docs/architecture/plan-mode.md) —— Plan mode 流程与退出码承诺
