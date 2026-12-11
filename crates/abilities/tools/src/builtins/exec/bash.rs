@@ -840,6 +840,20 @@ mod tests {
         }
     }
 
+    /// 测试用「临时 workspace 根」。
+    ///
+    /// 修复原因:测试原先硬编码 `"/tmp"` 作 workspace,Windows 上
+    /// `Command::current_dir("/tmp")` 报 `os error 267`(目录名无效),
+    /// 导致 windows 矩阵 10 个 bash 用例失败,并连带毒化 `SANDBOX_ENV_LOCK`
+    /// 使其余用例 `PoisonError`。非 Windows 保持 `/tmp` 不变。
+    fn tmp_ws() -> std::path::PathBuf {
+        if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            std::path::PathBuf::from("/tmp")
+        }
+    }
+
     /// 测试用上下文:显式关闭 OS 沙箱。
     ///
     /// 与进程 env 解耦 —— 同文件的 env 保存/恢复测试(SANDBOX_ENV_LOCK
@@ -913,7 +927,7 @@ mod tests {
         let deltas: std::sync::Arc<std::sync::Mutex<Vec<(bool, String)>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_deltas = deltas.clone();
-        let mut ctx = unsandboxed_ctx("/tmp");
+        let mut ctx = unsandboxed_ctx(tmp_ws());
         ctx.progress = Some(crate::tool::ProgressSink(std::sync::Arc::new(
             move |is_stderr, delta| {
                 sink_deltas
@@ -975,7 +989,7 @@ mod tests {
         }
         let out = BashTool::default()
             .execute(
-                unsandboxed_ctx("/tmp"),
+                unsandboxed_ctx(tmp_ws()),
                 serde_json::json!({"cmd": "echo plain-path"}),
             )
             .await;
@@ -1013,7 +1027,7 @@ mod tests {
         let started = std::time::Instant::now();
         let out = BashTool::default()
             .execute(
-                unsandboxed_ctx("/tmp"),
+                unsandboxed_ctx(tmp_ws()),
                 serde_json::json!({"cmd": "seq 1 30000", "timeout_ms": 30000}),
             )
             .await;
@@ -1068,7 +1082,7 @@ mod tests {
     async fn progress_sink_preserves_failure_exit_code() {
         let deltas = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let captured = deltas.clone();
-        let mut ctx = unsandboxed_ctx("/tmp");
+        let mut ctx = unsandboxed_ctx(tmp_ws());
         ctx.os_sandbox = Some(false);
         ctx.progress = Some(crate::tool::ProgressSink(std::sync::Arc::new(
             move |_, delta| {
@@ -1089,7 +1103,7 @@ mod tests {
     /// 两条流都超过捕获上限时,状态行可能丢失,进程退出码仍须保留失败。
     #[tokio::test]
     async fn truncated_streams_preserve_failure_exit_code() {
-        let mut ctx = unsandboxed_ctx("/tmp");
+        let mut ctx = unsandboxed_ctx(tmp_ws());
         ctx.os_sandbox = Some(false);
         ctx.progress = Some(crate::tool::ProgressSink(std::sync::Arc::new(|_, _| {})));
         let bytes = OUTPUT_LIMIT + 1024;
@@ -1217,7 +1231,7 @@ mod tests {
         let cmd =
             format!("touch {marker} 2>/dev/null; test -f {marker} && echo WROTE || echo BLOCKED");
         let t = BashTool::default();
-        let ctx = unsandboxed_ctx("/tmp");
+        let ctx = unsandboxed_ctx(tmp_ws());
         let out = t
             .execute(ctx, serde_json::json!({"cmd": cmd, "timeout_ms": 15000}))
             .await
@@ -1259,7 +1273,7 @@ mod tests {
             std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
         }
         let t = BashTool::default();
-        let ctx = unsandboxed_ctx("/tmp");
+        let ctx = unsandboxed_ctx(tmp_ws());
         let out = t
             .execute(ctx, serde_json::json!({"cmd": "echo unsandboxed-ok"}))
             .await
@@ -1302,7 +1316,7 @@ mod tests {
             std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
         }
         let t = BashTool::default();
-        let mut ctx = unsandboxed_ctx("/tmp");
+        let mut ctx = unsandboxed_ctx(tmp_ws());
         // 显式模型来源(None 的默认也是 ModelAuthored,这里写明意图)。
         ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
         let marker = "/usr/local/.zhuye-untrusted-gate-test";
@@ -1350,7 +1364,7 @@ mod tests {
             std::env::set_var("ZHUYE_UNTRUSTED_ALLOW_BARE", "1");
         }
         let t = BashTool::default();
-        let mut ctx = unsandboxed_ctx("/tmp");
+        let mut ctx = unsandboxed_ctx(tmp_ws());
         ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
         // 裸跑下写 /tmp 内文件一定成功(与沙箱无关,证明命令真的执行了)。
         let out = t
@@ -1392,7 +1406,7 @@ mod tests {
             std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
         }
         let t = BashTool::default();
-        let mut ctx = unsandboxed_ctx("/tmp");
+        let mut ctx = unsandboxed_ctx(tmp_ws());
         ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::UserAuthored);
         let out = t
             .execute(ctx, serde_json::json!({"cmd": "echo user-bare-ok"}))
@@ -1476,7 +1490,7 @@ mod tests {
             std::env::set_var("ZHUYE_SANDBOX_STRICT", "1");
         }
         let t = BashTool::default();
-        let ctx = unsandboxed_ctx("/tmp");
+        let ctx = unsandboxed_ctx(tmp_ws());
         let out = t
             .execute(ctx, serde_json::json!({"cmd": "echo should-not-run"}))
             .await;
@@ -1561,7 +1575,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let tool = BashTool::default();
-        let ctx = unsandboxed_ctx("/tmp");
+        let ctx = unsandboxed_ctx(tmp_ws());
         let out1 = tool
             .execute(
                 ctx.clone(),
@@ -1612,7 +1626,7 @@ mod tests {
         let t = BashTool::default();
         let out = t
             .execute(
-                unsandboxed_ctx("/tmp"),
+                unsandboxed_ctx(tmp_ws()),
                 serde_json::json!({"cmd": "printf hello"}),
             )
             .await
@@ -1635,7 +1649,7 @@ mod tests {
         let t = BashTool::default();
         let out = t
             .execute(
-                unsandboxed_ctx("/tmp"),
+                unsandboxed_ctx(tmp_ws()),
                 serde_json::json!({"cmd": "exit 7"}),
             )
             .await
@@ -1651,7 +1665,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let tool = BashTool::default();
-        let ctx = unsandboxed_ctx("/tmp");
+        // 用唯一 tempdir 作 workspace(目录名含 `.tmp`,Windows / Unix 的
+        // `pwd` 回落断言都能匹配),不依赖硬编码 `/tmp`。
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = unsandboxed_ctx(ws.path());
         tool.execute(
             ctx.clone(),
             serde_json::json!({"cmd": format!("cd -- {}", shell_quote(&dir))}),
@@ -1692,7 +1709,7 @@ mod tests {
             ),
         ] {
             let out = t
-                .execute(unsandboxed_ctx("/tmp"), serde_json::json!({"cmd": cmd}))
+                .execute(unsandboxed_ctx(tmp_ws()), serde_json::json!({"cmd": cmd}))
                 .await
                 .unwrap();
             assert_eq!(out.metadata["stdout_truncated"], stdout);
@@ -1718,7 +1735,7 @@ mod tests {
         }
         let out = BashTool::default()
             .execute(
-                unsandboxed_ctx("/tmp"),
+                unsandboxed_ctx(tmp_ws()),
                 // stdout 与 stderr 双流超限:确保合并文本必然超过
                 // OUTPUT_LIMIT(stdout 单流恰好在 cap 上不会触发截断)。
                 serde_json::json!({"cmd": "seq 1 30000; seq 1 1000 1>&2", "timeout_ms": 30000}),
