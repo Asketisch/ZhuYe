@@ -552,4 +552,46 @@ describe('TS SDK 绑定层 × 真二进制', () => {
       await agent.close();
     }
   });
+
+  it('K13: disabledPlugins 与 pluginProfile + queryPlugins + plugin_disabled 闭合', async () => {
+    const agent = await ZhuyeAgent.spawn({
+      ...makeOptions(),
+      disabledPlugins: ['goal-mode'],
+    });
+    try {
+      await agent.waitReady();
+      assert.ok(agent.pluginsConfigured, '握手阶段应收到 plugins_configured');
+      assert.ok(!agent.pluginsConfigured.active_plugins.includes('goal-mode'));
+      assert.ok(agent.pluginsConfigured.disabled_plugins.includes('goal-mode'));
+      const firstGlobal = await agent.nextGlobalEvent({ timeoutMs: 2000 });
+      assert.equal(firstGlobal?.msg.type, 'session_configured');
+      const state = await agent.queryPlugins();
+      assert.equal(state.type, 'plugin_state');
+      assert.ok(!state.active_plugins.includes('goal-mode'));
+      assert.ok(state.active_plugins.includes('plan-mode'));
+      const evs = [];
+      for await (const ev of await agent.submit({ type: 'enter_goal_mode', goal: 'disabled-test' })) {
+        evs.push(ev);
+      }
+      assert.equal(evs.at(-1)?.msg.type, 'submission_closed');
+      const err = evs.find((e) => e.msg.type === 'error')?.msg;
+      assert.equal(err?.code, 'plugin_disabled');
+    } finally {
+      await agent.close();
+    }
+
+    const pureAgent = await ZhuyeAgent.spawn({
+      ...makeOptions(),
+      pluginProfile: 'pure',
+    });
+    try {
+      await pureAgent.waitReady();
+      assert.equal(pureAgent.pluginsConfigured?.profile, 'pure');
+      const pureState = await pureAgent.queryPlugins();
+      assert.equal(pureState.profile, 'pure');
+      assert.ok(!pureState.active_plugins.includes('plan-mode'));
+    } finally {
+      await pureAgent.close();
+    }
+  });
 });

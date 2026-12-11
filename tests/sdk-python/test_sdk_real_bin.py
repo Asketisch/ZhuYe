@@ -499,3 +499,40 @@ def test_K12_side_channel审批经全局队列回执(env_home: Path) -> None:
         assert finished["msg"]["type"] == "side_channel_finished"
     finally:
         agent.close()
+
+
+def test_K13_插件预设与禁用OpFailClosed(env_home: Path) -> None:
+    """K13:`plugin_profile="pure"` 与 `disabled_plugins` 经 SDK 传给真实二进制,握手读取
+    `plugins_configured`、`query_plugins()` 实时回执 `plugin_state`,且被禁用插件的控制 Op
+    返回 `plugin_disabled` 并由 `submission_closed` 正常闭合。"""
+    opts = make_options()
+    opts.disabled_plugins = ["goal-mode"]
+    agent = ZhuyeAgent.spawn(opts)
+    try:
+        cap = agent.plugins_configured
+        assert cap is not None, "应于握手期捕获 plugins_configured"
+        assert "goal-mode" not in cap["active_plugins"]
+        assert "goal-mode" in cap["disabled_plugins"]
+        state = agent.query_plugins()
+        assert state["type"] == "plugin_state"
+        assert "goal-mode" not in state["active_plugins"]
+        assert "plan-mode" in state["active_plugins"]
+        evs = drain(agent.submit_op({"type": "enter_goal_mode", "goal": "disabled-test"}))
+        types = msg_types(evs)
+        assert types[-1] == "submission_closed", f"禁用 Op 必须收尾:{types}"
+        err = next((e["msg"] for e in evs if e["msg"]["type"] == "error"), None)
+        assert err is not None and err.get("code") == "plugin_disabled", f"应返回 plugin_disabled:{evs}"
+    finally:
+        agent.close()
+
+    opts_pure = make_options()
+    opts_pure.plugin_profile = "pure"
+    agent_pure = ZhuyeAgent.spawn(opts_pure)
+    try:
+        assert agent_pure.plugins_configured is not None
+        assert agent_pure.plugins_configured["profile"] == "pure"
+        pure_state = agent_pure.query_plugins()
+        assert pure_state["profile"] == "pure"
+        assert "plan-mode" not in pure_state["active_plugins"]
+    finally:
+        agent_pure.close()

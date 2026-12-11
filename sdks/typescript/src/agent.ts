@@ -28,6 +28,9 @@ import {
   Event,
   EventMsg,
   Op,
+  PluginProfile,
+  PluginState,
+  PluginsConfigured,
   RemoteToolSpec,
   ReviewDecision,
   Submission,
@@ -88,6 +91,10 @@ export interface ZhuyeAgentOptions {
    * `[plugins].enabled_plugins`;缺省 / 空数组 = 维持配置驱动。
    */
   plugins?: string[];
+  /** 显式禁用的内置/外部插件 id 列表(以 `--disable-plugin <id>` 透传给 serve)。 */
+  disabledPlugins?: string[];
+  /** 插件装配预设档位(`'standard'` 默认全开 | `'pure'` 纯净基座)。 */
+  pluginProfile?: PluginProfile;
 }
 
 interface SpawnOptions {
@@ -98,11 +105,24 @@ interface SpawnOptions {
 }
 
 /**
- * 把 `plugins` 选项展开为 serve 的 `--plugin` 旗标序列(每个 id 一对);
- * 空 / 缺省返回 `['serve']`(配置驱动)。纯函数,便于单测断言 argv。
+ * 把插件选项展开为 serve 的 `--plugin` / `--disable-plugin` / `--plugin-profile` 参数序列。
+ * 支持兼容旧签名直接传 `plugins?: string[]`,也支持传完整的 `ZhuyeAgentOptions`。
  */
-export function serveArgs(plugins?: string[]): string[] {
-  return ['serve', ...(plugins ?? []).flatMap((p) => ['--plugin', p])];
+export function serveArgs(pluginsOrOptions?: string[] | ZhuyeAgentOptions): string[] {
+  if (pluginsOrOptions === undefined || Array.isArray(pluginsOrOptions)) {
+    return ['serve', ...(pluginsOrOptions ?? []).flatMap((p) => ['--plugin', p])];
+  }
+  const args = ['serve'];
+  for (const p of pluginsOrOptions.plugins ?? []) {
+    args.push('--plugin', p);
+  }
+  for (const p of pluginsOrOptions.disabledPlugins ?? []) {
+    args.push('--disable-plugin', p);
+  }
+  if (pluginsOrOptions.pluginProfile !== undefined) {
+    args.push('--plugin-profile', pluginsOrOptions.pluginProfile);
+  }
+  return args;
 }
 
 /** serve 子进程的句柄(spawn 后管理 stdout 行 / 待处理 future)。 */
@@ -122,6 +142,8 @@ export class ZhuyeAgent {
   private readonly pending = new Map<string, (output: ToolOutput) => void>();
   private readonly ready: Promise<void>;
   private readonly _closeListeners: Array<(err?: Error) => void> = [];
+  private _pluginsConfigured: PluginsConfigured | undefined;
+  private handshakeComplete = false;
   private closesHandled = false;
   private closed = false;
   private onceSessionConfigured: () => void = () => {};
@@ -152,7 +174,7 @@ export class ZhuyeAgent {
         process.env[ZHUYE_BIN_ENV] ??
         resolveBundledBinary() ??
         DEFAULT_BIN,
-      args: serveArgs(options.plugins),
+      args: serveArgs(options),
       cwd: options.cwd,
       env,
     };
@@ -469,6 +491,29 @@ export class ZhuyeAgent {
     });
   }
 
+  /** 等待 `session_configured` 握手完成；与 `spawn()` 分离以保留首次使用再抛握手异常的契约。 */
+  async waitReady(): Promise<void> {
+    await this.ready;
+  }
+
+  /** 握手阶段服务端广播的插件能力与 profile 快照（握手完成后可读；请先 `await agent.waitReady()` 或发起首条调用）。 */
+  get pluginsConfigured(): PluginsConfigured | undefined {
+    return this._pluginsConfigured;
+  }
+
+  /** 主动查询当前会话生效的插件状态快照（发送 `Op::QueryPlugins`）。 */
+  async queryPlugins(): Promise<PluginState> {
+    for await (const ev of await this.submit({ type: 'query_plugins' })) {
+      if (ev.msg.type === 'plugin_state') {
+        return ev.msg as PluginState;
+      }
+      if (ev.msg.type === 'error') {
+        throw new Error(`zhuye error: ${String(ev.msg.code)}: ${String(ev.msg.message)}`);
+      }
+    }
+    throw new Error('zhuye stream ended before plugin_state');
+  }
+
   /**
    * 读取一条全局事件(`id=""`:approval_request / ask_user_question /
    * token_count / permission_mode_changed 等,含握手的
@@ -560,11 +605,16 @@ export class ZhuyeAgent {
         process.stderr.write(`[zhuye-sdk] unparseable line: ${line.slice(0, 200)}\n`);
         continue;
       }
-      // 握手阶段:见 session_configured 就 resolve ready。
-      if (!this.onceSessionConfigured && ev.msg.type === 'session_configured') {
-        // onceSessionConfigured 已被 fromStdio/spawn 重新赋值,这里只是兜底。
+      // 握手阶段:plugins_configured 若在 session_configured 前抵达则缓存并维持全局队列首条兼容性。
+      if (ev.msg.type === 'plugins_configured') {
+        this._pluginsConfigured = ev.msg as PluginsConfigured;
+        if (!this.handshakeComplete && ev.id === EVENT_ID_NONE) {
+          continue;
+        }
       }
+      // 握手阶段:见 session_configured 就 resolve ready。
       if (ev.msg.type === 'session_configured') {
+        this.handshakeComplete = true;
         const cb = this.onceSessionConfigured;
         this.onceSessionConfigured = () => {};
         cb();

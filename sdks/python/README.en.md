@@ -271,7 +271,7 @@ event = agent.next_global_event(timeout_secs=5)   # blocking read of one; raises
 ### Session control Ops (submit_op)
 
 `submit_op(op)` sends any protocol Op and returns an event iterator
-(non-turn Ops finish with `submission_closed`). Full Op set (27
+(non-turn Ops finish with `submission_closed`). Full Op set (30
 kinds, one-to-one with the Rust protocol; types in `zhuye.Op`):
 
 | Category | Op | Key fields |
@@ -292,6 +292,8 @@ kinds, one-to-one with the Rust protocol; types in `zhuye.Op`):
 | tools | `register_tools` / `tool_execution_response` | usually use the `register_tool()` wrapper; no need to hand-write |
 | extensions | `rescan_extensions` | **new in v1.x**: runtime rescan of the skills directory (`.zhuye/skills`, workspace + user-level; plugin injection unaffected); returns `extensions_rescanned` (skills count, commands always false) |
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
+| background task | `kill_background_task` | **new (additive)**: terminate a running background process (`task_id`) and suppress idle completion wake |
+| plugins | `query_plugins` | **new (additive)**: query active `profile`, `active_plugins`, and `disabled_plugins`; replies with `plugin_state` and closes with `submission_closed` |
 
 Examples: switching to plan mode, submitting with thread_settings
 
@@ -332,6 +334,8 @@ does not read them; use the `set_effort` and
 | `interrupt(child_id=None)` | Interrupts an in-flight turn |
 | `approve(approval_id, decision)` | Returns an approval decision (wire form passed through) |
 | `next_global_event(timeout_secs=None) -> dict | None` | Reads a global event; raises `queue.Empty` on timeout, returns `None` after EOF |
+| `plugins_configured` (property) | Plugin preset & active/disabled snapshot emitted at handshake before `session_configured` (cached without shifting `next_global_event()` away from `session_configured`) |
+| `query_plugins() -> PluginState` | Queries the effective plugin snapshot (`Op::QueryPlugins`) |
 | `close()` | Idempotent close: Shutdown → wait 2s → force-kill; afterwards all writes are silently dropped and iterators finish |
 
 Unread global events are stored in a private temporary file and returned in order. The file is reclaimed when the queue drains; storage failures are reported when reading.
@@ -344,6 +348,9 @@ Unread global events are stored in a private temporary file and returned in orde
 | `cwd` | `None` | Working directory of the serve process |
 | `env` | `None` | Extra environment variables (merged on top of the parent environment, e.g. `ZHUYE_MODEL=mock`) |
 | `handshake_timeout_secs` | `30.0` | `session_configured` handshake timeout |
+| `plugins` | `None` | Explicit plugins to enable (`--plugin <id>`, overriding `[plugins].enabled_plugins`) |
+| `disabled_plugins` | `None` | Plugins to disable explicitly (`--disable-plugin <id>`) |
+| `plugin_profile` | `None` | Plugin profile (`"standard"` or `"pure"`, forwarded via `--plugin-profile <profile>`) |
 
 ### Data types (`from zhuye import ...`)
 
@@ -370,6 +377,8 @@ Unread global events are stored in a private temporary file and returned in orde
 
 | Variant | Channel | Description |
 |---|---|---|
+| `plugins_configured` | global (cached on `agent.plugins_configured`) | **new (additive)**: emitted at handshake before `session_configured`, carrying `profile`, `active_plugins`, `disabled_plugins`, and `bundled_plugins` |
+| `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.query_plugins()`, closed by `submission_closed` |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |
 | `turn_started` / `turn_complete` | submission | Turn start/end; complete carries `status` and `usage` |
 | `turn_aborted` | submission | Turn was interrupted, `reason ∈ user_interrupt/shutdown/error` |
@@ -391,7 +400,7 @@ Unread global events are stored in a private temporary file and returned in orde
 | `side_channel_started` / `side_channel_finished` | submission / global | side-channel agent (WP9): user-initiated concurrent agent; `finished` has the three states done / cancelled / error |
 | `side_channel_status` | submission | The response to `submit_op({"type":"query_side_channels"})` (channels snapshot array) |
 | `submission_closed` | submission | That submission's channel is drained (termination marker for non-turn Ops) |
-| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (64 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.py` |
+| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (66 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.py` |
 | `UnknownEventMsg` form | any | Unrecognized variants degrade (`type` keeps its original value), guaranteeing forward compatibility |
 
 Parallel tool arguments from OpenAI-compatible streams, Responses and

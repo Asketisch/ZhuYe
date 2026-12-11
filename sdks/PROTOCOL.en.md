@@ -76,19 +76,18 @@ types `ContentBlock` / `ToolError` (`item.rs`).
 ## 1. Startup and Handshake
 
 ```
-zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] ...
+zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--plugin <id>]... [--disable-plugin <id>]... [--plugin-profile <standard|pure>]
 ```
 
-After the process is ready, it **proactively** writes one global event
-to stdout (at this point stdin has no input yet):
+After the process is ready, it **proactively** writes two handshake global events to stdout in order — `plugins_configured` first, then `session_configured` (at this point stdin has no input yet):
 
 ```json
+{"id": "", "msg": {"type": "plugins_configured", "profile": "standard", "active_plugins": ["plan-mode", "goal-mode", "smart-prompt", "..."], "disabled_plugins": []}}
 {"id": "", "msg": {"type": "session_configured", "session_id": "<uuid>", "model": "...", "provider": "...", "approval_policy": "auto", "sandbox_policy": "workspace_only"}}
 ```
 
 The client treats receipt of `session_configured` as handshake
-complete (a 30s timeout is recommended). `id == ""` denotes a global
-event (not belonging to any submission).
+complete (a 30s timeout is recommended); `SessionConfiguredEvent` keeps all existing fields unchanged. `plugins_configured` is an additive handshake event that official SDKs cache on the agent handle **without** changing `next_global_event` / `nextGlobalEvent`'s first-item contract (`session_configured`). `id == ""` denotes a global event (not belonging to any submission).
 
 Offline testing: `ZHUYE_MODEL=mock` (optionally
 `ZHUYE_MOCK_SCRIPT=<JSONL path>`) starts the built-in mock provider,
@@ -127,6 +126,9 @@ Common Ops (full definitions in
 | `query_guard_stats` | — | **new in F01 (additive)**: query the prompt_guard verdict statistics (four counters: definition-side block/annotate + output-side block/annotate). Does not open a turn — after answering with `guard_stats`, finishes with `submission_closed`; when the guard is disabled, `enabled=false` and the counters are always 0 |
 | `mcp_elicitation_response` | `id`, `action`, optional `content` | **new (additive)**: answer an MCP server's user-interaction request (the `mcp_elicitation` event). `id` pairs with the event's `request_id`; `action ∈ accept/decline/cancel`; `content` holds the form values, keyed by the event's `kind.fields[].name` (server schema property names, not renameable); omit it for the `link` form. Without a reply the engine settles the request as `cancel` after the TTL (default 300s, tunable via `ZHUYE_MCP_ELICITATION_TTL_SECS`) — fail-closed |
 | `kill_background_task` | `task_id` | **new (additive)**: actively terminate a running background shell/command task (e.g. a long build) and suppress idle auto-wake on completion; unknown `task_id` is a no-op |
+| `query_plugins` | — | **new (additive)**: query the active plugin preset and enabled/disabled snapshot; does not open a turn — replies with `plugin_state` and closes with `submission_closed` |
+
+Fail-closed contract: when `plan-mode`, `goal-mode`, or `smart-prompt` is disabled via `--disable-plugin`, `[plugins].disabled_plugins`, or `--plugin-profile pure`, submitting its interactive Ops (`enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command`) fails closed with a single per-submission `error` (`code: "plugin_disabled"`) followed cleanly by `submission_closed`.
 
 `thread_settings` supports `model`, `approval_policy`
 (`auto` / `prompt` / `deny` / `auto_approve` /
@@ -171,6 +173,8 @@ Core variants the SDK cares about (full list in
 
 | msg.type | Key fields | Description |
 |----------|-----------|-------------|
+| `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins` | **new (additive)**: emitted at handshake before `session_configured`, reporting the active plugin profile (`standard` / `pure`) and active/disabled plugin lists |
+| `plugin_state` | `profile`, `active_plugins`, `disabled_plugins` | **new (additive)**: response to `query_plugins` with the same plugin snapshot payload, terminated by `submission_closed` |
 | `session_configured` | `session_id`, `model`, `provider` | Handshake complete (global) |
 | `turn_started` | `turn_id` | Turn begins |
 | `agent_message_delta` | `delta` | Incremental text |
@@ -181,7 +185,7 @@ Core variants the SDK cares about (full list in
 | `task_budget_snapshot` | `task_id`, `turn_id`, `estimated_tokens`, `actual_tokens`, `reserved_tokens`, `unknown_estimated_tokens`, `unknown_calls`, `estimate_overrun_tokens`, `dispatched_subagents` | Point-in-time shared task-tree budget snapshot. Idle cache warming emits a global snapshot for the originating task and turn after settlement. Estimates include later-cancelled reservations. Readings for the same `task_id` are cumulative-to-date and must not be summed across snapshots |
 | `tool_execution_request` | `call_id`, `tool`, `args` | **remote tool**: request local execution by the client (see §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | Waiting for a `tool_approval` receipt |
-| `error` | `code`, `message`, `details?` | Session-level error. Added codes: `compact_rapid_refill` (compact→refill breaker trips after 3 consecutive hits), `suspicious_empty_model_result` (`details` includes `raw_finish_reason` / `provider`), `steer_input_too_large` (`details` includes `payload_bytes` / `max_bytes`), `invalid_submission` (`details` includes `line` preview) |
+| `error` | `code`, `message`, `details?` | Session-level or per-submission error. Added codes: `plugin_disabled` (Op targets a disabled bundled plugin), `compact_rapid_refill` (compact→refill breaker trips after 3 consecutive hits), `suspicious_empty_model_result` (`details` includes `raw_finish_reason` / `provider`), `steer_input_too_large` (`details` includes `payload_bytes` / `max_bytes`), `invalid_submission` (`details` includes `line` preview) |
 | `agent_message_reset` | `reason_code`, `retry_in_ms` | **v1.10 new (additive)**: streaming call failed and will auto-retry; partial buffered output (text / thinking / unfinished tool calls) is invalidated so clients should clear stream buffers |
 | `background_task_updated` | `task_id`, `kind`, `command`, `status`, `elapsed_ms`, optional `exit_code` / `output_preview` / `auto_wake` | **new (additive)**: background task state change (`status ∈ pending/running/completed/failed/killed`) and idle auto-wake flag |
 | `workspace_changes` | `turn_id`, `workspace`, `files`, `total_added`, `total_deleted`, optional `presented_files` | **new (additive)**: deliverable file change summary emitted before `turn_complete` (`files[]` contains `path`, `kind`, `added_lines`, `deleted_lines`, `presented`, optional `diff_preview`) |
@@ -381,6 +385,6 @@ running at shutdown, that turn ends with `turn_aborted`.
 ```
 
 Current values of `code`: `invalid_submission` /
-`tool_name_invalid` / `tool_name_conflict`; the rest are the core's
+`tool_name_invalid` / `tool_name_conflict` / `plugin_disabled`; the rest are the core's
 existing error codes (see `ErrorEvent`). Error events do not
 terminate the session; the client decides whether to retry or close.

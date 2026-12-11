@@ -51,6 +51,9 @@ from .protocol import (
     Event,
     EventMsg,
     Op,
+    PluginProfile,
+    PluginsConfigured,
+    PluginState,
     RemoteToolSpec,
     ReviewDecision,
     Submission,
@@ -165,6 +168,10 @@ class ZhuyeAgentOptions:
     # `--plugin <id>` 传给 serve,**覆盖** config 的
     # [plugins].enabled_plugins;None / 空 = 维持配置驱动。
     plugins: Optional[list[str]] = None
+    # 显式禁用的内置/外部插件 id 列表(以 `--disable-plugin <id>` 透传给 serve)。
+    disabled_plugins: Optional[list[str]] = None
+    # 插件装配预设档位("standard" 默认全开 | "pure" 纯净基座)。
+    plugin_profile: Optional[PluginProfile] = None
 
 
 @dataclass
@@ -174,14 +181,18 @@ class _RegisteredTool:
 
 
 def _serve_args(options: "ZhuyeAgentOptions") -> list[str]:
-    """构造 `zhuye serve` 子命令 argv(`serve` + 显式插件旗标)。
+    """构造 `zhuye serve` 子命令 argv(`serve` + 插件开关旗标)。
 
-    `options.plugins` 每个 id 展开为一对 `--plugin <id>`;空 / None =
-    纯 `serve`(配置驱动)。纯函数,便于单测断言 argv 映射。
+    `options.plugins` 展开为 `--plugin <id>`;`options.disabled_plugins` 展开为
+    `--disable-plugin <id>`;`options.plugin_profile` 展开为 `--plugin-profile <profile>`。
     """
     args = ["serve"]
     for pid in options.plugins or []:
         args += ["--plugin", str(pid)]
+    for pid in options.disabled_plugins or []:
+        args += ["--disable-plugin", str(pid)]
+    if options.plugin_profile is not None:
+        args += ["--plugin-profile", str(options.plugin_profile)]
     return args
 
 
@@ -247,6 +258,7 @@ class ZhuyeAgent:
         self._sub_listeners: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._sub_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._plugins_configured: Optional[PluginsConfigured] = None
         self._handshake_event = threading.Event()
         self._reader_thread = threading.Thread(
             target=self._reader_loop, name="zhuye-reader", daemon=True
@@ -443,6 +455,26 @@ class ZhuyeAgent:
             )
         )
 
+    @property
+    def plugins_configured(self) -> Optional[PluginsConfigured]:
+        """握手阶段服务端上报的插件启用与 profile 快照（若服务端支持则立即可读）。"""
+        return self._plugins_configured
+
+    def query_plugins(self) -> PluginState:
+        """主动查询当前会话生效的插件状态快照（发送 `Op::QueryPlugins`）。"""
+        it = self._submit_op({"type": "query_plugins"})
+        try:
+            for ev in it:
+                msg = ev["msg"]
+                t = msg.get("type")
+                if t == "plugin_state":
+                    return msg  # type: ignore[return-value]
+                if t == "error":
+                    raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
+            raise RuntimeError("zhuye stream ended before plugin_state")
+        finally:
+            it.close()
+
     def next_global_event(self, timeout_secs: Optional[float] = None) -> Optional[Event]:
         """读取一条全局事件;超时抛 queue.Empty,stdout EOF 后返回 None。
 
@@ -543,6 +575,13 @@ class ZhuyeAgent:
     def _dispatch(self, obj: dict[str, Any]) -> None:
         """单条 Event 路由:握手、远程工具请求、全局队列或按 id 回调。"""
         msg = obj.get("msg") or {}
+        if msg.get("type") == "plugins_configured":
+            self._plugins_configured = msg  # type: ignore[assignment]
+            if not self._handshake_event.is_set() and obj.get("id", "") == EVENT_ID_NONE:
+                # 修复原因/依据:serve 握手在 session_configured 前发出 plugins_configured;
+                # 此处缓存到 `agent.plugins_configured`,同时维持既有 `next_global_event`
+                # 队列以 `session_configured` 为首条的向后兼容契约。
+                return
         if msg.get("type") == "session_configured" and not self._handshake_event.is_set():
             self._handshake_event.set()
         # 远程工具请求在 wire 上是全局事件(id="",见 PROTOCOL.md §5):

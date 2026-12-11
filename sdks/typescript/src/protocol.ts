@@ -78,7 +78,9 @@ export type Op =
   /** v1.x:查询 side-channel 快照(应答 side_channel_status)。 */
   | { type: 'query_side_channels'; id?: string }
   /** 主动终止后台命令/进程任务,并禁止后续无意义自动唤醒。 */
-  | { type: 'kill_background_task'; task_id: string };
+  | { type: 'kill_background_task'; task_id: string }
+  /** 查询当前会话生效插件与 profile 快照(应答 plugin_state)。 */
+  | { type: 'query_plugins' };
 
 export interface UserInputItem {
   type: 'text' | 'image';
@@ -225,6 +227,8 @@ export type EventMsg =
   | PlanDraftUpdated
   | PlanStep
   | PluginLoaded
+  | PluginsConfigured
+  | PluginState
   | QuotaExhausted
   | Routing
   | WorkspaceChanges
@@ -673,6 +677,35 @@ export interface PlanStep {
   total: number;
   status: 'pending' | 'in_progress' | 'completed' | 'failed';
   step: string;
+}
+
+/** 插件装配预设档位。 */
+export type PluginProfile = 'standard' | 'pure';
+
+/** 单个内置插件的当前启用状态。 */
+export interface BundledPluginStatus {
+  name: string;
+  default_enabled: boolean;
+  enabled: boolean;
+  disabled_explicitly: boolean;
+}
+
+/** 会话握手阶段广播的插件能力与 profile 快照。 */
+export interface PluginsConfigured {
+  type: 'plugins_configured';
+  profile: string;
+  active_plugins: string[];
+  disabled_plugins: string[];
+  bundled_plugins?: BundledPluginStatus[];
+}
+
+/** 响应 `Op::QueryPlugins` 返回的插件状态快照。 */
+export interface PluginState {
+  type: 'plugin_state';
+  profile: string;
+  active_plugins: string[];
+  disabled_plugins: string[];
+  bundled_plugins?: BundledPluginStatus[];
 }
 
 export interface PluginLoaded {

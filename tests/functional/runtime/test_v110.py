@@ -175,8 +175,8 @@ def _install_goal_queue_plugin(sandbox) -> None:
     assert "goal-queue@inline" in cfg["plugins"]["enabled_plugins"], f"启用态未落盘:{cfg.get('plugins')}"
 
 
-def test_V6_未启用插件时queue_goal工具不存在(serve_session, mock_script) -> None:
-    """对照组:未启用 goal-queue 插件 → 调 queue / goal 工具报 tool not found。"""
+def test_V6_未启用插件时queue工具不存在(serve_session, mock_script) -> None:
+    """对照组:未启用 goal-queue 插件 → 调 queue 工具报 tool not found(`goal` 工具属于默认开启的 `goal-mode`)。"""
     require_binary()
     script = mock_script([
         '{"type":"tool_call","name":"queue","args":{"action":"status"}}',
@@ -255,10 +255,9 @@ def test_V7_启用插件后queue工具_入队落盘并串行消费(serve_session
 
 
 def test_V8_goal工具_状态与提交Op(serve_session, mock_script, sandbox) -> None:
-    """启用 goal-queue → `goal status` 报未激活;`goal enter` 提交
-    Op(输出 enter_submitted,引擎进入 goal 模式)。"""
+    """`goal-mode` 默认开启(无需安装 `goal-queue`) → `goal status` 报未激活;`goal enter` 提交
+    Op(输出目标模式已提交,引擎进入 goal 模式)。"""
     require_binary()
-    _install_goal_queue_plugin(sandbox)
 
     script = mock_script([
         '{"type":"tool_call","name":"goal","args":{"action":"status"}}',

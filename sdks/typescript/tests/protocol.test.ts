@@ -778,4 +778,66 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
       await agent3.close();
     }
   }, 20_000);
+
+  it('握手缓存 plugins_configured 且支持 queryPlugins()', async () => {
+    const stdout = new PassThrough();
+    const stdin = new Writable({
+      write(chunk, _encoding, callback) {
+        const sub = JSON.parse(chunk.toString());
+        if (sub.op.type === 'query_plugins') {
+          stdout.write(
+            JSON.stringify({
+              id: sub.id,
+              msg: {
+                type: 'plugin_state',
+                profile: 'pure',
+                active_plugins: ['goal-mode'],
+                disabled_plugins: ['plan-mode', 'smart-prompt'],
+              },
+            }) + '\n',
+          );
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }) + '\n');
+        }
+        callback();
+      },
+    });
+    const agent = await ZhuyeAgent.fromStdio(stdin, stdout);
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'plugins_configured',
+          profile: 'pure',
+          active_plugins: ['goal-mode'],
+          disabled_plugins: ['plan-mode', 'smart-prompt'],
+        },
+      }) + '\n',
+    );
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'session_configured',
+          session_id: 's',
+          model: 'mock/mock-1',
+          provider: 'mock',
+          approval_policy: 'auto',
+          sandbox_policy: 'workspace_only',
+        },
+      }) + '\n',
+    );
+    try {
+      await agent.queryPlugins().then((state) => {
+        expect(state.type).toBe('plugin_state');
+        expect(state.profile).toBe('pure');
+        expect(state.active_plugins).toEqual(['goal-mode']);
+      });
+      expect(agent.pluginsConfigured?.profile).toBe('pure');
+      const firstGlobal = await agent.nextGlobalEvent({ timeoutMs: 2000 });
+      expect(firstGlobal?.msg.type).toBe('session_configured');
+    } finally {
+      stdout.end();
+      await agent.close();
+    }
+  });
 });

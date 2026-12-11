@@ -242,6 +242,7 @@ event = agent.next_global_event(timeout_secs=5)   # 阻塞读一条;超时抛 qu
 | 工具 | `register_tools` / `tool_execution_response` | 通常用 `register_tool()` 封装,不必手写 |
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
 | 安全 | `query_guard_stats` | **F01 新增**:查询 prompt_guard 裁决统计(定义侧/输出侧的 block 与 review 四计数);回 `guard_stats` |
+| 插件 | `query_plugins` | **新增(additive)**:查询当前会话生效 `profile`、`active_plugins` 与 `disabled_plugins`;不开 turn,应答 `plugin_state` 并以 `submission_closed` 收尾 |
 
 示例:切计划模式、带 thread_settings 提交
 
@@ -276,6 +277,8 @@ evs = list(agent.submit_op({
 | `interrupt(child_id=None)` | 打断在飞 turn |
 | `approve(approval_id, decision)` | 回审批决策(wire 形态透传) |
 | `next_global_event(timeout_secs=None) -> dict \| None` | 读全局事件;超时抛 `queue.Empty`,EOF 后返回 `None` |
+| `plugins_configured` (属性) | 握手期服务端广播的插件 preset 与生效/禁用列表快照(保持 `next_global_event()` 首条仍为 `session_configured`) |
+| `query_plugins() -> PluginState` | 主动发 `query_plugins` Op 查询当前会话生效插件快照 |
 | `close()` | 幂等关闭:Shutdown → 等 2s → 强杀;之后所有写入静默丢弃,迭代器收尾 |
 
 未读取的全局事件暂存在私有临时文件中并按序返回；队列排空后回收内容，临时存储写入失败会在读取时报告。
@@ -288,6 +291,9 @@ evs = list(agent.submit_op({
 | `cwd` | `None` | serve 进程工作目录 |
 | `env` | `None` | 追加环境变量(在父环境上合并,如 `ZHUYE_MODEL=mock`) |
 | `handshake_timeout_secs` | `30.0` | `session_configured` 握手超时 |
+| `plugins` | `None` | 显式启用插件列表(展开为 `--plugin <id>`,覆盖 `[plugins].enabled_plugins`) |
+| `disabled_plugins` | `None` | 显式禁用内置/外部插件列表(展开为 `--disable-plugin <id>`) |
+| `plugin_profile` | `None` | 插件预设(`"standard"` 默认全开启套件 / `"pure"` 纯基座内核,展开为 `--plugin-profile <profile>`) |
 
 ### 数据类型(`from zhuye import ...`)
 
@@ -308,6 +314,8 @@ evs = list(agent.submit_op({
 
 | 变体 | 通道 | 说明 |
 |---|---|---|
+| `plugins_configured` | 全局(握手缓存在 `agent.plugins_configured`) | **新增(additive)**:握手时早于 `session_configured` 下发的插件 preset 与 `active_plugins` / `disabled_plugins` / `bundled_plugins` 快照 |
+| `plugin_state` | submission | **新增(additive)**:`query_plugins` / `agent.query_plugins()` 的应答，以 `submission_closed` 收尾 |
 | `session_configured` | 全局 | 握手(session_id / model / provider / 策略) |
 | `turn_started` / `turn_complete` | submission | 回合起止;complete 带 `status` 与 `usage` |
 | `turn_aborted` | submission | 回合被打断,`reason ∈ user_interrupt/shutdown/error` |

@@ -322,6 +322,12 @@ class KillBackgroundTaskOp(TypedDict):
     task_id: str
 
 
+class QueryPluginsOp(TypedDict):
+    """查询当前会话已激活与禁用的插件状态快照(应答 `plugin_state`)。"""
+
+    type: Literal["query_plugins"]
+
+
 Op = Union[
     UserInputOp,
     CompactOp,
@@ -352,6 +358,7 @@ Op = Union[
     RegisterToolsOp,
     ToolExecutionResponseOp,
     KillBackgroundTaskOp,
+    QueryPluginsOp,
 ]
 
 
@@ -1005,6 +1012,36 @@ class WorkspaceChanges(_WorkspaceChangesOptionalFields):
     total_deleted: int
 
 
+PluginProfile = Literal["standard", "pure"]
+
+
+class BundledPluginStatus(TypedDict):
+    """单个内置插件的当前启用态。"""
+
+    name: str
+    default_enabled: bool
+    enabled: bool
+    disabled_explicitly: bool
+
+
+class _PluginsConfiguredOptionalFields(TypedDict, total=False):
+    bundled_plugins: list[BundledPluginStatus]
+
+
+class PluginsConfigured(_PluginsConfiguredOptionalFields):
+    type: Literal["plugins_configured"]
+    profile: str
+    active_plugins: list[str]
+    disabled_plugins: list[str]
+
+
+class PluginState(_PluginsConfiguredOptionalFields):
+    type: Literal["plugin_state"]
+    profile: str
+    active_plugins: list[str]
+    disabled_plugins: list[str]
+
+
 class UnknownEventMsg(TypedDict):
     """协议未识别的 EventMsg 降级形态。"""
 
@@ -1063,6 +1100,8 @@ EventMsg = Union[
     PlanDraftUpdated,
     PlanStep,
     PluginLoaded,
+    PluginsConfigured,
+    PluginState,
     QuotaExhausted,
     Routing,
     WorkspaceChanges,

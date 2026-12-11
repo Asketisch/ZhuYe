@@ -77,3 +77,25 @@ def test_新增插件选项不改变既有位置参数() -> None:
     assert options.forward_stderr is False
     assert options.plugins is None
     assert _serve_args(options) == ["serve"]
+
+
+def test_serve_args_禁用与profile选项映射() -> None:
+    """`disabled_plugins` 与 `plugin_profile` 展开为 `--disable-plugin` 与 `--plugin-profile`。"""
+    from zhuye.agent import ZhuyeAgentOptions, _serve_args
+
+    opts = ZhuyeAgentOptions(
+        plugins=["goal-mode"],
+        disabled_plugins=["plan-mode", "smart-prompt"],
+        plugin_profile="pure",
+    )
+    assert _serve_args(opts) == [
+        "serve",
+        "--plugin",
+        "goal-mode",
+        "--disable-plugin",
+        "plan-mode",
+        "--disable-plugin",
+        "smart-prompt",
+        "--plugin-profile",
+        "pure",
+    ]

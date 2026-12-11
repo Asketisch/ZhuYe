@@ -60,16 +60,17 @@ non-breaking,客户端必须容忍未知 `"type"`)。
 ## 1. 启动与握手
 
 ```
-zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] ...
+zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--plugin <id>]... [--disable-plugin <id>]... [--plugin-profile <standard|pure>]
 ```
 
-进程就绪后**主动**向 stdout 写一条全局事件(此时 stdin 还没有任何输入):
+进程就绪后**主动**向 stdout 写两条握手期全局事件（按顺序先 `plugins_configured`，随后 `session_configured`，此时 stdin 还没有任何输入）：
 
 ```json
+{"id": "", "msg": {"type": "plugins_configured", "profile": "standard", "active_plugins": ["plan-mode", "goal-mode", "smart-prompt", "..."], "disabled_plugins": []}}
 {"id": "", "msg": {"type": "session_configured", "session_id": "<uuid>", "model": "...", "provider": "...", "approval_policy": "auto", "sandbox_policy": "workspace_only"}}
 ```
 
-客户端以收到 `session_configured` 视为握手完成(建议超时 30s)。
+客户端以收到 `session_configured` 视为握手完成（建议超时 30s），`SessionConfiguredEvent` 原有字段保持不变；`plugins_configured` 属 additive 握手广播，公式化 SDK 会将其缓存在会话句柄上而**不**改变 `next_global_event` 首条事件为 `session_configured` 的约定。
 `id == ""` 表示全局事件(不隶属于任何 submission)。
 
 离线测试:`ZHUYE_MODEL=mock`(可选 `ZHUYE_MOCK_SCRIPT=<JSONL 路径>`)
@@ -102,6 +103,9 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] ...
 | `query_guard_stats` | — | **F01 新增(additive)**:查询 prompt_guard 裁决统计(定义侧拦截/标注 + 输出侧拦截/标注四计数)。不开 turn,应答 `guard_stats` 后 `submission_closed` 收尾;guard 未启用时 `enabled=false` 且计数恒 0 |
 | `mcp_elicitation_response` | `id`, `action`, 可选 `content` | **新增(additive)**:响应 MCP server 发起的用户交互请求(`mcp_elicitation` 事件)。`id` 配对事件的 `request_id`;`action ∈ accept/decline/cancel`;`content` 是表单值对象,键名取事件 `kind.fields[].name`(服务端 schema 属性名,不得改写),`link` 形态可省略。不回执时引擎按 TTL(默认 300s,`ZHUYE_MCP_ELICITATION_TTL_SECS` 可调)以 `cancel` 了结该请求(fail-closed) |
 | `kill_background_task` | `task_id` | **新增(additive)**:主动终止一个正在运行的后台命令/进程任务(如长构建),并禁止该任务终态触发空闲期自动唤醒;未知 task_id 为 noop |
+| `query_plugins` | — | **新增(additive)**:查询当前会话生效插件预设与开关快照；不开 turn，应答 `plugin_state` 后 `submission_closed` 收尾 |
+
+Fail-closed 契约：若宿主通过 `--disable-plugin`、`[plugins].disabled_plugins` 或 `--plugin-profile pure` 禁用了 `plan-mode`、`goal-mode` 或 `smart-prompt`，向对应通道提交交互 Op（`enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`）不会静默忽略，而是以该 submission `id` 返回 `error`（`code: "plugin_disabled"`）并以 `submission_closed` 收尾（不会触发重复 `error` 事件）。
 
 `thread_settings` 支持 `model`、`approval_policy`(`auto` / `prompt` / `deny` / `auto_approve` / `full_access`)、
 `sandbox_policy`(`workspace_only` / `os_sandbox` / `full_access`)和
@@ -143,6 +147,8 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 
 | msg.type | 关键字段 | 说明 |
 |---|---|---|
+| `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins` | **新增(additive)**:握手期（位于 `session_configured` 之前）广播当前生效插件 profile（`standard` / `pure`）与启用/禁用插件列表 |
+| `plugin_state` | `profile`, `active_plugins`, `disabled_plugins` | **新增(additive)**:`query_plugins` 的应答，返回与 `plugins_configured` 同结构的插件快照，并以 `submission_closed` 收尾 |
 | `session_configured` | `session_id`, `model`, `provider` | 握手完成(全局) |
 | `turn_started` | `turn_id` | turn 开始 |
 | `agent_message_delta` | `delta` | 增量文本 |
@@ -156,7 +162,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `workspace_changes` | `turn_id`, `workspace`, `files`, `total_added`, `total_deleted`, 可选 `presented_files` | **新增(additive)**:回合收尾工作区变更交付物汇总(`files[]` 含 `path` / `kind` / `added_lines` / `deleted_lines` / `presented` / 可选 `diff_preview`),在 `turn_complete` 前发出。老客户端按未知 `type` 忽略即可 |
 | `tool_execution_request` | `call_id`, `tool`, `args` | **远程工具**:请求客户端本地执行(见 §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | 等待 `tool_approval` 回执 |
-| `error` | `code`, `message`, `details?` | 会话级错误。v1.x 新增 code:`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)/ `suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)/ `steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`) |
+| `error` | `code`, `message`, `details?` | 会话级或单条 submission 级错误。新增 code:`plugin_disabled`(调用已禁用内置插件对应 Op)、`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)/ `suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)/ `steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`) |
 | `turn_complete` | `turn_id`, `status`, `usage` | turn 终态(`success` / `max_iterations` / `stopped` / `token_budget_exceeded`) |
 | `turn_aborted` | `turn_id`, `reason` | turn 被打断(终态) |
 | `shutdown_complete` | — | 会话收尾完成(终态,见 §6) |

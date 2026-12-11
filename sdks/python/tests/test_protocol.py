@@ -765,3 +765,59 @@ rl.on('line', (line) => {
             assert agent._sub_listeners == {}, f"监听器未清理: {agent._sub_listeners}"
     finally:
         agent.close()
+
+
+def test_handshake_plugins_configured_and_query_plugins() -> None:
+    """握手先发 plugins_configured 时应同步填充 agent.plugins_configured 且保留首条全局 session_configured，并支持 query_plugins()。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available for mock serve")
+    js = r"""
+console.log(JSON.stringify({
+  id: '',
+  msg: {
+    type: 'plugins_configured',
+    profile: 'pure',
+    active_plugins: ['goal-mode'],
+    disabled_plugins: ['plan-mode', 'smart-prompt'],
+    bundled_plugins: [{ name: 'plan-mode', default_enabled: true, enabled: false, disabled_explicitly: false }],
+  },
+}));
+console.log(JSON.stringify({
+  id: '',
+  msg: { type: 'session_configured', session_id: 's', model: 'mock/mock-1',
+         provider: 'mock', approval_policy: 'auto', sandbox_policy: 'workspace_only' },
+}));
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let sub;
+  try { sub = JSON.parse(line); } catch { return; }
+  if (sub.op && sub.op.type === 'shutdown') { process.exit(0); }
+  if (sub.op && sub.op.type === 'query_plugins') {
+    console.log(JSON.stringify({
+      id: sub.id,
+      msg: { type: 'plugin_state', profile: 'pure', active_plugins: ['goal-mode'], disabled_plugins: ['plan-mode'] },
+    }));
+    console.log(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }));
+  }
+});
+"""
+    proc = subprocess.Popen(
+        [node, "-e", js],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    agent = ZhuyeAgent.from_popen(proc, handshake_timeout_secs=5.0)
+    try:
+        assert agent.plugins_configured is not None
+        assert agent.plugins_configured["profile"] == "pure"
+        assert agent.plugins_configured["active_plugins"] == ["goal-mode"]
+        first_global = agent.next_global_event(timeout_secs=2)
+        assert first_global is not None
+        assert first_global["msg"]["type"] == "session_configured"
+        state = agent.query_plugins()
+        assert state["type"] == "plugin_state"
+        assert state["profile"] == "pure"
+        assert state["active_plugins"] == ["goal-mode"]
+    finally:
+        agent.close()

@@ -244,6 +244,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 | 工具 | `register_tools` / `tool_execution_response` | 通常用 `registerTool()` 封装,不必手写 |
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
 | 安全 | `query_guard_stats` | **F01 新增**:查询 prompt_guard 裁决统计(定义侧/输出侧的 block 与 review 四计数);回 `guard_stats` |
+| 插件 | `query_plugins` | **新增(additive)**:查询当前会话生效 `profile`、`active_plugins` 与 `disabled_plugins`;回 `plugin_state` 并以 `submission_closed` 收尾 |
 
 示例:切计划模式、带 thread_settings 提交
 
@@ -280,6 +281,9 @@ for await (const e of await agent.submit({
 | `interrupt(childId?): Promise<void>` | 打断在飞 turn |
 | `approve(approvalId, decision): Promise<void>` | 回审批决策(wire 形态透传) |
 | `nextGlobalEvent(opts?): Promise<Event \| null>` | 读全局事件;`timeoutMs` 到点抛错,EOF 后返回 `null` |
+| `waitReady(): Promise<void>` | 等待握手完成（不改变 `spawn()` 首次调用才抛握手错误的契约） |
+| `pluginsConfigured` (getter) | 握手阶段广播的插件 preset 与生效/禁用列表快照(不改变 `nextGlobalEvent()` 首条仍为 `session_configured`) |
+| `queryPlugins(): Promise<PluginState>` | 主动发 `query_plugins` Op 查询当前会话生效插件快照 |
 | `close(): Promise<void>` | 幂等关闭:Shutdown → 等 2s → 强杀;后续公开写入报错,迭代器收尾 |
 | `childProcess` (getter) | 暴露 serve 子进程句柄(测试/诊断用) |
 
@@ -293,6 +297,9 @@ for await (const e of await agent.submit({
 | `cwd` | `undefined` | serve 进程工作目录 |
 | `env` | `undefined` | 追加环境变量(**在 `process.env` 上合并**,如 `ZHUYE_MODEL=mock`) |
 | `handshakeTimeoutMs` | `30000` | `session_configured` 握手超时 |
+| `plugins` | `undefined` | 显式启用插件列表(展开为 `--plugin <id>`,覆盖 `[plugins].enabled_plugins`) |
+| `disabledPlugins` | `undefined` | 显式禁用内置/外部插件列表(展开为 `--disable-plugin <id>`) |
+| `pluginProfile` | `undefined` | 插件预设(`'standard'` 默认全开启套件 / `'pure'` 纯基座内核,展开为 `--plugin-profile <profile>`) |
 
 ### 工具函数(同样从包根导出)
 
@@ -320,6 +327,8 @@ for await (const e of await agent.submit({
 
 | 变体 | 通道 | 说明 |
 |---|---|---|
+| `plugins_configured` | 全局(缓存在 `agent.pluginsConfigured`) | **新增(additive)**:握手时早于 `session_configured` 下发的插件 preset 与 `active_plugins` / `disabled_plugins` / `bundled_plugins` 快照 |
+| `plugin_state` | submission | **新增(additive)**:`query_plugins` / `agent.queryPlugins()` 的应答，以 `submission_closed` 收尾 |
 | `session_configured` | 全局 | 握手(session_id / model / provider / 策略) |
 | `turn_started` / `turn_complete` | submission | 回合起止;complete 带 `status` 与 `usage` |
 | `turn_aborted` | submission | 回合被打断,`reason ∈ user_interrupt/shutdown/error` |

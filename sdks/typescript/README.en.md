@@ -281,7 +281,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // throws a ti
 `submit(op)` sends any protocol Op and returns an event
 `AsyncIterable` (non-turn Ops finish with `submission_closed`;
 you can specify the id explicitly with `{ submissionId }`). Full Op
-set (27 kinds, one-to-one with the Rust protocol; types in the
+set (30 kinds, one-to-one with the Rust protocol; types in the
 `Op` of the `zhuye` package):
 
 | Category | Op | Key fields |
@@ -298,10 +298,12 @@ set (27 kinds, one-to-one with the Rust protocol; types in the
 | steering | `steer` | `items` (optional `priority ∈ 'now'\|'attachment'`, default attachment); feed mid-turn without interrupting the in-flight turn |
 | subagent | `query_subagents` | optional `child_id`; answered with a `subagent_status` snapshot |
 | side-channel | `start_side_channel` / `cancel_side_channel` / `query_side_channels` | user-driven concurrent agent: start (`agent`+`prompt`) / cancel (`id`) / query (optional `id`, returns a `side_channel_status` snapshot) |
+| background task | `kill_background_task` | **new (additive)**: terminate a running background process (`task_id`) and suppress idle completion wake |
 | goal | `enter_goal_mode` / `exit_goal_mode` | goal + optional verify_command / token_budget |
 | tools | `register_tools` / `tool_execution_response` | usually use the `registerTool()` wrapper; no need to hand-write |
 | extensions | `rescan_extensions` | **new in v1.x**: runtime rescan of the skills directory (`.zhuye/skills`, workspace + user-level; plugin injection unaffected); returns `extensions_rescanned` (skills count, commands always false) |
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
+| plugins | `query_plugins` | **new (additive)**: query active `profile`, `active_plugins`, and `disabled_plugins`; replies with `plugin_state` and closes with `submission_closed` |
 
 Examples: switching to plan mode, submitting with thread_settings
 
@@ -344,6 +346,9 @@ does not read them; use the `set_effort` and
 | `interrupt(childId?): Promise<void>` | Interrupts an in-flight turn |
 | `approve(approvalId, decision): Promise<void>` | Returns an approval decision (wire form passed through) |
 | `nextGlobalEvent(opts?): Promise<Event | null>` | Reads a global event; throws when `timeoutMs` elapses, returns `null` after EOF |
+| `waitReady(): Promise<void>` | Awaits the handshake without changing `spawn()`'s deferred-handshake-error contract |
+| `pluginsConfigured` (getter) | Handshake plugin preset & active/disabled snapshot cached before `session_configured` (without shifting `nextGlobalEvent()` away from `session_configured`) |
+| `queryPlugins(): Promise<PluginState>` | Queries the live plugin snapshot (`Op::QueryPlugins`) |
 | `close(): Promise<void>` | Idempotent close: Shutdown → wait 2s → force-kill; subsequent public writes throw, iterators finish |
 | `childProcess` (getter) | Exposes the serve subprocess handle (for tests / diagnostics) |
 
@@ -357,6 +362,9 @@ Unread global events are stored in a private temporary file and returned in orde
 | `cwd` | `undefined` | Working directory of the serve process |
 | `env` | `undefined` | Extra environment variables (**merged on top of `process.env`**, e.g. `ZHUYE_MODEL=mock`) |
 | `handshakeTimeoutMs` | `30000` | `session_configured` handshake timeout |
+| `plugins` | `undefined` | Explicit plugins to enable (`--plugin <id>`, overriding `[plugins].enabled_plugins`) |
+| `disabledPlugins` | `undefined` | Plugins to disable explicitly (`--disable-plugin <id>`) |
+| `pluginProfile` | `undefined` | Plugin profile (`'standard'` or `'pure'`, forwarded via `--plugin-profile <profile>`) |
 
 ### Utility functions (also exported from the package root)
 
@@ -394,6 +402,8 @@ The full set of `ev.msg.type` variants (type definitions in
 
 | Variant | Channel | Description |
 |---|---|---|
+| `plugins_configured` | global (cached on `agent.pluginsConfigured`) | **new (additive)**: emitted at handshake before `session_configured`, carrying `profile`, `active_plugins`, `disabled_plugins`, and `bundled_plugins` |
+| `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.queryPlugins()`, closed by `submission_closed` |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |
 | `turn_started` / `turn_complete` | submission | Turn start/end; complete carries `status` and `usage` |
 | `turn_aborted` | submission | Turn was interrupted, `reason ∈ user_interrupt/shutdown/error` |
@@ -413,7 +423,7 @@ The full set of `ev.msg.type` variants (type definitions in
 | `error` / `stream_error` | submission | Errors (`error` is turned into an exception by `prompt()`) |
 | `shutdown_complete` | submission | Shutdown finished |
 | `submission_closed` | submission | That submission's channel is drained (termination marker for non-turn Ops) |
-| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (64 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.ts` |
+| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (66 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.ts` |
 | `UnknownEventMsg` form | any | Unrecognized variants degrade (`type` keeps its original value), guaranteeing forward compatibility |
 
 Parallel tool arguments from OpenAI-compatible streams, Responses and

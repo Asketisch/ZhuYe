@@ -85,4 +85,25 @@ describe('serveArgs 插件旗标映射', () => {
       'browser@inline',
     ]);
   });
+
+  it('ZhuyeAgentOptions 的 disabledPlugins 与 pluginProfile 展开到 argv', async () => {
+    const { serveArgs } = await import('../src/agent.js');
+    expect(
+      serveArgs({
+        plugins: ['goal-mode'],
+        disabledPlugins: ['plan-mode', 'smart-prompt'],
+        pluginProfile: 'pure',
+      }),
+    ).toEqual([
+      'serve',
+      '--plugin',
+      'goal-mode',
+      '--disable-plugin',
+      'plan-mode',
+      '--disable-plugin',
+      'smart-prompt',
+      '--plugin-profile',
+      'pure',
+    ]);
+  });
 });
