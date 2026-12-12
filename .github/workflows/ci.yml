@@ -278,8 +278,15 @@ jobs:
           set -euo pipefail
           mkdir -p target/previous-release
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*x86_64-unknown-linux-gnu.tar.gz' --dir target/previous-release
-          tar -xzf target/previous-release/*.tar.gz -C target/previous-release
+          # 修复原因:release 同时附带 zhuye-plugin-*-x86_64-unknown-linux-gnu.tar.gz 等
+          # 插件包,旧 glob `*x86_64-unknown-linux-gnu.tar.gz` 会把它们一并下载,
+          # 随后 `tar -xzf *.tar.gz` 把插件包当作 tar 的成员名而报 "Not found in archive"
+          # 使 nightly 连续失败。现仅匹配主运行时 `zhuye-<版本>-...`(版本以数字开头,
+          # 与 `zhuye-plugin-*` 不会相交),并只解压该单一归档。
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'zhuye-[0-9]*-x86_64-unknown-linux-gnu.tar.gz' --dir target/previous-release
+          archive=$(find target/previous-release -maxdepth 1 -type f -name 'zhuye-[0-9]*-x86_64-unknown-linux-gnu.tar.gz' -print -quit)
+          test -n "$archive"
+          tar -xzf "$archive" -C target/previous-release
           binary=$(find target/previous-release -type f -name zhuye -print -quit)
           test -n "$binary"
           cp "$binary" target/previous-release/zhuye-baseline
