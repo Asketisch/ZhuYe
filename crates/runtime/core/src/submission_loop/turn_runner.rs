@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
+use tracing::Instrument as _;
 use zhuye_hooks::{HookContext, HookEvent};
 use zhuye_llm::ChatMessage;
 use zhuye_protocol::{
@@ -235,167 +236,174 @@ pub(super) async fn handle_user_input(
     // v1.x 保温:新请求即将到来 → 取消在飞保温任务(真实请求会刷新缓存,重放已无意义)。
     shared.cfg.cache_warming.cancel_active();
     let turn_span = tracing::info_span!("agent.turn", sub_id = %sub_id);
-    let _turn_enter = turn_span.enter();
-
-    // P2:合并 steering 队列与未投递的已完成/失败后台任务结果。
-    if !sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX) && !sub_id.starts_with("sched-") {
-        // 用户手动发起了新回合（将顺带消费 steering_queue），取消之前挂起的自动续跑触发。
-        shared.pending_scheduled_turns.lock().clear();
-    }
-    let mut steering_items = Vec::new();
-    {
-        let mut sq = shared.steering_queue.lock();
-        for msg in sq.drain_all() {
-            // 与 pre_loop::inject_steering_messages 对齐：非 Now 优先级文本以 <system-reminder> 包裹，
-            // 防止 `[goal continuation]` 等内部挂载项作为裸用户文本落盘或暴露在 UI 气泡中。
-            let wrap_attachment =
-                !matches!(msg.priority, crate::steering_queue::SteeringPriority::Now);
-            for item in msg.items {
-                steering_items.push(match item {
-                    zhuye_protocol::UserInputItem::Text { text } if wrap_attachment => {
-                        zhuye_protocol::UserInputItem::Text {
-                            text: crate::reminder::wrap_inline(&text),
+    let spawn_span = turn_span.clone();
+    async {
+        // P2:合并 steering 队列与未投递的已完成/失败后台任务结果。
+        if !sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX) && !sub_id.starts_with("sched-")
+        {
+            // 用户手动发起了新回合（将顺带消费 steering_queue），取消之前挂起的自动续跑触发。
+            shared.pending_scheduled_turns.lock().clear();
+        }
+        let mut steering_items = Vec::new();
+        {
+            let mut sq = shared.steering_queue.lock();
+            for msg in sq.drain_all() {
+                // 与 pre_loop::inject_steering_messages 对齐：非 Now 优先级文本以 <system-reminder> 包裹，
+                // 防止 `[goal continuation]` 等内部挂载项作为裸用户文本落盘或暴露在 UI 气泡中。
+                let wrap_attachment =
+                    !matches!(msg.priority, crate::steering_queue::SteeringPriority::Now);
+                for item in msg.items {
+                    steering_items.push(match item {
+                        zhuye_protocol::UserInputItem::Text { text } if wrap_attachment => {
+                            zhuye_protocol::UserInputItem::Text {
+                                text: crate::reminder::wrap_inline(&text),
+                            }
                         }
-                    }
-                    other => other,
-                });
+                        other => other,
+                    });
+                }
             }
         }
-    }
-    let is_goal_auto_continue = sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX);
-    let mut merged_items = if is_goal_auto_continue && !steering_items.is_empty() {
-        // steering_queue 已携带目标未达标续跑上下文时，无需重复叠放外层唤醒文本
-        Vec::new()
-    } else {
-        items
-    };
-    merged_items.extend(steering_items);
-    merged_items.extend(super::input::format_background_task_items(
-        shared
-            .background_tasks
-            .drain_undelivered_finished(shared.bg_watch_policy.include_failed()),
-    ));
-
-    emit_session_configured_if_needed(shared, state, &turn_tx).await;
-
-    let model: Arc<parking_lot::RwLock<String>> = thread_settings.model.clone().map_or_else(
-        || Arc::clone(&shared.cfg.model),
-        |s| Arc::new(parking_lot::RwLock::new(s)),
-    );
-    // 子令牌继承父级(Shutdown 仍生效),`Op::Interrupt` 只 cancel 回合子令牌。
-    let cancel = shared.cfg.cancel.child_token();
-    let turn_id = TurnId::new();
-    let turn_cancel = cancel.child_token();
-    shared
-        .active_turns
-        .lock()
-        .insert(turn_id, turn_cancel.clone());
-
-    let _ = turn_tx
-        .send(Event::new(
-            sub_id.clone(),
-            EventMsg::TurnStarted(TurnStartedEvent {
-                turn_id,
-                user_message_id: Some(uuid::Uuid::new_v4().to_string()),
-            }),
-        ))
-        .await;
-
-    let serial_guard = shared.cfg.serial_turns.then(|| {
-        state.serial_running = true;
-        SerialTurnFinished(shared.serial_done_tx.clone())
-    });
-
-    let inherited_budget = shared.cfg.inherited_task_budget_slot.as_ref().map_or_else(
-        || shared.cfg.inherited_task_budget.clone(),
-        |slot| slot.read().clone(),
-    );
-    let task_budget = inherited_budget.or_else(|| {
-        shared
-            .cfg
-            .task_budget_limits
-            .clone()
-            .map(zhuye_llm::task_budget::TaskBudget::new)
-    });
-
-    let shared_turn = Arc::clone(shared);
-    let todos_slot_turn = Arc::clone(&state.todos_slot);
-    let todo_persistence_turn = Arc::clone(&state.todo_persistence);
-    let serial_history_turn = Arc::clone(&state.serial_history);
-    let mut boot_hydration_turn = state.boot_hydration.take();
-
-    // 修复原因/依据(L87):此前 `UserPromptSubmit` 与 rollout replay 在 `submission_loop`
-    // 主循环同步 `.await`,缓慢或阻塞的 user-prompt hook 会卡死整个接收循环,导致
-    // `Op::Interrupt` / `Op::Shutdown` / 审批回执全量失效;统一迁入 spawned 回合任务并
-    // 通过 `tokio::select!` 响应 `turn_cancel`,确保随时可中断。
-    tokio::spawn(async move {
-        let _serial_guard = serial_guard;
-        let Some(merged_items) = resolve_user_prompt_hook(
-            &shared_turn,
-            &turn_tx,
-            &sub_id,
-            turn_id,
-            &turn_cancel,
-            &thread_settings,
-            merged_items,
-        )
-        .await
-        else {
-            return;
+        let is_goal_auto_continue = sub_id.starts_with(super::GOAL_AUTO_CONTINUE_ID_PREFIX);
+        let mut merged_items = if is_goal_auto_continue && !steering_items.is_empty() {
+            // steering_queue 已携带目标未达标续跑上下文时，无需重复叠放外层唤醒文本
+            Vec::new()
+        } else {
+            items
         };
+        merged_items.extend(steering_items);
+        merged_items.extend(super::input::format_background_task_items(
+            shared
+                .background_tasks
+                .drain_undelivered_finished(shared.bg_watch_policy.include_failed()),
+        ));
 
-        let messages = build_initial_messages(
-            &shared_turn,
-            &turn_tx,
-            &sub_id,
-            turn_id,
-            merged_items,
-            &serial_history_turn,
-            &mut boot_hydration_turn,
-        )
-        .await;
+        emit_session_configured_if_needed(shared, state, &turn_tx).await;
 
-        let ctx = build_node_context(
-            &shared_turn,
-            &turn_tx,
-            &sub_id,
-            turn_id,
-            &turn_cancel,
-            model.clone(),
-            messages,
-            &thread_settings,
-            todos_slot_turn,
-            todo_persistence_turn,
+        let model: Arc<parking_lot::RwLock<String>> = thread_settings.model.clone().map_or_else(
+            || Arc::clone(&shared.cfg.model),
+            |s| Arc::new(parking_lot::RwLock::new(s)),
         );
+        // 子令牌继承父级(Shutdown 仍生效),`Op::Interrupt` 只 cancel 回合子令牌。
+        let cancel = shared.cfg.cancel.child_token();
+        let turn_id = TurnId::new();
+        let turn_cancel = cancel.child_token();
+        shared
+            .active_turns
+            .lock()
+            .insert(turn_id, turn_cancel.clone());
 
-        let memory_seed = shared_turn.cfg.serial_turns.then(|| ctx.messages.clone());
-        let turn_span_guard = shared_turn
-            .cfg
-            .telemetry
-            .as_ref()
-            .map(|sink| sink.enter_turn(&turn_id.to_string()));
-        let mut final_state = run_graph_with_budget(
-            StateGraph::new(AgentState::default(), ctx),
-            &turn_cancel,
-            &task_budget,
-        )
-        .await;
+        let _ = turn_tx
+            .send(Event::new(
+                sub_id.clone(),
+                EventMsg::TurnStarted(TurnStartedEvent {
+                    turn_id,
+                    user_message_id: Some(uuid::Uuid::new_v4().to_string()),
+                }),
+            ))
+            .await;
 
-        finalize_turn(
-            &shared_turn,
-            &turn_tx,
-            &sub_id,
-            turn_id,
-            &turn_cancel,
-            &model,
-            &mut final_state,
-            memory_seed,
-            &serial_history_turn,
-            task_budget.as_deref(),
-            turn_span_guard.as_ref(),
-        )
-        .await;
-    });
+        let serial_guard = shared.cfg.serial_turns.then(|| {
+            state.serial_running = true;
+            SerialTurnFinished(shared.serial_done_tx.clone())
+        });
+
+        let inherited_budget = shared.cfg.inherited_task_budget_slot.as_ref().map_or_else(
+            || shared.cfg.inherited_task_budget.clone(),
+            |slot| slot.read().clone(),
+        );
+        let task_budget = inherited_budget.or_else(|| {
+            shared
+                .cfg
+                .task_budget_limits
+                .clone()
+                .map(zhuye_llm::task_budget::TaskBudget::new)
+        });
+
+        let shared_turn = Arc::clone(shared);
+        let todos_slot_turn = Arc::clone(&state.todos_slot);
+        let todo_persistence_turn = Arc::clone(&state.todo_persistence);
+        let serial_history_turn = Arc::clone(&state.serial_history);
+        let mut boot_hydration_turn = state.boot_hydration.take();
+
+        // 修复原因/依据(L87):此前 `UserPromptSubmit` 与 rollout replay 在 `submission_loop`
+        // 主循环同步 `.await`,缓慢或阻塞的 user-prompt hook 会卡死整个接收循环,导致
+        // `Op::Interrupt` / `Op::Shutdown` / 审批回执全量失效;统一迁入 spawned 回合任务并
+        // 通过 `tokio::select!` 响应 `turn_cancel`,确保随时可中断。
+        tokio::spawn(
+            async move {
+                let _serial_guard = serial_guard;
+                let Some(merged_items) = resolve_user_prompt_hook(
+                    &shared_turn,
+                    &turn_tx,
+                    &sub_id,
+                    turn_id,
+                    &turn_cancel,
+                    &thread_settings,
+                    merged_items,
+                )
+                .await
+                else {
+                    return;
+                };
+
+                let messages = build_initial_messages(
+                    &shared_turn,
+                    &turn_tx,
+                    &sub_id,
+                    turn_id,
+                    merged_items,
+                    &serial_history_turn,
+                    &mut boot_hydration_turn,
+                )
+                .await;
+
+                let ctx = build_node_context(
+                    &shared_turn,
+                    &turn_tx,
+                    &sub_id,
+                    turn_id,
+                    &turn_cancel,
+                    model.clone(),
+                    messages,
+                    &thread_settings,
+                    todos_slot_turn,
+                    todo_persistence_turn,
+                );
+
+                let memory_seed = shared_turn.cfg.serial_turns.then(|| ctx.messages.clone());
+                let turn_span_guard = shared_turn
+                    .cfg
+                    .telemetry
+                    .as_ref()
+                    .map(|sink| sink.enter_turn(&turn_id.to_string()));
+                let mut final_state = run_graph_with_budget(
+                    StateGraph::new(AgentState::default(), ctx),
+                    &turn_cancel,
+                    &task_budget,
+                )
+                .await;
+
+                finalize_turn(
+                    &shared_turn,
+                    &turn_tx,
+                    &sub_id,
+                    turn_id,
+                    &turn_cancel,
+                    &model,
+                    &mut final_state,
+                    memory_seed,
+                    &serial_history_turn,
+                    task_budget.as_deref(),
+                    turn_span_guard.as_ref(),
+                )
+                .await;
+            }
+            .instrument(spawn_span),
+        );
+    }
+    .instrument(turn_span)
+    .await;
 }
 
 /// 首轮触发时发送 `SessionConfigured`、写 `SessionMeta` 并通告非默认权限模式。

@@ -235,6 +235,38 @@ fn parse_numstat(raw: &str) -> HashMap<String, (u32, u32)> {
     map
 }
 
+fn split_batched_git_diff(raw: &str, max_preview_bytes: usize) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_buf = String::new();
+    let flush = |path: Option<String>, mut buf: String, out: &mut HashMap<String, String>| {
+        if let Some(p) = path
+            && !buf.is_empty()
+        {
+            if buf.len() > max_preview_bytes {
+                let mut end = max_preview_bytes;
+                while end > 0 && !buf.is_char_boundary(end) {
+                    end -= 1;
+                }
+                buf.truncate(end);
+                buf.push_str("\n…(truncated)");
+            }
+            out.insert(p, buf);
+        }
+    };
+    for line in raw.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(cur_path.take(), std::mem::take(&mut cur_buf), &mut map);
+            if let Some((_, b_part)) = rest.trim_end().rsplit_once(" b/") {
+                cur_path = Some(b_part.trim_end_matches('"').replace('\\', "/"));
+            }
+        }
+        cur_buf.push_str(line);
+    }
+    flush(cur_path, cur_buf, &mut map);
+    map
+}
+
 fn count_file_lines_bounded(path: &Path) -> u32 {
     use std::io::Read;
     let Ok(file) = std::fs::File::open(path) else {
@@ -310,12 +342,34 @@ impl Hook for DeliverablesTurnHook {
         };
         let stats = parse_numstat(&numstat_raw);
 
+        let capped_entries: Vec<(String, WorkspaceChangeKind)> =
+            status_entries.into_iter().take(self.cfg.max_files).collect();
+        // 单次批量执行 `git diff --no-color -- <paths>`，消除原先每文件一次的串行子进程开销。
+        let mut diff_map = if self.cfg.include_diff_preview {
+            let diff_paths: Vec<&str> = capped_entries
+                .iter()
+                .filter(|(_, kind)| !matches!(kind, WorkspaceChangeKind::Deleted))
+                .map(|(rel, _)| rel.as_str())
+                .collect();
+            if diff_paths.is_empty() {
+                HashMap::new()
+            } else {
+                let mut args = vec!["diff", "--no-color", "--"];
+                args.extend(diff_paths);
+                run_git_bounded(workspace, &args)
+                    .await
+                    .map_or_default(|raw| split_batched_git_diff(&raw, self.cfg.max_preview_bytes))
+            }
+        } else {
+            HashMap::new()
+        };
+
         let mut files = Vec::new();
         let mut total_added = 0u32;
         let mut total_deleted = 0u32;
         let mut seen = HashSet::new();
 
-        for (rel, kind) in status_entries.into_iter().take(self.cfg.max_files) {
+        for (rel, kind) in capped_entries {
             let (mut added_lines, deleted_lines) = stats.get(&rel).copied().unwrap_or((0, 0));
             if matches!(kind, WorkspaceChangeKind::Added) && added_lines == 0 {
                 added_lines = count_file_lines_bounded(&workspace.join(&rel));
@@ -323,25 +377,7 @@ impl Hook for DeliverablesTurnHook {
             total_added = total_added.saturating_add(added_lines);
             total_deleted = total_deleted.saturating_add(deleted_lines);
             let is_presented = presented_set.iter().any(|p| p == &rel);
-            let diff_preview =
-                if self.cfg.include_diff_preview && !matches!(kind, WorkspaceChangeKind::Deleted) {
-                    run_git_bounded(workspace, &["diff", "--no-color", "--", &rel])
-                        .await
-                        .filter(|s| !s.is_empty())
-                        .map(|mut s| {
-                            if s.len() > self.cfg.max_preview_bytes {
-                                let mut end = self.cfg.max_preview_bytes;
-                                while end > 0 && !s.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                s.truncate(end);
-                                s.push_str("\n…(truncated)");
-                            }
-                            s
-                        })
-                } else {
-                    None
-                };
+            let diff_preview = diff_map.remove(&rel);
             seen.insert(rel.clone());
             files.push(WorkspaceChangeFile {
                 path: rel,

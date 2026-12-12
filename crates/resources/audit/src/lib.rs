@@ -364,10 +364,11 @@ pub fn redact_value(v: &serde_json::Value) -> serde_json::Value {
 
 /// SHA-256 小写 hex(与 prompt_guard::fingerprint 同算法)。
 pub fn fingerprint(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(out, "{b:02x}");
     }
     out
 }

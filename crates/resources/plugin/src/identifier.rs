@@ -169,8 +169,10 @@ impl std::fmt::Display for MarketplaceName {
 // ── 内部校验 ─────────────────────────────────────────────────────────
 
 fn validate_id_str(s: &str) -> Result<()> {
-    let re = regex::Regex::new(ID_RE_STR).expect("plugin ID regex is a literal and must compile");
-    if !re.is_match(s) {
+    static ID_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(ID_RE_STR).expect("plugin ID regex is a literal and must compile")
+    });
+    if !ID_RE.is_match(s) {
         return Err(PluginError::InvalidPluginId(s.to_string()));
     }
     // split 后做段级校验,捕获 marketplace 是否撞保留名。
@@ -184,8 +186,10 @@ fn validate_id_str(s: &str) -> Result<()> {
 
 fn validate_segment(s: &str, kind: &str) -> Result<()> {
     // case-insensitive 与 ID_RE_STR 一致。
-    let re = regex::Regex::new(r"(?i)^[a-z0-9][-a-z0-9._]*$").expect("segment regex is a literal");
-    if !re.is_match(s) {
+    static SEGMENT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^[a-z0-9][-a-z0-9._]*$").expect("segment regex is a literal")
+    });
+    if !SEGMENT_RE.is_match(s) {
         return Err(PluginError::Validation(format!(
             "{kind} 不符合 kebab-case: {s:?}"
         )));

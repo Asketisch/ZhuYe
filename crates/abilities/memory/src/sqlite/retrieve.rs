@@ -65,7 +65,7 @@ pub(crate) fn search_scope(
     let match_expr = build_match_expr(&query_terms);
     let now_ts = canonical_ts(*now);
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT v.version_id, v.title, v.content, bm25(entry_fts, 12.0, 1.0, 6.0) AS b
              FROM entry_fts
              JOIN entry_versions v ON v.version_id = entry_fts.rowid
@@ -239,7 +239,7 @@ pub(crate) fn record_version_reads(
     }
     let now_ts = canonical_ts(*now);
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "UPDATE entry_versions
              SET read_count = read_count + 1, last_read_at = ?1
              WHERE version_id = ?2",

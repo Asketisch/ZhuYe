@@ -16,6 +16,7 @@
 //! 过期缓存(搜索可用性优先于数据新鲜度)。
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -275,10 +276,13 @@ fn read_cache(cache_path: &Path) -> Option<CachedIndex> {
 
 /// 有界 GET(文本响应):超过 `MAX_SITEMAP_BYTES` 断流。
 async fn http_get_bounded(url: &str) -> Result<String, SkillError> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| SkillError::Fetch(format!("build reqwest client 失败: {e}")))?;
+    static DIRECTORY_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = DIRECTORY_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
     let mut resp = client
         .get(url)
         .header("User-Agent", "zhuye-skills-directory")

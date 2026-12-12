@@ -5,7 +5,7 @@
 //! 到同一模块，作为资源层的单一事实源供 `hooks` 与 `tools` 复用。
 
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use zhuye_protocol::RiskLevel;
 
@@ -193,6 +193,18 @@ pub fn classify_access(argv: &[String]) -> AccessKind {
     }
 }
 
+static INTERPRETER_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(^|[|;&]\s*)(sh|bash|zsh|fish|python3?|ruby|perl|node)(\s|$)")
+        .expect("interpreter pattern")
+});
+
+static SENSITIVE_PATH_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys|~/?\.ssh|\$home/?\.ssh)(/|[[:space:]'"]|$)"#,
+    )
+    .expect("sensitive path pattern")
+});
+
 /// 对 shell 命令做启发式分级。管道/链式命令取各段中最严等级。
 pub fn classify_command(cmd: &str) -> BashCommandClass {
     let trimmed = cmd.trim();
@@ -207,18 +219,11 @@ pub fn classify_command(cmd: &str) -> BashCommandClass {
         || trimmed.contains("<(")
         || trimmed.contains(">(")
         || trimmed.contains('\n');
-    let invokes_interpreter =
-        Regex::new(r"(^|[|;&]\s*)(sh|bash|zsh|fish|python3?|ruby|perl|node)(\s|$)")
-            .expect("interpreter pattern")
-            .is_match(&lower);
-    let touches_sensitive_path = Regex::new(
-        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys|~/?\.ssh|\$home/?\.ssh)(/|[[:space:]'"]|$)"#,
-    )
-    .expect("sensitive path pattern")
-    .is_match(&lower);
+    let invokes_interpreter = INTERPRETER_PATTERN.is_match(&lower);
+    let touches_sensitive_path = SENSITIVE_PATH_PATTERN.is_match(&lower);
 
     // 危险模式可能在管道分隔符两侧，先对整条命令扫一遍再判定复杂度短路。
-    if DANGEROUS_PATTERNS.iter().any(|re| re.is_match(&lower)) {
+    if DANGEROUS_PATTERNS.is_match(&lower) {
         return BashCommandClass::Dangerous;
     }
 
@@ -239,13 +244,13 @@ pub fn classify_command(cmd: &str) -> BashCommandClass {
 
 fn classify_segment(segment: &str) -> BashCommandClass {
     let lower = segment.to_ascii_lowercase();
-    if DANGEROUS_PATTERNS.iter().any(|re| re.is_match(&lower)) {
+    if DANGEROUS_PATTERNS.is_match(&lower) {
         return BashCommandClass::Dangerous;
     }
-    if RISKY_PATTERNS.iter().any(|re| re.is_match(&lower)) {
+    if RISKY_PATTERNS.is_match(&lower) {
         return BashCommandClass::Risky;
     }
-    if SAFE_PATTERNS.iter().any(|re| re.is_match(segment.trim())) {
+    if SAFE_PATTERNS.is_match(segment.trim()) {
         // 修复原因/依据：此前 `bash_classify` 只检查 `find -delete/-exec` 与 `>` 重定向，
         // 遗漏了 `readonly.rs` 已覆盖的 `rg --pre`、`sort -o/--compress-program`、`diff --output`
         // 与 `git -c/--exec-path/--output` 等动态执行/写文件选项，导致不同模式语义分裂。
@@ -705,8 +710,8 @@ fn classify_package_manager(program: &str, args: &[String]) -> AccessKind {
     AccessKind::Unknown
 }
 
-static DANGEROUS_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
+static DANGEROUS_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new([
         r"\bsudo\b",
         r"\bsu\s+-",
         r"rm\s+.*(-[^\s]*r|r[^\s]*-)",
@@ -729,14 +734,12 @@ static DANGEROUS_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"mv\s+/",
         r"cp\s+/",
         r"\|\s*sudo\b",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("dangerous pattern"))
-    .collect()
+    ])
+    .expect("dangerous patterns")
 });
 
-static RISKY_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
+static RISKY_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new([
         r"\bgit\s+(push|commit|merge|rebase|reset|clean|stash\s+drop)\b",
         r"\b(npm|yarn|pnpm)\s+(install|uninstall|publish|link)\b",
         r"\bcargo\s+(install|publish)\b",
@@ -747,14 +750,12 @@ static RISKY_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"\bmake\b",
         r"\bcargo\s+(build|run)\b",
         r"\bnpm\s+run\b",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("risky pattern"))
-    .collect()
+    ])
+    .expect("risky patterns")
 });
 
-static SAFE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
+static SAFE_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new([
         // awk / sed / xargs / env 可执行子命令或写文件：仅收紧到无副作用纯打印/范围查看形态。
         r"^(echo|printf)\b",
         r"^(ls|cat|head|tail|wc|pwd|which|type|date|uname|file|stat|du|df|sort|uniq)\b",
@@ -775,10 +776,8 @@ static SAFE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"^printenv\b",
         r"^true(\s|$)",
         r"^false(\s|$)",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("safe pattern"))
-    .collect()
+    ])
+    .expect("safe patterns")
 });
 
 #[cfg(test)]

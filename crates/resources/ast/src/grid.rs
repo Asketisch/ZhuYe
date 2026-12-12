@@ -17,6 +17,7 @@
 //! 唯一公开错误类型 `AstError`,经 `?` 透传到 `AstTool::execute` 转
 //! `ToolError`。P0 阶段仅在 `grid.parse()` 路径上 trace。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -290,21 +291,30 @@ impl LanguageGrid {
         self.specs.iter().map(|s| s.id.0).collect()
     }
 
-    /// 解析源代码为 tree-sitter `Tree`。P0 每次新建 `Parser`,无缓存
-    /// —— 后续 P1+ 加 `DashMap<PathBuf, Tree>` 复用。
+    /// 解析源代码为 tree-sitter `Tree`：复用线程本地 `Parser` 实例，仅在切换语言时重设 grammar。
     pub fn parse(&self, lang: LanguageId, source: &str) -> Result<Tree, AstError> {
         let spec = self
             .specs
             .iter()
             .find(|s| s.id == lang)
             .ok_or_else(|| AstError::UnsupportedLanguage(lang.0.to_string()))?;
-        let mut parser = Parser::new();
-        parser
-            .set_language(&(spec.language)())
-            .map_err(|e| AstError::Parse(format!("set_language: {e}")))?;
-        parser
-            .parse(source, None)
-            .ok_or_else(|| AstError::Parse("parser returned None".to_string()))
+        thread_local! {
+            static AST_PARSER: RefCell<(Option<LanguageId>, Parser)> = RefCell::new((None, Parser::new()));
+        }
+        AST_PARSER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.0 != Some(lang) {
+                slot.1
+                    .set_language(&(spec.language)())
+                    .map_err(|e| AstError::Parse(format!("set_language: {e}")))?;
+                slot.0 = Some(lang);
+            } else {
+                slot.1.reset();
+            }
+            slot.1
+                .parse(source, None)
+                .ok_or_else(|| AstError::Parse("parser returned None".to_string()))
+        })
     }
 }
 

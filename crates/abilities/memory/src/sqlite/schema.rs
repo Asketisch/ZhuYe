@@ -152,16 +152,15 @@ fn migrate_entry_versions_telemetry(conn: &Connection) -> Result<(), MemoryError
 
 /// 读取 meta 值;库 revision 用 [`revision`] 便捷封装。
 pub(crate) fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>, MemoryError> {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key = ?1",
-        params![key],
-        |row| row.get(0),
-    )
-    .map(Some)
-    .or_else(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(sql_err(other)),
-    })
+    let mut stmt = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = ?1")
+        .map_err(sql_err)?;
+    stmt.query_row(params![key], |row| row.get(0))
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(sql_err(other)),
+        })
 }
 
 /// 写 meta 值(UPSERT)。

@@ -45,7 +45,7 @@
 
 use std::sync::Arc;
 
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -75,12 +75,21 @@ pub struct Sanitizer {
 struct SanitizerInner {
     /// 编译后的 pattern 列表。空向量表示「no-op」(`disabled()` 情形)。
     patterns: Vec<CompiledPattern>,
+    /// 单遍多模式并行预筛集合（命中零项时零分配返回 `Cow::Borrowed`）。
+    regex_set: Option<RegexSet>,
     marker: String,
     /// 用户是否提供 `extra_patterns`。short-circuit 启发式只看默认 pattern
     /// 的 trigger 字面量;若有 extras,保守起见不走 short-circuit。
     has_extras: bool,
     /// F03:PII 处理档位(默认 `Observe`,只统计不改写)。
     pii_mode: pii::PiiMode,
+}
+
+fn compile_regex_set(patterns: &[CompiledPattern]) -> Option<RegexSet> {
+    if patterns.is_empty() {
+        return None;
+    }
+    RegexSet::new(patterns.iter().map(|p| p.regex.as_str())).ok()
 }
 
 impl Sanitizer {
@@ -90,9 +99,12 @@ impl Sanitizer {
     /// 同:`Enforce` 会改写用户看得见的输出,默认开启容易误伤(代码里的
     /// 长数字、日志里的 IP)。用户可经 `[sanitize] pii` 显式提到 `enforce`。
     pub fn with_defaults() -> Self {
+        let patterns = default_patterns();
+        let regex_set = compile_regex_set(&patterns);
         Self {
             inner: Arc::new(SanitizerInner {
-                patterns: default_patterns(),
+                patterns,
+                regex_set,
                 marker: DEFAULT_MARKER.to_string(),
                 has_extras: false,
                 pii_mode: pii::PiiMode::Observe,
@@ -105,6 +117,7 @@ impl Sanitizer {
         Self {
             inner: Arc::new(SanitizerInner {
                 patterns: Vec::new(),
+                regex_set: None,
                 marker: DEFAULT_MARKER.to_string(),
                 has_extras: false,
                 pii_mode: pii::PiiMode::Off,
@@ -124,6 +137,7 @@ impl Sanitizer {
             inner: Arc::new(SanitizerInner {
                 // 修复原因：重建默认规则会丢掉自定义规则和禁用默认规则的设置。
                 patterns: self.inner.patterns.clone(),
+                regex_set: self.inner.regex_set.clone(),
                 marker: self.inner.marker.clone(),
                 has_extras: self.inner.has_extras,
                 pii_mode: mode,
@@ -166,9 +180,11 @@ impl Sanitizer {
             }
         }
 
+        let regex_set = compile_regex_set(&patterns);
         Ok(Self {
             inner: Arc::new(SanitizerInner {
                 patterns,
+                regex_set,
                 marker,
                 has_extras: cfg.extra_patterns.as_ref().is_some_and(|v| !v.is_empty()),
                 // F03:`[sanitize] pii` 未配置时默认 Observe。
@@ -459,6 +475,23 @@ fn short_circuit_ok(text: &str, has_extras: bool) -> bool {
 pub fn sanitize_text<'a>(text: &'a str, sanitizer: &Sanitizer) -> std::borrow::Cow<'a, str> {
     if !sanitizer.is_enabled() || short_circuit_ok(text, sanitizer.inner.has_extras) {
         return std::borrow::Cow::Borrowed(text);
+    }
+    if let Some(set) = &sanitizer.inner.regex_set {
+        let matches = set.matches(text);
+        if !matches.matched_any() {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut out = text.to_string();
+        for idx in matches.iter() {
+            let pat = &sanitizer.inner.patterns[idx];
+            out = pat
+                .regex
+                .replace_all(&out, |caps: &Captures| {
+                    (pat.replace)(caps, &sanitizer.inner.marker)
+                })
+                .into_owned();
+        }
+        return std::borrow::Cow::Owned(out);
     }
     let mut out = text.to_string();
     for pat in &sanitizer.inner.patterns {

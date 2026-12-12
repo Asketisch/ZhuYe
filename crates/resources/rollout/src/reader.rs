@@ -27,21 +27,39 @@ pub(crate) async fn replay_path_from(
     path: &Path,
     offset: u64,
 ) -> Result<Vec<RolloutRecord>, RolloutError> {
+    let (records, _, _) =
+        replay_path_from_incremental(path, offset, ReplayFingerprint::default()).await?;
+    Ok(records)
+}
+
+/// 单遍流式增量读取与 FNV-1a 指纹累积，消除回放缓存的二次全文件哈希读取。
+pub(crate) async fn replay_path_from_incremental(
+    path: &Path,
+    offset: u64,
+    prev_fp: ReplayFingerprint,
+) -> Result<(Vec<RolloutRecord>, u64, ReplayFingerprint), RolloutError> {
     let mut out = Vec::new();
     if !path.exists() {
-        return Ok(out);
+        return Ok((out, 0, ReplayFingerprint::default()));
     }
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(SeekFrom::Start(offset)).await?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
+    let mut hash = prev_fp.prefix_hash;
+    let mut line_aligned = prev_fp.line_aligned;
+    let mut end_len = offset;
     loop {
         line.clear();
         // 修复原因:强杀可能把多字节字符截断。逐行读取字节,单条
         // 非法 UTF-8 只影响自身,不能让此前完整的记录一起丢失。
-        if reader.read_until(b'\n', &mut line).await? == 0 {
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
             break;
         }
+        fnv1a_update(&mut hash, &line);
+        line_aligned = line.last().copied() == Some(b'\n');
+        end_len = end_len.saturating_add(n as u64);
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -64,7 +82,14 @@ pub(crate) async fn replay_path_from(
             }
         }
     }
-    Ok(out)
+    Ok((
+        out,
+        end_len,
+        ReplayFingerprint {
+            prefix_hash: hash,
+            line_aligned,
+        },
+    ))
 }
 
 /// 按时间顺序读取会话的全部保留记录,包括任意日期目录和轮转副本。
@@ -93,11 +118,31 @@ pub(crate) async fn replay_paths(paths: &[PathBuf]) -> Result<Vec<RolloutRecord>
     Ok(combined)
 }
 
-/// 文件状态快照:缓存前缀哈希和末尾字节对齐状态。
-#[derive(Clone, Debug, PartialEq, Eq)]
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x100000001b3;
+
+#[inline]
+fn fnv1a_update(state: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *state ^= u64::from(b);
+        *state = state.wrapping_mul(FNV1A_PRIME);
+    }
+}
+
+/// 文件状态快照:缓存前缀 FNV-1a 指纹和末尾字节对齐状态，支持增量续算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReplayFingerprint {
     pub(crate) prefix_hash: u64,
     pub(crate) line_aligned: bool,
+}
+
+impl Default for ReplayFingerprint {
+    fn default() -> Self {
+        Self {
+            prefix_hash: FNV1A_OFFSET_BASIS,
+            line_aligned: true,
+        }
+    }
 }
 
 pub(crate) fn replay_fingerprint(
@@ -114,28 +159,22 @@ pub(crate) fn replay_fingerprint(
         last[0] == b'\n'
     };
     file.seek(SeekFrom::Start(0))?;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    std::io::copy(
-        &mut (&mut file).take(prefix_len),
-        &mut HashWriter(&mut hash),
-    )?;
+    let mut hash = FNV1A_OFFSET_BASIS;
+    let mut remaining = prefix_len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        fnv1a_update(&mut hash, &buf[..n]);
+        remaining = remaining.saturating_sub(n as u64);
+    }
     Ok(ReplayFingerprint {
-        prefix_hash: std::hash::Hasher::finish(&hash),
+        prefix_hash: hash,
         line_aligned,
     })
-}
-
-struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
-
-impl std::io::Write for HashWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        std::hash::Hasher::write(self.0, buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// 同一日期内先读较旧的高编号副本,最后读活跃文件;跨日期按目录升序。

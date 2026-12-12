@@ -26,7 +26,10 @@
 //! 形状、银行卡 13–19 位且通过 Luhn),不用宽泛的"数字串"规则 ——
 //! 否则时间戳、行号、token 计数都会被抹掉,工具输出失去可读性。
 
-use regex::Regex;
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 
 /// PII 处理档位。
@@ -66,6 +69,7 @@ impl PiiMode {
 }
 
 /// 单条 PII 规则。`code` 是稳定标识(审计 / 统计用)。
+#[derive(Clone)]
 pub struct PiiRule {
     pub code: &'static str,
     regex: Regex,
@@ -96,12 +100,8 @@ impl PiiRule {
     }
 }
 
-/// 默认 PII 规则集(顺序即执行顺序)。
-///
-/// 注意顺序:**身份证在手机号之前** —— 18 位身份证里含 11 位数字段,
-/// 先跑手机号会把它切成碎片。
-pub fn default_pii_rules() -> Vec<PiiRule> {
-    vec![
+static DEFAULT_PII_CACHE: LazyLock<(Vec<PiiRule>, RegexSet)> = LazyLock::new(|| {
+    let rules = vec![
         // 中国大陆身份证:18 位(17 位数字 + 校验位数字或 X)。
         // 首 6 位地区码不以 0 开头,出生日期段 8 位,顺序码 3 位。
         PiiRule::new(
@@ -124,7 +124,18 @@ pub fn default_pii_rules() -> Vec<PiiRule> {
             "PII_IPV4",
             r"\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b",
         ),
-    ]
+    ];
+    let set = RegexSet::new(rules.iter().map(|r| r.regex.as_str()))
+        .expect("default PII RegexSet must compile");
+    (rules, set)
+});
+
+/// 默认 PII 规则集(顺序即执行顺序，基于全局缓存 `Clone` 返回)。
+///
+/// 注意顺序:**身份证在手机号之前** —— 18 位身份证里含 11 位数字段,
+/// 先跑手机号会把它切成碎片。
+pub fn default_pii_rules() -> Vec<PiiRule> {
+    DEFAULT_PII_CACHE.0.clone()
 }
 
 /// PII 扫描结果(Observe 档据此上报)。
@@ -152,11 +163,15 @@ pub fn apply_pii(text: &str, mode: PiiMode, marker: &str) -> (String, PiiReport)
     if !mode.scans() {
         return (text.to_string(), PiiReport::default());
     }
-    let rules = default_pii_rules();
-    let mut out = text.to_string();
+    let (rules, set) = &*DEFAULT_PII_CACHE;
+    // 单遍 RegexSet 预筛：干净文本直接返回，零额外正则扫描。
+    if !set.is_match(text) {
+        return (text.to_string(), PiiReport::default());
+    }
+    let mut out: Cow<'_, str> = Cow::Borrowed(text);
     let mut hits = Vec::new();
     let mut total = 0usize;
-    for rule in &rules {
+    for rule in rules {
         let n = rule.count(&out);
         if n == 0 {
             continue;
@@ -164,10 +179,10 @@ pub fn apply_pii(text: &str, mode: PiiMode, marker: &str) -> (String, PiiReport)
         total += n;
         hits.push((rule.code.to_string(), n));
         if mode.rewrites() {
-            out = rule.redact(&out, marker);
+            out = Cow::Owned(rule.redact(&out, marker));
         }
     }
-    (out, PiiReport { hits, total })
+    (out.into_owned(), PiiReport { hits, total })
 }
 
 #[cfg(test)]

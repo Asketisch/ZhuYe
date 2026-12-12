@@ -16,6 +16,7 @@ use fs2::FileExt;
 use parking_lot::Mutex as SyncMutex;
 use serde::Deserialize;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
+use zeroize::Zeroize as _;
 use zhuye_llm::{AuthRequestProfile, CredentialAuthResolver, LlmError, ResolvedCredentialAuth};
 use zhuye_secrets::{OAuthSecretPayload, SecretStore, lock_filename_for, parse_secret_uri};
 
@@ -40,6 +41,38 @@ const DEAD_REFRESH_CODES: [&str; 6] = [
 
 static REFRESH_MUTEXES: LazyLock<SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
     LazyLock::new(|| SyncMutex::new(HashMap::new()));
+
+pub(super) struct UnlockOnDrop(Option<std::fs::File>);
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        if let Some(ref f) = self.0 {
+            let _ = f.unlock();
+        }
+    }
+}
+
+/// 在阻塞线程池中打开并获取独占文件锁，避免 `flock` 阻塞 Tokio 工作线程。
+pub(super) async fn acquire_exclusive_file_lock(lock_path: PathBuf) -> Option<UnlockOnDrop> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok();
+        if let Some(ref f) = file {
+            let _ = f.lock_exclusive();
+        }
+        UnlockOnDrop(file)
+    })
+    .await
+    .ok()
+}
 
 pub(super) fn refresh_mutex_for(cache_key: &str) -> Arc<AsyncMutex<()>> {
     let mut map = REFRESH_MUTEXES.lock();
@@ -265,25 +298,7 @@ impl CredentialAuthResolver for OpenAIOAuthResolver {
         let _async_guard = async_mutex.lock().await;
 
         let lock_path = lock_file_path(&self.secrets_dir, &self.secret_key);
-        let file_lock = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok();
-        if let Some(ref f) = file_lock {
-            let _ = f.lock_exclusive();
-        }
-        struct UnlockOnDrop(Option<std::fs::File>);
-        impl Drop for UnlockOnDrop {
-            fn drop(&mut self) {
-                if let Some(ref f) = self.0 {
-                    let _ = f.unlock();
-                }
-            }
-        }
-        let _file_guard = UnlockOnDrop(file_lock);
+        let _file_guard = acquire_exclusive_file_lock(lock_path).await;
 
         let reloaded = store
             .get_oauth(&self.secret_key)
@@ -389,11 +404,17 @@ struct CopilotOAuthResolver {
     session_cache: AsyncRwLock<Option<CachedCopilotSession>>,
 }
 
-#[derive(Clone)]
 struct CachedCopilotSession {
     token: String,
     expires_at_unix: i64,
     api_base: String,
+}
+
+impl Drop for CachedCopilotSession {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.api_base.zeroize();
+    }
 }
 
 #[derive(Deserialize)]
@@ -540,13 +561,14 @@ impl CredentialAuthResolver for CopilotOAuthResolver {
             expires_at_unix: traded.expires_at,
             api_base,
         };
-        *self.session_cache.write().await = Some(session.clone());
-        Ok(ResolvedCredentialAuth {
-            token: session.token,
+        let auth = ResolvedCredentialAuth {
+            token: session.token.clone(),
             extra_headers: copilot_standard_headers(&self.extra_headers),
-            base_url_override: Some(session.api_base),
+            base_url_override: Some(session.api_base.clone()),
             request_profile: AuthRequestProfile::GitHubCopilot,
-        })
+        };
+        *self.session_cache.write().await = Some(session);
+        Ok(auth)
     }
 }
 

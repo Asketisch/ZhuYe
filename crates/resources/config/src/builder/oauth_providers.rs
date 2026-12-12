@@ -4,12 +4,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use fs2::FileExt;
 use serde::Deserialize;
 use zhuye_llm::{AuthRequestProfile, CredentialAuthResolver, LlmError, ResolvedCredentialAuth};
 use zhuye_secrets::{OAuthSecretPayload, SecretStore};
 
-use super::oauth_resolver::{lock_file_path, refresh_mutex_for};
+use super::oauth_resolver::{acquire_exclusive_file_lock, lock_file_path, refresh_mutex_for};
 
 const MINIMAX_CLIENT_ID: &str = "mcode-public";
 const MINIMAX_SCOPE: &str = "agent.default";
@@ -107,26 +106,7 @@ impl CredentialAuthResolver for MiniMaxOAuthResolver {
         ));
         let _async_guard = mutex.lock().await;
 
-        std::fs::create_dir_all(&self.secrets_dir).ok();
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_file_path(&self.secrets_dir, &self.secret_key))
-            .ok();
-        if let Some(ref f) = lock_file {
-            let _ = f.lock_exclusive();
-        }
-        struct UnlockOnDrop(Option<std::fs::File>);
-        impl Drop for UnlockOnDrop {
-            fn drop(&mut self) {
-                if let Some(ref f) = self.0 {
-                    let _ = f.unlock();
-                }
-            }
-        }
-        let _flock = UnlockOnDrop(lock_file);
+        let _flock = acquire_exclusive_file_lock(lock_file_path(&self.secrets_dir, &self.secret_key)).await;
 
         let reloaded = store
             .get_oauth(&self.secret_key)

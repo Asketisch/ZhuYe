@@ -27,6 +27,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::loader::parse_skill_str;
@@ -355,10 +356,13 @@ async fn fetch_bounded_with_accept(
     max: usize,
     accept: Option<&str>,
 ) -> Result<Vec<u8>, SkillError> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| SkillError::Fetch(format!("build reqwest client 失败: {e}")))?;
+    static MARKET_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = MARKET_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
     let mut builder = client
         .get(url)
         .header("User-Agent", "zhuye-skills-marketplace");

@@ -344,8 +344,12 @@ pub(crate) async fn process_stream_events(
                 match evt {
                     Some(Ok(ChatEvent::ContentDelta(d))) => {
                         text_buf.push_str(&d);
-                        let ui_delta = unmask_stream_chunk(&mut text_unmaskers, &d);
-                        if text_unmaskers.is_empty() || !ui_delta.is_empty() {
+                        let ui_delta = if text_unmaskers.is_empty() {
+                            d
+                        } else {
+                            unmask_stream_chunk(&mut text_unmaskers, &d)
+                        };
+                        if !ui_delta.is_empty() || text_unmaskers.is_empty() {
                             let _ = ctx.event_tx.send(Event::new(
                                 ctx.sub_id.clone(),
                                 EventMsg::AgentMessageDelta(AgentMessageDelta { delta: ui_delta }),
@@ -365,11 +369,13 @@ pub(crate) async fn process_stream_events(
                     }
                     Some(Ok(ChatEvent::ThinkingDelta(d))) => {
                         // 转发 thinking delta 给 TUI(kind="raw" = token 级流式)。
-                        // 此前该变体落入下方通配符 `Some(Ok(_)) => {}` 被静默丢弃,
-                        // 导致 TUI 的 thinking 渲染(cell/adapter 已就绪)永远收不到数据。
                         thinking_buf.push_str(&d);
-                        let ui_delta = unmask_stream_chunk(&mut thinking_unmaskers, &d);
-                        if thinking_unmaskers.is_empty() || !ui_delta.is_empty() {
+                        let ui_delta = if thinking_unmaskers.is_empty() {
+                            d
+                        } else {
+                            unmask_stream_chunk(&mut thinking_unmaskers, &d)
+                        };
+                        if !ui_delta.is_empty() || thinking_unmaskers.is_empty() {
                             let _ = ctx.event_tx.send(Event::new(
                                 ctx.sub_id.clone(),
                                 EventMsg::ThinkingDelta(ThinkingDelta {

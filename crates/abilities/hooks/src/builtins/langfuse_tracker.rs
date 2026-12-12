@@ -1,5 +1,8 @@
 //! `langfuse_tracker` — SessionStart / Stop 事件导出到 tracing 或 Langfuse HTTP/OTLP。
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tracing::{info, warn};
 
@@ -76,7 +79,13 @@ impl LangfuseTracker {
                 }
             }]
         });
-        let client = reqwest::Client::new();
+        static LANGFUSE_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+        let client = LANGFUSE_HTTP.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
         match client
             .post(&url)
             .basic_auth(pk, Some(sk))
