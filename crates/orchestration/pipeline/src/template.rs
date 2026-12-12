@@ -60,6 +60,92 @@ pub fn render(
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    Normal,
+    Single,
+    Double,
+}
+
+/// 面向 shell 命令的模板渲染：根据占位符所在引号上下文自动对插入值转义/单引号包裹，防止命令注入。
+pub fn render_shell(
+    template: &str,
+    topic: &str,
+    inputs: &HashMap<String, String>,
+    node_outputs: &HashMap<String, Value>,
+) -> Result<String, PipelineError> {
+    let mut out = String::with_capacity(template.len());
+    let bytes = template.as_bytes();
+    let mut state = QuoteState::Normal;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            if let Some(end_rel) = find_close(template, i + 2) {
+                let path = template[i + 2..i + 2 + end_rel].trim();
+                let resolved = resolve(path, topic, inputs, node_outputs)?;
+                match state {
+                    QuoteState::Normal => push_shell_safe_arg(&mut out, &resolved),
+                    QuoteState::Single => out.push_str(&resolved.replace('\'', "'\\''")),
+                    QuoteState::Double => {
+                        for ch in resolved.chars() {
+                            if matches!(ch, '\\' | '"' | '$' | '`') {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                        }
+                    }
+                }
+                i = i + 2 + end_rel + 2;
+                escaped = false;
+                continue;
+            }
+        }
+        let ch_end = next_char_boundary(template, i);
+        let seg = &template[i..ch_end];
+        out.push_str(seg);
+        if seg.len() == 1 {
+            let b = seg.as_bytes()[0];
+            if escaped {
+                escaped = false;
+            } else {
+                match (state, b) {
+                    (QuoteState::Normal, b'\\') | (QuoteState::Double, b'\\') => escaped = true,
+                    (QuoteState::Normal, b'\'') => state = QuoteState::Single,
+                    (QuoteState::Single, b'\'') => state = QuoteState::Normal,
+                    (QuoteState::Normal, b'"') => state = QuoteState::Double,
+                    (QuoteState::Double, b'"') => state = QuoteState::Normal,
+                    _ => {}
+                }
+            }
+        } else {
+            escaped = false;
+        }
+        i = ch_end;
+    }
+    Ok(out)
+}
+
+fn push_shell_safe_arg(out: &mut String, val: &str) {
+    if !val.is_empty()
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'='))
+    {
+        out.push_str(val);
+    } else {
+        out.push('\'');
+        for ch in val.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+    }
+}
+
 /// 在 `template[start..]` 中找第一个 `}}`,返回相对 start 的偏移。
 /// 未找到返回 `None`。
 fn find_close(template: &str, start: usize) -> Option<usize> {

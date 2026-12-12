@@ -197,15 +197,18 @@ fn parse_porcelain_z(raw: &str) -> Vec<(String, WorkspaceChangeKind)> {
     let mut out = Vec::new();
     let mut entries = raw.split('\0').filter(|s| !s.is_empty());
     while let Some(entry) = entries.next() {
-        if entry.len() < 4 {
+        let (Some(status), Some(raw_path)) = (entry.get(..2), entry.get(3..)) else {
             continue;
-        }
-        let status = &entry[..2];
-        let path = entry[3..].to_string();
-        let kind = if status.contains('R') {
-            // porcelain -z 在 R 记录后会额外跟一个旧路径 NUL 项，消费掉保持对齐。
+        };
+        let path = raw_path.to_string();
+        let kind = if status.contains('R') || status.contains('C') {
+            // porcelain -z 在 R / C 记录后会额外跟一个源路径 NUL 项，消费掉保持对齐。
             let _ = entries.next();
-            WorkspaceChangeKind::Renamed
+            if status.contains('R') {
+                WorkspaceChangeKind::Renamed
+            } else {
+                WorkspaceChangeKind::Added
+            }
         } else if status.contains('D') {
             WorkspaceChangeKind::Deleted
         } else if status.contains('A') || status == "??" {
@@ -233,10 +236,23 @@ fn parse_numstat(raw: &str) -> HashMap<String, (u32, u32)> {
 }
 
 fn count_file_lines_bounded(path: &Path) -> u32 {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
         return 0;
     };
-    if bytes.len() > 512 * 1024 || bytes.contains(&0) {
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    if meta.len() > 512 * 1024 {
+        return 0;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if std::io::Read::take(file, 512 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > 512 * 1024
+        || bytes.contains(&0)
+    {
         return 0;
     }
     bytes.iter().filter(|b| **b == b'\n').count() as u32

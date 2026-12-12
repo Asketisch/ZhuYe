@@ -2595,6 +2595,7 @@ dependencies = [
  "parking_lot",
  "prompt",
  "protocol",
+ "sandbox",
  "serde",
  "serde_json",
  "telemetry",
@@ -5966,6 +5967,7 @@ version = "0.1.24"
 dependencies = [
  "aes-gcm",
  "chrono",
+ "fs2",
  "hkdf",
  "serde",
  "serde_json",
@@ -5973,6 +5975,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]

@@ -44,10 +44,12 @@ use std::sync::Mutex;
 
 use aes_gcm::aead::{Aead, Generate, Key, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce as AeadNonce, Nonce};
+use fs2::FileExt;
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use typenum::U12;
+use zeroize::{Zeroize, Zeroizing};
 
 /// OAuth 凭据负载加密读写与 `secret://` 引用辅助。
 pub mod oauth;
@@ -109,6 +111,13 @@ pub struct SecretStore {
     machine_key: [u8; KEY_LEN],
 }
 
+impl Drop for SecretStore {
+    fn drop(&mut self) {
+        // 销毁存储实例时强制清零内存中的主密钥。
+        self.machine_key.zeroize();
+    }
+}
+
 /// 手写 Debug:**绝不**输出 machine key 字节。
 impl std::fmt::Debug for SecretStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -125,16 +134,14 @@ impl SecretStore {
         let _guard = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        let _flock = acquire_flock(&dir, true)?;
         let key_path = dir.join(".machine.key");
-        let machine_key: [u8; KEY_LEN] = if key_path.exists() {
-            check_unix_key_perms(&key_path)?;
-            let bytes = std::fs::read(&key_path)?;
-            bytes
-                .try_into()
-                .map_err(|v: Vec<u8>| SecretError::BadKeyLen { got: v.len() })?
+        let machine_key: [u8; KEY_LEN] = if std::fs::symlink_metadata(&key_path).is_ok() {
+            read_machine_key_checked(&key_path)?
         } else {
-            let key = Key::<Aes256Gcm>::generate();
+            let mut key = Key::<Aes256Gcm>::generate();
             let bytes: [u8; KEY_LEN] = key.into();
+            key.zeroize();
             write_new_0600(&key_path, &bytes)?;
             bytes
         };
@@ -147,13 +154,15 @@ impl SecretStore {
             return Err(SecretError::Corrupt("entry name must not be empty".into()));
         }
         let _guard = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = acquire_flock(&self.dir, true)?;
         let mut store = self.read_store()?;
         // 每条目独立 salt + nonce:同明文两次写入密文无关。
         let mut salt = [0u8; SALT_LEN];
-        let salt_bytes = Key::<Aes256Gcm>::generate();
+        let mut salt_bytes = Key::<Aes256Gcm>::generate();
         salt.copy_from_slice(&salt_bytes[..SALT_LEN]);
+        salt_bytes.zeroize();
         let entry_key = derive_entry_key(&self.machine_key, &salt);
-        let cipher = Aes256Gcm::new_from_slice(&entry_key)
+        let cipher = Aes256Gcm::new_from_slice(&*entry_key)
             .map_err(|_| SecretError::Corrupt("key init".into()))?;
         let nonce = AeadNonce::<U12>::generate();
         let aad = aad_for(name);
@@ -181,6 +190,7 @@ impl SecretStore {
     /// 取一条密钥;不存在 → `Ok(None)`;认证失败 → Err。
     pub fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
         let _guard = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = acquire_flock(&self.dir, false)?;
         let store = self.read_store()?;
         let Some(entry) = store.entries.get(name) else {
             return Ok(None);
@@ -198,23 +208,25 @@ impl SecretStore {
             )));
         }
         let entry_key = derive_entry_key(&self.machine_key, &salt);
-        let cipher = Aes256Gcm::new_from_slice(&entry_key)
+        let cipher = Aes256Gcm::new_from_slice(&*entry_key)
             .map_err(|_| SecretError::Corrupt("key init".into()))?;
         let aad = aad_for(name);
         let nonce_array: [u8; NONCE_LEN] = nonce_bytes.try_into().map_err(|v: Vec<u8>| {
             SecretError::Corrupt(format!("nonce len {} != {NONCE_LEN}", v.len()))
         })?;
         let nonce = Nonce::<U12>::from(nonce_array);
-        let pt = cipher
-            .decrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: &ct,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| SecretError::AuthFailed(name.to_string()))?;
-        String::from_utf8(pt)
+        let pt = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &nonce,
+                    aes_gcm::aead::Payload {
+                        msg: &ct,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| SecretError::AuthFailed(name.to_string()))?,
+        );
+        String::from_utf8(pt.as_slice().to_vec())
             .map(Some)
             .map_err(|_| SecretError::Corrupt("plaintext not utf-8".into()))
     }
@@ -222,6 +234,7 @@ impl SecretStore {
     /// 删除一条;返回是否存在。
     pub fn delete(&self, name: &str) -> Result<bool, SecretError> {
         let _guard = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = acquire_flock(&self.dir, true)?;
         let mut store = self.read_store()?;
         if store.entries.remove(name).is_none() {
             return Ok(false);
@@ -233,6 +246,7 @@ impl SecretStore {
     /// 列出全部条目名(排序)。
     pub fn list(&self) -> Result<Vec<String>, SecretError> {
         let _guard = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = acquire_flock(&self.dir, false)?;
         let store = self.read_store()?;
         Ok(store.entries.keys().cloned().collect())
     }
@@ -296,11 +310,11 @@ fn aad_for(name: &str) -> Vec<u8> {
     format!("zhuye-secrets:v{FORMAT_VERSION}:{name}").into_bytes()
 }
 
-/// HKDF-SHA256(machine_key, salt) → 32B 条目密钥。
-fn derive_entry_key(machine_key: &[u8; KEY_LEN], salt: &[u8; SALT_LEN]) -> [u8; KEY_LEN] {
+/// HKDF-SHA256(machine_key, salt) → 32B 条目密钥(Zeroizing 包装防驻留)。
+fn derive_entry_key(machine_key: &[u8; KEY_LEN], salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
     let hk = Hkdf::<Sha256>::new(Some(salt), machine_key);
-    let mut okm = [0u8; KEY_LEN];
-    hk.expand(b"zhuye-secrets entry", &mut okm)
+    let mut okm = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(b"zhuye-secrets entry", okm.as_mut())
         .expect("HKDF expand with valid length");
     okm
 }
@@ -326,18 +340,54 @@ fn hex_decode(s: &str, what: &str) -> Result<Vec<u8>, SecretError> {
         .collect()
 }
 
-#[cfg(unix)]
-fn check_unix_key_perms(path: &Path) -> Result<(), SecretError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)?.permissions().mode();
-    // group/other 任何读写位 → 拒绝(fail-closed)。
-    if mode & 0o077 != 0 {
+/// 获取跨进程文件级建议锁(.secrets.lock)，与进程内 `STORE_IO_LOCK` 配合防并发写冲突。
+fn acquire_flock(dir: &Path, exclusive: bool) -> Result<std::fs::File, SecretError> {
+    let lock_path = dir.join(".secrets.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    if exclusive {
+        file.lock_exclusive()?;
+    } else {
+        file.lock_shared()?;
+    }
+    Ok(file)
+}
+
+/// 拒绝符号链接并校验已打开 FD 的 unix 权限，防止读取被调包的 `.machine.key`。
+fn read_machine_key_checked(path: &Path) -> Result<[u8; KEY_LEN], SecretError> {
+    use std::io::Read;
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(SecretError::InsecureKeyPermissions(path.to_path_buf()));
     }
-    Ok(())
+    let file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(SecretError::InsecureKeyPermissions(path.to_path_buf()));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_LEN));
+    std::io::Read::take(file, (KEY_LEN + 1) as u64).read_to_end(&mut bytes)?;
+    let len = bytes.len();
+    if len != KEY_LEN {
+        return Err(SecretError::BadKeyLen { got: len });
+    }
+    let mut key = [0u8; KEY_LEN];
+    key.copy_from_slice(&bytes[..KEY_LEN]);
+    Ok(key)
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 fn check_unix_key_perms(_path: &Path) -> Result<(), SecretError> {
     Ok(())
 }

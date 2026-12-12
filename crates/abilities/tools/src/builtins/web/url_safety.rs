@@ -34,18 +34,23 @@ use url::Url;
 /// host 是域名(非 IP 字面量)时恒返回 `false` —— 解析后比对由
 /// `web_fetch::resolve_and_validate_host` 负责。
 pub fn is_blocked_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.contains('\\') || lower.is_empty() {
+        return true;
+    }
+    let normalized = lower.trim_end_matches('.');
     if matches!(
-        lower.as_str(),
-        "localhost" | "ip6-localhost" | "ip6-loopback"
-    ) {
+        normalized,
+        "localhost" | "ip6-localhost" | "ip6-loopback" | "0.0.0.0" | "::"
+    ) || normalized.ends_with(".localhost")
+    {
         return true;
     }
     // IPv6 字面量:剥方括号 → `::1` / `fe80::1%eth0`
-    let without_brackets = lower
+    let without_brackets = normalized
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&lower);
+        .unwrap_or(normalized);
     // IPv6 zone-id 剥离:`fe80::1%eth0` → `fe80::1`
     let host_no_zone = without_brackets
         .split('%')
@@ -54,8 +59,50 @@ pub fn is_blocked_host(host: &str) -> bool {
     if let Ok(ip) = host_no_zone.parse::<IpAddr>() {
         return is_blocked_ip(&ip);
     }
+    // 识别八进制/十六进制/单整数 IPv4 变形（如 0177.0.0.1、0x7f000001、2130706433）。
+    if let Some(v4) = parse_nonstandard_ipv4(host_no_zone) {
+        return is_blocked_v4(&v4);
+    }
     // host 是 hostname(不是 IP 字面量):解析后比对见 web_fetch::resolve_and_validate_host。
     false
+}
+
+/// 解析非标准进制/段数的 IPv4 字面量（十进制整数 / 十六进制 / 八进制分段），防止直接传串绕过标准解析。
+fn parse_nonstandard_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    fn parse_part(part: &str) -> Option<u32> {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (!hex.is_empty()).then(|| u32::from_str_radix(hex, 16).ok())?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u32::from_str_radix(&part[1..], 8).ok()
+        } else {
+            part.parse::<u32>().ok()
+        }
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    match parts.as_slice() {
+        [a] => parse_part(a).map(Ipv4Addr::from),
+        [a, b] => {
+            let va = parse_part(a)?;
+            let vb = parse_part(b)?;
+            (va <= 0xff && vb <= 0x00ff_ffff).then(|| Ipv4Addr::from((va << 24) | vb))
+        }
+        [a, b, c] => {
+            let va = parse_part(a)?;
+            let vb = parse_part(b)?;
+            let vc = parse_part(c)?;
+            (va <= 0xff && vb <= 0xff && vc <= 0xffff)
+                .then(|| Ipv4Addr::from((va << 24) | (vb << 16) | vc))
+        }
+        [a, b, c, d] => {
+            let va = parse_part(a)?;
+            let vb = parse_part(b)?;
+            let vc = parse_part(c)?;
+            let vd = parse_part(d)?;
+            (va <= 0xff && vb <= 0xff && vc <= 0xff && vd <= 0xff)
+                .then(|| Ipv4Addr::new(va as u8, vb as u8, vc as u8, vd as u8))
+        }
+        _ => None,
+    }
 }
 
 pub fn is_blocked_ip(ip: &IpAddr) -> bool {

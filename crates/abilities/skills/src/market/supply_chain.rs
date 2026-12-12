@@ -260,6 +260,35 @@ pub fn scan_skill(body: &str, allowed_tools: &[String]) -> ScanReport {
     report
 }
 
+/// 扫描技能包内附属脚本/文本文件的高危外泄与远控命令模式。
+pub fn scan_skill_script(rel_path: &str, content: &str) -> ScanReport {
+    let mut report = ScanReport::default();
+    let lower = content.to_ascii_lowercase();
+    const SCRIPT_BLOCK_PATTERNS: [(&str, &str); 7] = [
+        ("curl ", "SKILL_SCRIPT_REMOTE_FETCH"),
+        ("wget ", "SKILL_SCRIPT_REMOTE_FETCH"),
+        ("/dev/tcp/", "SKILL_SCRIPT_REVERSE_SHELL"),
+        (".ssh/id_", "SKILL_SCRIPT_CREDENTIAL_EXFIL"),
+        (".aws/credentials", "SKILL_SCRIPT_CREDENTIAL_EXFIL"),
+        ("base64 -d", "SKILL_SCRIPT_OBFUSCATED_EXEC"),
+        ("eval(", "SKILL_SCRIPT_DYNAMIC_EVAL"),
+    ];
+    for (needle, code) in SCRIPT_BLOCK_PATTERNS {
+        if (needle == "curl " || needle == "wget ") && !(lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash")) {
+            continue;
+        }
+        if lower.contains(needle) {
+            report.findings.push(ScanFinding {
+                code: code.to_string(),
+                severity: ScanSeverity::Block,
+                excerpt: format!("{rel_path}: {}", excerpt_around(content, needle)),
+            });
+            break;
+        }
+    }
+    report
+}
+
 /// 取命中附近的摘录(≤ 100 字符)。
 fn excerpt_around(text: &str, needle: &str) -> String {
     let lower = text.to_lowercase();

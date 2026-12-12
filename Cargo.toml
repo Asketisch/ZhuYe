@@ -228,6 +228,7 @@ hkdf        = "0.13"
 
 # Prompt 构建
 minijinja = "2"
+zeroize   = "1.8"
 
 # Rollout 回放
 chrono = { version = "0.4", features = ["serde"] }

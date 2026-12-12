@@ -104,9 +104,9 @@ impl NodeRunner for ShellNodeRunner {
     }
 
     async fn run(&self, ctx: &NodeContext) -> Result<NodeOutcome, PipelineError> {
-        // 1. 渲染命令模板(支持流水线 `--input key=value` 与上游 outputs)。
+        // 1. 渲染命令模板(按引号上下文对变量值安全转义,防命令注入)。
         let upstream: HashMap<String, serde_json::Value> = ctx.inputs.clone();
-        let command = template::render(&self.command, &ctx.topic, &ctx.pipeline_inputs, &upstream)
+        let command = template::render_shell(&self.command, &ctx.topic, &ctx.pipeline_inputs, &upstream)
             .map_err(|e| {
                 PipelineError::node_msg(self.name.clone(), format!("template render failed: {e}"))
             })?;

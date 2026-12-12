@@ -87,7 +87,7 @@ impl MarketplaceFetcher for GitFetcher {
         if let Some(r) = &git_ref {
             cmd.arg("--branch").arg(r);
         }
-        cmd.arg(&url).arg(&tmp);
+        cmd.arg("--").arg(&url).arg(&tmp);
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let output = cmd
             .output()
@@ -109,7 +109,7 @@ impl MarketplaceFetcher for GitFetcher {
             && let Some(sha) = &sha
         {
             let mut cmd = Command::new("git");
-            cmd.current_dir(&tmp).arg("checkout").arg(sha);
+            cmd.current_dir(&tmp).arg("checkout").arg(sha).arg("--");
             cmd.stdout(Stdio::null()).stderr(Stdio::piped());
             let output = cmd
                 .output()

@@ -482,6 +482,8 @@ impl Tool for BashTool {
                         &mut sandbox.writable_dirs,
                     ));
                     forced.allow_network = sandbox.allow_network;
+                    forced.network_allowlist = std::mem::take(&mut sandbox.network_allowlist);
+                    forced.strict_network = sandbox.strict_network;
                     forced.protected_paths = std::mem::take(&mut sandbox.protected_paths);
                     forced.strict_paths = sandbox.strict_paths;
                     forced.git_snapshot = sandbox.git_snapshot.clone();
@@ -692,29 +694,17 @@ impl Tool for BashTool {
             }
         }
         if text.len() > OUTPUT_LIMIT {
-            // v1.7 截断落盘:已捕获输出(stdout/stderr 分段)写到
-            // `<workspace>/.zhuye/spill/`(v1.11 F5:原写 /tmp —— read 工具
-            // 有 workspace 边界检查,模型按提示读回会被 PathEscape 拒掉,
-            // 「落盘供读回」的承诺形同虚设。`.zhuye/` 在边界内,与
-            // `.zhuye/plan` 同款先例;workspace 缺失时退回 /tmp)。
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let spill_dir = workspace.join(".zhuye").join("spill");
-            let spill_path = spill_dir.join(format!("bash-{}-{nanos}.log", std::process::id()));
-            let mut spill = cleaned_out;
+            // v1.7 截断落盘:通过 PinnedWrite 安全写入 `<workspace>/.zhuye/spill/`(0o600, 防符号链接跟随)。
+            let mut spill_text = String::from_utf8_lossy(&cleaned_out).into_owned();
             if !cleaned_err.is_empty() {
-                spill.extend_from_slice(b"\n\n--- stderr ---\n");
-                spill.extend_from_slice(&cleaned_err);
+                spill_text.push_str("\n\n--- stderr ---\n");
+                spill_text.push_str(&String::from_utf8_lossy(&cleaned_err));
             }
-            let spilled = std::fs::create_dir_all(&spill_dir)
-                .and_then(|_| std::fs::write(&spill_path, &spill))
-                .is_ok();
-            // 0.8:`String::truncate` 在非 char 边界会 panic(一个汉字 3 字节,
-            // 恰好切在第二 / 第三字节就炸)。改用协议层提供的安全截断。
+            let spill_res = crate::sandbox::write_spill_text(&workspace, &spill_text);
+            // 0.8:`String::truncate` 在非 char 边界会 panic。改用协议层提供的安全截断。
             zhuye_protocol::truncate_string_in_place(&mut text, OUTPUT_LIMIT);
             text.push_str("\n... [truncated]");
-            if spilled {
+            if let Ok(spill_path) = spill_res {
                 text.push_str(&format!("\n[已捕获输出已落盘: {}]", spill_path.display()));
             }
         }

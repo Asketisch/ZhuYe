@@ -23,8 +23,11 @@ pub struct LoadedSkill {
 pub fn load(spec: &SkillSpec, plugin_root: &Path) -> Result<Vec<LoadedSkill>> {
     let dirs: Vec<PathBuf> = match spec {
         SkillSpec::None => return Ok(Vec::new()),
-        SkillSpec::Path(p) => vec![plugin_root.join(p)],
-        SkillSpec::Paths(paths) => paths.iter().map(|p| plugin_root.join(p)).collect(),
+        SkillSpec::Path(p) => vec![super::resolve_within_plugin_root(plugin_root, p, "skill")?],
+        SkillSpec::Paths(paths) => paths
+            .iter()
+            .map(|p| super::resolve_within_plugin_root(plugin_root, p, "skill"))
+            .collect::<Result<Vec<_>>>()?,
     };
 
     let mut out = Vec::new();

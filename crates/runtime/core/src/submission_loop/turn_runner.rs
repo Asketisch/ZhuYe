@@ -12,7 +12,7 @@ use zhuye_protocol::{
 };
 use zhuye_tools::ApprovalGate;
 
-use super::input::user_input_items_to_messages;
+use super::input::resolve_user_input_items;
 use super::{LoopState, SessionShared};
 use crate::config::{CacheHandles, CompactionHandles, M4Deps, NodeRuntimeEnv};
 use crate::graph::StateGraph;
@@ -628,7 +628,7 @@ async fn build_initial_messages(
         });
     }
 
-    let messages = user_input_items_to_messages(merged_items, &shared.cfg.current_workspace());
+    let messages = resolve_user_input_items(merged_items, shared.cfg.current_workspace()).await;
     let basis = crate::ledger::SessionLedger::load_turn_history_basis(
         &shared.cfg,
         shared.session_id,

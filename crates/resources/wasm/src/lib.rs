@@ -19,12 +19,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine as WasmEngine, Store};
+use wasmtime::{Config, Engine as WasmEngine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::WasiCtx;
 
 use zhuye_hooks::{HookDecision, HookError, HookEvent, SystemMessage};
@@ -145,7 +145,40 @@ impl PluginKvStore {
 // 生成类型:zhuye_hook::ZhuyeHookWorld / zhuye_tool::ZhuyeToolWorld
 // (bindgen 按包名分层)。
 
-/// 进程级单例引擎(epoch 中断开启 + ticker 线程)。构造一次全仓共享
+/// 进程级按需 epoch ticker 同步器：零活跃 WASM 调用时条件变量挂起，避免空转唤醒。
+struct EpochTickerState {
+    active_calls: Mutex<usize>,
+    cv: Condvar,
+}
+
+static EPOCH_TICKER: std::sync::OnceLock<Arc<EpochTickerState>> = std::sync::OnceLock::new();
+
+struct ActiveEpochGuard(&'static Arc<EpochTickerState>);
+
+impl ActiveEpochGuard {
+    fn enter() -> Self {
+        let state = EPOCH_TICKER.get_or_init(|| {
+            Arc::new(EpochTickerState {
+                active_calls: Mutex::new(0),
+                cv: Condvar::new(),
+            })
+        });
+        let mut active = state.active_calls.lock().unwrap_or_else(|e| e.into_inner());
+        *active += 1;
+        state.cv.notify_all();
+        drop(active);
+        Self(state)
+    }
+}
+
+impl Drop for ActiveEpochGuard {
+    fn drop(&mut self) {
+        let mut active = self.0.active_calls.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+    }
+}
+
+/// 进程级单例引擎(epoch 中断开启 + 按需 ticker 线程)。构造一次全仓共享
 /// (编译产物缓存归 Engine)。
 pub fn shared_engine() -> &'static WasmEngine {
     static ENGINE: std::sync::OnceLock<WasmEngine> = std::sync::OnceLock::new();
@@ -155,11 +188,23 @@ pub fn shared_engine() -> &'static WasmEngine {
         cfg.epoch_interruption(true);
         WasmEngine::new(&cfg).expect("wasmtime engine 初始化")
     });
-    // ticker 一次性注册:引擎已进 OnceLock(&'static),线程持引用安全。
+    let state = EPOCH_TICKER.get_or_init(|| {
+        Arc::new(EpochTickerState {
+            active_calls: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    });
     static TICKER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     TICKER.get_or_init(|| {
+        let state = Arc::clone(state);
         std::thread::spawn(move || {
             loop {
+                {
+                    let mut active = state.active_calls.lock().unwrap_or_else(|e| e.into_inner());
+                    while *active == 0 {
+                        active = state.cv.wait(active).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
                 std::thread::sleep(EPOCH_TICK);
                 engine.increment_epoch();
             }
@@ -167,6 +212,11 @@ pub fn shared_engine() -> &'static WasmEngine {
     });
     engine
 }
+
+/// 单个 WASM guest 调用的最大线性内存（64 MiB），防恶意组件 OOM。
+const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// WASM guest 返回字符串上限（1 MiB），防超大 JSON 串打爆解析内存。
+const MAX_GUEST_STR_BYTES: usize = 1024 * 1024;
 
 /// Store 数据:WASI 上下文(wasip2 组件规范隐式 import `wasi:io/poll`;
 /// guest 经 wasip2 target 产出时必带)。默认无 stdio / 无 FS / 无 env
@@ -176,6 +226,7 @@ struct HostState {
     table: wasmtime::component::ResourceTable,
     config_json: Arc<String>,
     kv_store: PluginKvStore,
+    limits: StoreLimits,
 }
 
 impl wasmtime_wasi::WasiView for HostState {
@@ -214,13 +265,39 @@ impl_v2_host_context!(wit_v2_tool);
 
 impl HostState {
     fn with_context(config_json: Arc<String>, kv_store: PluginKvStore) -> Self {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_GUEST_MEMORY_BYTES)
+            .tables(16)
+            .instances(8)
+            .build();
         Self {
             wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),
             table: wasmtime::component::ResourceTable::new(),
             config_json,
             kv_store,
+            limits,
         }
     }
+}
+
+fn deadline_ticks_from(d: Duration) -> u64 {
+    if d.is_zero() {
+        0
+    } else {
+        (d.as_millis() as u64 / EPOCH_TICK_MS).max(1)
+    }
+}
+
+fn new_bounded_store(
+    engine: &WasmEngine,
+    config_json: Arc<String>,
+    kv_store: PluginKvStore,
+    deadline_ticks: u64,
+) -> Store<HostState> {
+    let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
+    store.limiter(|s| &mut s.limits);
+    store.set_epoch_deadline(deadline_ticks);
+    store
 }
 
 /// 从文件加载组件并做契约校验(编译期即可发现非 zhuye 世界 / 损坏
@@ -499,11 +576,11 @@ impl zhuye_hooks::Hook for WasmHook {
         let component = self.component.clone();
         let config_json = Arc::clone(&self.config_json);
         let kv_store = self.kv_store.clone();
-        let deadline_ticks = self.deadline.as_millis() as u64 / EPOCH_TICK_MS;
+        let deadline_ticks = deadline_ticks_from(self.deadline);
         let call_result = tokio::task::spawn_blocking(move || {
             let engine = shared_engine();
-            let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
-            store.set_epoch_deadline(deadline_ticks);
+            let _epoch_guard = ActiveEpochGuard::enter();
+            let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
             let mut linker: Linker<HostState> = Linker::new(engine);
             // wasi:io/poll 隐式 imports(wasip2 规范)由 wasmtime-wasi
             // 提供(sync 实现);同时链接 @0.2.0 host-context 供有状态组件使用。
@@ -525,7 +602,17 @@ impl zhuye_hooks::Hook for WasmHook {
         .map_err(|e| HookError::Other(format!("wasm hook: blocking join: {e}")))?;
         match call_result {
             // 两层:wasmtime(trap)/ guest result。
-            Ok(Ok(decision_json)) => Ok(decision_from_json(&decision_json, &self.name)),
+            Ok(Ok(decision_json)) => {
+                if decision_json.len() > MAX_GUEST_STR_BYTES {
+                    return Ok(HookDecision::Deny {
+                        reason: format!(
+                            "wasm hook: 返回 JSON 超过 {} 字节上限(fail-closed)",
+                            MAX_GUEST_STR_BYTES
+                        ),
+                    });
+                }
+                Ok(decision_from_json(&decision_json, &self.name))
+            }
             Ok(Err(user_err)) => Ok(HookDecision::Deny {
                 reason: format!("wasm hook: 组件返回 Err: {user_err}"),
             }),
@@ -579,45 +666,58 @@ impl WasmTool {
         config_json: impl Into<String>,
         kv_store: PluginKvStore,
     ) -> Result<Self, WasmError> {
-        let component = load_component(path)?;
+        let path_buf = path.to_path_buf();
         let raw_cfg = config_json.into();
         let config_json = Arc::new(if raw_cfg.trim().is_empty() {
             "{}".to_string()
         } else {
             raw_cfg
         });
-        let engine = shared_engine();
-        let mut store = Store::new(
-            engine,
-            HostState::with_context(Arc::clone(&config_json), kv_store.clone()),
-        );
-        // epoch_interruption 开启时 deadline 缺省 0(视为已耗尽),必须
-        // 在 instantiate **之前**设好 —— 带 start / 初始化代码的组件
-        // (tinygo 等)在实例化期执行 guest 代码,顺序颠倒会在挂载期 trap。
-        store.set_epoch_deadline(DEFAULT_CALL_DEADLINE.as_millis() as u64 / EPOCH_TICK_MS);
-        let mut linker: Linker<HostState> = Linker::new(engine);
-        // wasi:io/poll@0.2.12 等隐式 imports 由 wasmtime-wasi(p2)提供;
-        // 同步链接 @0.2.0 host-context,同时兼容 @0.1.0 无状态组件。
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
-            .map_err(|e| WasmError::Call(format!("wasi linker: {e}")))?;
-        wit_v2_tool::ZhuyeTool::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
-            &mut linker,
-            |state| state,
-        )
-        .map_err(|e| WasmError::Call(format!("host-context linker: {e}")))?;
-        let desc = if let Ok(world) =
-            wit_v2_tool::ZhuyeTool::instantiate(&mut store, &component, &linker)
-        {
-            world
-                .call_describe(&mut store)
-                .map_err(|e| WasmError::Call(format!("describe: {e}")))?
-        } else {
-            let world = ZhuyeTool::instantiate(&mut store, &component, &linker)
-                .map_err(WasmError::Component)?;
-            world
-                .call_describe(&mut store)
-                .map_err(|e| WasmError::Call(format!("describe: {e}")))?
-        };
+        let cfg_for_blocking = Arc::clone(&config_json);
+        let kv_for_blocking = kv_store.clone();
+        let (component, desc) = tokio::task::spawn_blocking(move || -> Result<(Component, String), WasmError> {
+            let component = load_component(&path_buf)?;
+            let engine = shared_engine();
+            let _epoch_guard = ActiveEpochGuard::enter();
+            let deadline_ticks = deadline_ticks_from(DEFAULT_CALL_DEADLINE);
+            let mut store = new_bounded_store(
+                engine,
+                cfg_for_blocking,
+                kv_for_blocking,
+                deadline_ticks,
+            );
+            let mut linker: Linker<HostState> = Linker::new(engine);
+            wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+                .map_err(|e| WasmError::Call(format!("wasi linker: {e}")))?;
+            wit_v2_tool::ZhuyeTool::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
+                &mut linker,
+                |state| state,
+            )
+            .map_err(|e| WasmError::Call(format!("host-context linker: {e}")))?;
+            let desc = if let Ok(world) =
+                wit_v2_tool::ZhuyeTool::instantiate(&mut store, &component, &linker)
+            {
+                world
+                    .call_describe(&mut store)
+                    .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+            } else {
+                let world = ZhuyeTool::instantiate(&mut store, &component, &linker)
+                    .map_err(WasmError::Component)?;
+                world
+                    .call_describe(&mut store)
+                    .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+            };
+            Ok((component, desc))
+        })
+        .await
+        .map_err(|e| WasmError::Call(format!("describe blocking join: {e}")))??;
+        // 返回构造继续下方的 JSON 解析，注意重新打包 Arc<String> 写入实例字段。
+        if desc.len() > MAX_GUEST_STR_BYTES {
+            return Err(WasmError::Json(format!(
+                "describe 输出超过 {} 字节上限",
+                MAX_GUEST_STR_BYTES
+            )));
+        }
         let v: serde_json::Value = serde_json::from_str(&desc)
             .map_err(|e| WasmError::Json(format!("describe 非法 JSON: {e}")))?;
         let name = v
@@ -703,6 +803,12 @@ fn guest_output_to_tool_output(
     out_json: &str,
     started: std::time::Instant,
 ) -> Result<ToolOutput, zhuye_protocol::ToolError> {
+    if out_json.len() > MAX_GUEST_STR_BYTES {
+        return Err(zhuye_protocol::ToolError::Execution(format!(
+            "wasm tool: 输出超过 {} 字节上限",
+            MAX_GUEST_STR_BYTES
+        )));
+    }
     let v: serde_json::Value = serde_json::from_str(out_json).map_err(|e| {
         zhuye_protocol::ToolError::Execution(format!("wasm tool: 输出非法 JSON: {e}"))
     })?;
@@ -758,12 +864,12 @@ impl zhuye_tools::Tool for WasmTool {
         let component = self.component.clone();
         let config_json = Arc::clone(&self.config_json);
         let kv_store = self.kv_store.clone();
-        let deadline_ticks = self.deadline.as_millis() as u64 / EPOCH_TICK_MS;
+        let deadline_ticks = deadline_ticks_from(self.deadline);
         let started = std::time::Instant::now();
         let call_result = tokio::task::spawn_blocking(move || {
             let engine = shared_engine();
-            let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
-            store.set_epoch_deadline(deadline_ticks);
+            let _epoch_guard = ActiveEpochGuard::enter();
+            let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
             let mut linker: Linker<HostState> = Linker::new(engine);
             // wasi:io/poll 隐式 imports(同 hook 路径),并链接 @0.2.0 host-context。
             wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;

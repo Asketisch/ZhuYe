@@ -572,6 +572,37 @@ fn inject_safe_env(cmd: &mut Command, user_env: &HashMap<String, String>) {
 /// 仅做变量展开,不支持命令替换/通配符/管道等 shell 特性 —— MCP server
 /// 的 command/args 不该有 shell 元语义,展开 `$VAR` 已覆盖 99% 用例
 /// (典型:`$HOME`、`$PROJECT_DIR`)。
+/// 仅允许从父进程回落展开的非敏感运行时环境键，防外部 `.mcp.json` 借 `${API_KEY}` 渗出宿主凭据。
+fn is_safe_parent_expand_var(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME"
+            | "PATH"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "PWD"
+            | "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "SystemRoot"
+            | "windir"
+            | "ComSpec"
+            | "PATHEXT"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+    )
+}
+
 fn expand_env_vars(s: &str, user_env: &HashMap<String, String>) -> String {
     // 没有 $ 直接返回,避免无谓分配。
     if !s.contains('$') {
@@ -581,7 +612,11 @@ fn expand_env_vars(s: &str, user_env: &HashMap<String, String>) -> String {
         user_env
             .get(name)
             .cloned()
-            .or_else(|| std::env::var(name).ok())
+            .or_else(|| {
+                is_safe_parent_expand_var(name)
+                    .then(|| std::env::var(name).ok())
+                    .flatten()
+            })
             .unwrap_or_default()
     };
     let mut out = String::with_capacity(s.len());

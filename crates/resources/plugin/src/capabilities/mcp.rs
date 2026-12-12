@@ -57,16 +57,7 @@ fn load_from_file(
     rel: &str,
     plugin_name: &str,
 ) -> Result<Vec<LoadedMcpServer>> {
-    let path = plugin_root.join(rel);
-    // path traversal 防护:仅在两侧都能 canonicalize 时校验,与 commands 同。
-    if let (Ok(canonical_root), Ok(canonical_path)) =
-        (plugin_root.canonicalize(), path.canonicalize())
-        && !canonical_path.starts_with(&canonical_root)
-    {
-        return Err(PluginError::Validation(format!(
-            "mcp config 路径逃出 plugin 目录: {rel}"
-        )));
-    }
+    let path = super::resolve_within_plugin_root(plugin_root, rel, "mcp config")?;
     let text = std::fs::read_to_string(&path).map_err(|e| PluginError::ManifestIo {
         path: path.clone(),
         source: e,

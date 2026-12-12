@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use zhuye_protocol::UserInputItem;
 
 use crate::state::{GoalState, GoalStatus, GoalStopReason, GoalTurnRecord, GoalVerdict};
-use crate::verifier::{VerifyError, run_verify_command, verify_with_model};
+use crate::verifier::{VerifyError, run_verify_command_with_cancel, verify_with_model};
 
 /// 引擎在 turn 结束后调用,返回是否需要续作 + 续作 prompt。
 pub struct TurnResult {
@@ -224,7 +224,7 @@ impl GoalController {
         // 2. 可选命令校验(AND 条件:verdict=met 且命令 exit 0 才算真完成)。
         let command_passed = if let Some(cmd) = &state.verify_command {
             if verdict.is_met() {
-                Some(run_verify_command(cmd).await)
+                Some(run_verify_command_with_cancel(cmd, &self.cancel).await)
             } else {
                 None
             }
