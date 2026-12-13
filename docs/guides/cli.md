@@ -34,7 +34,7 @@
 | `task` | 结构化任务 + 团队管理(TaskCreate / TaskList / TeamCreate 等) |
 | `pipeline` | 运行 DAG 流水线(team-plan → team-prd → team-exec → team-verify) |
 | `plugin` | 安装 / 列出 / 启用 / 禁用 / 卸载插件 + marketplace 管理 |
-| `mcp` | 列出 / 新增 / 删除 / 测试 / 显示 MCP server 配置 |
+| `mcp` | 列出 / 新增 / 删除 / 测试 / OAuth 登录 / 显示 MCP server 配置 |
 | `lsp` | 列出 / 查看 LSP server 配置 |
 | `hooks` | 内置 hook 启停管理(状态持久化在 `[hooks].disabled`) |
 | `preference` | 用户偏好确认与查看(个性化审批门;状态持久化在 `preferences.json`) |
@@ -125,7 +125,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
   (`--ephemeral-*` 可改用内存)。
 - **mcp**:`ls` / `add <名>`(`--command` `--args` stdio 与 `--url`
   `--header` http 互斥；`--timeout-ms` 默认 `30000`)/ `remove <名>` /
-  `registry ls|show` / `test <名>`(超时 3 秒) / `show <名>`;配置在
+  `registry ls|show` / `test <名>`(超时 3 秒) / `auth <名>`(OAuth PKCE 登录并存 secrets) / `show <名>`;配置在
   `[mcp_servers]`。
 - **lsp**:`list` / `status <名>` 查看 LSP server 配置。
 - **hooks**:`ls` / `enable <名>` / `disable <名>`,状态持久化在
@@ -140,7 +140,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
   用户级 `~/.zhuye/skills/`(`--dir` 可改)。
 - **config**:`show [--reveal]` / `set <key> <value>` / `unset <key>` /
   `edit`(调用 `$EDITOR`,回退 `vi`)/ `ls`,操作 `~/.zhuye/config.toml`
-  (39 个配置段中 15 个支持运行时热重载,见
+  (39 个配置段中 16 个支持运行时热重载,见
   [configuration.md](configuration.md))。
 - **session** / **traces**:`session`（`ls [-n] [--model]` / `show` /
   `rm [--yes]` / `fork [--branch]` / `rename` / `export [-o]` /

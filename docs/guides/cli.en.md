@@ -36,7 +36,7 @@ Prebuilt `zhuye` CLI archives ship with every `v*` release on [GitHub Releases](
 | `task` | structured tasks + team management (TaskCreate / TaskList / TeamCreate, etc.) |
 | `pipeline` | run a DAG pipeline (team-plan → team-prd → team-exec → team-verify) |
 | `plugin` | install / list / enable / disable / uninstall plugins + marketplace management |
-| `mcp` | list / add / remove / test / show MCP server configuration |
+| `mcp` | list / add / remove / test / OAuth login / show MCP server configuration |
 | `lsp` | list / view LSP server configuration |
 | `hooks` | built-in hook on/off management (state persisted in `[hooks].disabled`) |
 | `preference` | user-preference review and confirmation (personalization approval gate; state persisted in `preferences.json`) |
@@ -135,7 +135,8 @@ publishing see [overview.en.md](../plugins/overview.en.md) and
 - **mcp**: `ls` / `add <name>` (`--command` `--args` for stdio and
   `--url` `--header` for http are mutually exclusive; `--timeout-ms`,
   default `30000`) / `remove <name>` / `registry ls|show` / `test
-  <name>` (3s timeout) / `show <name>`; configuration lives in
+  <name>` (3s timeout) / `auth <name>` (OAuth PKCE login persisted to
+  secrets) / `show <name>`; configuration lives in
   `[mcp_servers]`.
 - **lsp**: `list` / `status <name>` to view configured LSP servers.
 - **hooks**: `ls` / `enable <name>` / `disable <name>`; state
@@ -153,7 +154,7 @@ publishing see [overview.en.md](../plugins/overview.en.md) and
   `~/.zhuye/skills/` (`--dir` to change it).
 - **config**: `show [--reveal]` / `set <key> <value>` / `unset <key>` /
   `edit` (opens `$EDITOR`, falling back to `vi`) / `ls`,
-  operating on `~/.zhuye/config.toml` (15 of 39 sections hot-reload at
+  operating on `~/.zhuye/config.toml` (16 of 39 sections hot-reload at
   runtime; see [configuration.en.md](configuration.en.md)).
 - **session** / **traces**: `session` (`ls [-n] [--model]` / `show` /
   `rm [--yes]` / `fork [--branch]` / `rename` / `export [-o]` /

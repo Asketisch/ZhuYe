@@ -372,10 +372,10 @@ v1 的固定接入段 `[anthropic]` / `[openai]` / `[ollama]` **仍可读入** �
 
 ## 热重载范围
 
-编辑 `config.toml` 会触发 `ConfigWatcher` 重载并下发 `ConfigReloaded { sections_changed }`，但 **39 个 `ConfigSection` 中只有 15 个支持运行时无重启热生效**：
+编辑 `config.toml` 会触发 `ConfigWatcher` 重载并下发 `ConfigReloaded { sections_changed }`，但 **39 个 `ConfigSection` 中只有 16 个支持运行时无重启热生效**：
 
-- **已接入热重载（15 段）**：`prompts`、`active`（活跃组变更重建 `ModelRegistry`，其余字段仅实时更新 `max_iterations`）、`model_group`、`compact`、`token_budget`、`hooks`、`mcp_servers`、`plugins`、`routing`、`subagent_models`、`coordinator`、`model`、`context_windows`、`model_discovery`、`cache_warming`。
-- **需重启会话生效（其余 24 段）**：包括 `sandbox`、`tool_results`、`tool_journal`、`turn_scheduling`、`task_budget`、`lsp_servers`、`sanitize`、`prompt_guard`、`provenance`、`dynamic_context`、`ask_user_question`、`goal`、`telemetry`、`analytics`、`notifications`、`web_search`、`permissions`、`subagents` 与预留扩展段 — 修改时仅推送事件并记日志，下一会话生效。
+- **已接入热重载（16 段）**：`prompts`、`active`（活跃组变更重建 `ModelRegistry`，其余字段仅实时更新 `max_iterations`）、`model_group`、`compact`、`token_budget`（`session_total_tokens` 与 `per_turn_input_tokens`）、`hooks`、`mcp_servers`、`lsp_servers`、`plugins`、`routing`、`subagent_models`、`coordinator`、`model`、`context_windows`、`model_discovery`、`cache_warming`（另 `ask_user_question.default_timeout_secs` 亦实时更新，题目/选项数量上限随工具注册表需重启生效）。
+- **需重启会话生效（其余 23 段）**：包括 `sandbox`、`tool_results`、`tool_journal`、`turn_scheduling`、`task_budget`、`sanitize`、`prompt_guard`、`provenance`、`dynamic_context`、`ask_user_question`（题数/选项上限）、`goal`、`telemetry`、`analytics`、`notifications`、`web_search`、`permissions`、`subagents` 与预留扩展段 — 修改时仅推送事件并记日志，下一会话生效。
 
 ## 工具管控(三层)
 

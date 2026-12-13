@@ -423,11 +423,11 @@ Anthropic-format endpoints (including gateways) support catalog fetching
 ## Hot Reload Scope
 
 Editing `config.toml` triggers `ConfigWatcher` reload and emits
-`ConfigReloaded { sections_changed }`, **but only 15 of the 39
+`ConfigReloaded { sections_changed }`, **but only 16 of the 39
 `ConfigSection`s apply live without restart**:
 
-- **Hot-reloaded (15 sections)**: `prompts`, `active` (rebuilds registry on group change and pushes `max_iterations` live), `model_group`, `compact`, `token_budget`, `hooks`, `mcp_servers`, `plugins`, `routing`, `subagent_models`, `coordinator`, `model`, `context_windows`, `model_discovery`, `cache_warming`.
-- **Restart required (remaining 24 sections)**: including `sandbox`, `tool_results`, `tool_journal`, `turn_scheduling`, `task_budget`, `lsp_servers`, `sanitize`, `prompt_guard`, `provenance`, `dynamic_context`, `ask_user_question`, `goal`, `telemetry`, `analytics`, `notifications`, `web_search`, `permissions`, `subagents`, and reserved stubs — changes emit `ConfigReloaded` and log that they apply on the next session.
+- **Hot-reloaded (16 sections)**: `prompts`, `active` (rebuilds registry on group change and pushes `max_iterations` live), `model_group`, `compact`, `token_budget` (`session_total_tokens` and `per_turn_input_tokens`), `hooks`, `mcp_servers`, `lsp_servers`, `plugins`, `routing`, `subagent_models`, `coordinator`, `model`, `context_windows`, `model_discovery`, `cache_warming` (and `ask_user_question.default_timeout_secs` also updates live, while question/option count limits apply at tool registration).
+- **Restart required (remaining 23 sections)**: including `sandbox`, `tool_results`, `tool_journal`, `turn_scheduling`, `task_budget`, `sanitize`, `prompt_guard`, `provenance`, `dynamic_context`, `ask_user_question` (question/option count limits), `goal`, `telemetry`, `analytics`, `notifications`, `web_search`, `permissions`, `subagents`, and reserved stubs — changes emit `ConfigReloaded` and log that they apply on the next session.
 
 ## Tool Control (three layers)
 
