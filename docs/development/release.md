@@ -56,26 +56,36 @@ npm 侧一共发 **7 个包**:主包 `zhuye` + 6 个平台子包
 `optionalDependencies` 按平台锁定。**每个子包都要单独登记 Trusted
 Publisher**,不能只登记主包。
 
-## 发版演练(main 每次非文档推送,不发布)
+## 发版演练(每晚定时 + 手动,不发布)
 
-两条发版流水线在 **main 每次非文档推送**时都会以演练模式完整跑一遍(docs-only
-推送 —— 仅 `**.md` 与 `docs/**` —— 被两条流水线的 `paths-ignore` 过滤,
-不触发演练:演练抓的是构建 / 打包回归,文档变更不可能引入),用的是和 tag
-发版同一个工作流文件,所以演练通过就等于打 tag 后不会卡在构建或打包上:
+两条发版流水线以演练模式完整跑一遍,用的是和 tag 发版同一个工作流文件,所以
+演练通过就等于打 tag 后不会卡在构建或打包上。触发方式(2026-12-14 起):
+
+- **每晚定时**:`release` 在 UTC 19:00(北京 03:00),`release-sdks` 在 UTC 19:45
+  (北京 03:45),都在 main 上运行;
+- **手动 dispatch**(仅 main):Actions → 对应 workflow → Run workflow;
+  `release-sdks` 保持 `dry_run = true`;
+- **分支推送(含 main)不再触发演练**:此前 main 每次非文档推送都全量演练,
+  实测一次推送约 190 runner 分钟,两条演练还互相抢 macOS runner(排队最长
+  12 分钟)。
 
 | workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
 |---|---|---|
 | `release` | 6 目标主程序分发包 + 4 个插件（`kms` / `shell` / `git-tools` / `computer-use`）6 平台插件包 + `memory-distill` 5 平台插件包 + artifacts 暂存 | 合并校验生成 `SHA256SUMS.txt` 并 attach 到 GitHub Release |
 | `release-sdks` | gate、六平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、发布前安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与 npm 发布后验证 |
 
-- **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,main 分支上
-  一律跳过。
-- main 上被更新提交取代的演练会被自动取消(`concurrency`),tag 发版与手动
-  dispatch 不受影响;演练产物保留 3 天,tag 发版的保留 30 天。
+- **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,演练跑在 main
+  分支上一律跳过。
+- 同一 ref 上的运行一次只跑一个,不打断进行中的那次(`concurrency`);演练产物
+  保留 3 天,tag 发版的保留 30 天。
 - 版本已经发布过的提交(比如刚发完版的 main)演练到 `npm publish --dry-run`
   会报「cannot publish over」,流水线按幂等口径视为通过。
+- 两条演练的 `cli` release 编译共用同一份 Actions 缓存(`shared-key:
+  release-cli`),`release-sdks` 因此排在 `release` 之后调度;插件腿不挂缓存,
+  把 10 GB 的仓库级缓存额度留给 CI。
 
-打 tag 前先确认 main 当前提交的这两条演练已经全绿 —— v0.1.19 的 DMG 打包
+**打 tag 前先手动触发这两条演练并确认全绿**(两条并行约 20–30 分钟)。隔夜的
+定时演练验证的是当时 main 上的提交,不是待发布的那个 —— v0.1.19 的 DMG 打包
 失败就是只在 tag 发版时才暴露的那类问题。
 
 ## 发版前 Dry-Run 演练检查

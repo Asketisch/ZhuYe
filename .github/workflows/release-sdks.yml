@@ -5,11 +5,15 @@
 #
 # 触发:
 #   - `git push --tags v*` → 正式发布;
-#   - push 到 main → 发版演练:gate / 六平台二进制 / wheel / 子包组装 /
+#   - 每晚定时(UTC 19:45)→ 发版演练:gate / 六平台二进制 / wheel / 子包组装 /
 #     dry-run 校验 / 安装冒烟全部照跑,但三个发布步骤都要求 ref 是 v* tag,
 #     演练绝不发布 —— 在打 tag 之前暴露 SDK 侧的构建与打包问题;
 #   - Actions 页手动 dispatch → 默认 dry_run=true,只做构建 + 检查 +
-#     产物上传,绝不发布(改流水线本身时用这条路径验证)。
+#     产物上传,绝不发布(改流水线本身时用这条路径验证;打 tag 前也可手动跑一次)。
+#
+# 分支推送(含 main)不触发本 workflow(2026-12-14 起):演练原先跟随 main 的每次
+# 非文档推送,实测一次推送约 68 runner 分钟,并与同一次推送里的 release 演练抢
+# macOS runner(darwin-arm64 腿排队最长实测 12 分钟,占本 workflow 墙钟四成)。
 #
 # 认证:两端均走 OIDC Trusted Publishing,仓库 secrets 不存任何 token。
 #   - PyPI 要求 id-token: write + environment `pypi`;
@@ -27,13 +31,15 @@
 name: release-sdks
 
 on:
+  schedule:
+    # UTC 19:45(北京 03:45):比 release.yml 的演练(19:00)晚,避开 macOS runner
+    # 争抢;binaries 与它的 build 共用缓存,届时那份缓存已落盘可直接复用。
+    - cron: '45 19 * * *'
   push:
-    # branches 与 tags 是「或」关系:main 分支推送(演练)与 v* tag(发布)都触发
-    branches:
-      - main
+    # 仅 v* tag 触发正式发布;分支推送不再触发(演练改走 schedule / dispatch)。
     tags:
       - 'v*'
-    # docs-only 变更不可能影响 SDK 产物与发布链,演练(6 平台 release 编译)不必空转;
+    # docs-only 变更不可能影响 SDK 产物与发布链;
     # tag 推送实际必含版本 bump 等非文档文件,发布路径不受过滤影响。
     paths-ignore:
       - '**.md'
@@ -51,9 +57,10 @@ permissions:
 
 concurrency:
   group: release-sdks-${{ github.ref }}
-  # tag 发版与手动 dispatch 不受后来推送影响;main 上被更新提交取代的演练
-  # 直接取消,把紧张的 macOS runner 留给真正要发的那一次。
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type != 'tag' }}
+  # 同一 ref 上一次只跑一个,且不打断进行中的那次:定时演练、手动 dispatch 与
+  # tag 发版都完整跑完。原先「main 上的演练被更新提交取代即取消」是为连续推送
+  # 省 runner,分支推送不再触发演练后没有可取消的对象,一并移除。
+  cancel-in-progress: false
 
 # ─────────────────────────────────────────────────────────────────────
 # 平台矩阵:slug 同于 npm 平台子包后缀;wheel-tag 仅作文档注释 ——
@@ -61,13 +68,13 @@ concurrency:
 # ─────────────────────────────────────────────────────────────────────
 env:
   ZHUYE_CLI_PACKAGE: cli
-  # 演练(main 推送 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
+  # 演练(定时 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
   ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
 jobs:
-  # workflow_dispatch 仅允许从 main 触发;tag push 与 main 推送(event=push)
-  # 不受限。非 main dispatch 在此失败,经 needs 链(gate → binaries → …)级联
-  # 阻断全部后续 job。
+  # workflow_dispatch 仅允许从 main 触发;tag push 与定时(event=push /
+  # schedule)不受限。非 main dispatch 在此失败,经 needs 链(gate → binaries → …)
+  # 级联阻断全部后续 job。
   dispatch-guard:
     if: github.event_name == 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest

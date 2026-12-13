@@ -4,10 +4,14 @@
 #   - `git push --tags v*` → 在多平台并行构建主程序原生分发包
 #     (macOS DMG / Linux tar.gz / Windows zip) 与独立的 `memory-distill`
 #     5 平台插件包，统一作为独立附件上传到同一个 GitHub Release（两者构建隔离，互不侵入二进制体积）;
-#   - push 到 main → 发版演练:同一套矩阵把编译 + 打包完整跑一遍并暂存
+#   - 每晚定时(UTC 19:00)→ 发版演练:同一套矩阵把编译 + 打包完整跑一遍并暂存
 #     artifacts,「attach to release」只在 tag 上执行,演练绝不发布 ——
 #     打包环节的问题(DMG、交叉编译、C++/CMake 插件、zip)在打 tag 之前就暴露;
-#   - Actions 手动 dispatch(仅 main)→ 同演练。
+#   - Actions 手动 dispatch(仅 main)→ 同演练;打 tag 前先手动跑一次(约 20 分钟)。
+#
+# 分支推送(含 main)不触发本 workflow(2026-12-14 起):演练原先跟随 main 的每次
+# 非文档推送,实测一次推送约 123 runner 分钟、8 个 macOS job,并与同一次推送里的
+# release-sdks 演练抢 macOS runner(排队最长实测 12 分钟)。
 #
 # 本地一次性构建无需此 workflow —— 直接 `scripts/build.sh --dist`。
 # develop / PR 推送不触发。
@@ -15,13 +19,15 @@
 name: release
 
 on:
+  schedule:
+    # UTC 19:00(北京 03:00):错开 CI nightly(18:23),并比 release-sdks 的演练
+    # (19:45)早 —— 后者的 binaries 与本 workflow 的 build 共用缓存,可直接复用。
+    - cron: '0 19 * * *'
   push:
-    # branches 与 tags 是「或」关系:main 分支推送(演练)与 v* tag(发布)都触发
-    branches:
-      - main
+    # 仅 v* tag 触发正式发版;分支推送不再触发(演练改走 schedule / dispatch)。
     tags:
       - 'v*'
-    # docs-only 变更不可能引入打包回归,演练(23 个跨平台 release 编译)不必空转;
+    # docs-only 变更不可能引入打包回归;
     # tag 推送实际必含版本 bump 等非文档文件(Cargo.toml/package.json),发布路径不受过滤影响。
     paths-ignore:
       - '**.md'
@@ -33,20 +39,22 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  # tag 发版与手动 dispatch 不受后来推送影响;main 上被更新提交取代的演练
-  # 直接取消,把紧张的 macOS runner 留给真正要发的那一次。
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type != 'tag' }}
+  # 同一 ref 上一次只跑一个,且不打断进行中的那次:定时演练、手动 dispatch 与
+  # tag 发版都完整跑完。原先「main 上的演练被更新提交取代即取消」是为连续推送
+  # 省 runner,分支推送不再触发演练后没有可取消的对象,一并移除。
+  cancel-in-progress: false
 
 env:
-  # 演练(main 推送 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
+  # 演练(定时 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
   ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────
   # 矩阵覆盖主要 OS。每个 runner 只产本目标原生包（x86_64 macOS 在 arm64 runner 上交叉编译）。
   # ─────────────────────────────────────────────────────────────────────
-  # workflow_dispatch 仅允许从 main 触发;tag push(event=push)不受限。
-  # 非 main dispatch 在此失败,经 needs 链级联阻断 build 与 release job。
+  # workflow_dispatch 仅允许从 main 触发;tag push(event=push)不受限;定时
+  # (schedule)在默认分支上运行,天然满足。非 main dispatch 在此失败,经 needs
+  # 链级联阻断 build 与 release job。
   dispatch-guard:
     if: github.event_name == 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest
@@ -354,7 +362,7 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────
   # Release 上传:主包 + 独立插件附件均齐备且由 tag push 触发时运行。
-  # 演练(main 推送 / 手动 dispatch)只暂存 artifacts,不发 Release。
+  # 演练(定时 / 手动 dispatch)只暂存 artifacts,不发 Release。
   # ─────────────────────────────────────────────────────────────────────
   release:
     name: attach to release

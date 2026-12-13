@@ -58,15 +58,20 @@ platform via `optionalDependencies`. **Every sub-package must be
 registered as a Trusted Publisher separately** — registering only the
 main package is not enough.
 
-## Release Rehearsal (every non-docs push to main, no publish)
+## Release Rehearsal (nightly schedule + manual, no publish)
 
-Both release pipelines also run on **every non-docs push to main** in
-rehearsal mode (docs-only pushes — only `**.md` and `docs/**` — are
-filtered out by the pipelines' `paths-ignore` and do not trigger a
-rehearsal: rehearsals catch build/packaging regressions, which docs
-changes cannot introduce), using the same workflow files as the real tag
-release — so a green rehearsal means the tag release will not get stuck
-on building or packaging:
+Both release pipelines also run in rehearsal mode, using the same workflow
+files as the real tag release — so a green rehearsal means the tag release
+will not get stuck on building or packaging. Triggers (since 2026-12-14):
+
+- **Nightly schedule**: `release` at 19:00 UTC, `release-sdks` at 19:45 UTC,
+  both on `main`;
+- **Manual dispatch** (main only): Actions → workflow → Run workflow; keep
+  `dry_run = true` on `release-sdks`;
+- **Branch pushes (including `main`) no longer trigger a rehearsal**. They
+  used to run on every non-docs push to main: roughly 190 runner minutes per
+  push, with the two rehearsals competing for macOS runners (queue times of
+  up to 12 minutes).
 
 | workflow | runs in the rehearsal | tag-only steps |
 |---|---|---|
@@ -74,18 +79,24 @@ on building or packaging:
 | `release-sdks` | gate, 6-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, pre-publish install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and npm post-publish install verification |
 
 - **The rehearsal never publishes**: every publish step requires the ref
-  to be a `v*` tag, so it is always skipped on the `main` branch.
-- A rehearsal on main that is superseded by a newer commit is cancelled
-  automatically (`concurrency`); tag releases and manual dispatches are
-  never affected. Rehearsal artifacts are kept for 3 days, tag release
+  to be a `v*` tag, so it is always skipped when the rehearsal runs on
+  `main`.
+- Only one run per ref at a time, and a running one is never cancelled
+  (`concurrency`). Rehearsal artifacts are kept for 3 days, tag release
   artifacts for 30 days.
 - On a commit whose version is already published (e.g. main right after a
   release) `npm publish --dry-run` reports "cannot publish over"; the
   pipeline treats that as a pass (idempotent re-run semantics).
+- The `cli` release build is shared between the two rehearsals through one
+  Actions cache (`shared-key: release-cli`), which is why `release-sdks` is
+  scheduled after `release`. The plugin legs use no cache, leaving the
+  10 GB repository-wide cache budget to CI.
 
-Before pushing a tag, make sure both rehearsals are green for the current
-main commit — the v0.1.19 DMG packaging failure was exactly the kind of
-problem that only surfaced at tag-release time.
+**Before pushing a tag, trigger both rehearsals manually and make sure they
+are green** (about 20–30 minutes when run in parallel). The overnight
+rehearsal validated the commit that was on `main` at the time, not the one
+you are about to release — the v0.1.19 DMG packaging failure was exactly the
+kind of problem that only surfaced at tag-release time.
 
 ## Pre-Release Dry-Run Verification
 
