@@ -1712,7 +1712,11 @@ mod tests {
         }
     }
 
-    /// 输出超过 OUTPUT_LIMIT → 截断 + 完整捕获输出落盘,输出末尾给出路径。
+    /// 输出超过 OUTPUT_LIMIT → 截断;Unix 侧另把完整捕获输出落盘到
+    /// workspace 的 `.zhuye/spill/` 并在输出末尾给出路径。
+    /// 非 Unix 平台无可验证的私有文件创建方式(`write_spill_text` 按
+    /// fail-closed 设计拒绝写出),只断言截断、断言不输出落盘路径。
+    /// 修复历史缺陷:合并新增用例未按平台分叉断言,Windows CI 必挂。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn oversized_output_spilled_to_disk() {
@@ -1745,39 +1749,48 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(text.contains("... [truncated]"), "应截断");
-        let marker = "[已捕获输出已落盘: ";
-        let path_str = text
-            .split(marker)
-            .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .expect("截断输出应带落盘路径");
-        let bytes = std::fs::read(path_str).expect("落盘文件应存在");
-        assert!(
-            bytes.len() > OUTPUT_LIMIT,
-            "落盘应包含完整捕获输出(>{} bytes),实际 {}",
-            OUTPUT_LIMIT,
-            bytes.len()
-        );
-        assert!(
-            !String::from_utf8_lossy(&bytes).contains("__ZHUYE_STATE__"),
-            "落盘内容不应包含 sentinel 行"
-        );
-        // v1.11 F5:落盘必须在 **workspace 内**(`.zhuye/spill/`)—— read
-        // 工具有 workspace 边界,写到 /tmp 的 spill 模型读不回(原实现
-        // 的「供 read 取回」承诺形同虚设)。这里 workspace 是 /tmp,
-        // 即 `/tmp/.zhuye/spill/`。
-        // Windows 的 display 用反斜杠(`/tmp\.zhuye\spill\...`),
-        // 按路径分量判断,不绑分隔符。
-        let path = std::path::Path::new(path_str);
-        let in_spill = path
-            .components()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|pair| pair[0].as_os_str() == ".zhuye" && pair[1].as_os_str() == "spill");
-        assert!(
-            in_spill,
-            "spill 应落在 workspace 的 .zhuye/spill/ 下: {path_str}"
-        );
-        let _ = std::fs::remove_file(path_str);
+        // 落盘能力仅 Unix:断言分叉而非用例门控,保留全平台的截断覆盖。
+        // 两个分支都只用跨平台 API,`cfg!` 常量折叠即可,不引入平台属性。
+        if cfg!(unix) {
+            let marker = "[已捕获输出已落盘: ";
+            let path_str = text
+                .split(marker)
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+                .expect("截断输出应带落盘路径");
+            let bytes = std::fs::read(path_str).expect("落盘文件应存在");
+            assert!(
+                bytes.len() > OUTPUT_LIMIT,
+                "落盘应包含完整捕获输出(>{} bytes),实际 {}",
+                OUTPUT_LIMIT,
+                bytes.len()
+            );
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("__ZHUYE_STATE__"),
+                "落盘内容不应包含 sentinel 行"
+            );
+            // v1.11 F5:落盘必须在 **workspace 内**(`.zhuye/spill/`)—— read
+            // 工具有 workspace 边界,写到 /tmp 的 spill 模型读不回(原实现
+            // 的「供 read 取回」承诺形同虚设)。这里 workspace 是 /tmp,
+            // 即 `/tmp/.zhuye/spill/`。
+            // Windows 的 display 用反斜杠(`/tmp\.zhuye\spill\...`),
+            // 按路径分量判断,不绑分隔符。
+            let path = std::path::Path::new(path_str);
+            let in_spill = path
+                .components()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair[0].as_os_str() == ".zhuye" && pair[1].as_os_str() == "spill");
+            assert!(
+                in_spill,
+                "spill 应落在 workspace 的 .zhuye/spill/ 下: {path_str}"
+            );
+            let _ = std::fs::remove_file(path_str);
+        } else {
+            assert!(
+                !text.contains("[已捕获输出已落盘: "),
+                "非 Unix 平台无私有落盘能力,不应输出落盘路径"
+            );
+        }
     }
 }
