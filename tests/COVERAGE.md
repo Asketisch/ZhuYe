@@ -47,7 +47,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | stop_turn 级联(工具 metadata 请求结算后收口) | — | — | — | ✅(tool_exec 置 force_final_answer 分支) | — |
 | strict schema 折叠(不支持约束写进 description,折不掉降级) | — | — | — | ✅(`schema_fold.rs` 4 条:保留/移除/组合子放弃/嵌套) | — |
 | tool-defer 按需加载(MCP 目录公告、注册门控、目标审批和非法转发拒绝) | ✅(`test_v1x_reliability.py`:门控、嵌套拒绝、MCP 审批与拒绝) | — | — | ✅(registry deferred_tool_names / queue 展开分支) | — |
-| Prompt Snapshot(resume system 字节冻结 / 代际失效 / todos 拼回) | — | — | — | ✅(model_call 应用/捕获分支;`resume::last_prompt_snapshot`) | — |
+| Prompt Snapshot(resume system 字节冻结 / 代际失效 / todos 拼回) | ✅(`test_v1x_reliability.py`:首 turn 落盘字段级 + `--resume` 恢复会话沿用快照不重复落盘) | — | — | ✅(model_call 应用/捕获分支;`resume::last_prompt_snapshot`) | — |
 | 提示词两级目录(工具×模型变体 + auto 按模型匹配 + 厂商层三级叠加) | — | — | — | ✅(`catalog.rs` 变体注册表双向同步 / auto 精确>前缀>passed 匹配序;`library.rs` default→家族→变体叠加与回退) | — |
 | 子代理角色提示词按模型切换(spawn 时解析 `subagent.<role>`) | ✅(`test_subagent_prompt_model.py`:claude 模型命中厂商层文案 / 未匹配模型回落 default,断言到子代理请求 user 消息字段) | — | — | ✅(`factory::resolve_role_prompt` 3 例:厂商层命中 / default 回落 / 用户显式 prompt 不动) | — |
 | 输入守恒 ledger(终态 InputDisposition / 崩溃窗口对账 / 永不自动重放) | — | — | — | ✅(`resume::unsettled_input_turns` + submission_loop 终态分支) | — |

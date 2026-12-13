@@ -5,6 +5,7 @@
   details 含 payload_bytes / max_bytes),**不产生 turn**(无 TurnStarted);
 - 工具结果预算:宿主接收完整输出,模型上下文使用工作区内可读回的溢出文件;
 - Prompt Snapshot:首个 turn 成功后 rollout 出现 `prompt_snapshot` 记录;
+  恢复会话(`--resume`)沿用已恢复快照,**不**重复落盘(全程恰一条);
 - 输入守恒:turn 正常完成后 rollout 出现 `input_disposition`
   (disposition=promoted);resume 告知路径由 `resumed_prompt_with_unsettled`
   单元级覆盖(core/exec),此处断言记录存在;
@@ -120,6 +121,62 @@ def test_v1x_prompt_snapshot与input_disposition落盘(serve_session, mock_scrip
         disp = next(r for r in records if r.get("type") == "input_disposition")
         assert disp.get("disposition") == "promoted", f"处置字段:{disp}"
         assert disp.get("reason") == "turn_complete", f"reason 字段:{disp}"
+
+
+def test_v1x_恢复会话不重复落盘prompt_snapshot(
+    serve_session, mock_script, sandbox
+) -> None:
+    """回归:恢复会话不得重写 prompt_snapshot。
+
+    `--resume` 从 rollout 恢复的 PromptSnapshot 在 smart-prompt 插件挂载后
+    必须仍然有效(2026-12-13 nightly published differential 的 crash_resume
+    首现:mount 时无条件 invalidate 清掉恢复快照,恢复会话首轮重新捕获并
+    多写一条 prompt_snapshot,与已发布版本 rollout 序列漂移)。字段级断言:
+    全程恰好一条 prompt_snapshot,且恢复会话新增记录里不再出现该类型。
+    """
+    from wire import rollout_thread_id
+
+    require_binary()
+    script = mock_script(
+        ['{"type":"text","text":"稳定检查点"}', '{"type":"text","text":"恢复完成"}']
+    )
+    env = sandbox.mock_env(script)
+    with serve_session(env=env) as first:
+        first.submit(
+            {"type": "user_input", "items": [{"type": "text", "text": "记住第一轮"}]},
+            timeout=DRAIN_TIMEOUT,
+        )
+        # 等终态 ledger(input_disposition)落盘再取 thread_id,避免把
+        # 崩溃窗口内的未结清回合当成"已完成首轮"(与差分场景同口径)。
+        deadline = time.time() + DRAIN_TIMEOUT
+        while time.time() < deadline:
+            types = [r.get("type") for r in rollout_records(sandbox.home)]
+            if "input_disposition" in types:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(f"首轮终态未落盘: {types}")
+        thread_id = rollout_thread_id(sandbox.home)
+
+    with serve_session(args=["--resume", thread_id], env=env) as resumed:
+        events = resumed.submit(
+            {"type": "user_input", "items": [{"type": "text", "text": "恢复后继续"}]},
+            timeout=DRAIN_TIMEOUT,
+        )
+
+    # 恢复会话必须正常完成(turn_complete success),快照恢复没有破坏回合。
+    complete = next(
+        (e["msg"] for e in events if e["msg"]["type"] == "turn_complete"), None
+    )
+    assert complete is not None and complete["status"] == "success", events
+
+    records = rollout_records(sandbox.home)
+    types = [r.get("type") for r in records]
+    snaps = [r for r in records if r.get("type") == "prompt_snapshot"]
+    assert len(snaps) == 1, f"恢复后应只有首轮那一条快照,实得 {len(snaps)} 条: {types}"
+    # 字段级:恢复会话的 session_meta(第二条)之后不得再出现 prompt_snapshot。
+    second_meta = types.index("session_meta", types.index("session_meta") + 1)
+    assert "prompt_snapshot" not in types[second_meta:], f"恢复会话重写快照: {types}"
 
 
 def test_v1x_tool_defer启用后_mcp工具不出schema_deferred_call在列(

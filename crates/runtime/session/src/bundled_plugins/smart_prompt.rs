@@ -440,9 +440,15 @@ impl RuntimePlugin for SmartPromptPlugin {
             host: ctx.host_bridge.clone(),
             initial_persisted: AtomicBool::new(false),
         });
-        if let Some(host) = &ctx.host_bridge {
-            host.invalidate_prompt_cache();
-        }
+        // 修复原因/依据:挂载时不再无条件失效前缀缓存。此前 mount 一进来就
+        // `invalidate_prompt_cache()`,会把 `--resume` 刚从 rollout 恢复的
+        // PromptSnapshot 清空,恢复会话首轮模型调用便重新捕获并多写一条
+        // `prompt_snapshot` 记录,与已发布版本产生 rollout 序列语义漂移
+        // (2026-12-13 nightly published differential 的 crash_resume 首现)。
+        // 快照新鲜度已由 model_call 每请求的 `capture_if_stale` /
+        // `snapshot_matches_key` 按键(模型/代际/权限模式/工具指纹/可变段)
+        // 校验兜底:选择或提示词库真漂移时自然重捕获,挂载无需整体失效;
+        // 真正的选择变更路径(`/prompt switch|select|save-default`)各自显式失效。
 
         Ok(PluginContributions {
             hooks: vec![Arc::new(SmartPromptSessionHook {
