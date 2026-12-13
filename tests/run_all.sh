@@ -22,6 +22,9 @@
 # `e2e-gateway` 是**真实 LLM 调用路径的离线路径**:cli_e2e 场景套件、实模型
 # 演练层、评测流水线三处都改用本地假 provider(真实 HTTP/SSE wire)跑一遍
 # —— 零 token、零外网,可当 CI 门禁,与真模型模式互为补充。
+#
+# `ZHUYE_FUNCTIONAL_DELEGATED` 列出 `functional` 中由 CI 的其它 job 承担、本入口
+# 不重复执行的环节(空格分隔),见下方 is_delegated 的说明。
 
 set -u
 
@@ -36,11 +39,33 @@ fi
 
 cd "$ROOT"
 
+# `functional` 的委托环节(修复原因):examples 冒烟要单独做一次带 LTO 的 release
+# 编译(CI 实测 321s),native-python 要用 maturin 做一次 debug 编译;两者与能力
+# 覆盖层挤在同一台 4 核 runner 上并行时,实测能力覆盖层从 332s 拖到 494s,并出现
+# 一条时序用例超时。CI 把这两步和 env 竞态压测拆成独立 job(各占一台 runner),
+# 经本变量声明后,本入口跳过它们 —— 能力覆盖层保持独占 runner 的串行环境。
+# 可选值:examples / env-stress(Rust 参数面内部的两步)、native-python /
+# sdk-python / sdk-ts / eval(整个子套件)。
+DELEGATED="${ZHUYE_FUNCTIONAL_DELEGATED:-}"
+is_delegated() {
+    case " $DELEGATED " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # 先校验套件名,避免拼错参数时仍触发构建。
 for s in "${SUITES[@]}"; do
     case "$s" in
         functional|functional-layer|live|rust|sdk-python|sdk-ts|native-python|eval-offline|e2e-gateway) ;;
         *) echo "未知套件:$s(可选:functional / functional-layer / live / rust / sdk-python / sdk-ts / native-python / eval-offline / e2e-gateway)" >&2; exit 2 ;;
+    esac
+done
+# 委托环节名同样先校验:静默忽略会让门禁以为某环节「已由别处覆盖」而漏跑。
+for part in $DELEGATED; do
+    case "$part" in
+        examples|env-stress|native-python|sdk-python|sdk-ts|eval) ;;
+        *) echo "未知委托环节:$part(可选:examples / env-stress / native-python / sdk-python / sdk-ts / eval)" >&2; exit 2 ;;
     esac
 done
 
@@ -84,18 +109,26 @@ for s in "${SUITES[@]}"; do
     echo "  套件:$s"
     echo "╚══════════════════════════════════════════════════╝"
     for runner in "${RUNNERS[@]}"; do
-        # 仅 functional 中的 Rust 参数面跳过 workspace;不污染后续套件。
+        runner_name="$(basename "$(dirname "$runner")")"
+        if [ "$s" = "functional" ] && is_delegated "$runner_name"; then
+            echo "  ↪ $runner_name —— 已委托给 CI 的其它 job(ZHUYE_FUNCTIONAL_DELEGATED),此处不跑"
+            continue
+        fi
         if [ "$s" = "functional" ] && [ "$runner" = "$HERE/rust/run.sh" ]; then
-            ZHUYE_SKIP_WORKSPACE=1 bash "$runner"
+            # 仅 functional 中的 Rust 参数面跳过 workspace;不污染后续套件。
+            runner_env=(ZHUYE_SKIP_WORKSPACE=1)
+            is_delegated examples && runner_env+=(ZHUYE_SKIP_EXAMPLES=1)
+            is_delegated env-stress && runner_env+=(ZHUYE_SKIP_ENV_STRESS=1)
+            env "${runner_env[@]}" bash "$runner"
             runner_rc=$?
         else
             bash "$runner"
             runner_rc=$?
         fi
         if [ "$runner_rc" -eq 0 ]; then
-            echo "  ✅ $(basename "$(dirname "$runner")") 通过"
+            echo "  ✅ $runner_name 通过"
         else
-            echo "  ❌ $(basename "$(dirname "$runner")") 失败"
+            echo "  ❌ $runner_name 失败"
             OVERALL=1
         fi
     done

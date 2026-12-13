@@ -126,6 +126,7 @@ plan 场景(`test_plan_*.py`)共享 `plan_harness.py`:分镜构造
 
 - `functional` 跳过 cargo test / clippy / fmt / doc(那部分由既有 CI job 覆盖),并对 Rust 参数面设置 `ZHUYE_SKIP_WORKSPACE=1`。
 - 拼错套件名会在触发构建前直接报错退出。
+- `ZHUYE_FUNCTIONAL_DELEGATED` 声明 `functional` 中由 CI 其它 job 承担、本入口不重复执行的环节(可选值:`examples` / `env-stress` 为 Rust 参数面内部的两步,`native-python` / `sdk-python` / `sdk-ts` / `eval` 为整个子套件);名字没登记直接报错退出,防止改名后静默漏跑。CI 的 `functional test suite` 设为 `examples env-stress native-python`:examples 冒烟(带 LTO 的 release 编译)与原生 Python 绑定(maturin 的 debug 编译)各占一台 runner(独立的 job),env 竞态压测由 `cargo test` job 紧跟 nextest 执行。**不要把这些重编译环节挪回能力覆盖层所在的 job 同机并行**:4 核 runner 会被编译挤满,实测能力覆盖层从 332s 拖到 494s 并出现时序用例超时。把某个环节标成委托时,必须同时在 ci.yml 里有对应 job 在跑它。
 
 ### 网关门禁:真实 LLM 调用路径的离线形态
 

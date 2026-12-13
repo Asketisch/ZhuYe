@@ -135,6 +135,13 @@ jobs:
       # 看到全部失败面,失败诊断不再打地鼠);nextest 不跑 doctest,故补跑 --doc。
       - run: cargo nextest run --workspace --all-targets --no-fail-fast
       - run: cargo test --workspace --doc
+      # config env 竞态回归压测(默认 20 轮)。原先在 functional 套件里串行执行,CI
+      # 实测 146s,大头是单独编译 config 的测试二进制;放在这里紧跟 nextest / doc,
+      # 测试二进制已是新鲜产物,只剩采样本身(实测 126s)。压测按设计会打满 CPU
+      # 核数,也不适合与能力覆盖层同机。检查内容与频次不变(每次 CI 都跑);
+      # functional 套件经 ZHUYE_FUNCTIONAL_DELEGATED 声明这一步由本 job 承担。
+      - name: config env 竞态回归压测(20 轮)
+        run: bash tests/rust/env_lock_stress.sh
 
   # SDK 测试用本地 Node "mock serve" 驱动协议,不依赖 zhuye 二进制
   # 与网络(离线;真二进制的端到端覆盖在 Rust 集成测试 serve_stdio.rs)。
@@ -169,8 +176,16 @@ jobs:
           PYTHONPATH: .
 
   # 功能覆盖门禁:能力覆盖层(Python 打真二进制,原始 wire)+ Rust CLI 参数面
-  # + 双 SDK 和原生 Python 绑定。cargo test / clippy / fmt / doc 由上面的 job 覆盖,
+  # + 双 SDK + 评测离线自检。cargo test / clippy / fmt / doc 由上面的 job 覆盖,
   # 这里用 `functional` 模式跳过(ZHUYE_SKIP_WORKSPACE=1)。
+  #
+  # functional 里三个重编译环节拆到各自的 job(ZHUYE_FUNCTIONAL_DELEGATED):
+  # examples 冒烟(带 LTO 的 release 编译,实测 321s)、原生 Python 绑定(maturin
+  # 的 debug 编译)、env 竞态压测 —— 分别见 examples smoke、native python binding、
+  # cargo test 三个 job。修复原因:这三步原先与本 job 的能力覆盖层同机串行,
+  # 整步实测 994s;曾试过同机并行,4 核 runner 被编译挤满,能力覆盖层从 332s
+  # 拖到 494s 并出现时序用例超时 —— 改为各占一台 runner,能力覆盖层保持独占
+  # runner 的串行环境,时序表现与拆分前一致。
   functional-suite:
     name: functional test suite
     runs-on: ubuntu-latest
@@ -198,7 +213,7 @@ jobs:
           node-version: 20
       - name: install jq (tests/rust/*.sh 依赖)
         run: sudo apt-get update && sudo apt-get install -y jq
-      - run: pip install pytest maturin
+      - run: pip install pytest
       - name: build zhuye binary (release)
         run: cargo build --release -p cli
       # 这些产物缺失时对应能力用例会跳过，必须在门禁中显式构建。
@@ -212,6 +227,7 @@ jobs:
       - run: ./tests/run_all.sh functional
         env:
           ZHUYE_TEST_ARTIFACTS: ${{ github.workspace }}/target/test-failures
+          ZHUYE_FUNCTIONAL_DELEGATED: "examples env-stress native-python"
       - name: Upload functional failure evidence
         if: failure()
         uses: actions/upload-artifact@v7
@@ -220,6 +236,42 @@ jobs:
           path: target/test-failures/
           if-no-files-found: ignore
           retention-days: 7
+
+  # 库门面 examples 冒烟,从 functional 套件拆出(见 functional-suite 的说明)。
+  # 它要单独做一次带 LTO 的 release 编译;与 functional-suite 共用 release 依赖
+  # 缓存(shared-key),恢复之后只重编 examples 与门面 crate 自身(工作区 crate 不进缓存)。
+  examples-smoke:
+    name: examples smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: ci-release
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: bash tests/rust/examples_e2e.sh
+
+  # 原生 Python 绑定(maturin 构建 wheel 并验证),从 functional 套件拆出。
+  # 它的 debug 编译复用同一份缓存(shared-key:里面有 mcp / lsp 的 debug 依赖)。
+  native-python-binding:
+    name: native python binding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: ci-release
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install maturin
+      - run: ./tests/run_all.sh native-python
 
   # 真实 LLM 调用路径的网关门禁:cli_e2e 43 场景 + 实模型层 14 条 + 评测
   # 流水线,全部走本地假 provider(真实 HTTP/SSE wire,零 token)。此前只注册
