@@ -222,6 +222,11 @@ impl Tool for WebFetchTool {
         );
         let _enter = span.enter();
 
+        if raw_url.contains(['\\', '\r', '\n', '\0']) {
+            return Err(ToolError::InvalidArgs {
+                message: "url contains disallowed control or backslash characters".into(),
+            });
+        }
         let url = Url::parse(&raw_url).map_err(|e| ToolError::InvalidArgs {
             message: format!("invalid url: {e}"),
         })?;

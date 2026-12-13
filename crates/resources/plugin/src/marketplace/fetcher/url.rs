@@ -1,6 +1,7 @@
 //! `UrlFetcher` —— Phase E:HTTP GET marketplace.json。
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -41,10 +42,13 @@ impl UrlFetcher {
         dest: &Path,
         source: &MarketplaceSource,
     ) -> Result<()> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| PluginError::Http(format!("build reqwest client 失败: {e}")))?;
+        static PLUGIN_URL_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+        let client = PLUGIN_URL_HTTP.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
         let mut req = client.get(url);
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());

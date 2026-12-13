@@ -28,8 +28,11 @@ pub struct LoadedAgent {
 pub fn load(spec: &AgentSpec, plugin_root: &Path, plugin_name: &str) -> Result<Vec<LoadedAgent>> {
     let dirs: Vec<PathBuf> = match spec {
         AgentSpec::None => return Ok(Vec::new()),
-        AgentSpec::Path(p) => vec![plugin_root.join(p)],
-        AgentSpec::Paths(paths) => paths.iter().map(|p| plugin_root.join(p)).collect(),
+        AgentSpec::Path(p) => vec![super::resolve_within_plugin_root(plugin_root, p, "agent")?],
+        AgentSpec::Paths(paths) => paths
+            .iter()
+            .map(|p| super::resolve_within_plugin_root(plugin_root, p, "agent"))
+            .collect::<Result<Vec<_>>>()?,
     };
 
     let mut out = Vec::new();

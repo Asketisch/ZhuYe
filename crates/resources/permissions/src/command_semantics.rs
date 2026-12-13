@@ -5,7 +5,7 @@
 //! 到同一模块，作为资源层的单一事实源供 `hooks` 与 `tools` 复用。
 
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use zhuye_protocol::RiskLevel;
 
@@ -193,6 +193,18 @@ pub fn classify_access(argv: &[String]) -> AccessKind {
     }
 }
 
+static INTERPRETER_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(^|[|;&]\s*)(sh|bash|zsh|fish|python3?|ruby|perl|node)(\s|$)")
+        .expect("interpreter pattern")
+});
+
+static SENSITIVE_PATH_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys|~/?\.ssh|\$home/?\.ssh)(/|[[:space:]'"]|$)"#,
+    )
+    .expect("sensitive path pattern")
+});
+
 /// 对 shell 命令做启发式分级。管道/链式命令取各段中最严等级。
 pub fn classify_command(cmd: &str) -> BashCommandClass {
     let trimmed = cmd.trim();
@@ -207,18 +219,11 @@ pub fn classify_command(cmd: &str) -> BashCommandClass {
         || trimmed.contains("<(")
         || trimmed.contains(">(")
         || trimmed.contains('\n');
-    let invokes_interpreter =
-        Regex::new(r"(^|[|;&]\s*)(sh|bash|zsh|fish|python3?|ruby|perl|node)(\s|$)")
-            .expect("interpreter pattern")
-            .is_match(&lower);
-    let touches_sensitive_path = Regex::new(
-        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys|~/?\.ssh|\$home/?\.ssh)(/|[[:space:]'"]|$)"#,
-    )
-    .expect("sensitive path pattern")
-    .is_match(&lower);
+    let invokes_interpreter = INTERPRETER_PATTERN.is_match(&lower);
+    let touches_sensitive_path = SENSITIVE_PATH_PATTERN.is_match(&lower);
 
     // 危险模式可能在管道分隔符两侧，先对整条命令扫一遍再判定复杂度短路。
-    if DANGEROUS_PATTERNS.iter().any(|re| re.is_match(&lower)) {
+    if DANGEROUS_PATTERNS.is_match(&lower) {
         return BashCommandClass::Dangerous;
     }
 
@@ -239,13 +244,13 @@ pub fn classify_command(cmd: &str) -> BashCommandClass {
 
 fn classify_segment(segment: &str) -> BashCommandClass {
     let lower = segment.to_ascii_lowercase();
-    if DANGEROUS_PATTERNS.iter().any(|re| re.is_match(&lower)) {
+    if DANGEROUS_PATTERNS.is_match(&lower) {
         return BashCommandClass::Dangerous;
     }
-    if RISKY_PATTERNS.iter().any(|re| re.is_match(&lower)) {
+    if RISKY_PATTERNS.is_match(&lower) {
         return BashCommandClass::Risky;
     }
-    if SAFE_PATTERNS.iter().any(|re| re.is_match(segment.trim())) {
+    if SAFE_PATTERNS.is_match(segment.trim()) {
         // 修复原因/依据：此前 `bash_classify` 只检查 `find -delete/-exec` 与 `>` 重定向，
         // 遗漏了 `readonly.rs` 已覆盖的 `rg --pre`、`sort -o/--compress-program`、`diff --output`
         // 与 `git -c/--exec-path/--output` 等动态执行/写文件选项，导致不同模式语义分裂。
@@ -271,8 +276,15 @@ fn segment_has_mutating_readonly_flags(segment: &str) -> bool {
         if git_has_mutating_global_flag(args) {
             return true;
         }
-        // 对于 `git config` 等子命令：若未命中 SAFE 白名单但落进其他路径也保守拦截；
-        // 这里主要防 `git -c core.pager=sh status` 或 `git log --output=file` 等全局/通用输出选项。
+        // `git grep -O` / `--open-files-in-pager` 会启动外部命令。
+        if args.iter().any(|arg| {
+            arg == "-O"
+                || arg == "--open-files-in-pager"
+                || arg.starts_with("--open-files-in-pager=")
+                || (arg.starts_with("-O") && arg.len() > 2)
+        }) {
+            return true;
+        }
         if args
             .iter()
             .any(|arg| arg == "--output" || arg.starts_with("--output="))
@@ -289,6 +301,20 @@ fn is_readonly_opaque_flag(program: &str, args: &[String]) -> bool {
             && args
                 .iter()
                 .any(|arg| arg == "--pre" || arg.starts_with("--pre=")))
+        || (program == "fd" && fd_has_exec_flag(args))
+}
+
+fn fd_has_exec_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-x"
+            || arg == "-X"
+            || arg == "--exec"
+            || arg == "--exec-batch"
+            || arg.starts_with("--exec=")
+            || arg.starts_with("--exec-batch=")
+            || (arg.starts_with("-x") && arg.len() > 2)
+            || (arg.starts_with("-X") && arg.len() > 2)
+    })
 }
 
 fn has_readonly_program_side_effect(program: &str, args: &[String]) -> bool {
@@ -302,6 +328,10 @@ fn has_readonly_program_side_effect(program: &str, args: &[String]) -> bool {
             ],
         )
     {
+        return true;
+    }
+    // `fd -x` / `fd -X` / `fd --exec` / `fd --exec-batch` 会执行任意子命令。
+    if program == "fd" && fd_has_exec_flag(args) {
         return true;
     }
     // `sort -o file` 会写；`--compress-program` 会执行外部程序。
@@ -416,10 +446,10 @@ fn is_opaque_program(program: &str) -> bool {
 fn is_always_readonly_program(program: &str) -> bool {
     matches!(
         program,
-        // 查看类
+        // 查看类(注意: `env` 若带子命令/参数可执行任意程序,交由子命令粒度处理)。
         "ls" | "cat" | "head" | "tail" | "wc" | "stat"
         | "du" | "df" | "pwd" | "whoami" | "id" | "uname" | "hostname" | "date"
-        | "uptime" | "ps" | "env" | "printenv" | "which" | "whereis" | "type"
+        | "uptime" | "ps" | "printenv" | "which" | "whereis" | "type"
         | "dirname" | "basename" | "realpath" | "readlink"
         // 搜索类
         | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "fd" | "locate"
@@ -484,8 +514,21 @@ fn classify_git(args: &[String]) -> AccessKind {
     let rest = &args[idx + 1..];
 
     match sub {
+        // `git grep -O` / `--open-files-in-pager` 可启动任意外部编辑器/分页器。
+        "grep" => {
+            if rest.iter().any(|arg| {
+                arg == "-O"
+                    || arg == "--open-files-in-pager"
+                    || arg.starts_with("--open-files-in-pager=")
+                    || (arg.starts_with("-O") && arg.len() > 2)
+            }) {
+                AccessKind::Opaque
+            } else {
+                AccessKind::ReadOnly
+            }
+        }
         // 纯读子命令
-        "status" | "log" | "diff" | "show" | "blame" | "annotate" | "grep" | "describe"
+        "status" | "log" | "diff" | "show" | "blame" | "annotate" | "describe"
         | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "ls-remote" | "cat-file"
         | "for-each-ref" | "shortlog" | "whatchanged" | "version" | "help" | "count-objects"
         | "fsck" => AccessKind::ReadOnly,
@@ -627,8 +670,15 @@ fn classify_package_manager(program: &str, args: &[String]) -> AccessKind {
     else {
         return AccessKind::Unknown;
     };
+    if sub == "audit" {
+        // `npm audit fix` 会修改 lockfile 与依赖目录，仅纯审计为只读。
+        if args.iter().any(|a| a == "fix" || a == "--fix") {
+            return AccessKind::Writes;
+        }
+        return AccessKind::ReadOnly;
+    }
     let read_subs = [
-        "ls", "list", "view", "info", "search", "outdated", "why", "metadata", "tree", "audit",
+        "ls", "list", "view", "info", "search", "outdated", "why", "metadata", "tree",
     ];
     if read_subs.contains(&sub) {
         return AccessKind::ReadOnly;
@@ -660,8 +710,8 @@ fn classify_package_manager(program: &str, args: &[String]) -> AccessKind {
     AccessKind::Unknown
 }
 
-static DANGEROUS_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
+static DANGEROUS_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new([
         r"\bsudo\b",
         r"\bsu\s+-",
         r"rm\s+.*(-[^\s]*r|r[^\s]*-)",
@@ -684,14 +734,12 @@ static DANGEROUS_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"mv\s+/",
         r"cp\s+/",
         r"\|\s*sudo\b",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("dangerous pattern"))
-    .collect()
+    ])
+    .expect("dangerous patterns")
 });
 
-static RISKY_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
+static RISKY_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new([
         r"\bgit\s+(push|commit|merge|rebase|reset|clean|stash\s+drop)\b",
         r"\b(npm|yarn|pnpm)\s+(install|uninstall|publish|link)\b",
         r"\bcargo\s+(install|publish)\b",
@@ -702,21 +750,21 @@ static RISKY_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"\bmake\b",
         r"\bcargo\s+(build|run)\b",
         r"\bnpm\s+run\b",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("risky pattern"))
-    .collect()
+    ])
+    .expect("risky patterns")
 });
 
-static SAFE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [
+static SAFE_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new([
+        // awk / sed / xargs / env 可执行子命令或写文件：仅收紧到无副作用纯打印/范围查看形态。
         r"^(echo|printf)\b",
         r"^(ls|cat|head|tail|wc|pwd|which|type|date|uname|file|stat|du|df|sort|uniq)\b",
-        r"^(grep|rg|find|tree|jq|awk|sed)\b",
+        r"^(grep|rg|find|tree|jq|fd)\b",
+        r"^sed\s+-n\s+'?[0-9]+(?:,[0-9]+)?p'?\s+[^\s;&|<>]+(?:\s+[^\s;&|<>]+)*\s*$",
         r"^(basename|dirname|realpath|readlink|diff|cmp|shasum|md5sum|md5)\b",
         r"^(mdls|sw_vers|identify)\b",
         r"^sips\s+(-g\b|--getProperty\b)",
-        r"^xargs\s+(grep|rg|find|tree|jq|awk|sed|head|tail|cat|ls|wc|sort|uniq|file|stat|identify|mdls|diff|basename|dirname)\b",
+        r"^xargs(?:\s+(?:-0|-r|--null|--no-run-if-empty))*\s+(grep|rg|tree|jq|head|tail|cat|ls|wc|uniq|file|stat|identify|mdls|basename|dirname)(?:\s|$)",
         r"^git\s+(status|log|diff|show|rev-parse|describe|stash\s+list)\b",
         r"^git\s+config\s+(--get\b|--get-all\b|--get-regexp\b|--list\b|-l\b)",
         r"^git\s+branch(?:\s+(?:--list|--all|--remotes|--verbose|--show-current|-a|-r|-v|-vv))*\s*$",
@@ -724,14 +772,12 @@ static SAFE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"^cargo\s+(check|test|clippy|fmt|tree|metadata)\b",
         r"^npm\s+(test|ls|view)\b",
         r"^(node|python3?|ruby)\s+-[ce]\b",
-        r"^env(\s|$)",
+        r"^env\s*$",
         r"^printenv\b",
         r"^true(\s|$)",
         r"^false(\s|$)",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("safe pattern"))
-    .collect()
+    ])
+    .expect("safe patterns")
 });
 
 #[cfg(test)]

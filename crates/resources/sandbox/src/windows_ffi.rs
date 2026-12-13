@@ -182,7 +182,8 @@ mod imp {
     use windows_sys::Win32::Security::Isolation::CreateAppContainerProfile;
     use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PSID, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -200,7 +201,7 @@ mod imp {
         CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-        STARTUPINFOEXW, UpdateProcThreadAttribute,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
     };
 
     /// 已知静态 capability SID(微软文档《App capability SIDs》)。
@@ -284,9 +285,11 @@ mod imp {
             });
         }
         let attr_list = attr_mem as LPPROC_THREAD_ATTRIBUTE_LIST;
+        // 保障传给 UpdateProcThreadAttribute 的 SECURITY_CAPABILITIES 指针在 CreateProcessW 返回前保持有效，避免栈上悬挂引用。
+        let mut sec_caps: Option<SECURITY_CAPABILITIES> = None;
         unsafe {
             if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
-                DeleteProcThreadAttributeList(attr_list);
+                // 初始化失败时不得调用 DeleteProcThreadAttributeList，避免清理未初始化内存。
                 free_heap(attr_mem);
                 CloseHandle(job);
                 return Err(SpawnError::Ffi {
@@ -295,25 +298,22 @@ mod imp {
                 });
             }
             if appcontainer {
-                // attribute 注入**容器 SID**;Attributes 为 AppContainer
-                // token 的标准组属性掩码。
-                const SE_GROUP_MANDATORY: u32 = 0x0001;
-                const SE_GROUP_OWNER: u32 = 0x0002;
-                const SE_GROUP_ENABLED: u32 = 0x0004;
-                const SE_GROUP_APPCONTAINER: u32 = 0x4000;
-                let mut sid_and_attr = SID_AND_ATTRIBUTES {
-                    Sid: container_sid.as_ptr() as *mut core::ffi::c_void,
-                    Attributes: SE_GROUP_MANDATORY
-                        | SE_GROUP_OWNER
-                        | SE_GROUP_ENABLED
-                        | SE_GROUP_APPCONTAINER,
-                };
+                sec_caps = Some(SECURITY_CAPABILITIES {
+                    AppContainerSid: container_sid.as_ptr() as *mut core::ffi::c_void,
+                    Capabilities: std::ptr::null_mut(),
+                    CapabilityCount: 0,
+                    Reserved: 0,
+                });
+                let cap_ptr = sec_caps
+                    .as_mut()
+                    .map(|c| c as *mut _ as *mut core::ffi::c_void)
+                    .unwrap_or(std::ptr::null_mut());
                 if UpdateProcThreadAttribute(
                     attr_list,
                     0,
                     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                    &mut sid_and_attr as *mut _ as *mut core::ffi::c_void,
-                    std::mem::size_of::<SID_AND_ATTRIBUTES>() as usize,
+                    cap_ptr,
+                    std::mem::size_of::<SECURITY_CAPABILITIES>(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 ) == 0
@@ -356,10 +356,26 @@ mod imp {
             });
         }
 
-        // ④ 挂起态 assign → resume。
+        // ④ 挂起态 assign → resume。若加入 Job Object 失败则立即终止挂起进程并关闭所有句柄，绝不放行逃逸进程。
         let assigned = unsafe { AssignProcessToJobObject(job, pi.hProcess) } != 0;
-        unsafe { ResumeThread(pi.hThread) };
         let pid = pi.dwProcessId;
+        if !assigned {
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(job);
+            }
+            return Err(SpawnError::Ffi {
+                api: "AssignProcessToJobObject".into(),
+                detail: "无法将挂起进程加入 Job Object，已终止子进程".into(),
+            });
+        }
+        unsafe {
+            ResumeThread(pi.hThread);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
         // job 句柄**有意**保持打开(KILL_ON_CLOSE 要求 job 句柄存续,否则
         // 子进程退出 job 的隔离即失效);句柄由会话生命周期管理,进程退出
         // 时内核兜底回收。文档见 windows::JobLimits.kill_on_close。
@@ -435,7 +451,12 @@ mod imp {
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if let Some(mb) = job.memory_limit_mb {
                 limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-                limits.ProcessMemoryLimit = (mb as usize) * 1024 * 1024;
+                limits.ProcessMemoryLimit = (mb as usize)
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| {
+                        CloseHandle(handle);
+                        format!("memory_limit_mb 溢出: {mb}")
+                    })?;
             }
             if SetInformationJobObject(
                 handle,

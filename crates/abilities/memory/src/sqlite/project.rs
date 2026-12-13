@@ -10,12 +10,15 @@
 //!   原子替换;导出失败置 `projection_dirty = 1`(可观测,检索仍以
 //!   DB 为准),下次成功导出清除。
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
-use super::change::{ChangeAction, MemoryChange, active_by_title, apply_changes, content_hash};
+use super::change::{ChangeAction, MemoryChange, apply_changes, content_hash};
 use super::schema::{meta_get, meta_set, sql_err};
 use crate::model::{MemoryError, MemoryScope};
 use crate::retrieval::sections::split_sections;
@@ -49,11 +52,37 @@ pub(crate) fn file_hash(path: &Path) -> Result<Option<String>, MemoryError> {
 fn content_digest(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// 读取投影文件 `(mtime_ns:len, 是否已稳定>=2s)`，不存在时返回 `Ok(None)`。
+fn file_stat_info(path: &Path) -> Result<Option<(String, bool)>, MemoryError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Ok(modified) = meta.modified() else {
+        return Ok(None);
+    };
+    let since_epoch = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let settled = SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= Duration::from_secs(2));
+    Ok(Some((
+        format!(
+            "{}:{}:{}",
+            since_epoch.as_secs(),
+            since_epoch.subsec_nanos(),
+            meta.len()
+        ),
+        settled,
+    )))
 }
 
 /// 连接不同进程的投影读改写；锁文件独立于会被原子替换的 Markdown。
@@ -80,6 +109,16 @@ pub(crate) fn reconcile_on_open(
     memory_md: &Path,
     scope: MemoryScope,
 ) -> Result<Option<ImportStats>, MemoryError> {
+    let Some((stat_key, settled)) = file_stat_info(memory_md)? else {
+        return Ok(None);
+    };
+    let revision_meta = meta_get(conn, "revision")?;
+    if revision_meta.is_some()
+        && settled
+        && meta_get(conn, "projection_stat")?.as_deref() == Some(stat_key.as_str())
+    {
+        return Ok(None);
+    }
     let body = match std::fs::read_to_string(memory_md) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -87,7 +126,6 @@ pub(crate) fn reconcile_on_open(
     };
     let disk_hash = content_digest(body.as_bytes());
     let recorded = meta_get(conn, "projection_hash")?;
-    let revision_meta = meta_get(conn, "revision")?;
     if revision_meta.is_none() || recorded.as_deref() != Some(disk_hash.as_str()) {
         let source = if revision_meta.is_none() {
             "import"
@@ -103,6 +141,9 @@ pub(crate) fn reconcile_on_open(
         meta_set(conn, "projection_hash", &disk_hash)?;
         export_projection(conn, memory_md)?;
         return Ok(Some(stats));
+    }
+    if meta_get(conn, "projection_stat")?.as_deref() != Some(stat_key.as_str()) {
+        let _ = meta_set(conn, "projection_stat", &stat_key);
     }
     Ok(None)
 }
@@ -121,6 +162,26 @@ fn import_pass(
     import_body(conn, &body, scope, source)
 }
 
+fn load_active_contents(conn: &Connection) -> Result<HashMap<String, String>, MemoryError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT title, content FROM entry_versions
+             WHERE state = 'active' AND recorded_to IS NULL",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql_err)?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (title, content) = row.map_err(sql_err)?;
+        map.insert(title, content);
+    }
+    Ok(map)
+}
+
 fn import_body(
     conn: &mut Connection,
     body: &str,
@@ -132,6 +193,7 @@ fn import_body(
     }
     // 复用读侧的拆节逻辑:无标题引言归入首条(与旧路径同源,不丢内容)。
     let sections = split_sections(scope, body);
+    let active_contents = load_active_contents(conn)?;
     let mut changes: Vec<MemoryChange> = Vec::new();
     let mut stats = ImportStats::default();
     for section in &sections {
@@ -141,8 +203,8 @@ fn import_body(
                 continue;
             }
             let title = "(imported preamble)".to_string();
-            match active_by_title(conn, &title)? {
-                Some(existing) if existing.content == section.body => {
+            match active_contents.get(&title) {
+                Some(existing) if existing == &section.body => {
                     stats.unchanged += 1;
                 }
                 Some(_) => {
@@ -159,9 +221,9 @@ fn import_body(
             continue;
         }
         let hash = content_hash(section.body.trim_end());
-        match active_by_title(conn, &section.title)? {
+        match active_contents.get(&section.title) {
             Some(existing) => {
-                if content_hash(&existing.content) == hash {
+                if content_hash(existing) == hash {
                     stats.unchanged += 1;
                 } else {
                     // 同名不同文:外部编辑 → 追加新版本(保留被替代版本)。
@@ -198,7 +260,7 @@ fn import_body(
 /// 序稳定,prompt-cache 友好)。
 pub(crate) fn render_projection(conn: &Connection) -> Result<String, MemoryError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT title, content FROM entry_versions
              WHERE state = 'active' AND recorded_to IS NULL
                AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.title = entry_versions.title)
@@ -213,13 +275,15 @@ pub(crate) fn render_projection(conn: &Connection) -> Result<String, MemoryError
     let mut out = String::new();
     for row in rows {
         let (title, content) = row.map_err(sql_err)?;
-        out.push_str(&format!("## {title}\n{content}\n\n"));
+        let _ = writeln!(out, "## {title}\n{content}\n");
     }
     let trimmed = out.trim_end();
     if trimmed.is_empty() {
         Ok(String::new())
     } else {
-        Ok(format!("{trimmed}\n"))
+        out.truncate(trimmed.len());
+        out.push('\n');
+        Ok(out)
     }
 }
 
@@ -240,9 +304,13 @@ pub(crate) fn export_projection(
         return Err(MemoryError::DocumentChanged);
     }
     zhuye_fs::write_atomic(memory_md, text.as_bytes())?;
+    let stat_key = file_stat_info(memory_md)?.map(|(k, _)| k);
     let tx = conn.transaction().map_err(sql_err)?;
     meta_set(&tx, "projection_hash", &hash)?;
     meta_set(&tx, "projection_dirty", "0")?;
+    if let Some(ref key) = stat_key {
+        meta_set(&tx, "projection_stat", key)?;
+    }
     tx.commit().map_err(sql_err)?;
     Ok(())
 }
@@ -257,6 +325,7 @@ pub(crate) fn mark_projection_dirty(conn: &Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite::change::active_by_title;
     use crate::sqlite::schema::{apply_pragmas, init, meta_get};
 
     fn setup(dir: &std::path::Path) -> Connection {

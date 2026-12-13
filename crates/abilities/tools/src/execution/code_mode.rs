@@ -63,6 +63,9 @@ pub struct CallPlan {
     pub max_steps: usize,
 }
 
+/// 单计划步数硬顶，防止调用方把 max_steps 设得过大击穿预算或 VM 限制。
+pub const MAX_PLAN_STEPS_CAP: usize = 64;
+
 fn default_max_steps() -> usize {
     32
 }
@@ -81,10 +84,11 @@ impl CallPlan {
         if self.steps.is_empty() {
             return Err(PlanError::Empty);
         }
-        if self.steps.len() > self.max_steps {
+        let effective_max = self.max_steps.clamp(1, MAX_PLAN_STEPS_CAP);
+        if self.steps.len() > effective_max {
             return Err(PlanError::TooManySteps {
                 got: self.steps.len(),
-                max: self.max_steps,
+                max: effective_max,
             });
         }
         for (i, step) in self.steps.iter().enumerate() {

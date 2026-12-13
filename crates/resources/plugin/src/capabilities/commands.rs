@@ -58,19 +58,7 @@ pub fn load(
 }
 
 fn resolve_relative(plugin_root: &Path, p: &str) -> Result<PathBuf> {
-    let path = plugin_root.join(p);
-    // path traversal 防护:仅在两侧都能 canonicalize 时校验。macOS
-    // `/var/folders` 是 `/private/var/folders` 的 symlink,不存在的路径
-    // canonicalize 会失败 —— 此时跳过校验,后续 `exists()` 检查会兜住。
-    if let (Ok(canonical_root), Ok(canonical_path)) =
-        (plugin_root.canonicalize(), path.canonicalize())
-        && !canonical_path.starts_with(&canonical_root)
-    {
-        return Err(PluginError::Validation(format!(
-            "command 路径逃出 plugin 目录: {p}"
-        )));
-    }
-    Ok(path)
+    super::resolve_within_plugin_root(plugin_root, p, "command")
 }
 
 fn scan_dir_recursive(

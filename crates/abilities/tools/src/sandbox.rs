@@ -345,11 +345,13 @@ fn find_protected_component_with_git(final_path: &Path, allow_git_write: bool) -
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     for (idx, name) in names.iter().enumerate() {
-        if name != ".zhuye" {
+        // 统一按 ASCII 小写比较，防止 APFS/NTFS 大小写不敏感文件系统上的 `.GIT`/`.ZHUYE` 绕过。
+        let lower = name.to_ascii_lowercase();
+        if lower != ".zhuye" {
             // `.git` / `.agents` / `.aws` 任意一层出现即拒绝(提权面)。
             // 显式放行 `allow_git_write` 时仅跳过 `.git`，`.agents` / `.aws` 仍硬拒。
-            if DEFAULT_PROTECTED_ENTRIES.contains(&name.as_str())
-                && !(allow_git_write && name == ".git")
+            if DEFAULT_PROTECTED_ENTRIES.contains(&lower.as_str())
+                && !(allow_git_write && lower == ".git")
             {
                 return Some(name.clone());
             }
@@ -361,7 +363,10 @@ fn find_protected_component_with_git(final_path: &Path, allow_git_write: bool) -
         // plan)已被证伪 —— spill(v1.11)是第三个被误伤的引擎写入点,
         // 与其追着新工作目录打补丁,不如把保护面收敛到真正的提权清单。
         if let Some(next) = names.get(idx + 1) {
-            if PROTECTED_ZHUYE_CHILDREN.contains(&next.as_str()) {
+            if PROTECTED_ZHUYE_CHILDREN
+                .iter()
+                .any(|child| child.eq_ignore_ascii_case(next))
+            {
                 return Some(format!("{name}/{next}"));
             }
         }

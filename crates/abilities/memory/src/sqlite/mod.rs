@@ -194,7 +194,7 @@ impl SqliteMemoryStore {
         let ns = self.namespace(scope, agent)?;
         let conn = ns.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT title, content FROM entry_versions
                  WHERE state = 'active' AND recorded_to IS NULL
                    AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.title = entry_versions.title)
@@ -440,7 +440,7 @@ impl crate::storage::editor::MemoryEditor for SqliteMemoryStore {
         let ns = self.namespace(scope, agent_type)?;
         let conn = ns.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT title, source_session, source_turn, source, recorded_from, read_count, last_read_at
                  FROM entry_versions
                  WHERE state = 'active' AND recorded_to IS NULL

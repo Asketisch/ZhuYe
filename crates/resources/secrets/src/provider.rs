@@ -403,6 +403,12 @@ impl SecretProvider for CommandProvider {
         if self.preset == CommandPreset::VaultCli {
             return self.set_vault_item(key, value);
         }
+        if self.preset == CommandPreset::Macos
+            && std::path::Path::new(&self.program).file_name()
+                == Some(std::ffi::OsStr::new("security"))
+        {
+            return self.set_macos_keychain_via_stdin(key, value);
+        }
         let uses_stdin = self.preset == CommandPreset::SecretService
             || std::path::Path::new(&self.program).file_name()
                 == Some(std::ffi::OsStr::new("secret-tool"));
@@ -413,7 +419,6 @@ impl SecretProvider for CommandProvider {
             });
         }
         let args = Self::expand(&self.set_args, key, Some(value));
-        // `secret-tool store` 从 stdin 读密码;`security -w value` 已带在 argv。
         let stdin = if uses_stdin { Some(value) } else { None };
         let (status, _out, err) = self.run(&args, stdin)?;
         if status.success() {
@@ -523,6 +528,48 @@ impl CommandProvider {
             Ok(())
         } else {
             Err(failure(format!("{}: {}", status, stderr.trim())))
+        }
+    }
+
+    /// macOS Keychain 经 `security -i` 从 stdin 写入凭据（password 按 `-X <hex>` 传递），避免秘密暴露在进程 argv。
+    fn set_macos_keychain_via_stdin(&self, key: &str, value: &str) -> Result<(), ProviderError> {
+        use std::fmt::Write as _;
+        if key.contains(['\0', '\r', '\n']) {
+            return Err(ProviderError::StoreFailed {
+                key: key.into(),
+                detail: "key contains disallowed control characters".into(),
+            });
+        }
+        let mut escaped_key = String::with_capacity(key.len() + 2);
+        escaped_key.push('"');
+        for ch in key.chars() {
+            if ch == '\\' || ch == '"' {
+                escaped_key.push('\\');
+            }
+            escaped_key.push(ch);
+        }
+        escaped_key.push('"');
+
+        let mut hex = String::with_capacity(value.len() * 2);
+        for &b in value.as_bytes() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        let mut cmd_line = format!("add-generic-password -U -s zhuye -a {escaped_key} -X {hex}\n");
+        let args = vec!["-i".to_string()];
+        let res = self.run(&args, Some(&cmd_line));
+        // 安全擦除临时 hex 与 stdin 命令缓冲区。
+        unsafe {
+            hex.as_bytes_mut().fill(0);
+            cmd_line.as_bytes_mut().fill(0);
+        }
+        let (status, _out, err) = res?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ProviderError::StoreFailed {
+                key: key.to_string(),
+                detail: format!("{}: {}", status, redact_value(err.trim(), value)),
+            })
         }
     }
 }

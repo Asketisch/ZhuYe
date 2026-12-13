@@ -22,6 +22,9 @@ pub enum WorkspaceSyncError {
     /// 远程 URL 为空。
     #[error("workspace-sync: url 不能为空")]
     EmptyUrl,
+    /// 参数含不安全字符或选项注入。
+    #[error("workspace-sync 参数非法: {0}")]
+    InvalidArg(String),
     /// 文件系统 I/O 失败(含 git 子进程启动失败)。
     #[error("workspace-sync io: {0}")]
     Io(#[from] std::io::Error),
@@ -34,8 +37,18 @@ pub enum WorkspaceSyncError {
 ///
 /// 使用 `git clone`;失败返回 stderr 摘要。
 pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncError> {
-    if opts.url.trim().is_empty() {
+    let url = opts.url.trim();
+    if url.is_empty() {
         return Err(WorkspaceSyncError::EmptyUrl);
+    }
+    if url.starts_with('-') || url.contains('\0') {
+        return Err(WorkspaceSyncError::InvalidArg("url 不能以 '-' 开头或包含 NUL".into()));
+    }
+    if let Some(ref b) = opts.branch {
+        let bt = b.trim();
+        if bt.is_empty() || bt.starts_with('-') || bt.contains('\0') {
+            return Err(WorkspaceSyncError::InvalidArg("branch 非法".into()));
+        }
     }
     if let Some(parent) = opts.dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -46,9 +59,9 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
         cmd.arg("--depth").arg(opts.depth.to_string());
     }
     if let Some(ref b) = opts.branch {
-        cmd.arg("--branch").arg(b);
+        cmd.arg("--branch").arg(b.trim());
     }
-    cmd.arg(&opts.url).arg(&opts.dest);
+    cmd.arg("--").arg(url).arg(&opts.dest);
     let out = cmd.output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);

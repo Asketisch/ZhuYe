@@ -47,7 +47,7 @@
 //! 字面量)。
 
 use once_cell::sync::Lazy;
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexSet};
 
 pub mod guard_stats;
 pub mod prompt_guard;
@@ -190,9 +190,13 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
     ]
 }
 
-/// 进程级缓存的默认 pattern 集合 + marker。`OnceLock` 保证只编译一次。
-static DEFAULT_SANITIZER: Lazy<(Vec<CompiledPattern>, &'static str)> =
-    Lazy::new(|| (default_patterns(), DEFAULT_MARKER));
+/// 进程级缓存的默认 pattern 集合 + 联合 RegexSet + marker。`Lazy` 保证只编译一次。
+static DEFAULT_SANITIZER: Lazy<(Vec<CompiledPattern>, RegexSet, &'static str)> = Lazy::new(|| {
+    let patterns = default_patterns();
+    let set = RegexSet::new(patterns.iter().map(|p| p.regex.as_str()))
+        .expect("default sanitizer regex set must compile");
+    (patterns, set, DEFAULT_MARKER)
+});
 
 /// short-circuit 阈值(与 `zhuye_tools::sanitize` 对齐)。
 const SHORT_CIRCUIT_MIN_LEN: usize = 32;
@@ -222,9 +226,15 @@ pub fn redact_string(text: &str) -> String {
     if short_circuit_ok(text) {
         return text.to_string();
     }
-    let (patterns, marker) = &*DEFAULT_SANITIZER;
+    let (patterns, set, marker) = &*DEFAULT_SANITIZER;
+    // 先用单遍 RegexSet 并行筛查全部 10 条规则：未命中时跳过后续逐条 replace_all 扫描与分配。
+    let matches = set.matches(text);
+    if !matches.matched_any() {
+        return text.to_string();
+    }
     let mut out = text.to_string();
-    for pat in patterns {
+    for idx in matches.iter() {
+        let pat = &patterns[idx];
         out = pat
             .regex
             .replace_all(&out, |caps: &Captures| (pat.replace)(caps, marker))

@@ -95,27 +95,23 @@ pub struct Hit {
 /// 不强制过滤 `ERROR` 节点(LLM 可能会主动想看 syntax error 范围),但
 /// `kind:ERROR` 仍然能命中(LLM 显式选它就是想要)。
 pub fn search_kind(tree: &Tree, source: &str, target_kind: &str) -> Vec<Hit> {
+    let lines: Vec<&str> = source.lines().collect();
     let mut hits = Vec::new();
     let mut cursor = tree.walk();
-    walk_kind(&mut cursor, target_kind, source, &mut hits);
+    walk_kind(&mut cursor, target_kind, &lines, &mut hits);
     hits
 }
 
 fn walk_kind(
     cursor: &mut tree_sitter::TreeCursor<'_>,
     target: &str,
-    source: &str,
+    lines: &[&str],
     hits: &mut Vec<Hit>,
 ) {
     let node = cursor.node();
     if node.kind() == target {
         let start = node.start_position();
-        let line_text = source
-            .lines()
-            .nth(start.row)
-            .unwrap_or("")
-            .trim_end()
-            .to_string();
+        let line_text = lines.get(start.row).copied().unwrap_or("").trim_end().to_string();
         hits.push(Hit {
             // call site 决定 file 字段(workspace 相对路径);这里先占位
             file: String::new(),
@@ -127,7 +123,7 @@ fn walk_kind(
     }
     if cursor.goto_first_child() {
         loop {
-            walk_kind(cursor, target, source, hits);
+            walk_kind(cursor, target, lines, hits);
             if !cursor.goto_next_sibling() {
                 break;
             }
@@ -141,9 +137,10 @@ fn walk_kind(
 /// `tree-sitter` leaf 指没有 named child 的节点(即 token);regex 在
 /// leaf 文本上 is_match 即可。返回命中位置 = leaf 的 start_position。
 pub fn search_regex(tree: &Tree, source: &str, re: &Regex) -> Vec<Hit> {
+    let lines: Vec<&str> = source.lines().collect();
     let mut hits = Vec::new();
     let mut cursor = tree.walk();
-    walk_regex(&mut cursor, re, source, &mut hits);
+    walk_regex(&mut cursor, re, source, &lines, &mut hits);
     hits
 }
 
@@ -151,6 +148,7 @@ fn walk_regex(
     cursor: &mut tree_sitter::TreeCursor<'_>,
     re: &Regex,
     source: &str,
+    lines: &[&str],
     hits: &mut Vec<Hit>,
 ) {
     let node = cursor.node();
@@ -161,12 +159,7 @@ fn walk_regex(
         && re.is_match(text)
     {
         let start = node.start_position();
-        let line_text = source
-            .lines()
-            .nth(start.row)
-            .unwrap_or("")
-            .trim_end()
-            .to_string();
+        let line_text = lines.get(start.row).copied().unwrap_or("").trim_end().to_string();
         hits.push(Hit {
             file: String::new(),
             line: start.row + 1,
@@ -177,7 +170,7 @@ fn walk_regex(
     }
     if cursor.goto_first_child() {
         loop {
-            walk_regex(cursor, re, source, hits);
+            walk_regex(cursor, re, source, lines, hits);
             if !cursor.goto_next_sibling() {
                 break;
             }

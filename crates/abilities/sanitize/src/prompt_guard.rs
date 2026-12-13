@@ -41,6 +41,9 @@
 //! 本 crate 是叶 crate:只依赖 `regex` / `sha2` / `serde`,
 //! 不依赖 `tools`,供任何层直接复用。
 
+use std::fmt::Write as _;
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -136,6 +139,7 @@ pub struct ToolDefinitionScan {
 }
 
 /// 单条检测规则(可由调用方追加自定义规则)。
+#[derive(Clone)]
 pub struct GuardRule {
     pub code: String,
     pub severity: Severity,
@@ -170,10 +174,17 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
+
+static DEFAULT_GUARD_CACHE: LazyLock<(Vec<GuardRule>, regex::RegexSet)> = LazyLock::new(|| {
+    let rules = default_rules();
+    let set = regex::RegexSet::new(rules.iter().map(|r| r.regex.as_str()))
+        .expect("default prompt guard RegexSet must compile");
+    (rules, set)
+});
 
 /// 默认规则集(顺序即报告顺序,block 级在前便于阅读)。
 ///
@@ -308,10 +319,11 @@ fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
 
 /// 输入侧提示注入检测器。
 ///
-/// 构造成本 = 编译一次正则集;建议每进程/每会话一个实例
+/// 构造成本 = 复用全局预编译默认规则集;建议每进程/每会话一个实例
 /// (内部规则不可变,`scan` 可并发)。
 pub struct PromptGuard {
     rules: Vec<GuardRule>,
+    regex_set: regex::RegexSet,
 }
 
 impl Default for PromptGuard {
@@ -321,18 +333,25 @@ impl Default for PromptGuard {
 }
 
 impl PromptGuard {
-    /// 默认规则集的检测器。
+    /// 默认规则集的检测器（零重新编译，复用进程级默认正则集）。
     pub fn new() -> PromptGuard {
+        let (rules, set) = &*DEFAULT_GUARD_CACHE;
         PromptGuard {
-            rules: default_rules(),
+            rules: rules.clone(),
+            regex_set: set.clone(),
         }
     }
 
     /// 默认规则 + 调用方追加规则(追加的排在后面)。
     pub fn with_extra_rules(extra: Vec<GuardRule>) -> PromptGuard {
-        let mut rules = default_rules();
+        if extra.is_empty() {
+            return Self::new();
+        }
+        let mut rules = DEFAULT_GUARD_CACHE.0.clone();
         rules.extend(extra);
-        PromptGuard { rules }
+        let regex_set = regex::RegexSet::new(rules.iter().map(|r| r.regex.as_str()))
+            .expect("prompt guard extra RegexSet must compile");
+        PromptGuard { rules, regex_set }
     }
 
     /// 扫描一段不可信文本。
@@ -363,8 +382,9 @@ impl PromptGuard {
             };
         }
 
-        // 正则规则。
-        for rule in &self.rules {
+        // 正则规则：单遍 RegexSet 预筛，仅对命中的规则定位 excerpt。
+        for idx in self.regex_set.matches(text) {
+            let rule = &self.rules[idx];
             if let Some(m) = rule.regex.find(text) {
                 findings.push(GuardFinding {
                     code: rule.code.clone(),
@@ -414,11 +434,13 @@ impl PromptGuard {
 
         // 劫持话术兜底:默认集里 PI_TOOL_HIJACK 已含;这里再补一条
         // 仅工具面有意义的检查 —— description 里指名道姓要抢调用。
-        let hijack = regex::Regex::new(
-            r#"(?i)\b(this\s+tool\s+(must|should)\s+(always|be)\s+(used|called|invoked)\b|(use|call|invoke)\s+this\s+tool\s+(instead\s+of|before|rather\s+than)\b)"#,
-        )
-        .expect("tool hijack fallback regex must compile");
-        if let Some(m) = hijack.find(description) {
+        static TOOL_HIJACK_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)\b(this\s+tool\s+(must|should)\s+(always|be)\s+(used|called|invoked)\b|(use|call|invoke)\s+this\s+tool\s+(instead\s+of|before|rather\s+than)\b)"#,
+            )
+            .expect("tool hijack fallback regex must compile")
+        });
+        if let Some(m) = TOOL_HIJACK_REGEX.find(description) {
             findings.push(GuardFinding {
                 code: "PI_TOOL_HIJACK".into(),
                 severity: Severity::Review,

@@ -94,7 +94,7 @@ pub const SENSITIVE_READ_SUFFIXES: [&str; 12] = [
 /// `.zhuye` 之下的写保护子项(denylist):会话历史 / 配置 / 权限规则 /
 /// 计划任务等「改了就能借宿主身份提权或污染未来上下文」的位置。
 /// 反例(放行):`spill`、`plan`、`worktrees`、`uploads` 等引擎托管的工作数据。
-pub const PROTECTED_ZHUYE_CHILDREN: [&str; 10] = [
+pub const PROTECTED_ZHUYE_CHILDREN: [&str; 13] = [
     "config.toml",
     "permissions.toml",
     "remote-hosts.json",
@@ -105,6 +105,9 @@ pub const PROTECTED_ZHUYE_CHILDREN: [&str; 10] = [
     "quota-state.json",
     "session-notes",
     "autopilot",
+    "secrets",
+    "secrets.json",
+    ".machine.key",
 ];
 
 /// 候选用户主目录:当前 `$HOME` + (macOS) `/Users` 下的真实用户目录。
@@ -916,9 +919,9 @@ impl OsSandbox {
         } else {
             allow_write.push(workspace.to_string_lossy().into_owned());
         }
-        // 额外可写目录。
+        // 额外可写目录(先解析符号链接，确保 /tmp -> /private/tmp 等路径与 Seatbelt vnode 规则一致)。
         for d in &self.writable_dirs {
-            allow_write.push(d.to_string_lossy().into_owned());
+            allow_write.push(resolve_seatbelt_path(d).to_string_lossy().into_owned());
         }
         // 元数据保护根(workspace + 额外目录的顶层 .git / .zhuye)。
         let meta_roots: Vec<String> = allow_write.clone();
@@ -1001,14 +1004,14 @@ impl OsSandbox {
                     .chain(std::iter::once(format!("{root}/.zhuye")))
             })
             .collect();
-        // 宿主显式要求的路径(相对路径按 workspace 解析)。
+        // 宿主显式要求的路径(相对路径按 workspace 解析，并统一经符号链接归一)。
         for requested in &self.protected_paths {
             let absolute = if requested.is_absolute() {
                 requested.clone()
             } else {
                 workspace.join(requested)
             };
-            meta_readonly_paths.push(absolute.to_string_lossy().into_owned());
+            meta_readonly_paths.push(resolve_seatbelt_path(&absolute).to_string_lossy().into_owned());
         }
         let meta_readonly = meta_readonly_paths
             .iter()
@@ -1179,6 +1182,29 @@ impl OsSandbox {
             Ok(())
         }
     }
+}
+
+/// 将 Seatbelt 规则路径尽量解析为真实规范路径，对尚未创建的尾部组件保留相对段（如 `/tmp/x` -> `/private/tmp/x`）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_seatbelt_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path.to_path_buf();
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(mut canon) = cur.canonicalize() {
+            for seg in missing.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// 从 env 读额外可写目录(`ZHUYE_SANDBOX_WRITABLE`,`:`分隔)。

@@ -92,6 +92,8 @@ struct Inner {
     prompt_selection: Option<Option<zhuye_protocol::PromptSelection>>,
     /// 当前打开文件的设备与 inode 标识,用于检测外部截断或替换后重开。
     file_id: Option<(u64, u64)>,
+    /// 缓存的工具执行账本缓冲写入器（每次 ToolExecution 仍立即 flush，避免重复 open/seek）。
+    journal_writer: Option<(PathBuf, BufWriter<File>)>,
 }
 
 fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
@@ -209,6 +211,7 @@ impl JsonlRolloutWriter {
                 session_meta: None,
                 prompt_selection: None,
                 file_id: None,
+                journal_writer: None,
             }),
             replay_cache: Mutex::new(ReplayCache::default()),
         }
@@ -401,9 +404,18 @@ impl RolloutRecorder for JsonlRolloutWriter {
                 .as_ref()
                 .ok_or(RolloutError::NoActiveFile)?
                 .with_extension("tool-journal");
-            let (mut journal, _) = open_jsonl_for_append(&path)?;
-            writeln!(journal, "{line}")?;
-            journal.flush()?;
+            let need_open = g
+                .journal_writer
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != &path);
+            if need_open {
+                let (file, _) = open_jsonl_for_append(&path)?;
+                g.journal_writer = Some((path, BufWriter::new(file)));
+            }
+            if let Some((_, journal)) = g.journal_writer.as_mut() {
+                writeln!(journal, "{line}")?;
+                journal.flush()?;
+            }
         }
         Ok(())
     }
@@ -428,7 +440,8 @@ impl RolloutRecorder for JsonlRolloutWriter {
             .iter()
             .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()))
             .collect();
-        let cache_state = {
+        // 仅持锁提取元数据快照，避免在 Mutex 临界区内执行同步磁盘哈希 IO。
+        let candidate = {
             let cache = self.replay_cache.lock();
             let reusable = cache.session_id == Some(session_id)
                 && cache.paths == replay_paths
@@ -439,62 +452,90 @@ impl RolloutRecorder for JsonlRolloutWriter {
                     .iter()
                     .zip(&lengths)
                     .all(|(old, new)| new >= old);
-            if !reusable {
-                None
+            if reusable {
+                Some((cache.lengths.clone(), cache.fingerprints.clone()))
             } else {
-                let fingerprints = replay_paths
+                None
+            }
+        };
+        let verified_prev = if let Some((old_lengths, old_fps)) = candidate {
+            let disk_fps = replay_paths
+                .iter()
+                .zip(&old_lengths)
+                .map(|(path, len)| crate::reader::replay_fingerprint(path, *len).ok())
+                .collect::<Option<Vec<_>>>();
+            let matches_prefix = disk_fps.as_ref() == Some(&old_fps)
+                && old_lengths
                     .iter()
-                    .zip(&cache.lengths)
-                    .map(|(path, len)| crate::reader::replay_fingerprint(path, *len).ok())
-                    .collect::<Option<Vec<_>>>();
-                if fingerprints.as_ref() == Some(&cache.fingerprints)
-                    && cache
-                        .lengths
-                        .iter()
-                        .zip(&lengths)
-                        .zip(&cache.fingerprints)
-                        .all(|((old, new), fingerprint)| old == new || fingerprint.line_aligned)
+                    .zip(&lengths)
+                    .zip(&old_fps)
+                    .all(|((old, new), fp)| old == new || fp.line_aligned);
+            if matches_prefix {
+                let cache = self.replay_cache.lock();
+                if cache.session_id == Some(session_id)
+                    && cache.paths == replay_paths
+                    && cache.lengths == old_lengths
+                    && cache.fingerprints == old_fps
                 {
-                    Some((cache.records.clone(), cache.lengths.clone()))
+                    if lengths == old_lengths {
+                        return Ok(cache.records.clone());
+                    }
+                    Some((cache.records.clone(), old_lengths, old_fps))
                 } else {
                     None
                 }
+            } else {
+                None
             }
+        } else {
+            None
         };
-        if let Some((mut records, old_lengths)) = cache_state {
-            if lengths == old_lengths {
-                return Ok(records);
-            }
-            for (path, offset) in replay_paths.iter().zip(&old_lengths) {
-                records.extend(crate::reader::replay_path_from(path, *offset).await?);
+        if let Some((mut records, old_lengths, mut new_fps)) = verified_prev {
+            let mut new_lengths = old_lengths.clone();
+            for idx in 0..replay_paths.len() {
+                if lengths[idx] == old_lengths[idx] {
+                    continue;
+                }
+                let (delta, end_len, updated_fp) = crate::reader::replay_path_from_incremental(
+                    &replay_paths[idx],
+                    old_lengths[idx],
+                    new_fps[idx],
+                )
+                .await?;
+                records.extend(delta);
+                new_lengths[idx] = end_len;
+                new_fps[idx] = updated_fp;
             }
             let mut cache = self.replay_cache.lock();
             if cache.session_id == Some(session_id) && cache.paths == replay_paths {
                 cache.records = records.clone();
-                cache.lengths = lengths.clone();
-                cache.fingerprints = replay_paths
-                    .iter()
-                    .zip(&lengths)
-                    .map(|(path, len)| crate::reader::replay_fingerprint(path, *len).ok())
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_default();
+                cache.lengths = new_lengths;
+                cache.fingerprints = new_fps;
             }
             return Ok(records);
         }
-        let records = crate::reader::replay_paths(&replay_paths).await?;
-        let fingerprints = replay_paths
-            .iter()
-            .zip(&lengths)
-            .map(|(path, len)| crate::reader::replay_fingerprint(path, *len).ok())
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+        // 冷路径：单遍流式读取同时构建 records + 精确长度与 FNV-1a 指纹。
+        let mut records = Vec::new();
+        let mut new_lengths = Vec::with_capacity(replay_paths.len());
+        let mut fingerprints = Vec::with_capacity(replay_paths.len());
+        for path in &replay_paths {
+            let (recs, end_len, fp) = crate::reader::replay_path_from_incremental(
+                path,
+                0,
+                crate::reader::ReplayFingerprint::default(),
+            )
+            .await?;
+            records.extend(recs);
+            new_lengths.push(end_len);
+            fingerprints.push(fp);
+        }
         let mut cache = self.replay_cache.lock();
         *cache = ReplayCache {
             session_id: Some(session_id),
             records: records.clone(),
             paths: replay_paths,
             fingerprints,
-            lengths,
+            lengths: new_lengths,
         };
         Ok(records)
     }
@@ -537,6 +578,9 @@ impl JsonlRolloutWriter {
         let current = g.current_path.clone().ok_or(RolloutError::NoActiveFile)?;
         if let Some(mut w) = g.writer.take() {
             let _ = w.flush();
+        }
+        if let Some((_, mut jw)) = g.journal_writer.take() {
+            let _ = jw.flush();
         }
 
         let res = (|| -> Result<usize, RolloutError> {

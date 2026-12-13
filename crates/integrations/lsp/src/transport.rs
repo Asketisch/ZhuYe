@@ -83,6 +83,11 @@ pub(crate) fn write_frame(buf: &mut Vec<u8>, body: &[u8]) {
     buf.extend_from_slice(body);
 }
 
+/// LSP 帧头最大长度（16 KiB），防恶意不完整 header 无限占用内存。
+const MAX_LSP_HEADER_BYTES: usize = 16 * 1024;
+/// LSP 帧体最大长度（32 MiB），防恶意超大 Content-Length 触发 OOM。
+const MAX_LSP_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// 尝试从 `buf` 切出一个完整 frame。
 ///
 /// 算法:
@@ -96,8 +101,20 @@ pub(crate) fn try_parse_frame(buf: &mut Vec<u8>) -> Result<FrameState, LspError>
     // 找 header/body 分隔符(CRLF CRLF,4 字节)。
     const SEP: &[u8] = b"\r\n\r\n";
     let Some(sep_pos) = buf.windows(SEP.len()).position(|w| w == SEP) else {
+        if buf.len() > MAX_LSP_HEADER_BYTES {
+            return Err(LspError::Call(format!(
+                "LSP frame header exceeds {} bytes without separator",
+                MAX_LSP_HEADER_BYTES
+            )));
+        }
         return Ok(FrameState::NeedMore);
     };
+    if sep_pos > MAX_LSP_HEADER_BYTES {
+        return Err(LspError::Call(format!(
+            "LSP frame header exceeds {} bytes",
+            MAX_LSP_HEADER_BYTES
+        )));
+    }
     // header 区在 [0, sep_pos);只解析 Content-Length。
     let header_str = std::str::from_utf8(&buf[..sep_pos])
         .map_err(|e| LspError::Call(format!("non-utf8 header: {e}")))?;
@@ -106,8 +123,16 @@ pub(crate) fn try_parse_frame(buf: &mut Vec<u8>) -> Result<FrameState, LspError>
             "missing or invalid Content-Length in header: {header_str:?}"
         ))
     })?;
+    if content_length > MAX_LSP_BODY_BYTES {
+        return Err(LspError::Call(format!(
+            "LSP Content-Length {} exceeds {} bytes limit",
+            content_length, MAX_LSP_BODY_BYTES
+        )));
+    }
     let body_start = sep_pos + SEP.len();
-    let body_end = body_start + content_length;
+    let body_end = body_start
+        .checked_add(content_length)
+        .ok_or_else(|| LspError::Call("LSP frame length overflow".into()))?;
     if buf.len() < body_end {
         // body 还没到齐,等更多字节。
         return Ok(FrameState::NeedMore);
@@ -508,6 +533,11 @@ async fn reader_loop(
                         break;
                     }
                     Ok(n) => {
+                        if buf.len().saturating_add(n) > MAX_LSP_HEADER_BYTES + MAX_LSP_BODY_BYTES {
+                            tracing::warn!("lsp reader: rx buffer exceeded hard limit; closing peer");
+                            cancel.cancel();
+                            break;
+                        }
                         buf.extend_from_slice(&raw_chunk[..n]);
                         // 持续切 frame 直到 buffer 切干净。
                         loop {
@@ -542,12 +572,13 @@ async fn reader_loop(
                                     }
                                 }
                                 Err(e) => {
-                                    // framing 失败:协议层错误,记 warn + 跳过这个 frame
-                                    // 不容易恢复(不一定是 body 解析失败还是 header 截断);
-                                    // 选择 drain 一字节让循环继续,避免死循环。
+                                    // framing 失败:按 `\r\n\r\n` 帧边界跳跃重同步或清空无效缓存，避免逐字节 O(N) 搬移。
                                     tracing::warn!(error = %e, "lsp reader: invalid frame");
-                                    if !buf.is_empty() {
-                                        buf.remove(0);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        buf.drain(..pos + 4);
+                                    } else {
+                                        buf.clear();
+                                        break;
                                     }
                                 }
                             }

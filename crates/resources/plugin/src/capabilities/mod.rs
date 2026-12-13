@@ -136,8 +136,18 @@ pub fn scan_all(
             });
             continue;
         };
+        let path = match resolve_within_plugin_root(install_path, rel, "wasm_tool") {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(CapabilityError {
+                    capability: "wasm_tools",
+                    message: e.to_string(),
+                });
+                continue;
+            }
+        };
         loaded.wasm_tools.push(WasmToolLoaded {
-            path: install_path.join(rel),
+            path,
             name: spec
                 .name
                 .clone()
@@ -162,6 +172,37 @@ pub fn scan_all(
 pub struct CapabilityError {
     pub capability: &'static str,
     pub message: String,
+}
+
+/// 校验并解析插件声明的相对路径，拒绝绝对路径、`..` 回溯以及解析后越出插件根目录的符号链接。
+pub(crate) fn resolve_within_plugin_root(
+    plugin_root: &std::path::Path,
+    rel: &str,
+    kind: &str,
+) -> std::result::Result<PathBuf, crate::PluginError> {
+    let p = std::path::Path::new(rel);
+    if p.is_absolute()
+        || rel.contains('\0')
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(crate::PluginError::Validation(format!(
+            "{kind} 路径非法或企图逃出 plugin 目录: {rel}"
+        )));
+    }
+    let joined = plugin_root.join(p);
+    if let (Ok(canon_root), Ok(canon_path)) = (plugin_root.canonicalize(), joined.canonicalize())
+        && !canon_path.starts_with(&canon_root)
+    {
+        return Err(crate::PluginError::Validation(format!(
+            "{kind} 路径逃出 plugin 目录: {rel}"
+        )));
+    }
+    Ok(joined)
 }
 
 /// 展开能力声明里的 `${PLUGIN_ROOT}` 等占位符为插件安装目录与宿主环境值。

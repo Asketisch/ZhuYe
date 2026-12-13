@@ -27,6 +27,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::loader::parse_skill_str;
@@ -108,6 +109,8 @@ pub async fn install_from_github(repo: &str, out_dir: &Path) -> Result<PathBuf, 
 const MAX_TARBALL_BYTES: usize = 20 * 1024 * 1024;
 /// 单个解包文件上限(8 MiB)。
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// 单个压缩包总解压字节上限(32 MiB，防多文件 gzip 炸弹打满内存)。
+const MAX_TOTAL_EXTRACTED_BYTES: usize = 32 * 1024 * 1024;
 /// 单个 skill 目录的文件数上限。
 const MAX_FILES: usize = 400;
 
@@ -234,6 +237,7 @@ pub async fn install_skill_from_market(
 
     // 安装前供应链扫描:block 即拒装,warn 记日志放行(与 TUI 同口径)。
     enforce_supply_chain_scan(source, &meta)?;
+    enforce_skill_files_scan(source, &files)?;
 
     // 先落 staging 再原子替换:失败不残留半装目录,旧版本可完整回退。
     persist_skill_files(out_dir, &name, &files)?;
@@ -269,6 +273,36 @@ fn enforce_supply_chain_scan(
             "安全扫描拒绝安装 {source}: {}",
             report.summary()
         )));
+    }
+    Ok(())
+}
+
+/// 对技能附属脚本/辅助文件执行供应链恶意模式扫描。
+fn enforce_skill_files_scan(source: &str, files: &SkillFiles) -> Result<(), SkillError> {
+    for (rel, bytes) in files {
+        if rel == "SKILL.md" {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let report = crate::market::supply_chain::scan_skill_script(rel, text);
+        for finding in &report.findings {
+            tracing::warn!(
+                source = %source,
+                file = %rel,
+                code = %finding.code,
+                severity = ?finding.severity,
+                excerpt = %finding.excerpt,
+                "skill script supply-chain scan finding"
+            );
+        }
+        if report.is_blocked() {
+            return Err(SkillError::Fetch(format!(
+                "附属脚本安全扫描拒绝安装 {source} ({rel}): {}",
+                report.summary()
+            )));
+        }
     }
     Ok(())
 }
@@ -322,10 +356,13 @@ async fn fetch_bounded_with_accept(
     max: usize,
     accept: Option<&str>,
 ) -> Result<Vec<u8>, SkillError> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| SkillError::Fetch(format!("build reqwest client 失败: {e}")))?;
+    static MARKET_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = MARKET_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
     let mut builder = client
         .get(url)
         .header("User-Agent", "zhuye-skills-marketplace");
@@ -399,6 +436,7 @@ fn extract_skill_dir_from_tarball(
     let mut archive = tar::Archive::new(gz);
     // 全量文件清单(组件归一后):路径 → 内容。
     let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: usize = 0;
     for entry in archive
         .entries()
         .map_err(|e| SkillError::Fetch(format!("tarball 解包失败: {e}")))?
@@ -445,6 +483,15 @@ fn extract_skill_dir_from_tarball(
             return Err(SkillError::Fetch(format!(
                 "文件 {rel} 超过 {} 字节上限",
                 MAX_FILE_BYTES
+            )));
+        }
+        total_bytes = total_bytes.checked_add(buf.len()).ok_or_else(|| {
+            SkillError::Fetch("tarball 总解压字节溢出".to_string())
+        })?;
+        if total_bytes > MAX_TOTAL_EXTRACTED_BYTES {
+            return Err(SkillError::Fetch(format!(
+                "tarball 总解压体积超过 {} 字节上限",
+                MAX_TOTAL_EXTRACTED_BYTES
             )));
         }
         all.push((rel, buf));

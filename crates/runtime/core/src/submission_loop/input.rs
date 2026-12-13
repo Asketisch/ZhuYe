@@ -192,6 +192,25 @@ pub(super) fn build_scheduled_turn_submission(
     }
 }
 
+/// 异步上下文入口：当输入含本地文件读取型 item 时移交 blocking 池，避免阻塞 Tokio worker。
+pub(super) async fn resolve_user_input_items(
+    items: Vec<UserInputItem>,
+    workspace: std::path::PathBuf,
+) -> Vec<ChatMessage> {
+    let has_fs_io = items.iter().any(|i| {
+        matches!(
+            i,
+            UserInputItem::LocalImage { .. } | UserInputItem::Skill { .. }
+        )
+    });
+    if !has_fs_io {
+        return user_input_items_to_messages(items, &workspace);
+    }
+    tokio::task::spawn_blocking(move || user_input_items_to_messages(items, &workspace))
+        .await
+        .unwrap_or_default()
+}
+
 /// v1.2 P0:把一批 `UserInputItem` 转成原子化的用户消息。
 pub(super) fn user_input_items_to_messages(
     items: Vec<UserInputItem>,
@@ -225,7 +244,7 @@ pub(super) fn user_input_items_to_messages(
                     );
                     return None;
                 };
-                match std::fs::read(&resolved) {
+                match read_safe_local_image(&resolved) {
                     Ok(data) => Some(zhuye_llm::ContentBlock::Image {
                         data,
                         mime_type: mime.to_string(),
@@ -234,7 +253,7 @@ pub(super) fn user_input_items_to_messages(
                         tracing::warn!(
                             path = %resolved.display(),
                             error = %e,
-                            "local_image: 图片读取失败,跳过该 item"
+                            "local_image: 图片读取拒绝或失败,跳过该 item"
                         );
                         None
                     }
@@ -270,9 +289,59 @@ fn image_mime_of(ext: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// 就地 skill 激活的正文解析:依次找 workspace 与用户目录下的
+/// 单张本地图片上限（32 MiB），防超大文件导致 OOM。
+const MAX_LOCAL_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 校验本地图片路径（规范路径不在敏感凭据目录、常规文件、体积 <= 32 MiB）并有界读取。
+fn read_safe_local_image(resolved: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let canon = resolved.canonicalize()?;
+    for home in zhuye_sandbox::candidate_homes() {
+        for suffix in zhuye_sandbox::SENSITIVE_READ_SUFFIXES {
+            if canon.starts_with(home.join(suffix)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing image read from sensitive credential directory",
+                ));
+            }
+        }
+    }
+    let file = std::fs::File::open(&canon)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local_image path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("local_image exceeds {MAX_LOCAL_IMAGE_BYTES} bytes limit"),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_IMAGE_BYTES));
+    std::io::Read::take(file, (MAX_LOCAL_IMAGE_BYTES + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("local_image exceeds {MAX_LOCAL_IMAGE_BYTES} bytes limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// 就地 skill 激活的正文解析:校验单段名称防路径穿越，依次找 workspace 与用户目录下的
 /// `<dir>/skills/<name>/SKILL.md`,返回 frontmatter 之后的正文。
 fn load_skill_body(workspace: &std::path::Path, name: &str) -> Option<String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+    {
+        tracing::warn!(skill = %name, "skill name 含非法路径字符,已拒绝");
+        return None;
+    }
     let mut candidates = vec![
         workspace
             .join(".zhuye")

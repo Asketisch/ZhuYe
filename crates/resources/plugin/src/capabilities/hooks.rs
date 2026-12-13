@@ -73,12 +73,20 @@ struct HookCommandEntry {
 pub fn load(spec: &HookSpec, plugin_root: &Path) -> Result<Vec<LoadedHook>> {
     let sources = match spec {
         HookSpec::None => return Ok(Vec::new()),
-        HookSpec::Path(p) => vec![SourceOrJson::Path(plugin_root.join(p))],
+        HookSpec::Path(p) => vec![SourceOrJson::Path(super::resolve_within_plugin_root(
+            plugin_root,
+            p,
+            "hooks",
+        )?)],
         HookSpec::Inline(v) => vec![SourceOrJson::Inline(v.clone())],
         HookSpec::Many(items) => items
             .iter()
             .map(|s| match s {
-                HookSpec::Path(p) => Ok(SourceOrJson::Path(plugin_root.join(p))),
+                HookSpec::Path(p) => Ok(SourceOrJson::Path(super::resolve_within_plugin_root(
+                    plugin_root,
+                    p,
+                    "hooks",
+                )?)),
                 HookSpec::Inline(v) => Ok(SourceOrJson::Inline(v.clone())),
                 HookSpec::None => Err(PluginError::Validation(
                     "HookSpec::Many 不允许嵌套 None".into(),

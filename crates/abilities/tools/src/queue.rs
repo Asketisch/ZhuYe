@@ -732,8 +732,11 @@ impl ToolExecutionQueue {
             }
             // 注入事件转发器（子代理进度等自定义事件）与父历史尾部快照（按工具上限截取）。
             if let Some(fwd) = forwarder.as_ref() {
+                static EMPTY_TAIL: std::sync::OnceLock<Arc<Vec<Value>>> =
+                    std::sync::OnceLock::new();
                 let limit = tool.parent_context_limit(&call.args);
                 let history = match limit {
+                    Some(0) => Arc::clone(EMPTY_TAIL.get_or_init(|| Arc::new(Vec::new()))),
                     Some(n) if n < fwd.parent_tail_json.len() => {
                         Arc::new(fwd.parent_tail_json[fwd.parent_tail_json.len() - n..].to_vec())
                     }

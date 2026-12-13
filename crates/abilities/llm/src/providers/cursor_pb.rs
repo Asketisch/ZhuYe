@@ -275,18 +275,26 @@ impl ConnectFrameDecoder {
         if len > (64 << 20) {
             return Err("Connect 帧长度超过 64MiB 上限".into());
         }
-        if self.buf.len() < 5 + len {
+        let Some(total) = 5usize.checked_add(len) else {
+            return Err("Connect 帧总长度溢出".into());
+        };
+        if self.buf.len() < total {
             return Ok(None);
         }
         let flags = self.buf[0];
-        let raw = self.buf[5..5 + len].to_vec();
-        self.buf.drain(..5 + len);
+        let raw = self.buf[5..total].to_vec();
+        self.buf.drain(..total);
 
         let data = if (flags & 1) != 0 {
-            let mut gz = GzDecoder::new(raw.as_slice());
+            const MAX_DECOMPRESSED_BYTES: usize = 64 << 20;
+            let gz = GzDecoder::new(raw.as_slice());
             let mut out = Vec::new();
-            gz.read_to_end(&mut out)
+            std::io::Read::take(gz, (MAX_DECOMPRESSED_BYTES + 1) as u64)
+                .read_to_end(&mut out)
                 .map_err(|e| format!("解压 gzip Connect 帧失败: {e}"))?;
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err("解压后 Connect 帧长度超过 64MiB 上限".into());
+            }
             out
         } else {
             raw

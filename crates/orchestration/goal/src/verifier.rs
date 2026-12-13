@@ -129,13 +129,49 @@ pub async fn verify_with_model(
 
 /// 跑 verify_command,返回 exit 是否 0(= passed)。失败/超时 → false。
 pub async fn run_verify_command(cmd: &str) -> bool {
-    if cmd.trim().is_empty() {
-        return true;
+    let cancel = CancellationToken::new();
+    run_verify_command_with_cancel(cmd, &cancel).await
+}
+
+/// 在 OS 沙箱约束下执行 verify_command，并发排空 stdout/stderr，响应取消令牌与超时。
+pub async fn run_verify_command_with_cancel(cmd: &str, cancel: &CancellationToken) -> bool {
+    if cmd.trim().is_empty() || cancel.is_cancelled() {
+        return !cancel.is_cancelled();
     }
-    let mut command = Command::new("sh");
+    let sandbox = zhuye_sandbox::OsSandbox::from_env();
+    if let Err(reason) = sandbox.enforce_or_fail() {
+        tracing::warn!(reason = %reason, "goal verify command rejected by sandbox policy");
+        return false;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut command = match sandbox.status() {
+        zhuye_sandbox::OsSandboxStatus::Seatbelt => {
+            match sandbox.seatbelt_argv(&cwd, cmd) {
+                Ok((bin, args)) => {
+                    let mut c = Command::new(bin);
+                    c.args(args);
+                    c
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "goal verify command seatbelt build failed");
+                    return false;
+                }
+            }
+        }
+        _ => {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd);
+            c
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if sandbox.status() == zhuye_sandbox::OsSandboxStatus::Landlock {
+        let mut pre = sandbox.landlock_pre_exec(cwd.clone());
+        unsafe {
+            command.pre_exec(move || pre());
+        }
+    }
     command
-        .arg("-c")
-        .arg(cmd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
@@ -147,26 +183,17 @@ pub async fn run_verify_command(cmd: &str) -> bool {
             return false;
         }
     };
-    // 排空管道防阻塞(verifier 只看 exit code,内容丢弃)。
-    //
-    // 此前用 `take(100 KiB).read_to_end(&mut Vec::new())` 有两个死锁路径:
-    // 1. `take(100 KiB)` 只读 100 KiB 即返回 EOF,但底层 ChildStdout 管道仍
-    //    可能有数据 —— 超过 100 KiB 的输出会让子进程的 write 阻塞(管道缓冲
-    //    区 ~64 KiB 写满),进而 `child.wait()` 永久挂起,直到 5 分钟超时。
-    // 2. stdout / stderr 顺序读取:stdout 未读完时,若 stderr 也写满,子进程
-    //    同样阻塞在 write → wait 挂起。
-    //
-    // 正确做法:不限量把两端管道读到底(读到真正的 EOF = 子进程关闭写端),
-    // 并用 `tokio::join!` 并发排空 stdout + stderr,避免任一管道积压。
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
     let collect = async {
         let stdout_fut = async {
-            if let Some(mut s) = child.stdout.take() {
+            if let Some(ref mut s) = stdout {
                 let mut buf = Vec::new();
                 let _ = s.read_to_end(&mut buf).await;
             }
         };
         let stderr_fut = async {
-            if let Some(mut s) = child.stderr.take() {
+            if let Some(ref mut s) = stderr {
                 let mut buf = Vec::new();
                 let _ = s.read_to_end(&mut buf).await;
             }
@@ -174,15 +201,26 @@ pub async fn run_verify_command(cmd: &str) -> bool {
         let ((), ()) = tokio::join!(stdout_fut, stderr_fut);
         child.wait().await
     };
-    match timeout(VERIFY_CMD_TIMEOUT, collect).await {
-        Ok(Ok(status)) => status.success(),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "goal verify command wait failed");
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            tracing::info!("goal verify command cancelled");
             false
         }
-        Err(_) => {
-            tracing::warn!("goal verify command timed out");
-            false
+        res = timeout(VERIFY_CMD_TIMEOUT, collect) => {
+            match res {
+                Ok(Ok(status)) => status.success(),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "goal verify command wait failed");
+                    false
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    tracing::warn!("goal verify command timed out");
+                    false
+                }
+            }
         }
     }
 }

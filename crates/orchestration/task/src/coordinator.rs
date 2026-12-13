@@ -264,12 +264,47 @@ pub fn ensure_scratchpad(cfg: &CoordinatorConfig, cwd: &Path, session_id: &str) 
         return;
     }
     let path = build_scratchpad_path(cwd, session_id);
-    match std::fs::create_dir_all(&path) {
+    match create_private_scratchpad(&path) {
         Ok(()) => tracing::info!(path = %path.display(), "coordinator scratchpad created"),
         Err(e) => {
             warn!(path = %path.display(), error = %e,
                 "coordinator: scratchpad mkdir 失败,worker 启动时再尝试");
         }
+    }
+}
+
+/// 私有创建 scratchpad 目录层级，防止多用户共享 `/tmp/zhuye-<pid>` 被符号链接劫持或同机他用户读取。
+fn create_private_scratchpad(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let pid = current_pid();
+        let tmp_root = PathBuf::from(format!("/tmp/zhuye-{pid}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&tmp_root) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "scratchpad 根目录为符号链接或非目录，已拒绝",
+                ));
+            }
+            // set_permissions 仅属主(或 root)可成功；若目录已被他用户抢占会直接报 PermissionDenied。
+            std::fs::set_permissions(&tmp_root, std::fs::Permissions::from_mode(0o700))?;
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(false)
+                .mode(0o700)
+                .create(&tmp_root)?;
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
     }
 }
 
