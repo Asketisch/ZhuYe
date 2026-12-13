@@ -26,7 +26,7 @@ use zhuye_tools::{Sanitizer, ToolRegistry};
 use crate::bootstrap::{
     ResumeBundle, bootstrap_lsp, bootstrap_m4, bootstrap_m5, bootstrap_m6, bootstrap_resume,
 };
-use crate::reload::spawn_reload_task;
+use crate::reload::spawn_reload_task_with_lsp;
 use crate::runtime_config::{
     apply_coordinator_from_config, build_sanitizer, build_telemetry_sink, init_tracing,
 };
@@ -265,6 +265,7 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     // fs 事件就会用磁盘配置把被 CLI 禁用的插件热重载回来(smart-prompt 禁用后
     // `/prompt list` 仍正常应答)。这里把同样的 CLI 覆盖作为 overlay 交给 watcher。
     let cli_plugin_profile = args.plugin_profile;
+    let cli_plugins: Option<Vec<String>> = args.plugins.clone();
     let cli_disable_plugins: Vec<String> = args
         .disable_plugins
         .iter()
@@ -274,6 +275,11 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     let overlay: zhuye_config::ConfigOverlay = std::sync::Arc::new(move |cfg| {
         if let Some(profile) = cli_plugin_profile {
             cfg.plugins.profile = profile;
+        }
+        if let Some(list) = &cli_plugins
+            && !list.is_empty()
+        {
+            cfg.plugins.enabled_plugins = list.clone();
         }
         for id in &cli_disable_plugins {
             if !cfg.plugins.disabled_plugins.iter().any(|e| e == id) {
@@ -296,17 +302,20 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     let (reload_tx, reload_rx) = mpsc::channel::<Event>(32);
 
     // 2. 工具注册表(builtin 全量注册 —— 单一事实源 `zhuye_session::default_tool_registry`)。
-    let ask_uq_max = initial_cfg
+    let ask_uq_resolved = initial_cfg
         .ask_user_question
         .as_ref()
-        .and_then(|s| s.resolved())
-        .map(|r| r.max_questions as u32);
+        .and_then(|s| s.resolved());
     let gates = zhuye_plugin::bundled_tool_gates_with_profile(
         initial_cfg.plugins.profile,
         &plugin_enabled_ids,
         &plugin_disabled_ids,
     );
-    let tools = zhuye_session::default_tool_registry(ask_uq_max, gates);
+    let tools = zhuye_session::default_tool_registry_with_options(
+        ask_uq_resolved.as_ref().map(|r| r.max_questions as u32),
+        ask_uq_resolved.as_ref().map(|r| r.max_options),
+        gates,
+    );
     // F01:guard 接到注册表 —— 后续 MCP / plugin / runtime 工具注册时扫描定义。
     tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
 
@@ -712,7 +721,7 @@ async fn bootstrap_session(
         &registry,
         tools.clone(),
         thread_id,
-        parent_recorder.clone(),
+        Some(parent_recorder.clone()),
         &m4,
         &initial_cfg,
     );
@@ -848,20 +857,7 @@ async fn bootstrap_session(
 
     // Plan mode hooks + read_before_edit + exec 上下文注入 hooks。
     zhuye_session::register_plan_and_edit_hooks(&thread, &initial_cfg);
-    if initial_cfg.active.agents_md.unwrap_or(true) {
-        let user_data_dir = zhuye_config::data_path_or_relative(&[]);
-        thread.register_hook(crate::builtin_hooks::AgentsMdHook::new(
-            workspace.clone(),
-            Some(user_data_dir),
-        ));
-    }
-    let recall_hook = crate::builtin_hooks::CrossSessionRecallHook::new(thread_id.to_string());
-    let recall_hook = if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
-        recall_hook.with_workspace_filter(workspace.display().to_string())
-    } else {
-        recall_hook
-    };
-    thread.register_hook(recall_hook);
+    zhuye_session::register_context_injection_hooks(&thread, &initial_cfg, &workspace, thread_id);
 
     if args.plan_mode {
         tracing::info!("exec started with --plan-mode; only read-only tools are usable");
@@ -884,7 +880,7 @@ async fn bootstrap_session(
             && !enabled_plugins
                 .iter()
                 .any(|e| e.split('@').next() == Some("lsp")));
-    let _lsp_manager =
+    let lsp_manager =
         bootstrap_lsp(&initial_cfg, reload_tx.clone(), tools.clone(), lsp_disabled).await;
     tools.register(Arc::new(zhuye_mcp::ListMcpResourcesTool::new(
         mcp_manager.clone(),
@@ -946,21 +942,7 @@ async fn bootstrap_session(
     )
     .await;
 
-    let user_cmd_dirs = vec![
-        thread
-            .config()
-            .current_workspace()
-            .join(".zhuye")
-            .join("commands"),
-        zhuye_config::data_path(&[]).map_or_else(Default::default, |d| d.join("commands")),
-    ];
-    let user_cmds = {
-        let guard = plugin_runtime.lock().await;
-        match guard.as_ref() {
-            Some(rt) => rt.register_user_commands(&user_cmd_dirs),
-            None => 0,
-        }
-    };
+    let user_cmds = zhuye_session::wire_plugin_runtime_session(&thread, &plugin_runtime).await;
     if user_cmds > 0 {
         tracing::info!(
             count = user_cmds,
@@ -979,7 +961,7 @@ async fn bootstrap_session(
         true,
     );
 
-    spawn_reload_task(
+    spawn_reload_task_with_lsp(
         registry,
         watcher,
         reload_tx,
@@ -989,6 +971,7 @@ async fn bootstrap_session(
         Some(factory),
         Some(parent_recorder),
         Some(mcp_manager),
+        lsp_manager,
         tools.clone(),
         Some(plugin_runtime.clone()),
         Some(hook_engine),

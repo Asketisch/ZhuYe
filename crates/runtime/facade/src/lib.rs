@@ -58,8 +58,9 @@ pub use zhuye_core::side_channel::{
 // ── LLM ────────────────────────────────────────────────────────────────────
 pub use zhuye_llm::{
     AnthropicClient, AnthropicConfig, Capabilities, ChatEvent, ChatMessage, ChatRequest,
-    ContentBlock as LlmContentBlock, CredentialPool, LlmError, ModelClient, ModelRegistry,
-    OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, PoolEntry, ProviderKind, RateCard,
+    ContentBlock as LlmContentBlock, CredentialPool, CursorClient, CursorConfig, GoogleClient,
+    GoogleConfig, LlmError, ModelClient, ModelRegistry, OllamaClient, OllamaConfig, OpenAIClient,
+    OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig, PoolEntry, ProviderKind, RateCard,
     SharedModelRegistry, SystemBlocks, ThinkingConfig, price, pricing_for, pricing_table,
     providers, rate_card, rate_cards,
 };
@@ -172,6 +173,29 @@ pub use zhuye_discussion::{
     // 返回 prompt_for_closure 喂给 DiscussionOrchestrator::run。
     build_context,
     prompt_for_closure,
+};
+
+// ── 目标与编排流水线(Goal & Pipeline)───────────────────────────────────
+pub use zhuye_goal::{
+    GoalController, GoalState, GoalStatus, GoalStopReason, GoalTurnRecord, GoalVerdict,
+    TurnResult as GoalTurnResult,
+};
+pub use zhuye_pipeline::{
+    Checkpoint as PipelineCheckpoint, DiGraph, EdgeCondition, FailurePolicy, FlowCheckpointState,
+    FlowEdge, FlowError, FlowNode, FlowRunReport, FlowSpec, FlowStepOutcome, HumanGateParams,
+    HumanGateRunner, JoinNodeRunner, JournalRecord, LoopControlRunner, LoopParams, LoopSpec,
+    NodeContext as PipelineNodeContext, NodeErrorPolicy, NodeOutcome, NodePolicy, NodeReport,
+    NodeRunner, NodeStatus, ParallelSpec, Pipeline, PipelineContext, PipelineError, PipelineReport,
+    RecoveryAction, RecoveryPlan, RunJournal, TEAM_PIPELINE_TOML, TeamNodeRunner,
+    execute_flow_with_checkpoint, run_team_pipeline, run_team_pipeline_with_team,
+};
+
+// ── 插件宿主体系(Plugin runtime & manifest)───────────────────────────────
+pub use zhuye_plugin::{
+    PluginBootstrapOptions, PluginError, PluginId, PluginManager, PluginManifest, PluginReloadMode,
+    PluginReloadOptions, PluginReloadOutcome, PluginRuntime, PluginScope, PluginStatus,
+    PluginUiHintEntry, PluginUiHints, PluginUiSlot, RuntimePlugin, SharedPluginRuntime,
+    bootstrap_plugins_v2, reload_plugins_v2,
 };
 
 // ── Builder 外观(Builder facade)──────────────────────────────────────

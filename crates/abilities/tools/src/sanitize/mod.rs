@@ -57,8 +57,8 @@ use zhuye_protocol::{ContentBlock, ToolOutput};
 /// 例如 marker 含 `[` / `]` 或其他在 pattern 值字符类中被排除的字符。
 pub const DEFAULT_MARKER: &str = "[REDACTED]";
 
-/// F03:PII 脱敏规则库(手机号 / 身份证 / 邮箱 / 银行卡 / IP)。
-pub mod pii;
+/// F03:PII 脱敏规则库（单一事实源统一在 `zhuye_sanitize::pii`）。
+pub use zhuye_sanitize::pii;
 /// F03:provenance 分类与跨条 taint 追踪。
 pub mod provenance;
 

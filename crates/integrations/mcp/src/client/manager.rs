@@ -147,6 +147,15 @@ pub enum McpLifecycleEvent {
         server: String,
         tools: Vec<McpToolDescriptor>,
     },
+    /// 服务端主动通知 `notifications/resources/list_changed`。
+    ResourcesChanged {
+        server: String,
+    },
+    /// 连接因对端退出、崩溃或网络中断意外断开（非 `stop_server` 主动关闭）。
+    Disconnected {
+        server: String,
+        reason: String,
+    },
 }
 
 /// 集中管理器。
@@ -265,6 +274,21 @@ impl McpConnectionManager {
                         }
                         continue;
                     }
+                    McpLifecycleEvent::ResourcesChanged { server } => {
+                        tracing::debug!(server = %server, "MCP server resource list changed");
+                        continue;
+                    }
+                    McpLifecycleEvent::Disconnected { server, reason } => {
+                        tracing::warn!(server = %server, error = %reason, "MCP server disconnected unexpectedly; cleaning up handle and tools");
+                        if let Some(mgr) = weak_manager.upgrade() {
+                            mgr.cleanup_disconnected_server(&server).await;
+                        }
+                        EventMsg::McpServerFailed(McpServerFailedEvent {
+                            server,
+                            error: reason,
+                            will_retry: false,
+                        })
+                    }
                     McpLifecycleEvent::Elicitation { event, respond } => {
                         handle_elicitation_event(
                             event,
@@ -301,7 +325,8 @@ impl McpConnectionManager {
         let _guard = target.sync_lock.lock().await;
         let prefix = format!("mcp__{server}__");
         // 若 server 已被 stop_server 移除，只清残余 MCP 工具，防止并发刷新复活已停用工具。
-        let Some((client, timeout)) = self.server_client(server).await else {
+        let Some((client, timeout, always_load)) = self.server_client_with_options(server).await
+        else {
             let removed = unregister_server_mcp_tools(&target.tools, &prefix, &[]);
             if removed > 0
                 && let Some(cb) = &target.on_tools_synced
@@ -347,6 +372,12 @@ impl McpConnectionManager {
             {
                 changed += 1;
             }
+            if target.tools.is_tool_always_load(&descriptor.full_name) != always_load {
+                target
+                    .tools
+                    .set_tool_always_load(&descriptor.full_name, always_load);
+                changed += 1;
+            }
         }
         if changed > 0
             && let Some(cb) = &target.on_tools_synced
@@ -387,11 +418,23 @@ impl McpConnectionManager {
         &self,
         name: &str,
     ) -> Option<(Arc<McpClientInner>, std::time::Duration)> {
-        self.handles
-            .read()
+        self.server_client_with_options(name)
             .await
-            .get(name)
-            .map(|handle| (Arc::clone(&handle.inner), handle.startup_config.timeout))
+            .map(|(client, timeout, _)| (client, timeout))
+    }
+
+    /// 取某 server 的运行时内部句柄、单次调用超时与 `always_load` 标志。
+    pub async fn server_client_with_options(
+        &self,
+        name: &str,
+    ) -> Option<(Arc<McpClientInner>, std::time::Duration, bool)> {
+        self.handles.read().await.get(name).map(|handle| {
+            (
+                Arc::clone(&handle.inner),
+                handle.startup_config.timeout,
+                handle.startup_config.always_load,
+            )
+        })
     }
 
     /// 取某 server **当前生效**的工具描述符快照。
@@ -590,24 +633,43 @@ impl McpConnectionManager {
     /// `removed` / `changed` 分支。返回被移除的 tool 全名,给 caller
     /// 反注册 `ToolRegistry`。
     pub async fn stop_server(&self, name: &str) -> Option<Vec<String>> {
+        self.remove_and_unregister_server(name, true).await
+    }
+
+    /// 清理意外断开连接或崩溃退出的 server：移除 handle、清理工具快照并反注册残留 `mcp__*` 工具。
+    pub async fn cleanup_disconnected_server(&self, name: &str) -> Option<Vec<String>> {
+        self.remove_and_unregister_server(name, false).await
+    }
+
+    async fn remove_and_unregister_server(
+        &self,
+        name: &str,
+        emit_stopped: bool,
+    ) -> Option<Vec<String>> {
         // review 修复:此前写锁 guard 活到函数结尾,期间 `event_tx.send(...).await`
         // (bounded mpsc,接收端慢时背压阻塞)会卡住所有 start_server /
         // reload / server_names。先在作用域内完成 remove + cancel,再 drop
         // 锁、最后 send 事件(对齐 start_server 的写法)。
-        let (entry, stopped_name) = {
+        let removed_entry = {
             let mut handles = self.handles.write().await;
-            let entry = handles.remove(name)?;
-            // cancel in-flight calls + 触发 TokioChildProcess DropGuard 杀子进程。
-            entry.inner.cancel.cancel();
-            (entry, name.to_string())
-        };
-        // 锁已释放,事件发送背压不再阻塞 registry。
-        let _ = self
-            .event_tx
-            .send(McpLifecycleEvent::Stopped {
-                server: stopped_name.clone(),
+            handles.remove(name).inspect(|entry| {
+                // cancel in-flight calls + 触发 TokioChildProcess DropGuard 杀子进程。
+                entry.inner.cancel.cancel();
             })
-            .await;
+        };
+        if emit_stopped && removed_entry.is_none() {
+            return None;
+        }
+        let stopped_name = name.to_string();
+        if emit_stopped {
+            // 锁已释放,事件发送背压不再阻塞 registry。
+            let _ = self
+                .event_tx
+                .send(McpLifecycleEvent::Stopped {
+                    server: stopped_name.clone(),
+                })
+                .await;
+        }
         // 按**当前生效**的工具名快照反注册(运行期刷新可能增删过工具,
         // 启动时的旧清单会漏掉新增项,注册表里残留死工具)。
         let current: Vec<String> = {
@@ -617,11 +679,13 @@ impl McpConnectionManager {
                     .iter()
                     .map(|descriptor| descriptor.full_name.clone())
                     .collect(),
-                None => entry
-                    .tools
-                    .iter()
-                    .map(|tool| tool.full_name.clone())
-                    .collect(),
+                None => removed_entry.as_ref().map_or_default(|entry| {
+                    entry
+                        .tools
+                        .iter()
+                        .map(|tool| tool.full_name.clone())
+                        .collect()
+                }),
             }
         };
         if let Some(target) = &self.sync_target {
@@ -658,10 +722,12 @@ impl McpConnectionManager {
         let new_names: HashSet<String> = new_configs.iter().map(|c| c.name.clone()).collect();
         let old_names: Vec<String> = self.handles.read().await.keys().cloned().collect();
 
-        // removed: 旧有但新没有 → 停 + 反注册 tool
+        // removed: 仅清理配置来源（非 `plugin:` 命名空间）中已被移除的 server，
+        // 避免 TOML 热重载误停插件托管的 MCP 服务。
         let mut stopped_tools: Vec<String> = Vec::new();
         for name in &old_names {
-            if !new_names.contains(name)
+            if !name.starts_with("plugin:")
+                && !new_names.contains(name)
                 && let Some(tool_names) = self.stop_server(name).await
             {
                 on_remove(name, &tool_names);
@@ -754,6 +820,7 @@ fn entry_unchanged(old: &McpServerConfig, new: &McpServerConfig) -> bool {
         && old.url == new.url
         && old.headers == new.headers
         && old.timeout == new.timeout
+        && old.always_load == new.always_load
         && old.oauth == new.oauth
 }
 
@@ -854,6 +921,7 @@ mod tests {
             url: None,
             headers: HashMap::new(),
             timeout: Duration::from_secs(30),
+            always_load: false,
             oauth: None,
         }
     }
@@ -911,6 +979,17 @@ mod tests {
         b.transport = McpTransport::Http;
         b.url = Some("https://x".into());
         assert!(!entry_unchanged(&a, &b));
+    }
+
+    #[test]
+    fn entry_unchanged_detects_always_load_change() {
+        let a = make_cfg("fs", "echo");
+        let mut b = a.clone();
+        b.always_load = true;
+        assert!(
+            !entry_unchanged(&a, &b),
+            "always_load 变更应触发重连/同步刷新"
+        );
     }
 
     // ── v1.0.0-rc2: plugin 命名空间 ─────────────────────────────────────
@@ -1022,5 +1101,75 @@ mod tests {
         assert!(tools.get("mcp__s__ping").is_none(), "Mcp 工具应被清理");
         assert!(tools.get("mcp__s__built").is_some(), "Builtin 不得被反注册");
         assert!(cb_hits.load(Ordering::Relaxed) >= 1, "应触发工具同步回调");
+    }
+
+    #[tokio::test]
+    async fn runtime_sync_cleans_up_tools_and_emits_failure_on_unexpected_disconnect() {
+        use zhuye_tools::Tool;
+
+        struct StubTool(&'static str);
+        #[async_trait::async_trait]
+        impl Tool for StubTool {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn is_concurrency_safe(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _: zhuye_tools::ToolContext,
+                _: serde_json::Value,
+            ) -> Result<zhuye_protocol::ToolOutput, zhuye_protocol::ToolError> {
+                unreachable!()
+            }
+        }
+
+        let tools = Arc::new(ToolRegistry::default());
+        tools.register_if_absent(ToolSource::Mcp, Arc::new(StubTool("mcp__drop__echo")));
+        let (host_tx, mut host_rx) = mpsc::channel(8);
+        let mgr = McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions {
+            tools: Arc::clone(&tools),
+            elicitation_waiters: None,
+            host_event_tx: Some(host_tx),
+            on_tools_synced: None,
+        });
+
+        let _ = mgr
+            .event_tx
+            .send(McpLifecycleEvent::ResourcesChanged {
+                server: "drop".into(),
+            })
+            .await;
+        let _ = mgr
+            .event_tx
+            .send(McpLifecycleEvent::Disconnected {
+                server: "drop".into(),
+                reason: "eof".into(),
+            })
+            .await;
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+            .await
+            .expect("host event timely")
+            .expect("event present");
+        match ev.msg {
+            EventMsg::McpServerFailed(failed) => {
+                assert_eq!(failed.server, "drop");
+                assert_eq!(failed.error, "eof");
+                assert!(!failed.will_retry);
+            }
+            other => panic!("expected McpServerFailed, got {other:?}"),
+        }
+        assert!(
+            tools.get("mcp__drop__echo").is_none(),
+            "意外断开后必须反注册遗留的 MCP 工具"
+        );
     }
 }

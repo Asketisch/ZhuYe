@@ -32,7 +32,7 @@ use zhuye_prompt::{PLAN_MODE_HEADER, PromptLibrary};
 use zhuye_protocol::{
     AbortReason, ContentBlock, Event, EventMsg, Op, PermissionMode, PlanApprovalChoice,
     PlanApprovedEvent, PlanDraftUpdatedEvent, PlanId, PlanReadyEvent, PlanRejectedEvent,
-    PlanRequestEvent, RolloutRecord, RolloutRecorder, TurnId,
+    PlanRequestEvent, PlanStepEvent, PlanStepStatus, RolloutRecord, RolloutRecorder, TurnId,
 };
 use zhuye_tools::builtins::{EnterPlanModeTool, ExitPlanModeTool, PlanWriteTool};
 use zhuye_tools::{PlanApprovalGate, ToolResult};
@@ -309,6 +309,69 @@ pub async fn maybe_emit_plan_draft_updated(
     true
 }
 
+/// 从 Plan Markdown 中抽取清单/有序步骤标题，用于在 `PlanReady` / `TodoWrite` 期间发送 `PlanStep`。
+fn extract_plan_steps(markdown: &str) -> Vec<(String, PlanStepStatus)> {
+    let mut steps = Vec::new();
+    let mut in_fence = false;
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- [ ] ")
+            .or_else(|| line.strip_prefix("* [ ] "))
+        {
+            let title = rest.trim();
+            if !title.is_empty() {
+                steps.push((title.to_string(), PlanStepStatus::Pending));
+            }
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- [x] ")
+            .or_else(|| line.strip_prefix("- [X] "))
+            .or_else(|| line.strip_prefix("* [x] "))
+        {
+            let title = rest.trim();
+            if !title.is_empty() {
+                steps.push((title.to_string(), PlanStepStatus::Done));
+            }
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- [~] ")
+            .or_else(|| line.strip_prefix("* [~] "))
+        {
+            let title = rest.trim();
+            if !title.is_empty() {
+                steps.push((title.to_string(), PlanStepStatus::InProgress));
+            }
+            continue;
+        }
+        if let Some(dot_pos) = line.find(". ")
+            && dot_pos > 0
+            && line[..dot_pos].chars().all(|c| c.is_ascii_digit())
+        {
+            let title = line[dot_pos + 2..].trim();
+            if !title.is_empty() {
+                steps.push((title.to_string(), PlanStepStatus::Pending));
+            }
+        }
+    }
+    steps
+}
+
+#[derive(Clone)]
+struct ActivePlanSteps {
+    plan_id: PlanId,
+    steps: Vec<(String, PlanStepStatus)>,
+}
+
 struct PlanPluginRuntimeState {
     gate: Arc<PlanApprovalGate>,
     host: Option<Arc<dyn ExtensionHostBridge>>,
@@ -316,6 +379,7 @@ struct PlanPluginRuntimeState {
     fallback_workspace: PathBuf,
     prompt_library: Arc<RwLock<Arc<PromptLibrary>>>,
     turn_states: Mutex<HashMap<TurnId, PlanTurnState>>,
+    active_plan: Arc<Mutex<Option<ActivePlanSteps>>>,
 }
 
 impl PlanPluginRuntimeState {
@@ -507,6 +571,7 @@ impl PlanPluginRuntimeState {
                 fallback_workspace: PathBuf::new(),
                 prompt_library: Arc::new(RwLock::new(Arc::new(PromptLibrary::embedded()))),
                 turn_states: Mutex::new(HashMap::new()),
+                active_plan: Arc::new(Mutex::new(None)),
             };
             temp.apply_approval_choice(choice, plan_id, PlanDirection::Enter, &sub_id)
                 .await;
@@ -552,10 +617,13 @@ impl PlanPluginRuntimeState {
             tracing::warn!(plan_id = %plan_id, "turn_tx dropped before PlanReady delivered");
             return;
         }
+        self.emit_initial_plan_steps(&turn_tx, &sub_id, plan_id, &markdown)
+            .await;
         tracing::info!(plan_id = %plan_id, markdown_chars = markdown.len(), "plan ready emitted");
         let gate = Arc::clone(&self.gate);
         let host = self.host.clone();
         let fallback_mode = self.fallback_permission_mode.clone();
+        let active_plan = Arc::clone(&self.active_plan);
         tokio::spawn(async move {
             let Ok(choice) = rx.await else {
                 let _ = gate.cancel(plan_id);
@@ -568,6 +636,7 @@ impl PlanPluginRuntimeState {
                 fallback_workspace: PathBuf::new(),
                 prompt_library: Arc::new(RwLock::new(Arc::new(PromptLibrary::embedded()))),
                 turn_states: Mutex::new(HashMap::new()),
+                active_plan,
             };
             temp.apply_approval_choice(choice, plan_id, PlanDirection::Exit, &sub_id)
                 .await;
@@ -677,8 +746,111 @@ impl PlanPluginRuntimeState {
             let _ = self.gate.cancel(plan_id);
             return None;
         }
+        self.emit_initial_plan_steps(turn_tx, sub_id, plan_id, &markdown)
+            .await;
         self.await_blocking_decision(rx, plan_id, PlanDirection::Exit, sub_id, turn_cancel)
             .await
+    }
+
+    async fn emit_initial_plan_steps(
+        &self,
+        turn_tx: &mpsc::Sender<Event>,
+        sub_id: &str,
+        plan_id: PlanId,
+        markdown: &str,
+    ) {
+        let steps = extract_plan_steps(markdown);
+        if steps.is_empty() {
+            *self.active_plan.lock() = None;
+            return;
+        }
+        let total = steps.len();
+        *self.active_plan.lock() = Some(ActivePlanSteps {
+            plan_id,
+            steps: steps.clone(),
+        });
+        for (index, (title, status)) in steps.into_iter().enumerate() {
+            let _ = turn_tx
+                .send(Event::new(
+                    sub_id,
+                    EventMsg::PlanStep(PlanStepEvent {
+                        plan_id,
+                        index,
+                        total,
+                        status,
+                        title: Some(title),
+                    }),
+                ))
+                .await;
+        }
+    }
+
+    async fn sync_todo_write_to_plan_steps(
+        &self,
+        turn_tx: &mpsc::Sender<Event>,
+        sub_id: &str,
+        metadata: &serde_json::Value,
+    ) {
+        let Some(todos) = metadata.get("todos").and_then(|v| v.as_array()) else {
+            return;
+        };
+        let events_to_send = {
+            let mut guard = self.active_plan.lock();
+            let Some(active) = guard.as_mut() else {
+                return;
+            };
+            let mut parsed = Vec::new();
+            for item in todos {
+                let title = item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let status = match item
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pending")
+                {
+                    "completed" => PlanStepStatus::Done,
+                    "in_progress" => PlanStepStatus::InProgress,
+                    "skipped" => PlanStepStatus::Skipped,
+                    _ => PlanStepStatus::Pending,
+                };
+                parsed.push((title, status));
+            }
+            if parsed.is_empty() {
+                return;
+            }
+            let total = parsed.len();
+            let mut out = Vec::new();
+            for (index, (title, status)) in parsed.iter().enumerate() {
+                let changed = active
+                    .steps
+                    .get(index)
+                    .is_none_or(|(prev_t, prev_s)| prev_t != title || *prev_s != *status);
+                if changed {
+                    out.push(PlanStepEvent {
+                        plan_id: active.plan_id,
+                        index,
+                        total,
+                        status: *status,
+                        title: Some(title.clone()),
+                    });
+                }
+            }
+            active.steps = parsed;
+            out
+        };
+        for ev in events_to_send {
+            let _ = turn_tx
+                .send(Event::new(sub_id, EventMsg::PlanStep(ev)))
+                .await;
+        }
     }
 }
 
@@ -826,6 +998,11 @@ impl PostToolSettlement for PlanToolSettlement {
                         }
                     }
                 }
+            }
+            "TodoWrite" if !result.is_error => {
+                self.state
+                    .sync_todo_write_to_plan_steps(ctx.turn_tx, ctx.sub_id, &result.metadata)
+                    .await;
             }
             _ => {}
         }
@@ -1159,6 +1336,7 @@ impl RuntimePlugin for PlanModePlugin {
             fallback_workspace: ctx.workspace,
             prompt_library: Arc::new(RwLock::new(prompt_lib)),
             turn_states: Mutex::new(HashMap::new()),
+            active_plan: Arc::new(Mutex::new(None)),
         });
 
         Ok(PluginContributions {

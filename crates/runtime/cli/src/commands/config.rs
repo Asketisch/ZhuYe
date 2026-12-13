@@ -2,7 +2,7 @@
 
 use anyhow::{Context, anyhow};
 use zhuye_config::{
-    CompactSection, HooksSection, ModelGroupSection, ModelSection, PromptGuardSection, ZhuyeConfig,
+    HooksSection, ModelGroupSection, ModelSection, PromptGuardSection, ZhuyeConfig,
     default_config_path, load_default,
 };
 
@@ -170,10 +170,7 @@ fn apply_set(cfg: &mut ZhuyeConfig, key: &str, value: &str) -> Result<(), String
             group_mut(cfg, "google").timeout_secs = Some(parse_u64(value, key)?)
         }
         "compact.trigger_tokens" => {
-            cfg.compact = CompactSection {
-                trigger_tokens: Some(parse_u32(value, key)?),
-                trigger_ratio: None,
-            }
+            cfg.compact.trigger_tokens = Some(parse_u32(value, key)?);
         }
         // v1.x:压缩触发比例(阈值 = 模型窗口 × 比例,默认 0.85)。
         "compact.trigger_ratio" => {
@@ -247,7 +244,8 @@ fn apply_unset(cfg: &mut ZhuyeConfig, key: &str) -> Result<(), String> {
         "ollama.num_ctx" => group_mut(cfg, "ollama").num_ctx = None,
         "ollama.num_gpu" => group_mut(cfg, "ollama").num_gpu = None,
         "ollama.timeout_secs" => group_mut(cfg, "ollama").timeout_secs = None,
-        "compact.trigger_tokens" => cfg.compact = CompactSection::default(),
+        "compact.trigger_tokens" => cfg.compact.trigger_tokens = None,
+        "compact.trigger_ratio" => cfg.compact.trigger_ratio = None,
         "hooks.enabled" => cfg.hooks.enabled = None,
         // F01:回退到「配置未表态」= 默认开启(区别于显式 false)。
         "prompt_guard.enabled" => cfg.prompt_guard = None,
@@ -343,6 +341,10 @@ fn current_value_of(cfg: &ZhuyeConfig, key: &str) -> String {
         "compact.trigger_tokens" => cfg
             .compact
             .trigger_tokens
+            .map_or_else(|| Default::default(), |v| v.to_string()),
+        "compact.trigger_ratio" => cfg
+            .compact
+            .trigger_ratio
             .map_or_else(|| Default::default(), |v| v.to_string()),
         "model.context_window" => cfg
             .model
@@ -643,5 +645,22 @@ CUSTOM = "private-env-value"
         login::write_config_to(&cfg, &path).unwrap();
         let back = zhuye_config::load_from_file(&path).unwrap();
         assert_eq!(back.model_group[0].model.as_deref(), Some("gpt-4o-mini"));
+    }
+
+    #[test]
+    fn compact_trigger_ratio_roundtrip_preserves_trigger_tokens() {
+        let mut cfg = ZhuyeConfig::default();
+        apply_set(&mut cfg, "compact.trigger_ratio", "0.75").unwrap();
+        assert_eq!(current_value_of(&cfg, "compact.trigger_ratio"), "0.75");
+        apply_set(&mut cfg, "compact.trigger_tokens", "32000").unwrap();
+        assert_eq!(cfg.compact.trigger_tokens, Some(32_000));
+        assert_eq!(
+            cfg.compact.trigger_ratio,
+            Some(0.75),
+            "设置 trigger_tokens 时不得覆盖清空 trigger_ratio"
+        );
+        apply_unset(&mut cfg, "compact.trigger_ratio").unwrap();
+        assert_eq!(cfg.compact.trigger_ratio, None);
+        assert_eq!(current_value_of(&cfg, "compact.trigger_ratio"), "<unset>");
     }
 }

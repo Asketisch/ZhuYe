@@ -9,7 +9,7 @@
 //!
 //! ## 三档控制
 //!
-//! [`PiiMode`] 与 [`super::provenance::ProvenanceMode`] 同构:
+//! [`PiiMode`] 采用三档渐进控制:
 //!
 //! - `Off` —— 完全不做 PII 处理(用户显式关闭);
 //! - `Observe` —— 只统计命中,不改正文(默认:先观察误报率);

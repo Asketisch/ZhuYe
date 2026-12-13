@@ -135,7 +135,7 @@ impl Tool for LspTool {
     fn description(&self) -> &str {
         "在 file:line:character 位置执行 LSP 查询(`definition` / \
          `references` / `hover` / `document_symbol` / `completion` / \
-         `signature_help`)。返回 JSON 文本。"
+         `signature_help` / `diagnostics`)。返回 JSON 文本。"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -144,7 +144,7 @@ impl Tool for LspTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["definition", "references", "hover", "document_symbol", "completion", "signature_help"],
+                    "enum": ["definition", "references", "hover", "document_symbol", "completion", "signature_help", "diagnostics"],
                     "description": "LSP method to invoke"
                 },
                 "file_path": {
@@ -154,12 +154,12 @@ impl Tool for LspTool {
                 "line": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "0-indexed line number (ignored by document_symbol)"
+                    "description": "0-indexed line number (ignored by document_symbol / diagnostics)"
                 },
                 "character": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "0-indexed character (UTF-16 code unit) offset (ignored by document_symbol)"
+                    "description": "0-indexed character (UTF-16 code unit) offset (ignored by document_symbol / diagnostics)"
                 },
                 "include_declaration": {
                     "type": "boolean",
@@ -262,8 +262,8 @@ impl Tool for LspTool {
             line: parsed.line.unwrap_or(0) as u32,
             character: parsed.character.unwrap_or(0) as u32,
         };
-        let elapsed_ms = started.elapsed().as_millis() as u64;
         let result = dispatch_action(
+            &self.manager,
             &client,
             parsed.action,
             &uri,
@@ -271,6 +271,8 @@ impl Tool for LspTool {
             parsed.include_declaration,
         )
         .await;
+        // 统一在动作完成之后统计真实耗时。
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         // Windows 必须保持目录句柄到 LSP 请求结束，防止路径被替换。
         drop(pinned);
         // 6. 包成 ToolOutput。
@@ -321,6 +323,7 @@ fn default_true() -> bool {
 /// 返回 `serde_json::Value` 让 `ToolOutput` 直接吃;LLM 在历史里看到
 /// JSON 文本即可(无需再次反序列化)。
 async fn dispatch_action(
+    manager: &LspConnectionManager,
     client: &Arc<crate::session::client::LspClientInner>,
     action: LspAction,
     uri: &Uri,
@@ -352,6 +355,11 @@ async fn dispatch_action(
         LspAction::SignatureHelp => {
             let resp = invoke_signature_help(client, uri, position).await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
+        }
+        LspAction::Diagnostics => {
+            let diagnostics = manager.diagnostics().get(uri);
+            serde_json::to_value(diagnostics)
+                .map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
     }
 }
@@ -541,7 +549,7 @@ mod tests {
             !names.contains(&"character"),
             "character should be optional in Phase B1 (document_symbol doesn't need it)"
         );
-        // action enum 锁定到 6 个 method。
+        // action enum 锁定到 7 个 method。
         let en = s["properties"]["action"]["enum"].as_array().unwrap();
         let enums: Vec<&str> = en.iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(
@@ -552,7 +560,8 @@ mod tests {
                 "hover",
                 "document_symbol",
                 "completion",
-                "signature_help"
+                "signature_help",
+                "diagnostics"
             ]
         );
     }
@@ -578,6 +587,7 @@ mod tests {
             "document_symbol",
             "completion",
             "signature_help",
+            "diagnostics",
         ] {
             assert_eq!(
                 tool.action_permission(&json!({"action": action, "file_path": "a.rs"})),
@@ -608,5 +618,87 @@ mod tests {
         let ws = tmp.path();
         let r = LspTool::resolve_path(ws, "../etc/passwd");
         assert!(matches!(r, Err(ToolError::PathEscape { .. })), "got: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn lsp_diagnostics_action_reads_cached_diagnostics() {
+        use crate::config::{CompiledFilePattern, LspServerConfig};
+        use lsp_types::{Diagnostic, DiagnosticSeverity, Range};
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let script = r#"
+import json, sys
+while True:
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    req = json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+    if "id" in req:
+        res = {"capabilities": {}} if req.get("method") == "initialize" else None
+        resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+        sys.stdout.buffer.flush()
+        if req.get("method") == "shutdown":
+            break
+"#;
+        let ws = TempDir::new().unwrap();
+        let file = ws.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let abs = file.canonicalize().unwrap();
+        let uri = path_to_uri(&abs).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mgr = Arc::new(LspConnectionManager::new(tx));
+        mgr.start_server(LspServerConfig {
+            name: "diag-mock".into(),
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: HashMap::new(),
+            patterns: vec![CompiledFilePattern::compile("**/*.rs", "rust").unwrap()],
+            root_uri: None,
+            initialization_options: None,
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+
+        mgr.diagnostics().set(
+            uri,
+            vec![Diagnostic {
+                range: Range::new(Position::new(0, 3), Position::new(0, 7)),
+                severity: Some(DiagnosticSeverity::WARNING),
+                message: "unused test warning".into(),
+                ..Default::default()
+            }],
+        );
+
+        let tool = LspTool::new(Arc::clone(&mgr));
+        let ctx = ToolContext::default();
+        *ctx.workspace.write() = ws.path().to_path_buf();
+        let out = tool
+            .execute(
+                ctx,
+                json!({
+                    "action": "diagnostics",
+                    "file_path": "main.rs",
+                }),
+            )
+            .await
+            .expect("diagnostics 动作应成功");
+        assert!(!out.is_error);
+        let text = match &out.content[0] {
+            ContentBlock::Text { text } => text.as_str(),
+            other => panic!("expected Text output, got {other:?}"),
+        };
+        assert!(text.contains("unused test warning"), "got: {text}");
+        mgr.shutdown().await;
     }
 }

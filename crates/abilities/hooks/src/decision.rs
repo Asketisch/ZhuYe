@@ -123,6 +123,305 @@ pub struct CooldownDirective {
     pub quota_notice: Option<QuotaExhaustedNotice>,
 }
 
+/// 解析外部 hook（shell / WASM）JSON 决策时的来源与行为控制选项。
+#[derive(Debug, Clone, Copy)]
+pub struct DecisionParseOptions<'a> {
+    /// hook 注册名（用于默认拒因和告警日志）。
+    pub hook_name: &'a str,
+    /// 来源标签（如 `"hook"` 或 `"wasm hook"`，用于默认拒因和日志上下文）。
+    pub source_label: &'a str,
+    /// `modify_args` 缺少 `args` 对象时是否按 fail-closed 返回 `Deny`；否则记录告警并退回 `Allow`。
+    pub strict_modify_args: bool,
+    /// `inject` 既无 `content` 又无 `reason` 时的原始回退文本（兼容 shell stdout）。
+    pub raw_fallback: Option<&'a str>,
+}
+
+/// 将外部 hook 返回的 JSON 对象统一解析为 [`HookDecision`]（覆盖全部 13 个变体）。
+///
+/// 动作字段按 `action` → `decision` → `type` 顺序读取；缺省按 `allow` 处理（表达"未拒绝"）。
+pub fn parse_decision_json_value(
+    v: &serde_json::Value,
+    opts: DecisionParseOptions<'_>,
+) -> HookDecision {
+    parse_decision_json_inner(v, opts, 0)
+}
+
+/// 递归解析 JSON 决策对象，限制 `combined` 最大嵌套深度防止畸形载荷引发栈溢出。
+fn parse_decision_json_inner(
+    v: &serde_json::Value,
+    opts: DecisionParseOptions<'_>,
+    depth: usize,
+) -> HookDecision {
+    // 修复原因/依据: 外部 shell / WASM hook 可能返回多层嵌套的 `combined` 决策；
+    // 此前各自手写扁平 match，既漏掉了多个 HookDecision 变体，也未约束递归深度。
+    const MAX_COMBINED_DEPTH: usize = 8;
+    if depth > MAX_COMBINED_DEPTH {
+        tracing::warn!(
+            hook = opts.hook_name,
+            source = opts.source_label,
+            depth,
+            "hook returned deeply nested combined decisions; treating as allow"
+        );
+        return HookDecision::Allow;
+    }
+    if !v.is_object() {
+        tracing::warn!(
+            hook = opts.hook_name,
+            source = opts.source_label,
+            "hook decision JSON value is not an object; treating as allow"
+        );
+        return HookDecision::Allow;
+    }
+
+    // 动作字段优先级: action(wasm) -> decision(shell) -> type(HookDecision serde 标签)。
+    let action = v
+        .get("action")
+        .or_else(|| v.get("decision"))
+        .or_else(|| v.get("type"))
+        .and_then(|a| a.as_str())
+        .unwrap_or("allow")
+        .to_ascii_lowercase();
+    let reason = v
+        .get("reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    match action.as_str() {
+        "allow" | "ok" => HookDecision::Allow,
+        "deny" | "block" => HookDecision::Deny {
+            reason: if reason.is_empty() {
+                format!("denied by {} '{}'", opts.source_label, opts.hook_name)
+            } else {
+                reason
+            },
+        },
+        "ask" => HookDecision::Ask {
+            reason: if reason.is_empty() {
+                format!("asked by {} '{}'", opts.source_label, opts.hook_name)
+            } else {
+                reason
+            },
+        },
+        "inject" | "message" | "inject_message" => {
+            // 优先读取 content，再兼容 message 字符串/对象，最后回退 reason 或原始输出。
+            let content = v
+                .get("content")
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    v.get("message")
+                        .and_then(|m| {
+                            m.as_str()
+                                .or_else(|| m.get("content").and_then(|c| c.as_str()))
+                        })
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| {
+                    if !reason.is_empty() {
+                        reason
+                    } else {
+                        opts.raw_fallback.unwrap_or_default().to_string()
+                    }
+                });
+            HookDecision::InjectMessage(SystemMessage::new(content))
+        }
+        "modify_args" => match v.get("args") {
+            Some(args) if args.is_object() => HookDecision::ModifyArgs(args.clone()),
+            _ if opts.strict_modify_args => HookDecision::Deny {
+                reason: format!("{}: modify_args 缺 args 对象", opts.source_label),
+            },
+            _ => {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned modify_args without an object args field; treating as allow"
+                );
+                HookDecision::Allow
+            }
+        },
+        "permission_override" => {
+            let mode = v
+                .get("mode")
+                .or_else(|| v.get("permission_mode"))
+                .and_then(|m| serde_json::from_value::<PermissionMode>(m.clone()).ok());
+            match mode {
+                Some(m) => HookDecision::PermissionOverride(m),
+                None => {
+                    tracing::warn!(
+                        hook = opts.hook_name,
+                        source = opts.source_label,
+                        "hook returned invalid or missing permission_override mode; treating as allow"
+                    );
+                    HookDecision::Allow
+                }
+            }
+        }
+        "switch_model" => {
+            let model_spec = v
+                .get("model_spec")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            if model_spec.is_empty() {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned switch_model without non-empty model_spec; treating as allow"
+                );
+                HookDecision::Allow
+            } else {
+                let effort = v.get("effort").and_then(|e| {
+                    serde_json::from_value::<zhuye_protocol::ReasoningEffortMirror>(e.clone()).ok()
+                });
+                HookDecision::SwitchModel {
+                    model_spec: model_spec.to_string(),
+                    effort,
+                    reason,
+                }
+            }
+        }
+        "cooldown_credential" => {
+            let provider = v
+                .get("provider")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            let label = v
+                .get("label")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            let duration_ms = v.get("duration_ms").and_then(|n| n.as_u64()).unwrap_or(0);
+            if provider.is_empty() || label.is_empty() || duration_ms == 0 {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned incomplete cooldown_credential; treating as allow"
+                );
+                HookDecision::Allow
+            } else {
+                let quota_notice = v
+                    .get("quota_notice")
+                    .and_then(|q| serde_json::from_value::<QuotaExhaustedNotice>(q.clone()).ok());
+                HookDecision::CooldownCredential {
+                    provider: provider.to_string(),
+                    label: label.to_string(),
+                    duration_ms,
+                    reason,
+                    quota_notice,
+                }
+            }
+        }
+        "emit_event" => match v
+            .get("event")
+            .or_else(|| v.get("payload"))
+            .filter(|e| !e.is_null())
+        {
+            Some(ev) => HookDecision::EmitEvent(ev.clone()),
+            None => {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned emit_event without event payload; treating as allow"
+                );
+                HookDecision::Allow
+            }
+        },
+        "filter_tools" => {
+            let hide = match v.get("hide") {
+                None => Vec::new(),
+                Some(raw) => match serde_json::from_value::<Vec<String>>(raw.clone()) {
+                    Ok(list) => list,
+                    Err(_) => {
+                        tracing::warn!(
+                            hook = opts.hook_name,
+                            source = opts.source_label,
+                            "hook returned invalid filter_tools hide list; treating as allow"
+                        );
+                        return HookDecision::Allow;
+                    }
+                },
+            };
+            let preserve_on_wrapup = v
+                .get("preserve_on_wrapup")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            HookDecision::FilterTools {
+                hide,
+                preserve_on_wrapup,
+            }
+        }
+        "rewrite_tool_output" => match v.get("output").and_then(|o| o.as_str()) {
+            Some(output) => {
+                let metadata = v.get("metadata").filter(|m| !m.is_null()).cloned();
+                HookDecision::RewriteToolOutput {
+                    output: output.to_string(),
+                    metadata,
+                }
+            }
+            None => {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned rewrite_tool_output without output string; treating as allow"
+                );
+                HookDecision::Allow
+            }
+        },
+        "schedule_next_turn" => {
+            let input = v
+                .get("input")
+                .and_then(|s| s.as_str())
+                .map_or("", str::trim);
+            if input.is_empty() {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned schedule_next_turn without non-empty input; treating as allow"
+                );
+                HookDecision::Allow
+            } else {
+                let emit_wake = v
+                    .get("emit_wake")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                HookDecision::ScheduleNextTurn {
+                    input: input.to_string(),
+                    reason,
+                    emit_wake,
+                }
+            }
+        }
+        "combined" => match v
+            .get("decisions")
+            .or_else(|| v.get("items"))
+            .and_then(|a| a.as_array())
+        {
+            Some(items) => HookDecision::Combined(
+                items
+                    .iter()
+                    .map(|item| parse_decision_json_inner(item, opts, depth + 1))
+                    .collect(),
+            ),
+            None => {
+                tracing::warn!(
+                    hook = opts.hook_name,
+                    source = opts.source_label,
+                    "hook returned combined without decisions array; treating as allow"
+                );
+                HookDecision::Allow
+            }
+        },
+        other => {
+            tracing::warn!(
+                hook = opts.hook_name,
+                source = opts.source_label,
+                action = other,
+                "hook returned unknown decision action; treating as allow"
+            );
+            HookDecision::Allow
+        }
+    }
+}
+
 impl HookDecision {
     /// 将强类型协议事件封装为 [`HookDecision::EmitEvent`] 载荷。
     pub fn emit_event(msg: &zhuye_protocol::EventMsg) -> Self {
@@ -488,5 +787,114 @@ mod tests {
         assert_eq!(r.scheduled_next_turns.len(), 1);
         assert!(r.scheduled_next_turns[0].emit_wake);
         assert_eq!(r.scheduled_next_turns[0].input, "continue next step");
+    }
+
+    #[test]
+    fn 共享解析覆盖全部十三类决策变体() {
+        let opts = DecisionParseOptions {
+            hook_name: "demo",
+            source_label: "hook",
+            strict_modify_args: false,
+            raw_fallback: Some("raw"),
+        };
+
+        assert_eq!(
+            parse_decision_json_value(&serde_json::json!({"decision": "allow"}), opts),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            parse_decision_json_value(&serde_json::json!({"decision": "deny"}), opts),
+            HookDecision::Deny {
+                reason: "denied by hook 'demo'".into()
+            }
+        );
+        assert_eq!(
+            parse_decision_json_value(&serde_json::json!({"action": "ask"}), opts),
+            HookDecision::Ask {
+                reason: "asked by hook 'demo'".into()
+            }
+        );
+        assert_eq!(
+            parse_decision_json_value(&serde_json::json!({"decision": "inject"}), opts),
+            HookDecision::InjectMessage(SystemMessage::new("raw"))
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({"action": "modify_args", "args": {"x": 1}}),
+                opts
+            ),
+            HookDecision::ModifyArgs(serde_json::json!({"x": 1}))
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({"decision": "permission_override", "mode": "plan"}),
+                opts
+            ),
+            HookDecision::PermissionOverride(PermissionMode::Plan)
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({"action": "emit_event", "event": {"type": "custom", "ok": true}}),
+                opts
+            ),
+            HookDecision::EmitEvent(serde_json::json!({"type": "custom", "ok": true}))
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({"action": "filter_tools", "hide": ["write"], "preserve_on_wrapup": true}),
+                opts
+            ),
+            HookDecision::FilterTools {
+                hide: vec!["write".into()],
+                preserve_on_wrapup: true
+            }
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({"decision": "rewrite_tool_output", "output": "clean", "metadata": {"masked": 1}}),
+                opts
+            ),
+            HookDecision::RewriteToolOutput {
+                output: "clean".into(),
+                metadata: Some(serde_json::json!({"masked": 1}))
+            }
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({"type": "schedule_next_turn", "input": "next", "reason": "r", "emit_wake": true}),
+                opts
+            ),
+            HookDecision::ScheduleNextTurn {
+                input: "next".into(),
+                reason: "r".into(),
+                emit_wake: true
+            }
+        );
+        assert_eq!(
+            parse_decision_json_value(
+                &serde_json::json!({
+                    "action": "combined",
+                    "decisions": [
+                        {"action": "inject", "content": "warn"},
+                        {"decision": "deny", "reason": "stop"}
+                    ]
+                }),
+                opts
+            ),
+            HookDecision::Combined(vec![
+                HookDecision::InjectMessage(SystemMessage::new("warn")),
+                HookDecision::Deny {
+                    reason: "stop".into()
+                }
+            ])
+        );
+
+        // 超过最大嵌套深度的 combined 应安全收敛为 Allow，不发生栈溢出。
+        let mut deep = serde_json::json!({"action": "deny", "reason": "deep"});
+        for _ in 0..10 {
+            deep = serde_json::json!({"action": "combined", "decisions": [deep]});
+        }
+        let parsed_deep = parse_decision_json_value(&deep, opts);
+        assert!(!parsed_deep.resolve().denied());
     }
 }

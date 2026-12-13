@@ -11,10 +11,12 @@ use anyhow::{Context, anyhow};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 use zhuye_config::{
-    McpServerEntry, McpServersSection, McpTransport, ZhuyeConfig, default_config_path, load_default,
+    McpServerEntry, McpServersSection, McpTransport, ZhuyeConfig, default_config_path,
+    default_secrets_dir, load_default,
 };
 use zhuye_mcp::{
-    McpConnectionManager, McpLifecycleEvent, curated_catalog, find_entry, install_hint,
+    McpConnectionManager, McpLifecycleEvent, PkceAuthFlowRequest, curated_catalog, find_entry,
+    install_hint, run_pkce_auth_flow,
 };
 
 use super::login;
@@ -247,6 +249,88 @@ pub fn registry_show(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `zhuye mcp auth <name>` —— 对 HTTP/SSE MCP server 执行 OAuth PKCE 登录并将令牌安全写入 secrets。
+pub async fn auth(name: &str) -> anyhow::Result<()> {
+    let cfg = load_default();
+    let secrets_dir = default_secrets_dir();
+    let allow_browser = std::env::var_os("ZHUYE_NO_BROWSER").is_none();
+    auth_with_config(
+        &cfg,
+        &secrets_dir,
+        name,
+        allow_browser,
+        Duration::from_secs(180),
+        |_| {},
+    )
+    .await?;
+    println!("OAuth token saved to secrets store for MCP server '{name}'.");
+    Ok(())
+}
+
+/// 可测试的核心 OAuth PKCE 授权实现：显式传入配置与 secrets 目录。
+pub(crate) async fn auth_with_config<F>(
+    cfg: &ZhuyeConfig,
+    secrets_dir: &std::path::Path,
+    name: &str,
+    allow_browser: bool,
+    timeout: Duration,
+    on_url: F,
+) -> anyhow::Result<zhuye_mcp::OAuthToken>
+where
+    F: FnOnce(&str),
+{
+    let entry = cfg
+        .mcp_servers
+        .servers
+        .get(name)
+        .ok_or_else(|| anyhow!("server '{name}' not in config"))?;
+    if !matches!(entry.transport, McpTransport::Http | McpTransport::Sse) {
+        return Err(anyhow!(
+            "server '{name}' uses {:?}; `zhuye mcp auth` only applies to HTTP/SSE servers",
+            entry.transport
+        ));
+    }
+    let url = entry
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("server '{name}' missing `url`"))?
+        .to_string();
+    let oauth = entry.oauth.as_ref();
+    let req = PkceAuthFlowRequest {
+        server_name: name.to_string(),
+        resource_url: url,
+        authorization_url: oauth.and_then(|o| o.authorization_url.clone()),
+        token_url: oauth.and_then(|o| o.token_url.clone()),
+        client_id: oauth.and_then(|o| o.client_id.clone()),
+        client_secret: oauth.and_then(|o| o.client_secret.clone()),
+        scope: oauth.and_then(|o| o.scope.clone()),
+        timeout,
+    };
+    let token = run_pkce_auth_flow(req, secrets_dir, |auth_url| {
+        println!("Open this URL in your browser to authorize MCP server '{name}':\n{auth_url}");
+        if allow_browser {
+            open_browser_best_effort(auth_url);
+        }
+        on_url(auth_url);
+    })
+    .await
+    .map_err(|e| anyhow!("MCP OAuth authorization failed for '{name}': {e}"))?;
+    Ok(token)
+}
+
+fn open_browser_best_effort(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
 /// UTF-8 字符级截断到 `max_chars`,超出追加 `…`。
 fn truncate(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
@@ -403,5 +487,104 @@ mod tests {
         let cfg = ZhuyeConfig::default();
         let result = show_in(&cfg, "nonexistent");
         assert!(result.is_err());
+    }
+
+    /// PKCE `zhuye mcp auth` 完整闭环测试：端点 + 动态回调 + 令牌交换并加密持久化至 secrets。
+    #[tokio::test]
+    async fn mcp_auth_completes_pkce_and_persists_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let json = r#"{"access_token":"pkce-access-99","refresh_token":"pkce-ref-99","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut cfg = ZhuyeConfig::default();
+        cfg.mcp_servers.servers.insert(
+            "remote".into(),
+            McpServerEntry {
+                oauth: Some(zhuye_config::schema::McpOAuthEntry {
+                    authorization_url: Some("https://auth.example.com/authorize".into()),
+                    token_url: Some(format!("http://{token_addr}/token")),
+                    client_id: Some("cli-id".into()),
+                    scope: Some("read write".into()),
+                    ..Default::default()
+                }),
+                transport: McpTransport::Http,
+                command: None,
+                args: None,
+                env: None,
+                url: Some("https://mcp.example.com".into()),
+                headers: None,
+                timeout_ms: Some(5_000),
+                always_load: None,
+            },
+        );
+
+        let secrets_tmp = tmpdir();
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+        let auth_fut = auth_with_config(
+            &cfg,
+            secrets_tmp.path(),
+            "remote",
+            false,
+            Duration::from_secs(5),
+            move |u| {
+                let _ = url_tx.send(u.to_string());
+            },
+        );
+        let sim_browser = tokio::spawn(async move {
+            let auth_url = url_rx.await.unwrap();
+            let query = auth_url.split_once('?').unwrap().1;
+            let mut redirect_uri = String::new();
+            let mut state = String::new();
+            for kv in query.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let dec = v
+                        .replace("%3A", ":")
+                        .replace("%3a", ":")
+                        .replace("%2F", "/")
+                        .replace("%2f", "/");
+                    if k == "redirect_uri" {
+                        redirect_uri = dec;
+                    } else if k == "state" {
+                        state = dec;
+                    }
+                }
+            }
+            assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+            let hp = redirect_uri
+                .strip_prefix("http://")
+                .unwrap()
+                .split_once('/')
+                .unwrap()
+                .0;
+            let mut stream = tokio::net::TcpStream::connect(hp).await.unwrap();
+            let req = format!(
+                "GET /callback?code=auth-code-77&state={state} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+        });
+
+        let (tok_res, _) = tokio::join!(auth_fut, sim_browser);
+        let token = tok_res.expect("pkce flow succeeds");
+        assert_eq!(token.access_token, "pkce-access-99");
+        assert_eq!(token.refresh_token.as_deref(), Some("pkce-ref-99"));
+        let stored = zhuye_mcp::load_oauth_token(secrets_tmp.path(), "remote")
+            .unwrap()
+            .expect("secret saved");
+        assert_eq!(stored.access_token, "pkce-access-99");
     }
 }

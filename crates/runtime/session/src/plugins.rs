@@ -62,13 +62,23 @@ pub fn default_runtime_plugins(
         // 规划模式、目标自驱、智能提示词、安全脱敏、交付物汇总、旁白问答与多模型对比
         Arc::new(crate::bundled_plugins::PlanModePlugin::new()),
         Arc::new(
-            crate::bundled_plugins::GoalModePlugin::new().with_default_max_turns(
-                ctx.cfg
-                    .goal
-                    .as_ref()
-                    .and_then(|g| g.max_turns)
-                    .filter(|n| *n > 0),
-            ),
+            crate::bundled_plugins::GoalModePlugin::new()
+                .with_default_max_turns(
+                    ctx.cfg
+                        .goal
+                        .as_ref()
+                        .and_then(|g| g.max_turns)
+                        .filter(|n| *n > 0),
+                )
+                .with_default_verification_model(
+                    ctx.cfg
+                        .goal
+                        .as_ref()
+                        .and_then(|g| g.verification_model.clone()),
+                )
+                .with_default_verify_timeout_seconds(
+                    ctx.cfg.goal.as_ref().and_then(|g| g.verify_timeout_seconds),
+                ),
         ),
         Arc::new(
             crate::bundled_plugins::SmartPromptPlugin::new()
@@ -118,8 +128,8 @@ pub fn default_runtime_plugins(
 
 /// `reload_plugins_v2` 专用的插件实例增量重建入口。
 ///
-/// 当 `[routing]` 或 `[prompts]` 等外部配置段变更导致无状态 config-hash 变化时，
-/// 重建受影响的路由或提示词插件实例；其它插件通过 `[plugins.config.<name>]` 与禁启用 diff
+/// 当 `[routing]`、`[prompts]` 或 `[sanitize]` 等外部配置段变更导致无状态 config-hash 变化时，
+/// 重建受影响的路由、提示词或隐私脱敏插件实例；其它插件通过 `[plugins.config.<name>]` 与禁启用 diff
 /// 由 `PluginRuntime` 自动热重挂。
 pub fn reload_runtime_plugins(
     cfg: &ZhuyeConfig,
@@ -128,6 +138,7 @@ pub fn reload_runtime_plugins(
     enabled_plugins: &[String],
     routing_changed: bool,
     prompts_changed: bool,
+    sanitize_changed: bool,
 ) -> Vec<Arc<dyn RuntimePlugin>> {
     let mut rebuilt: Vec<Arc<dyn RuntimePlugin>> = Vec::new();
     if routing_changed {
@@ -146,6 +157,12 @@ pub fn reload_runtime_plugins(
         rebuilt.push(Arc::new(
             crate::bundled_plugins::SmartPromptPlugin::new()
                 .with_default_selection(cfg.prompts.clone()),
+        ));
+    }
+    if sanitize_changed {
+        rebuilt.push(Arc::new(
+            zhuye_plugin::PrivacyMaskingPlugin::new()
+                .with_sanitize_marker(cfg.sanitize.as_ref().and_then(|s| s.marker.clone())),
         ));
     }
     rebuilt
@@ -246,12 +263,17 @@ mod tests {
     #[test]
     fn reload_runtime_plugins_rebuilds_only_affected_plugins() {
         let cfg = ZhuyeConfig::default();
-        assert!(reload_runtime_plugins(&cfg, None, None, &[], false, false).is_empty());
-        let rebuilt = reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], true, false);
+        assert!(reload_runtime_plugins(&cfg, None, None, &[], false, false, false).is_empty());
+        let rebuilt = reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], true, false, false);
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0].name(), "model-routing");
-        let rebuilt_prompts = reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], false, true);
+        let rebuilt_prompts =
+            reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], false, true, false);
         assert_eq!(rebuilt_prompts.len(), 1);
         assert_eq!(rebuilt_prompts[0].name(), "smart-prompt");
+        let rebuilt_sanitize =
+            reload_runtime_plugins(&cfg, Some("mock/m"), None, &[], false, false, true);
+        assert_eq!(rebuilt_sanitize.len(), 1);
+        assert_eq!(rebuilt_sanitize[0].name(), "privacy-masking");
     }
 }

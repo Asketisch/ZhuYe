@@ -55,6 +55,8 @@ pub struct GoalController {
     model: Option<String>,
     /// 是否由外部队列驱动器（`queue_driver`）接管多轮续跑；直连 `/goal` 为 `false`。
     externally_driven: bool,
+    /// 可选校验命令超时覆盖（`[goal].verify_timeout_seconds`）；`None` 走 verifier 默认 300s。
+    verify_timeout: Option<std::time::Duration>,
     cancel: CancellationToken,
     /// v1.2 P1:可选 telemetry sink,注入后每次 verify 调用落 model-io
     /// 记录(query_source = "goal_verification")。`None`(默认)= 不落库。
@@ -78,6 +80,7 @@ impl GoalController {
             client,
             model: None,
             externally_driven: false,
+            verify_timeout: None,
             cancel,
             telemetry,
         }
@@ -88,6 +91,19 @@ impl GoalController {
         let trimmed = model.into().trim().to_string();
         self.model = (!trimmed.is_empty()).then_some(trimmed);
         self
+    }
+
+    /// 配置校验命令超时时间（`[goal].verify_timeout_seconds`）。
+    pub fn with_verify_timeout(mut self, timeout: std::time::Duration) -> Self {
+        if !timeout.is_zero() {
+            self.verify_timeout = Some(timeout);
+        }
+        self
+    }
+
+    /// 读取已配置的校验命令超时覆盖。
+    pub fn verify_timeout(&self) -> Option<std::time::Duration> {
+        self.verify_timeout
     }
 
     /// 标记是否由外部队列驱动器接管续跑。
@@ -224,7 +240,17 @@ impl GoalController {
         // 2. 可选命令校验(AND 条件:verdict=met 且命令 exit 0 才算真完成)。
         let command_passed = if let Some(cmd) = &state.verify_command {
             if verdict.is_met() {
-                Some(run_verify_command_with_cancel(cmd, &self.cancel).await)
+                Some(match self.verify_timeout {
+                    Some(timeout) => {
+                        crate::verifier::run_verify_command_with_cancel_and_timeout(
+                            cmd,
+                            &self.cancel,
+                            timeout,
+                        )
+                        .await
+                    }
+                    None => run_verify_command_with_cancel(cmd, &self.cancel).await,
+                })
             } else {
                 None
             }
@@ -612,5 +638,32 @@ mod tests {
             .unwrap();
         assert_eq!(tripped.status, GoalStatus::Blocked);
         assert_eq!(tripped.stop_reason, Some(GoalStopReason::NoProgress));
+    }
+
+    #[tokio::test]
+    async fn with_verify_timeout_enforces_command_deadline() {
+        let controller = GoalController::new(
+            "run quick verify",
+            Some("sleep 5".into()),
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"met","evidence":["done"]}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        )
+        .with_verify_timeout(std::time::Duration::from_millis(80));
+        assert_eq!(
+            controller.verify_timeout(),
+            Some(std::time::Duration::from_millis(80))
+        );
+        let res = controller.on_turn_end("done", 10).await.unwrap();
+        assert_eq!(
+            res.status,
+            GoalStatus::Active,
+            "verify_command 超时失败时不应误判目标完成"
+        );
     }
 }

@@ -997,6 +997,7 @@ impl ToolExecutionQueue {
                     injected_reminders,
                 };
             }
+            let is_external_tool = tool_source.is_external();
             let journal_identity = (ctx.session_id, ctx.turn_id);
             let provenance = if self.provenance_mode.tracks() {
                 let workspace = ctx.workspace.read().clone();
@@ -1137,15 +1138,7 @@ impl ToolExecutionQueue {
                     // 在脱敏后、`PostToolUse` 之前执行输入侧提示注入检测：
                     // `Block` 替换为拦截错误，`Review` 保留正文并在 metadata 记录风险摘要，`Allow` 放行。
                     if let Some(guard) = self.prompt_guard.as_ref() {
-                        let scan_text = output
-                            .content
-                            .iter()
-                            .map(|c| match c {
-                                ContentBlock::Text { text } => text.as_str(),
-                                _ => "",
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let scan_text = collect_output_guard_text(&output);
                         let report = guard.scan(&scan_text);
                         let was_tainted = if report.verdict
                             != zhuye_sanitize::prompt_guard::Verdict::Allow
@@ -1181,10 +1174,13 @@ impl ToolExecutionQueue {
                                 if let Some(stats) = self.guard_stats.as_ref() {
                                     stats.record_output_reviewed();
                                 }
+                                let excerpts: Vec<String> =
+                                    report.findings.iter().map(|f| f.excerpt.clone()).collect();
                                 let guard_meta = serde_json::json!({
                                     "verdict": "review",
                                     "codes": report.findings.iter().map(|f| f.code.clone()).collect::<Vec<_>>(),
                                     "fingerprint_sha256": report.fingerprint_sha256,
+                                    "excerpts": excerpts,
                                 });
                                 match output.metadata.as_object_mut() {
                                     Some(obj) => {
@@ -1350,6 +1346,22 @@ impl ToolExecutionQueue {
                             self.provenance_tracker.is_tainted(key),
                         );
                     }
+                    // 修复原因：外部/MCP/远程工具的错误文本同样可能夹带提示注入载荷。
+                    if is_external_tool && let Some(guard) = self.prompt_guard.as_ref() {
+                        let scan_text = collect_output_guard_text(&output);
+                        let report = guard.scan(&scan_text);
+                        if report.verdict == zhuye_sanitize::prompt_guard::Verdict::Block {
+                            let codes: Vec<String> =
+                                report.findings.iter().map(|f| f.code.clone()).collect();
+                            if let Some(stats) = self.guard_stats.as_ref() {
+                                stats.record_output_blocked();
+                            }
+                            output.content = vec![ContentBlock::text(format!(
+                                "[prompt injection guard] 外部工具错误输出被拦截(规则: {})。原内容未进入模型上下文。",
+                                codes.join(", ")
+                            ))];
+                        }
+                    }
                     // 登记失败输出指纹。
                     lg_record!(e.to_string());
                     let post = dispatch_post_tool_hooks(
@@ -1410,6 +1422,28 @@ impl ToolExecutionQueue {
             }
         })
     }
+}
+
+/// 递归提取工具输出中的文本与 Diff/嵌套结果载荷，供 `PromptGuard` 扫描（防止藏入非 Text 块绕过检测）。
+fn collect_output_guard_text(output: &ToolOutput) -> String {
+    fn push_blocks(blocks: &[ContentBlock], depth: usize, out: &mut Vec<String>) {
+        if depth >= 8 {
+            return;
+        }
+        for b in blocks {
+            match b {
+                ContentBlock::Text { text } => out.push(text.clone()),
+                ContentBlock::Diff { unified_diff } => out.push(unified_diff.clone()),
+                ContentBlock::ToolResult { output, .. } => {
+                    push_blocks(&output.content, depth + 1, out);
+                }
+                ContentBlock::Image { .. } | ContentBlock::ToolUse { .. } => {}
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    push_blocks(&output.content, 0, &mut parts);
+    parts.join("\n")
 }
 
 /// 将 `PostToolUse` / `PostToolUseFailure` 钩子通过 `EmitEvent` 产出的载荷转为协议事件转发给宿主。

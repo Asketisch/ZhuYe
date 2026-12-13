@@ -71,6 +71,10 @@ impl Tool for BackgroundWaitTool {
         true
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn execution_timeout(&self, args: &serde_json::Value) -> Option<std::time::Duration> {
         let timeout_ms = self.resolved_timeout_ms(args);
         let default_ms =

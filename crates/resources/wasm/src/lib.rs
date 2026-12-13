@@ -17,17 +17,20 @@
 //!   工具同基线 —— 组件声明 `Auto` 不会生效。
 //! - **沙箱边界**:组件默认无 FS / 无网络 / 无环境变量(空 store)。
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine as WasmEngine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::WasiCtx;
 
-use zhuye_hooks::{HookDecision, HookError, HookEvent, SystemMessage};
+use zhuye_hooks::{
+    DecisionParseOptions, HookContext, HookDecision, HookError, HookEvent,
+    parse_decision_json_value,
+};
 use zhuye_protocol::ToolOutput;
 use zhuye_tools::ToolContext;
 
@@ -397,10 +400,64 @@ fn new_bounded_store(
     store
 }
 
+/// 已编译 WASM 组件缓存键：规范路径 + 文件长度 + 修改时间戳（纳秒）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ComponentCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified_nanos: Option<u128>,
+}
+
+/// 进程级已编译组件缓存上限（防止频繁创建临时组件时无限增长）。
+const MAX_COMPONENT_CACHE_ENTRIES: usize = 128;
+
+/// 进程级已编译组件缓存（`Component` 内部由 `Arc` 托管，命中克隆成本极低）。
+static COMPONENT_CACHE: OnceLock<Mutex<HashMap<ComponentCacheKey, Component>>> = OnceLock::new();
+
+fn component_cache_key(path: &Path) -> Option<ComponentCacheKey> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&canonical).ok()?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(ComponentCacheKey {
+        path: canonical,
+        len: meta.len(),
+        modified_nanos,
+    })
+}
+
 /// 从文件加载组件并做契约校验(编译期即可发现非 zhuye 世界 / 损坏
 /// 组件 —— 挂载期显式报错,不延后到首次调用)。
+///
+/// 相同路径、文件长度与修改时间的组件复用内存编译缓存；文件内容变化时自动重新编译。
 pub fn load_component(path: &Path) -> Result<Component, WasmError> {
-    Component::from_file(shared_engine(), path).map_err(WasmError::Component)
+    // 修复原因/依据: 热重载或多 hook/tool 共用同一 .wasm 时每次 `Component::from_file`
+    // 都会触发 Cranelift 全量编译，拖慢挂载与重载；按规范路径 + 文件长度 + 修改时间缓存并在重建时失效，
+    // 且不跨编译持锁，兼顾冷启动吞吐与安全替换。
+    let cache = COMPONENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = component_cache_key(path);
+    if let Some(ref k) = key
+        && let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(k)
+    {
+        return Ok(cached.clone());
+    }
+
+    let component = Component::from_file(shared_engine(), path).map_err(WasmError::Component)?;
+    if let Some(k) = key
+        && let Ok(mut guard) = cache.lock()
+    {
+        // 移除同路径的旧版本缓存，再做容量兜底，确保长期运行不累积陈旧条目。
+        guard.retain(|existing, _| existing.path != k.path);
+        if guard.len() >= MAX_COMPONENT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(k, component.clone());
+    }
+    Ok(component)
 }
 
 /// 宿主侧错误。
@@ -520,116 +577,33 @@ fn decision_from_json(json: &str, hook_name: &str) -> HookDecision {
         return HookDecision::Deny {
             reason: format!("wasm hook: 决策必须是 JSON 对象: {trimmed}"),
         };
-    };
-    // 双键:action(wasm)优先,decision(shell)回落。
-    let action = v
-        .get("action")
-        .or_else(|| v.get("decision"))
-        .and_then(|a| a.as_str())
-        .unwrap_or("allow")
-        .to_ascii_lowercase();
-    let reason = || {
-        v.get("reason")
-            .and_then(|r| r.as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
-    match action.as_str() {
-        "deny" | "block" => HookDecision::Deny {
-            reason: {
-                let r = reason();
-                if r.is_empty() {
-                    format!("denied by wasm hook '{hook_name}'")
-                } else {
-                    r
-                }
-            },
-        },
-        "ask" => HookDecision::Ask {
-            reason: {
-                let r = reason();
-                if r.is_empty() {
-                    format!("asked by wasm hook '{hook_name}'")
-                } else {
-                    r
-                }
-            },
-        },
-        "inject" | "message" => {
-            // 内容键:content(wasm)回落 reason(shell 的 inject 用 reason)。
-            let content = v
-                .get("content")
-                .and_then(|c| c.as_str())
-                .map_or_else(reason, str::to_string);
-            HookDecision::InjectMessage(SystemMessage::new(content))
-        }
-        "modify_args" => match v.get("args") {
-            Some(args) if args.is_object() => HookDecision::ModifyArgs(args.clone()),
-            _ => HookDecision::Deny {
-                reason: "wasm hook: modify_args 缺 args 对象".into(),
-            },
-        },
-        "switch_model" => {
-            let model_spec = v
-                .get("model_spec")
-                .and_then(|s| s.as_str())
-                .map_or("", str::trim);
-            if model_spec.is_empty() {
-                tracing::warn!(
-                    hook = hook_name,
-                    "wasm hook returned switch_model without non-empty model_spec; treating as allow"
-                );
-                HookDecision::Allow
-            } else {
-                let effort = v.get("effort").and_then(|e| {
-                    serde_json::from_value::<zhuye_protocol::ReasoningEffortMirror>(e.clone()).ok()
-                });
-                HookDecision::SwitchModel {
-                    model_spec: model_spec.to_string(),
-                    effort,
-                    reason: reason(),
-                }
-            }
-        }
-        "cooldown_credential" => {
-            let provider = v
-                .get("provider")
-                .and_then(|s| s.as_str())
-                .map_or("", str::trim);
-            let label = v
-                .get("label")
-                .and_then(|s| s.as_str())
-                .map_or("", str::trim);
-            let duration_ms = v.get("duration_ms").and_then(|n| n.as_u64()).unwrap_or(0);
-            if provider.is_empty() || label.is_empty() || duration_ms == 0 {
-                tracing::warn!(
-                    hook = hook_name,
-                    "wasm hook returned incomplete cooldown_credential; treating as allow"
-                );
-                HookDecision::Allow
-            } else {
-                let quota_notice = v.get("quota_notice").and_then(|q| {
-                    serde_json::from_value::<zhuye_hooks::QuotaExhaustedNotice>(q.clone()).ok()
-                });
-                HookDecision::CooldownCredential {
-                    provider: provider.to_string(),
-                    label: label.to_string(),
-                    duration_ms,
-                    reason: reason(),
-                    quota_notice,
-                }
-            }
-        }
-        "allow" | "ok" => HookDecision::Allow,
-        other => {
-            tracing::warn!(
-                hook = hook_name,
-                action = other,
-                "wasm hook: 未知决策值,按 allow"
-            );
-            HookDecision::Allow
-        }
     }
+    parse_decision_json_value(
+        &v,
+        DecisionParseOptions {
+            hook_name,
+            source_label: "wasm hook",
+            strict_modify_args: true,
+            raw_fallback: None,
+        },
+    )
+}
+
+/// 序列化 hook 事件，并在缺少 `workspace` 时注入当前会话工作区路径。
+fn serialize_event_with_context(
+    event: &HookEvent,
+    context: Option<&HookContext>,
+) -> Result<String, HookError> {
+    let mut payload = serde_json::to_value(event)
+        .map_err(|e| HookError::Other(format!("wasm hook: 事件序列化失败: {e}")))?;
+    if let Some(context) = context
+        && let Some(object) = payload.as_object_mut()
+    {
+        // Stop 等事件本身不携带 workspace；补充当前会话工作区路径，避免 WASM 组件只能按空目录处理。
+        object.insert("workspace".into(), serde_json::json!(context.workspace));
+    }
+    serde_json::to_string(&payload)
+        .map_err(|e| HookError::Other(format!("wasm hook: 事件序列化失败: {e}")))
 }
 
 #[async_trait]
@@ -650,6 +624,14 @@ impl zhuye_hooks::Hook for WasmHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
+        self.handle_with_context(event, None).await
+    }
+
+    async fn handle_with_context(
+        &self,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+    ) -> Result<HookDecision, HookError> {
         // matcher:仅对携带工具名的三类事件生效(与 ShellHook::matcher_allows 完全同语义)。
         // 修复原因/依据:
         // 1) 此前漏匹配 PostToolUseFailure 的 tool 字段;
@@ -667,8 +649,7 @@ impl zhuye_hooks::Hook for WasmHook {
         {
             return Ok(HookDecision::Allow);
         }
-        let event_json = serde_json::to_string(event)
-            .map_err(|e| HookError::Other(format!("wasm hook: 事件序列化失败: {e}")))?;
+        let event_json = serialize_event_with_context(event, context)?;
         // bindgen 生成的是同步调用:wasm 执行是纯 CPU,放 spawn_blocking
         // 避免阻塞 tokio worker;epoch deadline 保证最长阻塞时长
         // (超时 trap → fail-closed)。
@@ -959,9 +940,13 @@ impl zhuye_tools::Tool for WasmTool {
 
     async fn execute(
         &self,
-        _ctx: ToolContext,
+        ctx: ToolContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, zhuye_protocol::ToolError> {
+        // 修复原因/依据: 此前忽略 ToolContext.cancel，取消已触发的 turn 时仍会继续编译/实例化并运行 WASM 工具。
+        if ctx.cancel.is_cancelled() {
+            return Err(zhuye_protocol::ToolError::Cancelled);
+        }
         let args_json = serde_json::to_string(&args)
             .map_err(|e| zhuye_protocol::ToolError::Execution(e.to_string()))?;
         let component = self.component.clone();
@@ -970,7 +955,7 @@ impl zhuye_tools::Tool for WasmTool {
         let kv_store = self.kv_store.clone();
         let deadline_ticks = deadline_ticks_from(self.deadline);
         let started = std::time::Instant::now();
-        let call_result =
+        let handle =
             tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
                 let engine = shared_engine();
                 let _epoch_guard = ActiveEpochGuard::enter();
@@ -994,11 +979,15 @@ impl zhuye_tools::Tool for WasmTool {
                             .map_err(|e| format!("{e}"))
                     }
                 }
-            })
-            .await
-            .map_err(|e| {
+            });
+        // biased 确保已处于 cancelled 状态时不与恰巧同时完成的分支竞争，立即返回 Cancelled。
+        let call_result = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(zhuye_protocol::ToolError::Cancelled),
+            joined = handle => joined.map_err(|e| {
                 zhuye_protocol::ToolError::Execution(format!("wasm tool: blocking join: {e}"))
-            })?;
+            })?,
+        };
         match call_result {
             Ok(Ok(out_json)) => guest_output_to_tool_output(&out_json, started),
             Ok(Err(user_err)) => Err(zhuye_protocol::ToolError::Execution(format!(
@@ -1351,5 +1340,144 @@ mod contract_tests {
             }
             other => panic!("期望 CooldownCredential,实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn 决策解析_扩展变体全覆盖() {
+        let perm = decision_from_json(r#"{"action":"permission_override","mode":"plan"}"#, "h");
+        assert_eq!(
+            perm,
+            HookDecision::PermissionOverride(zhuye_protocol::PermissionMode::Plan)
+        );
+
+        let filter = decision_from_json(
+            r#"{"action":"filter_tools","hide":["write","edit"],"preserve_on_wrapup":true}"#,
+            "h",
+        );
+        assert_eq!(
+            filter,
+            HookDecision::FilterTools {
+                hide: vec!["write".into(), "edit".into()],
+                preserve_on_wrapup: true
+            }
+        );
+
+        let emit = decision_from_json(
+            r#"{"action":"emit_event","event":{"type":"custom","v":1}}"#,
+            "h",
+        );
+        assert_eq!(
+            emit,
+            HookDecision::EmitEvent(serde_json::json!({"type": "custom", "v": 1}))
+        );
+
+        let rewrite = decision_from_json(
+            r#"{"action":"rewrite_tool_output","output":"masked","metadata":{"count":2}}"#,
+            "h",
+        );
+        assert_eq!(
+            rewrite,
+            HookDecision::RewriteToolOutput {
+                output: "masked".into(),
+                metadata: Some(serde_json::json!({"count": 2}))
+            }
+        );
+
+        let sched = decision_from_json(
+            r#"{"action":"schedule_next_turn","input":"step 2","reason":"goal","emit_wake":true}"#,
+            "h",
+        );
+        assert_eq!(
+            sched,
+            HookDecision::ScheduleNextTurn {
+                input: "step 2".into(),
+                reason: "goal".into(),
+                emit_wake: true
+            }
+        );
+
+        let comb = decision_from_json(
+            r#"{"action":"combined","decisions":[{"action":"inject","content":"hi"},{"action":"deny","reason":"halt"}]}"#,
+            "h",
+        );
+        assert_eq!(comb.resolve().deny_reason.as_deref(), Some("halt"));
+    }
+
+    #[test]
+    fn 事件上下文序列化_注入会话工作区() {
+        let ev: HookEvent = serde_json::from_value(serde_json::json!({
+            "kind": "stop",
+            "reason": "agent_decision",
+            "attempt": 0
+        }))
+        .expect("构造 Stop HookEvent");
+        let ctx: HookContext = serde_json::from_value(serde_json::json!({
+            "session_id": "00000000-0000-0000-0000-000000000000",
+            "turn_id": "00000000-0000-0000-0000-000000000000",
+            "workspace": "/tmp/zhuye-ws",
+            "permission_mode": "auto"
+        }))
+        .expect("构造 HookContext");
+        let raw = serialize_event_with_context(&ev, Some(&ctx)).expect("序列化成功");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("JSON 合法");
+        assert_eq!(val["workspace"], "/tmp/zhuye-ws");
+    }
+
+    #[test]
+    fn 组件编译缓存命中并在变更后失效() {
+        let dir = std::env::temp_dir().join(format!("zhuye-wasm-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty_component.wasm");
+        // 最小合法 WASM 组件二进制头(version=0x0d, layer=0x01)。
+        let min_component = b"\x00asm\x0d\x00\x01\x00";
+        std::fs::write(&path, min_component).unwrap();
+
+        let _c1 = load_component(&path).expect("首次加载应成功");
+        let k1 = component_cache_key(&path).expect("缓存键存在");
+        {
+            let guard = COMPONENT_CACHE.get().unwrap().lock().unwrap();
+            assert!(guard.contains_key(&k1), "首次加载应写入编译缓存");
+        }
+        let _c2 = load_component(&path).expect("第二次加载应命中缓存");
+
+        // 附加空 custom section (id=0, size=1, name_len=0) 使文件长度变化，强制缓存失效重编。
+        std::fs::write(&path, b"\x00asm\x0d\x00\x01\x00\x00\x01\x00").unwrap();
+        let _c3 = load_component(&path).expect("变更后重新编译应成功");
+        let k2 = component_cache_key(&path).expect("新缓存键存在");
+        assert_ne!(k1, k2);
+        {
+            let guard = COMPONENT_CACHE.get().unwrap().lock().unwrap();
+            assert!(!guard.contains_key(&k1), "旧版本缓存应被清理");
+            assert!(guard.contains_key(&k2), "新版本缓存应生效");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wasm_tool_尊重取消令牌() {
+        let component = Component::from_binary(shared_engine(), b"\x00asm\x0d\x00\x01\x00")
+            .expect("构造最小组件");
+        let tool = WasmTool {
+            component,
+            pre: Arc::new(OnceLock::new()),
+            name: "dummy".into(),
+            description: "dummy".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            deadline: DEFAULT_CALL_DEADLINE,
+            config_json: Arc::new("{}".into()),
+            kv_store: PluginKvStore::new(),
+        };
+        let ctx = ToolContext::default();
+        ctx.cancel.cancel();
+        let rt = tokio_runtime();
+        let err = rt
+            .block_on(zhuye_tools::Tool::execute(
+                &tool,
+                ctx,
+                serde_json::json!({}),
+            ))
+            .expect_err("已取消应返回 Cancelled");
+        assert!(matches!(err, zhuye_protocol::ToolError::Cancelled));
     }
 }

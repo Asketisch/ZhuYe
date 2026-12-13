@@ -39,6 +39,10 @@ impl Tool for GetContextRemainingTool {
         true
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     // 只读,无需打扰用户 —— 与 echo / glob / grep 同级。
     fn required_permission(&self) -> zhuye_protocol::PermissionMode {
         zhuye_protocol::PermissionMode::Auto

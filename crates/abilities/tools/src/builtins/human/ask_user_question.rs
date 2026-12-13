@@ -40,12 +40,15 @@ use crate::tool::{Tool, ToolContext, ToolError};
 /// 无调用者,问题数量上限硬编码在 protocol 常量,用户配置不生效。
 pub struct AskUserQuestionTool {
     pub max_questions: u8,
+    /// 单题最大候选选项数（由 `[ask_user_question].max_options` 控制，范围 1..=4，默认 4）。
+    pub max_options: u8,
 }
 
 impl Default for AskUserQuestionTool {
     fn default() -> Self {
         Self {
             max_questions: zhuye_protocol::MAX_QUESTIONS as u8,
+            max_options: zhuye_protocol::question::MAX_OPTIONS as u8,
         }
     }
 }
@@ -67,7 +70,7 @@ impl Tool for AskUserQuestionTool {
                 "questions": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 4,
+                    "maxItems": self.max_questions.clamp(1, 4),
                     "items": {
                         "type": "object",
                         "properties": {
@@ -83,7 +86,7 @@ impl Tool for AskUserQuestionTool {
                             "options": {
                                 "type": "array",
                                 "minItems": 2,
-                                "maxItems": 4,
+                                "maxItems": self.max_options.clamp(1, 4),
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -123,9 +126,10 @@ impl Tool for AskUserQuestionTool {
     }
 
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
-        // 1. 解析 + 校验 questions 数组。v1.x:用 `self.max_questions`(从
-        //    config.toml [ask_user_question] 注入)校验上限,此前硬编码 4。
-        let questions: Vec<Question> = parse_questions(&args, self.max_questions)?;
+        // 1. 解析 + 校验 questions 数组。v1.x:用 `self.max_questions` /
+        //    `self.max_options`(从 config.toml [ask_user_question] 注入)校验上限。
+        let questions: Vec<Question> =
+            parse_questions_with_limits(&args, self.max_questions, self.max_options)?;
 
         // 2. headless 模式 / 无 TUI 时,`ctx.approval = None`,返回错误
         //    而不是无限阻塞 —— LLM 看到 tool failed 后应回退到 plan/ask text。
@@ -162,7 +166,20 @@ impl Tool for AskUserQuestionTool {
 
 /// 解析 args 到 `Vec<Question>`,把每条 `Question::new` 的 Result 转 ToolError。
 /// `max_questions` 校验问题数量上限(由 config 注入,默认 4)。
+#[cfg(test)]
 fn parse_questions(args: &Value, max_questions: u8) -> Result<Vec<Question>, ToolError> {
+    parse_questions_with_limits(
+        args,
+        max_questions,
+        zhuye_protocol::question::MAX_OPTIONS as u8,
+    )
+}
+
+fn parse_questions_with_limits(
+    args: &Value,
+    max_questions: u8,
+    max_options: u8,
+) -> Result<Vec<Question>, ToolError> {
     let arr = args
         .get("questions")
         .and_then(|v| v.as_array())
@@ -203,6 +220,16 @@ fn parse_questions(args: &Value, max_questions: u8) -> Result<Vec<Question>, Too
                     "ask_user_question: questions[{i}].options missing or not an array"
                 ),
             })?;
+        let capped_max_options =
+            (max_options as usize).clamp(1, zhuye_protocol::question::MAX_OPTIONS);
+        if opts_arr.len() > capped_max_options {
+            return Err(ToolError::InvalidArgs {
+                message: format!(
+                    "ask_user_question: questions[{i}].options too many: {} (max {capped_max_options})",
+                    opts_arr.len()
+                ),
+            });
+        }
         let mut options = Vec::with_capacity(opts_arr.len());
         for (j, opt) in opts_arr.iter().enumerate() {
             let label = opt
@@ -423,5 +450,35 @@ mod tests {
         // questions 数组的 minItems / maxItems 限制。
         assert_eq!(schema["properties"]["questions"]["minItems"], 1);
         assert_eq!(schema["properties"]["questions"]["maxItems"], 4);
+    }
+
+    #[tokio::test]
+    async fn max_options_limit_updates_schema_and_rejects_excess_options() {
+        let tool = AskUserQuestionTool {
+            max_questions: 2,
+            max_options: 2,
+        };
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["properties"]["questions"]["maxItems"], 2);
+        assert_eq!(
+            schema["properties"]["questions"]["items"]["properties"]["options"]["maxItems"],
+            2
+        );
+
+        let args = serde_json::json!({
+            "questions": [{
+                "header": "Pick",
+                "question": "Which one?",
+                "options": [
+                    {"label": "A", "description": "a"},
+                    {"label": "B", "description": "b"},
+                    {"label": "C", "description": "c"}
+                ],
+                "multi_select": false
+            }]
+        });
+        let (ctx, _rx, _gate) = make_ctx_with_gate();
+        let err = tool.execute(ctx, args).await.unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArgs { .. }), "got: {err:?}");
     }
 }

@@ -57,10 +57,12 @@ pub enum LspAction {
     Completion,
     /// 函数签名提示。LSP: `textDocument/signatureHelp`。
     SignatureHelp,
+    /// 获取已缓存的文件诊断列表（来自服务端推送的 `textDocument/publishDiagnostics`）。
+    Diagnostics,
 }
 
 impl LspAction {
-    /// 当前 6 个 action 全部只读。`rename` / `codeAction` 留 Phase B 后续。
+    /// 当前全部 action 只读。`rename` / `codeAction` 留 Phase B 后续。
     pub fn is_read_only(self) -> bool {
         true
     }
@@ -81,12 +83,12 @@ impl LspAction {
             | LspAction::Hover
             | LspAction::DocumentSymbol
             | LspAction::Completion
-            | LspAction::SignatureHelp => PermissionMode::Auto,
+            | LspAction::SignatureHelp
+            | LspAction::Diagnostics => PermissionMode::Auto,
         }
     }
 
-    /// Per-action 并发安全标记。Phase B1 6 个全 `true`(只读 + 各自独立
-    /// 的 server peer),让 LLM 可以并发触发 5 个 lsp 调用提升效率。
+    /// Per-action 并发安全标记。全部为 `true`（只读查询与本地缓存读取均可安全并发）。
     pub fn is_concurrency_safe(self) -> bool {
         match self {
             LspAction::Definition
@@ -94,7 +96,8 @@ impl LspAction {
             | LspAction::Hover
             | LspAction::DocumentSymbol
             | LspAction::Completion
-            | LspAction::SignatureHelp => true,
+            | LspAction::SignatureHelp
+            | LspAction::Diagnostics => true,
         }
     }
 
@@ -107,6 +110,7 @@ impl LspAction {
             LspAction::DocumentSymbol => "textDocument/documentSymbol",
             LspAction::Completion => "textDocument/completion",
             LspAction::SignatureHelp => "textDocument/signatureHelp",
+            LspAction::Diagnostics => "textDocument/publishDiagnostics",
         }
     }
 
@@ -122,6 +126,7 @@ impl LspAction {
             LspAction::DocumentSymbol => Some("document_symbol_provider"),
             LspAction::Completion => Some("completion_provider"),
             LspAction::SignatureHelp => Some("signature_help_provider"),
+            LspAction::Diagnostics => None,
         }
     }
 }
@@ -301,6 +306,7 @@ mod tests {
             (r#""document_symbol""#, LspAction::DocumentSymbol),
             (r#""completion""#, LspAction::Completion),
             (r#""signature_help""#, LspAction::SignatureHelp),
+            (r#""diagnostics""#, LspAction::Diagnostics),
         ] {
             let parsed: LspAction = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, want);
@@ -322,6 +328,7 @@ mod tests {
             LspAction::DocumentSymbol,
             LspAction::Completion,
             LspAction::SignatureHelp,
+            LspAction::Diagnostics,
         ] {
             assert!(action.is_read_only(), "{action:?} not read-only");
             // Phase B1 全部 Auto,UX 改善:用户不需要为 hover 反复 confirm。
@@ -354,11 +361,16 @@ mod tests {
             LspAction::SignatureHelp.method_str(),
             "textDocument/signatureHelp"
         );
+        assert_eq!(
+            LspAction::Diagnostics.method_str(),
+            "textDocument/publishDiagnostics"
+        );
     }
 
     #[test]
     fn capability_field_covers_all_actions() {
-        // 6 个 action 都对应一个 `ServerCapabilities` 字段。
+        // 6 个请求 action 都对应 `ServerCapabilities` 字段，diagnostics 走服务端被动推送缓存故为 None。
+        assert!(LspAction::Diagnostics.capability_field().is_none());
         for action in [
             LspAction::Definition,
             LspAction::References,

@@ -16,7 +16,10 @@ mod tests;
 // 重导出,保留历史公共 API 表面积。五件会话工具实体已下沉至 `session` 供库门面共用。
 pub use bootstrap::ResumeBundle;
 pub use jsonl::JsonlWriter;
-pub use reload::{diff_sections_for_test, handle_reload, spawn_reload_task};
+pub use reload::{
+    diff_sections_for_test, handle_reload, handle_reload_with_lsp, spawn_reload_task,
+    spawn_reload_task_with_lsp,
+};
 pub use zhuye_session::{CronTool, GoalTool, MemoryTool, PreferenceTool, QueueTool};
 
 use clap::Args;
@@ -252,6 +255,23 @@ async fn apply_prompt_profile(
 /// 退出 0,CI / 脚本无法感知失败,`--plan-mode` 帮助里承诺的 exit 122 也从未
 /// 实现。现在按终结事件映射退出码(见 [`async_main`]),非零码直接
 /// `process::exit`(block_on 已返回,异步侧已收尾)。
+/// 为 `zhuye pipeline run` 等编排命令构造完整内置工具注册表（应用配置门控与 `ask_user_question` 限制）。
+pub fn pipeline_default_tools(
+    cfg: &zhuye_config::ZhuyeConfig,
+) -> std::sync::Arc<zhuye_tools::ToolRegistry> {
+    let ask_uq_resolved = cfg.ask_user_question.as_ref().and_then(|s| s.resolved());
+    let gates = zhuye_plugin::bundled_tool_gates_with_profile(
+        cfg.plugins.profile,
+        &cfg.plugins.enabled_plugins,
+        &cfg.plugins.disabled_plugins,
+    );
+    zhuye_session::default_tool_registry_with_options(
+        ask_uq_resolved.as_ref().map(|r| r.max_questions as u32),
+        ask_uq_resolved.as_ref().map(|r| r.max_options),
+        gates,
+    )
+}
+
 pub fn run(args: ExecArgs) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

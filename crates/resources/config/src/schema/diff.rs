@@ -163,6 +163,7 @@ impl ConfigSection {
                 | Self::TokenBudget
                 | Self::Hooks
                 | Self::McpServers
+                | Self::LspServers
                 | Self::Plugins
                 | Self::Routing
                 | Self::SubagentModels

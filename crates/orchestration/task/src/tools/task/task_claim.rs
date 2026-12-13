@@ -92,8 +92,26 @@ impl Tool for TaskClaimTool {
         let claimer_id = args
             .get("claimerId")
             .and_then(|v| v.as_str())
-            .unwrap_or(&self.self_agent_id)
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let configured = self.self_agent_id.trim();
+                (!configured.is_empty()).then(|| configured.to_string())
+            })
+            .or_else(|| {
+                std::env::var("ZHUYE_AGENT_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                let sid = ctx.session_id.to_string();
+                (!sid.trim().is_empty()).then_some(sid)
+            })
+            .ok_or_else(|| ToolError::InvalidArgs {
+                message: "TaskClaim: missing non-empty claimerId (and no agent/session identity available)".into(),
+            })?;
 
         match self
             .manager
@@ -277,5 +295,30 @@ mod tests {
         let props = schema["properties"].as_object().unwrap();
         assert!(props.contains_key("listId"));
         assert!(props.contains_key("claimerId"));
+    }
+
+    #[tokio::test]
+    async fn claim_falls_back_to_session_id_when_self_agent_id_empty() {
+        let manager = mgr();
+        manager
+            .create_task(
+                &"L".into(),
+                "worker task".into(),
+                "".into(),
+                None,
+                None,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        let tool = TaskClaimTool::new(manager, "");
+        let ctx = ToolContext::default();
+        let expected_claimer = ctx.session_id.to_string();
+        let out = tool
+            .execute(ctx, serde_json::json!({"listId": "L"}))
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["claimerId"], expected_claimer);
+        assert_eq!(out.metadata["task"]["claimed_by"], expected_claimer);
     }
 }

@@ -129,6 +129,19 @@ impl ClientHandler for HostClientHandler {
             .await;
     }
 
+    /// 服务端通知资源清单变化 (`notifications/resources/list_changed`) → 转发生命周期事件。
+    async fn on_resource_list_changed(
+        &self,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        let _ = self
+            .lifecycle_tx
+            .send(McpLifecycleEvent::ResourcesChanged {
+                server: self.server_name.clone(),
+            })
+            .await;
+    }
+
     async fn create_message(
         &self,
         _params: CreateMessageRequestParams,
@@ -371,6 +384,9 @@ pub async fn build_stdio(
     inject_safe_env(&mut cmd, env);
     let transport = TokioChildProcess::new(cmd).map_err(McpError::Spawn)?;
     let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_watcher = cancel.clone();
+    let lifecycle_tx_watcher = lifecycle_tx.clone();
+    let server_name_watcher = server_name.to_string();
     let handler = HostClientHandler {
         server_name: server_name.to_string(),
         lifecycle_tx,
@@ -381,15 +397,46 @@ pub async fn build_stdio(
         .map_err(|e| McpError::Initialize(format!("stdio serve: {e}")))?;
     // Peer<R> derives Clone (rmcp 1.7);抽出 owned Peer 用 Arc 包好共享。
     let peer = Arc::new(running.peer().clone());
-    // 同时等待主动关闭和对端断开；对端断开时通知所有使用该连接的调用。
-    let cancel_clone = cancel.clone();
+    spawn_disconnect_watcher(
+        running,
+        cancel_watcher,
+        lifecycle_tx_watcher,
+        server_name_watcher,
+    );
+    Ok(McpTransportHandle { peer, cancel })
+}
+
+/// 监听底层 MCP 会话退出：主动取消直接退出，对端意外断开时发 `McpLifecycleEvent::Disconnected` 通知宿主清理。
+fn spawn_disconnect_watcher(
+    running: rmcp::service::RunningService<RoleClient, HostClientHandler>,
+    cancel: tokio_util::sync::CancellationToken,
+    lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
+    server_name: String,
+) {
+    // 修复原因/依据: 此前对端崩溃或主动断连时仅调用 cancel.cancel()，manager.handles 与
+    // ToolRegistry 里的 mcp__* 工具永久残留；现区分主动取消与意外断开并通知宿主彻底回收。
     tokio::spawn(async move {
         tokio::select! {
-            _ = cancel_clone.cancelled() => {},
-            _ = running.waiting() => cancel_clone.cancel(),
+            biased;
+            _ = cancel.cancelled() => {},
+            reason = running.waiting() => {
+                let was_cancelled = cancel.is_cancelled();
+                cancel.cancel();
+                if !was_cancelled {
+                    let detail = match reason {
+                        Ok(quit) => format!("MCP server disconnected unexpectedly ({quit:?})"),
+                        Err(err) => format!("MCP server task terminated with error: {err}"),
+                    };
+                    let _ = lifecycle_tx
+                        .send(McpLifecycleEvent::Disconnected {
+                            server: server_name,
+                            reason: detail,
+                        })
+                        .await;
+                }
+            }
         }
     });
-    Ok(McpTransportHandle { peer, cancel })
 }
 
 /// 构造 streamable-http transport。
@@ -452,6 +499,9 @@ pub async fn build_http(
     }
     let transport = StreamableHttpClientTransport::with_client(reqwest_client, cfg);
     let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_watcher = cancel.clone();
+    let lifecycle_tx_watcher = lifecycle_tx.clone();
+    let server_name_watcher = server_name.to_string();
     let handler = HostClientHandler {
         server_name: server_name.to_string(),
         lifecycle_tx,
@@ -483,14 +533,12 @@ pub async fn build_http(
             McpError::Initialize(message)
         })?;
     let peer = Arc::new(running.peer().clone());
-    // 与 stdio 一致，在主动关闭或服务端断开时结束连接。
-    let cancel_clone = cancel.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = cancel_clone.cancelled() => {},
-            _ = running.waiting() => cancel_clone.cancel(),
-        }
-    });
+    spawn_disconnect_watcher(
+        running,
+        cancel_watcher,
+        lifecycle_tx_watcher,
+        server_name_watcher,
+    );
     Ok(McpTransportHandle { peer, cancel })
 }
 

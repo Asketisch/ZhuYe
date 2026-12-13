@@ -171,8 +171,10 @@ mod imp {
     use super::super::windows::{KillPlan, WindowsSandboxPlan};
     use super::{SpawnError, Spawned};
     use std::collections::BTreeMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_EXECUTE, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -182,8 +184,8 @@ mod imp {
     use windows_sys::Win32::Security::Isolation::CreateAppContainerProfile;
     use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        DACL_SECURITY_INFORMATION, FreeSid, GetLengthSid, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -198,10 +200,11 @@ mod imp {
         GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
+        UpdateProcThreadAttribute,
     };
 
     /// 已知静态 capability SID(微软文档《App capability SIDs》)。
@@ -225,6 +228,71 @@ mod imp {
         }
     }
 
+    /// 持有由 `ConvertStringSidToSidW`（`LocalAlloc`）分配的 SID 列表，保证异常早退也释放。
+    struct SidListGuard(Vec<SID_AND_ATTRIBUTES>);
+
+    impl Drop for SidListGuard {
+        fn drop(&mut self) {
+            for sid in &self.0 {
+                if !sid.Sid.is_null() {
+                    unsafe {
+                        LocalFree(sid.Sid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_static_capability_sids(
+        capabilities: &[super::super::windows::AppContainerCapability],
+    ) -> Result<SidListGuard, String> {
+        let mut sids = Vec::new();
+        for cap in capabilities {
+            let Some(sid_str) = static_capability_sid(cap) else {
+                continue;
+            };
+            let sid_w = to_wide(sid_str);
+            let mut psid: PSID = std::ptr::null_mut();
+            if unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) } == 0 {
+                return Err(format!("ConvertStringSidToSidW({sid_str}) failed"));
+            }
+            sids.push(SID_AND_ATTRIBUTES {
+                Sid: psid,
+                Attributes: 0,
+            });
+        }
+        Ok(SidListGuard(sids))
+    }
+
+    fn appcontainer_profile_name(
+        capabilities: &[super::super::windows::AppContainerCapability],
+    ) -> String {
+        let mut names: Vec<&'static str> = capabilities.iter().map(|c| c.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut hasher = DefaultHasher::new();
+        names.hash(&mut hasher);
+        format!("zhuye.sandbox.{:016x}", hasher.finish())
+    }
+
+    fn build_minimal_sandbox_env() -> Vec<u16> {
+        let mut env_map = BTreeMap::new();
+        for key in [
+            "PATH",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "PATHEXT",
+            "USERPROFILE",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                env_map.insert(key.to_string(), val);
+            }
+        }
+        super::build_env_block(&env_map)
+    }
+
     pub fn spawn(
         plan: &WindowsSandboxPlan,
         command: &str,
@@ -236,27 +304,38 @@ mod imp {
             detail: e,
         })?;
 
-        // ② AppContainer profile(有静态 capability 时才创建)。
-        //    自定义 capability(WorkspaceReadWrite)不进 SID 数组 —— 文件
-        //    访问由 grant_read_acl 表达。失败 → 降级为仅 Job Object 隔离
-        //    并 warn(不静默声称已隔离)。
+        // ② AppContainer profile：无论是否联网均创建对应能力集的 AppContainer
+        //    （断网时传入空能力数组，内核默认阻止全部网络出站）；失败才降级为 Job Object 并 warn。
         let mut appcontainer = false;
         let mut container_sid: Vec<u8> = Vec::new();
-        let has_static_caps = plan
-            .capabilities
-            .iter()
-            .any(|c| static_capability_sid(c).is_some());
-        if has_static_caps {
-            match create_appcontainer_profile(&plan.capabilities) {
-                Ok(sid) => {
-                    appcontainer = true;
-                    container_sid = sid;
-                }
+        match create_appcontainer_profile(&plan.capabilities) {
+            Ok(sid) => {
+                appcontainer = true;
+                container_sid = sid;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "AppContainer profile 创建失败,降级为仅 Job Object 隔离"
+                );
+            }
+        }
+        let mut cap_sids_guard = if appcontainer {
+            match collect_static_capability_sids(&plan.capabilities) {
+                Ok(g) => g,
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "AppContainer profile 创建失败,降级为仅 Job Object 隔离"
-                    );
+                    tracing::warn!(error = %e, "能力 SID 转换失败,降级为仅 Job Object 隔离");
+                    appcontainer = false;
+                    SidListGuard(Vec::new())
+                }
+            }
+        } else {
+            SidListGuard(Vec::new())
+        };
+        if appcontainer && !container_sid.is_empty() {
+            for grant in &plan.read_grants {
+                if let Err(e) = grant_read_acl(&grant.to_string_lossy(), &container_sid) {
+                    tracing::warn!(path = %grant.display(), error = %e, "AppContainer ACL 授权失败");
                 }
             }
         }
@@ -265,9 +344,9 @@ mod imp {
         let cmdline = super::build_command_line(command, args);
         let mut cmd_wide = to_wide(&cmdline);
         let exe_wide = to_wide(command);
-        // 空 = 继承;当前 CreateProcess 对 env 传 NULL,本块留作 env
-        // 接线参数待用(下划线前缀消除 unused 告警)。
-        let _env_block = super::build_env_block(&BTreeMap::new());
+        // 修复原因：此前 CreateProcessW 传入 lpEnvironment = NULL，直接继承宿主全量环境变量（含凭据）。
+        // 改为仅保留白名单基础环境变量并以 CREATE_UNICODE_ENVIRONMENT 传递。
+        let env_block = build_minimal_sandbox_env();
         let mut siex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         siex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
 
@@ -288,15 +367,17 @@ mod imp {
         // SECURITY_CAPABILITIES 提前按需构造并存活到 CreateProcessW 返回:
         // UpdateProcThreadAttribute 只把指针记入 attribute list,结构体提前
         // 销毁会让 CreateProcessW 读到悬挂指针。
-        // 修复历史缺陷:旧写法先 `let mut sec_caps = None` 再在 if 内重新赋
-        // `Some`,初值从未被读,Windows 上 `-D warnings` 的 unused_assignments
-        // 直接拒编(仅 cfg(windows) 编译路径可见,macOS 侧 clippy 扫不到);
-        // 改为一次性 if/else 初始化,初值不再有"赋而未读"的路径。
+        // 修复原因：此前 Capabilities 硬编码为 null / 0，现绑定真实静态能力 SID 列表。
         let mut sec_caps = if appcontainer {
+            let caps_ptr = if cap_sids_guard.0.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                cap_sids_guard.0.as_mut_ptr()
+            };
             Some(SECURITY_CAPABILITIES {
                 AppContainerSid: container_sid.as_ptr() as *mut core::ffi::c_void,
-                Capabilities: std::ptr::null_mut(),
-                CapabilityCount: 0,
+                Capabilities: caps_ptr,
+                CapabilityCount: cap_sids_guard.0.len() as u32,
                 Reserved: 0,
             })
         } else {
@@ -338,11 +419,6 @@ mod imp {
             }
         }
 
-        // attribute list 必须挂进 STARTUPINFOEXW 才会生效:CreateProcessW 按
-        // StartupInfo.cb == sizeof(STARTUPINFOEXW) 读 lpAttributeList 字段。
-        // 修复历史缺陷:attr_list 构建并注入 capability 后从未赋给 siex,
-        // lpAttributeList 恒为 NULL,AppContainer 隔离被静默丢弃,进程实际
-        // 只受 Job Object 约束,与「已声称隔离」相悖(fail-open)。
         siex.lpAttributeList = attr_list;
 
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -353,8 +429,8 @@ mod imp {
                 std::ptr::null(), // 进程安全属性(job 接管生命周期)
                 std::ptr::null(), // 线程安全属性
                 0,                // bInheritHandles = FALSE
-                CREATE_SUSPENDED, // 挂起,防逃逸窗口
-                std::ptr::null(), // env 继承(env block 注入待 CI 验证后启用)
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, // 挂起 + 显式最小环境块
+                env_block.as_ptr() as *const core::ffi::c_void,
                 std::ptr::null(), // cwd 继承
                 &siex.StartupInfo,
                 &mut pi,
@@ -499,64 +575,61 @@ mod imp {
     pub fn create_appcontainer_profile(
         capabilities: &[super::super::windows::AppContainerCapability],
     ) -> Result<Vec<u8>, String> {
-        // 全函数体 unsafe 包裹(FFI 调用序列;输入均为本模块构造的可信
-        // 宽字符串,无越界/悬垂风险)。
         unsafe {
-            // 容器名按 capability 集合派生(幂等:同名重建不报错)。
-            let name = format!("zhuye.sandbox.{}", capabilities.len());
+            // 修复原因：此前用 `capabilities.len()` 命名导致不同能力组合互相碰撞，
+            // 且 `hr != 0` 未豁免 `ERROR_ALREADY_EXISTS`，同时固定读取 68 字节会越界并泄漏 SID。
+            let name = appcontainer_profile_name(capabilities);
             let name_w = to_wide(&name);
             let display_w = to_wide("ZhuYe sandbox");
             let desc_w = to_wide("ZhuYe agent sandbox profile");
 
-            // ① 静态 capability SID 字符串 → PSID。
-            let mut sids: Vec<SID_AND_ATTRIBUTES> = Vec::new();
-            for cap in capabilities {
-                let Some(sid_str) = static_capability_sid(cap) else {
-                    continue;
-                };
-                let sid_w = to_wide(sid_str);
-                let mut psid: PSID = std::ptr::null_mut();
-                if ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) == 0 {
-                    return Err(format!("ConvertStringSidToSidW({sid_str}) failed"));
-                }
-                sids.push(SID_AND_ATTRIBUTES {
-                    Sid: psid,
-                    Attributes: 0,
-                });
-            }
+            // ① 静态 capability SID 字符串 → PSID（RAII 自动释放）。
+            let sids = collect_static_capability_sids(capabilities)?;
+            let caps_ptr = if sids.0.is_empty() {
+                std::ptr::null()
+            } else {
+                sids.0.as_ptr()
+            };
 
-            // ② 创建 profile(capability 数组在创建时注册)。
+            // ② 创建 profile（已存在 HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) 视为幂等成功）。
             let mut profile_psid: PSID = std::ptr::null_mut();
             let hr = CreateAppContainerProfile(
                 name_w.as_ptr(),
                 display_w.as_ptr(),
                 desc_w.as_ptr(),
-                sids.as_ptr(),
-                sids.len() as u32,
+                caps_ptr,
+                sids.0.len() as u32,
                 &mut profile_psid,
             );
-            // 外层 unsafe 块已覆盖,内层包装属冗余(unused_unsafe);
-            // PSID 本就是 *mut c_void,恒等转换会被新 clippy 拒收。
-            LocalFree(profile_psid);
-            if hr != 0 {
+            if !profile_psid.is_null() {
+                FreeSid(profile_psid);
+            }
+            const HRESULT_ALREADY_EXISTS: i32 = (0x8007_0000u32 | ERROR_ALREADY_EXISTS) as i32;
+            if hr != 0 && hr != HRESULT_ALREADY_EXISTS {
                 return Err(format!("CreateAppContainerProfile hr=0x{hr:x}"));
             }
 
-            // ③ 取容器 SID(DeriveAppContainerSidFromAppContainerName)。
+            // ③ 取容器 SID 并按实际有效长度复制后用 `FreeSid` 释放。
             let mut container_psid: PSID = std::ptr::null_mut();
             let hr =
                 DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut container_psid);
-            if hr != 0 {
+            if hr != 0 || container_psid.is_null() {
+                if !container_psid.is_null() {
+                    FreeSid(container_psid);
+                }
                 return Err(format!(
                     "DeriveAppContainerSidFromAppContainerName hr=0x{hr:x}"
                 ));
             }
-            // 取回 SID 字节(标准 SID 最大 68 字节;越界由内核布局保证不发生)。
-            let bytes = std::slice::from_raw_parts(container_psid as *const u8, 68).to_vec();
-            // capability 转换出的 PSID 为 LocalAlloc 分配 —— 逐一释放。
-            for sid in &sids {
-                LocalFree(sid.Sid);
+            if IsValidSid(container_psid) == 0 {
+                FreeSid(container_psid);
+                return Err(
+                    "DeriveAppContainerSidFromAppContainerName returned invalid SID".into(),
+                );
             }
+            let sid_len = GetLengthSid(container_psid) as usize;
+            let bytes = std::slice::from_raw_parts(container_psid as *const u8, sid_len).to_vec();
+            FreeSid(container_psid);
             Ok(bytes)
         }
     }
@@ -567,11 +640,13 @@ mod imp {
         if sid_bytes.is_empty() {
             return Err("empty SID".into());
         }
-        // 全函数体 unsafe 包裹(ACL FFI 序列;仅操作本模块构造的参数)。
+        // 修复原因：此前 GetNamedSecurityInfoW 对 `ppsecuritydescriptor` 传 null 却随后
+        // 对内部指针 `old_dacl` 调用 `LocalFree` 引发堆损坏。现通过 `sd` 统一持并释放。
         unsafe {
             let path_w = to_wide(path);
-            // ① 取现有 DACL
+            // ① 取现有 DACL 与持有其内存的安全描述符。
             let mut old_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             let hr = GetNamedSecurityInfoW(
                 path_w.as_ptr(),
                 SE_FILE_OBJECT,
@@ -580,7 +655,7 @@ mod imp {
                 std::ptr::null_mut(),
                 &mut old_dacl,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(), // ppsecuritydescriptor(调用方不持有)
+                &mut sd,
             );
             if hr != 0 {
                 return Err(format!("GetNamedSecurityInfoW hr=0x{hr:x}"));
@@ -602,8 +677,10 @@ mod imp {
             // ③ 合并新 DACL
             let mut new_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
             let hr = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
             if hr != 0 {
-                LocalFree(old_dacl as *mut core::ffi::c_void);
                 return Err(format!("SetEntriesInAclW hr=0x{hr:x}"));
             }
             // ④ 应用
@@ -616,8 +693,9 @@ mod imp {
                 new_dacl,
                 std::ptr::null_mut(),
             );
-            LocalFree(new_dacl as *mut core::ffi::c_void);
-            LocalFree(old_dacl as *mut core::ffi::c_void);
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl as *mut core::ffi::c_void);
+            }
             if hr != 0 {
                 return Err(format!("SetNamedSecurityInfoW hr=0x{hr:x}"));
             }

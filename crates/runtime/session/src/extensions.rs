@@ -211,7 +211,7 @@ pub fn mount_sync_bundled_plugins_with_selection(
         }
         routing_cfg.smart_switch_polling = routing_cfg.smart_switch_polling && smart_switch_enabled;
         let tracker = if routing_cfg.quota_tracking {
-            quota_tracker
+            quota_tracker.clone()
         } else {
             None
         };
@@ -286,8 +286,79 @@ pub fn mount_sync_bundled_plugins_with_selection(
         enabled_plugins,
         model,
         registry,
+        quota_tracker,
         initial_prompt_selection,
     );
+}
+
+fn default_user_command_dirs(workspace: &Path) -> Vec<std::path::PathBuf> {
+    vec![
+        workspace.join(".zhuye").join("commands"),
+        zhuye_config::data_path(&[]).map_or_else(Default::default, |d| d.join("commands")),
+    ]
+}
+
+struct PluginCommandsRescanner {
+    commands: Arc<zhuye_plugin::CommandRegistry>,
+}
+
+impl zhuye_core::config::CommandsRescanner for PluginCommandsRescanner {
+    fn rescan_commands(&self, workspace: &Path) -> usize {
+        self.commands
+            .register_user_dirs(&default_user_command_dirs(workspace))
+    }
+}
+
+struct PluginTurnLifecycleHook {
+    runtime: zhuye_plugin::SharedPluginRuntime,
+}
+
+#[async_trait::async_trait]
+impl zhuye_core::config::SessionTurnLifecycle for PluginTurnLifecycleHook {
+    async fn on_turn_start(&self, session_id: ThreadId) {
+        let mut guard = self.runtime.lock().await;
+        if let Some(rt) = guard.as_mut() {
+            rt.begin_session_turn(session_id);
+        }
+    }
+
+    async fn on_turn_finish(&self, session_id: ThreadId) {
+        let mut guard = self.runtime.lock().await;
+        if let Some(rt) = guard.as_mut() {
+            let _ = rt.finish_session_turn(session_id).await;
+        }
+    }
+}
+
+/// 为已挂载 `SharedPluginRuntime` 的会话安装用户命令目录、`Op::RescanExtensions.commands` 重扫器
+/// 以及回合级 `begin_session_turn` / `finish_session_turn` 生命周期守卫（`exec` 与 `build_async` 共用）。
+pub async fn wire_plugin_runtime_session(
+    thread: &Arc<AgentThread>,
+    plugin_runtime: &zhuye_plugin::SharedPluginRuntime,
+) -> usize {
+    let ws = thread.config().current_workspace();
+    let dirs = default_user_command_dirs(&ws);
+    let (user_cmds, cmd_reg) = {
+        let guard = plugin_runtime.lock().await;
+        match guard.as_ref() {
+            Some(rt) => (
+                rt.register_user_commands(&dirs),
+                Some(rt.commands_registry()),
+            ),
+            None => (0, None),
+        }
+    };
+    if let Some(commands) = cmd_reg {
+        *thread.commands_rescanner_handle().write() =
+            Some(Arc::new(PluginCommandsRescanner { commands }));
+    }
+    thread
+        .turn_lifecycle_hooks_handle()
+        .write()
+        .push(Arc::new(PluginTurnLifecycleHook {
+            runtime: Arc::clone(plugin_runtime),
+        }));
+    user_cmds
 }
 
 /// 为 side-channel 子线程挂载所需同步内置插件（`plan-mode` / `smart-prompt`）。
@@ -347,6 +418,7 @@ fn mount_sync_default_runtime_plugins(
     enabled_plugins: &[String],
     model: &str,
     registry: &SharedModelRegistry,
+    quota_tracker: Option<SharedQuotaTracker>,
     initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
 ) {
     let thread_cfg = thread.config();
@@ -355,15 +427,22 @@ fn mount_sync_default_runtime_plugins(
         crate::plugins::default_runtime_plugins(crate::plugins::DefaultRuntimePluginContext {
             cfg,
             model: Some(model),
-            quota_tracker: None,
+            quota_tracker,
             enabled_plugins,
-            background_watch_policy: None,
+            background_watch_policy: Some(thread.background_watch_policy()),
             side_channel_driver,
             spill_registry: Some(thread.spill_registry()),
             nested_executor: Some(thread.nested_tool_executor()),
             memory_editor: None,
             initial_prompt_selection: initial_prompt_selection.clone(),
         });
+    if thread.commands_rescanner_handle().read().is_none() {
+        let commands = Arc::new(zhuye_plugin::CommandRegistry::new());
+        let ws = thread_cfg.current_workspace();
+        commands.register_user_dirs(&default_user_command_dirs(&ws));
+        *thread.commands_rescanner_handle().write() =
+            Some(Arc::new(PluginCommandsRescanner { commands }));
+    }
     mount_sync_runtime_plugins_inner(
         tools,
         hooks,
@@ -395,7 +474,10 @@ fn mount_sync_runtime_plugins_inner(
     let workspace = thread_cfg.current_workspace();
     let session_id = thread_cfg.session_id.unwrap_or_default();
     let recorder = thread_cfg.m4.as_ref().and_then(|m| m.recorder.clone());
-    let skills = Arc::new(zhuye_skills::SkillsCatalog::new());
+    let skills = thread_cfg.m4.as_ref().map_or_else(
+        || Arc::new(zhuye_skills::SkillsCatalog::new()),
+        |m| Arc::clone(&m.skills),
+    );
     let factory = Arc::new(zhuye_subagent::SubAgentFactory::new(
         session_id,
         model.to_string(),
@@ -424,6 +506,7 @@ fn mount_sync_runtime_plugins_inner(
     let waker = std::task::Waker::noop();
 
     let mut active_names = Vec::new();
+    let mut ui_hints_list: Vec<zhuye_protocol::PluginUiHintContribution> = Vec::new();
     for plugin in plugins {
         let name = plugin.name();
         if matches!(name, "model-routing" | "background-watch") {
@@ -521,6 +604,14 @@ fn mount_sync_runtime_plugins_inner(
                 }
                 mode_listeners.extend(contrib.mode_listeners);
                 interrupt_listeners.extend(contrib.interrupt_listeners);
+                if let Some(hints) = plugin.ui_hints()
+                    && !hints.entries.is_empty()
+                {
+                    ui_hints_list.push(zhuye_protocol::PluginUiHintContribution {
+                        plugin: name.to_string(),
+                        entries: hints.entries,
+                    });
+                }
             }
             Err(e) => {
                 tracing::warn!(plugin = %name, error = %e, "sync runtime plugin mount failed");
@@ -546,11 +637,13 @@ fn mount_sync_runtime_plugins_inner(
     *thread.plugin_state_snapshots_handle().write() = state_snapshots;
     *thread.plugin_mode_listeners_handle().write() = mode_listeners;
     *thread.plugin_interrupt_listeners_handle().write() = interrupt_listeners;
-    *thread.plugin_capabilities_handle().write() =
-        zhuye_plugin::compute_plugin_capabilities_snapshot(
-            cfg.plugins.profile,
-            enabled_plugins,
-            &cfg.plugins.disabled_plugins,
-            active_names.iter().map(String::as_str),
-        );
+    ui_hints_list.sort_by(|a, b| a.plugin.cmp(&b.plugin));
+    let mut cap_snapshot = zhuye_plugin::compute_plugin_capabilities_snapshot(
+        cfg.plugins.profile,
+        enabled_plugins,
+        &cfg.plugins.disabled_plugins,
+        active_names.iter().map(String::as_str),
+    );
+    cap_snapshot.ui_hints = ui_hints_list;
+    *thread.plugin_capabilities_handle().write() = cap_snapshot;
 }

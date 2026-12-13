@@ -28,6 +28,10 @@ impl Tool for BackgroundStatusTool {
         true
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn execute(
         &self,
         ctx: ToolContext,

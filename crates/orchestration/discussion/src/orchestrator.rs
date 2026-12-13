@@ -276,7 +276,10 @@ impl DiscussionOrchestrator {
         if self.config.judge {
             match self.factory.clone() {
                 Some(factory) => {
-                    runtime = runtime.with_judge(crate::llm::make_judge_closure(factory));
+                    runtime = runtime.with_judge(crate::llm::make_judge_closure_with_bus(
+                        factory,
+                        Some(self.bus.clone()),
+                    ));
                 }
                 None => {
                     warn!(

@@ -133,7 +133,7 @@ pub trait PluginOpHandler: Send + Sync {
     async fn handle_op(&self, op: &Op, ctx: &PluginOpContext) -> Result<(), String>;
 }
 
-/// `tool_exec` 在发出 `ToolCallEnd` 之后、写入模型消息历史之前触发的扩展结算上下文。
+/// `tool_exec` 在工具执行完成、发出 `ToolCallEnd` 之前触发的扩展结算上下文。
 pub struct PostToolSettlementContext<'a> {
     /// 当前回合 ID。
     pub turn_id: TurnId,
@@ -157,7 +157,7 @@ pub struct PostToolSettlementContext<'a> {
     pub has_persisted_session: bool,
 }
 
-/// 工具结果结算拦截器（在 `ToolCallEnd` 之后、`state.messages.push` 之前执行）。
+/// 工具结果结算拦截器（在工具执行完成、`ToolCallEnd` 发出与 `state.messages.push` 之前执行）。
 ///
 /// 典型用途：`plan-mode` 在此拦截 `EnterPlanMode`/`ExitPlanMode` 发送 `PlanRequest`/`PlanReady`
 /// 并阻塞等待人类审批回执，随后原地改写返回给模型下一推理步的 `ToolResult` 文案。

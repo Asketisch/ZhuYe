@@ -16,7 +16,7 @@ pub fn run(check_only: bool) -> anyhow::Result<()> {
     println!("  Or download a release: https://github.com/Asketisch/ZhuYe/releases/latest");
     println!();
     println!("Or build from source:");
-    println!("  cargo install --path crates/zhuye-cli");
+    println!("  cargo install --path crates/runtime/cli");
     Ok(())
 }
 

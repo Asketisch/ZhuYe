@@ -843,3 +843,40 @@ fn bundled_plugin_list_info_disable_enable_round_trip() {
     let cfg2 = load_default();
     assert!(!cfg2.plugins.is_disabled("plan-mode"));
 }
+
+/// 验证 show_manifest 同时支持内置 `@builtin` 插件与 `.claude-plugin/plugin.json` 目录结构。
+#[test]
+fn show_manifest_handles_claude_plugin_json_and_builtin() {
+    let home = TempDir::new().unwrap();
+    let _guard = lock_home(home.path());
+
+    // 1. 内置 @builtin 直接可读 manifest。
+    show_manifest("plan-mode@builtin").unwrap();
+
+    // 2. 安装目录使用 `.claude-plugin/plugin.json` 时也可正确展示。
+    let root = home.path().join("ext_claude_plugin");
+    fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    fs::write(
+        root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"ext-c","version":"1.2.3","author":"Tester"}"#,
+    )
+    .unwrap();
+    let plugins_root = default_plugins_root().unwrap();
+    fs::create_dir_all(&plugins_root).unwrap();
+    let mgr_path = plugins_root.join("installed_plugins.json");
+    let mut reg = InstalledPluginsFile::new();
+    reg.upsert(
+        PluginId::new("ext-c", "mkt").unwrap(),
+        zhuye_plugin::state::InstallationEntry {
+            scope: PluginScope::User,
+            install_path: root,
+            version: "1.2.3".into(),
+            installed_at: zhuye_plugin::state_now(),
+            last_updated: zhuye_plugin::state_now(),
+            git_commit_sha: None,
+            checksum_sha256: None,
+        },
+    );
+    fs::write(&mgr_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
+    show_manifest("ext-c@mkt").unwrap();
+}

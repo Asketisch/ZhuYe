@@ -85,20 +85,59 @@ impl PluginManager {
     /// 文件不存在则视为空 manager,返回 `Ok`。
     pub fn load(plugins_root: impl Into<PathBuf>) -> Result<Self> {
         let plugins_root = plugins_root.into();
-        let path = plugins_root.join(INSTALLED_FILE);
-        let state = if path.exists() {
-            let text = fs::read_to_string(&path).map_err(|e| PluginError::StateIo {
-                path: path.clone(),
-                source: e,
-            })?;
-            serde_json::from_str(&text).map_err(|e| PluginError::StateParse(e.to_string()))?
-        } else {
-            InstalledPluginsFile::new()
-        };
+        let state = Self::read_state_file(&plugins_root.join(INSTALLED_FILE))?;
         Ok(Self {
             plugins_root,
             state,
         })
+    }
+
+    /// 加载用户级插件表,并合并 `<workspace>/.zhuye/plugins/installed_plugins.json` 的项目/本地作用域条目。
+    ///
+    /// 注意:合并结果仅作只读/运行时解析用;写入项目级插件请直接对 `<workspace>/.zhuye/plugins`
+    /// 调用 [`PluginManager::load`] 后再 `install_local`/`save`,避免把项目条目写回用户目录。
+    pub fn load_with_workspace(
+        user_plugins_root: impl Into<PathBuf>,
+        workspace: Option<&Path>,
+    ) -> Result<Self> {
+        let mut mgr = Self::load(user_plugins_root)?;
+        let Some(ws) = workspace else {
+            return Ok(mgr);
+        };
+        let project_root = ws.join(".zhuye").join("plugins");
+        let project_file = project_root.join(INSTALLED_FILE);
+        if !project_file.exists() {
+            return Ok(mgr);
+        }
+        match Self::read_state_file(&project_file) {
+            Ok(project_state) => {
+                for (id, entries) in project_state.plugins {
+                    for mut entry in entries {
+                        // 项目目录下的记录默认按 Project precedence 解析(高于 User,低于 Local)。
+                        if !matches!(entry.scope, PluginScope::Project | PluginScope::Local) {
+                            entry.scope = PluginScope::Project;
+                        }
+                        mgr.state.upsert(id.clone(), entry);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %project_file.display(), error = %e, "项目级 installed_plugins.json 解析失败,已忽略");
+            }
+        }
+        Ok(mgr)
+    }
+
+    fn read_state_file(path: &Path) -> Result<InstalledPluginsFile> {
+        if path.exists() {
+            let text = fs::read_to_string(path).map_err(|e| PluginError::StateIo {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
+            serde_json::from_str(&text).map_err(|e| PluginError::StateParse(e.to_string()))
+        } else {
+            Ok(InstalledPluginsFile::new())
+        }
     }
 
     /// 拿到 plugins 根目录(只读)。

@@ -280,6 +280,20 @@ impl AgentThread {
         self.cfg.plugin_capabilities_snapshot()
     }
 
+    /// 获取供 `PluginRuntime` / 宿主注册回合起止生命周期回调的共享句柄。
+    pub fn turn_lifecycle_hooks_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn crate::config::SessionTurnLifecycle>>>> {
+        Arc::clone(&self.cfg.turn_lifecycle_hooks)
+    }
+
+    /// 获取供 `PluginRuntime` / 宿主挂载命令重扫器的共享句柄。
+    pub fn commands_rescanner_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Option<Arc<dyn crate::config::CommandsRescanner>>>> {
+        Arc::clone(&self.cfg.commands_rescanner)
+    }
+
     /// 返回向内嵌运行时插件开放的受控宿主能力桥接器。
     pub fn host_bridge(&self) -> Arc<dyn zhuye_tools::extension::ExtensionHostBridge> {
         Arc::new(CoreExtensionHostBridge {
@@ -462,9 +476,8 @@ impl zhuye_tools::extension::ExtensionHostBridge for CoreExtensionHostBridge {
     }
 
     fn main_model_spec(&self) -> String {
-        let primary = self
-            .cfg
-            .policy
+        let policy = self.cfg.current_policy();
+        let primary = policy
             .resolve(zhuye_llm::policy::Role::Main)
             .primary
             .clone();

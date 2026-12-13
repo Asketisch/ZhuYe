@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::decision::{HookDecision, SystemMessage};
+use crate::decision::HookDecision;
 use crate::event::{HookContext, HookEvent, HookEventKind};
 use crate::hook::Hook;
 use crate::hook::HookError;
@@ -306,99 +306,15 @@ impl ShellHook {
             return HookDecision::Allow;
         }
         match serde_json::from_str::<serde_json::Value>(trimmed) {
-            Ok(v) => {
-                let decision = v
-                    .get("decision")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("allow")
-                    .to_ascii_lowercase();
-                let reason = v
-                    .get("reason")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                match decision.as_str() {
-                    "deny" | "block" => HookDecision::Deny {
-                        reason: if reason.is_empty() {
-                            format!("denied by hook '{}'", self.name)
-                        } else {
-                            reason
-                        },
-                    },
-                    "ask" => HookDecision::Ask {
-                        reason: if reason.is_empty() {
-                            format!("asked by hook '{}'", self.name)
-                        } else {
-                            reason
-                        },
-                    },
-                    "inject" | "message" => HookDecision::InjectMessage(SystemMessage {
-                        content: if reason.is_empty() {
-                            trimmed.to_string()
-                        } else {
-                            reason
-                        },
-                    }),
-                    "switch_model" => {
-                        let model_spec = v
-                            .get("model_spec")
-                            .and_then(|s| s.as_str())
-                            .map_or("", str::trim);
-                        if model_spec.is_empty() {
-                            tracing::warn!(
-                                hook = %self.name,
-                                "shell hook returned switch_model without non-empty model_spec; treating as allow"
-                            );
-                            HookDecision::Allow
-                        } else {
-                            let effort = v.get("effort").and_then(|e| {
-                                serde_json::from_value::<zhuye_protocol::ReasoningEffortMirror>(
-                                    e.clone(),
-                                )
-                                .ok()
-                            });
-                            HookDecision::SwitchModel {
-                                model_spec: model_spec.to_string(),
-                                effort,
-                                reason,
-                            }
-                        }
-                    }
-                    "cooldown_credential" => {
-                        let provider = v
-                            .get("provider")
-                            .and_then(|s| s.as_str())
-                            .map_or("", str::trim);
-                        let label = v
-                            .get("label")
-                            .and_then(|s| s.as_str())
-                            .map_or("", str::trim);
-                        let duration_ms =
-                            v.get("duration_ms").and_then(|n| n.as_u64()).unwrap_or(0);
-                        if provider.is_empty() || label.is_empty() || duration_ms == 0 {
-                            tracing::warn!(
-                                hook = %self.name,
-                                "shell hook returned incomplete cooldown_credential; treating as allow"
-                            );
-                            HookDecision::Allow
-                        } else {
-                            let quota_notice = v.get("quota_notice").and_then(|q| {
-                                serde_json::from_value::<crate::QuotaExhaustedNotice>(q.clone())
-                                    .ok()
-                            });
-                            HookDecision::CooldownCredential {
-                                provider: provider.to_string(),
-                                label: label.to_string(),
-                                duration_ms,
-                                reason,
-                                quota_notice,
-                            }
-                        }
-                    }
-                    // allow / ok / 未知值 → 放行(保守:hook 未表达拒绝)。
-                    _ => HookDecision::Allow,
-                }
-            }
+            Ok(v) => crate::decision::parse_decision_json_value(
+                &v,
+                crate::decision::DecisionParseOptions {
+                    hook_name: &self.name,
+                    source_label: "hook",
+                    strict_modify_args: false,
+                    raw_fallback: Some(trimmed),
+                },
+            ),
             Err(_) => {
                 tracing::debug!(
                     hook = %self.name,
@@ -444,7 +360,7 @@ fn resolve_direct_executable(raw: &str) -> Option<std::path::PathBuf> {
 }
 
 /// 构造外部 shell 命令：Unix 走 `sh -c`；Windows 优先复用 `PATH` 上的 `sh`，否则回退 `%ComSpec% /D /S /C`。
-fn build_shell_command(raw: &str) -> tokio::process::Command {
+pub(crate) fn build_shell_command(raw: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         if has_executable_on_path("sh") {
@@ -1125,5 +1041,43 @@ mod tests {
             HookDecision::InjectMessage(msg) => assert_eq!(msg.content, "direct-ok"),
             other => panic!("expected InjectMessage from direct binary, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn shell_hook_parses_extended_decision_variants() {
+        let cmd = r#"cat >/dev/null; printf '{"action":"combined","decisions":[{"action":"modify_args","args":{"dry":true}},{"action":"permission_override","mode":"plan"},{"action":"filter_tools","hide":["bash"],"preserve_on_wrapup":true},{"action":"emit_event","event":{"type":"custom"}},{"action":"rewrite_tool_output","output":"redacted","metadata":{"n":1}},{"action":"schedule_next_turn","input":"resume","reason":"unfinished","emit_wake":true}]}'"#;
+        let hook = ShellHook::new(
+            "extended",
+            HookEventKind::PreToolUse,
+            None,
+            cmd,
+            Duration::from_secs(5),
+        );
+        let resolved = hook
+            .handle(&pre_tool_event("read"))
+            .await
+            .unwrap()
+            .resolve();
+        assert_eq!(
+            resolved.modified_args,
+            Some(serde_json::json!({ "dry": true }))
+        );
+        assert_eq!(
+            resolved.permission_override,
+            Some(zhuye_protocol::PermissionMode::Plan)
+        );
+        assert_eq!(resolved.hidden_tools, vec!["bash"]);
+        assert!(resolved.preserve_tools_on_wrapup);
+        assert_eq!(
+            resolved.emitted_events,
+            vec![serde_json::json!({ "type": "custom" })]
+        );
+        assert_eq!(
+            resolved.rewritten_tool_output,
+            Some(("redacted".into(), Some(serde_json::json!({ "n": 1 }))))
+        );
+        assert_eq!(resolved.scheduled_next_turns.len(), 1);
+        assert_eq!(resolved.scheduled_next_turns[0].input, "resume");
+        assert!(resolved.scheduled_next_turns[0].emit_wake);
     }
 }

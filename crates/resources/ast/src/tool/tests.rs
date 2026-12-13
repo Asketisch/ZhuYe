@@ -658,3 +658,72 @@ async fn replace_metadata_counts_actual_non_fn_matches() {
     let after = std::fs::read_to_string(ws.join("a.rs")).unwrap();
     assert_eq!(after.matches("pong()").count(), 3);
 }
+
+#[tokio::test]
+async fn replace_and_rename_validate_args_and_sandbox_before_approval() {
+    let ws = tmp_workspace();
+    std::fs::write(ws.join("a.rs"), "fn foo() {}\n").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<zhuye_protocol::Event>(4);
+    let gate = Arc::new(zhuye_tools::ApprovalGate::new(tx, "sub-ast-precheck"));
+    let mut ctx = make_ctx(&ws);
+    ctx.approval = Some(gate);
+    let tool = AstTool::new();
+
+    // replace 沙箱越界路径应先被拒绝，不弹出审批框。
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tool.execute(
+            ctx.clone(),
+            json!({
+                "action": "replace",
+                "path": "/etc/zhuye-forbidden/escape.rs",
+                "pattern": "kind:function_item",
+                "replacement": "fn bar() {}",
+            }),
+        ),
+    )
+    .await
+    .expect("case1 must not wait on approval")
+    .expect_err("越界路径应报错");
+    assert!(matches!(err, ToolError::PathEscape { .. }), "got {err:?}");
+    assert!(rx.try_recv().is_err(), "沙箱越界不得触发审批弹窗");
+
+    // replace 不支持的扩展名应在审批前拒绝。
+    std::fs::write(ws.join("note.txt"), "hello\n").unwrap();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tool.execute(
+            ctx.clone(),
+            json!({
+                "action": "replace",
+                "path": "note.txt",
+                "pattern": "kind:identifier",
+                "replacement": "x",
+            }),
+        ),
+    )
+    .await
+    .expect("case2 must not wait on approval")
+    .expect_err("不支持扩展名应报错");
+    assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    assert!(rx.try_recv().is_err(), "扩展名非法不得触发审批弹窗");
+
+    // rename_symbol 空 from 应在审批前拒绝。
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tool.execute(
+            ctx,
+            json!({
+                "action": "rename_symbol",
+                "path": "a.rs",
+                "from": "   ",
+                "to": "bar",
+            }),
+        ),
+    )
+    .await
+    .expect("case3 must not wait on approval")
+    .expect_err("空 from 应报错");
+    assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    assert!(rx.try_recv().is_err(), "空 from 不得触发审批弹窗");
+}

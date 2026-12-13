@@ -458,7 +458,16 @@ impl QuotaTracker {
         let queries = entries.into_iter().map(|(provider, label, base_url, api_key)| async move {
             let key = CredentialKey::new(&provider, &label);
             let p = self.providers.read().get(&key).cloned()?;
-            match p.query(&base_url, &api_key).await {
+            let headers = self
+                .extra_headers
+                .read()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            // 修复原因/依据：此前 `poll_via_api_all` 调用不带 header 的 `p.query`，遗漏了
+            // `register_api_with_headers` 登记的认证头（如 Cookie / X-Api-Key），现与
+            // `check_via_api` 对齐统一透传 `extra_headers`。
+            match p.query_with_headers(&base_url, &api_key, &headers).await {
                 Ok(s) => Some((provider, label, s)),
                 Err(e) => {
                     tracing::debug!(provider = %provider, label = %label, error = %e, "smart-switch poll query failed; skipped");
@@ -998,5 +1007,59 @@ mod tests {
         tracker.record_usage_for_model("provider-a", "main", "model-alpha", 200);
         assert!(tracker.is_exhausted_for_model("provider-a", "main", "model-alpha"));
         assert!(!tracker.is_exhausted("provider-a", "main"));
+    }
+
+    #[tokio::test]
+    async fn poll_via_api_all_forwards_extra_headers() {
+        struct HeaderSpyProvider {
+            seen: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl QuotaProvider for HeaderSpyProvider {
+            async fn query(
+                &self,
+                _base_url: &str,
+                _api_key: &str,
+            ) -> Result<QuotaSnapshot, crate::providers::quota::QuotaError> {
+                panic!("poll_via_api_all 应调 query_with_headers，不应调用 query");
+            }
+
+            async fn query_with_headers(
+                &self,
+                _base_url: &str,
+                _api_key: &str,
+                headers: &[(String, String)],
+            ) -> Result<QuotaSnapshot, crate::providers::quota::QuotaError> {
+                *self.seen.lock() = headers.to_vec();
+                Ok(QuotaSnapshot {
+                    success: true,
+                    error: None,
+                    utilization: Some(12.0),
+                    resets_at: None,
+                    remaining_tokens: Some(880),
+                    max_tokens: Some(1000),
+                    balance: None,
+                    currency: None,
+                })
+            }
+        }
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let t = QuotaTracker::new();
+        t.register("custom", "work", cfg(3600, 1000));
+        t.register_credential("custom", "work", "https://example.test", "sk-x");
+        t.register_credential_headers("custom", "work", vec![("X-Tenant".into(), "acme".into())]);
+        t.register_provider(
+            "custom",
+            "work",
+            Arc::new(HeaderSpyProvider { seen: seen.clone() }),
+        );
+        let out = t.poll_via_api_all().await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            seen.lock().as_slice(),
+            &[("X-Tenant".into(), "acme".into())]
+        );
     }
 }

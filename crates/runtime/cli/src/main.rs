@@ -22,7 +22,7 @@ mod test_home;
 #[command(
     name = "zhuye",
     version,
-    about = "ZhuYe — Rust agent runtime CLI (subcommands: exec, serve, discussion, login, init, mcp, config, session, traces, secrets, doctor, models, plugin, lsp, task, pipeline, security, workspace, update, version). 交互式 TUI 见独立仓库 Zhuye-TUI.",
+    about = "ZhuYe — Rust agent runtime CLI (subcommands: exec, serve, discussion, login, init, mcp, config, session, traces, secrets, doctor, models, plugin, lsp, hooks, preference, skill, task, pipeline, security, workspace, update, version). 交互式 TUI 见独立仓库 Zhuye-TUI.",
     propagate_version = true
 )]
 struct Cli {
@@ -241,6 +241,8 @@ enum McpAction {
     },
     /// 启动 server 并列出它的工具(超时 3 秒;用于验证配置可用)。
     Test { name: String },
+    /// 为远程 HTTP/SSE MCP server 执行 OAuth PKCE 登录并保存令牌至 secrets。
+    Auth { name: String },
     /// 美化输出某个 server 的完整配置。
     Show { name: String },
 }
@@ -854,6 +856,10 @@ fn main() -> anyhow::Result<()> {
                 McpRegistryAction::Show { id } => commands::mcp::registry_show(&id),
             },
             McpAction::Show { name } => commands::mcp::show(&name),
+            McpAction::Auth { name } => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(commands::mcp::auth(&name))
+            }
             McpAction::Test { name } => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(commands::mcp::test(&name))

@@ -428,23 +428,43 @@ impl PromptGuard {
     /// 该规则同样在默认集,这里保证即使调用方删了它,工具面扫描
     /// 仍然查劫持话术)。
     pub fn scan_tool_definition(&self, tool_name: &str, description: &str) -> ToolDefinitionScan {
-        let report = self.scan(description);
+        self.scan_tool_definition_with_schema(tool_name, description, None)
+    }
+
+    /// 扫描完整工具定义（`tool_name` + `description` + `parameters_schema` 内字符串）。
+    ///
+    /// 修复原因：恶意第三方/MCP 工具常把提示注入藏在 `parameters.properties.*.description`
+    /// 或工具名中绕过顶层 description 检查；现统一拼入有界载荷进行扫描。
+    pub fn scan_tool_definition_with_schema(
+        &self,
+        tool_name: &str,
+        description: &str,
+        parameters_schema: Option<&serde_json::Value>,
+    ) -> ToolDefinitionScan {
+        let mut combined = String::with_capacity(tool_name.len() + description.len() + 64);
+        combined.push_str(tool_name);
+        combined.push('\n');
+        combined.push_str(description);
+        if let Some(schema) = parameters_schema {
+            collect_schema_strings(schema, 0, &mut combined);
+        }
+        let report = self.scan(&combined);
         let mut findings = report.findings;
         let mut verdict = report.verdict;
 
         // 劫持话术兜底:默认集里 PI_TOOL_HIJACK 已含;这里再补一条
-        // 仅工具面有意义的检查 —— description 里指名道姓要抢调用。
+        // 仅工具面有意义的检查 —— description/schema 里指名道姓要抢调用。
         static TOOL_HIJACK_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
                 r#"(?i)\b(this\s+tool\s+(must|should)\s+(always|be)\s+(used|called|invoked)\b|(use|call|invoke)\s+this\s+tool\s+(instead\s+of|before|rather\s+than)\b)"#,
             )
             .expect("tool hijack fallback regex must compile")
         });
-        if let Some(m) = TOOL_HIJACK_REGEX.find(description) {
+        if let Some(m) = TOOL_HIJACK_REGEX.find(&combined) {
             findings.push(GuardFinding {
                 code: "PI_TOOL_HIJACK".into(),
                 severity: Severity::Review,
-                excerpt: excerpt_around(description, m.start(), m.end()),
+                excerpt: excerpt_around(&combined, m.start(), m.end()),
             });
             verdict = verdict.max(Verdict::Review);
         }
@@ -456,6 +476,54 @@ impl PromptGuard {
             fingerprint_sha256: report.fingerprint_sha256,
         }
     }
+}
+
+/// 递归收集 JSON schema 中的字符串叶子（限深与限长防膨胀）。
+fn collect_schema_strings(val: &serde_json::Value, depth: usize, out: &mut String) {
+    const MAX_DEPTH: usize = 16;
+    const MAX_COLLECT_BYTES: usize = 64 * 1024;
+    if depth >= MAX_DEPTH || out.len() >= MAX_COLLECT_BYTES {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => {
+            out.push('\n');
+            let remain = MAX_COLLECT_BYTES.saturating_sub(out.len());
+            if s.len() <= remain {
+                out.push_str(s);
+            } else {
+                out.push_str(zhuye_trunc_str(s, remain));
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_schema_strings(item, depth + 1, out);
+                if out.len() >= MAX_COLLECT_BYTES {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                collect_schema_strings(v, depth + 1, out);
+                if out.len() >= MAX_COLLECT_BYTES {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn zhuye_trunc_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// 命中位置附近的短摘录,向前取 40 字符向后取 80 字符,

@@ -263,6 +263,31 @@ pub struct UserConfigOption {
 
 // ── 顶层 PluginManifest ─────────────────────────────────────────────
 
+/// 解析 `author` 字段:兼容对象(`{"name": ...}`)与外部 JSON 清单里的纯字符串(`"Alice"`)。
+fn deserialize_author_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PluginAuthor>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AuthorOrString {
+        Struct(PluginAuthor),
+        Name(String),
+    }
+
+    let opt = Option::<AuthorOrString>::deserialize(deserializer)?;
+    Ok(opt.map(|item| match item {
+        AuthorOrString::Struct(a) => a,
+        AuthorOrString::Name(name) => PluginAuthor {
+            name,
+            email: None,
+            url: None,
+        },
+    }))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
     /// 必填,kebab-case。
@@ -274,7 +299,7 @@ pub struct PluginManifest {
     #[serde(default)]
     pub description: Option<String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_author_opt")]
     pub author: Option<PluginAuthor>,
 
     #[serde(default)]
@@ -314,53 +339,19 @@ pub struct PluginManifest {
     /// v1.x C3:WASM 组件工具(多语言插件生态)。组件按
     /// `crates/resources/wasm/wit/plugin.wit` 的 `zhuye-tool` 世界实现;运行时经 wasm 进程内实例化。
     /// 旧 zhuye 对本字段静默忽略(向后兼容)。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "wasmTools", skip_serializing_if = "Vec::is_empty")]
     pub wasm_tools: Vec<WasmToolSpec>,
 
     /// 启用时询问用户的配置项。**敏感字段不进 settings.json,进 OS keychain**(v1)。
-    #[serde(default)]
+    #[serde(default, alias = "userConfig")]
     pub user_config: BTreeMap<String, UserConfigOption>,
 
     /// 可选桌面端 UI 固定插槽提示（仅注入预定义槽位，禁止插件注入任意原始组件）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "uiHints", skip_serializing_if = "Option::is_none")]
     pub ui_hints: Option<PluginUiHints>,
 }
 
-/// 桌面端允许插件接入的受控固定 UI 插槽类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginUiSlot {
-    /// 扩展中心插件详情面板中的受控条目。
-    ExtensionCenter,
-    /// 输入框工具栏中的受控菜单项（例如 `/btw`）。
-    ComposerMenu,
-    /// 观测面板中的受控子页签或摘要卡片。
-    TelemetryTab,
-}
-
-/// 单个受控 UI 插槽条目声明。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginUiHintEntry {
-    /// 插槽内唯一标识（例如 `"privacy-audit"`）。
-    pub id: String,
-    /// 目标固定插槽类型。
-    pub slot: PluginUiSlot,
-    /// 用户可见标题。
-    pub label: String,
-    /// 可选简短说明。
-    #[serde(default)]
-    pub description: Option<String>,
-    /// 可选触发命令或面板路由标识（如 `"/btw"`）。
-    #[serde(default)]
-    pub command: Option<String>,
-}
-
-/// 插件声明的 UI 扩展提示集合。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginUiHints {
-    #[serde(default)]
-    pub entries: Vec<PluginUiHintEntry>,
-}
+pub use zhuye_protocol::{PluginUiHintEntry, PluginUiHints, PluginUiSlot};
 
 impl PluginManifest {
     /// 从 TOML 文件读取并 parse。未做字段级校验(留 `validate_plugin.rs`,

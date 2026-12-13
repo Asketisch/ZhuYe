@@ -59,6 +59,7 @@ pub fn init_exporter(section: &AnalyticsSection) -> Option<ExporterGuard> {
         .with_http()
         .with_endpoint(endpoint)
         .with_headers(headers_to_hashmap(&section.headers))
+        .with_timeout(std::time::Duration::from_millis(flush_ms))
         .build()
     {
         Ok(e) => e,
@@ -245,5 +246,28 @@ mod tests {
         let g = init_exporter(&s);
         assert!(g.is_none());
         assert!(matches!(health::current(), Health::Degraded(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn init_exporter_honors_custom_flush_timeout_ms() {
+        let guard = {
+            let _h = lock_health();
+            let s = AnalyticsSection {
+                enabled: Some(true),
+                endpoint: Some("http://127.0.0.1:4318/v1/traces".into()),
+                service_name: Some("test-timeout-svc".into()),
+                flush_timeout_ms: Some(250),
+                ..Default::default()
+            };
+            let guard = init_exporter(&s);
+            assert!(
+                guard.is_some(),
+                "有效配置与 flush_timeout_ms 应成功构建导出器"
+            );
+            guard
+        };
+        tokio::task::spawn_blocking(move || drop(guard))
+            .await
+            .unwrap();
     }
 }

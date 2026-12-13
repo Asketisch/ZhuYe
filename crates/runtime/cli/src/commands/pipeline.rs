@@ -20,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 use zhuye_llm::ModelRegistry;
 use zhuye_protocol::ThreadId;
 use zhuye_task::{FileTaskStore, FileTeamStore, TaskManager, TeamFile};
-use zhuye_tools::ToolRegistry;
 
 use zhuye_pipeline::{FailurePolicy, Pipeline, PipelineContext, PipelineReport};
 use zhuye_subagent::SubAgentFactory;
@@ -148,7 +147,7 @@ async fn build_factory(_manager: Arc<TaskManager>) -> anyhow::Result<SubAgentFac
         .await
         .map_err(|e| anyhow!("resolve model: {e}"))?
         .unwrap_or_else(|| "openai/gpt-4o".to_string());
-    let parent_tools = Arc::new(ToolRegistry::default());
+    let parent_tools = zhuye_exec::pipeline_default_tools(&cfg);
     Ok(SubAgentFactory::new(
         ThreadId::new(),
         model,

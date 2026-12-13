@@ -6,16 +6,16 @@
 //! M3 v0:直接调用 `tokio::process::Command`(不经过 `ToolExecutionQueue`,
 //! 以避免 hook 的递归派发)。最长 5 分钟。
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::decision::{HookDecision, SystemMessage};
-use crate::event::{HookEvent, HookEventKind, StopReason};
+use crate::event::{HookContext, HookEvent, HookEventKind, StopReason};
 use crate::hook::Hook;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -53,12 +53,21 @@ impl Hook for VerificationHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, crate::hook::HookError> {
+        self.handle_with_context(event, None).await
+    }
+
+    async fn handle_with_context(
+        &self,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+    ) -> Result<HookDecision, crate::hook::HookError> {
         if !self.run_on_stop {
             return Ok(HookDecision::Allow);
         }
         if let HookEvent::Stop { reason, attempt } = event {
             if matches!(reason, StopReason::AgentDecision) && *attempt < MAX_ATTEMPTS {
-                let result = run_command(&self.test_command).await;
+                let workspace = context.map(|c| c.workspace.as_path());
+                let result = run_command(&self.test_command, workspace).await;
                 // 命令本身不存在(toolchain 未安装 / 不在 PATH,桌面端 Finder
                 // 启动无 ~/.cargo/bin 时必现)或无法执行 → 验证前提不成立,
                 // 视为「无法验证」而非「测试失败」:注入假失败 + 否决完成
@@ -98,15 +107,19 @@ struct CommandResult {
     cannot_verify: bool,
 }
 
-async fn run_command(cmd: &str) -> CommandResult {
-    let mut command = Command::new("sh");
+async fn run_command(cmd: &str, workspace: Option<&Path>) -> CommandResult {
+    // 修复原因/依据：此前硬编码 `Command::new("sh")` 且未设置 `.current_dir(workspace)`，
+    // 导致在工作区外启动的宿主或 Windows 无 Git Bash 环境下验证命令误判/在错误目录运行。
+    // 复用 `shell::build_shell_command`（含 Windows `%ComSpec%` 回退）并切换至当前工作区。
+    let mut command = crate::shell::build_shell_command(cmd);
     command
-        .arg("-c")
-        .arg(cmd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    if let Some(ws) = workspace.filter(|p| !p.as_os_str().is_empty() && p.exists()) {
+        command.current_dir(ws);
+    }
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -268,5 +281,27 @@ mod tests {
         };
         let d = h.handle(&e).await.unwrap();
         assert!(matches!(d, HookDecision::Combined(_)));
+    }
+
+    #[tokio::test]
+    async fn handle_with_context_runs_command_in_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("marker.txt"), "ok").unwrap();
+        let h = VerificationHook::new(true, "test -f marker.txt");
+        let ctx = HookContext {
+            session_id: zhuye_protocol::ThreadId::new(),
+            turn_id: zhuye_protocol::TurnId::new(),
+            workspace: ws.path().to_path_buf(),
+            permission_mode: zhuye_protocol::PermissionMode::Auto,
+            approval_policy: None,
+        };
+        let e = HookEvent::Stop {
+            reason: StopReason::AgentDecision,
+            attempt: 0,
+        };
+        assert_eq!(
+            h.handle_with_context(&e, Some(&ctx)).await.unwrap(),
+            HookDecision::Allow
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +15,23 @@ use zhuye_tools::{ApprovalContext, SessionWorktreeState};
 
 use super::env::DEFAULT_MAX_ITERATIONS;
 use super::m4::M4Deps;
+
+/// 回合生命周期扩展回调（由 `PluginRuntime` 等插件宿主实现，通知回合开始与收敛完成，
+/// 以协调 `DeferredForActiveSessions` 代际切换时机）。
+#[async_trait::async_trait]
+pub trait SessionTurnLifecycle: Send + Sync {
+    /// 回合进入执行前触发。
+    async fn on_turn_start(&self, session_id: ThreadId);
+
+    /// 回合结束（含正常完成、取消或钩子拒止退出）后触发。
+    async fn on_turn_finish(&self, session_id: ThreadId);
+}
+
+/// 命令目录热重扫器（由 `session` / `PluginRuntime` 挂载，响应 `Op::RescanExtensions.commands`）。
+pub trait CommandsRescanner: Send + Sync {
+    /// 重新扫描工作区与全局命令目录，返回有效命令总数。
+    fn rescan_commands(&self, workspace: &std::path::Path) -> usize;
+}
 
 /// `AgentThread` 的运行时配置。
 #[derive(Clone)]
@@ -92,18 +110,20 @@ pub struct AgentConfig {
     ///
     /// `model_call` 入口用 `policy.resolve(Role::Main)` 拿到 spec,失败
     /// 时由 `ModelRegistry::next_for` 在 pool 内自动切下一个 credential。
-    /// 默认 `Arc::new(RoutingPolicy::default())`;`exec::bootstrap_m4`
-    /// 在读到 `[routing]` 段后调 [`Self::set_policy`] 替换为实际策略。
-    pub policy: Arc<RoutingPolicy>,
+    /// 默认 `Arc::new(RwLock::new(Arc::new(RoutingPolicy::default())))`;`exec::bootstrap_m4`
+    /// 在读到 `[routing]` 段后调 [`Self::with_policy`] 或 [`Self::set_policy`] 替换为实际策略。
+    pub policy: Arc<RwLock<Arc<RoutingPolicy>>>,
     /// v1.x S4:`/effort low|medium|high` 透传槽。`model_call` 入口读
-    /// 当前值构造 `ChatRequest::thinking = ThinkingConfig::OpenAIReasoning
-    /// { effort: llm_effort(mirror) }`,下一轮 LLM 调用立刻生效。
+    /// 当前值构造 `ChatRequest::thinking`,下一轮 LLM 调用立刻生效。
     ///
     /// 与 `permission_mode` 同 pattern:`submission_loop` 在收到
     /// `Op::SetEffort` 后调 [`Self::set_effort`] 写入;`Clone` 后多副本
-    /// 共享同一把 `RwLock`。默认 `Low`,与 Anthropic / OpenAI 默认
-    /// reasoning 强度一致(避免 "未设置 = 不思考" 的歧义)。
+    /// 共享同一把 `RwLock`。默认 `Low`,与 OpenAI 默认 reasoning 强度一致。
     pub effort: Arc<RwLock<ReasoningEffortMirror>>,
+    /// 标记是否通过 `[model].reasoning_effort`、`Op::SetEffort` 或路由钩子显式设置过
+    /// thinking 档位。仅当显式设置或档位高于 `Low` 时，才为 Anthropic/Google 映射为
+    /// `ThinkingConfig::Enabled { budget_tokens }`，避免破坏未配置思考时的保温重放契约。
+    pub effort_explicit: Arc<AtomicBool>,
     /// S5a:可选 permission resolver,注入 `ApprovalGate::with_state`。
     /// TUI / exec 从 `FilePermissionStore` 构造;测试 / headless
     /// 默认 `None`(modal-only 行为)。
@@ -126,6 +146,10 @@ pub struct AgentConfig {
     /// 包裹(同 `model` / `effort` pattern),让 `handle_reload` 热重载后
     /// 下一轮 `model_call` 通过共享句柄读到新值。
     pub token_budget: Arc<RwLock<Option<u64>>>,
+    /// `[token_budget].per_turn_input_tokens` 单次 LLM 请求估算输入 token 硬上限（`None` = 不限制）。
+    pub per_turn_input_tokens: Arc<RwLock<Option<u32>>>,
+    /// `[ask_user_question].default_timeout_secs` 覆盖（`None` = 使用 ApprovalGate 默认 900s）。
+    pub ask_user_question_timeout_secs: Arc<RwLock<Option<u64>>>,
     /// v1.x:agent 主循环全局迭代上限(`model_call` 进入次数)。默认
     /// [`DEFAULT_MAX_ITERATIONS`] (32),与历史硬编码值一致。`exec`
     /// 启动期从 env `ZHUYE_MAX_ITERATIONS` / TOML
@@ -330,7 +354,7 @@ pub struct AgentConfig {
     pub plugin_prompt_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptTransform>>>>,
     /// Plugin v2 挂载的工具规格列表变换器集合（如 `smart-prompt`）。
     pub plugin_tool_spec_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::ToolSpecTransform>>>>,
-    /// Plugin v2 挂载的工具结算拦截器集合（在 `ToolCallEnd` 之后、历史落库之前运行）。
+    /// Plugin v2 挂载的工具结算拦截器集合（在 `ToolCallEnd` 发出与历史落库之前运行）。
     pub plugin_post_tool_settlements:
         Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::PostToolSettlement>>>>,
     /// Plugin v2 挂载的控制面 `Op` 处理器映射（按 `Op::discriminant()` 路由）。
@@ -347,6 +371,10 @@ pub struct AgentConfig {
         Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::SessionInterruptListener>>>>,
     /// 当前会话生效的插件能力快照（由 `PluginRuntime` 写入，供握手广播与 `Op::QueryPlugins` 返回）。
     pub plugin_capabilities: Arc<RwLock<zhuye_protocol::PluginsConfiguredEvent>>,
+    /// 回合生命周期监听器集合（用于同步插件宿主在途回合状态）。
+    pub turn_lifecycle_hooks: Arc<RwLock<Vec<Arc<dyn SessionTurnLifecycle>>>>,
+    /// 可选用户命令目录热重扫器（`Op::RescanExtensions.commands == true` 时触发）。
+    pub commands_rescanner: Arc<RwLock<Option<Arc<dyn CommandsRescanner>>>>,
     /// 会话级不可绕过审计日志（用于记录审批改参、凭据访问与关键系统变更）。
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
 }
@@ -424,6 +452,7 @@ pub struct InheritablePolicy {
     pub result_budget: Option<Arc<zhuye_tools::result_budget::ResultBudget>>,
     pub tool_defer_enabled: bool,
     pub effort: ReasoningEffortMirror,
+    pub effort_explicit: bool,
     pub effort_model_routes: Arc<RwLock<HashMap<ReasoningEffortMirror, String>>>,
     pub policy: Arc<RoutingPolicy>,
     pub quota_tracker: Option<SharedQuotaTracker>,
@@ -473,13 +502,16 @@ impl AgentConfig {
             approvals: false,
             approval_context: ApprovalContext::default(),
             subagent_scope: false,
-            policy: Arc::new(RoutingPolicy::default()),
+            policy: Arc::new(RwLock::new(Arc::new(RoutingPolicy::default()))),
             effort: Arc::new(RwLock::new(ReasoningEffortMirror::Low)),
+            effort_explicit: Arc::new(AtomicBool::new(false)),
             permission_resolver: None,
             yolo_classifier: None,
             yolo_threshold: 0.8,
             session_usage: Arc::new(RwLock::new(zhuye_protocol::TokenUsage::default())),
             token_budget: Arc::new(RwLock::new(None)),
+            per_turn_input_tokens: Arc::new(RwLock::new(None)),
+            ask_user_question_timeout_secs: Arc::new(RwLock::new(None)),
             max_iterations: Arc::new(RwLock::new(DEFAULT_MAX_ITERATIONS)),
             context_window_size: Arc::new(RwLock::new(None)),
             last_context_tokens: Arc::new(RwLock::new(None)),
@@ -532,6 +564,8 @@ impl AgentConfig {
             plugin_capabilities: Arc::new(RwLock::new(
                 zhuye_protocol::PluginsConfiguredEvent::default(),
             )),
+            turn_lifecycle_hooks: Arc::new(RwLock::new(Vec::new())),
+            commands_rescanner: Arc::new(RwLock::new(None)),
             audit_log: None,
         }
     }
@@ -564,7 +598,24 @@ impl AgentConfig {
     /// 检测到 model 变更时调用 —— 库用户想在会话内切 model 也走这条
     /// `config` reload 路径,直接调用会绕过 diff / event 通知。
     pub fn set_model(&self, new_spec: impl Into<String>) {
-        *self.model.write() = new_spec.into();
+        let new_spec = new_spec.into();
+        *self.model.write() = new_spec.clone();
+        // 修复原因/依据：热重载或库调用方切模型后，`policy.main.primary` 仍可能保留启动期的
+        // 旧模型 spec，而 `model_call` 优先读取 `policy.main.primary`；若不同步更新会导致
+        // 切模后实际请求仍打向旧模型。这里按 copy-on-write 更新主槽并保留其余路由配置。
+        let mut updated = (**self.policy.read()).clone();
+        updated.main.primary = new_spec;
+        *self.policy.write() = Arc::new(updated);
+    }
+
+    /// 获取当前生效的 `RoutingPolicy` 快照。
+    pub fn current_policy(&self) -> Arc<RoutingPolicy> {
+        Arc::clone(&self.policy.read())
+    }
+
+    /// 热重载或运行时更新 `RoutingPolicy`；所有共享同一 `AgentConfig` 锁的副本立即可见。
+    pub fn set_policy(&self, policy: Arc<RoutingPolicy>) {
+        *self.policy.write() = policy;
     }
 
     /// v1.x:缓存代际 +1,返回新代际值并原子失效全部前缀缓存面。
@@ -609,8 +660,9 @@ impl AgentConfig {
             result_budget: self.result_budget.clone(),
             tool_defer_enabled: self.tool_defer_enabled,
             effort: self.current_effort(),
+            effort_explicit: self.effort_explicit.load(Ordering::Acquire),
             effort_model_routes: self.effort_model_routes.clone(),
-            policy: self.policy.clone(),
+            policy: self.current_policy(),
             quota_tracker: self.quota_tracker.clone(),
             compactor: self.m4.as_ref().map(|m4| Arc::clone(&m4.compactor)),
             plugin_traffic_transforms: Arc::clone(&self.plugin_traffic_transforms),
@@ -647,8 +699,9 @@ impl AgentConfig {
         self.result_budget = inherited.result_budget;
         self.tool_defer_enabled = inherited.tool_defer_enabled;
         self.effort = Arc::new(RwLock::new(inherited.effort));
+        self.effort_explicit = Arc::new(AtomicBool::new(inherited.effort_explicit));
         self.effort_model_routes = inherited.effort_model_routes;
-        self.policy = inherited.policy;
+        self.policy = Arc::new(RwLock::new(inherited.policy));
         self.quota_tracker = inherited.quota_tracker;
         self.plugin_traffic_transforms = inherited.plugin_traffic_transforms;
         self.plugin_prompt_transforms = inherited.plugin_prompt_transforms;
@@ -733,6 +786,7 @@ impl AgentConfig {
     /// `Op::SetEffort` 后调用;直接调用会绕过 `tracing::info!` 审计行。
     pub fn set_effort(&self, new_effort: ReasoningEffortMirror) {
         *self.effort.write() = new_effort;
+        self.effort_explicit.store(true, Ordering::Release);
     }
 
     /// 当前 workspace 根路径快照。
@@ -943,11 +997,39 @@ impl AgentConfig {
         self
     }
 
-    /// 构造时一次性塞入 `RoutingPolicy`(给 `bootstrap_m4` 启动期用)。
-    /// v1.0 Phase 1:`policy` 字段构造后不可变;热重载在 Phase 3 接
-    /// `Arc<ArcSwap<RoutingPolicy>>` 后另开 `set_policy()` 方法。
-    pub fn with_policy(mut self, policy: Arc<RoutingPolicy>) -> Self {
-        self.policy = policy;
+    /// 按当前配置与模型信息构建 [`zhuye_protocol::SessionConfiguredEvent`]，
+    /// 并同步刷新 `context_window_size` 共享槽（供 `turn_runner`、`serve` 与 `reload` 共用）。
+    pub fn session_configured_event(
+        &self,
+        model: impl Into<String>,
+        provider: impl Into<String>,
+    ) -> zhuye_protocol::SessionConfiguredEvent {
+        let model = model.into();
+        let mut sc = zhuye_protocol::SessionConfiguredEvent::new(model, provider);
+        if let Some(id) = self.session_id {
+            sc.session_id = id;
+        }
+        let override_hit = self.context_window_override_for(&sc.model);
+        sc.context_window_size = override_hit.or_else(|| zhuye_llm::context_window_for(&sc.model));
+        *self.context_window_size.write() = sc.context_window_size;
+        if let Some(ap) = self.current_approval_policy() {
+            sc.approval_policy = ap;
+        } else if !matches!(self.permission_mode(), PermissionMode::Auto) {
+            sc.approval_policy = ApprovalPolicy::Prompt;
+        }
+        if let Some(sb) = self.sandbox_default {
+            sc.sandbox_policy = if sb {
+                zhuye_protocol::SandboxPolicy::OsSandbox
+            } else {
+                zhuye_protocol::SandboxPolicy::WorkspaceOnly
+            };
+        }
+        sc
+    }
+
+    /// 构造时注入 `RoutingPolicy`（给 `bootstrap_m4` 启动期用；运行时热重载可调 [`Self::set_policy`]）。
+    pub fn with_policy(self, policy: Arc<RoutingPolicy>) -> Self {
+        *self.policy.write() = policy;
         self
     }
 
@@ -975,6 +1057,7 @@ impl AgentConfig {
     pub fn with_initial_effort(self, effort: Option<ReasoningEffortMirror>) -> Self {
         if let Some(e) = effort {
             *self.effort.write() = e;
+            self.effort_explicit.store(true, Ordering::Release);
         }
         self
     }
@@ -1042,6 +1125,33 @@ impl AgentConfig {
     pub fn with_max_iterations(self, max_iterations: u32) -> Self {
         *self.max_iterations.write() = max_iterations;
         self
+    }
+
+    /// 设置 `[token_budget].per_turn_input_tokens` 单次请求输入上限（builder 链式装配用）。
+    pub fn with_per_turn_input_tokens(self, limit: Option<u32>) -> Self {
+        *self.per_turn_input_tokens.write() = limit;
+        self
+    }
+
+    /// 热重载更新单次请求输入 token 上限（`Clone` 副本共享同一把锁）。
+    pub fn set_per_turn_input_tokens(&self, limit: Option<u32>) {
+        *self.per_turn_input_tokens.write() = limit;
+    }
+
+    /// 读取当前 `[token_budget].per_turn_input_tokens` 上限。
+    pub fn current_per_turn_input_tokens(&self) -> Option<u32> {
+        *self.per_turn_input_tokens.read()
+    }
+
+    /// 设置 `ask_user_question` 等待超时的覆盖秒数（`None` 保持默认 900s）。
+    pub fn with_ask_user_question_timeout_secs(self, secs: Option<u64>) -> Self {
+        *self.ask_user_question_timeout_secs.write() = secs;
+        self
+    }
+
+    /// 热重载更新 `ask_user_question` 默认等待超时（秒）。
+    pub fn set_ask_user_question_timeout_secs(&self, secs: Option<u64>) {
+        *self.ask_user_question_timeout_secs.write() = secs;
     }
 
     /// v1.11 桌面#3:写入复杂度路由映射(bootstrap / 热重载;空表 = 关闭)。
@@ -1597,7 +1707,10 @@ mod tests {
         );
         assert_eq!(child.current_effort(), ReasoningEffortMirror::High);
         assert_eq!(
-            child.policy.resolve(zhuye_llm::Role::Main).primary,
+            child
+                .current_policy()
+                .resolve(zhuye_llm::Role::Main)
+                .primary,
             "anthropic/claude-sonnet"
         );
     }

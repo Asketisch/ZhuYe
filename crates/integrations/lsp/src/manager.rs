@@ -261,21 +261,84 @@ impl LspConnectionManager {
         }
     }
 
-    /// reload diff 算法。Phase A 留 stub,Phase B 接入 `handle_reload`。
+    /// 热重载 diff 算法：按 server 名比对 `added` / `removed` / `changed`，真正停用移除项、
+    /// 重启变更项、启动新增项，并由 `exec::handle_reload` 接入配置热重载。
     pub async fn reload(&self, new_configs: Vec<LspServerConfig>) -> Result<ReloadDiff, LspError> {
         let new_names: HashSet<String> = new_configs.iter().map(|c| c.name.clone()).collect();
-        let old_names: HashSet<String> = self.handles.read().await.keys().cloned().collect();
-        let added: Vec<String> = new_names.difference(&old_names).cloned().collect();
-        let removed: Vec<String> = old_names.difference(&new_names).cloned().collect();
+        let old_snapshots: Vec<(String, LspServerConfig)> = {
+            let handles = self.handles.read().await;
+            handles
+                .values()
+                .map(|h| (h.server_name.clone(), h.startup_config.clone()))
+                .collect()
+        };
+        let old_names: HashSet<String> = old_snapshots.iter().map(|(n, _)| n.clone()).collect();
+
+        // 1. 清理被移除的 server。
+        let mut removed = Vec::new();
+        for name in &old_names {
+            if !new_names.contains(name) && self.stop_server(name).await.is_some() {
+                removed.push(name.clone());
+            }
+        }
+        removed.sort();
+
+        // 2. 重启关键配置字段发生变化的 server（逐台停旧再启新）。
+        let new_by_name: HashMap<String, &LspServerConfig> =
+            new_configs.iter().map(|c| (c.name.clone(), c)).collect();
+        let mut changed = Vec::new();
+        for (name, old_cfg) in &old_snapshots {
+            if let Some(new_cfg) = new_by_name.get(name)
+                && !lsp_config_unchanged(old_cfg, new_cfg)
+            {
+                tracing::info!(server = %name, "LSP server config changed, restarting");
+                let _ = self.stop_server(name).await;
+                if let Err(e) = self.start_server((*new_cfg).clone()).await {
+                    tracing::warn!(server = %name, error = %e, "LSP server failed to restart after config change");
+                }
+                changed.push(name.clone());
+            }
+        }
+        changed.sort();
+
+        // 3. 启动新增的 server（diff 语义记录全部新增配置名，单台启动失败仅记警告）。
+        let mut added = Vec::new();
+        for cfg in new_configs {
+            if !old_names.contains(&cfg.name) {
+                let server_name = cfg.name.clone();
+                if let Err(e) = self.start_server(cfg).await {
+                    tracing::warn!(server = %server_name, error = %e, "LSP server failed to start on reload add");
+                }
+                added.push(server_name);
+            }
+        }
+        added.sort();
+
         Ok(ReloadDiff {
             added,
             removed,
-            changed: vec![],
+            changed,
         })
     }
 }
 
-/// `reload` diff 结果。Phase A 仅 `added` / `removed` 字段有值。
+/// 判断两份 [`LspServerConfig`] 是否在运行期关键字段上完全一致（包含 `pattern_str` 与 `language_id`）。
+fn lsp_config_unchanged(old: &LspServerConfig, new: &LspServerConfig) -> bool {
+    old.command == new.command
+        && old.args == new.args
+        && old.env == new.env
+        && old.root_uri == new.root_uri
+        && old.initialization_options == new.initialization_options
+        && old.timeout == new.timeout
+        && old.patterns.len() == new.patterns.len()
+        && old
+            .patterns
+            .iter()
+            .zip(new.patterns.iter())
+            .all(|(a, b)| a.pattern_str == b.pattern_str && a.language_id == b.language_id)
+}
+
+/// `reload` diff 结果。
 #[derive(Debug, Clone, Default)]
 pub struct ReloadDiff {
     pub added: Vec<String>,
@@ -421,5 +484,76 @@ time.sleep(30)
             !alive,
             "stop_server 超时回退必须杀死僵死 LSP 子进程 pid={pid}"
         );
+    }
+
+    /// 验证 `reload` 能真正启动新增 server、重启配置变更项并停止被移除项。
+    #[tokio::test]
+    async fn reload_starts_added_restarts_changed_and_stops_removed_servers() {
+        use crate::config::CompiledFilePattern;
+        use std::collections::HashMap;
+
+        let script = r#"
+import json, sys
+while True:
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    req = json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+    if "id" in req:
+        res = {"capabilities": {}} if req.get("method") == "initialize" else None
+        resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+        sys.stdout.buffer.flush()
+        if req.get("method") == "shutdown":
+            break
+"#;
+        let mk_cfg = |name: &str, glob: &str| LspServerConfig {
+            name: name.to_string(),
+            command: "python3".to_string(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: HashMap::new(),
+            patterns: vec![CompiledFilePattern::compile(glob, "rust").unwrap()],
+            root_uri: None,
+            initialization_options: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        let (tx, _rx) = mpsc::channel(16);
+        let mgr = LspConnectionManager::new(tx);
+
+        // 1. reload added=["srv_a"]
+        let d1 = mgr.reload(vec![mk_cfg("srv_a", "**/*.rs")]).await.unwrap();
+        assert_eq!(d1.added, vec!["srv_a"]);
+        assert!(d1.removed.is_empty());
+        assert!(d1.changed.is_empty());
+        assert!(mgr.get_client("srv_a").await.is_some());
+
+        // 2. reload changed=["srv_a"], added=["srv_b"]
+        let d2 = mgr
+            .reload(vec![
+                mk_cfg("srv_a", "**/*.toml"),
+                mk_cfg("srv_b", "**/*.py"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(d2.changed, vec!["srv_a"]);
+        assert_eq!(d2.added, vec!["srv_b"]);
+        assert!(mgr.get_client("srv_a").await.is_some());
+        assert!(mgr.get_client("srv_b").await.is_some());
+
+        // 3. reload removed=["srv_a"], keep "srv_b"
+        let d3 = mgr.reload(vec![mk_cfg("srv_b", "**/*.py")]).await.unwrap();
+        assert_eq!(d3.removed, vec!["srv_a"]);
+        assert!(mgr.get_client("srv_a").await.is_none());
+        assert!(mgr.get_client("srv_b").await.is_some());
+
+        mgr.shutdown().await;
     }
 }

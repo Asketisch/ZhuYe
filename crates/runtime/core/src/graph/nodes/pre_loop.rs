@@ -1085,8 +1085,10 @@ async fn inject_steering_messages(
     if drained.is_empty() {
         return;
     }
-    // protocol 副本(落盘用)与 llm 副本(注入用)同步构建;仅 Text/Image
-    // 参与 —— 与 submission_loop 的 user 输入转换域一致。
+    // 复用 submission_loop 的统一输入转换器，完整支持 Text / Image / File / LocalImage / Skill。
+    let workspace = ctx.env.current_workspace();
+    let skills = ctx.m4.as_ref().map(|m| std::sync::Arc::clone(&m.skills));
+    let mut llm_blocks: Vec<zhuye_llm::ContentBlock> = Vec::new();
     let mut protocol_blocks: Vec<zhuye_protocol::ContentBlock> = Vec::new();
     for msg in drained {
         let remaining = MAX_MID_TURN_STEERING.saturating_sub(state.mid_turn_steering_injected);
@@ -1098,47 +1100,22 @@ async fn inject_steering_messages(
             break;
         }
         state.mid_turn_steering_injected += 1;
-        for item in msg.items {
-            let block = match item {
-                zhuye_protocol::UserInputItem::Text { text } => {
-                    if matches!(msg.priority, SteeringPriority::Now) {
-                        zhuye_protocol::ContentBlock::Text { text }
-                    } else {
-                        // Attachment:沿用行内 <system-reminder>{text}</system-reminder> 包裹，
-                        // 模型可见但不冒充直接指令。
-                        zhuye_protocol::ContentBlock::Text {
-                            text: crate::reminder::wrap_inline(&text),
-                        }
-                    }
-                }
-                zhuye_protocol::UserInputItem::Image { data, mime_type } => {
-                    zhuye_protocol::ContentBlock::Image { data, mime_type }
-                }
-                // 其余 item 类型(LocalImage / Skill / QuestionAnswer)本就
-                // 未在消息转换中接通,这里同样跳过,保持输入域一致。
-                _ => continue,
-            };
-            protocol_blocks.push(block);
+        let wrap_attachment = !matches!(msg.priority, SteeringPriority::Now);
+        let converted = crate::submission_loop::input::resolve_user_input_blocks(
+            msg.items,
+            workspace.clone(),
+            skills.clone(),
+            wrap_attachment,
+        )
+        .await;
+        for block in converted {
+            llm_blocks.push(block.llm);
+            protocol_blocks.push(block.protocol);
         }
     }
     if protocol_blocks.is_empty() {
         return;
     }
-    let llm_blocks: Vec<zhuye_llm::ContentBlock> = protocol_blocks
-        .iter()
-        .map(|b| match b {
-            zhuye_protocol::ContentBlock::Text { text } => {
-                zhuye_llm::ContentBlock::Text { text: text.clone() }
-            }
-            zhuye_protocol::ContentBlock::Image { data, mime_type } => {
-                zhuye_llm::ContentBlock::Image {
-                    data: data.clone(),
-                    mime_type: mime_type.clone(),
-                }
-            }
-            _ => unreachable!("protocol_blocks 只含 Text/Image"),
-        })
-        .collect();
     state
         .messages
         .messages
@@ -1499,5 +1476,43 @@ mod calibration_tests {
         *frozen_body.write() = "约束v2".to_string();
         assert_eq!(pre_loop(&mut state, &ctx).await, Some(GraphNode::ModelCall));
         assert_ne!(state.frozen_sections_fingerprint, fp_1);
+    }
+
+    #[tokio::test]
+    async fn inject_steering_messages_supports_file_and_skill_items() {
+        let (mut state, ctx) = test_context(100_000, 100);
+        let drained = vec![crate::steering_queue::SteeringMessage {
+            priority: crate::steering_queue::SteeringPriority::Now,
+            items: vec![
+                zhuye_protocol::UserInputItem::File {
+                    path: "README.md".into(),
+                    range: None,
+                },
+                zhuye_protocol::UserInputItem::Skill {
+                    name: "missing-skill".into(),
+                    args: None,
+                },
+            ],
+        }];
+        inject_steering_messages(&mut state, &ctx, drained).await;
+        let last = state
+            .messages
+            .messages
+            .last()
+            .expect("injected steering msg");
+        match last {
+            ChatMessage::User(u) => {
+                assert_eq!(u.blocks.len(), 2);
+                assert!(matches!(
+                    &u.blocks[0],
+                    zhuye_llm::ContentBlock::Text { text } if text == "@README.md"
+                ));
+                assert!(matches!(
+                    &u.blocks[1],
+                    zhuye_llm::ContentBlock::Text { text } if text.contains("[skill not found: missing-skill]")
+                ));
+            }
+            other => panic!("expected user msg, got {other:?}"),
+        }
     }
 }

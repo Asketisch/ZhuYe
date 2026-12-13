@@ -1124,3 +1124,103 @@ async fn disabled_goal_mode_removes_tool_and_rejects_control_ops() {
         );
     }
 }
+
+#[tokio::test]
+async fn goal_mode_plugin_wires_verification_model_and_verify_timeout() {
+    let reg = Arc::new(ModelRegistry::new());
+    let main_client = Arc::new(ScriptedGoalClient::from_events(vec![usage_reply(
+        "main work ok",
+        10,
+        5,
+        0,
+    )]));
+    let verify_client = Arc::new(ScriptedGoalClient::from_events(vec![usage_reply(
+        r#"{"verdict":"met","evidence":["verified by secondary model"]}"#,
+        8,
+        4,
+        0,
+    )]));
+    reg.register_pool(
+        "main",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: main_client,
+                label: "m".into(),
+                weight: 1,
+            }],
+        },
+    );
+    reg.register_pool(
+        "verifier",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::clone(&verify_client) as Arc<dyn ModelClient>,
+                label: "v".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    let cfg = AgentConfig::new("main/work-model", Path::new("."));
+    let thread = Arc::new(AgentThread::new(
+        cfg,
+        Arc::clone(&reg),
+        Arc::clone(&tools),
+        None,
+        None,
+    ));
+    let app_cfg = ZhuyeConfig::default();
+    let (mcp_tx, _mcp_rx) = tokio::sync::mpsc::channel(8);
+    let mcp = Arc::new(McpConnectionManager::new(mcp_tx));
+    let skills = Arc::new(SkillsCatalog::new());
+    let factory = Arc::new(SubAgentFactory::new(
+        ThreadId::new(),
+        "main/work-model",
+        Arc::clone(&reg),
+        None,
+        Arc::clone(&tools),
+        thread.cancel_token().clone(),
+        None,
+    ));
+    let extras = thread_runtime_plugin_extras(&thread, &app_cfg);
+    let _rt = bootstrap_plugins_v2(
+        tools,
+        thread.hook_engine(),
+        mcp,
+        skills,
+        factory,
+        PluginBootstrapOptions {
+            workspace: thread.config().current_workspace(),
+            session_id: ThreadId::new(),
+            model_registry: reg,
+            enabled_plugins: Vec::new(),
+            disabled_plugins: Vec::new(),
+            plugin_configs: HashMap::new(),
+            event_tx: Some(thread.session_event_sender()),
+            runtime_plugins: vec![Arc::new(
+                GoalModePlugin::new()
+                    .with_default_max_turns(Some(3))
+                    .with_default_verification_model(Some("verifier/judge-mini".into()))
+                    .with_default_verify_timeout_seconds(Some(12)),
+            )],
+            prompt_sections_sink: Some(thread.plugin_prompt_sections_handle()),
+            traffic_transforms_sink: Some(thread.plugin_traffic_transforms_handle()),
+            extra: extras,
+        },
+    )
+    .await;
+
+    enter_standalone_goal(&thread, "verify with dedicated model", None).await;
+    let snap = thread.goal_snapshot().expect("应建立 GoalController 快照");
+    assert_eq!(snap.status, zhuye_protocol::GoalStatus::Active);
+
+    let mut handle = thread.submit(make_sub("complete the task")).await;
+    let _evs = drain_until_terminal(&mut handle).await;
+    let recorded = verify_client.recorded.lock();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "应使用 [goal].verification_model 指定的模型执行校验"
+    );
+    assert_eq!(recorded[0].model, "judge-mini");
+}

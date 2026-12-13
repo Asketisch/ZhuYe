@@ -26,6 +26,7 @@
 //! 并发:用 `parking_lot::Mutex` 串行化所有写操作,确保 writer
 //! 满足 `Send + Sync`,可以安全地放在 `Arc` 后面共享。
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -630,6 +631,7 @@ pub(crate) fn truncate_session_files(
 
     let active_idx = paths.len() - 1;
     let mut total_dropped = dropped_in_hit;
+    let mut dropped_turn_ids = collect_dropped_turn_ids(&contents[hit_idx], Some(&target_tid));
 
     write_backup(&paths[hit_idx], &contents[hit_idx])?;
     rewrite_file_in_place(&paths[hit_idx], &kept)?;
@@ -638,15 +640,86 @@ pub(crate) fn truncate_session_files(
         for j in (hit_idx + 1)..active_idx {
             write_backup(&paths[j], &contents[j])?;
             total_dropped += count_messages(&contents[j]);
+            dropped_turn_ids.extend(collect_all_turn_ids(&contents[j]));
             fs::remove_file(&paths[j])?;
         }
         write_backup(&paths[active_idx], &contents[active_idx])?;
         total_dropped += count_messages(&contents[active_idx]);
+        dropped_turn_ids.extend(collect_all_turn_ids(&contents[active_idx]));
         let header = extract_active_header(&contents);
         rewrite_file_in_place(&paths[active_idx], &header)?;
     }
 
+    // 修复原因/依据：严格工具账本 `<stem>.tool-journal` 不随主文件轮转，若仅截断
+    // `.jsonl`，下次回放仍会从账本中复活已回退回合的工具记录；此处同步截断同会话账本。
+    dropped_turn_ids.insert(target_tid);
+    truncate_tool_journal_if_present(&paths[active_idx], &dropped_turn_ids)?;
+
     Ok(total_dropped)
+}
+
+fn collect_dropped_turn_ids(content: &str, to_turn_id: Option<&TurnId>) -> HashSet<TurnId> {
+    let mut lines: Vec<(&str, Option<TurnId>, bool)> = Vec::new();
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches('\n');
+        let (turn_id, is_message) = parse_line_meta(trimmed);
+        lines.push((trimmed, turn_id, is_message));
+    }
+    let Some(cut_idx) = locate_cut(&lines, to_turn_id) else {
+        return HashSet::new();
+    };
+    lines[cut_idx..]
+        .iter()
+        .filter_map(|(_, tid, _)| *tid)
+        .collect()
+}
+
+fn collect_all_turn_ids(content: &str) -> HashSet<TurnId> {
+    content
+        .lines()
+        .filter_map(|line| parse_line_meta(line).0)
+        .collect()
+}
+
+fn truncate_tool_journal_if_present(
+    active_path: &Path,
+    dropped_turn_ids: &HashSet<TurnId>,
+) -> Result<(), RolloutError> {
+    let Some(stem) = active_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.split('.').next())
+    else {
+        return Ok(());
+    };
+    let journal_path = active_path.with_file_name(format!("{stem}.tool-journal"));
+    if !journal_path.exists() {
+        return Ok(());
+    }
+    let journal_body = std::fs::read_to_string(&journal_path)?;
+    let mut cut_idx: Option<usize> = None;
+    let mut lines = Vec::new();
+    for (idx, line) in journal_body.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim_end_matches('\n');
+        let (tid, _) = parse_line_meta(trimmed);
+        if cut_idx.is_none()
+            && let Some(t) = tid
+            && dropped_turn_ids.contains(&t)
+        {
+            cut_idx = Some(idx);
+        }
+        lines.push(trimmed);
+    }
+    if let Some(cut) = cut_idx {
+        let mut kept = String::new();
+        for line in &lines[..cut] {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        write_backup(&journal_path, &journal_body)?;
+        rewrite_file_in_place(&journal_path, &kept)?;
+    }
+    Ok(())
 }
 
 fn resolve_target_turn_id(contents: &[String], to_turn_id: Option<&TurnId>) -> Option<TurnId> {
@@ -1571,5 +1644,79 @@ mod tests {
             })
             .collect();
         assert_eq!(msgs, vec![t1]);
+    }
+
+    #[tokio::test]
+    async fn truncate_after_also_trims_tool_journal_for_dropped_turns() {
+        let dir = tempdir().unwrap();
+        let sid = ThreadId::new();
+        let w = JsonlRolloutWriter::new(dir.path(), sid);
+        w.record(RolloutRecord::session_meta(sid, "mock/model"))
+            .await
+            .unwrap();
+
+        let t1 = TurnId::new();
+        let t2 = TurnId::new();
+        w.record(RolloutRecord::message(
+            t1,
+            MessageRole::User,
+            serde_json::json!("u1"),
+        ))
+        .await
+        .unwrap();
+        w.record(RolloutRecord::ToolExecution {
+            session_id: sid,
+            turn_id: t1,
+            call_id: "c1".into(),
+            tool_name: "read".into(),
+            phase: zhuye_protocol::ToolExecutionPhase::Completed,
+            is_error: Some(false),
+            at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+        w.record(RolloutRecord::message(
+            t2,
+            MessageRole::User,
+            serde_json::json!("u2"),
+        ))
+        .await
+        .unwrap();
+        w.record(RolloutRecord::ToolExecution {
+            session_id: sid,
+            turn_id: t2,
+            call_id: "c2".into(),
+            tool_name: "write".into(),
+            phase: zhuye_protocol::ToolExecutionPhase::Completed,
+            is_error: Some(false),
+            at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let dropped = w.truncate_after(Some(&t2)).await.unwrap();
+        assert_eq!(dropped, 1);
+
+        let replayed = w.replay(sid).await.unwrap();
+        let tool_calls: Vec<_> = replayed
+            .iter()
+            .filter_map(|r| match r {
+                RolloutRecord::ToolExecution { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(tool_calls.contains(&"c1"));
+        assert!(!tool_calls.contains(&"c2"));
+
+        let journal_path = w
+            .inner
+            .lock()
+            .current_path
+            .clone()
+            .unwrap()
+            .with_extension("tool-journal");
+        let journal_body = std::fs::read_to_string(journal_path).unwrap();
+        assert!(journal_body.contains("\"c1\""));
+        assert!(!journal_body.contains("\"c2\""));
     }
 }

@@ -78,6 +78,10 @@ impl Tool for ToolSearchTool {
         true
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, _ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let query =
             args.get("query")

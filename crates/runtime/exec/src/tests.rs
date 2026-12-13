@@ -541,6 +541,88 @@ async fn handle_reload_swaps_active_group_spec() {
     );
 }
 
+#[tokio::test]
+async fn handle_reload_updates_policy_and_preserves_session_configured_fields() {
+    use std::sync::Arc;
+    use zhuye_config::{ActiveSection, ModelGroupSection, RoutingSection};
+    let registry = Arc::new(ModelRegistry::new());
+    let (tx, mut rx) = mpsc::channel::<Event>(8);
+    let old_cfg = zhuye_config::ZhuyeConfig {
+        active: ActiveSection {
+            group: Some("anthropic".into()),
+            ..Default::default()
+        },
+        model_group: vec![ModelGroupSection {
+            id: "anthropic".into(),
+            endpoint: "anthropic".into(),
+            api_key: Some("sk-a".into()),
+            model: Some("claude-3-5-sonnet-latest".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let new_routing = RoutingSection {
+        max_attempts: Some(3),
+        ..Default::default()
+    };
+    let new_cfg = zhuye_config::ZhuyeConfig {
+        active: ActiveSection {
+            group: Some("openai".into()),
+            ..Default::default()
+        },
+        model_group: vec![ModelGroupSection {
+            id: "openai".into(),
+            endpoint: "openai".into(),
+            api_key: Some("sk-o".into()),
+            model: Some("gpt-4o".into()),
+            ..Default::default()
+        }],
+        routing: Some(new_routing),
+        ..Default::default()
+    };
+    let fixed_sid = zhuye_protocol::ThreadId::new();
+    let agent_cfg = AgentConfig::new("anthropic/claude-3-5-sonnet-latest", "/tmp")
+        .with_session_id(fixed_sid)
+        .with_approval_policy(Some(zhuye_protocol::ApprovalPolicy::Prompt))
+        .with_sandbox_default(Some(true))
+        .with_policy(Arc::new(
+            old_cfg.routing_policy_with("anthropic/claude-3-5-sonnet-latest"),
+        ));
+    let path = std::path::PathBuf::from("/tmp/test.toml");
+    handle_reload(
+        &old_cfg,
+        &new_cfg,
+        &registry,
+        &agent_cfg,
+        None,
+        None,
+        &path,
+        &tx,
+        None,
+        &ToolRegistry::default(),
+        None,
+        None,
+    )
+    .await
+    .expect("handle_reload ok");
+
+    let updated_policy = agent_cfg.current_policy();
+    assert_eq!(updated_policy.main.primary, "openai/gpt-4o");
+    assert_eq!(updated_policy.max_attempts, 3);
+
+    let sc = loop {
+        match rx.try_recv().expect("SessionConfigured emitted").msg {
+            EventMsg::SessionConfigured(sc) => break sc,
+            _ => continue,
+        }
+    };
+    assert_eq!(sc.session_id, fixed_sid);
+    assert_eq!(sc.model, "openai/gpt-4o");
+    assert!(sc.context_window_size.is_some());
+    assert_eq!(sc.approval_policy, zhuye_protocol::ApprovalPolicy::Prompt);
+    assert_eq!(sc.sandbox_policy, zhuye_protocol::SandboxPolicy::OsSandbox);
+}
+
 /// `[coordinator]` 段变更 → `handle_reload` 切换 factory 与 Note 工具。
 #[tokio::test]
 async fn handle_reload_applies_coordinator_section() {

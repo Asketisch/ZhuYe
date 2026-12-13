@@ -514,6 +514,7 @@ async fn serve_handshake_emits_plugins_configured_before_session_configured_and_
             enabled: true,
             disabled_explicitly: false,
         }],
+        ui_hints: Vec::new(),
     };
     let (mut w, mut rx, serve_task) = start_serve(thread).await;
 

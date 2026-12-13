@@ -44,6 +44,9 @@ pub struct LoaderRegistries {
     pub subagent_factory: Arc<SubAgentFactory>,
     /// 插件 slash 命令注册表 —— 本 crate 自建自管,不依赖外部传入。
     pub commands: Arc<CommandRegistry>,
+    /// 跨插件热重载保留的 WASM 有界 KV 状态（按 `plugin_id` 索引）。
+    #[cfg(feature = "wasm")]
+    wasm_kv: std::sync::Mutex<std::collections::HashMap<String, zhuye_wasm::PluginKvStore>>,
 }
 
 impl LoaderRegistries {
@@ -61,7 +64,19 @@ impl LoaderRegistries {
             skills,
             subagent_factory,
             commands: Arc::new(CommandRegistry::new()),
+            #[cfg(feature = "wasm")]
+            wasm_kv: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// 取回或创建指定插件共享的 `PluginKvStore`（在热重载期间跨挂载复用）。
+    #[cfg(feature = "wasm")]
+    pub fn kv_store_for(&self, plugin_id: &str) -> zhuye_wasm::PluginKvStore {
+        let mut guard = self
+            .wasm_kv
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(plugin_id.to_string()).or_default().clone()
     }
 }
 
@@ -102,7 +117,7 @@ pub async fn register_with_config(
         .and_then(|v| serde_json::to_string(v).ok())
         .unwrap_or_else(|| "{}".to_string());
     #[cfg(feature = "wasm")]
-    let shared_kv = zhuye_wasm::PluginKvStore::new();
+    let shared_kv = registries.kv_store_for(loaded.plugin_id.as_str());
 
     // 1. Skills —— 完整解析(B5):经 `parse_skill_file` 读 frontmatter
     // 全字段(triggers/tools/when_paths/body),不再一律手工降级 ——
@@ -225,8 +240,7 @@ pub async fn register_with_config(
         // —— 进程内实例化,决策 JSON 协议与 shell hook 一致,超时 /
         // Err / 非法 JSON fail-closed Deny。
         if let Some(wasm_rel) = hook.command.get("wasm").and_then(|v| v.as_str()) {
-            let resolved =
-                wasm_rel.replace("${PLUGIN_ROOT}", &loaded.install_path.to_string_lossy());
+            let resolved = crate::capabilities::expand_plugin_root(wasm_rel, &loaded.install_path);
             let name = format!("plugin:{}:{}#{}", loaded.plugin_id, hook.event, i);
             let Some(kind) = zhuye_hooks::shell::ShellHook::parse_kind(&hook.event) else {
                 tracing::warn!(plugin = %loaded.plugin_id, event = %hook.event, "plugin wasm hook: unknown event name, skipping");
@@ -517,16 +531,48 @@ pub async fn unregister(registries: &LoaderRegistries, plugin_id: &PluginId) -> 
 
 // ── Agent frontmatter 解析 ────────────────────────────────────────────
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    List(Vec<String>),
+    Csv(String),
+}
+
+impl StringOrList {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            StringOrList::List(v) => v
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            StringOrList::Csv(s) => s
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct AgentFrontmatter {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default, alias = "when-to-use", alias = "whenToUse")]
+    when_to_use: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
-    tools: Option<Vec<String>>,
+    tools: Option<StringOrList>,
+    #[serde(default, alias = "disallowedTools")]
+    disallowed_tools: Option<StringOrList>,
+    #[serde(default, alias = "maxTurns")]
+    max_turns: Option<u32>,
+    #[serde(default)]
+    skills: Option<StringOrList>,
 }
 
 fn parse_agent_frontmatter(
@@ -540,14 +586,22 @@ fn parse_agent_frontmatter(
         None => return Err("missing frontmatter".to_string()),
     };
     let role = derive_role(&loaded.name);
-    let allowed_tools = fm.tools.unwrap_or_default();
+    let mut allowed_tools = fm.tools.map_or_default(StringOrList::into_vec);
+    if let Some(disallowed) = fm.disallowed_tools {
+        let denied: std::collections::HashSet<String> = disallowed.into_vec().into_iter().collect();
+        allowed_tools.retain(|tool| !denied.contains(tool));
+    }
+    let allowed_skills = fm.skills.map_or_default(StringOrList::into_vec);
     // 修复原因/依据:原实现丢弃 YAML frontmatter 之后的 Markdown 正文并拿 description 当作 system_prompt,
-    // 导致长篇 agent 指导正文全部丢失;优先使用正文作为 system_prompt,仅正文为空时才回退 description。
+    // 导致长篇 agent 指导正文全部丢失;优先使用正文作为 system_prompt,仅正文为空时才回退 when_to_use / description。
     let body = loaded.body.trim();
     let system_prompt = if !body.is_empty() {
         body.to_string()
     } else {
-        fm.description.unwrap_or_default()
+        fm.when_to_use
+            .filter(|s| !s.trim().is_empty())
+            .or(fm.description)
+            .unwrap_or_default()
     };
     Ok(SubAgentSpec {
         name: fm.name.unwrap_or_else(|| loaded.name.clone()),
@@ -556,8 +610,8 @@ fn parse_agent_frontmatter(
         system_prompt,
         allowed_tools,
         data_transfer: zhuye_subagent::DataTransferConfig::default(),
-        max_turns: None,
-        allowed_skills: vec![],
+        max_turns: fm.max_turns,
+        allowed_skills,
     })
 }
 
@@ -677,6 +731,7 @@ fn build_mcp_server_config_with_host_env(
             .clone()
             .map_or_else(Default::default, |m| m.into_iter().collect()),
         timeout: std::time::Duration::from_secs(mcp_loaded.config.timeout_secs.unwrap_or(30)),
+        always_load: false,
         // 插件提供的 MCP server 不支持 OAuth 表(插件清单没有该段),
         // 需要授权的服务端请在 config.toml 的 [mcp_servers.*.oauth] 配。
         oauth: None,

@@ -532,6 +532,7 @@ impl<'a> ToolAuthorizer<'a> {
                     resolved_path,
                 });
             }
+            ctx.preauthorized_by_authorizer = true;
         }
 
         AuthorizationOutcome::Proceed {

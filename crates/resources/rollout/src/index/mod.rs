@@ -843,13 +843,8 @@ pub fn write_session_sidecar(
     #[cfg(not(unix))]
     {
         let path = sidecar_dir.join(format!("{id}.{kind}"));
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "session sidecar path is a symlink",
-            ));
-        }
-        std::fs::write(path, content)
+        reject_sidecar_link(&path)?;
+        zhuye_fs::write_atomic(&path, content).map_err(std::io::Error::other)
     }
 }
 
@@ -915,7 +910,7 @@ pub fn write_fork_record(
         branch_name: branch_name.to_string(),
         child_session_id: None,
     };
-    let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
+    let line = crate::redact::serialize_redacted(&record).map_err(std::io::Error::other)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -989,11 +984,13 @@ pub fn fork_with_history(
         );
     }
 
-    // 2) 从父 SessionMeta 提取 model(子会话继承父模型)。
-    let parent_model: String = parent_records
+    // 2) 从父 SessionMeta 提取 model 与 workspace（子会话继承父模型、工作区与父会话血缘）。
+    let (parent_model, parent_workspace): (String, Option<String>) = parent_records
         .iter()
         .find_map(|r| match r {
-            RolloutRecord::SessionMeta { model, .. } => Some(model.clone()),
+            RolloutRecord::SessionMeta {
+                model, workspace, ..
+            } => Some((model.clone(), workspace.clone())),
             _ => None,
         })
         .unwrap_or_default();
@@ -1005,28 +1002,22 @@ pub fn fork_with_history(
         std::fs::create_dir_all(parent_dir)?;
     }
 
-    // 序列化辅助:把 record 转成单行 JSON(不带末尾换行,由 writeln! 补)。
-    let to_line = |r: &RolloutRecord| serde_json::to_string(r).map_err(std::io::Error::other);
+    // 序列化辅助:经 serialize_redacted 统一做密钥脱敏与大字段截断。
+    let to_line =
+        |r: &RolloutRecord| crate::redact::serialize_redacted(r).map_err(std::io::Error::other);
 
-    // 4) 写子文件:truncate 新建。
-    let mut child = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&child_path)?;
+    // 4) 先在内存中组装子会话完整内容，最后原子写入文件，避免半写残片。
+    let mut child_buf = String::new();
 
-    // 4a) 首行:子会话自己的 SessionMeta(用 child_id + 继承的 model)。
-    writeln!(
-        child,
-        "{}",
-        to_line(&RolloutRecord::SessionMeta {
-            session_id: child_id,
-            model: parent_model,
-            started_at: Utc::now(),
-            parent_session_id: None,
-            workspace: None,
-        })?
-    )?;
+    // 4a) 首行:子会话自己的 SessionMeta(携带 parent_session_id 与继承的 model/workspace)。
+    child_buf.push_str(&to_line(&RolloutRecord::SessionMeta {
+        session_id: child_id,
+        model: parent_model,
+        started_at: Utc::now(),
+        parent_session_id: Some(parent_id),
+        workspace: parent_workspace,
+    })?);
+    child_buf.push('\n');
 
     // 4b) 原样遍历父 records,复制到子文件。
     //     - 跳过父 SessionMeta(已用 child_id 重写首行)。
@@ -1062,7 +1053,8 @@ pub fn fork_with_history(
         {
             break;
         }
-        writeln!(child, "{}", to_line(r)?)?;
+        child_buf.push_str(&to_line(r)?);
+        child_buf.push('\n');
         // 标记命中:当前 record 的 turn_id == 目标 → 后续同 turn 继续复制。
         if let (Some(target), Some(rt)) = (up_to_turn_id, record_turn_id)
             && rt == target
@@ -1072,16 +1064,13 @@ pub fn fork_with_history(
     }
 
     // 4c) 子文件末尾:Fork 标记(指向 parent)。
-    writeln!(
-        child,
-        "{}",
-        to_line(&RolloutRecord::Fork {
-            parent_session_id: parent_id,
-            branch_name: branch_name.to_string(),
-            child_session_id: None,
-        })?
-    )?;
-    child.flush()?;
+    child_buf.push_str(&to_line(&RolloutRecord::Fork {
+        parent_session_id: parent_id,
+        branch_name: branch_name.to_string(),
+        child_session_id: None,
+    })?);
+    child_buf.push('\n');
+    zhuye_fs::write_atomic(&child_path, child_buf.as_bytes()).map_err(std::io::Error::other)?;
 
     // 5) 父文件 append 一条 Fork marker(血缘追踪,镜像 `write_fork_record`)。
     let fork_line = to_line(&RolloutRecord::Fork {
@@ -1126,7 +1115,7 @@ pub fn write_checkpoint_record(
         label: label.map(|s| s.to_string()),
         created_at: Utc::now(),
     };
-    let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
+    let line = crate::redact::serialize_redacted(&record).map_err(std::io::Error::other)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1159,7 +1148,7 @@ pub fn write_rewind_record(
         from_sha: from_sha.to_string(),
         at: Utc::now(),
     };
-    let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
+    let line = crate::redact::serialize_redacted(&record).map_err(std::io::Error::other)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1168,22 +1157,26 @@ pub fn write_rewind_record(
     Ok(record)
 }
 
-/// v1.2 P0-3:读 `session_id` 的 JSONL,返回所有 `Checkpoint` 记录
-/// (按 created_at 升序)。`CheckpointTool` 的 `list` action 用。
+/// v1.2 P0-3:读 `session_id` 全部 JSONL 文件（含已轮转 `.N.jsonl` 副本与活跃 `.jsonl`）,
+/// 返回所有 `Checkpoint` 记录(按 created_at 升序)。`CheckpointTool` 的 `list` action 与
+/// `find_checkpoint_for_turn` 共用。
 pub fn list_checkpoints(base: &Path, session_id: ThreadId) -> std::io::Result<Vec<RolloutRecord>> {
-    let Some(path) = find_session_path(base, session_id) else {
+    let paths = crate::reader::session_files(base, session_id)?;
+    if paths.is_empty() {
         return Ok(Vec::new());
-    };
-    let body = std::fs::read_to_string(&path)?;
+    }
     let mut out = Vec::new();
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<RolloutRecord>(line)
-            && matches!(rec, RolloutRecord::Checkpoint { .. })
-        {
-            out.push(rec);
+    for path in paths {
+        let body = std::fs::read_to_string(&path)?;
+        for line in body.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<RolloutRecord>(line)
+                && matches!(rec, RolloutRecord::Checkpoint { .. })
+            {
+                out.push(rec);
+            }
         }
     }
     Ok(out)

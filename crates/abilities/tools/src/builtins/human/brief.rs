@@ -2,9 +2,13 @@
 //!
 //! 整理附件/上下文为简短 briefing,供 LLM 快速消费。
 
+use std::io::Read as _;
+use std::path::Path;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::sandbox::{open_readonly, resolve_readable_path};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use zhuye_protocol::ContentBlock;
 
@@ -29,7 +33,7 @@ impl Tool for BriefTool {
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional file paths (stub: echoed only)"
+                    "description": "Optional readable file paths to preview and include in the briefing"
                 },
                 "max_chars": {
                     "type": "integer",
@@ -45,7 +49,11 @@ impl Tool for BriefTool {
         true
     }
 
-    async fn execute(&self, _ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let title =
             args.get("title")
                 .and_then(|v| v.as_str())
@@ -66,11 +74,30 @@ impl Tool for BriefTool {
             },
         );
 
-        let body = if content.is_empty() && !paths.is_empty() {
-            format!("Attachments: {}", paths.join(", "))
-        } else {
-            content.to_string()
-        };
+        let mut sections: Vec<String> = Vec::new();
+        if !content.trim().is_empty() {
+            sections.push(content.to_string());
+        }
+        let mut read_paths: Vec<String> = Vec::new();
+        if !paths.is_empty() {
+            let ws = ctx.workspace_path();
+            for p in &paths {
+                let abs = resolve_readable_path(&ws, Path::new(p));
+                let preview = match abs.and_then(|resolved| {
+                    open_readonly(&resolved).map_err(|e| ToolError::Io(e.to_string()))
+                }) {
+                    Ok(pinned) => {
+                        let mut buf = Vec::new();
+                        let _ = pinned.file.take(2048).read_to_end(&mut buf);
+                        read_paths.push(p.clone());
+                        String::from_utf8_lossy(&buf).into_owned()
+                    }
+                    Err(e) => format!("[unreadable: {e}]"),
+                };
+                sections.push(format!("### {p}\n{preview}"));
+            }
+        }
+        let body = sections.join("\n\n");
 
         let truncated = if body.chars().count() > max_chars {
             body.chars().take(max_chars).collect::<String>() + "…"
@@ -86,6 +113,7 @@ impl Tool for BriefTool {
                 "title": title,
                 "chars": truncated.chars().count(),
                 "paths": paths,
+                "read_paths": read_paths,
             }),
             elapsed_ms: 0,
         })

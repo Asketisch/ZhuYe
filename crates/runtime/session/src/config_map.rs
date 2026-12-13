@@ -187,6 +187,19 @@ pub fn apply_zhuye_config(
     cfg.strict_tool_journal = zhuye_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
     cfg.serial_turns = zhuye_cfg.turn_scheduling.as_ref().is_some_and(|s| s.serial);
     cfg.task_budget_limits = zhuye_cfg.task_budget.as_ref().map(|s| s.limits());
+    cfg = cfg.with_per_turn_input_tokens(
+        zhuye_cfg
+            .token_budget
+            .as_ref()
+            .and_then(|s| s.per_turn_input_tokens),
+    );
+    cfg = cfg.with_ask_user_question_timeout_secs(
+        zhuye_cfg
+            .ask_user_question
+            .as_ref()
+            .and_then(|s| s.resolved())
+            .map(|r| r.default_timeout_secs),
+    );
     cfg.dynamic_context = zhuye_cfg
         .dynamic_context
         .as_ref()
@@ -276,6 +289,24 @@ pub fn apply_permission_layers(
 }
 
 /// 构造包含全部内置工具（含受门控控制的工具与 AST 工具）的默认工具注册表。
+/// 构造并填满内置工具的注册表，同时注入 `[ask_user_question]` 的题数/选项上限与门控开关。
+pub fn default_tool_registry_with_options(
+    ask_user_question_max: Option<u32>,
+    ask_user_question_max_options: Option<u8>,
+    gates: zhuye_tools::BundledToolGates,
+) -> std::sync::Arc<zhuye_tools::ToolRegistry> {
+    let reg = default_tool_registry(ask_user_question_max, gates);
+    if let Some(max_options) = ask_user_question_max_options {
+        reg.register(std::sync::Arc::new(
+            zhuye_tools::builtins::AskUserQuestionTool {
+                max_questions: ask_user_question_max.unwrap_or(4).clamp(1, 4) as u8,
+                max_options: max_options.clamp(1, 4),
+            },
+        ));
+    }
+    reg
+}
+
 pub fn default_tool_registry(
     ask_user_question_max: Option<u32>,
     gates: BundledToolGates,

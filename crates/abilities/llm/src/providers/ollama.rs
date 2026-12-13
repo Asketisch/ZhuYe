@@ -118,9 +118,8 @@ impl ModelClient for OllamaClient {
             prompt_caching: false,
             // Ollama 无 `thinking` 字段;`ChatRequest.thinking` 透传时被忽略。
             extended_thinking: false,
-            // vision 模型(llama3.2-vision / llava)支持图片,但 provider
-            // 层静态 false;目前 tools 也没 image 工具,留 v0.4。
-            vision: false,
+            // Ollama 原生与 ImageViewTool 均已支持 base64 图片输入(`msg["images"]`)。
+            vision: true,
             // Ollama 支持 `format: "json"` 强制 JSON 输出。
             json_mode: true,
             // Ollama 接受单字符串 system prompt,无多 block 概念。
@@ -286,6 +285,7 @@ fn stream_ndjson(
     async_stream::stream! {
         let mut buf: Vec<u8> = Vec::new();
         let mut stream = byte_stream;
+        let mut saw_done = false;
         loop {
             tokio::select! {
                 biased;
@@ -301,6 +301,13 @@ fn stream_ndjson(
                                 match evt {
                                     Ok(events) => {
                                         for ev in events {
+                                            if matches!(
+                                                ev,
+                                                ChatEvent::MessageStop
+                                                    | ChatEvent::MessageStopTruncated { .. }
+                                            ) {
+                                                saw_done = true;
+                                            }
                                             yield Ok(ev);
                                         }
                                     }
@@ -310,6 +317,13 @@ fn stream_ndjson(
                                     }
                                 }
                             }
+                        }
+                        // 修复原因/依据：Ollama NDJSON 流在未收到 `done: true` 结束帧前断开时，
+                        // 原先静默返回会导致上层误判为正常结束；现报错 SseParse 交由重试/重连。
+                        if !saw_done {
+                            yield Err(LlmError::SseParse(
+                                "ollama stream ended unexpectedly before done=true".into(),
+                            ));
                         }
                         return;
                     };
@@ -327,6 +341,13 @@ fn stream_ndjson(
                                     match evt {
                                         Ok(events) => {
                                             for ev in events {
+                                                if matches!(
+                                                    ev,
+                                                    ChatEvent::MessageStop
+                                                        | ChatEvent::MessageStopTruncated { .. }
+                                                ) {
+                                                    saw_done = true;
+                                                }
                                                 yield Ok(ev);
                                             }
                                         }
@@ -405,7 +426,14 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
             cached_tokens: 0,
             cache_write_tokens: 0,
         });
-        out.push(ChatEvent::MessageStop);
+        let done_reason = v.get("done_reason").and_then(|x| x.as_str()).unwrap_or("");
+        if done_reason == "length" {
+            out.push(ChatEvent::MessageStopTruncated {
+                stop_reason: "length".to_string(),
+            });
+        } else {
+            out.push(ChatEvent::MessageStop);
+        }
         return out;
     }
 
@@ -418,11 +446,16 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
             }
         }
         // tool calls (Ollama 原生格式:`{"function": {"name": ..., "arguments": {...}}}`)
+        // 修复原因/依据：同一 chunk 的 `tool_calls` 数组可返回多个并行工具调用，原先仅取 `tcs.first()`
+        // 静默丢弃后续 tool calls；现逐项全部发出。
         if let Some(tcs) = msg.get("tool_calls").and_then(|x| x.as_array()) {
-            // 只取第一个 tool call —— Ollama 流里每个 chunk 一次只产一个。
-            // 多 tool_call 的场景靠 core 后续 turn 重新触发。
-            if let Some(tc) = tcs.first() {
-                let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            for (idx, tc) in tcs.iter().enumerate() {
+                let raw_id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let id = if raw_id.is_empty() && tcs.len() > 1 {
+                    format!("ollama-tc-{idx}")
+                } else {
+                    raw_id.to_string()
+                };
                 let name = tc
                     .get("function")
                     .and_then(|f| f.get("name"))
@@ -435,7 +468,7 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
                     .unwrap_or(Value::Null);
                 let args_str = serde_json::to_string(&args_val).unwrap_or_default();
                 out.push(ChatEvent::ToolUseStart {
-                    id: id.to_string(),
+                    id,
                     name: name.to_string(),
                     input_json: args_str,
                 });
@@ -993,8 +1026,48 @@ mod tests {
         assert!(c.json_mode);
         assert!(!c.prompt_caching);
         assert!(!c.extended_thinking);
-        assert!(!c.vision);
+        assert!(c.vision);
         assert!(!c.system_blocks);
+    }
+
+    #[test]
+    fn parse_chunk_emits_multiple_tool_calls_and_length_truncation() {
+        let multi = serde_json::json!({
+            "model": "qwen2.5",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "read", "arguments": {"path": "a.rs"}}},
+                    {"function": {"name": "read", "arguments": {"path": "b.rs"}}}
+                ]
+            },
+            "done": false
+        });
+        let evs = parse_chunk(&multi);
+        let tools: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ToolUseStart { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert_ne!(tools[0].0, tools[1].0);
+
+        let trunc = serde_json::json!({
+            "model": "qwen2.5",
+            "message": {"role": "assistant", "content": ""},
+            "done": true,
+            "done_reason": "length",
+            "prompt_eval_count": 10,
+            "eval_count": 20
+        });
+        let done_evs = parse_chunk(&trunc);
+        assert!(done_evs.iter().any(|e| matches!(
+            e,
+            ChatEvent::MessageStopTruncated { stop_reason } if stop_reason == "length"
+        )));
     }
 
     #[test]

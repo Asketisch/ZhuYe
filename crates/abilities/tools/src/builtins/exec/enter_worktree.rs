@@ -1,7 +1,5 @@
 //! `EnterWorktree` —— 创建临时分支 + git worktree,热切换 agent workspace。
 
-use std::path::PathBuf;
-
 use async_trait::async_trait;
 use serde_json::Value;
 use zhuye_protocol::PermissionMode;
@@ -67,10 +65,18 @@ impl Tool for EnterWorktreeTool {
         let git_root = git_root(&original)?;
         let branch = sanitize_branch_name(args.get("branch").and_then(|v| v.as_str()));
         let base_ref = args.get("base_ref").and_then(|v| v.as_str());
-        let worktree_path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map_or_else(|| default_worktree_path(&git_root, &branch), PathBuf::from);
+        let worktree_path = match args.get("path").and_then(|v| v.as_str()) {
+            Some(p) => {
+                // 修复原因/依据：此前直接对用户输入做 `PathBuf::from(p)`，未校验写根归属与符号链接逃逸；
+                // 统一走 `resolve_writable_path` 限定在允许可写根目录并拦截受保护元数据目录。
+                crate::sandbox::resolve_writable_path(
+                    &original,
+                    &ctx.os_sandbox_writable,
+                    std::path::Path::new(p),
+                )?
+            }
+            None => default_worktree_path(&git_root, &branch),
+        };
 
         if worktree_path.exists() {
             return Err(ToolError::Execution(format!(

@@ -118,6 +118,11 @@ impl HookEngine {
         self.disabled.read().contains(name)
     }
 
+    /// hook 是否已注册且处于激活状态（未被禁用）。
+    pub fn has_active_hook(&self, name: &str) -> bool {
+        self.hooks.read().iter().any(|h| h.name() == name) && !self.disabled.read().contains(name)
+    }
+
     /// 列出所有已注册 hook 的名字 —— 用于 UI / 测试。
     /// 顺序按注册序,与 `register` 调用次序一致。
     pub fn hook_names(&self) -> Vec<String> {
@@ -320,18 +325,59 @@ impl HookEngine {
             }
         }
 
-        // 优先级 1:Deny 直接胜出。
-        if let Some(reason) = deny_reason {
-            let mut parts: Vec<HookDecision> = vec![HookDecision::Deny { reason }];
+        let append_side_effects = |parts: &mut Vec<HookDecision>,
+                                   switched_model: Option<HookDecision>,
+                                   modified: Option<serde_json::Value>,
+                                   permission_override: Option<zhuye_protocol::PermissionMode>,
+                                   cooldowns: Vec<HookDecision>,
+                                   emitted_events: Vec<HookDecision>,
+                                   hidden_tools: Vec<String>,
+                                   preserve_on_wrapup: bool,
+                                   rewritten_output: Option<HookDecision>,
+                                   scheduled_turns: Vec<HookDecision>,
+                                   injected: Vec<SystemMessage>| {
+            if let Some(sw) = switched_model {
+                parts.push(sw);
+            }
             if let Some(v) = modified {
                 parts.push(HookDecision::ModifyArgs(v));
             }
             if let Some(mode) = permission_override {
                 parts.push(HookDecision::PermissionOverride(mode));
             }
+            parts.extend(cooldowns);
+            parts.extend(emitted_events);
+            if !hidden_tools.is_empty() || preserve_on_wrapup {
+                parts.push(HookDecision::FilterTools {
+                    hide: hidden_tools,
+                    preserve_on_wrapup,
+                });
+            }
+            if let Some(rw) = rewritten_output {
+                parts.push(rw);
+            }
+            parts.extend(scheduled_turns);
             for m in injected {
                 parts.push(HookDecision::InjectMessage(m));
             }
+        };
+
+        // 优先级 1:Deny 直接胜出；其余副作用变体仍按序保留，防止并行 hook 的事件/冷却等信号被静默丢弃。
+        if let Some(reason) = deny_reason {
+            let mut parts: Vec<HookDecision> = vec![HookDecision::Deny { reason }];
+            append_side_effects(
+                &mut parts,
+                switched_model,
+                modified,
+                permission_override,
+                cooldowns,
+                emitted_events,
+                hidden_tools,
+                preserve_on_wrapup,
+                rewritten_output,
+                scheduled_turns,
+                injected,
+            );
             return if parts.len() == 1 {
                 parts.remove(0)
             } else {
@@ -342,15 +388,19 @@ impl HookEngine {
         // 优先级 2:Ask 优先于副作用,但次于 Deny。
         if let Some(reason) = ask_reason {
             let mut parts: Vec<HookDecision> = vec![HookDecision::Ask { reason }];
-            if let Some(v) = modified {
-                parts.push(HookDecision::ModifyArgs(v));
-            }
-            if let Some(mode) = permission_override {
-                parts.push(HookDecision::PermissionOverride(mode));
-            }
-            for m in injected {
-                parts.push(HookDecision::InjectMessage(m));
-            }
+            append_side_effects(
+                &mut parts,
+                switched_model,
+                modified,
+                permission_override,
+                cooldowns,
+                emitted_events,
+                hidden_tools,
+                preserve_on_wrapup,
+                rewritten_output,
+                scheduled_turns,
+                injected,
+            );
             return if parts.len() == 1 {
                 parts.remove(0)
             } else {
@@ -360,30 +410,19 @@ impl HookEngine {
 
         // 优先级 3:按确定性顺序合并副作用(SwitchModel > ModifyArgs > CooldownCredential > InjectMessage)。
         let mut parts: Vec<HookDecision> = Vec::new();
-        if let Some(sw) = switched_model {
-            parts.push(sw);
-        }
-        if let Some(v) = modified {
-            parts.push(HookDecision::ModifyArgs(v));
-        }
-        if let Some(mode) = permission_override {
-            parts.push(HookDecision::PermissionOverride(mode));
-        }
-        parts.extend(cooldowns);
-        parts.extend(emitted_events);
-        if !hidden_tools.is_empty() || preserve_on_wrapup {
-            parts.push(HookDecision::FilterTools {
-                hide: hidden_tools,
-                preserve_on_wrapup,
-            });
-        }
-        if let Some(rw) = rewritten_output {
-            parts.push(rw);
-        }
-        parts.extend(scheduled_turns);
-        for m in injected {
-            parts.push(HookDecision::InjectMessage(m));
-        }
+        append_side_effects(
+            &mut parts,
+            switched_model,
+            modified,
+            permission_override,
+            cooldowns,
+            emitted_events,
+            hidden_tools,
+            preserve_on_wrapup,
+            rewritten_output,
+            scheduled_turns,
+            injected,
+        );
         if parts.is_empty() {
             HookDecision::Allow
         } else if parts.len() == 1 {
@@ -795,6 +834,15 @@ mod tests {
                 reason: "policy stop".into(),
             },
         ]);
-        assert!(matches!(denied, HookDecision::Deny { .. }));
+        // 修复原因/依据:Deny 获胜同时保留 SwitchModel 等正交副作用变体，统一通过 resolve() 验证。
+        let denied_resolved = denied.resolve();
+        assert_eq!(denied_resolved.deny_reason.as_deref(), Some("policy stop"));
+        assert_eq!(
+            denied_resolved
+                .switched_model
+                .as_ref()
+                .map(|s| s.model_spec.as_str()),
+            Some("stub/b")
+        );
     }
 }

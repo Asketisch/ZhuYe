@@ -224,11 +224,32 @@ fn create_snapshot(
         format!("{CHECKPOINT_SUBJECT_PREFIX} {label}")
     };
     // `--no-verify` 跳过 pre-commit hook:checkpoint 是安全网,不该被项目
-    // 自己的 lint/format hook 挡住而静默失败。
-    run_git(
-        cwd,
-        &["commit", "--no-verify", "-m", &subject, "--allow-empty"],
-    )?;
+    // 自己的 lint/format hook 挡住而静默失败；若当前仓库未配置 Git 身份则临时兜底，
+    // 避免新仓库或无全局配置的容器环境创建安全快照失败。
+    let has_identity = run_git(cwd, &["config", "--get", "user.name"])
+        .is_ok_and(|s| !s.trim().is_empty())
+        && run_git(cwd, &["config", "--get", "user.email"]).is_ok_and(|s| !s.trim().is_empty());
+    if has_identity {
+        run_git(
+            cwd,
+            &["commit", "--no-verify", "-m", &subject, "--allow-empty"],
+        )?;
+    } else {
+        run_git(
+            cwd,
+            &[
+                "-c",
+                "user.name=ZhuYe",
+                "-c",
+                "user.email=checkpoint@zhuye.local",
+                "commit",
+                "--no-verify",
+                "-m",
+                &subject,
+                "--allow-empty",
+            ],
+        )?;
+    }
     let sha = run_git(cwd, &["rev-parse", "HEAD"])?.trim().to_string();
     // 完整 SHA 避免短前缀碰撞;打标签失败时不能继续回退。
     let tag = format!("{CHECKPOINT_TAG_PREFIX}{sha}");
@@ -327,8 +348,8 @@ pub fn rewind(cwd: &Path, sha: &str) -> Result<(Checkpoint, Option<Checkpoint>),
         return Err(GitError::NotARepo);
     }
     // 校验目标确实是本模块创建的 checkpoint,避免畸形/任意 sha 被打进
-    // `reset --hard`。
-    let target = find_checkpoint(cwd, sha, 200)?;
+    // `reset --hard`（与 `create`/`head_is_checkpoint` 统一不设 200 条扫描上限）。
+    let target = find_checkpoint(cwd, sha, usize::MAX)?;
 
     // 修复原因：安全快照遵守 .gitignore，reset --hard 却会覆盖与目标树冲突的忽略文件。
     reject_ignored_collisions(cwd, &target.sha)?;

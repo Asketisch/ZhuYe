@@ -229,23 +229,26 @@ pub fn prompt_for_closure(
                 RuntimeError::PromptBuilder(format!("no spec for participant '{}'", agent.0))
             })?;
             let user_prompt = render_user_prompt(&inner.ctx.topic, &agent, round, &snapshot);
+            if let Some(slot) = inner.ctx.toolset_usage.get(&agent) {
+                *slot.lock() = None;
+            }
             let spawned = inner
                 .ctx
                 .factory
                 .spawn(spec, vec![], user_prompt)
                 .await
                 .map_err(|e| RuntimeError::PromptBuilder(format!("spawn failed: {e}")))?;
-            // v0.2.4 起:抓取 token usage 写回 toolset_usage 槽,让下一条
-            // SendMessageTool.execute() 把它复制到出站 DiscussionMessage。
+            // 抓取真实 token 用量并立即按 (agent, round) 回填到 bus transcript，
+            // 消除 SendMessageTool 在执行期读到上一轮残留的 1 轮滞后。
             let result = spawned
                 .collect_result_with_usage()
                 .await
                 .map_err(|e| RuntimeError::PromptBuilder(format!("collect_result failed: {e}")))?;
-            if let (Some(slot), Some(usage)) = (
-                inner.ctx.toolset_usage.get(&agent),
-                result.token_usage.clone(),
-            ) {
-                *slot.lock() = Some(usage);
+            if let Some(usage) = result.token_usage.as_ref() {
+                inner.bus.attach_turn_usage(&agent, round, usage);
+                if let Some(slot) = inner.ctx.toolset_usage.get(&agent) {
+                    *slot.lock() = Some(usage.clone());
+                }
             }
             debug!(
                 participant = %agent.0,
@@ -370,9 +373,18 @@ fn judge_system_prompt() -> String {
 /// 解析为 [`JudgeVerdict`]。裁判沿用工厂的默认模型路由;spawn / 解析
 /// 失败都以 Err(String) 返回(调用方 runtime 回退自报共识路径)。
 pub fn make_judge_closure(factory: Arc<SubAgentFactory>) -> Arc<crate::models::JudgeCallback> {
+    make_judge_closure_with_bus(factory, None)
+}
+
+/// 构造带用量记账的 LLM 裁判闭包；若提供 `bus`，将裁判子代理消耗的 token 写入 `bus.judge_usage()`。
+pub fn make_judge_closure_with_bus(
+    factory: Arc<SubAgentFactory>,
+    bus: Option<MessageBus>,
+) -> Arc<crate::models::JudgeCallback> {
     use crate::models::{JudgeVerdict, MessageKind as MK};
     Arc::new(move |round, transcript| {
         let factory = factory.clone();
+        let bus = bus.clone();
         Box::pin(async move {
             // 渲染 transcript(全部消息,含轮次与发送者)。
             let mut body = String::new();
@@ -407,12 +419,15 @@ pub fn make_judge_closure(factory: Arc<SubAgentFactory>) -> Arc<crate::models::J
                 .spawn(spec, vec![], prompt)
                 .await
                 .map_err(|e| format!("judge spawn failed: {e}"))?;
-            let text = spawned
-                .collect_result()
+            let result = spawned
+                .collect_result_with_usage()
                 .await
                 .map_err(|e| format!("judge collect failed: {e}"))?;
-            JudgeVerdict::parse(&text)
-                .inspect_err(|_| warn!(round, raw = %text, "judge verdict parse failed"))
+            if let (Some(b), Some(usage)) = (&bus, result.token_usage) {
+                b.add_judge_usage(usage);
+            }
+            JudgeVerdict::parse(&result.text)
+                .inspect_err(|_| warn!(round, raw = %result.text, "judge verdict parse failed"))
         })
     })
 }

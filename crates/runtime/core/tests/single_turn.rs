@@ -1810,3 +1810,52 @@ async fn token_budget_exceeded_still_emits_token_count() {
         Some(zhuye_protocol::TurnStatus::TokenBudgetExceeded)
     );
 }
+
+#[tokio::test]
+async fn per_turn_input_tokens_exceeded_blocks_before_model_call() {
+    let registry = Arc::new(ModelRegistry::new());
+    let stub = Arc::new(StubClient::new(vec![
+        ChatEvent::MessageStart {
+            id: "m1".into(),
+            model: "stub-1".into(),
+        },
+        ChatEvent::ContentDelta("should not reach model".into()),
+        ChatEvent::MessageStop,
+    ]));
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_per_turn_input_tokens(Some(4));
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+    let mut handle = thread
+        .submit(make_sub(
+            "this prompt intentionally exceeds the four token input limit",
+        ))
+        .await;
+
+    let mut codes = Vec::new();
+    let mut aborted = false;
+    let mut completed = false;
+    let mut saw_message = false;
+    while let Some(ev) = handle.next().await {
+        match ev.msg {
+            EventMsg::Error(e) => codes.push(e.code),
+            EventMsg::TurnAborted(_) => aborted = true,
+            EventMsg::TurnComplete(_) => completed = true,
+            EventMsg::AgentMessage(_) | EventMsg::AgentMessageDelta(_) => saw_message = true,
+            _ => {}
+        }
+    }
+    assert!(codes.contains(&"per_turn_input_tokens_exceeded".to_string()));
+    assert!(!codes.contains(&"token_budget_exhausted".to_string()));
+    assert!(aborted, "超单轮输入预算应中止当前回合");
+    assert!(!completed, "拦截路径不得提前发 TurnComplete");
+    assert!(!saw_message, "拦截后不应真正发出模型请求并返回正文");
+}

@@ -62,11 +62,37 @@ fn load_from_file(
         path: path.clone(),
         source: e,
     })?;
-    let parsed: std::collections::BTreeMap<String, RawMcpServer> = serde_json::from_str(&text)
-        .map_err(|e| PluginError::ManifestParse {
+    let root_val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| PluginError::ManifestParse {
             path: path.clone(),
             message: e.to_string(),
         })?;
+    let Some(root_obj) = root_val.as_object() else {
+        return Err(PluginError::ManifestParse {
+            path,
+            message: "mcp config root must be a JSON object".into(),
+        });
+    };
+    // 兼容 `.mcp.json` 外层 `{ "mcpServers": { "<name>": { ... } } }` 与直接顶层 `{ "<name>": { ... } }` 两种格式；
+    // 若存在 `"mcpServers"` 对象且其自身不是单条 server 声明(不含 command/url)，则解包内层映射。
+    let servers_obj = match root_obj.get("mcpServers").and_then(|v| v.as_object()) {
+        Some(inner) if !inner.contains_key("command") && !inner.contains_key("url") => inner,
+        _ => root_obj,
+    };
+    let mut parsed: std::collections::BTreeMap<String, RawMcpServer> =
+        std::collections::BTreeMap::new();
+    for (name, val) in servers_obj {
+        // 跳过 `$schema` 等顶层字符串元数据键。
+        if !val.is_object() {
+            continue;
+        }
+        let raw: RawMcpServer =
+            serde_json::from_value(val.clone()).map_err(|e| PluginError::ManifestParse {
+                path: path.clone(),
+                message: format!("mcp server {name:?}: {e}"),
+            })?;
+        parsed.insert(name.clone(), raw);
+    }
     let mut out = Vec::new();
     for (name, raw) in parsed {
         let cfg = expand_config(raw.into_config(), plugin_root);
@@ -140,6 +166,11 @@ fn expand_config(cfg: McpServerConfig, plugin_root: &Path) -> McpServerConfig {
                 .collect()
         }),
         env: cfg.env.map(|m| {
+            m.into_iter()
+                .map(|(k, v)| (k, super::expand_plugin_root(&v, plugin_root)))
+                .collect()
+        }),
+        headers: cfg.headers.map(|m| {
             m.into_iter()
                 .map(|(k, v)| (k, super::expand_plugin_root(&v, plugin_root)))
                 .collect()
@@ -280,5 +311,46 @@ mod tests {
         // 若文件存在且路径合法但不在 plugin_root,会被 Validation 拦下。
         // 此处 catch-all,因为无法保证 /etc/passwd 在所有平台存在。
         let _ = result;
+    }
+
+    #[test]
+    fn load_unwraps_mcp_servers_wrapper_and_expands_claude_plugin_root_in_headers() {
+        let tmp = TempDir::new().unwrap();
+        let mcp_json = tmp.path().join(".mcp.json");
+        std::fs::write(
+            &mcp_json,
+            r#"{
+                "$schema": "https://example.com/mcp.json",
+                "mcpServers": {
+                    "wrapped": {
+                        "transport": "http",
+                        "url": "https://example.com/mcp",
+                        "headers": {
+                            "X-Plugin-Root": "${CLAUDE_PLUGIN_ROOT}/res"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(
+            &McpServerSpec::Path(".mcp.json".into()),
+            tmp.path(),
+            "ext-demo",
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].original_name, "wrapped");
+        assert_eq!(loaded[0].transport, McpTransportKind::Http);
+        let root_str = tmp.path().display().to_string();
+        assert_eq!(
+            loaded[0]
+                .config
+                .headers
+                .as_ref()
+                .and_then(|h| h.get("X-Plugin-Root"))
+                .map(String::as_str),
+            Some(format!("{root_str}/res").as_str())
+        );
     }
 }

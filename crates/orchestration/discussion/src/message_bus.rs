@@ -101,6 +101,8 @@ struct MessageBusInner {
     mailboxes: Mutex<HashMap<AgentId, AgentMailbox>>,
     /// 全量 transcript(append-only)。
     transcript: Mutex<Vec<DiscussionMessage>>,
+    /// 裁判模型各轮消耗的 token 用量记录。
+    judge_usage: Mutex<Vec<zhuye_protocol::TokenUsage>>,
     /// 下一个 `MessageId` 自增器。
     next_id: Mutex<MessageId>,
 }
@@ -127,6 +129,7 @@ impl MessageBus {
                 discussion_id,
                 mailboxes: Mutex::new(mailboxes),
                 transcript: Mutex::new(Vec::new()),
+                judge_usage: Mutex::new(Vec::new()),
                 next_id: Mutex::new(MessageId(0)),
             }),
         }
@@ -180,6 +183,50 @@ impl MessageBus {
     /// transcript 当前长度(廉价)。
     pub fn transcript_len(&self) -> usize {
         self.inner.transcript.lock().len()
+    }
+
+    /// 将参与者在 `round` 回合实际消耗的 token 用量回填到其在 `transcript` 中刚发出的消息上。
+    ///
+    /// 修复原因/依据：此前 `prompt_for_closure` 等子代理执行完并调用
+    /// `collect_result_with_usage()` 后才写入共享槽，导致 `SendMessageTool` 在执行期
+    /// 读到的始终是上一轮滞后值（首轮丢失、末轮永久丢失）。改为回合结束后按
+    /// `(from, round)` 就地补齐尚未记账的最后一条消息，既无滞后也避免同轮多条重复累加。
+    pub fn attach_turn_usage(
+        &self,
+        from: &AgentId,
+        round: u32,
+        usage: &zhuye_protocol::TokenUsage,
+    ) {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("input".to_string(), usage.input_tokens);
+        map.insert("output".to_string(), usage.output_tokens);
+        map.insert("cached".to_string(), usage.cached_tokens);
+        map.insert("cache_write".to_string(), usage.cache_write_tokens);
+        if usage.input_tokens == 0
+            && usage.output_tokens == 0
+            && usage.cached_tokens == 0
+            && usage.cache_write_tokens == 0
+        {
+            return;
+        }
+        let mut guard = self.inner.transcript.lock();
+        if let Some(msg) = guard
+            .iter_mut()
+            .rev()
+            .find(|m| m.from == *from && m.round == round && m.token_usage.is_empty())
+        {
+            msg.token_usage = map;
+        }
+    }
+
+    /// 记录一次 LLM 裁判检验消耗的 token 用量。
+    pub fn add_judge_usage(&self, usage: zhuye_protocol::TokenUsage) {
+        self.inner.judge_usage.lock().push(usage);
+    }
+
+    /// 返回迄今全部裁判调用的 token 用量列表。
+    pub fn judge_usage(&self) -> Vec<zhuye_protocol::TokenUsage> {
+        self.inner.judge_usage.lock().clone()
     }
 
     /// 路由一条消息:
@@ -548,5 +595,42 @@ mod tests {
             "a 不应收到幽灵消息"
         );
         assert!(bus.transcript().is_empty(), "失败投递不应污染 transcript");
+    }
+
+    #[tokio::test]
+    async fn attach_turn_usage_and_judge_usage_record_accurately() {
+        let did = DiscussionId::new();
+        let alice = AgentId("alice".into());
+        let bob = AgentId("bob".into());
+        let bus = MessageBus::new(did, vec![alice.clone(), bob.clone()], 4);
+        bus.route(mk_msg(did, alice.clone(), "round 0 msg", vec![], 0))
+            .await
+            .unwrap();
+        let usage_r0 = zhuye_protocol::TokenUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cached_tokens: 10,
+            cache_write_tokens: 5,
+            total_tokens: 150,
+        };
+        bus.attach_turn_usage(&alice, 0, &usage_r0);
+        let t = bus.transcript();
+        assert_eq!(t.len(), 1);
+        let proto = t[0].token_usage_as_protocol().expect("应已补齐首轮用量");
+        assert_eq!(proto.input_tokens, 120);
+        assert_eq!(proto.output_tokens, 30);
+        assert_eq!(proto.cached_tokens, 10);
+        assert_eq!(proto.cache_write_tokens, 5);
+
+        // 裁判用量单独累计且可读取。
+        bus.add_judge_usage(zhuye_protocol::TokenUsage {
+            input_tokens: 50,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 70,
+        });
+        assert_eq!(bus.judge_usage().len(), 1);
+        assert_eq!(bus.judge_usage()[0].output_tokens, 20);
     }
 }

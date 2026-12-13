@@ -278,6 +278,10 @@ pub struct ToolContext {
     /// 执行前由 `ToolAuthorizer` 预先完成规范化路径与越界写授权后的句柄。
     #[doc(hidden)]
     pub preauthorized_write: Option<PreauthorizedWrite>,
+    /// 标记是否已通过 `ToolAuthorizer` 完成前置审批门仲裁，防止 `rewind` 等自带
+    /// 审批逻辑的复合工具在经队列调度时向用户重复弹窗两次。
+    #[doc(hidden)]
+    pub preauthorized_by_authorizer: bool,
     /// 按线程隔离的工具结果溢出定位注册表（供 `spill-locator` 等插件安全读取超长输出）。
     pub spill_registry: Option<Arc<crate::guards::result_budget::SpillRegistry>>,
 }
@@ -627,6 +631,7 @@ impl Default for ToolContext {
             pending_subagents: None,
             subagent_scope: false,
             preauthorized_write: None,
+            preauthorized_by_authorizer: false,
             spill_registry: None,
         }
     }

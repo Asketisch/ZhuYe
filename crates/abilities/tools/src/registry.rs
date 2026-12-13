@@ -189,6 +189,8 @@ fn is_at_least(mode: PermissionMode, floor: PermissionMode) -> bool {
 #[allow(clippy::type_complexity)] // pre-M5: simple type, complexity is acceptable
 pub struct ToolRegistry {
     tools: RwLock<HashMap<String, (ToolSource, Arc<dyn Tool>)>>,
+    /// `[mcp_servers.<name>].always_load = true` 豁免按需延迟的工具名集合。
+    always_load_tools: RwLock<std::collections::HashSet<String>>,
     /// F01:prompt_guard(工具定义侧扫描)。`None` = 不扫描
     /// (SDK 自建 registry / 单测默认路径);boot 路径按
     /// `[prompt_guard]`(默认开启)注入。
@@ -227,7 +229,13 @@ impl ToolRegistry {
     /// 返回 `true` = 应拒绝注册(Block 裁决);`false` = 放行
     /// (Allow,或 Review —— 放行但 warn + 计数)。builtin 不扫:
     /// 描述是编译期固定的可信内容,不是攻击面。
-    fn guard_rejects_definition(&self, source: &ToolSource, name: &str, description: &str) -> bool {
+    fn guard_rejects_definition(
+        &self,
+        source: &ToolSource,
+        name: &str,
+        description: &str,
+        parameters_schema: Option<&serde_json::Value>,
+    ) -> bool {
         use zhuye_sanitize::prompt_guard::Verdict;
         if !source.is_external() {
             return false;
@@ -236,7 +244,7 @@ impl ToolRegistry {
         let Some(guard) = guard else {
             return false;
         };
-        let scan = guard.scan_tool_definition(name, description);
+        let scan = guard.scan_tool_definition_with_schema(name, description, parameters_schema);
         let codes: Vec<&str> = scan.findings.iter().map(|f| f.code.as_str()).collect();
         let stats = self.guard_stats.read().clone();
         match scan.verdict {
@@ -287,6 +295,11 @@ impl ToolRegistry {
     /// 老代码(before v1.3)暂保持原行为不变,boot 路径会切到新 API。
     pub fn register_with_source(&self, source: ToolSource, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();
+        let schema = tool.parameters_schema();
+        // 修复原因：此前 `register_with_source` 绕过了外部工具定义提示注入扫描（影响 `serve` 远程工具等入口）。
+        if self.guard_rejects_definition(&source, &name, tool.description(), Some(&schema)) {
+            return;
+        }
         self.tools.write().insert(name, (source, tool));
     }
 
@@ -298,7 +311,8 @@ impl ToolRegistry {
     /// F01:外部源先过 prompt_guard 工具定义扫描,`Block` 拒绝注册。
     pub fn register_with_source_floor(&self, source: ToolSource, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();
-        if self.guard_rejects_definition(&source, &name, tool.description()) {
+        let schema = tool.parameters_schema();
+        if self.guard_rejects_definition(&source, &name, tool.description(), Some(&schema)) {
             return;
         }
         let floor = source.permission_floor();
@@ -368,9 +382,23 @@ impl ToolRegistry {
     /// 无身份 `Plugin` 变体全源清空的误伤)。
     pub fn unregister_source(&self, source: &ToolSource) -> usize {
         let mut map = self.tools.write();
-        let before = map.len();
-        map.retain(|_, (s, _)| s != source);
-        before - map.len()
+        let mut removed_names = Vec::new();
+        map.retain(|name, (s, _)| {
+            if s == source {
+                removed_names.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let removed = removed_names.len();
+        if removed > 0 {
+            let mut always_load = self.always_load_tools.write();
+            for name in removed_names {
+                always_load.remove(&name);
+            }
+        }
+        removed
     }
 
     /// 非 `Builtin` 源工具的名字集合(Runtime / Plugin / Mcp / Remote)。
@@ -402,7 +430,26 @@ impl ToolRegistry {
     ///
     /// 内部锁不向外暴露 —— caller 不需要关心三个 source 的存储细节。
     pub fn unregister(&self, name: &str) -> bool {
-        self.tools.write().remove(name).is_some()
+        let removed = self.tools.write().remove(name).is_some();
+        if removed {
+            self.always_load_tools.write().remove(name);
+        }
+        removed
+    }
+
+    /// 标记指定工具在 `tool_defer_enabled` 模式下仍始终下发完整 schema（不进入延迟目录）。
+    pub fn set_tool_always_load(&self, name: &str, always_load: bool) {
+        let mut set = self.always_load_tools.write();
+        if always_load {
+            set.insert(name.to_string());
+        } else {
+            set.remove(name);
+        }
+    }
+
+    /// 查询工具是否已标记为 `always_load` 豁免延迟加载。
+    pub fn is_tool_always_load(&self, name: &str) -> bool {
+        self.always_load_tools.read().contains(name)
     }
 
     /// 仅在没有同名工具注册的情况下才注册。返回 `true` 表示成功插入,
@@ -413,8 +460,16 @@ impl ToolRegistry {
     /// builtin `bash` 仍然能并存(MCP 走 `mcp__` 前缀隔离)。如出现
     /// 真冲突(同名 tool 重复 register),返回 `false` 提示 caller warn。
     pub fn register_if_absent(&self, source: ToolSource, tool: Arc<dyn Tool>) -> bool {
-        let mut map = self.tools.write();
         let name = tool.name().to_string();
+        if self.tools.read().contains_key(&name) {
+            return false;
+        }
+        let schema = tool.parameters_schema();
+        // 修复原因：统一 `register_if_absent` 的外部工具定义提示注入拦截。
+        if self.guard_rejects_definition(&source, &name, tool.description(), Some(&schema)) {
+            return false;
+        }
+        let mut map = self.tools.write();
         if map.contains_key(&name) {
             return false;
         }
@@ -436,7 +491,8 @@ impl ToolRegistry {
             return false;
         }
         drop(map); // guard 扫描不持 tools 写锁(只取自身两把读锁)。
-        if self.guard_rejects_definition(&source, &name, tool.description()) {
+        let schema = tool.parameters_schema();
+        if self.guard_rejects_definition(&source, &name, tool.description(), Some(&schema)) {
             return false;
         }
         let mut map = self.tools.write();
@@ -504,11 +560,14 @@ impl ToolRegistry {
     /// 按需加载后,这批工具不下发完整 schema,只进目录公告;模型经
     /// `deferred_call` 调用(queue 派发前展开成真实调用)。
     pub fn deferred_tool_names(&self) -> Vec<String> {
+        let always_load = self.always_load_tools.read();
         let mut names: Vec<String> = self
             .tools
             .read()
             .iter()
-            .filter(|(_, (s, _))| matches!(s, ToolSource::Mcp))
+            .filter(|(name, (s, _))| {
+                matches!(s, ToolSource::Mcp) && !always_load.contains(name.as_str())
+            })
             .map(|(name, _)| name.clone())
             .collect();
         names.sort();
@@ -1260,5 +1319,26 @@ mod tests {
             .collect();
         assert_eq!(n1, vec!["alpha", "beta", "mid", "zeta"]);
         assert_eq!(n1, n2, "不同 HashMap 注册顺序必须产出完全一致的工具序");
+    }
+
+    #[test]
+    fn deferred_tool_names_skips_always_load_mcp_tools() {
+        let reg = ToolRegistry::default();
+        reg.register_mcp_tool(Arc::new(DescTool("mcp__eager__ping", "ping")));
+        reg.register_mcp_tool(Arc::new(DescTool("mcp__lazy__pong", "pong")));
+        reg.set_tool_always_load("mcp__eager__ping", true);
+
+        assert_eq!(
+            reg.deferred_tool_names(),
+            vec!["mcp__lazy__pong".to_string()],
+            "always_load 工具必须从延迟目录剔除"
+        );
+        assert!(reg.is_tool_always_load("mcp__eager__ping"));
+
+        assert!(reg.unregister("mcp__eager__ping"));
+        assert!(
+            !reg.is_tool_always_load("mcp__eager__ping"),
+            "unregister 应同步清理 always_load 标记"
+        );
     }
 }

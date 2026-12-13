@@ -14,7 +14,7 @@ use zhuye_mcp::{
 };
 
 use zhuye_protocol::ThreadId;
-use zhuye_subagent::{CallSubAgentTool, SubAgentFactory};
+use zhuye_subagent::SubAgentFactory;
 use zhuye_tools::ToolRegistry;
 
 // ── M4 引导 ────────────────────────────────────────────────────────────
@@ -82,97 +82,24 @@ pub(crate) fn bootstrap_m5(
     registry: &SharedModelRegistry,
     tools: Arc<ToolRegistry>,
     thread_id: ThreadId,
-    parent_recorder: Arc<dyn zhuye_protocol::RolloutRecorder>,
+    parent_recorder: Option<Arc<dyn zhuye_protocol::RolloutRecorder>>,
     m4: &zhuye_core::config::M4Deps,
     initial_cfg: &zhuye_config::ZhuyeConfig,
 ) -> Arc<SubAgentFactory> {
-    // v1.x 功能 1:从 `[subagent_models]` 段构建独立 child registry,
-    // 让 subagent 用独立的 base_url + api_key + model。`None` = 父子共享。
-    let child_registry: Option<SharedModelRegistry> =
-        initial_cfg.to_child_registry().map(|reg| Arc::new(reg));
-    let factory = Arc::new(SubAgentFactory::new(
+    let base = zhuye_rollout::path::default_base();
+    zhuye_session::bootstrap_m5(
+        workspace,
+        agent_name,
+        model,
+        registry,
+        &tools,
         thread_id,
-        model.to_string(),
-        registry.clone(),
-        child_registry,
-        tools.clone(),
+        parent_recorder,
+        Some(base.as_path()),
+        m4,
+        initial_cfg,
         CancellationToken::new(),
-        Some(parent_recorder),
-    ));
-    // v1.12:子代理会话落盘 —— SessionMeta 带 parent_session_id,桌面
-    // 侧栏据血缘把子会话挂在父会话下(minimax code 形态)。
-    factory.set_rollout_base(zhuye_rollout::path::default_base());
-    factory.set_workspace(workspace.to_path_buf());
-    // v1.1.0 Phase 6 P0:把 `M4Deps` 里的 subagent registry 注入 factory,
-    // 后续 `CallSubAgentTool::execute` 写 + `pre_loop` 读走同一 Arc。
-    factory.set_subagent_registry(m4.subagent_registry.clone());
-    // v1.x 功能 6:注入父 skills catalog,让 subagent 也能 LoadSkill / 使用 skill。
-    factory.set_parent_skills(m4.skills.clone());
-
-    // v1.x 功能 2:合并 subagent spec —— 优先级
-    // TOML `[[subagents]]` > workspace `.zhuye/subagents/*.md`
-    // > home `~/.zhuye/subagents/*.md` > 硬编码 explorer(仅当全部为空时)。
-    let ws_subagents = workspace.join(".zhuye").join("subagents");
-    let home_subagents = zhuye_config::data_path_or_relative(&["subagents"]);
-    let home_md = zhuye_subagent::load_subagents_dir(&home_subagents).unwrap_or_default();
-    let ws_md = zhuye_subagent::load_subagents_dir(&ws_subagents).unwrap_or_default();
-    let toml_specs = initial_cfg.subagents.clone();
-    let mut configs = zhuye_subagent::merge_by_priority(vec![home_md, ws_md, toml_specs]);
-
-    // 全部源为空时回退硬编码 explorer(向后兼容)。v1.6:文案外置为
-    // 提示词库的 `subagent.explorer` section。v1.13:system_prompt 留空,
-    // 由 subagent 工厂在 spawn 时按**子代理实际模型**解析该 section
-    // (此前 `resolve("")` 在启动时焊死 default 层文案,换模型后角色
-    // 提示词不跟随);section 缺失时工厂回落通用兜底句。
-    if configs.is_empty() {
-        configs.push(zhuye_config::SubagentSpecConfig {
-            name: "Explorer".into(),
-            role: "explorer".into(),
-            model: None,
-            system_prompt: String::new(),
-            allowed_tools: vec!["bash".into(), "read".into(), "grep".into(), "glob".into()],
-            allowed_skills: vec![],
-            max_turns: None,
-        });
-    }
-
-    // v1.4 子代理可见性:`call_<role>` 是运行时动态注册的工具,不在静态
-    // `ALWAYS_ON_TOOLS` 中;而 `pre_loop` 按 `m4.skills.active_tool_names()`
-    // 计算 `effective_tools`(模型可见工具集)。不在此把 `call_<role>` 补入
-    // always-on 可见集,模型请求里就没有子代理工具的 schema,LLM 永远无法
-    // 委派(离线 mock provider 无视实际工具列表回放脚本,只能靠运行时
-    // 真实 LLM 测试暴露)。
-    let call_tool_names: Vec<String> = configs
-        .iter()
-        .map(|sc| format!("call_{}", sc.role))
-        .collect();
-
-    // 把合并后的 `SubagentSpecConfig` 映射为 `SubAgentSpec` 并注册为
-    // `call_<role>` 工具。`data_transfer` 走默认配置。
-    for sc in configs {
-        let spec = zhuye_subagent::SubAgentSpec {
-            name: sc.name,
-            role: sc.role.clone(),
-            model: sc.model,
-            system_prompt: sc.system_prompt,
-            allowed_tools: sc.allowed_tools,
-            data_transfer: Default::default(),
-            max_turns: sc.max_turns,
-            allowed_skills: sc.allowed_skills,
-        };
-        let role = sc.role;
-        let tool: Arc<dyn zhuye_tools::Tool> =
-            Arc::new(CallSubAgentTool::new(factory.clone(), spec));
-        // v1.3:走 `register_runtime_tool` 应用 Runtime 源安全 floor。
-        tools.register_runtime_tool(tool);
-        tracing::debug!(role = %role, "registered subagent spec");
-    }
-
-    // 补入 always-on 可见集(见上方 v1.4 注释)。
-    m4.skills.add_always_on_tools(call_tool_names);
-
-    let _ = (workspace, agent_name);
-    factory
+    )
 }
 
 // ── M6 引导 (v0.3: MCP) ────────────────────────────────────────────────

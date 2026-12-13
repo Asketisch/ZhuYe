@@ -366,13 +366,18 @@ impl ModelClient for CursorClient {
                 }
             }
             if !stopped {
-                if decoder.has_trailing_bytes() {
-                    Err(LlmError::Provider {
-                        status: 502,
-                        message: "Cursor Connect 流意外截断".into(),
-                    })?;
-                }
-                yield ChatEvent::MessageStop;
+                // 修复原因/依据：Connect 协议正常结束必发送 `is_end` 帧（`stopped = true`）；
+                // 若底流在收到 `is_end` 前意外关闭（不论是否有残留半帧字节），都不得伪装为
+                // `MessageStop` 正常完成，而应返回 502 错误交由上层重连。
+                let message = if decoder.has_trailing_bytes() {
+                    "Cursor Connect 流意外截断（存在未完整帧字节）".into()
+                } else {
+                    "Cursor Connect 流在未收到 end-stream 帧时意外结束".into()
+                };
+                Err(LlmError::Provider {
+                    status: 502,
+                    message,
+                })?;
             }
         };
 
@@ -482,5 +487,60 @@ mod tests {
             }
         )));
         assert!(matches!(collected.last(), Some(ChatEvent::MessageStop)));
+    }
+
+    #[tokio::test]
+    async fn cursor_client_errors_on_eof_without_end_frame() {
+        let server = MockServer::start().await;
+
+        let mut txt = PbWriter::new();
+        txt.str(1, "Partial");
+        let mut upd_txt = PbWriter::new();
+        upd_txt.bytes(1, &txt.into_bytes());
+        let mut msg1 = PbWriter::new();
+        msg1.bytes(1, &upd_txt.into_bytes());
+        let body = encode_connect_frame(0, &msg1.into_bytes());
+
+        Mock::given(method("POST"))
+            .and(path("/agent.v1.AgentService/RunSSE"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body, "application/connect+proto"),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/aiserver.v1.BidiService/BidiAppend"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+            .mount(&server)
+            .await;
+
+        let client = CursorClient::new(CursorConfig {
+            api_key: "cur-tok".into(),
+            base_url: Some(server.uri()),
+            timeout: Duration::from_secs(10),
+        })
+        .unwrap();
+
+        let req = ChatRequest {
+            model: "claude-4.5-sonnet".into(),
+            messages: vec![ChatMessage::User(UserContent {
+                blocks: vec![ContentBlock::text("hi")],
+            })],
+            ..Default::default()
+        };
+
+        let mut s = client
+            .stream(req, CancellationToken::new())
+            .await
+            .expect("stream starts");
+        let mut saw_error = false;
+        while let Some(ev) = s.next().await {
+            if ev.is_err() {
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "未收到 end-stream 帧提前 EOF 必须报错");
     }
 }

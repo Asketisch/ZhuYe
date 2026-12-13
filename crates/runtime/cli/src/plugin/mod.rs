@@ -53,11 +53,22 @@ fn default_marketplaces_path() -> Option<PathBuf> {
     default_plugins_root().map(|p| p.join("marketplaces.json"))
 }
 
-/// 一次性 load manager + config,失败报错并退出。
+/// 解析不同安装作用域对应的插件状态根目录：
+/// `Project` 落在 `<cwd>/.zhuye/plugins`；其余作用域落在用户级插件目录。
+fn plugins_root_for_scope(scope: PluginScope) -> anyhow::Result<PathBuf> {
+    if scope == PluginScope::Project {
+        let cwd = std::env::current_dir().context("cannot determine current working directory")?;
+        return Ok(cwd.join(".zhuye").join("plugins"));
+    }
+    default_plugins_root().ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))
+}
+
+/// 一次性 load manager(含当前工作区项目级插件合并) + config,失败报错并退出。
 fn load_manager_and_config() -> anyhow::Result<(PluginManager, ZhuyeConfig)> {
     let root =
         default_plugins_root().ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))?;
-    let mgr = PluginManager::load(&root)
+    let cwd = std::env::current_dir().ok();
+    let mgr = PluginManager::load_with_workspace(&root, cwd.as_deref())
         .with_context(|| format!("failed to load PluginManager at {}", root.display()))?;
     let cfg = login::load_for_update()?;
     Ok((mgr, cfg))
@@ -78,8 +89,7 @@ fn save_config(cfg: &ZhuyeConfig) -> anyhow::Result<()> {
 ///   (前提:`marketplace add` 已注册,plugin 在 marketplace manifest 里)
 /// - 其他 → 走 `install_local`,默认 `marketplace = inline`
 pub async fn install(path: &Path, scope: PluginScope) -> anyhow::Result<()> {
-    let root =
-        default_plugins_root().ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))?;
+    let root = plugins_root_for_scope(scope)?;
     let mut mgr = PluginManager::load(&root)?;
 
     // 形态判断:`<name>@<marketplace>` 走 marketplace 路径。
@@ -379,8 +389,7 @@ pub fn disable(id_str: &str) -> anyhow::Result<()> {
 ///
 /// Managed scope 拒绝(由 `PluginManager::uninstall` 拦截)。
 pub fn uninstall(id_str: &str, scope: PluginScope, yes: bool) -> anyhow::Result<()> {
-    let root =
-        default_plugins_root().ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))?;
+    let root = plugins_root_for_scope(scope)?;
     let mut mgr = PluginManager::load(&root)?;
     let id = parse_id(id_str)?;
     if !yes {
@@ -408,27 +417,45 @@ pub fn uninstall(id_str: &str, scope: PluginScope, yes: bool) -> anyhow::Result<
     Ok(())
 }
 
-/// `zhuye plugin show <id>` —— 打印 manifest 原文(toml 格式)。
+/// `zhuye plugin show <id>` —— 打印 manifest 原文（支持 `plugin.toml` / `.claude-plugin/plugin.json` 与 `@builtin` 内建插件）。
 pub fn show_manifest(id_str: &str) -> anyhow::Result<()> {
-    let root =
-        default_plugins_root().ok_or_else(|| anyhow!("HOME unset; cannot locate plugins dir"))?;
-    let mgr = PluginManager::load(&root)?;
-    let id = parse_id(id_str)?;
-    let entry = mgr
-        .lookup_entry(&id)
-        .ok_or_else(|| anyhow!("plugin '{id}' not installed"))?;
-    let manifest_path = entry.install_path.join("plugin.toml");
-    if !manifest_path.exists() {
-        return Err(anyhow!(
-            "manifest missing at {}; plugin cache may be corrupted",
-            manifest_path.display()
-        ));
+    let (mgr, cfg) = load_manager_and_config()?;
+    let target = parse_id_or_bundled(id_str)?;
+    if let Some(entry) = target.full_id.as_ref().and_then(|id| mgr.lookup_entry(id)) {
+        let manifest_path = zhuye_plugin::PluginManifest::find_in_dir(&entry.install_path)
+            .ok_or_else(|| {
+                anyhow!(
+                    "manifest missing under {}; expected plugin.toml or .claude-plugin/plugin.json",
+                    entry.install_path.display()
+                )
+            })?;
+        let text = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("read {}", manifest_path.display()))?;
+        println!("[{}]", manifest_path.display());
+        print!("{text}");
+        return Ok(());
     }
-    let text = std::fs::read_to_string(&manifest_path)
-        .with_context(|| format!("read {}", manifest_path.display()))?;
-    println!("[{}]", manifest_path.display());
-    print!("{text}");
-    Ok(())
+    if zhuye_plugin::is_bundled_plugin(&target.short_name) {
+        let name = &target.short_name;
+        let default_on = zhuye_plugin::bundled_plugin_default_on(name);
+        let active = zhuye_plugin::bundled_plugin_enabled_with_profile(
+            name,
+            cfg.plugins.profile,
+            &cfg.plugins.enabled_plugins,
+            &cfg.plugins.disabled_plugins,
+        );
+        println!("[builtin:{name}@builtin]");
+        println!("name = \"{name}\"");
+        println!("scope = \"builtin\"");
+        println!("profile = \"{}\"", cfg.plugins.profile);
+        println!("default_enabled = {default_on}");
+        println!("enabled = {active}");
+        if let Some(cfg_val) = cfg.plugins.config.get(name) {
+            println!("config = {cfg_val}");
+        }
+        return Ok(());
+    }
+    Err(anyhow!("plugin '{}' not installed", target.display))
 }
 
 // ── marketplace 子命令(Phase D)────────────────────────

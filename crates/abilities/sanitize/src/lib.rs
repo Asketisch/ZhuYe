@@ -50,6 +50,7 @@ use once_cell::sync::Lazy;
 use regex::{Captures, Regex, RegexSet};
 
 pub mod guard_stats;
+pub mod pii;
 pub mod prompt_guard;
 pub mod traffic;
 
@@ -241,6 +242,16 @@ pub fn redact_string(text: &str) -> String {
             .into_owned();
     }
     out
+}
+
+/// 先执行默认 10 类密钥脱敏，再按 `pii_mode` 执行 PII 脱敏（供 rollout/telemetry 统一复用）。
+pub fn redact_string_with_pii(text: &str, pii_mode: pii::PiiMode) -> String {
+    let redacted = redact_string(text);
+    if !pii_mode.rewrites() {
+        return redacted;
+    }
+    let (with_pii, _) = pii::apply_pii(&redacted, pii_mode, DEFAULT_MARKER);
+    with_pii
 }
 
 #[cfg(test)]

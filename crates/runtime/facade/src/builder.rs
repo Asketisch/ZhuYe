@@ -76,11 +76,14 @@ impl std::fmt::Debug for TelemetryChoice {
 pub struct ZhuyeBuilder {
     model: String,
     workspace: PathBuf,
+    agent_name: String,
     approvals: bool,
     /// v1.x Plan mode:初始 `PermissionMode`。默认 `Auto`(普通执行模式)。
     /// 设为 `true` 后 agent 立即进入 Plan mode(只读);用户/agent 后续
     /// 调 `/exit-plan` 审批 plan 才能切回 `Prompt`。
     plan_mode: bool,
+    /// 全自动模式（等价 `--full-auto`：`PermissionMode::Bubble`）；与 `plan_mode` 互斥。
+    full_auto: bool,
     cancel: Option<CancellationToken>,
     /// 插件挂载列表:`Some(list)` = 显式启用;`None` = 按
     /// `~/.zhuye/config.toml` 的 `[plugins].enabled_plugins`。
@@ -149,8 +152,10 @@ impl ZhuyeBuilder {
         Self {
             model: model.into(),
             workspace: PathBuf::from("."),
+            agent_name: "default".to_string(),
             approvals: true,
             plan_mode: false,
+            full_auto: false,
             cancel: None,
             plugins: None,
             disabled_plugins: Vec::new(),
@@ -198,6 +203,18 @@ impl ZhuyeBuilder {
     /// CLI 旗标 / agent 自动规划场景。
     pub fn plan_mode(mut self, on: bool) -> Self {
         self.plan_mode = on;
+        self
+    }
+
+    /// 以全自动托管模式启动（初始权限设为 `PermissionMode::Bubble`；与 `plan_mode` 互斥）。
+    pub fn full_auto(mut self, on: bool) -> Self {
+        self.full_auto = on;
+        self
+    }
+
+    /// 指定主代理定义名（对应 `.zhuye/agents/<name>.md`，缺省 `"default"`）。
+    pub fn agent(mut self, name: impl Into<String>) -> Self {
+        self.agent_name = name.into();
         self
     }
 
@@ -392,6 +409,9 @@ impl ZhuyeBuilder {
             .plugins
             .clone()
             .unwrap_or_else(|| app_cfg.plugins.enabled_plugins.clone());
+        if self.full_auto && self.plan_mode {
+            return Err(BuilderError::ConflictingModes);
+        }
         // 修复原因/依据：与 `headless::bootstrap_common` 保持一致的 Fail-closed 契约；
         // 当 `.plan_mode(true)` 与禁用 `plan-mode` 或 `Pure` 预设冲突时立即拒绝构建，
         // 避免构造出没有 `PlanModeGate` 拦截的伪只读会话。
@@ -405,9 +425,17 @@ impl ZhuyeBuilder {
         {
             return Err(BuilderError::PlanModePluginDisabled);
         }
-        let registry = build_registry_from_env(&self.model)?;
+        let registry = build_registry_from_config_and_env(&app_cfg, &self.model)?;
         let gates = bundled_gates_for(&app_cfg, self.plugins.as_deref());
-        let tools = default_tool_registry(gates);
+        let ask_uq_resolved = app_cfg
+            .ask_user_question
+            .as_ref()
+            .and_then(|s| s.resolved());
+        let tools = zhuye_session::default_tool_registry_with_options(
+            ask_uq_resolved.as_ref().map(|r| r.max_questions as u32),
+            ask_uq_resolved.as_ref().map(|r| r.max_options),
+            gates,
+        );
         for t in &self.extra_tools {
             tools.register_with_source_floor(zhuye_tools::ToolSource::Runtime, Arc::clone(t));
         }
@@ -426,7 +454,7 @@ impl ZhuyeBuilder {
             Arc::new(parking_lot::RwLock::new(None));
         let m4_out = zhuye_session::bootstrap_m4(zhuye_session::M4BootstrapOptions {
             workspace: &self.workspace,
-            agent_name: "default",
+            agent_name: &self.agent_name,
             model: &self.model,
             registry: &registry,
             thread_id,
@@ -450,11 +478,28 @@ impl ZhuyeBuilder {
         zhuye_session::register_session_m4_tools(
             &tools,
             &m4_out,
-            "default",
+            &self.agent_name,
             thread_id,
             rollout_for_tools.as_deref(),
         );
         let skills_for_plugins = m4_out.deps.skills.clone();
+        let parent_recorder = m4_out.deps.recorder.clone();
+        let factory = zhuye_session::bootstrap_m5(
+            &self.workspace,
+            &self.agent_name,
+            &self.model,
+            &registry,
+            &tools,
+            thread_id,
+            parent_recorder,
+            rollout_for_tools.as_deref(),
+            &m4_out.deps,
+            &app_cfg,
+            cancel.clone(),
+        );
+        factory.set_telemetry(telemetry_sink.clone());
+        let subagent_runtime = Arc::new(zhuye_core::SubagentRuntimeRegistry::new());
+        factory.set_runtime_registry(subagent_runtime.clone());
 
         let hook_engine = zhuye_session::build_hook_engine(
             &app_cfg,
@@ -480,13 +525,18 @@ impl ZhuyeBuilder {
             zhuye_session::in_memory_audit_log()
         };
         let validation_dirs = m4_out.deps.prompt_dirs.clone();
+        let initial_permission_mode = if self.full_auto {
+            Some(zhuye_protocol::PermissionMode::Bubble)
+        } else if self.plan_mode {
+            Some(zhuye_protocol::PermissionMode::Plan)
+        } else {
+            None
+        };
         let mut cfg = zhuye_session::apply_zhuye_config(
             AgentConfig::new(self.model.clone(), self.workspace.clone()),
             &app_cfg,
             zhuye_session::AgentConfigOptions {
-                initial_permission_mode: self
-                    .plan_mode
-                    .then_some(zhuye_protocol::PermissionMode::Plan),
+                initial_permission_mode,
                 approvals: Some(self.approvals),
                 cancel: Some(cancel.clone()),
                 session_id: Some(thread_id),
@@ -501,14 +551,21 @@ impl ZhuyeBuilder {
                 cache_warming_override: self.cache_warming,
                 prompt_guard,
                 guard_stats,
-                subagent_runtime: None,
-                approval_context: None,
+                subagent_runtime: Some(subagent_runtime),
+                approval_context: Some(factory.approval_context()),
                 m4: Some(m4_out.deps),
                 extra_tool_env: Default::default(),
                 apply_permissions: true,
             },
         );
         validate_prompt_selection(&validation_dirs, self.prompt_selection.as_ref())?;
+        zhuye_session::configure_plugin_subagents(
+            &factory,
+            &tools,
+            &cfg,
+            &app_cfg,
+            rollout_for_tools.as_deref(),
+        );
 
         let sanitizer = zhuye_session::build_sanitizer(app_cfg.sanitize.as_ref());
         let side_channel_driver = zhuye_session::build_side_channel_driver(
@@ -526,7 +583,6 @@ impl ZhuyeBuilder {
         Ok(PreparedSyncSession {
             model: self.model,
             workspace: self.workspace,
-            rollout_base: self.rollout_base,
             rollout_enabled: self.rollout_enabled,
             enabled_plugins,
             app_cfg,
@@ -539,6 +595,7 @@ impl ZhuyeBuilder {
             thread_id,
             quota_tracker,
             skills_for_plugins,
+            factory,
         })
     }
 
@@ -554,6 +611,15 @@ impl ZhuyeBuilder {
             Some(prep.hook_engine.clone()),
         ));
         zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
+        zhuye_session::register_context_injection_hooks(
+            &thread,
+            &prep.app_cfg,
+            &prep.workspace,
+            prep.thread_id,
+        );
+        let (mcp_tx, _mcp_rx) = mpsc::channel(16);
+        let mcp = Arc::new(zhuye_mcp::McpConnectionManager::new(mcp_tx));
+        register_mcp_resource_prompt_tools(&prep.tools, &mcp);
         let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
         zhuye_session::mount_sync_bundled_plugins_with_selection(
             &prep.tools,
@@ -591,35 +657,24 @@ impl ZhuyeBuilder {
     }
 
     /// [`ZhuyeBuilder::build`] 的异步完整版:在共享同步前置之上额外挂载
-    /// MCP manager、`SubAgentFactory` 与已启用插件。
+    /// 动态模型解析、`[mcp_servers]` / `[lsp_servers]`、`SubAgentFactory` 与已启用插件。
     pub async fn build_async(self) -> Result<Zhuye, BuilderError> {
         let initial_prompt_selection = self.prompt_selection.clone();
         let mut prep = self.prepare_sync_session()?;
+        let factory = Arc::clone(&prep.factory);
 
-        let parent_recorder = prep.cfg.m4.as_ref().and_then(|m| m.recorder.clone());
-        let factory = Arc::new(zhuye_subagent::SubAgentFactory::new(
-            prep.thread_id,
-            prep.model.clone(),
-            prep.registry.clone(),
-            None,
-            prep.tools.clone(),
-            prep.cancel.clone(),
-            parent_recorder,
-        ));
-        let subagent_runtime = Arc::new(zhuye_core::SubagentRuntimeRegistry::new());
-        factory.set_runtime_registry(subagent_runtime.clone());
-        factory.set_parent_skills(prep.skills_for_plugins.clone());
-        prep.cfg = prep
-            .cfg
-            .with_subagent_runtime(subagent_runtime)
-            .with_approval_context(factory.approval_context());
-        zhuye_session::configure_plugin_subagents(
-            &factory,
-            &prep.tools,
-            &prep.cfg,
-            &prep.app_cfg,
-            prep.rollout_base.as_deref(),
-        );
+        if let Some(resolved_model) =
+            resolve_builder_dynamic_model(&prep.model, &prep.app_cfg, &prep.registry).await?
+        {
+            prep.model = resolved_model.clone();
+            prep.cfg.set_model(&resolved_model);
+            factory.set_default_model(&resolved_model);
+            zhuye_llm::set_context_window_overrides(
+                &prep
+                    .app_cfg
+                    .effective_context_window_overrides(&resolved_model),
+            );
+        }
 
         let model_registry_for_plugins = Arc::clone(&prep.registry);
         let thread = Arc::new(AgentThread::new(
@@ -631,6 +686,12 @@ impl ZhuyeBuilder {
         ));
         let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
         zhuye_session::register_plan_and_edit_hooks(&thread, &prep.app_cfg);
+        zhuye_session::register_context_injection_hooks(
+            &thread,
+            &prep.app_cfg,
+            &prep.workspace,
+            prep.thread_id,
+        );
         let _cron = zhuye_session::wire_cron_scheduler(
             &prep.tools,
             &thread,
@@ -662,6 +723,27 @@ impl ZhuyeBuilder {
                     let _ = mcp_cache_cfg.bump_cache_generation();
                 })),
             });
+        register_mcp_resource_prompt_tools(&prep.tools, &mcp);
+        if let Ok(mcp_configs) = prep.app_cfg.mcp_server_configs() {
+            for cfg_shape in mcp_configs {
+                let cfg = zhuye_mcp::McpServerConfig::from(cfg_shape);
+                let mgr = Arc::clone(&mcp);
+                tokio::spawn(async move {
+                    if let Err(e) = mgr.start_server(cfg.clone()).await {
+                        tracing::warn!(server = %cfg.name, error = %e, "MCP server failed to start");
+                    }
+                });
+            }
+        }
+        let lsp_disabled = prep.app_cfg.plugins.is_disabled("lsp")
+            || (prep.app_cfg.plugins.profile == zhuye_protocol::PluginProfile::Pure
+                && !prep
+                    .enabled_plugins
+                    .iter()
+                    .any(|e| e.split('@').next() == Some("lsp")));
+        if !lsp_disabled {
+            bootstrap_builder_lsp(&prep.app_cfg, thread.session_event_sender(), &prep.tools);
+        }
 
         let session_tx_for_plugins = thread.session_event_sender();
         let policy_for_plugins = thread.background_watch_policy();
@@ -706,6 +788,7 @@ impl ZhuyeBuilder {
             },
         )
         .await;
+        let _ = zhuye_session::wire_plugin_runtime_session(&thread, &plugin_runtime).await;
 
         Ok(Zhuye {
             thread,
@@ -718,7 +801,6 @@ impl ZhuyeBuilder {
 struct PreparedSyncSession {
     model: String,
     workspace: PathBuf,
-    rollout_base: Option<PathBuf>,
     rollout_enabled: bool,
     enabled_plugins: Vec<String>,
     app_cfg: zhuye_config::ZhuyeConfig,
@@ -731,6 +813,7 @@ struct PreparedSyncSession {
     thread_id: ThreadId,
     quota_tracker: Option<zhuye_llm::SharedQuotaTracker>,
     skills_for_plugins: Arc<zhuye_skills::SkillsCatalog>,
+    factory: Arc<zhuye_subagent::SubAgentFactory>,
 }
 
 /// 顶层库句柄。包装一个 `Arc<AgentThread>`,让使用者能在多个 task 间
@@ -834,23 +917,20 @@ fn validate_prompt_selection(
     Ok(())
 }
 
-fn build_registry_from_env(
+fn build_registry_from_config_and_env(
+    app_cfg: &zhuye_config::ZhuyeConfig,
     model_spec: &str,
 ) -> Result<Arc<zhuye_llm::ModelRegistry>, BuilderError> {
     use zhuye_llm::{
-        AnthropicClient, AnthropicConfig, CredentialPool, MockClient, ModelRegistry, OllamaClient,
-        OllamaConfig, OpenAIClient, OpenAIConfig, PoolEntry,
+        AnthropicClient, AnthropicConfig, CredentialPool, GoogleClient, GoogleConfig, MockClient,
+        ModelRegistry, OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, PoolEntry,
     };
 
     let registry = Arc::new(ModelRegistry::new());
-    let mut any = false;
-    // 离线 mock provider(显式 opt-in,免 key、零网络)——
-    // 判定口径与 `config` 的 `active_group_inner` 对齐。
-    //
-    // 此前门面完全不认识 mock:`ZHUYE_MODEL=mock` 的 example 与离线集成
-    // 脚本一律撞上「set OPENAI_API_KEY」,离线场景根本跑不起来(e2e 只能
-    // 用 `|| true` 把它吞掉 —— 那正是假阳性)。
-    if is_mock_provider(model_spec) {
+    app_cfg.apply_to_registry(&registry)?;
+
+    let existing: std::collections::HashSet<String> = registry.list().into_iter().collect();
+    if is_mock_provider(model_spec) && !existing.contains("mock") {
         registry.register_pool(
             "mock",
             CredentialPool {
@@ -861,51 +941,70 @@ fn build_registry_from_env(
                 }],
             },
         );
-        any = true;
     }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        if !key.is_empty() {
-            registry.register_pool(
-                "openai",
-                CredentialPool {
-                    entries: vec![PoolEntry {
-                        client: Arc::new(OpenAIClient::new(OpenAIConfig {
-                            api_key: key,
-                            ..Default::default()
-                        })?),
-                        label: "default".into(),
-                        weight: 1,
-                    }],
-                },
-            );
-            any = true;
-        }
+    if let Ok(key) = std::env::var("OPENAI_API_KEY")
+        && !key.is_empty()
+        && !existing.contains("openai")
+    {
+        registry.register_pool(
+            "openai",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: Arc::new(OpenAIClient::new(OpenAIConfig {
+                        api_key: key,
+                        ..Default::default()
+                    })?),
+                    label: "default".into(),
+                    weight: 1,
+                }],
+            },
+        );
     }
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        if !key.is_empty() {
-            registry.register_pool(
-                "anthropic",
-                CredentialPool {
-                    entries: vec![PoolEntry {
-                        client: Arc::new(AnthropicClient::new(AnthropicConfig {
-                            api_key: key,
-                            ..Default::default()
-                        })?),
-                        label: "default".into(),
-                        weight: 1,
-                    }],
-                },
-            );
-            any = true;
-        }
+    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+        && !key.is_empty()
+        && !existing.contains("anthropic")
+    {
+        registry.register_pool(
+            "anthropic",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: Arc::new(AnthropicClient::new(AnthropicConfig {
+                        api_key: key,
+                        ..Default::default()
+                    })?),
+                    label: "default".into(),
+                    weight: 1,
+                }],
+            },
+        );
     }
-    // v0.3.1: Ollama —— 只要 `OLLAMA_HOST` 或 `OLLAMA_API_KEY` 任一 env 被
-    // 设了就注册(本地 `ollama serve` 不需要 key,但默认 port 11434 不靠
-    // env 也能探测;此处保守地走 env opt-in,与 `config` builder
-    // 保持一致)。
+    if let Some(key) = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            std::env::var("GOOGLE_API_KEY")
+                .ok()
+                .filter(|k| !k.is_empty())
+        })
+        && !existing.contains("google")
+    {
+        registry.register_pool(
+            "google",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: Arc::new(GoogleClient::new(GoogleConfig {
+                        api_key: key,
+                        ..Default::default()
+                    })?),
+                    label: "default".into(),
+                    weight: 1,
+                }],
+            },
+        );
+    }
     let ollama_host = std::env::var("OLLAMA_HOST").ok();
     let ollama_key = std::env::var("OLLAMA_API_KEY").ok();
-    if ollama_host.is_some() || ollama_key.is_some() {
+    if (ollama_host.is_some() || ollama_key.is_some()) && !existing.contains("ollama") {
         registry.register_pool(
             "ollama",
             CredentialPool {
@@ -920,12 +1019,122 @@ fn build_registry_from_env(
                 }],
             },
         );
-        any = true;
     }
-    if !any {
+    if registry.list().is_empty() {
         return Err(BuilderError::NoProvider);
     }
     Ok(registry)
+}
+
+fn register_mcp_resource_prompt_tools(
+    tools: &Arc<ToolRegistry>,
+    mcp: &Arc<zhuye_mcp::McpConnectionManager>,
+) {
+    tools.register(Arc::new(zhuye_mcp::ListMcpResourcesTool::new(Arc::clone(
+        mcp,
+    ))));
+    tools.register(Arc::new(zhuye_mcp::ReadMcpResourceTool::new(Arc::clone(
+        mcp,
+    ))));
+    tools.register(Arc::new(zhuye_mcp::ListMcpPromptsTool::new(Arc::clone(
+        mcp,
+    ))));
+    tools.register(Arc::new(zhuye_mcp::GetMcpPromptTool::new(Arc::clone(mcp))));
+}
+
+async fn resolve_builder_dynamic_model(
+    model_spec: &str,
+    app_cfg: &zhuye_config::ZhuyeConfig,
+    registry: &zhuye_llm::SharedModelRegistry,
+) -> Result<Option<String>, BuilderError> {
+    let trimmed = model_spec.trim();
+    if zhuye_config::model_discovery::is_dynamic_model(trimmed) {
+        return Ok(zhuye_config::resolve_model_spec(app_cfg, registry).await?);
+    }
+    if let Some((group, raw_model)) = trimmed.split_once('/')
+        && zhuye_config::model_discovery::is_dynamic_model(raw_model)
+    {
+        let section = app_cfg.model_discovery.clone().unwrap_or_default();
+        if !section.enabled {
+            return Err(BuilderError::Config(zhuye_config::ConfigError::Build(
+                "model 写成了 \"free\"，但 `[model_discovery] enabled = false`".to_string(),
+            )));
+        }
+        let timeout_secs = section
+            .timeout_secs
+            .unwrap_or(zhuye_config::DEFAULT_DISCOVERY_TIMEOUT_SECS);
+        let catalog =
+            zhuye_config::model_discovery::fetch_catalog(registry, group, timeout_secs).await?;
+        let picked = zhuye_config::model_discovery::pick_free_model(&catalog, &section)?;
+        return Ok(Some(format!("{group}/{}", picked.id)));
+    }
+    Ok(None)
+}
+
+fn bootstrap_builder_lsp(
+    initial_cfg: &zhuye_config::ZhuyeConfig,
+    event_tx: mpsc::Sender<zhuye_protocol::Event>,
+    tools: &Arc<ToolRegistry>,
+) {
+    let configs = match initial_cfg.lsp_server_configs() {
+        Ok(c) if c.is_empty() => return,
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "LSP config invalid in ZhuyeBuilder; skipping");
+            return;
+        }
+    };
+    let (internal_tx, mut internal_rx) = mpsc::channel::<zhuye_lsp::LspLifecycleEvent>(32);
+    let manager = Arc::new(zhuye_lsp::LspConnectionManager::new(internal_tx));
+    tokio::spawn(async move {
+        while let Some(evt) = internal_rx.recv().await {
+            let msg = match evt {
+                zhuye_lsp::LspLifecycleEvent::Started {
+                    server,
+                    methods,
+                    language_ids,
+                } => zhuye_protocol::EventMsg::LspServerStarted(
+                    zhuye_protocol::LspServerStartedEvent {
+                        server,
+                        methods,
+                        language_ids,
+                    },
+                ),
+                zhuye_lsp::LspLifecycleEvent::Failed {
+                    server,
+                    error,
+                    will_retry,
+                } => zhuye_protocol::EventMsg::LspServerFailed(
+                    zhuye_protocol::LspServerFailedEvent {
+                        server,
+                        error,
+                        will_retry,
+                    },
+                ),
+                zhuye_lsp::LspLifecycleEvent::Stopped { .. } => continue,
+            };
+            if event_tx
+                .send(zhuye_protocol::Event::new(
+                    zhuye_protocol::EVENT_ID_NONE,
+                    msg,
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tools.register_runtime_tool(Arc::new(zhuye_lsp::LspTool::new(Arc::clone(&manager))));
+    for cfg_shape in configs {
+        let Ok(cfg) = zhuye_lsp::LspServerConfig::try_from(cfg_shape) else {
+            continue;
+        };
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move {
+            let _ = mgr.start_server(cfg).await;
+        });
+    }
 }
 
 /// 判定是否应使用离线 mock provider。
@@ -959,8 +1168,16 @@ fn is_mock_provider(model_spec: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 fn default_tool_registry(gates: zhuye_tools::BundledToolGates) -> Arc<ToolRegistry> {
     zhuye_session::default_tool_registry(None, gates)
+}
+
+#[cfg(test)]
+fn build_registry_from_env(
+    model_spec: &str,
+) -> Result<Arc<zhuye_llm::ModelRegistry>, BuilderError> {
+    build_registry_from_config_and_env(&zhuye_config::ZhuyeConfig::default(), model_spec)
 }
 
 fn bundled_gates_for(
@@ -999,6 +1216,9 @@ pub enum BuilderError {
     /// 请求启动 Plan 模式但 `plan-mode` 插件已被禁用（或处于 Pure 基座模式且未放行）。
     #[error("plan mode requested, but the 'plan-mode' plugin is disabled by configuration/profile")]
     PlanModePluginDisabled,
+    /// `.full_auto(true)` 与 `.plan_mode(true)` 语义冲突，不能同时开启。
+    #[error("--full-auto 与 --plan-mode 互斥，不可同时启用")]
+    ConflictingModes,
 }
 
 #[cfg(test)]
@@ -1017,11 +1237,14 @@ mod tests {
             let keys = [
                 "OPENAI_API_KEY",
                 "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
                 "OLLAMA_HOST",
                 "OLLAMA_API_KEY",
                 "ZHUYE_PROVIDER",
                 "ZHUYE_MODEL",
                 "ZHUYE_MOCK_SCRIPT",
+                "ZHUYE_HOME",
             ];
             let prior = keys
                 .into_iter()
@@ -1065,9 +1288,11 @@ mod tests {
 
     #[tokio::test]
     async fn builder_rejects_when_no_keys_present() {
-        // 与同样会动 OPENAI_API_KEY 的并发测试串行化。
+        // 与同样会动 OPENAI_API_KEY 的并发测试串行化，并隔离本地 ~/.zhuye/config.toml。
         let _g = env_lock().lock().unwrap();
         let _env = ProviderEnvGuard::clear();
+        let empty_home = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("ZHUYE_HOME", empty_home.path()) };
         let err = Zhuye::builder("openai/gpt-4o").build().unwrap_err();
         // 类型化断言:无 key 时必须命中 NoProvider 变体。
         assert!(matches!(err, BuilderError::NoProvider));
@@ -2096,5 +2321,58 @@ mod tests {
         let tools_w = whitelisted.thread().tools().list();
         assert!(tools_w.iter().any(|t| t == "goal"));
         assert!(!tools_w.iter().any(|t| t == "EnterPlanMode"));
+    }
+
+    #[tokio::test]
+    async fn builder_supports_full_auto_agent_name_and_shared_subagent_mcp_tools() {
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+
+        let conflict = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .full_auto(true)
+            .plan_mode(true)
+            .build();
+        assert!(matches!(conflict, Err(BuilderError::ConflictingModes)));
+
+        let sync_agent = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .full_auto(true)
+            .agent("reviewer")
+            .build()
+            .expect("sync build with full_auto");
+        assert_eq!(
+            sync_agent.thread().config().permission_mode(),
+            zhuye_protocol::PermissionMode::Bubble
+        );
+        assert_eq!(
+            sync_agent
+                .thread()
+                .config()
+                .m4
+                .as_ref()
+                .unwrap()
+                .active_agent_def
+                .name,
+            "reviewer"
+        );
+        let hooks = sync_agent.thread().hook_engine().hook_names();
+        assert!(hooks.iter().any(|h| h == "agents-md-inject"), "{hooks:?}");
+        assert!(
+            hooks.iter().any(|h| h == "cross-session-recall"),
+            "{hooks:?}"
+        );
+        let tools = sync_agent.thread().tools().list();
+        for required in [
+            "call_explorer",
+            "ListMcpResources",
+            "ReadMcpResource",
+            "ListMcpPrompts",
+            "GetMcpPrompt",
+        ] {
+            assert!(tools.iter().any(|t| t == required), "{tools:?}");
+        }
     }
 }

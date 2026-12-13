@@ -95,6 +95,12 @@ pub trait TaskStore: Send + Sync {
     /// 默认排除 —— 由 `TaskManager` 在 `include_deleted=true` 时再包一层过滤。
     async fn list(&self, list: &ListId) -> Result<Vec<Task>, TaskError>;
 
+    /// 列出 list 下所有任务（按 `include_deleted` 决定是否包含软删），按 id 升序。
+    async fn list_all(&self, list: &ListId, include_deleted: bool) -> Result<Vec<Task>, TaskError> {
+        let _ = include_deleted;
+        self.list(list).await
+    }
+
     /// 分配下一个 task id(原子 +1)。每次调用都 +1 并持久化高水位。
     async fn next_id(&self, list: &ListId) -> Result<TaskId, TaskError>;
 }
@@ -207,11 +213,15 @@ impl TaskStore for InMemoryTaskStore {
     }
 
     async fn list(&self, list: &ListId) -> Result<Vec<Task>, TaskError> {
+        self.list_all(list, false).await
+    }
+
+    async fn list_all(&self, list: &ListId, include_deleted: bool) -> Result<Vec<Task>, TaskError> {
         let mut out: Vec<Task> = self
             .map
             .read()
             .values()
-            .filter(|t| t.list_id == *list && t.status != TaskStatus::Deleted)
+            .filter(|t| t.list_id == *list && (include_deleted || t.status != TaskStatus::Deleted))
             .cloned()
             .collect();
         out.sort_by_key(|t| t.id);
@@ -428,6 +438,10 @@ impl TaskStore for FileTaskStore {
     }
 
     async fn list(&self, list: &ListId) -> Result<Vec<Task>, TaskError> {
+        self.list_all(list, false).await
+    }
+
+    async fn list_all(&self, list: &ListId, include_deleted: bool) -> Result<Vec<Task>, TaskError> {
         validate_list_id(list)?;
         let dir = self.dir_for(list);
         let mut entries = match tokio::fs::read_dir(&dir).await {
@@ -446,8 +460,8 @@ impl TaskStore for FileTaskStore {
             }
             match tokio::fs::read_to_string(&path).await {
                 Ok(s) => match serde_json::from_str::<Task>(&s) {
-                    Ok(t) if t.status != TaskStatus::Deleted => out.push(t),
-                    Ok(_) => {} // skip soft-deleted
+                    Ok(t) if include_deleted || t.status != TaskStatus::Deleted => out.push(t),
+                    Ok(_) => {} // skip soft-deleted when include_deleted == false
                     Err(e) => warn!(?path, error = %e, "skip malformed task json"),
                 },
                 Err(e) => warn!(?path, error = %e, "skip unreadable task json"),
@@ -717,5 +731,23 @@ mod tests {
         s.save(&"L2".into(), &task(1, "L2", "x")).await.unwrap();
         assert_eq!(s.next_id(&"L1".into()).await.unwrap(), 2);
         assert_eq!(s.next_id(&"L2".into()).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_all_includes_deleted_when_requested_in_memory_and_file() {
+        let mem = InMemoryTaskStore::new();
+        let mut del = task(2, "L", "deleted");
+        del.status = TaskStatus::Deleted;
+        mem.save(&"L".into(), &task(1, "L", "live")).await.unwrap();
+        mem.save(&"L".into(), &del).await.unwrap();
+        assert_eq!(mem.list_all(&"L".into(), false).await.unwrap().len(), 1);
+        assert_eq!(mem.list_all(&"L".into(), true).await.unwrap().len(), 2);
+
+        let dir = TempDir::new().unwrap();
+        let fs = FileTaskStore::new(dir.path());
+        fs.save(&"L".into(), &task(1, "L", "live")).await.unwrap();
+        fs.save(&"L".into(), &del).await.unwrap();
+        assert_eq!(fs.list_all(&"L".into(), false).await.unwrap().len(), 1);
+        assert_eq!(fs.list_all(&"L".into(), true).await.unwrap().len(), 2);
     }
 }

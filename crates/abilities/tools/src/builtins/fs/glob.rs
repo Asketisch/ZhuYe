@@ -72,8 +72,18 @@ fn execute_search(
         None => ctx.workspace_path(),
     };
 
-    // 剥掉开头的 "*." 用作后缀匹配。
-    let suffix = pattern.trim_start_matches("*.");
+    let glob_matcher = if pattern.contains(['*', '?', '[', '{']) {
+        let mut builder = globset::GlobBuilder::new(pattern);
+        if pattern.contains('/') {
+            builder.literal_separator(true);
+        }
+        let glob = builder.build().map_err(|e| ToolError::InvalidArgs {
+            message: format!("invalid glob pattern '{pattern}': {e}"),
+        })?;
+        Some(glob.compile_matcher())
+    } else {
+        None
+    };
 
     let mut paths: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     let walker = WalkBuilder::new(&root)
@@ -92,12 +102,11 @@ fn execute_search(
         }
         let p = entry.path();
         let rel = p.strip_prefix(&root).unwrap_or(p);
-        let rel_str = rel.to_string_lossy();
-        // 注:原实现这里有个 `if pattern.contains('/')` 分支,两个臂
-        // 逐字相同(`rel_str.contains(pattern)`)—— 纯死代码。已删除,
-        // 匹配逻辑与是否含 `/` 无关。
-        let matches = rel_str.contains(pattern)
-            || (!suffix.is_empty() && p.extension().is_some_and(|e| e == suffix));
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        let matches = match &glob_matcher {
+            Some(matcher) => matcher.is_match(&rel_slash),
+            None => rel_slash.contains(pattern),
+        };
         if matches {
             let mtime = entry
                 .metadata()
@@ -325,5 +334,36 @@ mod tests {
             }
             _ => panic!("expected text"),
         }
+    }
+
+    #[tokio::test]
+    async fn supports_recursive_glob_and_single_slash_separation() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(ws.join("src/nested")).unwrap();
+        std::fs::write(ws.join("src/top.rs"), "").unwrap();
+        std::fs::write(ws.join("src/nested/deep.rs"), "").unwrap();
+        let t = GlobTool;
+
+        let shallow = t
+            .execute(make_ctx(&ws), serde_json::json!({"pattern": "src/*.rs"}))
+            .await
+            .unwrap();
+        let shallow_txt = match &shallow.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(shallow_txt.contains("src/top.rs"));
+        assert!(!shallow_txt.contains("src/nested/deep.rs"));
+
+        let deep = t
+            .execute(make_ctx(&ws), serde_json::json!({"pattern": "src/**/*.rs"}))
+            .await
+            .unwrap();
+        let deep_txt = match &deep.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(deep_txt.contains("src/top.rs"));
+        assert!(deep_txt.contains("src/nested/deep.rs"));
     }
 }

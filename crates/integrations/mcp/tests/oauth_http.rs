@@ -194,6 +194,7 @@ fn http_config(url: String, oauth: Option<McpOAuthConfig>) -> McpServerConfig {
         url: Some(url),
         headers: HashMap::new(),
         timeout: Duration::from_secs(10),
+        always_load: false,
         oauth,
     }
 }
@@ -201,6 +202,9 @@ fn http_config(url: String, oauth: Option<McpOAuthConfig>) -> McpServerConfig {
 /// 客户端凭据换 token → 带 token 握手 → 列出工具。
 #[tokio::test]
 async fn client_credentials_token_is_discovered_and_used() {
+    // 清理同名的历史 secrets 缓存，确保每次都覆盖完整的元数据发现与换票路径。
+    let secrets_dir = zhuye_config::default_secrets_dir();
+    let _ = zhuye_mcp::delete_oauth_token(&secrets_dir, "oauth-mock");
     let server = MiniServer::start(true).await;
     let url = server.url("/mcp");
     let oauth = McpOAuthConfig {
@@ -241,6 +245,7 @@ async fn client_credentials_token_is_discovered_and_used() {
     );
     manager.shutdown().await;
     let _ = rx.try_recv();
+    let _ = zhuye_mcp::delete_oauth_token(&secrets_dir, "oauth-mock");
 }
 
 /// 没有凭据时:必须明确报「需要授权」,而不是含糊的握手失败。

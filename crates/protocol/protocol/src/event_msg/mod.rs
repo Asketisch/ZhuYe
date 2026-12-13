@@ -67,7 +67,10 @@ pub use plan::{
     PlanRejectedEvent, PlanRequestEvent, PlanStepEvent, PlanStepStatus,
 };
 pub use plugin::{PluginLoadedEvent, QuotaExhaustedEvent};
-pub use plugins::{BundledPluginStatus, PluginProfile, PluginsConfiguredEvent};
+pub use plugins::{
+    BundledPluginStatus, PluginProfile, PluginUiHintContribution, PluginUiHintEntry, PluginUiHints,
+    PluginUiSlot, PluginsConfiguredEvent,
+};
 pub use routing::{RoutingEvent, RoutingEventKind};
 pub use side_channel::{
     SideChannelEvent, SideChannelInfo, SideChannelStatusMirror, SideChannelStatusSnapshot,

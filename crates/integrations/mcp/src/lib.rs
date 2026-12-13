@@ -59,10 +59,10 @@ pub use protocol::content::convert_mcp_content;
 pub use protocol::version::PROTOCOL_VERSION;
 pub use protocol_ext::oauth::{
     LoopbackAuthServer, OAuthConfig, OAuthEndpoints, OAuthMetadata, OAuthStage, OAuthToken,
-    PkceChallenge, TokenGrant, build_pkce_authorization_url, delete_oauth_token,
-    discover_authorization_server, discover_protected_resource, exchange_pkce_code_and_store,
-    generate_pkce_challenge, load_oauth_token, oauth_secret_key, resolve_token_with_secrets,
-    save_oauth_token,
+    PkceAuthFlowRequest, PkceChallenge, TokenGrant, build_pkce_authorization_url,
+    delete_oauth_token, discover_authorization_server, discover_protected_resource,
+    exchange_pkce_code_and_store, generate_pkce_challenge, load_oauth_token, oauth_secret_key,
+    register_dynamic_client, resolve_token_with_secrets, run_pkce_auth_flow, save_oauth_token,
 };
 pub use tools::prompts::{GetMcpPromptTool, ListMcpPromptsTool};
 pub use tools::resources::{ListMcpResourcesTool, ReadMcpResourceTool};

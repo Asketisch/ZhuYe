@@ -1,6 +1,6 @@
 //! `notebook_edit` — Jupyter `.ipynb` cell 级别编辑工具。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -127,13 +127,12 @@ fn open_notebook(abs: &Path, path_str: &str) -> Result<(Notebook, std::path::Pat
     Ok((nb, abs.to_path_buf()))
 }
 
-fn load_notebook(
+fn load_readable_notebook(
     workspace: &Path,
-    writable: &[PathBuf],
     path_str: &str,
 ) -> Result<(Notebook, std::path::PathBuf), ToolError> {
-    // notebook 编辑是写路径:允许根内才可改,.git 等元数据拒绝。
-    let abs = crate::sandbox::resolve_writable_path(workspace, writable, Path::new(path_str))?;
+    // list / read 属于只读操作，走可读路径校验而非写根限制。
+    let abs = crate::sandbox::resolve_readable_path(workspace, Path::new(path_str))?;
     open_notebook(&abs, path_str)
 }
 
@@ -217,6 +216,13 @@ impl Tool for NotebookEditTool {
         PermissionMode::Prompt
     }
 
+    fn action_permission(&self, args: &Value) -> PermissionMode {
+        match args.get("action").and_then(|v| v.as_str()) {
+            Some("list" | "read") => PermissionMode::Auto,
+            _ => PermissionMode::Prompt,
+        }
+    }
+
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let action: NotebookAction =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
@@ -224,8 +230,7 @@ impl Tool for NotebookEditTool {
             })?;
         match action {
             NotebookAction::List { path } => {
-                let (nb, _) =
-                    load_notebook(&ctx.workspace_path(), &ctx.os_sandbox_writable, &path)?;
+                let (nb, _) = load_readable_notebook(&ctx.workspace_path(), &path)?;
                 let lines: Vec<String> = nb
                     .cells
                     .iter()
@@ -245,8 +250,7 @@ impl Tool for NotebookEditTool {
                 })
             }
             NotebookAction::Read { path, index } => {
-                let (nb, _) =
-                    load_notebook(&ctx.workspace_path(), &ctx.os_sandbox_writable, &path)?;
+                let (nb, _) = load_readable_notebook(&ctx.workspace_path(), &path)?;
                 let cell = nb.cells.get(index).ok_or_else(|| ToolError::InvalidArgs {
                     message: format!("cell index {index} out of range"),
                 })?;
@@ -383,5 +387,22 @@ mod tests {
             .await
             .unwrap();
         assert!(format!("{:?}", out.content).contains("[0]"));
+    }
+
+    #[test]
+    fn action_permission_distinguishes_read_and_write() {
+        let tool = NotebookEditTool;
+        assert_eq!(
+            tool.action_permission(&serde_json::json!({"action": "list"})),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            tool.action_permission(&serde_json::json!({"action": "read", "cell": 0})),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            tool.action_permission(&serde_json::json!({"action": "replace", "cell": 0})),
+            PermissionMode::Prompt
+        );
     }
 }

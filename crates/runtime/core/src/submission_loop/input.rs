@@ -1,5 +1,7 @@
 //! 用户输入前置分流、后台唤醒项构造与转向（Steer）入队。
 
+use std::sync::Arc;
+
 use tokio::sync::mpsc;
 use zhuye_llm::ChatMessage;
 use zhuye_protocol::{Event, EventMsg, Submission, UserInputItem};
@@ -192,11 +194,54 @@ pub(super) fn build_scheduled_turn_submission(
     }
 }
 
+/// 单条转换后产出的双形态内容块（供 LLM 历史与 rollout 持久化共用）。
+pub(crate) struct ResolvedInputBlock {
+    pub(crate) llm: zhuye_llm::ContentBlock,
+    pub(crate) protocol: zhuye_protocol::ContentBlock,
+}
+
+impl ResolvedInputBlock {
+    fn text(text: String) -> Self {
+        Self {
+            llm: zhuye_llm::ContentBlock::Text { text: text.clone() },
+            protocol: zhuye_protocol::ContentBlock::Text { text },
+        }
+    }
+
+    fn image(data: Vec<u8>, mime_type: String) -> Self {
+        Self {
+            llm: zhuye_llm::ContentBlock::Image {
+                data: data.clone(),
+                mime_type: mime_type.clone(),
+            },
+            protocol: zhuye_protocol::ContentBlock::Image { data, mime_type },
+        }
+    }
+}
+
 /// 异步上下文入口：当输入含本地文件读取型 item 时移交 blocking 池，避免阻塞 Tokio worker。
 pub(super) async fn resolve_user_input_items(
     items: Vec<UserInputItem>,
     workspace: std::path::PathBuf,
+    skills: Option<Arc<zhuye_skills::SkillsCatalog>>,
 ) -> Vec<ChatMessage> {
+    let blocks = resolve_user_input_blocks(items, workspace, skills, false).await;
+    if blocks.is_empty() {
+        Vec::new()
+    } else {
+        vec![ChatMessage::User(zhuye_llm::UserContent {
+            blocks: blocks.into_iter().map(|b| b.llm).collect(),
+        })]
+    }
+}
+
+/// 统一把 `UserInputItem` 列表转换为 `(llm, protocol)` 内容块（供 `Op::UserInput` 与 `Op::Steer` 共用）。
+pub(crate) async fn resolve_user_input_blocks(
+    items: Vec<UserInputItem>,
+    workspace: std::path::PathBuf,
+    skills: Option<Arc<zhuye_skills::SkillsCatalog>>,
+    wrap_text_as_reminder: bool,
+) -> Vec<ResolvedInputBlock> {
     let has_fs_io = items.iter().any(|i| {
         matches!(
             i,
@@ -204,31 +249,63 @@ pub(super) async fn resolve_user_input_items(
         )
     });
     if !has_fs_io {
-        return user_input_items_to_messages(items, &workspace);
+        return convert_user_input_items(
+            items,
+            &workspace,
+            skills.as_deref(),
+            wrap_text_as_reminder,
+        );
     }
-    tokio::task::spawn_blocking(move || user_input_items_to_messages(items, &workspace))
-        .await
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        convert_user_input_items(items, &workspace, skills.as_deref(), wrap_text_as_reminder)
+    })
+    .await
+    .unwrap_or_default()
 }
 
-/// v1.2 P0:把一批 `UserInputItem` 转成原子化的用户消息。
+/// v1.2 P0:把一批 `UserInputItem` 转成原子化的用户消息（仅包含 LLM 侧消息结构）。
+#[cfg(test)]
 pub(super) fn user_input_items_to_messages(
     items: Vec<UserInputItem>,
     workspace: &std::path::Path,
 ) -> Vec<ChatMessage> {
-    let blocks: Vec<zhuye_llm::ContentBlock> = items
+    let blocks = convert_user_input_items(items, workspace, None, false);
+    if blocks.is_empty() {
+        Vec::new()
+    } else {
+        vec![ChatMessage::User(zhuye_llm::UserContent {
+            blocks: blocks.into_iter().map(|b| b.llm).collect(),
+        })]
+    }
+}
+
+/// 将 `UserInputItem` 统一转为双形态内容块，覆盖 Text / Image / File / LocalImage / Skill。
+pub(crate) fn convert_user_input_items(
+    items: Vec<UserInputItem>,
+    workspace: &std::path::Path,
+    skills: Option<&zhuye_skills::SkillsCatalog>,
+    wrap_text_as_reminder: bool,
+) -> Vec<ResolvedInputBlock> {
+    items
         .into_iter()
         .filter_map(|item| match item {
-            UserInputItem::Text { text } => Some(zhuye_llm::ContentBlock::Text { text }),
+            UserInputItem::Text { text } => {
+                let text = if wrap_text_as_reminder {
+                    crate::reminder::wrap_inline(&text)
+                } else {
+                    text
+                };
+                Some(ResolvedInputBlock::text(text))
+            }
             UserInputItem::Image { data, mime_type } => {
-                Some(zhuye_llm::ContentBlock::Image { data, mime_type })
+                Some(ResolvedInputBlock::image(data, mime_type))
             }
             UserInputItem::File { path, range } => {
                 let annotation = match range {
                     Some(r) => format!("@{}:L{}-L{}", path, r.start_line, r.end_line),
-                    None => format!("@{}", path),
+                    None => format!("@{path}"),
                 };
-                Some(zhuye_llm::ContentBlock::Text { text: annotation })
+                Some(ResolvedInputBlock::text(annotation))
             }
             UserInputItem::LocalImage { path } => {
                 let resolved = if path.is_absolute() {
@@ -245,10 +322,7 @@ pub(super) fn user_input_items_to_messages(
                     return None;
                 };
                 match read_safe_local_image(&resolved) {
-                    Ok(data) => Some(zhuye_llm::ContentBlock::Image {
-                        data,
-                        mime_type: mime.to_string(),
-                    }),
+                    Ok(data) => Some(ResolvedInputBlock::image(data, mime.to_string())),
                     Err(e) => {
                         tracing::warn!(
                             path = %resolved.display(),
@@ -259,22 +333,20 @@ pub(super) fn user_input_items_to_messages(
                     }
                 }
             }
-            UserInputItem::Skill { name, .. } => match load_skill_body(workspace, &name) {
-                Some(body) => Some(zhuye_llm::ContentBlock::Text {
-                    text: format!("<skill name=\"{name}\">\n{body}\n</skill>"),
-                }),
-                None => Some(zhuye_llm::ContentBlock::Text {
-                    text: format!("[skill not found: {name}]"),
-                }),
-            },
+            UserInputItem::Skill { name, args } => {
+                match resolve_skill_body(workspace, skills, &name) {
+                    Some(body) => {
+                        let rendered = render_skill_activation(&name, &body, args.as_ref());
+                        Some(ResolvedInputBlock::text(rendered))
+                    }
+                    None => Some(ResolvedInputBlock::text(format!(
+                        "[skill not found: {name}]"
+                    ))),
+                }
+            }
             UserInputItem::QuestionAnswer { .. } => None,
         })
-        .collect();
-    if blocks.is_empty() {
-        Vec::new()
-    } else {
-        vec![ChatMessage::User(zhuye_llm::UserContent { blocks })]
-    }
+        .collect()
 }
 
 /// 由扩展名推断图片 MIME;不认识的扩展名返回 `None`(调用方跳过)。
@@ -331,12 +403,22 @@ fn read_safe_local_image(resolved: &std::path::Path) -> std::io::Result<Vec<u8>>
     Ok(buf)
 }
 
-/// 就地 skill 激活的正文解析:校验单段名称防路径穿越，依次找 workspace 与用户目录下的
-/// `<dir>/skills/<name>/SKILL.md`,返回 frontmatter 之后的正文。
-fn load_skill_body(workspace: &std::path::Path, name: &str) -> Option<String> {
+/// 优先从 `m4.skills` 目录检索并激活技能（覆盖内置/插件/`ZHUYE_HOME`/`extra_skill_dirs`），
+/// 未命中时再按 `<ws>/.zhuye/skills`、`ZHUYE_HOME/skills`、`~/.zhuye/skills` 回退读盘。
+fn resolve_skill_body(
+    workspace: &std::path::Path,
+    skills: Option<&zhuye_skills::SkillsCatalog>,
+    name: &str,
+) -> Option<String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
         tracing::warn!(skill = %name, "skill name 含非法路径字符,已拒绝");
         return None;
+    }
+    if let Some(catalog) = skills
+        && let Some(meta) = catalog.get(name)
+    {
+        catalog.activate(name);
+        return Some(meta.body);
     }
     let mut candidates = vec![
         workspace
@@ -345,6 +427,14 @@ fn load_skill_body(workspace: &std::path::Path, name: &str) -> Option<String> {
             .join(name)
             .join("SKILL.md"),
     ];
+    if let Some(zhuye_home) = std::env::var_os("ZHUYE_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(
+            std::path::PathBuf::from(zhuye_home)
+                .join("skills")
+                .join(name)
+                .join("SKILL.md"),
+        );
+    }
     if let Ok(home) = std::env::var("HOME") {
         candidates.push(
             std::path::PathBuf::from(home)
@@ -356,10 +446,29 @@ fn load_skill_body(workspace: &std::path::Path, name: &str) -> Option<String> {
     }
     for path in candidates {
         if let Ok(meta) = zhuye_skills::loader::parse_skill_file(&path) {
+            if let Some(catalog) = skills {
+                catalog.insert(meta.clone());
+                catalog.activate(name);
+            }
             return Some(meta.body);
         }
     }
     None
+}
+
+fn render_skill_activation(name: &str, body: &str, args: Option<&serde_json::Value>) -> String {
+    match args {
+        Some(v) if !v.is_null() => {
+            let rendered_args = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            };
+            format!(
+                "<skill name=\"{name}\">\n{body}\n</skill>\n<skill-args>{rendered_args}</skill-args>"
+            )
+        }
+        _ => format!("<skill name=\"{name}\">\n{body}\n</skill>"),
+    }
 }
 
 #[cfg(test)]
@@ -614,5 +723,54 @@ mod tests {
         )
         .await;
         assert_eq!(shared.steering_queue.lock().drain_all().len(), 1);
+    }
+
+    #[test]
+    fn convert_items_supports_file_and_skill_from_catalog_with_args() {
+        let catalog = zhuye_skills::SkillsCatalog::new();
+        catalog.insert(zhuye_skills::SkillMeta {
+            name: "deploy".into(),
+            description: "deploy service".into(),
+            triggers: vec![],
+            tools: vec![],
+            mcp_collections: vec![],
+            path: std::path::PathBuf::from("deploy/SKILL.md"),
+            body: "run deploy steps".into(),
+            version: None,
+            plugin_id: None,
+            when_paths: vec![],
+        });
+        let blocks = convert_user_input_items(
+            vec![
+                UserInputItem::File {
+                    path: "src/lib.rs".into(),
+                    range: Some(zhuye_protocol::item::FileRange {
+                        start_line: 10,
+                        end_line: 20,
+                    }),
+                },
+                UserInputItem::Skill {
+                    name: "deploy".into(),
+                    args: Some(serde_json::json!({"env": "staging"})),
+                },
+            ],
+            std::path::Path::new("."),
+            Some(&catalog),
+            false,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(
+            &blocks[0].llm,
+            zhuye_llm::ContentBlock::Text { text } if text == "@src/lib.rs:L10-L20"
+        ));
+        match &blocks[1].llm {
+            zhuye_llm::ContentBlock::Text { text } => {
+                assert!(text.contains("<skill name=\"deploy\">"));
+                assert!(text.contains("run deploy steps"));
+                assert!(text.contains("<skill-args>{\"env\":\"staging\"}</skill-args>"));
+            }
+            other => panic!("expected skill text block, got {other:?}"),
+        }
+        assert!(catalog.is_activated("deploy"));
     }
 }

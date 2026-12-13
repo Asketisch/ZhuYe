@@ -98,6 +98,88 @@ pub fn configure_plugin_subagents(
     apply_coordinator_from_config(app_cfg, &workspace, parent.m4.as_ref(), factory, tools);
 }
 
+/// 在 M4 之上构建共享 M5 子代理层（供 `exec` 与 `ZhuyeBuilder` 共用）：
+/// 创建 `SubAgentFactory` 并按 `TOML [[subagents]] > .zhuye/subagents > ~/.zhuye/subagents > explorer`
+/// 优先级合并后注册全部 `call_<role>` 工具到 `ToolRegistry` 与 `m4.skills` 常驻工具集。
+#[allow(clippy::too_many_arguments)]
+pub fn bootstrap_m5(
+    workspace: &Path,
+    agent_name: &str,
+    model: &str,
+    registry: &zhuye_llm::SharedModelRegistry,
+    tools: &Arc<ToolRegistry>,
+    thread_id: zhuye_protocol::ThreadId,
+    parent_recorder: Option<Arc<dyn zhuye_protocol::RolloutRecorder>>,
+    rollout_base: Option<&Path>,
+    m4: &M4Deps,
+    initial_cfg: &ZhuyeConfig,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Arc<SubAgentFactory> {
+    let child_registry: Option<zhuye_llm::SharedModelRegistry> =
+        initial_cfg.to_child_registry().map(Arc::new);
+    let factory = Arc::new(SubAgentFactory::new(
+        thread_id,
+        model.to_string(),
+        Arc::clone(registry),
+        child_registry,
+        Arc::clone(tools),
+        cancel,
+        parent_recorder,
+    ));
+    if let Some(base) = rollout_base {
+        factory.set_rollout_base(base.to_path_buf());
+    }
+    factory.set_workspace(workspace.to_path_buf());
+    factory.set_subagent_registry(m4.subagent_registry.clone());
+    factory.set_parent_skills(m4.skills.clone());
+
+    let ws_subagents = workspace.join(".zhuye").join("subagents");
+    let home_subagents = zhuye_config::data_path_or_relative(&["subagents"]);
+    let home_md = zhuye_subagent::load_subagents_dir(&home_subagents).unwrap_or_default();
+    let ws_md = zhuye_subagent::load_subagents_dir(&ws_subagents).unwrap_or_default();
+    let toml_specs = initial_cfg.subagents.clone();
+    let mut configs = zhuye_subagent::merge_by_priority(vec![home_md, ws_md, toml_specs]);
+
+    if configs.is_empty() {
+        configs.push(zhuye_config::SubagentSpecConfig {
+            name: "Explorer".into(),
+            role: "explorer".into(),
+            model: None,
+            system_prompt: String::new(),
+            allowed_tools: vec!["bash".into(), "read".into(), "grep".into(), "glob".into()],
+            allowed_skills: vec![],
+            max_turns: None,
+        });
+    }
+
+    let call_tool_names: Vec<String> = configs
+        .iter()
+        .map(|sc| format!("call_{}", sc.role))
+        .collect();
+
+    for sc in configs {
+        let spec = zhuye_subagent::SubAgentSpec {
+            name: sc.name,
+            role: sc.role.clone(),
+            model: sc.model,
+            system_prompt: sc.system_prompt,
+            allowed_tools: sc.allowed_tools,
+            data_transfer: Default::default(),
+            max_turns: sc.max_turns,
+            allowed_skills: sc.allowed_skills,
+        };
+        let role = sc.role;
+        let tool: Arc<dyn zhuye_tools::Tool> =
+            Arc::new(zhuye_subagent::CallSubAgentTool::new(factory.clone(), spec));
+        tools.register_runtime_tool(tool);
+        tracing::debug!(role = %role, "registered subagent spec");
+    }
+
+    m4.skills.add_always_on_tools(call_tool_names);
+    let _ = agent_name;
+    factory
+}
+
 /// 取 coordinator system_prompt 末尾至多 200 个**字符**作为 footer（按 char 边界安全截取）。
 pub(crate) fn coordinator_footer(prompt: &str) -> String {
     prompt

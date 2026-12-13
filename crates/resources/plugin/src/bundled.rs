@@ -200,6 +200,7 @@ pub fn compute_plugin_capabilities_snapshot<'a>(
         active_plugins,
         disabled_plugins: disabled_out,
         bundled_plugins,
+        ui_hints: Vec::new(),
     }
 }
 

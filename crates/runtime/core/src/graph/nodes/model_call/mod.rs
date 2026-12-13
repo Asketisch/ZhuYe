@@ -72,7 +72,12 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     let model = ctx.model.read().clone();
     let initial_spec = ctx.policy.resolve(Role::Main).primary.clone();
-    let mut spec = if initial_spec.is_empty() {
+    // 修复原因/依据：逐回合 `thread_settings.model` 属于显式单次覆盖；此前 `model_call`
+    // 无条件优先采用 `policy.main.primary`（启动时由 `routing_policy_with` 填入默认模型），
+    // 导致 `thread_settings.model` 被静默遮蔽。现将显式 `model_override` 设为最高优。
+    let mut spec = if let Some(ref ov) = ctx.model_override {
+        ov.clone()
+    } else if initial_spec.is_empty() {
         model.clone()
     } else {
         initial_spec
@@ -189,6 +194,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }
         if let Some(new_effort) = sw.effort {
             *ctx.effort.write() = new_effort;
+            ctx.effort_explicit
+                .store(true, std::sync::atomic::Ordering::Release);
             current_effort = new_effort;
         }
     }
@@ -417,6 +424,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     {
         system = cached_system;
     }
+    let thinking = resolve_thinking_for_spec(ctx, &spec, current_effort);
     let mut request = ChatRequest {
         model: spec
             .split_once('/')
@@ -425,9 +433,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         messages,
         tools,
         system,
-        thinking: Some(zhuye_llm::ThinkingConfig::OpenAIReasoning {
-            effort: current_effort.into(),
-        }),
+        thinking: Some(thinking),
         ..Default::default()
     };
     // v1.12:上下文组成计量(六类估算分解)—— 对标同类 agent 的 context
@@ -444,6 +450,32 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 必须在 `inject_cache_control` **之前**折叠:缓存断点按消息下标记录,
     // 先折叠才能保证下标与 provider 实际发出的数组一致。
     request.fold_system_messages();
+
+    if let Some(limit) = *ctx.env.per_turn_input_tokens.read() {
+        let estimated_input = zhuye_llm::output_budget::estimate_input_tokens(&request);
+        if estimated_input > limit {
+            tracing::warn!(
+                estimated_input,
+                limit,
+                model = %spec,
+                "per_turn_input_tokens exceeded before model call"
+            );
+            // 修复原因/依据：此处在发起 LLM 请求前拦截，仅写 deferred_error 不置 budget_exceeded，
+            // 否则 turn_runner 会先发 TurnComplete 再发 Error/TurnAborted，导致 serve 客户端提前结束收流。
+            state.deferred_error = Some(ErrorEvent {
+                code: "per_turn_input_tokens_exceeded".into(),
+                message: format!(
+                    "单次 LLM 请求估算输入 token ({estimated_input}) 超过 [token_budget].per_turn_input_tokens 上限 ({limit})"
+                ),
+                details: Some(serde_json::json!({
+                    "estimated_input_tokens": estimated_input,
+                    "per_turn_input_tokens": limit,
+                    "model": spec,
+                })),
+            });
+            return None;
+        }
+    }
 
     // TTFT 拆解：记录 prepare 段（spec 解析、消息/工具组装与缓存注入）耗时，first_byte 由流循环回填。
     let prepare_started = std::time::Instant::now();
@@ -478,7 +510,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     if let Some(m4) = ctx.m4.as_ref() {
         let caps = ctx
             .registry
-            .resolve(&spec)
+            .peek_client(&spec)
             .map_or_else(|| Default::default(), |c| c.capabilities());
         // 指纹只由 system/工具/模型名构成(不含 messages)。修复:观测
         // 必须用**实际请求**的 system 块 —— 此前传空 LayeredPrompt,指纹
@@ -1360,14 +1392,17 @@ where
         .to_string();
     if let Some(new_effort) = sw.new_effort {
         *ctx.effort.write() = new_effort;
-        request.thinking = Some(zhuye_llm::ThinkingConfig::OpenAIReasoning {
-            effort: new_effort.into(),
-        });
+        ctx.effort_explicit
+            .store(true, std::sync::atomic::Ordering::Release);
+        request.thinking = Some(resolve_thinking_for_spec(ctx, spec, new_effort));
+    } else {
+        let eff = *ctx.effort.read();
+        request.thinking = Some(resolve_thinking_for_spec(ctx, spec, eff));
     }
     resolve_for_request(spec, &mut request.tools, &mut request.system);
     request.fold_system_messages();
     apply_outbound_traffic_transforms(ctx, spec, request)?;
-    if let Some(caps) = ctx.registry.resolve(spec).map(|c| c.capabilities())
+    if let Some(caps) = ctx.registry.peek_client(spec).map(|c| c.capabilities())
         && caps.prompt_caching
     {
         let _ = zhuye_prompt::inject_cache_control(request, &caps);
@@ -1395,6 +1430,43 @@ where
         ))
         .await;
     Ok(())
+}
+
+/// 按目标模型与 `effort` 显式状态推导 `ThinkingConfig`：
+/// Anthropic / Google 在显式配置或 `effort > Low` 时映射为 `ThinkingConfig::Enabled { budget_tokens }`，
+/// 默认未显式设 effort 时保留 `OpenAIReasoning` 以维持 1-token cache warming 可重放契约。
+fn resolve_thinking_for_spec(
+    ctx: &NodeContext,
+    spec: &str,
+    effort: zhuye_protocol::ReasoningEffortMirror,
+) -> zhuye_llm::ThinkingConfig {
+    use std::sync::atomic::Ordering;
+    use zhuye_llm::{ProviderKind, ReasoningEffort, ThinkingConfig};
+
+    let is_anthropic_or_google = ctx.registry.peek_client(spec).is_some_and(|c| {
+        matches!(
+            c.provider_kind(),
+            ProviderKind::Anthropic | ProviderKind::Google
+        )
+    });
+    if is_anthropic_or_google
+        && (ctx.effort_explicit.load(Ordering::Acquire)
+            || effort != zhuye_protocol::ReasoningEffortMirror::Low)
+    {
+        let clamped = zhuye_llm::clamp_effort_for_model(effort.into(), spec);
+        let budget_tokens = match clamped {
+            ReasoningEffort::Low => 1024,
+            ReasoningEffort::Medium => 4096,
+            ReasoningEffort::High => 8192,
+            ReasoningEffort::XHigh => 16384,
+            ReasoningEffort::Max | ReasoningEffort::Ultra => 24576,
+        };
+        ThinkingConfig::Enabled { budget_tokens }
+    } else {
+        ThinkingConfig::OpenAIReasoning {
+            effort: effort.into(),
+        }
+    }
 }
 
 /// 执行插件注册的出站流量变换管道；任意插件返回 `Err` 均必须触发 fail-closed 拦截发送。

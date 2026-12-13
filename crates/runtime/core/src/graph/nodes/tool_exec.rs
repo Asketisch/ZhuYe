@@ -188,15 +188,36 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
                 "工具请求 stop_turn:本批结果结算后终止本 turn"
             );
         }
-        // 取出 call_meta 提前 —— v1.x Plan mode 分支要在 ToolCallEnd 之后
-        // 立刻 dispatch(成功走 request / ready;失败走 PlanRejected),需要
-        // 工具名 + 参数。
+        // 取出 call_meta 提前 —— 后置结算与 Plan mode 分支均需要工具名 + 参数。
         let (tool_name, args) = call_meta
             .get(&r.call_id)
             .cloned()
             .unwrap_or(("unknown".into(), serde_json::Value::Null));
         state.executed_tools.push(tool_name.clone());
-        // 为 wire 协议发出 ToolCallEnd。
+        // 修复原因/依据：此前 `ToolCallEnd` 先于 `PostToolSettlement` 发出，
+        // 导致插件结算钩子（如 plan-mode 改写工具文本 / deliverables 结算）的改写无法同步给宿主客户端。
+        // 先运行后置结算再发送 `ToolCallEnd`；`child_id` 与 `ToolCallBegin` 保持一致为 `None`
+        // （子代理归属由 `output.metadata` 与 `SubagentProgress` / `SubagentStatus` 承载）。
+        if !settlements.is_empty() {
+            let settlement_ctx = zhuye_tools::extension::PostToolSettlementContext {
+                turn_id: ctx.turn_id,
+                session_id: ctx.session_id,
+                sub_id: &ctx.sub_id,
+                tool_name: &tool_name,
+                args: &args,
+                assistant_text_blocks: &assistant_text_blocks,
+                workspace: &ctx.env.current_workspace(),
+                turn_tx: &ctx.event_tx,
+                turn_cancel: &ctx.cancel,
+                has_persisted_session: ctx
+                    .persisted_session
+                    .load(std::sync::atomic::Ordering::Acquire),
+            };
+            for settlement in &settlements {
+                settlement.settle_tool_result(&settlement_ctx, &mut r).await;
+            }
+        }
+        // 为 wire 协议发出 ToolCallEnd（必须在限流/历史预算裁剪之前发出完整载荷）。
         let _ = ctx
             .event_tx
             .send(Event::new(
@@ -222,26 +243,6 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
                 }),
             ))
             .await;
-        // 触发插件注册的工具后置结算拦截器（在 ToolCallEnd 之后、限流与历史入库之前）。
-        if !settlements.is_empty() {
-            let settlement_ctx = zhuye_tools::extension::PostToolSettlementContext {
-                turn_id: ctx.turn_id,
-                session_id: ctx.session_id,
-                sub_id: &ctx.sub_id,
-                tool_name: &tool_name,
-                args: &args,
-                assistant_text_blocks: &assistant_text_blocks,
-                workspace: &ctx.env.current_workspace(),
-                turn_tx: &ctx.event_tx,
-                turn_cancel: &ctx.cancel,
-                has_persisted_session: ctx
-                    .persisted_session
-                    .load(std::sync::atomic::Ordering::Acquire),
-            };
-            for settlement in &settlements {
-                settlement.settle_tool_result(&settlement_ctx, &mut r).await;
-            }
-        }
         // v1.2 P1:写本地 telemetry —— tool.call.ended span。best-effort。
         if let Some(sink) = ctx.telemetry.as_ref()
             && sink.enabled()

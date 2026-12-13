@@ -1250,3 +1250,96 @@ fn fork_with_history_includes_rotated_files() {
         "缺少活跃历史:{child_body}"
     );
 }
+
+#[test]
+fn list_checkpoints_reads_rotated_files_in_order() {
+    let dir = tempdir().unwrap();
+    let day_dir = dir.path().join("2026").join("01").join("01");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let sid = ThreadId::new();
+    let t1 = zhuye_protocol::TurnId::new();
+    let t2 = zhuye_protocol::TurnId::new();
+
+    let meta = serde_json::to_string(&RolloutRecord::session_meta(sid, "mock/model")).unwrap();
+    let cp1 = serde_json::to_string(&RolloutRecord::Checkpoint {
+        turn_id: t1,
+        sha: "sha-old".into(),
+        label: Some("old".into()),
+        created_at: chrono::DateTime::from_timestamp(100, 0).unwrap(),
+    })
+    .unwrap();
+    let cp2 = serde_json::to_string(&RolloutRecord::Checkpoint {
+        turn_id: t2,
+        sha: "sha-new".into(),
+        label: Some("new".into()),
+        created_at: chrono::DateTime::from_timestamp(200, 0).unwrap(),
+    })
+    .unwrap();
+
+    std::fs::write(
+        day_dir.join(format!("{sid}.1.jsonl")),
+        format!("{meta}\n{cp1}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        day_dir.join(format!("{sid}.jsonl")),
+        format!("{meta}\n{cp2}\n"),
+    )
+    .unwrap();
+
+    let cps = list_checkpoints(dir.path(), sid).unwrap();
+    let shas: Vec<_> = cps
+        .iter()
+        .filter_map(|r| match r {
+            RolloutRecord::Checkpoint { sha, .. } => Some(sha.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shas, vec!["sha-old", "sha-new"]);
+}
+
+#[test]
+fn fork_with_history_preserves_parent_session_id_and_workspace() {
+    let dir = tempdir().unwrap();
+    let day_dir = dir.path().join("2026").join("01").join("02");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let parent_id = ThreadId::new();
+    let grand_parent = ThreadId::new();
+    let mut meta = RolloutRecord::session_meta(parent_id, "anthropic/claude-sonnet-4-6");
+    if let RolloutRecord::SessionMeta {
+        ref mut parent_session_id,
+        ref mut workspace,
+        ..
+    } = meta
+    {
+        *parent_session_id = Some(grand_parent);
+        *workspace = Some("/tmp/ws-parent".into());
+    }
+    let meta_line = serde_json::to_string(&meta).unwrap();
+    std::fs::write(
+        day_dir.join(format!("{parent_id}.jsonl")),
+        format!("{meta_line}\n"),
+    )
+    .unwrap();
+
+    let child_id = fork_with_history(dir.path(), parent_id, "branch-meta", None).unwrap();
+    let child_path = find_session_path(dir.path(), child_id).unwrap();
+    let first_line = std::fs::read_to_string(child_path)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let child_meta: RolloutRecord = serde_json::from_str(&first_line).unwrap();
+    match child_meta {
+        RolloutRecord::SessionMeta {
+            parent_session_id,
+            workspace,
+            ..
+        } => {
+            assert_eq!(parent_session_id, Some(parent_id));
+            assert_eq!(workspace.as_deref(), Some("/tmp/ws-parent"));
+        }
+        other => panic!("expected SessionMeta, got {other:?}"),
+    }
+}

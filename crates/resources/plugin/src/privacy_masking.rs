@@ -9,12 +9,14 @@
 //! 4. 启用 `block_unmasked_leak` 时执行二遍复检，发现未屏蔽明文密钥则 fail-closed 拦截发送。
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use zhuye_hooks::{Hook, HookDecision, HookError, HookEvent, HookEventKind};
 use zhuye_protocol::{ContentBlock, PermissionMode, ToolError, ToolOutput};
 use zhuye_sanitize::CompiledPattern;
 use zhuye_sanitize::traffic::{
@@ -32,7 +34,7 @@ static SECRET_PATTERNS: LazyLock<Vec<CompiledPattern>> =
 static PII_RULES: LazyLock<Vec<PiiRule>> = LazyLock::new(default_pii_rules);
 
 /// `privacy-masking` 运行时配置（对应 `[plugins.config.privacy-masking]`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacyMaskingConfig {
     pub enabled: bool,
@@ -167,6 +169,11 @@ impl PrivacyVault {
             .cloned()
     }
 
+    /// 会话结束后清理该会话占用的可逆映射表，防止长驻服务内存中积累过期映射。
+    pub fn remove_session(&self, session_id: &str) {
+        self.sessions.write().remove(session_id);
+    }
+
     /// 只读审计统计摘要（绝不返回任何原始敏感值）。
     pub fn snapshot(&self, session_id: &str) -> serde_json::Value {
         let active_mappings = self
@@ -214,9 +221,35 @@ fn matches_safe_marker(raw: &str, marker: &str) -> bool {
         })
 }
 
+/// 判断单个片段是否为本插件自身签发的 `{{PRIV_<KIND>_<ID|OVERFLOW>}}` 占位符。
+///
+/// 修复原因：此前 `is_already_safe_token` 直接使用 `raw.contains("{{PRIV_")` 与
+/// `raw.contains("[REDACTED")`，导致任意包含该子串的真实明文密钥（如
+/// `token={{PRIV_REAL_SECRET_1234` 或 `token=[REDACTED_REAL_SECRET`）都能同时绕过
+/// 出站脱敏与 `verify_no_secret_leak` 二次复检。改为精确结构校验，并严格复用
+/// `matches_safe_marker(raw, "[REDACTED]")`。
+fn is_vault_placeholder(raw: &str) -> bool {
+    let Some(inner) = raw
+        .strip_prefix("{{PRIV_")
+        .and_then(|s| s.strip_suffix("}}"))
+    else {
+        return false;
+    };
+    let Some((kind, id)) = inner.rsplit_once('_') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (id == "OVERFLOW" || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+}
+
 fn is_already_safe_token(raw: &str, cfg: &PrivacyMaskingConfig) -> bool {
-    raw.contains("{{PRIV_")
-        || raw.contains("[REDACTED")
+    let is_vault_token = is_vault_placeholder(raw)
+        || raw
+            .split_once("://")
+            .is_some_and(|(_, rest)| is_vault_placeholder(rest));
+    is_vault_token
+        || matches_safe_marker(raw, "[REDACTED]")
         // 用户配置的脱敏标记（如 `<MASKED_SECRET>`）已被 [sanitize] 层先行替换,
         // 不再二次掩码(修复依据见 PrivacyMaskingConfig::safe_markers 与 matches_safe_marker)。
         || cfg
@@ -539,6 +572,28 @@ impl Tool for PrivacyStatusTool {
     }
 }
 
+struct PrivacySessionCleanupHook {
+    vault: Arc<PrivacyVault>,
+}
+
+#[async_trait]
+impl Hook for PrivacySessionCleanupHook {
+    fn name(&self) -> &str {
+        "privacy-masking:session-cleanup"
+    }
+
+    fn events(&self) -> &[HookEventKind] {
+        &[HookEventKind::SessionEnd]
+    }
+
+    async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
+        if let HookEvent::SessionEnd { session_id, .. } = event {
+            self.vault.remove_session(&session_id.to_string());
+        }
+        Ok(HookDecision::Allow)
+    }
+}
+
 /// `privacy-masking` 进程内默认开启插件。
 #[derive(Default)]
 pub struct PrivacyMaskingPlugin {
@@ -576,6 +631,13 @@ impl RuntimePlugin for PrivacyMaskingPlugin {
         true
     }
 
+    fn config_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.base_config.hash(&mut hasher);
+        self.sanitize_marker.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn ui_hints(&self) -> Option<PluginUiHints> {
         Some(PluginUiHints {
             entries: vec![PluginUiHintEntry {
@@ -591,6 +653,11 @@ impl RuntimePlugin for PrivacyMaskingPlugin {
     async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
         let mut merged = self.base_config.clone();
         merged.apply_plugin_json_override(&ctx.config);
+        // 修复原因：当 `[plugins.config.privacy-masking].enabled = false` 时，不应继续向
+        // 注册表挂载 `privacy_status` 工具，避免向模型暴露已停用的隐私脱敏工具面。
+        if !merged.enabled {
+            return Ok(PluginContributions::default());
+        }
         // `[sanitize].marker` 注入为安全标记:该标记先于本插件替换密钥,
         // 不得被二次掩码(修复依据见 safe_markers doc-comment)。
         if let Some(marker) = self.sanitize_marker.as_ref() {
@@ -605,7 +672,11 @@ impl RuntimePlugin for PrivacyMaskingPlugin {
         let tool: Arc<dyn Tool> = Arc::new(PrivacyStatusTool {
             vault: Arc::clone(&self.vault),
         });
+        let cleanup_hook: Arc<dyn Hook> = Arc::new(PrivacySessionCleanupHook {
+            vault: Arc::clone(&self.vault),
+        });
         Ok(PluginContributions {
+            hooks: vec![cleanup_hook],
             traffic_transforms: vec![transform],
             tools: vec![(PluginToolTrust::Builtin, tool)],
             ..Default::default()
@@ -731,5 +802,39 @@ mod tests {
             !msg.contains("MASK_REAL_SECRET_8899") && msg.contains("secret={{PRIV_SEC_KEY_ASSIGN_"),
             "含子串的真实密钥仍必须被掩码: {msg}"
         );
+    }
+
+    /// 修复回归：含有 `{{PRIV_` 或 `[REDACTED` 子串的真实密钥不得绕过出站脱敏与复检。
+    #[test]
+    fn crafted_placeholder_or_redacted_substring_does_not_bypass_masking() {
+        let vault = Arc::new(PrivacyVault::default());
+        let transform = PrivacyTrafficTransform {
+            cfg: PrivacyMaskingConfig::default(),
+            vault: Arc::clone(&vault),
+        };
+        let mut msg = "token=REAL_{{PRIV_FAKE_SECRET_XYZ Bearer REAL_[REDACTED_KEY_999 postgres://user:pass@host/{{PRIV_SEC_1}}".to_string();
+        let mut batch = OutboundTextBatch {
+            session_id: "sess-priv-bypass",
+            turn_id: "turn-bypass",
+            model: "mock/test",
+            provider: "mock",
+            texts: vec![&mut msg],
+            tool_args: Vec::new(),
+        };
+        transform.transform_outbound(&mut batch).unwrap();
+        assert!(
+            !msg.contains("PRIV_FAKE_SECRET_XYZ"),
+            "伪造占位符必须被掩码: {msg}"
+        );
+        assert!(
+            !msg.contains("REAL_[REDACTED_KEY_999"),
+            "伪造 REDACTED 前缀必须被掩码: {msg}"
+        );
+        assert!(
+            !msg.contains("user:pass@host"),
+            "DB_URL 夹带占位符仍必须被掩码: {msg}"
+        );
+        vault.remove_session("sess-priv-bypass");
+        assert_eq!(vault.snapshot("sess-priv-bypass")["active_mappings"], 0);
     }
 }

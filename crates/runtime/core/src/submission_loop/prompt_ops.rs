@@ -29,14 +29,25 @@ pub(super) async fn handle_rescan_extensions(
         }
         tracing::info!(skills = skills_count, "extensions rescan: skills");
     }
+    let mut commands_rescanned = false;
     if commands {
-        tracing::info!("extensions rescan: commands 索引运行时重扫尚未接线(正文实时读盘)");
+        let rescanner = shared.cfg.commands_rescanner.read().clone();
+        if let Some(rescanner) = rescanner {
+            let ws = shared.cfg.current_workspace();
+            let count = tokio::task::spawn_blocking(move || rescanner.rescan_commands(&ws))
+                .await
+                .unwrap_or(0);
+            commands_rescanned = true;
+            tracing::info!(commands = count, "extensions rescan: commands");
+        } else {
+            tracing::debug!("extensions rescan: commands requested but no CommandsRescanner wired");
+        }
     }
     let ev = Event::new(
         sub_id,
         EventMsg::ExtensionsRescanned(ExtensionsRescannedEvent {
             skills: skills_count,
-            commands: false,
+            commands: commands_rescanned,
         }),
     );
     shared.emit_both(turn_tx, ev).await;
@@ -75,5 +86,23 @@ mod tests {
         handle_query_guard_stats(&shared, "sub-3".into(), &turn_tx).await;
         let guard_ev = turn_rx.recv().await.expect("GuardStats");
         assert!(matches!(guard_ev.msg, EventMsg::GuardStats(s) if !s.enabled));
+    }
+
+    #[tokio::test]
+    async fn rescan_extensions_invokes_commands_rescanner_when_requested() {
+        struct StubRescanner;
+        impl crate::config::CommandsRescanner for StubRescanner {
+            fn rescan_commands(&self, _ws: &std::path::Path) -> usize {
+                3
+            }
+        }
+        let (shared, _state, turn_tx, mut turn_rx, _) = new_harness(".");
+        *shared.cfg.commands_rescanner.write() = Some(std::sync::Arc::new(StubRescanner));
+        handle_rescan_extensions(&shared, "sub-cmd".into(), &turn_tx, false, true).await;
+        let ev = turn_rx.recv().await.expect("ExtensionsRescanned");
+        assert!(matches!(
+            ev.msg,
+            EventMsg::ExtensionsRescanned(e) if e.commands && e.skills == 0
+        ));
     }
 }

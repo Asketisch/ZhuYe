@@ -133,8 +133,17 @@ pub async fn run_verify_command(cmd: &str) -> bool {
     run_verify_command_with_cancel(cmd, &cancel).await
 }
 
-/// 在 OS 沙箱约束下执行 verify_command，并发排空 stdout/stderr，响应取消令牌与超时。
+/// 在 OS 沙箱约束下执行 verify_command，并发排空 stdout/stderr，响应取消令牌与默认超时。
 pub async fn run_verify_command_with_cancel(cmd: &str, cancel: &CancellationToken) -> bool {
+    run_verify_command_with_cancel_and_timeout(cmd, cancel, VERIFY_CMD_TIMEOUT).await
+}
+
+/// 在 OS 沙箱约束下执行 verify_command，并发排空 stdout/stderr，支持自定义超时时间。
+pub async fn run_verify_command_with_cancel_and_timeout(
+    cmd: &str,
+    cancel: &CancellationToken,
+    cmd_timeout: std::time::Duration,
+) -> bool {
     if cmd.trim().is_empty() || cancel.is_cancelled() {
         return !cancel.is_cancelled();
     }
@@ -206,7 +215,7 @@ pub async fn run_verify_command_with_cancel(cmd: &str, cancel: &CancellationToke
             tracing::info!("goal verify command cancelled");
             false
         }
-        res = timeout(VERIFY_CMD_TIMEOUT, collect) => {
+        res = timeout(cmd_timeout, collect) => {
             match res {
                 Ok(Ok(status)) => status.success(),
                 Ok(Err(e)) => {

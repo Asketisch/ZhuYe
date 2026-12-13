@@ -209,13 +209,32 @@ pub(super) fn handle_set_effort(
     shared.cfg.set_effort(effort);
 }
 
-/// 显式切换权限模式；遵循 v1.3 安全基线将 legacy `Bypass` 降级为 `Prompt`。
-pub(super) fn handle_set_permission_mode(
+/// 显式切换权限模式；遵循 v1.3 安全基线将 legacy `Bypass` 降级为 `Prompt`，
+/// 且进入 `Plan` 前校验 `plan_mode_gate` 处于激活状态（fail-closed，防伪只读模式）。
+pub(super) async fn handle_set_permission_mode(
     shared: &SessionShared,
     state: &LoopState,
+    sub_id: &str,
+    turn_tx: &mpsc::Sender<Event>,
     mode: zhuye_protocol::PermissionMode,
 ) {
     let target = sanitize_permission_mode_for_baseline(mode);
+    if matches!(target, zhuye_protocol::PermissionMode::Plan)
+        && !shared.hook_engine.has_active_hook("plan_mode_gate")
+    {
+        tracing::warn!(
+            "refusing SetPermissionMode(Plan): plan_mode_gate hook not active (plan-mode disabled or pure profile)"
+        );
+        super::emit_plugin_disabled_error(
+            shared,
+            sub_id,
+            turn_tx,
+            "plan-mode",
+            "set_permission_mode",
+        )
+        .await;
+        return;
+    }
     if matches!(target, zhuye_protocol::PermissionMode::Prompt) && mode != target {
         use zhuye_protocol::{EVENT_ID_NONE, EventMsg, PermissionModeChangedEvent};
         let ev = Event::new(
@@ -236,9 +255,14 @@ pub(super) fn handle_set_permission_mode(
     apply_mode_and_cancel_plans(shared, state, target);
 }
 
-/// 循环切换下一个 UI 权限模式。
+/// 循环切换下一个 UI 权限模式；当 `plan_mode_gate` 未启用时跳过 `Plan` 挡位。
 pub(super) fn handle_cycle_permission_mode(shared: &SessionShared, state: &LoopState) {
-    let next = shared.cfg.permission_mode().next_in_ui_cycle();
+    let mut next = shared.cfg.permission_mode().next_in_ui_cycle();
+    if matches!(next, zhuye_protocol::PermissionMode::Plan)
+        && !shared.hook_engine.has_active_hook("plan_mode_gate")
+    {
+        next = next.next_in_ui_cycle();
+    }
     apply_mode_and_cancel_plans(shared, state, next);
 }
 
@@ -391,8 +415,15 @@ mod tests {
 
     #[tokio::test]
     async fn set_permission_mode_downgrades_legacy_bypass_to_prompt() {
-        let (shared, state, _, _, mut sub_ev_rx) = new_harness(".");
-        handle_set_permission_mode(&shared, &state, PermissionMode::Bypass);
+        let (shared, state, turn_tx, _, mut sub_ev_rx) = new_harness(".");
+        handle_set_permission_mode(
+            &shared,
+            &state,
+            "sub-bypass",
+            &turn_tx,
+            PermissionMode::Bypass,
+        )
+        .await;
         assert_eq!(shared.cfg.permission_mode(), PermissionMode::Prompt);
         let ev = sub_ev_rx.recv().await.expect("migration notification");
         assert!(matches!(
@@ -400,5 +431,32 @@ mod tests {
             EventMsg::PermissionModeChanged(e) if e.from == PermissionMode::Bypass && e.to == PermissionMode::Prompt
         ));
         let _ = CancellationToken::new();
+    }
+
+    #[tokio::test]
+    async fn set_and_cycle_permission_mode_fail_closed_without_plan_mode_gate() {
+        let (shared, state, turn_tx, mut turn_rx, _) = new_harness(".");
+        assert!(!shared.hook_engine.has_active_hook("plan_mode_gate"));
+
+        handle_set_permission_mode(&shared, &state, "sub-plan", &turn_tx, PermissionMode::Plan)
+            .await;
+        assert_eq!(
+            shared.cfg.permission_mode(),
+            PermissionMode::Auto,
+            "未注册 plan_mode_gate 时不得切入 Plan 模式"
+        );
+        let err_ev = turn_rx.recv().await.expect("plugin_disabled error event");
+        assert!(matches!(
+            err_ev.msg,
+            EventMsg::Error(e) if e.code == "plugin_disabled"
+        ));
+
+        shared.cfg.set_permission_mode(PermissionMode::Prompt);
+        handle_cycle_permission_mode(&shared, &state);
+        assert_ne!(
+            shared.cfg.permission_mode(),
+            PermissionMode::Plan,
+            "CyclePermissionMode 在无 plan_mode_gate 时必须跳过 Plan"
+        );
     }
 }

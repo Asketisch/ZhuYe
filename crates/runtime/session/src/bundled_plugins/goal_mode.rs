@@ -65,6 +65,8 @@ struct GoalPluginRuntimeState {
     host: Option<Arc<dyn ExtensionHostBridge>>,
     prompt_library: Arc<RwLock<Arc<PromptLibrary>>>,
     goal_max_turns: u32,
+    goal_verification_model: Option<String>,
+    goal_verify_timeout_secs: Option<u64>,
 }
 
 impl GoalPluginRuntimeState {
@@ -113,21 +115,63 @@ impl PluginOpHandler for GoalOpHandler {
                 verify_command,
                 token_budget,
             } => {
-                let spec = ctx.host.main_model_spec();
-                let Some(nc) = self.state.model_registry.next_for(&spec, &[]) else {
-                    tracing::warn!("goal-mode: no LLM client available for verification");
-                    let ev = Event::new(
-                        zhuye_protocol::EVENT_ID_NONE,
-                        EventMsg::Error(ErrorEvent {
-                            code: "GOAL_NO_CLIENT".into(),
-                            message:
-                                "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
-                                    .into(),
-                            details: None,
-                        }),
-                    );
-                    ctx.host.emit_turn_and_session(&ctx.turn_tx, ev).await;
-                    return Ok(());
+                let main_spec = ctx.host.main_model_spec();
+                let (spec, nc) = match self.state.goal_verification_model.as_deref() {
+                    Some(configured) => {
+                        let pool_candidate = (!configured.contains('/')).then(|| {
+                            main_spec
+                                .split_once('/')
+                                .map(|(pool, _)| format!("{pool}/{configured}"))
+                        });
+                        if let Some(found) = self.state.model_registry.next_for(configured, &[]) {
+                            (configured.to_string(), found)
+                        } else if let Some(Some(joined)) = pool_candidate
+                            && let Some(found) = self.state.model_registry.next_for(&joined, &[])
+                        {
+                            (joined, found)
+                        } else if let Some(fallback) =
+                            self.state.model_registry.next_for(&main_spec, &[])
+                        {
+                            tracing::warn!(
+                                verification_model = %configured,
+                                fallback_model = %main_spec,
+                                "goal-mode: [goal].verification_model 未命中已注册模型，回退主模型"
+                            );
+                            (main_spec, fallback)
+                        } else {
+                            tracing::warn!("goal-mode: no LLM client available for verification");
+                            let ev = Event::new(
+                                zhuye_protocol::EVENT_ID_NONE,
+                                EventMsg::Error(ErrorEvent {
+                                    code: "GOAL_NO_CLIENT".into(),
+                                    message:
+                                        "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
+                                            .into(),
+                                    details: None,
+                                }),
+                            );
+                            ctx.host.emit_turn_and_session(&ctx.turn_tx, ev).await;
+                            return Ok(());
+                        }
+                    }
+                    None => {
+                        let Some(nc) = self.state.model_registry.next_for(&main_spec, &[]) else {
+                            tracing::warn!("goal-mode: no LLM client available for verification");
+                            let ev = Event::new(
+                                zhuye_protocol::EVENT_ID_NONE,
+                                EventMsg::Error(ErrorEvent {
+                                    code: "GOAL_NO_CLIENT".into(),
+                                    message:
+                                        "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
+                                            .into(),
+                                    details: None,
+                                }),
+                            );
+                            ctx.host.emit_turn_and_session(&ctx.turn_tx, ev).await;
+                            return Ok(());
+                        };
+                        (main_spec, nc)
+                    }
                 };
                 let verify_model = spec
                     .split_once('/')
@@ -145,18 +189,23 @@ impl PluginOpHandler for GoalOpHandler {
                     skip.clear();
                     skip.extend(in_flight);
                 }
-                let controller = Arc::new(
-                    GoalController::new(
-                        goal,
-                        verify_command.clone(),
-                        *token_budget,
-                        nc.client.clone(),
-                        ctx.host.cancel_token(),
-                        telemetry,
-                    )
-                    .with_model(verify_model)
-                    .with_external_driver(externally_driven),
-                );
+                let mut controller_builder = GoalController::new(
+                    goal,
+                    verify_command.clone(),
+                    *token_budget,
+                    nc.client.clone(),
+                    ctx.host.cancel_token(),
+                    telemetry,
+                )
+                .with_model(verify_model)
+                .with_external_driver(externally_driven);
+                if let Some(secs) = self.state.goal_verify_timeout_secs
+                    && secs > 0
+                {
+                    controller_builder = controller_builder
+                        .with_verify_timeout(std::time::Duration::from_secs(secs));
+                }
+                let controller = Arc::new(controller_builder);
                 *self.state.controller.write() = Some(controller);
                 ctx.host.invalidate_prompt_cache();
                 tracing::info!(goal = %goal, externally_driven, "goal-mode entered");
@@ -613,19 +662,33 @@ fn goal_stop_error_event(
 #[derive(Default)]
 pub struct GoalModePlugin {
     default_max_turns: Option<u32>,
+    default_verification_model: Option<String>,
+    default_verify_timeout_secs: Option<u64>,
 }
 
 impl GoalModePlugin {
     /// 创建 `goal-mode` 插件实例。
     pub fn new() -> Self {
-        Self {
-            default_max_turns: None,
-        }
+        Self::default()
     }
 
     /// 注入来自 `[goal].max_turns` 等外部配置段的默认最大自动续跑轮次。
     pub fn with_default_max_turns(mut self, max_turns: Option<u32>) -> Self {
         self.default_max_turns = max_turns.filter(|n| *n > 0);
+        self
+    }
+
+    /// 注入来自 `[goal].verification_model` 的自校验模型 spec（缺省回退主模型）。
+    pub fn with_default_verification_model(mut self, model: Option<String>) -> Self {
+        self.default_verification_model = model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// 注入来自 `[goal].verify_timeout_seconds` 的校验命令超时秒数。
+    pub fn with_default_verify_timeout_seconds(mut self, secs: Option<u64>) -> Self {
+        self.default_verify_timeout_secs = secs.filter(|s| *s > 0);
         self
     }
 }
@@ -641,7 +704,16 @@ impl RuntimePlugin for GoalModePlugin {
     }
 
     fn config_fingerprint(&self) -> u64 {
-        u64::from(self.default_max_turns.unwrap_or(0))
+        let mut h = u64::from(self.default_max_turns.unwrap_or(0));
+        if let Some(secs) = self.default_verify_timeout_secs {
+            h ^= secs.rotate_left(17);
+        }
+        if let Some(m) = &self.default_verification_model {
+            for b in m.as_bytes() {
+                h = h.wrapping_mul(131).wrapping_add(u64::from(*b));
+            }
+        }
+        h
     }
 
     async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
@@ -661,6 +733,21 @@ impl RuntimePlugin for GoalModePlugin {
         let goal_max_turns = config_max_turns
             .or(self.default_max_turns)
             .unwrap_or(DEFAULT_MAX_STANDALONE_GOAL_TURNS);
+        let config_verification_model = ctx
+            .config
+            .get("verification_model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let goal_verification_model =
+            config_verification_model.or_else(|| self.default_verification_model.clone());
+        let config_verify_timeout = ctx
+            .config
+            .get("verify_timeout_seconds")
+            .and_then(|v| v.as_u64())
+            .filter(|s| *s > 0);
+        let goal_verify_timeout_secs = config_verify_timeout.or(self.default_verify_timeout_secs);
 
         let state = Arc::new(GoalPluginRuntimeState {
             controller: Arc::clone(&controller),
@@ -669,6 +756,8 @@ impl RuntimePlugin for GoalModePlugin {
             host: ctx.host_bridge.clone(),
             prompt_library: Arc::new(RwLock::new(prompt_lib)),
             goal_max_turns,
+            goal_verification_model,
+            goal_verify_timeout_secs,
         });
 
         let mut tools: Vec<(PluginToolTrust, Arc<dyn zhuye_tools::Tool>)> = Vec::new();

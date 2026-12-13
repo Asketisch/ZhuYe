@@ -21,14 +21,26 @@
 //! - `SubmitError` 异常类型对应 Rust 侧 `anyhow::Error`,转字符串抛出。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyBool, PyDict, PyList, PyModule, PyNone};
 use zhuye::stream::EventStream;
-use zhuye::{EventMsg, Submission, TurnStatus, ZhuyeBuilder};
+use zhuye::{
+    CacheWarmingSettings, EventMsg, Op, PluginProfile, Submission, TurnStatus, ZhuyeBuilder,
+};
+
+static NEXT_PY_SUBMISSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_py_submission_id() -> String {
+    format!(
+        "py-sub-{}",
+        NEXT_PY_SUBMISSION_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Python 侧 fluent builder,镜像 `zhuye::ZhuyeBuilder`。
 #[pyclass(name = "ZhuyeBuilder")]
@@ -113,6 +125,82 @@ impl PyZhuyeBuilder {
         }
     }
 
+    #[pyo3(signature = (on=true))]
+    /// 开启或关闭 full-auto 自动批准模式(与 `plan_mode` 互斥)。
+    fn full_auto(&self, on: bool) -> Self {
+        Self {
+            inner: self.inner.clone().full_auto(on),
+        }
+    }
+
+    #[pyo3(signature = (name))]
+    /// 选中内置或已安装 agent 定义名(如 `"reviewer"` / `"explorer"`)。
+    fn agent(&self, name: String) -> Self {
+        Self {
+            inner: self.inner.clone().agent(name),
+        }
+    }
+
+    #[pyo3(signature = (disabled))]
+    /// 显式禁用插件 id 列表。
+    fn disabled_plugins(&self, disabled: Vec<String>) -> Self {
+        Self {
+            inner: self.inner.clone().with_disabled_plugins(disabled),
+        }
+    }
+
+    #[pyo3(signature = (profile))]
+    /// 设置内置插件装配预设(`"standard"` 或 `"pure"`)。
+    fn plugin_profile(&self, profile: &str) -> PyResult<Self> {
+        let parsed = match profile {
+            "standard" => PluginProfile::Standard,
+            "pure" => PluginProfile::Pure,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "未知 plugin_profile: {other}（仅支持 standard / pure）"
+                )));
+            }
+        };
+        Ok(Self {
+            inner: self.inner.clone().with_plugin_profile(parsed),
+        })
+    }
+
+    #[pyo3(signature = (dir))]
+    /// 追加额外技能扫描目录。
+    fn skills_dir(&self, dir: String) -> Self {
+        Self {
+            inner: self.inner.clone().with_skills_dir(dir),
+        }
+    }
+
+    #[pyo3(signature = (enabled=true))]
+    /// 开启或关闭 prompt cache 保温。
+    fn cache_warming(&self, enabled: bool) -> Self {
+        let settings = CacheWarmingSettings {
+            enabled,
+            ..Default::default()
+        };
+        Self {
+            inner: self.inner.clone().cache_warming(settings),
+        }
+    }
+
+    /// 禁用 JSONL rollout 持久化(不向磁盘落盘对话历史)。
+    fn without_rollout(&self) -> Self {
+        Self {
+            inner: self.inner.clone().without_rollout(),
+        }
+    }
+
+    #[pyo3(signature = (dir))]
+    /// 指定 JSONL rollout 持久化目录。
+    fn rollout_dir(&self, dir: String) -> Self {
+        Self {
+            inner: self.inner.clone().with_rollout_dir(dir),
+        }
+    }
+
     /// 返回当前 builder 配置快照(不触发 LLM / 网络)。
     fn describe(&self) -> (String, String, bool, bool) {
         (
@@ -194,6 +282,131 @@ impl PyZhuye {
             Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
         }
     }
+
+    /// 提交文本输入并返回阻塞事件迭代器(逐条产出 JSON 解码后的 Event 字典)。
+    #[pyo3(signature = (prompt))]
+    fn submit(&self, py: Python<'_>, prompt: String) -> PyResult<PyEventIterator> {
+        let agent = self.inner.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let sub = Submission::user_input(&prompt);
+        let stream = py.detach(move || runtime.block_on(agent.submit(sub)));
+        Ok(PyEventIterator {
+            stream: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+
+    /// 提交任意 `Op`（JSON 字符串或 Python `dict`）并返回事件迭代器。
+    #[pyo3(signature = (op))]
+    fn submit_op(&self, py: Python<'_>, op: &Bound<'_, PyAny>) -> PyResult<PyEventIterator> {
+        let op_json = if let Ok(s) = op.extract::<String>() {
+            s
+        } else {
+            PyModule::import(py, "json")?
+                .call_method1("dumps", (op,))?
+                .extract::<String>()?
+        };
+        let parsed: Op = serde_json::from_str(&op_json)
+            .map_err(|e| PyValueError::new_err(format!("无效 Op: {e}")))?;
+        let sub = Submission::with_id(next_py_submission_id(), parsed);
+        let agent = self.inner.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let stream = py.detach(move || runtime.block_on(agent.submit(sub)));
+        Ok(PyEventIterator {
+            stream: Arc::new(tokio::sync::Mutex::new(Some(stream))),
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+}
+
+/// 同步阻塞的事件流迭代器,把 Rust `Event` 转成 Python `dict`。
+#[pyclass(name = "EventIterator")]
+pub struct PyEventIterator {
+    stream: Arc<tokio::sync::Mutex<Option<EventStream>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+#[pymethods]
+impl PyEventIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
+        let stream = Arc::clone(&self.stream);
+        let runtime = Arc::clone(&self.runtime);
+        let maybe_event = py.detach(move || {
+            runtime.block_on(async move {
+                let mut guard = stream.lock().await;
+                match guard.as_mut() {
+                    Some(s) => s.next().await,
+                    None => None,
+                }
+            })
+        });
+        let Some(event) = maybe_event else {
+            return Ok(None);
+        };
+        let val = serde_json::to_value(&event)
+            .map_err(|e| PyRuntimeError::new_err(format!("事件序列化失败: {e}")))?;
+        json_value_to_py(py, &val).map(Some)
+    }
+
+    /// 提前关闭并释放底层事件通道。
+    fn close(&self, py: Python<'_>) {
+        let stream = Arc::clone(&self.stream);
+        let runtime = Arc::clone(&self.runtime);
+        py.detach(move || {
+            let _ = runtime.block_on(async move { stream.lock().await.take() });
+        });
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.close(py);
+    }
+}
+
+/// 递归把 `serde_json::Value` 转为原生 Python 对象(None/bool/int/float/str/list/dict)。
+fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
+    match value {
+        serde_json::Value::Null => Ok(PyNone::get(py).to_owned().into_any().unbind()),
+        serde_json::Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.into_py_any(py)
+            } else if let Some(u) = n.as_u64() {
+                u.into_py_any(py)
+            } else {
+                n.as_f64().unwrap_or(0.0).into_py_any(py)
+            }
+        }
+        serde_json::Value::String(s) => s.into_py_any(py),
+        serde_json::Value::Array(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                list.append(json_value_to_py(py, item)?)?;
+            }
+            Ok(list.into_any().unbind())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, json_value_to_py(py, v)?)?;
+            }
+            Ok(dict.into_any().unbind())
+        }
+    }
 }
 
 /// 阻塞跑完整轮 turn。返回 `RunResult`。
@@ -222,27 +435,37 @@ fn run_turn_blocking(
 /// 内部:消费 `EventStream` 直到终结事件。
 async fn drain_to_completion(stream: &mut EventStream) -> anyhow::Result<TurnOutcome> {
     let mut text = String::new();
-    let mut input_tokens: u32 = 0;
-    let mut output_tokens: u32 = 0;
+    let mut call_input_tokens: u32 = 0;
+    let mut call_output_tokens: u32 = 0;
+    let mut turn_total_tokens: Option<(u32, u32)> = None;
+    let mut complete_tokens: Option<(u32, u32)> = None;
+    let mut last_error: Option<String> = None;
     let mut status = "success".to_string();
     let mut hit_terminal = false;
     while let Some(event) = stream.next().await {
         match event.msg {
             EventMsg::AgentMessageDelta(d) => text.push_str(&d.delta),
+            EventMsg::AgentMessageReset(_) => {
+                // 修复原因/依据:模型流重开前下发 AgentMessageReset,必须清空半成品 delta 缓冲防两次输出拼接。
+                text.clear();
+            }
             EventMsg::AgentMessage(m) => {
-                if text.is_empty() {
-                    text = m.text;
-                }
+                // 修复原因/依据:全量消息是权威快照,无条件覆盖而非仅在 text 为空时赋值。
+                text = m.text;
             }
             EventMsg::TokenCount(t) => {
-                input_tokens = input_tokens.saturating_add(t.input_tokens);
-                output_tokens = output_tokens.saturating_add(t.output_tokens);
+                // 修复原因/依据:turn_total=true 是引擎回合收尾补发的累计值,不能与单次调用累加否则翻倍。
+                if t.turn_total {
+                    turn_total_tokens = Some((t.input_tokens, t.output_tokens));
+                } else {
+                    call_input_tokens = call_input_tokens.saturating_add(t.input_tokens);
+                    call_output_tokens = call_output_tokens.saturating_add(t.output_tokens);
+                }
             }
             EventMsg::TurnComplete(tc) => {
                 status = turn_status_label(&tc.status).to_string();
-                // 终态用量已包含本轮所有模型调用,不能再累加中间事件。
-                input_tokens = tc.usage.input_tokens;
-                output_tokens = tc.usage.output_tokens;
+                // 终态用量已包含本轮所有模型调用,优先采用。
+                complete_tokens = Some((tc.usage.input_tokens, tc.usage.output_tokens));
                 hit_terminal = true;
                 break;
             }
@@ -257,16 +480,19 @@ async fn drain_to_completion(stream: &mut EventStream) -> anyhow::Result<TurnOut
                 break;
             }
             EventMsg::Error(e) => {
-                status = format!("error:{}:{}", e.code, e.message);
-                hit_terminal = true;
-                break;
+                // 修复原因/依据:可恢复错误后引擎会重试并继续发出终态,不能在首条 Error 即截断事件流;
+                // 仅缓存末次错误在流异常无终态结束时兜底回报。
+                last_error = Some(format!("error:{}:{}", e.code, e.message));
             }
             _ => {}
         }
     }
     if !hit_terminal {
-        status = "incomplete".to_string();
+        status = last_error.unwrap_or_else(|| "incomplete".to_string());
     }
+    let (input_tokens, output_tokens) = complete_tokens
+        .or(turn_total_tokens)
+        .unwrap_or((call_input_tokens, call_output_tokens));
     Ok(TurnOutcome {
         text,
         status,
@@ -391,6 +617,7 @@ fn zhuye_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyZhuyeBuilder>()?;
     m.add_class::<PyZhuye>()?;
     m.add_class::<PyRunResult>()?;
+    m.add_class::<PyEventIterator>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
@@ -449,5 +676,218 @@ mod tests {
     #[test]
     fn turn_handle_is_publicly_constructible() {
         let _t: Option<zhuye_core::TurnHandle> = None;
+    }
+
+    #[tokio::test]
+    async fn drain_to_completion_resets_avoids_double_count_and_continues_after_recoverable_error()
+    {
+        use zhuye::{
+            AgentMessageResetEvent, ErrorEvent, Event, TokenCountEvent, TokenUsage,
+            TurnAbortedEvent, TurnCompleteEvent,
+        };
+        use zhuye_core::TurnHandle;
+        use zhuye_protocol::{AgentMessage, AgentMessageDelta, TurnId};
+
+        fn ev(msg: EventMsg) -> Event {
+            Event {
+                id: "s1".to_string(),
+                msg,
+                seq: 0,
+            }
+        }
+
+        // 1) Error -> AgentMessageReset -> Delta -> AgentMessage 全量覆盖 -> TokenCount turn_total 不翻倍 -> TurnComplete
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let mut stream = EventStream::new(TurnHandle::from_receiver_for_test(rx));
+        tx.send(ev(EventMsg::AgentMessageDelta(AgentMessageDelta {
+            delta: "stale-".into(),
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::Error(ErrorEvent {
+            code: "transient".into(),
+            message: "retryable".into(),
+            details: None,
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::AgentMessageReset(AgentMessageResetEvent {
+            reason_code: "transient".into(),
+            retry_in_ms: 10,
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::AgentMessageDelta(AgentMessageDelta {
+            delta: "partial-".into(),
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::AgentMessage(AgentMessage {
+            text: "authoritative".into(),
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::TokenCount(TokenCountEvent {
+            input_tokens: 100,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 120,
+            provider: None,
+            credential_label: None,
+            model: None,
+            cost_usd: None,
+            turn_total: false,
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::TokenCount(TokenCountEvent {
+            input_tokens: 100,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 120,
+            provider: None,
+            credential_label: None,
+            model: None,
+            cost_usd: None,
+            turn_total: true,
+        })))
+        .await
+        .unwrap();
+        tx.send(ev(EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: TurnId::new(),
+            status: TurnStatus::Success,
+            usage: TokenUsage {
+                input_tokens: 110,
+                output_tokens: 25,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                total_tokens: 135,
+            },
+        })))
+        .await
+        .unwrap();
+        drop(tx);
+        let outcome = drain_to_completion(&mut stream).await.unwrap();
+        assert_eq!(outcome.text, "authoritative");
+        assert_eq!(outcome.status, "success");
+        assert_eq!(outcome.input_tokens, 110);
+        assert_eq!(outcome.output_tokens, 25);
+
+        // 2) TurnAborted 时优先使用 turn_total 而非与 call 重复累加
+        let (tx2, rx2) = tokio::sync::mpsc::channel(8);
+        let mut stream2 = EventStream::new(TurnHandle::from_receiver_for_test(rx2));
+        tx2.send(ev(EventMsg::TokenCount(TokenCountEvent {
+            input_tokens: 40,
+            output_tokens: 10,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 50,
+            provider: None,
+            credential_label: None,
+            model: None,
+            cost_usd: None,
+            turn_total: false,
+        })))
+        .await
+        .unwrap();
+        tx2.send(ev(EventMsg::TokenCount(TokenCountEvent {
+            input_tokens: 40,
+            output_tokens: 10,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 50,
+            provider: None,
+            credential_label: None,
+            model: None,
+            cost_usd: None,
+            turn_total: true,
+        })))
+        .await
+        .unwrap();
+        tx2.send(ev(EventMsg::TurnAborted(TurnAbortedEvent {
+            turn_id: TurnId::new(),
+            reason: zhuye::AbortReason::UserInterrupt,
+        })))
+        .await
+        .unwrap();
+        drop(tx2);
+        let aborted = drain_to_completion(&mut stream2).await.unwrap();
+        assert!(aborted.status.starts_with("aborted:"));
+        assert_eq!(aborted.input_tokens, 40);
+        assert_eq!(aborted.output_tokens, 10);
+
+        // 3) Error 后未收到终态而直接断流时，以末次 Error 兜底
+        let (tx3, rx3) = tokio::sync::mpsc::channel(4);
+        let mut stream3 = EventStream::new(TurnHandle::from_receiver_for_test(rx3));
+        tx3.send(ev(EventMsg::Error(ErrorEvent {
+            code: "fatal".into(),
+            message: "boom".into(),
+            details: None,
+        })))
+        .await
+        .unwrap();
+        drop(tx3);
+        let err_end = drain_to_completion(&mut stream3).await.unwrap();
+        assert_eq!(err_end.status, "error:fatal:boom");
+    }
+
+    #[test]
+    fn py_builder_exposes_parity_options_and_validates_profile() {
+        let mut b = PyZhuyeBuilder::new("mock".into());
+        b = b
+            .full_auto(true)
+            .agent("reviewer".into())
+            .disabled_plugins(vec!["plan-mode".into()])
+            .plugin_profile("pure")
+            .unwrap()
+            .skills_dir("/tmp/skills".into())
+            .cache_warming(true)
+            .without_rollout()
+            .rollout_dir("/tmp/rollouts".into());
+        let (model, _, _, _) = b.describe();
+        assert_eq!(model, "mock");
+        Python::attach(|py| {
+            assert!(b.plugin_profile("invalid").is_err());
+
+            // 端到端校验 PyZhuye::submit 与 submit_op 在 mock 模型下可迭代产出 dict 事件。
+            let agent = PyZhuyeBuilder::new("mock".into())
+                .workspace("/tmp".into())
+                .without_rollout()
+                .build(py)
+                .unwrap();
+            let iter = agent.submit(py, "hello py".into()).unwrap();
+            let mut types = Vec::new();
+            while let Some(item) = iter.__next__(py).unwrap() {
+                let t: String = item
+                    .bind(py)
+                    .get_item("msg")
+                    .unwrap()
+                    .get_item("type")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                types.push(t);
+            }
+            assert!(types.iter().any(|t| t == "turn_complete"), "{types:?}");
+
+            let dict = PyDict::new(py);
+            dict.set_item("type", "query_plugins").unwrap();
+            let iter2 = agent.submit_op(py, dict.as_any()).unwrap();
+            let mut op_types = Vec::new();
+            while let Some(item) = iter2.__next__(py).unwrap() {
+                let t: String = item
+                    .bind(py)
+                    .get_item("msg")
+                    .unwrap()
+                    .get_item("type")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                op_types.push(t);
+            }
+            assert!(op_types.iter().any(|t| t == "plugin_state"), "{op_types:?}");
+        });
     }
 }

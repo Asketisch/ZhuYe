@@ -103,6 +103,17 @@ pub fn register_builtin_tools_with_gates(
     ast_tool: Arc<dyn Tool>,
     gates: BundledToolGates,
 ) {
+    register_builtin_tools_with_options(tools, ask_uq_max_questions, None, ast_tool, gates);
+}
+
+/// 注册内置工具，支持显式注入 `[ask_user_question]` 的题数与选项上限及 bundled 插件门控。
+pub fn register_builtin_tools_with_options(
+    tools: &Arc<ToolRegistry>,
+    ask_uq_max_questions: Option<u32>,
+    ask_uq_max_options: Option<u8>,
+    ast_tool: Arc<dyn Tool>,
+    gates: BundledToolGates,
+) {
     tools.register(Arc::new(builtins::EchoTool));
     tools.register(Arc::new(builtins::BashTool::default()));
     // 后台任务状态查询:bash 的 run_in_background 回执让模型「可用
@@ -130,7 +141,10 @@ pub fn register_builtin_tools_with_gates(
     }
     // 人工输入 / 提问族。
     tools.register(Arc::new(builtins::AskUserQuestionTool {
-        max_questions: ask_uq_max_questions.unwrap_or(4) as u8,
+        max_questions: ask_uq_max_questions.unwrap_or(4).clamp(1, 4) as u8,
+        max_options: ask_uq_max_options
+            .unwrap_or(zhuye_protocol::question::MAX_OPTIONS as u8)
+            .clamp(1, 4),
     }));
     tools.register(Arc::new(builtins::AskUserTool));
     tools.register(Arc::new(builtins::RequestHumanInputTool));

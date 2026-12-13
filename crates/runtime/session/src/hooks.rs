@@ -1,11 +1,202 @@
-//! 共享 `HookEngine` 构造与无条件保护钩子注册。
+//! 共享 `HookEngine` 构造与核心保护/上下文注入钩子。
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zhuye_config::ZhuyeConfig;
 use zhuye_core::AgentThread;
 use zhuye_hooks::builtins::build_read_before_edit;
-use zhuye_hooks::{Hook, HookEngine};
+use zhuye_hooks::{
+    Hook, HookContext, HookDecision, HookEngine, HookError, HookEvent, HookEventKind, SystemMessage,
+};
+use zhuye_protocol::ThreadId;
+
+/// 单文件 `AGENTS.md` 注入字符上限。
+#[doc(hidden)]
+pub const AGENTS_MD_MAX_CHARS: usize = 32 * 1024;
+
+/// 读取单个 `AGENTS.md` 文件并加来源标注；超长截断。
+#[doc(hidden)]
+pub fn read_capped(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = format!("Source: {}\n\n", path.display());
+    if raw.chars().count() > AGENTS_MD_MAX_CHARS {
+        out.push_str(&raw.chars().take(AGENTS_MD_MAX_CHARS).collect::<String>());
+        out.push_str("\n\n[AGENTS.md 超长已截断,完整内容请用 read 工具查看该文件]");
+    } else {
+        out.push_str(raw);
+    }
+    Some(out)
+}
+
+/// 合并用户级（`<data_dir>/AGENTS.md`）与项目级（`<workspace>/AGENTS.md`）。
+#[doc(hidden)]
+pub fn read_agents_md_merged(workspace: &Path, user_data_dir: Option<PathBuf>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(dir) = user_data_dir
+        && let Some(text) = read_capped(&dir.join("AGENTS.md"))
+    {
+        parts.push(text);
+    }
+    if let Some(text) = read_capped(&workspace.join("AGENTS.md")) {
+        parts.push(text);
+    }
+    parts.join("\n\n---\n\n")
+}
+
+/// `AGENTS.md` 会话首轮注入 hook（供 `exec` 与 `ZhuyeBuilder` 共用）。
+pub struct AgentsMdHook {
+    workspace: PathBuf,
+    user_data_dir: Option<PathBuf>,
+    injected: AtomicBool,
+    injected_turn: std::sync::Mutex<Option<zhuye_protocol::TurnId>>,
+}
+
+impl AgentsMdHook {
+    /// 构造首轮 `AGENTS.md` 注入钩子。
+    pub fn new(workspace: impl Into<PathBuf>, user_data_dir: Option<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            user_data_dir,
+            injected: AtomicBool::new(false),
+            injected_turn: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Hook for AgentsMdHook {
+    fn name(&self) -> &str {
+        "agents-md-inject"
+    }
+
+    fn description(&self) -> &str {
+        "会话首轮把 AGENTS.md(用户级 + 项目级)注入模型上下文"
+    }
+
+    fn events(&self) -> &[HookEventKind] {
+        &[HookEventKind::UserPromptSubmit]
+    }
+
+    async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
+        if self.injected.swap(true, Ordering::AcqRel) {
+            return Ok(HookDecision::Allow);
+        }
+        let turn_id = match event {
+            HookEvent::UserPromptSubmit { ctx, .. } => Some(ctx.turn_id),
+            _ => None,
+        };
+        if let Ok(mut g) = self.injected_turn.lock() {
+            *g = turn_id;
+        }
+        let content = read_agents_md_merged(&self.workspace, self.user_data_dir.clone());
+        if content.trim().is_empty() {
+            return Ok(HookDecision::Allow);
+        }
+        let mut core = String::new();
+        zhuye_prompt::append_agents_md_section(&mut core, &content);
+        Ok(HookDecision::InjectMessage(SystemMessage::new(core)))
+    }
+
+    fn rollback_prompt_submit(&self, ctx: &HookContext) {
+        if let Ok(mut g) = self.injected_turn.lock()
+            && *g == Some(ctx.turn_id)
+        {
+            *g = None;
+            self.injected.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// 跨会话笔记召回 hook（BM25 top-k，排除当前会话自身笔记）。
+pub struct CrossSessionRecallHook {
+    current_thread: String,
+    notes_home: Option<PathBuf>,
+    workspace_filter: Option<String>,
+}
+
+impl CrossSessionRecallHook {
+    /// 构造跨会话笔记召回钩子。
+    pub fn new(current_thread: impl Into<String>) -> Self {
+        Self {
+            current_thread: current_thread.into(),
+            notes_home: None,
+            workspace_filter: None,
+        }
+    }
+
+    /// 指定笔记根目录（`session-notes/*.jsonl`）。
+    pub fn with_notes_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.notes_home = Some(home.into());
+        self
+    }
+
+    /// 限定召回归属 workspace（SQLite 记忆后端装配用）。
+    pub fn with_workspace_filter(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace_filter = Some(workspace.into());
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl Hook for CrossSessionRecallHook {
+    fn name(&self) -> &str {
+        "cross-session-recall"
+    }
+
+    fn description(&self) -> &str {
+        "按查询相关度召回其他会话的笔记(BM25 top-k,零相关不注入)"
+    }
+
+    fn events(&self) -> &[HookEventKind] {
+        &[HookEventKind::UserPromptSubmit]
+    }
+
+    async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
+        let HookEvent::UserPromptSubmit { text, .. } = event else {
+            return Ok(HookDecision::Allow);
+        };
+        let query = text.trim();
+        if query.is_empty() {
+            return Ok(HookDecision::Allow);
+        }
+        let Some(home) = self
+            .notes_home
+            .clone()
+            .or_else(zhuye_notes::resolve_notes_home)
+        else {
+            return Ok(HookDecision::Allow);
+        };
+        let hits = zhuye_notes::recall_cross_session_scoped(
+            &home,
+            &self.current_thread,
+            query,
+            zhuye_notes::RECALL_LIMIT,
+            self.workspace_filter.as_deref(),
+        );
+        if hits.is_empty() {
+            return Ok(HookDecision::Allow);
+        }
+        let mut body = String::from("来自其他会话的相关笔记(BM25 召回,供参考;不保证仍有效):\n");
+        for (i, n) in hits.iter().enumerate() {
+            let at = n
+                .created_at
+                .map_or_else(|| "未知时间".to_string(), |t| t.to_rfc3339());
+            body.push_str(&format!(
+                "{}. [{at} 会话 {}] {}\n",
+                i + 1,
+                n.thread_id,
+                n.text
+            ));
+        }
+        Ok(HookDecision::InjectMessage(SystemMessage::new(body)))
+    }
+}
 
 /// 按 `[hooks]` 配置与门控开关构建 [`HookEngine`]，并注入调用方自定义 hook。
 ///
@@ -47,4 +238,27 @@ pub fn register_plan_and_edit_hooks(thread: &AgentThread, cfg: &ZhuyeConfig) {
         rbe_section.and_then(|s| s.mtime_drift_tolerance_ms),
     );
     thread.register_hook(rbe_hook);
+}
+
+/// 注册会话上下文注入钩子（`AgentsMdHook` + `CrossSessionRecallHook`），供 `exec` 与门面共享。
+pub fn register_context_injection_hooks(
+    thread: &AgentThread,
+    cfg: &ZhuyeConfig,
+    workspace: &Path,
+    thread_id: ThreadId,
+) {
+    if cfg.active.agents_md.unwrap_or(true) {
+        let user_data_dir = zhuye_config::data_path_or_relative(&[]);
+        thread.register_hook(AgentsMdHook::new(
+            workspace.to_path_buf(),
+            Some(user_data_dir),
+        ));
+    }
+    let recall_hook = CrossSessionRecallHook::new(thread_id.to_string());
+    let recall_hook = if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
+        recall_hook.with_workspace_filter(workspace.display().to_string())
+    } else {
+        recall_hook
+    };
+    thread.register_hook(recall_hook);
 }

@@ -8,8 +8,8 @@ use zhuye_hooks::{HookContext, HookEvent};
 use zhuye_llm::ChatMessage;
 use zhuye_protocol::{
     AbortReason, ErrorEvent, Event, EventMsg, MessageRole, PermissionModeChangedEvent,
-    RolloutRecord, SessionConfiguredEvent, ThreadSettingsOverrides, TokenCountEvent,
-    TurnAbortedEvent, TurnCompleteEvent, TurnId, TurnStartedEvent, TurnStatus, UserInputItem,
+    RolloutRecord, ThreadSettingsOverrides, TokenCountEvent, TurnAbortedEvent, TurnCompleteEvent,
+    TurnId, TurnStartedEvent, TurnStatus, UserInputItem,
 };
 use zhuye_tools::ApprovalGate;
 
@@ -29,6 +29,8 @@ pub struct NodeContext {
     pub session_id: zhuye_protocol::ThreadId,
     /// 当前 turn 用的 model spec(`Arc<RwLock<String>>`)：支持热重载切换模型。
     pub model: Arc<parking_lot::RwLock<String>>,
+    /// 逐回合显式 `thread_settings.model` 覆盖；存在时优先级高于 `policy.main.primary`。
+    pub model_override: Option<String>,
     /// v1.0 多 Provider 路由策略。
     pub policy: Arc<zhuye_llm::RoutingPolicy>,
     pub registry: zhuye_llm::SharedModelRegistry,
@@ -48,6 +50,8 @@ pub struct NodeContext {
     pub approval_gate: Option<Arc<ApprovalGate>>,
     /// v1.x S4:当前会话 reasoning effort。
     pub effort: Arc<parking_lot::RwLock<zhuye_protocol::ReasoningEffortMirror>>,
+    /// 是否显式设定过 reasoning effort（区分未设置时的默认值与用户/配置指定值）。
+    pub effort_explicit: Arc<std::sync::atomic::AtomicBool>,
     /// v1.2 P1-12:会话级累计 token 用量(跨 turn 累加)。
     pub session_usage: Arc<parking_lot::RwLock<zhuye_protocol::TokenUsage>>,
     /// v1.2 P1-12:会话级 token 预算硬上限。
@@ -112,7 +116,8 @@ impl NodeContext {
             turn_id: TurnId::new(),
             session_id: zhuye_protocol::ThreadId::new(),
             model: Arc::new(parking_lot::RwLock::new(model)),
-            policy: Arc::clone(&cfg.policy),
+            model_override: None,
+            policy: cfg.current_policy(),
             registry: Arc::new(zhuye_llm::ModelRegistry::new()),
             hook_engine,
             tools_queue,
@@ -125,6 +130,7 @@ impl NodeContext {
             recorder: None,
             approval_gate: None,
             effort: Arc::clone(&cfg.effort),
+            effort_explicit: Arc::clone(&cfg.effort_explicit),
             session_usage: Arc::clone(&cfg.session_usage),
             token_budget: Arc::clone(&cfg.token_budget),
             telemetry: None,
@@ -333,76 +339,121 @@ pub(super) async fn handle_user_input(
         tokio::spawn(
             async move {
                 let _serial_guard = serial_guard;
-                let Some(merged_items) = resolve_user_prompt_hook(
+                let lifecycle_hooks = shared_turn.cfg.turn_lifecycle_hooks.read().clone();
+                for hook in &lifecycle_hooks {
+                    hook.on_turn_start(shared_turn.session_id).await;
+                }
+
+                run_spawned_turn_body(
                     &shared_turn,
                     &turn_tx,
                     &sub_id,
                     turn_id,
                     &turn_cancel,
                     &thread_settings,
-                    merged_items,
-                )
-                .await
-                else {
-                    return;
-                };
-
-                let messages = build_initial_messages(
-                    &shared_turn,
-                    &turn_tx,
-                    &sub_id,
-                    turn_id,
                     merged_items,
                     &serial_history_turn,
                     &mut boot_hydration_turn,
-                )
-                .await;
-
-                let ctx = build_node_context(
-                    &shared_turn,
-                    &turn_tx,
-                    &sub_id,
-                    turn_id,
-                    &turn_cancel,
-                    model.clone(),
-                    messages,
-                    &thread_settings,
+                    model,
                     todos_slot_turn,
                     todo_persistence_turn,
-                );
-
-                let memory_seed = shared_turn.cfg.serial_turns.then(|| ctx.messages.clone());
-                let turn_span_guard = shared_turn
-                    .cfg
-                    .telemetry
-                    .as_ref()
-                    .map(|sink| sink.enter_turn(&turn_id.to_string()));
-                let mut final_state = run_graph_with_budget(
-                    StateGraph::new(AgentState::default(), ctx),
-                    &turn_cancel,
-                    &task_budget,
+                    task_budget,
                 )
                 .await;
 
-                finalize_turn(
-                    &shared_turn,
-                    &turn_tx,
-                    &sub_id,
-                    turn_id,
-                    &turn_cancel,
-                    &model,
-                    &mut final_state,
-                    memory_seed,
-                    &serial_history_turn,
-                    task_budget.as_deref(),
-                    turn_span_guard.as_ref(),
-                )
-                .await;
+                for hook in &lifecycle_hooks {
+                    hook.on_turn_finish(shared_turn.session_id).await;
+                }
             }
             .instrument(spawn_span),
         );
     }
     .instrument(turn_span)
+    .await;
+}
+
+/// 将 `UserPromptSubmit`、历史装载、状态图运行与 `finalize_turn` 收拢在单入口内，
+/// 保证任何早退/取消路径都能稳定落入外层的 `SessionTurnLifecycle::on_turn_finish`。
+#[allow(clippy::too_many_arguments)]
+async fn run_spawned_turn_body(
+    shared_turn: &Arc<SessionShared>,
+    turn_tx: &mpsc::Sender<Event>,
+    sub_id: &str,
+    turn_id: TurnId,
+    turn_cancel: &tokio_util::sync::CancellationToken,
+    thread_settings: &ThreadSettingsOverrides,
+    merged_items: Vec<UserInputItem>,
+    serial_history_turn: &parking_lot::Mutex<Vec<ChatMessage>>,
+    boot_hydration_turn: &mut Option<crate::ledger::HydratedSession>,
+    model: Arc<parking_lot::RwLock<String>>,
+    todos_slot_turn: Arc<parking_lot::RwLock<Option<String>>>,
+    todo_persistence_turn: Arc<tokio::sync::Mutex<()>>,
+    task_budget: Option<Arc<zhuye_llm::task_budget::TaskBudget>>,
+) {
+    let Some(merged_items) = resolve_user_prompt_hook(
+        shared_turn,
+        turn_tx,
+        sub_id,
+        turn_id,
+        turn_cancel,
+        thread_settings,
+        merged_items,
+    )
+    .await
+    else {
+        return;
+    };
+
+    let messages = build_initial_messages(
+        shared_turn,
+        turn_tx,
+        sub_id,
+        turn_id,
+        merged_items,
+        serial_history_turn,
+        boot_hydration_turn,
+    )
+    .await;
+
+    let ctx = build_node_context(
+        shared_turn,
+        turn_tx,
+        sub_id,
+        turn_id,
+        turn_cancel,
+        model.clone(),
+        messages,
+        thread_settings,
+        todos_slot_turn,
+        todo_persistence_turn,
+    );
+
+    let memory_seed = shared_turn.cfg.serial_turns.then(|| ctx.messages.clone());
+    let turn_span_guard = shared_turn
+        .cfg
+        .telemetry
+        .as_ref()
+        .map(|sink| sink.enter_turn(&turn_id.to_string()));
+    let mut final_state = run_graph_with_budget(
+        StateGraph::new(AgentState::default(), ctx),
+        turn_cancel,
+        &task_budget,
+    )
+    .await;
+
+    finalize_turn(
+        shared_turn,
+        turn_tx,
+        sub_id,
+        turn_id,
+        turn_cancel,
+        &model,
+        &mut final_state,
+        memory_seed,
+        serial_history_turn,
+        task_budget.as_deref(),
+        turn_span_guard.as_ref(),
+    )
     .await;
 }
 
@@ -416,16 +467,13 @@ async fn emit_session_configured_if_needed(
         return;
     }
     let current_model = shared.cfg.current_model();
-    let mut sc = SessionConfiguredEvent::new(
+    let mut sc = shared.cfg.session_configured_event(
         current_model.clone(),
         zhuye_llm::ModelRegistry::provider_name(&current_model)
             .unwrap_or("unknown")
             .to_string(),
     );
     sc.session_id = shared.session_id;
-    let override_hit = shared.cfg.context_window_override_for(&sc.model);
-    sc.context_window_size = override_hit.or_else(|| zhuye_llm::context_window_for(&sc.model));
-    *shared.cfg.context_window_size.write() = sc.context_window_size;
     let ev = Event::new(
         zhuye_protocol::EVENT_ID_NONE,
         EventMsg::SessionConfigured(sc),
@@ -473,14 +521,6 @@ async fn emit_session_configured_if_needed(
             }),
         );
         shared.emit_both(turn_tx, ev).await;
-        if shared.cfg.has_plugin_capabilities() {
-            let cap = shared.cfg.plugin_capabilities_snapshot();
-            let plugin_ev = Event::new(
-                zhuye_protocol::EVENT_ID_NONE,
-                EventMsg::PluginsConfigured(cap),
-            );
-            shared.emit_both(turn_tx, plugin_ev).await;
-        }
         // v1.x 修复:初始模式通告同步落盘,保证 `--resume` / GUI bind 能还原权限模式。
         persist_rollout_best_effort(
             shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref()),
@@ -636,7 +676,9 @@ async fn build_initial_messages(
         });
     }
 
-    let messages = resolve_user_input_items(merged_items, shared.cfg.current_workspace()).await;
+    let skills = shared.cfg.m4.as_ref().map(|m| Arc::clone(&m.skills));
+    let messages =
+        resolve_user_input_items(merged_items, shared.cfg.current_workspace(), skills).await;
     let basis = crate::ledger::SessionLedger::load_turn_history_basis(
         &shared.cfg,
         shared.session_id,
@@ -749,7 +791,8 @@ fn build_node_context(
         turn_id,
         session_id: shared.session_id,
         model,
-        policy: Arc::clone(&shared.cfg.policy),
+        model_override: thread_settings.model.clone(),
+        policy: shared.cfg.current_policy(),
         registry: Arc::clone(&shared.registry),
         hook_engine: Arc::clone(&shared.hook_engine),
         tools_queue: Arc::clone(&shared.tools_queue),
@@ -761,6 +804,7 @@ fn build_node_context(
         m4: shared.cfg.m4.clone(),
         recorder: shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()),
         effort: Arc::clone(&shared.cfg.effort),
+        effort_explicit: Arc::clone(&shared.cfg.effort_explicit),
         session_usage: Arc::clone(&shared.cfg.session_usage),
         token_budget: Arc::clone(&shared.cfg.token_budget),
         telemetry: shared.cfg.telemetry.clone(),
@@ -780,7 +824,7 @@ fn build_node_context(
         strict_tool_journal: shared.cfg.strict_tool_journal,
         persisted_session: Arc::clone(&shared.persisted_session),
         approval_gate: turn_approval_enabled.then(|| {
-            let g = ApprovalGate::with_state(
+            let mut g = ApprovalGate::with_state(
                 turn_tx.clone(),
                 sub_id.to_string(),
                 Arc::clone(&shared.approval_waiters),
@@ -801,6 +845,9 @@ fn build_node_context(
             .with_pending_registry(shared.cfg.approval_context.pending.clone())
             .with_recorder(shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()))
             .with_workspace(Arc::clone(&shared.cfg.workspace));
+            if let Some(secs) = *shared.cfg.ask_user_question_timeout_secs.read() {
+                g = g.with_question_timeout_secs(secs);
+            }
             if shared.cfg.yolo_classifier.is_some() {
                 g.set_yolo_classifier(
                     shared.cfg.yolo_classifier.clone(),
@@ -995,7 +1042,7 @@ async fn finalize_turn(
                         }),
                     ))
                     .await;
-            } else if final_state.budget_exceeded {
+            } else if final_state.budget_exceeded && final_state.deferred_error.is_none() {
                 let _ = turn_tx
                     .send(Event::new(
                         sub_id.to_string(),

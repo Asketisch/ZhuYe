@@ -23,6 +23,8 @@ use crate::error::LspError;
 /// 必须填这个值,server 才知道如何语法分析。
 #[derive(Debug, Clone)]
 pub struct CompiledFilePattern {
+    /// 原始 glob 字符串（供配置热重载 diff 比对用）。
+    pub pattern_str: String,
     /// 预编译 glob 集合,匹配相对 workspace 的文件路径。
     pub glob: GlobSet,
     /// LSP `languageId`,传给 `didOpen` notification 的
@@ -38,6 +40,7 @@ impl CompiledFilePattern {
         builder.add(glob);
         let set = builder.build()?;
         Ok(Self {
+            pattern_str: glob_str.to_string(),
             glob: set,
             language_id: language_id.into(),
         })

@@ -59,6 +59,9 @@ pub struct DiscussionSection {
     pub max_rounds: u32,
     #[serde(default = "default_mailbox_capacity")]
     pub mailbox_capacity: usize,
+    /// 是否启用 LLM 裁判检验真实共识（默认 false 沿用自报共识）。
+    #[serde(default)]
+    pub judge: bool,
 }
 
 fn default_mode() -> DiscussionMode {
@@ -105,7 +108,7 @@ impl DiscussionToml {
             consensus_window: self.discussion.consensus_window,
             max_rounds: self.discussion.max_rounds,
             mailbox_capacity: self.discussion.mailbox_capacity,
-            judge: false,
+            judge: self.discussion.judge,
         }
     }
 }
@@ -606,5 +609,25 @@ system_prompt = "x"
                 );
             }
         }
+    }
+
+    #[test]
+    fn discussion_section_forwards_judge_flag() {
+        let toml_src = r#"
+[discussion]
+mode = "sequential"
+topic = "test judge flag"
+judge = true
+
+[[agents]]
+role = "alice"
+system_prompt = "you are alice"
+"#;
+        let parsed: DiscussionToml = toml::from_str(toml_src).unwrap();
+        let cfg = parsed.into_config();
+        assert!(
+            cfg.judge,
+            "TOML judge=true 必须透传到 DiscussionConfig.judge"
+        );
     }
 }

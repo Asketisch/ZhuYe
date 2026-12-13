@@ -14,7 +14,10 @@ mod env;
 mod handles;
 mod m4;
 
-pub use agent::{AgentConfig, CompactPrefixSlot, InheritablePolicy, PromptSnapshotSlot};
+pub use agent::{
+    AgentConfig, CommandsRescanner, CompactPrefixSlot, InheritablePolicy, PromptSnapshotSlot,
+    SessionTurnLifecycle,
+};
 pub use env::{
     AUTO_COMPACT_INPUT_TOKENS_ENV, DEFAULT_MAX_ITERATIONS, MAX_ITERATIONS_ENV, TOKEN_BUDGET_ENV,
     compact_trigger_policy, compactor_config_from_env_and_toml, compactor_config_with_window,

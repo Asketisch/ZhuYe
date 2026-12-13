@@ -67,6 +67,7 @@ pub fn default_read_only_allowlist() -> Vec<String> {
         "background_status".into(),
         "background_wait".into(),
         "read_skill_resource".into(),
+        "get_context_remaining".into(),
         // 用户交互工具:零副作用(不改文件、不改外部状态,只阻塞等用户
         // 回执),语义上"读"的是用户意见。Plan 模式恰恰是最该问的场景 ——
         // 语言 / 主题 / 栏目这类关键决策替用户定了,plan 批准就变成走过场。
@@ -218,6 +219,30 @@ impl Hook for PlanModeGate {
                         reason: format!(
                             "ast action '{action}' 在 Plan mode 下被禁用\
                              (只允许 list_languages / search)"
+                        ),
+                    },
+                });
+            }
+            // 修复原因/依据：`checkpoint(action="list")` 与 `notebook_edit(action="list"|"read")`
+            // 均为纯只读查询，先前未纳入 per-action 放行，Plan 模式下检查点列表和 notebook 阅读会被拒绝。
+            if tool == "checkpoint" {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(match action {
+                    "list" => HookDecision::Allow,
+                    _ => HookDecision::Deny {
+                        reason: format!(
+                            "checkpoint action '{action}' 在 Plan mode 下被禁用(只允许 list)"
+                        ),
+                    },
+                });
+            }
+            if tool == "notebook_edit" {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(match action {
+                    "list" | "read" => HookDecision::Allow,
+                    _ => HookDecision::Deny {
+                        reason: format!(
+                            "notebook_edit action '{action}' 在 Plan mode 下被禁用(只允许 list / read)"
                         ),
                     },
                 });
@@ -884,6 +909,7 @@ mod tests {
             "image_view",
             "background_status",
             "read_skill_resource",
+            "get_context_remaining",
         ] {
             assert_eq!(
                 h.handle(&pre_event(tool, PermissionMode::Plan))
@@ -893,5 +919,47 @@ mod tests {
                 "{tool} 应在 Plan mode 白名单内(纯读调研工具)"
             );
         }
+
+        // checkpoint / notebook_edit 按只读 action 细分放行。
+        assert_eq!(
+            h.handle(&HookEvent::PreToolUse {
+                tool: "checkpoint".into(),
+                args: serde_json::json!({"action": "list"}),
+                ctx: ctx_with_mode(PermissionMode::Plan),
+            })
+            .await
+            .unwrap(),
+            HookDecision::Allow
+        );
+        assert!(matches!(
+            h.handle(&HookEvent::PreToolUse {
+                tool: "checkpoint".into(),
+                args: serde_json::json!({"action": "create"}),
+                ctx: ctx_with_mode(PermissionMode::Plan),
+            })
+            .await
+            .unwrap(),
+            HookDecision::Deny { .. }
+        ));
+        assert_eq!(
+            h.handle(&HookEvent::PreToolUse {
+                tool: "notebook_edit".into(),
+                args: serde_json::json!({"action": "read"}),
+                ctx: ctx_with_mode(PermissionMode::Plan),
+            })
+            .await
+            .unwrap(),
+            HookDecision::Allow
+        );
+        assert!(matches!(
+            h.handle(&HookEvent::PreToolUse {
+                tool: "notebook_edit".into(),
+                args: serde_json::json!({"action": "replace"}),
+                ctx: ctx_with_mode(PermissionMode::Plan),
+            })
+            .await
+            .unwrap(),
+            HookDecision::Deny { .. }
+        ));
     }
 }

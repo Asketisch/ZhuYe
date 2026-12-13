@@ -92,6 +92,10 @@ impl Tool for WebSearchTool {
         true
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let query = args
             .get("query")

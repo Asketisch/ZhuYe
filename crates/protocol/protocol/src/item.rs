@@ -93,13 +93,11 @@ pub enum UserInputItem {
         mime_type: String,
     },
     /// 按路径引用的本地图片(区别于内联字节的 `Image`)。
-    /// 注:core 尚未接通该变体,投递给模型时会被跳过。
     LocalImage {
         /// 图片文件在本机上的路径(按引用传递,不内联字节)。
         path: PathBuf,
     },
     /// 显式激活一个技能(skill)。
-    /// 注:core 尚未接通该变体,投递给模型时会被跳过。
     Skill {
         /// 技能名,对应技能目录(catalog)中登记的名称。
         name: String,

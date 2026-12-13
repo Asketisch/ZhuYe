@@ -240,13 +240,11 @@ impl Tool for RewindTool {
         let (sha, checkpoint_turn) = match args.get("sha").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => (s.to_string(), find_checkpoint_turn_by_sha(&ctx, s)),
             _ => {
-                // 无 sha → 按当前 turn_id 查最近 checkpoint。
-                let base = zhuye_rollout::path::default_base();
-                match zhuye_rollout::index::find_checkpoint_for_turn(
-                    &base,
-                    ctx.session_id,
-                    &ctx.turn_id,
-                ) {
+                // 无 sha → 按当前 turn_id 查最近 checkpoint；复用 rollout_ctx 以遵循 ZHUYE_ROLLOUT_BASE。
+                let Some((base, sid)) = rollout_ctx(&ctx) else {
+                    return Err(ToolError::Execution("rollout context unavailable".into()));
+                };
+                match zhuye_rollout::index::find_checkpoint_for_turn(&base, sid, &ctx.turn_id) {
                     Some(found) => {
                         let turn = find_checkpoint_turn_by_sha(&ctx, &found);
                         (found, turn)
@@ -285,9 +283,11 @@ impl Tool for RewindTool {
             });
         }
 
-        // 审批:rewind 丢弃未提交变更 / 截断对话,在 execute 前显式 ask_tool
-        // (镜像 AstTool 的 mutation 路径)。Deny → is_error 返回,不抛 Err。
-        if let Some(gate) = ctx.approval.as_ref() {
+        // 审批:rewind 丢弃未提交变更 / 截断对话；仅在直接调用（未经过 ToolAuthorizer
+        // 前置仲裁）时由工具体内补问一次，防止经 ToolExecutionQueue 执行时双重弹窗。
+        if !ctx.preauthorized_by_authorizer
+            && let Some(gate) = ctx.approval.as_ref()
+        {
             let approved = gate
                 .ask_tool(
                     "rewind",
@@ -742,5 +742,50 @@ mod tests {
             .execute(ctx, serde_json::json!({"scope":"everything"}))
             .await;
         assert!(err.is_err());
+    }
+
+    /// preauthorized_by_authorizer = true 时 RewindTool 不再二次弹窗，且缺省 sha 遵循 ZHUYE_ROLLOUT_BASE。
+    #[tokio::test]
+    async fn rewind_skips_double_prompt_when_preauthorized_and_honors_rollout_base() {
+        let _g = ENV_LOCK.lock().await;
+        let (mut ctx, dir) = tmp_repo_ctx();
+        let rollout_base = tempfile::tempdir().unwrap();
+        // SAFETY: ENV_LOCK 串行化环境变量变更。
+        unsafe { std::env::set_var("ZHUYE_ROLLOUT_BASE", rollout_base.path()) };
+
+        let w = zhuye_rollout::JsonlRolloutWriter::new(rollout_base.path(), ctx.session_id);
+        w.record(zhuye_protocol::RolloutRecord::session_meta(
+            ctx.session_id,
+            "mock",
+        ))
+        .await
+        .unwrap();
+
+        std::fs::write(dir.join("a.txt"), "v1").unwrap();
+        let cp = CheckpointTool
+            .execute(ctx.clone(), serde_json::json!({"action":"create"}))
+            .await
+            .unwrap();
+        assert!(cp.metadata["sha"].is_string());
+
+        std::fs::write(dir.join("a.txt"), "v2").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let gate = std::sync::Arc::new(crate::approval::ApprovalGate::new(tx, "sub-rewind"));
+        ctx.approval = Some(gate);
+        ctx.preauthorized_by_authorizer = true;
+
+        // 省略 sha 以验证 rollout_ctx(&ctx) 从 ZHUYE_ROLLOUT_BASE 找到最近 checkpoint。
+        let out = RewindTool
+            .execute(ctx, serde_json::json!({"scope": "workspace"}))
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1");
+        assert!(
+            rx.try_recv().is_err(),
+            "已通过 ToolAuthorizer 审批后 RewindTool 不应二次弹出 ApprovalRequest"
+        );
+
+        unsafe { std::env::remove_var("ZHUYE_ROLLOUT_BASE") };
     }
 }

@@ -52,6 +52,8 @@ pub struct McpServerConfig {
     pub headers: HashMap<String, String>,
     /// 握手、首次工具列表及单次 tool call 的超时,默认 30s。
     pub timeout: Duration,
+    /// `[mcp_servers.<name>].always_load`:tool-defer 开启时豁免按需延迟,始终下发完整 schema。
+    pub always_load: bool,
     /// http 传输的 OAuth 配置(客户端侧);stdio 不适用。
     pub oauth: Option<McpOAuthConfig>,
 }
@@ -97,6 +99,7 @@ impl From<McpServerConfigShape> for McpServerConfig {
             url: s.url,
             headers: s.headers,
             timeout: s.timeout,
+            always_load: s.always_load,
             oauth: s.oauth.map(|oauth| McpOAuthConfig {
                 token: oauth.token,
                 token_env: oauth.token_env,

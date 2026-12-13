@@ -37,6 +37,9 @@ model-routing = { workspace = true }
 stream     = { workspace = true }
 # WP13:build()/build_async() 的 [sandbox] 装配(OsSandbox::resolve)。
 sandbox    = { workspace = true }
+pipeline   = { workspace = true }
+goal       = { workspace = true }
+lsp        = { workspace = true }
 async-trait          = { workspace = true }
 thiserror            = { workspace = true }
 tokio                = { workspace = true }

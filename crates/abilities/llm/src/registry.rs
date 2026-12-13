@@ -220,6 +220,25 @@ impl ModelRegistry {
         self.next_for(spec, &[]).map(|nc| nc.client)
     }
 
+    /// 只读探测 `spec` 对应凭据池的首个候选 client，用于读取 `capabilities()` /
+    /// `provider_kind()` 等静态元信息；与 `resolve` 的关键区别是不调用 `next_for`，
+    /// 从而**不**消耗轮询游标，也不会在准备请求阶段打乱多凭据派位顺序。
+    pub fn peek_client(&self, spec: &str) -> Option<Arc<dyn ModelClient>> {
+        let provider = Self::provider_name(spec).unwrap_or(spec);
+        let pools = self.pools.read();
+        let pool = pools.get(provider)?;
+        if let Some(pref) = self.preferred.read().get(provider)
+            && let Some(entry) = pool.entries.iter().find(|e| &e.label == pref)
+        {
+            return Some(Arc::clone(&entry.client));
+        }
+        pool.entries
+            .iter()
+            .find(|e| e.weight > 0)
+            .or_else(|| pool.entries.first())
+            .map(|e| Arc::clone(&e.client))
+    }
+
     /// 解析 `"provider/model"` spec 的 provider 前缀（纯字符串，无锁）。
     /// 不含 `/` 时返回 `None`，由调用方决定回退 `"unknown"` 还是原串。
     pub fn provider_name(spec: &str) -> Option<&str> {

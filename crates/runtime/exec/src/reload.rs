@@ -45,6 +45,40 @@ pub fn spawn_reload_task(
     plugin_runtime: Option<SharedPluginRuntime>,
     hook_engine: Option<Arc<zhuye_hooks::HookEngine>>,
 ) {
+    spawn_reload_task_with_lsp(
+        registry,
+        watcher,
+        event_tx,
+        path,
+        previous_cfg,
+        agent_cfg,
+        factory,
+        recorder,
+        mcp_manager,
+        None,
+        tools,
+        plugin_runtime,
+        hook_engine,
+    );
+}
+
+/// 监听 config watcher 并同步热重载（含可选 `[lsp_servers]` 连接管理器）。
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_reload_task_with_lsp(
+    registry: Arc<ModelRegistry>,
+    watcher: ConfigWatcher,
+    event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
+    path: std::path::PathBuf,
+    previous_cfg: zhuye_config::ZhuyeConfig,
+    agent_cfg: AgentConfig,
+    factory: Option<Arc<SubAgentFactory>>,
+    recorder: Option<Arc<dyn zhuye_protocol::RolloutRecorder>>,
+    mcp_manager: Option<Arc<McpConnectionManager>>,
+    lsp_manager: Option<Arc<zhuye_lsp::LspConnectionManager>>,
+    tools: Arc<ToolRegistry>,
+    plugin_runtime: Option<SharedPluginRuntime>,
+    hook_engine: Option<Arc<zhuye_hooks::HookEngine>>,
+) {
     tokio::spawn(async move {
         let mut rx = watcher.subscribe();
         // 注意:不能再在循环前预调一次 `rx.changed()`「跳过初始值」——
@@ -55,7 +89,7 @@ pub fn spawn_reload_task(
         let mut prev = previous_cfg;
         while rx.changed().await.is_ok() {
             let new_cfg = rx.borrow().clone();
-            match handle_reload(
+            match handle_reload_with_lsp(
                 &prev,
                 &new_cfg,
                 &registry,
@@ -65,6 +99,7 @@ pub fn spawn_reload_task(
                 &path,
                 &event_tx,
                 mcp_manager.as_deref(),
+                lsp_manager.as_deref(),
                 &tools,
                 plugin_runtime.as_ref(),
                 hook_engine.as_ref(),
@@ -114,6 +149,41 @@ pub async fn handle_reload(
     plugin_runtime: Option<&SharedPluginRuntime>,
     hook_engine: Option<&Arc<zhuye_hooks::HookEngine>>,
 ) -> Result<(), String> {
+    handle_reload_with_lsp(
+        old_cfg,
+        new_cfg,
+        registry,
+        agent_cfg,
+        factory,
+        recorder,
+        path,
+        event_tx,
+        mcp_manager,
+        None,
+        tools,
+        plugin_runtime,
+        hook_engine,
+    )
+    .await
+}
+
+/// 支持可选 `LspConnectionManager` 的完整热重载入口。
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_reload_with_lsp(
+    old_cfg: &zhuye_config::ZhuyeConfig,
+    new_cfg: &zhuye_config::ZhuyeConfig,
+    registry: &Arc<ModelRegistry>,
+    agent_cfg: &AgentConfig,
+    factory: Option<&SubAgentFactory>,
+    recorder: Option<&dyn zhuye_protocol::RolloutRecorder>,
+    path: &std::path::Path,
+    event_tx: &tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
+    mcp_manager: Option<&McpConnectionManager>,
+    lsp_manager: Option<&zhuye_lsp::LspConnectionManager>,
+    tools: &ToolRegistry,
+    plugin_runtime: Option<&SharedPluginRuntime>,
+    hook_engine: Option<&Arc<zhuye_hooks::HookEngine>>,
+) -> Result<(), String> {
     // 修复原因/依据:仅在模型/端点/发现/窗口覆盖相关配置段确实变化时才重建
     // ModelRegistry 池。若只是 `[mcp_servers]` / `[hooks]` 等无关段变更(或
     // `old_cfg == new_cfg` 空重载),无条件 `apply_to_registry` 会重建所有连接池
@@ -151,6 +221,11 @@ pub async fn handle_reload(
     };
     agent_cfg
         .set_context_window_overrides(new_cfg.effective_context_window_overrides(&effective_model));
+    if diff.contains(ConfigSection::Model)
+        && let Some(effort) = new_cfg.resolve_reasoning_effort()
+    {
+        agent_cfg.set_effort(effort);
+    }
     if let Some(new_model) = new_spec.as_ref() {
         if model_changed {
             agent_cfg.set_model(new_model.clone());
@@ -172,7 +247,10 @@ pub async fn handle_reload(
             // 列表里一次对话变多条。SessionConfigured 事件足以刷新 banner,
             // JSONL 不需要重复 header(rotation 机制已保证多文件场景的连续性)。
             let _ = recorder; // 参数保留(签名稳定),仅不再写重复 header。
-            let sc = zhuye_protocol::SessionConfiguredEvent::new(
+            // 修复原因/依据：热重载重建 SessionConfiguredEvent 时必须复用原会话的
+            // `session_id`、计算后的 `context_window_size` 以及当前审批/沙箱策略，
+            // 避免覆盖为随机 ThreadId 與硬编码默认值导致客户端状态失真。
+            let sc = agent_cfg.session_configured_event(
                 new_model.clone(),
                 zhuye_llm::ModelRegistry::provider_name(new_model)
                     .unwrap_or("unknown")
@@ -186,6 +264,12 @@ pub async fn handle_reload(
                 .await
                 .map_err(|e| format!("event_tx closed (SessionConfigured): {e}"))?;
         }
+    }
+    // 修复原因/依据：热重载更改模型或 `[routing]`/`[active]` 时必须同步刷新
+    // `AgentConfig.policy`，否则 `model_call` 仍会读取启动期固化的旧 `policy.main.primary`
+    // 与旧 `max_attempts`/路由策略。
+    if model_changed || diff.any(&[ConfigSection::Routing, ConfigSection::Active]) {
+        agent_cfg.set_policy(Arc::new(new_cfg.routing_policy_with(&effective_model)));
     }
     let event = zhuye_protocol::Event::new(
         zhuye_protocol::EVENT_ID_NONE,
@@ -222,6 +306,34 @@ pub async fn handle_reload(
         }
     }
 
+    // `[lsp_servers]` 段变更 → 通过 `LspConnectionManager::reload` 增删并重启变化后的 LSP 服务。
+    if diff.contains(ConfigSection::LspServers)
+        && let Some(lsp) = lsp_manager
+    {
+        match new_cfg.lsp_server_configs() {
+            Ok(shapes) => {
+                let mut parsed = Vec::with_capacity(shapes.len());
+                for shape in shapes {
+                    let name = shape.name.clone();
+                    match zhuye_lsp::LspServerConfig::try_from(shape) {
+                        Ok(cfg) => parsed.push(cfg),
+                        Err(e) => tracing::warn!(
+                            server = %name,
+                            error = %e,
+                            "LSP config invalid on reload; skipping server"
+                        ),
+                    }
+                }
+                if let Err(e) = lsp.reload(parsed).await {
+                    tracing::warn!(error = %e, "LSP reload failed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "LSP config invalid on reload; existing servers kept running");
+            }
+        }
+    }
+
     // v1.1.0 Phase 4:`[coordinator]` 段变更 → 热重载 coordinator 开关、
     // footer、WriteNote/ReadNotes 工具与 prompt_builder section。
     if diff.contains(ConfigSection::Coordinator) {
@@ -236,16 +348,18 @@ pub async fn handle_reload(
         }
     }
 
-    // Plugin v2: `[plugins]`、`[routing]` 或 `[prompts]` 段变更 → 同步磁盘插件、`disabled_plugins`、
+    // Plugin v2: `[plugins]`、`[routing]`、`[prompts]` 或 `[sanitize]` 段变更 → 同步磁盘插件、`disabled_plugins`、
     // `[plugins.config.<name>]` 以及内置 `RuntimePlugin`。
     if diff.any(&[
         ConfigSection::Plugins,
         ConfigSection::Routing,
         ConfigSection::Prompts,
+        ConfigSection::Sanitize,
     ]) {
         if let Some(rt) = plugin_runtime {
             let routing_changed = diff.contains(ConfigSection::Routing);
             let prompts_changed = diff.contains(ConfigSection::Prompts);
+            let sanitize_changed = diff.contains(ConfigSection::Sanitize);
             let current_model = agent_cfg.current_model();
             let updated_runtime_plugins = zhuye_session::reload_runtime_plugins(
                 &new_cfg,
@@ -254,6 +368,7 @@ pub async fn handle_reload(
                 &new_cfg.plugins.enabled_plugins,
                 routing_changed,
                 prompts_changed,
+                sanitize_changed,
             );
             reload_plugins_v2(
                 rt,
@@ -293,7 +408,29 @@ pub async fn handle_reload(
                 .and_then(|s| s.session_total_tokens),
         );
         agent_cfg.set_token_budget(budget);
-        tracing::info!(?budget, "config reload: token_budget updated");
+        let per_turn_input = new_cfg
+            .token_budget
+            .as_ref()
+            .and_then(|s| s.per_turn_input_tokens);
+        agent_cfg.set_per_turn_input_tokens(per_turn_input);
+        tracing::info!(
+            ?budget,
+            ?per_turn_input,
+            "config reload: token_budget updated"
+        );
+    }
+
+    if diff.contains(ConfigSection::AskUserQuestion) {
+        let timeout_secs = new_cfg
+            .ask_user_question
+            .as_ref()
+            .and_then(|s| s.resolved())
+            .map(|r| r.default_timeout_secs);
+        agent_cfg.set_ask_user_question_timeout_secs(timeout_secs);
+        tracing::info!(
+            ?timeout_secs,
+            "config reload: ask_user_question timeout updated"
+        );
     }
 
     // v1.x:`active.max_iterations` 段变更 → 更新全局迭代上限。env
@@ -408,4 +545,63 @@ pub fn diff_sections_for_test(
     new: &zhuye_config::ZhuyeConfig,
 ) -> Vec<String> {
     old.diff(new).section_names()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证 `handle_reload_with_lsp` 在 `[lsp_servers]` 变更时纳入 `sections_changed` 并安全驱动空变更 reload。
+    #[tokio::test]
+    async fn handle_reload_with_lsp_tracks_lsp_section_change() {
+        let old_cfg = zhuye_config::ZhuyeConfig::default();
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.lsp_servers.servers.insert(
+            "demo".into(),
+            zhuye_config::schema::LspServerEntry {
+                command: "python3".into(),
+                args: vec!["-c".into(), "pass".into()],
+                env: std::collections::HashMap::new(),
+                file_patterns: vec![zhuye_config::LspFilePattern {
+                    glob: "**/*.rs".into(),
+                    language_id: "rust".into(),
+                }],
+                root_uri: None,
+                initialization_options: None,
+                timeout_ms: Some(1_000),
+            },
+        );
+        // 测试段 diff 与事件通知链路，传入 None 作为 lsp_manager 避免外部子进程依赖；
+        // LspConnectionManager::reload 自身已在 lsp::manager 测试中用真子进程闭环覆盖。
+        let registry = Arc::new(ModelRegistry::new());
+        let agent_cfg = AgentConfig::new("mock", std::path::PathBuf::from("/tmp"));
+        let tools = ToolRegistry::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        handle_reload_with_lsp(
+            &old_cfg,
+            &new_cfg,
+            &registry,
+            &agent_cfg,
+            None,
+            None,
+            std::path::Path::new("/tmp/config.toml"),
+            &tx,
+            None,
+            None,
+            &tools,
+            None,
+            None,
+        )
+        .await
+        .expect("handle_reload_with_lsp succeeds");
+
+        let ev = rx.recv().await.expect("ConfigReloaded emitted");
+        match ev.msg {
+            zhuye_protocol::EventMsg::ConfigReloaded(reloaded) => {
+                assert!(reloaded.sections_changed.iter().any(|s| s == "lsp_servers"));
+            }
+            other => panic!("expected ConfigReloaded, got {other:?}"),
+        }
+    }
 }

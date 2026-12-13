@@ -329,13 +329,55 @@ pub fn default_runner_for(
     params: Option<&toml::Value>,
     team_for_label: impl Fn(&str) -> Option<TeamFile>,
 ) -> Option<Arc<dyn NodeRunner>> {
-    if runner == "shell" {
-        let p = params?;
-        let parsed: ShellNodeParams = p.clone().try_into().ok()?;
-        return Some(Arc::new(ShellNodeRunner::from_params(label, &parsed).ok()?));
+    match runner {
+        "shell" => {
+            let p = params?;
+            let parsed: ShellNodeParams = p.clone().try_into().ok()?;
+            Some(Arc::new(ShellNodeRunner::from_params(label, &parsed).ok()?))
+        }
+        "team" => {
+            if let Some(params) = params
+                && let Ok(tp) = params.clone().try_into::<TeamNodeParams>()
+                && tp.team.is_some()
+            {
+                return TeamNodeRunner::from_params(label, &tp, "{{topic}}", &team_for_label)
+                    .ok()
+                    .map(|r| Arc::new(r) as Arc<dyn NodeRunner>);
+            }
+            // 修复原因/依据：仅当 params 显式指定 `team` 时放行自定义 label 的 team 节点；
+            // 否则沿用 `preset_for`（仅允许 plan/prd/exec/verify），保持未知 label 报 `no runner`。
+            preset_for(label, team_for_label)
+        }
+        "loop" => {
+            let parsed = match params {
+                Some(v) => v
+                    .clone()
+                    .try_into::<crate::nodes::loop_control::LoopParams>()
+                    .ok()?,
+                None => crate::nodes::loop_control::LoopParams {
+                    loop_to: None,
+                    loop_max: 3,
+                },
+            };
+            Some(Arc::new(
+                crate::nodes::loop_control::LoopControlRunner::new(label, &parsed, 1),
+            ))
+        }
+        "human_gate" => {
+            let parsed = match params {
+                Some(v) => v
+                    .clone()
+                    .try_into::<crate::nodes::human_gate::HumanGateParams>()
+                    .ok()?,
+                None => crate::nodes::human_gate::HumanGateParams::default(),
+            };
+            Some(Arc::new(
+                crate::nodes::human_gate::HumanGateRunner::from_params(label, &parsed),
+            ))
+        }
+        "join" => Some(Arc::new(crate::nodes::join::JoinNodeRunner::new(label))),
+        _ => preset_for(label, team_for_label),
     }
-    let _ = runner;
-    preset_for(label, team_for_label)
 }
 
 /// 预设注册器 —— 帮 `Pipeline::from_toml` 的 runner_for 闭包根据节点 label
@@ -501,5 +543,30 @@ mod tests {
         assert_eq!(spec.role, "team-lead");
         assert_eq!(spec.name, "team-lead");
         assert_eq!(spec.system_prompt, "you are a planner");
+    }
+
+    #[test]
+    fn default_runner_for_routes_team_loop_human_gate_and_join() {
+        let team = dummy_team();
+        let team_params: toml::Value = toml::toml! {
+            team = "rocket"
+            role = "team-lead"
+            template = "custom {{topic}}"
+        }
+        .into();
+        let team_runner = default_runner_for("custom_step", "team", Some(&team_params), |_| {
+            Some(team.clone())
+        });
+        assert!(
+            team_runner.is_some(),
+            "自定义 label 的 team 节点应返回 runner"
+        );
+
+        let loop_runner = default_runner_for("check_loop", "loop", None, |_| None);
+        assert!(loop_runner.is_some());
+        let gate_runner = default_runner_for("gate", "human_gate", None, |_| None);
+        assert!(gate_runner.is_some());
+        let join_runner = default_runner_for("merge", "join", None, |_| None);
+        assert!(join_runner.is_some());
     }
 }

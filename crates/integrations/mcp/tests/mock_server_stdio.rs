@@ -392,6 +392,7 @@ fn mock_server_config() -> McpServerConfig {
         url: None,
         headers: HashMap::new(),
         timeout: Duration::from_secs(10),
+        always_load: false,
         oauth: None,
     }
 }

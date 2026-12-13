@@ -255,6 +255,8 @@ pub struct PluginRuntime {
     generation: u64,
     /// 会话级代际与在途 状态表（`SessionPluginGeneration`）。
     session_generations: HashMap<zhuye_protocol::ThreadId, SessionGenerationState>,
+    /// 每会话当前在途回合引用计数，防止并发子回合提前清零 `in_flight`。
+    active_turn_counts: HashMap<zhuye_protocol::ThreadId, usize>,
     /// 仅在存在在途会话且按 `DeferredForActiveSessions` 重载时暂存的待应用载荷。
     pending_reload: Option<PluginReloadOptions>,
 }
@@ -281,12 +283,13 @@ impl PluginRuntime {
         factory: Arc<SubAgentFactory>,
     ) -> Option<Self> {
         let root = default_plugins_root()?;
-        let manager = PluginManager::load(&root).ok()?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let manager = PluginManager::load_with_workspace(&root, Some(&cwd)).ok()?;
         let registries = LoaderRegistries::new(tools, hooks, mcp, skills, factory);
         Some(Self::new_with_manager(
             manager,
             registries,
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cwd,
             zhuye_protocol::ThreadId::new(),
             Arc::new(zhuye_llm::ModelRegistry::new()),
             None,
@@ -347,6 +350,7 @@ impl PluginRuntime {
             initial_prompt_selection: None,
             generation: 1,
             session_generations,
+            active_turn_counts: HashMap::new(),
             pending_reload: None,
         }
     }
@@ -458,12 +462,21 @@ impl PluginRuntime {
                 .map(|s| s.as_str())
                 .chain(self.enabled.iter().map(|s| s.as_str()))
                 .collect();
-            *sink.write() = compute_plugin_capabilities_snapshot(
+            let mut snapshot = compute_plugin_capabilities_snapshot(
                 self.profile,
                 &self.last_enabled_list,
                 &self.disabled,
                 extra_ids,
             );
+            snapshot.ui_hints = self
+                .all_ui_hints()
+                .into_iter()
+                .map(|(plugin, hints)| zhuye_protocol::PluginUiHintContribution {
+                    plugin,
+                    entries: hints.entries,
+                })
+                .collect();
+            *sink.write() = snapshot;
         }
     }
 
@@ -493,8 +506,10 @@ impl PluginRuntime {
             })
     }
 
-    /// 标记指定会话进入回合执行态，锁定其当前 `active_generation`。
+    /// 标记指定会话进入回合执行态（引用计数 +1），锁定其当前 `active_generation`。
     pub fn begin_session_turn(&mut self, session_id: zhuye_protocol::ThreadId) -> u64 {
+        let count = self.active_turn_counts.entry(session_id).or_insert(0);
+        *count = count.saturating_add(1);
         let pending_gen = self.pending_reload.as_ref().map(|_| self.generation + 1);
         let entry = self
             .session_generations
@@ -510,15 +525,27 @@ impl PluginRuntime {
         entry.active_generation
     }
 
-    /// 标记指定会话完成当前回合；若全部会话均已空闲且存在挂起热重载，则自动应用并切换代际。
+    /// 标记指定会话完成当前回合；仅当该会话在途计数归零且全部会话空闲时应用挂起热重载。
     pub async fn finish_session_turn(
         &mut self,
         session_id: zhuye_protocol::ThreadId,
     ) -> Option<u64> {
+        let remaining_for_session = match self.active_turn_counts.get_mut(&session_id) {
+            Some(c) if *c > 1 => {
+                *c -= 1;
+                *c
+            }
+            _ => {
+                self.active_turn_counts.remove(&session_id);
+                0
+            }
+        };
         let current_gen = self.generation;
         if let Some(entry) = self.session_generations.get_mut(&session_id) {
-            entry.in_flight = false;
-            entry.active_generation = current_gen;
+            entry.in_flight = remaining_for_session > 0;
+            if remaining_for_session == 0 {
+                entry.active_generation = current_gen;
+            }
         }
         let any_in_flight = self.session_generations.values().any(|s| s.in_flight);
         if any_in_flight {
@@ -544,7 +571,11 @@ impl PluginRuntime {
                     entry.pending_generation = Some(pending_generation);
                 }
             }
-            self.pending_reload = Some(opts);
+            if let Some(prev) = self.pending_reload.as_mut() {
+                merge_pending_reload_options(prev, opts);
+            } else {
+                self.pending_reload = Some(opts);
+            }
             return PluginReloadOutcome::Deferred { pending_generation };
         }
         let generation = self.apply_reload_now(opts).await;
@@ -552,6 +583,9 @@ impl PluginRuntime {
     }
 
     async fn apply_reload_now(&mut self, opts: PluginReloadOptions) -> u64 {
+        // 修复原因/依据：Immediate 重载直接覆盖最新预期状态，必须清除先前残留的 `pending_reload`，
+        // 避免在途会话结束时被过期延迟载荷二次覆盖或错乱切换代际。
+        self.pending_reload = None;
         if let Some(profile) = opts.profile {
             self.profile = profile;
         }
@@ -568,10 +602,8 @@ impl PluginRuntime {
         for entry in self.session_generations.values_mut() {
             if !entry.in_flight {
                 entry.active_generation = self.generation;
-                entry.pending_generation = None;
-            } else {
-                entry.pending_generation = None;
             }
+            entry.pending_generation = None;
         }
         self.generation
     }
@@ -596,15 +628,33 @@ impl PluginRuntime {
         disabled_list: &[String],
         plugin_configs: &HashMap<String, serde_json::Value>,
     ) {
-        self.last_enabled_list = enabled_list.to_vec();
-        self.disabled = disabled_list.to_vec();
-        let configs_changed = &self.plugin_configs != plugin_configs;
-        self.plugin_configs = plugin_configs.clone();
+        let project_settings = load_project_plugin_settings(&self.workspace);
+        let mut merged_enabled = enabled_list.to_vec();
+        for id in project_settings.enabled_plugins {
+            if !merged_enabled.iter().any(|e| e == &id) {
+                merged_enabled.push(id);
+            }
+        }
+        let mut merged_disabled = disabled_list.to_vec();
+        for id in project_settings.disabled_plugins {
+            if !merged_disabled.iter().any(|d| d == &id) {
+                merged_disabled.push(id);
+            }
+        }
+        let mut merged_configs = plugin_configs.clone();
+        for (k, v) in project_settings.config {
+            merged_configs.insert(k, v);
+        }
+
+        self.last_enabled_list = merged_enabled.clone();
+        self.disabled = merged_disabled.clone();
+        let configs_changed = self.plugin_configs != merged_configs;
+        self.plugin_configs = merged_configs;
 
         // 1. 磁盘/市场安装插件:disabled > enabled。
-        let new_disk_set: HashSet<String> = enabled_list
+        let new_disk_set: HashSet<String> = merged_enabled
             .iter()
-            .filter(|id| !is_entry_disabled(id, disabled_list))
+            .filter(|id| !is_entry_disabled(id, &merged_disabled))
             .cloned()
             .collect();
         let to_remove: Vec<String> = self.enabled.difference(&new_disk_set).cloned().collect();
@@ -1027,6 +1077,11 @@ impl PluginRuntime {
         self.registries.commands.register_user_dirs(dirs)
     }
 
+    /// 获取命令注册表共享句柄（供运行期重扫用户自定义命令目录）。
+    pub fn commands_registry(&self) -> Arc<CommandRegistry> {
+        Arc::clone(&self.registries.commands)
+    }
+
     fn lookup_raw_config<'a>(&'a self, candidates: &[&str]) -> Option<&'a serde_json::Value> {
         for key in candidates {
             if let Some(val) = self.plugin_configs.get(*key) {
@@ -1200,7 +1255,15 @@ pub async fn bootstrap_plugins_v2(
     let shared: SharedPluginRuntime = Arc::new(tokio::sync::Mutex::new(None));
     let registries = LoaderRegistries::new(tools, hooks, mcp, skills, factory);
     let manager = default_plugins_root()
-        .and_then(|root| PluginManager::load(&root).ok())
+        .and_then(|root| PluginManager::load_with_workspace(&root, Some(&opts.workspace)).ok())
+        .or_else(|| {
+            // 若用户级插件目录不存在，仍尝试仅加载项目级 `.zhuye/plugins` 安装列表。
+            let project_plugins = opts.workspace.join(".zhuye").join("plugins");
+            project_plugins
+                .exists()
+                .then(|| PluginManager::load(&project_plugins).ok())
+                .flatten()
+        })
         .unwrap_or_else(|| PluginManager::new(std::env::temp_dir().join("zhuye-plugins-empty")));
     let mut rt = PluginRuntime::new_with_manager(
         manager,
@@ -1248,6 +1311,66 @@ pub async fn reload_plugins_v2(
         rt.reload_with_mode(opts).await
     } else {
         PluginReloadOutcome::Applied { generation: 0 }
+    }
+}
+
+/// 读取可选的项目级 `<workspace>/.zhuye/settings.toml` `[plugins]` 段配置。
+#[derive(Debug, Default, serde::Deserialize)]
+struct ProjectSettingsPlugins {
+    #[serde(default)]
+    enabled_plugins: Vec<String>,
+    #[serde(default)]
+    disabled_plugins: Vec<String>,
+    #[serde(default)]
+    config: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ProjectSettingsDoc {
+    #[serde(default)]
+    plugins: ProjectSettingsPlugins,
+}
+
+fn load_project_plugin_settings(workspace: &std::path::Path) -> ProjectSettingsPlugins {
+    let settings_path = workspace.join(".zhuye").join("settings.toml");
+    if !settings_path.is_file() {
+        return ProjectSettingsPlugins::default();
+    }
+    match std::fs::read_to_string(&settings_path) {
+        Ok(text) => match toml::from_str::<ProjectSettingsDoc>(&text) {
+            Ok(doc) => doc.plugins,
+            Err(e) => {
+                tracing::warn!(path = %settings_path.display(), error = %e, "项目级 .zhuye/settings.toml 解析失败,已忽略");
+                ProjectSettingsPlugins::default()
+            }
+        },
+        Err(e) => {
+            tracing::warn!(path = %settings_path.display(), error = %e, "读取项目级 .zhuye/settings.toml 失败,已忽略");
+            ProjectSettingsPlugins::default()
+        }
+    }
+}
+
+/// 合并待生效的延后热重载选项,保留累计的 `updated_runtime_plugins` 覆盖而不丢弃先前配置。
+fn merge_pending_reload_options(prev: &mut PluginReloadOptions, next: PluginReloadOptions) {
+    prev.enabled_plugins = next.enabled_plugins;
+    prev.disabled_plugins = next.disabled_plugins;
+    prev.plugin_configs = next.plugin_configs;
+    if next.profile.is_some() {
+        prev.profile = next.profile;
+    }
+    prev.reload_mode = next.reload_mode;
+    for plugin in next.updated_runtime_plugins {
+        let name = plugin.name().to_string();
+        if let Some(pos) = prev
+            .updated_runtime_plugins
+            .iter()
+            .position(|existing| existing.name() == name)
+        {
+            prev.updated_runtime_plugins[pos] = plugin;
+        } else {
+            prev.updated_runtime_plugins.push(plugin);
+        }
     }
 }
 
@@ -1691,5 +1814,114 @@ default = "strict"
         assert_eq!(applied_gen, Some(2));
         assert!(sections_sink.read().is_empty());
         assert!(transforms_sink.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_reload_stacks_options_tracks_reentrant_turns_and_cancels_on_immediate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registries, _, registry) = test_registries_and_hooks();
+        let session_id = zhuye_protocol::ThreadId::new();
+        let shared = bootstrap_plugins_v2(
+            registries.tools,
+            registries.hooks,
+            registries.mcp,
+            registries.skills,
+            registries.subagent_factory,
+            PluginBootstrapOptions {
+                workspace: dir.path().to_path_buf(),
+                session_id,
+                model_registry: registry,
+                enabled_plugins: Vec::new(),
+                disabled_plugins: Vec::new(),
+                plugin_configs: HashMap::new(),
+                event_tx: None,
+                runtime_plugins: vec![Arc::new(FullRuntimeDemo)],
+                prompt_sections_sink: None,
+                traffic_transforms_sink: None,
+                extra: Default::default(),
+            },
+        )
+        .await;
+
+        {
+            let mut guard = shared.lock().await;
+            let rt = guard.as_mut().unwrap();
+            assert_eq!(rt.begin_session_turn(session_id), 1);
+            assert_eq!(rt.begin_session_turn(session_id), 1);
+        }
+
+        let _ = reload_plugins_v2(
+            &shared,
+            PluginReloadOptions {
+                enabled_plugins: Vec::new(),
+                disabled_plugins: vec!["full-demo".into()],
+                plugin_configs: HashMap::new(),
+                profile: Some(zhuye_protocol::PluginProfile::Pure),
+                updated_runtime_plugins: Vec::new(),
+                reload_mode: PluginReloadMode::DeferredForActiveSessions,
+            },
+        )
+        .await;
+        // 第二次延后重载仅更新 plugin_configs，profile=None 时必须保留第一次的 Pure 预设。
+        let _ = reload_plugins_v2(
+            &shared,
+            PluginReloadOptions {
+                enabled_plugins: Vec::new(),
+                disabled_plugins: vec!["full-demo".into()],
+                plugin_configs: HashMap::from([("k".into(), serde_json::json!(1))]),
+                profile: None,
+                updated_runtime_plugins: Vec::new(),
+                reload_mode: PluginReloadMode::DeferredForActiveSessions,
+            },
+        )
+        .await;
+
+        {
+            let mut guard = shared.lock().await;
+            let rt = guard.as_mut().unwrap();
+            // 仅结束其中 1 个并发回合：另一个仍在途，不得提前切换代际。
+            assert_eq!(rt.finish_session_turn(session_id).await, None);
+            assert!(rt.has_pending_reload());
+            // 第 2 个结束时才应用叠加结果。
+            assert_eq!(rt.finish_session_turn(session_id).await, Some(2));
+            assert!(!rt.has_pending_reload());
+            assert_eq!(rt.profile, zhuye_protocol::PluginProfile::Pure);
+        }
+
+        // Immediate 重载必须清掉之前挂起的 deferred 载荷。
+        {
+            let mut guard = shared.lock().await;
+            guard.as_mut().unwrap().begin_session_turn(session_id);
+        }
+        let _ = reload_plugins_v2(
+            &shared,
+            PluginReloadOptions {
+                enabled_plugins: Vec::new(),
+                disabled_plugins: vec!["full-demo".into()],
+                plugin_configs: HashMap::new(),
+                profile: None,
+                updated_runtime_plugins: Vec::new(),
+                reload_mode: PluginReloadMode::DeferredForActiveSessions,
+            },
+        )
+        .await;
+        let outcome = reload_plugins_v2(
+            &shared,
+            PluginReloadOptions {
+                enabled_plugins: Vec::new(),
+                disabled_plugins: Vec::new(),
+                plugin_configs: HashMap::new(),
+                profile: Some(zhuye_protocol::PluginProfile::Standard),
+                updated_runtime_plugins: Vec::new(),
+                reload_mode: PluginReloadMode::Immediate,
+            },
+        )
+        .await;
+        assert_eq!(outcome, PluginReloadOutcome::Applied { generation: 3 });
+        let mut guard = shared.lock().await;
+        let rt = guard.as_mut().unwrap();
+        assert!(!rt.has_pending_reload());
+        assert_eq!(rt.finish_session_turn(session_id).await, None);
+        assert_eq!(rt.generation_snapshot(session_id).active_generation, 3);
     }
 }

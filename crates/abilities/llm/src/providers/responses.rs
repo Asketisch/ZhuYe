@@ -123,6 +123,8 @@ impl ModelClient for OpenAIResponsesClient {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             tool_use: true,
+            prompt_caching: true,
+            extended_thinking: true,
             vision: true,
             json_mode: true,
             ..Capabilities::default()
@@ -1234,5 +1236,16 @@ mod system_fold_tests {
             .collect();
         assert!(!roles.contains(&"system"), "input 不应含 system: {roles:?}");
         assert_eq!(roles, ["user"]);
+    }
+
+    #[test]
+    fn responses_capabilities_advertise_caching_and_thinking() {
+        let client = OpenAIResponsesClient::new(OpenAIResponsesConfig::default()).unwrap();
+        let caps = client.capabilities();
+        assert!(caps.tool_use);
+        assert!(caps.prompt_caching);
+        assert!(caps.extended_thinking);
+        assert!(caps.vision);
+        assert!(caps.json_mode);
     }
 }

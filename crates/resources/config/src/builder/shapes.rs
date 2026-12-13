@@ -28,6 +28,8 @@ pub struct McpServerConfigShape {
     pub url: Option<String>,
     pub headers: HashMap<String, String>,
     pub timeout: Duration,
+    /// `[mcp_servers.<name>].always_load` —— tool-defer 开启时仍始终全量加载该 server 工具。
+    pub always_load: bool,
     /// http 传输的 OAuth 配置(客户端侧)。
     pub oauth: Option<McpOAuthConfigShape>,
 }
@@ -66,6 +68,7 @@ impl McpServerConfigShape {
                     timeout: Duration::from_millis(
                         entry.timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS),
                     ),
+                    always_load: entry.always_load.unwrap_or(false),
                     // stdio 传输不走 HTTP,OAuth 不适用。
                     oauth: None,
                 })
@@ -89,6 +92,7 @@ impl McpServerConfigShape {
                     timeout: Duration::from_millis(
                         entry.timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS),
                     ),
+                    always_load: entry.always_load.unwrap_or(false),
                     oauth: entry.oauth.as_ref().map(|oauth| McpOAuthConfigShape {
                         token: oauth.token.clone(),
                         token_env: oauth.token_env.clone(),

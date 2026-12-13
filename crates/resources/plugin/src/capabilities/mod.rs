@@ -212,7 +212,9 @@ pub(crate) fn resolve_within_plugin_root(
 /// `${PLUGIN_ROOT}` 引用插件内文件(对齐外部 agent 插件生态的
 /// `${CLAUDE_PLUGIN_ROOT}` 约定)。
 pub(crate) fn expand_plugin_root(s: &str, plugin_root: &std::path::Path) -> String {
-    s.replace("${PLUGIN_ROOT}", &plugin_root.to_string_lossy())
+    let root_str = plugin_root.to_string_lossy();
+    s.replace("${PLUGIN_ROOT}", &root_str)
+        .replace("${CLAUDE_PLUGIN_ROOT}", &root_str)
         .replace("${PLUGIN_TARGET}", host_target_triple())
         .replace("${PLUGIN_PLATFORM}", host_platform_slug())
         .replace("${PLUGIN_OS}", std::env::consts::OS)
@@ -269,7 +271,10 @@ pub(crate) fn host_platform_slug() -> &'static str {
 /// 若均未在磁盘找到（例如尚未编译或纯元数据单测路径），退回常规占位符展开以保持确定性。
 pub(crate) fn resolve_plugin_bin_command(raw: &str, plugin_root: &std::path::Path) -> String {
     let trimmed = raw.trim();
-    if let Some(after_prefix) = trimmed.strip_prefix("${PLUGIN_ROOT}/bin/") {
+    if let Some(after_prefix) = trimmed
+        .strip_prefix("${PLUGIN_ROOT}/bin/")
+        .or_else(|| trimmed.strip_prefix("${CLAUDE_PLUGIN_ROOT}/bin/"))
+    {
         let split_at = after_prefix.find(char::is_whitespace);
         let (bin_name, trailing) = match split_at {
             Some(idx) => (&after_prefix[..idx], &after_prefix[idx..]),

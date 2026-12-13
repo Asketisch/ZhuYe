@@ -51,19 +51,21 @@
 ## 角色讨论
 
 - 讨论编排不直接调 LLM，也不自己实现 transcript 持久化——总线与落盘在 `message_bus`，LLM 步进由 `prompt_for` 闭包注入。
+- `DiscussionSection.judge` 显式透传至 `DiscussionConfig.judge`，`prompt_for_closure` 与 `make_judge_closure_with_bus` 在每轮收集真实 `TokenUsage` 后直接回填 `MessageBus` transcript 与裁判用量账本，避免 `SendMessageTool` 读到上一轮滞后数据或遗漏首/末轮及裁判消耗。
 
 ## 任务与团队
 
-- 任务 / 团队的持久化与内存两套 store 是并行的：CLI 走落盘 store，单测与临时运行走内存 store。
+- 任务 / 团队的持久化与内存两套 store 是并行的：CLI 走落盘 store，单测与临时运行走内存 store。`TaskStore::list_all` 与 `TaskManager::list_tasks` 实际透传 `include_deleted`；`TaskClaimTool` 在未显式传入 `claimerId` 且内置标识为空时按 `ZHUYE_AGENT_ID` → `ctx.session_id` 回退；`sync_team_specs` 对跨团队同名角色发出告警。
 - Coordinator 暂存便笺校验名称，并以固定句柄拒绝链接越界；追加写入不接受多重硬链接。
 
 ## 流水线
 
 - 流水线阶段以 DAG 声明，节点能力来自 `task` 的 team 节点与 `subagent` 的 spawn 能力；新增阶段不要绕过这两者另建 spawn 通道。
+- `flow_runner::execute_flow_with_checkpoint` 强制执行 `NodePolicy.{max_retries, timeout_secs}`、`NodeErrorPolicy::{Abort, Continue, ErrorBranch}`、`LoopSpec`（`Times` / `While` / `ForEach`）与 `ParallelSpec`（`require_all = false` 首胜竞速取消）；`nodes::default_runner_for` 除 `"shell"` 与 4 阶段预设外，同时分发自定义 label 的 `"team"`、`"loop"`、`"human_gate"` 与 `"join"`；`zhuye pipeline run` 默认装载完整内置工具注册表。
 
 ## 目标模式
 
-- 目标模式只负责「自校验 + 续作文本」（并经 `last_verify_error()` 暴露最近校验失败原因），是否真的开下一轮及结算时机由引擎决定 —— `core` 在 `finalize_turn` 发射 `EventMsg::TurnComplete` **之前** 调用 `GoalController::on_turn_end`，使协议完成事件即反映已结算状态，队列驱动层无需轮询或探针。
+- 目标模式只负责「自校验 + 续作文本」（并经 `last_verify_error()` 暴露最近校验失败原因），是否真的开下一轮及结算时机由引擎决定 —— `core` 在 `finalize_turn` 发射 `EventMsg::TurnComplete` **之前** 调用 `GoalController::on_turn_end`，使协议完成事件即反映已结算状态，队列驱动层无需轮询或探针；`[goal].{verification_model, verify_timeout_seconds}` 由 `GoalModePlugin` 注入 `GoalController`。
 
 ## 实验特性门控
 

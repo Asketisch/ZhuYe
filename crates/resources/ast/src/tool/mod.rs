@@ -205,12 +205,15 @@ impl Tool for AstTool {
                 message: format!("ast: invalid arguments: {e}"),
             })?;
 
-        match action {
-            AstAction::ListLanguages => self.exec_list_languages(),
-            AstAction::Search => self.exec_search(&ctx, &args).await,
-            AstAction::Replace => self.exec_replace(&ctx, &args).await,
-            AstAction::RenameSymbol => self.exec_rename_symbol(&ctx, &args).await,
-        }
+        let started = std::time::Instant::now();
+        let mut out = match action {
+            AstAction::ListLanguages => self.exec_list_languages()?,
+            AstAction::Search => self.exec_search(&ctx, &args).await?,
+            AstAction::Replace => self.exec_replace(&ctx, &args).await?,
+            AstAction::RenameSymbol => self.exec_rename_symbol(&ctx, &args).await?,
+        };
+        out.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(out)
     }
 }
 
@@ -379,6 +382,18 @@ impl AstTool {
                 });
             }
         };
+        // 修复原因/依据: 先做沙箱路径校验与语法扩展名检查，避免对非法路径/不支持扩展名弹出无意义的审批弹窗。
+        let abs = zhuye_tools::sandbox::resolve_writable_path(
+            &ctx.workspace_path(),
+            &ctx.os_sandbox_writable,
+            Path::new(path_str),
+        )?;
+        let lang = self
+            .grid
+            .for_ext(&abs)
+            .ok_or_else(|| ToolError::InvalidArgs {
+                message: format!("ast replace: no grammar for extension of {path_str}"),
+            })?;
 
         // Approval gate:Prompt 模式 —— headless / 无 gate 时按 Auto
         // 走(等价于 M6 之前行为);有 gate 时调用 ask_tool 等待用户决策。
@@ -403,20 +418,9 @@ impl AstTool {
             // Approve / ApproveForSession 走下面写盘流程。
         }
 
-        // 路径 sandbox + 读源 + parse + apply_replace + 写盘。
-        let abs = zhuye_tools::sandbox::resolve_writable_path(
-            &ctx.workspace_path(),
-            &ctx.os_sandbox_writable,
-            Path::new(path_str),
-        )?;
+        // 读源 + parse + apply_replace + 写盘。
         let source =
             fs::read_to_string(&abs).map_err(|e| ToolError::Io(format!("read {path_str}: {e}")))?;
-        let lang = self
-            .grid
-            .for_ext(&abs)
-            .ok_or_else(|| ToolError::InvalidArgs {
-                message: format!("ast replace: no grammar for extension of {path_str}"),
-            })?;
         let tree = self
             .grid
             .parse(lang, &source)
@@ -486,6 +490,17 @@ impl AstTool {
             .ok_or_else(|| ToolError::InvalidArgs {
                 message: "ast rename_symbol: missing 'to'".to_string(),
             })?;
+        // 修复原因/依据: 空 `from` 会导致无效正则与无意义审批弹窗；同时前置沙箱路径检查拦截越界路径。
+        if from.trim().is_empty() {
+            return Err(ToolError::InvalidArgs {
+                message: "ast rename_symbol: 'from' cannot be empty".to_string(),
+            });
+        }
+        let abs = zhuye_tools::sandbox::resolve_writable_path(
+            &ctx.workspace_path(),
+            &ctx.os_sandbox_writable,
+            Path::new(path_str),
+        )?;
 
         // 审批闸口(Approval gate)。
         if let Some(gate) = &ctx.approval {
@@ -508,11 +523,6 @@ impl AstTool {
             }
         }
 
-        let abs = zhuye_tools::sandbox::resolve_writable_path(
-            &ctx.workspace_path(),
-            &ctx.os_sandbox_writable,
-            Path::new(path_str),
-        )?;
         let source =
             fs::read_to_string(&abs).map_err(|e| ToolError::Io(format!("read {path_str}: {e}")))?;
         let (new_source, unified_diff, count) =

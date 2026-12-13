@@ -76,7 +76,7 @@ pub const DEFAULT_PROTECTED_ENTRIES: [&str; 3] = [".git", ".agents", ".aws"];
 ///
 /// OS 沙箱关闭(WorkspaceOnly)时由 `tools::sandbox` 独立执行,
 /// 开启时同步生成 macOS Seatbelt deny 规则。
-pub const SENSITIVE_READ_SUFFIXES: [&str; 12] = [
+pub const SENSITIVE_READ_SUFFIXES: [&str; 15] = [
     ".ssh",
     ".aws",
     ".gnupg",
@@ -89,6 +89,9 @@ pub const SENSITIVE_READ_SUFFIXES: [&str; 12] = [
     ".cargo/credentials",
     ".config/git/credentials",
     "Library/Keychains",
+    ".zhuye/secrets",
+    ".zhuye/secrets.json",
+    ".zhuye/.machine.key",
 ];
 
 /// `.zhuye` 之下的写保护子项(denylist):会话历史 / 配置 / 权限规则 /
@@ -988,7 +991,7 @@ impl OsSandbox {
         // `.zhuye` 的这一条是下面「三明治」的第一步(整树 deny);随后
         // `zhuye_allow` 整树放行(spill / plan / worktrees 等工作数据),
         // 最后 `zhuye_child_denies` 再 deny 提权子项 —— 顺序依赖后匹配优先。
-        let mut meta_readonly_paths: Vec<String> = meta_roots
+        let meta_readonly_paths: Vec<String> = meta_roots
             .iter()
             .flat_map(|root| {
                 let root_path = Path::new(root);
@@ -1004,25 +1007,35 @@ impl OsSandbox {
                     .chain(std::iter::once(format!("{root}/.zhuye")))
             })
             .collect();
-        // 宿主显式要求的路径(相对路径按 workspace 解析，并统一经符号链接归一)。
-        for requested in &self.protected_paths {
-            let absolute = if requested.is_absolute() {
-                requested.clone()
-            } else {
-                workspace.join(requested)
-            };
-            meta_readonly_paths.push(
-                resolve_seatbelt_path(&absolute)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
         let meta_readonly = meta_readonly_paths
             .iter()
             .map(|path| {
                 format!(
                     "(deny file-write* (subpath {}))",
                     serde_json::to_string(path).expect("路径字符串可序列化")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n            ");
+        // 修复原因：此前 `self.protected_paths` 被放进 `meta_readonly`，排在 `zhuye_allow` 之前；
+        // Seatbelt 采用后匹配优先，导致位于 `.zhuye/` 下但不在 `PROTECTED_ZHUYE_CHILDREN` 内的
+        // 显式只读路径会被 `(allow file-write* (subpath ".../.zhuye"))` 覆盖。将显式受保护路径
+        // 独立生成并在 `zhuye_child_denies` 之后输出，保证其始终生效。
+        let explicit_protected_denies = self
+            .protected_paths
+            .iter()
+            .map(|requested| {
+                let absolute = if requested.is_absolute() {
+                    requested.clone()
+                } else {
+                    workspace.join(requested)
+                };
+                let resolved = resolve_seatbelt_path(&absolute)
+                    .to_string_lossy()
+                    .into_owned();
+                format!(
+                    "(deny file-write* (subpath {}))",
+                    serde_json::to_string(&resolved).expect("路径字符串可序列化")
                 )
             })
             .collect::<Vec<_>>()
@@ -1096,6 +1109,8 @@ impl OsSandbox {
             ;; uploads 等),随后显式 deny 提权子项(后匹配优先)。
             {zhuye_allow}
             {zhuye_child_denies}
+            ;; 宿主显式受保护路径放在三明治之后，确保对 `.zhuye/` 内任意显式子路径同样生效。
+            {explicit_protected_denies}
             ;; 显式兜底:系统关键目录写一律拒(防 rm -rf / 即便上面有遗漏)
             (deny file-write* (subpath \"/usr\"))
             (deny file-write* (subpath \"/bin\"))
@@ -1352,11 +1367,23 @@ mod landlock {
         writable: &[PathBuf],
     ) -> Result<Vec<CString>, i32> {
         use std::os::unix::ffi::OsStrExt;
-        std::iter::once(workspace)
-            .chain(writable.iter().map(PathBuf::as_path))
-            .chain(std::iter::once(Path::new("/dev/null")))
-            .map(|path| CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL))
-            .collect()
+        // 修复原因：此前任意配置在 `writable` 中但尚未创建的额外目录都会在 `pre_exec` 阶段
+        // 触发 `open(O_PATH)` 返回 `ENOENT`，导致全部 bash 命令失败。改为在父进程构造期跳过
+        // 不存在的额外可写目录并记告警，`workspace` 与 `/dev/null` 保持强制检查。
+        let mut paths = Vec::with_capacity(writable.len() + 2);
+        paths.push(CString::new(workspace.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?);
+        for path in writable {
+            if !path.exists() {
+                tracing::warn!(path = %path.display(), "landlock: 跳过不存在的额外可写目录");
+                continue;
+            }
+            paths.push(CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?);
+        }
+        paths.push(
+            CString::new(Path::new("/dev/null").as_os_str().as_bytes())
+                .map_err(|_| libc::EINVAL)?,
+        );
+        Ok(paths)
     }
 
     fn add_path_beneath_rule(ruleset_fd: i32, path: &CStr, allowed_access: u64) -> io::Result<()> {
@@ -2663,5 +2690,33 @@ mod tests {
 
         let win_plan = s.windows_plan(Path::new("/tmp/ws"));
         assert!(win_plan.allow_network);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_explicit_protected_path_inside_zhuye_cannot_be_written() {
+        let workspace =
+            std::env::temp_dir().join(format!("zhuye-seatbelt-protected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(workspace.join(".zhuye/plan")).expect("建测试目录");
+        let protected = workspace.join(".zhuye/plan/locked.txt");
+        std::fs::write(&protected, "initial").expect("写初始内容");
+
+        let s = OsSandbox::enabled(Vec::new()).with_protected_paths([protected], true);
+        let script = format!(
+            "cd '{ws}' && (echo evil > .zhuye/plan/locked.txt) 2>/dev/null; \
+             (echo ok > .zhuye/plan/scratch.txt) 2>/dev/null; \
+             cat .zhuye/plan/locked.txt; \
+             test -f .zhuye/plan/scratch.txt && echo SCRATCH_OK || echo SCRATCH_FAIL",
+            ws = workspace.display()
+        );
+        let (_, output) = run_in_seatbelt(&s, &workspace, &script);
+        assert!(output.contains("initial"), "受保护文件不得被改写: {output}");
+        assert!(!output.contains("evil"), "受保护文件出现写入泄漏: {output}");
+        assert!(
+            output.contains("SCRATCH_OK"),
+            ".zhuye 其余工作区应仍可写: {output}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

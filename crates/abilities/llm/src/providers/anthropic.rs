@@ -146,6 +146,13 @@ impl ModelClient for AnthropicClient {
             self.config.temperature,
             self.config.max_tokens,
         );
+        // 修复原因/依据：若 provider 默认配置了较小的 `max_tokens`（如 2048）而本次请求携带
+        // 较高 `ThinkingConfig::Enabled { budget_tokens }`，发 wire 前必须确保 `max_tokens > budget_tokens`。
+        if let Some(ThinkingConfig::Enabled { budget_tokens }) = &request.thinking
+            && request.max_tokens.is_some_and(|m| m <= *budget_tokens)
+        {
+            request.max_tokens = Some(budget_tokens.saturating_add(4096));
+        }
         let body: Value = serde_json::to_value(AnthropicRequest::from(request))
             .map_err(|e| LlmError::Internal(e.to_string()))?;
 
@@ -934,8 +941,15 @@ impl From<ChatRequest> for AnthropicRequest {
             _ => None,
         };
 
-        // Anthropic 要求提供 max_tokens
-        let max_tokens = req.max_tokens.unwrap_or(4096);
+        // Anthropic 要求提供 max_tokens；若未显式指定且启用 thinking，需确保默认
+        // 响应上限严格大于 `budget_tokens`，避免高思考预算触发 400 invalid_request_error。
+        let thinking_budget = match &req.thinking {
+            Some(ThinkingConfig::Enabled { budget_tokens }) => Some(*budget_tokens),
+            _ => None,
+        };
+        let max_tokens = req
+            .max_tokens
+            .unwrap_or_else(|| thinking_budget.map_or(4096, |b| b.saturating_add(4096).max(4096)));
 
         // Thinking —— 启用时 temperature 必须为 1。
         let thinking = match &req.thinking {
@@ -1259,6 +1273,20 @@ mod tests {
         };
         let v: Value = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
         assert_eq!(v["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn high_thinking_budget_lifts_default_max_tokens() {
+        let req = ChatRequest {
+            model: "claude-3-7-sonnet".into(),
+            thinking: Some(ThinkingConfig::Enabled {
+                budget_tokens: 8192,
+            }),
+            ..Default::default()
+        };
+        let v: Value = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        assert_eq!(v["thinking"]["budget_tokens"], 8192);
+        assert_eq!(v["max_tokens"], 12288);
     }
 
     #[test]

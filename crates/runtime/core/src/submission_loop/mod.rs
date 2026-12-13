@@ -27,7 +27,7 @@ use crate::session_io::{SessionSeq, fan_out_session};
 use crate::steering_queue::SteeringQueue;
 
 mod approval_ops;
-mod input;
+pub(crate) mod input;
 mod prompt_ops;
 mod session_ops;
 mod side_channel;
@@ -551,7 +551,8 @@ pub(crate) async fn submission_loop_with_handles(
                 approval_ops::handle_mcp_elicitation_response(&shared, response);
             }
             zhuye_protocol::Op::SetPermissionMode { mode } => {
-                session_ops::handle_set_permission_mode(&shared, &state, mode);
+                session_ops::handle_set_permission_mode(&shared, &state, &sub.id, &turn_tx, mode)
+                    .await;
             }
             zhuye_protocol::Op::CyclePermissionMode => {
                 session_ops::handle_cycle_permission_mode(&shared, &state);

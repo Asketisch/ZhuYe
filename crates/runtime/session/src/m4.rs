@@ -133,7 +133,7 @@ pub fn bootstrap_m4(opts: M4BootstrapOptions<'_>) -> M4BootstrapOutput {
             "~/.zhuye/prompts.md is deprecated; migrate to ~/.zhuye/prompts/default.md"
         );
     }
-    let mut all_prompt_dirs = vec![home_prompts.clone(), ws_prompts.clone()];
+    let mut all_prompt_dirs = vec![home_prompts, ws_prompts];
     all_prompt_dirs.extend(opts.extra_prompt_dirs.iter().cloned());
     let prompt_dir_refs: Vec<&Path> = all_prompt_dirs.iter().map(PathBuf::as_path).collect();
     zhuye_prompt::init_library(&prompt_dir_refs, legacy.as_deref());
@@ -158,7 +158,12 @@ pub fn bootstrap_m4(opts: M4BootstrapOptions<'_>) -> M4BootstrapOutput {
     let active_def = Arc::new(apply_active_tool_filter(active_def, opts.cfg));
 
     // 3. Skills 目录扫描（含调用方追加目录与可选内置 skill 包）。
-    let skill_dirs_owned = zhuye_config::default_skill_dirs(opts.workspace);
+    let mut skill_dirs_owned = zhuye_config::default_skill_dirs(opts.workspace);
+    for dir in opts.extra_skill_dirs {
+        if !skill_dirs_owned.contains(dir) {
+            skill_dirs_owned.push(dir.clone());
+        }
+    }
     let skill_dirs: Vec<&Path> = skill_dirs_owned.iter().map(PathBuf::as_path).collect();
     let skills_catalog = SkillsCatalog::new();
     skills_catalog.scan(&skill_dirs);
@@ -304,7 +309,7 @@ pub fn bootstrap_m4(opts: M4BootstrapOptions<'_>) -> M4BootstrapOutput {
         note_store,
         file_recovery,
         subagent_registry,
-        prompt_dirs: vec![home_prompts, ws_prompts],
+        prompt_dirs: all_prompt_dirs,
         skill_dirs: skill_dirs_owned,
         bundled_skills: opts.cfg.active.bundled_skills,
         persona_enabled: opts.cfg.active.persona.unwrap_or(true),

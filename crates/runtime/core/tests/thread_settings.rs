@@ -680,5 +680,112 @@ async fn pinned_approval_policy_applies_to_default_turns_and_switches_live() {
     )));
 }
 
+#[tokio::test]
+async fn thread_settings_model_overrides_routing_policy_and_explicit_effort_maps_for_anthropic() {
+    struct CaptureClient {
+        kind: zhuye_llm::ProviderKind,
+        seen: std::sync::Mutex<Vec<ChatRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for CaptureClient {
+        fn name(&self) -> &str {
+            "capture"
+        }
+        fn provider_kind(&self) -> zhuye_llm::ProviderKind {
+            self.kind
+        }
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            self.seen.lock().unwrap().push(request);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ChatEvent::ContentDelta("ok".into())),
+                Ok(ChatEvent::MessageStop),
+            ])))
+        }
+    }
+
+    let primary_client = Arc::new(CaptureClient {
+        kind: zhuye_llm::ProviderKind::OpenAI,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let override_client = Arc::new(CaptureClient {
+        kind: zhuye_llm::ProviderKind::Anthropic,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "openai",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: primary_client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    registry.register_pool(
+        "anthropic",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: override_client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let policy = zhuye_llm::RoutingPolicy {
+        main: zhuye_llm::SpecSlot::with_primary("openai/gpt-4o"),
+        ..Default::default()
+    };
+    let cfg = AgentConfig::new("openai/gpt-4o", Path::new(".")).with_policy(Arc::new(policy));
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+
+    // 设置显式 thinking effort + 单回合 model override
+    thread
+        .submit(Submission {
+            id: "set-eff".into(),
+            op: Op::SetEffort {
+                effort: zhuye_protocol::ReasoningEffortMirror::High,
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    let mut h = thread
+        .submit(sub_with_settings(
+            "ov-1",
+            "hello",
+            ThreadSettingsOverrides {
+                model: Some("anthropic/claude-3-7-sonnet".into()),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let _ = drain_until_terminal(&mut h).await;
+
+    assert_eq!(
+        primary_client.seen.lock().unwrap().len(),
+        0,
+        "thread_settings.model 显式覆盖时不应再命中原 policy.main.primary"
+    );
+    let captured = override_client.seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].model, "claude-3-7-sonnet");
+    assert!(matches!(
+        captured[0].thinking,
+        Some(zhuye_llm::ThinkingConfig::Enabled {
+            budget_tokens: 8192
+        })
+    ));
+}
+
 // 注:Goal 续跑权限继承回归已随 `goal-mode` 插件迁至
 // `crates/runtime/session/tests/goal_mode_e2e.rs`。

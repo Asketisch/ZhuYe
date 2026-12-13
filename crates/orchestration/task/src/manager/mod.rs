@@ -449,12 +449,10 @@ impl TaskManager {
     pub async fn list_tasks(
         &self,
         list: &ListId,
-        _include_deleted: bool,
+        include_deleted: bool,
     ) -> Result<Vec<Task>, TaskError> {
         validate_list_id(list)?;
-        // store 已自动过滤 `status == Deleted`,include_deleted 参数为
-        // 预留扩展点 —— 未来如果 store 增加 "include deleted" 模式可透传。
-        self.task_store.list(list).await
+        self.task_store.list_all(list, include_deleted).await
     }
 
     // ── 团队增删改查(Phase 2)───────────────────────────────────
@@ -524,9 +522,22 @@ impl TaskManager {
     pub async fn sync_team_specs(&self, factory: &SubAgentFactory) -> Result<usize, TaskError> {
         let teams = self.list_teams().await?;
         let mut specs: Vec<zhuye_subagent::SubAgentSpec> = Vec::new();
+        let mut seen_roles: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for team in &teams {
             for member in &team.members {
-                specs.push(SubAgentSpec::from(member));
+                let spec = SubAgentSpec::from(member);
+                if let Some(prev_team) = seen_roles.insert(spec.name.clone(), team.name.clone())
+                    && prev_team != team.name
+                {
+                    warn!(
+                        role = %spec.name,
+                        first_team = %prev_team,
+                        second_team = %team.name,
+                        "sync_team_specs: 多个团队声明了同名成员角色，后者将覆盖前者注册的 spec"
+                    );
+                }
+                specs.push(spec);
             }
         }
         let count = specs.len();
