@@ -181,9 +181,15 @@ jobs:
       # 任何在仓库外执行的 cargo 都会报
       # "rustup could not choose a version of cargo to run"。
       - uses: dtolnay/rust-toolchain@stable
+      # 缓存预算(修复原因):仓库级缓存上限 10 GB。此前 CI 与两条发版演练各自按
+      # job 名落缓存,一次推送写入约 20 GB,LRU 淘汰下最贵的两个 job(cargo test
+      # 与本 job)实测经常 `No cache found`,只能从零编译。本 job 与 e2e-gateway
+      # 构建的是同一批 release 二进制,改用 shared-key 共用一份缓存(取代按 job
+      # 名的 key 段):先跑完的先落盘,后者保存时 key 已存在,只告警、不让 job 失败。
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
+          shared-key: ci-release
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -225,9 +231,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # 与 functional-suite 共用一份缓存(shared-key,见那里的缓存预算说明)。
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
+          shared-key: ci-release
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -245,9 +253,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      # 缓存预算:与 functional-suite / e2e-gateway 共用一份(shared-key),不再单独
+      # 落一份缓存去挤 CI 的额度。共用缓存里只有 release 依赖与 mcp / lsp 的
+      # debug 依赖,debug 侧缺的部分每晚重编一次 —— 无人值守,不值得为它占额度。
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
+          shared-key: ci-release
       - name: Build release runtime
         run: cargo build --release -p cli --locked
       - name: Run sustained protocol fuzz

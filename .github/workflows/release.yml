@@ -90,10 +90,14 @@ jobs:
         with:
           targets: ${{ matrix.cross-target }}
 
+      # 与 release-sdks.yml 的 binaries job 是同一条 `cargo build --release -p cli`、
+      # 同一批 runner 镜像:改用 shared-key 共用一份缓存(取代按 workflow + job 名
+      # 的 key 段),每平台只落一份,后跑的 workflow 直接复用先跑的那份。
       - name: Cache cargo registry + target
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
+          shared-key: release-cli
 
       - name: Build + package (unix)
         if: runner.os != 'Windows'
@@ -166,9 +170,10 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: '. -> target'
+      # 缓存预算(修复原因):仓库级缓存上限 10 GB。三类插件腿原先按 job 名 × 平台
+      # 各落一份 target 缓存,合计约 4–6 GB,是把 CI 的缓存挤出上限的大头。插件腿
+      # 不在演练的关键路径上(主程序 build 腿才是),这里不挂缓存:依赖每次从零编,
+      # 多花的时间只落在每晚的无人值守演练上,额度留给 CI 与主程序 build 腿。
 
       - name: Install CMake & Clang (Linux)
         if: runner.os == 'Linux'
@@ -240,9 +245,10 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: '. -> target'
+      # 缓存预算(修复原因):仓库级缓存上限 10 GB。三类插件腿原先按 job 名 × 平台
+      # 各落一份 target 缓存,合计约 4–6 GB,是把 CI 的缓存挤出上限的大头。插件腿
+      # 不在演练的关键路径上(主程序 build 腿才是),这里不挂缓存:依赖每次从零编,
+      # 多花的时间只落在每晚的无人值守演练上,额度留给 CI 与主程序 build 腿。
 
       - name: Build and split-package core plugins (kms, shell, git-tools)
         shell: bash
@@ -318,9 +324,10 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: '. -> target'
+      # 缓存预算(修复原因):仓库级缓存上限 10 GB。三类插件腿原先按 job 名 × 平台
+      # 各落一份 target 缓存,合计约 4–6 GB,是把 CI 的缓存挤出上限的大头。插件腿
+      # 不在演练的关键路径上(主程序 build 腿才是),这里不挂缓存:依赖每次从零编,
+      # 多花的时间只落在每晚的无人值守演练上,额度留给 CI 与主程序 build 腿。
 
       - name: Install xcap/enigo Linux build deps
         if: runner.os == 'Linux'

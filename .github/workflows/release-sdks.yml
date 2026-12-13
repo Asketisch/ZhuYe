@@ -176,10 +176,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # 与 release.yml 的 build job 是同一条 `cargo build --release -p cli`、同一批
+      # runner 镜像:改用 shared-key 共用一份缓存(取代按 workflow + job 名的 key
+      # 段),每平台只落一份,后跑的 workflow 直接复用先跑的那份。
       - name: Cache cargo registry + target
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
+          shared-key: release-cli
 
       - name: 编译 cli(release)
         run: cargo build --release -p ${{ env.ZHUYE_CLI_PACKAGE }} ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
