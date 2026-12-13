@@ -81,17 +81,32 @@ def _mcp_ready(session: Any, server: str):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux seccomp 策略")
-def test_linux非严格联网沙箱失败不能裸执行(serve_session, mock_script, sandbox) -> None:
-    """即使允许联网并关闭 strict，无法安装文件沙箱也必须拒绝执行。"""
+def test_linux缺失可写目录不阻断执行且仍受沙箱约束(
+    serve_session, mock_script, sandbox
+) -> None:
+    """缺失的额外可写目录按设计跳过(sandbox 契约:仅 workspace 与 /dev/null
+    保留强制检查),执行不再被阻断;landlock 仍然生效 —— cwd 内可写、cwd 外
+    写被拒(而非退化为裸执行)。
+
+    「沙箱无法建立必须拒绝执行」的 fail-closed 契约由单测层探针覆盖
+    (不可打开的 workspace 根:network_filter.rs 与 background_tasks.rs);
+    配置面已无法构造真实的建立失败,故本用例断言跳过 + 仍受约束的新契约。
+    """
     require_binary()
-    marker = sandbox.cwd / "must-not-run"
+    inside_marker = sandbox.cwd / "created-inside"
+    outside_marker = sandbox.home / "must-not-exist"
     missing = sandbox.cwd / "missing-writable"
     sandbox.write_config(
         f"\n[sandbox]\nallow_network = true\nwritable_dirs = [{json.dumps(str(missing))}]\n"
     )
     script = mock_script(
         [
-            json.dumps({"type": "tool_call", "name": "bash", "args": {"cmd": f"touch '{marker}'"}}),
+            json.dumps(
+                {"type": "tool_call", "name": "bash", "args": {"cmd": f"touch '{outside_marker}'"}}
+            ),
+            json.dumps(
+                {"type": "tool_call", "name": "bash", "args": {"cmd": f"touch '{inside_marker}'"}}
+            ),
             '{"type":"text","text":"done"}',
         ]
     )
@@ -107,10 +122,17 @@ def test_linux非严格联网沙箱失败不能裸执行(serve_session, mock_scr
             {"type": "user_input", "items": [{"type": "text", "text": "执行命令"}]},
             timeout=DRAIN_TIMEOUT,
         )
-    end = _tool_end(events)
-    assert end["is_error"] is True, end
-    assert "sandbox" in _tool_text(end).lower(), end
-    assert not marker.exists()
+    ends = _tool_ends(events)
+    assert len(ends) == 2, f"应有两次工具调用回执:{msg_types(events)}"
+    # 第一次:cwd 外 touch 被 landlock 拒 → 命令退出码非零,标记不落地。
+    outside_end = ends[0]
+    assert outside_end["output"]["metadata"]["exit_code"] != 0, outside_end
+    assert not outside_marker.exists(), f"cwd 外标记不得出现:{outside_end}"
+    # 第二次:cwd 内 touch 正常执行 → 退出码 0,标记落地(缺失可写目录
+    # 未阻断执行)。
+    inside_end = ends[1]
+    assert inside_end["output"]["metadata"]["exit_code"] == 0, inside_end
+    assert inside_marker.exists(), f"cwd 内写必须放行:{inside_end}"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux seccomp 策略")

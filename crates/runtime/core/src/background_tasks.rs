@@ -1100,9 +1100,15 @@ mod spawn_command_tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn linux_background_non_strict_sandbox_failure_never_executes_bare() {
+    async fn linux_background_missing_writable_dir_runs_sandboxed() {
+        // 41fb600 起 `prepare_paths` 按设计跳过不存在的额外可写目录(修复
+        // 「配置了尚未创建的目录导致全部 bash 命令失败」的可用性问题),
+        // 缺失可写根不再构成「沙箱无法建立」。此处断言新契约:后台执行
+        // 不被阻断,且 landlock 仍然生效 —— 工作区内可写、工作区外写被拒。
         let workspace = tempfile::tempdir().unwrap();
-        let marker = workspace.path().join("must-not-run");
+        let outside = tempfile::tempdir().unwrap();
+        let inside_marker = workspace.path().join("created-inside");
+        let outside_marker = outside.path().join("must-not-exist");
         let mut sandbox = zhuye_sandbox::OsSandbox::enabled(vec![workspace.path().join("missing")]);
         sandbox.strict = false;
         sandbox.allow_network = true;
@@ -1111,6 +1117,72 @@ mod spawn_command_tests {
             queue.clone(),
             CancellationToken::new(),
             workspace.path().to_owned(),
+            BackgroundCommand {
+                display: "缺失可写目录仍受沙箱约束".into(),
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    // 顺序有意为之:工作区外 touch 被 landlock 拒(退出码非
+                    // 零但 sh 继续执行),末条为工作区内 touch 成功 → 整体
+                    // 退出码 0 → 任务 Completed;outside 标记缺席即证明
+                    // 全程未退化裸执行。
+                    format!(
+                        "touch '{}'; touch '{}'",
+                        outside_marker.display(),
+                        inside_marker.display()
+                    ),
+                ],
+                landlock: true,
+                sandbox,
+                seatbelt_profile: None,
+            },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let task = queue
+                    .snapshot()
+                    .into_iter()
+                    .find(|task| task.id == id)
+                    .unwrap();
+                if matches!(
+                    task.status,
+                    BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                ) {
+                    break task;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // 末条命令(工作区内 touch)成功 → sh 退出码 0 → 任务 Completed;
+        // 工作区外 touch 被 landlock 拒,标记不得出现(未退化为裸执行)。
+        assert_eq!(result.status, BackgroundTaskStatus::Completed);
+        assert!(inside_marker.exists(), "工作区内写必须放行");
+        assert!(!outside_marker.exists(), "工作区外标记不得出现");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_background_unopenable_workspace_refuses_bare_execution() {
+        // 真正的「沙箱无法建立」fail-closed 探针:workspace 根在 spawn 前
+        // 被移除,landlock 打开沙箱根失败(prepare_paths 仅对 workspace 与
+        // /dev/null 保留强制检查)→ 拒绝执行。无论 std 的 chdir 还是
+        // pre_exec 沙箱闭包先失败,结果都是 spawn 失败,payload 永不落地。
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("must-not-run");
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().to_owned();
+        let mut sandbox = zhuye_sandbox::OsSandbox::enabled(Vec::new());
+        sandbox.strict = false;
+        sandbox.allow_network = true;
+        let queue = Arc::new(BackgroundTaskQueue::new());
+        // 先移除沙箱根再入队,使「workspace 不可打开」 deterministically 成立。
+        drop(workspace);
+        let id = spawn_command(
+            queue.clone(),
+            CancellationToken::new(),
+            workspace_path,
             BackgroundCommand {
                 display: "不得裸执行".into(),
                 program: "/bin/sh".into(),

@@ -255,17 +255,60 @@ mod tests {
     }
 
     #[test]
-    fn landlock_missing_writable_root_fails_before_command_runs() {
+    fn landlock_missing_writable_root_skipped_command_still_sandboxed() {
+        // 41fb600 起 `prepare_paths` 按设计跳过不存在的额外可写目录(修复
+        // 「配置了尚未创建的目录导致全部 bash 命令失败」的可用性问题),
+        // 缺失可写根不再构成「沙箱无法建立」。此处断言新契约:执行不被
+        // 阻断,且 landlock 仍然生效 —— 工作区内可写、工作区外写被拒,
+        // 不退化为裸执行。
         use std::os::unix::process::CommandExt;
         let workspace = tempfile::tempdir().unwrap();
-        let marker = workspace.path().join("must-not-exist");
+        let outside = tempfile::tempdir().unwrap();
+        let inside_marker = workspace.path().join("created-inside");
+        let outside_marker = outside.path().join("must-not-exist");
+        let mut sandbox = super::super::OsSandbox::enabled(vec![workspace.path().join("missing")]);
+        sandbox.strict = true;
+        sandbox.allow_network = false;
+        let mut setup = sandbox.landlock_pre_exec(workspace.path().to_owned());
+        let mut child = std::process::Command::new("/bin/sh");
+        child
+            .arg("-c")
+            .arg("touch \"$1\"; touch \"$2\"")
+            .arg("sh")
+            .arg(&inside_marker)
+            .arg(&outside_marker);
+        unsafe {
+            child.pre_exec(move || setup());
+        }
+        let output = child.output().unwrap();
+        // 末条命令(工作区外 touch)被 landlock 拒 → sh 以非零码退出;
+        // 工作区内的 touch 正常落盘。
+        assert!(
+            !output.status.success(),
+            "工作区外写必须被拒: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(inside_marker.exists(), "工作区内写必须放行");
+        assert!(!outside_marker.exists(), "工作区外标记不得出现");
+    }
+
+    #[test]
+    fn landlock_unopenable_workspace_fails_before_command_runs() {
+        // 真正的「沙箱无法建立」fail-closed 探针:workspace 根不存在
+        // (prepare_paths 仅对 workspace 与 /dev/null 保留强制检查,
+        // open(O_PATH) ENOENT → pre_exec 失败)。任何 strict ×
+        // allow_network 组合都不得退化为裸执行。
+        use std::os::unix::process::CommandExt;
+        let outside = tempfile::tempdir().unwrap();
+        let missing_workspace = outside.path().join("no-such-workspace");
+        let marker = outside.path().join("must-not-exist");
         for strict in [false, true] {
             for allow_network in [false, true] {
-                let mut sandbox =
-                    super::super::OsSandbox::enabled(vec![workspace.path().join("missing")]);
+                let mut sandbox = super::super::OsSandbox::enabled(Vec::new());
                 sandbox.strict = strict;
                 sandbox.allow_network = allow_network;
-                let mut setup = sandbox.landlock_pre_exec(workspace.path().to_owned());
+                let mut setup = sandbox.landlock_pre_exec(missing_workspace.clone());
                 let mut child = std::process::Command::new("/bin/sh");
                 child.arg("-c").arg("touch \"$1\"").arg("sh").arg(&marker);
                 unsafe {
