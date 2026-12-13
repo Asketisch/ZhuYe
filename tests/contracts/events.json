@@ -574,6 +574,20 @@
           "enabled": true,
           "disabled_explicitly": false
         }
+      ],
+      "ui_hints": [
+        {
+          "plugin": "privacy-mask",
+          "entries": [
+            {
+              "id": "privacy-audit",
+              "slot": "extension_center",
+              "label": "Privacy Audit",
+              "description": "Inspect redacted spans",
+              "command": "/privacy"
+            }
+          ]
+        }
       ]
     },
     "plugin_state": {
@@ -589,6 +603,19 @@
           "default_enabled": true,
           "enabled": false,
           "disabled_explicitly": true
+        }
+      ],
+      "ui_hints": [
+        {
+          "plugin": "btw",
+          "entries": [
+            {
+              "id": "btw-composer",
+              "slot": "composer_menu",
+              "label": "Aside Question",
+              "command": "/btw"
+            }
+          ]
         }
       ]
     }

@@ -173,8 +173,8 @@ Core variants the SDK cares about (full list in
 
 | msg.type | Key fields | Description |
 |----------|-----------|-------------|
-| `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins` | **new (additive)**: emitted at handshake before `session_configured`, reporting the active plugin profile (`standard` / `pure`) and active/disabled plugin lists |
-| `plugin_state` | `profile`, `active_plugins`, `disabled_plugins` | **new (additive)**: response to `query_plugins` with the same plugin snapshot payload, terminated by `submission_closed` |
+| `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **new (additive)**: emitted at handshake before `session_configured`, reporting the active plugin profile (`standard` / `pure`), active/disabled plugin lists, and contributed `ui_hints` |
+| `plugin_state` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **new (additive)**: response to `query_plugins` with the same plugin snapshot payload, terminated by `submission_closed` |
 | `session_configured` | `session_id`, `model`, `provider` | Handshake complete (global) |
 | `turn_started` | `turn_id` | Turn begins |
 | `agent_message_delta` | `delta` | Incremental text |
@@ -185,7 +185,7 @@ Core variants the SDK cares about (full list in
 | `task_budget_snapshot` | `task_id`, `turn_id`, `estimated_tokens`, `actual_tokens`, `reserved_tokens`, `unknown_estimated_tokens`, `unknown_calls`, `estimate_overrun_tokens`, `dispatched_subagents` | Point-in-time shared task-tree budget snapshot. Idle cache warming emits a global snapshot for the originating task and turn after settlement. Estimates include later-cancelled reservations. Readings for the same `task_id` are cumulative-to-date and must not be summed across snapshots |
 | `tool_execution_request` | `call_id`, `tool`, `args` | **remote tool**: request local execution by the client (see §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | Waiting for a `tool_approval` receipt |
-| `error` | `code`, `message`, `details?` | Session-level or per-submission error. Added codes: `plugin_disabled` (Op targets a disabled bundled plugin), `compact_rapid_refill` (compact→refill breaker trips after 3 consecutive hits), `suspicious_empty_model_result` (`details` includes `raw_finish_reason` / `provider`), `steer_input_too_large` (`details` includes `payload_bytes` / `max_bytes`), `invalid_submission` (`details` includes `line` preview) |
+| `error` | `code`, `message`, `details?` | Session-level or per-submission error. Added codes: `plugin_disabled` (Op targets a disabled bundled plugin), `compact_rapid_refill` (compact→refill breaker trips after 3 consecutive hits), `suspicious_empty_model_result` (`details` includes `raw_finish_reason` / `provider`), `steer_input_too_large` (`details` includes `payload_bytes` / `max_bytes`), `invalid_submission` (`details` includes `line` preview), `per_turn_input_tokens_exceeded` (`details` includes `estimated_input_tokens` / `per_turn_input_tokens`) |
 | `agent_message_reset` | `reason_code`, `retry_in_ms` | **v1.10 new (additive)**: streaming call failed and will auto-retry; partial buffered output (text / thinking / unfinished tool calls) is invalidated so clients should clear stream buffers |
 | `background_task_updated` | `task_id`, `kind`, `command`, `status`, `elapsed_ms`, optional `exit_code` / `output_preview` / `auto_wake` | **new (additive)**: background task state change (`status ∈ pending/running/completed/failed/killed`) and idle auto-wake flag |
 | `workspace_changes` | `turn_id`, `workspace`, `files`, `total_added`, `total_deleted`, optional `presented_files` | **new (additive)**: deliverable file change summary emitted before `turn_complete` (`files[]` contains `path`, `kind`, `added_lines`, `deleted_lines`, `presented`, optional `diff_preview`) |

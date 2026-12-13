@@ -402,8 +402,8 @@ The full set of `ev.msg.type` variants (type definitions in
 
 | Variant | Channel | Description |
 |---|---|---|
-| `plugins_configured` | global (cached on `agent.pluginsConfigured`) | **new (additive)**: emitted at handshake before `session_configured`, carrying `profile`, `active_plugins`, `disabled_plugins`, and `bundled_plugins` |
-| `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.queryPlugins()`, closed by `submission_closed` |
+| `plugins_configured` | global (cached on `agent.pluginsConfigured`) | **new (additive)**: emitted at handshake before `session_configured`, carrying `profile`, `active_plugins`, `disabled_plugins`, `bundled_plugins`, and `ui_hints` |
+| `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.queryPlugins()`, terminated by `submission_closed` |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |
 | `turn_started` / `turn_complete` | submission | Turn start/end; complete carries `status` and `usage` |
 | `turn_aborted` | submission | Turn was interrupted, `reason ∈ user_interrupt/shutdown/error` |

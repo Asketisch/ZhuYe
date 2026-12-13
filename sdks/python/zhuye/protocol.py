@@ -30,7 +30,58 @@ class ImageItem(TypedDict):
     mime_type: str
 
 
-UserInputItem = Union[TextItem, ImageItem]
+class LocalImageItem(TypedDict):
+    """按路径引用的本地图片输入项。"""
+
+    type: Literal["local_image"]
+    path: str
+
+
+class _SkillItemOptionalFields(TypedDict, total=False):
+    args: Any
+
+
+class SkillItem(_SkillItemOptionalFields):
+    """显式激活的技能输入项。"""
+
+    type: Literal["skill"]
+    name: str
+
+
+class FileRange(TypedDict):
+    """1-indexed 闭区间文件行号范围。"""
+
+    start_line: int
+    end_line: int
+
+
+class _FileItemOptionalFields(TypedDict, total=False):
+    range: FileRange | None
+
+
+class FileItem(_FileItemOptionalFields):
+    """工作区文件路径引用输入项。"""
+
+    type: Literal["file"]
+    path: str
+
+
+class QuestionAnswerItem(TypedDict):
+    """`ask_user_question` 的结构化用户回答输入项。"""
+
+    type: Literal["question_answer"]
+    request_id: str
+    answers: AskUserAnswer
+
+
+UserInputItem = Union[
+    TextItem,
+    ImageItem,
+    LocalImageItem,
+    SkillItem,
+    FileItem,
+    QuestionAnswerItem,
+]
 
 ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
@@ -54,7 +105,13 @@ class UserInputOp(_UserInputOpOptionalFields):
     items: list[UserInputItem]
 
 
-class CompactOp(TypedDict):
+class _CompactOpOptionalFields(TypedDict, total=False):
+    instructions: str | None
+
+
+class CompactOp(_CompactOpOptionalFields):
+    """触发对话历史压缩。"""
+
     type: Literal["compact"]
 
 
@@ -262,7 +319,7 @@ class SteerOp(_SteerOpOptionalFields):
     """v1.4 A2:回合中途转向 —— 不打断在飞 turn,下一个安全点注入。"""
 
     type: Literal["steer"]
-    items: list[dict[str, Any]]  # UserInputItem wire dict(text/image)
+    items: list[UserInputItem]
 
 
 class QuerySubagentsOp(TypedDict, total=False):
@@ -395,6 +452,7 @@ class TokenUsage(TypedDict, total=False):
     output_tokens: int
     cached_tokens: int
     cache_write_tokens: int
+    total_tokens: int
 
 
 class _SessionConfiguredOptionalFields(TypedDict, total=False):
@@ -406,14 +464,17 @@ class SessionConfigured(_SessionConfiguredOptionalFields):
     session_id: str
     model: str
     provider: str
-    approval_policy: Literal["auto", "prompt"]
-    sandbox_policy: Literal["workspace_only", "full_access"]
+    approval_policy: Literal["auto", "prompt", "deny", "auto_approve", "full_access"]
+    sandbox_policy: Literal["workspace_only", "os_sandbox", "full_access"]
 
 
-class TurnStarted(TypedDict):
+class _TurnStartedOptionalFields(TypedDict, total=False):
+    user_message_id: str | None
+
+
+class TurnStarted(_TurnStartedOptionalFields):
     type: Literal["turn_started"]
     turn_id: str
-    user_message_id: str
 
 
 class TurnComplete(TypedDict):
@@ -484,7 +545,11 @@ class AgentMessageReset(TypedDict):
     retry_in_ms: int
 
 
-class ThinkingDelta(TypedDict):
+class _ThinkingDeltaOptionalFields(TypedDict, total=False):
+    kind: Literal["raw", "summary"]
+
+
+class ThinkingDelta(_ThinkingDeltaOptionalFields):
     type: Literal["thinking_delta"]
     delta: str
 
@@ -498,6 +563,8 @@ class TokenCount(TypedDict, total=False):
     total_tokens: int
     provider: str
     credential_label: str
+    model: str | None
+    cost_usd: float | None
     # True = 本回合累计(引擎回合收尾补发);缺省 = 单次调用。
     # 两者不可一并累计,否则会话总量与费用翻倍。
     turn_total: bool
@@ -538,6 +605,7 @@ class ToolCallOutputDelta(TypedDict):
 
 class _ToolCallEndOptionalFields(TypedDict, total=False):
     child_id: str | None
+    args: dict[str, Any] | None
 
 
 class ToolCallEnd(_ToolCallEndOptionalFields):
@@ -611,7 +679,15 @@ class HookApprovalKind(TypedDict):
     decision_preview: str
 
 
-ApprovalKind = Union[ToolApprovalKind, HookApprovalKind]
+class PlanApprovalKind(TypedDict):
+    """计划审批请求负载。"""
+
+    type: Literal["plan"]
+    plan_id: str
+    summary: str
+
+
+ApprovalKind = Union[ToolApprovalKind, HookApprovalKind, PlanApprovalKind]
 
 
 class _ApprovalRequestOptional(TypedDict, total=False):
@@ -667,13 +743,14 @@ class PermissionBubble(_PermissionBubbleOptionalFields):
 
 
 class _ContextCompactedOptionalFields(TypedDict, total=False):
+    removed_messages: int
     before_tokens: int
     after_tokens: int
 
 
 class ContextCompacted(_ContextCompactedOptionalFields):
     type: Literal["context_compacted"]
-    strategy: Literal["truncate", "summarize"]
+    strategy: Literal["noop", "microcompact", "smart_prune", "ll_m_summarize"]
 
 
 class _ErrorEventOptionalFields(TypedDict, total=False):
@@ -686,19 +763,29 @@ class ErrorEvent(_ErrorEventOptionalFields):
     message: str
 
 
-class StreamError(TypedDict):
+class TriedCredential(TypedDict):
+    label: str
+    outcome: str
+
+
+class _StreamErrorOptionalFields(TypedDict, total=False):
+    provider: str | None
+    credential_label: str | None
+    tried: list[TriedCredential]
+
+
+class StreamError(_StreamErrorOptionalFields):
     type: Literal["stream_error"]
     code: str
     message: str
     retry_in_ms: int
 
 
-class _ConfigReloadedOptionalFields(TypedDict, total=False):
-    sections_changed: list[str]
-
-
-class ConfigReloaded(_ConfigReloadedOptionalFields):
+class ConfigReloaded(TypedDict):
     type: Literal["config_reloaded"]
+    path: str
+    sections_changed: list[str]
+    at: int
 
 
 class _ExtensionsRescannedOptionalFields(TypedDict, total=False):
@@ -771,28 +858,33 @@ class CacheWarming(_CacheWarmingOptionalFields):
 
 class CollabStarted(TypedDict):
     type: Literal["collab_started"]
-    discussion_id: str
-    topic: str
+    id: str
+    participants: list[str]
+    mode: str
 
 
-class _CollabMessageOptionalFields(TypedDict, total=False):
-    token_usage: TokenUsage
+_CollabMessageBase = TypedDict(
+    "_CollabMessageBase",
+    {
+        "type": Literal["collab_message"],
+        "id": str,
+        "from": str,
+        "kind": str,
+        "content": str,
+        "round": int,
+    },
+)
 
 
-class CollabMessage(_CollabMessageOptionalFields):
-    type: Literal["collab_message"]
-    discussion_id: str
-    participant: str
-    text: str
+class CollabMessage(_CollabMessageBase, total=False):
+    token_usage: TokenUsage | None
 
 
-class _CollabFinishedOptionalFields(TypedDict, total=False):
-    result: str | None
-
-
-class CollabFinished(_CollabFinishedOptionalFields):
+class CollabFinished(TypedDict):
     type: Literal["collab_finished"]
-    discussion_id: str
+    id: str
+    outcome: str
+    rounds: int
 
 
 class _McpServerStartedOptionalFields(TypedDict, total=False):
@@ -897,10 +989,15 @@ class LspServerFailed(TypedDict):
 
 class PlanRequest(TypedDict):
     type: Literal["plan_request"]
+    plan_id: str
     task: str
 
 
-class PlanReady(TypedDict):
+class _PlanReadyOptionalFields(TypedDict, total=False):
+    path: str | None
+
+
+class PlanReady(_PlanReadyOptionalFields):
     type: Literal["plan_ready"]
     plan_id: str
     markdown: str
@@ -909,7 +1006,6 @@ class PlanReady(TypedDict):
 class PlanApproved(TypedDict):
     type: Literal["plan_approved"]
     plan_id: str
-    choice: Literal["auto_mode", "manual_approve", "revise"]
 
 
 class _PlanRejectedOptionalFields(TypedDict, total=False):
@@ -921,51 +1017,93 @@ class PlanRejected(_PlanRejectedOptionalFields):
     plan_id: str
 
 
-class PermissionModeChanged(TypedDict):
-    type: Literal["permission_mode_changed"]
-    from_: str
-    to: str
+PermissionModeChanged = TypedDict(
+    "PermissionModeChanged",
+    {
+        "type": Literal["permission_mode_changed"],
+        "from": str,
+        "to": str,
+    },
+)
 
 
-class PlanDraftUpdated(TypedDict):
+class _PlanDraftUpdatedOptionalFields(TypedDict, total=False):
+    path: str | None
+
+
+class PlanDraftUpdated(_PlanDraftUpdatedOptionalFields):
     type: Literal["plan_draft_updated"]
     draft_id: str
     markdown: str
 
 
-class PlanStep(TypedDict):
+class _PlanStepOptionalFields(TypedDict, total=False):
+    title: str | None
+
+
+class PlanStep(_PlanStepOptionalFields):
     type: Literal["plan_step"]
     plan_id: str
     index: int
     total: int
-    status: Literal["pending", "in_progress", "completed", "failed"]
-    step: str
+    status: Literal["pending", "in_progress", "done", "skipped"]
 
 
 class PluginLoaded(TypedDict):
     type: Literal["plugin_loaded"]
     plugin: str
+    scope: str
+    version: str
     skill_count: int
     command_count: int
 
 
-class _QuotaExhaustedOptionalFields(TypedDict, total=False):
-    cooldown_until: str | None
-
-
-class QuotaExhausted(_QuotaExhaustedOptionalFields):
+class QuotaExhausted(TypedDict):
     type: Literal["quota_exhausted"]
-    credential: str
+    provider: str
+    label: str
+    used_tokens: int
+    max_tokens: int
+    window_ends_secs: int
 
 
 class _RoutingOptionalFields(TypedDict, total=False):
-    detail: str
+    from_credential: str | None
+    to_credential: str | None
+    cooldown_until_ms: int | None
 
 
 class Routing(_RoutingOptionalFields):
     type: Literal["routing"]
+    kind: Literal[
+        "switched",
+        "failed_over",
+        "cooldown_started",
+        "cooldown_cleared",
+        "spec_fallback",
+        "group_drained",
+    ]
     role: str
-    kind: str
+    reason: str
+
+
+class PromptVariantRef(TypedDict):
+    """两级提示词菜单的一个模型变体。"""
+
+    id: str
+    label: str
+
+
+class _PromptGroupOptionalFields(TypedDict, total=False):
+    family_layer: str
+
+
+class PromptGroup(_PromptGroupOptionalFields):
+    """两级提示词目录的工具分组。"""
+
+    id: str
+    label: str
+    variants: list[PromptVariantRef]
 
 
 class _PromptStatusOptionalFields(TypedDict, total=False):
@@ -974,7 +1112,11 @@ class _PromptStatusOptionalFields(TypedDict, total=False):
     fallback_reason: str
 
 
-class PromptList(_PromptStatusOptionalFields):
+class _PromptListOptionalFields(_PromptStatusOptionalFields, total=False):
+    groups: list[PromptGroup]
+
+
+class PromptList(_PromptListOptionalFields):
     type: Literal["prompt_list"]
     available: list[str]
     current_spec: str
@@ -1024,8 +1166,32 @@ class BundledPluginStatus(TypedDict):
     disabled_explicitly: bool
 
 
+PluginUiSlot = Literal["extension_center", "composer_menu", "telemetry_tab"]
+
+
+class _PluginUiHintEntryOptionalFields(TypedDict, total=False):
+    description: Optional[str]
+    command: Optional[str]
+
+
+class PluginUiHintEntry(_PluginUiHintEntryOptionalFields):
+    """单个受控 UI 插槽条目声明。"""
+
+    id: str
+    slot: PluginUiSlot
+    label: str
+
+
+class PluginUiHintContribution(TypedDict):
+    """单个插件上报的一组受控 UI 插槽提示。"""
+
+    plugin: str
+    entries: list[PluginUiHintEntry]
+
+
 class _PluginsConfiguredOptionalFields(TypedDict, total=False):
     bundled_plugins: list[BundledPluginStatus]
+    ui_hints: list[PluginUiHintContribution]
 
 
 class PluginsConfigured(_PluginsConfiguredOptionalFields):
@@ -1040,6 +1206,175 @@ class PluginState(_PluginsConfiguredOptionalFields):
     profile: str
     active_plugins: list[str]
     disabled_plugins: list[str]
+
+
+class ContextCompositionCategory(TypedDict):
+    """单类上下文 token 占比项。"""
+
+    id: str
+    tokens: int
+
+
+class ContextComposition(TypedDict):
+    """本轮模型上下文构成快照。"""
+
+    type: Literal["context_composition"]
+    categories: list[ContextCompositionCategory]
+
+
+class ToolInteractionKind(TypedDict):
+    type: Literal["tool"]
+    tool_name: str
+
+
+class HookInteractionKind(TypedDict):
+    type: Literal["hook"]
+    hook_name: str
+
+
+class QuestionInteractionKind(TypedDict):
+    type: Literal["question"]
+
+
+class AskUserInteractionKind(TypedDict):
+    type: Literal["ask_user"]
+
+
+class PlanInteractionKind(TypedDict):
+    type: Literal["plan"]
+    plan_id: str
+
+
+InteractionKind = Union[
+    ToolInteractionKind,
+    HookInteractionKind,
+    QuestionInteractionKind,
+    AskUserInteractionKind,
+    PlanInteractionKind,
+]
+
+InteractionOutcome = Literal[
+    "answered",
+    "expired",
+    "cancelled",
+    "interrupted",
+    "channel_closed",
+]
+
+
+class InteractionResolved(TypedDict):
+    """交互请求了结通知。"""
+
+    type: Literal["interaction_resolved"]
+    request_id: str
+    kind: InteractionKind
+    outcome: InteractionOutcome
+
+
+class SideChannelStarted(TypedDict):
+    """side-channel 启动事件。"""
+
+    type: Literal["side_channel_started"]
+    kind: Literal["started"]
+    id: str
+    agent_name: str
+    prompt: str
+    started_at_ms: int
+
+
+class _SideChannelFinishedDoneOptionalFields(TypedDict, total=False):
+    summary: str | None
+
+
+class SideChannelFinishedDone(_SideChannelFinishedDoneOptionalFields):
+    """side-channel 正常完成形态。"""
+
+    type: Literal["side_channel_finished"]
+    kind: Literal["done"]
+    id: str
+    finished_at_ms: int
+
+
+class SideChannelFinishedCancelled(TypedDict):
+    """side-channel 取消终态。"""
+
+    type: Literal["side_channel_finished"]
+    kind: Literal["cancelled"]
+    id: str
+    finished_at_ms: int
+
+
+class SideChannelFinishedError(TypedDict):
+    """side-channel 错误终态。"""
+
+    type: Literal["side_channel_finished"]
+    kind: Literal["error"]
+    id: str
+    finished_at_ms: int
+    message: str
+
+
+SideChannelFinished = Union[
+    SideChannelFinishedDone,
+    SideChannelFinishedCancelled,
+    SideChannelFinishedError,
+]
+
+
+class SideChannelInfo(TypedDict):
+    """side-channel 公开状态条目(camelCase wire 字段)。"""
+
+    id: str
+    agentName: str
+    prompt: str
+    startedAtMs: int
+    status: Literal["running", "done", "cancelled", "error"]
+    durationMs: int | None
+
+
+class SideChannelStatus(TypedDict):
+    """`query_side_channels` 应答快照。"""
+
+    type: Literal["side_channel_status"]
+    channels: list[SideChannelInfo]
+
+
+class _SubagentProgressOptionalFields(TypedDict, total=False):
+    call_id: str | None
+
+
+class SubagentProgress(_SubagentProgressOptionalFields):
+    """子代理运行增量事件。"""
+
+    type: Literal["subagent_progress"]
+    child_id: str
+    role: str
+    kind: Literal["message", "tool_begin", "tool_end"]
+    text: str
+
+
+class _SubagentStatusEntryOptionalFields(TypedDict, total=False):
+    finished_at: str | None
+    current_tool: str | None
+    last_event: str | None
+
+
+class SubagentStatusEntry(_SubagentStatusEntryOptionalFields):
+    """单个子代理状态项。"""
+
+    child_id: str
+    role: str
+    state: Literal["running", "completed", "failed", "cancelled"]
+    started_at: str
+    iteration: int
+    total_tokens: int
+
+
+class SubagentStatus(TypedDict):
+    """子代理状态快照事件。"""
+
+    type: Literal["subagent_status"]
+    children: list[SubagentStatusEntry]
 
 
 class UnknownEventMsg(TypedDict):
@@ -1068,6 +1403,13 @@ EventMsg = Union[
     ToolExecutionUncertain,
     TaskBudgetSnapshot,
     BackgroundTaskUpdated,
+    ContextComposition,
+    InteractionResolved,
+    SideChannelStarted,
+    SideChannelFinished,
+    SideChannelStatus,
+    SubagentProgress,
+    SubagentStatus,
     ToolExecutionRequest,
     ApprovalRequest,
     AskUserQuestion,

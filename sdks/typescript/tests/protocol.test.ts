@@ -25,7 +25,31 @@ import {
   ZhuyeAgent,
 } from '../src/index.js';
 
-import type { TurnComplete, AbortReason, PlanApprovalChoice, ReviewDecision, ToolCallOutputDelta, ThreadSettings } from '../src/index.js';
+import type {
+  TurnComplete,
+  AbortReason,
+  PlanApprovalChoice,
+  ReviewDecision,
+  ToolCallEnd,
+  ToolCallOutputDelta,
+  ThreadSettings,
+  UserInputItem,
+  ApprovalKind,
+  ContextCompacted,
+  ContextComposition,
+  InteractionResolved,
+  SideChannelStarted,
+  SideChannelFinished,
+  SideChannelStatus,
+  SubagentProgress,
+  SubagentStatus,
+  CollabMessage,
+  PlanStep,
+  QuotaExhausted,
+  PromptList,
+  ConfigReloaded,
+  Routing,
+} from '../src/index.js';
 
 it('共享事件样本与未知字段完整透传', async () => {
   const samples = JSON.parse(readFileSync(new URL('../../../tests/contracts/events.json', import.meta.url), 'utf8')).events;
@@ -272,7 +296,7 @@ it('stdout 断开后提交立即报错', async () => {
 });
 
 it('公开类型与 Rust wire 值一致', () => {
-  expectTypeOf<ThreadSettings['approval_policy']>().toEqualTypeOf<'auto' | 'prompt' | 'deny' | null | undefined>();
+  expectTypeOf<ThreadSettings['approval_policy']>().toEqualTypeOf<'auto' | 'prompt' | 'deny' | 'auto_approve' | 'full_access' | null | undefined>();
   expectTypeOf<ThreadSettings['sandbox_policy']>().toEqualTypeOf<'workspace_only' | 'os_sandbox' | 'full_access' | null | undefined>();
   expectTypeOf<ThreadSettings['max_tool_concurrency']>().toEqualTypeOf<number | null | undefined>();
   expectTypeOf<TurnComplete['status']>().toEqualTypeOf<'success' | 'max_iterations' | 'stopped' | 'token_budget_exceeded'>();
@@ -282,6 +306,31 @@ it('公开类型与 Rust wire 值一致', () => {
   expectTypeOf<ToolCallOutputDelta>().toEqualTypeOf<{ type: 'tool_call_output_delta'; call_id: string; delta: string; is_stderr: boolean }>();
   // v1.10+ 思考强度阶梯含 xhigh / max / ultra(变体级 additive,旧值不变)。
   expectTypeOf<ReasoningEffort>().toEqualTypeOf<'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>();
+  expectTypeOf<UserInputItem>().toMatchTypeOf<
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: number[] | string; mime_type: string }
+    | { type: 'local_image'; path: string }
+    | { type: 'skill'; name: string; args?: unknown }
+    | { type: 'file'; path: string }
+    | { type: 'question_answer'; request_id: string }
+  >();
+  expectTypeOf<Extract<ApprovalKind, { type: 'plan' }>>().toEqualTypeOf<{ type: 'plan'; plan_id: string; summary: string }>();
+  expectTypeOf<ContextCompacted['strategy']>().toEqualTypeOf<'noop' | 'microcompact' | 'smart_prune' | 'll_m_summarize'>();
+  expectTypeOf<PlanStep['status']>().toEqualTypeOf<'pending' | 'in_progress' | 'done' | 'skipped'>();
+  expectTypeOf<CollabMessage['from']>().toEqualTypeOf<string>();
+  expectTypeOf<QuotaExhausted['used_tokens']>().toEqualTypeOf<number>();
+  expectTypeOf<ConfigReloaded['at']>().toEqualTypeOf<number>();
+  expectTypeOf<Routing['kind']>().toEqualTypeOf<
+    'switched' | 'failed_over' | 'cooldown_started' | 'cooldown_cleared' | 'spec_fallback' | 'group_drained'
+  >();
+  expectTypeOf<PromptList['groups']>().not.toBeNever();
+  expectTypeOf<ContextComposition>().toMatchTypeOf<EventMsg>();
+  expectTypeOf<InteractionResolved>().toMatchTypeOf<EventMsg>();
+  expectTypeOf<SideChannelStarted>().toMatchTypeOf<EventMsg>();
+  expectTypeOf<SideChannelFinished>().toMatchTypeOf<EventMsg>();
+  expectTypeOf<SideChannelStatus>().toMatchTypeOf<EventMsg>();
+  expectTypeOf<SubagentProgress>().toMatchTypeOf<EventMsg>();
+  expectTypeOf<SubagentStatus>().toMatchTypeOf<EventMsg>();
 });
 
 /**
@@ -421,8 +470,9 @@ describe('ZhuyeAgent 协议回路(mock serve 驱动)', () => {
     const end = events.find((event) => event.msg.type === 'tool_call_end');
     expect(end?.msg.type).toBe('tool_call_end');
     if (end?.msg.type !== 'tool_call_end') throw new Error('缺少工具结果');
-    expect(end.msg.output.content).toEqual([{ type: 'image', data: [137, 80, 78, 71], mime_type: 'image/png' }]);
-    expect(end.msg.output.metadata).toEqual({ future: { nested: [1, 2] } });
+    const toolEnd = end.msg as ToolCallEnd;
+    expect(toolEnd.output.content).toEqual([{ type: 'image', data: [137, 80, 78, 71], mime_type: 'image/png' }]);
+    expect(toolEnd.output.metadata).toEqual({ future: { nested: [1, 2] } });
     expect(events.at(-1)?.msg.type).toBe('turn_complete');
   }, 10_000);
 
@@ -793,6 +843,12 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
                 profile: 'pure',
                 active_plugins: ['goal-mode'],
                 disabled_plugins: ['plan-mode', 'smart-prompt'],
+                ui_hints: [
+                  {
+                    plugin: 'btw',
+                    entries: [{ id: 'btw', slot: 'composer_menu', label: 'BTW', command: '/btw' }],
+                  },
+                ],
               },
             }) + '\n',
           );
@@ -810,6 +866,12 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
           profile: 'pure',
           active_plugins: ['goal-mode'],
           disabled_plugins: ['plan-mode', 'smart-prompt'],
+          ui_hints: [
+            {
+              plugin: 'privacy-mask',
+              entries: [{ id: 'audit', slot: 'extension_center', label: 'Audit' }],
+            },
+          ],
         },
       }) + '\n',
     );
@@ -831,8 +893,10 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
         expect(state.type).toBe('plugin_state');
         expect(state.profile).toBe('pure');
         expect(state.active_plugins).toEqual(['goal-mode']);
+        expect(state.ui_hints?.[0]?.plugin).toBe('btw');
       });
       expect(agent.pluginsConfigured?.profile).toBe('pure');
+      expect(agent.pluginsConfigured?.ui_hints?.[0]?.entries[0]?.slot).toBe('extension_center');
       const firstGlobal = await agent.nextGlobalEvent({ timeoutMs: 2000 });
       expect(firstGlobal?.msg.type).toBe('session_configured');
     } finally {
@@ -840,4 +904,82 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
       await agent.close();
     }
   });
+
+  it('prompt 在 agent_message_reset 时清空半成品 delta 缓冲', async () => {
+    const stdout = new PassThrough();
+    const stdin = new Writable({
+      write(chunk, _encoding, callback) {
+        const sub = JSON.parse(chunk.toString());
+        if (sub.op.type === 'user_input') {
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_delta', delta: 'stale-' } }) + '\n');
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_reset', reason_code: 'SSE', retry_in_ms: 1 } }) + '\n');
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_delta', delta: 'fresh-ok' } }) + '\n');
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'turn_complete', turn_id: 't', status: 'success', usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } }) + '\n');
+        }
+        callback();
+      },
+    });
+    const agent = await ZhuyeAgent.fromStdio(stdin, stdout);
+    stdout.write(JSON.stringify({ id: '', msg: { type: 'session_configured', session_id: 's', model: 'm', provider: 'mock', approval_policy: 'auto', sandbox_policy: 'workspace_only' } }) + '\n');
+    try {
+      expect(await agent.prompt('retry me')).toBe('fresh-ok');
+    } finally {
+      stdout.end();
+      await agent.close();
+    }
+  });
+
+  it('spawn 尊重 forwardStderr:false 且透传 spawnOptions，握手失败仍附 stderr 尾部', async () => {
+    const { mkdtempSync, writeFileSync, chmodSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'zhuye-stderr-quiet-'));
+    const okBin = join(dir, 'fake-ok');
+    writeFileSync(
+      okBin,
+      [
+        '#!/usr/bin/env node',
+        "const readline = require('node:readline');",
+        'process.stderr.write("noisy-stderr-line\\n");',
+        'console.log(JSON.stringify({id:"",msg:{type:"session_configured",session_id:"s",model:"mock/m",provider:"mock",approval_policy:"auto",sandbox_policy:"workspace_only"}}));',
+        'readline.createInterface({input:process.stdin}).on("line", l => { const s = JSON.parse(l); if (s.op.type==="shutdown") { console.log(JSON.stringify({id:s.id,msg:{type:"shutdown_complete"}})); process.exit(0); } });',
+      ].join('\n'),
+    );
+    chmodSync(okBin, 0o755);
+
+    const written: Array<string | Uint8Array> = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as unknown as { write: (chunk: string | Uint8Array) => boolean }).write = (chunk) => {
+      written.push(chunk);
+      return true;
+    };
+    try {
+      const ag = await ZhuyeAgent.spawn({
+        bin: okBin,
+        forwardStderr: false,
+        spawnOptions: { windowsHide: true },
+      });
+      await ag.close();
+      expect(written.map((c) => c.toString()).join('')).not.toContain('noisy-stderr-line');
+    } finally {
+      (process.stderr as unknown as { write: typeof origWrite }).write = origWrite;
+    }
+
+    const badBin = join(dir, 'fake-bad');
+    writeFileSync(
+      badBin,
+      ['#!/bin/sh', 'echo "fatal-handshake-cause" >&2', 'exit 9'].join('\n'),
+    );
+    chmodSync(badBin, 0o755);
+    const badAgent = await ZhuyeAgent.spawn({
+      bin: badBin,
+      forwardStderr: false,
+      handshakeTimeoutMs: 5000,
+    });
+    try {
+      await expect(badAgent.prompt('hi')).rejects.toThrow('fatal-handshake-cause');
+    } finally {
+      await badAgent.close();
+    }
+  }, 15_000);
 });

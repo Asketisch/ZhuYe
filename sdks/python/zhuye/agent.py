@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 import queue
 import shutil
@@ -374,7 +375,7 @@ class ZhuyeAgent:
     def submit_op(self, op: Op, *, submission_id: Optional[str] = None) -> Iterator[dict[str, Any]]:
         return self._submit_op(op, submission_id=submission_id)
 
-    def prompt(self, text: str) -> str:
+    def prompt(self, text: str, *, timeout_secs: Optional[float] = None) -> str:
         """高层便捷:`prompt(text)` → 最终 assistant 文本。
 
         聚合 `agent_message_delta` / `agent_message`,遇到 `turn_complete`
@@ -386,14 +387,45 @@ class ZhuyeAgent:
         """
         # 修复原因/依据:prompt() 在收到 error 事件抛异常或提前退出时,若不主动摘除监听器,
         # _sub_listeners 会永久泄漏该 submission_id 条目;用 try/finally 确保必然调用 it.close()。
+        deadline: Optional[float] = None
+        if timeout_secs is not None:
+            if (
+                isinstance(timeout_secs, bool)
+                or not isinstance(timeout_secs, (int, float))
+                or not math.isfinite(timeout_secs)
+                or timeout_secs < 0
+                or timeout_secs > 2_147_483.647
+            ):
+                raise ValueError(f"invalid timeout_secs: {timeout_secs}")
+            deadline = time.monotonic() + timeout_secs
         out: list[str] = []
         it = self.submit(text)
+        first = True
         try:
-            for ev in it:
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 and not first:
+                        raise RuntimeError(f"prompt timed out after {timeout_secs}s")
+                    first = False
+                    try:
+                        ev = it._next_event(max(0.0, remaining))
+                    except queue.Empty:
+                        raise RuntimeError(f"prompt timed out after {timeout_secs}s") from None
+                    except StopIteration:
+                        break
+                else:
+                    try:
+                        ev = next(it)
+                    except StopIteration:
+                        break
                 msg = ev["msg"]
                 t = msg.get("type")
                 if t == "agent_message_delta":
                     out.append(msg["delta"])
+                elif t == "agent_message_reset":
+                    # 修复原因/依据:底层流失败重开前下发 agent_message_reset,必须清空已收 delta 缓冲防两次输出拼接。
+                    out.clear()
                 elif t == "agent_message":
                     # 全量消息覆盖 delta 缓冲:全量是权威快照。
                     out = [msg["text"]]
@@ -738,9 +770,12 @@ class _SubmissionIterator(Iterator[dict[str, Any]]):
         self.close()
 
     def __next__(self) -> dict[str, Any]:
+        return self._next_event(None)
+
+    def _next_event(self, timeout_secs: Optional[float]) -> dict[str, Any]:
         if self._done:
             raise StopIteration
-        ev = self._q.get()
+        ev = self._q.get() if timeout_secs is None else self._q.get(timeout=timeout_secs)
         if ev is None:
             # EOF / 通道关闭:抛出 StopIteration 即可。
             self._done = True

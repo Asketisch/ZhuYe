@@ -25,7 +25,7 @@ export type PromptSelection =
  */
 export type Op =
   | { type: 'user_input'; items: UserInputItem[]; thread_settings?: ThreadSettings }
-  | { type: 'compact' }
+  | { type: 'compact'; instructions?: string | null }
   | { type: 'interrupt'; child_id?: string | null }
   | { type: 'rewind'; to_turn_id?: string | null }
   | { type: 'shutdown' }
@@ -82,13 +82,18 @@ export type Op =
   /** 查询当前会话生效插件与 profile 快照(应答 plugin_state)。 */
   | { type: 'query_plugins' };
 
-export interface UserInputItem {
-  type: 'text' | 'image';
-  text?: string;
-  /** 图片字节与 MIME 类型;仅在 type 为 image 时使用。 */
-  data?: number[];
-  mime_type?: string;
+export interface FileRange {
+  start_line: number;
+  end_line: number;
 }
+
+export type UserInputItem =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: number[] | string; mime_type: string }
+  | { type: 'local_image'; path: string }
+  | { type: 'skill'; name: string; args?: unknown }
+  | { type: 'file'; path: string; range?: FileRange | null }
+  | { type: 'question_answer'; request_id: string; answers: AskUserAnswer };
 
 export interface ThreadSettings {
   /** @deprecated 服务端不读取此字段;请使用 set_effort Op。 */
@@ -195,6 +200,13 @@ export type EventMsg =
   | ToolExecutionUncertain
   | TaskBudgetSnapshot
   | BackgroundTaskUpdated
+  | ContextComposition
+  | InteractionResolved
+  | SideChannelStarted
+  | SideChannelFinished
+  | SideChannelStatus
+  | SubagentProgress
+  | SubagentStatus
   | ToolExecutionRequest
   | ApprovalRequest
   | AskUserQuestion
@@ -239,15 +251,15 @@ export interface SessionConfigured {
   session_id: string;
   model: string;
   provider: string;
-  approval_policy: 'auto' | 'prompt';
-  sandbox_policy: 'workspace_only' | 'full_access';
+  approval_policy: 'auto' | 'prompt' | 'deny' | 'auto_approve' | 'full_access';
+  sandbox_policy: 'workspace_only' | 'os_sandbox' | 'full_access';
   context_window_size?: number | null;
 }
 
 export interface TurnStarted {
   type: 'turn_started';
   turn_id: string;
-  user_message_id: string;
+  user_message_id?: string | null;
 }
 
 export interface TurnComplete {
@@ -313,6 +325,7 @@ export interface AgentMessageReset {
 export interface ThinkingDelta {
   type: 'thinking_delta';
   delta: string;
+  kind?: 'raw' | 'summary';
 }
 
 export interface TokenCount {
@@ -324,6 +337,8 @@ export interface TokenCount {
   total_tokens?: number;
   provider?: string;
   credential_label?: string;
+  model?: string | null;
+  cost_usd?: number | null;
   /**
    * True = 本回合累计(引擎回合收尾补发);缺省 = 单次调用。
    * 两者不可一并累计,否则会话总量与费用翻倍。
@@ -336,6 +351,7 @@ export interface TokenUsage {
   output_tokens: number;
   cached_tokens?: number;
   cache_write_tokens?: number;
+  total_tokens: number;
 }
 
 export interface ToolCallBegin {
@@ -374,6 +390,7 @@ export interface ToolCallEnd {
   is_error: boolean;
   elapsed_ms: number;
   child_id?: string | null;
+  args?: Record<string, unknown> | null;
 }
 
 /** 恢复时工具执行结果未知;调用可能已产生副作用。 */
@@ -434,7 +451,8 @@ export interface ApprovalRequest {
 
 export type ApprovalKind =
   | { type: 'tool'; tool_name: string; args: Record<string, unknown> }
-  | { type: 'hook'; hook_name: string; decision_preview: string };
+  | { type: 'hook'; hook_name: string; decision_preview: string }
+  | { type: 'plan'; plan_id: string; summary: string };
 
 export interface AskUserQuestion {
   type: 'ask_user_question';
@@ -472,7 +490,8 @@ export interface PermissionBubble {
 
 export interface ContextCompacted {
   type: 'context_compacted';
-  strategy: 'truncate' | 'summarize';
+  strategy: 'noop' | 'microcompact' | 'smart_prune' | 'll_m_summarize';
+  removed_messages?: number;
   before_tokens?: number;
   after_tokens?: number;
 }
@@ -484,18 +503,26 @@ export interface ErrorEvent {
   details?: Record<string, unknown>;
 }
 
+export interface TriedCredential {
+  label: string;
+  outcome: string;
+}
+
 export interface StreamError {
   type: 'stream_error';
   code: string;
   message: string;
   retry_in_ms: number;
-  provider?: string;
-  credential_label?: string;
+  provider?: string | null;
+  credential_label?: string | null;
+  tried?: TriedCredential[];
 }
 
 export interface ConfigReloaded {
   type: 'config_reloaded';
-  sections_changed?: string[];
+  path: string;
+  sections_changed: string[];
+  at: number;
 }
 
 export interface ExtensionsRescanned {
@@ -553,22 +580,26 @@ export interface StreamRecovery {
 
 export interface CollabStarted {
   type: 'collab_started';
-  discussion_id: string;
-  topic: string;
+  id: string;
+  participants: string[];
+  mode: string;
 }
 
 export interface CollabMessage {
   type: 'collab_message';
-  discussion_id: string;
-  participant: string;
-  text: string;
-  token_usage?: TokenUsage;
+  id: string;
+  from: string;
+  kind: string;
+  content: string;
+  round: number;
+  token_usage?: TokenUsage | null;
 }
 
 export interface CollabFinished {
   type: 'collab_finished';
-  discussion_id: string;
-  result?: string | null;
+  id: string;
+  outcome: string;
+  rounds: number;
 }
 
 export interface McpServerStarted {
@@ -637,6 +668,7 @@ export interface LspServerFailed {
 
 export interface PlanRequest {
   type: 'plan_request';
+  plan_id: string;
   task: string;
 }
 
@@ -644,12 +676,12 @@ export interface PlanReady {
   type: 'plan_ready';
   plan_id: string;
   markdown: string;
+  path?: string | null;
 }
 
 export interface PlanApproved {
   type: 'plan_approved';
   plan_id: string;
-  choice: PlanApprovalChoice;
 }
 
 export interface PlanRejected {
@@ -668,6 +700,7 @@ export interface PlanDraftUpdated {
   type: 'plan_draft_updated';
   draft_id: string;
   markdown: string;
+  path?: string | null;
 }
 
 export interface PlanStep {
@@ -675,8 +708,8 @@ export interface PlanStep {
   plan_id: string;
   index: number;
   total: number;
-  status: 'pending' | 'in_progress' | 'completed' | 'failed';
-  step: string;
+  status: 'pending' | 'in_progress' | 'done' | 'skipped';
+  title?: string | null;
 }
 
 /** 插件装配预设档位。 */
@@ -690,6 +723,24 @@ export interface BundledPluginStatus {
   disabled_explicitly: boolean;
 }
 
+/** 桌面端受控插件 UI 槽位类型。 */
+export type PluginUiSlot = 'extension_center' | 'composer_menu' | 'telemetry_tab';
+
+/** 单个受控 UI 槽位条目声明。 */
+export interface PluginUiHintEntry {
+  id: string;
+  slot: PluginUiSlot;
+  label: string;
+  description?: string;
+  command?: string;
+}
+
+/** 单个插件上报的一组受控 UI 槽位提示。 */
+export interface PluginUiHintContribution {
+  plugin: string;
+  entries: PluginUiHintEntry[];
+}
+
 /** 会话握手阶段广播的插件能力与 profile 快照。 */
 export interface PluginsConfigured {
   type: 'plugins_configured';
@@ -697,6 +748,7 @@ export interface PluginsConfigured {
   active_plugins: string[];
   disabled_plugins: string[];
   bundled_plugins?: BundledPluginStatus[];
+  ui_hints?: PluginUiHintContribution[];
 }
 
 /** 响应 `Op::QueryPlugins` 返回的插件状态快照。 */
@@ -706,31 +758,160 @@ export interface PluginState {
   active_plugins: string[];
   disabled_plugins: string[];
   bundled_plugins?: BundledPluginStatus[];
+  ui_hints?: PluginUiHintContribution[];
 }
 
 export interface PluginLoaded {
   type: 'plugin_loaded';
   plugin: string;
+  scope: string;
+  version: string;
   skill_count: number;
   command_count: number;
 }
 
 export interface QuotaExhausted {
   type: 'quota_exhausted';
-  credential: string;
-  cooldown_until?: string | null;
+  provider: string;
+  label: string;
+  used_tokens: number;
+  max_tokens: number;
+  window_ends_secs: number;
 }
 
 export interface Routing {
   type: 'routing';
+  kind:
+    | 'switched'
+    | 'failed_over'
+    | 'cooldown_started'
+    | 'cooldown_cleared'
+    | 'spec_fallback'
+    | 'group_drained';
   role: string;
-  kind: string;
-  detail?: string;
+  from_credential?: string | null;
+  to_credential?: string | null;
+  reason: string;
+  cooldown_until_ms?: number | null;
+}
+
+export interface ContextCompositionCategory {
+  id: string;
+  tokens: number;
+}
+
+export interface ContextComposition {
+  type: 'context_composition';
+  categories: ContextCompositionCategory[];
+}
+
+export type InteractionKind =
+  | { type: 'tool'; tool_name: string }
+  | { type: 'hook'; hook_name: string }
+  | { type: 'question' }
+  | { type: 'ask_user' }
+  | { type: 'plan'; plan_id: string };
+
+export type InteractionOutcome =
+  | 'answered'
+  | 'expired'
+  | 'cancelled'
+  | 'interrupted'
+  | 'channel_closed';
+
+export interface InteractionResolved {
+  type: 'interaction_resolved';
+  request_id: string;
+  kind: InteractionKind;
+  outcome: InteractionOutcome;
+}
+
+export interface SideChannelStarted {
+  type: 'side_channel_started';
+  kind: 'started';
+  id: string;
+  agent_name: string;
+  prompt: string;
+  started_at_ms: number;
+}
+
+export type SideChannelFinished =
+  | {
+      type: 'side_channel_finished';
+      kind: 'done';
+      id: string;
+      finished_at_ms: number;
+      summary?: string | null;
+    }
+  | {
+      type: 'side_channel_finished';
+      kind: 'cancelled';
+      id: string;
+      finished_at_ms: number;
+    }
+  | {
+      type: 'side_channel_finished';
+      kind: 'error';
+      id: string;
+      finished_at_ms: number;
+      message: string;
+    };
+
+export interface SideChannelInfo {
+  id: string;
+  agentName: string;
+  prompt: string;
+  startedAtMs: number;
+  status: 'running' | 'done' | 'cancelled' | 'error';
+  durationMs: number | null;
+}
+
+export interface SideChannelStatus {
+  type: 'side_channel_status';
+  channels: SideChannelInfo[];
+}
+
+export interface SubagentProgress {
+  type: 'subagent_progress';
+  child_id: string;
+  role: string;
+  kind: 'message' | 'tool_begin' | 'tool_end';
+  text: string;
+  call_id?: string | null;
+}
+
+export interface SubagentStatusEntry {
+  child_id: string;
+  role: string;
+  state: 'running' | 'completed' | 'failed' | 'cancelled';
+  started_at: string;
+  finished_at?: string | null;
+  iteration: number;
+  current_tool?: string | null;
+  total_tokens: number;
+  last_event?: string | null;
+}
+
+export interface SubagentStatus {
+  type: 'subagent_status';
+  children: SubagentStatusEntry[];
 }
 
 export interface UnknownEventMsg {
   type: string;
   [k: string]: unknown;
+}
+
+export interface PromptVariantRef {
+  id: string;
+  label: string;
+}
+
+export interface PromptGroup {
+  id: string;
+  label: string;
+  family_layer?: string;
+  variants: PromptVariantRef[];
 }
 
 /** 提示词选择查询结果。 */
@@ -742,6 +923,7 @@ export interface PromptList {
   selection?: PromptSelection;
   profile?: string;
   fallback_reason?: string;
+  groups?: PromptGroup[];
 }
 
 /** 提示词重扫或选择结果。 */

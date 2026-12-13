@@ -781,6 +781,7 @@ console.log(JSON.stringify({
     active_plugins: ['goal-mode'],
     disabled_plugins: ['plan-mode', 'smart-prompt'],
     bundled_plugins: [{ name: 'plan-mode', default_enabled: true, enabled: false, disabled_explicitly: false }],
+    ui_hints: [{ plugin: 'privacy-mask', entries: [{ id: 'audit', slot: 'extension_center', label: 'Audit' }] }],
   },
 }));
 console.log(JSON.stringify({
@@ -797,7 +798,7 @@ rl.on('line', (line) => {
   if (sub.op && sub.op.type === 'query_plugins') {
     console.log(JSON.stringify({
       id: sub.id,
-      msg: { type: 'plugin_state', profile: 'pure', active_plugins: ['goal-mode'], disabled_plugins: ['plan-mode'] },
+      msg: { type: 'plugin_state', profile: 'pure', active_plugins: ['goal-mode'], disabled_plugins: ['plan-mode'], ui_hints: [{ plugin: 'btw', entries: [{ id: 'btw', slot: 'composer_menu', label: 'BTW', command: '/btw' }] }] },
     }));
     console.log(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }));
   }
@@ -812,6 +813,7 @@ rl.on('line', (line) => {
         assert agent.plugins_configured is not None
         assert agent.plugins_configured["profile"] == "pure"
         assert agent.plugins_configured["active_plugins"] == ["goal-mode"]
+        assert agent.plugins_configured["ui_hints"][0]["plugin"] == "privacy-mask"
         first_global = agent.next_global_event(timeout_secs=2)
         assert first_global is not None
         assert first_global["msg"]["type"] == "session_configured"
@@ -819,5 +821,166 @@ rl.on('line', (line) => {
         assert state["type"] == "plugin_state"
         assert state["profile"] == "pure"
         assert state["active_plugins"] == ["goal-mode"]
+        assert state["ui_hints"][0]["entries"][0]["slot"] == "composer_menu"
     finally:
         agent.close()
+
+
+def test_prompt_handles_agent_message_reset_clears_buffer() -> None:
+    """收到 agent_message_reset 时必须清空半成品 delta 缓冲,只保留重试后的新输出。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available for mock serve")
+    js = r"""
+console.log(JSON.stringify({
+  id: '',
+  msg: { type: 'session_configured', session_id: 's', model: 'mock/mock-1',
+         provider: 'mock', approval_policy: 'auto', sandbox_policy: 'workspace_only' },
+}));
+const readline = require('node:readline');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  let sub;
+  try { sub = JSON.parse(line); } catch { return; }
+  if (sub.op && sub.op.type === 'shutdown') { process.exit(0); }
+  if (sub.op && sub.op.type === 'user_input') {
+    console.log(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_delta', delta: 'stale-' } }));
+    console.log(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_reset', reason_code: 'SSE', retry_in_ms: 1 } }));
+    console.log(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_delta', delta: 'fresh-ok' } }));
+    console.log(JSON.stringify({ id: sub.id, msg: { type: 'turn_complete', turn_id: 't', status: 'success' } }));
+  }
+});
+"""
+    proc = subprocess.Popen(
+        [node, "-e", js],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    agent = ZhuyeAgent.from_popen(proc, handshake_timeout_secs=5.0)
+    try:
+        assert agent.prompt("retry me") == "fresh-ok"
+    finally:
+        agent.close()
+
+
+def test_prompt_timeout_secs_rejects_invalid_and_aborts_local_wait_only() -> None:
+    """timeout_secs 校验无效值在发线前抛 ValueError;超时仅退出本地等待并清理监听。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available for mock serve")
+    js = r"""
+console.log(JSON.stringify({
+  id: '',
+  msg: { type: 'session_configured', session_id: 's', model: 'mock/mock-1',
+         provider: 'mock', approval_policy: 'auto', sandbox_policy: 'workspace_only' },
+}));
+const readline = require('node:readline');
+let n = 0;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  let sub;
+  try { sub = JSON.parse(line); } catch { return; }
+  if (sub.op && sub.op.type === 'shutdown') { process.exit(0); }
+  if (sub.op && sub.op.type === 'user_input') {
+    n++;
+    if (n === 1) {
+      // 第一条故意挂起不回 turn_complete
+      console.log(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_delta', delta: 'partial' } }));
+    } else {
+      console.log(JSON.stringify({ id: sub.id, msg: { type: 'agent_message_delta', delta: 'second-ok' } }));
+      console.log(JSON.stringify({ id: sub.id, msg: { type: 'turn_complete', turn_id: 't2', status: 'success' } }));
+    }
+  }
+});
+"""
+    proc = subprocess.Popen(
+        [node, "-e", js],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    agent = ZhuyeAgent.from_popen(proc, handshake_timeout_secs=5.0)
+    try:
+        for bad in (-1.0, True, float("nan"), float("inf"), 1e12):
+            with pytest.raises(ValueError):
+                agent.prompt("invalid", timeout_secs=bad)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="timed out"):
+            agent.prompt("slow", timeout_secs=0.05)
+        with agent._sub_lock:
+            assert agent._sub_listeners == {}
+        assert agent.prompt("fast", timeout_secs=2.0) == "second-ok"
+    finally:
+        agent.close()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="联合类型求值需要受支持的 Python 版本")
+def test_protocol_types_match_wire_fields_and_event_msg_union() -> None:
+    """Step 5 回归:对齐 Rust wire 的 UserInputItem / EventMsg / 字段变更校验。"""
+    from typing import get_args, get_type_hints
+    from zhuye import protocol
+
+    user_items = set(get_args(protocol.UserInputItem))
+    assert {
+        protocol.TextItem,
+        protocol.ImageItem,
+        protocol.LocalImageItem,
+        protocol.SkillItem,
+        protocol.FileItem,
+        protocol.QuestionAnswerItem,
+    }.issubset(user_items)
+
+    ev_union = set(get_args(protocol.EventMsg))
+    for cls in (
+        protocol.ContextComposition,
+        protocol.InteractionResolved,
+        protocol.SideChannelStarted,
+        protocol.SideChannelFinishedDone,
+        protocol.SideChannelFinishedCancelled,
+        protocol.SideChannelFinishedError,
+        protocol.SideChannelStatus,
+        protocol.SubagentProgress,
+        protocol.SubagentStatus,
+    ):
+        assert cls in ev_union, f"{cls} missing from EventMsg"
+
+    assert protocol.PlanApprovalKind in set(get_args(protocol.ApprovalKind))
+    assert "instructions" in get_type_hints(protocol.CompactOp)
+    assert "total_tokens" in get_type_hints(protocol.TokenUsage)
+    assert set(get_args(get_type_hints(protocol.ContextCompacted)["strategy"])) == {
+        "noop",
+        "microcompact",
+        "smart_prune",
+        "ll_m_summarize",
+    }
+    assert "removed_messages" in get_type_hints(protocol.ContextCompacted)
+    assert protocol.PermissionModeChanged.__required_keys__ == {"type", "from", "to"}
+    assert {"type", "id", "from", "kind", "content", "round"} == protocol.CollabMessage.__required_keys__
+    assert protocol.PlanApproved.__required_keys__ == {"type", "plan_id"}
+    assert set(get_args(get_type_hints(protocol.PlanStep)["status"])) == {
+        "pending",
+        "in_progress",
+        "done",
+        "skipped",
+    }
+    assert "groups" in get_type_hints(protocol.PromptList)
+    assert protocol.QuotaExhausted.__required_keys__ == {
+        "type",
+        "provider",
+        "label",
+        "used_tokens",
+        "max_tokens",
+        "window_ends_secs",
+    }
+    assert set(get_args(get_type_hints(protocol.Routing)["kind"])) == {
+        "switched",
+        "failed_over",
+        "cooldown_started",
+        "cooldown_cleared",
+        "spec_fallback",
+        "group_drained",
+    }
+    assert "tried" in get_type_hints(protocol.StreamError)
+    assert protocol.ConfigReloaded.__required_keys__ == {"type", "path", "sections_changed", "at"}
+    assert protocol.PluginLoaded.__required_keys__ == {
+        "type",
+        "plugin",
+        "scope",
+        "version",
+        "skill_count",
+        "command_count",
+    }

@@ -327,8 +327,8 @@ for await (const e of await agent.submit({
 
 | 变体 | 通道 | 说明 |
 |---|---|---|
-| `plugins_configured` | 全局(缓存在 `agent.pluginsConfigured`) | **新增(additive)**:握手时早于 `session_configured` 下发的插件 preset 与 `active_plugins` / `disabled_plugins` / `bundled_plugins` 快照 |
-| `plugin_state` | submission | **新增(additive)**:`query_plugins` / `agent.queryPlugins()` 的应答，以 `submission_closed` 收尾 |
+| `plugins_configured` | 全局(缓存在 `agent.pluginsConfigured`) | **新增(additive)**:握手时早于 `session_configured` 下发的插件 preset 与 `active_plugins` / `disabled_plugins` / `bundled_plugins` / `ui_hints` 快照 |
+| `plugin_state` | submission | **新增(additive)**:`query_plugins` / `agent.queryPlugins()` 的应答（含受控 `ui_hints`），以 `submission_closed` 收尾 |
 | `session_configured` | 全局 | 握手(session_id / model / provider / 策略) |
 | `turn_started` / `turn_complete` | submission | 回合起止;complete 带 `status` 与 `usage` |
 | `turn_aborted` | submission | 回合被打断,`reason ∈ user_interrupt/shutdown/error` |

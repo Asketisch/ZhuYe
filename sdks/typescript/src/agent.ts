@@ -16,7 +16,7 @@
 //! }
 //! await agent.close();
 //! ```
-import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { ChildProcessWithoutNullStreams, SpawnOptions as NodeSpawnOptions, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
@@ -75,10 +75,15 @@ export interface ZhuyeAgentOptions {
   cwd?: string;
   /** 透传给 serve 进程的 env(如 `ZHUYE_MODEL=mock`)。 */
   env?: NodeJS.ProcessEnv;
-  /** 反射 spawn options(覆盖/补充默认的 cwd / env)。 */
-  spawnOptions?: Omit<SpawnOptions, 'bin' | 'args' | 'env' | 'cwd'>;
+  /** 透传给 `child_process.spawn` 的附加选项（不含 `cwd` / `env` / `stdio`）。 */
+  spawnOptions?: Omit<NodeSpawnOptions, 'stdio' | 'env' | 'cwd'>;
   /** `session_configured` 握手超时(ms)。默认 30s。 */
   handshakeTimeoutMs?: number;
+  /**
+   * 未提供 `onStderr` 时是否把子进程 stderr 透传至 `process.stderr`。
+   * 默认 `true`；设为 `false` 可抑制非异常日志输出（`stderrTail` 仍保留用于握手失败诊断）。
+   */
+  forwardStderr?: boolean;
   /**
    * 子进程 stderr 接管回调。提供后每个原始块交给回调(落文件 /
    * 送日志系统 / 过滤降噪),不再硬编码直通宿主 stderr。
@@ -179,12 +184,13 @@ export class ZhuyeAgent {
       env,
     };
     const child = spawn(spawnOpts.bin, spawnOpts.args, {
+      ...(options.spawnOptions ?? {}),
       cwd: spawnOpts.cwd,
       env: spawnOpts.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    // 子进程 stderr → 提供 onStderr 回调时交给回调;否则透传
-    // 当前进程 stderr。无论哪种模式,尾部都保留在 ring buffer 里,
+    // 子进程 stderr → 提供 onStderr 回调时交给回调;否则按 forwardStderr
+    // 透传当前进程 stderr。无论哪种模式,尾部都保留在 ring buffer 里,
     // 握手期子进程死亡时把真实原因带进异常。
     const stderrTail: Buffer[] = [];
     child.stderr.on('data', (chunk: Buffer) => {
@@ -192,7 +198,7 @@ export class ZhuyeAgent {
       if (stderrTail.length > STDERR_TAIL_LINES) stderrTail.shift();
       if (options.onStderr) {
         options.onStderr(chunk);
-      } else {
+      } else if (options.forwardStderr !== false) {
         process.stderr.write(chunk);
       }
     });
@@ -418,7 +424,10 @@ export class ZhuyeAgent {
     for await (const ev of await this.submitOperation(id, op, cancelled)) {
       const msg = ev.msg;
       if (msg.type === 'agent_message_delta') result += msg.delta;
-      else if (msg.type === 'agent_message') {
+      else if (msg.type === 'agent_message_reset') {
+        // 修复原因/依据:底层流失败重开前下发 agent_message_reset,必须清空半成品 delta 缓冲防两次输出拼接。
+        result = '';
+      } else if (msg.type === 'agent_message') {
         // 全量消息是权威快照 —— 覆盖(而非追加)已累计的 delta,
         // 协议允许同轮混合下发时不会产生重复文本。text 经 typeof 守卫:
         // EventMsg 联合含开放成员(UnknownEventMsg),窄化后仍是 unknown。

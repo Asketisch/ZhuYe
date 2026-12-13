@@ -147,8 +147,8 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 
 | msg.type | 关键字段 | 说明 |
 |---|---|---|
-| `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins` | **新增(additive)**:握手期（位于 `session_configured` 之前）广播当前生效插件 profile（`standard` / `pure`）与启用/禁用插件列表 |
-| `plugin_state` | `profile`, `active_plugins`, `disabled_plugins` | **新增(additive)**:`query_plugins` 的应答，返回与 `plugins_configured` 同结构的插件快照，并以 `submission_closed` 收尾 |
+| `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **新增(additive)**:握手期（位于 `session_configured` 之前）广播当前生效插件 profile（`standard` / `pure`）、启用/禁用插件列表与受控 `ui_hints` 汇总 |
+| `plugin_state` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **新增(additive)**:`query_plugins` 的应答，返回与 `plugins_configured` 同结构的插件快照，并以 `submission_closed` 收尾 |
 | `session_configured` | `session_id`, `model`, `provider` | 握手完成(全局) |
 | `turn_started` | `turn_id` | turn 开始 |
 | `agent_message_delta` | `delta` | 增量文本 |
@@ -162,7 +162,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `workspace_changes` | `turn_id`, `workspace`, `files`, `total_added`, `total_deleted`, 可选 `presented_files` | **新增(additive)**:回合收尾工作区变更交付物汇总(`files[]` 含 `path` / `kind` / `added_lines` / `deleted_lines` / `presented` / 可选 `diff_preview`),在 `turn_complete` 前发出。老客户端按未知 `type` 忽略即可 |
 | `tool_execution_request` | `call_id`, `tool`, `args` | **远程工具**:请求客户端本地执行(见 §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | 等待 `tool_approval` 回执 |
-| `error` | `code`, `message`, `details?` | 会话级或单条 submission 级错误。新增 code:`plugin_disabled`(调用已禁用内置插件对应 Op)、`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)/ `suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)/ `steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`) |
+| `error` | `code`, `message`, `details?` | 会话级或单条 submission 级错误。新增 code:`plugin_disabled`(调用已禁用内置插件对应 Op)、`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)、`suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)、`steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`)、`per_turn_input_tokens_exceeded`(单次请求估算输入 token 超 `[token_budget].per_turn_input_tokens`) |
 | `turn_complete` | `turn_id`, `status`, `usage` | turn 终态(`success` / `max_iterations` / `stopped` / `token_budget_exceeded`) |
 | `turn_aborted` | `turn_id`, `reason` | turn 被打断(终态) |
 | `shutdown_complete` | — | 会话收尾完成(终态,见 §6) |
