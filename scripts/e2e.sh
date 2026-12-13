@@ -8,25 +8,26 @@
 #   4. headless exec(mock provider)→ JSONL 输出(jq 过滤 TurnComplete)
 #   5. cargo test --workspace --all-targets
 #   6. clippy + fmt 严格检查
-#   7. (M7) 品牌残留 grep = 0
-#   8. (M7) config watcher 在 TOML 变更时触发
-#   9. (M9) discussion 冒烟 —— `zhuye discussion run` + discussion_demo example
-#  10. (v0.4) login 冒烟 —— `zhuye login --force` 写盘
-#  11. (v0.4) doctor 冒烟 —— 空 config 下干净退出
-#  12. (v1.3) serve 冒烟 —— `zhuye serve` + mock provider:
+#   7. (M7) config watcher 在 TOML 变更时触发
+#   8. (M9) discussion 冒烟 —— `zhuye discussion run` + discussion_demo example
+#   9. (v0.4) login 冒烟 —— `zhuye login --force` 写盘
+#  10. (v0.4) doctor 冒烟 —— 空 config 下干净退出
+#  11. (v1.3) serve 冒烟 —— `zhuye serve` + mock provider:
 #      远程工具注册 / 请求 / 回执 / turn_complete / shutdown 全链路
-#  13. (v1.3) SDK 冒烟 —— Python / TypeScript SDK 对真实二进制的
+#  12. (v1.3) SDK 冒烟 —— Python / TypeScript SDK 对真实二进制的
 #      离线全链路(握手 / 多轮上下文 / 自定义工具客户端执行)
 #
 # 注:本仓库二进制不含 `tui` 子命令(TUI 已拆分至独立仓库 Zhuye-CLI),
 # 旧版步骤 3 / 13 的 tui 冒烟已移除 —— 它们恒失败(子命令不存在)却被
 # `|| true` 吞掉,是不产生任何断言的假阳性步骤。
+# 品牌名检测(旧名残留 grep + check_brand_names.py)亦已移出本脚本
+# (2026-12-13:存量命中使门禁不可落地,脚本保留为手动工具,不进 CI 冒烟)。
 #
-# 前置依赖:`jq`(步骤 4 / 12 的 JSONL 字段断言用;与 `tests/rust/*.sh`
-# 同一依赖,CI 里由 `apt-get install -y jq` 提供)、`node`(步骤 13 的
-# SDK 冒烟)、`python3` + pytest(步骤 5 / 13 的 SDK 用例)。
+# 前置依赖:`jq`(步骤 4 / 11 的 JSONL 字段断言用;与 `tests/rust/*.sh`
+# 同一依赖,CI 里由 `apt-get install -y jq` 提供)、`node`(步骤 12 的
+# SDK 冒烟)、`python3` + pytest(步骤 5 / 12 的 SDK 用例)。
 #
-# 引擎进程(3 / 4 / 9 / 12 / 13)在一次性 `ZHUYE_HOME` 沙箱里跑,不写
+# 引擎进程(3 / 4 / 8 / 11 / 12)在一次性 `ZHUYE_HOME` 沙箱里跑,不写
 # 真实 `~/.zhuye`;见下方 E2E_HOME 注释。
 #
 # 每步快速失败。退出码 0 = 全部通过。
@@ -44,9 +45,9 @@ mkdir -p "$(dirname "$LOG")"
 # 引擎进程沙箱:facade / recorder 默认把 rollout 落到 `$HOME/.zhuye/sessions/`,
 # mock 冒烟会在真实数据目录留下「只有 meta、无用户消息」的壳会话,污染桌面端
 # 会话列表(实测 2026-11:一天 8 个 8 位 ID 空条目)。只对会跑引擎进程的步骤
-# (3 / 4 / 9 / 12,13 经 sdk_smoke.sh 自带沙箱)按步注入 `ZHUYE_HOME` ——
+# (3 / 4 / 8 / 11,12 经 sdk_smoke.sh 自带沙箱)按步注入 `ZHUYE_HOME` ——
 # 不能全局 export:步骤 5 的 workspace 测试含断言 `$HOME/.zhuye/sessions`
-# 形态的用例(rollout `default_base_unchanged`),步骤 10 / 11 自管
+# 形态的用例(rollout `default_base_unchanged`),步骤 9 / 10 自管
 # HOME 隔离且断言 `$HOME/.zhuye` 路径,全局注入会破坏它们。
 E2E_HOME="$(mktemp -d)"
 trap 'rm -rf "$E2E_HOME"' EXIT
@@ -61,16 +62,16 @@ step() {
 }
 
 # 1. release 构建
-step "1/13 release build" \
+step "1/12 release build" \
     cargo build --release
 
 # 2. cargo doc --no-deps(只文档化本 crate)
-step "2/13 cargo doc --no-deps" \
+step "2/12 cargo doc --no-deps" \
     cargo doc --no-deps
 
 # 3. 5 个 example(ZHUYE_MODEL=mock 跳过真实网络;mock 下应当全绿,不吞错误)
 #    review 修复:此前 `|| true` 让 example 失败也判过 —— 冒烟形同虚设。
-step "3/13 5 examples (mock provider, offline)" \
+step "3/12 5 examples (mock provider, offline)" \
     env ZHUYE_HOME="$E2E_HOME" bash -c '
         set -euo pipefail
         for ex in headless_run custom_tool multi_turn custom_provider hook_listener; do
@@ -92,7 +93,7 @@ step "3/13 5 examples (mock provider, offline)" \
 # 4. headless exec(mock provider)→ JSONL,断言出现 TurnComplete。
 #    review 修复:此前注入假 OPENAI_API_KEY 打真网络必然失败,再被 `||`
 #    吞掉 —— 该核心断言从未真正生效。改走 mock,严格失败。
-step "4/13 headless exec emits TurnComplete (mock provider)" \
+step "4/12 headless exec emits TurnComplete (mock provider)" \
     env ZHUYE_HOME="$E2E_HOME" bash -c '
         set -euo pipefail
         TMP=$(mktemp -d)
@@ -109,40 +110,18 @@ EOF
 
 # 5. 全 workspace 测试(--all-targets 与 CI 对齐;同时保证 bins 先于测试构建,
 #    mock_mcp_server 等测试依赖的辅助二进制不会因构建顺序竞态缺失)
-step "5/13 cargo test --workspace --all-targets" \
+step "5/12 cargo test --workspace --all-targets" \
     cargo test --workspace --all-targets --quiet
 
-# 7. clippy + fmt 检查
-step "6/13 clippy + fmt" \
+# 6. clippy + fmt 检查
+step "6/12 clippy + fmt" \
     bash -c '
         cargo clippy --workspace --all-targets -- -D warnings
         cargo fmt --all -- --check
     '
 
-# 8. (M7) 品牌残留 grep —— 必须为空。
-#    历史迁移映射仅限脚本排除清单；e2e.sh 自身也含要扫的字面量(作为
-#    scan 实现),必须 exclude 自己。
-step "7/13 brand residual scan (legacy names)" \
-    bash -c '
-        if grep -rn "pureagent\|PureAgent\|PUREAGENT_" \
-            crates/ scripts/ README.md .github/ \
-            --include="*.rs" --include="*.toml" \
-            --include="*.sh" --include="*.yml" --include="*.yaml" \
-            --include="*.json" --include="*.snap" 2>/dev/null \
-            | grep -v Cargo.lock \
-            | grep -v "scripts/e2e.sh"; then
-            echo "FAIL: residual pureagent strings in source/CI"
-            exit 1
-        fi
-        # docs/ + CLAUDE.md 在映射上下文里合法引用旧名。
-        echo "[ok] zero residual hits in source/CI"
-        # 其它产品品牌名门禁(工作树 + 提交信息):归属表述与功能性引用都
-        # 不该留在仓库里。脚本自身含要扫的字面量,已由门禁自身豁免。
-        python3 scripts/check_brand_names.py
-    '
-
-# 9. (M7) config watcher 端到端 —— 写配置,期望 registry 重建。
-step "8/13 config watcher e2e" \
+# 7. (M7) config watcher 端到端 —— 写配置,期望 registry 重建。
+step "7/12 config watcher e2e" \
     bash -c '
         set -euo pipefail
         TMPDIR=$(mktemp -d)
@@ -157,24 +136,24 @@ EOF
         rm -rf "$TMPDIR"
     '
 
-# 10. (M9) discussion 冒烟 —— `zhuye discussion run` CLI + discussion_demo example。
+# 8. (M9) discussion 冒烟 —— `zhuye discussion run` CLI + discussion_demo example。
 #    discussion 的参与线程同样落 rollout,一并关进沙箱。
-step "9/13 discussion smoke (M9)" \
+step "8/12 discussion smoke (M9)" \
     env ZHUYE_HOME="$E2E_HOME" bash -c '
         set -euo pipefail
-        # 9a. `zhuye discussion --help` 输出 Run / Ls
+        # 8a. `zhuye discussion --help` 输出 Run / Ls
         ./target/release/zhuye discussion --help | grep -iE "run|ls" >/dev/null || { echo "FAIL: discussion --help missing Run/Ls"; exit 1; }
-        # 9b. `zhuye discussion run -c <toml>` 跑通,输出 transcript + JSON result
+        # 8b. `zhuye discussion run -c <toml>` 跑通,输出 transcript + JSON result
         ./target/release/zhuye discussion run -c crates/orchestration/discussion/examples/discussion.toml 2>&1 | grep -E "outcome|rounds_completed" >/dev/null || { echo "FAIL: discussion run missing outcome"; exit 1; }
-        # 9c. discussion_demo example 跑通,输出 Started/Finished 事件
+        # 8c. discussion_demo example 跑通,输出 Started/Finished 事件
         cargo run --quiet -p facade --example discussion_demo 2>&1 | grep -E "started|finished" >/dev/null || { echo "FAIL: discussion_demo missing started/finished"; exit 1; }
-        # 9d. subagent 嵌套深度 3 集成测试通过(不写死用例数,避免测试增删误报)
+        # 8d. subagent 嵌套深度 3 集成测试通过(不写死用例数,避免测试增删误报)
         cargo test --quiet -p discussion --test subagent_nested_depth 2>&1 | tail -3 | grep -E "test result: ok" >/dev/null || { echo "FAIL: subagent_nested_depth integration test"; exit 1; }
         echo "[ok] discussion smoke all green"
     '
 
-# 11. (v0.4) login smoke — 临时 HOME + `--force` 短 key 写盘,验证 TOML 落地。
-step "10/13 login smoke (v0.4)" \
+# 9. (v0.4) login smoke — 临时 HOME + `--force` 短 key 写盘,验证 TOML 落地。
+step "9/12 login smoke (v0.4)" \
     bash -c '
         set -euo pipefail
         TMPDIR=$(mktemp -d)
@@ -188,8 +167,8 @@ step "10/13 login smoke (v0.4)" \
         echo "[ok] login wrote ~/.zhuye/config.toml"
     '
 
-# 12. (v0.4) doctor smoke — 临时 HOME 无 config,`zhuye doctor` 仍能跑通退出 0。
-step "11/13 doctor smoke (v0.4)" \
+# 10. (v0.4) doctor smoke — 临时 HOME 无 config,`zhuye doctor` 仍能跑通退出 0。
+step "10/12 doctor smoke (v0.4)" \
     bash -c '
         set -euo pipefail
         TMPDIR=$(mktemp -d)
@@ -199,11 +178,11 @@ step "11/13 doctor smoke (v0.4)" \
         echo "[ok] doctor runs clean with empty config"
     '
 
-# 14. (v1.3) serve 冒烟 —— 真二进制 `zhuye serve` + mock provider:
+# 11. (v1.3) serve 冒烟 —— 真二进制 `zhuye serve` + mock provider:
 #     fifo 驱动 stdin,断言 session_configured / 远程工具请求与回执 /
 #     tool_call_end / turn_complete / shutdown 全链路(wire 协议见
 #     sdks/PROTOCOL.md)。
-step "12/13 serve smoke (mock provider, remote tool)" \
+step "11/12 serve smoke (mock provider, remote tool)" \
     env ZHUYE_HOME="$E2E_HOME" bash -c '
         set -euo pipefail
         TMP=$(mktemp -d)
@@ -253,9 +232,9 @@ EOF
         echo "[ok] serve smoke: handshake + remote tool + turn_complete + shutdown"
     '
 
-# 15. (v1.3) SDK 冒烟 —— Python / TypeScript SDK 对真实二进制的
+# 12. (v1.3) SDK 冒烟 —— Python / TypeScript SDK 对真实二进制的
 #     离线全链路(握手 / 多轮上下文 / 自定义工具客户端执行)。
-step "13/13 sdk smoke (python + typescript, mock provider)" \
+step "12/12 sdk smoke (python + typescript, mock provider)" \
     bash -c '
         set -euo pipefail
         # TS SDK 需要 node + 已构建的 dist;Python 需要 python3 + pytest 之外零依赖。

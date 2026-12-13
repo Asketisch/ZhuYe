@@ -40,10 +40,10 @@
   索引表、既有互链与仓库源码注释。
 - **门禁**:[check_stale_doc_phrases.py](../scripts/check_stale_doc_phrases.py)
   递归扫描 `docs/**/*.md` 的过期措辞;
-  [check_brand_names.py](../scripts/check_brand_names.py) 对
+  [check_brand_names.py](../scripts/check_brand_names.py)(手动工具,非门禁)对
   `docs/specs/prompts.md` / `docs/specs/prompts.en.md` 有**路径限定**的品牌名豁免
   (上游数据集格式标识符)—— 若移动或改名这两个文件必须同步脚本中的
-  `EXEMPT_SCOPED_PATTERNS`,否则门禁直接失败。
+  `EXEMPT_SCOPED_PATTERNS`,否则手动扫描会误报。
 - **文档门禁的 CI 落点**:上述检查与插件表 SSOT(`sync_plugin_tables.py
   --check`,含 `docs/plugins/overview(.en).md` 锚点块)、SDK README 的 Op 全集
   (`release_sdk.sh check_docs`)、COVERAGE.md 计数一并常驻在

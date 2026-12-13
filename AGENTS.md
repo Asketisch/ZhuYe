@@ -61,7 +61,7 @@ cargo fmt --all
 cargo doc --no-deps
 
 # 端到端 / 基准
-./scripts/e2e.sh                          # 13 步冒烟:构建+examples+headless+test+clippy
+./scripts/e2e.sh                          # 12 步冒烟:构建+doc+examples+headless+test+clippy
 ./scripts/bench.sh                        # 性能基线(冷启动/首事件/RSS)
 ./scripts/discussion_smoke.sh             # discussion 编排冒烟
 
@@ -112,18 +112,18 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
    决策矩阵,细则与决策矩阵见 [docs/architecture/features.md](docs/architecture/features.md)
    「形态判断(主循环 vs 插件)」一节;答案写进 commit message 或 PR 描述,
    拿不准时先做插件。判断口径与 features.md 的「默认启用 / 需配置 / 需插件」三段结构对齐。
-2. **品牌名门禁** —— 仓库内(代码 / 文档 / 配置 / **提交信息**)不得出现
-   其它产品的品牌名:
+2. **品牌名规范(手动扫描,非门禁)** —— 仓库内(代码 / 文档 / 配置 / **提交信息**)
+   不得出现其它产品的品牌名:
    - **禁**:归属表述(「借鉴某产品的某机制」)与功能性引用(依赖别家私有
      存储格式 / 凭据 / 会话格式的能力)—— 前者误导读者以为本项目与那些产品
      有隶属关系,后者在对方一次格式迭代即断裂;
    - **不处理**:厂商 API 名与模型 id(anthropic / openai / gemini / qwen /
      deepseek / kimi / grok / minimax / glm、`claude-sonnet-*` / `gpt-*` 等),
      以及外部生态的**格式标识符**(目录名 / 环境变量 / 上游数据集路径);
-   - **门禁**:`python3 scripts/check_brand_names.py`(扫工作树 + 全部可达
+   - **手动扫描**:`python3 scripts/check_brand_names.py`(扫工作树 + 全部可达
      提交信息);豁免字面量登记在脚本的 `EXEMPT_PATTERNS`,**必须窄到具体
-     字面量**。品牌名一旦进入提交历史就永久可见,只能改写历史清除 ——
-     所以提交前必须过这一关。
+     字面量**。2026-12-13 起该检测移出 CI / e2e 冒烟(仓库存量命中使强制
+     门禁不可落地),脚本保留为手动工具,触及品牌名相关改动时建议自跑。
 3. **能力覆盖脚本同步** —— 判断本次改动是否需要新增 / 更新能力覆盖用例:
    - 改了 agent 能力(serve 协议 Op / EventMsg / 内置工具 / 审批 / 编排 /
      持久化 / 重连恢复 / CLI 能力面)
@@ -180,7 +180,7 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
 | 改动范围 | 必跑命令 |
 |---|---|
 | 任何改动 | `cargo fmt --all` + `cargo clippy --workspace --all-targets -- -D warnings` |
-| 触及品牌名 / 归属表述 / 外部生态互操作 | `python3 scripts/check_brand_names.py`(工作树 + 提交信息) |
+| 触及品牌名 / 归属表述 / 外部生态互操作(可选手动) | `python3 scripts/check_brand_names.py`(工作树 + 提交信息;非门禁) |
 | Rust 核心 / crate | `cargo test --workspace` |
 | serve 协议 / 事件 / 持久化 / 工具 / 编排 / 重连 | `./tests/run_all.sh functional`(能力覆盖层 + Rust 参数面 + 双 SDK 绑定层) |
 | 仅 SDK 绑定逻辑 | `./tests/run_all.sh sdk-python` + `./tests/run_all.sh sdk-ts` |

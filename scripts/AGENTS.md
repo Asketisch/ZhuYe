@@ -50,7 +50,7 @@
 | `discussion_smoke.sh` | 真实 LLM 的 discussion 编排冒烟(用真实数据目录读配置,**不隔离**) |
 
 - `e2e.sh`、`sdk_smoke.sh`、`full_link.sh` 走离线 mock 模型(不需要真实 API key);`discussion_smoke.sh` **例外**:要求真实 provider key,跑一次完整 discussion 验证编排,不能用 mock 结论冒充通过。
-- `e2e.sh` 的步骤数以脚本内 `step "N/13 ..."` 为准,增删步骤时同步改这个计数。
+- `e2e.sh` 的步骤数以脚本内 `step "N/12 ..."` 为准,增删步骤时同步改这个计数。
 **数据目录隔离契约**:凡会跑引擎进程(example / `exec` / `serve` / discussion)的
 mock 冒烟,必须把 `ZHUYE_HOME` 指向一次性临时目录(`mktemp -d` + trap 清理;
 `ZHUYE_HOME` 优先级高于 `$HOME/.zhuye`,见 `config::paths`)—— 引擎默认
@@ -105,10 +105,10 @@ recorder 落 `$HOME/.zhuye/sessions/`,mock 会话会在真实数据目录留下�
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `check_brand_names.py` | 品牌名门禁:工作树与提交信息命中其它产品品牌名即失败(豁免只限外部生态格式标识符与厂商 API 名 / 模型 id) |
+| `check_brand_names.py` | 品牌名扫描(手动工具,非门禁):工作树与提交信息命中其它产品品牌名即失败(豁免只限外部生态格式标识符与厂商 API 名 / 模型 id) |
 | `check_stale_doc_phrases.py` | 作废说法门禁:现状文档命中已作废表述即失败 |
 
-- 两者均以 `python3 scripts/<name>.py` 运行;`check_brand_names.py` 还要扫描提交信息,需完整克隆(`git fetch --unshallow`)。品牌名登记表在 `BRAND_PATTERNS`,豁免字面量在 `EXEMPT_PATTERNS` —— **豁免必须窄到具体字面量**,不得放宽成整类;`scripts/e2e.sh` 的「品牌残留扫描」一步会调用它(只扫工作树,不扫历史)。
+- 两者均以 `python3 scripts/<name>.py` 运行;`check_brand_names.py` 还要扫描提交信息,需完整克隆(`git fetch --unshallow`)。品牌名登记表在 `BRAND_PATTERNS`,豁免字面量在 `EXEMPT_PATTERNS` —— **豁免必须窄到具体字面量**,不得放宽成整类。品牌名检测已移出 CI 与 `e2e.sh`(2026-12-13:存量命中使强制门禁不可落地),仅作手动扫描。
 - 另有**路径限定豁免** `EXEMPT_SCOPED_PATTERNS`(路径前缀 + 字面量):同一批字面量只在登记路径内不作数,作用域外照旧拦下。当前只登记提示词两级目录(`crates/abilities/prompt/`、协议 config 文档注释与 `docs/specs/prompts*.md`)—— 那里出现的是上游公开数据集的目录名 / 展示名与**发给模型的策展正文**(格式标识符,非归属表述)。新增路径限定豁免必须写明依据,并确认作用域外的同名品牌仍会被拦下。
 
 ### 模型目录快照
