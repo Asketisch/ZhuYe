@@ -42,7 +42,9 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
         return Err(WorkspaceSyncError::EmptyUrl);
     }
     if url.starts_with('-') || url.contains('\0') {
-        return Err(WorkspaceSyncError::InvalidArg("url 不能以 '-' 开头或包含 NUL".into()));
+        return Err(WorkspaceSyncError::InvalidArg(
+            "url 不能以 '-' 开头或包含 NUL".into(),
+        ));
     }
     if let Some(ref b) = opts.branch {
         let bt = b.trim();

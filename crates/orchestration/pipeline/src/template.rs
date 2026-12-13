@@ -128,9 +128,9 @@ pub fn render_shell(
 
 fn push_shell_safe_arg(out: &mut String, val: &str) {
     if !val.is_empty()
-        && val
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'='))
+        && val.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'=')
+        })
     {
         out.push_str(val);
     } else {

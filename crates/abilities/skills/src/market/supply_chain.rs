@@ -274,7 +274,12 @@ pub fn scan_skill_script(rel_path: &str, content: &str) -> ScanReport {
         ("eval(", "SKILL_SCRIPT_DYNAMIC_EVAL"),
     ];
     for (needle, code) in SCRIPT_BLOCK_PATTERNS {
-        if (needle == "curl " || needle == "wget ") && !(lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash")) {
+        if (needle == "curl " || needle == "wget ")
+            && !(lower.contains("| sh")
+                || lower.contains("| bash")
+                || lower.contains("|sh")
+                || lower.contains("|bash"))
+        {
             continue;
         }
         if lower.contains(needle) {

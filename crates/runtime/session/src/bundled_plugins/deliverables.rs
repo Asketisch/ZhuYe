@@ -342,8 +342,10 @@ impl Hook for DeliverablesTurnHook {
         };
         let stats = parse_numstat(&numstat_raw);
 
-        let capped_entries: Vec<(String, WorkspaceChangeKind)> =
-            status_entries.into_iter().take(self.cfg.max_files).collect();
+        let capped_entries: Vec<(String, WorkspaceChangeKind)> = status_entries
+            .into_iter()
+            .take(self.cfg.max_files)
+            .collect();
         // 单次批量执行 `git diff --no-color -- <paths>`，消除原先每文件一次的串行子进程开销。
         let mut diff_map = if self.cfg.include_diff_preview {
             let diff_paths: Vec<&str> = capped_entries

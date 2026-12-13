@@ -311,7 +311,10 @@ fn aad_for(name: &str) -> Vec<u8> {
 }
 
 /// HKDF-SHA256(machine_key, salt) → 32B 条目密钥(Zeroizing 包装防驻留)。
-fn derive_entry_key(machine_key: &[u8; KEY_LEN], salt: &[u8; SALT_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
+fn derive_entry_key(
+    machine_key: &[u8; KEY_LEN],
+    salt: &[u8; SALT_LEN],
+) -> Zeroizing<[u8; KEY_LEN]> {
     let hk = Hkdf::<Sha256>::new(Some(salt), machine_key);
     let mut okm = Zeroizing::new([0u8; KEY_LEN]);
     hk.expand(b"zhuye-secrets entry", okm.as_mut())

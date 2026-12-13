@@ -485,9 +485,9 @@ fn extract_skill_dir_from_tarball(
                 MAX_FILE_BYTES
             )));
         }
-        total_bytes = total_bytes.checked_add(buf.len()).ok_or_else(|| {
-            SkillError::Fetch("tarball 总解压字节溢出".to_string())
-        })?;
+        total_bytes = total_bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| SkillError::Fetch("tarball 总解压字节溢出".to_string()))?;
         if total_bytes > MAX_TOTAL_EXTRACTED_BYTES {
             return Err(SkillError::Fetch(format!(
                 "tarball 总解压体积超过 {} 字节上限",

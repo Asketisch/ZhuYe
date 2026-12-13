@@ -1011,7 +1011,11 @@ impl OsSandbox {
             } else {
                 workspace.join(requested)
             };
-            meta_readonly_paths.push(resolve_seatbelt_path(&absolute).to_string_lossy().into_owned());
+            meta_readonly_paths.push(
+                resolve_seatbelt_path(&absolute)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         let meta_readonly = meta_readonly_paths
             .iter()

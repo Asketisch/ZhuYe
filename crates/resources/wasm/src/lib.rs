@@ -173,7 +173,11 @@ impl ActiveEpochGuard {
 
 impl Drop for ActiveEpochGuard {
     fn drop(&mut self) {
-        let mut active = self.0.active_calls.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .0
+            .active_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
     }
 }
@@ -277,7 +281,9 @@ fn get_or_init_hook_pre(
 ) -> Result<HookPre, String> {
     cell.get_or_init(|| {
         let linker = shared_hook_linker()?;
-        let instance_pre = linker.instantiate_pre(component).map_err(|e| format!("{e}"))?;
+        let instance_pre = linker
+            .instantiate_pre(component)
+            .map_err(|e| format!("{e}"))?;
         if let Ok(pre) = wit_v2_hook::ZhuyeHookPre::new(instance_pre.clone()) {
             Ok(HookPre::V2(pre))
         } else {
@@ -295,7 +301,9 @@ fn get_or_init_tool_pre(
 ) -> Result<ToolPre, String> {
     cell.get_or_init(|| {
         let linker = shared_tool_linker()?;
-        let instance_pre = linker.instantiate_pre(component).map_err(|e| format!("{e}"))?;
+        let instance_pre = linker
+            .instantiate_pre(component)
+            .map_err(|e| format!("{e}"))?;
         if let Ok(pre) = wit_v2_tool::ZhuyeToolPre::new(instance_pre.clone()) {
             Ok(ToolPre::V2(pre))
         } else {
@@ -669,25 +677,34 @@ impl zhuye_hooks::Hook for WasmHook {
         let config_json = Arc::clone(&self.config_json);
         let kv_store = self.kv_store.clone();
         let deadline_ticks = deadline_ticks_from(self.deadline);
-        let call_result = tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
-            let engine = shared_engine();
-            let _epoch_guard = ActiveEpochGuard::enter();
-            let pre = get_or_init_hook_pre(&component, &pre_cell)?;
-            let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
-            match pre {
-                HookPre::V2(hook_pre) => {
-                    let world = hook_pre.instantiate(&mut store).map_err(|e| format!("{e}"))?;
-                    world.call_handle(&mut store, &event_json).map_err(|e| format!("{e}"))
+        let call_result =
+            tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+                let engine = shared_engine();
+                let _epoch_guard = ActiveEpochGuard::enter();
+                let pre = get_or_init_hook_pre(&component, &pre_cell)?;
+                let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
+                match pre {
+                    HookPre::V2(hook_pre) => {
+                        let world = hook_pre
+                            .instantiate(&mut store)
+                            .map_err(|e| format!("{e}"))?;
+                        world
+                            .call_handle(&mut store, &event_json)
+                            .map_err(|e| format!("{e}"))
+                    }
+                    HookPre::V1(hook_pre) => {
+                        // 向后兼容 @0.1.0 无状态纯计算组件。
+                        let world = hook_pre
+                            .instantiate(&mut store)
+                            .map_err(|e| format!("{e}"))?;
+                        world
+                            .call_handle(&mut store, &event_json)
+                            .map_err(|e| format!("{e}"))
+                    }
                 }
-                HookPre::V1(hook_pre) => {
-                    // 向后兼容 @0.1.0 无状态纯计算组件。
-                    let world = hook_pre.instantiate(&mut store).map_err(|e| format!("{e}"))?;
-                    world.call_handle(&mut store, &event_json).map_err(|e| format!("{e}"))
-                }
-            }
-        })
-        .await
-        .map_err(|e| HookError::Other(format!("wasm hook: blocking join: {e}")))?;
+            })
+            .await
+            .map_err(|e| HookError::Other(format!("wasm hook: blocking join: {e}")))?;
         match call_result {
             // 两层:wasmtime(trap)/ guest result。
             Ok(Ok(decision_json)) => {
@@ -763,40 +780,37 @@ impl WasmTool {
         });
         let cfg_for_blocking = Arc::clone(&config_json);
         let kv_for_blocking = kv_store.clone();
-        let (component, pre_cell, desc) = tokio::task::spawn_blocking(move || -> Result<(Component, SharedToolPre, String), WasmError> {
-            let component = load_component(&path_buf)?;
-            let engine = shared_engine();
-            let _epoch_guard = ActiveEpochGuard::enter();
-            let pre_cell = Arc::new(std::sync::OnceLock::new());
-            let pre = get_or_init_tool_pre(&component, &pre_cell)
-                .map_err(WasmError::Call)?;
-            let deadline_ticks = deadline_ticks_from(DEFAULT_CALL_DEADLINE);
-            let mut store = new_bounded_store(
-                engine,
-                cfg_for_blocking,
-                kv_for_blocking,
-                deadline_ticks,
-            );
-            let desc = match pre {
-                ToolPre::V2(tool_pre) => {
-                    let world = tool_pre
-                        .instantiate(&mut store)
-                        .map_err(WasmError::Component)?;
-                    world
-                        .call_describe(&mut store)
-                        .map_err(|e| WasmError::Call(format!("describe: {e}")))?
-                }
-                ToolPre::V1(tool_pre) => {
-                    let world = tool_pre
-                        .instantiate(&mut store)
-                        .map_err(WasmError::Component)?;
-                    world
-                        .call_describe(&mut store)
-                        .map_err(|e| WasmError::Call(format!("describe: {e}")))?
-                }
-            };
-            Ok((component, pre_cell, desc))
-        })
+        let (component, pre_cell, desc) = tokio::task::spawn_blocking(
+            move || -> Result<(Component, SharedToolPre, String), WasmError> {
+                let component = load_component(&path_buf)?;
+                let engine = shared_engine();
+                let _epoch_guard = ActiveEpochGuard::enter();
+                let pre_cell = Arc::new(std::sync::OnceLock::new());
+                let pre = get_or_init_tool_pre(&component, &pre_cell).map_err(WasmError::Call)?;
+                let deadline_ticks = deadline_ticks_from(DEFAULT_CALL_DEADLINE);
+                let mut store =
+                    new_bounded_store(engine, cfg_for_blocking, kv_for_blocking, deadline_ticks);
+                let desc = match pre {
+                    ToolPre::V2(tool_pre) => {
+                        let world = tool_pre
+                            .instantiate(&mut store)
+                            .map_err(WasmError::Component)?;
+                        world
+                            .call_describe(&mut store)
+                            .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+                    }
+                    ToolPre::V1(tool_pre) => {
+                        let world = tool_pre
+                            .instantiate(&mut store)
+                            .map_err(WasmError::Component)?;
+                        world
+                            .call_describe(&mut store)
+                            .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+                    }
+                };
+                Ok((component, pre_cell, desc))
+            },
+        )
         .await
         .map_err(|e| WasmError::Call(format!("describe blocking join: {e}")))??;
         // 返回构造继续下方的 JSON 解析，注意重新打包 Arc<String> 写入实例字段。
@@ -956,26 +970,35 @@ impl zhuye_tools::Tool for WasmTool {
         let kv_store = self.kv_store.clone();
         let deadline_ticks = deadline_ticks_from(self.deadline);
         let started = std::time::Instant::now();
-        let call_result = tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
-            let engine = shared_engine();
-            let _epoch_guard = ActiveEpochGuard::enter();
-            let pre = get_or_init_tool_pre(&component, &pre_cell)?;
-            let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
-            match pre {
-                ToolPre::V2(tool_pre) => {
-                    let world = tool_pre.instantiate(&mut store).map_err(|e| format!("{e}"))?;
-                    world.call_invoke(&mut store, &args_json).map_err(|e| format!("{e}"))
+        let call_result =
+            tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+                let engine = shared_engine();
+                let _epoch_guard = ActiveEpochGuard::enter();
+                let pre = get_or_init_tool_pre(&component, &pre_cell)?;
+                let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
+                match pre {
+                    ToolPre::V2(tool_pre) => {
+                        let world = tool_pre
+                            .instantiate(&mut store)
+                            .map_err(|e| format!("{e}"))?;
+                        world
+                            .call_invoke(&mut store, &args_json)
+                            .map_err(|e| format!("{e}"))
+                    }
+                    ToolPre::V1(tool_pre) => {
+                        let world = tool_pre
+                            .instantiate(&mut store)
+                            .map_err(|e| format!("{e}"))?;
+                        world
+                            .call_invoke(&mut store, &args_json)
+                            .map_err(|e| format!("{e}"))
+                    }
                 }
-                ToolPre::V1(tool_pre) => {
-                    let world = tool_pre.instantiate(&mut store).map_err(|e| format!("{e}"))?;
-                    world.call_invoke(&mut store, &args_json).map_err(|e| format!("{e}"))
-                }
-            }
-        })
-        .await
-        .map_err(|e| {
-            zhuye_protocol::ToolError::Execution(format!("wasm tool: blocking join: {e}"))
-        })?;
+            })
+            .await
+            .map_err(|e| {
+                zhuye_protocol::ToolError::Execution(format!("wasm tool: blocking join: {e}"))
+            })?;
         match call_result {
             Ok(Ok(out_json)) => guest_output_to_tool_output(&out_json, started),
             Ok(Err(user_err)) => Err(zhuye_protocol::ToolError::Execution(format!(

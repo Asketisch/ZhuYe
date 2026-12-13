@@ -334,11 +334,7 @@ fn read_safe_local_image(resolved: &std::path::Path) -> std::io::Result<Vec<u8>>
 /// 就地 skill 激活的正文解析:校验单段名称防路径穿越，依次找 workspace 与用户目录下的
 /// `<dir>/skills/<name>/SKILL.md`,返回 frontmatter 之后的正文。
 fn load_skill_body(workspace: &std::path::Path, name: &str) -> Option<String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', '\0'])
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
         tracing::warn!(skill = %name, "skill name 含非法路径字符,已拒绝");
         return None;
     }

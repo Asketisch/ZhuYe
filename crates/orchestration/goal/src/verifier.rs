@@ -145,19 +145,17 @@ pub async fn run_verify_command_with_cancel(cmd: &str, cancel: &CancellationToke
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut command = match sandbox.status() {
-        zhuye_sandbox::OsSandboxStatus::Seatbelt => {
-            match sandbox.seatbelt_argv(&cwd, cmd) {
-                Ok((bin, args)) => {
-                    let mut c = Command::new(bin);
-                    c.args(args);
-                    c
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "goal verify command seatbelt build failed");
-                    return false;
-                }
+        zhuye_sandbox::OsSandboxStatus::Seatbelt => match sandbox.seatbelt_argv(&cwd, cmd) {
+            Ok((bin, args)) => {
+                let mut c = Command::new(bin);
+                c.args(args);
+                c
             }
-        }
+            Err(e) => {
+                tracing::warn!(error = %e, "goal verify command seatbelt build failed");
+                return false;
+            }
+        },
         _ => {
             let mut c = Command::new("sh");
             c.arg("-c").arg(cmd);

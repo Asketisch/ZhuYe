@@ -285,8 +285,23 @@ mod imp {
             });
         }
         let attr_list = attr_mem as LPPROC_THREAD_ATTRIBUTE_LIST;
-        // 保障传给 UpdateProcThreadAttribute 的 SECURITY_CAPABILITIES 指针在 CreateProcessW 返回前保持有效，避免栈上悬挂引用。
-        let mut sec_caps: Option<SECURITY_CAPABILITIES> = None;
+        // SECURITY_CAPABILITIES 提前按需构造并存活到 CreateProcessW 返回:
+        // UpdateProcThreadAttribute 只把指针记入 attribute list,结构体提前
+        // 销毁会让 CreateProcessW 读到悬挂指针。
+        // 修复历史缺陷:旧写法先 `let mut sec_caps = None` 再在 if 内重新赋
+        // `Some`,初值从未被读,Windows 上 `-D warnings` 的 unused_assignments
+        // 直接拒编(仅 cfg(windows) 编译路径可见,macOS 侧 clippy 扫不到);
+        // 改为一次性 if/else 初始化,初值不再有"赋而未读"的路径。
+        let mut sec_caps = if appcontainer {
+            Some(SECURITY_CAPABILITIES {
+                AppContainerSid: container_sid.as_ptr() as *mut core::ffi::c_void,
+                Capabilities: std::ptr::null_mut(),
+                CapabilityCount: 0,
+                Reserved: 0,
+            })
+        } else {
+            None
+        };
         unsafe {
             if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
                 // 初始化失败时不得调用 DeleteProcThreadAttributeList，避免清理未初始化内存。
@@ -298,12 +313,6 @@ mod imp {
                 });
             }
             if appcontainer {
-                sec_caps = Some(SECURITY_CAPABILITIES {
-                    AppContainerSid: container_sid.as_ptr() as *mut core::ffi::c_void,
-                    Capabilities: std::ptr::null_mut(),
-                    CapabilityCount: 0,
-                    Reserved: 0,
-                });
                 let cap_ptr = sec_caps
                     .as_mut()
                     .map(|c| c as *mut _ as *mut core::ffi::c_void)
@@ -328,6 +337,13 @@ mod imp {
                 }
             }
         }
+
+        // attribute list 必须挂进 STARTUPINFOEXW 才会生效:CreateProcessW 按
+        // StartupInfo.cb == sizeof(STARTUPINFOEXW) 读 lpAttributeList 字段。
+        // 修复历史缺陷:attr_list 构建并注入 capability 后从未赋给 siex,
+        // lpAttributeList 恒为 NULL,AppContainer 隔离被静默丢弃,进程实际
+        // 只受 Job Object 约束,与「已声称隔离」相悖(fail-open)。
+        siex.lpAttributeList = attr_list;
 
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let create_ok = unsafe {
@@ -451,9 +467,8 @@ mod imp {
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if let Some(mb) = job.memory_limit_mb {
                 limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-                limits.ProcessMemoryLimit = (mb as usize)
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| {
+                limits.ProcessMemoryLimit =
+                    (mb as usize).checked_mul(1024 * 1024).ok_or_else(|| {
                         CloseHandle(handle);
                         format!("memory_limit_mb 溢出: {mb}")
                     })?;

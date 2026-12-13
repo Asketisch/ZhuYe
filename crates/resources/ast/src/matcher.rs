@@ -111,7 +111,12 @@ fn walk_kind(
     let node = cursor.node();
     if node.kind() == target {
         let start = node.start_position();
-        let line_text = lines.get(start.row).copied().unwrap_or("").trim_end().to_string();
+        let line_text = lines
+            .get(start.row)
+            .copied()
+            .unwrap_or("")
+            .trim_end()
+            .to_string();
         hits.push(Hit {
             // call site 决定 file 字段(workspace 相对路径);这里先占位
             file: String::new(),
@@ -159,7 +164,12 @@ fn walk_regex(
         && re.is_match(text)
     {
         let start = node.start_position();
-        let line_text = lines.get(start.row).copied().unwrap_or("").trim_end().to_string();
+        let line_text = lines
+            .get(start.row)
+            .copied()
+            .unwrap_or("")
+            .trim_end()
+            .to_string();
         hits.push(Hit {
             file: String::new(),
             line: start.row + 1,

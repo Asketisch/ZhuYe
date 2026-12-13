@@ -528,10 +528,11 @@ fn classify_git(args: &[String]) -> AccessKind {
             }
         }
         // 纯读子命令
-        "status" | "log" | "diff" | "show" | "blame" | "annotate" | "describe"
-        | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "ls-remote" | "cat-file"
-        | "for-each-ref" | "shortlog" | "whatchanged" | "version" | "help" | "count-objects"
-        | "fsck" => AccessKind::ReadOnly,
+        "status" | "log" | "diff" | "show" | "blame" | "annotate" | "describe" | "rev-parse"
+        | "rev-list" | "ls-files" | "ls-tree" | "ls-remote" | "cat-file" | "for-each-ref"
+        | "shortlog" | "whatchanged" | "version" | "help" | "count-objects" | "fsck" => {
+            AccessKind::ReadOnly
+        }
 
         // 修复原因：reflog 的 expire / delete 会修改仓库，不能整个子命令放行。
         "reflog" => match rest.first().map(String::as_str) {

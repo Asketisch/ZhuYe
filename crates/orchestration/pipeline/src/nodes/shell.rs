@@ -106,10 +106,14 @@ impl NodeRunner for ShellNodeRunner {
     async fn run(&self, ctx: &NodeContext) -> Result<NodeOutcome, PipelineError> {
         // 1. 渲染命令模板(按引号上下文对变量值安全转义,防命令注入)。
         let upstream: HashMap<String, serde_json::Value> = ctx.inputs.clone();
-        let command = template::render_shell(&self.command, &ctx.topic, &ctx.pipeline_inputs, &upstream)
-            .map_err(|e| {
-                PipelineError::node_msg(self.name.clone(), format!("template render failed: {e}"))
-            })?;
+        let command =
+            template::render_shell(&self.command, &ctx.topic, &ctx.pipeline_inputs, &upstream)
+                .map_err(|e| {
+                    PipelineError::node_msg(
+                        self.name.clone(),
+                        format!("template render failed: {e}"),
+                    )
+                })?;
 
         // 2. 复用 BashTool 执行(env 白名单 + OS 沙箱 + 截断 + exit code)。
         //    pipeline 场景无审批 gate,直连 execute;取消令牌贯通。

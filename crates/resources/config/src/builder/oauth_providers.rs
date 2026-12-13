@@ -106,7 +106,8 @@ impl CredentialAuthResolver for MiniMaxOAuthResolver {
         ));
         let _async_guard = mutex.lock().await;
 
-        let _flock = acquire_exclusive_file_lock(lock_file_path(&self.secrets_dir, &self.secret_key)).await;
+        let _flock =
+            acquire_exclusive_file_lock(lock_file_path(&self.secrets_dir, &self.secret_key)).await;
 
         let reloaded = store
             .get_oauth(&self.secret_key)
