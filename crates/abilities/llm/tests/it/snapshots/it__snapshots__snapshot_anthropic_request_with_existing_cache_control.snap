@@ -1,5 +1,6 @@
 ---
-source: crates/abilities/llm/tests/snapshots.rs
+source: crates/abilities/llm/tests/it/snapshots.rs
+assertion_line: 66
 expression: v
 ---
 max_tokens: 256

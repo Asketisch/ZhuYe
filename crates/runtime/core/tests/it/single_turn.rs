@@ -127,7 +127,7 @@ impl ModelClient for SequentialStubClient {
 }
 
 fn build_thread(registry: Arc<ModelRegistry>) -> AgentThread {
-    let cfg = AgentConfig::new("stub/m1", Path::new("."));
+    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_retry_backoff_cap_ms(0);
     let tools = Arc::new(ToolRegistry::default());
     tools.register(Arc::new(EchoTool));
     AgentThread::new(cfg, registry, tools, None, None)
@@ -1073,7 +1073,9 @@ use zhuye_llm::{RoutingPolicy, SpecSlot};
 
 /// 自定义 `RoutingPolicy` 的线程构造(`build_thread` 用默认策略)。
 fn build_thread_with_policy(registry: Arc<ModelRegistry>, policy: RoutingPolicy) -> AgentThread {
-    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_policy(Arc::new(policy));
+    let cfg = AgentConfig::new("stub/m1", Path::new("."))
+        .with_retry_backoff_cap_ms(0)
+        .with_policy(Arc::new(policy));
     let tools = Arc::new(ToolRegistry::default());
     tools.register(Arc::new(EchoTool));
     AgentThread::new(cfg, registry, tools, None, None)
@@ -1178,7 +1180,7 @@ async fn max_attempts_cap_ends_turn_with_error_event() {
 ///
 /// 修复前(v1.5):双凭证全部触顶直接 ALL_CREDENTIALS_EXHAUSTED,
 /// 总预算未烧完就放弃 —— 持续瞬时错误下重试次数远小于 max_attempts。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mid_stream_retry_same_is_capped_then_fails_over() {
     let registry = Arc::new(ModelRegistry::new());
     // 两个凭证在产生可见输出前都遇到持久性 SSE 错误,可以安全重试。
@@ -1542,7 +1544,7 @@ impl ModelClient for RecoveringClient {
 /// 修复前:可见增量直接 GiveUp(「重新调用模型会把两次输出拼在一
 /// 起」),一次瞬时断流就把整回合打死 —— Desktop 会话
 /// SSE_PARSE_ERROR 一击必杀的直接原因。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mid_stream_visible_output_error_retries_with_reset() {
     let registry = Arc::new(ModelRegistry::new());
     let client = Arc::new(RecoveringClient {
@@ -1671,7 +1673,7 @@ async fn failed_turn_emits_turn_aborted_terminal() {
 
 /// v1.10:单凭证 mid-stream 持久瞬时错误 → 烧满 max_attempts 全预算
 /// 才放弃(不再被 per-cred 上限 2 提前打死成 ALL_CREDENTIALS_EXHAUSTED)。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn single_credential_burns_full_retry_budget() {
     let registry = Arc::new(ModelRegistry::new());
     let client = Arc::new(StubClient::with_mid_stream_error(
@@ -1716,7 +1718,7 @@ async fn single_credential_burns_full_retry_budget() {
 /// v1.10:单凭证**建流阶段**持久瞬时错误(如连接失败)同样烧满预算 ——
 /// 此前初始化错误路径的 RetrySame 无条件 exclude 当前凭证,单凭证一次
 /// 失败就直接 ALL_CREDENTIALS_EXHAUSTED,自动重试完全不可达。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn single_credential_init_error_burns_full_retry_budget() {
     let registry = Arc::new(ModelRegistry::new());
     let client = Arc::new(StubClient::with_sync_error(LlmError::Http(

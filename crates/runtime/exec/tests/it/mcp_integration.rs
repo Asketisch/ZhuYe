@@ -64,7 +64,7 @@ fn mock_binary_path() -> std::path::PathBuf {
 fn build_mock_server(workspace_root: &std::path::Path, release: bool) {
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let mut cmd = std::process::Command::new(cargo);
-    cmd.args(["build", "-p", "zhuye-mcp", "--bin", "mock_mcp_server"]);
+    cmd.args(["build", "-p", "mcp", "--bin", "mock_mcp_server"]);
     if release {
         cmd.arg("--release");
     }
@@ -321,7 +321,8 @@ fn exec_capable() -> bool {
             Ok(exe) => std::process::Command::new(exe)
                 .args([
                     "--exact",
-                    "landlock_probe_child",
+                    // 修复原因/依据：合并到 tests/it/main.rs 后测试全名为模块路径，避免 Linux CI 子进程静默跳过探测。
+                    "mcp_integration::landlock_probe_child",
                     "--nocapture",
                     "--test-threads=1",
                 ])

@@ -3,8 +3,6 @@
 //! 运行示例（macOS Apple Silicon）：
 //! `ZHUYE_TEST_LFM_GGUF=~/.zhuye/models/LFM2.5-350M-QAD-Q4_0.gguf cargo test -p memory-distill --features local-llm,metal -- --ignored`
 
-#![cfg(feature = "local-llm")]
-
 use std::path::PathBuf;
 
 use zhuye_memory::{MemoryScope, MemoryStore};

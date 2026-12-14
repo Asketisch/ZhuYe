@@ -32,7 +32,8 @@ fn quota_state_uses_data_directory_and_explicit_override() {
     let run = |override_path: Option<&std::path::Path>| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.arg("--exact")
-            .arg("child_writes_quota_state")
+            // 修复原因/依据：测试合并到 tests/it/main.rs 后测试名带模块前缀，--exact 须匹配完整路径，否则子进程跑 0 个测试仍返回 0。
+            .arg("quota_data_dir::child_writes_quota_state")
             .env("ZHUYE_TEST_QUOTA_CHILD", "1")
             .env("HOME", &home)
             .env("ZHUYE_HOME", &data)

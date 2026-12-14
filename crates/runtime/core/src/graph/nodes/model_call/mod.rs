@@ -1270,6 +1270,15 @@ async fn retry_cancelled(cancel: &tokio_util::sync::CancellationToken, delay_ms:
     }
 }
 
+/// 按运行环境的测试上界（若有）裁剪实际 sleep 时长，并保留事件展示的真实退避毫秒数。
+async fn retry_backoff_sleep(ctx: &NodeContext, delay_ms: u64) -> bool {
+    let effective_ms = match ctx.env.retry_backoff_cap_ms {
+        Some(cap) => delay_ms.min(cap),
+        None => delay_ms,
+    };
+    retry_cancelled(&ctx.cancel, effective_ms).await
+}
+
 fn build_hook_ctx(ctx: &NodeContext) -> HookContext {
     HookContext {
         session_id: ctx.session_id,
@@ -1672,7 +1681,7 @@ where
                 has_same_pool_alternative(ctx, loop_state.spec, loop_state.exclude, client);
             if same_pool_alt {
                 if exclude_on_init_retry_same_alt {
-                    if retry_cancelled(&ctx.cancel, backoff).await {
+                    if retry_backoff_sleep(ctx, backoff).await {
                         return ControlFlow::Break(());
                     }
                     if exhausted_same_cred {
@@ -1687,13 +1696,13 @@ where
                     loop_state.exclude.push(client.clone());
                     return ControlFlow::Continue(());
                 }
-                if retry_cancelled(&ctx.cancel, backoff).await {
+                if retry_backoff_sleep(ctx, backoff).await {
                     return ControlFlow::Break(());
                 }
                 return ControlFlow::Continue(());
             }
             if exhausted_same_cred {
-                if retry_cancelled(&ctx.cancel, backoff).await {
+                if retry_backoff_sleep(ctx, backoff).await {
                     return ControlFlow::Break(());
                 }
                 let fallback_reason = if exclude_on_init_retry_same_alt {
@@ -1752,7 +1761,7 @@ where
                 }
                 return ControlFlow::Continue(());
             }
-            if retry_cancelled(&ctx.cancel, backoff).await {
+            if retry_backoff_sleep(ctx, backoff).await {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
@@ -1872,7 +1881,7 @@ where
                 if let Some(ca) = loop_state.per_cred_attempts.get_mut(&cred_ptr) {
                     *ca = 0;
                 }
-                if retry_cancelled(&ctx.cancel, backoff).await {
+                if retry_backoff_sleep(ctx, backoff).await {
                     return ControlFlow::Break(());
                 }
                 return ControlFlow::Continue(());

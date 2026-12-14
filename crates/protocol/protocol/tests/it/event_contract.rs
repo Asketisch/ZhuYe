@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 use zhuye_protocol::EventMsg;
 
-const EVENT_ENUM: &str = include_str!("../src/event_msg/mod.rs");
+const EVENT_ENUM: &str = include_str!("../../src/event_msg/mod.rs");
 
 /// 按 serde 的 `rename_all = "snake_case"` 规则转换 Rust 标识符。
 fn serde_snake_case(name: &str) -> String {

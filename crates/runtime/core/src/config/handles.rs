@@ -69,6 +69,7 @@ pub struct NodeRuntimeEnv {
         Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::PostToolSettlement>>>>,
     pub per_turn_input_tokens: Arc<RwLock<Option<u32>>>,
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
+    pub retry_backoff_cap_ms: Option<u64>,
 }
 
 impl NodeRuntimeEnv {
@@ -92,6 +93,7 @@ impl NodeRuntimeEnv {
             plugin_post_tool_settlements: Arc::clone(&cfg.plugin_post_tool_settlements),
             per_turn_input_tokens: Arc::clone(&cfg.per_turn_input_tokens),
             audit_log: cfg.audit_log.clone(),
+            retry_backoff_cap_ms: cfg.retry_backoff_cap_ms,
         }
     }
 

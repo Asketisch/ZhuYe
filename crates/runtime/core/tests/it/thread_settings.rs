@@ -318,11 +318,9 @@ async fn prompt_policy_forces_approval_modal_then_approves() {
 /// 写系统目录被内核拒绝(仅 macOS 有 Seatbelt 后端)。
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn sandbox_policy_os_forces_seatbelt_per_turn() {
-    // 与 bash 单测一致:env 锁串行化,整个测试期 env 关沙箱。
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap();
+    // 与 bash 单测一致:跨模块共享 env 锁串行化,整个测试期 env 关沙箱。
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
     let prior_on = std::env::var("ZHUYE_SANDBOX_OS_LEVEL").ok();
     let prior_strict = std::env::var("ZHUYE_SANDBOX_STRICT").ok();
     // v1.9 S2:模型来源命令默认强制沙箱(env 关沙箱也无效)。本测试要
@@ -445,6 +443,7 @@ async fn sandbox_policy_os_forces_seatbelt_per_turn() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn full_access_unlocks_existing_git_repo_writes_while_keeping_sandbox() {
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
     let ws = tempfile::tempdir().unwrap();
     let ws_path = ws.path().canonicalize().unwrap();
     let init_ok = std::process::Command::new("git")

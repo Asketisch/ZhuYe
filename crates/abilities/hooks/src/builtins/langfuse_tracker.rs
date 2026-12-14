@@ -324,9 +324,15 @@ mod tests {
                 }
                 let body = String::from_utf8_lossy(&raw[body_start..]).to_string();
                 bodies.push((headers, body));
+                // 修复原因/依据：mock 服务端每次循环仅处理一次请求即丢弃 socket；必须声明
+                // `Connection: close` 并显式 shutdown，防止 `reqwest` 全局 keep-alive 连接池在
+                // 第 2 次上报时复用半关闭 socket 触发 ECONNRESET 后被上层吞掉错误，导致第 2 次 `accept()` 死等。
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
+                let _ = sock.shutdown().await;
             }
             bodies
         });

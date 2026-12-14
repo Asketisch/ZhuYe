@@ -315,11 +315,11 @@ jobs:
       - name: Build release runtime
         run: cargo build --release -p cli --locked
       - name: Run sustained protocol fuzz
-        run: ZHUYE_FUZZ_CASES=100000 cargo test -p protocol --test event_mutation_fuzz --locked
+        run: ZHUYE_FUZZ_CASES=100000 cargo test -p protocol --test it event_mutation_fuzz:: --locked
       - name: Run storage fault matrix
-        run: cargo test -p rollout --test resume_loads_history record_fails_on --locked
+        run: cargo test -p rollout --test it resume_loads_history::record_fails_on --locked
       - name: Run lock contention
-        run: cargo test -p task --test file_store_lock_contention --locked
+        run: cargo test -p task --test it file_store_lock_contention:: --locked
       - name: Run performance baseline
         run: BENCH_RUNS=10 ./scripts/bench.sh
       - name: Run env lock soak

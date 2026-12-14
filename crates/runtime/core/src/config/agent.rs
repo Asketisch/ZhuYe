@@ -377,6 +377,10 @@ pub struct AgentConfig {
     pub commands_rescanner: Arc<RwLock<Option<Arc<dyn CommandsRescanner>>>>,
     /// 会话级不可绕过审计日志（用于记录审批改参、凭据访问与关键系统变更）。
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
+    /// 仅测试用于压缩重试指数退避等待上界（毫秒）；`None` 表示沿用默认退避，
+    /// 避免测试侧引入 `tokio/test-util` 导致全仓特征分裂与双份编译。
+    #[doc(hidden)]
+    pub retry_backoff_cap_ms: Option<u64>,
 }
 
 impl Default for AgentConfig {
@@ -567,7 +571,15 @@ impl AgentConfig {
             turn_lifecycle_hooks: Arc::new(RwLock::new(Vec::new())),
             commands_rescanner: Arc::new(RwLock::new(None)),
             audit_log: None,
+            retry_backoff_cap_ms: None,
         }
+    }
+
+    /// 测试专用：限制重试退避实际 sleep 上界（毫秒），不影响上报给事件的 `retry_in_ms`。
+    #[doc(hidden)]
+    pub fn with_retry_backoff_cap_ms(mut self, cap_ms: u64) -> Self {
+        self.retry_backoff_cap_ms = Some(cap_ms);
+        self
     }
 
     /// 绑定不可绕过会话审计日志句柄。

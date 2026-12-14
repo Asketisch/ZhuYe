@@ -225,7 +225,7 @@ fn single_cred_registry(client: Arc<dyn ModelClient>) -> Arc<ModelRegistry> {
 /// 场景 1：单凭据无 fallback 时遭遇 SSE 中断 + 502/504 + Overloaded，
 /// 应跑满默认 `max_attempts = 10`（不提前 ALL_CREDENTIALS_EXHAUSTED），
 /// 且把真实终态错误码与 `[tried: ...]` 写入 InputDisposition.reason 和 telemetry。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn single_cred_mixed_server_errors_burn_all_10_attempts_and_log_tried() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let session_id = ThreadId::new();
@@ -278,6 +278,7 @@ async fn single_cred_mixed_server_errors_burn_all_10_attempts_and_log_tried() {
     ]));
 
     let cfg = AgentConfig::new("stub/m1", tmp.path())
+        .with_retry_backoff_cap_ms(0)
         .with_session_id(session_id)
         .with_telemetry(Some(telemetry))
         .with_m4(make_m4_with_recorder(recorder.clone(), tmp.path()));
@@ -350,7 +351,7 @@ async fn single_cred_mixed_server_errors_burn_all_10_attempts_and_log_tried() {
 }
 
 /// 场景 2：前 9 次连续 504/SSE 超时失败，第 10 次恢复时必须顺利完成回合。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn single_cred_recovers_on_10th_attempt_after_9_timeouts() {
     let client = Arc::new(ScriptedRetryClient::new(vec![
         CallOutcome::SyncErr(LlmError::Provider {
@@ -384,7 +385,7 @@ async fn single_cred_recovers_on_10th_attempt_after_9_timeouts() {
         CallOutcome::SyncErr(LlmError::SseParse("t9".into())),
         CallOutcome::OkEvents(ok_text_events("recovered on attempt 10")),
     ]));
-    let cfg = AgentConfig::new("stub/m1", Path::new("."));
+    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_retry_backoff_cap_ms(0);
     let thread = AgentThread::new(
         cfg,
         single_cred_registry(client.clone()),
@@ -415,14 +416,14 @@ async fn single_cred_recovers_on_10th_attempt_after_9_timeouts() {
 }
 
 /// 场景 3：单凭据遇到 429 RateLimited 仍维持原有即时冷却失败语义，不盲目重打 10 次。
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn single_cred_rate_limited_still_cools_down_immediately() {
     let client = Arc::new(ScriptedRetryClient::new(vec![CallOutcome::SyncErr(
         LlmError::RateLimited {
             retry_after_ms: 1_000,
         },
     )]));
-    let cfg = AgentConfig::new("stub/m1", Path::new("."));
+    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_retry_backoff_cap_ms(0);
     let thread = AgentThread::new(
         cfg,
         single_cred_registry(client.clone()),

@@ -938,10 +938,8 @@ async fn full_link_steer_when_idle_merges_at_boundary() {
 /// 注意:与 bash 单测一致,显式关沙箱并豁免测试命令,避免 Unix/Windows
 /// 平台后端差异影响本用例的事件顺序断言(锁内恢复原值)。
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn full_link_tool_output_delta_on_wire() {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
     let prior_on = std::env::var("ZHUYE_SANDBOX_OS_LEVEL").ok();
     let prior_strict = std::env::var("ZHUYE_SANDBOX_STRICT").ok();
     let prior_allow_bare = std::env::var("ZHUYE_UNTRUSTED_ALLOW_BARE").ok();

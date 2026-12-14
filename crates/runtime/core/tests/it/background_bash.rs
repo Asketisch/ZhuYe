@@ -103,8 +103,11 @@ fn user_input(text: &str) -> Op {
 /// (spawn EACCES → 无沙箱重试)会被本测试真实覆盖。
 #[tokio::test]
 async fn background_bash_full_link() {
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
     // Windows 无 OS 沙箱后端:严格模式 fail-closed 会直接拒绝后台 bash,
     // 而本测试覆盖的是后台任务链路本身。按引擎文档在 Windows 上临时降级。
+    #[cfg(target_os = "windows")]
+    let prior_strict = std::env::var("ZHUYE_SANDBOX_STRICT").ok();
     #[cfg(target_os = "windows")]
     unsafe {
         std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
@@ -287,10 +290,16 @@ async fn background_bash_full_link() {
         queue_after.is_empty(),
         "边界注入应消费已完成任务: {queue_after:?}"
     );
+    #[cfg(target_os = "windows")]
+    match prior_strict {
+        Some(p) => unsafe { std::env::set_var("ZHUYE_SANDBOX_STRICT", p) },
+        None => unsafe { std::env::remove_var("ZHUYE_SANDBOX_STRICT") },
+    }
 }
 
 #[tokio::test]
 async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
     let client = Arc::new(ScriptedClient {
         scripts: std::sync::Mutex::new(vec![
             // turn1: 启动延时后台命令 → 收尾等待自动唤醒
@@ -465,6 +474,7 @@ async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
 /// 后台唤醒回合(`bg-wake-*`)必须继承启动 Turn 的审批策略，不得在 `FullAccess` 会话下退回弹审批。
 #[tokio::test]
 async fn idle_auto_wake_inherits_turn_approval_policy() {
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
     struct ProbeTool;
     #[async_trait]
     impl zhuye_tools::Tool for ProbeTool {

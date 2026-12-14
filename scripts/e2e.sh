@@ -132,7 +132,7 @@ provider = "anthropic"
 api_key = "sk-initial"
 EOF
         # 跑一个内联小测试,覆盖 ConfigWatcher。
-        cargo test --quiet -p exec --test config_reload 2>&1 | tail -10
+        cargo test --quiet -p exec --test it config_reload:: 2>&1 | tail -10
         rm -rf "$TMPDIR"
     '
 
@@ -148,7 +148,7 @@ step "8/12 discussion smoke (M9)" \
         # 8c. discussion_demo example 跑通,输出 Started/Finished 事件
         cargo run --quiet -p facade --example discussion_demo 2>&1 | grep -E "started|finished" >/dev/null || { echo "FAIL: discussion_demo missing started/finished"; exit 1; }
         # 8d. subagent 嵌套深度 3 集成测试通过(不写死用例数,避免测试增删误报)
-        cargo test --quiet -p discussion --test subagent_nested_depth 2>&1 | tail -3 | grep -E "test result: ok" >/dev/null || { echo "FAIL: subagent_nested_depth integration test"; exit 1; }
+        cargo test --quiet -p discussion --test it subagent_nested_depth:: 2>&1 | tail -3 | grep -E "test result: ok" >/dev/null || { echo "FAIL: subagent_nested_depth integration test"; exit 1; }
         echo "[ok] discussion smoke all green"
     '
 
