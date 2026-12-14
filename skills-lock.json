@@ -1,8 +1,8 @@
 {
   "skills": {
     "agents-map": {
-      "commit": "1215248458f5a0eb28d8f5f9eee985976b2619a9",
-      "computedHash": "121c14bd78afd5b6752f54773d9c3a9c748259b5874802540a4e617827df8bd0",
+      "commit": "5f6e07566a129c423c557df770012acc8f9a0d96",
+      "computedHash": "6671710c8d26db912f8c58e12ea4ea985db2e104d972c9f4510ca080e7119e68",
       "skillPath": "SKILL.md",
       "source": "Asketisch/agents-map-skill",
       "sourceType": "github"
