@@ -4,9 +4,9 @@
 //! 与 `tools::builtins::exec::bash::naive_argv` 的三套命令判定逻辑收口
 //! 到同一模块，作为资源层的单一事实源供 `hooks` 与 `tools` 复用。
 
-use once_cell::sync::Lazy;
 use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use zhuye_protocol::RiskLevel;
 
 use crate::policy::{RiskLabel, classify_risk};
@@ -193,12 +193,12 @@ pub fn classify_access(argv: &[String]) -> AccessKind {
     }
 }
 
-static INTERPRETER_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static INTERPRETER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(^|[|;&]\s*)(sh|bash|zsh|fish|python3?|ruby|perl|node)(\s|$)")
         .expect("interpreter pattern")
 });
 
-static SENSITIVE_PATH_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static SENSITIVE_PATH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys|~/?\.ssh|\$home/?\.ssh)(/|[[:space:]'"]|$)"#,
     )
@@ -711,7 +711,7 @@ fn classify_package_manager(program: &str, args: &[String]) -> AccessKind {
     AccessKind::Unknown
 }
 
-static DANGEROUS_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+static DANGEROUS_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"\bsudo\b",
         r"\bsu\s+-",
@@ -739,7 +739,7 @@ static DANGEROUS_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
     .expect("dangerous patterns")
 });
 
-static RISKY_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+static RISKY_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"\bgit\s+(push|commit|merge|rebase|reset|clean|stash\s+drop)\b",
         r"\b(npm|yarn|pnpm)\s+(install|uninstall|publish|link)\b",
@@ -755,7 +755,7 @@ static RISKY_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
     .expect("risky patterns")
 });
 
-static SAFE_PATTERNS: Lazy<RegexSet> = Lazy::new(|| {
+static SAFE_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         // awk / sed / xargs / env 可执行子命令或写文件：仅收紧到无副作用纯打印/范围查看形态。
         r"^(echo|printf)\b",

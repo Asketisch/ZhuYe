@@ -27,12 +27,9 @@ subagent   = { workspace = true }
 discussion = { workspace = true }
 config     = { workspace = true }
 prompt     = { workspace = true }
-recovery   = { workspace = true }
-notes      = { workspace = true }
 task       = { workspace = true }
 mcp        = { workspace = true }
 plugin        = { workspace = true }
-model-routing = { workspace = true }
 # v1.x:cron / autopilot 进 facade(SDK 消费者免直依赖 integrations 层)。
 stream     = { workspace = true }
 # WP13:build()/build_async() 的 [sandbox] 装配(OsSandbox::resolve)。
@@ -47,7 +44,6 @@ tokio-util           = { workspace = true }
 futures              = { workspace = true }
 parking_lot          = { workspace = true }
 tracing              = { workspace = true }
-uuid                 = { workspace = true }
 
 [dev-dependencies]
 anyhow     = { workspace = true }

@@ -31,24 +31,19 @@ tools     = { workspace = true }
 compact   = { workspace = true }
 memory    = { workspace = true }
 skills    = { workspace = true }
-agent-def = { workspace = true }
 prompt    = { workspace = true }
 rollout   = { workspace = true }
-sandbox   = { workspace = true }
 sanitize = { workspace = true }
 git       = { workspace = true }
 telemetry = { workspace = true }
 subagent  = { workspace = true }
 config    = { workspace = true }
 notes     = { workspace = true }
-recovery  = { workspace = true }
 hooks     = { workspace = true }
 mcp       = { workspace = true }
 lsp       = { workspace = true }
-ast       = { workspace = true }
 task      = { workspace = true }
 plugin    = { workspace = true }
-model-routing = { workspace = true }
 permissions = { workspace = true }
 stream      = { workspace = true }
 anyhow              = { workspace = true }
@@ -62,8 +57,6 @@ tokio-util          = { workspace = true }
 tracing                = { workspace = true }
 tracing-subscriber     = { workspace = true }
 # v1.3 analytics 遥测:init_tracing 里挂 OpenTelemetryLayer
-opentelemetry         = { workspace = true }
-opentelemetry_sdk     = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 uuid                   = { workspace = true }
 
@@ -73,10 +66,12 @@ tokio     = { workspace = true, features = ["macros", "rt-multi-thread", "time"]
 async-trait = { workspace = true }
 futures     = { workspace = true }
 parking_lot = { workspace = true }
-mcp      = { workspace = true }
-plugin   = { workspace = true }
-tools    = { workspace = true }
-llm      = { workspace = true }
+mcp           = { workspace = true }
+model-routing = { workspace = true }
+plugin        = { workspace = true }
+sandbox       = { workspace = true }
+tools         = { workspace = true }
+llm           = { workspace = true }
 
 # v0.4 起,`mock_mcp_server` 二进制仅由 `mcp` crate 声明;
 # `exec` 集成测试通过 workspace 路径推算定位该 binary。

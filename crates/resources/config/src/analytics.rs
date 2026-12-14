@@ -19,14 +19,51 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::TracerProvider;
 use tracing::warn;
 
 use crate::schema::AnalyticsSection;
+
+/// 基于工作区统一 `reqwest 0.13` 的 OTLP HTTP 客户端适配器。
+///
+/// 说明:`opentelemetry-otlp` 0.27 内置的 `reqwest-client` 锁在 `reqwest 0.12`,
+/// 直接启用会导致全仓同时编译并链接 `reqwest 0.12`(`ring`)与 `0.13`(`aws-lc-rs`)
+/// 两套 HTTP/TLS 栈。此处以薄适配层实现 `opentelemetry_http::HttpClient`,
+/// 消除 `tonic` 与 `reqwest 0.12` 的重复依赖。
+#[derive(Debug, Clone)]
+struct ReqwestOtlpClient {
+    client: reqwest::Client,
+}
+
+impl ReqwestOtlpClient {
+    fn new(timeout_ms: u64) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl HttpClient for ReqwestOtlpClient {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Bytes>, HttpError> {
+        let req: reqwest::Request = request.try_into()?;
+        let mut resp = self.client.execute(req).await?.error_for_status()?;
+        let headers = std::mem::take(resp.headers_mut());
+        let mut http_resp = Response::builder()
+            .status(resp.status())
+            .body(resp.bytes().await?)?;
+        *http_resp.headers_mut() = headers;
+        Ok(http_resp)
+    }
+}
 
 pub mod health;
 
@@ -57,6 +94,7 @@ pub fn init_exporter(section: &AnalyticsSection) -> Option<ExporterGuard> {
 
     let exporter = match SpanExporter::builder()
         .with_http()
+        .with_http_client(ReqwestOtlpClient::new(flush_ms))
         .with_endpoint(endpoint)
         .with_headers(headers_to_hashmap(&section.headers))
         .with_timeout(std::time::Duration::from_millis(flush_ms))
@@ -191,6 +229,9 @@ mod tests {
 
     #[test]
     fn status_enabled_shows_service_and_endpoint() {
+        // 修复原因/依据：status_line 读取进程级全局 health::CURRENT，需持 HEALTH_LOCK
+        // 避免与 init_exporter_* 测试并发交叉。
+        let _h = lock_health();
         let s = AnalyticsSection {
             enabled: Some(true),
             endpoint: Some("http://localhost:4318/v1/traces".into()),
@@ -200,7 +241,7 @@ mod tests {
         let line = status_line(Some(&s));
         assert!(line.contains("test-svc"));
         assert!(line.contains("localhost:4318"));
-        // init_exporter 没跑过,health 仍是默认 Disabled
+        // init_exporter 没跑过(或已复位)时 health 仍是 Disabled / Degraded
         assert!(line.contains("health=disabled") || line.contains("health=degraded"));
     }
 
@@ -264,6 +305,9 @@ mod tests {
                 guard.is_some(),
                 "有效配置与 flush_timeout_ms 应成功构建导出器"
             );
+            // 修复原因/依据：init_exporter 会写入全局 Healthy，释放锁前复位为 Disabled，
+            // 避免按任意调度顺序污染后续断言默认 health 的单元测试。
+            health::set_disabled();
             guard
         };
         tokio::task::spawn_blocking(move || drop(guard))

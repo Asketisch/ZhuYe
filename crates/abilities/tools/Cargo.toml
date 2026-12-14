@@ -40,7 +40,6 @@ futures            = { workspace = true }
 globset            = { workspace = true }
 htmd               = { workspace = true }
 ignore             = { workspace = true }
-once_cell          = { workspace = true }
 parking_lot        = { workspace = true }
 regex              = { workspace = true }
 # v1.9 C1/C2:循环失控守卫的调用/输出指纹(SHA-256)。

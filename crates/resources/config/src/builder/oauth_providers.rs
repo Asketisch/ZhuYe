@@ -275,14 +275,14 @@ impl MimoOAuthResolver {
         acct_cookies.insert("pass_ua".into(), "pc".into());
         acct_cookies.insert("uLocale".into(), "zh_CN".into());
 
-        let base_host = reqwest::Url::parse(base)
+        let base_host = url::Url::parse(base)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_default();
 
         let mut url = format!("{base}/user/xiaomi/me");
         for _hop in 0..=10 {
-            let parsed = reqwest::Url::parse(&url).map_err(|e| LlmError::Provider {
+            let parsed = url::Url::parse(&url).map_err(|e| LlmError::Provider {
                 status: 502,
                 message: format!("MiMo 会话 URL 无效: {e}"),
             })?;

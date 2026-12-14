@@ -1,6 +1,6 @@
 //! # sanitize
 //!
-//! 轻量级密钥脱敏叶 crate。只依赖 `regex` 与 `once_cell`,
+//! 轻量级密钥脱敏叶 crate。只依赖 `regex` 与标准库 `LazyLock`,
 //! 供 `rollout` / `telemetry` 这类**禁止依赖完整
 //! `tools` 工具栈**的落盘层复用同一套密钥 pattern。
 //!
@@ -46,8 +46,8 @@
 //! 再做长度截断是安全的(截断 marker `[redacted]` 同样不含被匹配的密钥
 //! 字面量)。
 
-use once_cell::sync::Lazy;
 use regex::{Captures, Regex, RegexSet};
+use std::sync::LazyLock;
 
 pub mod guard_stats;
 pub mod pii;
@@ -191,13 +191,14 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
     ]
 }
 
-/// 进程级缓存的默认 pattern 集合 + 联合 RegexSet + marker。`Lazy` 保证只编译一次。
-static DEFAULT_SANITIZER: Lazy<(Vec<CompiledPattern>, RegexSet, &'static str)> = Lazy::new(|| {
-    let patterns = default_patterns();
-    let set = RegexSet::new(patterns.iter().map(|p| p.regex.as_str()))
-        .expect("default sanitizer regex set must compile");
-    (patterns, set, DEFAULT_MARKER)
-});
+/// 进程级缓存的默认 pattern 集合 + 联合 RegexSet + marker。`LazyLock` 保证只编译一次。
+static DEFAULT_SANITIZER: LazyLock<(Vec<CompiledPattern>, RegexSet, &'static str)> =
+    LazyLock::new(|| {
+        let patterns = default_patterns();
+        let set = RegexSet::new(patterns.iter().map(|p| p.regex.as_str()))
+            .expect("default sanitizer regex set must compile");
+        (patterns, set, DEFAULT_MARKER)
+    });
 
 /// short-circuit 阈值(与 `zhuye_tools::sanitize` 对齐)。
 const SHORT_CIRCUIT_MIN_LEN: usize = 32;
@@ -222,7 +223,7 @@ fn short_circuit_ok(text: &str) -> bool {
 /// 对单段文本用默认 pattern 集合脱敏,marker 为 [`DEFAULT_MARKER`]。
 ///
 /// 这是 rollout / telemetry 落盘前的唯一脱敏入口。不可变借用、无配置、
-/// 零运行时编译开销(`Lazy` 只编译一次)。
+/// 零运行时编译开销(`LazyLock` 只编译一次)。
 pub fn redact_string(text: &str) -> String {
     if short_circuit_ok(text) {
         return text.to_string();

@@ -14,11 +14,9 @@ default = []
 experimental = []
 
 [dependencies]
-async-trait = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 thiserror   = { workspace = true }
-tracing     = { workspace = true }
 
 # F24:Windows FFI 执行层(AppContainer / Job Object / ACL / ToolHelp)。
 # 仅 Windows target 编译;feature 清单按使用的 Win32 API 面配置。
@@ -40,6 +38,9 @@ tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+tracing     = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -11,8 +11,7 @@ name = "zhuye_integration"
 
 [dependencies]
 serde            = { workspace = true }
-serde_json       = { workspace = true }
-tokio            = { workspace = true }
+serde_json       = { workspace = true, optional = true }
 tracing          = { workspace = true }
 thiserror        = { workspace = true }
 reqwest          = { workspace = true, optional = true }
@@ -20,10 +19,11 @@ reqwest          = { workspace = true, optional = true }
 [features]
 default = []
 # 启用后 `WebhookNotifier` 可真正 POST webhook URL。
-webhook = ["dep:reqwest"]
+webhook = ["dep:reqwest", "dep:serde_json"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+serde_json = { workspace = true }
+tokio      = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

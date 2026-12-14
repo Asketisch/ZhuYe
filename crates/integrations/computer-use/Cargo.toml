@@ -14,8 +14,6 @@ base64 = "0.23"
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 thiserror          = { workspace = true }
-tracing            = { workspace = true }
-config       = { workspace = true }
 
 # 平台重依赖做成 feature(默认关)—— workspace check / CI 不拉 GUI 栈;
 # `real` feature(enable)才引入 xcap/enigo,构建插件二进制时开。

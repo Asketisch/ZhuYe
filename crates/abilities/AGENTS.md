@@ -36,7 +36,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 
 ## 层内依赖方向
 
-- 叶 crate 不依赖任何其他能力 crate:`bm25`(仅 `rankfns`)、`sanitize`(仅 `regex` / `serde` / `sha2` / `once_cell` 等基础依赖)。
+- 叶 crate 不依赖任何其他能力 crate:`bm25`(仅 `rankfns`)、`sanitize`(仅 `regex` / `serde` / `sha2` 等基础依赖)。
 - `bm25` 被 `tools`、`memory`、`notes` 三方共用 —— **检索能力全层只此一份**。
 - 模型工具规范按名称稳定排序;兼容 provider 的缓存读取与写入用量统一为输入 token 的子集。
 - 提示词前缀缓存锚点(`prompt::caching::find_prefix_anchor`)跳过 `System`、`Tool` 以及仅包含 `<system-reminder>` 的临时提醒 User 消息(`turn-meter` / `recovery_meta` 等),确保消息级 `cache_control` 断点落在稳定对话历史而非每轮变化的尾部尾注上。

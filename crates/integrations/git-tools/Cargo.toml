@@ -10,10 +10,7 @@ description = "ZhuYe: git 工作流 MCP server(分支/PR 探测 + checkpoint;plu
 name = "zhuye_git_tools"
 
 [dependencies]
-serde              = { workspace = true }
 serde_json         = { workspace = true }
-thiserror          = { workspace = true }
-tracing            = { workspace = true }
 git          = { workspace = true }
 tokio              = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

@@ -10,9 +10,7 @@ description = "ZhuYe: post-compact 上下文恢复(active files + subagent regis
 name = "zhuye_recovery"
 
 [dependencies]
-protocol = { workspace = true }
 llm      = { workspace = true }
-tools    = { workspace = true }
 chrono             = { workspace = true }
 parking_lot        = { workspace = true }
 serde              = { workspace = true }
