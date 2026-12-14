@@ -261,9 +261,8 @@ enabled / disabled 列表与 `profile` 控制,禁用后不进注册表)
   "未配置 = 全启用"),避免 verification 之类 Stop hook 在宿主 cwd 跑测试。
   serve 的宿主是 SDK 使用者的进程,而非开发者本人。
 - **profile 策略**:`[profile.release]` 用 thin LTO 供发布分发;
-  `[profile.release-fast]` 无 LTO、高并行度(opt-level 2、incremental),供
-  本地快速迭代;`[profile.dev]` 刻意关闭 incremental(见根 Cargo.toml 注
-  释)。
+  `[profile.release-fast]` 无 LTO、高并行度(opt-level 2、关闭 incremental),供
+  本地快速迭代;`[profile.dev]` 开启 `incremental = true` 与 `debug = "line-tables-only"`（外部依赖 `debug = 0` 走 `sccache`），`[profile.test]` 关闭 incremental 省磁盘（见根 Cargo.toml 注释）。
 ## 门面映射
 
 `zhuye` 库门面(`crates/runtime/facade/src/lib.rs`)向上汇聚了各底层 crate 的核心类型,宿主只依赖 `zhuye` 即可直接导入:

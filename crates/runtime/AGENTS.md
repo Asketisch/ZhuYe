@@ -11,7 +11,7 @@
 | crate | 一句话职责 | 本地契约在哪 |
 |-------|-----------|-----------|
 | `core` | `AgentThread`（含 `nested_tool_executor` / `spill_registry`） + 4 节点 StateGraph 引擎、回合级上下文与事件发射 | [core/AGENTS.md](core/AGENTS.md) |
-| `session` | `facade` 与 `exec` 的共享会话装配层：M4 引导、共享扩展工具(`cron`/`memory`/`preference`/`queue`)、事件驱动 `queue_driver`、Bundled 插件与扩展接线(`extensions` + `plugins::default_runtime_plugins` 唯一 16 项内置插件清单 + `bundled_plugins/` 中的 `plan-mode`/`goal-mode`/`smart-prompt`/`deliverables`/`btw`/`arena`/`memory-curator`/`workflow-dag`)、安全装配(`security`:密钥引用解析与审计落盘)、note/memory/prompt 解析与 side-channel 工厂 | 契约见本篇 |
+| `session` | `facade` 与 `exec` 的共享会话装配层：配置投影、M4/扩展工具、16 项 `default_runtime_plugins`、队列驱动与安全审计 | [session/AGENTS.md](session/AGENTS.md) |
 | `exec` | headless 单轮与 serve 常驻会话的共享装配层，产出 JSONL 事件流 | [exec/AGENTS.md](exec/AGENTS.md) |
 | `cli` | `zhuye` 二进制的 clap 参数面与子命令分发 | [cli/AGENTS.md](cli/AGENTS.md) |
 | `facade` | 库门面（lib 名 `zhuye`）：Builder 入口 + 对外扁平 re-export | 契约见本篇 |

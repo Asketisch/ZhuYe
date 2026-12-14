@@ -38,7 +38,7 @@
 ## 注意事项
 
 - `src/main.rs` 的 `Cli` 结构带全局 `--cwd` 参数，在 dispatch 之前用 `set_current_dir` 应用；子命令内部再读 `current_dir()` 才是一致的。
-- 新增或删除子命令后，`docs/guides/cli.md` 的总览表与 `tests/functional/test_cli.py` 要同步更新，别只改代码。
+- 新增或删除子命令后，`docs/guides/cli.md` 的总览表与 `tests/functional/cli/test_cli.py` 要同步更新，别只改代码。
 - CLI 层只做参数解析与转发，库能力一律经 `zhuye` 门面的 re-export 引用，不要在 CLI 里重复实现。
 - 注释与文档一律中文；应用层错误用 `anyhow`。
 

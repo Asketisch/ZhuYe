@@ -253,8 +253,8 @@ built-in hooks are disabled by default on serve (exec / TUI keep "unconfigured =
 Stop hooks like verification from running tests in the host cwd. The host of serve is the SDK user's
 process, not the developer themselves.
 - **Profile strategy**: `[profile.release]` uses thin LTO for release
-distribution; `[profile.release-fast]` has no LTO and high parallelism (opt-level 2, incremental) for
-fast local iteration; `[profile.dev]` deliberately disables incremental (see the comments in the root
+distribution; `[profile.release-fast]` has no LTO and high parallelism (`opt-level = 2`, `incremental = false`) for
+fast local iteration; `[profile.dev]` enables `incremental = true` and `debug = "line-tables-only"` (external deps `debug = 0` via `sccache`), while `[profile.test]` disables `incremental` to save disk (see the comments in the root
 Cargo.toml).
 ## Facade Mapping
 

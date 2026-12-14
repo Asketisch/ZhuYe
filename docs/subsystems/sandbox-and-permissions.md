@@ -1,0 +1,36 @@
+# OS 沙箱、路径守卫与审批管线
+
+本参考描述命令语义分类、声明式工具风险、路径沙箱、人工审批以及 macOS Seatbelt / Linux Landlock+seccomp / Windows AppContainer 隔离的跨模块边界。
+
+## 职责与源码事实源
+
+| 环节 | 核心职责与不变式 | 源码 |
+|---|---|---|
+| 命令语义单一事实源 | `CommandSemantics`、`classify_command` / `classify_shell_access`（`hooks` 与 `tools` 共用） | [`command_semantics.rs`](../../crates/resources/permissions/src/command_semantics.rs) |
+| 路径沙箱与写根审批 | `resolve_writable_path_with_approval`（允许根 + `.git`/`.agents`/`.aws` + `PROTECTED_ZHUYE_CHILDREN`） | [`sandbox.rs`](../../crates/abilities/tools/src/sandbox.rs) |
+| 授权与夹紧管线 | `ToolAuthorizer`、`FloorEnforcingTool` 与 `collect_post_hook_reminders` | [`authorizer.rs`](../../crates/abilities/tools/src/approval/authorizer.rs) |
+| 审批门路由 | `ApprovalGate`、`ask_tool_forced`（never-auto）与 `ApproveEdited` 改参重验 | [`gate.rs`](../../crates/abilities/tools/src/approval/gate.rs) |
+| 询问档与外部 Hook | `classify_ask_mode_tool`（Prompt 档共享判定）与 `ShellHook` fail-closed | [`ask_mode.rs`](../../crates/abilities/hooks/src/builtins/ask_mode.rs) |
+| 进程组回收 | `GroupedChild` 取消/超时/丢弃时先杀 Unix 独立进程组再回收子进程 | [`child_process.rs`](../../crates/abilities/tools/src/execution/child_process.rs) |
+| OS 沙箱（Unix） | Seatbelt / Landlock ABI v3 + seccomp；只要启用沙箱，安装失败严禁裸执行 | [`os_sandbox.rs`](../../crates/resources/sandbox/src/os_sandbox.rs) |
+| OS 沙箱（Linux 网络） | `network_filter` 与空目录跳过逻辑（强制检查 workspace 与 `/dev/null`） | [`network_filter.rs`](../../crates/resources/sandbox/src/network_filter.rs) |
+| OS 沙箱（Windows） | `spawn_sandboxed` 接线 `STARTUPINFOEXW.lpAttributeList` 注入 AppContainer | [`windows_ffi.rs`](../../crates/resources/sandbox/src/windows_ffi.rs) |
+| 会话安全与密钥审计 | `apply_permission_layers` / `apply_sandbox_config`、`resolve_secret_reference` 记账 | [`config_map.rs`](../../crates/runtime/session/src/config_map.rs) |
+
+## 主运行路径
+
+- **工具授权与执行**：`ToolExecutionQueue` 按输入顺序切分连续并发安全区间，对非安全工具加串行屏障；先经 `ToolAuthorizer` 合并声明式 `risk_level` / `action_permission_in_mode`、权限规则与 `PreToolUse` hook，命中 `ApproveEdited` 时重写参数并**重跑**沙箱/安全校验。
+- **前后台 Bash 同源**：前台 `bash` 与 [`background_tasks.rs`](../../crates/runtime/core/src/background_tasks.rs) 后台 bash 复用同一份 OS 沙箱策略与 `GroupedChild` 进程组管理。
+- **跨进程壳钩子隔离**：[`shell.rs`](../../crates/abilities/hooks/src/shell.rs) 剥离敏感环境变量，路径式可执行直接拉起，命令串在 Unix 走 `sh -c`、Windows 按 `PATH` 存在 `sh` 时沿用否则回退 `%ComSpec% /D /S /C`。
+
+## 硬约束与故障语义
+
+- **失败即未知（fail-closed）**：权限/沙箱配置读取失败不得退回「允许」；OS 沙箱启用后若初始化失败，绝不回退裸执行（`unopenable_workspace` 等真失败场景必拒）。
+- **子代理沙箱不随父权限扩大**：`ToolContext.subagent_scope == true` 时越界写一律 `PathEscape` 硬拒，不进入 `ask_tool_forced` 询问门。
+- **密钥访问必留脱敏审计**：[`security.rs`](../../crates/runtime/session/src/security.rs) 解析 `secret://` 引用经 `AuditLog` 记录指纹，严禁将明文写进日志或诊断错误。
+
+## 验证命令
+
+```bash
+cargo test -p permissions -p sandbox -p tools -p hooks
+```

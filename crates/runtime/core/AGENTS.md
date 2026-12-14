@@ -17,7 +17,6 @@
 | `src/ledger.rs` | 会话恢复水合单一账本 `SessionLedger`（单次遍历 rollout、`mutable_memory`/`mutable_persona` 恢复与 `handle_rewind` 污染/待办/缓存同步） |
 | `src/prompt_cache.rs` | 系统提示词前缀缓存单一事实源 `PromptPrefixCache` / `PrefixKey`、原子 `invalidate()` 与有界 `patch_todo_section` |
 | `src/reminder.rs` | `SystemReminderEnvelope` 系统提醒统一信封（块式 `wrap` / 内联 `wrap_inline` / 消息包装） |
-| `src/plan/`（已迁至 `session`） | Plan / Goal / SmartPrompt 已通过 `InteractionSource` / `GoalSnapshotSource` / `OpHandler` SPI 抽入 `session::bundled_plugins/`；`AgentThread` 保留只读 `goal_snapshot()` 与 `pending_interactions()` |
 | `src/session_io.rs` | 会话广播序号（`SessionSeq`）、双路扇出（`fan_out_session*`）、best-effort rollout 落盘与权限模式变更通告 |
 | `src/config/` | 会话配置中心：`AgentConfig`、`InheritablePolicy`（子代理策略继承单一入口）与 `handles.rs` 窄化子视图（`NodeRuntimeEnv` / `CompactionHandles` / `CacheHandles`） |
 | `src/agent_thread.rs` | `AgentThread`：持有 submission 通道、`session_event_sender()` 与每 turn / 每 session 的事件分发 |
@@ -60,13 +59,8 @@
 - **后台 shell 生命周期**：复用工具层独立进程组，会话取消或任务丢弃时先终止 Unix 同组后代，再回收直接子进程；自行脱组的后代不在保证范围。
 - **失败任务的排空语义**（`src/background_tasks.rs::drain_undelivered_finished`）：`include_failed=false` 时 failed 任务不得从队列移除，只跳过投递、留在队列供 `background_status` 查询原始退出码。此前无条件 drain 全部终态任务再过滤会静默丢弃 failed 任务（v0.1.19 的 T29 回归）；改动此函数必须同时保住「不投递」与「可查询」两种口径。
 - **side-channel 并发上限**由 `src/side_channel/registry.rs` 的 `MAX_CONCURRENT` 约束，它与子代理工厂的在途上限是两套独立计数器。side-channel 的三条不变式：①取消令牌**独立于主令牌**（非 `cfg.cancel` 子级，registry.start 显式声明）；②事件**不进主历史**——终态经 `fan_out_session` 扇出仅供观察，rollout 由工厂以 `recorder=None` 承诺不落盘；③审批/问答经 approval_bridge 回注原 thread 的 submission sender，**不得**在 side-channel 内绕过主会话审批门。
-- **prompt cache 保温(`src/cache_warming.rs`)有四条不变式**,改动调度器或其钩子点前必读:
-  1. **候选 = wire 请求逐字节克隆**:重放只允许改 `max_tokens=1` 与 `warm_replay` 标记,其余一律不动;且必须用 `model_call` 成功那次的同一 client(同凭据同缓存),不经 `ModelRegistry` 轮询。
-  2. **零污染**:保温重放不写 rollout、不触发 hook、不进 `session_usage`、不发 `TokenCount`、不喂 `CacheBreakDetector`(旁路 `model_call` 天然成立);花费只进 quota_tracker、`WarmingStats` 与 `CacheWarming` 事件 —— 从 TokenCount 流算命中率 / 成本的口径不得被扰动。
-  3. **代际失效**:`AgentConfig::cache_generation` 在 rewind / compact / model / effort / tools / prompt 切换 / 配置重载 / `RegisterTools`(serve)处 bump;任何新增「改变下一请求 wire 前缀」的变更点**必须**同步 bump,否则保温会刷新过期前缀。
-  4. **决策在 llm**:本模块只管调度;`evaluate` / TTL / 延时全部来自 `zhuye_llm::cache_warming` 纯函数,不得在本模块复刻算式。
-- **缓存前缀稳定性纪律(5.3 审计结论)**:一切 turn 边界注入必须走**尾部 user `<system-reminder>` 追加**(append-only),禁止内联 `ChatMessage::System`(fold_system_messages 会折叠进 system 块,改写已发送前缀 → 缓存全量失效;实例修复:PreCompact InjectMessage)。默认模式仍影响前缀的动态点(启用 dynamic_context 时移入尾部):①todos checklist 注入 `compose_prompt_core`(todo 变更即改写 system 首块);②memory 检索结果注入 system 首块(演化/整合时变化);③子代理登记 / 恢复注入(已走 `<system-reminder>` 追加 ✓)。**Prompt Snapshot 只定格稳定 core**:①checklist 回放时按当前值拼回;②memory / persona 注入段纳入快照新鲜度校验(`PromptSnapshotSlot.mutable_memory` / `mutable_persona`,内容变化即本轮重渲染并发请求、随后按新前缀重捕获 —— 会话内写入的记忆 / CLI accept 的偏好不会被首次调用的冻结字节顶掉);③ephemeral 块(Active Tools / skills `(active)` / 固定迭代上限)回放时按本轮新渲染覆盖;当前迭代数只经尾部提醒传递,避免逐次调用改写前缀。改动这条链要同步 live 场景 `memory_write_recall_roundtrip` / `persona_profile_and_prefs` / `skills_activate_toolset`。
-- **插件 `DynamicReminder` 段是请求级临时内容,不是对话历史**:插件提示词段的 `FrozenHeader` 进 system 块,`DynamicReminder`(如 turn-meter)由 `pre_loop` 渲染进 `AgentState.pending_plugin_reminder`,`model_call` 组装请求时作为**尾部** user `<system-reminder>` 消息追加(与 `ephemeral_text` 同型;提醒逐迭代变化,必须保持在尾部,落前缀段会使已发送前缀失效)—— 不写 `state.messages`、不落 rollout。修复原因:曾作为独立 user 消息 append 进持久化历史,Stage 2 默认开启 turn-meter 后逐迭代追加一条(turn_meter 行每次迭代都变,去重永不命中),导致长工具回路上下文膨胀触发 rapid-refill 误熔断,且提醒消息占据请求尾部 user 槽位、破坏「最后一条用户输入」语义(子代理 `context_tail` 窗口、假 provider 按 last-user 路由、google wire contents 角色序列)。改动这条链要同步 `pre_loop` 的 `dynamic_reminder_preserves_frozen_prefix_*` 测试与按 last-user 路由的测试网关(`tests/live/conftest.py` `_route`、`sc_schedule.py` cron router —— 它们须跳过 `<system-reminder>` user 消息)。
+- **prompt cache 保温(`src/cache_warming.rs`)四条不变式**：① **候选 = wire 请求逐字节克隆**（重放只改 `max_tokens=1` 与 `warm_replay` 标记，沿用成功那次同 client，不经 `ModelRegistry` 轮询）；② **零污染**（不写 rollout、不触发 hook、不进 `session_usage`、不发 `TokenCount`、不喂 `CacheBreakDetector`）；③ **代际失效**（`AgentConfig::cache_generation` 在 rewind / compact / model / effort / tools / prompt 切换 / 配置重载 / `RegisterTools` 处 bump，任何改变前缀的点必须同步 bump）；④ **决策在 `llm`**（纯函数 `evaluate`/TTL/延时全来自 `zhuye_llm::cache_warming`，本模块只调度）。
+- **前缀缓存与动态提醒纪律（跨层详情见 `docs/subsystems/prompt-cache-and-compaction.md`）**：一切 turn 边界注入与插件 `DynamicReminder`（如 `turn-meter`）只走**请求级尾部** `<system-reminder>` user 消息，禁止内联 `System` 或写入 `state.messages`/rollout；`PromptPrefixCache` 定格稳定 core，`mutable_memory` / `mutable_persona` 纳入快照新鲜度校验；变动同步 `pre_loop` 的 `dynamic_reminder_preserves_frozen_prefix_*` 与按 last-user 路由的测试网关（`tests/live/conftest.py`、`sc_schedule.py`）。
 - 改了节点行为或事件发射顺序，要同步 `tests/functional/` 下对应的能力用例（断言到字段级），并按根 `AGENTS.md` 的验证矩阵跑 `./tests/run_all.sh functional`。
 - **`TokenCount` 有两种语义，必须用 `turn_total` 区分**：`model_call` 每次成功调用发一条**单次调用快照**（`turn_total = false`）；回合收尾时 `submission_loop/turn_runner.rs` 另发一条**回合累计**（`turn_total = true`，数字 = 本回合逐次调用的累计，`provider` / `credential_label` / `model` 均为 `None`）。消费方把两者**一并累计**会让会话总量与费用翻倍 —— GUI 的 `sessionTotal` / `sessionCost` 因此只累计 `turn_total = false` 的事件。
 
@@ -89,3 +83,6 @@
 ## 深入阅读
 
 - [docs/architecture/architecture.md](../../../docs/architecture/architecture.md) —— §4 一轮执行与状态转移、§5 节点上下文与能力装配
+- [docs/subsystems/prompt-cache-and-compaction.md](../../../docs/subsystems/prompt-cache-and-compaction.md) —— 前缀缓存、动态提醒与压缩链路
+- [docs/subsystems/subagent-and-orchestration.md](../../../docs/subsystems/subagent-and-orchestration.md) —— 异步子代理与 Goal 回合内结算
+- [crates/runtime/session/AGENTS.md](../session/AGENTS.md) —— Plan / Goal / SmartPrompt SPI 托管入口

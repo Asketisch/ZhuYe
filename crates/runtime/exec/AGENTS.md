@@ -18,7 +18,7 @@ headless 与 serve 的共享装配层：读参数、bootstrap 会话、把协议
 | `src/jsonl.rs` | JSONL 事件格式化 writer（仅由 `SessionEventBus` 独占写线程调用） |
 | `src/runtime_config.rs` | 运行时配置构造器：tracing 初始化、telemetry sink、`build_quota_tracker` 适配（映射收口在 `config`） |
 | `src/reload.rs` | 配置热重载：registry 替换、`ZhuyeConfig::diff` 全量枚举差集分发、事件推送（经 `SessionEventBus` 投递） |
-| `src/builtin_hooks.rs` | 内置上下文注入 hooks（AGENTS.md 注入等），归属 exec 层不进引擎循环 |
+| `src/builtin_hooks.rs` | 内置上下文注入 hooks 导出桥梁（委托 `zhuye_session::hooks`：`AgentsMdHook` / `CrossSessionRecallHook`），不进引擎循环 |
 
 ## 本地契约与同步点
 

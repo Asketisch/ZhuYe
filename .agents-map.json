@@ -1,0 +1,53 @@
+{
+  "exclude_dirs": [
+    "target",
+    "dist",
+    "node_modules",
+    "__pycache__"
+  ],
+  "structure_exclude_dirs": [
+    "assets",
+    "examples",
+    "benches",
+    "docs",
+    "tests",
+    "fixtures",
+    "wit",
+    "prompts"
+  ],
+  "ignore_structure_paths": [
+    "crates/runtime/py/python",
+    "scripts/dev",
+    "plugins/plugin-demo/servers",
+    "plugins/plugin-demo/wasm",
+    "crates/protocol/protocol/src/event_msg"
+  ],
+  "ignore_stale_paths": [
+    "cache/models-dev.json"
+  ],
+  "thresholds": {
+    "root_max_lines": 200,
+    "doc_max_lines": 130,
+    "min_sources": 20,
+    "root_max_sources": 10,
+    "max_child_dirs": 15
+  },
+  "governance": {
+    "lessons_file": "LESSONS.md",
+    "standards_file": "docs/code-standards.md",
+    "subsystems_dir": "docs/subsystems",
+    "contributors_file": "docs/contributors.md",
+    "promotion_threshold": 3,
+    "lessons_max_lines": 400,
+    "rework_window_hours": 48,
+    "large_commit_lines": 300,
+    "retro_commit_interval": 20,
+    "autonomy": {
+      "doc_sync": "auto",
+      "lessons_evolution": "auto",
+      "local_guard": "auto",
+      "global_guard": "propose",
+      "restructure": "propose"
+    }
+  }
+}

@@ -38,3 +38,5 @@ jobs:
       # 作废说法文档门禁:规则演进后旧表述残留在现状文档里即失败
       # (历史/归档目录豁免;原 ci.yml docs-stale-phrases job)。
       - run: python3 scripts/check_stale_doc_phrases.py
+      # AGENTS 地图、治理文档、行数预算、路径断言与映射表门禁。
+      - run: python3 scripts/check_agents_map.py

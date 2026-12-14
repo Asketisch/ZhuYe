@@ -73,7 +73,7 @@
 |---|---|
 | `fs/src/lib.rs` | 数据目录解析与原子写实现 |
 | `permissions/src/command_semantics.rs` | Bash 命令分类单一事实源(`CommandSemantics`:只读/风险/重定向/子命令解析,`hooks` 与 `tools` 共用) |
-| `config/src/schema/mod.rs` | 配置数据结构定义处（配套 `schema/diff.rs` 的全量枚举 `ConfigSection` / `ConfigDiff` 与 `ZhuyeConfig::diff`；`schema/provider.rs` 的配额构造直接委托 `zhuye_llm::QuotaConfig`） |
+| `config/src/schema/mod.rs` | 配置数据结构定义处（配套 `config/src/schema/diff.rs` 的全量枚举 `ConfigSection` / `ConfigDiff` 与 `ZhuyeConfig::diff`；`config/src/schema/provider.rs` 的配额构造直接委托 `zhuye_llm::QuotaConfig`） |
 | `config/src/schema/model_group.rs` | 模型组(`[[model_group]]`)schema:**唯一的模型接入单元**,组 id 即模型 spec 前缀与池名;`endpoint` 支持 openai / anthropic / ollama / google / cursor |
 | `config/src/schema/legacy.rs` | v1 固定接入段(`[anthropic]` / `[openai]` / `[ollama]`)schema:仅用于读入旧配置并迁移,不参与序列化 |
 | `config/src/load.rs` | 配置加载 + **v1→v2 迁移**(旧固定段 → 等价模型组,幂等;`load_from_str` / `load_from_file` / `load_default` 全跑迁移) |
@@ -95,4 +95,6 @@
 - [docs/guides/configuration.md](../../docs/guides/configuration.md) —— 配置段与环境变量的完整说明
 - [docs/plugins/overview.md](../../docs/plugins/overview.md) —— 插件体系总览
 - [docs/plugins/dev-guide.md](../../docs/plugins/dev-guide.md) —— 插件开发指南
+- [docs/subsystems/sandbox-and-permissions.md](../../docs/subsystems/sandbox-and-permissions.md) —— OS 沙箱、路径守卫与审批管线
+- [docs/subsystems/plugin-runtime.md](../../docs/subsystems/plugin-runtime.md) —— Plugin v2 双轨运行时与热重载
 - [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— 全局分层与数据流

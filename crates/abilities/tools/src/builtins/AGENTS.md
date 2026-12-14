@@ -21,7 +21,7 @@
 | `human/` | 人机交互 | ask_user / ask_user_question / request_human_input / brief |
 | `plan/` | Plan mode | enter_plan_mode / exit_plan_mode / plan_write |
 | `exec/` | 命令执行与 worktree 切换 | bash / echo / enter_worktree / exit_worktree |
-| `meta/` | 引擎自省与调度基建 | tool_search / deferred_call / context_remaining / background_status |
+| `meta/` | 引擎自省与调度基建 | tool_search / deferred_call / context_remaining / background_status / background_wait / background_kill |
 
 ## 本地契约与同步点
 

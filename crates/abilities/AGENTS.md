@@ -45,7 +45,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 - grep 两种模式逐行扫描,单行超过 32 MiB 时显式报错;BM25 两遍扫描统计和评分。
 - `tools` → `hooks` 是**单向依赖**;`hooks` 不得反向依赖 `tools` —— hook 事件不携带 `ToolContext`,因此能绕开成环。
 - `prompt` 处在依赖链上游:`tools` 依赖它,它自身依赖 `llm` 与 `config` 做 provider 相关的提示词装配。
-- 共享核心提示词注明运行时官方名称「烛夜」,与宿主自定义代理角色区分;文案位于 `prompts/default.md` 的 `system.product-identity`。
+- 共享核心提示词注明运行时官方名称「烛夜」,与宿主自定义代理角色区分;文案位于 `prompt/prompts/default.md` 的 `system.product-identity`。
 
 ## 跨层边界
 
@@ -93,5 +93,6 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 
 - [docs/specs/tools-and-hooks.md](../../docs/specs/tools-and-hooks.md) —— 工具与 hook 的完整系统说明(内置工具契约、事件 / 决策协议、队列模型)
 - [docs/specs/prompts.md](../../docs/specs/prompts.md) —— 提示词体系与外置资源
+- [docs/subsystems/prompt-cache-and-compaction.md](../../docs/subsystems/prompt-cache-and-compaction.md) —— 跨 crate 前缀缓存、动态提醒与压缩链路
 - [docs/guides/configuration.md](../../docs/guides/configuration.md) —— 与本层能力相关的配置段
 - [docs/architecture/architecture.md](../../docs/architecture/architecture.md) —— 全局分层与数据流
