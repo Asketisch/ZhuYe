@@ -29,7 +29,7 @@ Python `__version__` / TS package.json),用 `scripts/release_sdk.sh` 维护:
 | `npm-platform` | 6 平台子包组装(binary + 动态生成 manifest) |
 | `pypi` | 6 平台 wheel(maturin 自动平台 tag,内嵌二进制) |
 | `pypi-sdist` | 纯源码 sdist + `twine check` |
-| `pypi-publish` | 统一上传所有 wheel / sdist 到 PyPI |
+| `pypi-publish` | 统一上传所有 wheel / sdist 到 PyPI(先按 PyPI JSON API 剔除已发布产物,重跑幂等) |
 | `npm` | 主包 `zhuye` 发布(发布前动态注入 6 平台子包的 `optionalDependencies`，并在发布后执行 registry 真实安装验证) |
 
 平台矩阵是 6 个:`darwin-arm64` / `darwin-x64` / `linux-x64` /
@@ -80,6 +80,12 @@ Publisher**,不能只登记主包。
   保留 3 天,tag 发版的保留 30 天。
 - 版本已经发布过的提交(比如刚发完版的 main)演练到 `npm publish --dry-run`
   会报「cannot publish over」,流水线按幂等口径视为通过。
+- **重跑幂等**:PyPI 文件名一经发布不可覆盖(同内容重传也报 `400 File
+  already exists`)。发布迭代中途取消后再重跑时,`pypi-publish` 以 PyPI
+  JSON API 按文件名预检,已发布的产物从上传清单剔除;全部已存在则发布
+  步骤按幂等口径跳过(0.1.25 实证:被取消的 run 已把 7 个文件全部发布,
+  重跑的统一发布被首个同名文件拒绝)。npm 侧同理由 `publish --dry-run` +
+  `npm view` 回退保证幂等。
 - 两条演练的 `cli` release 编译共用同一份 Actions 缓存(`shared-key:
   release-cli`),`release-sdks` 因此排在 `release` 之后调度;插件腿不挂缓存,
   把 10 GB 的仓库级缓存额度留给 CI。

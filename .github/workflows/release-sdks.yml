@@ -536,8 +536,37 @@ jobs:
           # 6 平台 wheel + 1 sdist
           test "$(ls dist/* | wc -l)" -ge 7 || { echo "FAIL: wheel/sdist 数量不足"; exit 1; }
 
+      - name: 剔除 PyPI 已存在的同名产物(重跑幂等)
+        id: dedupe
+        # PyPI 文件名一经发布即不可覆盖(同内容重传也报 400 File already
+        # exists):发布迭代中途取消后再重跑时,产物可能已由上一次 run
+        # 发布(0.1.25 实证:上一次 run 被取消,但 PyPI 侧 7 个文件已全部
+        # 落地,重跑的统一发布被首个同名文件拒绝)。以 JSON API 按文件名
+        # 预检剔除;全部已存在则发布步骤按幂等口径跳过,与 npm 侧
+        # `publish --dry-run` 守卫同一哲学。API 查询失败按空清单处理,
+        # 不误删新文件,首次发布行为不变。
+        run: |
+          set -euo pipefail
+          version=$(basename "$(ls dist/*.tar.gz | head -1)" | sed -E 's/^zhuye-(.+)\.tar\.gz$/\1/')
+          existing=$(curl -sf "https://pypi.org/pypi/zhuye/${version}/json" \
+            | python3 -c "import sys,json; print('\n'.join(f['filename'] for f in json.load(sys.stdin)['urls']))" || true)
+          remaining=0
+          for f in dist/*; do
+            name=$(basename "$f")
+            if [ -n "$existing" ] && printf '%s\n' "$existing" | grep -Fxq "$name"; then
+              echo "已在 PyPI,剔除: $name"
+              rm "$f"
+            else
+              remaining=$((remaining + 1))
+            fi
+          done
+          echo "待发布文件数: $remaining"
+          echo "remaining=$remaining" >> "$GITHUB_OUTPUT"
+
       - name: 发布到 PyPI(OIDC,无 token)
-        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+          && steps.dedupe.outputs.remaining != '0'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
