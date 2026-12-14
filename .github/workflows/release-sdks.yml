@@ -139,11 +139,14 @@ jobs:
   # linux-arm64 用 GitHub 官方 arm runner;若不可用,退化方案是
   # ubuntu-latest + cross 交叉编译(本仓库暂未配置)。
   # ─────────────────────────────────────────────────────────────────────
-  # [win32-arm64 暂停发布] zhuye-win32-arm64 新包名被 npm 垃圾检测拦截
-  # (2026-12-14 实测:真实包与空探针包、win32-x64 新名探针均 403,
-  # 名称模式触发,非内容问题;申诉见 https://npmjs.com/support)。
-  # 恢复办法:删除下面三处 win32-arm64 的注释行(每处已标注)
-  # 并还原主包 optionalDependencies 的 slugs 列表(见 npm job 步骤)。
+  # [win32-arm64 仅 npm 侧暂停] zhuye-win32-arm64 子包新名被 npm 垃圾
+  # 检测拦截(2026-12-14 实测:真实包与空探针包、win32-x64 新名探针均
+  # 403,名称模式触发,非内容问题;申诉见 https://npmjs.com/support)。
+  # binaries 与 pypi 两条线照常构建 win32-arm64(PyPI 已实证不受影响;
+  # binaries 产物同时是 pypi wheel 的下载源,摘掉会断链——run
+  # 49258380409 的 PyPI(win32-arm64) 即因此 "Artifact not found")。
+  # 恢复办法:仅恢复 npm-platform 矩阵的 win32-arm64 项(已标注)
+  # 并还原主包 optionalDependencies 中的同一项(见 npm job 步骤)。
   binaries:
     name: binaries(${{ matrix.slug }})
     needs: gate
@@ -175,11 +178,10 @@ jobs:
             runner: windows-latest
             exe: '.exe'
             target: ''
-          # [暂停 win32-arm64] npm 新包名垃圾检测拦截,申诉通过后恢复本项:
-          #- slug: win32-arm64
-          #  runner: windows-11-arm
-          #  exe: '.exe'
-          #  target: ''
+          - slug: win32-arm64
+            runner: windows-11-arm
+            exe: '.exe'
+            target: ''
     steps:
       - name: Checkout
         uses: actions/checkout@v7
