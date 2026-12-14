@@ -638,17 +638,33 @@ mod tests {
                 true,
             )
             .unwrap();
-        // 第一批读到 "one"(或更多)。
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        let (first, _) = session.read_delta();
-        assert!(first.stdout.contains("one"), "{}", first.stdout);
-        // 等第二行。
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let (second, _) = session.read_delta();
+        // 第一批读到 "one"。修复原因(windows-11-arm run 49257199016):
+        // ARM 模拟层启动 sh 较慢,120ms 定时点可能在首行落盘前到达,
+        // 定长 sleep 把启动噪声当断言失败。改轮询等增量出现(下限 5s,
+        // 与 wait_for 同纪律),时序只影响等待时长、不影响断言口径。
+        let mut first_stdout = String::new();
+        for _ in 0..100 {
+            let (delta, _) = session.read_delta();
+            first_stdout.push_str(&delta.stdout);
+            if first_stdout.contains("one") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(first_stdout.contains("one"), "{first_stdout}");
+        // 等第二行(同样轮询;此时 sleep 0.3 已过半,不会等太久)。
+        let mut second_stdout = String::new();
+        for _ in 0..100 {
+            let (delta, _) = session.read_delta();
+            second_stdout.push_str(&delta.stdout);
+            if second_stdout.contains("two") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         assert!(
-            !second.stdout.contains("one") && second.stdout.contains("two"),
-            "增量应不含已读内容:{}",
-            second.stdout
+            !second_stdout.contains("one") && second_stdout.contains("two"),
+            "增量应不含已读内容:{second_stdout}"
         );
     }
 

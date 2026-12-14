@@ -13,7 +13,7 @@ from typing import Any
 
 from wire import first_event, msg_types
 
-from plan_harness import (APPROVE, drive_plan_turn, echo, echo_json, exit_plan,
+from plan_harness import (APPROVE, drive_plan_turn, echo, echo_json, echo_text, exit_plan,
                           mode_changes, plan_write, say, script, single_terminal,
                           wait_any, write_file)
 
@@ -47,9 +47,15 @@ def test_D1_先steer后revise_反馈确定进入修订请求(sandbox, serve_sess
 
 def test_D2_先revise后steer_反馈不丢失(sandbox, serve_session, mock_script) -> None:
     """时序探针:revise 先发、steer 后发 —— 反馈仍须到达某个后续模型请求
-    (无论并入本回合修订后请求还是下一回合输入合并,历史里必须可见)。"""
+    (无论并入本回合修订后请求还是下一回合输入合并,历史里必须可见)。
+
+    步数说明(2026-12-14):check_stop 收尾前收割待注入 steering 并续跑
+    一轮后,被打回回合会多消耗一次模型请求——say("v1 已被打回")之后
+    引擎直接以转向消息续跑,下一脚本步 echo() 即在**本回合**回显
+    (反馈本回合已送达);下一回合探测再回显一次确认历史留存。
+    故脚本增设尾步 say("收尾") 并对**第二回显**断言(见下)。"""
     steps = script(plan_write("v1.md", _PLAN_V1), exit_plan(), say("v1 已被打回"),
-                   echo(), say("收尾"))
+                   echo(), echo(), say("收尾"))
     with serve_session(args=["--plan-mode"],
                        env=sandbox.mock_env(mock_script(steps))) as session:
         state: dict[str, Any] = {"steered": False}
@@ -65,8 +71,16 @@ def test_D2_先revise后steer_反馈不丢失(sandbox, serve_session, mock_scrip
                               "items": [{"type": "text", "text": "D2-反馈:反序送达"}]})
 
         sid = session.send({"type": "user_input", "items": [{"type": "text", "text": "出方案"}]})
-        session.collect(sid, timeout=60.0, on_event=on_event)
-        # 下一回合:echo 探测反馈已进历史。
+        first = session.collect(sid, timeout=60.0, on_event=on_event)
+        # 反馈应已在本回合续跑轮的请求里(收割行为),或并入下一回合;
+        # 两种落点都接受:先看本回合回显,无则看探测回合——但探测回合的
+        # 回显文本必须可解析(echo_json 对纯文本说"收尾"会抛,属脚本步错位)。
+        first_text = echo_text(first)
+        if "D2-反馈:反序送达" in first_text:
+            # 本回合已送达(新收割行为):修订请求必带改写文本与反馈。
+            flat = json.dumps(echo_json(first), ensure_ascii=False)
+            assert "The user requested changes to the plan" in flat, flat[:400]
+        # 下一回合:echo 探测反馈已进历史(无论本回合是否已注入,历史都应留存)。
         probe = session.submit({"type": "user_input", "items": [{"type": "text", "text": "查看"}]})
         flat = json.dumps(echo_json(probe), ensure_ascii=False)
         assert "D2-反馈:反序送达" in flat, flat[:400]
