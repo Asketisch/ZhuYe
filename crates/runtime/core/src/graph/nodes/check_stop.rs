@@ -59,6 +59,25 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         }
     }
 
+    // ── 待注入 steering 收尾前收割(防 tool_call_begin 后入队竞态丢消息)──
+    // 修复原因:转向消息在 tool_call_begin 之后、模型返回纯文本之前入队时,
+    // step 回环已错过注入点,下一个安全点本应是「带转向续跑一轮 model_call」。
+    // 若直接 dispatch Stop 并收尾,队列里的消息不会被任何一轮模型看到,
+    // rollout 里也没有落盘(注入才落盘)—— e2e-gateway 的 steer 场景在
+    // CI 慢机上稳定复现(run 49243085923:两项断言 FAIL,而 attachment
+    // 场景因带 sleep 0.6 窗口而通过)。故收尾判定前先收割:有待注入
+    // turn 级消息就注入并回 PreLoop 续跑一轮,模型据此再作答。
+    // 注入条数仍受 MAX_MID_TURN_STEERING 上限约束(超限丢弃并 warn),
+    // 收割后队列已空,Stop hook 不会被重复否决触发死循环。
+    if super::has_pending_turn_steering(ctx) {
+        super::harvest_turn_boundary_steering(state, ctx).await;
+        // harvest 内部 drain_all 后若全部因上限丢弃/空 items,state 未变,
+        // 仍回 PreLoop 会空转一轮再回 check_stop(队列已空,自然收尾);
+        // 有实际上文注入时则模型在下一轮基于转向续答。不在此重复判定,
+        // 避免与注入实现的两处规则漂移。
+        return Some(GraphNode::PreLoop);
+    }
+
     // Stop hook 可通过 `Stop` 事件否决纯文本完成（例如 `plan-mode` 或 `verification` 守卫）。
     let decision = ctx
         .hook_engine
@@ -601,6 +620,60 @@ mod tests {
         assert!(
             registry.has_pending(),
             "别的回合的条目应原样留在表里,等它自己的回合来取"
+        );
+    }
+
+    /// 收尾竞态回归:转向消息在 tool_call_begin 之后、模型返回纯文本
+    /// 之前入队时,step 回环已错过注入点 —— check_stop 收尾前必须
+    /// 收割队列并续跑(PreLoop),否则消息既进不了模型上下文也
+    /// 不落盘。证据:e2e-gateway run 49243085923 中 steer 两项断言
+    /// 在 CI 慢机上 FAIL(rollout 无转向文本),本地快机时序下
+    /// step 回环恰好赶上注入而假绿,故在此用确定性单测锁定:
+    /// 队列预置待注入消息时 check_stop 必须返回 PreLoop 且消息
+    /// 进历史并落盘;队列为空时保持原收尾(None)。
+    #[tokio::test]
+    async fn pending_steering_at_stop_is_harvested_and_turn_continues() {
+        let mut ctx = minimal_ctx(Arc::new(HookEngine::new()));
+        let recorder = Arc::new(CapturingRecorder::default());
+        ctx.recorder = Some(recorder.clone());
+        let sq = Arc::new(parking_lot::Mutex::new(
+            crate::steering_queue::SteeringQueue::new(),
+        ));
+        sq.lock().push(
+            crate::steering_queue::SteeringPriority::Now,
+            vec![zhuye_protocol::UserInputItem::Text {
+                text: "改用方案 B:不要写文件,只汇报。".into(),
+            }],
+        );
+        ctx.steering_queue = Some(sq.clone());
+        let mut state = AgentState::default();
+
+        let next = check_stop(&mut state, &ctx).await;
+
+        assert_eq!(
+            next,
+            Some(GraphNode::PreLoop),
+            "待注入 steering 存在时回合必须续跑,不能直接收尾丢消息"
+        );
+        assert_eq!(
+            state.messages.messages.len(),
+            1,
+            "转向消息应注入一条 user 消息"
+        );
+        let text = user_text(&state.messages.messages[0]);
+        assert!(text.contains("改用方案 B"), "转向文本应进模型上下文:{text}");
+        // Now 优先级为裸文本(不包裹 system-reminder)。
+        assert!(!text.contains("<system-reminder>"), "Now 档不应包裹:{text}");
+        // 落盘:rollout 可见转向文本(resume 不丢中途指示)。
+        let recs = recorder.0.lock().clone();
+        let joined = format!("{recs:?}");
+        assert!(joined.contains("改用方案 B"), "转向消息应落盘:{joined}");
+        assert!(sq.lock().is_empty(), "收割后队列应已空");
+        // 再判一次:队列已空 → 正常收尾,不重复续跑。
+        assert_eq!(
+            check_stop(&mut state, &ctx).await,
+            None,
+            "收割后队列为空时应正常收尾"
         );
     }
 }

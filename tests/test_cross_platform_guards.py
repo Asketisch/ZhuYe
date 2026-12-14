@@ -47,6 +47,43 @@ def _strip_comments(text: str) -> str:
     return LINE_COMMENT_RE.sub("", text)
 
 
+def _cfg_scope_is_windows(lines: list[str], target_idx: int) -> bool:
+    """判定 target_idx 是否位于 #[cfg(...)] 的 windows 分支内。
+
+    与 _has_platform_cfg_scope 的区别:方向正确 —— unix 分支内的
+    rustix/libc 引用不是 windows 缺边(它们在 unix 构建可见)。
+    向上回溯包裹块,取最近的外层 cfg:
+    - 含 ``windows`` 且非 ``not(windows)`` → True;
+    - 含 ``unix`` 或 ``not(windows)`` → False;
+    - 无 cfg 包裹 → False(不在 windows 块内)。
+    """
+    brace_depth = 0
+    for idx in range(target_idx, -1, -1):
+        line = lines[idx]
+        for ch in reversed(line):
+            if ch == "}":
+                brace_depth += 1
+            elif ch == "{":
+                brace_depth -= 1
+                if brace_depth < 0:
+                    attr_window = "\n".join(lines[max(0, idx - 6): idx + 1])
+                    m = PLATFORM_CFG_RE.search(attr_window)
+                    if m:
+                        seg = m.group(0)
+                        if "not(windows)" in seg or "unix" in seg:
+                            return False
+                        return "windows" in seg
+                    brace_depth = 0
+        if brace_depth == 0 and idx >= target_idx - 12:
+            m = PLATFORM_CFG_RE.search(line)
+            if m:
+                seg = m.group(0)
+                if "not(windows)" in seg or "unix" in seg:
+                    return False
+                return "windows" in seg
+    return False
+
+
 def _has_platform_cfg_scope(lines: list[str], target_idx: int) -> bool:
     """向上回溯大括号作用域，判断目标行是否位于平台 `#[cfg(...)]` 块或模块内。"""
     brace_depth = 0
@@ -108,6 +145,114 @@ class CrossPlatformGuardsTest(unittest.TestCase):
             [],
             "发现未受平台 #[cfg(...)] 门控的 /tmp OS/进程调用: "
             + "; ".join(tmp_violations),
+        )
+
+    def test_windows_gated_crate_refs_have_dep_edges(self) -> None:
+        """#[cfg(windows)] 块内引用的外部 crate 必须在 Cargo.toml 有依赖边。
+
+        修复原因(2026-12-14,run 49243086420):0b4f36d 依赖裁剪删掉
+        shell 的 tracing 边,但 lib.rs 仅在 #[cfg(windows)] 的 Job
+        Object 块内用 tracing::warn! —— Unix/macOS 构建不可见,
+        跨平台 job 又不含 shell,直到 release windows 腿才爆 E0433。
+        本守卫在无 Windows 机器上静态拦截同类漏边:扫每个 crate 的
+        cfg(windows) 块内 ``<name>::`` 前缀,与其 Cargo.toml 的
+        依赖名集合比对(workspace 依赖虚名以 key 为准)。
+        """
+        import tomllib
+
+        known_prefixes = {
+            "std", "core", "alloc", "self", "crate", "super",
+            # 限定路径中间段(io::Error / fs::read 等)与属性内的伪路径
+            # (clippy::)、类型片段(u32::try_from 等)都不是 crate 根。
+            "io", "fs", "os", "path", "process", "net", "mem", "str",
+            "slice", "vec", "option", "result", "marker", "cmp",
+            "clippy", "rustfmt", "u8", "u16", "u32", "u64", "u128", "usize",
+            "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+            "bool", "char", "str", "never",
+            # 方法名/链式调用词形(.collect() / .watch() 等)与模块内
+            # 相对路径段(platform::imp、helpers::)不是外部 crate 根。
+            "collect", "watch", "imp", "helpers", "platform",
+            "os_sandbox", "path_guard",
+        }
+        # 包名 → lib 名映射(全 workspace):依赖以包名书写(shell 的
+        # windows-sys / core),源码以 lib 名引用(zhuye_core)。
+        # 含 std/tokio::fs 等限定路径的根段则在行内跳过(见下)。
+        pkg_to_lib: dict[str, str] = {}
+        for any_toml in CRATES_DIR.rglob("Cargo.toml"):
+            try:
+                any_data = tomllib.loads(any_toml.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pkg = any_data.get("package", {}).get("name", "")
+            lib = any_data.get("lib", {}).get("name", "")
+            if pkg and lib:
+                pkg_to_lib[pkg.replace("-", "_")] = lib.replace("-", "_")
+        violations: list[str] = []
+
+        for toml_path in sorted(CRATES_DIR.rglob("Cargo.toml")):
+            crate_dir = toml_path.parent
+            src_dir = crate_dir / "src"
+            if not src_dir.exists():
+                continue
+            try:
+                data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            declared: set[str] = set()
+            for section in (
+                data.get("dependencies", {}),
+                data.get("dev-dependencies", {}),
+                data.get("build-dependencies", {}),
+            ):
+                declared |= {k.replace("-", "_") for k in section}
+            # 依赖 key 是包名;源码引用 lib 名 —— 两边都入集。
+            declared |= {pkg_to_lib.get(k, k) for k in list(declared)}
+            for target_key, target_val in data.get("target", {}).items():
+                if "windows" not in target_key:
+                    continue
+                for sub in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    declared |= {k.replace("-", "_") for k in target_val.get(sub, {})}
+            # 本 crate 的 lib 名([[lib]] name 或包名)不是外部引用
+            lib_name = (
+                data.get("lib", {}).get("name")
+                or data.get("package", {}).get("name", "")
+            ).replace("-", "_")
+            if lib_name:
+                declared.add(lib_name)
+
+            for rs_path in sorted(src_dir.rglob("*.rs")):
+                rel = rs_path.relative_to(ROOT).as_posix()
+                stripped = _strip_comments(
+                    rs_path.read_text(encoding="utf-8", errors="replace")
+                )
+                lines = stripped.splitlines()
+                for idx, line in enumerate(lines):
+                    if not _cfg_scope_is_windows(lines, idx):
+                        continue
+                    # 只看裸 crate 根引用(x::),跳过限定路径(std::/tokio:: 的
+                    # 后续段、a::b::c 的中间段):行首或非标识符字符后的首段才算根。
+                    # 跳过属性行(#[allow(clippy::...)])与限定路径续段:
+                    # 命中点前若紧邻 ``::`` 或行内更早出现 ``ident::`` 链,
+                    # 则该段是路径中间段而非 crate 根(std::fs 的 fs)。
+                    for m in re.finditer(r"(?<![A-Za-z0-9_:])([a-z_][a-z0-9_]*)::", line):
+                        name = m.group(1)
+                        if name in known_prefixes or name in declared:
+                            continue
+                        prefix = line[: m.start(1)]
+                        if prefix.rstrip().endswith("#[") or "allow(" in prefix or "deny(" in prefix or "warn(" in prefix:
+                            continue
+                        if re.search(r"[A-Za-z0-9_]+::$", prefix):
+                            continue
+                        if prefix.rstrip().endswith("."):
+                            continue
+                        violations.append(
+                            f"{rel}:{idx + 1}: cfg(windows) 块内引用 crate "
+                            f"{name} 但 Cargo.toml 无依赖边: {line.strip()[:100]}"
+                        )
+        self.assertEqual(
+            violations,
+            [],
+            "windows 门控 crate 引用缺依赖边: " + "; ".join(violations),
         )
 
     def test_cross_platform_wrappers_remain_intact(self) -> None:

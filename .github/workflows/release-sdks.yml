@@ -313,14 +313,29 @@ jobs:
       - name: 发布到 npm(OIDC + provenance)
         # 新包 + provenance 要求显式 access public,否则 EUSAGE 拒绝。
         # 幂等:与主包同理,重跑时已发布版本跳过,避免误红。
+        # 修复原因(v0.1.25 run 49243086474):zhuye-win32-arm64 从未在
+        # registry 建包,Trusted Publishing(OIDC)不能创建新包 → PUT 404
+        # "Not found"(其余 5 个子包历版均成功)。故包不存在时先走 OIDC,
+        # 失败再用环境密钥 NPM_TOKEN 首发引导(仅建包首版;建包后该版本
+        # 已存在 → 走跳过分支,后续版本仍走 OIDC)。Token 需在 npmjs.com
+        # 账号下签发并保存为 repository environment ``npm`` 的机密。
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           cd "sdks/npm-platform/zhuye-${{ matrix.slug }}"
           VERSION=$(node -p "require('./package.json').version")
           if npm view "zhuye-${{ matrix.slug }}@$VERSION" version >/dev/null 2>&1; then
             echo "zhuye-${{ matrix.slug }}@$VERSION 已在 registry,跳过发布"
+          elif npm publish --provenance --access public; then
+            echo "zhuye-${{ matrix.slug }}@$VERSION 经 OIDC 发布成功"
+          elif [ -n "${NPM_TOKEN:-}" ]; then
+            echo "OIDC 发布未成功(新包首发 Trusted Publishing 不可建包),改用 NPM_TOKEN 首发引导…" >&2
+            npm publish --access public
           else
-            npm publish --provenance --access public
+            echo "FAIL: OIDC 发布失败且未配置 NPM_TOKEN 引导密钥" >&2
+            echo "处理:在 npmjs.com 签发 automation token,存为 environment npm 的 NPM_TOKEN 机密后重跑本 job。" >&2
+            exit 1
           fi
 
   # ─────────────────────────────────────────────────────────────────────

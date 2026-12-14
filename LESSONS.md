@@ -1,4 +1,4 @@
-<!-- reviewed-through: 2256a31 (2026-12-14 14:43 +0800) -->
+<!-- reviewed-through: 2c971f9 (2026-12-14) -->
 # 工程错题本（Lessons Learned）
 
 修改代码前先核对本文件与 [docs/code-standards.md](docs/code-standards.md)：记录已发生过的真实回归、返工簇与 CI 红灯根因。
@@ -15,6 +15,16 @@
 - 证据：`109d5fa`（2026-12-13，`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红，需拆分为新契约用例 + `unopenable_workspace` 真 fail-closed 探针）。
 - 检查动作：修改错误边界或降级条件前，`git grep` 原错误分支名与对应测试探针，确保不变量测试仍指向真实可触发的失败路径。
 - Seen 1× (2026-12-13).
+
+**依赖裁剪须核对平台门控引用,发布矩阵须经一次新包首发验证。**
+- 证据：`0b4f36d`（2026-12-14，run 49243086420）删 shell 的 tracing 边，但 Job Object 降级日志仅在 `#[cfg(windows)]` 内引用——Unix/macOS 全绿、Windows release 腿 E0433；`49243086474`（2026-12-14）zhuye-win32-arm64 从未建包故 OIDC 首发 PUT 404，手动首发又撞 npm 垃圾检测 403。
+- 检查动作:裁剪依赖后跑 cargo check --target x86_64-pc-windows-gnu -p <crate> 或全 workspace;平台门控 crate 引用由 tests/test_cross_platform_guards.py::test_windows_gated_crate_refs_have_dep_edges L2 守卫拦截。
+- Seen 1× (2026-12-14).
+
+**e2e 时序竞态在快机假绿、慢机必红时,须下沉确定性单测而非放宽断言。**
+- 证据：`49243085923`（2026-12-14）e2e-gateway 的 steer 两项在 CI FAIL——转向消息在 `tool_call_begin` 后入队错过 step 注入点，`check_stop` 直接收尾丢消息；本地快机 step 回环赶上注入恒绿。
+- 检查动作:同类场景的修复须以队列预置的确定性单测锁定(pending_steering_at_stop_is_harvested_and_turn_continues),并做禁用修复必红的反向验证;不得以加 sleep 或放宽断言代替。
+- Seen 1× (2026-12-14).
 
 ## 已晋升至永久规范
 

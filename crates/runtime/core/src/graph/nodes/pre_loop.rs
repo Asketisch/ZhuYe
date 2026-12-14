@@ -1058,11 +1058,31 @@ const MAX_MID_TURN_STEERING: u32 = 16;
 ///
 /// step 回环入口见 [`inject_step_boundary_steering`]。
 async fn inject_turn_boundary_steering(state: &mut AgentState, ctx: &NodeContext) {
+    harvest_turn_boundary_steering(state, ctx).await;
+}
+
+/// 收割 turn 边界 steering 队列并注入上下文(落盘同 [`inject_turn_boundary_steering`])。
+///
+/// 修复原因(check_stop 收尾竞态):模型已返回纯文本(无工具调用)时
+/// 若 steering 恰在 tool_call_begin 之后、文本返回之前入队,下一
+/// 安全点本应是带消息续跑一轮,但 check_stop 直接放行收尾会丢弃
+/// 已入队未注入的转向消息。故 check_stop 在判 Stop 前先调用本函数
+/// 检查队列:有待注入消息则注入并回 PreLoop 续跑。此入口与
+/// pre_loop 入口共用同一 drain_all + 落盘实现,避免两处收割规则漂移。
+pub(crate) async fn harvest_turn_boundary_steering(state: &mut AgentState, ctx: &NodeContext) {
     let Some(sq) = ctx.steering_queue.as_ref() else {
         return;
     };
     let drained = sq.lock().drain_all();
     inject_steering_messages(state, ctx, drained).await;
+}
+
+/// 当前回合 steering 队列是否还有待注入消息(供 check_stop 收尾前判定)。
+/// 队列为空或未接线时返回 false,不续跑。
+pub(crate) fn has_pending_turn_steering(ctx: &NodeContext) -> bool {
+    ctx.steering_queue
+        .as_ref()
+        .is_some_and(|sq| sq.lock().has_pending())
 }
 
 /// v1.9 C6:step 边界收割(ToolExec 回环)。step 级优先(只属于当前

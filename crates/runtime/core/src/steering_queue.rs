@@ -71,6 +71,14 @@ impl SteeringQueue {
         !self.step.is_empty()
     }
 
+    /// turn 级(Now/Attachment)是否还有待注入消息(不消费)。
+    /// check_stop 收尾前用它判定是否需续跑一轮:模型已返回纯文本
+    /// 但 steering 在 tool_call_begin 后入队的竞态下,队列非空
+    /// 却还没有下一个 model_call 可注入,直接收尾会丢消息。
+    pub fn has_pending(&self) -> bool {
+        !self.now.is_empty() || !self.attachment.is_empty()
+    }
+
     /// drain 全部 NOW 消息(高优先级优先)。
     pub fn drain_now(&mut self) -> Vec<SteeringMessage> {
         self.now.drain(..).collect()

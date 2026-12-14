@@ -74,7 +74,10 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       # Windows 上文件锁(code 5)对并发 cargo 进程敏感 —— 单线程测试进程。
-      - run: cargo test -p tools -p config -p core -p rollout --lib
+      # shell 须在列:其 Job Object 降级日志只在 #[cfg(windows)] 块内引用
+      # tracing(修复原因:0b4f36d 依赖裁剪误删该边,Unix 构建看不到,
+      # release 的 windows 腿才爆 E0433;纳入门禁后每个 PR 在三平台编译)。
+      - run: cargo test -p tools -p config -p core -p rollout -p shell --lib
 
   check:
     name: cargo check

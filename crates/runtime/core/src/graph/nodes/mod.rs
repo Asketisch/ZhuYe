@@ -25,6 +25,8 @@ pub use check_stop::check_stop;
 pub use model_call::model_call;
 pub use nudge::{maybe_inject_progress_nudge, url_host};
 pub use pre_loop::pre_loop;
+// 修复原因:check_stop 收尾前需收割 tool_call_begin 后入队的 steering(见 check_stop),同级节点调用走此再导出,不另直连 pre_loop 私有路径。
+pub(crate) use pre_loop::{harvest_turn_boundary_steering, has_pending_turn_steering};
 pub(crate) use tool_exec::render_todo_checklist;
 pub use tool_exec::tool_exec;
 
