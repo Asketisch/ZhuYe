@@ -5,7 +5,9 @@ resolver = "2"
 exclude = [
     "plugins/plugin-demo/wasm",
 ]
-members = [
+# 默认成员收口到主 CLI 与其核心运行时依赖链（日常不带 `-p`/`--workspace` 时跳过
+# `py` cdylib、`examples` 与各独立插件 server，全仓检查/测试与 CI 仍显式传 `--workspace`）。
+default-members = [
     "crates/runtime/cli",
 ]
 members = [
@@ -283,21 +285,26 @@ strip = "symbols"
 
 # 快速开发 profile:无 LTO,高并行度。
 # 本地迭代用;发布分发时切换到 `release`。
+# 修复原因/依据:release-fast 仅用于本地临时构建分发/基准二进制，关闭其 incremental 可省去
+# 额外 1~2 GiB 的 opt-level=2 增量目录。
 [profile.release-fast]
 inherits = "release"
 lto = false
 codegen-units = 16
 opt-level = 2
-incremental = true
+incremental = false
 
 # ── dev profile ─────────────────────────────────────────
-# 关掉 incremental:cargo 不会 GC `target/debug/incremental/`,
-# 不开 incremental 模式下该目录根本不会生成,并可使全局 sccache 100% 命中。
+# 修复原因/依据:此前关闭 incremental = false 以期让 sccache 100% 命中并避免 incremental/ 膨胀；
+# 但 Cargo 从不对 crates.io 外部依赖启用增量编译（外部依赖始终可被 sccache 缓存），关闭增量只惩罚
+# 本地 workspace 大 crate（core/tools/llm 等每次修改被迫重编 256 个 CGU）。开启 incremental = true 后，
+# 只要不设置 `CARGO_INCREMENTAL=1` 环境变量，sccache 会自动透传本地增量编译并继续缓存全量外部依赖；
+# 配合 `make gc` 按活跃会话保留最新一份 incremental，兼顾秒级重编与磁盘占用有界。
 # 默认仅对工作区 crate 保留行号表(debug = "line-tables-only"),保证 panic
 # 堆栈精确到文件名与行号,同时显著缩小 .rlib/.o 体积并加速编译与链接;
 # 需用 lldb 单步查看局部变量时,按需传 CARGO_PROFILE_DEV_DEBUG=2 即可。
 [profile.dev]
-incremental = false
+incremental = true
 debug = "line-tables-only"
 
 # 外部依赖开发期免生成 DWARF 符号(Cargo 通配符 "*" 不匹配 workspace 成员)。
@@ -305,9 +312,10 @@ debug = "line-tables-only"
 debug = 0
 
 # ── test profile ──────────────────────────────────────
-# 加速测试二进制编译(测试通常无需单步调试)。
+# 加速测试编译与增量迭代(配合各 crate 单集成测试入口收敛，链接体积极轻量)。
 [profile.test]
-debug = "line-tables-only" # 仅行号表,减小 75 个测试二进制体积、加速编译与链接
+incremental = false        # 测试目标仅做轻量调试符号与一次性链接，省去 69 个测试增量缓存目录（~1.5G+），上游工作区 lib 仍由 [profile.dev] 保持增量
+debug = "line-tables-only" # 仅行号表,减小测试二进制体积、加速编译与链接
 codegen-units = 256        # 高并行度(cargo 默认值,显式声明便于后续调优)
 
 # 包级覆盖不会自动从 profile.dev 继承到 profile.test,需显式关闭外部依赖测试期 debuginfo。

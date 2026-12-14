@@ -40,11 +40,13 @@ cargo build -p cli                # 产出 target/debug/zhuye
 make build                                # release 等价:cargo build --release -p cli
 
 # 类型检查
-cargo check --workspace                   # 或 make check
+make check                                # cargo check --workspace --exclude py --tests --bins（共用单一依赖图）
+make check-all                            # cargo check --workspace --all-targets（CI 对齐）
 make check-fast C=core            # 单 crate 快查
 
 # 测试
 cargo test --workspace                    # 全量(CI 用 --all-targets)
+make test-core                            # nextest 快速跑核心运行时与工具链
 make test-fast                            # cargo nextest --all-targets(需已安装 cargo-nextest)
 make test-doc                             # 全 workspace 文档测试(与 test-fast 互补)
 make test-changed                         # nextest 只跑自 HEAD 起受变更影响的测试
@@ -67,7 +69,7 @@ cargo doc --no-deps
 
 # 打包分发 / 磁盘治理
 make dist                                 # DMG / tar.gz / zip 到 dist/
-make gc                                   # 清 incremental/examples/tmp 与 >7 天过期构建单元(适配 Cargo 1.100 v2 build-dir)
+make gc                                   # 保留热增量,清理冷会话/examples/tmp 与 >3 天过期构建单元(Cargo 1.100 v2 build-dir)
 
 # SDK 发布(PyPI / npm,详见 docs/development/release.md)
 ./scripts/release_sdk.sh check            # 版本一致性 + 双包构建检查(dry-run,不发布)
@@ -200,5 +202,5 @@ make gc                                   # 清 incremental/examples/tmp 与 >7 
   的暗知识
 - 约一半 lib.rs 顶部有 `#![allow(clippy::...)]` 宽松头(clippy.toml 中
   `avoid-breaking-exported-api = false`);新代码仍以 `-D warnings` 全绿为门槛
-- `[profile.dev]` 刻意关闭 incremental(默认工作区 `line-tables-only`、外部依赖 `debug = 0`;单步查变量可临时设 `CARGO_PROFILE_DEV_DEBUG=2`),`[profile.release-fast]` 供本地快速迭代
-  (见根 Cargo.toml 注释;发布分发用默认 release,thin LTO)
+- `[profile.dev]` 开启 `incremental = true` 加速工作区日常迭代（外部 crates.io 依赖仍走 `sccache`，切勿在 shell 强制设 `CARGO_INCREMENTAL=1`），`[profile.test]` 与 `[profile.release-fast]` 关闭 `incremental` 节省磁盘（测试保留 `codegen-units = 256` 并行，上游工作区 lib 仍走 `[profile.dev]` 增量）；默认工作区 `debug = "line-tables-only"`、外部依赖 `debug = 0`（单步查变量可临时设 `CARGO_PROFILE_DEV_DEBUG=2`），发布分发用默认 release（thin LTO）
+  (见根 Cargo.toml 注释)

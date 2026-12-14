@@ -9,17 +9,18 @@
 ## 常用命令
 
 ```bash
-make check                                            # cargo check --workspace
+make check                                            # cargo check --workspace --exclude py --tests --bins（单一依赖图，跳过 py 与 examples）
+make check-all                                        # cargo check --workspace --all-targets（CI 对齐）
 make check-fast C=core                          # 单 crate 快速类型检查
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                                # 或 make test-fast + make test-doc（nextest 并行加速）
+cargo test --workspace                                # 或 make test-fast + make test-doc（nextest 并行加速） / make test-core
 ./tests/run_all.sh functional                         # 能力覆盖层
 ./scripts/e2e.sh                                      # 端到端冒烟
 ```
 
 examples 和 e2e 都走 `ZHUYE_MODEL=mock` 离线模型，不需要 API key。
 
-`Makefile` 常用目标：`build`（release）、`run`、`headless`、`check`、`check-fast C=<crate>`、`test`、`test-fast`、`test-doc`、`test-changed`、`dist`、`dist-dry`、`dmg`、`gc`、`gc-deep`（注意 `make install` 调用 `scripts/build.sh` 时未传 `--install`，安装二进制请直接运行 `./scripts/build.sh --install`）。
+`Makefile` 常用目标：`build`（release）、`build-cranelift`（可选 nightly Cranelift 本地极速构建）、`run`、`headless`、`check`、`check-all`、`check-fast C=<crate>`、`test`、`test-core`、`test-fast`、`test-doc`、`test-changed`、`dist`、`dist-dry`、`dmg`、`gc`、`gc-deep`（注意 `make install` 调用 `scripts/build.sh` 时未传 `--install`，安装二进制请直接运行 `./scripts/build.sh --install`）。
 
 ## crate 命名约定
 
@@ -37,9 +38,9 @@ crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate �
 ## 编译缓存与磁盘清理
 
 - **调试符号轻量化**：根 `Cargo.toml` 已将 `dev`/`test` 下外部依赖设为 `debug = 0`，工作区 crate 默认 `debug = "line-tables-only"`（panic 仍保留精确文件与行号，体积与链接明显更轻量）；如需 `lldb` 单步查看局部变量，临时传入 `CARGO_PROFILE_DEV_DEBUG=2 cargo build ...` 即可。
-- **全局 `sccache`（推荐，跨仓共享）**：因 `[profile.dev]` 已设置 `incremental = false`（`[profile.release-fast]` 仍保留 `incremental = true`），可在用户全局 `~/.cargo/config.toml` 中设置 `[build] rustc-wrapper = "sccache"` 与 `[env] SCCACHE_CACHE_SIZE = "15G"`，让本仓与关联仓库共享编译缓存（切勿写入受 git 跟踪仓库的 `.cargo/config.toml`）。
+- **混合增量与全局 `sccache`（推荐，跨仓共享）**：`[profile.dev]` 开启 `incremental = true` 加速工作区迭代，`[profile.test]` 与 `[profile.release-fast]` 关闭 `incremental` 以避免测试链接单元和发布构建膨胀磁盘（上游工作区 lib 仍受 `[profile.dev]` 增量保护），各 crate 集成测试收敛至 `tests/it/main.rs` 单链接单元。Cargo 仅对工作区 crate 启用增量，外部 crates.io 依赖仍可被全局 `~/.cargo/config.toml` 的 `[build] rustc-wrapper = "sccache"`（`SCCACHE_CACHE_SIZE = "15G"`）全量缓存；请**勿**在环境中导出 `CARGO_INCREMENTAL=1`（`sccache` 会拦截该环境变量，而 `Cargo.toml` 内的 `incremental = true` 可正常透传共存）。切勿将 `sccache` 写入受 git 跟踪的 `.cargo/config.toml`。
 - **格式化规范**：CI 门禁执行 `cargo fmt --all -- --check`（全仓约 1–2 秒），请勿使用会改变代码风格的第三方格式化器。
-- **自动与手动清理**：Cargo 1.100+ 使用 `target/*/build/<crate>/<hash>/` 布局。日常可执行 `make gc`（清理 `incremental` 与超过 7 天的过期构建单元，可通过 `GC_DAYS=1` 调整），磁盘告警时执行 `make gc-deep`；全局 `~/.cargo` 缓存可在 `~/.cargo/config.toml` 中启用 `[cache] auto-clean-frequency = "3 days"`。
+- **有界自动与手动清理**：Cargo 1.100+ 使用 `target/*/build/<crate>/<hash>/` 布局。日常可执行 `make gc`（保留每个活跃 crate 最新 1 个热 `incremental` 会话、清冷会话与 `examples`/`tmp`，并按 `GC_DAYS=3` 回收过期构建单元），磁盘告警时执行 `make gc-deep`；全局 `~/.cargo` 缓存可在 `~/.cargo/config.toml` 中启用 `[cache] auto-clean-frequency = "3 days"`。
 
 ## 更多入口
 

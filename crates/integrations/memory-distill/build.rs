@@ -17,6 +17,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    // 修复原因/依据：声明触发条件，避免 Cargo 因无 rerun-if-changed 而在每次构建保守重跑 build.rs。
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_LOCAL_LLM");
     // 仅 macOS 目标且启用 local-llm(引入 llama-cpp-2 / ggml)时才需要补挂;
     // hook 二进制以 --no-default-features 构建,不会走到这里。
     let target = std::env::var("TARGET").unwrap_or_default();
