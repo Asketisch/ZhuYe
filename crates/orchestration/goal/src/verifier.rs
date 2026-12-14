@@ -165,11 +165,7 @@ pub async fn run_verify_command_with_cancel_and_timeout(
                 return false;
             }
         },
-        _ => {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(cmd);
-            c
-        }
+        _ => build_verify_shell_command(cmd),
     };
     #[cfg(target_os = "linux")]
     if sandbox.status() == zhuye_sandbox::OsSandboxStatus::Landlock {
@@ -230,6 +226,63 @@ pub async fn run_verify_command_with_cancel_and_timeout(
             }
         }
     }
+}
+
+/// 根据平台特征纯函数式构造校验命令 `(program, args)`（便于跨平台单测覆盖）。
+fn build_verify_shell_args_for(
+    is_windows: bool,
+    has_sh: bool,
+    comspec: Option<&str>,
+    cmd: &str,
+) -> (String, Vec<String>) {
+    if !is_windows || has_sh {
+        return ("sh".to_string(), vec!["-c".to_string(), cmd.to_string()]);
+    }
+    let shell = comspec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cmd.exe");
+    (
+        shell.to_string(),
+        vec![
+            "/D".to_string(),
+            "/S".to_string(),
+            "/C".to_string(),
+            cmd.to_string(),
+        ],
+    )
+}
+
+#[cfg(windows)]
+fn has_sh_on_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        dir.join("sh").is_file()
+            || (!std::env::consts::EXE_SUFFIX.is_empty()
+                && dir
+                    .join(format!("sh{}", std::env::consts::EXE_SUFFIX))
+                    .is_file())
+    })
+}
+
+/// 构造跨平台校验命令：Unix 走 `sh -c`；Windows 优先复用 `PATH` 上的 `sh`，否则回退 `%ComSpec% /D /S /C`。
+///
+/// 修复原因/依据：此前非 Seatbelt 分支无条件硬编码 `Command::new("sh")`，
+/// Windows 环境未安装 Git Bash 时即使配置了合法 `verify_command` 也会直接 `spawn failed`。
+fn build_verify_shell_command(cmd: &str) -> Command {
+    #[cfg(windows)]
+    let (program, args) = {
+        let comspec = std::env::var("ComSpec").ok();
+        build_verify_shell_args_for(true, has_sh_on_path(), comspec.as_deref(), cmd)
+    };
+    #[cfg(not(windows))]
+    let (program, args) = build_verify_shell_args_for(false, true, None, cmd);
+
+    let mut c = Command::new(program);
+    c.args(args);
+    c
 }
 
 /// verifier 的 system prompt —— 强制 evidence-based, requirement-by-requirement。
@@ -412,12 +465,43 @@ mod tests {
 
     #[tokio::test]
     async fn run_verify_command_exit_zero() {
-        assert!(run_verify_command("true").await);
+        assert!(run_verify_command("exit 0").await);
     }
 
     #[tokio::test]
     async fn run_verify_command_exit_nonzero() {
-        assert!(!run_verify_command("false").await);
+        assert!(!run_verify_command("exit 1").await);
+    }
+
+    #[test]
+    fn build_verify_shell_args_supports_unix_and_windows_fallbacks() {
+        assert_eq!(
+            build_verify_shell_args_for(false, false, Some("cmd.exe"), "echo ok"),
+            ("sh".into(), vec!["-c".into(), "echo ok".into()])
+        );
+        assert_eq!(
+            build_verify_shell_args_for(
+                true,
+                true,
+                Some(r"C:\Windows\System32\cmd.exe"),
+                "echo ok"
+            ),
+            ("sh".into(), vec!["-c".into(), "echo ok".into()])
+        );
+        assert_eq!(
+            build_verify_shell_args_for(true, false, Some(r"C:\Windows\System32\cmd.exe"), "dir"),
+            (
+                r"C:\Windows\System32\cmd.exe".into(),
+                vec!["/D".into(), "/S".into(), "/C".into(), "dir".into()]
+            )
+        );
+        assert_eq!(
+            build_verify_shell_args_for(true, false, Some("   "), "dir"),
+            (
+                "cmd.exe".into(),
+                vec!["/D".into(), "/S".into(), "/C".into(), "dir".into()]
+            )
+        );
     }
 
     #[tokio::test]

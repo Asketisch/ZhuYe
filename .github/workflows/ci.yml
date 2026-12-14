@@ -48,7 +48,7 @@ jobs:
       # 质量门禁策略判定(P0)与差分验证器变异自测(P1)纳入调度器自检。
       # 文档相关检查(test_release_catalog / update_coverage_count /
       # sync_plugin_tables --check)已迁至 docs-gate.yml 常驻运行。
-      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential
+      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential tests.test_cross_platform_guards
 
 
   # F12(gap-report §6):框架 CI 此前全 ubuntu —— Windows/macOS 上的原生
