@@ -66,63 +66,75 @@ is_semver() {
 
 # ── check_docs:SDK 发布文档与协议的一致性门禁 ─────────────────────────
 # sdks/python/README.md 与 sdks/typescript/README.md 是 PyPI / npm 页面
-# 渲染的正式文档:协议每新增一个 Op(additive 也算),两份 README 的 Op 表
-# 与两个 SDK 类型层必须同步收录,否则发布出去的文档就是错的。本检查从
-# protocol 源码提取 Op 变体(CamelCase → snake_case wire 名),逐一
-# 校验四处收录情况 —— 文档过期会在发布前直接失败,而不是等用户发现。
+# 渲染的正式文档:协议每新增一个 Op 或 EventMsg(additive 也算),两份 README
+# 的参考表与两个 SDK 类型层必须同步收录,否则发布出去的文档就是错的。本检查从
+# protocol 源码提取 Op 与 EventMsg 变体(CamelCase → snake_case wire 名),
+# 逐一校验四处收录情况 —— 文档过期会在发布前直接失败,而不是等用户发现。
 cmd_check_docs() {
   python3 - "$ROOT/crates/protocol/protocol/src/op.rs" \
+    "$ROOT/crates/protocol/protocol/src/event_msg/mod.rs" \
     "$ROOT/sdks/python/README.md" "$ROOT/sdks/typescript/README.md" \
     "$ROOT/sdks/python/zhuye/protocol.py" "$ROOT/sdks/typescript/src/protocol.ts" <<'PYEOF'
 import pathlib, re, sys
 
 texts = [pathlib.Path(p).read_text(encoding="utf-8") for p in sys.argv[1:]]
-op_rs, py_readme, ts_readme, py_proto, ts_proto = texts
+op_rs, event_rs, py_readme, ts_readme, py_proto, ts_proto = texts
 
-# 提取 `pub enum Op { ... }` 枚举体(到列 0 的收尾 }),取行首大写标识符;
-# 变体名后允许 `{`(struct 变体)/ `,` / `(`(tuple 变体,如
-# McpElicitationResponse(McpElicitationResponse))/ 行尾 —— 只认 `{|,}`
-# 会漏掉 tuple 变体,门禁就校不到它(修复:2026-12 审查发现 27/28 偏差)。
-# 同文件的 PlanApprovalChoice / UserInputItem 定义在枚举之外,不会被扫到。
-body = op_rs.split("pub enum Op", 1)[1]
-lines, closed = [], False
-for ln in body.splitlines():
-    if closed:
-        break
-    if ln == "}":
-        closed = True
-        break
-    lines.append(ln)
-if not closed:
-    sys.exit("FAIL: 未能解析 op.rs 中 `pub enum Op` 的边界")
-variants = re.findall(r"^    ([A-Z][A-Za-z0-9]+)\s*(?:\{|,|\(|$)", "\n".join(lines), re.M)
-if not variants:
-    sys.exit("FAIL: 未从 op.rs 提取到任何 Op 变体")
+def extract_enum_variants(src: str, enum_name: str, min_expected: int) -> list[str]:
+    marker = f"pub enum {enum_name}"
+    if marker not in src:
+        sys.exit(f"FAIL: 未能找到 `{marker}`")
+    body = src.split(marker, 1)[1]
+    lines, closed = [], False
+    for ln in body.splitlines():
+        if ln == "}":
+            closed = True
+            break
+        lines.append(ln)
+    if not closed:
+        sys.exit(f"FAIL: 未能解析 `{marker}` 的列 0 收尾边界")
+    variants = re.findall(r"^    ([A-Z][A-Za-z0-9]+)\s*(?:\{|,|\(|$)", "\n".join(lines), re.M)
+    if len(variants) < min_expected:
+        sys.exit(
+            f"FAIL: 从 `{marker}` 提取到的变体数({len(variants)})低于自检底线({min_expected})"
+        )
+    return sorted({re.sub(r"(?<!^)(?=[A-Z])", "_", v).lower() for v in variants})
 
-def snake(name: str) -> str:
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+ops = extract_enum_variants(op_rs, "Op", 30)
+events = extract_enum_variants(event_rs, "EventMsg", 66)
 
-ops = sorted({snake(v) for v in variants})
-missing = {"py_readme": [], "ts_readme": [], "py_typed": [], "ts_typed": []}
+missing_ops = {"py_readme": [], "ts_readme": [], "py_typed": [], "ts_typed": []}
 for op in ops:
     if op not in py_readme:
-        missing["py_readme"].append(op)
+        missing_ops["py_readme"].append(op)
     if op not in ts_readme:
-        missing["ts_readme"].append(op)
+        missing_ops["ts_readme"].append(op)
     if f'Literal["{op}"]' not in py_proto:
-        missing["py_typed"].append(op)
+        missing_ops["py_typed"].append(op)
     if f"type: '{op}'" not in ts_proto:
-        missing["ts_typed"].append(op)
+        missing_ops["ts_typed"].append(op)
 
-print(f"check_docs: 协议 Op 全集 {len(ops)} 种 —— README/类型层逐一比对")
+missing_events = {"py_readme": [], "ts_readme": [], "py_typed": [], "ts_typed": []}
+for ev in events:
+    if f"`{ev}`" not in py_readme:
+        missing_events["py_readme"].append(ev)
+    if f"`{ev}`" not in ts_readme:
+        missing_events["ts_readme"].append(ev)
+    if f'"{ev}"' not in py_proto:
+        missing_events["py_typed"].append(ev)
+    if f"'{ev}'" not in ts_proto:
+        missing_events["ts_typed"].append(ev)
+
+print(f"check_docs: 协议 Op 全集 {len(ops)} 种 / EventMsg 全集 {len(events)} 种 —— README/类型层逐一比对")
 failed = False
-for label, items in missing.items():
-    if items:
-        failed = True
-        print(f"  缺漏[{label}]: {', '.join(items)}")
+for kind, missing in (("Op", missing_ops), ("EventMsg", missing_events)):
+    for label, items in missing.items():
+        if items:
+            failed = True
+            print(f"  缺漏[{kind} -> {label}]: {', '.join(items)}")
 if failed:
     sys.exit("FAIL: SDK 发布文档/类型层落后于协议 —— 先补齐再发布")
-print("  四处收录齐全(双 README Op 表 + protocol.py + protocol.ts)")
+print("  四处收录齐全(双 README 协议表 + protocol.py + protocol.ts)")
 PYEOF
 }
 

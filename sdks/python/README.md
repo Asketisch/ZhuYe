@@ -322,14 +322,14 @@ evs = list(agent.submit_op({
 | `agent_message` / `agent_message_delta` | submission | 最终文本 / 流式增量 |
 | `agent_message_reset` | submission | **v1.10 新增**:模型调用失败将自动重试,清空本 turn 半成品输出缓冲(防两次输出拼接) |
 | `thinking_delta` | submission | 思考流增量 |
-| `token_count` | 全局 | 用量统计 |
+| `token_count` / `context_composition` | 全局 / submission | 用量统计与上下文组成估算快照 |
 | `tool_call_begin` / `tool_call_args_delta` / `tool_call_output_delta` / `tool_call_end` | submission | 内置工具调用四件套;end 带 `is_error` 与最终 output |
 | `tool_execution_uncertain` | submission | 恢复时报告结果未知的工具执行,携带原 session、turn、call 和工具名 |
 | `task_budget_snapshot` | submission 或全局 | 任务树预算时点快照。空闲保温结算后发送全局快照，同一 `task_id` 以最新读数为准 |
 | `background_task_updated` | 全局 | **新增(additive)**:后台进程状态变化(启动 / 完成 / 失败 / 终止)。`task_id` / `kind` / `command` / `status ∈ pending/running/completed/failed/killed` / `elapsed_ms`;可选 `exit_code`、`output_preview`;终态 `auto_wake` 表示是否触发空闲期自动唤醒 LLM 续跑 |
 | `workspace_changes` | submission | **新增(additive)**:回合收尾工作区变更与交付物汇总(`turn_id` / `workspace` / `files[]` / `total_added` / `total_deleted` / `presented_files?`),在 `turn_complete` 前发出 |
 | `tool_execution_request` | (SDK 内部拦截) | 远程工具请求 → 本地 handler |
-| `approval_request` / `permission_bubble` | 全局 | 需要审批 → `approve()` 回应 |
+| `approval_request` / `permission_bubble` / `interaction_resolved` | 全局 | 需要审批 → `approve()` 回应；`interaction_resolved` 通知客户端按 `request_id` 清理挂起交互 |
 | `ask_user_question` / `ask_user_input` | 全局 | 需要用户作答 → `submit_op` 回应对应 response Op |
 | `mcp_elicitation` | 全局 | MCP server 请求用户输入 → `submit_op` 回 `mcp_elicitation_response`(不回则 TTL 后按 cancel 了结) |
 | `permission_mode_changed` | 全局 | 权限模式切换结果 |
@@ -341,7 +341,7 @@ evs = list(agent.submit_op({
 | `side_channel_status` | submission | `submit_op({"type":"query_side_channels"})` 的应答(channels 快照数组) |
 | `submission_closed` | submission | 该提交通道排空(非 turn Op 的收尾标记) |
 | `prompt_list` / `prompt_switched` | `selection`, `profile`, `fallback_reason` | 提示词选择结果，包含生效方案和回落原因 |
-| `turn_rewound` / `config_reloaded` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | 其余变体见 protocol.py |
+| `turn_rewound` / `config_reloaded` / `collab_started` / `collab_message` / `collab_finished` / `mcp_server_started` / `mcp_server_failed` / `mcp_tool_invoked` / `lsp_server_started` / `lsp_server_failed` / `plugin_loaded` / `quota_exhausted` / `routing` / `extensions_rescanned` / `guard_stats` / `subagent_progress` / `subagent_status` | — | 其余变体见 `zhuye/protocol.py` |
 | `cache_warming` | 全局 | **v1.x 新增(additive)**:prompt cache 保温状态(`[cache_warming] enabled` 开启,默认关)。`action ∈ scheduled/executed/skipped/cancelled`,`phase ∈ turn/idle`;`warm_cached_tokens` 可与后续 `token_count.cached_tokens` 对照验证保温收益 |
 | `stream_recovery_started` / `stream_recovery_anchor_selected` / `stream_recovery_tail_discarded` / `stream_recovery_retry_started` | 全局 | **v1.x 新增(additive)**:流锚点恢复事件族(可重试流错误 + 已有可见增量时从安全锚点重开);`tail_discarded` 的丢弃留痕落 rollout 且 resume 不回放。与 `stream_error` / `agent_message_reset` 并存,后两者管客户端缓冲清理 |
 | `UnknownEventMsg` 形态 | 任意 | 未识别变体降级(`type` 保留原值),保证前向兼容 |

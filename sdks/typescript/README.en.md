@@ -407,14 +407,15 @@ The full set of `ev.msg.type` variants (type definitions in
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |
 | `turn_started` / `turn_complete` | submission | Turn start/end; complete carries `status` and `usage` |
 | `turn_aborted` | submission | Turn was interrupted, `reason ∈ user_interrupt/shutdown/error` |
-| `agent_message` / `agent_message_delta` | submission | Final text / streaming delta |
+| `agent_message` / `agent_message_delta` / `agent_message_reset` | submission | Final text / streaming delta / reset buffered partial output on automatic retry |
 | `thinking_delta` | submission | Thinking-stream delta |
-| `token_count` | global | Usage statistics |
+| `token_count` / `context_composition` | global / submission | Usage statistics and estimated context composition snapshot |
 | `tool_call_begin` / `tool_call_args_delta` / `tool_call_output_delta` / `tool_call_end` | submission | The built-in tool call quartet; end carries `is_error` and the final output |
 | `tool_execution_uncertain` | submission | A recovered tool execution has an unknown outcome; includes its session, turn, call and tool name |
 | `task_budget_snapshot` | submission or global | Point-in-time task-tree budget snapshot. Idle warming emits a global snapshot after settlement. Use the newest reading for each `task_id` |
+| `background_task_updated` | global | **new (additive)**: background process lifecycle update (`pending`/`running`/`completed`/`failed`/`killed`), optional `exit_code`, `output_preview`, and `auto_wake` |
 | `tool_execution_request` | (intercepted inside the SDK) | Remote tool request → local handler |
-| `approval_request` / `permission_bubble` | global | Approval needed → respond with `approve()` |
+| `approval_request` / `permission_bubble` / `interaction_resolved` | global | Approval needed → respond with `approve()`; `interaction_resolved` clears pending state by `request_id` |
 | `ask_user_question` / `ask_user_input` | global | User answer needed → respond with the matching response Op via `submit()` |
 | `mcp_elicitation` | global | an MCP server asks the user for input → reply with `mcp_elicitation_response` via `submit()` (no reply: cancelled after the TTL) |
 | `permission_mode_changed` | global | Result of a permission mode switch |
@@ -423,7 +424,7 @@ The full set of `ev.msg.type` variants (type definitions in
 | `error` / `stream_error` | submission | Errors (`error` is turned into an exception by `prompt()`) |
 | `shutdown_complete` | submission | Shutdown finished |
 | `submission_closed` | submission | That submission's channel is drained (termination marker for non-turn Ops) |
-| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_*` / `mcp_server_*` / `mcp_tool_invoked` / `lsp_server_*` / `plugin_loaded` / `quota_exhausted` / `routing` | — | Remaining variants (66 total, including settled turn deliverable summaries `workspace_changes`): see `protocol.ts` |
+| `turn_rewound` / `config_reloaded` / `workspace_changes` / `collab_started` / `collab_message` / `collab_finished` / `mcp_server_started` / `mcp_server_failed` / `mcp_tool_invoked` / `lsp_server_started` / `lsp_server_failed` / `plugin_loaded` / `quota_exhausted` / `routing` / `cache_warming` / `stream_recovery_started` / `stream_recovery_anchor_selected` / `stream_recovery_tail_discarded` / `stream_recovery_retry_started` | — | Remaining variants (66 total, including cache warming, stream recovery, and `workspace_changes`): see `protocol.ts` |
 | `UnknownEventMsg` form | any | Unrecognized variants degrade (`type` keeps its original value), guaranteeing forward compatibility |
 
 Parallel tool arguments from OpenAI-compatible streams, Responses and
