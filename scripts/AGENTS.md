@@ -50,8 +50,11 @@
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `release_sdk.sh` | SDK 发布辅助：`check` / `check_docs` / `bump` / `tag` |
-| `create_tag.sh` | 一站式发版：校验 + 四处版本 bump + 提交 + 打 tag + 推送 |
+| `release_sdk.sh` | SDK 发布辅助：`check` / `check_docs` / `bump` / `tag`（`tag` 已接入本地与远端全绿门禁） |
+| `create_tag.sh` | 两段式严谨发版：`--prepare`（本地终检+bump+推 main）/ `--status` / `--tag`（同 SHA 演练全绿后打 tag） |
+| `release_preflight.sh` | 发版前本地终检入口（`--fast` 秒级静态 / 默认含 clippy+Windows check / `--full` 含真二进制全量） |
+| `check_release_ready.py` | 校验本地版本与当前 commit 远端 `CI` / `docs-gate` / `release` / `release-sdks` 演练全绿状态 |
+| `git_pre_push_tag_gate.sh` | Git `pre-push` 发布 tag 专属守卫（普通分支零开销放行，推发布 tag 时自动拦截未演练提交；`--install` 安装） |
 | `gen_release_notes.py` | 扫描资产与 `plugins/catalog.toml` 生成 Release 分类下载矩阵（`main` / `plugin` 双模式，缺包 fail-closed） |
 | `sync_plugin_tables.py` | 以 `plugins/catalog.toml` + `plugins/*/plugin.toml` 为 SSOT 同步/校验 16 个锚点块（`--check` / `--require-latest`） |
 

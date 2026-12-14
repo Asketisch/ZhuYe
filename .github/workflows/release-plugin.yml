@@ -130,9 +130,8 @@ jobs:
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   publish-release:
-    name: Publish standalone plugin GitHub Release
+    name: ${{ startsWith(github.ref, 'refs/tags/plugin-') && 'Publish standalone plugin GitHub Release' || 'Verify standalone plugin bundle (dry-run)' }}
     needs: [resolve, build-plugin]
-    if: startsWith(github.ref, 'refs/tags/plugin-')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -160,15 +159,26 @@ jobs:
           done
       - name: Generate plugin Release body
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
+          TAG_LABEL="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG_LABEL="${INPUT_TAG}"
+          fi
           python3 scripts/gen_release_notes.py \
             --mode plugin \
             --plugin "${{ needs.resolve.outputs.plugin }}" \
-            --tag "${GITHUB_REF_NAME}" \
+            --tag "${TAG_LABEL}" \
             --repo "${GITHUB_REPOSITORY}" \
             --assets-dir artifacts \
             --out release-body.md
+      - name: Preview plugin Release body (dry-run summary)
+        if: ${{ !startsWith(github.ref, 'refs/tags/plugin-') }}
+        shell: bash
+        run: cat release-body.md >> "$GITHUB_STEP_SUMMARY"
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/plugin-')
         uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*

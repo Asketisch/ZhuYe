@@ -6,7 +6,8 @@
 #   check_docs         SDK 发布文档一致性:协议 Op 全集必须收录于两份 README(PyPI/npm 页)
 #                      与两个类型层(protocol.py / protocol.ts),防文档过期
 #   bump <ver>         把 workspace / Python SDK / TS SDK 四处版本同步为 <ver>(幂等)
-#   tag [--yes] <ver>  校验通过后打 annotated tag v<ver> 并 push —— 正式发布动作!
+#   tag [--yes] [--skip-remote-check] <ver>
+#                      校验本地终检与远端演练全绿后打 tag v<ver> 并 push —— 正式发布动作!
 #
 # ⚠️ tag 子命令会同时触发两条发布流水线(推 v* tag 即生效):
 #   - release.yml      → CLI 二进制(DMG / tar.gz / zip)发布到 GitHub Release
@@ -247,10 +248,16 @@ PYEOF
 
 # ── tag:正式发布触发器 ────────────────────────────────────────────────
 cmd_tag() {
-  local yes=false ver branch
-  if [ "${1:-}" = "--yes" ]; then yes=true; shift; fi
-  ver="${1:-}"
-  [ -n "$ver" ] || die "tag 用法:release_sdk.sh tag [--yes] <ver>"
+  local yes=false skip_remote=false ver="" branch
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) yes=true; shift ;;
+      --skip-remote-check) skip_remote=true; shift ;;
+      *) [ -z "$ver" ] || die "tag 用法:release_sdk.sh tag [--yes] [--skip-remote-check] <ver>"
+         ver="$1"; shift ;;
+    esac
+  done
+  [ -n "$ver" ] || die "tag 用法:release_sdk.sh tag [--yes] [--skip-remote-check] <ver>"
   is_semver "$ver" || die "非法 semver:$ver"
 
   check_consistency
@@ -270,6 +277,20 @@ cmd_tag() {
   git -C "$ROOT" rev-parse -q --verify "refs/tags/v$ver" > /dev/null \
     && die "tag v$ver 已存在。"
 
+  # 复用本地秒级终检与远端同 SHA 全绿门禁，防止未演练提交直接发包。
+  "$ROOT/scripts/release_preflight.sh" --fast --require-latest
+  if [ "$skip_remote" != true ] && [ "${ZHUYE_SKIP_REMOTE_TAG_GATE:-0}" != "1" ]; then
+    if git -C "$ROOT" fetch origin main --quiet 2>/dev/null; then
+      local behind ahead
+      behind="$(git -C "$ROOT" rev-list --count HEAD..origin/main)"
+      ahead="$(git -C "$ROOT" rev-list --count origin/main..HEAD)"
+      [ "$behind" = "0" ] || die "本地 main 落后 origin/main $behind 个提交 —— 先 git pull。"
+      [ "$ahead" = "0" ] || die "本地 main 领先 origin/main $ahead 个提交尚未推送 —— 请先 push main 并等待远端演练全绿。"
+    fi
+    python3 "$ROOT/scripts/check_release_ready.py" --tag "v$ver" --commit HEAD \
+      || die "当前 HEAD 尚未满足远端全绿门禁（应急跳过可传 --skip-remote-check）。"
+  fi
+
   echo
   echo "⚠️  推送 v$ver 将触发正式发布:"
   echo "   - release.yml      → CLI 二进制发到 GitHub Release(公开)"
@@ -279,7 +300,11 @@ cmd_tag() {
     [ "$ans" = "yes" ] || die "已取消。"
   fi
   git -C "$ROOT" tag -a "v$ver" -m "zhuye v$ver(CLI + Python/TS SDK 统一版本)"
-  git -C "$ROOT" push origin "v$ver"
+  if [ "$skip_remote" = true ]; then
+    ZHUYE_SKIP_REMOTE_TAG_GATE=1 git -C "$ROOT" push origin "v$ver"
+  else
+    git -C "$ROOT" push origin "v$ver"
+  fi
   echo "tag v$ver 已推送,发布流水线已触发(可在 Actions 页查看进度)。"
 }
 

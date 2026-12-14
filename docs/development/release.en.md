@@ -75,7 +75,7 @@ will not get stuck on building or packaging. Triggers (since 2026-12-14):
 
 | workflow | runs in the rehearsal | tag-only steps |
 |---|---|---|
-| `release` | 6-target main distribution packaging + 6-target independent plugin archives (`kms` / `shell` / `git-tools` / `computer-use`) + 5-target `memory-distill` archives + artifact upload | verify & merge `SHA256SUMS.txt` + attach to GitHub Release |
+| `release` | 6-target main distribution packaging + 6-target independent plugin archives (`kms` / `shell` / `git-tools` / `computer-use`) + 5-target `memory-distill` archives + artifact upload + `SHA256SUMS.txt` verification & `gen_release_notes.py` asset-completeness check | attach to GitHub Release (`softprops/action-gh-release`) |
 | `release-sdks` | gate, 6-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, pre-publish install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and npm post-publish install verification |
 
 - **The rehearsal never publishes**: every publish step requires the ref
@@ -144,14 +144,24 @@ Publisher (after saving, **a successful publish must complete within
 Environment `npm`. **Each of the 6 platform sub-packages
 `zhuye-<os>-<arch>` must be registered separately** (including `zhuye-win32-arm64`).
 
-### Step 3: Publish
+### Step 3: Two-Stage Release (Recommended: Verify Same SHA Before Tagging)
+
+Keep daily development lightweight without extra local rebuilds, and run the two-stage release workflow so the exact verified commit SHA is the one tagged and published:
 
 ```bash
-./scripts/release_sdk.sh bump X.Y.Z && git commit -m "build: 版本对齐 X.Y.Z"
-./scripts/release_sdk.sh check
-git push origin main                # wait until the release / release-sdks rehearsals for this commit are green
-./scripts/release_sdk.sh tag X.Y.Z     # pass semver without `v` (creates tag vX.Y.Z); `./scripts/create_tag.sh` accepts optional `v`
+# Stage 1: local preflight + 4-place version bump + Cargo.lock refresh + push main + trigger 6-platform rehearsals (no tag yet)
+./scripts/create_tag.sh --prepare X.Y.Z --dispatch
+
+# Check whether HEAD is green across CI, docs-gate, release, and release-sdks
+./scripts/create_tag.sh --status X.Y.Z
+
+# Stage 2: once all 4 workflows are green on HEAD, tag & push in-place
+./scripts/create_tag.sh --tag X.Y.Z
 ```
+
+- Add `--full` on Stage 1 when shipping core runtime/protocol changes to include `functional` and `e2e-gateway` gates locally;
+- Install the tag-only `pre-push` hook via `./scripts/git_pre_push_tag_gate.sh --install` (branch pushes pass through immediately; only `v*` / `plugin-*` tag pushes are gated on fast local checks + remote green runs);
+- `./scripts/release_sdk.sh tag X.Y.Z` enforces the same gate (`--skip-remote-check` for emergencies).
 
 After pushing the tag, watch the two workflows on the Actions page:
 `release` (CLI → GitHub Release) and `release-sdks` (SDK → PyPI / npm).

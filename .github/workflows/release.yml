@@ -4,9 +4,10 @@
 #   - `git push --tags v*` → 在多平台并行构建主程序原生分发包
 #     (macOS DMG / Linux tar.gz / Windows zip) 与独立的 `memory-distill`
 #     5 平台插件包，统一作为独立附件上传到同一个 GitHub Release（两者构建隔离，互不侵入二进制体积）;
-#   - 每晚定时(UTC 19:00)→ 发版演练:同一套矩阵把编译 + 打包完整跑一遍并暂存
-#     artifacts,「attach to release」只在 tag 上执行,演练绝不发布 ——
-#     打包环节的问题(DMG、交叉编译、C++/CMake 插件、zip)在打 tag 之前就暴露;
+#   - 每晚定时(UTC 19:00)→ 发版演练:同一套矩阵把编译 + 打包 + 校验和汇总 +
+#     Release 下载矩阵校验(gen_release_notes.py)完整跑一遍并暂存 artifacts,
+#     「Attach to GitHub Release」只在 tag 上执行,演练绝不发布 ——
+#     打包与资产清单问题(DMG、交叉编译、C++/CMake 插件、zip、缺包)在打 tag 之前就暴露;
 #   - Actions 手动 dispatch(仅 main)→ 同演练;打 tag 前先手动跑一次(约 20 分钟)。
 #
 # 分支推送(含 main)不触发本 workflow(2026-12-14 起):演练原先跟随 main 的每次
@@ -361,18 +362,17 @@ jobs:
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
-  # Release 上传:主包 + 独立插件附件均齐备且由 tag push 触发时运行。
-  # 演练(定时 / 手动 dispatch)只暂存 artifacts,不发 Release。
+  # Release 校验与上传:演练(定时 / 手动 dispatch)也执行汇总、校验和核对与
+  # gen_release_notes.py 资产完整性检查,仅最后一步上传 GitHub Release 限 tag 触发。
   # ─────────────────────────────────────────────────────────────────────
   release:
-    name: attach to release
+    name: ${{ startsWith(github.ref, 'refs/tags/v') && 'attach to release' || 'verify release bundle (dry-run)' }}
     needs:
       - build
       - build-memory-distill
       - build-plugins-core
       - build-plugin-computer-use
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout repository metadata
         uses: actions/checkout@v7
@@ -413,15 +413,25 @@ jobs:
       - name: Generate Release download matrix body
         shell: bash
         run: |
+          TAG_LABEL="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG_LABEL="dry-run"
+          fi
           python3 scripts/gen_release_notes.py \
             --mode main \
-            --tag "${GITHUB_REF_NAME}" \
+            --tag "${TAG_LABEL}" \
             --repo "${GITHUB_REPOSITORY}" \
             --assets-dir release-assets \
             --sha256sums release-assets/SHA256SUMS.txt \
             --out release-body.md
 
+      - name: Preview Release body (dry-run summary)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: cat release-body.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*

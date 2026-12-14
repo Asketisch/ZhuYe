@@ -71,7 +71,7 @@ Publisher**,不能只登记主包。
 
 | workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
 |---|---|---|
-| `release` | 6 目标主程序分发包 + 4 个插件（`kms` / `shell` / `git-tools` / `computer-use`）6 平台插件包 + `memory-distill` 5 平台插件包 + artifacts 暂存 | 合并校验生成 `SHA256SUMS.txt` 并 attach 到 GitHub Release |
+| `release` | 6 目标主程序分发包 + 4 个插件（`kms` / `shell` / `git-tools` / `computer-use`）6 平台插件包 + `memory-distill` 5 平台插件包 + artifacts 暂存 + `sha256sum` 校验汇总与 `gen_release_notes.py` 资产完整性检查 | Attach 到正式 GitHub Release（`softprops/action-gh-release`） |
 | `release-sdks` | gate、六平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、发布前安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与 npm 发布后验证 |
 
 - **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,演练跑在 main
@@ -135,14 +135,24 @@ npm publish                        # 首版手动发布
 `ZhuYe` / Workflow `release-sdks.yml` / Environment `npm`。
 **6 个平台子包 `zhuye-<os>-<arch>` 各自都要登记一遍**（新增 `zhuye-win32-arm64` 亦需独立登记）。
 
-### 第 3 步:发布
+### 第 3 步:两段式严谨发布（推荐：`同 SHA 演练全绿后再打 tag`）
+
+日常开发无需额外重编译；正式发版采用两段式流程，确保演练过哪个 Commit SHA 就原封不动发布哪个 SHA：
 
 ```bash
-./scripts/release_sdk.sh bump X.Y.Z && git commit -m "build: 版本对齐 X.Y.Z"
-./scripts/release_sdk.sh check
-git push origin main                # 等 main 上这次提交的 release / release-sdks 演练全绿再打 tag
-./scripts/release_sdk.sh tag X.Y.Z     # 传不带 `v` 的 semver(内部生成 tag vX.Y.Z);`./scripts/create_tag.sh` 兼容带 `v` 前缀
+# 阶段一：本地发布终检 + 四处版本 bump + 刷新 Cargo.lock + 推 main + 触发远端 6 平台演练（不打 tag）
+./scripts/create_tag.sh --prepare X.Y.Z --dispatch
+
+# 随时查看当前 HEAD 在远端 4 条工作流的绿灯状态（CI / docs-gate / release / release-sdks）
+./scripts/create_tag.sh --status X.Y.Z
+
+# 阶段二：确认 4 条工作流全绿后，对当前 HEAD 原地打 tag 并推送正式发布
+./scripts/create_tag.sh --tag X.Y.Z
 ```
+
+- 如本轮包含核心运行时/协议大改，阶段一可追加 `--full` 执行真二进制 `functional` 与 `e2e-gateway` 本地全量终检；
+- 仓库可通过 `./scripts/git_pre_push_tag_gate.sh --install` 安装 `pre-push` 钩子：平时推分支零阻塞，仅当推送 `v*` / `plugin-*` tag 时自动校验本地静态门禁与远端演练全绿；
+- `./scripts/release_sdk.sh tag X.Y.Z` 亦已接入同一校验门禁（应急绕过可传 `--skip-remote-check`）。
 
 推 tag 后在 Actions 页观察 `release`(CLI → GitHub Release)与
 `release-sdks`(SDK → PyPI / npm)两个 workflow。任一 registry 发布失败,
