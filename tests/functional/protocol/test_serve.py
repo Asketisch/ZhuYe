@@ -1370,22 +1370,34 @@ def test_A30_inline_question_answer经user_input回答(serve_session, mock_scrip
     ])
     with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script), "ZHUYE_APPROVALS": "1"}) as session:
         seen: dict[str, Any] = {}
+        answer_sub: list[str] = []
 
         def _on_event(ev: dict[str, Any]) -> None:
             m = ev.get("msg", {})
             if m.get("type") == "ask_user_question" and "request_id" in m and not seen:
                 seen.update(m)
                 # 内联回答:走 user_input + question_answer item。
-                session.send({"type": "user_input", "items": [
+                # 记录回答方 sub_id,块内显式等它收尾(见下方 collect)。
+                answer_sub.append(session.send({"type": "user_input", "items": [
                     {"type": "question_answer", "request_id": m["request_id"],
                      "answers": {"answers": [{"selected": [0]}]}},
-                ]})
+                ]}))
 
         events = session.submit(
             {"type": "user_input", "items": [{"type": "text", "text": "问我"}]},
             on_event=_on_event,
         )
         assert seen, f"未见 ask_user_question:{msg_types(events)}"
+
+        # 回答方 submission 自身也产生一个 turn_complete(会话存活,共 2 个)。
+        # 修复原因:内联 question_answer 会开启一个独立回合(A9 docstring 已实测),
+        # 原先在 with 块外轮询 —— 块退出即发 shutdown,在途回合被
+        # turn_aborted(shutdown) 收场,块外轮询永远等不到第二个 turn_complete,
+        # CI 高负载下实挂(run 49330068889)。改为块内 collect 确定性等待终态,
+        # 与 test_serial_turns.py 同模式。
+        assert answer_sub, "回答方 submission 未发出"
+        answer_events = session.collect(answer_sub[0])
+        assert msg_types(answer_events).count("turn_complete") >= 1, msg_types(answer_events)
 
     # 原回合:工具解除阻塞并拿到答案 JSON,turn 完成。
     end = first_event(events, "tool_call_end")
@@ -1394,12 +1406,7 @@ def test_A30_inline_question_answer经user_input回答(serve_session, mock_scrip
     assert '"selected": [0]' in out_json or '"selected":[0]' in out_json, out_json[:300]
     assert "turn_complete" in msg_types(events)
 
-    # 回答方 submission 自身也产生一个 turn_complete(会话存活,共 2 个)。
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if msg_types(session.all_events()).count("turn_complete") >= 2:
-            break
-        time.sleep(0.05)
+    # 两个回合各自恰好一个 turn_complete,全程无 error。
     assert msg_types(session.all_events()).count("turn_complete") >= 2
     assert "error" not in msg_types(session.all_events())
 
