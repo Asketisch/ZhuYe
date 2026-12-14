@@ -314,12 +314,15 @@ jobs:
           shared-key: ci-release
       - name: Build release runtime
         run: cargo build --release -p cli --locked
+      # 修复原因:集成测试并进 `--test it` 后,过滤器用了 `模块::`。冒号后若是空格,
+      # 无引号 plain scalar 会被 YAML 当成映射,workflow 在启动前语法失败、零 job
+      # (run 49227851185)。这三条一律加引号。
       - name: Run sustained protocol fuzz
-        run: ZHUYE_FUZZ_CASES=100000 cargo test -p protocol --test it event_mutation_fuzz:: --locked
+        run: 'ZHUYE_FUZZ_CASES=100000 cargo test -p protocol --test it event_mutation_fuzz:: --locked'
       - name: Run storage fault matrix
-        run: cargo test -p rollout --test it resume_loads_history::record_fails_on --locked
+        run: 'cargo test -p rollout --test it resume_loads_history::record_fails_on --locked'
       - name: Run lock contention
-        run: cargo test -p task --test it file_store_lock_contention:: --locked
+        run: 'cargo test -p task --test it file_store_lock_contention:: --locked'
       - name: Run performance baseline
         run: BENCH_RUNS=10 ./scripts/bench.sh
       - name: Run env lock soak
