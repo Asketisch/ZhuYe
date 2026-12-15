@@ -338,11 +338,19 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // `deferred_call` 展开成真实调用,审批照走)。目录公告由 pre_loop 在
     // turn 边界注入(append-only 尾部追加)。
     if ctx.env.tool_defer_enabled {
+        let activated: std::collections::HashSet<String> = ctx
+            .env
+            .activated_deferred_tools
+            .read()
+            .iter()
+            .cloned()
+            .collect();
         let deferred: std::collections::HashSet<String> = ctx
             .tools_queue
             .registry()
             .deferred_tool_names()
             .into_iter()
+            .filter(|n| !activated.contains(n))
             .collect();
         if !deferred.is_empty() {
             tools.retain(|t| !deferred.contains(t.name()));

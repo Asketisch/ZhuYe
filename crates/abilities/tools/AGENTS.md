@@ -54,7 +54,7 @@
 ## v1.x 关键机制
 
 - **来源追踪**：队列写入来源类别、摘要键与污染状态，关闭时清除自报保留字段；仅 `enforce` 将已污染来源的后续 Review 升为 Block，不代替权限/沙箱。
-- **`deferred_call`**（`tool-defer` 插件，默认关）：仅入口已注册且目标来自 MCP 时在派发前展开，按真实工具走审批/hook/floor，禁止直接执行与嵌套转发；`registry.deferred_tool_names()` 供公告。
+- **`deferred_call`**（`tool-defer` 插件，默认关）：仅入口已注册且目标为 MCP 或声明 `is_deferred()` 时在派发前展开，按真实工具走审批/hook/floor，禁止直接执行与嵌套转发；`registry.deferred_tool_names()` 供公告与按需激活。
 - **声明式权限与 `stop_turn`**：`Tool` 声明权限与风险并受 `FloorEnforcingTool` 夹紧，`Auto` 模式下 `PermissionMode::Deny` 直接拒绝；`metadata["stop_turn"]=true` 结算后置 `force_final_answer` 收口回合。
 
 ## 禁止事项

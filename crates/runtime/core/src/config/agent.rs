@@ -340,6 +340,8 @@ pub struct AgentConfig {
     /// v1.x(tool-defer):目录公告指纹 —— 目录(名字集合)变化才重新
     /// 公告(append-only 尾部追加;缓存友好)。`None` = 尚未公告过。
     pub deferred_dir_announced: Arc<parking_lot::Mutex<Option<u64>>>,
+    /// 已通过 `tool_search` 按需激活的延迟工具列表（按首次发现顺序稳定追加，不打乱已发工具前缀）。
+    pub activated_deferred_tools: Arc<RwLock<Vec<String>>>,
     /// v1.x:压缩 rapid-refill 熔断守卫(会话级,跨 turn 共享)。
     /// 压缩后 ≤3 个模型步内再次触发压缩视为 refill,连续 3 次 → 收口
     /// 当前 turn(结构化错误 `compact_rapid_refill`);窗口内的前几次
@@ -563,6 +565,7 @@ impl AgentConfig {
             result_budget: None,
             tool_defer_enabled: false,
             deferred_dir_announced: Arc::new(parking_lot::Mutex::new(None)),
+            activated_deferred_tools: Arc::new(RwLock::new(Vec::new())),
             prompt_snapshot: Arc::new(parking_lot::RwLock::new(None)),
             compact_main_prefix: Arc::new(parking_lot::RwLock::new(None)),
             pre_hydrated: Arc::new(parking_lot::Mutex::new(None)),
@@ -903,6 +906,7 @@ impl AgentConfig {
         // .subagent_scope 文档)。主线程恒为 false,零行为变化。
         ctx.subagent_scope = self.subagent_scope;
         ctx.loop_guard = Some(Arc::clone(&self.loop_guard));
+        ctx.activated_deferred_tools = Some(Arc::clone(&self.activated_deferred_tools));
         ctx
     }
 

@@ -1,17 +1,26 @@
-//! `tool_search` — 按关键词搜索 `ToolRegistry` 中已注册工具的 spec。
+//! `tool_search` — 基于 BM25 相关性检索 `ToolRegistry` 工具并返回精简参数 Schema，同时触发延迟工具激活。
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::registry::{ToolRegistry, ToolSource};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
+const MAX_ACTIVATED_DEFERRED: usize = 64;
 
-/// 持有 registry 引用,在 `list_specs` 结果上做关键词匹配。
+struct SearchCandidate {
+    name: String,
+    description: String,
+    source: ToolSource,
+    parameters: Value,
+    tokens: Vec<String>,
+}
+
+/// 持有 registry 引用,基于 BM25 与名称匹配排序，返回精简 schema 并激活延迟工具。
 pub struct ToolSearchTool {
     registry: Arc<ToolRegistry>,
 }
@@ -21,30 +30,121 @@ impl ToolSearchTool {
         Self { registry }
     }
 
-    /// 对 name / description 做大小写不敏感子串匹配,按 name 字典序返回。
-    fn search(&self, query: &str, limit: usize) -> Vec<(String, String, ToolSource)> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+    /// 结合 `zhuye_bm25` 词项评分与精确/子串加权检索工具，附带精简参数 schema。
+    fn search(&self, query: &str, limit: usize) -> Vec<(String, String, ToolSource, Value)> {
+        let q_raw = query.trim();
+        if q_raw.is_empty() {
             return Vec::new();
         }
-        let mut hits: Vec<(String, String, ToolSource)> = self
-            .registry
-            .list_with_source()
+        let q_lower = q_raw.to_lowercase();
+        let query_terms = zhuye_bm25::tokenize(q_raw);
+        let entries = self.registry.list_with_source();
+        let mut candidates = Vec::with_capacity(entries.len());
+        let mut corpus = zhuye_bm25::CorpusStats::new(&query_terms);
+
+        for (name, source) in entries {
+            let Some(tool) = self.registry.get(&name) else {
+                continue;
+            };
+            let description = tool.description().to_string();
+            let parameters = compact_parameters_schema(&tool.parameters_schema());
+            let param_names = collect_param_names(&parameters);
+            // 构造多语种检索引擎文档：名称权重更高（重复拼接一次）+ 描述 + 参数名。
+            let doc_text = format!("{name} {name} {description} {param_names}");
+            let tokens = zhuye_bm25::tokenize(&doc_text);
+            corpus.observe(&tokens);
+            candidates.push(SearchCandidate {
+                name,
+                description,
+                source,
+                parameters,
+                tokens,
+            });
+        }
+
+        let mut scored: Vec<(f64, SearchCandidate)> = candidates
             .into_iter()
-            .filter_map(|(name, source)| {
-                let tool = self.registry.get(&name)?;
-                let desc = tool.description();
-                if name.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q) {
-                    Some((name, desc.to_string(), source))
+            .filter_map(|c| {
+                let bm25_score = corpus.score(&c.tokens, 1.5, 0.75);
+                let name_lower = c.name.to_lowercase();
+                let desc_lower = c.description.to_lowercase();
+                let exact_bonus = if name_lower == q_lower {
+                    10.0
+                } else if name_lower.contains(&q_lower) {
+                    4.0
+                } else if desc_lower.contains(&q_lower) {
+                    1.5
                 } else {
-                    None
-                }
+                    0.0
+                };
+                let total = bm25_score + exact_bonus;
+                (total > 0.0).then_some((total, c))
             })
             .collect();
-        hits.sort_by(|a, b| a.0.cmp(&b.0));
-        hits.truncate(limit);
-        hits
+
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        scored.truncate(limit);
+        scored
+            .into_iter()
+            .map(|(_, c)| (c.name, c.description, c.source, c.parameters))
+            .collect()
     }
+}
+
+fn collect_param_names(schema: &Value) -> String {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    props
+        .iter()
+        .map(|(k, v)| {
+            let desc = v.get("description").and_then(Value::as_str).unwrap_or("");
+            format!("{k} {desc}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 精简参数 Schema，保留 `type`、`required` 与顶层 `properties` 摘要以控制上下文体积。
+pub(crate) fn compact_parameters_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = Map::new();
+    if let Some(t) = obj.get("type") {
+        out.insert("type".into(), t.clone());
+    }
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        let mut compact_props = Map::new();
+        for (k, v) in props {
+            if let Some(po) = v.as_object() {
+                let mut entry = Map::new();
+                if let Some(pt) = po.get("type") {
+                    entry.insert("type".into(), pt.clone());
+                }
+                if let Some(en) = po.get("enum") {
+                    entry.insert("enum".into(), en.clone());
+                }
+                if let Some(desc) = po.get("description").and_then(Value::as_str) {
+                    let short: String = desc.chars().take(80).collect();
+                    let formatted = if desc.chars().count() > 80 {
+                        format!("{short}…")
+                    } else {
+                        short
+                    };
+                    entry.insert("description".into(), Value::String(formatted));
+                }
+                compact_props.insert(k.clone(), Value::Object(entry));
+            } else {
+                compact_props.insert(k.clone(), v.clone());
+            }
+        }
+        out.insert("properties".into(), Value::Object(compact_props));
+    }
+    if let Some(req) = obj.get("required") {
+        out.insert("required".into(), req.clone());
+    }
+    Value::Object(out)
 }
 
 #[async_trait]
@@ -63,7 +163,7 @@ impl Tool for ToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keyword to match against tool name or description"
+                    "description": "Keyword or phrase to search tool names, descriptions, and parameters"
                 },
                 "limit": {
                     "type": "number",
@@ -82,7 +182,7 @@ impl Tool for ToolSearchTool {
         true
     }
 
-    async fn execute(&self, _ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let query =
             args.get("query")
                 .and_then(|v| v.as_str())
@@ -107,19 +207,38 @@ impl Tool for ToolSearchTool {
             });
         }
 
+        // 将命中的延迟工具按发现顺序登记进会话激活列表，供 PreLoop 稳定注入后续请求。
+        let mut newly_activated = Vec::new();
+        if let Some(slot) = ctx.activated_deferred_tools.as_ref() {
+            let mut active = slot.write();
+            for (name, _, _, _) in &hits {
+                if active.len() >= MAX_ACTIVATED_DEFERRED {
+                    break;
+                }
+                if self.registry.is_deferred_tool(name) && !active.iter().any(|x| x == name) {
+                    active.push(name.clone());
+                    newly_activated.push(name.clone());
+                }
+            }
+        }
+
         let mut lines = Vec::with_capacity(hits.len());
-        for (name, desc, source) in &hits {
+        let mut match_details = Vec::with_capacity(hits.len());
+        for (name, desc, source, params) in &hits {
             let src = match source {
                 ToolSource::Builtin => "builtin",
                 ToolSource::Runtime => "runtime",
                 ToolSource::Plugin(_) => "plugin",
-                // v1.3:`ToolSource::Mcp` 新增;搜索结果中标注 MCP 工具
-                // 的来源,便于区分。
                 ToolSource::Mcp => "mcp",
-                // v1.3 SDK:客户端注册的远程自定义工具。
                 ToolSource::Remote => "remote",
             };
-            lines.push(format!("{name} [{src}]: {desc}"));
+            lines.push(format!("{name} [{src}]: {desc}\n  params: {params}"));
+            match_details.push(serde_json::json!({
+                "name": name,
+                "source": src,
+                "description": desc,
+                "parameters": params,
+            }));
         }
         Ok(ToolOutput {
             content: vec![zhuye_protocol::ContentBlock::text(lines.join("\n"))],
@@ -127,7 +246,9 @@ impl Tool for ToolSearchTool {
             metadata: serde_json::json!({
                 "query": query,
                 "count": hits.len(),
-                "tools": hits.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
+                "tools": hits.iter().map(|(n, _, _, _)| n).collect::<Vec<_>>(),
+                "matches": match_details,
+                "activated": newly_activated,
             }),
             elapsed_ms: 0,
         })
@@ -145,12 +266,13 @@ mod tests {
         reg.register(Arc::new(ReadTool));
         reg.register(Arc::new(ToolSearchTool::new(reg.clone())));
 
+        let slot = Arc::new(parking_lot::RwLock::new(Vec::new()));
+        let mut ctx = ToolContext::default();
+        ctx.activated_deferred_tools = Some(slot);
+
         let tool = ToolSearchTool::new(reg.clone());
         let out = tool
-            .execute(
-                ToolContext::default(),
-                serde_json::json!({"query": "read file"}),
-            )
+            .execute(ctx, serde_json::json!({"query": "read file"}))
             .await
             .unwrap();
         let text = match &out.content[0] {
@@ -158,6 +280,58 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(text.contains("read"));
+        assert!(text.contains("params:"), "搜索结果必须附带精简参数 schema");
+        assert!(
+            out.metadata["matches"][0]["parameters"]["properties"].is_object(),
+            "metadata.matches 必须包含 parameters schema: {:?}",
+            out.metadata
+        );
+    }
+
+    #[tokio::test]
+    async fn search_uses_bm25_and_activates_deferred_mcp_tools() {
+        struct MockMcpSearchTool;
+        #[async_trait]
+        impl Tool for MockMcpSearchTool {
+            fn name(&self) -> &str {
+                "github_issue_create"
+            }
+            fn description(&self) -> &str {
+                "Open a new repository issue with labels and milestone tracking"
+            }
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "repo": {"type": "string", "description": "Owner/name slug"},
+                        "title": {"type": "string", "description": "Issue headline"}
+                    },
+                    "required": ["repo", "title"]
+                })
+            }
+            async fn execute(&self, _: ToolContext, _: Value) -> Result<ToolOutput, ToolError> {
+                unreachable!()
+            }
+        }
+
+        let reg = Arc::new(ToolRegistry::default());
+        reg.register(Arc::new(ReadTool));
+        reg.register_with_source(ToolSource::Mcp, Arc::new(MockMcpSearchTool));
+        let slot = Arc::new(parking_lot::RwLock::new(Vec::new()));
+        let mut ctx = ToolContext::default();
+        ctx.activated_deferred_tools = Some(slot.clone());
+
+        let tool = ToolSearchTool::new(reg);
+        let out = tool
+            .execute(
+                ctx,
+                serde_json::json!({"query": "milestone repository labels"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["tools"][0], "github_issue_create");
+        assert_eq!(*slot.read(), vec!["github_issue_create".to_string()]);
+        assert_eq!(out.metadata["activated"][0], "github_issue_create");
     }
 
     #[test]

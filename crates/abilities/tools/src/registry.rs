@@ -556,22 +556,35 @@ impl ToolRegistry {
         count
     }
 
-    /// v1.x(tool-defer 门控):MCP source 工具名清单(排序)。开启
-    /// 按需加载后,这批工具不下发完整 schema,只进目录公告;模型经
-    /// `deferred_call` 调用(queue 派发前展开成真实调用)。
+    /// v1.x(tool-defer 门控):延迟加载工具名清单（排序）。包括 MCP 工具及显式标记 `is_deferred()` 的工具；
+    /// 开启按需加载后，这批工具未激活前不下发完整 schema，仅入目录公告。
     pub fn deferred_tool_names(&self) -> Vec<String> {
         let always_load = self.always_load_tools.read();
         let mut names: Vec<String> = self
             .tools
             .read()
             .iter()
-            .filter(|(name, (s, _))| {
-                matches!(s, ToolSource::Mcp) && !always_load.contains(name.as_str())
+            .filter(|(name, (s, tool))| {
+                name.as_str() != "deferred_call"
+                    && name.as_str() != "tool_search"
+                    && (matches!(s, ToolSource::Mcp) || tool.is_deferred())
+                    && !always_load.contains(name.as_str())
             })
             .map(|(name, _)| name.clone())
             .collect();
         names.sort();
         names
+    }
+
+    /// 判断工具是否属于允许 `deferred_call` 转发且可被 `tool_search` 激活的延迟加载工具。
+    pub fn is_deferred_tool(&self, name: &str) -> bool {
+        if name == "deferred_call" || name == "tool_search" || self.is_tool_always_load(name) {
+            return false;
+        }
+        self.tools
+            .read()
+            .get(name)
+            .is_some_and(|(s, tool)| matches!(s, ToolSource::Mcp) || tool.is_deferred())
     }
 
     /// 为每个已注册工具构建一个 `ToolSpec`(M2 把这些传给 `ChatRequest.tools`)。

@@ -2180,3 +2180,150 @@ async fn m4_multi_iteration_keeps_system_and_tools_prefix_stable() {
         "iter 3 messages 前缀应与 iter 2 严格一致"
     );
 }
+
+#[tokio::test]
+async fn tool_search_activates_deferred_tool_in_pre_loop_and_fixes_active_tools_drift() {
+    struct HiddenMcpTool;
+    #[async_trait]
+    impl Tool for HiddenMcpTool {
+        fn name(&self) -> &str {
+            "mcp_github_issue"
+        }
+        fn description(&self) -> &str {
+            "Create or inspect a GitHub repository issue with milestone support"
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "owner/repo"}
+                },
+                "required": ["repo"]
+            })
+        }
+        fn is_concurrency_safe(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _: ToolContext, _: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput {
+                content: vec![zhuye_protocol::ContentBlock::text("issue-ok")],
+                is_error: false,
+                metadata: serde_json::json!({}),
+                elapsed_ms: 0,
+            })
+        }
+    }
+
+    struct DeferScriptedClient {
+        requests: Mutex<Vec<ChatRequest>>,
+        replies: Mutex<Vec<Vec<ChatEvent>>>,
+    }
+    #[async_trait]
+    impl ModelClient for DeferScriptedClient {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                tool_use: true,
+                ..Default::default()
+            }
+        }
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            self.requests.lock().push(request);
+            let next = {
+                let mut r = self.replies.lock();
+                if r.is_empty() { vec![] } else { r.remove(0) }
+            };
+            Ok(Box::pin(futures::stream::iter(next.into_iter().map(Ok))))
+        }
+    }
+
+    let stub = Arc::new(DeferScriptedClient {
+        requests: Mutex::new(Vec::new()),
+        replies: Mutex::new(vec![
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "stub".into(),
+                },
+                ChatEvent::ToolUseStart {
+                    id: "ts-1".into(),
+                    name: "tool_search".into(),
+                    input_json: r#"{"query":"milestone issue"}"#.into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m2".into(),
+                    model: "stub".into(),
+                },
+                ChatEvent::ContentDelta("done".into()),
+                ChatEvent::MessageStop,
+            ],
+        ]),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(zhuye_tools::builtins::ToolSearchTool::new(
+        Arc::clone(&tools),
+    )));
+    tools.register(Arc::new(zhuye_tools::builtins::DeferredCallTool::new(
+        Arc::clone(&tools),
+    )));
+    tools.register_with_source(zhuye_tools::ToolSource::Mcp, Arc::new(HiddenMcpTool));
+
+    let m4 = make_m4_deps("tester", "You are a tester.");
+    let mut cfg = AgentConfig::new("stub/m1", Path::new(".")).with_m4(m4);
+    cfg.tool_defer_enabled = true;
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let mut handle = thread.submit(make_sub("search deferred tool")).await;
+    while let Some(ev) = handle.next().await {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+
+    let reqs = stub.requests.lock();
+    assert_eq!(reqs.len(), 2);
+
+    let tools0: Vec<&str> = reqs[0].tools.iter().map(|t| t.name()).collect();
+    assert!(
+        !tools0.contains(&"mcp_github_issue"),
+        "首轮未激活时不得下发 deferred 工具: {tools0:?}"
+    );
+    let sys0 = serde_json::to_string(&reqs[0].system).unwrap();
+    assert!(
+        !sys0.contains("- mcp_github_issue"),
+        "开启 tool_defer 时 ## Active Tools 不应列出未激活延迟工具: {sys0}"
+    );
+
+    let tools1: Vec<&str> = reqs[1].tools.iter().map(|t| t.name()).collect();
+    assert!(
+        tools1.contains(&"mcp_github_issue"),
+        "tool_search 命中后下轮必须稳定追加进 tools: {tools1:?}"
+    );
+    assert_eq!(
+        tools1.last().copied(),
+        Some("mcp_github_issue"),
+        "新激活工具必须追加在末尾，保护已有前缀序: {tools1:?}"
+    );
+}

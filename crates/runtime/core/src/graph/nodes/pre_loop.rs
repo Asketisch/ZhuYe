@@ -664,7 +664,20 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     // 落盘一致性:提醒进 state.messages,随 assistant 步骤的持久化节奏
     // 走(与 steering 注入同先例),resume 后由注入条件重推导。
     if ctx.env.tool_defer_enabled {
-        let names = ctx.tools_queue.registry().deferred_tool_names();
+        let activated: std::collections::HashSet<String> = ctx
+            .env
+            .activated_deferred_tools
+            .read()
+            .iter()
+            .cloned()
+            .collect();
+        let names: Vec<String> = ctx
+            .tools_queue
+            .registry()
+            .deferred_tool_names()
+            .into_iter()
+            .filter(|n| !activated.contains(n))
+            .collect();
         if !names.is_empty() {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -683,10 +696,10 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                     listing.push_str(&format!("- {name}:{desc}\n"));
                 }
                 let announcement = crate::reminder::wrap(&format!(
-                    "以下 MCP 工具已启用按需加载(deferred),\
+                    "以下工具已启用按需加载(deferred),\
                      完整定义未随本次请求下发。目录:\n{listing}\n\
-                     调用方式:使用 deferred_call 工具(name = 工具名,args = 参数对象)。\n\
-                     需要确认某工具的参数细节时,先用 tool_search 查询该工具。"
+                     调用方式:先用 tool_search 查询获取完整参数 schema 并按需激活，\
+                     或直接通过 deferred_call(name, args) 调用。"
                 ));
                 state
                     .messages
@@ -849,11 +862,28 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     let prompt_set = zhuye_prompt::PromptSet::embedded_default();
     let current_mode = ctx.env.permission_mode();
     let checklist = ctx.todos_slot.read().clone();
+    let activated_order = ctx.env.activated_deferred_tools.read().clone();
+    let activated_set: std::collections::HashSet<&str> =
+        activated_order.iter().map(String::as_str).collect();
+    let deferred_hidden: std::collections::HashSet<String> = if ctx.env.tool_defer_enabled {
+        ctx.tools_queue
+            .registry()
+            .deferred_tool_names()
+            .into_iter()
+            .filter(|n| !activated_set.contains(n.as_str()))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut effective = m4.skills.active_tool_names();
     effective.extend(ctx.tools_queue.registry().external_tool_names());
     effective.extend(ctx.tools_queue.registry().always_visible_names());
     for entry_tool in ["tool_search", "deferred_call"] {
         effective.insert(entry_tool.to_string());
+    }
+    if !deferred_hidden.is_empty() {
+        effective.retain(|t| !deferred_hidden.contains(t));
     }
     if matches!(current_mode, PermissionMode::Prompt) {
         effective.remove("write");
@@ -930,30 +960,37 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     state.prompt_core = Some(prompt_context);
     let ephemeral_skills = m4.skills.render_for_system_prompt();
     let reminder = format!("Max iterations per turn: {}", ctx.max_iterations);
-    let mut tool_specs: Vec<zhuye_llm::ToolSpec> = ctx
-        .tools_queue
-        .registry()
-        .list_specs()
-        .into_iter()
-        .filter_map(|s| match s {
-            zhuye_tools::ToolSpec::Function {
-                name,
-                description,
-                parameters,
-                ..
-            } => {
-                if effective.contains(name.as_str()) {
-                    Some(zhuye_llm::ToolSpec::Function {
-                        name,
-                        description,
-                        parameters,
-                    })
-                } else {
-                    None
-                }
-            }
-        })
-        .collect();
+    let mut base_specs = Vec::new();
+    let mut activated_specs = std::collections::HashMap::new();
+    for s in ctx.tools_queue.registry().list_specs() {
+        let zhuye_tools::ToolSpec::Function {
+            name,
+            description,
+            parameters,
+            ..
+        } = s;
+        if !effective.contains(name.as_str()) {
+            continue;
+        }
+        let spec = zhuye_llm::ToolSpec::Function {
+            name: name.clone(),
+            description,
+            parameters,
+        };
+        if activated_set.contains(name.as_str()) {
+            activated_specs.insert(name, spec);
+        } else {
+            base_specs.push(spec);
+        }
+    }
+    // 修复原因/依据：将通过 `tool_search` 按需激活的工具按首次激活顺序追加在前缀工具列表尾部，
+    // 保证先前已发送给模型的工具定义顺序逐字节稳定，避免按字母重排破坏前缀缓存。
+    let mut tool_specs = base_specs;
+    for name in &activated_order {
+        if let Some(spec) = activated_specs.remove(name) {
+            tool_specs.push(spec);
+        }
+    }
     {
         let mut spec_transforms = ctx.env.plugin_tool_spec_transforms.read().clone();
         spec_transforms.sort_by(|a, b| a.transform_id().cmp(b.transform_id()));

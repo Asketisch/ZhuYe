@@ -53,6 +53,11 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// 该工具是否声明为按需延迟加载（开启 `tool_defer` 后先进入目录公告、由 `tool_search` 或 `deferred_call` 激活）。
+    fn is_deferred(&self) -> bool {
+        false
+    }
+
     /// 若该工具的多次调用(以及与其他 concurrency-safe 工具)能安全并行
     /// 执行则返回 `true`。只读工具返回 `true`;有副作用的工具(文件变更、
     /// 网络、执行命令)返回 `false`。
@@ -284,6 +289,8 @@ pub struct ToolContext {
     pub preauthorized_by_authorizer: bool,
     /// 按线程隔离的工具结果溢出定位注册表（供 `spill-locator` 等插件安全读取超长输出）。
     pub spill_registry: Option<Arc<crate::guards::result_budget::SpillRegistry>>,
+    /// 已通过 `tool_search` 激活的延迟工具名列表（由 `AgentConfig` 共享，在 `PreLoop` 稳定追加到 tools 列表）。
+    pub activated_deferred_tools: Option<Arc<RwLock<Vec<String>>>>,
 }
 
 /// v1.4 C1:工具 → 引擎事件通道的转发器。`tool_exec` 在每批执行前构造
@@ -633,6 +640,7 @@ impl Default for ToolContext {
             preauthorized_write: None,
             preauthorized_by_authorizer: false,
             spill_registry: None,
+            activated_deferred_tools: None,
         }
     }
 }

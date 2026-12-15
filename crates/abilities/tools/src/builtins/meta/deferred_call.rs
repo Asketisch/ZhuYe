@@ -59,7 +59,7 @@ impl Tool for DeferredCallTool {
 
     async fn execute(&self, _ctx: ToolContext, _args: Value) -> Result<ToolOutput, ToolError> {
         Err(ToolError::InvalidArgs {
-            message: "仅支持通过执行队列调用已注册的 MCP 工具".into(),
+            message: "仅支持通过执行队列调用已注册的延迟加载工具".into(),
         })
     }
 }

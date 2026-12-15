@@ -70,7 +70,7 @@ Notebook 编辑保留扩展字段；额度查询失败或无数据不得解除�
 4. **记忆存储契约** —— 持久记忆分 project / user / session 三 scope,三 scope 路径解析、注入上限 `MAX_MEMORY_INJECT_CHARS` 等细则以 [memory/](memory/AGENTS.md) 为准,本篇不重复;改存储位置或 scope 语义要同步调用方。
 5. **新能力先过形态判断** —— 向本层新增工具 / hook / 能力原语前,先走根 `AGENTS.md` 开发流程检查表第 1 步「形态判断(内置 vs 插件)」:能用插件槽承载的(MCP server / WASM 工具 / skill / command / hook)不加进本层,本层只收引擎必需的原子能力。
 6. **溢出文本的读写** —— 工具层提供安全的工作区溢出文件写入与 `read` 的 UTF-8 字节分页；模型上下文预算由运行时执行，不覆盖各工具对宿主的输出上限；bash 对源输出丢弃分别标注 stdout 和 stderr。
-7. **按需工具转发必须保留门控和审批** —— `deferred_call` 仅在入口已注册时展开 MCP 目标,目标权限与 hook 按真实工具执行;禁止嵌套转发及绕过队列的直接转发。
+7. **按需工具转发必须保留门控和审批** —— `deferred_call` 仅在入口已注册时展开 MCP 或声明 `is_deferred()` 的目标,目标权限与 hook 按真实工具执行;禁止嵌套转发及绕过队列的直接转发。
 8. **工具批次屏障** —— 只并发连续的安全调用,非安全调用等待之前的调用完成并阻止后续调用提前开始;结果保持输入顺序。
 9. **工具执行记录** —— 严格模式下未声明只读的工具执行前必须持久化开始记录;并发安全与无副作用是不同声明。
 10. **实验特性门控** —— `compact` (`context_gov`)、`hooks` (`extended`/`reviewer`)、`memory` (`longtail`/`evolution`/`extract`/`hybrid`)、`prompt` (`mentions`/`rules`) 与 `llm` (`RoleBinding`/`CapabilitySlots`) 统一经 `[features] experimental` 门控;变动需同步跑默认与 `--features experimental` 检查。（`tools::execution::code_mode` 已作为常驻模块导出）。

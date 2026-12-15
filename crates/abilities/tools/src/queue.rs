@@ -545,9 +545,7 @@ impl ToolExecutionQueue {
                 let Some(real_name) = real_name else {
                     return c;
                 };
-                if !sources.iter().any(|(name, source)| {
-                    name == real_name && matches!(source, crate::registry::ToolSource::Mcp)
-                }) {
+                if !self.registry.is_deferred_tool(real_name) {
                     return c;
                 }
                 tracing::debug!(from = %c.name, to = real_name, "deferred_call 展开为真实调用");
