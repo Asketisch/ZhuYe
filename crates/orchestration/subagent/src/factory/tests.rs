@@ -1735,9 +1735,9 @@ async fn subagent_factory_enforces_nesting_depth_independently_of_in_flight() {
     assert!(matches!(err, SubAgentError::MaxDepthExceeded { max: 2 }));
 }
 
-/// 工作树隔离启用时：无未提交改动的 worktree 随会话/工厂释放自动回收，有改动时保留。
+/// 工作树隔离启用时：会话退出默认保留工作树现场，显式调用 `cleanup_idle_worktrees` 仅回收干净工作树、保留有未提交改动的工作树。
 #[tokio::test]
-async fn subagent_factory_cleans_up_clean_worktrees_on_drop_preserving_dirty() {
+async fn subagent_factory_cleanup_idle_worktrees_preserves_dirty() {
     let repo_dir = tempfile::tempdir().unwrap();
     zhuye_tools::run_git(repo_dir.path(), &["init"]).unwrap();
     zhuye_tools::run_git(repo_dir.path(), &["config", "user.email", "t@e.com"]).unwrap();
@@ -1747,9 +1747,7 @@ async fn subagent_factory_cleans_up_clean_worktrees_on_drop_preserving_dirty() {
     zhuye_tools::run_git(repo_dir.path(), &["commit", "-m", "init"]).unwrap();
 
     let coord = Arc::new(zhuye_tools::WorktreeCoordinator::new(repo_dir.path()));
-    let clean_id;
     let clean_wt;
-    let dirty_id;
     let dirty_wt;
     {
         let factory = dummy_factory();
@@ -1759,7 +1757,7 @@ async fn subagent_factory_cleans_up_clean_worktrees_on_drop_preserving_dirty() {
             .spawn(dummy_spec("explorer"), Vec::new(), "clean".into())
             .await
             .expect("spawn clean");
-        clean_id = child_clean.session_id.to_string();
+        let clean_id = child_clean.session_id.to_string();
         clean_wt = coord.get_task(&clean_id).unwrap().worktree_path;
         assert!(clean_wt.exists());
         drop(child_clean);
@@ -1768,15 +1766,19 @@ async fn subagent_factory_cleans_up_clean_worktrees_on_drop_preserving_dirty() {
             .spawn(dummy_spec("explorer"), Vec::new(), "dirty".into())
             .await
             .expect("spawn dirty");
-        dirty_id = child_dirty.session_id.to_string();
+        let dirty_id = child_dirty.session_id.to_string();
         dirty_wt = coord.get_task(&dirty_id).unwrap().worktree_path;
         std::fs::write(dirty_wt.join("uncommitted.txt"), "keep me").unwrap();
         drop(child_dirty);
+
+        // 会话仍在/退出前未显式清理时，两者均保留供审阅；
+        assert!(clean_wt.exists());
+        assert!(dirty_wt.exists());
+
+        // 显式调用 cleanup_idle_worktrees 仅清理干净工作树，保留脏现场。
+        assert_eq!(factory.cleanup_idle_worktrees(), 1);
     }
 
-    assert!(
-        !clean_wt.exists(),
-        "clean worktree 随 SubAgentFactory/ContinuableSession 释放应已自动清理"
-    );
+    assert!(!clean_wt.exists(), "显式清理应移除干净的 idle worktree");
     assert!(dirty_wt.exists(), "dirty worktree 有未提交改动必须保留");
 }
