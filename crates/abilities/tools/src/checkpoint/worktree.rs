@@ -152,7 +152,7 @@ pub fn detach_worktree(
     Ok(())
 }
 
-/// 测试 /  teardown 用:无论 `keep` 都删除 worktree。
+/// 测试 / teardown 用:无论 `keep` 都删除 worktree。
 pub fn remove_worktree(
     git_root: &Path,
     state: &SessionWorktreeState,
@@ -167,6 +167,107 @@ pub fn remove_worktree(
         run_git(git_root, &["worktree", "remove", path_str])?;
     }
     Ok(())
+}
+
+/// 工作树合并回主分支的策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorktreeMergeStrategy {
+    /// 保留合并提交（`git merge --no-ff --no-edit`）。
+    #[default]
+    MergeNoFf,
+    /// 仅快进合并（`git merge --ff-only`）。
+    FastForwardOnly,
+    /// 压缩为单条提交（`git merge --squash` + `git commit`）。
+    Squash,
+}
+
+/// 采集工作树相对于当前基准的分支提交 diff 与工作区未提交 diff。
+pub fn worktree_diff(git_root: &Path, state: &SessionWorktreeState) -> Result<String, ToolError> {
+    let range = format!("HEAD...{}", state.branch);
+    let committed = run_git(git_root, &["diff", "--patch", &range]).unwrap_or_default();
+    let (status, unstaged) = if state.worktree_path.exists() {
+        (
+            run_git(&state.worktree_path, &["status", "--short"]).unwrap_or_default(),
+            run_git(&state.worktree_path, &["diff", "--patch"]).unwrap_or_default(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let mut sections = Vec::new();
+    if !committed.trim().is_empty() {
+        sections.push(format!("=== branch diff ({range}) ===\n{committed}"));
+    }
+    if !status.trim().is_empty() {
+        sections.push(format!("=== working tree status ===\n{status}"));
+    }
+    if !unstaged.trim().is_empty() {
+        sections.push(format!("=== unstaged diff ===\n{unstaged}"));
+    }
+    Ok(sections.join("\n\n"))
+}
+
+/// 将干净已提交的工作树分支合并回主仓库当前分支；若 `cleanup_after = true` 则成功后自动回收 worktree 与临时分支。
+pub fn worktree_merge(
+    git_root: &Path,
+    state: &SessionWorktreeState,
+    strategy: WorktreeMergeStrategy,
+    cleanup_after: bool,
+) -> Result<String, ToolError> {
+    // 修复原因/依据：合并前若 worker 工作树仍有未提交变更或主仓库脏状态，
+    // 直接合并会丢弃未提交工作或导致冲突难以回滚，故显式 fail-closed 报错。
+    if state.worktree_path.exists() && worktree_dirty(&state.worktree_path)? {
+        return Err(ToolError::Execution(format!(
+            "worktree '{}' has uncommitted changes; commit or discard before merge",
+            state.worktree_path.display()
+        )));
+    }
+    // 修复原因/依据：worktree 默认位于 `{git_root}/.zhuye/worktrees/`，未加到 `.gitignore` 时
+    // `git status --porcelain` 会列出 `?? .zhuye/`；合并检查须忽略内部 `.zhuye/` 目录本身，
+    // 但若 `.zhuye/worktrees/` 中仅是当前 worktree 状态仍放行，真实用户文件未提交则拒收。
+    let root_status = run_git(git_root, &["status", "--porcelain"])?;
+    let has_user_dirty = root_status.lines().any(|line| {
+        let t = line.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let path_part = t
+            .split_once(char::is_whitespace)
+            .map_or(t, |(_, p)| p.trim());
+        !(path_part == ".zhuye"
+            || path_part == ".zhuye/"
+            || path_part.starts_with(".zhuye/")
+            || path_part.starts_with(".zhuye\\"))
+    });
+    if has_user_dirty {
+        return Err(ToolError::Execution(format!(
+            "target repository '{}' has uncommitted changes; refusing dirty merge",
+            git_root.display()
+        )));
+    }
+    let out = match strategy {
+        WorktreeMergeStrategy::MergeNoFf => {
+            run_git(git_root, &["merge", "--no-ff", "--no-edit", &state.branch])?
+        }
+        WorktreeMergeStrategy::FastForwardOnly => {
+            run_git(git_root, &["merge", "--ff-only", &state.branch])?
+        }
+        WorktreeMergeStrategy::Squash => {
+            let squash_out = run_git(git_root, &["merge", "--squash", &state.branch])?;
+            let staged = run_git(git_root, &["diff", "--cached", "--name-only"])?;
+            if staged.trim().is_empty() {
+                squash_out
+            } else {
+                let msg = format!("chore(worktree): merge {}", state.branch);
+                run_git(git_root, &["commit", "-m", &msg])?
+            }
+        }
+    };
+    if cleanup_after && state.worktree_path.exists() {
+        detach_worktree(git_root, state, false)?;
+    } else if cleanup_after {
+        let _ = run_git(git_root, &["branch", "-D", &state.branch]);
+    }
+    Ok(out)
 }
 
 // ── P2 git-worktree-auto: Coordinator 自动 worktree ─────────────────────
@@ -248,6 +349,74 @@ impl WorktreeCoordinator {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// 查询指定任务的 worktree 状态快照（不触发创建）。
+    pub fn get_task(&self, task_id: &str) -> Option<SessionWorktreeState> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .map(|e| e.state.clone())
+    }
+
+    /// 采集指定任务对应工作树的 diff 报告。
+    pub fn diff_task(&self, task_id: &str) -> Result<String, ToolError> {
+        let state = self.get_task(task_id).ok_or_else(|| {
+            ToolError::Execution(format!("worktree task '{task_id}' not registered"))
+        })?;
+        worktree_diff(&self.git_root, &state)
+    }
+
+    /// 按策略把指定任务工作树分支合并回主仓库；可选在合并成功后清理临时工作树。
+    pub fn merge_task(
+        &self,
+        task_id: &str,
+        strategy: WorktreeMergeStrategy,
+        cleanup_after: bool,
+    ) -> Result<String, ToolError> {
+        let state = self.get_task(task_id).ok_or_else(|| {
+            ToolError::Execution(format!("worktree task '{task_id}' not registered"))
+        })?;
+        let out = worktree_merge(&self.git_root, &state, strategy, cleanup_after)?;
+        if cleanup_after {
+            self.entries.lock().unwrap().remove(task_id);
+        }
+        Ok(out)
+    }
+
+    /// 仅当工作树干净无未提交变更时清理并移除任务条目的工作树；脏工作树保留现场返回 `false`。
+    pub fn cleanup_task_if_clean(&self, task_id: &str) -> Result<bool, ToolError> {
+        let Some(entry_state) = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .map(|e| (e.state.clone(), e.materialized))
+        else {
+            return Ok(false);
+        };
+        let (state, materialized) = entry_state;
+        if materialized && state.worktree_path.exists() && worktree_dirty(&state.worktree_path)? {
+            return Ok(false);
+        }
+        self.entries.lock().unwrap().remove(task_id);
+        if materialized && state.worktree_path.exists() {
+            detach_worktree(&self.git_root, &state, false)?;
+        }
+        Ok(true)
+    }
+
+    /// 批量清理当前规划表中所有干净且无未提交修改的 worktree，返回实际回收数量。
+    pub fn cleanup_clean_tasks(&self) -> usize {
+        let ids: Vec<String> = self.entries.lock().unwrap().keys().cloned().collect();
+        let mut cleaned = 0usize;
+        for id in ids {
+            if matches!(self.cleanup_task_if_clean(&id), Ok(true)) {
+                cleaned += 1;
+            }
+        }
+        cleaned
     }
 
     pub fn list(&self) -> Vec<SessionWorktreeState> {
@@ -340,6 +509,49 @@ mod tests {
         let p_slash = c.ensure_for_task("a/b", false).unwrap().worktree_path;
         let p_dash = c.ensure_for_task("a-b", false).unwrap().worktree_path;
         assert_ne!(p_slash, p_dash);
+
+        let _ = StdCommand::new("rm").arg("-rf").arg(&dir).status();
+    }
+
+    #[test]
+    fn coordinator_diff_merge_and_cleanup_clean_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("zhuye_wt_merge_{}", uuid::Uuid::new_v4()));
+        init_git_repo(&dir);
+        let root = git_root(&dir).unwrap();
+        let coord = WorktreeCoordinator::new(root.clone());
+
+        // 1. 干净未修改的 worktree 允许被 cleanup_task_if_clean 回收，防泄漏
+        let clean = coord.ensure_for_task("clean-1", true).unwrap();
+        assert!(clean.worktree_path.exists());
+        assert!(coord.cleanup_task_if_clean("clean-1").unwrap());
+        assert!(!clean.worktree_path.exists());
+
+        // 2. 存在未提交改动时 cleanup_task_if_clean 保现场拒绝删除；提交后允许 diff + squash 合并回收
+        let work = coord.ensure_for_task("feat-1", true).unwrap();
+        fs::write(work.worktree_path.join("feature.txt"), "new-feature\n").unwrap();
+        assert!(
+            !coord.cleanup_task_if_clean("feat-1").unwrap(),
+            "有未提交改动的工作树不得静默清理"
+        );
+        assert!(
+            coord
+                .merge_task("feat-1", WorktreeMergeStrategy::Squash, true)
+                .is_err(),
+            "存在未提交改动时禁止 merge"
+        );
+
+        run_git(&work.worktree_path, &["add", "feature.txt"]).unwrap();
+        run_git(&work.worktree_path, &["commit", "-m", "feat: add file"]).unwrap();
+
+        let diff = coord.diff_task("feat-1").unwrap();
+        assert!(diff.contains("feature.txt"), "diff={diff}");
+        assert!(diff.contains("new-feature"), "diff={diff}");
+
+        coord
+            .merge_task("feat-1", WorktreeMergeStrategy::Squash, true)
+            .expect("squash merge succeeds");
+        assert!(root.join("feature.txt").exists());
+        assert!(!work.worktree_path.exists(), "合并后工作树应已自动回收");
 
         let _ = StdCommand::new("rm").arg("-rf").arg(&dir).status();
     }

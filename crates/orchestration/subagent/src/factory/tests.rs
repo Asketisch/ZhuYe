@@ -1709,3 +1709,74 @@ async fn subagent_inherits_parent_compactor_and_survives_over_10k_tokens() {
         "子代理应成功完成而非 compact_rapid_refill 中止: {events:?}"
     );
 }
+
+/// 递归深度上限独立于在途并发计数器：即使 in-flight == 0，超过 max_recursion_depth 仍被拒绝。
+#[tokio::test]
+async fn subagent_factory_enforces_nesting_depth_independently_of_in_flight() {
+    let factory = dummy_factory();
+    factory.set_max_recursion_depth(Some(2));
+    assert_eq!(factory.nesting_depth(), 0);
+
+    let level1 = factory.child_factory();
+    assert_eq!(level1.nesting_depth(), 1);
+    let child1 = level1
+        .spawn(dummy_spec("explorer"), Vec::new(), "depth-1".into())
+        .await
+        .expect("depth 1 < cap 2 应放行");
+    drop(child1);
+    assert_eq!(factory.depth(), 0, "in-flight 已回收为 0");
+
+    let level2 = level1.child_factory();
+    assert_eq!(level2.nesting_depth(), 2);
+    let err = level2
+        .spawn(dummy_spec("explorer"), Vec::new(), "depth-2".into())
+        .await
+        .expect_err("depth 2 >= cap 2 必须被拒绝");
+    assert!(matches!(err, SubAgentError::MaxDepthExceeded { max: 2 }));
+}
+
+/// 工作树隔离启用时：无未提交改动的 worktree 随会话/工厂释放自动回收，有改动时保留。
+#[tokio::test]
+async fn subagent_factory_cleans_up_clean_worktrees_on_drop_preserving_dirty() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    zhuye_tools::run_git(repo_dir.path(), &["init"]).unwrap();
+    zhuye_tools::run_git(repo_dir.path(), &["config", "user.email", "t@e.com"]).unwrap();
+    zhuye_tools::run_git(repo_dir.path(), &["config", "user.name", "t"]).unwrap();
+    std::fs::write(repo_dir.path().join("README.md"), "base").unwrap();
+    zhuye_tools::run_git(repo_dir.path(), &["add", "README.md"]).unwrap();
+    zhuye_tools::run_git(repo_dir.path(), &["commit", "-m", "init"]).unwrap();
+
+    let coord = Arc::new(zhuye_tools::WorktreeCoordinator::new(repo_dir.path()));
+    let clean_id;
+    let clean_wt;
+    let dirty_id;
+    let dirty_wt;
+    {
+        let factory = dummy_factory();
+        factory.set_worktree_coordinator(Some(Arc::clone(&coord)));
+
+        let child_clean = factory
+            .spawn(dummy_spec("explorer"), Vec::new(), "clean".into())
+            .await
+            .expect("spawn clean");
+        clean_id = child_clean.session_id.to_string();
+        clean_wt = coord.get_task(&clean_id).unwrap().worktree_path;
+        assert!(clean_wt.exists());
+        drop(child_clean);
+
+        let child_dirty = factory
+            .spawn(dummy_spec("explorer"), Vec::new(), "dirty".into())
+            .await
+            .expect("spawn dirty");
+        dirty_id = child_dirty.session_id.to_string();
+        dirty_wt = coord.get_task(&dirty_id).unwrap().worktree_path;
+        std::fs::write(dirty_wt.join("uncommitted.txt"), "keep me").unwrap();
+        drop(child_dirty);
+    }
+
+    assert!(
+        !clean_wt.exists(),
+        "clean worktree 随 SubAgentFactory/ContinuableSession 释放应已自动清理"
+    );
+    assert!(dirty_wt.exists(), "dirty worktree 有未提交改动必须保留");
+}

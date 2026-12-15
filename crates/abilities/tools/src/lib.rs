@@ -45,9 +45,9 @@ pub use builtin_tools::{
 pub use builtins::exec::bash::{BashCommandClass, classify_command};
 pub use checkpoint::checkpoint_tool::{CheckpointTool, RewindTool};
 pub use checkpoint::worktree::{
-    SessionWorktreeState, WorktreeCoordinator, create_worktree, default_worktree_path,
-    detach_worktree, git_head_ref, git_root, remove_worktree, run_git, sanitize_branch_name,
-    worktree_dirty,
+    SessionWorktreeState, WorktreeCoordinator, WorktreeMergeStrategy, create_worktree,
+    default_worktree_path, detach_worktree, git_head_ref, git_root, remove_worktree, run_git,
+    sanitize_branch_name, worktree_diff, worktree_dirty, worktree_merge,
 };
 pub use execution::remote::{RemoteBridge, RemoteTool};
 pub use guards::loop_guard::{GuardDecision, LoopGuard, LoopGuardConfig};

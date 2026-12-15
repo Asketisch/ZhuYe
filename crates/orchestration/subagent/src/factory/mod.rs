@@ -70,6 +70,7 @@ struct ContinuableSession {
     tools: Arc<ToolRegistry>,
     coordinator: bool,
     isolation: Option<Arc<zhuye_tools::WorktreeCoordinator>>,
+    worktree_task_id: String,
     thread: Arc<AgentThread>,
     cancel: CancellationToken,
     status: Option<Arc<zhuye_core::subagent_registry::SubagentStatusSlot>>,
@@ -82,6 +83,12 @@ struct ContinuableSession {
 impl Drop for ContinuableSession {
     fn drop(&mut self) {
         self.cancel.cancel();
+        // 修复原因/依据：子代理工作树隔离开启时，会话回收/驱逐若直接丢弃协调器引用会
+        // 在 `.zhuye/worktrees/` 留下无人清理的干净分支与目录；仅清理无未提交改动的工作树，
+        // 保留存在未提交变更的工作树供宿主审阅或合并。
+        if let Some(ref coordinator) = self.isolation {
+            let _ = coordinator.cleanup_task_if_clean(&self.worktree_task_id);
+        }
     }
 }
 
@@ -113,6 +120,10 @@ pub struct SubAgentFactory {
     /// 析构或 `collect_result` 完成时递减。达到 [`crate::MAX_DEPTH`]
     /// 时 `spawn` 拒绝。
     in_flight: Arc<AtomicU8>,
+    /// 当前工厂所处的真实父→子→孙嵌套深度（根工厂为 0，`child_factory` 逐层 +1）。
+    nesting_depth: u8,
+    /// 允许的最大递归嵌套深度（默认 `crate::MAX_DEPTH`，可通过 `set_max_recursion_depth` 收紧）。
+    max_recursion_depth: Arc<AtomicU8>,
     /// 父 thread id(用于 `RolloutRecord::Fork` 的 `parent_session_id`)。
     parent_session_id: ThreadId,
     /// 父级模型规格 —— `spec.model` 为 `None` 时用作默认值。
@@ -242,6 +253,8 @@ impl SubAgentFactory {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(AtomicU8::new(0)),
+            nesting_depth: 0,
+            max_recursion_depth: Arc::new(AtomicU8::new(crate::MAX_DEPTH)),
             parent_session_id,
             default_model: Mutex::new(default_model.into()),
             registry,
@@ -271,6 +284,23 @@ impl SubAgentFactory {
     /// `SpawnedChild` 析构 / `collect_result` 完成时 -1)。
     pub fn depth(&self) -> u8 {
         self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// 当前工厂所处的递归嵌套层级（根工厂为 0）。
+    pub fn nesting_depth(&self) -> u8 {
+        self.nesting_depth
+    }
+
+    /// 设置允许的最大父→子→孙嵌套深度；`None` 恢复为 `crate::MAX_DEPTH`。
+    pub fn set_max_recursion_depth(&self, limit: Option<u8>) {
+        self.max_recursion_depth
+            .store(limit.unwrap_or(crate::MAX_DEPTH).max(1), Ordering::SeqCst);
+    }
+
+    /// 主动清扫所有未修改的空闲隔离工作树（不删除存在未提交改动的 worktree）。
+    pub fn cleanup_idle_worktrees(&self) -> usize {
+        self.worktree_coordinator()
+            .map_or(0, |coord| coord.cleanup_clean_tasks())
     }
 
     /// 父 session 的 thread id —— coordinator scratchpad 路径与 reload 复用。
@@ -612,6 +642,8 @@ impl SubAgentFactory {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::clone(&self.in_flight),
+            nesting_depth: self.nesting_depth.saturating_add(1),
+            max_recursion_depth: Arc::clone(&self.max_recursion_depth),
             parent_session_id: self.parent_session_id,
             default_model: Mutex::new(self.default_model.lock().clone()),
             registry: self.registry.clone(),
@@ -685,6 +717,13 @@ impl SubAgentFactory {
         overrides: SpawnThreadOverrides,
     ) -> Result<SpawnedChild, SubAgentError> {
         spec.validate().map_err(SubAgentError::SpecInvalid)?;
+
+        // 修复原因/依据：递归嵌套深度与并发槽位（in_flight）是两个维度，必须先检查
+        // nesting_depth 上限，否则 4~5 层深嵌套在并发数为 1 时仍能无限套娃。
+        let recursion_cap = self.max_recursion_depth.load(Ordering::SeqCst);
+        if self.nesting_depth >= recursion_cap {
+            return Err(SubAgentError::MaxDepthExceeded { max: recursion_cap });
+        }
 
         let task_budget = zhuye_llm::task_budget::current_task_budget();
         let budget_reservation = task_budget
@@ -950,6 +989,7 @@ impl SubAgentFactory {
                     tools: child_tools,
                     coordinator: coordinator_mode,
                     isolation,
+                    worktree_task_id: child_thread_id.to_string(),
                     thread: child_thread,
                     cancel: child_cancel,
                     status: status_slot,
