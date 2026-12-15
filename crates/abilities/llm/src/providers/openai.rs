@@ -337,11 +337,11 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
                     message: body.to_string(),
                 };
             }
-            let retry_after_ms = parse_retry_after_ms(headers).unwrap_or(1000);
+            let retry_after_ms = super::parse_retry_after_ms(headers).unwrap_or(1000);
             LlmError::RateLimited { retry_after_ms }
         }
         529 => LlmError::Overloaded {
-            retry_after_ms: 1000,
+            retry_after_ms: super::parse_retry_after_ms(headers).unwrap_or(1000),
         },
         400 if body.contains("context_length_exceeded") => {
             LlmError::ContextLengthExceeded { used: 0, limit: 0 }
@@ -358,11 +358,6 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
             message: body.to_string(),
         },
     }
-}
-
-fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let v = headers.get("retry-after")?.to_str().ok()?;
-    v.parse::<f64>().ok().map(|s| (s * 1000.0) as u64)
 }
 
 // ── SSE → ChatEvent ──────────────────────────────────────────────────────────
@@ -934,11 +929,38 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
                         text.push_str(&t);
                     }
                     ContentBlock::Image { data, mime_type } => {
-                        let b64 = base64_encode(&data);
+                        let b64 = super::encode_base64(&data);
                         parts.push(serde_json::json!({
                             "type": "image_url",
                             "image_url": {"url": format!("data:{mime_type};base64,{b64}")}
                         }));
+                    }
+                    ContentBlock::Audio { data, mime_type } => {
+                        let format = mime_type.split('/').nth(1).unwrap_or("wav").to_string();
+                        let b64 = super::encode_base64(&data);
+                        parts.push(serde_json::json!({
+                            "type": "input_audio",
+                            "input_audio": {"data": b64, "format": format}
+                        }));
+                    }
+                    ContentBlock::Document {
+                        data,
+                        mime_type,
+                        filename,
+                        extracted_text,
+                    } => {
+                        let piece = if let Some(txt) =
+                            extracted_text.as_deref().filter(|s| !s.is_empty())
+                        {
+                            txt.to_string()
+                        } else {
+                            let name = filename.as_deref().unwrap_or("document");
+                            format!("[document: {name} ({mime_type}), {} bytes]", data.len())
+                        };
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&piece);
                     }
                 }
             }
@@ -973,9 +995,6 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             out.push(msg);
         }
         ChatMessage::Tool(t) => {
-            // OpenAI 的 tool-role `content` 只接受字符串(不支持 tool 结果
-            // 内联图片)。用 content_as_text() 发文本;Image 块显示占位
-            // (好过此前把整张图拍平成字节数组文本)。
             out.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": t.call_id,
@@ -983,36 +1002,6 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             }));
         }
     }
-}
-
-// 小型 base64 编码器(避免额外依赖)。
-fn base64_encode(input: &[u8]) -> String {
-    const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPH[(n & 0x3f) as usize] as char);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push('=');
-    }
-    out
 }
 
 // (无 async_stream import —— stream_sse 内通过路径使用该宏)
@@ -1373,13 +1362,13 @@ mod tests {
 
     #[test]
     fn base64_roundtrip_known_values() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
-        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(super::super::encode_base64(b""), "");
+        assert_eq!(super::super::encode_base64(b"f"), "Zg==");
+        assert_eq!(super::super::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(super::super::encode_base64(b"foo"), "Zm9v");
+        assert_eq!(super::super::encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(super::super::encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(super::super::encode_base64(b"foobar"), "Zm9vYmFy");
     }
 
     // ── v1.10 功能4:思考强度按模型族钳制后上 wire ──────────────────

@@ -45,6 +45,10 @@ impl Tool for EditTool {
         false
     }
 
+    fn compaction_policy(&self) -> crate::tool::CompactionPolicy {
+        crate::tool::CompactionPolicy::Preserve
+    }
+
     fn required_permission(&self) -> PermissionMode {
         PermissionMode::Prompt
     }

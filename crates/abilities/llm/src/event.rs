@@ -44,6 +44,12 @@ pub enum ChatEvent {
     /// 增量思考内容(Anthropic extended thinking)。
     ThinkingDelta(String),
 
+    /// 思考签名 / 加密推理摘要（Anthropic `signature_delta` / OpenAI Responses `encrypted_content` / Gemini `thoughtSignature`）。
+    ThinkingSignature(String),
+
+    /// Anthropic 受编辑保护的脱敏思考块（`redacted_thinking.data`，多轮回放须原样带回）。
+    RedactedThinking(String),
+
     /// 流正常结束(模型停止本轮,或一个 tool_use 块已完成)。
     MessageStop,
 
@@ -85,6 +91,8 @@ impl ChatEvent {
             ChatEvent::ToolUseStart { .. } => "tool_use_start",
             ChatEvent::ToolUseDelta(_) => "tool_use_delta",
             ChatEvent::ThinkingDelta(_) => "thinking_delta",
+            ChatEvent::ThinkingSignature(_) => "thinking_signature",
+            ChatEvent::RedactedThinking(_) => "redacted_thinking",
             ChatEvent::MessageStop => "message_stop",
             ChatEvent::MessageStopTruncated { .. } => "message_stop_truncated",
             ChatEvent::Usage { .. } => "usage",

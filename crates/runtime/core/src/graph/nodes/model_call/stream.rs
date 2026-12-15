@@ -175,16 +175,19 @@ fn parse_tool_args(
     })
 }
 
-/// 流式消费返回值,与 `model_call` loop 的 `break` 元组对齐。
-pub type StreamResult = (
-    String,                                   // text_buf
-    Vec<(String, String, serde_json::Value)>, // tool_calls
-    TokenUsage,                               // usage
-    String,                                   // provider
-    String,                                   // label
-    bool,                                     // truncated
-    String,                                   // thinking_buf
-);
+/// 流式消费返回值,与 `model_call` 交接完整思考文本/签名/密文与工具调用。
+#[derive(Debug, Clone)]
+pub(crate) struct StreamOutput {
+    pub text: String,
+    pub tool_calls: Vec<(String, String, serde_json::Value)>,
+    pub usage: TokenUsage,
+    pub provider: String,
+    pub label: String,
+    pub truncated: bool,
+    pub thinking: String,
+    pub thinking_signature: Option<String>,
+    pub redacted_thinking: Option<String>,
+}
 
 /// 单次流式尝试的上报上下文:provider 名 / 路由池名 / 凭证标签 / 尝试序号。
 ///
@@ -225,7 +228,7 @@ impl MidstreamFailure {
 /// `Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>`。
 /// 由于 `Box` 是 `Unpin`,可以直接 `&mut *s` 传引用。
 ///
-/// - `Ok(StreamResult)` — 流正常结束
+/// - `Ok(StreamOutput)` — 流正常结束
 /// - `Err(MidstreamFailure)` — 流中发生错误,上层根据决策处理
 pub(crate) async fn process_stream_events(
     s: &mut (dyn Stream<Item = std::result::Result<ChatEvent, LlmError>> + Send + Unpin),
@@ -236,7 +239,7 @@ pub(crate) async fn process_stream_events(
     default_cooldown_rate_limited: std::time::Duration,
     // v1.x:首字节耗时出参(TTFT 拆解;None = 流结束仍无任何事件)。
     first_byte_ms: &mut Option<u64>,
-) -> Result<StreamResult, MidstreamFailure> {
+) -> Result<StreamOutput, MidstreamFailure> {
     let AttemptCtx {
         provider_name,
         label,
@@ -256,6 +259,8 @@ pub(crate) async fn process_stream_events(
     let started = std::time::Instant::now();
     let mut text_buf = String::new();
     let mut thinking_buf = String::new();
+    let mut thinking_signature: Option<String> = None;
+    let mut redacted_thinking: Option<String> = None;
     let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
     let mut current_tool: Option<(String, String)> = None;
     let mut current_args_str = String::new();
@@ -383,6 +388,24 @@ pub(crate) async fn process_stream_events(
                                     kind: ThinkingDeltaKind::Raw,
                                 }),
                             )).await;
+                        }
+                    }
+                    Some(Ok(ChatEvent::ThinkingSignature(sig))) => {
+                        if !sig.is_empty() {
+                            thinking_signature
+                                .get_or_insert_with(String::new)
+                                .push_str(&sig);
+                        }
+                    }
+                    Some(Ok(ChatEvent::RedactedThinking(data))) => {
+                        if !data.is_empty() {
+                            match &mut redacted_thinking {
+                                Some(existing) if !existing.is_empty() => {
+                                    existing.push('\n');
+                                    existing.push_str(&data);
+                                }
+                                _ => redacted_thinking = Some(data),
+                            }
                         }
                     }
                     Some(Ok(ChatEvent::ToolUseStart { id, name, input_json })) => {
@@ -680,15 +703,17 @@ pub(crate) async fn process_stream_events(
         tool_calls.push((id, name, args));
     }
 
-    Ok((
-        text_buf,
+    Ok(StreamOutput {
+        text: text_buf,
         tool_calls,
         usage,
-        provider_name.to_string(),
-        label.to_string(),
+        provider: provider_name.to_string(),
+        label: label.to_string(),
         truncated,
-        thinking_buf,
-    ))
+        thinking: thinking_buf,
+        thinking_signature,
+        redacted_thinking,
+    })
 }
 
 /// 保留已发送给客户端的文本,供中断后的持久化与恢复使用。
@@ -858,7 +883,8 @@ mod tests {
             &mut None,
         )
         .await;
-        let (_text, tool_calls, _usage, _provider, _label, _truncated, _think) = result.unwrap();
+        let out = result.unwrap();
+        let tool_calls = out.tool_calls;
         // 两个工具的参数都被完整解析。
         assert_eq!(tool_calls.len(), 2);
         assert_eq!(tool_calls[0].0, "call-1");
@@ -1097,7 +1123,7 @@ mod recovery_tests {
         let mut s = Box::pin(stream::iter(events));
         let mut tried = Vec::new();
         let mut state = AgentState::default();
-        let (text_buf, _tc, _usage, _prov, _lbl, _trunc, thinking_buf) = process_stream_events(
+        let out = process_stream_events(
             &mut s,
             &mut tried,
             &AttemptCtx {
@@ -1112,6 +1138,8 @@ mod recovery_tests {
         )
         .await
         .unwrap();
+        let text_buf = out.text;
+        let thinking_buf = out.thinking;
 
         // 历史/落盘缓冲必须保留占位符脱敏态，防止密文写进 rollout。
         assert_eq!(text_buf, "密钥是 {{TOKEN_1}} 结束");
@@ -1129,5 +1157,40 @@ mod recovery_tests {
         }
         assert_eq!(ui_text, "密钥是 sk-real-secret-value 结束");
         assert_eq!(ui_thinking, "思考 sk-real-secret-value");
+    }
+
+    #[tokio::test]
+    async fn thinking_signature_and_redacted_thinking_propagate_to_stream_output() {
+        let (ctx, _rx) = super::tests::minimal_ctx();
+        let events: Vec<Result<ChatEvent, LlmError>> = vec![
+            Ok(ChatEvent::ThinkingDelta("推理阶段".into())),
+            Ok(ChatEvent::ThinkingSignature("sig-part-1-".into())),
+            Ok(ChatEvent::ThinkingSignature("part-2".into())),
+            Ok(ChatEvent::RedactedThinking("redacted-blob".into())),
+            Ok(ChatEvent::ContentDelta("结论".into())),
+            Ok(ChatEvent::MessageStop),
+        ];
+        let mut s = Box::pin(stream::iter(events));
+        let mut tried = Vec::new();
+        let mut state = AgentState::default();
+        let out = process_stream_events(
+            &mut s,
+            &mut tried,
+            &AttemptCtx {
+                provider_name: "anthropic",
+                label: "c1",
+                attempt: 1,
+            },
+            &mut state,
+            &ctx,
+            std::time::Duration::from_secs(1),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.thinking, "推理阶段");
+        assert_eq!(out.thinking_signature.as_deref(), Some("sig-part-1-part-2"));
+        assert_eq!(out.redacted_thinking.as_deref(), Some("redacted-blob"));
+        assert_eq!(out.text, "结论");
     }
 }

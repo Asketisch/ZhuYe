@@ -45,6 +45,13 @@ pub const KEEP_RECENT_DEFAULT: usize = 4;
 /// 替换可截断工具结果时插入的占位符。
 pub const TRUNCATE_PLACEHOLDER: &str = "[工具结果已清除]";
 
+/// 将被裁工具正文外置落盘时占位的固定前缀（防重复外置）。
+pub const OFFLOAD_PLACEHOLDER_PREFIX: &str = "[工具结果已外置存储:";
+
+/// 微压缩外置落盘回调：输入 `(call_id, tool_name, original_text)`，
+/// 返回 `Some(引用占位文本)` 即可用紧凑引用替代静态占位符；`None` 回退 [`TRUNCATE_PLACEHOLDER`]。
+pub type MicrocompactOffloadFn<'a> = &'a (dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync);
+
 /// microcompact 调用结果报告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactReport {
@@ -96,6 +103,19 @@ impl Default for MicrocompactConfig {
 pub fn microcompact(
     messages: Vec<ChatMessage>,
     cfg: &MicrocompactConfig,
+) -> (Vec<ChatMessage>, CompactReport) {
+    microcompact_with_policy(messages, cfg, &[], None)
+}
+
+/// 带动态保留策略与可选外置落盘回调的 microcompact。
+///
+/// - `extra_preserve_tools`: 与 [`PRESERVE_TOOL_NAMES`] 合并保留（来自工具声明 `CompactionPolicy::Preserve`）。
+/// - `offload`: 非 `None` 时在裁剪工具正文前尝试落盘，仅保留带定位引用的极简占位符。
+pub fn microcompact_with_policy(
+    messages: Vec<ChatMessage>,
+    cfg: &MicrocompactConfig,
+    extra_preserve_tools: &[String],
+    offload: Option<MicrocompactOffloadFn<'_>>,
 ) -> (Vec<ChatMessage>, CompactReport) {
     let before = crate::tokens::estimate_messages(&messages);
     let threshold = ((cfg.trigger_tokens as f32) * cfg.trigger_ratio) as u32;
@@ -155,7 +175,8 @@ pub fn microcompact(
             new_messages.push(m);
             continue;
         }
-        let (new_m, was_replaced) = replace_compactable(m, &call_id_map);
+        let (new_m, was_replaced) =
+            replace_compactable(m, &call_id_map, extra_preserve_tools, offload);
         if was_replaced {
             removed_count += 1;
         }
@@ -179,32 +200,44 @@ pub fn microcompact(
 fn replace_compactable(
     msg: ChatMessage,
     call_id_map: &std::collections::HashMap<String, String>,
+    extra_preserve_tools: &[String],
+    offload: Option<MicrocompactOffloadFn<'_>>,
 ) -> (ChatMessage, bool) {
     match msg {
         ChatMessage::Tool(t) => {
-            // 重复遇到占位符不产生修改，避免把空操作登记为真实压缩。
-            if matches!(t.content.as_slice(), [ContentBlock::Text { text }] if text == TRUNCATE_PLACEHOLDER)
-            {
+            // 重复遇到静态占位符或外置存储引用时不产生修改，避免空操作登记为真实压缩。
+            if matches!(
+                t.content.as_slice(),
+                [ContentBlock::Text { text }]
+                    if text == TRUNCATE_PLACEHOLDER || text.starts_with(OFFLOAD_PLACEHOLDER_PREFIX)
+            ) {
                 return (ChatMessage::Tool(t), false);
             }
             // 通过 Assistant tool_calls 查找生成该结果的工具名,
-            // 然后判断是否在 PRESERVE_TOOL_NAMES 中。
+            // 然后判断是否在 PRESERVE_TOOL_NAMES 或动态 Preserve 策略集合中。
             // review 修复:表内混有大小写(write 小写 / TaskCreate 驼峰),
             // 精确比较会让注册名大小写不一致的工具(如 `Write`)的结果被
             // 误替换掉。改 eq_ignore_ascii_case。
             let tool_name = call_id_map.get(&t.call_id).map_or("", String::as_str);
             let preserved = PRESERVE_TOOL_NAMES
                 .iter()
-                .any(|p| p.eq_ignore_ascii_case(tool_name));
+                .any(|p| p.eq_ignore_ascii_case(tool_name))
+                || extra_preserve_tools
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(tool_name));
             if preserved {
                 (ChatMessage::Tool(t), false)
             } else {
+                let placeholder = offload
+                    .and_then(|cb| {
+                        let body = t.content_as_text();
+                        (!body.is_empty()).then(|| cb(&t.call_id, tool_name, &body))?
+                    })
+                    .unwrap_or_else(|| TRUNCATE_PLACEHOLDER.to_string());
                 (
                     ChatMessage::Tool(ToolResult {
                         call_id: t.call_id,
-                        content: vec![ContentBlock::Text {
-                            text: TRUNCATE_PLACEHOLDER.into(),
-                        }],
+                        content: vec![ContentBlock::Text { text: placeholder }],
                         is_error: t.is_error,
                     }),
                     true,
@@ -212,13 +245,20 @@ fn replace_compactable(
             }
         }
         ChatMessage::Assistant(a) => {
-            // 剥离 thinking 块,保留 text + tool_calls。
+            // 剥离 thinking 及其签名/密文块,保留 text + tool_calls。
+            // 修复原因/依据:Anthropic 等 provider 要求 signature 与 redacted_thinking
+            // 与 thinking 对齐，仅清 thinking 而保留 signature 会触发 400 invalid_request。
+            let stripped_any = a.thinking.is_some()
+                || a.thinking_signature.is_some()
+                || a.redacted_thinking.is_some();
             let stripped = AssistantContent {
                 text: a.text,
                 tool_calls: a.tool_calls,
                 thinking: None,
+                thinking_signature: None,
+                redacted_thinking: None,
             };
-            (ChatMessage::Assistant(stripped), a.thinking.is_some())
+            (ChatMessage::Assistant(stripped), stripped_any)
         }
         other => (other, false),
     }
@@ -247,6 +287,7 @@ mod tests {
                 arguments: serde_json::Value::Null,
             }],
             thinking: None,
+            ..Default::default()
         })
     }
 
@@ -255,6 +296,7 @@ mod tests {
             text: Some("ok".into()),
             tool_calls: vec![],
             thinking: Some("internal".into()),
+            ..Default::default()
         })
     }
 
@@ -465,5 +507,51 @@ mod tests {
         };
         let (_, r) = microcompact(msgs, &cfg);
         assert!(!r.was_compacted);
+    }
+
+    #[test]
+    fn dynamic_preserve_and_offload_callback_preserve_and_archive_outputs() {
+        let msgs = vec![
+            ChatMessage::System("sys".into()),
+            make_assistant_with_tool_call("c_custom", "custom_preserve"),
+            make_tool_result("c_custom", "must keep me"),
+            make_assistant_with_tool_call("c_read", "read"),
+            make_tool_result("c_read", &"big output ".repeat(30)),
+            make_assistant_with_tool_call("c_recent", "read"),
+            make_tool_result("c_recent", "recent tail"),
+        ];
+        let cfg = MicrocompactConfig {
+            trigger_tokens: 1,
+            keep_recent: 2,
+            ..Default::default()
+        };
+        let extra = vec!["custom_preserve".to_string()];
+        let offloaded = std::sync::Mutex::new(Vec::<String>::new());
+        let cb = |id: &str, tool: &str, body: &str| -> Option<String> {
+            offloaded
+                .lock()
+                .unwrap()
+                .push(format!("{id}:{tool}:{}", body.len()));
+            Some(format!("{OFFLOAD_PLACEHOLDER_PREFIX} {id}]"))
+        };
+        let (out1, rep1) = microcompact_with_policy(msgs, &cfg, &extra, Some(&cb));
+        assert!(rep1.was_compacted);
+        assert_eq!(offloaded.lock().unwrap().len(), 1);
+        assert!(matches!(
+            &out1[2],
+            ChatMessage::Tool(tr)
+                if tr.content_as_text() == "must keep me"
+        ));
+        assert!(matches!(
+            &out1[4],
+            ChatMessage::Tool(tr)
+                if tr.content_as_text().starts_with(OFFLOAD_PLACEHOLDER_PREFIX)
+        ));
+
+        // 幂等性验证：二次调用不得重复回调 offload。
+        let (out2, rep2) = microcompact_with_policy(out1, &cfg, &extra, Some(&cb));
+        assert!(!rep2.was_compacted);
+        assert_eq!(offloaded.lock().unwrap().len(), 1);
+        assert_eq!(out2.len(), 7);
     }
 }

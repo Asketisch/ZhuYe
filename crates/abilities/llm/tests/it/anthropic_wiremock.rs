@@ -516,6 +516,7 @@ async fn anthropic_request_attaches_cache_control_to_prefix_anchor_message() {
             text: Some("first assistant".into()),
             tool_calls: vec![],
             thinking: None,
+            ..Default::default()
         }),
         ChatMessage::User(UserContent {
             blocks: vec![ContentBlock::text("second user turn — anchor")],

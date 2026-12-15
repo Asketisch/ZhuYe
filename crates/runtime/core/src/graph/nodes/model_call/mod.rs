@@ -25,7 +25,7 @@ use zhuye_protocol::{
 use super::nudge::{MAX_AUTO_CONTINUATIONS, MAX_ITERATIONS_REMAINING_THRESHOLD};
 use super::retry::{
     RetryAction, build_cooldown_reason, classify_action, classify_error_kind, error_code,
-    isolated_server_retry_base_ms, outcome_code, retry_backoff_ms,
+    isolated_server_retry_base_ms, outcome_code, retry_backoff_with_jitter_ms, runtime_jitter_seed,
 };
 use crate::graph::GraphNode;
 use crate::graph::nodes::persist_assistant_step;
@@ -557,16 +557,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 首字节到达耗时（每次尝试覆盖，最终取成功尝试的观测值）。
     let mut first_byte_ms: Option<u64> = None;
 
-    let (
-        text_buf,
-        tool_calls,
-        usage,
-        success_provider,
-        success_label,
-        truncated,
-        thinking_buf,
-        success_client,
-    ) = loop {
+    let (stream_out, success_client) = loop {
         // 重试总时长预算：`max_attempts` 限制次数，本预算限制总等待时长，避免失效端点长期空转。
         // 仅约束重试路径，单次合法长流不受影响。
         if attempt > 0 && retry_budget_exhausted(llm_call_started.elapsed()) {
@@ -820,10 +811,10 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         )
         .await
         {
-            Ok((tb, tc, usg, prov, lbl, trunc, think)) => {
+            Ok(out) => {
                 let success_pool = zhuye_llm::ModelRegistry::provider_name(&spec).unwrap_or(&spec);
                 ctx.registry.record_provider_success(success_pool);
-                break (tb, tc, usg, prov, lbl, trunc, think, client.clone());
+                break (out, client.clone());
             }
             Err(MidstreamFailure {
                 action,
@@ -865,6 +856,17 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             }
         }
     };
+    let crate::graph::nodes::model_call::stream::StreamOutput {
+        text: text_buf,
+        tool_calls,
+        usage,
+        provider: success_provider,
+        label: success_label,
+        truncated,
+        thinking: thinking_buf,
+        thinking_signature,
+        redacted_thinking,
+    } = stream_out;
 
     // v1.x:空结果三连防护(借鉴同类 agent 的 suspicious-empty 检查)—— 模型
     // 正常结束(MessageStop,非截断)却**什么都没产出**(无文本 / 无工具
@@ -880,6 +882,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     if text_buf.is_empty()
         && tool_calls.is_empty()
         && thinking_buf.is_empty()
+        && thinking_signature.is_none()
+        && redacted_thinking.is_none()
         && !truncated
         && usage.input_tokens > 0
         && usage.output_tokens == 0
@@ -1165,17 +1169,22 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 _ => None,
             })
             .collect();
-        if assistant_text.is_some() || !assistant_tool_calls.is_empty() {
+        if assistant_text.is_some()
+            || !assistant_tool_calls.is_empty()
+            || thinking_signature.is_some()
+            || redacted_thinking.is_some()
+        {
             state
                 .messages
                 .messages
                 .push(ChatMessage::Assistant(AssistantContent {
                     text: assistant_text,
                     tool_calls: assistant_tool_calls,
-                    // 持久化本轮 thinking,使其在多轮上下文中随 assistant 消息往返。
-                    // Anthropic provider 序列化时会发回 `{"type":"thinking"}` 块;
-                    // OpenAI/Responses provider 忽略该字段(安全)。
+                    // 持久化本轮 thinking、signature 与 redacted_thinking，使其在多轮上下文中往返。
+                    // Anthropic/Responses/Google provider 按签名或加密密文段还原思维块。
                     thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                    thinking_signature,
+                    redacted_thinking,
                 }));
         }
     }
@@ -1357,7 +1366,15 @@ fn estimate_prompt_chars(messages: &[ChatMessage]) -> usize {
             .iter()
             .map(|b| match b {
                 zhuye_llm::ContentBlock::Text { text } => text.chars().count(),
-                zhuye_llm::ContentBlock::Image { data, .. } => data.len(),
+                zhuye_llm::ContentBlock::Image { data, .. }
+                | zhuye_llm::ContentBlock::Audio { data, .. } => data.len(),
+                zhuye_llm::ContentBlock::Document {
+                    data,
+                    extracted_text,
+                    ..
+                } => extracted_text
+                    .as_deref()
+                    .map_or(data.len(), |t| t.chars().count()),
             })
             .sum()
     }
@@ -1687,7 +1704,11 @@ where
             ControlFlow::Continue(())
         }
         RetryAction::RetrySame { delay_ms } => {
-            let backoff = retry_backoff_ms(delay_ms, loop_state.attempt);
+            let backoff = retry_backoff_with_jitter_ms(
+                delay_ms,
+                loop_state.attempt,
+                runtime_jitter_seed(loop_state.attempt),
+            );
             let outcome = error
                 .as_ref()
                 .map_or_else(|| "retry_same".to_string(), |e| outcome_code(e).to_string());
@@ -1903,7 +1924,11 @@ where
                     return ControlFlow::Continue(());
                 }
 
-                let backoff = retry_backoff_ms(base_ms, loop_state.attempt);
+                let backoff = retry_backoff_with_jitter_ms(
+                    base_ms,
+                    loop_state.attempt,
+                    runtime_jitter_seed(loop_state.attempt),
+                );
                 loop_state.tried.push(TriedCredential {
                     label: label.to_string(),
                     outcome,

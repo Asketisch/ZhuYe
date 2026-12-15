@@ -219,6 +219,7 @@ htmd        = "0.5"
 # skills 与 plugin 消费。
 tar         = "0.4"
 flate2      = "1"
+quick-xml   = "0.41"
 # v1.9:输入侧提示注入检测(sanitize::prompt_guard)的 SHA-256 指纹,
 # 与审计日志(audit)的指纹算法保持一致。
 sha2        = "0.11"

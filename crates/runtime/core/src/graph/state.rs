@@ -433,6 +433,7 @@ mod tests {
                 text: Some("working".into()),
                 tool_calls: Vec::new(),
                 thinking: None,
+                ..Default::default()
             }));
 
         // 同回合二次进 PreLoop：不得覆盖已有历史或重洗 summary。

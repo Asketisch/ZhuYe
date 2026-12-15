@@ -184,7 +184,9 @@ fn is_reminder_user_message(msg: &ChatMessage) -> bool {
                 }
                 has_text = true;
             }
-            zhuye_llm::ContentBlock::Image { .. } => return false,
+            zhuye_llm::ContentBlock::Image { .. }
+            | zhuye_llm::ContentBlock::Audio { .. }
+            | zhuye_llm::ContentBlock::Document { .. } => return false,
         }
     }
     has_text
@@ -325,6 +327,7 @@ mod tests {
             text: Some(s.into()),
             tool_calls: vec![],
             thinking: None,
+            ..Default::default()
         })
     }
 

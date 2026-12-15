@@ -244,15 +244,11 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
                     message: body.to_string(),
                 };
             }
-            let retry_after_ms = headers
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<f64>().ok())
-                .map_or(1000, |s| (s * 1000.0) as u64);
+            let retry_after_ms = super::parse_retry_after_ms(headers).unwrap_or(1000);
             LlmError::RateLimited { retry_after_ms }
         }
         529 => LlmError::Overloaded {
-            retry_after_ms: 1000,
+            retry_after_ms: super::parse_retry_after_ms(headers).unwrap_or(1000),
         },
         400 if body.contains("context_length_exceeded") => {
             LlmError::ContextLengthExceeded { used: 0, limit: 0 }
@@ -633,6 +629,17 @@ fn parse_responses_event(event: &str, v: &Value) -> Vec<ChatEvent> {
                 }
             }
         }
+        "response.output_item.done"
+            if v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning") =>
+        {
+            if let Some(enc) = v
+                .pointer("/item/encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ChatEvent::ThinkingSignature(enc.to_string()));
+            }
+        }
         // 其他事件(web_search 等)忽略,不影响主流。
         _ => {}
     }
@@ -665,6 +672,8 @@ pub struct ResponsesRequest {
     /// 见 `reasoning_effort::clamp_effort_for_model`)。
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<String>,
 }
 
 impl From<ChatRequest> for ResponsesRequest {
@@ -746,11 +755,13 @@ impl From<ChatRequest> for ResponsesRequest {
                 Some(serde_json::json!({
                     "effort": crate::reasoning_effort::effort_wire_str(
                         crate::reasoning_effort::clamp_effort_for_model(*effort, &req.model)
-                    )
+                    ),
+                    "summary": "auto"
                 }))
             }
             _ => None,
         };
+        let previous_response_id = req.metadata.get("previous_response_id").cloned();
         Self {
             model: req.model,
             input,
@@ -762,6 +773,7 @@ impl From<ChatRequest> for ResponsesRequest {
             instructions,
             text,
             reasoning,
+            previous_response_id,
         }
     }
 }
@@ -780,6 +792,20 @@ fn push_input_message(m: crate::request::ChatMessage, out: &mut Vec<Value>) {
             out.push(serde_json::json!({"role": "user", "content": content}));
         }
         ChatMessage::Assistant(a) => {
+            if let Some(enc) = a.thinking_signature.as_deref().filter(|s| !s.is_empty()) {
+                let summary = a
+                    .thinking
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or_default(|text| {
+                        vec![serde_json::json!({"type": "summary_text", "text": text})]
+                    });
+                out.push(serde_json::json!({
+                    "type": "reasoning",
+                    "encrypted_content": enc,
+                    "summary": summary,
+                }));
+            }
             // Responses 的函数调用是独立 input item,不能放入消息 content。
             if let Some(t) = a.text {
                 if !t.is_empty() {
@@ -832,6 +858,38 @@ fn blocks_to_responses_content(blocks: Vec<ContentBlock>) -> Value {
             ContentBlock::Image { data, mime_type } => {
                 let data = base64::engine::general_purpose::STANDARD.encode(data);
                 serde_json::json!({"type": "input_image", "image_url": format!("data:{mime_type};base64,{data}")})
+            }
+            ContentBlock::Audio { data, mime_type } => {
+                let format = mime_type
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or("wav")
+                    .to_string();
+                let b64 = super::encode_base64(&data);
+                serde_json::json!({
+                    "type": "input_audio",
+                    "input_audio": {"data": b64, "format": format}
+                })
+            }
+            ContentBlock::Document {
+                data,
+                mime_type,
+                filename,
+                extracted_text,
+            } => {
+                if !data.is_empty() {
+                    let b64 = super::encode_base64(&data);
+                    serde_json::json!({
+                        "type": "input_file",
+                        "filename": filename.unwrap_or_else(|| "document".into()),
+                        "file_data": format!("data:{mime_type};base64,{b64}"),
+                    })
+                } else {
+                    serde_json::json!({
+                        "type": "input_text",
+                        "text": extracted_text.unwrap_or_default(),
+                    })
+                }
             }
         })
         .collect();
@@ -1266,5 +1324,57 @@ mod system_fold_tests {
         assert!(caps.extended_thinking);
         assert!(caps.vision);
         assert!(caps.json_mode);
+    }
+
+    #[test]
+    fn reasoning_signature_previous_response_and_media_roundtrip() {
+        let evs = parse_responses_event(
+            "response.output_item.done",
+            &serde_json::json!({
+                "item": {
+                    "type": "reasoning",
+                    "encrypted_content": "enc-reason-xyz"
+                }
+            }),
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ChatEvent::ThinkingSignature(s) if s == "enc-reason-xyz"))
+        );
+
+        let mut req = ChatRequest {
+            model: "o3".into(),
+            messages: vec![
+                ChatMessage::User(UserContent {
+                    blocks: vec![
+                        ContentBlock::Audio {
+                            data: vec![1, 2, 3],
+                            mime_type: "audio/wav".into(),
+                        },
+                        ContentBlock::Document {
+                            data: b"%PDF".to_vec(),
+                            mime_type: "application/pdf".into(),
+                            filename: Some("spec.pdf".into()),
+                            extracted_text: None,
+                        },
+                    ],
+                }),
+                ChatMessage::Assistant(crate::request::AssistantContent {
+                    thinking: Some("step".into()),
+                    thinking_signature: Some("enc-reason-xyz".into()),
+                    text: Some("done".into()),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        };
+        req.metadata
+            .insert("previous_response_id".into(), "resp-0".into());
+        let wire = serde_json::to_value(ResponsesRequest::from(req)).unwrap();
+        assert_eq!(wire["previous_response_id"], "resp-0");
+        assert_eq!(wire["input"][0]["content"][0]["type"], "input_audio");
+        assert_eq!(wire["input"][0]["content"][1]["type"], "input_file");
+        assert_eq!(wire["input"][1]["type"], "reasoning");
+        assert_eq!(wire["input"][1]["encrypted_content"], "enc-reason-xyz");
     }
 }

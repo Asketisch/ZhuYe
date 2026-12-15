@@ -20,7 +20,7 @@ use std::sync::Arc;
 use zhuye_llm::ChatMessage;
 use zhuye_protocol::{ContextCompactedEvent, ContextCompactedStrategy};
 
-use crate::microcompact::{MicrocompactConfig, microcompact};
+use crate::microcompact::{MicrocompactConfig, MicrocompactOffloadFn, microcompact_with_policy};
 use crate::smart_prune::{SmartPruneConfig, smart_prune};
 use crate::summarizer::Summarizer;
 use crate::tokens::{calibration_scale, estimate_messages, scaled_tokens};
@@ -348,6 +348,30 @@ impl Compactor {
         focus: Option<&str>,
         force: bool,
     ) -> CompactionOutcome {
+        self.compact_outcome_with_policy(
+            messages,
+            prev_summary,
+            llm_reported_input_tokens,
+            focus,
+            force,
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// 携带动态工具保留集与可选正文外置落盘回调的 [`compact_outcome`](Self::compact_outcome) 变体。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compact_outcome_with_policy(
+        &self,
+        messages: &[ChatMessage],
+        prev_summary: Option<&str>,
+        llm_reported_input_tokens: Option<u32>,
+        focus: Option<&str>,
+        force: bool,
+        extra_preserve_tools: &[String],
+        offload: Option<MicrocompactOffloadFn<'_>>,
+    ) -> CompactionOutcome {
         let local_estimate = estimate_messages(messages);
         let reported = llm_reported_input_tokens.filter(|n| *n > 0 && *n < u32::MAX);
         let scale = calibration_scale(local_estimate, reported);
@@ -412,7 +436,8 @@ impl Compactor {
             calibration_scale: scale,
             force,
         };
-        let (after_mc, mc_report) = microcompact(messages.to_vec(), &mc_cfg);
+        let (after_mc, mc_report) =
+            microcompact_with_policy(messages.to_vec(), &mc_cfg, extra_preserve_tools, offload);
         if !mc_report.was_compacted {
             // Microcompact 提前退出(例如 n <= keep_recent)。
             // 直接尝试 smart_prune。
@@ -1164,6 +1189,7 @@ mod tests {
                     arguments: serde_json::json!({}),
                 }],
                 thinking: None,
+                ..Default::default()
             }),
             ChatMessage::Tool(ToolResult {
                 call_id: "c1".into(),
@@ -1181,6 +1207,7 @@ mod tests {
                     arguments: serde_json::json!({}),
                 }],
                 thinking: None,
+                ..Default::default()
             }),
             ChatMessage::Tool(ToolResult {
                 call_id: "c2".into(),
@@ -1484,6 +1511,7 @@ mod tests {
                     arguments: serde_json::json!({"cmd": format!("{}{i}", "c".repeat(80))}),
                 }],
                 thinking: None,
+                ..Default::default()
             }));
             msgs.push(ChatMessage::Tool(ToolResult {
                 call_id: format!("c{i}"),

@@ -107,11 +107,51 @@ impl Tool for ReadTool {
 
         let path = std::path::Path::new(path_str);
         let abs = resolve_readable_path(&ctx.workspace_path(), path)?;
+        let doc_kind = crate::builtins::fs::doc_extract::DocKind::from_extension(
+            abs.extension().and_then(|e| e.to_str()),
+        );
+
+        let mut pinned = open_readonly(&abs)?;
+        let f = &mut pinned.file;
+        // 仅在普通文本行读路径（未传 byte_offset / byte_limit）识别 `.docx`/`.xlsx`/`.pdf` 并提取正文，
+        // 拦截应在二进制 `\0` 嗅探之前，避免将合法文档误判为 `binary file detected`。
+        if let Some(kind) = doc_kind
+            && args.get("byte_offset").is_none()
+            && args.get("byte_limit").is_none()
+        {
+            let meta = f.metadata()?;
+            if meta.len() > MAX_READ_BYTES {
+                return Err(ToolError::InvalidArgs {
+                    message: format!(
+                        "文档过大({} 字节 > {} 字节上限):无法一次性读取",
+                        meta.len(),
+                        MAX_READ_BYTES
+                    ),
+                });
+            }
+            let bytes = read_bounded(f, MAX_READ_BYTES)?;
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let extracted = crate::builtins::fs::doc_extract::extract_document_text(&bytes, kind)
+                .map_err(|e| {
+                ToolError::Io(format!("read {} {}: {e}", kind.as_str(), path_str))
+            })?;
+            return Ok(format_sliced_text_output(
+                &extracted,
+                offset,
+                limit,
+                &abs,
+                path_str,
+                mtime_ms,
+                Some(kind.as_str()),
+            ));
+        }
 
         // 二进制嗅探。
         let mut sniff = vec![0u8; BINARY_SNIFF_BYTES];
-        let mut pinned = open_readonly(&abs)?;
-        let f = &mut pinned.file;
         let n = f.read(&mut sniff)?;
         if sniff[..n].contains(&0u8)
             && args.get("byte_offset").is_none()
@@ -209,51 +249,70 @@ impl Tool for ReadTool {
             .map(|d| d.as_millis() as u64);
         let raw =
             String::from_utf8(bytes).map_err(|e| ToolError::Io(format!("read {path_str}: {e}")))?;
-        let lines: Vec<&str> = raw.lines().collect();
-        let total = lines.len();
-        // 0.9:`checked_add` 双保险 —— 即使上面的钳制被绕过也不会回绕。
-        let end = match limit {
-            Some(l) => offset.checked_add(l).unwrap_or(total).min(total),
-            None => total,
-        };
-        let slice: Vec<&str> = lines[offset.min(total)..end].to_vec();
-        let body = if slice.len() > TRUNCATION_THRESHOLD {
-            let head = &slice[..TRUNCATION_HEAD];
-            let tail = &slice[slice.len() - TRUNCATION_TAIL..];
-            let omitted = slice.len() - TRUNCATION_HEAD - TRUNCATION_TAIL;
-            let mut s = String::new();
-            for (i, l) in head.iter().enumerate() {
-                s.push_str(&format!("{:>6}\t{}\n", offset + i + 1, l));
-            }
-            s.push_str(&format!("\n[... {omitted} lines omitted ...]\n\n"));
-            for (i, l) in tail.iter().enumerate() {
-                s.push_str(&format!(
-                    "{:>6}\t{}\n",
-                    offset + head.len() + omitted + i + 1,
-                    l
-                ));
-            }
-            s
-        } else {
-            let mut s = String::new();
-            for (i, l) in slice.iter().enumerate() {
-                s.push_str(&format!("{:>6}\t{}\n", offset + i + 1, l));
-            }
-            s
-        };
-        Ok(ToolOutput {
-            content: vec![zhuye_protocol::ContentBlock::text(body)],
-            is_error: false,
-            metadata: serde_json::json!({
-                "path": abs.to_string_lossy(),
-                "path_str": path_str,
-                "mtime_ms": mtime_ms,
-                "total_lines": total,
-                "shown_lines": slice.len(),
-                "truncated": slice.len() > TRUNCATION_THRESHOLD,
-            }),
-            elapsed_ms: 0,
-        })
+        Ok(format_sliced_text_output(
+            &raw, offset, limit, &abs, path_str, mtime_ms, None,
+        ))
+    }
+}
+
+/// 将纯文本或文档提取后的正文统一按行切片、带行号格式化并在超长时折叠中间部分。
+fn format_sliced_text_output(
+    raw: &str,
+    offset: usize,
+    limit: Option<usize>,
+    abs: &std::path::Path,
+    path_str: &str,
+    mtime_ms: Option<u64>,
+    doc_kind: Option<&str>,
+) -> ToolOutput {
+    let lines: Vec<&str> = raw.lines().collect();
+    let total = lines.len();
+    // 0.9:`checked_add` 双保险 —— 即使上面的钳制被绕过也不会回绕。
+    let end = match limit {
+        Some(l) => offset.checked_add(l).unwrap_or(total).min(total),
+        None => total,
+    };
+    let slice: Vec<&str> = lines[offset.min(total)..end].to_vec();
+    let body = if slice.len() > TRUNCATION_THRESHOLD {
+        let head = &slice[..TRUNCATION_HEAD];
+        let tail = &slice[slice.len() - TRUNCATION_TAIL..];
+        let omitted = slice.len() - TRUNCATION_HEAD - TRUNCATION_TAIL;
+        let mut s = String::new();
+        for (i, l) in head.iter().enumerate() {
+            s.push_str(&format!("{:>6}\t{}\n", offset + i + 1, l));
+        }
+        s.push_str(&format!("\n[... {omitted} lines omitted ...]\n\n"));
+        for (i, l) in tail.iter().enumerate() {
+            s.push_str(&format!(
+                "{:>6}\t{}\n",
+                offset + head.len() + omitted + i + 1,
+                l
+            ));
+        }
+        s
+    } else {
+        let mut s = String::new();
+        for (i, l) in slice.iter().enumerate() {
+            s.push_str(&format!("{:>6}\t{}\n", offset + i + 1, l));
+        }
+        s
+    };
+    let mut metadata = serde_json::json!({
+        "path": abs.to_string_lossy(),
+        "path_str": path_str,
+        "mtime_ms": mtime_ms,
+        "total_lines": total,
+        "shown_lines": slice.len(),
+        "truncated": slice.len() > TRUNCATION_THRESHOLD,
+    });
+    if let Some(kind) = doc_kind {
+        metadata["doc_kind"] = serde_json::json!(kind);
+    }
+    ToolOutput {
+        content: vec![zhuye_protocol::ContentBlock::text(body)],
+        is_error: false,
+        metadata,
+        elapsed_ms: 0,
     }
 }
 
@@ -547,5 +606,24 @@ mod tests {
             assert!(max.is_some(), "{k} 必须声明 maximum");
             assert_eq!(max, Some((MAX_LINE_INDEX) as u64));
         }
+    }
+
+    #[tokio::test]
+    async fn read_tool_extracts_pdf_even_when_file_contains_nul_bytes() {
+        let ws = tmp_workspace();
+        // 含压缩或 \0 字节的 PDF：必须在 binary sniff 前被 doc_extract 拦截并提取正文。
+        let pdf_bytes = b"%PDF-1.4\n% \x00binary-marker\n1 0 obj\n<< /Length 25 >>\nstream\nBT (Doc Extract OK) Tj ET\nendstream\nendobj\n%%EOF";
+        std::fs::write(ws.join("report.pdf"), pdf_bytes).unwrap();
+        let out = ReadTool
+            .execute(make_ctx(&ws), serde_json::json!({"path": "report.pdf"}))
+            .await
+            .unwrap();
+        assert!(!out.is_error, "PDF 不应误判为 binary 错误");
+        assert_eq!(out.metadata["doc_kind"], "pdf");
+        assert!(
+            matches!(&out.content[0], zhuye_protocol::ContentBlock::Text { text } if text.contains("Doc Extract OK")),
+            "{:?}",
+            out.content
+        );
     }
 }

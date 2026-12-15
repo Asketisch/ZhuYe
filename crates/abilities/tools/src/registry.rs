@@ -415,6 +415,19 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// 收集当前注册表中声明 [`crate::CompactionPolicy::Preserve`] 的全部工具名（升序排列）。
+    pub fn preserve_tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tools
+            .read()
+            .iter()
+            .filter(|(_, (_, tool))| tool.compaction_policy() == crate::CompactionPolicy::Preserve)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.read().get(name).map(|(_, t)| t.clone())
     }

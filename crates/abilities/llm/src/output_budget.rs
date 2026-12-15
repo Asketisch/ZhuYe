@@ -105,8 +105,13 @@ pub fn estimate_input_tokens(request: &ChatRequest) -> u32 {
 fn block_text_tokens(b: &ContentBlock) -> u32 {
     match b {
         ContentBlock::Text { text } => estimate_text_tokens(text),
-        // 图片按固定预算计(base64 体积巨大且方差大,粗估意义不大)。
-        ContentBlock::Image { .. } => 1024,
+        // 图片/音频按固定多模态预算计；文档优先使用提取后的可读文本长度估算。
+        ContentBlock::Image { .. } | ContentBlock::Audio { .. } => 1024,
+        ContentBlock::Document {
+            extracted_text: Some(txt),
+            ..
+        } if !txt.is_empty() => estimate_text_tokens(txt),
+        ContentBlock::Document { .. } => 1024,
     }
 }
 
@@ -263,6 +268,7 @@ mod tests {
                 arguments: serde_json::from_str(args_json).expect("test args must be valid json"),
             }],
             thinking: None,
+            ..Default::default()
         })
     }
 

@@ -138,6 +138,40 @@ pub(crate) fn apply_request_param_defaults(
     }
 }
 
+/// 将二进制字节流编码为标准 Base64 字符串（供多模态图片/音频/文档线格式复用）。
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(input)
+}
+
+/// 从 HTTP 响应头解析 `Retry-After`（兼容整数/浮点秒数与 RFC-2822 日期格式）并返回毫秒延迟。
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some((secs * 1000.0).ceil().min(3_600_000.0) as u64);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let now = chrono::Utc::now();
+        let delta_ms = dt.signed_duration_since(now).num_milliseconds();
+        return Some(if delta_ms > 0 {
+            (delta_ms as u64).min(3_600_000)
+        } else {
+            0
+        });
+    }
+    None
+}
+
 pub use self::anthropic::{AnthropicClient, AnthropicConfig};
 pub use self::context_window::{
     context_window_for, context_window_override_for, normalize_model_spec,
@@ -165,3 +199,24 @@ pub use self::quota_wallet::{
     ZhipuBalanceQuotaProvider, detect_wallet_provider,
 };
 pub use self::responses::{OpenAIResponsesClient, OpenAIResponsesConfig};
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn parse_retry_after_handles_int_float_and_http_date() {
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(parse_retry_after_ms(&h), Some(3000));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1.25"));
+        assert_eq!(parse_retry_after_ms(&h), Some(1250));
+
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc2822();
+        h.insert(RETRY_AFTER, HeaderValue::from_str(&future).unwrap());
+        let ms = parse_retry_after_ms(&h).unwrap();
+        assert!((2500..=6000).contains(&ms), "unexpected delta ms: {ms}");
+    }
+}

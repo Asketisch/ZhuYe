@@ -153,6 +153,23 @@ impl CompactionSession {
         F: FnOnce(&'static str) -> Fut,
         Fut: Future<Output = PreCompactVerdict>,
     {
+        self.run_step_with_policy(compactor, req, &[], None, pre_compact)
+            .await
+    }
+
+    /// 携带动态保留工具集与可选外置落盘回调的 [`run_step`](Self::run_step) 变体。
+    pub async fn run_step_with_policy<F, Fut>(
+        &self,
+        compactor: &Compactor,
+        req: CompactionStepRequest<'_>,
+        extra_preserve_tools: &[String],
+        offload: Option<crate::microcompact::MicrocompactOffloadFn<'_>>,
+        pre_compact: F,
+    ) -> Result<CompactionStepOutcome, CompactionStepError>
+    where
+        F: FnOnce(&'static str) -> Fut,
+        Fut: Future<Output = PreCompactVerdict>,
+    {
         let estimated = estimate_messages(req.messages);
         // 修复原因/依据：手动 `/compact` 协议契约要求 `ContextCompactedEvent.before_tokens`
         // 报告 `u32::MAX`（见功能测试 `test_plan_reentry.py` 与 `sc_compact.py`），此处统一构造。
@@ -253,12 +270,14 @@ impl CompactionSession {
 
         // 4. 调用底层策略执行压缩，并按结果更新 rapid-refill 锚点。
         match compactor
-            .compact_outcome(
+            .compact_outcome_with_policy(
                 req.messages,
                 req.prev_summary,
                 effective_reported,
                 req.focus,
                 req.force,
+                extra_preserve_tools,
+                offload,
             )
             .await
         {

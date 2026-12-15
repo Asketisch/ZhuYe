@@ -437,6 +437,7 @@ mod tests {
                 arguments: args,
             }],
             thinking: None,
+            ..Default::default()
         })
     }
 

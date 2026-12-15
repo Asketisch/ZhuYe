@@ -64,8 +64,8 @@ pub use sanitize::{SanitizeConfig, SanitizeError, Sanitizer, sanitize_text};
 pub use spec::ToolSpec;
 pub use tool::{
     BackgroundBashSandbox, BackgroundTaskInfo, BackgroundWaitEntry, BackgroundWaitReport,
-    BackgroundWatchPolicy, DEFAULT_TOOL_TIMEOUT, NestedToolExecutor, PermissionTarget, TaskSpawner,
-    Tool, ToolContext, ToolEventForwarder,
+    BackgroundWatchPolicy, CompactionPolicy, DEFAULT_TOOL_TIMEOUT, NestedToolExecutor,
+    PermissionTarget, TaskSpawner, Tool, ToolContext, ToolEventForwarder,
 };
 // 从 protocol 重新导出,让下游用户能用
 // `zhuye_tools::ToolError` / `zhuye_tools::ToolOutput`,

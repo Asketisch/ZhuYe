@@ -44,6 +44,10 @@ impl Tool for WriteTool {
         PermissionMode::Prompt
     }
 
+    fn compaction_policy(&self) -> crate::tool::CompactionPolicy {
+        crate::tool::CompactionPolicy::Preserve
+    }
+
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let path_str =
             args.get("path")

@@ -106,6 +106,11 @@ pub trait Tool: Send + Sync {
         self.action_permission(args)
     }
 
+    /// 该工具输出在上下文微压缩（microcompact）阶段的保留策略。默认可被安全裁剪。
+    fn compaction_policy(&self) -> CompactionPolicy {
+        CompactionPolicy::Truncatable
+    }
+
     /// 评估本次调用的审批风险等级（默认 `Medium`）。队列与 `ApprovalGate` 据此执行
     /// 高危强制显式审批及会话白名单放行策略，`RiskLevel::High` 适用于任意工具。
     fn risk_level(&self, _args: &serde_json::Value) -> RiskLevel {
@@ -643,6 +648,18 @@ impl Default for ToolContext {
             activated_deferred_tools: None,
         }
     }
+}
+
+/// 工具输出在上下文微压缩（microcompact）阶段的保留策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionPolicy {
+    /// 结果绝不裁剪或替换（如写回执、任务状态变更信号）。
+    Preserve,
+    /// 超出窗口后允许替换为占位符或外置存储引用（默认）。
+    #[default]
+    Truncatable,
+    /// 高密度只读输出：允许摘要或紧凑外置。
+    CompactSummary,
 }
 
 /// 嵌套工具执行器抽象：供 `code-mode` / `workflow-dag` 等受控编排插件在已持有外层

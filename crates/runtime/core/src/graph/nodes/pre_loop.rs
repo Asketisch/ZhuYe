@@ -323,8 +323,25 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     let compact_session = zhuye_compact::CompactionSession::from_guard(std::sync::Arc::clone(
         &ctx.compaction.compact_refill,
     ));
+    let preserve_tools = ctx.tools_queue.registry().preserve_tool_names();
+    let offload_workspace = ctx.env.current_workspace();
+    let offload_fn = |_call_id: &str, tool_name: &str, text: &str| -> Option<String> {
+        if offload_workspace.as_os_str().is_empty() || text.chars().count() < 512 {
+            return None;
+        }
+        zhuye_tools::sandbox::write_spill_text(&offload_workspace, text)
+            .ok()
+            .map(|p| {
+                format!(
+                    "{} path={} (tool={tool_name}, chars={})；需要全文时请用 read 读取]",
+                    zhuye_compact::OFFLOAD_PLACEHOLDER_PREFIX,
+                    p.display(),
+                    text.chars().count()
+                )
+            })
+    };
     let step_outcome = match compact_session
-        .run_step(
+        .run_step_with_policy(
             &compactor,
             zhuye_compact::CompactionStepRequest {
                 messages: &state.messages.messages,
@@ -335,6 +352,8 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
                 model_step: step_no,
                 window,
             },
+            &preserve_tools,
+            Some(&offload_fn),
             |trigger| async move {
                 let hook_ctx = zhuye_hooks::HookContext {
                     session_id: ctx.session_id,

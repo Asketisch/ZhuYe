@@ -212,6 +212,10 @@ impl Tool for NotebookEditTool {
         false
     }
 
+    fn compaction_policy(&self) -> crate::tool::CompactionPolicy {
+        crate::tool::CompactionPolicy::Preserve
+    }
+
     fn required_permission(&self) -> PermissionMode {
         PermissionMode::Prompt
     }

@@ -500,6 +500,7 @@ pub fn records_to_preload(records: &[RolloutRecord]) -> Vec<ChatMessage> {
                                             },
                                             tool_calls: std::mem::take(tool_calls),
                                             thinking: None,
+                                            ..Default::default()
                                         },
                                     ));
                                 }

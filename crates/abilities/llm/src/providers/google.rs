@@ -328,7 +328,7 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
                     message: body.to_string(),
                 };
             }
-            let retry_after_ms = parse_retry_after_ms(headers).unwrap_or(1000);
+            let retry_after_ms = super::parse_retry_after_ms(headers).unwrap_or(1000);
             LlmError::RateLimited { retry_after_ms }
         }
         // 上下文超限:Gemini 的 400 文案形如
@@ -349,11 +349,6 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
             message: body.to_string(),
         },
     }
-}
-
-fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let v = headers.get("retry-after")?.to_str().ok()?;
-    v.parse::<f64>().ok().map(|s| (s * 1000.0) as u64)
 }
 
 // ── SSE → ChatEvent ──────────────────────────────────────────────────────────
@@ -499,6 +494,14 @@ fn parse_chunk(
         if let Some(content) = cand.get("content") {
             if let Some(parts) = content.get("parts").and_then(Value::as_array) {
                 for part in parts {
+                    // 提取 Gemini 思考签名 part.thoughtSignature，支持多轮原样回传。
+                    if let Some(sig) = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(ChatEvent::ThinkingSignature(sig.to_string()));
+                    }
                     // 思考摘要 part:`{"text": "...", "thought": true}`。
                     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -781,10 +784,27 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>, call_names: &HashMap<Strin
                             parts.push(serde_json::json!({"text": text}));
                         }
                     }
-                    ContentBlock::Image { data, mime_type } => {
+                    ContentBlock::Image { data, mime_type }
+                    | ContentBlock::Audio { data, mime_type } => {
                         parts.push(serde_json::json!({
-                            "inlineData": {"mimeType": mime_type, "data": base64_encode(&data)}
+                            "inlineData": {"mimeType": mime_type, "data": super::encode_base64(&data)}
                         }));
+                    }
+                    ContentBlock::Document {
+                        data,
+                        mime_type,
+                        filename,
+                        extracted_text,
+                    } => {
+                        if !data.is_empty() {
+                            parts.push(serde_json::json!({
+                                "inlineData": {"mimeType": mime_type, "data": super::encode_base64(&data)}
+                            }));
+                        } else if let Some(text) = extracted_text {
+                            parts.push(serde_json::json!({"text": text}));
+                        } else if let Some(name) = filename {
+                            parts.push(serde_json::json!({"text": format!("[document: {name}]")}));
+                        }
                     }
                 }
             }
@@ -794,31 +814,40 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>, call_names: &HashMap<Strin
         }
         ChatMessage::Assistant(a) => {
             let mut parts = Vec::new();
-            // 思考摘要回填历史:`{"text": ..., "thought": true}` part
-            // (Gemini 历史格式的原生字段,非猜映射)。
+            let mut sig_pending = a.thinking_signature.filter(|s| !s.is_empty());
+            // 思考摘要回填历史:`{"text": ..., "thought": true, "thoughtSignature": ...}`
             if let Some(t) = &a.thinking {
                 if !t.is_empty() {
-                    parts.push(serde_json::json!({"text": t, "thought": true}));
+                    let mut p = serde_json::json!({"text": t, "thought": true});
+                    if let Some(sig) = sig_pending.take() {
+                        p["thoughtSignature"] = Value::String(sig);
+                    }
+                    parts.push(p);
                 }
             }
             if let Some(t) = &a.text {
                 if !t.is_empty() {
-                    parts.push(serde_json::json!({"text": t}));
+                    let mut p = serde_json::json!({"text": t});
+                    if let Some(sig) = sig_pending.take() {
+                        p["thoughtSignature"] = Value::String(sig);
+                    }
+                    parts.push(p);
                 }
             }
             for tc in &a.tool_calls {
-                parts.push(serde_json::json!({
+                let mut p = serde_json::json!({
                     "functionCall": {"name": tc.name, "args": tc.arguments}
-                }));
+                });
+                if let Some(sig) = sig_pending.take() {
+                    p["thoughtSignature"] = Value::String(sig);
+                }
+                parts.push(p);
             }
             if !parts.is_empty() {
                 out.push(serde_json::json!({"role": "model", "parts": parts}));
             }
         }
         ChatMessage::Tool(t) => {
-            // 工具结果:`user` 消息里的 functionResponse part。Gemini 的
-            // functionResponse 只接受 JSON 对象,图片无法内联 —— 与
-            // OpenAI 同口径压平为文本(Image 渲染占位,绝不输出字节流)。
             let name = call_names
                 .get(&t.call_id)
                 .cloned()
@@ -834,36 +863,6 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>, call_names: &HashMap<Strin
             }));
         }
     }
-}
-
-// 小型 base64 编码器(与 OpenAI / Anthropic 模块相同;为 crate 内部清晰度复制一份)。
-fn base64_encode(input: &[u8]) -> String {
-    const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPH[(n & 0x3f) as usize] as char);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push('=');
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1491,11 +1490,70 @@ mod tests {
 
     #[test]
     fn base64_roundtrip_known_values() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(super::super::encode_base64(b""), "");
+        assert_eq!(super::super::encode_base64(b"f"), "Zg==");
+        assert_eq!(super::super::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(super::super::encode_base64(b"foo"), "Zm9v");
+        assert_eq!(super::super::encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(super::super::encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn thought_signature_and_multimodal_blocks_roundtrip() {
+        let mut next_call = 0u64;
+        let mut started = false;
+        let mut saw_stop = false;
+        let parsed = parse_chunk(
+            &serde_json::json!({
+                "responseId": "r1",
+                "modelVersion": "gemini-2.5-pro",
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "thinking step", "thought": true, "thoughtSignature": "sig-gem-1"},
+                            {"text": "final"}
+                        ]
+                    }
+                }]
+            }),
+            &mut saw_stop,
+            &mut started,
+            &mut next_call,
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|e| matches!(e, ChatEvent::ThinkingSignature(s) if s == "sig-gem-1"))
+        );
+
+        let req = ChatRequest {
+            model: "gemini-2.5-pro".into(),
+            messages: vec![
+                ChatMessage::User(UserContent {
+                    blocks: vec![ContentBlock::Document {
+                        data: b"%PDF".to_vec(),
+                        mime_type: "application/pdf".into(),
+                        filename: Some("doc.pdf".into()),
+                        extracted_text: None,
+                    }],
+                }),
+                ChatMessage::Assistant(AssistantContent {
+                    thinking: Some("thinking step".into()),
+                    thinking_signature: Some("sig-gem-1".into()),
+                    text: Some("final".into()),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(GeminiRequest::from(req)).unwrap();
+        assert_eq!(
+            wire["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+            "application/pdf"
+        );
+        assert_eq!(
+            wire["contents"][1]["parts"][0]["thoughtSignature"],
+            "sig-gem-1"
+        );
     }
 }

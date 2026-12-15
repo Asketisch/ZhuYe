@@ -108,6 +108,10 @@ impl Tool for TaskUpdateTool {
         PermissionMode::Prompt
     }
 
+    fn compaction_policy(&self) -> zhuye_tools::CompactionPolicy {
+        zhuye_tools::CompactionPolicy::Preserve
+    }
+
     /// v1.0.0-rc1+:状态切换独立路由 —— `status=completed` 才走 Prompt,
     /// 普通字段微调(改改 subject)默认 Auto,降低 LLM 摩擦。
     fn action_permission(&self, args: &Value) -> PermissionMode {

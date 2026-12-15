@@ -727,6 +727,24 @@ async fn build_initial_messages(
                 zhuye_llm::ContentBlock::Image { data, mime_type } => {
                     zhuye_protocol::ContentBlock::Image { data, mime_type }
                 }
+                zhuye_llm::ContentBlock::Audio { mime_type, data } => {
+                    zhuye_protocol::ContentBlock::Text {
+                        text: format!("[audio:{mime_type}; bytes={}]", data.len()),
+                    }
+                }
+                zhuye_llm::ContentBlock::Document {
+                    mime_type,
+                    filename,
+                    extracted_text,
+                    ..
+                } => zhuye_protocol::ContentBlock::Text {
+                    text: extracted_text.unwrap_or_else(|| {
+                        format!(
+                            "[document:{}; mime={mime_type}]",
+                            filename.as_deref().unwrap_or("unnamed")
+                        )
+                    }),
+                },
             })
             .collect();
         if !user_blocks.is_empty() {

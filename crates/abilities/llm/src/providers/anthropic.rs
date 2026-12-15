@@ -358,11 +358,11 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
                     message: body.to_string(),
                 };
             }
-            let retry_after_ms = parse_retry_after_ms(headers).unwrap_or(1000);
+            let retry_after_ms = super::parse_retry_after_ms(headers).unwrap_or(1000);
             LlmError::RateLimited { retry_after_ms }
         }
         529 => LlmError::Overloaded {
-            retry_after_ms: 1000,
+            retry_after_ms: super::parse_retry_after_ms(headers).unwrap_or(1000),
         },
         400 if body.contains("prompt is too long") => {
             LlmError::ContextLengthExceeded { used: 0, limit: 0 }
@@ -379,11 +379,6 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
             message: body.to_string(),
         },
     }
-}
-
-fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let v = headers.get("retry-after")?.to_str().ok()?;
-    v.parse::<f64>().ok().map(|s| (s * 1000.0) as u64)
 }
 
 // ── SSE → ChatEvent 解析 ──────────────────────────────────────────────────────────
@@ -522,6 +517,14 @@ fn parse_sse_event(event: &str, data: &str, state: &mut StreamState) -> Vec<Chat
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
             state.in_thinking = block_type == "thinking";
+            if block_type == "redacted_thinking"
+                && let Some(data) = v
+                    .pointer("/content_block/data")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+            {
+                out.push(ChatEvent::RedactedThinking(data.to_string()));
+            }
             if block_type == "tool_use" {
                 let id = v
                     .pointer("/content_block/id")
@@ -558,6 +561,13 @@ fn parse_sse_event(event: &str, data: &str, state: &mut StreamState) -> Vec<Chat
                 "thinking_delta" => {
                     if let Some(text) = v.pointer("/delta/thinking").and_then(|x| x.as_str()) {
                         out.push(ChatEvent::ThinkingDelta(text.to_string()));
+                    }
+                }
+                "signature_delta" => {
+                    if let Some(sig) = v.pointer("/delta/signature").and_then(|x| x.as_str())
+                        && !sig.is_empty()
+                    {
+                        out.push(ChatEvent::ThinkingSignature(sig.to_string()));
                     }
                 }
                 _ => {}
@@ -1016,7 +1026,7 @@ fn attach_cache_break_to_message(msg: &mut Value, thinking_enabled: bool, ttl_st
         // 从右向左遍历 content blocks;取首个非 thinking 块(在启用 thinking 时)。
         for block in content_arr.iter_mut().rev() {
             let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if thinking_enabled && block_type == "thinking" {
+            if thinking_enabled && matches!(block_type, "thinking" | "redacted_thinking") {
                 continue;
             }
             // 仅在 Anthropic API 接受 cache_control 的类型上附加:
@@ -1086,11 +1096,43 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
                         serde_json::json!({"type": "text", "text": text})
                     }
                     ContentBlock::Image { data, mime_type } => {
-                        let b64 = base64_encode(&data);
+                        let b64 = super::encode_base64(&data);
                         serde_json::json!({
                             "type": "image",
                             "source": {"type": "base64", "media_type": mime_type, "data": b64}
                         })
+                    }
+                    ContentBlock::Audio { data, mime_type } => {
+                        serde_json::json!({
+                            "type": "text",
+                            "text": format!("[audio: {mime_type}, {} bytes]", data.len())
+                        })
+                    }
+                    ContentBlock::Document {
+                        data,
+                        mime_type,
+                        filename,
+                        extracted_text,
+                    } => {
+                        if mime_type == "application/pdf" && !data.is_empty() {
+                            let b64 = super::encode_base64(&data);
+                            let mut obj = serde_json::json!({
+                                "type": "document",
+                                "source": {"type": "base64", "media_type": mime_type, "data": b64}
+                            });
+                            if let Some(title) = filename {
+                                obj["title"] = Value::String(title);
+                            }
+                            obj
+                        } else if let Some(text) = extracted_text {
+                            serde_json::json!({"type": "text", "text": text})
+                        } else {
+                            let name = filename.as_deref().unwrap_or("document");
+                            serde_json::json!({
+                                "type": "text",
+                                "text": format!("[document: {name} ({mime_type}), {} bytes]", data.len())
+                            })
+                        }
                     }
                 })
                 .collect();
@@ -1098,13 +1140,19 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
         }
         ChatMessage::Assistant(a) => {
             let mut content: Vec<Value> = Vec::new();
-            // review 修复:Anthropic 要求 assistant 回放消息中 thinking 块
-            // 位于最前(在 text / tool_use 之前),此前 [text, thinking] 的
-            // 顺序会在带 extended thinking 的多轮回放时被 API 400 拒绝。
-            // 注:thinking 块签名(signature)未持久化,回放带 thinking 的
-            // 历史在严格校验下仍可能被拒 —— 已知限制,待协议层补签名字段。
+            // Anthropic 要求 assistant 回放中 thinking/redacted_thinking 块位于最前且携带原始签名。
             if let Some(think) = a.thinking {
-                content.push(serde_json::json!({"type": "thinking", "thinking": think}));
+                let mut block = serde_json::json!({"type": "thinking", "thinking": think});
+                if let Some(sig) = a.thinking_signature {
+                    block["signature"] = Value::String(sig);
+                }
+                content.push(block);
+            }
+            if let Some(redacted) = a.redacted_thinking {
+                content.push(serde_json::json!({
+                    "type": "redacted_thinking",
+                    "data": redacted,
+                }));
             }
             if let Some(t) = a.text {
                 content.push(serde_json::json!({"type": "text", "text": t}));
@@ -1120,11 +1168,6 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             out.push(serde_json::json!({"role": "assistant", "content": content}));
         }
         ChatMessage::Tool(t) => {
-            // Anthropic 的 `tool_result.content` 原生支持 content-blocks
-            // 数组(可含 text 与 image 块)。把 typed blocks 映射成 Anthropic
-            // 格式 —— Image 块走 base64 source,使模型能真正"看到"
-            // `image_view` 工具返回的图片(此前 content 被拍平成字节数组
-            // 字符串,模型看到的不是图而是 `[137,80,78,71,...]` 文本)。
             let blocks: Vec<Value> = t
                 .content
                 .into_iter()
@@ -1133,11 +1176,39 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
                         serde_json::json!({"type": "text", "text": text})
                     }
                     ContentBlock::Image { data, mime_type } => {
-                        let b64 = base64_encode(&data);
+                        let b64 = super::encode_base64(&data);
                         serde_json::json!({
                             "type": "image",
                             "source": {"type": "base64", "media_type": mime_type, "data": b64}
                         })
+                    }
+                    ContentBlock::Audio { data, mime_type } => {
+                        serde_json::json!({
+                            "type": "text",
+                            "text": format!("[audio: {mime_type}, {} bytes]", data.len())
+                        })
+                    }
+                    ContentBlock::Document {
+                        data,
+                        mime_type,
+                        filename,
+                        extracted_text,
+                    } => {
+                        if let Some(text) = extracted_text {
+                            serde_json::json!({"type": "text", "text": text})
+                        } else if mime_type == "application/pdf" && !data.is_empty() {
+                            let b64 = super::encode_base64(&data);
+                            serde_json::json!({
+                                "type": "document",
+                                "source": {"type": "base64", "media_type": mime_type, "data": b64}
+                            })
+                        } else {
+                            let name = filename.as_deref().unwrap_or("document");
+                            serde_json::json!({
+                                "type": "text",
+                                "text": format!("[document: {name} ({mime_type}), {} bytes]", data.len())
+                            })
+                        }
                     }
                 })
                 .collect();
@@ -1152,36 +1223,6 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             }));
         }
     }
-}
-
-// 小型 base64 编码器(与 OpenAI 模块相同;为 crate 内部清晰度复制一份)。
-fn base64_encode(input: &[u8]) -> String {
-    const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPH[(n & 0x3f) as usize] as char);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push('=');
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1611,6 +1652,7 @@ mod tests {
                     text: Some("second".into()),
                     tool_calls: vec![],
                     thinking: None,
+                    ..Default::default()
                 }),
                 ChatMessage::User(UserContent {
                     blocks: vec![CB::text("third — anchor")],
@@ -1661,6 +1703,7 @@ mod tests {
                 text: Some("hi".into()),
                 tool_calls: vec![],
                 thinking: Some("internal monologue".into()),
+                ..Default::default()
             })],
             tools: vec![],
             system: SystemBlocks::default(),
@@ -1894,5 +1937,85 @@ mod system_fold_tests {
             !roles.contains(&"system"),
             "messages 不应含 system: {roles:?}"
         );
+    }
+
+    #[test]
+    fn thinking_signature_redacted_thinking_and_document_roundtrip() {
+        let mut state = StreamState::default();
+        parse_sse_event(
+            "content_block_start",
+            r#"{"index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            &mut state,
+        );
+        let ev_sig = parse_sse_event(
+            "content_block_delta",
+            r#"{"index":0,"delta":{"type":"signature_delta","signature":"sig-ant-1"}}"#,
+            &mut state,
+        );
+        assert!(
+            ev_sig
+                .iter()
+                .any(|e| matches!(e, ChatEvent::ThinkingSignature(s) if s == "sig-ant-1"))
+        );
+
+        let ev_redacted = parse_sse_event(
+            "content_block_start",
+            r#"{"index":1,"content_block":{"type":"redacted_thinking","data":"opaque-redacted"}}"#,
+            &mut state,
+        );
+        assert!(
+            ev_redacted
+                .iter()
+                .any(|e| matches!(e, ChatEvent::RedactedThinking(s) if s == "opaque-redacted"))
+        );
+
+        let req = ChatRequest {
+            model: "claude-sonnet-4-20250514".into(),
+            messages: vec![
+                ChatMessage::User(UserContent {
+                    blocks: vec![ContentBlock::Document {
+                        data: b"%PDF-1.4".to_vec(),
+                        mime_type: "application/pdf".into(),
+                        filename: Some("spec.pdf".into()),
+                        extracted_text: None,
+                    }],
+                }),
+                ChatMessage::Assistant(crate::request::AssistantContent {
+                    thinking: Some("step".into()),
+                    thinking_signature: Some("sig-ant-1".into()),
+                    redacted_thinking: Some("opaque-redacted".into()),
+                    text: Some("done".into()),
+                    tool_calls: vec![crate::request::ToolCallRequest {
+                        id: "tu_1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    }],
+                }),
+            ],
+            cache_control: vec![crate::request::CacheBreak {
+                after_message_index: 1,
+                ttl: crate::request::CacheTtl::OneHour,
+            }],
+            ..Default::default()
+        };
+        let ar = AnthropicRequest::from(req);
+        let json = serde_json::to_value(&ar).unwrap();
+        let msgs = json["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"][0]["type"], "document");
+        assert_eq!(
+            msgs[0]["content"][0]["source"]["media_type"],
+            "application/pdf"
+        );
+
+        let assistant_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[0]["signature"], "sig-ant-1");
+        assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+        assert_eq!(assistant_blocks[1]["data"], "opaque-redacted");
+        assert_eq!(assistant_blocks[2]["type"], "text");
+        assert_eq!(assistant_blocks[3]["type"], "tool_use");
+        // redacted_thinking 不可挂 cache_control，断点应落到非 thinking 的可缓存块上。
+        assert!(assistant_blocks[1].get("cache_control").is_none());
+        assert!(assistant_blocks[3].get("cache_control").is_some());
     }
 }

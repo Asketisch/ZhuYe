@@ -662,8 +662,33 @@ fn push_user(u: UserContent, out: &mut Vec<Value>) {
             }
             ContentBlock::Image { data, mime_type } => {
                 // Ollama 接受 base64 图片数据(无 data URI 前缀)。
-                images.push(base64_encode(&data));
+                images.push(super::encode_base64(&data));
                 let _ = mime_type; // Ollama 不需要 mime_type
+            }
+            ContentBlock::Audio { data, mime_type } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[audio: {mime_type}, {} bytes]", data.len()));
+            }
+            ContentBlock::Document {
+                data,
+                mime_type,
+                filename,
+                extracted_text,
+            } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                if let Some(txt) = extracted_text.as_deref().filter(|s| !s.is_empty()) {
+                    text.push_str(txt);
+                } else {
+                    let name = filename.as_deref().unwrap_or("document");
+                    text.push_str(&format!(
+                        "[document: {name} ({mime_type}), {} bytes]",
+                        data.len()
+                    ));
+                }
             }
         }
     }
@@ -672,36 +697,6 @@ fn push_user(u: UserContent, out: &mut Vec<Value>) {
         msg["images"] = Value::Array(images.into_iter().map(Value::String).collect());
     }
     out.push(msg);
-}
-
-// 复用 OpenAI 的 base64 —— 内部独立实现避免跨 crate 公开。
-fn base64_encode(input: &[u8]) -> String {
-    const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPH[(n & 0x3f) as usize] as char);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(ALPH[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPH[((n >> 6) & 0x3f) as usize] as char);
-        out.push('=');
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1072,10 +1067,10 @@ mod tests {
 
     #[test]
     fn base64_roundtrip_known_values() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(super::super::encode_base64(b""), "");
+        assert_eq!(super::super::encode_base64(b"f"), "Zg==");
+        assert_eq!(super::super::encode_base64(b"fo"), "Zm8=");
+        assert_eq!(super::super::encode_base64(b"foo"), "Zm9v");
     }
 
     #[test]

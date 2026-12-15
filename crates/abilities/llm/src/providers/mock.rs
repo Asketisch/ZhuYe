@@ -420,6 +420,31 @@ fn text_of_blocks(blocks: &[crate::request::ContentBlock]) -> String {
                 }
                 out.push_str(&format!("[image: {mime_type}, {} bytes]", data.len()));
             }
+            crate::request::ContentBlock::Audio { mime_type, data } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("[audio: {mime_type}, {} bytes]", data.len()));
+            }
+            crate::request::ContentBlock::Document {
+                mime_type,
+                data,
+                filename,
+                extracted_text,
+            } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                if let Some(t) = extracted_text.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str(t);
+                } else {
+                    let name = filename.as_deref().unwrap_or("document");
+                    out.push_str(&format!(
+                        "[document: {name} ({mime_type}), {} bytes]",
+                        data.len()
+                    ));
+                }
+            }
         }
     }
     out

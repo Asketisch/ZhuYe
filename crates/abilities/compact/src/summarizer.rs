@@ -588,6 +588,24 @@ pub fn serialize_messages(messages: &[ChatMessage]) -> String {
                     match b {
                         ContentBlock::Text { text } => s.push_str(text),
                         ContentBlock::Image { .. } => s.push_str("[image]"),
+                        ContentBlock::Audio { mime_type, .. } => {
+                            s.push_str(&format!("[audio:{mime_type}]"));
+                        }
+                        ContentBlock::Document {
+                            filename,
+                            mime_type,
+                            extracted_text,
+                            ..
+                        } => {
+                            if let Some(txt) = extracted_text {
+                                s.push_str(txt);
+                            } else {
+                                s.push_str(&format!(
+                                    "[document:{}:{mime_type}]",
+                                    filename.as_deref().unwrap_or("unnamed")
+                                ));
+                            }
+                        }
                     }
                 }
                 s.push('\n');
@@ -731,6 +749,7 @@ mod tests {
                 text: Some("hello".into()),
                 tool_calls: vec![],
                 thinking: None,
+                ..Default::default()
             }),
             ChatMessage::Tool(zhuye_llm::ToolResult {
                 call_id: "c1".into(),

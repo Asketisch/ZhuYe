@@ -6,6 +6,7 @@
 //! - `image_view`：图片查看。
 
 pub mod delete;
+pub mod doc_extract;
 pub mod edit;
 pub mod glob;
 pub mod grep;

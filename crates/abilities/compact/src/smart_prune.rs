@@ -266,8 +266,10 @@ fn truncate_message(
                         }
                         new_blocks.push(ContentBlock::Text { text: truncated });
                     }
-                    image @ ContentBlock::Image { .. } => {
-                        new_blocks.push(image);
+                    other @ (ContentBlock::Image { .. }
+                    | ContentBlock::Audio { .. }
+                    | ContentBlock::Document { .. }) => {
+                        new_blocks.push(other);
                     }
                 }
             }
@@ -297,6 +299,8 @@ fn truncate_message(
                     text: Some(format!("{truncated}{suffix}")),
                     tool_calls: a.tool_calls,
                     thinking: a.thinking,
+                    thinking_signature: a.thinking_signature,
+                    redacted_thinking: a.redacted_thinking,
                 }),
                 true,
             )
@@ -424,6 +428,8 @@ fn truncate_assistant_in_place(a: AssistantContent, max_chars: usize) -> (ChatMe
             text: Some(format!("{truncated}{suffix}")),
             tool_calls: a.tool_calls,
             thinking: a.thinking,
+            thinking_signature: a.thinking_signature,
+            redacted_thinking: a.redacted_thinking,
         }),
         true,
     )
@@ -583,6 +589,7 @@ mod tests {
                 arguments: serde_json::json!({}),
             }],
             thinking: None,
+            ..Default::default()
         };
         let (_, was_truncated) = truncate_assistant_in_place(a, MAX_ASSISTANT_CHARS);
         assert!(was_truncated);
@@ -594,6 +601,7 @@ mod tests {
             text: Some("short".into()),
             tool_calls: vec![],
             thinking: None,
+            ..Default::default()
         };
         let (_, was_truncated) = truncate_assistant_in_place(a, 600);
         assert!(!was_truncated);
@@ -615,6 +623,7 @@ mod tests {
                     })
                     .collect(),
                 thinking: None,
+                ..Default::default()
             }),
             make_tool_result(ids[0], &"y".repeat(200)),
         ]
@@ -772,6 +781,7 @@ mod tests {
                     arguments: serde_json::json!({"cmd": "ls"}),
                 }],
                 thinking: None,
+                ..Default::default()
             }));
             msgs.push(make_tool_result(&format!("c{i}"), &"y".repeat(300)));
             msgs.push(filler(&(i * 2).to_string()));

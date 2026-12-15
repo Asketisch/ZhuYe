@@ -155,6 +155,7 @@ mod tests {
                 })
                 .collect(),
             thinking: None,
+            ..Default::default()
         })
     }
 

@@ -98,6 +98,10 @@ impl Tool for TaskCreateTool {
         PermissionMode::Auto
     }
 
+    fn compaction_policy(&self) -> zhuye_tools::CompactionPolicy {
+        zhuye_tools::CompactionPolicy::Preserve
+    }
+
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let list_id = list_id_from_args_or_ctx(&args, &ctx);
         let subject = parse_string_arg(&args, "subject")?;

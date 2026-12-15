@@ -207,6 +207,12 @@ pub struct AssistantContent {
     pub tool_calls: Vec<ToolCallRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// 思考签名或加密推理块内容（供 Anthropic `signature`、Responses `encrypted_content`、Gemini `thoughtSignature` 原样往返）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
+    /// Anthropic `redacted_thinking` 块原始密文载荷（多轮回放必须原样保留）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_thinking: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +286,31 @@ impl ToolResult {
                     }
                     out.push_str(&format!("[image: {mime_type}, {} bytes]", data.len()));
                 }
+                ContentBlock::Audio { data, mime_type } => {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("[audio: {mime_type}, {} bytes]", data.len()));
+                }
+                ContentBlock::Document {
+                    data,
+                    mime_type,
+                    filename,
+                    extracted_text,
+                } => {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    if let Some(txt) = extracted_text.as_deref().filter(|s| !s.is_empty()) {
+                        out.push_str(txt);
+                    } else {
+                        let name = filename.as_deref().unwrap_or("document");
+                        out.push_str(&format!(
+                            "[document: {name} ({mime_type}), {} bytes]",
+                            data.len()
+                        ));
+                    }
+                }
             }
         }
         out
@@ -289,8 +320,25 @@ impl ToolResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
-    Text { text: String },
-    Image { data: Vec<u8>, mime_type: String },
+    Text {
+        text: String,
+    },
+    Image {
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    Audio {
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    Document {
+        data: Vec<u8>,
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extracted_text: Option<String>,
+    },
 }
 
 // 部分 provider 的工具结果只能放文本。保持整批工具结果相邻,然后
@@ -329,6 +377,27 @@ pub(crate) fn lift_tool_images(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
 impl ContentBlock {
     pub fn text(s: impl Into<String>) -> Self {
         ContentBlock::Text { text: s.into() }
+    }
+
+    pub fn audio(data: Vec<u8>, mime_type: impl Into<String>) -> Self {
+        ContentBlock::Audio {
+            data,
+            mime_type: mime_type.into(),
+        }
+    }
+
+    pub fn document(
+        data: Vec<u8>,
+        mime_type: impl Into<String>,
+        filename: Option<String>,
+        extracted_text: Option<String>,
+    ) -> Self {
+        ContentBlock::Document {
+            data,
+            mime_type: mime_type.into(),
+            filename,
+            extracted_text,
+        }
     }
 }
 

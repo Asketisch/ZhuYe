@@ -66,7 +66,7 @@ pub trait TokenEstimator: Send + Sync {
                     first = false;
                     match b {
                         ContentBlock::Text { text } => t += self.estimate_text(text),
-                        image @ ContentBlock::Image { .. } => t += self.estimate_block(image),
+                        other => t += self.estimate_block(other),
                     }
                 }
                 t
@@ -74,22 +74,61 @@ pub trait TokenEstimator: Send + Sync {
         }
     }
 
-    /// 估算单个内容块。默认实现:文本委托 `estimate_text`,图片固定预算。
+    /// 估算单个内容块。默认实现:文本委托 `estimate_text`,多媒体按媒体类型与负载估计。
     fn estimate_block(&self, b: &ContentBlock) -> u32 {
-        match b {
-            ContentBlock::Text { text } => self.estimate_text(text),
-            // 在 zhuye 中,图片属于固定大预算块。
-            ContentBlock::Image { .. } => IMAGE_TOKENS,
-        }
+        estimate_block_with(b, |text| self.estimate_text(text))
     }
 }
 
-/// 默认启发式估算器:chars / 3.5,向上取整。
+/// 统一的内容块 token 估算器（启发式与 Tiktoken 共用，避免匹配逻辑重复）。
+fn estimate_block_with<F>(block: &ContentBlock, text_tokens: F) -> u32
+where
+    F: Fn(&str) -> u32,
+{
+    match block {
+        ContentBlock::Text { text } => text_tokens(text),
+        // 在 zhuye 中,图片属于固定大预算块。
+        ContentBlock::Image { .. } => IMAGE_TOKENS,
+        // 音频与文档：提取出文本时按文本分词计数；未提取文本时按字节体量保守估算。
+        ContentBlock::Audio { data, .. } => (data.len() as u32 / 128).clamp(256, 8_192),
+        ContentBlock::Document {
+            data,
+            extracted_text,
+            ..
+        } => extracted_text
+            .as_deref()
+            .map_or_else(|| (data.len() as u32 / 128).clamp(512, 16_384), text_tokens),
+    }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+/// 默认启发式估算器:ASCII 按 chars / 3.5，CJK 按 ~1.5 tokens/char，向上取整。
 pub struct HeuristicEstimator;
 
 impl TokenEstimator for HeuristicEstimator {
     fn estimate_text(&self, text: &str) -> u32 {
-        ((text.chars().count() as f64) / 3.5).ceil() as u32
+        let mut cjk = 0usize;
+        let mut other = 0usize;
+        for ch in text.chars() {
+            if is_cjk_char(ch) {
+                cjk += 1;
+            } else {
+                other += 1;
+            }
+        }
+        ((cjk as f64) * 1.5 + (other as f64) / 3.5).ceil() as u32
     }
 }
 
@@ -162,8 +201,7 @@ pub mod tiktoken {
 
     use std::sync::Arc;
 
-    use super::{IMAGE_TOKENS, TokenEstimator};
-    use zhuye_llm::ContentBlock;
+    use super::{TokenEstimator, estimate_block_with};
 
     /// tiktoken 估算器。`CoreBPE` 内部是可变缓存 + `&self` 方法,
     /// 直接 `Arc` 共享并发安全(tiktoken-rs 保证)。
@@ -181,17 +219,27 @@ pub mod tiktoken {
             Ok(Self { o200k, cl100k })
         }
 
-        /// 按模型名前缀选词表。
+        /// 按模型名前缀（兼容 `provider/model` 复合 spec）选 BPE 词表。
         fn bpe_for(&self, model: &str) -> &tiktoken_rs::CoreBPE {
-            if model.starts_with("gpt-4o") || model.starts_with("o1") || model.starts_with("o3") {
+            let bare = model
+                .rsplit('/')
+                .next()
+                .unwrap_or(model)
+                .to_ascii_lowercase();
+            if bare.starts_with("gpt-4o")
+                || bare.starts_with("gpt-4.1")
+                || bare.starts_with("gpt-5")
+                || bare.starts_with("o1")
+                || bare.starts_with("o3")
+                || bare.starts_with("o4")
+            {
                 &self.o200k
             } else {
                 &self.cl100k
             }
         }
 
-        /// 带模型感知的消息估算:文本按对应词表精确计数,图片块仍用
-        /// 固定预算(图片 token 由 provider 视分辨率计,非文本分词域)。
+        /// 带模型感知的消息估算:文本按对应词表精确计数,图片/音视频/文档走统一内容块估算。
         pub fn estimate_messages_for_model(
             &self,
             model: &str,
@@ -207,10 +255,7 @@ pub mod tiktoken {
                         CM::User(u) => u
                             .blocks
                             .iter()
-                            .map(|b| match b {
-                                ContentBlock::Text { text } => count(bpe, text),
-                                ContentBlock::Image { .. } => IMAGE_TOKENS,
-                            })
+                            .map(|b| estimate_block_with(b, |text| count(bpe, text)))
                             .sum(),
                         CM::Assistant(a) => {
                             let mut t = 0;
@@ -229,10 +274,7 @@ pub mod tiktoken {
                         CM::Tool(r) => r
                             .content
                             .iter()
-                            .map(|block| match block {
-                                ContentBlock::Text { text } => count(bpe, text),
-                                ContentBlock::Image { .. } => IMAGE_TOKENS,
-                            })
+                            .map(|block| estimate_block_with(block, |text| count(bpe, text)))
                             .sum(),
                     }
                 })
@@ -338,12 +380,38 @@ mod tests {
                 arguments: serde_json::json!({"path": "/tmp/x"}),
             }],
             thinking: Some("thinking about it".into()),
+            ..Default::default()
         };
         let msgs = vec![ChatMessage::Assistant(a)];
         let t = estimate_messages(&msgs);
         // "hello" = ceil(5/3.5)=2;"thinking about it" = ceil(18/3.5)=6;
         // "read" = ceil(4/3.5)=2;args JSON 若干
         assert!(t >= 10);
+    }
+
+    #[test]
+    fn cjk_and_document_blocks_are_estimated_without_underflow() {
+        // 10 个汉字按 1.5 token/字应估算为 15（旧启发式 ceil(10/3.5)=3 严重低估）。
+        let cjk = estimate_messages(&[ChatMessage::System("中文词元密度校准十例".into())]);
+        assert_eq!(cjk, 15);
+
+        let doc_with_text = estimate_messages(&[ChatMessage::User(UserContent {
+            blocks: vec![ContentBlock::Document {
+                data: vec![0; 1024],
+                mime_type: "application/pdf".into(),
+                filename: Some("spec.pdf".into()),
+                extracted_text: Some("a".repeat(35)),
+            }],
+        })]);
+        assert_eq!(doc_with_text, 10);
+
+        let audio = estimate_messages(&[ChatMessage::User(UserContent {
+            blocks: vec![ContentBlock::Audio {
+                data: vec![0; 64_000],
+                mime_type: "audio/wav".into(),
+            }],
+        })]);
+        assert_eq!(audio, 500);
     }
 
     #[test]
@@ -467,6 +535,25 @@ mod tests {
             assert!(t > 0 && t < 10);
             let t2 = est.estimate_messages_for_model("claude-3-5-sonnet", &msgs);
             assert_eq!(t2, 2, "cl100k 下 hello world = 2");
+
+            let composite = est.estimate_messages_for_model(
+                "openai/gpt-5-codex",
+                &[ChatMessage::User(UserContent {
+                    blocks: vec![
+                        ContentBlock::Document {
+                            data: vec![0; 256],
+                            mime_type: "application/pdf".into(),
+                            filename: Some("a.pdf".into()),
+                            extracted_text: Some("hello world".into()),
+                        },
+                        ContentBlock::Audio {
+                            data: vec![0; 64_000],
+                            mime_type: "audio/wav".into(),
+                        },
+                    ],
+                })],
+            );
+            assert_eq!(composite, 2 + 500);
         }
     }
 }

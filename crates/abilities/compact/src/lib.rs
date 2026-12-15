@@ -45,7 +45,8 @@ pub use context_gov::{
 };
 pub use microcompact::{
     CompactReport, KEEP_RECENT_DEFAULT, MICROCOMPACT_TRIGGER_RATIO, MicrocompactConfig,
-    PRESERVE_TOOL_NAMES, TRUNCATABLE_TOOL_NAMES, microcompact,
+    MicrocompactOffloadFn, OFFLOAD_PLACEHOLDER_PREFIX, PRESERVE_TOOL_NAMES, TRUNCATABLE_TOOL_NAMES,
+    microcompact, microcompact_with_policy,
 };
 pub use smart_prune::{
     MAX_ASSISTANT_CHARS, MAX_TOOL_RESULT_CHARS, MAX_TOOL_RESULT_LINES, SmartPruneConfig,

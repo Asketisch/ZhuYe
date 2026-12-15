@@ -41,6 +41,31 @@ pub(crate) fn retry_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
         .min(RETRY_BACKOFF_CAP_MS)
 }
 
+/// 等权随机抖动（equal jitter）：在确定性指数退避 `[75%, 100%]` 区间内打散
+/// 重试风暴（anti-thundering-herd），同时保留下界 75% 防止瞬时打满限流窗口。
+pub(crate) fn retry_backoff_with_jitter_ms(base_ms: u64, attempt: u32, jitter_seed: u64) -> u64 {
+    let cap = retry_backoff_ms(base_ms, attempt);
+    if cap <= 4 {
+        return cap;
+    }
+    // splitmix64 一步散列足够均匀，无需引入外部 PRNG 依赖。
+    let mut z = jitter_seed ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let quarter = cap / 4;
+    let floor = cap - quarter;
+    floor + (z % (quarter + 1))
+}
+
+/// 根据当前请求/尝试生成非确定性但进程安全的抖动种子。
+pub(crate) fn runtime_jitter_seed(attempt: u32) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    nanos ^ (u64::from(attempt) << 16) ^ u64::from(std::process::id())
+}
+
 /// 重试退避封顶:10s。
 const RETRY_BACKOFF_CAP_MS: u64 = 10_000;
 
@@ -459,5 +484,21 @@ mod tests {
             isolated_server_retry_base_ms(&LlmError::SseParse("eof".into())),
             None
         );
+    }
+
+    #[test]
+    fn jitter_backoff_stays_in_75_to_100_percent_band_and_varies_with_seed() {
+        let cap = retry_backoff_ms(1_000, 3);
+        assert_eq!(cap, 4_000);
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..16u64 {
+            let v = retry_backoff_with_jitter_ms(1_000, 3, seed);
+            assert!(
+                (3_000..=4_000).contains(&v),
+                "jitter {v} 应落在 [3000, 4000] 内"
+            );
+            seen.insert(v);
+        }
+        assert!(seen.len() >= 4, "不同 seed 应产出抖动差异: {seen:?}");
     }
 }
