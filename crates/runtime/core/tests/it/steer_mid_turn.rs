@@ -326,6 +326,94 @@ async fn steer_not_present_in_first_call() {
     );
 }
 
+/// Step 优先级：通过 ToolExec 回环在 step_boundary 收割，并发出 SteerQueued / SteerDrained 事件。
+#[tokio::test]
+async fn steer_step_priority_emits_queued_and_drained_at_step_boundary() {
+    let registry = Arc::new(ModelRegistry::new());
+    let stub = Arc::new(ScriptedClient {
+        call_count: std::sync::atomic::AtomicUsize::new(0),
+        requests: Mutex::new(Vec::new()),
+    });
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let cfg = AgentConfig::new("scripted/m1", Path::new(".")).with_m4(make_m4());
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(EchoTool));
+    tools.register_with_source(ToolSource::Plugin("test@local".into()), Arc::new(SlowTool));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let mut handle = thread
+        .submit(sub(
+            "t-step",
+            Op::UserInput {
+                items: vec![UserInputItem::Text {
+                    text: "跑工具并附带 step 引导".into(),
+                }],
+                thread_settings: Default::default(),
+            },
+        ))
+        .await;
+
+    let mut steer_queued = false;
+    let mut steer_drained_step = false;
+    let mut steering_sent = false;
+    let deadline = Duration::from_secs(10);
+    while let Some(ev) = timeout(deadline, handle.next()).await.expect("in time") {
+        if matches!(ev.msg, EventMsg::ToolCallBegin(_)) && !steering_sent {
+            steering_sent = true;
+            let mut sh = thread
+                .submit(sub(
+                    "t-step-steer",
+                    Op::Steer {
+                        priority: SteeringPriorityMirror::Step,
+                        items: vec![UserInputItem::Text {
+                            text: "本步聚焦字段校验".into(),
+                        }],
+                    },
+                ))
+                .await;
+            while let Some(sev) = timeout(deadline, sh.next()).await.unwrap() {
+                if let EventMsg::SteerQueued(q) = sev.msg {
+                    assert_eq!(q.priority, SteeringPriorityMirror::Step);
+                    assert_eq!(q.item_count, 1);
+                    assert!(q.queue_depth >= 1);
+                    steer_queued = true;
+                    break;
+                }
+            }
+        }
+        if let EventMsg::SteerDrained(d) = &ev.msg {
+            assert_eq!(d.boundary, "step_boundary");
+            assert_eq!(d.drained_count, 1);
+            steer_drained_step = true;
+        }
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+    assert!(steer_queued, "Step 引导必须产出 SteerQueued");
+    assert!(
+        steer_drained_step,
+        "回环注入必须产出 step_boundary SteerDrained"
+    );
+    let reqs = stub.requests.lock().clone();
+    assert!(reqs.len() >= 2);
+    assert!(
+        user_texts(&reqs[1])
+            .iter()
+            .any(|t| t.contains("本步聚焦字段校验")),
+        "Step 引导文本必须注入到第二次模型请求中"
+    );
+}
+
 // 引用 protocol ContentBlock 以保持导入完整(serde 断言备用)。
 #[allow(dead_code)]
 type _Keep = _Pb;

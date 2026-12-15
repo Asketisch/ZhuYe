@@ -50,6 +50,87 @@ impl Event {
     }
 }
 
+/// 未知未来事件变体的容错载荷：旧版本二进制收到未知 `"type"` 标签时保留原始判别值与完整 JSON 对象。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnknownEventMsg {
+    /// 原始 JSON 里的 `"type"` 字段值（缺失或非字符串时记 `"unknown"`）。
+    pub raw_type: String,
+    /// 完整的原始事件 JSON 对象，供透传或审计保留。
+    pub payload: serde_json::Value,
+}
+
+/// 向前兼容的事件线格式解码结果：已知 [`EventMsg`] 强类型解码，未知未来事件安全降级而不中断流消费。
+#[derive(Debug, Clone)]
+pub enum WireEventMsg {
+    /// 当前版本已识别的标准 [`EventMsg`] 变体。
+    Known(Box<EventMsg>),
+    /// 当前版本尚不认识的未来事件变体。
+    Unknown(UnknownEventMsg),
+}
+
+impl Serialize for WireEventMsg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            WireEventMsg::Known(msg) => msg.serialize(serializer),
+            WireEventMsg::Unknown(u) => {
+                let mut obj = u.payload.as_object().cloned().unwrap_or_default();
+                obj.entry("type".to_string())
+                    .or_insert_with(|| serde_json::Value::String(u.raw_type.clone()));
+                serde_json::Value::Object(obj).serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireEventMsg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Ok(known) = serde_json::from_value::<EventMsg>(value.clone()) {
+            return Ok(WireEventMsg::Known(Box::new(known)));
+        }
+        let raw_type = value
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        Ok(WireEventMsg::Unknown(UnknownEventMsg {
+            raw_type,
+            payload: value,
+        }))
+    }
+}
+
+/// 向前兼容的线格式 [`Event`]：对未知未来事件类型自动降级为 [`WireEventMsg::Unknown`]。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireEvent {
+    /// 与 `Submission.id` 对齐；不绑定 Submission 时取 [`EVENT_ID_NONE`]。
+    pub id: String,
+    /// 事件载荷（已知变体或未知降级载体）。
+    pub msg: WireEventMsg,
+    /// 会话扇出单调序号（0 表示未由扇出出口赋号）。
+    #[serde(default)]
+    pub seq: u64,
+}
+
+impl WireEvent {
+    /// 从单行 JSON 解析容错 [`WireEvent`]（未知未来事件类型不会触发解析失败）。
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// 若是已知事件变体则返回内部 [`Event`]，未知变体返回 `None`。
+    pub fn into_known(self) -> Option<Event> {
+        match self.msg {
+            WireEventMsg::Known(msg) => Some(Event {
+                id: self.id,
+                msg: *msg,
+                seq: self.seq,
+            }),
+            WireEventMsg::Unknown(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +166,33 @@ mod tests {
         let legacy: Event =
             serde_json::from_str(r#"{"id":"s","msg":{"type":"shutdown_complete"}}"#).unwrap();
         assert_eq!(legacy.seq, 0, "缺字段必须 defaults 为 0(wire 兼容)");
+    }
+
+    #[test]
+    fn wire_event_tolerates_unknown_future_variant_and_preserves_known() {
+        let known_line = r#"{"id":"s-1","seq":3,"msg":{"type":"shutdown_complete"}}"#;
+        let known = WireEvent::from_json_line(known_line).unwrap();
+        assert_eq!(known.seq, 3);
+        assert!(matches!(
+            known.into_known(),
+            Some(Event {
+                msg: EventMsg::ShutdownComplete,
+                ..
+            })
+        ));
+
+        let future_line = r#"{"id":"s-2","seq":9,"msg":{"type":"future_quantum_event","alpha":42,"nested":{"ok":true}}}"#;
+        let future = WireEvent::from_json_line(future_line).unwrap();
+        assert_eq!(future.id, "s-2");
+        assert_eq!(future.seq, 9);
+        match &future.msg {
+            WireEventMsg::Unknown(u) => {
+                assert_eq!(u.raw_type, "future_quantum_event");
+                assert_eq!(u.payload["alpha"], 42);
+                assert_eq!(u.payload["nested"]["ok"], true);
+            }
+            WireEventMsg::Known(other) => panic!("未知未来事件不应命中已知变体: {other:?}"),
+        }
+        assert!(future.into_known().is_none());
     }
 }

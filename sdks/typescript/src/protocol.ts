@@ -68,7 +68,7 @@ export type Op =
   /** F01:查询 prompt_guard 裁决统计(应答 guard_stats)。 */
   | { type: 'query_guard_stats' }
   /** v1.4 A2:回合中途转向 —— 不打断在飞 turn,下一个安全点注入。 */
-  | { type: 'steer'; priority?: 'now' | 'attachment'; items: UserInputItem[] }
+  | { type: 'steer'; priority?: 'now' | 'attachment' | 'step'; items: UserInputItem[] }
   /** v1.4 C1:查询子代理状态快照(应答 subagent_status)。 */
   | { type: 'query_subagents'; child_id?: string }
   /** v1.x:启动 side-channel agent(用户驱动的并发独立 agent)。 */
@@ -80,7 +80,11 @@ export type Op =
   /** 主动终止后台命令/进程任务,并禁止后续无意义自动唤醒。 */
   | { type: 'kill_background_task'; task_id: string }
   /** 查询当前会话生效插件与 profile 快照(应答 plugin_state)。 */
-  | { type: 'query_plugins' };
+  | { type: 'query_plugins' }
+  /** 显式重命名当前会话标题，并持久化与广播 `session_title_updated`。 */
+  | { type: 'rename_session'; title: string }
+  /** 查询当前会话仍在等待人机应答的全部挂起交互快照(应答 pending_interactions)。 */
+  | { type: 'query_pending_interactions' };
 
 export interface FileRange {
   start_line: number;
@@ -252,6 +256,12 @@ export type EventMsg =
   | PluginLoaded
   | PluginsConfigured
   | PluginState
+  | HookStarted
+  | HookFinished
+  | SteerQueued
+  | SteerDrained
+  | SessionTitleUpdated
+  | PendingInteractions
   | QuotaExhausted
   | Routing
   | WorkspaceChanges
@@ -265,6 +275,8 @@ export interface SessionConfigured {
   approval_policy: 'auto' | 'prompt' | 'deny' | 'auto_approve' | 'full_access';
   sandbox_policy: 'workspace_only' | 'os_sandbox' | 'full_access';
   context_window_size?: number | null;
+  protocol_version?: number;
+  capabilities?: string[];
 }
 
 export interface TurnStarted {
@@ -835,6 +847,61 @@ export interface InteractionResolved {
   request_id: string;
   kind: InteractionKind;
   outcome: InteractionOutcome;
+}
+
+export interface PendingInteraction {
+  request_id: string;
+  kind: InteractionKind;
+  summary: string;
+  created_at_ms: number;
+  expires_at_ms?: number | null;
+  payload?: unknown;
+}
+
+export interface PendingInteractions {
+  type: 'pending_interactions';
+  session_id: string;
+  interactions: PendingInteraction[];
+}
+
+export interface HookStarted {
+  type: 'hook_started';
+  call_id: string;
+  hook_name: string;
+  event_kind: string;
+  at_ms: number;
+}
+
+export interface HookFinished {
+  type: 'hook_finished';
+  call_id: string;
+  hook_name: string;
+  event_kind: string;
+  elapsed_ms: number;
+  outcome: string;
+  reason?: string | null;
+}
+
+export interface SteerQueued {
+  type: 'steer_queued';
+  priority: 'now' | 'attachment' | 'step';
+  item_count: number;
+  queue_depth: number;
+}
+
+export interface SteerDrained {
+  type: 'steer_drained';
+  turn_id: string;
+  boundary: 'turn_boundary' | 'step_boundary';
+  drained_count: number;
+  dropped_count?: number;
+}
+
+export interface SessionTitleUpdated {
+  type: 'session_title_updated';
+  session_id: string;
+  title: string;
+  source: 'user' | 'auto_generated' | 'plugin';
 }
 
 export interface SideChannelStarted {

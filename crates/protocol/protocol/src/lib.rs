@@ -35,7 +35,11 @@ pub mod text;
 pub use actor::{Actor, ActorKind, ActorType};
 pub use bash_command::{BASH_COMMAND_KEYS, resolve_bash_command, split_shell_segments};
 pub use error::ProtocolError;
-pub use event::{EVENT_ID_NONE, Event, MAX_STEER_INPUT_BYTES};
+/// 当前协议基线版本号（Protocol v0 wire 兼容递增演进）。
+pub const PROTOCOL_VERSION: u32 = 1;
+pub use event::{
+    EVENT_ID_NONE, Event, MAX_STEER_INPUT_BYTES, UnknownEventMsg, WireEvent, WireEventMsg,
+};
 pub use event_msg::{
     AbortReason, AgentMessage, AgentMessageDelta, AgentMessageResetEvent, ApprovalKind,
     ApprovalRequestEvent, AskUserInputEvent, BackgroundTaskEvent, BackgroundTaskStatusMirror,
@@ -43,22 +47,25 @@ pub use event_msg::{
     CollabFinishedEvent, CollabMessageEvent, CollabStartedEvent, CompositionCategory,
     CompositionCategoryId, ConfigReloadedEvent, ContextCompactedEvent, ContextCompactedStrategy,
     ContextCompositionEvent, ErrorEvent, EventMsg, ExtensionsRescannedEvent, GuardStatsEvent,
-    InteractionKind, InteractionOutcome, InteractionResolvedEvent, LspServerFailedEvent,
-    LspServerStartedEvent, McpElicitationEvent, McpElicitationField, McpElicitationFieldKind,
-    McpElicitationKind, McpElicitationResponse, McpServerFailedEvent, McpServerStartedEvent,
-    McpToolInvokedEvent, McpTransportMirror, PendingInteraction, PermissionBubbleEvent,
+    HookFinishedEvent, HookStartedEvent, InteractionKind, InteractionOutcome,
+    InteractionResolvedEvent, LspServerFailedEvent, LspServerStartedEvent, McpElicitationEvent,
+    McpElicitationField, McpElicitationFieldKind, McpElicitationKind, McpElicitationResponse,
+    McpServerFailedEvent, McpServerStartedEvent, McpToolInvokedEvent, McpTransportMirror,
+    PendingInteraction, PendingInteractionsEvent, PermissionBubbleEvent,
     PermissionModeChangedEvent, PlanApprovedEvent, PlanDraftUpdatedEvent, PlanReadyEvent,
     PlanRejectedEvent, PlanRequestEvent, PlanStepEvent, PlanStepStatus, PluginLoadedEvent,
     PluginProfile, PluginUiHintContribution, PluginUiHintEntry, PluginUiHints, PluginUiSlot,
     PluginsConfiguredEvent, PromptGroup, PromptListEvent, PromptSwitchedEvent, PromptVariantRef,
-    QuotaExhaustedEvent, RoutingEvent, RoutingEventKind, SideChannelEvent, SideChannelInfo,
-    SideChannelStatusMirror, SideChannelStatusSnapshot, StreamErrorEvent, StreamRecoveryEvent,
-    SubagentProgressEvent, SubagentProgressKind, SubagentRunStateMirror, SubagentStatusEvent,
-    SubagentStatusSnapshot, TaskBudgetSnapshotEvent, ThinkingDelta, ThinkingDeltaKind,
-    TokenCountEvent, TokenUsage, ToolCallArgsDeltaEvent, ToolCallBeginEvent, ToolCallEndEvent,
-    ToolCallOutputDeltaEvent, ToolExecutionRequestEvent, ToolExecutionUncertainEvent,
-    TriedCredential, TurnAbortedEvent, TurnCompleteEvent, TurnRewoundEvent, TurnStartedEvent,
-    TurnStatus, WorkspaceChangeFile, WorkspaceChangeKind, WorkspaceChangesEvent,
+    QuotaExhaustedEvent, RoutingEvent, RoutingEventKind, SessionTitleSource,
+    SessionTitleUpdatedEvent, SideChannelEvent, SideChannelInfo, SideChannelStatusMirror,
+    SideChannelStatusSnapshot, SteerDrainedEvent, SteerQueuedEvent, StreamErrorEvent,
+    StreamRecoveryEvent, SubagentProgressEvent, SubagentProgressKind, SubagentRunStateMirror,
+    SubagentStatusEvent, SubagentStatusSnapshot, TaskBudgetSnapshotEvent, ThinkingDelta,
+    ThinkingDeltaKind, TokenCountEvent, TokenUsage, ToolCallArgsDeltaEvent, ToolCallBeginEvent,
+    ToolCallEndEvent, ToolCallOutputDeltaEvent, ToolExecutionRequestEvent,
+    ToolExecutionUncertainEvent, TriedCredential, TurnAbortedEvent, TurnCompleteEvent,
+    TurnRewoundEvent, TurnStartedEvent, TurnStatus, WorkspaceChangeFile, WorkspaceChangeKind,
+    WorkspaceChangesEvent, default_protocol_capabilities,
 };
 pub use goal::{
     BLOCKED_THRESHOLD, DEFAULT_TOKEN_BUDGET, GoalState, GoalStatus, GoalStopReason, GoalTurnRecord,

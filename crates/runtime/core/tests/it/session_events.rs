@@ -349,3 +349,346 @@ async fn pending_interactions_empty_on_fresh_thread() {
         "新会话必须无挂起交互"
     );
 }
+
+#[tokio::test]
+async fn managed_subscription_drops_unsubscribes_and_detects_lagged() {
+    use zhuye_core::SessionSubscriptionEvent;
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::new(StubClient::new(vec![
+                    ChatEvent::MessageStart {
+                        id: "m1".into(),
+                        model: "stub-1".into(),
+                    },
+                    ChatEvent::ContentDelta("ok".into()),
+                    ChatEvent::MessageStop,
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let thread = build_thread(registry);
+
+    // 1. 验证 Drop 自动退订：订阅并 drop 后计数立即回零。
+    let ephemeral = thread.subscribe_session_managed(4);
+    assert_eq!(thread.session_subscriber_count(), 1);
+    drop(ephemeral);
+    assert_eq!(
+        thread.session_subscriber_count(),
+        0,
+        "SessionSubscription 释放后必须立即从注册表摘除"
+    );
+
+    // 2. 验证有界背压 Lagged(n) 精确计数：容量为 2 时灌入 5 条事件，必报 Lagged(3) 且保留前 2 条。
+    let mut bounded = thread.subscribe_session_managed(2);
+    let tx = thread.session_event_sender();
+    for idx in 0..5u64 {
+        tx.send(zhuye_protocol::Event::new(
+            format!("bg-{idx}"),
+            EventMsg::ShutdownComplete,
+        ))
+        .await
+        .unwrap();
+    }
+    // 给后台转发器极短暂机会写满并触发 Overflow。
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let first = timeout(Duration::from_secs(1), bounded.recv())
+        .await
+        .expect("recv first")
+        .expect("not closed");
+    match first {
+        SessionSubscriptionEvent::Lagged(dropped) => {
+            assert_eq!(dropped, 3, "容量 2 写入 5 条应精确丢弃 3 条");
+        }
+        other => panic!("期望首条报告背压 Lagged(3)，实际收到 {other:?}"),
+    }
+    let second = timeout(Duration::from_secs(1), bounded.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(second, SessionSubscriptionEvent::Event(_)));
+    drop(bounded);
+    assert_eq!(thread.session_subscriber_count(), 0);
+}
+
+#[derive(Debug, Default)]
+struct FlushingSpyRecorder {
+    flushed: std::sync::atomic::AtomicBool,
+    records: Mutex<Vec<zhuye_protocol::RolloutRecord>>,
+}
+
+#[async_trait]
+impl zhuye_protocol::RolloutRecorder for FlushingSpyRecorder {
+    async fn record(
+        &self,
+        r: zhuye_protocol::RolloutRecord,
+    ) -> Result<(), zhuye_protocol::RolloutError> {
+        self.records.lock().push(r);
+        Ok(())
+    }
+
+    async fn replay(
+        &self,
+        _session_id: zhuye_protocol::ThreadId,
+    ) -> Result<Vec<zhuye_protocol::RolloutRecord>, zhuye_protocol::RolloutError> {
+        Ok(self.records.lock().clone())
+    }
+
+    async fn list_sessions(
+        &self,
+    ) -> Result<Vec<zhuye_protocol::SessionInfo>, zhuye_protocol::RolloutError> {
+        Ok(Vec::new())
+    }
+
+    async fn truncate_after(
+        &self,
+        _to_turn_id: Option<&zhuye_protocol::TurnId>,
+    ) -> Result<usize, zhuye_protocol::RolloutError> {
+        Ok(0)
+    }
+
+    async fn flush(&self) -> Result<(), zhuye_protocol::RolloutError> {
+        self.flushed
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn shutdown_and_wait_flushes_recorder_and_cancels_subagents() {
+    use zhuye_core::{SessionSubscriptionEvent, SubagentRuntimeRegistry};
+
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::new(StubClient::new(vec![])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let spy = Arc::new(FlushingSpyRecorder::default());
+    let subagent_reg = Arc::new(SubagentRuntimeRegistry::new());
+    let slot = subagent_reg.register("child-1", "explorer", CancellationToken::new());
+
+    let mut m4 = zhuye_core::config::default_m4_deps("stub");
+    m4.recorder = Some(spy.clone());
+    let mut cfg = AgentConfig::new("stub/m1", Path::new(".")).with_m4(m4);
+    cfg.subagent_runtime = Some(subagent_reg.clone());
+
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+    let mut sub = thread.subscribe_session_managed(8);
+
+    assert!(slot.is_running());
+    let converged = thread.shutdown_and_wait(Duration::from_secs(3)).await;
+    assert!(converged, "shutdown_and_wait 应在超时前完成收敛");
+    assert!(
+        spy.flushed.load(std::sync::atomic::Ordering::Acquire),
+        "关机收敛前必须调用 RolloutRecorder::flush()"
+    );
+    assert!(
+        !slot.is_running() && slot.cancel_token().is_cancelled(),
+        "关机收敛必须取消所有在飞子代理"
+    );
+
+    // 订阅端必须收到 ShutdownComplete，随后流闭合返回 None。
+    let mut saw_shutdown = false;
+    while let Some(item) = timeout(Duration::from_secs(1), sub.recv()).await.unwrap() {
+        if let SessionSubscriptionEvent::Event(ev) = item
+            && matches!(ev.msg, EventMsg::ShutdownComplete)
+        {
+            saw_shutdown = true;
+        }
+    }
+    assert!(saw_shutdown, "订阅端应在 EOF 前收到 ShutdownComplete");
+}
+
+#[tokio::test]
+async fn protocol_v1_session_configured_hook_lifecycle_rename_and_pending_query() {
+    use zhuye_hooks::{Hook, HookDecision, HookEngine, HookError, HookEvent, HookEventKind};
+    use zhuye_protocol::{
+        InteractionKind, PendingInteraction, RolloutRecorder, SessionTitleSource,
+    };
+
+    struct CountingHook;
+    #[async_trait]
+    impl Hook for CountingHook {
+        fn name(&self) -> &str {
+            "test-observer-hook"
+        }
+        fn events(&self) -> &[HookEventKind] {
+            &[HookEventKind::SessionStart]
+        }
+        async fn handle(&self, _event: &HookEvent) -> Result<HookDecision, HookError> {
+            Ok(HookDecision::Allow)
+        }
+    }
+
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::new(StubClient::new(vec![
+                    ChatEvent::MessageStart {
+                        id: "m1".into(),
+                        model: "stub-1".into(),
+                    },
+                    ChatEvent::ContentDelta("done".into()),
+                    ChatEvent::MessageStop,
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let spy = Arc::new(FlushingSpyRecorder::default());
+    let mut m4 = zhuye_core::config::default_m4_deps("stub");
+    m4.recorder = Some(spy.clone());
+    let sid = zhuye_protocol::ThreadId::new();
+    let cfg = AgentConfig::new("stub/m1", Path::new("."))
+        .with_session_id(sid)
+        .with_m4(m4);
+    let pending_reg = cfg.approval_context.pending.clone();
+    let engine = Arc::new(HookEngine::new());
+    engine.register(CountingHook);
+
+    let thread = AgentThread::new(
+        cfg,
+        registry,
+        Arc::new(ToolRegistry::default()),
+        None,
+        Some(engine),
+    );
+    let mut sub = thread.subscribe_session_managed(64);
+
+    // 1. RenameSession 发生在首条 UserInput 之前：仍须先写 SessionMeta，再写 SessionTitle。
+    let mut rename_handle = thread
+        .submit(Submission {
+            id: "ren-1".into(),
+            op: Op::RenameSession {
+                title: "  架构升级方案  ".into(),
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    let mut saw_renamed = false;
+    while let Some(ev) = timeout(Duration::from_secs(2), rename_handle.next())
+        .await
+        .unwrap()
+    {
+        if let EventMsg::SessionTitleUpdated(e) = ev.msg {
+            assert_eq!(e.session_id, sid);
+            assert_eq!(e.title, "架构升级方案");
+            assert_eq!(e.source, SessionTitleSource::User);
+            saw_renamed = true;
+            break;
+        }
+    }
+    assert!(saw_renamed, "RenameSession 必须产出 SessionTitleUpdated");
+
+    let records = spy.replay(sid).await.unwrap();
+    assert!(
+        matches!(
+            records.first(),
+            Some(zhuye_protocol::RolloutRecord::SessionMeta { .. })
+        ),
+        "RenameSession 若触发持久化，首行必须是 SessionMeta"
+    );
+    assert!(
+        records.iter().any(|r| matches!(
+            r,
+            zhuye_protocol::RolloutRecord::SessionTitle { title, source: SessionTitleSource::User, .. }
+            if title == "架构升级方案"
+        )),
+        "RenameSession 必须持久化 RolloutRecord::SessionTitle"
+    );
+
+    // 2. QueryPendingInteractions 在存在挂起条目时必须如实回显快照。
+    zhuye_tools::approval::pending_register(
+        &pending_reg,
+        PendingInteraction {
+            request_id: "req-42".into(),
+            kind: InteractionKind::Tool {
+                tool_name: "bash".into(),
+            },
+            summary: "echo hi".into(),
+            created_at_ms: 1234,
+            expires_at_ms: None,
+            payload: serde_json::json!({"cmd": "echo hi"}),
+        },
+    );
+    let mut query_handle = thread
+        .submit(Submission {
+            id: "qry-1".into(),
+            op: Op::QueryPendingInteractions,
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    let mut saw_pending = false;
+    while let Some(ev) = timeout(Duration::from_secs(2), query_handle.next())
+        .await
+        .unwrap()
+    {
+        if let EventMsg::PendingInteractions(p) = ev.msg {
+            assert_eq!(p.session_id, sid);
+            assert_eq!(p.interactions.len(), 1);
+            assert_eq!(p.interactions[0].request_id, "req-42");
+            saw_pending = true;
+            break;
+        }
+    }
+    assert!(saw_pending, "QueryPendingInteractions 必须回传活跃交互快照");
+
+    // 3. Running a turn fires SessionStart hook -> HookStarted & HookFinished; SessionConfigured declares PROTOCOL_VERSION.
+    let mut turn_handle = thread.submit(user_input_sub("t-1", "hi")).await;
+    while let Some(ev) = timeout(Duration::from_secs(2), turn_handle.next())
+        .await
+        .unwrap()
+    {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+    assert!(thread.shutdown_and_wait(Duration::from_secs(2)).await);
+
+    let mut saw_proto_v1 = false;
+    let mut saw_hook_start = false;
+    let mut saw_hook_finish = false;
+    while let Some(item) = timeout(Duration::from_secs(2), sub.recv()).await.unwrap() {
+        if let zhuye_core::SessionSubscriptionEvent::Event(ev) = item {
+            match ev.msg {
+                EventMsg::SessionConfigured(sc) => {
+                    assert_eq!(sc.protocol_version, zhuye_protocol::PROTOCOL_VERSION);
+                    assert!(sc.capabilities.iter().any(|c| c == "hook_lifecycle"));
+                    saw_proto_v1 = true;
+                }
+                EventMsg::HookStarted(h) if h.hook_name == "test-observer-hook" => {
+                    saw_hook_start = true;
+                }
+                EventMsg::HookFinished(h)
+                    if h.hook_name == "test-observer-hook" && h.outcome == "allow" =>
+                {
+                    saw_hook_finish = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_proto_v1, "SessionConfigured 必须声明 PROTOCOL_VERSION");
+    assert!(saw_hook_start, "激活钩子执行前必发 HookStarted");
+    assert!(saw_hook_finish, "激活钩子执行后必发 HookFinished");
+}

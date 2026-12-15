@@ -104,6 +104,8 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--pl
 | `mcp_elicitation_response` | `id`, `action`, 可选 `content` | **新增(additive)**:响应 MCP server 发起的用户交互请求(`mcp_elicitation` 事件)。`id` 配对事件的 `request_id`;`action ∈ accept/decline/cancel`;`content` 是表单值对象,键名取事件 `kind.fields[].name`(服务端 schema 属性名,不得改写),`link` 形态可省略。不回执时引擎按 TTL(默认 300s,`ZHUYE_MCP_ELICITATION_TTL_SECS` 可调)以 `cancel` 了结该请求(fail-closed) |
 | `kill_background_task` | `task_id` | **新增(additive)**:主动终止一个正在运行的后台命令/进程任务(如长构建),并禁止该任务终态触发空闲期自动唤醒;未知 task_id 为 noop |
 | `query_plugins` | — | **新增(additive)**:查询当前会话生效插件预设与开关快照；不开 turn，应答 `plugin_state` 后 `submission_closed` 收尾 |
+| `rename_session` | `title` | **新增(additive)**:显式重命名会话标题，保证首行 `SessionMeta` 先落地后写入标题记录，广播 `session_title_updated` 后 `submission_closed` 收尾 |
+| `query_pending_interactions` | — | **新增(additive)**:查询当前会话仍在等待人机应答的所有挂起交互快照；应答 `pending_interactions` 后 `submission_closed` 收尾 |
 
 Fail-closed 契约：若宿主通过 `--disable-plugin`、`[plugins].disabled_plugins` 或 `--plugin-profile pure` 禁用了 `plan-mode`、`goal-mode` 或 `smart-prompt`，向对应通道提交交互 Op（`enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`）不会静默忽略，而是以该 submission `id` 返回 `error`（`code: "plugin_disabled"`）并以 `submission_closed` 收尾（不会触发重复 `error` 事件）。
 
@@ -149,7 +151,11 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 |---|---|---|
 | `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **新增(additive)**:握手期（位于 `session_configured` 之前）广播当前生效插件 profile（`standard` / `pure`）、启用/禁用插件列表与受控 `ui_hints` 汇总 |
 | `plugin_state` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **新增(additive)**:`query_plugins` 的应答，返回与 `plugins_configured` 同结构的插件快照，并以 `submission_closed` 收尾 |
-| `session_configured` | `session_id`, `model`, `provider` | 握手完成(全局) |
+| `session_configured` | `session_id`, `model`, `provider`, `protocol_version?`, `capabilities?` | 握手完成(全局)；新端声明 `protocol_version` 与支持的能力列表 |
+| `hook_started` / `hook_finished` | `call_id`, `hook_name`, `event_kind`, `at_ms`/`elapsed_ms`, `outcome`, `reason?` | **新增(additive)**:单个钩子执行的起止可观测事件 |
+| `steer_queued` / `steer_drained` | `priority`, `item_count`, `queue_depth` / `turn_id`, `boundary`, `drained_count` | **新增(additive)**:`steer`(支持 `step` 优先级)入队确认与在 `turn_boundary`/`step_boundary` 排空注入的通知 |
+| `session_title_updated` | `session_id`, `title`, `source` | **新增(additive)**:会话标题更新事件(`source ∈ user/auto_generated/plugin`) |
+| `pending_interactions` | `session_id`, `interactions[]` | **新增(additive)**:`query_pending_interactions` 的快照应答 |
 | `turn_started` | `turn_id` | turn 开始 |
 | `agent_message_delta` | `delta` | 增量文本 |
 | `agent_message` | `text` | 完整消息(非流式 provider) |

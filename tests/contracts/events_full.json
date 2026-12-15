@@ -24,5 +24,11 @@
   "background_task_updated": {"type": "background_task_updated", "task_id": "bg-1", "kind": "bash", "command": "cargo build", "status": "completed", "exit_code": 0, "elapsed_ms": 1200, "output_preview": "Finished", "auto_wake": true},
   "workspace_changes": {"type": "workspace_changes", "turn_id": "550e8400-e29b-41d4-a716-446655440000", "workspace": "/tmp/workspace", "files": [{"path": "src/lib.rs", "kind": "modified", "added_lines": 10, "deleted_lines": 2, "presented": true, "diff_preview": "@@ -1 +1 @@\n+ok"}], "total_added": 10, "total_deleted": 2, "presented_files": ["src/lib.rs"]},
   "plugins_configured": {"type": "plugins_configured", "profile": "standard", "active_plugins": ["plan-mode", "goal-mode", "smart-prompt"], "disabled_plugins": ["tool-defer"], "bundled_plugins": [{"name": "plan-mode", "default_enabled": true, "enabled": true, "disabled_explicitly": false}]},
-  "plugin_state": {"type": "plugin_state", "profile": "pure", "active_plugins": [], "disabled_plugins": ["plan-mode"], "bundled_plugins": [{"name": "plan-mode", "default_enabled": true, "enabled": false, "disabled_explicitly": true}]}
+  "plugin_state": {"type": "plugin_state", "profile": "pure", "active_plugins": [], "disabled_plugins": ["plan-mode"], "bundled_plugins": [{"name": "plan-mode", "default_enabled": true, "enabled": false, "disabled_explicitly": true}]},
+  "hook_started": {"type": "hook_started", "call_id": "hook-1", "hook_name": "guard", "event_kind": "PreToolUse", "at_ms": 1700000000000},
+  "hook_finished": {"type": "hook_finished", "call_id": "hook-1", "hook_name": "guard", "event_kind": "PreToolUse", "elapsed_ms": 5, "outcome": "deny", "reason": "blocked"},
+  "steer_queued": {"type": "steer_queued", "priority": "step", "item_count": 1, "queue_depth": 2},
+  "steer_drained": {"type": "steer_drained", "turn_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f", "boundary": "step_boundary", "drained_count": 1, "dropped_count": 1},
+  "session_title_updated": {"type": "session_title_updated", "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "title": "重构架构", "source": "user"},
+  "pending_interactions": {"type": "pending_interactions", "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "interactions": [{"request_id": "req-1", "kind": {"type": "tool", "tool_name": "bash"}, "summary": "echo hi", "created_at_ms": 123, "expires_at_ms": 456, "payload": {"cmd": "echo hi"}}]}
 }

@@ -45,7 +45,7 @@ pub struct AgentThread {
     /// M6:会话级订阅者。`SessionConfigured` 与 `ShutdownComplete`
     /// 除逐回合 channel 外也在这里扇出,让 TUI 无需绑定某个
     /// submission 也能收到它们。
-    session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    session_subs: Arc<crate::session_io::SessionSubRegistry>,
     session_id: zhuye_protocol::ThreadId,
     session_seq: Arc<SessionSeq>,
     steering_queue: Arc<Mutex<SteeringQueue>>,
@@ -53,6 +53,7 @@ pub struct AgentThread {
     turn_wake_tx: tokio::sync::watch::Sender<u64>,
     persisted_session: Arc<AtomicBool>,
     active_turns: Arc<Mutex<HashMap<zhuye_protocol::TurnId, CancellationToken>>>,
+    loop_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AgentThread {
@@ -79,7 +80,7 @@ impl AgentThread {
         let (sub_tx, sub_rx) = mpsc::channel::<Submission>(64);
         let turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>> = Arc::new(Mutex::new(Vec::new()));
+        let session_subs = Arc::new(crate::session_io::SessionSubRegistry::new());
         let mut base_ctx = cfg.shared_tool_context();
         let session_id = cfg.session_id.unwrap_or_default();
         base_ctx.session_id = session_id;
@@ -101,10 +102,16 @@ impl AgentThread {
         // 应答文件闭环(~/.zhuye/human_input 或 env 覆盖)。缺失 HOME
         // 时为 None(工具退化为 TUI-only)。
         base_ctx.human_input = zhuye_tools::HumanInputStore::from_env_or_default().map(Arc::new);
+        let session_seq = Arc::new(SessionSeq::new(0));
         // v1.x:允许外部注入从 config.toml `[hooks]` 构建的 HookEngine(含
         // builtin hook + 插件 hook)。此前硬编码 `HookEngine::new()`,导致
         // `[hooks]` 配置整段死信。`None` 时回退空 engine(向后兼容)。
         let hook_engine = hook_engine.unwrap_or_else(|| Arc::new(zhuye_hooks::HookEngine::new()));
+        // 将钩子起止事件接入会话广播订阅流，确保调用方与监控面可观测钩子耗时与裁决。
+        hook_engine.set_lifecycle_observer(Some(Arc::new(CoreHookLifecycleObserver {
+            session_subs: Arc::downgrade(&session_subs),
+            session_seq: Arc::clone(&session_seq),
+        })));
         let mut tools_queue = match sanitizer {
             Some(arc) => {
                 ToolExecutionQueue::with_sanitizer(tools.clone(), hook_engine, base_ctx, arc)
@@ -124,7 +131,6 @@ impl AgentThread {
         tools_queue.set_traffic_transforms(Arc::clone(&cfg.plugin_traffic_transforms));
         let tools_queue = Arc::new(tools_queue);
 
-        let session_seq = Arc::new(SessionSeq::new(0));
         let steering_queue = Arc::new(Mutex::new(SteeringQueue::new()));
         let pending_scheduled_turns = Arc::new(Mutex::new(VecDeque::new()));
         let (turn_wake_tx, turn_wake_rx) = tokio::sync::watch::channel(0u64);
@@ -151,7 +157,7 @@ impl AgentThread {
         let tools_queue_for_loop = tools_queue.clone();
         let background_for_loop = background_tasks.clone();
         let bg_policy_for_loop = bg_watch_policy.clone();
-        tokio::spawn(async move {
+        let loop_handle = tokio::spawn(async move {
             submission_loop_with_handles(
                 sub_rx,
                 turn_subs_c,
@@ -185,6 +191,7 @@ impl AgentThread {
             turn_wake_tx,
             persisted_session,
             active_turns,
+            loop_handle: Mutex::new(Some(loop_handle)),
         }
     }
 
@@ -345,8 +352,92 @@ impl AgentThread {
     /// 每个订阅者各收到一份副本。
     pub fn subscribe_session(&self) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel::<Event>(SESSION_SUB_CAPACITY);
-        self.session_subs.lock().push(tx);
+        self.session_subs.push_legacy(tx);
         rx
+    }
+
+    /// 订阅带容量背压检测（`SessionSubscriptionEvent::Lagged(n)`）与 `Drop` 自动退订语义的会话事件流。
+    /// 多会话/桌面宿主建议优先使用此方法，避免长时间断连导致订阅者列表泄漏或无声丢包。
+    pub fn subscribe_session_managed(
+        &self,
+        capacity: usize,
+    ) -> crate::session_io::SessionSubscription {
+        self.session_subs.subscribe_managed(capacity)
+    }
+
+    /// 返回当前仍挂接的会话订阅者数量（用于观测/测试确认 `Drop` 自动退订无泄漏）。
+    pub fn session_subscriber_count(&self) -> usize {
+        self.session_subs.subscriber_count()
+    }
+
+    /// 显式触发线程关机并等待主循环退出、在飞子代理与后台任务取消、rollout 缓冲刷盘完成。
+    ///
+    /// 返回 `true` 表示在 `timeout` 内收敛完毕；超时则中止剩余主循环任务并返回 `false`。
+    pub async fn shutdown_and_wait(&self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _shut_handle = if !self.sub_tx.is_closed() {
+            Some(
+                self.submit(Submission {
+                    id: format!("shutdown-{}", self.session_id),
+                    op: zhuye_protocol::Op::Shutdown,
+                    client_user_message_id: None,
+                    trace: None,
+                    workspace: None,
+                    source_command: None,
+                })
+                .await,
+            )
+        } else {
+            self.cancel.cancel();
+            if let Some(reg) = &self.cfg.subagent_runtime {
+                reg.cancel_all();
+            }
+            self.background_tasks.kill_all();
+            None
+        };
+
+        let mut converged = true;
+        let handle = self.loop_handle.lock().take();
+        if let Some(mut handle) = handle {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::select! {
+                res = &mut handle => {
+                    if res.is_err() {
+                        converged = false;
+                    }
+                }
+                _ = tokio::time::sleep(rem) => {
+                    self.cancel.cancel();
+                    if let Some(reg) = &self.cfg.subagent_runtime {
+                        reg.cancel_all();
+                    }
+                    self.background_tasks.kill_all();
+                    handle.abort();
+                    converged = false;
+                }
+            }
+        }
+
+        while !self.active_turns.lock().is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                converged = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        if let Some(m4) = &self.cfg.m4
+            && let Some(recorder) = &m4.recorder
+        {
+            let rem = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(std::time::Duration::from_millis(100));
+            if tokio::time::timeout(rem, recorder.flush()).await.is_err() {
+                converged = false;
+            }
+        }
+        self.session_subs.clear();
+        converged
     }
 
     /// 返回向当前活跃 `session_subs` 广播会话级事件的轻量转发通道（如后台 MCP 生命周期事件）。
@@ -354,13 +445,10 @@ impl AgentThread {
     pub fn session_event_sender(&self) -> mpsc::Sender<Event> {
         let (tx, mut rx) = mpsc::channel::<Event>(64);
         let subs = Arc::clone(&self.session_subs);
+        let seq = Arc::clone(&self.session_seq);
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let mut guard = subs.lock();
-                guard.retain(|sub| match sub.try_send(ev.clone()) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                });
+                crate::session_io::fan_out_session(&subs, &seq, &ev);
             }
         });
         tx
@@ -452,7 +540,7 @@ pub(crate) struct CoreExtensionHostBridge {
     pub(crate) cfg: AgentConfig,
     pub(crate) session_id: zhuye_protocol::ThreadId,
     pub(crate) turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
-    pub(crate) session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    pub(crate) session_subs: Arc<crate::session_io::SessionSubRegistry>,
     pub(crate) session_seq: Arc<SessionSeq>,
     pub(crate) steering_queue: Arc<Mutex<SteeringQueue>>,
     pub(crate) pending_scheduled_turns: Arc<Mutex<VecDeque<zhuye_hooks::ScheduledTurnDirective>>>,
@@ -627,5 +715,66 @@ impl zhuye_tools::extension::ExtensionHostBridge for CoreExtensionHostBridge {
 
     fn submission_sender(&self) -> Option<mpsc::Sender<Submission>> {
         self.sub_tx.clone()
+    }
+}
+
+/// 核心钩子执行生命周期观察者：将 `HookStarted` / `HookFinished` 扇出到会话事件订阅流。
+struct CoreHookLifecycleObserver {
+    session_subs: std::sync::Weak<crate::session_io::SessionSubRegistry>,
+    session_seq: Arc<SessionSeq>,
+}
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl zhuye_hooks::HookLifecycleObserver for CoreHookLifecycleObserver {
+    fn on_hook_started(
+        &self,
+        call_id: &str,
+        hook_name: &str,
+        event_kind: zhuye_hooks::HookEventKind,
+    ) {
+        let Some(subs) = self.session_subs.upgrade() else {
+            return;
+        };
+        let ev = Event::new(
+            zhuye_protocol::EVENT_ID_NONE,
+            zhuye_protocol::EventMsg::HookStarted(zhuye_protocol::HookStartedEvent {
+                call_id: call_id.to_string(),
+                hook_name: hook_name.to_string(),
+                event_kind: format!("{event_kind:?}"),
+                at_ms: unix_ms_now(),
+            }),
+        );
+        crate::session_io::fan_out_session(&subs, &self.session_seq, &ev);
+    }
+
+    fn on_hook_finished(
+        &self,
+        call_id: &str,
+        hook_name: &str,
+        event_kind: zhuye_hooks::HookEventKind,
+        elapsed_ms: u64,
+        outcome: &str,
+        reason: Option<&str>,
+    ) {
+        let Some(subs) = self.session_subs.upgrade() else {
+            return;
+        };
+        let ev = Event::new(
+            zhuye_protocol::EVENT_ID_NONE,
+            zhuye_protocol::EventMsg::HookFinished(zhuye_protocol::HookFinishedEvent {
+                call_id: call_id.to_string(),
+                hook_name: hook_name.to_string(),
+                event_kind: format!("{event_kind:?}"),
+                elapsed_ms,
+                outcome: outcome.to_string(),
+                reason: reason.map(str::to_string),
+            }),
+        );
+        crate::session_io::fan_out_session(&subs, &self.session_seq, &ev);
     }
 }

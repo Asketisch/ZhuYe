@@ -152,6 +152,17 @@ pub(super) async fn handle_shutdown(
     abort_queued_turns(&mut state.pending, AbortReason::Shutdown).await;
     // 先触发取消令牌:任何正在 graph.run() 里跑的 turn 都会收到取消信号并尽快收尾。
     shared.cfg.cancel.cancel();
+    // 同步收敛在飞子代理与后台任务，避免游离任务在线程关闭后继续运行或写盘。
+    if let Some(reg) = &shared.cfg.subagent_runtime {
+        let cancelled = reg.cancel_all();
+        if cancelled > 0 {
+            tracing::debug!(cancelled, "shutdown: cancelled active subagents");
+        }
+    }
+    let killed_bg = shared.background_tasks.kill_all();
+    if killed_bg > 0 {
+        tracing::debug!(killed_bg, "shutdown: killed active background tasks");
+    }
     // v1.6:SessionEnd hook —— 显式关闭路径(与 SessionStart 配对)，并通知已挂载插件清理在途交互（如 Plan waiter）。
     let _ = shared
         .hook_engine
@@ -161,6 +172,13 @@ pub(super) async fn handle_shutdown(
         })
         .await;
     state.session_end_sent = true;
+    // 发送 ShutdownComplete 前将 rollout 缓冲区落盘，确保关机等待方拿到即已持久化。
+    if let Some(m4) = &shared.cfg.m4
+        && let Some(recorder) = &m4.recorder
+        && let Err(err) = recorder.flush().await
+    {
+        tracing::warn!(error = %err, "shutdown: failed to flush rollout recorder");
+    }
     let ev = Event::new(sub_id, EventMsg::ShutdownComplete);
     shared.emit_both(turn_tx, ev).await;
 }
@@ -289,6 +307,71 @@ fn apply_mode_and_cancel_plans(
         &shared.turn_subs,
         shared.has_persisted_session(state),
     );
+}
+
+/// 显式重命名会话标题：确保 `SessionMeta` 先于标题记录落盘，写入 `RolloutRecord::SessionTitle` 并广播更新事件。
+pub(super) async fn handle_rename_session(
+    shared: &SessionShared,
+    state: &mut LoopState,
+    sub_id: String,
+    turn_tx: &mpsc::Sender<Event>,
+    title: String,
+) {
+    let Some(normalized) = zhuye_protocol::derive_title(&title) else {
+        let ev = Event::new(
+            sub_id,
+            EventMsg::Error(zhuye_protocol::ErrorEvent {
+                code: "invalid_session_title".into(),
+                message: "会话标题不能为空白字符串".into(),
+                details: None,
+            }),
+        );
+        shared.emit_both(turn_tx, ev).await;
+        return;
+    };
+    if let Some(recorder) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref()) {
+        // 修复原因/依据：确保 JSONL 首行恒为 `SessionMeta`，避免重命名发生在首轮对话前导致索引漏判该会话。
+        if !state.session_emitted {
+            super::turn_runner::emit_session_configured_if_needed(shared, state, turn_tx).await;
+        }
+        if let Err(err) = recorder
+            .record(zhuye_protocol::RolloutRecord::SessionTitle {
+                title: normalized.clone(),
+                source: zhuye_protocol::SessionTitleSource::User,
+                at: chrono::Utc::now(),
+            })
+            .await
+        {
+            tracing::warn!(error = %err, "rename_session: failed to persist SessionTitle");
+        }
+    }
+    let ev = Event::new(
+        sub_id,
+        EventMsg::SessionTitleUpdated(zhuye_protocol::SessionTitleUpdatedEvent {
+            session_id: shared.session_id,
+            title: normalized,
+            source: zhuye_protocol::SessionTitleSource::User,
+        }),
+    );
+    shared.emit_both(turn_tx, ev).await;
+}
+
+/// 查询当前会话尚未了结的全部挂起人机交互快照并响应 [`EventMsg::PendingInteractions`]。
+pub(super) async fn handle_query_pending_interactions(
+    shared: &SessionShared,
+    sub_id: String,
+    turn_tx: &mpsc::Sender<Event>,
+) {
+    let interactions =
+        zhuye_tools::approval::pending_snapshot(&shared.cfg.approval_context.pending);
+    let ev = Event::new(
+        sub_id,
+        EventMsg::PendingInteractions(zhuye_protocol::PendingInteractionsEvent {
+            session_id: shared.session_id,
+            interactions,
+        }),
+    );
+    shared.emit_both(turn_tx, ev).await;
 }
 
 /// v1.3 安全基线:legacy `PermissionMode::Bypass` 仅因序列化兼容保留，入口一律降级为 `Prompt`。

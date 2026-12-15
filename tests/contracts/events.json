@@ -618,6 +618,44 @@
           ]
         }
       ]
+    },
+    "hook_started": {
+      "type": "hook_started",
+      "call_id": "hook-1",
+      "hook_name": "guard",
+      "event_kind": "PreToolUse",
+      "at_ms": 1700000000000
+    },
+    "hook_finished": {
+      "type": "hook_finished",
+      "call_id": "hook-1",
+      "hook_name": "guard",
+      "event_kind": "PreToolUse",
+      "elapsed_ms": 5,
+      "outcome": "allow"
+    },
+    "steer_queued": {
+      "type": "steer_queued",
+      "priority": "step",
+      "item_count": 1,
+      "queue_depth": 1
+    },
+    "steer_drained": {
+      "type": "steer_drained",
+      "turn_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f",
+      "boundary": "step_boundary",
+      "drained_count": 1
+    },
+    "session_title_updated": {
+      "type": "session_title_updated",
+      "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      "title": "重构架构",
+      "source": "user"
+    },
+    "pending_interactions": {
+      "type": "pending_interactions",
+      "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      "interactions": []
     }
   }
 }

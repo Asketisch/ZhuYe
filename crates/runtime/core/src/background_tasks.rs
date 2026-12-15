@@ -590,6 +590,24 @@ impl BackgroundTaskQueue {
     pub fn is_empty(&self) -> bool {
         self.tasks.lock().is_empty()
     }
+
+    /// 终止所有尚未进入终态的后台任务（关机收尾使用），返回实际终止的任务数。
+    pub fn kill_all(&self) -> usize {
+        let active_ids: Vec<String> = self
+            .tasks
+            .lock()
+            .iter()
+            .filter(|t| !t.status.is_terminal())
+            .map(|t| t.id.clone())
+            .collect();
+        let mut killed = 0usize;
+        for id in active_ids {
+            if self.kill(&id) {
+                killed += 1;
+            }
+        }
+        killed
+    }
 }
 
 /// v1.5 R2:单条后台 bash 任务的捕获上限(与 bash 工具一致)。

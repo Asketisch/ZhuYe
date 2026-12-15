@@ -304,6 +304,7 @@ set (30 kinds, one-to-one with the Rust protocol; types in the
 | extensions | `rescan_extensions` | **new in v1.x**: runtime rescan of the skills directory (`.zhuye/skills`, workspace + user-level; plugin injection unaffected); returns `extensions_rescanned` (skills count, commands always false) |
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
 | plugins | `query_plugins` | **new (additive)**: query active `profile`, `active_plugins`, and `disabled_plugins`; replies with `plugin_state` and closes with `submission_closed` |
+| session | `rename_session` / `query_pending_interactions` | **new (additive)**: explicitly rename session (`session_title_updated`) or query pending human-in-the-loop interaction snapshots (`pending_interactions`) |
 
 Examples: switching to plan mode, submitting with thread_settings
 
@@ -349,6 +350,8 @@ does not read them; use the `set_effort` and
 | `waitReady(): Promise<void>` | Awaits the handshake without changing `spawn()`'s deferred-handshake-error contract |
 | `pluginsConfigured` (getter) | Handshake plugin preset & active/disabled snapshot cached before `session_configured` (without shifting `nextGlobalEvent()` away from `session_configured`) |
 | `queryPlugins(): Promise<PluginState>` | Queries the live plugin snapshot (`Op::QueryPlugins`) |
+| `renameSession(title): Promise<SessionTitleUpdated>` | Renames the active session title and persists it (`Op::RenameSession`) |
+| `queryPendingInteractions(): Promise<PendingInteractions>` | Queries active pending interaction snapshots (`Op::QueryPendingInteractions`) |
 | `close(): Promise<void>` | Idempotent close: Shutdown → wait 2s → force-kill; subsequent public writes throw, iterators finish |
 | `childProcess` (getter) | Exposes the serve subprocess handle (for tests / diagnostics) |
 
@@ -404,6 +407,10 @@ The full set of `ev.msg.type` variants (type definitions in
 |---|---|---|
 | `plugins_configured` | global (cached on `agent.pluginsConfigured`) | **new (additive)**: emitted at handshake before `session_configured`, carrying `profile`, `active_plugins`, `disabled_plugins`, `bundled_plugins`, and `ui_hints` |
 | `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.queryPlugins()`, terminated by `submission_closed` |
+| `session_title_updated` | submission / global | **new (additive)**: session title update notification after `rename_session` |
+| `pending_interactions` | submission | **new (additive)**: reply to `query_pending_interactions` carrying active `PendingInteraction[]` |
+| `hook_started` / `hook_finished` | global | **new (additive)**: per-hook lifecycle start/finish telemetry (`call_id`, `hook_name`, `elapsed_ms`, `outcome`) |
+| `steer_queued` / `steer_drained` | submission / global | **new (additive)**: steering queue enqueue & boundary drain events (`step`, `turn_boundary` / `step_boundary`) |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |
 | `turn_started` / `turn_complete` | submission | Turn start/end; complete carries `status` and `usage` |
 | `turn_aborted` | submission | Turn was interrupted, `reason ∈ user_interrupt/shutdown/error` |

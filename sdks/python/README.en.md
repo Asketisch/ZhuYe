@@ -294,6 +294,7 @@ kinds, one-to-one with the Rust protocol; types in `zhuye.Op`):
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
 | background task | `kill_background_task` | **new (additive)**: terminate a running background process (`task_id`) and suppress idle completion wake |
 | plugins | `query_plugins` | **new (additive)**: query active `profile`, `active_plugins`, and `disabled_plugins`; replies with `plugin_state` and closes with `submission_closed` |
+| session | `rename_session` / `query_pending_interactions` | **new (additive)**: explicitly rename session (`session_title_updated`) or query pending human-in-the-loop interaction snapshots (`pending_interactions`) |
 
 Examples: switching to plan mode, submitting with thread_settings
 
@@ -336,6 +337,8 @@ does not read them; use the `set_effort` and
 | `next_global_event(timeout_secs=None) -> dict | None` | Reads a global event; raises `queue.Empty` on timeout, returns `None` after EOF |
 | `plugins_configured` (property) | Plugin preset & active/disabled snapshot emitted at handshake before `session_configured` (cached without shifting `next_global_event()` away from `session_configured`) |
 | `query_plugins() -> PluginState` | Queries the effective plugin snapshot (`Op::QueryPlugins`) |
+| `rename_session(title) -> SessionTitleUpdated` | Renames the active session title and persists it (`Op::RenameSession`) |
+| `query_pending_interactions() -> PendingInteractions` | Queries all active pending interaction snapshots (`Op::QueryPendingInteractions`) |
 | `close()` | Idempotent close: Shutdown → wait 2s → force-kill; afterwards all writes are silently dropped and iterators finish |
 
 Unread global events are stored in a private temporary file and returned in order. The file is reclaimed when the queue drains; storage failures are reported when reading.
@@ -379,6 +382,10 @@ Unread global events are stored in a private temporary file and returned in orde
 |---|---|---|
 | `plugins_configured` | global (cached on `agent.plugins_configured`) | **new (additive)**: emitted at handshake before `session_configured`, carrying `profile`, `active_plugins`, `disabled_plugins`, `bundled_plugins`, and `ui_hints` |
 | `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.query_plugins()`, terminated by `submission_closed` |
+| `session_title_updated` | submission / global | **new (additive)**: session title update notification after `rename_session` |
+| `pending_interactions` | submission | **new (additive)**: reply to `query_pending_interactions` carrying active `PendingInteraction[]` |
+| `hook_started` / `hook_finished` | global | **new (additive)**: per-hook lifecycle start/finish telemetry (`call_id`, `hook_name`, `elapsed_ms`, `outcome`) |
+| `steer_queued` / `steer_drained` | submission / global | **new (additive)**: steering queue enqueue & boundary drain events (`step`, `turn_boundary` / `step_boundary`) |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |
 | `turn_started` / `turn_complete` | submission | Turn start/end; complete carries `status` and `usage` |
 | `turn_aborted` | submission | Turn was interrupted, `reason ∈ user_interrupt/shutdown/error` |

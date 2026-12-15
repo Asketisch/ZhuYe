@@ -60,7 +60,7 @@ pub(super) struct SessionShared {
     pub session_id: zhuye_protocol::ThreadId,
     pub existing_session: bool,
     pub turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
-    pub session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    pub session_subs: Arc<crate::session_io::SessionSubRegistry>,
     pub session_seq: Arc<SessionSeq>,
     pub serial_done_tx: mpsc::UnboundedSender<()>,
     /// 插件或扩展挂起的跨回合自动续跑指令队列。
@@ -161,10 +161,14 @@ pub async fn submission_loop(
         active_turns: Arc::new(Mutex::new(HashMap::new())),
         sub_tx: None,
     };
+    let sub_registry = Arc::new(crate::session_io::SessionSubRegistry::new());
+    for tx in session_subs.lock().iter().cloned() {
+        sub_registry.push_legacy(tx);
+    }
     submission_loop_with_handles(
         sub_rx,
         turn_subs,
-        session_subs,
+        sub_registry,
         cfg,
         registry,
         tools,
@@ -180,7 +184,7 @@ pub async fn submission_loop(
 pub(crate) async fn submission_loop_with_handles(
     mut sub_rx: mpsc::Receiver<Submission>,
     turn_subs: Arc<Mutex<HashMap<String, mpsc::Sender<Event>>>>,
-    session_subs: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    session_subs: Arc<crate::session_io::SessionSubRegistry>,
     cfg: AgentConfig,
     registry: SharedModelRegistry,
     // F01:`Op::QueryGuardStats` 从这里取裁决统计快照(此前未用,
@@ -612,6 +616,13 @@ pub(crate) async fn submission_loop_with_handles(
                 let ev = Event::new(sub.id, zhuye_protocol::EventMsg::PluginState(cap));
                 shared.emit_both(&turn_tx, ev).await;
             }
+            zhuye_protocol::Op::RenameSession { title } => {
+                session_ops::handle_rename_session(&shared, &mut state, sub.id, &turn_tx, title)
+                    .await;
+            }
+            zhuye_protocol::Op::QueryPendingInteractions => {
+                session_ops::handle_query_pending_interactions(&shared, sub.id, &turn_tx).await;
+            }
             // v1.3 SDK:`RegisterTools` / `ToolExecutionResponse` 是 serve
             // 模式的**进程内控制 Op**,由 `zhuye serve` 的 stdin 循环就
             // 地处理,正常不进 submission_loop。误入时(如 exec 转发 /
@@ -750,7 +761,7 @@ pub(super) async fn emit_plugin_disabled_error(
 /// 将无独立消费端的事件通道统一转接到会话广播订阅者，并自动写入单调序号。
 fn spawn_session_forwarder(
     mut rx: mpsc::Receiver<Event>,
-    session_subs: &Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    session_subs: &Arc<crate::session_io::SessionSubRegistry>,
     session_seq: &Arc<SessionSeq>,
 ) {
     let subs = Arc::clone(session_subs);
@@ -814,7 +825,11 @@ pub(super) mod test_support {
             session_id,
             existing_session: false,
             turn_subs: Arc::new(Mutex::new(HashMap::new())),
-            session_subs: Arc::new(Mutex::new(vec![sub_ev_tx])),
+            session_subs: {
+                let reg = Arc::new(crate::session_io::SessionSubRegistry::new());
+                reg.push_legacy(sub_ev_tx);
+                reg
+            },
             session_seq: Arc::new(SessionSeq::new(0)),
             serial_done_tx,
             pending_scheduled_turns: Arc::new(Mutex::new(VecDeque::new())),

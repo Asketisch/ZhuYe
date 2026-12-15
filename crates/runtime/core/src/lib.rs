@@ -52,6 +52,7 @@ pub use poisoned::{
     PoisonClass, PoisonConfig, PoisonDetector, PoisonSnapshot, PoisonVerdict, TurnEvidence,
 };
 pub use prompt_cache::{PrefixKey, PromptPrefixCache};
+pub use session_io::{SessionSubscription, SessionSubscriptionEvent};
 pub use side_channel::{
     MAX_CONCURRENT as SIDE_CHANNEL_MAX_CONCURRENT, SideChannelDriver, SideChannelEvent,
     SideChannelId, SideChannelInfo, SideChannelRegistry, SideChannelStartError, SideChannelStatus,

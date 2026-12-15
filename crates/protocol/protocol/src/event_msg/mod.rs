@@ -20,6 +20,7 @@ mod cache;
 mod collab;
 mod compaction;
 mod config;
+mod hook;
 mod interaction;
 mod lsp;
 mod mcp;
@@ -51,8 +52,10 @@ pub use config::{
     ConfigReloadedEvent, ExtensionsRescannedEvent, GuardStatsEvent, PromptGroup, PromptListEvent,
     PromptSwitchedEvent, PromptVariantRef,
 };
+pub use hook::{HookFinishedEvent, HookStartedEvent};
 pub use interaction::{
     InteractionKind, InteractionOutcome, InteractionResolvedEvent, PendingInteraction,
+    PendingInteractionsEvent,
 };
 pub use lsp::{LspServerFailedEvent, LspServerStartedEvent};
 pub use mcp::{
@@ -85,8 +88,9 @@ pub use tool::{
     ToolExecutionRequestEvent, ToolExecutionUncertainEvent,
 };
 pub use turn::{
-    AbortReason, TaskBudgetSnapshotEvent, TokenUsage, TurnAbortedEvent, TurnCompleteEvent,
-    TurnRewoundEvent, TurnStartedEvent, TurnStatus,
+    AbortReason, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent, SteerQueuedEvent,
+    TaskBudgetSnapshotEvent, TokenUsage, TurnAbortedEvent, TurnCompleteEvent, TurnRewoundEvent,
+    TurnStartedEvent, TurnStatus,
 };
 pub use workspace::{WorkspaceChangeFile, WorkspaceChangeKind, WorkspaceChangesEvent};
 
@@ -334,6 +338,18 @@ pub enum EventMsg {
     PluginsConfigured(PluginsConfiguredEvent),
     /// `Op::QueryPlugins` 的应答：返回当前生效与禁用的插件列表。
     PluginState(PluginsConfiguredEvent),
+    /// 单个激活钩子开始执行。
+    HookStarted(HookStartedEvent),
+    /// 单个钩子执行完成或失败结束。
+    HookFinished(HookFinishedEvent),
+    /// 引导消息已进入会话引导队列（`Op::Steer`）。
+    SteerQueued(SteerQueuedEvent),
+    /// 引导队列已在回合边界或步骤边界被排空注入模型上下文。
+    SteerDrained(SteerDrainedEvent),
+    /// 会话标题已更新（用户重命名或插件/引擎自动生成）。
+    SessionTitleUpdated(SessionTitleUpdatedEvent),
+    /// `Op::QueryPendingInteractions` 的应答：返回当前仍在等待应答的挂起交互快照。
+    PendingInteractions(PendingInteractionsEvent),
 }
 
 impl EventMsg {
@@ -407,6 +423,12 @@ impl EventMsg {
             EventMsg::WorkspaceChanges(_) => "workspace_changes",
             EventMsg::PluginsConfigured(_) => "plugins_configured",
             EventMsg::PluginState(_) => "plugin_state",
+            EventMsg::HookStarted(_) => "hook_started",
+            EventMsg::HookFinished(_) => "hook_finished",
+            EventMsg::SteerQueued(_) => "steer_queued",
+            EventMsg::SteerDrained(_) => "steer_drained",
+            EventMsg::SessionTitleUpdated(_) => "session_title_updated",
+            EventMsg::PendingInteractions(_) => "pending_interactions",
         }
     }
 }
@@ -422,8 +444,22 @@ impl SessionConfiguredEvent {
             approval_policy: ApprovalPolicy::Auto,
             sandbox_policy: SandboxPolicy::WorkspaceOnly,
             context_window_size: None,
+            protocol_version: crate::PROTOCOL_VERSION,
+            capabilities: default_protocol_capabilities(),
         }
     }
+}
+
+/// 返回当前运行时默认对外声明的协议能力集合（按稳定字母/演化序排列）。
+pub fn default_protocol_capabilities() -> Vec<String> {
+    vec![
+        "hook_lifecycle".to_string(),
+        "managed_session_subscription".to_string(),
+        "pending_interactions_query".to_string(),
+        "session_rename".to_string(),
+        "steering_priority_step".to_string(),
+        "wire_tolerant_events".to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -759,6 +795,40 @@ mod tests {
             }),
             EventMsg::PluginsConfigured(PluginsConfiguredEvent::default()),
             EventMsg::PluginState(PluginsConfiguredEvent::default()),
+            EventMsg::HookStarted(HookStartedEvent {
+                call_id: "h1".into(),
+                hook_name: "guard".into(),
+                event_kind: "PreToolUse".into(),
+                at_ms: 0,
+            }),
+            EventMsg::HookFinished(HookFinishedEvent {
+                call_id: "h1".into(),
+                hook_name: "guard".into(),
+                event_kind: "PreToolUse".into(),
+                elapsed_ms: 1,
+                outcome: "allow".into(),
+                reason: None,
+            }),
+            EventMsg::SteerQueued(SteerQueuedEvent {
+                priority: crate::item::SteeringPriorityMirror::Step,
+                item_count: 1,
+                queue_depth: 1,
+            }),
+            EventMsg::SteerDrained(SteerDrainedEvent {
+                turn_id: TurnId::new(),
+                boundary: "step_boundary".into(),
+                drained_count: 1,
+                dropped_count: 0,
+            }),
+            EventMsg::SessionTitleUpdated(SessionTitleUpdatedEvent {
+                session_id: ThreadId::new(),
+                title: "重命名测试".into(),
+                source: SessionTitleSource::User,
+            }),
+            EventMsg::PendingInteractions(PendingInteractionsEvent {
+                session_id: ThreadId::new(),
+                interactions: vec![],
+            }),
         ];
         for v in &all {
             assert!(!v.discriminant().is_empty());

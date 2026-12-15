@@ -545,7 +545,8 @@ pub fn records_to_preload(records: &[RolloutRecord]) -> Vec<ChatMessage> {
             | RolloutRecord::HistorySnapshot { .. }
             | RolloutRecord::ProvenanceSnapshot { .. }
             | RolloutRecord::DynamicContextSnapshot { .. }
-            | RolloutRecord::ToolExecution { .. } => {}
+            | RolloutRecord::ToolExecution { .. }
+            | RolloutRecord::SessionTitle { .. } => {}
         }
     }
 

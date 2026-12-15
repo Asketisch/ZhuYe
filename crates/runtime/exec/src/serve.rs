@@ -240,6 +240,9 @@ where
                             | EventMsg::Error(_)
                             | EventMsg::PromptList(_)
                             | EventMsg::PromptSwitched(_)
+                            | EventMsg::SteerQueued(_)
+                            | EventMsg::SessionTitleUpdated(_)
+                            | EventMsg::PendingInteractions(_)
                     )
                 {
                     continue;

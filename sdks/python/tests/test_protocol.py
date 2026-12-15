@@ -984,3 +984,96 @@ def test_protocol_types_match_wire_fields_and_event_msg_union() -> None:
         "skill_count",
         "command_count",
     }
+
+    for op_cls in (protocol.RenameSessionOp, protocol.QueryPendingInteractionsOp):
+        assert op_cls in set(get_args(protocol.Op)), f"{op_cls} missing from Op"
+    for ev_cls in (
+        protocol.HookStarted,
+        protocol.HookFinished,
+        protocol.SteerQueued,
+        protocol.SteerDrained,
+        protocol.SessionTitleUpdated,
+        protocol.PendingInteractions,
+    ):
+        assert ev_cls in ev_union, f"{ev_cls} missing from EventMsg"
+    assert "protocol_version" in get_type_hints(protocol.SessionConfigured)
+    assert "capabilities" in get_type_hints(protocol.SessionConfigured)
+
+
+def test_rename_session_and_query_pending_interactions_helpers() -> None:
+    """rename_session() 与 query_pending_interactions() 必须发送对应 Op 并解析回执。"""
+    import subprocess
+    import tempfile
+
+    script = """
+import json, sys
+print(json.dumps({
+    "id": "",
+    "msg": {
+        "type": "session_configured",
+        "session_id": "s-py-v1",
+        "model": "mock/m1",
+        "provider": "mock",
+        "approval_policy": "auto",
+        "sandbox_policy": "workspace_only",
+        "protocol_version": 1,
+        "capabilities": ["hook_lifecycle", "session_rename"],
+    },
+}), flush=True)
+for line in sys.stdin:
+    sub = json.loads(line)
+    op = sub["op"]
+    sid = sub["id"]
+    if op["type"] == "rename_session":
+        print(json.dumps({
+            "id": sid,
+            "msg": {
+                "type": "session_title_updated",
+                "session_id": "s-py-v1",
+                "title": op["title"].strip(),
+                "source": "user",
+            },
+        }), flush=True)
+        print(json.dumps({"id": sid, "msg": {"type": "submission_closed"}}), flush=True)
+    elif op["type"] == "query_pending_interactions":
+        print(json.dumps({
+            "id": sid,
+            "msg": {
+                "type": "pending_interactions",
+                "session_id": "s-py-v1",
+                "interactions": [{
+                    "request_id": "req-1",
+                    "kind": {"type": "question"},
+                    "summary": "continue?",
+                    "created_at_ms": 100,
+                }],
+            },
+        }), flush=True)
+        print(json.dumps({"id": sid, "msg": {"type": "submission_closed"}}), flush=True)
+    elif op["type"] == "shutdown":
+        print(json.dumps({"id": sid, "msg": {"type": "shutdown_complete"}}), flush=True)
+        break
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(script)
+        script_path = tf.name
+
+    proc = subprocess.Popen(
+        ["python3", "-u", script_path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    agent = ZhuyeAgent.from_popen(proc, handshake_timeout_secs=5.0)
+    try:
+        renamed = agent.rename_session("我的实验会话")
+        assert renamed["title"] == "我的实验会话"
+        assert renamed["source"] == "user"
+        pending = agent.query_pending_interactions()
+        assert len(pending["interactions"]) == 1
+        assert pending["interactions"][0]["request_id"] == "req-1"
+    finally:
+        agent.close()
+        import os
+
+        os.unlink(script_path)

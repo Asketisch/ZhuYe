@@ -310,6 +310,15 @@ pub enum Op {
 
     /// 查询当前会话的插件启用状态与 profile 配置（应答为 `EventMsg::PluginState`）。
     QueryPlugins,
+
+    /// 显式重命名当前会话标题，并写入会话持久化与广播 `EventMsg::SessionTitleUpdated`。
+    RenameSession {
+        /// 目标会话标题（非空）。
+        title: String,
+    },
+
+    /// 查询当前会话尚未了结的全部挂起人机交互快照（应答为 `EventMsg::PendingInteractions`）。
+    QueryPendingInteractions,
 }
 
 /// v1.3 SDK:客户端注册的自定义工具声明(spec 由客户端提供,
@@ -366,6 +375,8 @@ impl Op {
             Op::QuerySideChannels { .. } => "query_side_channels",
             Op::KillBackgroundTask { .. } => "kill_background_task",
             Op::QueryPlugins => "query_plugins",
+            Op::RenameSession { .. } => "rename_session",
+            Op::QueryPendingInteractions => "query_pending_interactions",
         }
     }
 }

@@ -323,7 +323,8 @@ pub fn to_markdown(records: &[RolloutRecord]) -> String {
             | RolloutRecord::HistorySnapshot { .. }
             | RolloutRecord::ProvenanceSnapshot { .. }
             | RolloutRecord::DynamicContextSnapshot { .. }
-            | RolloutRecord::ToolExecution { .. } => {}
+            | RolloutRecord::ToolExecution { .. }
+            | RolloutRecord::SessionTitle { .. } => {}
         }
     }
 
@@ -531,7 +532,8 @@ pub fn render_transcript(id: &ThreadId, records: &[RolloutRecord]) -> String {
             | RolloutRecord::HistorySnapshot { .. }
             | RolloutRecord::ProvenanceSnapshot { .. }
             | RolloutRecord::DynamicContextSnapshot { .. }
-            | RolloutRecord::ToolExecution { .. } => {}
+            | RolloutRecord::ToolExecution { .. }
+            | RolloutRecord::SessionTitle { .. } => {}
         }
     }
     out

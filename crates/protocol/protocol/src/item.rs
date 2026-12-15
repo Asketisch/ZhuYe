@@ -510,6 +510,8 @@ pub enum SteeringPriorityMirror {
     Attachment,
     /// 立即指示:作为用户中途说话直入上下文,打断当前规划方向。
     Now,
+    /// 步骤级引导:紧随工具回环的下一步边界注入（只针对当前执行步骤）。
+    Step,
 }
 
 /// `EventMsg::SessionConfigured` 载荷:会话就绪握手事件(全局事件,`id` 为空),
@@ -531,6 +533,12 @@ pub struct SessionConfiguredEvent {
     /// 经 `zhuye_llm::context_window_for` 回退表补全,避免与 LLM 层漂移。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_size: Option<u32>,
+    /// 服务端协议能力版本号（旧 payload 缺省按 `0` 反序列化，当前默认为 [`crate::PROTOCOL_VERSION`]）。
+    #[serde(default)]
+    pub protocol_version: u32,
+    /// 服务端宣告支持的增强协议能力列表（如 `"wire_tolerant_events"`、`"hook_lifecycle"` 等）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// 工具产生的输出内容。
@@ -905,6 +913,8 @@ mod tests {
         }"#;
         let sc: SessionConfiguredEvent = serde_json::from_str(j).unwrap();
         assert_eq!(sc.context_window_size, None);
+        assert_eq!(sc.protocol_version, 0);
+        assert!(sc.capabilities.is_empty());
     }
 
     #[test]

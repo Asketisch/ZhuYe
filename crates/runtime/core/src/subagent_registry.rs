@@ -241,6 +241,24 @@ impl SubagentRuntimeRegistry {
         }
     }
 
+    /// 取消所有仍在运行的子代理（关机收尾使用），返回实际取消的数量。
+    pub fn cancel_all(&self) -> usize {
+        let active_ids: Vec<String> = {
+            let map = self.inner.read();
+            map.iter()
+                .filter(|(_, slot)| slot.is_running())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut count = 0usize;
+        for id in active_ids {
+            if self.cancel_child(&id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// 查询快照:`None` 列出全部(在飞 + 保留期内的终态),`Some(id)`
     /// 只查指定子代理。
     pub fn snapshot(&self, child_id: Option<&str>) -> Vec<SubagentStatusSnapshot> {

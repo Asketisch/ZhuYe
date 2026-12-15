@@ -365,13 +365,18 @@ impl TitleScanState {
 
     /// 喂入单条 [`RolloutRecord`] 增量更新标题状态。
     pub fn push_record(&mut self, record: &RolloutRecord) {
-        if let RolloutRecord::Message {
-            role: MessageRole::User,
-            content,
-            ..
-        } = record
-        {
-            self.observe_user_text(&extract_message_text(content));
+        match record {
+            RolloutRecord::Message {
+                role: MessageRole::User,
+                content,
+                ..
+            } => {
+                self.observe_user_text(&extract_message_text(content));
+            }
+            RolloutRecord::SessionTitle { title, .. } => {
+                self.set_explicit_title(title);
+            }
+            _ => {}
         }
     }
 
@@ -444,6 +449,9 @@ fn summarize_session(body: &str) -> SessionSummary {
                 if let Some(cost) = cost_usd {
                     *summary.cost_usd.get_or_insert(0.0) += cost;
                 }
+            }
+            RolloutRecord::SessionTitle { title, .. } => {
+                title_state.set_explicit_title(&title);
             }
             _ => {}
         }
@@ -584,9 +592,6 @@ fn first_user_message_title(body: &str) -> Option<String> {
             continue;
         };
         state.push_record(&record);
-        if state.title().is_some() {
-            return state.into_title();
-        }
     }
     state.into_title()
 }

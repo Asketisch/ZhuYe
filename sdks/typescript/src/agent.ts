@@ -28,11 +28,13 @@ import {
   Event,
   EventMsg,
   Op,
+  PendingInteractions,
   PluginProfile,
   PluginState,
   PluginsConfigured,
   RemoteToolSpec,
   ReviewDecision,
+  SessionTitleUpdated,
   Submission,
   ToolOutput,
 } from './protocol.js';
@@ -521,6 +523,32 @@ export class ZhuyeAgent {
       }
     }
     throw new Error('zhuye stream ended before plugin_state');
+  }
+
+  /** 显式重命名当前会话标题（发送 `Op::RenameSession`）。 */
+  async renameSession(title: string): Promise<SessionTitleUpdated> {
+    for await (const ev of await this.submit({ type: 'rename_session', title })) {
+      if (ev.msg.type === 'session_title_updated') {
+        return ev.msg as SessionTitleUpdated;
+      }
+      if (ev.msg.type === 'error') {
+        throw new Error(`zhuye error: ${String(ev.msg.code)}: ${String(ev.msg.message)}`);
+      }
+    }
+    throw new Error('zhuye stream ended before session_title_updated');
+  }
+
+  /** 查询当前会话仍在等待人机应答的挂起交互集合（发送 `Op::QueryPendingInteractions`）。 */
+  async queryPendingInteractions(): Promise<PendingInteractions> {
+    for await (const ev of await this.submit({ type: 'query_pending_interactions' })) {
+      if (ev.msg.type === 'pending_interactions') {
+        return ev.msg as PendingInteractions;
+      }
+      if (ev.msg.type === 'error') {
+        throw new Error(`zhuye error: ${String(ev.msg.code)}: ${String(ev.msg.message)}`);
+      }
+    }
+    throw new Error('zhuye stream ended before pending_interactions');
   }
 
   /**

@@ -52,11 +52,13 @@ from .protocol import (
     Event,
     EventMsg,
     Op,
+    PendingInteractions,
     PluginProfile,
     PluginsConfigured,
     PluginState,
     RemoteToolSpec,
     ReviewDecision,
+    SessionTitleUpdated,
     Submission,
     ToolOutput,
 )
@@ -504,6 +506,36 @@ class ZhuyeAgent:
                 if t == "error":
                     raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
             raise RuntimeError("zhuye stream ended before plugin_state")
+        finally:
+            it.close()
+
+    def rename_session(self, title: str) -> SessionTitleUpdated:
+        """显式重命名当前会话标题（发送 `Op::RenameSession`）。"""
+        it = self._submit_op({"type": "rename_session", "title": title})
+        try:
+            for ev in it:
+                msg = ev["msg"]
+                t = msg.get("type")
+                if t == "session_title_updated":
+                    return msg  # type: ignore[return-value]
+                if t == "error":
+                    raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
+            raise RuntimeError("zhuye stream ended before session_title_updated")
+        finally:
+            it.close()
+
+    def query_pending_interactions(self) -> PendingInteractions:
+        """查询当前会话仍在等待人机应答的挂起交互列表（发送 `Op::QueryPendingInteractions`）。"""
+        it = self._submit_op({"type": "query_pending_interactions"})
+        try:
+            for ev in it:
+                msg = ev["msg"]
+                t = msg.get("type")
+                if t == "pending_interactions":
+                    return msg  # type: ignore[return-value]
+                if t == "error":
+                    raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
+            raise RuntimeError("zhuye stream ended before pending_interactions")
         finally:
             it.close()
 

@@ -9,11 +9,49 @@
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::abort::HookAbortSignal;
 use crate::decision::{HookDecision, SystemMessage};
-use crate::event::{HookContext, HookEvent};
+use crate::event::{HookContext, HookEvent, HookEventKind};
 use crate::hook::Hook;
+
+static HOOK_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 钩子单次执行生命周期观察者：供核心运行时转发 `HookStarted` / `HookFinished` 协议事件。
+pub trait HookLifecycleObserver: Send + Sync {
+    /// 单个已激活钩子即将执行时回调。
+    fn on_hook_started(&self, call_id: &str, hook_name: &str, event_kind: HookEventKind);
+
+    /// 单个钩子执行完毕（成功或 fail-closed 出错）后回调。
+    fn on_hook_finished(
+        &self,
+        call_id: &str,
+        hook_name: &str,
+        event_kind: HookEventKind,
+        elapsed_ms: u64,
+        outcome: &str,
+        reason: Option<&str>,
+    );
+}
+
+fn summarize_hook_decision(d: &HookDecision) -> (&'static str, Option<String>) {
+    let resolved = d.resolve();
+    if let Some(reason) = resolved.deny_reason {
+        return ("deny", Some(reason));
+    }
+    if let Some(reason) = resolved.ask_reason {
+        return ("ask", Some(reason));
+    }
+    if resolved.modified_args.is_some() {
+        return ("modify_args", None);
+    }
+    if !resolved.injected.is_empty() {
+        return ("inject", None);
+    }
+    ("allow", None)
+}
 
 /// 线程安全的 `Hook` 注册表 + 分发器。
 pub struct HookEngine {
@@ -22,6 +60,8 @@ pub struct HookEngine {
     /// 中,但 `dispatch` 时跳过。`PluginManager::disable` 走此路径而
     /// 不 `unregister`,保证可以原地 `enable` 复活。
     disabled: RwLock<HashSet<String>>,
+    /// 可选生命周期观察者，实时通告每次钩子运行的起止状态。
+    observer: RwLock<Option<Arc<dyn HookLifecycleObserver>>>,
 }
 
 impl Default for HookEngine {
@@ -29,6 +69,7 @@ impl Default for HookEngine {
         Self {
             hooks: RwLock::new(Vec::new()),
             disabled: RwLock::new(HashSet::new()),
+            observer: RwLock::new(None),
         }
     }
 }
@@ -36,6 +77,11 @@ impl Default for HookEngine {
 impl HookEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 绑定或替换钩子执行生命周期观察者。
+    pub fn set_lifecycle_observer(&self, observer: Option<Arc<dyn HookLifecycleObserver>>) {
+        *self.observer.write() = observer;
     }
 
     /// 注册 hook。顺序对 `ModifyArgs`(后写覆盖)与
@@ -178,15 +224,45 @@ impl HookEngine {
                 .cloned()
                 .collect()
         };
+        let observer = self.observer.read().clone();
         let mut decisions: Vec<HookDecision> = Vec::new();
         for hook in &snapshot {
+            let call_id = format!("hook-{}", HOOK_CALL_SEQ.fetch_add(1, Ordering::Relaxed));
+            let started = Instant::now();
+            if let Some(ref obs) = observer {
+                obs.on_hook_started(&call_id, hook.name(), kind);
+            }
             match hook.handle_with_context(event, context).await {
-                Ok(d) => decisions.push(d),
+                Ok(d) => {
+                    if let Some(ref obs) = observer {
+                        let (outcome, reason) = summarize_hook_decision(&d);
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        obs.on_hook_finished(
+                            &call_id,
+                            hook.name(),
+                            kind,
+                            elapsed_ms,
+                            outcome,
+                            reason.as_deref(),
+                        );
+                    }
+                    decisions.push(d);
+                }
                 Err(e) => {
                     tracing::error!(hook = hook.name(), error = %e, "hook failed (fail-closed)");
-                    decisions.push(HookDecision::Deny {
-                        reason: format!("hook '{}' failed: {e}", hook.name()),
-                    });
+                    let reason = format!("hook '{}' failed: {e}", hook.name());
+                    if let Some(ref obs) = observer {
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        obs.on_hook_finished(
+                            &call_id,
+                            hook.name(),
+                            kind,
+                            elapsed_ms,
+                            "error",
+                            Some(&reason),
+                        );
+                    }
+                    decisions.push(HookDecision::Deny { reason });
                 }
             }
         }

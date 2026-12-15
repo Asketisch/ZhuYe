@@ -566,6 +566,19 @@ impl RolloutRecorder for JsonlRolloutWriter {
         }
         Ok(dropped)
     }
+
+    async fn flush(&self) -> Result<(), RolloutError> {
+        let mut g = self.inner.lock();
+        if let Some(w) = g.writer.as_mut() {
+            w.flush()?;
+            w.get_ref().sync_data()?;
+        }
+        if let Some((_, jw)) = g.journal_writer.as_mut() {
+            jw.flush()?;
+            jw.get_ref().sync_data()?;
+        }
+        Ok(())
+    }
 }
 
 impl JsonlRolloutWriter {

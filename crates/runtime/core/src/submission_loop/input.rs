@@ -94,17 +94,32 @@ pub(super) async fn handle_steer(
         shared.emit_both(turn_tx, ev).await;
         return;
     }
+    let item_count = items.len();
     let p = match priority {
         zhuye_protocol::SteeringPriorityMirror::Now => SteeringPriority::Now,
         zhuye_protocol::SteeringPriorityMirror::Attachment => SteeringPriority::Attachment,
+        zhuye_protocol::SteeringPriorityMirror::Step => SteeringPriority::Step,
     };
     tracing::info!(
         priority = ?p,
-        items = items.len(),
+        items = item_count,
         payload_bytes,
         "steer: mid-turn steering queued"
     );
-    shared.steering_queue.lock().push(p, items);
+    let queue_depth = {
+        let mut q = shared.steering_queue.lock();
+        q.push(p, items);
+        q.len()
+    };
+    let ev = Event::new(
+        sub_id,
+        EventMsg::SteerQueued(zhuye_protocol::SteerQueuedEvent {
+            priority,
+            item_count,
+            queue_depth,
+        }),
+    );
+    shared.emit_both(turn_tx, ev).await;
 }
 
 /// 把已结束的后台任务摘要包装为可注入回合输入的文本项。

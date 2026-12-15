@@ -471,7 +471,7 @@ async fn run_spawned_turn_body(
 }
 
 /// 首轮触发时发送 `SessionConfigured`、写 `SessionMeta` 并通告非默认权限模式。
-async fn emit_session_configured_if_needed(
+pub(super) async fn emit_session_configured_if_needed(
     shared: &SessionShared,
     state: &mut LoopState,
     turn_tx: &mpsc::Sender<Event>,

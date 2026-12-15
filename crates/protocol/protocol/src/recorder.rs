@@ -480,6 +480,15 @@ pub enum RolloutRecord {
         /// 当前待办清单;空字符串表示清空。
         checklist: String,
     },
+    /// 显式重命名或自动生成的会话标题记录，覆盖索引推导的默认标题。
+    SessionTitle {
+        /// 规范化后的会话标题。
+        title: String,
+        /// 标题更新来源。
+        source: crate::event_msg::SessionTitleSource,
+        /// 记录写入时间（UTC）。
+        at: DateTime<Utc>,
+    },
 }
 
 impl RolloutRecord {
@@ -646,6 +655,11 @@ pub trait RolloutRecorder: Send + Sync + std::fmt::Debug {
     /// 安全性:JSONL 实现会在截断前先写一个 `.bak` 兄弟文件,因此被丢弃
     /// 的 turn 仍可在磁盘上恢复。
     async fn truncate_after(&self, to_turn_id: Option<&TurnId>) -> Result<usize, RolloutError>;
+
+    /// 将仍在缓冲区的持久化数据刷写到底层存储（`flush` + `sync`），供线程关机前优雅收敛使用。
+    async fn flush(&self) -> Result<(), RolloutError> {
+        Ok(())
+    }
 }
 
 /// 空操作的 recorder。供不关心持久化的测试使用,也用于 `AgentConfig::default`,

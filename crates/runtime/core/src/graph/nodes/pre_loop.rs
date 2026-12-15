@@ -1111,7 +1111,7 @@ pub(crate) async fn harvest_turn_boundary_steering(state: &mut AgentState, ctx: 
         return;
     };
     let drained = sq.lock().drain_all();
-    inject_steering_messages(state, ctx, drained).await;
+    inject_steering_messages(state, ctx, drained, "turn_boundary").await;
 }
 
 /// 当前回合 steering 队列是否还有待注入消息(供 check_stop 收尾前判定)。
@@ -1129,24 +1129,27 @@ async fn inject_step_boundary_steering(state: &mut AgentState, ctx: &NodeContext
         return;
     };
     let drained = sq.lock().drain_for_step();
-    inject_steering_messages(state, ctx, drained).await;
+    inject_steering_messages(state, ctx, drained, "step_boundary").await;
 }
 
-/// 注入共通实现(消息转换 / 上限 / 落盘)。
+/// 注入共通实现(消息转换 / 上限 / 落盘 / 广播排空事件)。
 async fn inject_steering_messages(
     state: &mut AgentState,
     ctx: &NodeContext,
     drained: Vec<crate::steering_queue::SteeringMessage>,
+    boundary: &str,
 ) {
     use crate::steering_queue::SteeringPriority;
     if drained.is_empty() {
         return;
     }
+    let total_drained = drained.len();
     // 复用 submission_loop 的统一输入转换器，完整支持 Text / Image / File / LocalImage / Skill。
     let workspace = ctx.env.current_workspace();
     let skills = ctx.m4.as_ref().map(|m| std::sync::Arc::clone(&m.skills));
     let mut llm_blocks: Vec<zhuye_llm::ContentBlock> = Vec::new();
     let mut protocol_blocks: Vec<zhuye_protocol::ContentBlock> = Vec::new();
+    let mut injected_count = 0usize;
     for msg in drained {
         let remaining = MAX_MID_TURN_STEERING.saturating_sub(state.mid_turn_steering_injected);
         if remaining == 0 {
@@ -1157,6 +1160,7 @@ async fn inject_steering_messages(
             break;
         }
         state.mid_turn_steering_injected += 1;
+        injected_count += 1;
         let wrap_attachment = !matches!(msg.priority, SteeringPriority::Now);
         let converted = crate::submission_loop::input::resolve_user_input_blocks(
             msg.items,
@@ -1170,6 +1174,19 @@ async fn inject_steering_messages(
             protocol_blocks.push(block.protocol);
         }
     }
+    let dropped_count = total_drained.saturating_sub(injected_count);
+    let _ = ctx
+        .event_tx
+        .send(Event::new(
+            ctx.sub_id.clone(),
+            EventMsg::SteerDrained(zhuye_protocol::SteerDrainedEvent {
+                turn_id: ctx.turn_id,
+                boundary: boundary.to_string(),
+                drained_count: injected_count,
+                dropped_count,
+            }),
+        ))
+        .await;
     if protocol_blocks.is_empty() {
         return;
     }
@@ -1551,7 +1568,7 @@ mod calibration_tests {
                 },
             ],
         }];
-        inject_steering_messages(&mut state, &ctx, drained).await;
+        inject_steering_messages(&mut state, &ctx, drained, "turn_boundary").await;
         let last = state
             .messages
             .messages

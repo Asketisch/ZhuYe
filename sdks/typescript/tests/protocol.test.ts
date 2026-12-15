@@ -49,6 +49,12 @@ import type {
   PromptList,
   ConfigReloaded,
   Routing,
+  HookStarted,
+  HookFinished,
+  SteerQueued,
+  SteerDrained,
+  SessionTitleUpdated,
+  PendingInteractions,
 } from '../src/index.js';
 
 it('共享事件样本与未知字段完整透传', async () => {
@@ -982,4 +988,79 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
       await badAgent.close();
     }
   }, 15_000);
+
+  it('支持 protocol v1 的 renameSession / queryPendingInteractions 与新增事件类型', async () => {
+    const _v1Types: Array<
+      HookStarted | HookFinished | SteerQueued | SteerDrained | SessionTitleUpdated | PendingInteractions
+    > = [];
+    void _v1Types;
+
+    const stdout = new PassThrough();
+    const stdin = new Writable({
+      write(chunk, _encoding, callback) {
+        const sub = JSON.parse(chunk.toString());
+        if (sub.op.type === 'rename_session') {
+          stdout.write(
+            JSON.stringify({
+              id: sub.id,
+              msg: {
+                type: 'session_title_updated',
+                session_id: 's-ts-v1',
+                title: sub.op.title,
+                source: 'user',
+              },
+            }) + '\n',
+          );
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }) + '\n');
+        } else if (sub.op.type === 'query_pending_interactions') {
+          stdout.write(
+            JSON.stringify({
+              id: sub.id,
+              msg: {
+                type: 'pending_interactions',
+                session_id: 's-ts-v1',
+                interactions: [
+                  {
+                    request_id: 'req-ts-1',
+                    kind: { type: 'ask_user' },
+                    summary: 'confirm?',
+                    created_at_ms: 42,
+                  },
+                ],
+              },
+            }) + '\n',
+          );
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }) + '\n');
+        }
+        callback();
+      },
+    });
+    const agent = await ZhuyeAgent.fromStdio(stdin, stdout);
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'session_configured',
+          session_id: 's-ts-v1',
+          model: 'mock/m1',
+          provider: 'mock',
+          approval_policy: 'auto',
+          sandbox_policy: 'workspace_only',
+          protocol_version: 1,
+          capabilities: ['session_rename', 'pending_interactions_query'],
+        },
+      }) + '\n',
+    );
+    try {
+      const updated = await agent.renameSession('TS 测试标题');
+      expect(updated.title).toBe('TS 测试标题');
+      expect(updated.source).toBe('user');
+      const pending = await agent.queryPendingInteractions();
+      expect(pending.interactions).toHaveLength(1);
+      expect(pending.interactions[0]?.request_id).toBe('req-ts-1');
+    } finally {
+      stdout.end();
+      await agent.close();
+    }
+  });
 });

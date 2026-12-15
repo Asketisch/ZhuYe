@@ -127,6 +127,8 @@ Common Ops (full definitions in
 | `mcp_elicitation_response` | `id`, `action`, optional `content` | **new (additive)**: answer an MCP server's user-interaction request (the `mcp_elicitation` event). `id` pairs with the event's `request_id`; `action ∈ accept/decline/cancel`; `content` holds the form values, keyed by the event's `kind.fields[].name` (server schema property names, not renameable); omit it for the `link` form. Without a reply the engine settles the request as `cancel` after the TTL (default 300s, tunable via `ZHUYE_MCP_ELICITATION_TTL_SECS`) — fail-closed |
 | `kill_background_task` | `task_id` | **new (additive)**: actively terminate a running background shell/command task (e.g. a long build) and suppress idle auto-wake on completion; unknown `task_id` is a no-op |
 | `query_plugins` | — | **new (additive)**: query the active plugin preset and enabled/disabled snapshot; does not open a turn — replies with `plugin_state` and closes with `submission_closed` |
+| `rename_session` | `title` | **new (additive)**: explicitly rename the active session title and persist `SessionTitle`; replies with `session_title_updated` and closes with `submission_closed` |
+| `query_pending_interactions` | — | **new (additive)**: query active pending human-in-the-loop interaction snapshots; replies with `pending_interactions` and closes with `submission_closed` |
 
 Fail-closed contract: when `plan-mode`, `goal-mode`, or `smart-prompt` is disabled via `--disable-plugin`, `[plugins].disabled_plugins`, or `--plugin-profile pure`, submitting its interactive Ops (`enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command`) fails closed with a single per-submission `error` (`code: "plugin_disabled"`) followed cleanly by `submission_closed`.
 
@@ -176,7 +178,11 @@ Core variants the SDK cares about (full list in
 |----------|-----------|-------------|
 | `plugins_configured` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **new (additive)**: emitted at handshake before `session_configured`, reporting the active plugin profile (`standard` / `pure`), active/disabled plugin lists, and contributed `ui_hints` |
 | `plugin_state` | `profile`, `active_plugins`, `disabled_plugins`, `ui_hints?` | **new (additive)**: response to `query_plugins` with the same plugin snapshot payload, terminated by `submission_closed` |
-| `session_configured` | `session_id`, `model`, `provider` | Handshake complete (global) |
+| `session_configured` | `session_id`, `model`, `provider`, `protocol_version?`, `capabilities?` | Handshake complete (global); new runtimes report `protocol_version` and advertised capability names |
+| `hook_started` / `hook_finished` | `call_id`, `hook_name`, `event_kind`, `at_ms`/`elapsed_ms`, `outcome`, `reason?` | **new (additive)**: per-hook execution lifecycle start/finish telemetry |
+| `steer_queued` / `steer_drained` | `priority`, `item_count`, `queue_depth` / `turn_id`, `boundary`, `drained_count` | **new (additive)**: confirmation of `steer` enqueue (`now`/`attachment`/`step`) and boundary drain (`turn_boundary`/`step_boundary`) |
+| `session_title_updated` | `session_id`, `title`, `source` | **new (additive)**: session title change notification (`source ∈ user/auto_generated/plugin`) |
+| `pending_interactions` | `session_id`, `interactions[]` | **new (additive)**: response to `query_pending_interactions` containing active `PendingInteraction[]` |
 | `turn_started` | `turn_id` | Turn begins |
 | `agent_message_delta` | `delta` | Incremental text |
 | `agent_message` | `text` | Complete message (non-streaming provider) |

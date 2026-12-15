@@ -344,7 +344,7 @@ class QueryGuardStatsOp(TypedDict):
 
 class _SteerOpOptionalFields(TypedDict, total=False):
     # 缺省 attachment:以 <system-reminder> 包裹注入,不冒充直接指令
-    priority: Literal["now", "attachment"]
+    priority: Literal["now", "attachment", "step"]
 
 
 class SteerOp(_SteerOpOptionalFields):
@@ -417,6 +417,19 @@ class QueryPluginsOp(TypedDict):
     type: Literal["query_plugins"]
 
 
+class RenameSessionOp(TypedDict):
+    """显式重命名当前会话标题，并持久化与广播 `session_title_updated`。"""
+
+    type: Literal["rename_session"]
+    title: str
+
+
+class QueryPendingInteractionsOp(TypedDict):
+    """查询当前会话仍在等待人机应答的全部挂起交互快照(应答 `pending_interactions`)。"""
+
+    type: Literal["query_pending_interactions"]
+
+
 Op = Union[
     UserInputOp,
     CompactOp,
@@ -448,6 +461,8 @@ Op = Union[
     ToolExecutionResponseOp,
     KillBackgroundTaskOp,
     QueryPluginsOp,
+    RenameSessionOp,
+    QueryPendingInteractionsOp,
 ]
 
 
@@ -489,6 +504,8 @@ class TokenUsage(TypedDict, total=False):
 
 class _SessionConfiguredOptionalFields(TypedDict, total=False):
     context_window_size: int | None
+    protocol_version: int
+    capabilities: list[str]
 
 
 class SessionConfigured(_SessionConfiguredOptionalFields):
@@ -1303,6 +1320,84 @@ class InteractionResolved(TypedDict):
     outcome: InteractionOutcome
 
 
+class _PendingInteractionOptionalFields(TypedDict, total=False):
+    expires_at_ms: int
+    payload: Any
+
+
+class PendingInteraction(_PendingInteractionOptionalFields):
+    """单条挂起人机交互快照。"""
+
+    request_id: str
+    kind: InteractionKind
+    summary: str
+    created_at_ms: int
+
+
+class PendingInteractions(TypedDict):
+    """`Op::QueryPendingInteractions` 的应答快照。"""
+
+    type: Literal["pending_interactions"]
+    session_id: str
+    interactions: list[PendingInteraction]
+
+
+class HookStarted(TypedDict):
+    """单个激活钩子开始执行事件。"""
+
+    type: Literal["hook_started"]
+    call_id: str
+    hook_name: str
+    event_kind: str
+    at_ms: int
+
+
+class _HookFinishedOptionalFields(TypedDict, total=False):
+    reason: str | None
+
+
+class HookFinished(_HookFinishedOptionalFields):
+    """单个钩子执行结束事件。"""
+
+    type: Literal["hook_finished"]
+    call_id: str
+    hook_name: str
+    event_kind: str
+    elapsed_ms: int
+    outcome: str
+
+
+class SteerQueued(TypedDict):
+    """引导消息入队事件。"""
+
+    type: Literal["steer_queued"]
+    priority: Literal["now", "attachment", "step"]
+    item_count: int
+    queue_depth: int
+
+
+class _SteerDrainedOptionalFields(TypedDict, total=False):
+    dropped_count: int
+
+
+class SteerDrained(_SteerDrainedOptionalFields):
+    """引导队列在回合边界或步骤边界排空注入事件。"""
+
+    type: Literal["steer_drained"]
+    turn_id: str
+    boundary: Literal["turn_boundary", "step_boundary"]
+    drained_count: int
+
+
+class SessionTitleUpdated(TypedDict):
+    """会话标题已更新事件。"""
+
+    type: Literal["session_title_updated"]
+    session_id: str
+    title: str
+    source: Literal["user", "auto_generated", "plugin"]
+
+
 class SideChannelStarted(TypedDict):
     """side-channel 启动事件。"""
 
@@ -1476,6 +1571,12 @@ EventMsg = Union[
     PluginLoaded,
     PluginsConfigured,
     PluginState,
+    HookStarted,
+    HookFinished,
+    SteerQueued,
+    SteerDrained,
+    SessionTitleUpdated,
+    PendingInteractions,
     QuotaExhausted,
     Routing,
     WorkspaceChanges,

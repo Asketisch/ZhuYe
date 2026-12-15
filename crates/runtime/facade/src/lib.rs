@@ -37,7 +37,9 @@ pub mod stream;
 
 // ── Core(保持原状)─────────────────────────────────────────────────────────
 pub use zhuye_core::resume::unsettled_tool_executions;
-pub use zhuye_core::{AgentConfig, AgentThread, TurnHandle};
+pub use zhuye_core::{
+    AgentConfig, AgentThread, SessionSubscription, SessionSubscriptionEvent, TurnHandle,
+};
 
 // ── Prompt cache 保温(v1.x)───────────────────────────────────────────────
 pub use zhuye_core::{CacheWarmingScheduler, WarmCandidate, WarmingStats};
@@ -71,14 +73,17 @@ pub use zhuye_llm::{
 pub use zhuye_protocol::{
     AbortReason, AgentMessage, AgentMessageDelta, AgentMessageResetEvent, ApprovalKind,
     ApprovalRequestEvent, BundledPluginStatus, ContentBlock, ContextCompactedEvent,
-    ContextCompactedStrategy, ErrorEvent, Event, EventMsg, MessageRole, ModelUsage, NullRecorder,
-    Op, PluginProfile, PluginsConfiguredEvent, PromptAction, PromptListEvent, PromptSelection,
+    ContextCompactedStrategy, ErrorEvent, Event, EventMsg, HookFinishedEvent, HookStartedEvent,
+    InteractionKind, InteractionOutcome, InteractionResolvedEvent, MessageRole, ModelUsage,
+    NullRecorder, Op, PROTOCOL_VERSION, PendingInteraction, PendingInteractionsEvent,
+    PluginProfile, PluginsConfiguredEvent, PromptAction, PromptListEvent, PromptSelection,
     PromptSwitchedEvent, ProtocolError, ResponseFormat, ReviewDecision, RiskLevel, RolloutError,
     RolloutRecord, RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionInfo,
-    SessionStats, StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId, TokenCountEvent,
-    TokenUsage, ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase,
+    SessionStats, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent,
+    SteerQueuedEvent, StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId,
+    TokenCountEvent, TokenUsage, ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase,
     ToolExecutionUncertainEvent, ToolOutput, TurnAbortedEvent, TurnCompleteEvent, TurnId,
-    TurnStartedEvent, TurnStatus, UserInputItem,
+    TurnStartedEvent, TurnStatus, UnknownEventMsg, UserInputItem, WireEvent, WireEventMsg,
 };
 
 // ── Tools ──────────────────────────────────────────────────────────────────
@@ -91,7 +96,7 @@ pub use zhuye_tools::{
 // ── Hooks(M6 新暴露)────────────────────────────────────────────────────────
 pub use zhuye_hooks::{
     Hook, HookAbortSignal, HookContext, HookDecision, HookEngine, HookError, HookEvent,
-    HookEventKind, SystemMessage,
+    HookEventKind, HookLifecycleObserver, SystemMessage,
 };
 
 // ── Memory(新暴露)─────────────────────────────────────────────────────────

@@ -236,7 +236,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 | MCP 交互 | `mcp_elicitation_response` | 回应全局事件 `mcp_elicitation`(MCP server 请用户补信息);`action ∈ accept/decline/cancel`,`content` 为表单值对象(键名取 `kind.fields[].name`) |
 | 状态 | `set_effort` / `set_permission_mode` / `cycle_permission_mode` | mode ∈ auto/prompt/plan/deny/bubble |
 | 提示词 | `prompt_command` | `action{type: 'list'\|'switch'\|'select'\|'save_default'}`;查询、重扫、选择会话方案或保存默认,应答 `prompt_list` / `prompt_switched` |
-| 转向 | `steer` | `items`(可选 `priority ∈ 'now'\|'attachment'`,缺省 attachment);回合中途投喂,不打断在飞 turn |
+| 转向 | `steer` | `items`(可选 `priority ∈ 'now'\|'attachment'\|'step'`,缺省 attachment);回合中途投喂,不打断在飞 turn |
 | 子代理 | `query_subagents` | 可选 `child_id`;应答 `subagent_status` 状态快照 |
 | side-channel | `start_side_channel` / `cancel_side_channel` / `query_side_channels` | 用户驱动的并发 agent:start(`agent`+`prompt`)/ cancel(`id`)/ query(可选 `id`,回 `side_channel_status` 快照) |
 | 后台任务 | `kill_background_task` | **新增(additive)**:`task_id`(如 `bg-...`);主动终止后台命令并禁止后续无意义自动唤醒 |
@@ -245,6 +245,7 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
 | 安全 | `query_guard_stats` | **F01 新增**:查询 prompt_guard 裁决统计(定义侧/输出侧的 block 与 review 四计数);回 `guard_stats` |
 | 插件 | `query_plugins` | **新增(additive)**:查询当前会话生效 `profile`、`active_plugins` 与 `disabled_plugins`;回 `plugin_state` 并以 `submission_closed` 收尾 |
+| 会话 | `rename_session` / `query_pending_interactions` | **新增(additive)**:`rename_session(title)` 显式重命名会话并持久化(回 `session_title_updated`);`query_pending_interactions` 查询当前仍在等待人机应答的挂起交互快照(回 `pending_interactions`) |
 
 示例:切计划模式、带 thread_settings 提交
 
@@ -284,6 +285,8 @@ for await (const e of await agent.submit({
 | `waitReady(): Promise<void>` | 等待握手完成（不改变 `spawn()` 首次调用才抛握手错误的契约） |
 | `pluginsConfigured` (getter) | 握手阶段广播的插件 preset 与生效/禁用列表快照(不改变 `nextGlobalEvent()` 首条仍为 `session_configured`) |
 | `queryPlugins(): Promise<PluginState>` | 主动发 `query_plugins` Op 查询当前会话生效插件快照 |
+| `renameSession(title): Promise<SessionTitleUpdated>` | 显式重命名会话标题并持久化 |
+| `queryPendingInteractions(): Promise<PendingInteractions>` | 查询当前仍在等待人机应答的挂起交互快照 |
 | `close(): Promise<void>` | 幂等关闭:Shutdown → 等 2s → 强杀;后续公开写入报错,迭代器收尾 |
 | `childProcess` (getter) | 暴露 serve 子进程句柄(测试/诊断用) |
 
@@ -329,6 +332,10 @@ for await (const e of await agent.submit({
 |---|---|---|
 | `plugins_configured` | 全局(缓存在 `agent.pluginsConfigured`) | **新增(additive)**:握手时早于 `session_configured` 下发的插件 preset 与 `active_plugins` / `disabled_plugins` / `bundled_plugins` / `ui_hints` 快照 |
 | `plugin_state` | submission | **新增(additive)**:`query_plugins` / `agent.queryPlugins()` 的应答（含受控 `ui_hints`），以 `submission_closed` 收尾 |
+| `session_title_updated` | submission / 全局 | **新增(additive)**:`rename_session` 生效后的标题同步事件(`session_id` / `title` / `source`) |
+| `pending_interactions` | submission | **新增(additive)**:`query_pending_interactions` 返回的当前挂起交互快照列表 |
+| `hook_started` / `hook_finished` | 全局 | **新增(additive)**:单次钩子执行的起止事件(`call_id` / `hook_name` / `event_kind` / `elapsed_ms` / `outcome` / `reason?`) |
+| `steer_queued` / `steer_drained` | submission / 全局 | **新增(additive)**:引导队列入队(`queue_depth` / `priority`)与回合/步骤边界排空注入(`boundary` / `drained_count` / `dropped_count?`) |
 | `session_configured` | 全局 | 握手(session_id / model / provider / 策略) |
 | `turn_started` / `turn_complete` | submission | 回合起止;complete 带 `status` 与 `usage` |
 | `turn_aborted` | submission | 回合被打断,`reason ∈ user_interrupt/shutdown/error` |

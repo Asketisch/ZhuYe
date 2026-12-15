@@ -103,6 +103,15 @@ pub struct InteractionResolvedEvent {
     pub outcome: InteractionOutcome,
 }
 
+/// 当前会话所有尚未了结的人机交互快照集合（`Op::QueryPendingInteractions` 应答）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInteractionsEvent {
+    /// 所属会话 ID。
+    pub session_id: crate::item::ThreadId,
+    /// 按注册时间升序排列的挂起交互列表。
+    pub interactions: Vec<PendingInteraction>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
