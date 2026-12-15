@@ -155,6 +155,73 @@ impl ConfigSection {
         )
     }
 
+    /// 该配置段变更时是否会影响活跃线程配置/提示词快照（例如 `AgentConfig`、系统提示词、沙箱/预算/审批策略）。
+    pub const fn affects_thread_snapshot(self) -> bool {
+        matches!(
+            self,
+            Self::Prompts
+                | Self::Active
+                | Self::ModelGroup
+                | Self::Compact
+                | Self::TokenBudget
+                | Self::TaskBudget
+                | Self::Sandbox
+                | Self::Hooks
+                | Self::Routing
+                | Self::SubagentModels
+                | Self::Coordinator
+                | Self::Sanitize
+                | Self::PromptGuard
+                | Self::Provenance
+                | Self::DynamicContext
+                | Self::AskUserQuestion
+                | Self::Model
+                | Self::Goal
+                | Self::CacheWarming
+                | Self::ToolResults
+                | Self::ToolJournal
+                | Self::TurnScheduling
+                | Self::WebSearch
+                | Self::Secrets
+                | Self::Permissions
+        )
+    }
+
+    /// 该配置段是否属于无需重建底层连接即可就地微调的运行参数（预算/压缩阈值/路由/模式/调度等）。
+    pub const fn affects_in_place_tuning(self) -> bool {
+        matches!(
+            self,
+            Self::Compact
+                | Self::TokenBudget
+                | Self::TaskBudget
+                | Self::Routing
+                | Self::SubagentModels
+                | Self::AskUserQuestion
+                | Self::Model
+                | Self::ContextWindows
+                | Self::CacheWarming
+                | Self::ToolResults
+                | Self::ToolJournal
+                | Self::TurnScheduling
+                | Self::WebSearch
+                | Self::Permissions
+        )
+    }
+
+    /// 该配置段变更时是否会影响插件、Hook、MCP、LSP 或扩展协调器的挂载与运行状态。
+    pub const fn affects_plugins(self) -> bool {
+        matches!(
+            self,
+            Self::Plugins
+                | Self::Hooks
+                | Self::McpServers
+                | Self::LspServers
+                | Self::Coordinator
+                | Self::Subagents
+                | Self::Goal
+        )
+    }
+
     /// 该配置段变更时是否已接入运行期热生效逻辑；`false` 表示当前仅随事件通知，重启会话生效。
     pub const fn is_hot_reloaded(self) -> bool {
         matches!(
@@ -204,6 +271,21 @@ impl ConfigDiff {
     /// 是否需要重建 `ModelRegistry`（任意模型组、活跃组、模型窗口或模型发现配置变更）。
     pub fn affects_model_registry(&self) -> bool {
         self.changed.iter().any(|s| s.affects_model_registry())
+    }
+
+    /// 是否影响活跃线程配置或系统提示词快照。
+    pub fn affects_thread_snapshot(&self) -> bool {
+        self.changed.iter().any(|s| s.affects_thread_snapshot())
+    }
+
+    /// 是否影响可就地热更新的运行调优参数（预算/压缩/路由/调度等）。
+    pub fn affects_in_place_tuning(&self) -> bool {
+        self.changed.iter().any(|s| s.affects_in_place_tuning())
+    }
+
+    /// 是否影响插件、Hook、MCP/LSP 服务或子代理/协调器扩展状态。
+    pub fn affects_plugins(&self) -> bool {
+        self.changed.iter().any(|s| s.affects_plugins())
     }
 
     /// 发生变更的强类型段集合。
@@ -385,5 +467,26 @@ mod tests {
         let d_disc = base.diff(&with_disc);
         assert!(d_disc.contains(ConfigSection::ModelDiscovery));
         assert!(d_disc.affects_model_registry());
+        assert!(!d_disc.affects_plugins());
+        assert!(!d_disc.affects_thread_snapshot());
+    }
+
+    #[test]
+    fn reload_impact_helpers_classify_tuning_snapshot_and_plugins() {
+        let base = ZhuyeConfig::default();
+
+        let mut tuning = base.clone();
+        tuning.compact.trigger_tokens = Some(12_345);
+        let d_tuning = base.diff(&tuning);
+        assert!(d_tuning.affects_in_place_tuning());
+        assert!(d_tuning.affects_thread_snapshot());
+        assert!(!d_tuning.affects_plugins());
+        assert!(!d_tuning.affects_model_registry());
+
+        let mut plugin = base.clone();
+        plugin.plugins.enabled_plugins.push("demo".into());
+        let d_plugin = base.diff(&plugin);
+        assert!(d_plugin.affects_plugins());
+        assert!(!d_plugin.affects_in_place_tuning());
     }
 }

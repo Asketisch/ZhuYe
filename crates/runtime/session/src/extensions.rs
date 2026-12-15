@@ -192,6 +192,34 @@ pub fn mount_sync_bundled_plugins_with_selection(
     quota_tracker: Option<SharedQuotaTracker>,
     initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
 ) {
+    mount_sync_bundled_plugins_with_extras(
+        tools,
+        hooks,
+        thread,
+        cfg,
+        enabled_plugins,
+        model,
+        registry,
+        quota_tracker,
+        initial_prompt_selection,
+        &[],
+    );
+}
+
+/// 同 [`mount_sync_bundled_plugins_with_selection`]，额外挂载宿主显式注入的 [`zhuye_plugin::RuntimePlugin`]。
+#[allow(clippy::too_many_arguments)]
+pub fn mount_sync_bundled_plugins_with_extras(
+    tools: &Arc<ToolRegistry>,
+    hooks: &Arc<HookEngine>,
+    thread: &Arc<AgentThread>,
+    cfg: &ZhuyeConfig,
+    enabled_plugins: &[String],
+    model: &str,
+    registry: &SharedModelRegistry,
+    quota_tracker: Option<SharedQuotaTracker>,
+    initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+    extra_plugins: &[Arc<dyn zhuye_plugin::RuntimePlugin>],
+) {
     if zhuye_plugin::bundled_plugin_enabled_with_profile(
         "model-routing",
         cfg.plugins.profile,
@@ -288,6 +316,7 @@ pub fn mount_sync_bundled_plugins_with_selection(
         registry,
         quota_tracker,
         initial_prompt_selection,
+        extra_plugins,
     );
 }
 
@@ -420,10 +449,11 @@ fn mount_sync_default_runtime_plugins(
     registry: &SharedModelRegistry,
     quota_tracker: Option<SharedQuotaTracker>,
     initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+    extra_plugins: &[Arc<dyn zhuye_plugin::RuntimePlugin>],
 ) {
     let thread_cfg = thread.config();
     let side_channel_driver = thread_cfg.side_channel_driver.clone().map(Arc::new);
-    let plugins =
+    let mut plugins =
         crate::plugins::default_runtime_plugins(crate::plugins::DefaultRuntimePluginContext {
             cfg,
             model: Some(model),
@@ -436,6 +466,11 @@ fn mount_sync_default_runtime_plugins(
             memory_editor: None,
             initial_prompt_selection: initial_prompt_selection.clone(),
         });
+    let mut forced_names: Vec<&str> = Vec::new();
+    for extra in extra_plugins {
+        forced_names.push(extra.name());
+        plugins.push(Arc::clone(extra));
+    }
     if thread.commands_rescanner_handle().read().is_none() {
         let commands = Arc::new(zhuye_plugin::CommandRegistry::new());
         let ws = thread_cfg.current_workspace();
@@ -453,7 +488,7 @@ fn mount_sync_default_runtime_plugins(
         registry,
         initial_prompt_selection,
         plugins,
-        &[],
+        &forced_names,
     );
 }
 
@@ -646,4 +681,183 @@ fn mount_sync_runtime_plugins_inner(
     );
     cap_snapshot.ui_hints = ui_hints_list;
     *thread.plugin_capabilities_handle().write() = cap_snapshot;
+}
+
+/// 统一构造或确保挂接协调器任务工具（`TaskCreate` / `TaskList` / `TaskGet` / `TaskUpdate`），
+/// 供 `exec` 与 `ZhuyeBuilder` 共用，避免开启 Coordinator 模式后提示词引用的任务工具缺失。
+pub fn ensure_coordinator_task_tools(
+    tools: &Arc<ToolRegistry>,
+    hook_engine: &Arc<HookEngine>,
+    ephemeral_tasks: bool,
+    ephemeral_teams: bool,
+) -> Arc<zhuye_task::TaskManager> {
+    let task_store: Arc<dyn zhuye_task::TaskStore> = if ephemeral_tasks {
+        Arc::new(zhuye_task::InMemoryTaskStore::default())
+    } else {
+        match zhuye_task::FileTaskStore::with_default_home() {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::warn!(error = %e, "FileTaskStore 初始化失败，降级 InMemoryTaskStore");
+                Arc::new(zhuye_task::InMemoryTaskStore::default())
+            }
+        }
+    };
+    let team_store: Arc<dyn zhuye_task::TeamStore> = if ephemeral_teams {
+        Arc::new(zhuye_task::InMemoryTeamStore::default())
+    } else {
+        match zhuye_task::FileTeamStore::with_default_home() {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::warn!(error = %e, "FileTeamStore 初始化失败，降级 InMemoryTeamStore");
+                Arc::new(zhuye_task::InMemoryTeamStore::default())
+            }
+        }
+    };
+    let manager = Arc::new(
+        zhuye_task::TaskManager::new(task_store, team_store)
+            .with_hook_engine(Arc::clone(hook_engine)),
+    );
+    zhuye_task::register_task_tools(tools, Arc::clone(&manager));
+    manager
+}
+
+/// 注册 4 个 MCP Resource/Prompt 标准工具（`ListMcpResources`/`ReadMcpResource`/`ListMcpPrompts`/`GetMcpPrompt`）。
+pub fn register_mcp_resource_prompt_tools(
+    tools: &Arc<ToolRegistry>,
+    mcp: &Arc<zhuye_mcp::McpConnectionManager>,
+) {
+    tools.register(Arc::new(zhuye_mcp::ListMcpResourcesTool::new(Arc::clone(
+        mcp,
+    ))));
+    tools.register(Arc::new(zhuye_mcp::ReadMcpResourceTool::new(Arc::clone(
+        mcp,
+    ))));
+    tools.register(Arc::new(zhuye_mcp::ListMcpPromptsTool::new(Arc::clone(
+        mcp,
+    ))));
+    tools.register(Arc::new(zhuye_mcp::GetMcpPromptTool::new(Arc::clone(mcp))));
+}
+
+/// 单源引导 MCP 连接管理器并异步拉起 `[mcp_servers]` 中配置的 MCP 服务（供 `exec` 与 `ZhuyeBuilder` 共用）。
+pub async fn bootstrap_mcp(
+    initial_cfg: &ZhuyeConfig,
+    event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
+    tools: Arc<ToolRegistry>,
+    elicitation_waiters: zhuye_tools::McpElicitationWaiters,
+    on_tools_synced: Option<zhuye_mcp::OnToolsSyncedCallback>,
+) -> Arc<zhuye_mcp::McpConnectionManager> {
+    let manager =
+        zhuye_mcp::McpConnectionManager::with_runtime_sync(zhuye_mcp::McpRuntimeSyncOptions {
+            tools: Arc::clone(&tools),
+            elicitation_waiters: Some(elicitation_waiters),
+            host_event_tx: Some(event_tx),
+            on_tools_synced,
+        });
+    register_mcp_resource_prompt_tools(&tools, &manager);
+    let configs = match initial_cfg.mcp_server_configs() {
+        Ok(c) if c.is_empty() => return manager,
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "MCP config invalid; skipping all MCP servers");
+            return manager;
+        }
+    };
+    for cfg_shape in &configs {
+        let cfg = zhuye_mcp::McpServerConfig::from(cfg_shape.clone());
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move {
+            if let Err(e) = mgr.start_server(cfg.clone()).await {
+                tracing::warn!(server = %cfg.name, error = %e, "MCP server failed to start");
+            }
+        });
+    }
+    tracing::info!(
+        mcp_servers = configs.len(),
+        "MCP bootstrap: spawning start tasks"
+    );
+    manager
+}
+
+/// 单源引导 LSP 服务集合并向 `ToolRegistry` 注册 `LspTool`（供 `exec` 与 `ZhuyeBuilder` 共用）。
+pub async fn bootstrap_lsp(
+    initial_cfg: &ZhuyeConfig,
+    event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
+    tools: Arc<ToolRegistry>,
+    lsp_plugin_disabled: bool,
+) -> Option<Arc<zhuye_lsp::LspConnectionManager>> {
+    if lsp_plugin_disabled {
+        tracing::info!("lsp plugin explicitly disabled; skipping LSP bootstrap");
+        return None;
+    }
+    let configs = match initial_cfg.lsp_server_configs() {
+        Ok(c) if c.is_empty() => return None,
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "LSP config invalid; skipping all LSP servers");
+            return None;
+        }
+    };
+    let (internal_tx, mut internal_rx) =
+        tokio::sync::mpsc::channel::<zhuye_lsp::LspLifecycleEvent>(32);
+    let manager = Arc::new(zhuye_lsp::LspConnectionManager::new(internal_tx));
+    tokio::spawn(async move {
+        while let Some(evt) = internal_rx.recv().await {
+            let msg = match evt {
+                zhuye_lsp::LspLifecycleEvent::Started {
+                    server,
+                    methods,
+                    language_ids,
+                } => zhuye_protocol::EventMsg::LspServerStarted(
+                    zhuye_protocol::LspServerStartedEvent {
+                        server,
+                        methods,
+                        language_ids,
+                    },
+                ),
+                zhuye_lsp::LspLifecycleEvent::Failed {
+                    server,
+                    error,
+                    will_retry,
+                } => zhuye_protocol::EventMsg::LspServerFailed(
+                    zhuye_protocol::LspServerFailedEvent {
+                        server,
+                        error,
+                        will_retry,
+                    },
+                ),
+                zhuye_lsp::LspLifecycleEvent::Stopped { .. } => continue,
+            };
+            if event_tx
+                .send(zhuye_protocol::Event::new(
+                    zhuye_protocol::EVENT_ID_NONE,
+                    msg,
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tools.register_runtime_tool(Arc::new(zhuye_lsp::LspTool::new(Arc::clone(&manager))));
+    for cfg_shape in &configs {
+        let cfg: zhuye_lsp::LspServerConfig = match cfg_shape.clone().try_into() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "LSP config shape->strong-type conversion failed");
+                continue;
+            }
+        };
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move {
+            if let Err(e) = mgr.start_server(cfg).await {
+                tracing::warn!(error = %e, "LSP server failed to start");
+            }
+        });
+    }
+    tracing::info!(
+        lsp_servers = configs.len(),
+        "LSP bootstrap: spawning start tasks"
+    );
+    Some(manager)
 }

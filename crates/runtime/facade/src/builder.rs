@@ -126,6 +126,18 @@ pub struct ZhuyeBuilder {
     cache_warming: Option<zhuye_llm::CacheWarmingSettings>,
     /// 会话默认结构化输出格式（可被单回合 `ThreadSettingsOverrides.response_format` 覆盖）。
     response_format: Option<zhuye_protocol::ResponseFormat>,
+    /// 宿主注入自定义 rollout 持久化实现（覆盖默认 JSONL writer）。
+    custom_rollout_recorder: Option<Arc<dyn zhuye_protocol::RolloutRecorder>>,
+    /// 宿主注入共享模型注册表（供多会话宿主池复用连接与凭证）。
+    custom_model_registry: Option<zhuye_llm::SharedModelRegistry>,
+    /// 宿主额外挂载的运行时插件列表（在 `build` 与 `build_async` 均生效）。
+    extra_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>>,
+    /// 恢复指定历史会话 ID（从 rollout 回放并水合账本状态）。
+    resume_thread_id: Option<ThreadId>,
+    /// 宿主覆写任务预算限制（覆盖 `[task_budget]` 配置）。
+    task_budget: Option<zhuye_llm::task_budget::TaskBudgetLimits>,
+    /// 宿主自定义权限解析器（覆写默认本地三层文件规则解析）。
+    custom_permission_resolver: Option<Arc<dyn zhuye_permissions::PermissionResolver>>,
 }
 
 impl std::fmt::Debug for ZhuyeBuilder {
@@ -140,6 +152,8 @@ impl std::fmt::Debug for ZhuyeBuilder {
             .field("plugin_profile", &self.plugin_profile)
             .field("extra_tools", &self.extra_tools.len())
             .field("extra_hooks", &self.extra_hooks.len())
+            .field("extra_runtime_plugins", &self.extra_runtime_plugins.len())
+            .field("resume_thread_id", &self.resume_thread_id)
             .field("skills_dirs", &self.skills_dirs)
             .finish_non_exhaustive()
     }
@@ -173,7 +187,55 @@ impl ZhuyeBuilder {
             skills_dirs: Vec::new(),
             cache_warming: None,
             response_format: None,
+            custom_rollout_recorder: None,
+            custom_model_registry: None,
+            extra_runtime_plugins: Vec::new(),
+            resume_thread_id: None,
+            task_budget: None,
+            custom_permission_resolver: None,
         }
+    }
+
+    /// 注入自定义 [`zhuye_protocol::RolloutRecorder`] 实现（覆盖默认本地 JSONL 记录器）。
+    pub fn with_rollout_recorder(
+        mut self,
+        recorder: Arc<dyn zhuye_protocol::RolloutRecorder>,
+    ) -> Self {
+        self.custom_rollout_recorder = Some(recorder);
+        self
+    }
+
+    /// 注入外部预构建的 [`zhuye_llm::SharedModelRegistry`]（多会话宿主池可共享模型池与配额）。
+    pub fn with_model_registry(mut self, registry: zhuye_llm::SharedModelRegistry) -> Self {
+        self.custom_model_registry = Some(registry);
+        self
+    }
+
+    /// 注入自定义 [`zhuye_plugin::RuntimePlugin`]（同步与异步构建均强制挂载）。
+    pub fn with_runtime_plugin(mut self, plugin: Arc<dyn zhuye_plugin::RuntimePlugin>) -> Self {
+        self.extra_runtime_plugins.push(plugin);
+        self
+    }
+
+    /// 指定要恢复的历史会话 ID；构建时从 rollout 目录读取记录并水合历史消息与预算统计。
+    pub fn resume(mut self, thread_id: ThreadId) -> Self {
+        self.resume_thread_id = Some(thread_id);
+        self
+    }
+
+    /// 设置任务级预算限制（覆盖 `config.toml [task_budget]`）。
+    pub fn with_task_budget(mut self, limits: zhuye_llm::task_budget::TaskBudgetLimits) -> Self {
+        self.task_budget = Some(limits);
+        self
+    }
+
+    /// 注入自定义 [`zhuye_permissions::PermissionResolver`]（优先于本地三层权限规则装配）。
+    pub fn with_permission_resolver(
+        mut self,
+        resolver: Arc<dyn zhuye_permissions::PermissionResolver>,
+    ) -> Self {
+        self.custom_permission_resolver = Some(resolver);
+        self
     }
 
     /// 配置会话默认结构化输出格式（`ResponseFormat::JsonObject` / `JsonSchema` / `Text`）。
@@ -437,7 +499,10 @@ impl ZhuyeBuilder {
         {
             return Err(BuilderError::PlanModePluginDisabled);
         }
-        let registry = build_registry_from_config_and_env(&app_cfg, &self.model)?;
+        let registry = match self.custom_model_registry {
+            Some(ref r) => Arc::clone(r),
+            None => build_registry_from_config_and_env(&app_cfg, &self.model)?,
+        };
         let gates = bundled_gates_for(&app_cfg, self.plugins.as_deref());
         let ask_uq_resolved = app_cfg
             .ask_user_question
@@ -454,7 +519,7 @@ impl ZhuyeBuilder {
 
         let telemetry_sink = self.resolve_telemetry_sink(&app_cfg);
         let cancel = self.cancel.unwrap_or_default();
-        let thread_id = ThreadId::new();
+        let thread_id = self.resume_thread_id.unwrap_or_default();
         let (prompt_guard, guard_stats) = zhuye_session::resolve_prompt_guard(&app_cfg);
         tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
 
@@ -464,7 +529,7 @@ impl ZhuyeBuilder {
         }
         let compact_prefix_slot: zhuye_core::config::CompactPrefixSlot =
             Arc::new(parking_lot::RwLock::new(None));
-        let m4_out = zhuye_session::bootstrap_m4(zhuye_session::M4BootstrapOptions {
+        let mut m4_out = zhuye_session::bootstrap_m4(zhuye_session::M4BootstrapOptions {
             workspace: &self.workspace,
             agent_name: &self.agent_name,
             model: &self.model,
@@ -476,12 +541,15 @@ impl ZhuyeBuilder {
             // 与 `with_skills_dir` 文档承诺不符；统一收拢后两条路径均挂载。
             extra_skill_dirs: self.skills_dirs.as_slice(),
             rollout_base: self.rollout_base.as_deref(),
-            rollout_enabled: self.rollout_enabled,
+            rollout_enabled: self.rollout_enabled && self.custom_rollout_recorder.is_none(),
             toml_trigger_tokens: app_cfg.compact.trigger_tokens,
             telemetry: telemetry_sink.clone(),
             compact_prefix_slot: Some(compact_prefix_slot.clone()),
             tools: Some(&tools),
         });
+        if let Some(custom_rec) = self.custom_rollout_recorder {
+            m4_out.deps.recorder = Some(custom_rec);
+        }
         let rollout_for_tools = self.rollout_enabled.then(|| {
             self.rollout_base
                 .clone()
@@ -519,6 +587,13 @@ impl ZhuyeBuilder {
             &enabled_plugins,
             &app_cfg.plugins.disabled_plugins,
             &self.extra_hooks,
+        );
+        // 统一挂载协调器任务工具（TaskCreate/TaskList/TaskGet/TaskUpdate），避免 Coordinator 提示词引用空工具。
+        let task_manager = zhuye_session::ensure_coordinator_task_tools(
+            &tools,
+            &hook_engine,
+            !self.rollout_enabled,
+            !self.rollout_enabled,
         );
 
         let token_budget = zhuye_core::config::token_budget_from_env(
@@ -567,10 +642,29 @@ impl ZhuyeBuilder {
                 approval_context: Some(factory.approval_context()),
                 m4: Some(m4_out.deps),
                 extra_tool_env: Default::default(),
-                apply_permissions: true,
+                apply_permissions: self.custom_permission_resolver.is_none(),
             },
         )
         .with_response_format(self.response_format.map(Into::into));
+        if let Some(resolver) = self.custom_permission_resolver {
+            cfg = cfg.with_permission_resolver(resolver);
+        }
+        if let Some(limits) = self.task_budget {
+            cfg.task_budget_limits = Some(limits);
+        }
+        if let Some(resume_tid) = self.resume_thread_id {
+            let base = rollout_for_tools
+                .as_deref()
+                .map_or_else(zhuye_rollout::path::default_base, Path::to_path_buf);
+            if let Ok(records) = zhuye_rollout::replay_blocking(&base, resume_tid)
+                && !records.is_empty()
+            {
+                let hydrated =
+                    zhuye_core::SessionLedger::hydrate_from_records(resume_tid, &records);
+                zhuye_core::SessionLedger::apply_hydrated_to_config(&hydrated, &cfg, false);
+                cfg = cfg.with_pre_hydrated(hydrated);
+            }
+        }
         validate_prompt_selection(&validation_dirs, self.prompt_selection.as_ref())?;
         zhuye_session::configure_plugin_subagents(
             &factory,
@@ -609,6 +703,8 @@ impl ZhuyeBuilder {
             quota_tracker,
             skills_for_plugins,
             factory,
+            task_manager,
+            extra_runtime_plugins: self.extra_runtime_plugins,
         })
     }
 
@@ -632,9 +728,9 @@ impl ZhuyeBuilder {
         );
         let (mcp_tx, _mcp_rx) = mpsc::channel(16);
         let mcp = Arc::new(zhuye_mcp::McpConnectionManager::new(mcp_tx));
-        register_mcp_resource_prompt_tools(&prep.tools, &mcp);
+        zhuye_session::register_mcp_resource_prompt_tools(&prep.tools, &mcp);
         let _ = zhuye_session::maybe_spawn_activity_logger(&thread, &prep.app_cfg);
-        zhuye_session::mount_sync_bundled_plugins_with_selection(
+        zhuye_session::mount_sync_bundled_plugins_with_extras(
             &prep.tools,
             &prep.hook_engine,
             &thread,
@@ -644,6 +740,7 @@ impl ZhuyeBuilder {
             &prep.registry,
             prep.quota_tracker,
             initial_prompt_selection,
+            &prep.extra_runtime_plugins,
         );
         let _cron = zhuye_session::wire_cron_scheduler(
             &prep.tools,
@@ -723,40 +820,42 @@ impl ZhuyeBuilder {
             prep.rollout_enabled,
         );
 
-        // 修复原因/依据：此前此处创建 channel 后立即丢弃 `_mcp_rx`，导致插件或运行期
-        // 挂载的 MCP server 在发生 ToolsChanged / Elicitation / McpToolInvoked 时全部失声。
-        // 改用托管同步器统一串行维护 ToolRegistry，并向会话订阅者透传事件。
-        let mcp_cache_cfg = thread.config().clone();
-        let mcp =
-            zhuye_mcp::McpConnectionManager::with_runtime_sync(zhuye_mcp::McpRuntimeSyncOptions {
-                tools: Arc::clone(&prep.tools),
-                elicitation_waiters: Some(factory.approval_context().mcp_elicitations),
-                host_event_tx: Some(thread.session_event_sender()),
-                on_tools_synced: Some(Arc::new(move || {
-                    let _ = mcp_cache_cfg.bump_cache_generation();
-                })),
-            });
-        register_mcp_resource_prompt_tools(&prep.tools, &mcp);
-        if let Ok(mcp_configs) = prep.app_cfg.mcp_server_configs() {
-            for cfg_shape in mcp_configs {
-                let cfg = zhuye_mcp::McpServerConfig::from(cfg_shape);
-                let mgr = Arc::clone(&mcp);
-                tokio::spawn(async move {
-                    if let Err(e) = mgr.start_server(cfg.clone()).await {
-                        tracing::warn!(server = %cfg.name, error = %e, "MCP server failed to start");
-                    }
-                });
-            }
+        if prep
+            .app_cfg
+            .coordinator
+            .as_ref()
+            .and_then(|c| c.enabled)
+            .unwrap_or(false)
+            && let Err(e) = prep.task_manager.sync_team_specs(&factory).await
+        {
+            tracing::warn!(error = %e, "coordinator: sync_team_specs failed");
         }
+
+        // 统一委托 `zhuye_session::bootstrap_mcp` 与 `zhuye_session::bootstrap_lsp` 单源装配。
+        let mcp_cache_cfg = thread.config().clone();
+        let mcp = zhuye_session::bootstrap_mcp(
+            &prep.app_cfg,
+            thread.session_event_sender(),
+            Arc::clone(&prep.tools),
+            factory.approval_context().mcp_elicitations,
+            Some(Arc::new(move || {
+                let _ = mcp_cache_cfg.bump_cache_generation();
+            })),
+        )
+        .await;
         let lsp_disabled = prep.app_cfg.plugins.is_disabled("lsp")
             || (prep.app_cfg.plugins.profile == zhuye_protocol::PluginProfile::Pure
                 && !prep
                     .enabled_plugins
                     .iter()
                     .any(|e| e.split('@').next() == Some("lsp")));
-        if !lsp_disabled {
-            bootstrap_builder_lsp(&prep.app_cfg, thread.session_event_sender(), &prep.tools);
-        }
+        let _lsp = zhuye_session::bootstrap_lsp(
+            &prep.app_cfg,
+            thread.session_event_sender(),
+            Arc::clone(&prep.tools),
+            lsp_disabled,
+        )
+        .await;
 
         let session_tx_for_plugins = thread.session_event_sender();
         let policy_for_plugins = thread.background_watch_policy();
@@ -767,7 +866,7 @@ impl ZhuyeBuilder {
             &prep.app_cfg,
             initial_prompt_selection.clone(),
         );
-        let runtime_plugins =
+        let mut runtime_plugins =
             zhuye_session::default_runtime_plugins(zhuye_session::DefaultRuntimePluginContext {
                 cfg: &prep.app_cfg,
                 model: Some(&prep.model),
@@ -780,6 +879,14 @@ impl ZhuyeBuilder {
                 memory_editor: None,
                 initial_prompt_selection,
             });
+        let mut effective_enabled = prep.enabled_plugins;
+        for extra in prep.extra_runtime_plugins {
+            let name = extra.name().to_string();
+            if !effective_enabled.iter().any(|e| e == &name) {
+                effective_enabled.push(name);
+            }
+            runtime_plugins.push(extra);
+        }
         let plugin_runtime = bootstrap_plugins_v2(
             prep.tools,
             prep.hook_engine,
@@ -790,7 +897,7 @@ impl ZhuyeBuilder {
                 workspace: prep.workspace,
                 session_id: prep.thread_id,
                 model_registry: model_registry_for_plugins,
-                enabled_plugins: prep.enabled_plugins,
+                enabled_plugins: effective_enabled,
                 disabled_plugins: prep.app_cfg.plugins.disabled_plugins.clone(),
                 plugin_configs: prep.app_cfg.plugins.config.clone(),
                 event_tx: Some(session_tx_for_plugins),
@@ -827,6 +934,8 @@ struct PreparedSyncSession {
     quota_tracker: Option<zhuye_llm::SharedQuotaTracker>,
     skills_for_plugins: Arc<zhuye_skills::SkillsCatalog>,
     factory: Arc<zhuye_subagent::SubAgentFactory>,
+    task_manager: Arc<zhuye_task::TaskManager>,
+    extra_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>>,
 }
 
 /// 顶层库句柄。包装一个 `Arc<AgentThread>`,让使用者能在多个 task 间
@@ -1039,22 +1148,6 @@ fn build_registry_from_config_and_env(
     Ok(registry)
 }
 
-fn register_mcp_resource_prompt_tools(
-    tools: &Arc<ToolRegistry>,
-    mcp: &Arc<zhuye_mcp::McpConnectionManager>,
-) {
-    tools.register(Arc::new(zhuye_mcp::ListMcpResourcesTool::new(Arc::clone(
-        mcp,
-    ))));
-    tools.register(Arc::new(zhuye_mcp::ReadMcpResourceTool::new(Arc::clone(
-        mcp,
-    ))));
-    tools.register(Arc::new(zhuye_mcp::ListMcpPromptsTool::new(Arc::clone(
-        mcp,
-    ))));
-    tools.register(Arc::new(zhuye_mcp::GetMcpPromptTool::new(Arc::clone(mcp))));
-}
-
 async fn resolve_builder_dynamic_model(
     model_spec: &str,
     app_cfg: &zhuye_config::ZhuyeConfig,
@@ -1082,72 +1175,6 @@ async fn resolve_builder_dynamic_model(
         return Ok(Some(format!("{group}/{}", picked.id)));
     }
     Ok(None)
-}
-
-fn bootstrap_builder_lsp(
-    initial_cfg: &zhuye_config::ZhuyeConfig,
-    event_tx: mpsc::Sender<zhuye_protocol::Event>,
-    tools: &Arc<ToolRegistry>,
-) {
-    let configs = match initial_cfg.lsp_server_configs() {
-        Ok(c) if c.is_empty() => return,
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "LSP config invalid in ZhuyeBuilder; skipping");
-            return;
-        }
-    };
-    let (internal_tx, mut internal_rx) = mpsc::channel::<zhuye_lsp::LspLifecycleEvent>(32);
-    let manager = Arc::new(zhuye_lsp::LspConnectionManager::new(internal_tx));
-    tokio::spawn(async move {
-        while let Some(evt) = internal_rx.recv().await {
-            let msg = match evt {
-                zhuye_lsp::LspLifecycleEvent::Started {
-                    server,
-                    methods,
-                    language_ids,
-                } => zhuye_protocol::EventMsg::LspServerStarted(
-                    zhuye_protocol::LspServerStartedEvent {
-                        server,
-                        methods,
-                        language_ids,
-                    },
-                ),
-                zhuye_lsp::LspLifecycleEvent::Failed {
-                    server,
-                    error,
-                    will_retry,
-                } => zhuye_protocol::EventMsg::LspServerFailed(
-                    zhuye_protocol::LspServerFailedEvent {
-                        server,
-                        error,
-                        will_retry,
-                    },
-                ),
-                zhuye_lsp::LspLifecycleEvent::Stopped { .. } => continue,
-            };
-            if event_tx
-                .send(zhuye_protocol::Event::new(
-                    zhuye_protocol::EVENT_ID_NONE,
-                    msg,
-                ))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    tools.register_runtime_tool(Arc::new(zhuye_lsp::LspTool::new(Arc::clone(&manager))));
-    for cfg_shape in configs {
-        let Ok(cfg) = zhuye_lsp::LspServerConfig::try_from(cfg_shape) else {
-            continue;
-        };
-        let mgr = Arc::clone(&manager);
-        tokio::spawn(async move {
-            let _ = mgr.start_server(cfg).await;
-        });
-    }
 }
 
 /// 判定是否应使用离线 mock provider。
@@ -2403,6 +2430,96 @@ mod tests {
         assert_eq!(
             *agent.thread().config().default_response_format.read(),
             Some(zhuye_llm::ResponseFormat::JsonObject)
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_wires_host_injections_resume_task_tools_and_budget() {
+        use zhuye_permissions::{
+            InMemoryPermissionStore, PermissionResolver, StorePermissionResolver,
+        };
+        use zhuye_protocol::RolloutRecorder;
+
+        struct StubRuntimePlugin;
+        #[async_trait::async_trait]
+        impl zhuye_plugin::RuntimePlugin for StubRuntimePlugin {
+            fn name(&self) -> &'static str {
+                "host-injected-stub"
+            }
+            async fn mount(
+                &self,
+                _ctx: zhuye_plugin::PluginMountContext,
+            ) -> Result<zhuye_plugin::PluginContributions, String> {
+                Ok(zhuye_plugin::PluginContributions::default())
+            }
+        }
+
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let tid = ThreadId::new();
+
+        // 预先落盘一条历史 rollout 记录，验证 `.resume(tid)` 水合历史消息与会话 ID。
+        let writer = zhuye_rollout::JsonlRolloutWriter::new(dir.path(), tid);
+        writer
+            .record(zhuye_protocol::RolloutRecord::session_meta(tid, "mock"))
+            .await
+            .unwrap();
+        let turn_id = zhuye_protocol::TurnId::new();
+        writer
+            .record(zhuye_protocol::RolloutRecord::message(
+                turn_id,
+                zhuye_protocol::MessageRole::User,
+                serde_json::json!("historical question"),
+            ))
+            .await
+            .unwrap();
+
+        let custom_registry = Arc::new(zhuye_llm::ModelRegistry::new());
+        let custom_recorder: Arc<dyn RolloutRecorder> = Arc::new(zhuye_protocol::NullRecorder);
+        let custom_resolver: Arc<dyn PermissionResolver> = Arc::new(StorePermissionResolver::new(
+            Arc::new(InMemoryPermissionStore::new()),
+        ));
+        let budget = zhuye_llm::task_budget::TaskBudgetLimits {
+            max_cost_usd: Some(3.5),
+            ..Default::default()
+        };
+
+        let agent = Zhuye::builder("mock")
+            .workspace(dir.path())
+            .with_rollout_dir(dir.path())
+            .with_telemetry(None)
+            .with_model_registry(Arc::clone(&custom_registry))
+            .with_rollout_recorder(Arc::clone(&custom_recorder))
+            .with_runtime_plugin(Arc::new(StubRuntimePlugin))
+            .resume(tid)
+            .with_task_budget(budget)
+            .with_permission_resolver(Arc::clone(&custom_resolver))
+            .build()
+            .expect("build with host injections");
+
+        assert!(Arc::ptr_eq(agent.thread().registry(), &custom_registry));
+        assert_eq!(agent.thread().config().session_id, Some(tid));
+        assert_eq!(
+            agent
+                .thread()
+                .config()
+                .task_budget_limits
+                .as_ref()
+                .and_then(|b| b.max_cost_usd),
+            Some(3.5)
+        );
+        assert!(agent.thread().config().permission_resolver.is_some());
+        assert_eq!(agent.thread().config().preload_messages.read().len(), 1);
+        let tools = agent.thread().tools().list();
+        assert!(tools.iter().any(|t| t == "TaskCreate"), "{tools:?}");
+        assert!(
+            agent
+                .thread()
+                .plugin_capabilities()
+                .active_plugins
+                .iter()
+                .any(|p| p == "host-injected-stub")
         );
     }
 }

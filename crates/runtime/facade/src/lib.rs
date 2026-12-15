@@ -116,17 +116,21 @@ pub use zhuye_rollout::JsonlRolloutWriter;
 // v1.x 读取侧:SDK 消费者(TUI / GUI)不依赖 cli 即可查询历史会话
 // —— 列表、按 id 定位、回放、markdown 导出、按模型统计。
 pub use zhuye_rollout::index::{
-    find_file_by_session_id, find_session_path, list_sessions, list_sessions_in_workspace,
+    TitleScanState, find_file_by_session_id, find_session_path, list_sessions,
+    list_sessions_in_workspace, strip_synthetic_prompt_wrappers,
 };
-pub use zhuye_rollout::{all_model_usage, replay, replay_path, session_stats, to_markdown};
+pub use zhuye_rollout::{
+    all_model_usage, replay, replay_blocking, replay_path, session_stats, to_markdown,
+};
 
 // ── Telemetry(v1.x 新暴露)────────────────────────────────────────────────
 // 数据记录 SDK 化:写入侧 `TelemetrySink` 由 `ZhuyeBuilder::with_telemetry`
 // 注入(默认按 `[telemetry]` config 自动构造);读取侧 API 让 TUI / GUI
 // 直接查询 model-io 全文(含 system prompt / 工具名 / usage)与 span 日志。
 pub use zhuye_telemetry::{
-    LangfuseConfig, LangfuseExporter, Level, ModelIoRecord, ModelRef, SpanStatus, TelemetrySink,
-    TraceEvent, UsageSnapshot, list_model_io_files, list_span_log_files, read_model_io_file,
+    LangfuseConfig, LangfuseExporter, Level, ModelIoRecord, ModelRef, SpanStatus, SpanTreeNode,
+    TelemetrySink, TraceEvent, UsageSnapshot, build_span_tree, list_model_io_files,
+    list_span_log_files, read_model_io_file, read_session_model_io, read_session_span_events,
     read_span_log_file, resolve_traces_dir,
 };
 
@@ -191,6 +195,9 @@ pub use zhuye_pipeline::{
     RecoveryAction, RecoveryPlan, RunJournal, TEAM_PIPELINE_TOML, TeamNodeRunner,
     execute_flow_with_checkpoint, run_team_pipeline, run_team_pipeline_with_team,
 };
+
+// ── 权限策略解析（PermissionResolver）──────────────────────────────────
+pub use zhuye_permissions::PermissionResolver;
 
 // ── 插件宿主体系(Plugin runtime & manifest)───────────────────────────────
 pub use zhuye_plugin::{

@@ -37,6 +37,8 @@ permissions   = { workspace = true }
 subagent      = { workspace = true }
 task          = { workspace = true }
 plugin        = { workspace = true }
+mcp           = { workspace = true }
+lsp           = { workspace = true }
 ast           = { workspace = true }
 goal          = { workspace = true }
 stream        = { workspace = true }
@@ -55,7 +57,6 @@ uuid                = { workspace = true }
 futures   = { workspace = true }
 tempfile  = "3"
 tokio     = { workspace = true, features = ["macros", "rt-multi-thread"] }
-mcp = { workspace = true }
 
 [lints]
 workspace = true

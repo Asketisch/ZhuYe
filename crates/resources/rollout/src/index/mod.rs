@@ -291,6 +291,101 @@ fn walk_with_discussion(
     Ok(())
 }
 
+/// 过滤合成上下文信封（`<system-reminder>` / `<environment_context>` / `<dynamic-context>` 等）与 `/goal` 续跑提示前缀，
+/// 避免模型或前端从合成包裹块中误提取会话标题。
+pub fn strip_synthetic_prompt_wrappers(raw: &str) -> String {
+    let mut text = raw.to_string();
+    for (open_tag, close_tag) in [
+        ("<system-reminder>", "</system-reminder>"),
+        ("<environment_context>", "</environment_context>"),
+        ("<dynamic-context", "</dynamic-context>"),
+    ] {
+        while let Some(start) = text.find(open_tag) {
+            if let Some(rel_end) = text[start..].find(close_tag) {
+                let end = start + rel_end + close_tag.len();
+                text.replace_range(start..end, " ");
+            } else {
+                text.truncate(start);
+                break;
+            }
+        }
+    }
+    let trimmed = text.trim();
+    // 若消息以 `/goal` 自动续跑模板开头，丢弃该合成段落或剥离模板前缀，防止其污染标题。
+    for synthetic_prefix in [
+        "[goal-mode]",
+        "Continue working toward the goal",
+        "Goal not yet achieved",
+    ] {
+        if trimmed.starts_with(synthetic_prefix) {
+            return String::new();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 增量扫描 rollout 记录以派生会话标题的状态机（单源供 `rollout::index`、`CLI` 与 `Desktop` 共用）。
+///
+/// 规则：
+/// - 跳过 `<system-reminder>` / `<environment_context>` / `/goal` 续跑模板等合成注入内容；
+/// - `derive_title` 在 O(1) 截断上限内取首条真实用户输入；
+/// - 显式重命名或模型生成标题优先级高于自动派生标题。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitleScanState {
+    derived: Option<String>,
+    explicit: Option<String>,
+}
+
+impl TitleScanState {
+    /// 构造空的标题扫描状态。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 喂入一条 `MessageRole::User` 文本；仅在尚未捕获真实派生标题时尝试派生。
+    pub fn observe_user_text(&mut self, text: &str) {
+        if self.derived.is_some() {
+            return;
+        }
+        let cleaned = strip_synthetic_prompt_wrappers(text);
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Some(t) = zhuye_protocol::derive_title(&cleaned) {
+            self.derived = Some(t);
+        }
+    }
+
+    /// 设置显式标题（用户 `/rename` 或 `RolloutRecord::SessionTitle`）。
+    pub fn set_explicit_title(&mut self, title: &str) {
+        if let Some(clean) = zhuye_protocol::derive_title(title) {
+            self.explicit = Some(clean);
+        }
+    }
+
+    /// 喂入单条 [`RolloutRecord`] 增量更新标题状态。
+    pub fn push_record(&mut self, record: &RolloutRecord) {
+        if let RolloutRecord::Message {
+            role: MessageRole::User,
+            content,
+            ..
+        } = record
+        {
+            self.observe_user_text(&extract_message_text(content));
+        }
+    }
+
+    /// 返回当前生效的派生或显式标题（显式优先）。
+    pub fn title(&self) -> Option<&str> {
+        self.explicit.as_deref().or(self.derived.as_deref())
+    }
+
+    /// 消费状态机并返回最终标题。
+    pub fn into_title(self) -> Option<String> {
+        self.explicit.or(self.derived)
+    }
+}
+
 /// 单次解析同时统计消息、标题和用量,避免长会话被重复反序列化。
 #[derive(Default)]
 struct SessionSummary {
@@ -306,7 +401,7 @@ struct SessionSummary {
 fn summarize_session(body: &str) -> SessionSummary {
     let mut summary = SessionSummary::default();
     let mut open_turns = std::collections::HashSet::new();
-    let mut saw_user = false;
+    let mut title_state = TitleScanState::new();
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -323,10 +418,7 @@ fn summarize_session(body: &str) -> SessionSummary {
                 content,
             } => {
                 open_turns.remove(&turn_id);
-                if !saw_user {
-                    summary.title = zhuye_protocol::derive_title(&extract_message_text(&content));
-                    saw_user = true;
-                }
+                title_state.observe_user_text(&extract_message_text(&content));
             }
             RolloutRecord::Message {
                 turn_id,
@@ -356,6 +448,7 @@ fn summarize_session(body: &str) -> SessionSummary {
             _ => {}
         }
     }
+    summary.title = title_state.into_title();
     summary
 }
 
@@ -482,6 +575,7 @@ fn parse_first_session_meta(path: &Path) -> Option<SessionInfo> {
 /// - 解析失败的行静默跳过(与 `replay` 一致,不刷屏)。
 /// - 找到首条即返回(短路与);无任何 User 消息 → `None`。
 fn first_user_message_title(body: &str) -> Option<String> {
+    let mut state = TitleScanState::new();
     for line in body.lines() {
         if line.trim().is_empty() {
             continue;
@@ -489,16 +583,12 @@ fn first_user_message_title(body: &str) -> Option<String> {
         let Ok(record) = serde_json::from_str::<RolloutRecord>(line) else {
             continue;
         };
-        if let RolloutRecord::Message {
-            role: MessageRole::User,
-            content,
-            ..
-        } = record
-        {
-            return zhuye_protocol::derive_title(&extract_message_text(&content));
+        state.push_record(&record);
+        if state.title().is_some() {
+            return state.into_title();
         }
     }
-    None
+    state.into_title()
 }
 
 /// [`first_user_message_title`] 的公开版 —— 供已持有 body 的调用方
@@ -1210,3 +1300,21 @@ pub fn find_checkpoint_for_turn(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod title_scan_tests {
+    use super::*;
+
+    #[test]
+    fn title_scan_state_skips_system_reminders_and_goal_continuation() {
+        let mut state = TitleScanState::new();
+        state.observe_user_text("<system-reminder>injected context</system-reminder>");
+        assert!(state.title().is_none());
+        state.observe_user_text("[goal-mode] verification failed");
+        assert!(state.title().is_none());
+        state.observe_user_text(
+            "<system-reminder>AGENTS rules</system-reminder>\n修复认证中间件的超时重试 bug",
+        );
+        assert_eq!(state.title(), Some("修复认证中间件的超时重试 bug"));
+    }
+}

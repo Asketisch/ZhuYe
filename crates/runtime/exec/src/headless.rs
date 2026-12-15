@@ -319,40 +319,12 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
     // F01:guard 接到注册表 —— 后续 MCP / plugin / runtime 工具注册时扫描定义。
     tools.set_prompt_guard(prompt_guard.clone(), guard_stats.clone());
 
-    // task 系统:默认 FileTaskStore 持久化,`--ephemeral-*` / HOME 缺失
-    // 时降级内存后端。
-    let task_store: Arc<dyn zhuye_task::TaskStore> = if args.ephemeral_tasks {
-        Arc::new(zhuye_task::InMemoryTaskStore::default())
-    } else {
-        match zhuye_task::FileTaskStore::with_default_home() {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "FileTaskStore 初始化失败,降级到 InMemoryTaskStore"
-                );
-                Arc::new(zhuye_task::InMemoryTaskStore::default())
-            }
-        }
-    };
-    let team_store: Arc<dyn zhuye_task::TeamStore> = if args.ephemeral_teams {
-        Arc::new(zhuye_task::InMemoryTeamStore::default())
-    } else {
-        match zhuye_task::FileTeamStore::with_default_home() {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "FileTeamStore 初始化失败,降级到 InMemoryTeamStore"
-                );
-                Arc::new(zhuye_task::InMemoryTeamStore::default())
-            }
-        }
-    };
-    let task_manager = Arc::new(
-        zhuye_task::TaskManager::new(task_store, team_store).with_hook_engine(hook_engine.clone()),
+    let task_manager = zhuye_session::ensure_coordinator_task_tools(
+        &tools,
+        &hook_engine,
+        args.ephemeral_tasks,
+        args.ephemeral_teams,
     );
-    zhuye_task::register_task_tools(&tools, task_manager.clone());
 
     // v1.4 D1:tokenizer feature 开启时注册 tiktoken 全局估算器
     // (set-once;失败仅 warn,回退启发式,不阻塞启动)。
@@ -432,59 +404,16 @@ fn cron_tick_secs() -> u64 {
         .map_or(DEFAULT, |secs: u64| secs.clamp(1, 3600))
 }
 
-/// v1.11 基建#8(重构):后台记忆整理节流 —— env
-/// `ZHUYE_MEMORY_CONSOLIDATE_SECS`(秒;0 = 关闭;缺省 / 非法值 = 默认
-/// 300;上限 86400 防误配)。
-fn memory_consolidate_interval_secs() -> u64 {
-    const DEFAULT: u64 = 300;
-    match std::env::var("ZHUYE_MEMORY_CONSOLIDATE_SECS") {
-        Ok(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT).min(86_400),
-        Err(_) => DEFAULT,
-    }
-}
+/// 委托 `zhuye_session::spawn_memory_consolidation_task` 启动后台记忆整理循环。
+#[cfg(test)]
+use zhuye_session::memory_consolidate_interval_secs;
 
-/// v1.11 基建#8(重构):后台记忆整理任务 —— **纯 exec 层时间节流**,
-/// 不订阅引擎事件(TurnComplete 只走 per-turn 通道,session 订阅者
-/// 收不到;精确的「每 N turns」语义在 core 无免费挂点)。
-///
-/// 归属说明:「定期整理」是宿主侧的运维特性,核心层只提供
-/// `Consolidator` 幂等纯函数(无变化不写盘);interval / 触发全部留在
-/// 本层,保证引擎循环稳定。`secs == 0` 显式关闭。
-fn spawn_memory_consolidation_task(workspace: &std::path::Path, agent_name: &str) {
-    // v1.11 M5a:sqlite 记忆后端下禁用后台文件整理 —— 它直接改写
-    // MEMORY.md,会绕过条目版本库(投影以 DB 为准,下次对账还会把
-    // 整理结果当外部编辑导回来);条目唯一性由 sqlite 写入路径保证。
-    if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
-        tracing::info!("sqlite 记忆后端:后台文件整理任务禁用(条目唯一性由写入路径保证)");
-        return;
-    }
-    let secs = memory_consolidate_interval_secs();
-    if secs == 0 {
-        return;
-    }
-    let user_data_dir = zhuye_config::data_path_or_relative(&[]);
-    let consolidator = Arc::new(zhuye_memory::Consolidator::new(
-        Arc::new(zhuye_memory::FileMemoryStore::with_user_data_dir(
-            workspace,
-            &user_data_dir,
-        )),
-        agent_name,
-    ));
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // interval 首 tick 立即返回 —— 首轮 run 跳过(会话刚开始,文件
-        // 尚未形成;冷启动空跑虽幂等但无意义)。
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let c = consolidator.clone();
-            // spawn_blocking:文件 I/O 不阻塞事件流;失败仅记日志
-            // (Consolidator::run 内部已逐 scope 降级)。
-            let _ = tokio::task::spawn_blocking(move || c.run()).await;
-        }
-    });
-    tracing::info!(secs, agent = %agent_name, "memory consolidation task spawned");
+fn spawn_memory_consolidation_task(
+    workspace: &std::path::Path,
+    agent_name: &str,
+    cancel: CancellationToken,
+) {
+    let _ = zhuye_session::spawn_memory_consolidation_task(workspace, agent_name, cancel);
 }
 
 /// 读取 autopilot driver tick 间隔;缺省 30 秒,允许测试和运维调小
@@ -760,6 +689,7 @@ async fn bootstrap_session(
 
     let audit_dir = zhuye_config::data_path_or_relative(&[]);
     let audit_log = zhuye_session::open_session_audit_log(Some(&audit_dir));
+    let cancel_for_session = cancel.clone();
     let mut cfg = zhuye_session::apply_zhuye_config(
         AgentConfig::new(model.clone(), workspace.clone()),
         &initial_cfg,
@@ -977,7 +907,7 @@ async fn bootstrap_session(
         Some(hook_engine),
     );
 
-    spawn_memory_consolidation_task(&workspace, agent_name);
+    spawn_memory_consolidation_task(&workspace, agent_name, cancel_for_session);
 
     let (prior_messages, unsettled_inputs) = match resume {
         Some(b) => (b.initial_messages.len(), b.unsettled_inputs.len()),

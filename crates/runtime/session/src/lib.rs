@@ -24,13 +24,16 @@ pub use config_map::{
 };
 pub use coordinator::{apply_coordinator_from_config, bootstrap_m5, configure_plugin_subagents};
 pub use extensions::{
-    mount_sync_bundled_plugins, mount_sync_bundled_plugins_with_selection,
-    register_session_m4_tools, session_side_channel_post_m4_hook, wire_cron_scheduler,
-    wire_goal_queue_plugin, wire_goal_queue_plugin_with_profile, wire_plugin_runtime_session,
+    bootstrap_lsp, bootstrap_mcp, ensure_coordinator_task_tools, mount_sync_bundled_plugins,
+    mount_sync_bundled_plugins_with_extras, mount_sync_bundled_plugins_with_selection,
+    register_mcp_resource_prompt_tools, register_session_m4_tools,
+    session_side_channel_post_m4_hook, wire_cron_scheduler, wire_goal_queue_plugin,
+    wire_goal_queue_plugin_with_profile, wire_plugin_runtime_session,
 };
 pub use hooks::{
-    AgentsMdHook, CrossSessionRecallHook, build_hook_engine, register_context_injection_hooks,
-    register_plan_and_edit_hooks,
+    AgentsMdHook, CrossSessionRecallHook, EnvContextHook, build_hook_engine,
+    memory_consolidate_interval_secs, register_context_injection_hooks,
+    register_plan_and_edit_hooks, spawn_memory_consolidation_task,
 };
 pub use m4::{M4BootstrapOptions, M4BootstrapOutput, NoopSummarizer, bootstrap_m4};
 pub use observability::{
@@ -42,8 +45,8 @@ pub use plugins::{
 };
 pub use queue_driver::start_queue_driver;
 pub use security::{
-    default_secrets_dir, in_memory_audit_log, open_session_audit_log, record_security_event,
-    resolve_secret_reference,
+    build_secret_chain, default_secrets_dir, in_memory_audit_log, open_session_audit_log,
+    record_security_event, resolve_secret_reference, resolve_secret_reference_with_config,
 };
 pub use side_channel::{
     SideChannelPostM4Hook, SideChannelSecurity, build_side_channel_driver,

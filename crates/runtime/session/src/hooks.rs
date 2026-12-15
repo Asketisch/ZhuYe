@@ -262,3 +262,98 @@ pub fn register_context_injection_hooks(
     };
     thread.register_hook(recall_hook);
 }
+
+/// 可选环境上下文首轮注入钩子（在首次 `UserPromptSubmit` 时注入 OS / workspace 概览，单源供宿主按需挂接）。
+pub struct EnvContextHook {
+    workspace: PathBuf,
+    injected: AtomicBool,
+}
+
+impl EnvContextHook {
+    /// 构造工作区环境上下文首轮注入钩子。
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            injected: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Hook for EnvContextHook {
+    fn name(&self) -> &str {
+        "env-context-inject"
+    }
+
+    fn description(&self) -> &str {
+        "会话首轮向模型提供工作区路径与运行平台环境概览"
+    }
+
+    fn events(&self) -> &[HookEventKind] {
+        &[HookEventKind::UserPromptSubmit]
+    }
+
+    async fn handle(&self, _event: &HookEvent) -> Result<HookDecision, HookError> {
+        if self.injected.swap(true, Ordering::AcqRel) {
+            return Ok(HookDecision::Allow);
+        }
+        let body = format!(
+            "<environment_context>\nworkspace: {}\nos: {} ({})\n</environment_context>",
+            self.workspace.display(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        Ok(HookDecision::InjectMessage(SystemMessage::new(body)))
+    }
+}
+
+/// 解析后台记忆整理周期（读 `ZHUYE_MEMORY_CONSOLIDATE_SECS`，0=关闭，默认 300s，上限 86400s）。
+pub fn memory_consolidate_interval_secs() -> u64 {
+    const DEFAULT: u64 = 300;
+    match std::env::var("ZHUYE_MEMORY_CONSOLIDATE_SECS") {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT).min(86_400),
+        Err(_) => DEFAULT,
+    }
+}
+
+/// 启动后台记忆整理循环（仅在非 sqlite 后端且周期 > 0 时激活，随 `cancel` 优雅退出）。
+///
+/// 由 `exec`、库门面与外部宿主共同复用，避免多端各自维护调度循环与 sqlite 排除逻辑。
+pub fn spawn_memory_consolidation_task(
+    workspace: &Path,
+    agent_name: &str,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
+        tracing::info!("sqlite 记忆后端:后台文件整理任务禁用(条目唯一性由写入路径保证)");
+        return None;
+    }
+    let secs = memory_consolidate_interval_secs();
+    if secs == 0 {
+        return None;
+    }
+    let user_data_dir = zhuye_config::data_path_or_relative(&[]);
+    let consolidator = Arc::new(zhuye_memory::Consolidator::new(
+        Arc::new(zhuye_memory::FileMemoryStore::with_user_data_dir(
+            workspace,
+            &user_data_dir,
+        )),
+        agent_name,
+    ));
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    let c = Arc::clone(&consolidator);
+                    let _ = tokio::task::spawn_blocking(move || c.run()).await;
+                }
+            }
+        }
+    });
+    tracing::info!(secs, agent = %agent_name, "memory consolidation task spawned");
+    Some(handle)
+}

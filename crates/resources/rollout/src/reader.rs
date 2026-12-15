@@ -109,6 +109,55 @@ pub async fn replay(base: &Path, session_id: ThreadId) -> Result<Vec<RolloutReco
     replay_paths(&candidate_paths).await
 }
 
+/// [`replay`] 的同步阻塞版 —— 供库门面同步 `ZhuyeBuilder::build()`（或在非 async 上下文）安全回放会话历史，
+/// 避免嵌套 `block_on` 触发 Tokio runtime panic。
+pub fn replay_blocking(
+    base: &Path,
+    session_id: ThreadId,
+) -> Result<Vec<RolloutRecord>, RolloutError> {
+    use std::io::BufRead as _;
+    let paths = session_files(base, session_id)?;
+    let mut candidate_paths = paths.clone();
+    if let Some(path) = paths.last()
+        && let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split('.').next())
+    {
+        candidate_paths.push(path.with_file_name(format!("{stem}.tool-journal")));
+    }
+    let mut combined = Vec::new();
+    let mut line = Vec::new();
+    for path in &candidate_paths {
+        if !path.exists() {
+            continue;
+        }
+        let file = std::fs::File::open(path)?;
+        let mut reader = std::io::BufReader::new(file);
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice::<RolloutRecord>(&line) {
+                Ok(r) => combined.push(r),
+                Err(e) => {
+                    if e.to_string().contains("unknown variant") {
+                        tracing::debug!(error = %e, "rollout: skip unknown variant (forward-compat)");
+                    } else {
+                        tracing::warn!(error = %e, "rollout: skip malformed line");
+                    }
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
 /// 按给定顺序读取记录;调用方负责排序和对账账本位置。
 pub(crate) async fn replay_paths(paths: &[PathBuf]) -> Result<Vec<RolloutRecord>, RolloutError> {
     let mut combined = Vec::new();

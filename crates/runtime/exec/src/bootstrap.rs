@@ -8,10 +8,8 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use zhuye_llm::SharedModelRegistry;
-use zhuye_lsp::{LspConnectionManager, LspLifecycleEvent, LspTool};
-use zhuye_mcp::{
-    McpConnectionManager, McpRuntimeSyncOptions, McpServerConfig, OnToolsSyncedCallback,
-};
+use zhuye_lsp::LspConnectionManager;
+use zhuye_mcp::{McpConnectionManager, OnToolsSyncedCallback};
 
 use zhuye_protocol::ThreadId;
 use zhuye_subagent::SubAgentFactory;
@@ -116,149 +114,24 @@ pub(crate) async fn bootstrap_m6(
     elicitation_waiters: zhuye_tools::McpElicitationWaiters,
     on_tools_synced: Option<OnToolsSyncedCallback>,
 ) -> Arc<McpConnectionManager> {
-    let manager = McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions {
+    zhuye_session::bootstrap_mcp(
+        initial_cfg,
+        event_tx,
         tools,
-        elicitation_waiters: Some(elicitation_waiters),
-        host_event_tx: Some(event_tx),
+        elicitation_waiters,
         on_tools_synced,
-    });
-    let configs = match initial_cfg.mcp_server_configs() {
-        Ok(c) if c.is_empty() => return manager,
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "MCP config invalid; skipping all MCP servers");
-            return manager;
-        }
-    };
-
-    for cfg_shape in &configs {
-        let cfg: McpServerConfig = McpServerConfig::from(cfg_shape.clone());
-        let manager_clone = manager.clone();
-        tokio::spawn(async move {
-            if let Err(e) = manager_clone.start_server(cfg.clone()).await {
-                tracing::warn!(
-                    server = %cfg.name,
-                    error = %e,
-                    "MCP server failed to start"
-                );
-            }
-        });
-    }
-    tracing::info!(
-        mcp_servers = configs.len(),
-        "MCP bootstrap: spawning start tasks"
-    );
-    manager
+    )
+    .await
 }
 
-/// v0.5: 启动 LSP server 集合并注册 `lsp` 工具。
-///
-/// 流程(完全镜像 `bootstrap_m6`):
-/// 0. `lsp_plugin_disabled` = lsp 门控插件显式禁用(`[plugins]
-///    .disabled_plugins` 含 "lsp")→ 整体关闭(见函数体注释)。
-/// 1. 校验 `[lsp_servers]` 配置,失败 → warn + 整段跳过。
-/// 2. 构造 `LspConnectionManager` + 内置 mpsc channel `internal_tx` →
-///    `LspLifecycleEvent`,由后台 task 转成
-///    `EventMsg::LspServerStarted/Failed` 推到 `event_tx`。
-/// 3. 单例注册 `LspTool` 到 `ToolRegistry::Runtime`(`lsp` 走 single tool
-///    + `action` enum 分派,不需要 per-method 注册)。
-/// 4. 返回 `Arc<LspConnectionManager>`,给 reload task 用于 diff 重启(Phase B)。
-///
-/// 单 server 启动失败仅 warn,不阻塞其它 server 与 agent 启动。
+/// v0.5: 启动 LSP server 集合并注册 `lsp` 工具（委托 `zhuye_session::bootstrap_lsp` 单源）。
 pub(crate) async fn bootstrap_lsp(
     initial_cfg: &zhuye_config::ZhuyeConfig,
     event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
     tools: Arc<ToolRegistry>,
     lsp_plugin_disabled: bool,
 ) -> Option<Arc<LspConnectionManager>> {
-    // lsp 门控插件(默认关):激活始终需要 `[lsp_servers]` 定义(config
-    // 路径,语义不变);插件承载**粗粒度开关** —— 显式禁用
-    // (`[plugins].disabled_plugins` 含 "lsp")时即使有配置也整体关闭
-    // (lsp 工具不注册、server 不启动)。插件启用是无独立效果的显式
-    // 表态(无 [lsp_servers] 定义时本函数同样因空配置返回 None)。
-    if lsp_plugin_disabled {
-        tracing::info!("lsp plugin explicitly disabled; skipping LSP bootstrap");
-        return None;
-    }
-    let configs = match initial_cfg.lsp_server_configs() {
-        Ok(c) if c.is_empty() => return None,
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "LSP config invalid; skipping all LSP servers");
-            return None;
-        }
-    };
-    let (internal_tx, mut internal_rx) = tokio::sync::mpsc::channel::<LspLifecycleEvent>(32);
-    let manager = Arc::new(LspConnectionManager::new(internal_tx));
-
-    // 后台 task:internal event → protocol Event → event_tx。
-    let event_tx_clone = event_tx;
-    tokio::spawn(async move {
-        while let Some(evt) = internal_rx.recv().await {
-            let msg = match evt {
-                LspLifecycleEvent::Started {
-                    server,
-                    methods,
-                    language_ids,
-                } => zhuye_protocol::EventMsg::LspServerStarted(
-                    zhuye_protocol::LspServerStartedEvent {
-                        server,
-                        methods,
-                        language_ids,
-                    },
-                ),
-                LspLifecycleEvent::Failed {
-                    server,
-                    error,
-                    will_retry,
-                } => zhuye_protocol::EventMsg::LspServerFailed(
-                    zhuye_protocol::LspServerFailedEvent {
-                        server,
-                        error,
-                        will_retry,
-                    },
-                ),
-                LspLifecycleEvent::Stopped { server: _ } => continue,
-            };
-            if event_tx_clone
-                .send(zhuye_protocol::Event::new(
-                    zhuye_protocol::EVENT_ID_NONE,
-                    msg,
-                ))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    // 单例 LspTool 注册(对照 exec/lib.rs:794 的 register_if_absent 调用)。
-    let tool = Arc::new(LspTool::new(manager.clone()));
-    // v1.3:走 `register_runtime_tool` 应用 Runtime 源安全 floor。
-    tools.register_runtime_tool(tool);
-
-    // 并发启动每个 server。
-    for cfg_shape in &configs {
-        let cfg: zhuye_lsp::LspServerConfig = match cfg_shape.clone().try_into() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "LSP config shape→strong-type conversion failed");
-                continue;
-            }
-        };
-        let mgr = manager.clone();
-        tokio::spawn(async move {
-            if let Err(e) = mgr.start_server(cfg).await {
-                tracing::warn!(error = %e, "LSP server failed to start");
-            }
-        });
-    }
-    tracing::info!(
-        lsp_servers = configs.len(),
-        "LSP bootstrap: spawning start tasks"
-    );
-    Some(manager)
+    zhuye_session::bootstrap_lsp(initial_cfg, event_tx, tools, lsp_plugin_disabled).await
 }
 
 /// 读取先前 session 的 JSONL,重建适用于 `AgentThread` 继续运行的初始

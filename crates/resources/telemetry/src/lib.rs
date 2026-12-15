@@ -39,6 +39,7 @@ pub use model::{
 };
 pub use sink::{TelemetrySink, TurnSpan, resolve_traces_dir};
 pub use writer::{
-    ModelIoWriter, SpanLogWriter, list_model_io_files, list_span_log_files, read_model_io_file,
+    ModelIoWriter, SpanLogWriter, SpanTreeNode, build_span_tree, list_model_io_files,
+    list_span_log_files, read_model_io_file, read_session_model_io, read_session_span_events,
     read_span_log_file,
 };

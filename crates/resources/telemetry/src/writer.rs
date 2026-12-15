@@ -357,6 +357,115 @@ pub fn read_model_io_file(path: &Path) -> Vec<ModelIoRecord> {
     out
 }
 
+/// Span 树节点（供 CLI / Desktop TraceView 直接渲染层级结构，避免多端各自拼装）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SpanTreeNode {
+    /// 当前节点的 Span 事件。
+    pub event: TraceEvent,
+    /// 按时间顺序排列的子 Span 节点列表。
+    pub children: Vec<SpanTreeNode>,
+}
+
+/// 根据 `span_id` / `parent_span_id` 将平铺 [`TraceEvent`] 组装为层级森林。
+///
+/// 缺失父节点的孤儿事件直接作为根节点输出，同父兄弟节点保持输入时间序。
+pub fn build_span_tree(events: &[TraceEvent]) -> Vec<SpanTreeNode> {
+    use std::collections::{HashMap, HashSet};
+    let present_ids: HashSet<&str> = events.iter().map(|e| e.span_id.as_str()).collect();
+    let mut children_by_parent: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut root_indices = Vec::new();
+    for (idx, ev) in events.iter().enumerate() {
+        match ev.parent_span_id.as_deref() {
+            Some(pid) if pid != ev.span_id && present_ids.contains(pid) => {
+                children_by_parent.entry(pid).or_default().push(idx);
+            }
+            _ => root_indices.push(idx),
+        }
+    }
+    fn build_node(
+        idx: usize,
+        events: &[TraceEvent],
+        children_by_parent: &HashMap<&str, Vec<usize>>,
+        visited: &mut HashSet<usize>,
+    ) -> Option<SpanTreeNode> {
+        if !visited.insert(idx) {
+            return None;
+        }
+        let ev = &events[idx];
+        let mut children = Vec::new();
+        if let Some(child_idxs) = children_by_parent.get(ev.span_id.as_str()) {
+            for &cidx in child_idxs {
+                if let Some(child) = build_node(cidx, events, children_by_parent, visited) {
+                    children.push(child);
+                }
+            }
+        }
+        Some(SpanTreeNode {
+            event: ev.clone(),
+            children,
+        })
+    }
+    let mut visited = HashSet::new();
+    let mut roots = Vec::new();
+    for ridx in root_indices {
+        if let Some(node) = build_node(ridx, events, &children_by_parent, &mut visited) {
+            roots.push(node);
+        }
+    }
+    roots
+}
+
+/// 按时间升序读取指定 `session_id` 在最近 `days` 天（含 `.N.jsonl` 轮转副本）的全部 span 事件。
+pub fn read_session_span_events(base_dir: &Path, session_id: &str, days: usize) -> Vec<TraceEvent> {
+    let mut paths = Vec::new();
+    let log_dir = base_dir.join(SPAN_LOG_SUBDIR);
+    let now = Utc::now();
+    for i in (0..days.max(1)).rev() {
+        let day = now - chrono::Duration::days(i as i64);
+        let day_str = day.format("%Y-%m-%d").to_string();
+        let stem = format!("zhuye-{day_str}");
+        for n in (1..=MAX_ROTATED_FILES).rev() {
+            let p = log_dir.join(format!("{stem}.{n}.jsonl"));
+            if p.exists() {
+                paths.push(p);
+            }
+        }
+        let active = log_dir.join(format!("{stem}.jsonl"));
+        if active.exists() {
+            paths.push(active);
+        }
+    }
+    let mut events = Vec::new();
+    for path in paths {
+        for ev in read_span_log_file(&path) {
+            if ev.session_id.as_deref() == Some(session_id) {
+                events.push(ev);
+            }
+        }
+    }
+    events.sort_by_key(|e| e.timestamp);
+    events
+}
+
+/// 按时间升序读取指定 `session_id` 的完整 `model-io` 记录（包含轮转 `.N.jsonl` 与活跃文件）。
+pub fn read_session_model_io(base_dir: &Path, session_id: &str) -> Vec<ModelIoRecord> {
+    let dir = base_dir.join(MODEL_IO_SUBDIR);
+    let stem = format!("model-io-sess_{session_id}");
+    let mut out = Vec::new();
+    for n in (1..=MAX_ROTATED_FILES).rev() {
+        let p = dir.join(format!("{stem}.{n}.jsonl"));
+        if p.exists() {
+            out.extend(read_model_io_file(&p));
+        }
+    }
+    let active = dir.join(format!("{stem}.jsonl"));
+    if active.exists() {
+        out.extend(read_model_io_file(&active));
+    }
+    out.sort_by_key(|r| r.started_at);
+    out
+}
+
 /// 读一个 span 日志文件的全部事件(逐行解析,跳过坏行)。
 pub fn read_span_log_file(path: &Path) -> Vec<TraceEvent> {
     let Ok(content) = fs::read_to_string(path) else {
@@ -488,5 +597,53 @@ mod tests {
         let events = read_span_log_file(&path);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, "x");
+    }
+
+    #[test]
+    fn build_span_tree_and_session_readers_aggregate_rotated_files() {
+        let dir = tempdir().unwrap();
+        let w = SpanLogWriter::new(dir.path());
+        let trace = new_trace_id();
+        let root_id = new_span_id();
+        let child_id = new_span_id();
+
+        let mut root = make_event(&trace, &root_id);
+        root.event = "turn.start".into();
+        let mut child = make_event(&trace, &child_id);
+        child.parent_span_id = Some(root_id.clone());
+        child.event = "model.call".into();
+        let mut other = make_event(&trace, &new_span_id());
+        other.session_id = Some("other-session".into());
+        w.append(&root);
+        w.append(&child);
+        w.append(&other);
+
+        let events = read_session_span_events(dir.path(), "s1", 1);
+        assert_eq!(events.len(), 2);
+        let tree = build_span_tree(&events);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].event.span_id, root_id);
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].event.span_id, child_id);
+
+        let mio = ModelIoWriter::new(dir.path(), "s1");
+        mio.append(&ModelIoRecord {
+            started_at: Utc::now(),
+            completed_at: Utc::now(),
+            duration_ms: 42,
+            attempt: 1,
+            request_id: "req-tree".into(),
+            trace_id: trace,
+            turn_id: None,
+            session_id: "s1".into(),
+            query_source: "main".into(),
+            model: crate::model::ModelRef::default(),
+            request: serde_json::json!({}),
+            response: serde_json::json!({}),
+            usage: crate::model::UsageSnapshot::default(),
+        });
+        let recs = read_session_model_io(dir.path(), "s1");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].request_id, "req-tree");
     }
 }

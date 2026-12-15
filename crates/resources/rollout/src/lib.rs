@@ -46,8 +46,11 @@ pub use export::{
     MAX_MARKDOWN_CHARS, MarkdownExport, export_session_markdown, exports_dir, render_transcript,
     render_usage_section, to_markdown,
 };
-pub use index::{all_model_usage, derive_title_from_body, resolve_display_title, session_stats};
-pub use reader::{replay, replay_path};
+pub use index::{
+    TitleScanState, all_model_usage, derive_title_from_body, resolve_display_title, session_stats,
+    strip_synthetic_prompt_wrappers,
+};
+pub use reader::{replay, replay_blocking, replay_path};
 pub use search::{SearchHit, SearchOptions, search_sessions};
 pub use writer::JsonlRolloutWriter;
 
