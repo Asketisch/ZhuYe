@@ -247,23 +247,47 @@ fn truncate_message(
     match msg {
         ChatMessage::Tool(t) => {
             // content 是 Vec<ContentBlock>(可能含 Image 块)。
-            // 仅按长度截断 Text 块;Image 块原样保留(二进制,
-            // 不计入字符/行预算)。
+            // 仅按长度截断 Text 块;Image/Audio/Document 块原样保留(非纯文本)。
+            // 修复原因/依据:此前每个 Text 块各自按 cfg.max_tool_result_chars 独立截断,
+            // 导致 [loop-guard advisory + read 正文] 等多块工具结果绕过单条消息字符预算。
+            // 现改为同条 ToolResult 跨文本块共享 remaining_chars 预算,并在预算耗尽时折叠溢出块。
             let mut changed = false;
+            let text_block_count = t
+                .content
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Text { .. }))
+                .count();
+            let multi_text = text_block_count > 1;
+            let mut remaining_chars = cfg.max_tool_result_chars;
             let mut new_blocks: Vec<ContentBlock> = Vec::with_capacity(t.content.len());
             for b in t.content {
                 match b {
                     ContentBlock::Text { text } => {
-                        let truncated = truncate_tool_result(
+                        if multi_text && remaining_chars == 0 {
+                            changed = true;
+                            continue;
+                        }
+                        let mut truncated = truncate_tool_result(
                             &t.call_id,
                             &text,
-                            cfg.max_tool_result_chars,
+                            remaining_chars,
                             cfg.max_tool_result_lines,
                             call_id_map,
                         );
+                        if multi_text
+                            && remaining_chars < cfg.max_tool_result_chars
+                            && truncated.chars().count() > remaining_chars
+                        {
+                            let clipped = truncate_chars(&text, remaining_chars);
+                            if clipped.chars().count() < truncated.chars().count() {
+                                truncated = clipped;
+                            }
+                        }
                         if truncated != text {
                             changed = true;
                         }
+                        let used = text.chars().count().min(truncated.chars().count());
+                        remaining_chars = remaining_chars.saturating_sub(used);
                         new_blocks.push(ContentBlock::Text { text: truncated });
                     }
                     other @ (ContentBlock::Image { .. }
@@ -334,7 +358,7 @@ pub fn truncate_tool_result(
     } else if BASH_LIKE_TOOLS.contains(&name) {
         keep_tail_lines(content, max_lines.max(30))
     } else if READ_LIKE_TOOLS.contains(&name) {
-        keep_head_tail_lines(content, max_lines.max(20) / 2)
+        keep_head_tail_lines(content, max_lines.max(20) / 2, max_chars)
     } else if name.starts_with("call_") {
         // 子 agent 结果
         truncate_chars(content, max_chars.max(3000))
@@ -370,7 +394,7 @@ fn keep_tail_lines(s: &str, n: usize) -> String {
     out
 }
 
-fn keep_head_tail_lines(s: &str, n: usize) -> String {
+fn keep_head_tail_lines(s: &str, n: usize, max_chars: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let half = n.max(10);
     if lines.len() <= half * 2 {
@@ -378,12 +402,12 @@ fn keep_head_tail_lines(s: &str, n: usize) -> String {
         //
         // 修复原因:此前此分支直接原样返回,于是**单行超长内容**(minified
         // JS、单行 JSON、base64、压缩后的源码等常见形态)完全绕过了
-        // `MAX_TOOL_RESULT_CHARS` 字符预算 —— read 一个超长单行文件,
+        // 字符预算 —— read 一个超长单行文件,
         // 工具结果可以无限膨胀,占满整个上下文窗口。其后果是压缩器判定
         // `nothing_prunable` → 策略 Noop → rapid-refill 守卫拿不到
         // 「压缩发生过」的锚点 → 熔断永不触发(死循环而非熔断收口)。
-        // 修复后:单行内容按字符截断,多行内容才走头尾保留。
-        return truncate_chars(s, MAX_TOOL_RESULT_CHARS);
+        // 修复后:单行内容按传入字符预算截断,多行内容才走头尾保留。
+        return truncate_chars(s, max_chars);
     }
     let head: Vec<&str> = lines[..half].to_vec();
     let tail: Vec<&str> = lines[lines.len() - half..].to_vec();
@@ -812,6 +836,56 @@ mod tests {
             "after_tokens={} 应低于 target={}",
             r.after_tokens,
             cfg.target_tokens
+        );
+    }
+
+    #[test]
+    fn phase1_shares_char_budget_across_multiple_text_blocks() {
+        let msgs = vec![
+            ChatMessage::User(UserContent {
+                blocks: vec![ContentBlock::text("read loop")],
+            }),
+            ChatMessage::Assistant(AssistantContent {
+                text: None,
+                tool_calls: vec![zhuye_llm::ToolCallRequest {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "small.txt"}),
+                }],
+                thinking: None,
+                ..Default::default()
+            }),
+            ChatMessage::Tool(ToolResult {
+                call_id: "c1".into(),
+                content: vec![
+                    ContentBlock::text("[loop-guard] advisory: repeated read\n".repeat(3)),
+                    ContentBlock::text("z".repeat(420)),
+                ],
+                is_error: false,
+            }),
+        ];
+        let cfg = SmartPruneConfig {
+            trigger_tokens: 10,
+            target_tokens: 1,
+            keep_recent: 10,
+            ..Default::default()
+        };
+        let (out, r) = smart_prune(msgs, &cfg);
+        assert!(r.was_compacted);
+        let ChatMessage::Tool(t) = &out[2] else {
+            panic!("expected tool message");
+        };
+        let total_chars: usize = t
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.chars().count()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            total_chars < 350,
+            "多文本块合并长度应受 MAX_TOOL_RESULT_CHARS 约束, actual={total_chars}"
         );
     }
 }

@@ -114,7 +114,12 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-/// 默认启发式估算器:ASCII 按 chars / 3.5，CJK 按 ~1.5 tokens/char，向上取整。
+/// 默认启发式估算器:ASCII 按 chars / 3.5，CJK 按 ~1.0 tokens/char，向上取整。
+///
+/// 修复原因/依据:此前曾使用 1.5 token/CJK 字，但现代模型（o200k/Claude/Qwen）
+/// 下常用中文约为 0.8~1.0 token/字；1.5 会把 `<system-reminder>` 等框架中文
+/// 提示放大约 50%，使无 tiktoken 特性路径下上下文水位虚高、提前触发压缩并影响
+/// rapid-refill 锚点回落判定。
 pub struct HeuristicEstimator;
 
 impl TokenEstimator for HeuristicEstimator {
@@ -128,7 +133,7 @@ impl TokenEstimator for HeuristicEstimator {
                 other += 1;
             }
         }
-        ((cjk as f64) * 1.5 + (other as f64) / 3.5).ceil() as u32
+        ((cjk as f64) + (other as f64) / 3.5).ceil() as u32
     }
 }
 
@@ -391,9 +396,9 @@ mod tests {
 
     #[test]
     fn cjk_and_document_blocks_are_estimated_without_underflow() {
-        // 10 个汉字按 1.5 token/字应估算为 15（旧启发式 ceil(10/3.5)=3 严重低估）。
+        // 10 个汉字按 1.0 token/字应估算为 10（旧启发式 ceil(10/3.5)=3 严重低估）。
         let cjk = estimate_messages(&[ChatMessage::System("中文词元密度校准十例".into())]);
-        assert_eq!(cjk, 15);
+        assert_eq!(cjk, 10);
 
         let doc_with_text = estimate_messages(&[ChatMessage::User(UserContent {
             blocks: vec![ContentBlock::Document {

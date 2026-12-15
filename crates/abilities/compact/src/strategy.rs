@@ -497,6 +497,18 @@ impl Compactor {
         if scaled_tokens(after_sp_tokens, scale) < self.cfg.target_tokens() {
             // 只在两个阶段均未修改消息时返回 Noop，避免丢弃前一阶段的成果。
             if !mc_report.was_compacted && !sp_report.was_compacted {
+                if force
+                    && let Some(outcome) = self.forced_local_fallback(
+                        &after_sp,
+                        before_tokens,
+                        scale,
+                        reported,
+                        extra_preserve_tools,
+                        offload,
+                    )
+                {
+                    return outcome;
+                }
                 log_compaction_decision(
                     "noop",
                     after_sp_tokens,
@@ -644,6 +656,18 @@ impl Compactor {
         // 会话被幽灵压缩引爆熔断)。空压一律降级为 Noop(不回写列表、
         // 不上膛守卫)。
         if !mc_report.was_compacted && !sp_report.was_compacted {
+            if force
+                && let Some(outcome) = self.forced_local_fallback(
+                    &after_sp,
+                    before_tokens,
+                    scale,
+                    reported,
+                    extra_preserve_tools,
+                    offload,
+                )
+            {
+                return outcome;
+            }
             log_compaction_decision(
                 "noop",
                 after_sp_tokens,
@@ -697,6 +721,88 @@ impl Compactor {
             ),
             summary_text: None,
         }
+    }
+
+    /// 手动强制压缩（`/compact`）在常规保留窗口 + 摘要失败均未改变消息时的兜底收紧：
+    /// 修复原因/依据: 默认 `keep_recent_microcompact=30` / `keep_recent_smart_prune=40`
+    /// 在短会话（例如 10~35 条消息且离线/摘要失败）下会把历史全部划入保留区，导致一次性的
+    /// `force_compact_next` 被当作 `Noop` 静默吞掉；此时按 `KEEP_RECENT_DEFAULT` 收紧重跑一次本地压缩。
+    fn forced_local_fallback(
+        &self,
+        messages: &[ChatMessage],
+        before_tokens: u32,
+        scale: f64,
+        reported: Option<u32>,
+        extra_preserve_tools: &[String],
+        offload: Option<MicrocompactOffloadFn<'_>>,
+    ) -> Option<CompactionOutcome> {
+        let tight_mc = self
+            .cfg
+            .keep_recent_microcompact
+            .min(crate::microcompact::KEEP_RECENT_DEFAULT);
+        let tight_sp = self
+            .cfg
+            .keep_recent_smart_prune
+            .min(crate::microcompact::KEEP_RECENT_DEFAULT + 1);
+        if messages.len() <= tight_mc && messages.len() <= tight_sp {
+            return None;
+        }
+        let mc_cfg = MicrocompactConfig {
+            trigger_tokens: self.cfg.trigger_tokens,
+            keep_recent: tight_mc,
+            trigger_ratio: self.cfg.microcompact_ratio,
+            calibration_scale: scale,
+            force: true,
+        };
+        let (after_mc, mc_report) =
+            microcompact_with_policy(messages.to_vec(), &mc_cfg, extra_preserve_tools, offload);
+        let sp_cfg = SmartPruneConfig {
+            trigger_tokens: self.cfg.trigger_tokens,
+            keep_recent: tight_sp,
+            target_tokens: 0,
+            calibration_scale: scale,
+            force: true,
+            ..Default::default()
+        };
+        let (after_sp, sp_report) = smart_prune(after_mc, &sp_cfg);
+        if !mc_report.was_compacted && !sp_report.was_compacted {
+            return None;
+        }
+        let after_tokens = estimate_messages(&after_sp);
+        let strategy = if sp_report.was_compacted {
+            ContextCompactedStrategy::SmartPrune
+        } else {
+            ContextCompactedStrategy::Microcompact
+        };
+        log_compaction_decision(
+            if sp_report.was_compacted {
+                "smart_prune"
+            } else {
+                "microcompact"
+            },
+            after_tokens,
+            scale,
+            reported,
+            self.cfg.trigger_tokens,
+            "forced_tight_fallback",
+        );
+        Some(CompactionOutcome::Applied {
+            messages: after_sp,
+            event: ContextCompactedEvent {
+                strategy,
+                removed_messages: mc_report.removed_count + sp_report.removed_count,
+                before_tokens,
+                after_tokens,
+            },
+            memory_write: None,
+            micro_changed: mc_report.removed_count,
+            pruned: sp_report.removed_count,
+            truncated: sp_report.truncated_count,
+            below_trigger: below_trigger(after_tokens, scale, self.cfg.trigger_tokens),
+            refill_armed: scale < 3.0
+                && below_trigger(after_tokens, scale, self.cfg.trigger_tokens),
+            summary_text: None,
+        })
     }
 }
 
@@ -1811,5 +1917,60 @@ mod tests {
         let outcome = c.compact_outcome(&msgs, None, None, None, false).await;
         assert!(matches!(outcome, CompactionOutcome::Applied { .. }));
         assert_eq!(*mock.seen.lock().unwrap().last().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn forced_compact_tightens_keep_recent_when_summarizer_fails_on_short_session() {
+        let c = Compactor::new(
+            CompactorConfig {
+                trigger_tokens: 10_000,
+                keep_recent_microcompact: 30,
+                keep_recent_smart_prune: 40,
+                summarize_after: true,
+                ..Default::default()
+            },
+            Arc::new(MockSummarizer {
+                canned: String::new(),
+                fail: true,
+            }),
+        );
+        // 12 条消息（远小于 30/40），常规保留窗口会让强制压缩空转成 Noop。
+        let mut msgs = vec![ChatMessage::User(UserContent {
+            blocks: vec![ContentBlock::text("请梳理工作区")],
+        })];
+        for i in 0..4 {
+            let cid = format!("c{i}");
+            msgs.push(ChatMessage::Assistant(AssistantContent {
+                text: None,
+                tool_calls: vec![ToolCallRequest {
+                    id: cid.clone(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "f.txt"}),
+                }],
+                thinking: None,
+                ..Default::default()
+            }));
+            msgs.push(ChatMessage::Tool(ToolResult {
+                call_id: cid,
+                content: vec![ContentBlock::text("y".repeat(400))],
+                is_error: false,
+            }));
+        }
+        msgs.push(ChatMessage::User(UserContent {
+            blocks: vec![ContentBlock::text("继续")],
+        }));
+
+        let outcome = c
+            .compact_outcome(&msgs, None, Some(u32::MAX), None, true)
+            .await;
+        match outcome {
+            CompactionOutcome::Applied { event, .. } => {
+                assert_eq!(event.before_tokens, u32::MAX);
+                assert!(event.after_tokens < estimate_messages(&msgs));
+            }
+            CompactionOutcome::Noop { reason, .. } => {
+                panic!("强制压缩在短会话下应走收紧兜底而非 Noop: {reason}");
+            }
+        }
     }
 }
