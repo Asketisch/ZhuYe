@@ -11,10 +11,12 @@
 //! 可选命令校验(复用 hooks verification 的 run_command 思路):
 //! exit 0 作为 AND 条件 —— LLM 判 met 且命令通过才算真完成。
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -27,6 +29,101 @@ use crate::state::GoalVerdict;
 
 /// verify_command 的超时(对齐 hooks VerificationHook 的 5 分钟)。
 const VERIFY_CMD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// 校验命令单路 stdout/stderr 内存捕获上限，防止海量构建日志撑爆内存。
+const MAX_VERIFY_CAPTURE_BYTES: usize = 64 * 1024;
+/// 注入续跑 prompt 的尾部摘要最大字符数。
+const MAX_VERIFY_EXCERPT_CHARS: usize = 2_000;
+
+/// 命令式校验的结构化结果（含退出状态与截断日志）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandVerifyOutcome {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub output_excerpt: String,
+}
+
+/// [`GoalVerifier`] 单轮目标校验入参。
+#[derive(Debug, Clone)]
+pub struct GoalVerifyRequest {
+    pub goal: String,
+    pub work_context: String,
+    pub verify_command: Option<String>,
+    pub workspace: PathBuf,
+    pub model: Option<String>,
+    pub verify_timeout: Option<Duration>,
+}
+
+/// [`GoalVerifier`] 单轮目标校验结果。
+#[derive(Debug, Clone)]
+pub struct GoalVerifyOutput {
+    pub verdict: GoalVerdict,
+    pub command_outcome: Option<CommandVerifyOutcome>,
+}
+
+/// 可插拔目标校验器抽象（支持注入文件验证、Diff 核验、多裁判或自定义检查器）。
+#[async_trait]
+pub trait GoalVerifier: Send + Sync {
+    /// 评估当前回合是否完成目标，并返回结构化判定与可选命令校验详情。
+    async fn verify_turn(
+        &self,
+        req: &GoalVerifyRequest,
+        cancel: &CancellationToken,
+    ) -> Result<GoalVerifyOutput, VerifyError>;
+}
+
+/// 默认目标校验器：独立 LLM 证据自校验 + 可选工作区命令 `AND` 门禁。
+pub struct DefaultGoalVerifier {
+    client: Arc<dyn ModelClient>,
+    telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
+}
+
+impl DefaultGoalVerifier {
+    pub fn new(
+        client: Arc<dyn ModelClient>,
+        telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
+    ) -> Self {
+        Self { client, telemetry }
+    }
+}
+
+#[async_trait]
+impl GoalVerifier for DefaultGoalVerifier {
+    async fn verify_turn(
+        &self,
+        req: &GoalVerifyRequest,
+        cancel: &CancellationToken,
+    ) -> Result<GoalVerifyOutput, VerifyError> {
+        let verdict = verify_with_model(
+            &req.goal,
+            &req.work_context,
+            self.client.as_ref(),
+            req.model.as_deref(),
+            cancel,
+            self.telemetry.as_ref(),
+        )
+        .await?;
+        let command_outcome = if let Some(cmd) = req.verify_command.as_deref()
+            && verdict.is_met()
+        {
+            Some(
+                run_verify_command_detailed(
+                    cmd,
+                    &req.workspace,
+                    cancel,
+                    req.verify_timeout.unwrap_or(VERIFY_CMD_TIMEOUT),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        Ok(GoalVerifyOutput {
+            verdict,
+            command_outcome,
+        })
+    }
+}
 
 /// 校验一个目标是否达成。发起 LLM 自校验(必须),可选跑 verify_command。
 ///
@@ -61,7 +158,7 @@ pub async fn verify_with_model(
             blocks: vec![ContentBlock::Text { text: prompt }],
         })],
         system: SystemBlocks(vec![SystemBlock {
-            text: verifier_system_prompt(),
+            text: verifier_system_prompt(model),
             cache_control: None,
             ephemeral: false,
         }]),
@@ -144,15 +241,42 @@ pub async fn run_verify_command_with_cancel_and_timeout(
     cancel: &CancellationToken,
     cmd_timeout: std::time::Duration,
 ) -> bool {
-    if cmd.trim().is_empty() || cancel.is_cancelled() {
-        return !cancel.is_cancelled();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_verify_command_detailed(cmd, &cwd, cancel, cmd_timeout)
+        .await
+        .passed
+}
+
+/// 在指定工作区目录和 OS 沙箱约束下执行 `verify_command`，返回通过状态、退出码与截断日志。
+pub async fn run_verify_command_detailed(
+    cmd: &str,
+    workspace: &Path,
+    cancel: &CancellationToken,
+    cmd_timeout: Duration,
+) -> CommandVerifyOutcome {
+    if cmd.trim().is_empty() {
+        return CommandVerifyOutcome {
+            passed: !cancel.is_cancelled(),
+            ..Default::default()
+        };
+    }
+    if cancel.is_cancelled() {
+        return CommandVerifyOutcome::default();
     }
     let sandbox = zhuye_sandbox::OsSandbox::from_env();
     if let Err(reason) = sandbox.enforce_or_fail() {
         tracing::warn!(reason = %reason, "goal verify command rejected by sandbox policy");
-        return false;
+        return CommandVerifyOutcome {
+            passed: false,
+            output_excerpt: format!("sandbox rejected verify_command: {reason}"),
+            ..Default::default()
+        };
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let cwd = if workspace.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        workspace.to_path_buf()
+    };
     let mut command = match sandbox.status() {
         zhuye_sandbox::OsSandboxStatus::Seatbelt => match sandbox.seatbelt_argv(&cwd, cmd) {
             Ok((bin, args)) => {
@@ -162,11 +286,16 @@ pub async fn run_verify_command_with_cancel_and_timeout(
             }
             Err(e) => {
                 tracing::warn!(error = %e, "goal verify command seatbelt build failed");
-                return false;
+                return CommandVerifyOutcome {
+                    passed: false,
+                    output_excerpt: format!("seatbelt setup failed: {e}"),
+                    ..Default::default()
+                };
             }
         },
         _ => build_verify_shell_command(cmd),
     };
+    command.current_dir(&cwd);
     #[cfg(target_os = "linux")]
     if sandbox.status() == zhuye_sandbox::OsSandboxStatus::Landlock {
         let mut pre = sandbox.landlock_pre_exec(cwd.clone());
@@ -183,49 +312,114 @@ pub async fn run_verify_command_with_cancel_and_timeout(
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, cmd, "goal verify command spawn failed");
-            return false;
+            return CommandVerifyOutcome {
+                passed: false,
+                output_excerpt: format!("verify_command spawn failed: {e}"),
+                ..Default::default()
+            };
         }
     };
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let collect = async {
         let stdout_fut = async {
+            let mut out = Vec::new();
             if let Some(ref mut s) = stdout {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf).await;
+                let _ = s
+                    .take(MAX_VERIFY_CAPTURE_BYTES as u64)
+                    .read_to_end(&mut out)
+                    .await;
+                let mut drain = [0u8; 4096];
+                while matches!(s.read(&mut drain).await, Ok(n) if n > 0) {}
             }
+            out
         };
         let stderr_fut = async {
+            let mut out = Vec::new();
             if let Some(ref mut s) = stderr {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf).await;
+                let _ = s
+                    .take(MAX_VERIFY_CAPTURE_BYTES as u64)
+                    .read_to_end(&mut out)
+                    .await;
+                let mut drain = [0u8; 4096];
+                while matches!(s.read(&mut drain).await, Ok(n) if n > 0) {}
             }
+            out
         };
-        let ((), ()) = tokio::join!(stdout_fut, stderr_fut);
-        child.wait().await
+        let (out_bytes, err_bytes) = tokio::join!(stdout_fut, stderr_fut);
+        let status = child.wait().await;
+        (status, out_bytes, err_bytes)
     };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             let _ = child.kill().await;
             tracing::info!("goal verify command cancelled");
-            false
+            CommandVerifyOutcome {
+                passed: false,
+                output_excerpt: "verify_command cancelled".into(),
+                ..Default::default()
+            }
         }
         res = timeout(cmd_timeout, collect) => {
             match res {
-                Ok(Ok(status)) => status.success(),
-                Ok(Err(e)) => {
+                Ok((Ok(status), out_bytes, err_bytes)) => {
+                    let excerpt = format_verify_excerpt(&out_bytes, &err_bytes);
+                    CommandVerifyOutcome {
+                        passed: status.success(),
+                        exit_code: status.code(),
+                        timed_out: false,
+                        output_excerpt: excerpt,
+                    }
+                }
+                Ok((Err(e), out_bytes, err_bytes)) => {
                     tracing::warn!(error = %e, "goal verify command wait failed");
-                    false
+                    CommandVerifyOutcome {
+                        passed: false,
+                        output_excerpt: format_verify_excerpt(&out_bytes, &err_bytes),
+                        ..Default::default()
+                    }
                 }
                 Err(_) => {
                     let _ = child.kill().await;
                     tracing::warn!("goal verify command timed out");
-                    false
+                    CommandVerifyOutcome {
+                        passed: false,
+                        timed_out: true,
+                        output_excerpt: format!("verify_command timed out after {}s", cmd_timeout.as_secs()),
+                        ..Default::default()
+                    }
                 }
             }
         }
     }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let tail: String = trimmed
+        .chars()
+        .skip(count.saturating_sub(max_chars))
+        .collect();
+    format!("…{tail}")
+}
+
+fn format_verify_excerpt(stdout: &[u8], stderr: &[u8]) -> String {
+    let out_str = String::from_utf8_lossy(stdout);
+    let err_str = String::from_utf8_lossy(stderr);
+    let half = MAX_VERIFY_EXCERPT_CHARS / 2;
+    let mut parts = Vec::new();
+    if !out_str.trim().is_empty() {
+        parts.push(format!("[stdout]\n{}", tail_chars(&out_str, half)));
+    }
+    if !err_str.trim().is_empty() {
+        parts.push(format!("[stderr]\n{}", tail_chars(&err_str, half)));
+    }
+    parts.join("\n")
 }
 
 /// 根据平台特征纯函数式构造校验命令 `(program, args)`（便于跨平台单测覆盖）。
@@ -302,11 +496,10 @@ or leaves ANY requirement missing/incomplete/unverified → mark `unmet`.\
 dependencies, environment issues) — NOT for hard work you think is too difficult.\
 4. Respond as STRICT JSON, no prose outside the JSON object.";
 
-/// v1.6:按库解析 verifier prompt(空 spec → default 层;goal 模式的
-/// 子代理若指定了模型,由调用方传入该 spec)。
-fn verifier_system_prompt() -> String {
+/// v1.6:按库解析 verifier prompt(传入实际校验模型 spec 命中模型专属层,缺失回落默认)。
+fn verifier_system_prompt(model: Option<&str>) -> String {
     zhuye_prompt::library()
-        .resolve("")
+        .resolve(model.unwrap_or(""))
         .get_or("goal.verifier", VERIFIER_SYSTEM_PROMPT)
         .to_string()
 }

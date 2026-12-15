@@ -197,6 +197,7 @@ impl PluginOpHandler for GoalOpHandler {
                     ctx.host.cancel_token(),
                     telemetry,
                 )
+                .with_workspace(ctx.host.current_workspace())
                 .with_model(verify_model)
                 .with_external_driver(externally_driven);
                 if let Some(secs) = self.state.goal_verify_timeout_secs
@@ -353,6 +354,9 @@ impl Hook for GoalLifecycleHook {
                 let Some(goal) = self.state.controller.read().clone() else {
                     return Ok(HookDecision::Allow);
                 };
+                if let Some(host) = &self.state.host {
+                    goal.set_workspace(host.current_workspace());
+                }
                 if goal.snapshot().is_none() {
                     return Ok(HookDecision::Allow);
                 }

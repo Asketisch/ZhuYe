@@ -12,6 +12,7 @@
 //! controller 持 `Arc<RwLock<Option<GoalState>>>` + verifier LLM client +
 //! telemetry sink(写 goal.turn.verified 等事件)。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -19,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 use zhuye_protocol::UserInputItem;
 
 use crate::state::{GoalState, GoalStatus, GoalStopReason, GoalTurnRecord, GoalVerdict};
-use crate::verifier::{VerifyError, run_verify_command_with_cancel, verify_with_model};
+use crate::verifier::{
+    CommandVerifyOutcome, DefaultGoalVerifier, GoalVerifier, GoalVerifyRequest, VerifyError,
+};
 
 /// 引擎在 turn 结束后调用,返回是否需要续作 + 续作 prompt。
 pub struct TurnResult {
@@ -49,8 +52,12 @@ pub struct GoalController {
     /// 最近一次 `verify()` 失败原因 —— 运行时队列驱动器据此在校验报错时立即结清失败，
     /// 避免保持 `Active` 并盲推最多 16 轮无上下文续跑。
     last_verify_error: RwLock<Option<String>>,
-    /// 校验用 LLM client(可与主 agent 不同)。Arc<dyn> 便于跨 spawn。
-    client: Arc<dyn zhuye_llm::client::ModelClient>,
+    /// 校验用目标验证器（默认 [`DefaultGoalVerifier`]，可由宿主注入自定义实现）。
+    verifier: Arc<dyn GoalVerifier>,
+    /// 校验命令与工作区检查的工作目录；默认取构造期当前目录，运行期可随 worktree 热更新。
+    workspace: RwLock<PathBuf>,
+    /// 最近一次命令式校验详细输出（供观测与测试读取）。
+    last_command_outcome: RwLock<Option<CommandVerifyOutcome>>,
     /// 校验 LLM 请求携带的 API model id（剥离模型组前缀）；`None` 仅用于向后兼容测试。
     model: Option<String>,
     /// 是否由外部队列驱动器（`queue_driver`）接管多轮续跑；直连 `/goal` 为 `false`。
@@ -58,9 +65,6 @@ pub struct GoalController {
     /// 可选校验命令超时覆盖（`[goal].verify_timeout_seconds`）；`None` 走 verifier 默认 300s。
     verify_timeout: Option<std::time::Duration>,
     cancel: CancellationToken,
-    /// v1.2 P1:可选 telemetry sink,注入后每次 verify 调用落 model-io
-    /// 记录(query_source = "goal_verification")。`None`(默认)= 不落库。
-    telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
 }
 
 impl GoalController {
@@ -73,17 +77,41 @@ impl GoalController {
         telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
     ) -> Self {
         let state = GoalState::new(goal, verify_command, token_budget);
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
             state: Arc::new(RwLock::new(Some(state))),
             last_outcome: RwLock::new(None),
             last_verify_error: RwLock::new(None),
-            client,
+            verifier: Arc::new(DefaultGoalVerifier::new(client, telemetry)),
+            workspace: RwLock::new(workspace),
+            last_command_outcome: RwLock::new(None),
             model: None,
             externally_driven: false,
             verify_timeout: None,
             cancel,
-            telemetry,
         }
+    }
+
+    /// 注入自定义 [`GoalVerifier`] 实现。
+    pub fn with_verifier(mut self, verifier: Arc<dyn GoalVerifier>) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
+    /// 设定校验命令工作目录（构造期调用）。
+    pub fn with_workspace(self, workspace: impl Into<PathBuf>) -> Self {
+        *self.workspace.write() = workspace.into();
+        self
+    }
+
+    /// 运行期更新校验命令工作目录（如会话切入 Git worktree 后）。
+    pub fn set_workspace(&self, workspace: impl Into<PathBuf>) {
+        *self.workspace.write() = workspace.into();
+    }
+
+    /// 最近一次 `verify_command` 的详细输出快照。
+    pub fn last_command_outcome(&self) -> Option<CommandVerifyOutcome> {
+        self.last_command_outcome.read().clone()
     }
 
     /// 绑定目标自校验使用的非空模型名（如 `minimax-code/MiniMax-M3.1-Flash`）。
@@ -208,21 +236,20 @@ impl GoalController {
             });
         }
 
-        // 1. LLM 自校验。校验失败(网络 / 解析)也必须推进 turn_count 并回写
-        // tokens，并记录 `last_verify_error` 以便运行时队列驱动器直接结清失败而非盲推续跑。
-        let verdict = match verify_with_model(
-            &state.goal,
-            work_context,
-            self.client.as_ref(),
-            self.model.as_deref(),
-            &self.cancel,
-            self.telemetry.as_ref(),
-        )
-        .await
-        {
-            Ok(v) => {
+        // 1+2. 交由可插拔 `GoalVerifier` 完成自校验与可选命令校验（工作目录与失败输出完整回传）。
+        let req = GoalVerifyRequest {
+            goal: state.goal.clone(),
+            work_context: work_context.to_string(),
+            verify_command: state.verify_command.clone(),
+            workspace: self.workspace.read().clone(),
+            model: self.model.clone(),
+            verify_timeout: self.verify_timeout,
+        };
+        let (verdict, command_outcome) = match self.verifier.verify_turn(&req, &self.cancel).await {
+            Ok(out) => {
                 *self.last_verify_error.write() = None;
-                v
+                *self.last_command_outcome.write() = out.command_outcome.clone();
+                (out.verdict, out.command_outcome)
             }
             Err(error) => {
                 *self.last_verify_error.write() = Some(error.to_string());
@@ -236,27 +263,7 @@ impl GoalController {
                 return Err(error);
             }
         };
-
-        // 2. 可选命令校验(AND 条件:verdict=met 且命令 exit 0 才算真完成)。
-        let command_passed = if let Some(cmd) = &state.verify_command {
-            if verdict.is_met() {
-                Some(match self.verify_timeout {
-                    Some(timeout) => {
-                        crate::verifier::run_verify_command_with_cancel_and_timeout(
-                            cmd,
-                            &self.cancel,
-                            timeout,
-                        )
-                        .await
-                    }
-                    None => run_verify_command_with_cancel(cmd, &self.cancel).await,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let command_passed = command_outcome.as_ref().map(|c| c.passed);
 
         // 3. 更新累计 token + turn count。
         state.turn_count += 1;
@@ -308,7 +315,11 @@ impl GoalController {
 
         let should_continue = new_status == GoalStatus::Active;
         let continuation_prompt = if should_continue {
-            Some(build_continuation_prompt(&state, &verdict))
+            Some(build_continuation_prompt(
+                &state,
+                &verdict,
+                command_outcome.as_ref(),
+            ))
         } else {
             None
         };
@@ -347,8 +358,12 @@ impl GoalController {
     }
 }
 
-/// 生成续作 prompt(参考设计规范)。
-fn build_continuation_prompt(state: &GoalState, verdict: &GoalVerdict) -> String {
+/// 生成续作 prompt(含 `verify_command` 失败输出片段以提供直接修错线索)。
+fn build_continuation_prompt(
+    state: &GoalState,
+    verdict: &GoalVerdict,
+    command_outcome: Option<&CommandVerifyOutcome>,
+) -> String {
     let mut parts = Vec::new();
     parts.push("Continue working toward the active goal.".to_string());
     parts.push(format!("<objective>{}</objective>", state.goal));
@@ -361,8 +376,26 @@ fn build_continuation_prompt(state: &GoalState, verdict: &GoalVerdict) -> String
     }
     match verdict {
         GoalVerdict::Met { .. } => {
-            // 不应发生(met → 终止),但兜底。
-            parts.push("Goal appears complete — do a final check.".into());
+            if let Some(cmd) = command_outcome
+                && !cmd.passed
+            {
+                let status_note = if cmd.timed_out {
+                    "timed out".to_string()
+                } else if let Some(code) = cmd.exit_code {
+                    format!("exited with status {code}")
+                } else {
+                    "failed".to_string()
+                };
+                let cmd_str = state.verify_command.as_deref().unwrap_or("");
+                let mut msg = format!("Verification command `{cmd_str}` {status_note}.");
+                if !cmd.output_excerpt.is_empty() {
+                    msg.push_str(&format!("\n\nOutput excerpt:\n{}", cmd.output_excerpt));
+                }
+                parts.push(msg);
+            } else {
+                // 不应发生(met → 终止),但兜底。
+                parts.push("Goal appears complete — do a final check.".into());
+            }
         }
         GoalVerdict::Unmet { remaining } => {
             parts.push(format!(
@@ -406,7 +439,7 @@ mod tests {
         let verdict = GoalVerdict::Unmet {
             remaining: vec!["fix bug A".into(), "add test B".into()],
         };
-        let prompt = build_continuation_prompt(&state, &verdict);
+        let prompt = build_continuation_prompt(&state, &verdict, None);
         assert!(prompt.contains("Continue working"));
         assert!(prompt.contains("test goal"));
         assert!(prompt.contains("fix bug A"));
@@ -420,7 +453,7 @@ mod tests {
         let verdict = GoalVerdict::Blocked {
             reason: "no DB".into(),
         };
-        let prompt = build_continuation_prompt(&state, &verdict);
+        let prompt = build_continuation_prompt(&state, &verdict, None);
         assert!(prompt.contains("no DB"));
         assert!(prompt.contains("2/3"));
     }
@@ -665,5 +698,80 @@ mod tests {
             GoalStatus::Active,
             "verify_command 超时失败时不应误判目标完成"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_goal_verifier_and_workspace_failure_output_injection() {
+        let dir = std::env::temp_dir().join(format!(
+            "zhuye-goal-ws-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("goal_marker.txt"), "present\n").unwrap();
+
+        let controller = GoalController::new(
+            "verify workspace and error output",
+            Some("test -f goal_marker.txt && echo 'failed stderr detail' >&2 && exit 42".into()),
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"met","evidence":["checked"]}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        )
+        .with_workspace(&dir);
+
+        let res = controller.on_turn_end("claimed done", 10).await.unwrap();
+        assert_eq!(res.status, GoalStatus::Active);
+        let outcome = controller.last_command_outcome().expect("应保留命令输出");
+        assert!(!outcome.passed);
+        assert_eq!(
+            outcome.exit_code,
+            Some(42),
+            "workspace 内 marker 文件存在故应执行到 exit 42"
+        );
+        assert!(outcome.output_excerpt.contains("failed stderr detail"));
+        let cont = res.continuation_prompt.expect("应生成续跑提示");
+        assert!(cont.contains("42"));
+        assert!(cont.contains("failed stderr detail"));
+
+        // 验证自定义 GoalVerifier 抽象可直接接管校验流程。
+        struct AlwaysPassVerifier;
+        #[async_trait::async_trait]
+        impl GoalVerifier for AlwaysPassVerifier {
+            async fn verify_turn(
+                &self,
+                _req: &GoalVerifyRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<crate::verifier::GoalVerifyOutput, VerifyError> {
+                Ok(crate::verifier::GoalVerifyOutput {
+                    verdict: GoalVerdict::Met {
+                        evidence: vec!["custom verifier ok".into()],
+                    },
+                    command_outcome: Some(CommandVerifyOutcome {
+                        passed: true,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        output_excerpt: String::new(),
+                    }),
+                })
+            }
+        }
+        let custom_ctl = GoalController::new(
+            "custom verifier",
+            None,
+            None,
+            Arc::new(zhuye_llm::providers::mock::MockClient::from_env()),
+            CancellationToken::new(),
+            None,
+        )
+        .with_verifier(Arc::new(AlwaysPassVerifier));
+        let custom_res = custom_ctl.on_turn_end("done", 10).await.unwrap();
+        assert_eq!(custom_res.status, GoalStatus::Complete);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

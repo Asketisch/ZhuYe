@@ -34,4 +34,7 @@ pub use state::{
     BLOCKED_THRESHOLD, DEFAULT_TOKEN_BUDGET, GoalState, GoalStatus, GoalStopReason, GoalTurnRecord,
     GoalVerdict, NO_PROGRESS_THRESHOLD,
 };
-pub use verifier::{VerifyError, run_verify_command, verify, verify_with_model};
+pub use verifier::{
+    CommandVerifyOutcome, DefaultGoalVerifier, GoalVerifier, GoalVerifyOutput, GoalVerifyRequest,
+    VerifyError, run_verify_command, run_verify_command_detailed, verify, verify_with_model,
+};
