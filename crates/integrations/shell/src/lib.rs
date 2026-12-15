@@ -433,6 +433,28 @@ impl ShellSession {
     }
 }
 
+impl Drop for ShellSession {
+    fn drop(&mut self) {
+        // 修复原因/依据：此前 ShellSession 缺乏 Drop 清理，若调用方或会话池未显式调用
+        // kill()/remove() 即丢弃会话，Unix 进程组会继续残留在后台成为孤儿进程。
+        #[cfg(unix)]
+        {
+            if !self.kill_requested.swap(true, Ordering::AcqRel) {
+                if let Some(pgid) = self.pgid {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                } else if let Ok(mut guard) = self.child.try_lock() {
+                    if let Some(ref mut child) = *guard {
+                        let _ = child.start_kill();
+                    }
+                }
+            }
+        }
+        // Windows 侧通过 JobHandle::drop（KILL_ON_JOB_CLOSE）随结构体销毁整树回收。
+    }
+}
+
 /// `read_delta` 的返回。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDelta {
@@ -495,16 +517,56 @@ fn pump_stream<R>(
     });
 }
 
+/// 默认最大活跃 shell 会话数，防止长期运行期间无限堆积子进程。
+pub const DEFAULT_MAX_SESSIONS: usize = 64;
+
 /// 会话池:id → 会话(线程安全;`take` 语义保留桌面端 API 形状)。
-#[derive(Default)]
 pub struct ShellSessions {
     processes: Mutex<HashMap<String, Arc<ShellSession>>>,
     seq: AtomicU64,
+    max_sessions: usize,
+}
+
+impl Default for ShellSessions {
+    fn default() -> Self {
+        Self {
+            processes: Mutex::new(HashMap::new()),
+            seq: AtomicU64::new(0),
+            max_sessions: DEFAULT_MAX_SESSIONS,
+        }
+    }
 }
 
 impl ShellSessions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 构造指定并发会话上限的会话池（下限为 1，便于测试与嵌入式宿主配额控制）。
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
+        Self {
+            max_sessions: max_sessions.max(1),
+            ..Self::default()
+        }
+    }
+
+    /// 满容量时优先淘汰已退出的旧会话（按 id 升序淘汰最早会话），避免僵尸记录占满配额。
+    fn gc_exited_until_below_cap(map: &mut HashMap<String, Arc<ShellSession>>, cap: usize) {
+        if map.len() < cap {
+            return;
+        }
+        let mut exited_ids: Vec<String> = map
+            .iter()
+            .filter(|(_, sess)| sess.output.lock().exit_code.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        exited_ids.sort();
+        for id in exited_ids {
+            if map.len() < cap {
+                break;
+            }
+            map.remove(&id);
+        }
     }
 
     /// spawn 并注册;id 自动分配(`sh-<8hex>`)。
@@ -514,11 +576,48 @@ impl ShellSessions {
         cwd: &std::path::Path,
         env_clear: bool,
     ) -> std::io::Result<Arc<ShellSession>> {
+        {
+            let mut map = self.processes.lock();
+            Self::gc_exited_until_below_cap(&mut map, self.max_sessions);
+            if map.len() >= self.max_sessions {
+                return Err(std::io::Error::other(format!(
+                    "shell session limit reached ({})",
+                    self.max_sessions
+                )));
+            }
+        }
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("sh-{:08x}", n);
         let session = Arc::new(ShellSession::spawn(id.clone(), argv, cwd, env_clear)?);
-        self.processes.lock().insert(id, session.clone());
+        let inserted = {
+            let mut map = self.processes.lock();
+            Self::gc_exited_until_below_cap(&mut map, self.max_sessions);
+            if map.len() >= self.max_sessions {
+                false
+            } else {
+                map.insert(id, session.clone());
+                true
+            }
+        };
+        if !inserted {
+            drop(session);
+            return Err(std::io::Error::other(format!(
+                "shell session limit reached ({})",
+                self.max_sessions
+            )));
+        }
         Ok(session)
+    }
+
+    /// 关闭全部仍在池中的会话并终止其进程树（供 server stdin EOF 或宿主退出调用）。
+    pub async fn shutdown(&self) {
+        let sessions: Vec<Arc<ShellSession>> = {
+            let mut map = self.processes.lock();
+            map.drain().map(|(_, sess)| sess).collect()
+        };
+        for sess in sessions {
+            sess.kill().await;
+        }
     }
 
     /// 取会话(不摘除;kill / read 后仍可寻址)。
@@ -833,5 +932,72 @@ mod tests {
         assert!(!timed_out2);
         assert!(exited2);
         assert_eq!(end_delta.exit_code, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_terminates_running_process_group_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("leaked-on-drop");
+        let cmd = format!("(sleep 1; touch '{}') & wait", marker.display());
+        let session = ShellSession::spawn(
+            "sh-drop-test".into(),
+            vec!["sh".into(), "-c".into(), cmd],
+            dir.path(),
+            true,
+        )
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // 不显式调 kill()，直接 drop ShellSession 必须连带清理后台进程组。
+        drop(session);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "Drop 必须终止整个进程组，防止孤儿进程写标记文件"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_gc_exited_and_enforce_max_limit_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = ShellSessions::with_max_sessions(2);
+
+        // 2 个已退出的短会话：第 3 个 run 触发已退出会话 GC 后应放行。
+        let s1 = pool
+            .run(
+                vec!["sh".into(), "-c".into(), "echo a".into()],
+                dir.path(),
+                true,
+            )
+            .unwrap();
+        let s2 = pool
+            .run(
+                vec!["sh".into(), "-c".into(), "echo b".into()],
+                dir.path(),
+                true,
+            )
+            .unwrap();
+        s1.wait_for(None, std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+        s2.wait_for(None, std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let a1 = pool
+            .run(vec!["sleep".into(), "30".into()], dir.path(), true)
+            .unwrap();
+        let a2 = pool
+            .run(vec!["sleep".into(), "30".into()], dir.path(), true)
+            .unwrap();
+        // 池中 2 个活跃进程已满，第 3 个应被限流拒绝。
+        let rejected = pool.run(vec!["sleep".into(), "30".into()], dir.path(), true);
+        assert!(rejected.is_err(), "活跃会话满配额时不得无界扩张");
+
+        drop(a1);
+        drop(a2);
+        pool.shutdown().await;
+        assert!(pool.list().is_empty(), "shutdown 后会话池必须清空");
     }
 }

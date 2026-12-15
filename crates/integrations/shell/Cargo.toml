@@ -13,7 +13,7 @@ name = "zhuye_shell"
 parking_lot        = { workspace = true }
 regex              = { workspace = true }
 serde_json         = { workspace = true }
-tokio              = { workspace = true, features = ["process", "io-util", "macros", "rt", "time", "sync"] }
+tokio              = { workspace = true, features = ["process", "io-util", "macros", "rt", "rt-multi-thread", "time", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

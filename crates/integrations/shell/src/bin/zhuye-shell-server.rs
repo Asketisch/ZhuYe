@@ -106,46 +106,111 @@ fn main() {
             .expect("tokio runtime"),
     );
     eprintln!("[shell-server] ready");
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            let err = json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {"code": -32700, "message": "parse error"},
-            });
-            writeln!(stdout, "{err}").ok();
-            stdout.flush().ok();
-            continue;
-        };
-        let Some(id) = msg.get("id").cloned() else {
-            continue;
-        };
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(handle_request(method, &params, &pool, &default_cwd))
-        }))
-        .unwrap_or_else(|p| {
-            json!({
-                "content": [{"type": "text", "text": format!("server panic: {p:?}")}],
-                "isError": true,
-            })
-        });
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
-        writeln!(stdout, "{resp}").ok();
-        stdout.flush().ok();
-    }
+    // 独立 writer 线程串行写 stdout 并立刻 flush，避免多个并发 RPC 响应交错撕裂。
+    let writer_handle = std::thread::spawn(move || {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        while let Some(resp) = writer_rx.blocking_recv() {
+            if writeln!(lock, "{resp}").is_err() || lock.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    // 独立 stdin 读取线程只负责按行切分，确保耗时的 `shell_wait` 不再阻塞主读取循环。
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) => {
+                    if line_tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server_pool = Arc::clone(&pool);
+    runtime.block_on(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                maybe_line = line_rx.recv() => {
+                    let Some(line) = maybe_line else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {"code": -32700, "message": "parse error"},
+                        });
+                        let _ = writer_tx.send(err.to_string());
+                        continue;
+                    };
+                    let Some(id) = msg.get("id").cloned() else {
+                        continue;
+                    };
+                    let method = msg
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let pool_cloned = Arc::clone(&server_pool);
+                    let cwd_cloned = default_cwd.clone();
+                    let tx = writer_tx.clone();
+                    // 修复原因/依据：此前在 stdin 读取循环内同步 `runtime.block_on(handle_request)`，
+                    // 单次 600s `shell_wait` 会彻底卡死后续 `shell_kill`/`shell_list` 请求；
+                    // 现每请求并发 spawn 到运行时并通过 JoinHandle 隔离 panic 后经统一 writer 输出。
+                    tasks.spawn(async move {
+                        let id_for_err = id.clone();
+                        let payload = match tokio::spawn(async move {
+                            handle_request(&method, &params, &pool_cloned, &cwd_cloned).await
+                        })
+                        .await
+                        {
+                            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                            Err(join_err) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id_for_err,
+                                "result": {
+                                    "content": [{"type": "text", "text": format!("server panic: {join_err}")}],
+                                    "isError": true,
+                                }
+                            }),
+                        };
+                        let _ = tx.send(payload.to_string());
+                    });
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+
+        // stdin EOF：先留出短窗口收拢快速响应的在途请求，随后 shutdown 清理全部存活子进程树，避免孤儿进程残留。
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        server_pool.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        drop(writer_tx);
+    });
+
+    let _ = writer_handle.join();
 }
 
 async fn handle_request(
