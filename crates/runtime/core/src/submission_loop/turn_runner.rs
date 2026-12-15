@@ -548,6 +548,7 @@ pub(super) async fn emit_session_configured_if_needed(
             "session starts in non-default permission mode; announced"
         );
     }
+    super::session_ops::emit_resurrected_prompts_once(shared, state, turn_tx).await;
 }
 
 /// 执行 `UserPromptSubmit` hook（支持取消抢占），拒绝时发出错误并中止回合。
@@ -867,6 +868,7 @@ fn build_node_context(
             .with_turn_policy(thread_settings.approval_policy)
             .with_pending_registry(shared.cfg.approval_context.pending.clone())
             .with_recorder(shared.cfg.m4.as_ref().and_then(|m| m.recorder.clone()))
+            .with_turn_id(Some(turn_id))
             .with_workspace(Arc::clone(&shared.cfg.workspace));
             if let Some(secs) = *shared.cfg.ask_user_question_timeout_secs.read() {
                 g = g.with_question_timeout_secs(secs);

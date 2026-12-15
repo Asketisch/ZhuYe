@@ -854,3 +854,173 @@ async fn fork_at_turn_hybrid_recorder_creates_child_lineage_and_resumes() {
             .any(|s| s.session_id == forked_ev.child_session_id)
     );
 }
+
+#[tokio::test]
+async fn resumes_and_resurrects_pending_interactions_and_saves_graph_checkpoints() {
+    use zhuye_protocol::{
+        InteractionKind, InteractionOutcome, PendingInteraction, ReviewDecision, RolloutRecord,
+        RolloutRecorder, TurnId,
+    };
+    use zhuye_rollout::HybridRolloutRecorder;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sid = zhuye_protocol::ThreadId::new();
+    let hybrid = Arc::new(HybridRolloutRecorder::open(tmp.path(), sid).unwrap());
+    hybrid
+        .record(RolloutRecord::session_meta(sid, "stub/m1"))
+        .await
+        .unwrap();
+    let t0 = TurnId::new();
+    hybrid
+        .save_pending_interaction(
+            &PendingInteraction {
+                request_id: "req-expired".into(),
+                kind: InteractionKind::Tool {
+                    tool_name: "read".into(),
+                },
+                summary: "expired prompt".into(),
+                created_at_ms: 1,
+                expires_at_ms: Some(1),
+                payload: serde_json::json!({"tool_name": "read", "args": {}}),
+            },
+            Some(t0),
+        )
+        .await
+        .unwrap();
+    hybrid
+        .save_pending_interaction(
+            &PendingInteraction {
+                request_id: "req-live".into(),
+                kind: InteractionKind::Tool {
+                    tool_name: "bash".into(),
+                },
+                summary: "bash: rm -rf tmp".into(),
+                created_at_ms: 9_999_999_999_000,
+                expires_at_ms: None,
+                payload: serde_json::json!({"tool_name": "bash", "args": {"command": "echo ok"}}),
+            },
+            Some(t0),
+        )
+        .await
+        .unwrap();
+    hybrid.flush().await.unwrap();
+
+    // 模拟 `--resume`: 启动全新 AgentThread
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::new(StubClient::new(vec![
+                    ChatEvent::MessageStart {
+                        id: "m-res".into(),
+                        model: "stub-1".into(),
+                    },
+                    ChatEvent::ContentDelta("ok".into()),
+                    ChatEvent::MessageStop,
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let mut m4 = zhuye_core::config::default_m4_deps("stub");
+    m4.recorder = Some(hybrid.clone());
+    let cfg = AgentConfig::new("stub/m1", tmp.path())
+        .with_session_id(sid)
+        .with_m4(m4);
+    let session_allow = cfg.approval_context.session_allow.clone();
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+    let mut sub = thread.subscribe_session_managed(64);
+
+    // 1. QueryPendingInteractions 触发启动与复活检查: req-expired 被清理, req-live 保留且重发 ApprovalRequest
+    let mut q = thread
+        .submit(Submission {
+            id: "q-res".into(),
+            op: Op::QueryPendingInteractions,
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    let mut pending_ids = Vec::new();
+    let mut saw_resurrected_approval = false;
+    while let Some(ev) = timeout(Duration::from_secs(2), q.next()).await.unwrap() {
+        match ev.msg {
+            EventMsg::ApprovalRequest(req) if req.request_id == "req-live" => {
+                saw_resurrected_approval = true;
+            }
+            EventMsg::PendingInteractions(p) => {
+                pending_ids = p.interactions.into_iter().map(|i| i.request_id).collect();
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_resurrected_approval,
+        "resume 后首事件流应重建并广播未决 ApprovalRequest"
+    );
+    assert_eq!(
+        pending_ids,
+        vec!["req-live".to_string()],
+        "已过期条目应自动清理，仅保留活跃的 req-live"
+    );
+
+    // 2. 通过 Op::ToolApproval 响应复活的请求 -> 广播 InteractionResolved 并清除持久化表
+    let _app = thread
+        .submit(Submission {
+            id: "app-res".into(),
+            op: Op::ToolApproval {
+                id: "req-live".into(),
+                decision: ReviewDecision::ApproveForSession,
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+
+    let mut saw_resolved = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(zhuye_core::SessionSubscriptionEvent::Event(ev))) =
+            timeout(Duration::from_millis(300), sub.recv()).await
+            && let EventMsg::InteractionResolved(ir) = ev.msg
+            && ir.request_id == "req-live"
+            && ir.outcome == InteractionOutcome::Answered
+        {
+            saw_resolved = true;
+            break;
+        }
+    }
+    assert!(saw_resolved, "响应复活交互后必须发出 InteractionResolved");
+    assert!(
+        session_allow.lock().contains("bash"),
+        "ApproveForSession 必须恢复生效至新线程 session_allow"
+    );
+    assert!(
+        hybrid
+            .load_pending_interactions(sid)
+            .await
+            .unwrap()
+            .is_empty(),
+        "决断后 SQLite pending_interactions 必须清空"
+    );
+
+    // 3. 运行一轮 turn 验证 StateGraph 检查点落盘
+    let mut t = thread.submit(user_input_sub("t-cp", "hi")).await;
+    while let Some(ev) = timeout(Duration::from_secs(2), t.next()).await.unwrap() {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+    assert!(thread.shutdown_and_wait(Duration::from_secs(2)).await);
+    let cp = hybrid.load_latest_graph_checkpoint(sid).await.unwrap();
+    assert!(
+        cp.is_some(),
+        "StateGraph 停步边界必须持久化 graph_checkpoint"
+    );
+}

@@ -1077,6 +1077,48 @@ impl PluginOpHandler for PlanOpHandler {
                         if !resolved {
                             resolved = ctx.host.resolve_side_channel_plan(id, *choice).await;
                         }
+                        // 支持跨 `--resume` 复活的 Plan 审批：原进程 waiter 已销毁，若注册表/持久化仍存在则就地结算并切换模式。
+                        if !resolved
+                            && let Some(rec) = ctx.host.recorder()
+                            && let Ok(pending) =
+                                rec.load_pending_interactions(ctx.host.session_id()).await
+                            && let Some(entry) = pending.into_iter().find(|p| p.request_id == *id)
+                        {
+                            let _ = rec
+                                .mark_interaction_resolved(
+                                    id,
+                                    zhuye_protocol::InteractionOutcome::Answered,
+                                )
+                                .await;
+                            let _ = rec
+                                .record(zhuye_protocol::RolloutRecord::InteractionResolution {
+                                    request_id: id.clone(),
+                                    outcome: zhuye_protocol::InteractionOutcome::Answered,
+                                    at: chrono::Utc::now(),
+                                })
+                                .await;
+                            self.state.gate.resolve_resurrected(plan_id);
+                            let direction = if entry.payload.get("plan").is_some() {
+                                PlanDirection::Exit
+                            } else {
+                                PlanDirection::Enter
+                            };
+                            self.state
+                                .apply_approval_choice(*choice, plan_id, direction, &ctx.sub_id)
+                                .await;
+                            let resolved_ev = Event::new(
+                                ctx.sub_id.clone(),
+                                EventMsg::InteractionResolved(
+                                    zhuye_protocol::InteractionResolvedEvent {
+                                        request_id: id.clone(),
+                                        kind: entry.kind,
+                                        outcome: zhuye_protocol::InteractionOutcome::Answered,
+                                    },
+                                ),
+                            );
+                            ctx.host.emit_session_event_reliable(resolved_ev).await;
+                            resolved = true;
+                        }
                         if !resolved {
                             tracing::debug!(plan_id = %plan_id, "plan approval reply arrived but no waiter; dropping");
                         }
@@ -1319,9 +1361,14 @@ impl RuntimePlugin for PlanModePlugin {
     }
 
     async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
+        let recorder = ctx.host_bridge.as_ref().and_then(|h| h.recorder());
         let gate = match &ctx.approval_context {
-            Some(ac) => Arc::new(PlanApprovalGate::new().with_pending_registry(ac.pending.clone())),
-            None => Arc::new(PlanApprovalGate::new()),
+            Some(ac) => Arc::new(
+                PlanApprovalGate::new()
+                    .with_pending_registry(ac.pending.clone())
+                    .with_recorder(recorder),
+            ),
+            None => Arc::new(PlanApprovalGate::new().with_recorder(recorder)),
         };
         let prompt_lib = if ctx.extra_prompt_dirs.is_empty() {
             zhuye_prompt::library()

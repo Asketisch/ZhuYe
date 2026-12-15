@@ -26,6 +26,16 @@ pub enum GraphNode {
 }
 
 impl GraphNode {
+    /// 稳定节点名，用于持久化 `graph_checkpoints`。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GraphNode::PreLoop => "pre_loop",
+            GraphNode::ModelCall => "model_call",
+            GraphNode::ToolExec => "tool_exec",
+            GraphNode::CheckStop => "check_stop",
+        }
+    }
+
     /// 默认转移:pre_loop → model_call → tool_exec → pre_loop(循环),
     /// 直到模型停止发出工具调用,然后 model_call → check_stop。
     /// `ToolExec → PreLoop` 让工具结果回灌模型继续多步推理(M2 多步回退修复);
@@ -70,19 +80,27 @@ impl StateGraph {
         self.state.metrics.mark_started();
         let mut node = GraphNode::PreLoop;
         loop {
+            let current = node;
             let next = match node {
                 GraphNode::PreLoop => nodes::pre_loop(&mut self.state, &self.ctx).await,
                 GraphNode::ModelCall => nodes::model_call(&mut self.state, &self.ctx).await,
                 GraphNode::ToolExec => nodes::tool_exec(&mut self.state, &self.ctx).await,
                 GraphNode::CheckStop => nodes::check_stop(&mut self.state, &self.ctx).await,
             };
+            let is_terminal = next.is_none();
+            if is_terminal && GraphNode::is_natural_stop(current, self.ctx.cancel.is_cancelled()) {
+                self.state.completed_normally = true;
+            }
+            if let Some(rec) = self.ctx.recorder.as_ref()
+                && (matches!(current, GraphNode::ToolExec) || is_terminal)
+                && let Ok(snap) =
+                    serde_json::to_value(self.state.checkpoint_snapshot(current.as_str()))
+            {
+                let _ = rec
+                    .save_graph_checkpoint(self.ctx.turn_id, current.as_str(), snap)
+                    .await;
+            }
             let Some(next) = next else {
-                // 自然终止来自 check_stop 返回 None(= allow)。若
-                // model_call / tool_exec 返回 None,turn 为异常结束,
-                // 不标记 completed_normally。
-                if GraphNode::is_natural_stop(node, self.ctx.cancel.is_cancelled()) {
-                    self.state.completed_normally = true;
-                }
                 break;
             };
             node = next;

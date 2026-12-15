@@ -57,6 +57,14 @@ pub enum PipelineError {
     /// 顶层 `serde_yaml` / `serde_json` 序列化反序列化错误。
     #[error("serde: {0}")]
     Serde(String),
+
+    /// 崩溃恢复遇到未声明幂等的在途步骤（`RecoveryAction::Uncertain`），拒绝盲目重放。
+    #[error("uncertain in-flight steps require confirmation: {}", .0.join(", "))]
+    UncertainSteps(Vec<String>),
+
+    /// 执行被取消令牌中止。
+    #[error("pipeline execution cancelled")]
+    Cancelled,
 }
 
 impl PipelineError {
@@ -108,6 +116,8 @@ impl PipelineError {
             PipelineError::Node { .. } => "node",
             PipelineError::Io(_) => "io",
             PipelineError::Serde(_) => "serde",
+            PipelineError::UncertainSteps(_) => "uncertain",
+            PipelineError::Cancelled => "cancelled",
         }
     }
 }

@@ -231,9 +231,119 @@ fn resolve(
                 )))
             }
         }
+        "steps" => {
+            // 支持 `{{steps.<id>.output}}` / `{{steps.<id>.output.<field>...}}` /
+            // `{{steps.<id>.text}}` / `{{steps.<id>.outputs[.<field>...]}}`。
+            if segments.len() < 3 {
+                return Err(PipelineError::Render(format!(
+                    "expected 'steps.<id>.output[.<field>]' or 'steps.<id>.text', got '{}'",
+                    path
+                )));
+            }
+            let step_id = segments[1];
+            let step_val = node_outputs.get(step_id).ok_or_else(|| {
+                PipelineError::Render(format!("unknown upstream step '{step_id}'"))
+            })?;
+            match segments[2] {
+                "text" => {
+                    if segments.len() != 3 {
+                        return Err(PipelineError::Render(format!(
+                            "'steps.{step_id}.text' takes no subfield, got '{}'",
+                            path
+                        )));
+                    }
+                    let txt = step_val.get("text").unwrap_or(step_val);
+                    json_leaf_to_string(txt, "text")
+                }
+                "output" | "outputs" => {
+                    let base = step_val.get("output").unwrap_or(step_val);
+                    if segments.len() == 3 {
+                        match base {
+                            Value::String(s) => Ok(s.clone()),
+                            Value::Null => step_val
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .ok_or_else(|| {
+                                    PipelineError::Render(format!(
+                                        "step '{step_id}' has empty output"
+                                    ))
+                                }),
+                            Value::Object(obj) if obj.is_empty() => {
+                                if let Some(txt) = step_val.get("text").and_then(Value::as_str) {
+                                    Ok(txt.to_string())
+                                } else {
+                                    Ok("{}".to_string())
+                                }
+                            }
+                            other => Ok(serde_json::to_string_pretty(other)
+                                .map_err(|e| PipelineError::Render(e.to_string()))?),
+                        }
+                    } else {
+                        let mut cur = base;
+                        for (idx, key) in segments[3..].iter().enumerate() {
+                            if idx == 0
+                                && cur.get(*key).is_none()
+                                && let Some(fallback) = step_val.get(*key)
+                            {
+                                cur = fallback;
+                                continue;
+                            }
+                            cur = cur.get(*key).ok_or_else(|| {
+                                PipelineError::Render(format!(
+                                    "missing field '{key}' on step '{step_id}' output"
+                                ))
+                            })?;
+                        }
+                        json_leaf_to_string(cur, &segments[3..].join("."))
+                    }
+                }
+                other => Err(PipelineError::Render(format!(
+                    "expected 'output' or 'text' after 'steps.{step_id}', got '{other}'"
+                ))),
+            }
+        }
         other => Err(PipelineError::Render(format!(
-            "unknown placeholder root '{other}' (expected topic / input / nodes)"
+            "unknown placeholder root '{other}' (expected topic / input / nodes / steps)"
         ))),
+    }
+}
+
+/// 递归渲染 JSON 值中的所有字符串字面量（保留数组与对象结构），支持 `{{steps.<id>.output}}` 与 `{{input.<k>}}`。
+pub fn render_json(
+    value: &Value,
+    topic: &str,
+    inputs: &HashMap<String, String>,
+    node_outputs: &HashMap<String, Value>,
+) -> Result<Value, PipelineError> {
+    match value {
+        Value::String(s) => Ok(Value::String(render(s, topic, inputs, node_outputs)?)),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(render_json(item, topic, inputs, node_outputs)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), render_json(v, topic, inputs, node_outputs)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn json_leaf_to_string(v: &Value, field: &str) -> Result<String, PipelineError> {
+    match v {
+        Value::Null => Err(PipelineError::Render(format!("field '{field}' is null"))),
+        Value::String(s) => Ok(s.clone()),
+        Value::Object(_) | Value::Array(_) => {
+            serde_json::to_string_pretty(v).map_err(|e| PipelineError::Render(e.to_string()))
+        }
+        other => Ok(other.to_string()),
     }
 }
 
@@ -398,5 +508,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "主题:构建 CLI");
+    }
+
+    #[test]
+    fn renders_steps_output_and_json_recursively() {
+        let mut outs = HashMap::new();
+        outs.insert(
+            "fetch".into(),
+            serde_json::json!({
+                "text": "ok-text",
+                "output": { "nested": { "count": 42 } }
+            }),
+        );
+        outs.insert(
+            "plain".into(),
+            serde_json::json!({ "text": "hello-plain", "output": {} }),
+        );
+        let mut inputs = HashMap::new();
+        inputs.insert("env".into(), "staging".into());
+
+        let v = serde_json::json!({
+            "msg": "{{steps.fetch.output.nested.count}}@{{input.env}}",
+            "plain": "{{steps.plain.output}}",
+            "raw_text": "{{steps.fetch.text}}",
+            "items": ["{{steps.plain.text}}", 7]
+        });
+        let rendered = render_json(&v, "t", &inputs, &outs).unwrap();
+        assert_eq!(rendered["msg"], "42@staging");
+        assert_eq!(rendered["plain"], "hello-plain");
+        assert_eq!(rendered["raw_text"], "ok-text");
+        assert_eq!(rendered["items"], serde_json::json!(["hello-plain", 7]));
     }
 }

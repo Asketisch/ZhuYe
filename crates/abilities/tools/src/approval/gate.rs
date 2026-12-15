@@ -89,6 +89,8 @@ pub struct ApprovalGate {
     /// `InteractionRequest` / `InteractionResolution` 审计记录。
     /// `None`(测试 / TUI 简单装配)时只维护内存注册表,不落盘。
     pub(super) recorder: Option<Arc<dyn RolloutRecorder>>,
+    /// 当前回合 ID（用于写入 `pending_interactions.turn_id` 并关联检查点）。
+    pub(super) turn_id: Option<zhuye_protocol::TurnId>,
     /// 工作区路径句柄（用于直接调 `ask_tool` 时把路径目标展开为逻辑/物理/别名资源列表）。
     pub(super) workspace: Option<Arc<parking_lot::RwLock<std::path::PathBuf>>>,
 }
@@ -307,6 +309,7 @@ impl ApprovalGate {
             created_at: std::time::Instant::now(),
             pending: super::pending::new_pending_registry(),
             recorder: None,
+            turn_id: None,
             workspace: None,
         }
     }
@@ -332,6 +335,12 @@ impl ApprovalGate {
     /// v1.12:注入 rollout recorder,交互注册 / 了结时落审计记录。
     pub fn with_recorder(mut self, recorder: Option<Arc<dyn RolloutRecorder>>) -> Self {
         self.recorder = recorder;
+        self
+    }
+
+    /// 绑定当前回合 ID，便于 SQLite `pending_interactions` 关联具体 turn。
+    pub fn with_turn_id(mut self, turn_id: Option<zhuye_protocol::TurnId>) -> Self {
+        self.turn_id = turn_id;
         self
     }
 
@@ -361,38 +370,54 @@ impl ApprovalGate {
         );
         let _ = self.event_tx.send(ev).await;
         if let Some(rec) = &self.recorder {
-            let rec = Arc::clone(rec);
-            let request_id = request_id.to_string();
-            tokio::spawn(async move {
-                let _ = rec
-                    .record(RolloutRecord::InteractionResolution {
-                        request_id,
-                        outcome,
-                        at: chrono::Utc::now(),
-                    })
-                    .await;
-            });
+            let _ = rec.mark_interaction_resolved(request_id, outcome).await;
+            let _ = rec
+                .record(RolloutRecord::InteractionResolution {
+                    request_id: request_id.to_string(),
+                    outcome,
+                    at: chrono::Utc::now(),
+                })
+                .await;
         }
         true
     }
 
-    /// v1.12:登记一条挂起交互并落盘 `InteractionRequest` 审计。
+    /// 发送阶段失败/取消时清理持久化挂起表，避免从未送达客户端的请求在恢复时幽灵复活。
+    async fn abort_undelivered_pending(&self, request_id: &str, abort: &SendEventAbort) {
+        let outcome = match abort {
+            SendEventAbort::Cancelled => InteractionOutcome::Cancelled,
+            SendEventAbort::Interrupted => InteractionOutcome::Interrupted,
+            SendEventAbort::TimedOut => InteractionOutcome::Expired,
+            SendEventAbort::Closed => InteractionOutcome::ChannelClosed,
+        };
+        if let Some(rec) = &self.recorder {
+            let _ = rec.mark_interaction_resolved(request_id, outcome).await;
+            let _ = rec
+                .record(RolloutRecord::InteractionResolution {
+                    request_id: request_id.to_string(),
+                    outcome,
+                    at: chrono::Utc::now(),
+                })
+                .await;
+        }
+    }
+
+    /// v1.12:登记一条挂起交互并落盘 `InteractionRequest` 与 SQLite `pending_interactions` 行。
     async fn register_pending(&self, interaction: PendingInteraction) -> PendingLease {
         if let Some(rec) = &self.recorder {
-            let rec = Arc::clone(rec);
-            let snapshot = interaction.clone();
-            tokio::spawn(async move {
-                let _ = rec
-                    .record(RolloutRecord::InteractionRequest {
-                        request_id: snapshot.request_id.clone(),
-                        kind: snapshot.kind.clone(),
-                        summary: snapshot.summary.clone(),
-                        created_at_ms: snapshot.created_at_ms,
-                        expires_at_ms: snapshot.expires_at_ms,
-                        payload: snapshot.payload.clone(),
-                    })
-                    .await;
-            });
+            let _ = rec
+                .save_pending_interaction(&interaction, self.turn_id)
+                .await;
+            let _ = rec
+                .record(RolloutRecord::InteractionRequest {
+                    request_id: interaction.request_id.clone(),
+                    kind: interaction.kind.clone(),
+                    summary: interaction.summary.clone(),
+                    created_at_ms: interaction.created_at_ms,
+                    expires_at_ms: interaction.expires_at_ms,
+                    payload: interaction.payload.clone(),
+                })
+                .await;
         }
         PendingLease::register(&self.pending, interaction)
     }
@@ -501,6 +526,12 @@ impl ApprovalGate {
                         let _ = event_tx.send(ev).await;
                         if let Some(rec) = recorder {
                             let _ = rec
+                                .mark_interaction_resolved(
+                                    &entry.request_id,
+                                    InteractionOutcome::Expired,
+                                )
+                                .await;
+                            let _ = rec
                                 .record(RolloutRecord::InteractionResolution {
                                     request_id: entry.request_id,
                                     outcome: InteractionOutcome::Expired,
@@ -521,13 +552,14 @@ impl ApprovalGate {
 
     async fn send_approval_event(
         &self,
+        request_id: &str,
         event: Event,
         cancel: &CancellationToken,
     ) -> Result<(), ReviewDecision> {
         let deadline = self.ttl_sleep().map(|d| tokio::time::Instant::now() + d);
-        self.send_event_with_abort(event, cancel, deadline)
-            .await
-            .map_err(|abort| match abort {
+        if let Err(abort) = self.send_event_with_abort(event, cancel, deadline).await {
+            self.abort_undelivered_pending(request_id, &abort).await;
+            return Err(match abort {
                 SendEventAbort::Cancelled => ReviewDecision::Deny {
                     reason: "cancelled".into(),
                 },
@@ -540,7 +572,9 @@ impl ApprovalGate {
                 SendEventAbort::Closed => ReviewDecision::Deny {
                     reason: "approval channel closed".into(),
                 },
-            })
+            });
+        }
+        Ok(())
     }
 
     async fn send_event_with_abort(
@@ -983,9 +1017,7 @@ impl ApprovalGate {
         );
 
         // 发送事件也受取消和共享死线约束，避免满队列使审批永久挂起。
-        if let Err(decision) = self.send_approval_event(ev, cancel).await {
-            // 事件没发出去 = 没有任何客户端见过该请求,不广播 InteractionResolved;
-            // 注册表条目由 pending_lease / _lease 的 Drop 兜底清理。
+        if let Err(decision) = self.send_approval_event(&request_id, ev, cancel).await {
             return decision;
         }
 
@@ -1096,7 +1128,7 @@ impl ApprovalGate {
             }),
         );
 
-        if let Err(decision) = self.send_approval_event(ev, cancel).await {
+        if let Err(decision) = self.send_approval_event(&request_id, ev, cancel).await {
             return decision;
         }
 
@@ -1235,6 +1267,7 @@ impl ApprovalGate {
                 + std::time::Duration::from_secs(self.question_timeout_secs),
         );
         if let Err(abort) = self.send_event_with_abort(ev, cancel, deadline).await {
+            self.abort_undelivered_pending(&request_id, &abort).await;
             return Err(match abort {
                 SendEventAbort::Cancelled | SendEventAbort::Interrupted => ToolError::Cancelled,
                 SendEventAbort::TimedOut => ToolError::Execution(format!(
@@ -1443,6 +1476,7 @@ impl ApprovalGate {
         let deadline = (timeout_secs > 0)
             .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs));
         if let Err(abort) = self.send_event_with_abort(ev, cancel, deadline).await {
+            self.abort_undelivered_pending(&request_id, &abort).await;
             return Err(match abort {
                 SendEventAbort::Cancelled | SendEventAbort::Interrupted => ToolError::Cancelled,
                 SendEventAbort::TimedOut => ToolError::Execution(format!(

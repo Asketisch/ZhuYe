@@ -20,7 +20,10 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-use zhuye_protocol::{InteractionKind, PendingInteraction, PlanApprovalChoice, PlanId};
+use zhuye_protocol::{
+    InteractionKind, InteractionOutcome, PendingInteraction, PlanApprovalChoice, PlanId,
+    RolloutRecord, RolloutRecorder,
+};
 
 use crate::approval::PendingRegistry;
 
@@ -59,9 +62,11 @@ pub struct PlanApprovalGate {
     waiters: PlanApprovalWaiters,
     /// v1.12:挂起交互注册表(可选;与 `ApprovalGate` 共享会话级同一张表)。
     /// plan 审批没有 TTL,注册条目 `expires_at_ms = None`;plan 的用户可见
-    /// 了结路径已有 `PlanApproved` / `PlanRejected` 事件承载,注册表只服务
-    /// `pending_interactions()` 查询面,不额外广播 / 落盘。
+    /// 了结路径已有 `PlanApproved` / `PlanRejected` 事件承载,同时配合 `recorder`
+    /// 持久化挂起快照以支持 `--resume` 跨进程恢复。
     pending: Option<PendingRegistry>,
+    /// 可选持久化记录器，用于写入与清理 `pending_interactions` 及审计记录。
+    recorder: Option<Arc<dyn RolloutRecorder>>,
 }
 
 impl PlanApprovalGate {
@@ -69,6 +74,7 @@ impl PlanApprovalGate {
         Self {
             waiters: Arc::new(Mutex::new(HashMap::new())),
             pending: None,
+            recorder: None,
         }
     }
 
@@ -77,6 +83,7 @@ impl PlanApprovalGate {
         Self {
             waiters,
             pending: None,
+            recorder: None,
         }
     }
 
@@ -84,6 +91,12 @@ impl PlanApprovalGate {
     /// `cfg.approval_context.pending.clone()`。
     pub fn with_pending_registry(mut self, pending: PendingRegistry) -> Self {
         self.pending = Some(pending);
+        self
+    }
+
+    /// 注入 rollout recorder，在 Plan 审批注册与了结时持久化 `pending_interactions`。
+    pub fn with_recorder(mut self, recorder: Option<Arc<dyn RolloutRecorder>>) -> Self {
+        self.recorder = recorder;
         self
     }
 
@@ -108,34 +121,72 @@ impl PlanApprovalGate {
     ) -> oneshot::Receiver<PlanApprovalChoice> {
         let (tx, rx) = oneshot::channel::<PlanApprovalChoice>();
         self.waiters.lock().insert(plan_id, tx);
+        let created_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let interaction = PendingInteraction {
+            request_id: plan_id.to_string(),
+            kind: InteractionKind::Plan {
+                plan_id: plan_id.to_string(),
+            },
+            summary: summary.into(),
+            created_at_ms,
+            expires_at_ms: None,
+            payload,
+        };
         if let Some(reg) = &self.pending {
-            // map_or 形式:满足 clippy 新的 map_unwrap_or 默认 lint(1.100 起)。
-            let created_at_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
-            crate::approval::pending_register(
-                reg,
-                PendingInteraction {
-                    request_id: plan_id.to_string(),
-                    kind: InteractionKind::Plan {
-                        plan_id: plan_id.to_string(),
-                    },
-                    summary: summary.into(),
-                    created_at_ms,
-                    expires_at_ms: None,
-                    payload,
-                },
-            );
+            crate::approval::pending_register(reg, interaction.clone());
+        }
+        if let Some(rec) = &self.recorder
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let rec = Arc::clone(rec);
+            tokio::spawn(async move {
+                let _ = rec.save_pending_interaction(&interaction, None).await;
+                let _ = rec
+                    .record(RolloutRecord::InteractionRequest {
+                        request_id: interaction.request_id,
+                        kind: interaction.kind,
+                        summary: interaction.summary,
+                        created_at_ms: interaction.created_at_ms,
+                        expires_at_ms: interaction.expires_at_ms,
+                        payload: interaction.payload,
+                    })
+                    .await;
+            });
         }
         rx
     }
 
+    fn persist_resolution(&self, request_id: String, outcome: InteractionOutcome) {
+        if let Some(rec) = &self.recorder
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let rec = Arc::clone(rec);
+            tokio::spawn(async move {
+                let _ = rec.mark_interaction_resolved(&request_id, outcome).await;
+                let _ = rec
+                    .record(RolloutRecord::InteractionResolution {
+                        request_id,
+                        outcome,
+                        at: chrono::Utc::now(),
+                    })
+                    .await;
+            });
+        }
+    }
+
     /// 完成一个待审批 plan(实例方法版,镜像 `ApprovalGate::complete`)。
     pub fn complete(&self, plan_id: PlanId, choice: PlanApprovalChoice) -> bool {
+        let id_str = plan_id.to_string();
         if let Some(reg) = &self.pending {
-            crate::approval::pending_resolve(reg, &plan_id.to_string());
+            crate::approval::pending_resolve(reg, &id_str);
         }
-        complete_plan_approval(&self.waiters, &plan_id, choice)
+        let ok = complete_plan_approval(&self.waiters, &plan_id, choice);
+        if ok {
+            self.persist_resolution(id_str, InteractionOutcome::Answered);
+        }
+        ok
     }
 
     /// 取消单个已结束/超时的 plan approval waiter,释放其等待槽与 pending 注册条目。
@@ -143,23 +194,28 @@ impl PlanApprovalGate {
     /// 修复原因/依据(L85):此前 dispatch_plan_* 在发送事件失败或被回合取消时直接返回 None,
     /// 不清理当前 plan_id 的 waiter 与 pending 注册,会残留在 pending_interactions() 列表中。
     pub fn cancel(&self, plan_id: PlanId) -> bool {
+        let id_str = plan_id.to_string();
         if let Some(reg) = &self.pending {
-            crate::approval::pending_resolve(reg, &plan_id.to_string());
+            crate::approval::pending_resolve(reg, &id_str);
         }
-        self.waiters.lock().remove(&plan_id).is_some()
+        let ok = self.waiters.lock().remove(&plan_id).is_some();
+        if ok {
+            self.persist_resolution(id_str, InteractionOutcome::Cancelled);
+        }
+        ok
     }
 
     /// 取消所有 pending plan approval(用于 session 关闭 / cancel token 触发)。
     pub fn cancel_all(&self) {
+        let ids: Vec<String> = self
+            .waiters
+            .lock()
+            .keys()
+            .map(|id| id.to_string())
+            .collect();
         if let Some(reg) = &self.pending {
-            let ids: Vec<String> = self
-                .waiters
-                .lock()
-                .keys()
-                .map(|id| id.to_string())
-                .collect();
-            for id in ids {
-                crate::approval::pending_resolve(reg, &id);
+            for id in &ids {
+                crate::approval::pending_resolve(reg, id);
             }
         }
         let mut guard = self.waiters.lock();
@@ -167,6 +223,19 @@ impl PlanApprovalGate {
             // Receiver dropped → `rx.await` returns `Err`,caller 视作 deny。
             drop(tx);
         }
+        drop(guard);
+        for id in ids {
+            self.persist_resolution(id, InteractionOutcome::Cancelled);
+        }
+    }
+
+    /// 清理跨 `--resume` 复活后的 Plan 挂起注册条目（无需内存 waiter）。
+    pub fn resolve_resurrected(&self, plan_id: PlanId) {
+        let id_str = plan_id.to_string();
+        if let Some(reg) = &self.pending {
+            crate::approval::pending_resolve(reg, &id_str);
+        }
+        self.persist_resolution(id_str, InteractionOutcome::Answered);
     }
 }
 

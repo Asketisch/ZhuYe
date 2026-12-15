@@ -5,10 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::Write;
 use std::path::Path;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::dag::levels_from_topo;
 use crate::durable::{Checkpoint, JournalRecord, RecoveryAction, RunJournal};
@@ -241,7 +243,7 @@ fn now_epoch_secs() -> u64 {
         .as_secs()
 }
 
-/// 保存工作流断点 JSON 文件（父目录自动创建）。
+/// 写回并 `sync_all()` fsync 工作流断点 JSON 文件（`StepStarted` 先写后做 + 波次落盘通用）。
 pub fn save_checkpoint_file(path: &Path, state: &FlowCheckpointState) -> Result<(), PipelineError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| PipelineError::Config(e.to_string()))?;
@@ -249,9 +251,172 @@ pub fn save_checkpoint_file(path: &Path, state: &FlowCheckpointState) -> Result<
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| PipelineError::Config(e.to_string()))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| PipelineError::Config(e.to_string()))?;
+    {
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|e| PipelineError::Config(e.to_string()))?;
+        f.write_all(&bytes)
+            .map_err(|e| PipelineError::Config(e.to_string()))?;
+        f.sync_all()
+            .map_err(|e| PipelineError::Config(e.to_string()))?;
+    }
     std::fs::rename(&tmp, path).map_err(|e| PipelineError::Config(e.to_string()))?;
     Ok(())
+}
+
+/// 恢复未声明幂等的在途步骤（`RecoveryAction::Uncertain`）时的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UncertainStepPolicy {
+    /// 失败关闭：拒绝自动重放，返回 [`PipelineError::UncertainSteps`] 由人工或上游门控确认。
+    #[default]
+    Fail,
+    /// 调用方/门控已显式确认可安全重放。
+    Replay,
+    /// 将未决在途步骤视作跳过，继续后续波次。
+    Skip,
+}
+
+/// 可选工作流执行配置（支持取消令牌、模板输入、受控环路与 Uncertain 恢复策略）。
+#[derive(Debug, Clone, Default)]
+pub struct FlowRunOptions {
+    /// 外部取消令牌；触发时立即中止在途 worker 并落盘中断状态。
+    pub cancel: Option<CancellationToken>,
+    /// 供 `{{input.<key>}}` 模板渲染使用的工作流级输入变量。
+    pub inputs: HashMap<String, String>,
+    /// 供 `{{topic}}` 模板渲染使用的主题串。
+    pub topic: String,
+    /// 面对非幂等崩溃遗留步骤时的恢复策略（默认 fail-closed）。
+    pub uncertain_policy: UncertainStepPolicy,
+}
+
+/// 将步骤结果映射为供 `crate::template::render` / `render_json` 使用的上游上下文表。
+pub fn outcomes_to_template_map(
+    outcomes: &HashMap<String, FlowStepOutcome>,
+) -> HashMap<String, serde_json::Value> {
+    outcomes
+        .iter()
+        .map(|(k, o)| {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "text".into(),
+                serde_json::Value::String(o.output_text.clone()),
+            );
+            obj.insert("output".into(), o.output_json.clone());
+            obj.insert("success".into(), serde_json::Value::Bool(o.success));
+            if let Some(map) = o.output_json.as_object() {
+                for (fk, fv) in map {
+                    obj.entry(fk.clone()).or_insert_with(|| fv.clone());
+                }
+            }
+            (k.clone(), serde_json::Value::Object(obj))
+        })
+        .collect()
+}
+
+type EdgePair = (String, String);
+
+fn decompose_forward_and_back_edges(spec: &FlowSpec) -> (Vec<EdgePair>, Vec<EdgePair>) {
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &spec.edges {
+        adj.entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+    }
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut forward = Vec::new();
+    let mut back = Vec::new();
+
+    fn dfs<'a>(
+        u: &'a str,
+        adj: &HashMap<&'a str, Vec<&'a str>>,
+        state: &mut HashMap<&'a str, u8>,
+        forward: &mut Vec<(String, String)>,
+        back: &mut Vec<(String, String)>,
+    ) {
+        state.insert(u, 1);
+        if let Some(nbrs) = adj.get(u) {
+            for &v in nbrs {
+                match state.get(v).copied().unwrap_or(0) {
+                    1 => back.push((u.to_string(), v.to_string())),
+                    0 => {
+                        forward.push((u.to_string(), v.to_string()));
+                        dfs(v, adj, state, forward, back);
+                    }
+                    _ => forward.push((u.to_string(), v.to_string())),
+                }
+            }
+        }
+        state.insert(u, 2);
+    }
+
+    let mut roots: Vec<&str> = Vec::new();
+    if let Some(entry) = spec.entry.as_deref() {
+        roots.push(entry);
+    }
+    for n in &spec.nodes {
+        if !spec.edges.iter().any(|e| e.to == n.name) && !roots.contains(&n.name.as_str()) {
+            roots.push(n.name.as_str());
+        }
+    }
+    for n in &spec.nodes {
+        if !roots.contains(&n.name.as_str()) {
+            roots.push(n.name.as_str());
+        }
+    }
+    for root in roots {
+        if state.get(root).copied().unwrap_or(0) == 0 {
+            dfs(root, &adj, &mut state, &mut forward, &mut back);
+        }
+    }
+    (forward, back)
+}
+
+fn cycle_body_between(
+    start: &str,
+    end: &str,
+    forward_edges: &[(String, String)],
+) -> HashSet<String> {
+    let mut reachable_from_start = HashSet::new();
+    let mut stack = vec![start.to_string()];
+    while let Some(cur) = stack.pop() {
+        if !reachable_from_start.insert(cur.clone()) {
+            continue;
+        }
+        for (u, v) in forward_edges {
+            if u == &cur {
+                stack.push(v.clone());
+            }
+        }
+    }
+    let mut can_reach_end = HashSet::new();
+    let mut rstack = vec![end.to_string()];
+    while let Some(cur) = rstack.pop() {
+        if !can_reach_end.insert(cur.clone()) {
+            continue;
+        }
+        for (u, v) in forward_edges {
+            if v == &cur {
+                rstack.push(u.clone());
+            }
+        }
+    }
+    reachable_from_start
+        .intersection(&can_reach_end)
+        .cloned()
+        .collect()
+}
+
+async fn next_or_cancel<T, Fut: Future<Output = T>>(
+    fut: Fut,
+    cancel: Option<&CancellationToken>,
+) -> Result<T, PipelineError> {
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(PipelineError::Cancelled),
+            out = fut => Ok(out),
+        },
+        None => Ok(fut.await),
+    }
 }
 
 /// 加载工作流断点 JSON 文件。
@@ -260,12 +425,10 @@ pub fn load_checkpoint_file(path: &Path) -> Result<FlowCheckpointState, Pipeline
     serde_json::from_str(&raw).map_err(|e| PipelineError::Config(e.to_string()))
 }
 
-/// 按 [`FlowSpec`] 执行或从 [`FlowCheckpointState`] 断点恢复工作流 DAG。
+/// 按 [`FlowSpec`] 执行或从 [`FlowCheckpointState`] 断点恢复工作流 DAG（使用默认选项）。
 ///
-/// - 先校验 [`validate_flow`] 与 [`DiGraph`] 拓扑波次；
-/// - 对已完整完成的节点按 [`RunJournal`] 恢复计划自动跳过并复用历史结果；
-/// - 同一无依赖波次内节点并行执行，失败后按节点 `NodeErrorPolicy` 与条件边决定下游是否触发或跳过；
-/// - 若提供 `checkpoint_path`，每步完成/失败即持久化断点。
+/// - `StepStarted` 在任何步骤 future 执行前写入并 `sync_all()` fsync 落盘；
+/// - 基于 `RunJournal::recovery_plan` 自动跳过已完成节点，非幂等在途步骤默认 fail-closed。
 pub async fn execute_flow_with_checkpoint<F, Fut>(
     state: &mut FlowCheckpointState,
     checkpoint_path: Option<&Path>,
@@ -275,19 +438,50 @@ where
     F: Fn(String, serde_json::Value) -> Fut + Send + Sync,
     Fut: Future<Output = FlowStepOutcome> + Send,
 {
+    execute_flow_with_options(state, checkpoint_path, &FlowRunOptions::default(), runner).await
+}
+
+/// 支持取消令牌、受控周期反馈边（SCC `LoopSpec`）与非幂等恢复策略的工作流执行入口。
+pub async fn execute_flow_with_options<F, Fut>(
+    state: &mut FlowCheckpointState,
+    checkpoint_path: Option<&Path>,
+    options: &FlowRunOptions,
+    runner: F,
+) -> Result<FlowRunReport, PipelineError>
+where
+    F: Fn(String, serde_json::Value) -> Fut + Send + Sync,
+    Fut: Future<Output = FlowStepOutcome> + Send,
+{
     validate_flow(&state.spec).map_err(|e| PipelineError::Config(e.to_string()))?;
 
+    let (forward_edges, back_edges) = decompose_forward_and_back_edges(&state.spec);
     let mut graph = DiGraph::new();
     for node in &state.spec.nodes {
         graph.add_node(&node.name)?;
     }
-    for edge in &state.spec.edges {
-        graph.add_edge(&edge.from, &edge.to)?;
+    for (from, to) in &forward_edges {
+        graph.add_edge(from, to)?;
     }
     let topo = graph.topo_sort()?;
     let waves = levels_from_topo(&topo, &graph)?;
 
-    let recovery = state.journal.recovery_plan(&topo, &[]);
+    let idempotent_steps: Vec<String> = state
+        .spec
+        .nodes
+        .iter()
+        .filter(|n| n.policy.cacheable)
+        .map(|n| n.name.clone())
+        .collect();
+    let recovery = state.journal.recovery_plan(&topo, &idempotent_steps);
+    let uncertain: Vec<String> = recovery
+        .uncertain_steps()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if !uncertain.is_empty() && options.uncertain_policy == UncertainStepPolicy::Fail {
+        return Err(PipelineError::UncertainSteps(uncertain));
+    }
+
     let node_map: HashMap<String, &crate::flow::FlowNode> = state
         .spec
         .nodes
@@ -301,179 +495,296 @@ where
     // 记录在 `ParallelSpec { require_all: false }` 竞速组中已被赢家终结的组索引，
     // 防止同组其余未完成/后续波次分支继续执行。
     let mut race_won_groups: HashSet<usize> = HashSet::new();
+    let mut completed_skip_set: HashSet<String> = topo
+        .iter()
+        .filter(|n| {
+            let act = recovery.actions.get(*n);
+            (act == Some(&RecoveryAction::Skip) && state.outcomes.contains_key(*n))
+                || (act == Some(&RecoveryAction::Uncertain)
+                    && options.uncertain_policy == UncertainStepPolicy::Skip)
+        })
+        .cloned()
+        .collect();
 
-    for wave in &waves {
-        let mut to_run = Vec::new();
-        for node_name in wave {
-            if aborted {
-                skipped.push(node_name.clone());
-                continue;
-            }
-            if recovery.actions.get(node_name) == Some(&RecoveryAction::Skip)
-                && state.outcomes.contains_key(node_name)
+    let mut feedback_counts: HashMap<(String, String), u32> = HashMap::new();
+    let mut cycle_reentry_targets: HashSet<String> = HashSet::new();
+
+    'dag_pass: loop {
+        for wave in &waves {
+            if options
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
             {
-                continue;
+                return Err(PipelineError::Cancelled);
             }
-            if is_skipped_by_won_parallel_race(&state.spec.parallel, &race_won_groups, node_name) {
-                skipped.push(node_name.clone());
-                continue;
-            }
-            // 判断入边条件：若存在入边，至少一条入边条件成立才执行，否则跳过该分支。
-            let incoming: Vec<&crate::flow::FlowEdge> = state
-                .spec
-                .edges
-                .iter()
-                .filter(|e| e.to == *node_name)
-                .collect();
-            if !incoming.is_empty() {
-                let any_satisfied = incoming.iter().any(|edge| {
-                    state.outcomes.get(&edge.from).is_some_and(|out| {
-                        if !out.success && edge.condition == EdgeCondition::Always {
-                            // `ErrorBranch` 下失败节点只应沿 `OnFailure` 分支流转；
-                            // 仅 `Continue` 策略允许无条件 `Always` 边继续向下游执行。
-                            node_map
-                                .get(&edge.from)
-                                .is_some_and(|n| n.policy.on_error == NodeErrorPolicy::Continue)
-                        } else {
-                            edge_condition_satisfied(&edge.condition, out)
-                        }
-                    })
-                });
-                if !any_satisfied {
-                    skipped.push(node_name.clone());
+            let mut to_run = Vec::new();
+            for node_name in wave {
+                if aborted {
+                    if !completed_skip_set.contains(node_name) && !skipped.contains(node_name) {
+                        skipped.push(node_name.clone());
+                    }
                     continue;
                 }
-            }
-            to_run.push(node_name.clone());
-        }
-
-        if to_run.is_empty() {
-            continue;
-        }
-
-        let ts = now_epoch_secs();
-        for name in &to_run {
-            state.journal.append(JournalRecord::StepStarted {
-                step: name.clone(),
-                at: ts,
-            });
-        }
-
-        // 将本波次节点按 `ParallelSpec(require_all=false)` 竞速组与普通节点切分调度。
-        let upstream_snapshot = serde_json::to_value(&state.outcomes).unwrap_or_default();
-        let mut race_batches: Vec<(usize, Vec<String>)> = Vec::new();
-        let mut normal_nodes: Vec<String> = Vec::new();
-        for name in &to_run {
-            if let Some(group_idx) = state
-                .spec
-                .parallel
-                .iter()
-                .position(|p| !p.require_all && p.branches.iter().any(|b| b == name))
-            {
-                if let Some((_, members)) =
-                    race_batches.iter_mut().find(|(idx, _)| *idx == group_idx)
-                {
-                    members.push(name.clone());
-                } else {
-                    race_batches.push((group_idx, vec![name.clone()]));
+                if completed_skip_set.contains(node_name) {
+                    continue;
                 }
-            } else {
-                normal_nodes.push(name.clone());
+                if is_skipped_by_won_parallel_race(
+                    &state.spec.parallel,
+                    &race_won_groups,
+                    node_name,
+                ) {
+                    if !skipped.contains(node_name) {
+                        skipped.push(node_name.clone());
+                    }
+                    continue;
+                }
+                let is_cycle_entry = cycle_reentry_targets.remove(node_name);
+                // 判断入边条件：若存在前向入边，至少一条前向入边条件成立才执行，否则跳过该分支。
+                let incoming: Vec<&crate::flow::FlowEdge> = state
+                    .spec
+                    .edges
+                    .iter()
+                    .filter(|e| {
+                        e.to == *node_name
+                            && !back_edges
+                                .iter()
+                                .any(|(bf, bt)| bf == &e.from && bt == &e.to)
+                    })
+                    .collect();
+                if !is_cycle_entry && !incoming.is_empty() {
+                    let any_satisfied = incoming.iter().any(|edge| {
+                        state.outcomes.get(&edge.from).is_some_and(|out| {
+                            if !out.success && edge.condition == EdgeCondition::Always {
+                                // `ErrorBranch` 下失败节点只应沿 `OnFailure` 分支流转；
+                                // 仅 `Continue` 策略允许无条件 `Always` 边继续向下游执行。
+                                node_map
+                                    .get(&edge.from)
+                                    .is_some_and(|n| n.policy.on_error == NodeErrorPolicy::Continue)
+                            } else {
+                                edge_condition_satisfied(&edge.condition, out)
+                            }
+                        })
+                    });
+                    if !any_satisfied {
+                        if !skipped.contains(node_name) {
+                            skipped.push(node_name.clone());
+                        }
+                        continue;
+                    }
+                }
+                skipped.retain(|s| s != node_name);
+                to_run.push(node_name.clone());
             }
-        }
 
-        let mut wave_results: Vec<(String, FlowStepOutcome)> = Vec::new();
-        for (group_idx, group_members) in race_batches {
-            let mut futs = FuturesUnordered::new();
-            for name in &group_members {
-                let node_ref = node_map.get(name).copied();
-                let snap = upstream_snapshot.clone();
-                let name_owned = name.clone();
-                let runner_ref = &runner;
-                futs.push(async move {
-                    let out = execute_flow_node(&name_owned, node_ref, snap, runner_ref).await;
-                    (name_owned, out)
+            if to_run.is_empty() {
+                continue;
+            }
+
+            let ts = now_epoch_secs();
+            for name in &to_run {
+                state.journal.append(JournalRecord::StepStarted {
+                    step: name.clone(),
+                    at: ts,
                 });
             }
-            let mut finished_names = HashSet::new();
-            while let Some((name, outcome)) = futs.next().await {
-                finished_names.insert(name.clone());
-                let won = outcome.success;
-                wave_results.push((name, outcome));
-                if won {
-                    race_won_groups.insert(group_idx);
-                    // 竞速组已有分支成功：直接丢弃未完成分支 future 并标为 skipped。
-                    drop(futs);
-                    for remaining in &group_members {
-                        if !finished_names.contains(remaining) {
-                            skipped.push(remaining.clone());
+            // 先写后做：`StepStarted` 在任何步骤 future 执行前 fsync 落盘，确保崩溃窗口可观测。
+            if let Some(path) = checkpoint_path {
+                state.checkpoint = Checkpoint::from_journal(&state.journal, ts);
+                save_checkpoint_file(path, state)?;
+            }
+
+            // 将本波次节点按 `ParallelSpec(require_all=false)` 竞速组与普通节点切分调度。
+            let upstream_snapshot = serde_json::to_value(&state.outcomes).unwrap_or_default();
+            let mut race_batches: Vec<(usize, Vec<String>)> = Vec::new();
+            let mut normal_nodes: Vec<String> = Vec::new();
+            for name in &to_run {
+                if let Some(group_idx) = state
+                    .spec
+                    .parallel
+                    .iter()
+                    .position(|p| !p.require_all && p.branches.iter().any(|b| b == name))
+                {
+                    if let Some((_, members)) =
+                        race_batches.iter_mut().find(|(idx, _)| *idx == group_idx)
+                    {
+                        members.push(name.clone());
+                    } else {
+                        race_batches.push((group_idx, vec![name.clone()]));
+                    }
+                } else {
+                    normal_nodes.push(name.clone());
+                }
+            }
+
+            let mut wave_results: Vec<(String, FlowStepOutcome)> = Vec::new();
+            for (group_idx, group_members) in race_batches {
+                let mut futs = FuturesUnordered::new();
+                for name in &group_members {
+                    let node_ref = node_map.get(name).copied();
+                    let snap = upstream_snapshot.clone();
+                    let name_owned = name.clone();
+                    let runner_ref = &runner;
+                    futs.push(async move {
+                        let out = execute_flow_node(&name_owned, node_ref, snap, runner_ref).await;
+                        (name_owned, out)
+                    });
+                }
+                let mut finished_names = HashSet::new();
+                loop {
+                    let next_opt = match next_or_cancel(futs.next(), options.cancel.as_ref()).await
+                    {
+                        Ok(opt) => opt,
+                        Err(err) => {
+                            drop(futs);
+                            if let Some(path) = checkpoint_path {
+                                let _ = save_checkpoint_file(path, state);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let Some((name, outcome)) = next_opt else {
+                        break;
+                    };
+                    finished_names.insert(name.clone());
+                    let won = outcome.success;
+                    wave_results.push((name, outcome));
+                    if won {
+                        race_won_groups.insert(group_idx);
+                        drop(futs);
+                        for remaining in &group_members {
+                            if !finished_names.contains(remaining) {
+                                skipped.push(remaining.clone());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !normal_nodes.is_empty() {
+                let mut futs = FuturesUnordered::new();
+                for name in &normal_nodes {
+                    let node_ref = node_map.get(name).copied();
+                    let snap = upstream_snapshot.clone();
+                    let name_owned = name.clone();
+                    let runner_ref = &runner;
+                    futs.push(async move {
+                        let out = execute_flow_node(&name_owned, node_ref, snap, runner_ref).await;
+                        (name_owned, out)
+                    });
+                }
+                loop {
+                    let next_opt = match next_or_cancel(futs.next(), options.cancel.as_ref()).await
+                    {
+                        Ok(opt) => opt,
+                        Err(err) => {
+                            drop(futs);
+                            if let Some(path) = checkpoint_path {
+                                let _ = save_checkpoint_file(path, state);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let Some(pair) = next_opt else {
+                        break;
+                    };
+                    wave_results.push(pair);
+                }
+            }
+
+            let settle_ts = now_epoch_secs();
+            let mut wave_abort = false;
+            for (name, outcome) in wave_results {
+                executed.push(name.clone());
+                if outcome.success {
+                    state.journal.append(JournalRecord::StepCompleted {
+                        step: name.clone(),
+                        at: settle_ts,
+                        result: outcome.output_json.clone(),
+                    });
+                } else {
+                    state.journal.append(JournalRecord::StepFailed {
+                        step: name.clone(),
+                        at: settle_ts,
+                        error: outcome
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "step failed".to_string()),
+                    });
+                    let policy = node_map
+                        .get(&name)
+                        .map_or(NodeErrorPolicy::Abort, |n| n.policy.on_error);
+                    match policy {
+                        NodeErrorPolicy::Abort => {
+                            let has_failure_branch = state.spec.edges.iter().any(|e| {
+                                e.from == name && matches!(e.condition, EdgeCondition::OnFailure)
+                            });
+                            if !has_failure_branch {
+                                wave_abort = true;
+                            }
+                        }
+                        NodeErrorPolicy::Continue | NodeErrorPolicy::ErrorBranch => {
+                            // `Continue` 与 `ErrorBranch` 不中止整条流水线：前者放行下游，
+                            // 后者仅激活匹配的 `OnFailure` 分支。
                         }
                     }
+                }
+                completed_skip_set.insert(name.clone());
+                state.outcomes.insert(name, outcome);
+            }
+            state.checkpoint = Checkpoint::from_journal(&state.journal, settle_ts);
+            if let Some(path) = checkpoint_path {
+                save_checkpoint_file(path, state)?;
+            }
+            if wave_abort {
+                aborted = true;
+            }
+        }
+
+        let mut cycle_restarted = false;
+        if !aborted && !back_edges.is_empty() {
+            for (from, to) in &back_edges {
+                let satisfied = state.spec.edges.iter().any(|edge| {
+                    edge.from == *from
+                        && edge.to == *to
+                        && state
+                            .outcomes
+                            .get(from)
+                            .is_some_and(|out| edge_condition_satisfied(&edge.condition, out))
+                });
+                if !satisfied {
+                    continue;
+                }
+                let subset = cycle_body_between(to, from, &forward_edges);
+                let max_iters = subset
+                    .iter()
+                    .filter_map(|n| {
+                        node_map
+                            .get(n)
+                            .and_then(|node| node.loop_spec.as_ref())
+                            .map(LoopSpec::max_iterations)
+                    })
+                    .max()
+                    .unwrap_or(1);
+                let count = feedback_counts
+                    .entry((from.clone(), to.clone()))
+                    .or_insert(0);
+                if *count + 1 < max_iters {
+                    *count += 1;
+                    for member in &subset {
+                        completed_skip_set.remove(member);
+                    }
+                    cycle_reentry_targets.insert(to.clone());
+                    cycle_restarted = true;
                     break;
                 }
             }
         }
-
-        if !normal_nodes.is_empty() {
-            let futs = normal_nodes.iter().map(|name| {
-                let node_ref = node_map.get(name).copied();
-                let snap = upstream_snapshot.clone();
-                let name_owned = name.clone();
-                let runner_ref = &runner;
-                async move {
-                    let out = execute_flow_node(&name_owned, node_ref, snap, runner_ref).await;
-                    (name_owned, out)
-                }
-            });
-            wave_results.extend(futures::future::join_all(futs).await);
+        if cycle_restarted {
+            continue 'dag_pass;
         }
-
-        let settle_ts = now_epoch_secs();
-        let mut wave_abort = false;
-        for (name, outcome) in wave_results {
-            executed.push(name.clone());
-            if outcome.success {
-                state.journal.append(JournalRecord::StepCompleted {
-                    step: name.clone(),
-                    at: settle_ts,
-                    result: outcome.output_json.clone(),
-                });
-            } else {
-                state.journal.append(JournalRecord::StepFailed {
-                    step: name.clone(),
-                    at: settle_ts,
-                    error: outcome
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "step failed".to_string()),
-                });
-                let policy = node_map
-                    .get(&name)
-                    .map_or(NodeErrorPolicy::Abort, |n| n.policy.on_error);
-                match policy {
-                    NodeErrorPolicy::Abort => {
-                        let has_failure_branch = state.spec.edges.iter().any(|e| {
-                            e.from == name && matches!(e.condition, EdgeCondition::OnFailure)
-                        });
-                        if !has_failure_branch {
-                            wave_abort = true;
-                        }
-                    }
-                    NodeErrorPolicy::Continue | NodeErrorPolicy::ErrorBranch => {
-                        // `Continue` 与 `ErrorBranch` 不中止整条流水线：前者放行下游，
-                        // 后者仅激活匹配的 `OnFailure` 分支。
-                    }
-                }
-            }
-            state.outcomes.insert(name, outcome);
-        }
-        state.checkpoint = Checkpoint::from_journal(&state.journal, settle_ts);
-        if let Some(path) = checkpoint_path {
-            save_checkpoint_file(path, state)?;
-        }
-        if wave_abort {
-            aborted = true;
-        }
+        break;
     }
 
     let failed_any = state.outcomes.values().any(|o| !o.success);
@@ -722,5 +1033,124 @@ mod tests {
                 .unwrap_or("")
                 .contains("timed out")
         );
+    }
+
+    #[tokio::test]
+    async fn controlled_cycle_uncertain_recovery_and_cancel_work() {
+        use crate::flow::{FlowEdge, FlowNode};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // 1. SCC 受控环路：draft -> review -> draft (OnFailure, LoopSpec::While{max:3}) -> publish (OnSuccess)
+        let spec = FlowSpec::new()
+            .add_node(FlowNode::new("draft", "agent"))
+            .add_node(FlowNode::new("review", "agent").with_loop(LoopSpec::While { max: 3 }))
+            .add_node(FlowNode::new("publish", "agent"))
+            .add_edge(FlowEdge::new("draft", "review"))
+            .add_edge(FlowEdge::new("review", "draft").when(EdgeCondition::OnFailure))
+            .add_edge(FlowEdge::new("review", "publish").when(EdgeCondition::OnSuccess));
+        let mut st = FlowCheckpointState {
+            run_id: "cyc-1".into(),
+            spec,
+            ..Default::default()
+        };
+        let rev_calls = Arc::new(AtomicU32::new(0));
+        let rep = execute_flow_with_checkpoint(&mut st, None, {
+            let rev_calls = Arc::clone(&rev_calls);
+            move |node, _up| {
+                let rev_calls = Arc::clone(&rev_calls);
+                async move {
+                    match node.as_str() {
+                        "review" => {
+                            let c = rev_calls.fetch_add(1, Ordering::SeqCst);
+                            FlowStepOutcome {
+                                success: c >= 1,
+                                output_text: format!("rev-{c}"),
+                                ..Default::default()
+                            }
+                        }
+                        _ => FlowStepOutcome {
+                            success: true,
+                            output_text: node,
+                            ..Default::default()
+                        },
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rev_calls.load(Ordering::SeqCst), 2);
+        assert!(rep.outcomes.get("publish").is_some_and(|o| o.success));
+        assert!(rep.skipped.is_empty());
+
+        // 2. Pre-exec StepStarted 崩溃门控：非幂等节点挂在 StepStarted 时默认 UncertainSteps，允许 Replay 后恢复
+        let dir = tempfile::tempdir().unwrap();
+        let cp = dir.path().join("crash.json");
+        let crash_spec = FlowSpec::new()
+            .add_node(FlowNode::new("risky", "shell"))
+            .add_node(FlowNode::new("after", "echo"))
+            .add_edge(FlowEdge::new("risky", "after"));
+        let mut crash_state = FlowCheckpointState {
+            run_id: "crash-1".into(),
+            spec: crash_spec,
+            ..Default::default()
+        };
+        crash_state.journal.append(JournalRecord::StepStarted {
+            step: "risky".into(),
+            at: 100,
+        });
+        save_checkpoint_file(&cp, &crash_state).unwrap();
+        let mut loaded = load_checkpoint_file(&cp).unwrap();
+        let err = execute_flow_with_checkpoint(&mut loaded, Some(&cp), |_, _| async move {
+            FlowStepOutcome::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::UncertainSteps(ref v) if v == &vec!["risky".to_string()])
+        );
+
+        let opts_replay = FlowRunOptions {
+            uncertain_policy: UncertainStepPolicy::Replay,
+            ..Default::default()
+        };
+        let rep2 =
+            execute_flow_with_options(&mut loaded, Some(&cp), &opts_replay, |n, _| async move {
+                FlowStepOutcome {
+                    success: true,
+                    output_text: n,
+                    ..Default::default()
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(rep2.status, "success");
+
+        // 3. CancellationToken 立即取消在途步骤
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let slow_spec = FlowSpec::new().add_node(FlowNode::new("hang", "shell"));
+        let mut slow_state = FlowCheckpointState {
+            run_id: "cancel-1".into(),
+            spec: slow_spec,
+            ..Default::default()
+        };
+        let opts_cancel = FlowRunOptions {
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+        let cancel_err =
+            execute_flow_with_options(&mut slow_state, None, &opts_cancel, |_, _| async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                FlowStepOutcome::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(cancel_err, PipelineError::Cancelled));
     }
 }

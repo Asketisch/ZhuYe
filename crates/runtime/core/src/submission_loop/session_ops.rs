@@ -5,8 +5,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use zhuye_hooks::HookEvent;
 use zhuye_protocol::{
-    AbortReason, ContextCompactedEvent, ContextCompactedStrategy, Event, EventMsg,
-    TurnAbortedEvent, TurnId,
+    AbortReason, ApprovalKind, ApprovalRequestEvent, AskUserInputEvent, AskUserQuestionEvent,
+    ContextCompactedEvent, ContextCompactedStrategy, Event, EventMsg, InteractionKind,
+    InteractionOutcome, InteractionResolvedEvent, MessageRole, PendingInteraction, Question,
+    ReviewDecision, RolloutRecord, TurnAbortedEvent, TurnId,
 };
 
 use super::turn_runner::abort_queued_turns;
@@ -359,9 +361,11 @@ pub(super) async fn handle_rename_session(
 /// 查询当前会话尚未了结的全部挂起人机交互快照并响应 [`EventMsg::PendingInteractions`]。
 pub(super) async fn handle_query_pending_interactions(
     shared: &SessionShared,
+    state: &mut LoopState,
     sub_id: String,
     turn_tx: &mpsc::Sender<Event>,
 ) {
+    emit_resurrected_prompts_once(shared, state, turn_tx).await;
     let interactions =
         zhuye_tools::approval::pending_snapshot(&shared.cfg.approval_context.pending);
     let ev = Event::new(
@@ -515,6 +519,346 @@ pub(super) async fn handle_fork_at_turn(
         }),
     );
     shared.emit_both(turn_tx, ev).await;
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+async fn finalize_resurrected_interaction(
+    shared: &SessionShared,
+    req_id: &str,
+    kind: InteractionKind,
+    outcome: InteractionOutcome,
+    note: Option<String>,
+) {
+    zhuye_tools::approval::pending_resolve(&shared.cfg.approval_context.pending, req_id);
+    if let Some(rec) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref()) {
+        let _ = rec.mark_interaction_resolved(req_id, outcome).await;
+        let _ = rec
+            .record(RolloutRecord::InteractionResolution {
+                request_id: req_id.to_string(),
+                outcome,
+                at: chrono::Utc::now(),
+            })
+            .await;
+        if let Some(msg) = note {
+            let reminder = crate::reminder::wrap(&msg);
+            let _ = rec
+                .record(RolloutRecord::message(
+                    TurnId::new(),
+                    MessageRole::User,
+                    serde_json::json!([zhuye_protocol::ContentBlock::text(reminder)]),
+                ))
+                .await;
+        }
+    }
+    let resolved_ev = Event::new(
+        zhuye_protocol::EVENT_ID_NONE,
+        EventMsg::InteractionResolved(InteractionResolvedEvent {
+            request_id: req_id.to_string(),
+            kind,
+            outcome,
+        }),
+    );
+    fan_out_session(&shared.session_subs, &shared.session_seq, &resolved_ev);
+}
+
+/// 跨 `--resume` 启动时复活未了结的挂起交互，注册可用 waiter 并自动清理已过期的历史条目。
+/// 若至少存在一条活跃复活条目则返回 `true`。
+pub(super) async fn arm_resurrected_interactions(
+    shared: &Arc<SessionShared>,
+    boot_hydration: Option<&crate::ledger::HydratedSession>,
+) -> bool {
+    let mut items: Vec<PendingInteraction> =
+        boot_hydration.map_or_default(|h| h.pending_interactions.clone());
+    if let Some(rec) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref())
+        && let Ok(db_items) = rec.load_pending_interactions(shared.session_id).await
+    {
+        for item in db_items {
+            if !items
+                .iter()
+                .any(|existing| existing.request_id == item.request_id)
+            {
+                items.push(item);
+            }
+        }
+    }
+    if items.is_empty() {
+        return false;
+    }
+    let mut armed_any = false;
+    let now = current_epoch_ms();
+    for entry in items {
+        if entry.expires_at_ms.is_some_and(|exp| exp <= now) {
+            finalize_resurrected_interaction(
+                shared,
+                &entry.request_id,
+                entry.kind.clone(),
+                InteractionOutcome::Expired,
+                None,
+            )
+            .await;
+            continue;
+        }
+        armed_any = true;
+        zhuye_tools::approval::pending_register(
+            &shared.cfg.approval_context.pending,
+            entry.clone(),
+        );
+        match &entry.kind {
+            InteractionKind::Tool { tool_name } => {
+                let mut waiters = shared.approval_waiters.lock();
+                if waiters.contains_key(&entry.request_id) {
+                    continue;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel::<ReviewDecision>();
+                waiters.insert(entry.request_id.clone(), tx);
+                drop(waiters);
+                let shared_bg = Arc::clone(shared);
+                let req_id = entry.request_id.clone();
+                let tool_name = tool_name.clone();
+                let kind = entry.kind.clone();
+                tokio::spawn(async move {
+                    let cancel = shared_bg.cfg.cancel.clone();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        res = rx => {
+                            if let Ok(decision) = res {
+                                if matches!(decision, ReviewDecision::ApproveForSession) {
+                                    shared_bg.session_allow.lock().insert(tool_name.clone());
+                                }
+                                let note = format!(
+                                    "[resumed-interaction] 上一进程挂起的工具审批 `{tool_name}` (request_id={req_id}) 已由用户决定: {decision:?}。已执行过的工具调用不会自动重放。"
+                                );
+                                finalize_resurrected_interaction(
+                                    &shared_bg,
+                                    &req_id,
+                                    kind,
+                                    InteractionOutcome::Answered,
+                                    Some(note),
+                                ).await;
+                            } else {
+                                shared_bg.approval_waiters.lock().remove(&req_id);
+                            }
+                        }
+                    }
+                });
+            }
+            InteractionKind::Hook { hook_name } => {
+                let mut waiters = shared.approval_waiters.lock();
+                if waiters.contains_key(&entry.request_id) {
+                    continue;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel::<ReviewDecision>();
+                waiters.insert(entry.request_id.clone(), tx);
+                drop(waiters);
+                let shared_bg = Arc::clone(shared);
+                let req_id = entry.request_id.clone();
+                let hook_name = hook_name.clone();
+                let kind = entry.kind.clone();
+                tokio::spawn(async move {
+                    let cancel = shared_bg.cfg.cancel.clone();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        res = rx => {
+                            if let Ok(decision) = res {
+                                let note = format!(
+                                    "[resumed-interaction] 上一进程挂起的钩子审批 `{hook_name}` (request_id={req_id}) 已由用户决定: {decision:?}。"
+                                );
+                                finalize_resurrected_interaction(
+                                    &shared_bg,
+                                    &req_id,
+                                    kind,
+                                    InteractionOutcome::Answered,
+                                    Some(note),
+                                ).await;
+                            }
+                        }
+                    }
+                });
+            }
+            InteractionKind::Question => {
+                let mut waiters = shared.question_waiters.lock();
+                if waiters.contains_key(&entry.request_id) {
+                    continue;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel::<zhuye_protocol::AskUserAnswer>();
+                waiters.insert(entry.request_id.clone(), tx);
+                drop(waiters);
+                let shared_bg = Arc::clone(shared);
+                let req_id = entry.request_id.clone();
+                let kind = entry.kind.clone();
+                tokio::spawn(async move {
+                    let cancel = shared_bg.cfg.cancel.clone();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        res = rx => {
+                            if let Ok(ans) = res {
+                                let ans_json = serde_json::to_string(&ans).unwrap_or_default();
+                                let note = format!(
+                                    "[resumed-interaction] 上一进程挂起的问答 (request_id={req_id}) 收到用户回复: {ans_json}"
+                                );
+                                finalize_resurrected_interaction(
+                                    &shared_bg,
+                                    &req_id,
+                                    kind,
+                                    InteractionOutcome::Answered,
+                                    Some(note),
+                                ).await;
+                            }
+                        }
+                    }
+                });
+            }
+            InteractionKind::AskUser => {
+                let mut waiters = shared.user_input_waiters.lock();
+                if waiters.contains_key(&entry.request_id) {
+                    continue;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+                waiters.insert(entry.request_id.clone(), tx);
+                drop(waiters);
+                let shared_bg = Arc::clone(shared);
+                let req_id = entry.request_id.clone();
+                let kind = entry.kind.clone();
+                tokio::spawn(async move {
+                    let cancel = shared_bg.cfg.cancel.clone();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        res = rx => {
+                            if let Ok(text) = res {
+                                let note = format!(
+                                    "[resumed-interaction] 上一进程挂起的自由文本询问 (request_id={req_id}) 收到用户回复: {text}"
+                                );
+                                finalize_resurrected_interaction(
+                                    &shared_bg,
+                                    &req_id,
+                                    kind,
+                                    InteractionOutcome::Answered,
+                                    Some(note),
+                                ).await;
+                            }
+                        }
+                    }
+                });
+            }
+            InteractionKind::Plan { .. } => {
+                // Plan 交互由 PlanModePlugin 的 Op::PlanApproval 直接按 recorder 中的未决行结算。
+            }
+        }
+    }
+    armed_any
+}
+
+/// 在首轮事件流或首次查询时，为跨 `--resume` 复活的未决交互补发一次重建提示事件。
+pub(super) async fn emit_resurrected_prompts_once(
+    shared: &SessionShared,
+    state: &mut LoopState,
+    turn_tx: &mpsc::Sender<Event>,
+) {
+    if !state.has_resurrected_pending || state.resurrected_prompts_emitted {
+        return;
+    }
+    state.resurrected_prompts_emitted = true;
+    let items = zhuye_tools::approval::pending_snapshot(&shared.cfg.approval_context.pending);
+    if items.is_empty() {
+        return;
+    }
+    for entry in items {
+        let maybe_ev = match &entry.kind {
+            InteractionKind::Tool { tool_name } => {
+                let args = entry
+                    .payload
+                    .get("args")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                Some(Event::new(
+                    zhuye_protocol::EVENT_ID_NONE,
+                    EventMsg::ApprovalRequest(ApprovalRequestEvent {
+                        request_id: entry.request_id.clone(),
+                        kind: ApprovalKind::Tool {
+                            tool_name: tool_name.clone(),
+                            args,
+                        },
+                        risk: zhuye_protocol::RiskLevel::Medium,
+                        source_role: None,
+                        source_session_id: None,
+                    }),
+                ))
+            }
+            InteractionKind::Hook { hook_name } => {
+                let preview = entry
+                    .payload
+                    .get("decision_preview")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&entry.summary)
+                    .to_string();
+                Some(Event::new(
+                    zhuye_protocol::EVENT_ID_NONE,
+                    EventMsg::ApprovalRequest(ApprovalRequestEvent {
+                        request_id: entry.request_id.clone(),
+                        kind: ApprovalKind::Hook {
+                            hook_name: hook_name.clone(),
+                            decision_preview: preview,
+                        },
+                        risk: zhuye_protocol::RiskLevel::Medium,
+                        source_role: None,
+                        source_session_id: None,
+                    }),
+                ))
+            }
+            InteractionKind::Question => entry
+                .payload
+                .get("questions")
+                .and_then(|v| serde_json::from_value::<Vec<Question>>(v.clone()).ok())
+                .map(|questions| {
+                    Event::new(
+                        zhuye_protocol::EVENT_ID_NONE,
+                        EventMsg::AskUserQuestion(AskUserQuestionEvent::new(
+                            entry.request_id.clone(),
+                            questions,
+                        )),
+                    )
+                }),
+            InteractionKind::AskUser => {
+                let prompt = entry
+                    .payload
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&entry.summary)
+                    .to_string();
+                let mut ev = AskUserInputEvent::new(entry.request_id.clone(), prompt);
+                if entry.payload.get("secret").and_then(|v| v.as_bool()) == Some(true) {
+                    ev = ev.with_secret(true);
+                }
+                if let Some(ph) = entry.payload.get("placeholder").and_then(|v| v.as_str()) {
+                    ev = ev.with_placeholder(ph);
+                }
+                Some(Event::new(
+                    zhuye_protocol::EVENT_ID_NONE,
+                    EventMsg::AskUserInput(ev),
+                ))
+            }
+            InteractionKind::Plan { .. } => None,
+        };
+        if let Some(ev) = maybe_ev {
+            shared.emit_both(turn_tx, ev).await;
+        }
+    }
+    let snap = zhuye_tools::approval::pending_snapshot(&shared.cfg.approval_context.pending);
+    if !snap.is_empty() {
+        let ev = Event::new(
+            zhuye_protocol::EVENT_ID_NONE,
+            EventMsg::PendingInteractions(zhuye_protocol::PendingInteractionsEvent {
+                session_id: shared.session_id,
+                interactions: snap,
+            }),
+        );
+        shared.emit_both(turn_tx, ev).await;
+    }
 }
 
 /// v1.3 安全基线:legacy `PermissionMode::Bypass` 仅因序列化兼容保留，入口一律降级为 `Prompt`。

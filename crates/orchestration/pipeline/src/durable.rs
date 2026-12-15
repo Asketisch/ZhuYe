@@ -246,14 +246,16 @@ impl RunJournal {
             self.in_flight_steps().into_iter().collect();
         let mut actions = BTreeMap::new();
         for step in all_steps {
-            let action = if completed.contains_key(step.as_str()) {
-                RecoveryAction::Skip
-            } else if in_flight.contains(step.as_str()) {
+            // 修复原因/依据：受控环路重入或二次重跑期间，历史曾有 `StepCompleted` 的步骤
+            // 可能再次处于在途 `StepStarted` 崩溃窗口；必须优先按 `in_flight` 判定，避免误判为已结算 `Skip`。
+            let action = if in_flight.contains(step.as_str()) {
                 if idempotent.iter().any(|i| i == step) {
                     RecoveryAction::Replay
                 } else {
                     RecoveryAction::Uncertain
                 }
+            } else if completed.contains_key(step.as_str()) {
+                RecoveryAction::Skip
             } else {
                 RecoveryAction::Run
             };

@@ -161,7 +161,21 @@ pub(crate) async fn bootstrap_resume(thread_id_str: &str) -> anyhow::Result<Resu
     } else {
         zhuye_rollout::reader::replay(&base, tid).await?
     };
-    let hydrated = zhuye_core::SessionLedger::hydrate_from_records(tid, &records);
+    let mut hydrated = zhuye_core::SessionLedger::hydrate_from_records(tid, &records);
+    if db_path.exists()
+        && let Ok(store) = zhuye_rollout::SqliteRolloutStore::open(&base)
+    {
+        use zhuye_protocol::RolloutRecorder as _;
+        let rec = store.recorder(tid);
+        if let Ok(db_pending) = rec.load_pending_interactions(tid).await
+            && !db_pending.is_empty()
+        {
+            hydrated.merge_pending_interactions(db_pending);
+        }
+        if let Ok(Some(cp)) = rec.load_latest_graph_checkpoint(tid).await {
+            hydrated.last_graph_checkpoint = Some(cp);
+        }
+    }
 
     Ok(ResumeBundle {
         thread_id: tid,

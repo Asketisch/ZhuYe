@@ -361,11 +361,47 @@ pub struct WebFetchEntry {
     pub bytes: u64,
 }
 
+/// `StateGraph` 步骤或暂停边界落盘的可序列化断点快照。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GraphCheckpointSnapshot {
+    /// 完成或暂停所在的图节点名（如 `tool_exec` / `check_stop` / `model_call`）。
+    pub node: String,
+    /// 当前迭代计数。
+    pub iteration: u32,
+    /// 是否处于强收尾标记。
+    pub force_final_answer: bool,
+    /// Stop hook 累计拦截次数。
+    pub stop_hook_attempts: u32,
+    /// 本回合累计工具调用数。
+    pub turn_tool_calls: u32,
+    /// 已结算的工具名列表。
+    pub executed_tools: Vec<String>,
+    /// 本回合当前是否正常完成。
+    pub completed_normally: bool,
+    /// 最近一次压缩摘要文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_summary: Option<String>,
+}
+
 impl AgentState {
     pub fn has_tool_calls(&self) -> bool {
         self.latest_content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+    }
+
+    /// 生成供持久化检查点表写入的状态快照。
+    pub fn checkpoint_snapshot(&self, node: impl Into<String>) -> GraphCheckpointSnapshot {
+        GraphCheckpointSnapshot {
+            node: node.into(),
+            iteration: self.iteration,
+            force_final_answer: self.force_final_answer,
+            stop_hook_attempts: self.stop_hook_attempts,
+            turn_tool_calls: self.turn_tool_calls,
+            executed_tools: self.executed_tools.clone(),
+            completed_normally: self.completed_normally,
+            compaction_summary: self.compaction_summary.clone(),
+        }
     }
 }
 

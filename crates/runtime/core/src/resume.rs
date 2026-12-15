@@ -336,6 +336,45 @@ pub fn unsettled_tool_executions(
     result
 }
 
+/// 从审计记录切片提取进程退出时尚未了结的人机交互请求（供 `--resume` 跨进程恢复）。
+pub fn pending_interactions_from_records(
+    records: &[RolloutRecord],
+) -> Vec<zhuye_protocol::PendingInteraction> {
+    use std::collections::HashMap;
+    let mut active = HashMap::<String, zhuye_protocol::PendingInteraction>::new();
+    for rec in records {
+        match rec {
+            RolloutRecord::InteractionRequest {
+                request_id,
+                kind,
+                summary,
+                created_at_ms,
+                expires_at_ms,
+                payload,
+            } => {
+                active.insert(
+                    request_id.clone(),
+                    zhuye_protocol::PendingInteraction {
+                        request_id: request_id.clone(),
+                        kind: kind.clone(),
+                        summary: summary.clone(),
+                        created_at_ms: *created_at_ms,
+                        expires_at_ms: *expires_at_ms,
+                        payload: payload.clone(),
+                    },
+                );
+            }
+            RolloutRecord::InteractionResolution { request_id, .. } => {
+                active.remove(request_id);
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<_> = active.into_values().collect();
+    out.sort_by_key(|p| (p.created_at_ms, p.request_id.clone()));
+    out
+}
+
 /// 系统消息是字符串新类型，需单独编码以避免内部标签枚举的 serde 限制。
 pub(crate) fn encode_context_snapshot(
     messages: &[ChatMessage],

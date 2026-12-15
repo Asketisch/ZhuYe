@@ -47,6 +47,30 @@ pub struct HydratedSession {
     pub session_total_tokens_u64: u64,
     /// 历史 `TokenCount` 记录聚合后的累计美元花费（用于 `--resume` 恢复成本预算）。
     pub session_cost_usd: f64,
+    /// 进程退出时仍未了结的人机交互挂起请求（按时间升序）。
+    pub pending_interactions: Vec<zhuye_protocol::PendingInteraction>,
+    /// 最近一次落盘的 StateGraph 断点（turn_id, node_name, state_json）。
+    pub last_graph_checkpoint: Option<(TurnId, String, serde_json::Value)>,
+}
+
+impl HydratedSession {
+    /// 并入权威持久化后端（如 SQLite `pending_interactions` 表）中的活跃挂起交互（按 request_id 去重）。
+    pub fn merge_pending_interactions(
+        &mut self,
+        authoritative: Vec<zhuye_protocol::PendingInteraction>,
+    ) {
+        let mut by_id: std::collections::HashMap<String, zhuye_protocol::PendingInteraction> = self
+            .pending_interactions
+            .drain(..)
+            .map(|p| (p.request_id.clone(), p))
+            .collect();
+        for p in authoritative {
+            by_id.insert(p.request_id.clone(), p);
+        }
+        let mut merged: Vec<_> = by_id.into_values().collect();
+        merged.sort_by_key(|p| (p.created_at_ms, p.request_id.clone()));
+        self.pending_interactions = merged;
+    }
 }
 
 /// 回合启动时的历史基底切片（来自持久化重放或内存串行历史）。
@@ -70,6 +94,7 @@ impl SessionLedger {
             .map_or_default(|(_, json)| extract_mutable_sections_from_system_json(json));
         let unsettled_inputs = resume::unsettled_input_turns(records);
         let unsettled_tools = resume::unsettled_tool_executions(records);
+        let pending_interactions = resume::pending_interactions_from_records(records);
         let dynamic_checklist = resume::latest_dynamic_checklist(records);
 
         let temp_tracker = zhuye_tools::sanitize::provenance::TaintTracker::new();
@@ -130,6 +155,8 @@ impl SessionLedger {
             session_usage,
             session_total_tokens_u64,
             session_cost_usd,
+            pending_interactions,
+            last_graph_checkpoint: None,
         }
     }
 
@@ -153,7 +180,15 @@ impl SessionLedger {
         let recorder = cfg.m4.as_ref().and_then(|m| m.recorder.as_ref())?;
         let session_id = cfg.session_id?;
         let records = recorder.replay(session_id).await.ok()?;
-        let hydrated = Self::hydrate_from_records(session_id, &records);
+        let mut hydrated = Self::hydrate_from_records(session_id, &records);
+        if let Ok(db_pending) = recorder.load_pending_interactions(session_id).await
+            && !db_pending.is_empty()
+        {
+            hydrated.merge_pending_interactions(db_pending);
+        }
+        if let Ok(Some(cp)) = recorder.load_latest_graph_checkpoint(session_id).await {
+            hydrated.last_graph_checkpoint = Some(cp);
+        }
         Self::apply_hydrated_to_config(&hydrated, cfg, false);
         Some(hydrated)
     }
@@ -168,6 +203,12 @@ impl SessionLedger {
     ) {
         if reset_taint {
             cfg.provenance_tracker.clear();
+        }
+        for interaction in &hydrated.pending_interactions {
+            zhuye_tools::approval::pending_register(
+                &cfg.approval_context.pending,
+                interaction.clone(),
+            );
         }
         for key in &hydrated.provenance_sources {
             cfg.provenance_tracker.observe(key);

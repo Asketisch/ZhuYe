@@ -132,6 +132,10 @@ pub(super) struct LoopState {
     pub serial_history: Arc<Mutex<Vec<ChatMessage>>>,
     /// 启动期 `SessionLedger::open` 水合出的首回合基底投影（避免首轮重复重放 JSONL）。
     pub boot_hydration: Option<crate::ledger::HydratedSession>,
+    /// 本次启动是否复活了来自上一进程的未决人机交互请求。
+    pub has_resurrected_pending: bool,
+    /// 是否已向客户端补发过复活的交互提示事件（防重放多次）。
+    pub resurrected_prompts_emitted: bool,
     /// 最近一轮外部用户输入携带的回合设置，供 `goal-cont-*` / `bg-wake-*` 自动续跑一致继承权限/沙箱/模型覆盖。
     pub last_turn_settings: zhuye_protocol::ThreadSettingsOverrides,
 }
@@ -326,8 +330,12 @@ pub(crate) async fn submission_loop_with_handles(
         pending: VecDeque::new(),
         serial_history: Arc::new(Mutex::new(Vec::new())),
         boot_hydration,
+        has_resurrected_pending: false,
+        resurrected_prompts_emitted: false,
         last_turn_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
     };
+    state.has_resurrected_pending =
+        session_ops::arm_resurrected_interactions(&shared, state.boot_hydration.as_ref()).await;
 
     loop {
         let queued = if shared.cfg.serial_turns && !state.serial_running {
@@ -621,7 +629,10 @@ pub(crate) async fn submission_loop_with_handles(
                     .await;
             }
             zhuye_protocol::Op::QueryPendingInteractions => {
-                session_ops::handle_query_pending_interactions(&shared, sub.id, &turn_tx).await;
+                session_ops::handle_query_pending_interactions(
+                    &shared, &mut state, sub.id, &turn_tx,
+                )
+                .await;
             }
             zhuye_protocol::Op::ForkAtTurn {
                 to_turn_id,
@@ -865,6 +876,8 @@ pub(super) mod test_support {
             pending: VecDeque::new(),
             serial_history: Arc::new(Mutex::new(Vec::new())),
             boot_hydration: None,
+            has_resurrected_pending: false,
+            resurrected_prompts_emitted: false,
             last_turn_settings: zhuye_protocol::ThreadSettingsOverrides::default(),
         };
         (shared, state, turn_tx, turn_rx, sub_ev_rx)
