@@ -316,10 +316,7 @@ fn mask_with_regex(
         }
     } else {
         for rule in PII_RULES.iter() {
-            let spans = rule
-                .regex()
-                .find_iter(&current)
-                .map(|m| (m.start(), m.end()));
+            let spans = rule.find_matches(&current).map(|m| (m.start(), m.end()));
             if let Some(next) =
                 replace_matches_in_string(&current, session_id, rule.code, cfg, vault, spans)
             {

@@ -73,6 +73,8 @@ impl PiiMode {
 pub struct PiiRule {
     pub code: &'static str,
     regex: Regex,
+    /// 可选结构校验器（如银行卡号 Luhn 校验），用于过滤形状匹配但语义不是 PII 的长数字串。
+    validator: Option<fn(&str) -> bool>,
 }
 
 impl PiiRule {
@@ -81,23 +83,86 @@ impl PiiRule {
             code,
             regex: Regex::new(pattern)
                 .unwrap_or_else(|e| panic!("PII rule {code} regex must compile: {e}")),
+            validator: None,
         }
+    }
+
+    fn with_validator(code: &'static str, pattern: &str, validator: fn(&str) -> bool) -> PiiRule {
+        PiiRule {
+            code,
+            regex: Regex::new(pattern)
+                .unwrap_or_else(|e| panic!("PII rule {code} regex must compile: {e}")),
+            validator: Some(validator),
+        }
+    }
+
+    /// 迭代所有通过结构校验的有效命中（供脱敏替换与双向流量插件共享同一判据）。
+    pub fn find_matches<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> impl Iterator<Item = regex::Match<'a>> + 'a {
+        self.regex
+            .find_iter(text)
+            .filter(move |m| self.validator.is_none_or(|check| check(m.as_str())))
     }
 
     /// 命中次数(Observe 档用)。
     pub fn count(&self, text: &str) -> usize {
-        self.regex.find_iter(text).count()
+        self.find_matches(text).count()
     }
 
-    /// 替换全部命中为 `marker`。
+    /// 替换全部通过校验的命中为 `marker`。
     pub fn redact(&self, text: &str, marker: &str) -> String {
-        self.regex.replace_all(text, marker).into_owned()
+        if self.validator.is_none() {
+            return self.regex.replace_all(text, marker).into_owned();
+        }
+        let mut out = String::new();
+        let mut last = 0usize;
+        for m in self.find_matches(text) {
+            if out.is_empty() {
+                out.reserve(text.len());
+            }
+            out.push_str(&text[last..m.start()]);
+            out.push_str(marker);
+            last = m.end();
+        }
+        if last == 0 {
+            text.to_string()
+        } else {
+            out.push_str(&text[last..]);
+            out
+        }
     }
 
     /// 只读访问编译后的正则引擎，供双向流量脱敏插件复用。
     pub fn regex(&self) -> &Regex {
         &self.regex
     }
+}
+
+/// 标准 Mod-10（Luhn）校验：过滤 Unix 毫秒时间戳（如 1734248537000）与 Snowflake/流水号等非银行卡数字串。
+fn passes_luhn(digits: &str) -> bool {
+    let bytes = digits.as_bytes();
+    if bytes.len() < 13 || bytes.len() > 19 || !bytes.iter().any(|&b| b != b'0') {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for &b in bytes.iter().rev() {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        let mut d = u32::from(b - b'0');
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
 }
 
 static DEFAULT_PII_CACHE: LazyLock<(Vec<PiiRule>, RegexSet)> = LazyLock::new(|| {
@@ -115,10 +180,9 @@ static DEFAULT_PII_CACHE: LazyLock<(Vec<PiiRule>, RegexSet)> = LazyLock::new(|| 
             "PII_EMAIL",
             r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b",
         ),
-        // 银行卡:13–19 位连续数字,前后不能紧邻数字(避免切碎长数字串)。
-        // 不校验 Luhn —— 工具输出里的卡号可能被打码成非 Luhn 形状,
-        // 但"13–19 位纯数字且前后独立"已经足够窄。
-        PiiRule::new("PII_BANK_CARD", r"\b\d{13,19}\b"),
+        // 修复原因/依据：此前 `PII_BANK_CARD` 仅用 `\b\d{13,19}\b` 匹配而不校验 Luhn，
+        // 导致 13 位 Unix 毫秒时间戳与各类 13–19 位请求/流水 ID 被频繁误脱敏；按文档要求接入 Luhn 校验。
+        PiiRule::with_validator("PII_BANK_CARD", r"\b\d{13,19}\b", passes_luhn),
         // IPv4:四段 0–255。私网地址也一并抹(避免暴露内网拓扑)。
         PiiRule::new(
             "PII_IPV4",
@@ -262,5 +326,20 @@ mod tests {
         let (out, rep) = apply_pii(text, PiiMode::Enforce, "[PII]");
         assert_eq!(out, text, "短数字串不应命中");
         assert!(rep.is_clean());
+    }
+
+    #[test]
+    fn bank_card_requires_luhn_and_ignores_unix_ms_timestamps() {
+        // 13 位 Unix 毫秒时间戳与不满足 Luhn 校验的 16 位流水号均不得误判为银行卡。
+        let ts_text = "ts=1734248537000 req=1234567890123456";
+        let (out, rep) = apply_pii(ts_text, PiiMode::Enforce, "[PII]");
+        assert_eq!(out, ts_text, "Unix ms 时间戳与非 Luhn 长数字不得误脱敏");
+        assert!(rep.is_clean());
+
+        // 通过 Luhn 校验的 16 位测试卡号必须命中 PII_BANK_CARD。
+        let card_text = "card=4532015112830366";
+        let (out2, rep2) = apply_pii(card_text, PiiMode::Enforce, "[PII]");
+        assert_eq!(out2, "card=[PII]");
+        assert_eq!(rep2.hits, vec![("PII_BANK_CARD".to_string(), 1)]);
     }
 }
