@@ -542,7 +542,8 @@ impl OsSandbox {
                 vec![crate::windows::AppContainerCapability::WorkspaceReadWrite]
             },
             job: crate::windows::JobLimits::default(),
-            read_grants: grants,
+            read_grants: Vec::new(),
+            write_grants: grants,
             allow_network: self.allow_network,
         };
         crate::windows::WindowsSandbox::new(cfg).plan()
@@ -866,9 +867,15 @@ impl OsSandbox {
                 }
                 Ok(())
             }
-            // F24:Windows Job Object 无需内核探测(任意 Windows 可用);
-            // AppContainer profile 失败时 spawn 路径已降级并 warn。
-            OsSandboxStatus::WindowsJobObject => Ok(()),
+            // 修复原因/依据：WindowsJobObject 后端虽已实现 Job/AppContainer 封装，但尚未接入
+            // bash/后台任务/goal-verifier 的执行 spawn 路径，因此不能假定隔离已生效。
+            // strict 模式下必须失败关闭，禁止静默放行无隔离命令；非 strict 模式已在上文放行。
+            OsSandboxStatus::WindowsJobObject => Err(
+                "OS sandbox 尚未接入当前执行路径:Windows Job Object + AppContainer \
+                 后端暂未接入命令执行器(命令不会受文件/网络隔离)；strict 模式下拒绝无沙箱执行。\
+                 如需显式关闭沙箱，设置 ZHUYE_SANDBOX_OS_LEVEL=0 或将 sandbox.strict 设为 false。"
+                    .into(),
+            ),
             OsSandboxStatus::NoBackend => Err(format!(
                 "OS sandbox 后端不可用(平台:{});拒绝裸执行。\
                  在 macOS 需 /usr/bin/sandbox-exec;在 Linux 需 Landlock ABI v3(>= 6.2)。",
@@ -2104,19 +2111,17 @@ mod tests {
 
     #[test]
     fn enforce_or_fail_strict_with_backend_returns_ok() {
-        // macOS / Linux / Windows(F24 Job Object)上 strict + 有 backend →
-        // Ok,BashTool 走 sandbox 路径。
+        // macOS / Linux 上 strict + 有已接入执行路径的 backend →
+        // Ok,BashTool 走 sandbox 路径；WindowsJobObject 尚未接入执行路径，与 NoBackend 同按 Err 处理。
         let mut s = OsSandbox::enabled(Vec::new());
         s.strict = true;
         if matches!(
             s.status(),
-            OsSandboxStatus::Seatbelt
-                | OsSandboxStatus::Landlock
-                | OsSandboxStatus::WindowsJobObject
+            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
         ) {
             assert!(s.enforce_or_fail().is_ok());
         } else {
-            // 后端不可用(老 macOS / 非 Linux)→ 也应返回 Err。
+            // 后端不可用(老 macOS / 非 Linux / 未接入的 Windows 后端)→ 应返回 Err。
             assert!(s.enforce_or_fail().is_err());
         }
     }
@@ -2138,6 +2143,36 @@ mod tests {
         assert_eq!(s.enforce_or_fail().is_err(), cfg!(target_os = "linux"));
         let s = OsSandbox::passthrough();
         assert!(s.enforce_or_fail().is_ok());
+    }
+
+    #[test]
+    fn windows_backend_strict_mode_fails_closed_until_spawn_path_wired() {
+        // Windows Job Object 后端在尚未接入 bash/后台任务/goal-verifier 执行路径前，
+        // strict 模式下必须失败关闭，禁止静默放行无隔离命令；非 strict 模式才允许降级。
+        let strict_win = OsSandbox {
+            enabled: true,
+            strict: true,
+            backend: OsSandboxStatus::WindowsJobObject,
+            ..Default::default()
+        };
+        let err = strict_win
+            .enforce_or_fail()
+            .expect_err("Windows 后端未接入执行路径时 strict 模式必须失败关闭");
+        assert!(
+            err.contains("Windows") && err.contains("ZHUYE_SANDBOX_OS_LEVEL=0"),
+            "错误信息应诚实说明 Windows 状态与关闭沙箱方法: {err}"
+        );
+
+        let non_strict_win = OsSandbox {
+            enabled: true,
+            strict: false,
+            backend: OsSandboxStatus::WindowsJobObject,
+            ..Default::default()
+        };
+        assert!(
+            non_strict_win.enforce_or_fail().is_ok(),
+            "非 strict 模式应允许按显式策略降级"
+        );
     }
 
     #[test]

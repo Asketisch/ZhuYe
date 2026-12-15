@@ -7,9 +7,9 @@
 //! | Job Limits | `create_job_with_limits` | `CreateJobObjectW` / `SetInformationJobObject` |
 //! | 进程树击杀 | `kill_tree` | `OpenProcess` + `TerminateProcess` |
 //! | 树枚举 | `enumerate_process_tree` | `CreateToolhelp32Snapshot` |
-//! | spawn | `spawn` | `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` |
+//! | spawn | `spawn_with_stdio` | `CreateProcessW` + `EXTENDED_STARTUPINFO_PRESENT` + `CreatePipe` |
 //! | AppContainer | `create_appcontainer_profile` | `CreateAppContainerProfile` / `ConvertStringSidToSidW` |
-//! | ACL 读授权 | `grant_read_acl` | `GetNamedSecurityInfoW` / `SetEntriesInAclW` / `SetNamedSecurityInfoW` |
+//! | ACL 读写授权 | `grant_read_acl` / `grant_write_acl` | `GetNamedSecurityInfoW` / `SetEntriesInAclW` / `SetNamedSecurityInfoW` |
 //!
 //! ## 跨平台边界
 //!
@@ -43,6 +43,84 @@
 //! `zhuye_secrets::provider::scrub_env` 同源),不继承父进程完整环境。
 
 use super::windows::{KillPlan, WindowsSandboxPlan};
+
+/// 计算 `CreateProcessW` 的 `dwCreationFlags`（纯函数，跨平台可测）。
+///
+/// 修复原因/依据：此前传入 `STARTUPINFOEXW` 时漏传 `EXTENDED_STARTUPINFO_PRESENT`，
+/// 导致内核把 `STARTUPINFOEXW` 当成 `STARTUPINFOW` 并静默忽略 `lpAttributeList` 中的
+/// AppContainer `SECURITY_CAPABILITIES` 与 `HANDLE_LIST` 隔离属性。
+pub fn compute_creation_flags(has_attr_list: bool) -> u32 {
+    const CREATE_SUSPENDED_FLAG: u32 = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
+    const EXTENDED_STARTUPINFO_PRESENT_FLAG: u32 = 0x0008_0000;
+    let mut flags = CREATE_SUSPENDED_FLAG | CREATE_UNICODE_ENVIRONMENT_FLAG;
+    if has_attr_list {
+        flags |= EXTENDED_STARTUPINFO_PRESENT_FLAG;
+    }
+    flags
+}
+
+/// 受 Windows Job Object（+ AppContainer）约束的子进程句柄（RAII 自动回收 Job 与进程句柄）。
+#[derive(Debug)]
+pub struct WindowsSandboxedChild {
+    /// spawn 摘要（pid / Job / AppContainer 状态）。
+    pub spawned: Spawned,
+    /// 子进程 stdout 读取端（仅 `spawn_sandboxed_with_stdio` 填充）。
+    pub stdout: Option<std::fs::File>,
+    /// 子进程 stderr 读取端（仅 `spawn_sandboxed_with_stdio` 填充）。
+    pub stderr: Option<std::fs::File>,
+    #[cfg(windows)]
+    process_handle: isize,
+    #[cfg(windows)]
+    job_handle: isize,
+}
+
+impl WindowsSandboxedChild {
+    /// 等待子进程结束并返回退出码；非 Windows 返回 `SpawnError::Unsupported`。
+    pub fn wait(&mut self) -> Result<u32, SpawnError> {
+        imp::wait_child(self)
+    }
+
+    /// 通过 Job Object（含子孙进程树）终止子进程。
+    pub fn kill(&mut self) -> bool {
+        imp::kill_child(self)
+    }
+
+    /// 脱离句柄托管（仅供旧 `spawn_sandboxed` API 维持 `KILL_ON_CLOSE` 语义）：
+    /// 关闭 process 句柄，但有意保留 `job_handle` 直到调用方进程结束。
+    #[cfg(windows)]
+    fn into_spawned_detached(mut self) -> Spawned {
+        if self.process_handle != 0 {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(
+                    self.process_handle as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
+            self.process_handle = 0;
+        }
+        self.job_handle = 0;
+        self.spawned.clone()
+    }
+}
+
+impl Drop for WindowsSandboxedChild {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            unsafe {
+                if self.process_handle != 0 {
+                    CloseHandle(self.process_handle as HANDLE);
+                    self.process_handle = 0;
+                }
+                if self.job_handle != 0 {
+                    CloseHandle(self.job_handle as HANDLE);
+                    self.job_handle = 0;
+                }
+            }
+        }
+    }
+}
 
 /// spawn 错误。
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -88,6 +166,19 @@ pub fn spawn_sandboxed(
     imp::spawn(plan, command, args)
 }
 
+/// spawn 沙箱子进程并接管工作目录与 stdin(EOF)/stdout/stderr 管道（返回 RAII 子进程与 Job 句柄）。
+pub fn spawn_sandboxed_with_stdio(
+    plan: &WindowsSandboxPlan,
+    command: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+) -> Result<WindowsSandboxedChild, SpawnError> {
+    if command.trim().is_empty() {
+        return Err(SpawnError::EmptyCommand);
+    }
+    imp::spawn_with_stdio(plan, command, args, cwd)
+}
+
 /// 按击杀计划终止进程树。返回是否全部终止成功(非 Windows 恒 false)。
 pub fn kill_tree(plan: &KillPlan) -> bool {
     imp::kill_tree(plan)
@@ -102,6 +193,11 @@ pub fn enumerate_process_tree(root: u32) -> Vec<(u32, u32)> {
 /// 非 Windows 返回 unsupported —— 调用方回退平台原生机制)。
 pub fn grant_read_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
     imp::grant_read_acl(path, sid_bytes)
+}
+
+/// ACL 读写授权:给 SID 授予 path 的读写/执行继承权限（用于 AppContainer 可写工作区）。
+pub fn grant_write_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
+    imp::grant_write_acl(path, sid_bytes)
 }
 
 /// 从脱敏后的 env map 构建子进程环境块(双 NUL 结尾 UTF-16)。
@@ -172,9 +268,10 @@ mod imp {
     use super::{SpawnError, Spawned};
     use std::collections::BTreeMap;
     use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -185,26 +282,30 @@ mod imp {
     use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, FreeSid, GetLengthSid, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Memory::{
         GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
     };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
-        UpdateProcThreadAttribute,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     /// 已知静态 capability SID(微软文档《App capability SIDs》)。
@@ -293,16 +394,155 @@ mod imp {
         super::build_env_block(&env_map)
     }
 
+    /// 持有 `HANDLE` 的轻量 RAII 守卫，保证早退时不泄漏内核句柄。
+    struct RawHandleGuard(HANDLE);
+
+    impl RawHandleGuard {
+        fn into_raw(mut self) -> HANDLE {
+            let h = self.0;
+            self.0 = std::ptr::null_mut();
+            h
+        }
+    }
+
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// 持有 `PROC_THREAD_ATTRIBUTE_LIST` 堆内存与初始化状态，防止早退泄漏或对未初始化列表调 Delete。
+    struct AttrListGuard {
+        mem: *mut core::ffi::c_void,
+        initialized: bool,
+    }
+
+    impl AttrListGuard {
+        fn allocate(attr_count: u32) -> Result<Self, SpawnError> {
+            let mut attr_size = 0usize;
+            unsafe {
+                InitializeProcThreadAttributeList(
+                    std::ptr::null_mut(),
+                    attr_count,
+                    0,
+                    &mut attr_size,
+                );
+            }
+            let mem = unsafe { alloc_heap(attr_size) };
+            if mem.is_null() {
+                return Err(SpawnError::Ffi {
+                    api: "HeapAlloc".into(),
+                    detail: "OOM".into(),
+                });
+            }
+            let mut guard = Self {
+                mem,
+                initialized: false,
+            };
+            if unsafe {
+                InitializeProcThreadAttributeList(
+                    mem as LPPROC_THREAD_ATTRIBUTE_LIST,
+                    attr_count,
+                    0,
+                    &mut attr_size,
+                )
+            } == 0
+            {
+                return Err(SpawnError::Ffi {
+                    api: "InitializeProcThreadAttributeList".into(),
+                    detail: "init failed".into(),
+                });
+            }
+            guard.initialized = true;
+            Ok(guard)
+        }
+
+        fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.mem as LPPROC_THREAD_ATTRIBUTE_LIST
+        }
+    }
+
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            if !self.mem.is_null() {
+                unsafe {
+                    if self.initialized {
+                        DeleteProcThreadAttributeList(self.mem as LPPROC_THREAD_ATTRIBUTE_LIST);
+                    }
+                    free_heap(self.mem);
+                }
+            }
+        }
+    }
+
+    /// 创建一对匿名管道；按 `child_reads` 决定继承端，并关闭父进程端的继承标志防止子进程误继承多余句柄。
+    fn create_stdio_pipe(
+        child_reads: bool,
+    ) -> Result<(RawHandleGuard, RawHandleGuard), SpawnError> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read_h: HANDLE = std::ptr::null_mut();
+        let mut write_h: HANDLE = std::ptr::null_mut();
+        if unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) } == 0 {
+            return Err(SpawnError::Ffi {
+                api: "CreatePipe".into(),
+                detail: "CreatePipe returned 0".into(),
+            });
+        }
+        let read_guard = RawHandleGuard(read_h);
+        let write_guard = RawHandleGuard(write_h);
+        let parent_h = if child_reads {
+            write_guard.0
+        } else {
+            read_guard.0
+        };
+        if unsafe { SetHandleInformation(parent_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(SpawnError::Ffi {
+                api: "SetHandleInformation".into(),
+                detail: "failed to clear HANDLE_FLAG_INHERIT on parent pipe".into(),
+            });
+        }
+        Ok((read_guard, write_guard))
+    }
+
     pub fn spawn(
         plan: &WindowsSandboxPlan,
         command: &str,
         args: &[String],
     ) -> Result<Spawned, SpawnError> {
-        // ① Job Object(kill-on-close + 可选内存上限)。
-        let job = create_job_with_limits(&plan.job).map_err(|e| SpawnError::Ffi {
+        let child = spawn_internal(plan, command, args, None, false)?;
+        Ok(child.into_spawned_detached())
+    }
+
+    pub fn spawn_with_stdio(
+        plan: &WindowsSandboxPlan,
+        command: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+    ) -> Result<super::WindowsSandboxedChild, SpawnError> {
+        spawn_internal(plan, command, args, cwd, true)
+    }
+
+    fn spawn_internal(
+        plan: &WindowsSandboxPlan,
+        command: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        with_stdio: bool,
+    ) -> Result<super::WindowsSandboxedChild, SpawnError> {
+        // ① Job Object(kill-on-close + 可选内存/活跃进程数上限)。
+        let job_raw = create_job_with_limits(&plan.job).map_err(|e| SpawnError::Ffi {
             api: "CreateJobObject/SetInformationJobObject".into(),
             detail: e,
         })?;
+        let job = RawHandleGuard(job_raw);
 
         // ② AppContainer profile：无论是否联网均创建对应能力集的 AppContainer
         //    （断网时传入空能力数组，内核默认阻止全部网络出站）；失败才降级为 Job Object 并 warn。
@@ -335,39 +575,26 @@ mod imp {
         if appcontainer && !container_sid.is_empty() {
             for grant in &plan.read_grants {
                 if let Err(e) = grant_read_acl(&grant.to_string_lossy(), &container_sid) {
-                    tracing::warn!(path = %grant.display(), error = %e, "AppContainer ACL 授权失败");
+                    tracing::warn!(path = %grant.display(), error = %e, "AppContainer 读 ACL 授权失败");
+                }
+            }
+            for grant in &plan.write_grants {
+                if let Err(e) = grant_write_acl(&grant.to_string_lossy(), &container_sid) {
+                    tracing::warn!(path = %grant.display(), error = %e, "AppContainer 写 ACL 授权失败");
                 }
             }
         }
 
-        // ③ CREATE_SUSPENDED → assign → resume(无逃逸窗口)。
-        let cmdline = super::build_command_line(command, args);
-        let mut cmd_wide = to_wide(&cmdline);
-        let exe_wide = to_wide(command);
-        // 修复原因：此前 CreateProcessW 传入 lpEnvironment = NULL，直接继承宿主全量环境变量（含凭据）。
-        // 改为仅保留白名单基础环境变量并以 CREATE_UNICODE_ENVIRONMENT 传递。
-        let env_block = build_minimal_sandbox_env();
-        let mut siex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        siex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        // ③ 准备可选 stdio 管道与 attribute list，确保 HANDLE_LIST + SECURITY_CAPABILITIES 均有效挂载。
+        let pipes = if with_stdio {
+            let (stdin_r, stdin_w) = create_stdio_pipe(true)?;
+            let (stdout_r, stdout_w) = create_stdio_pipe(false)?;
+            let (stderr_r, stderr_w) = create_stdio_pipe(false)?;
+            Some((stdin_r, stdin_w, stdout_r, stdout_w, stderr_r, stderr_w))
+        } else {
+            None
+        };
 
-        // attribute list:AppContainer 注入需要 1 个槽。
-        let mut attr_size = 0usize;
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
-        }
-        let attr_mem = unsafe { alloc_heap(attr_size) };
-        if attr_mem.is_null() {
-            unsafe { CloseHandle(job) };
-            return Err(SpawnError::Ffi {
-                api: "HeapAlloc".into(),
-                detail: "OOM".into(),
-            });
-        }
-        let attr_list = attr_mem as LPPROC_THREAD_ATTRIBUTE_LIST;
-        // SECURITY_CAPABILITIES 提前按需构造并存活到 CreateProcessW 返回:
-        // UpdateProcThreadAttribute 只把指针记入 attribute list,结构体提前
-        // 销毁会让 CreateProcessW 读到悬挂指针。
-        // 修复原因：此前 Capabilities 硬编码为 null / 0，现绑定真实静态能力 SID 列表。
         let mut sec_caps = if appcontainer {
             let caps_ptr = if cap_sids_guard.0.is_empty() {
                 std::ptr::null_mut()
@@ -383,80 +610,154 @@ mod imp {
         } else {
             None
         };
-        unsafe {
-            if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
-                // 初始化失败时不得调用 DeleteProcThreadAttributeList，避免清理未初始化内存。
-                free_heap(attr_mem);
-                CloseHandle(job);
-                return Err(SpawnError::Ffi {
-                    api: "InitializeProcThreadAttributeList".into(),
-                    detail: "init failed".into(),
-                });
-            }
+
+        let mut inherit_handles: Vec<HANDLE> =
+            if let Some((ref sr, _, _, ref ow, _, ref ew)) = pipes {
+                vec![sr.0, ow.0, ew.0]
+            } else {
+                Vec::new()
+            };
+
+        let attr_count = u32::from(appcontainer) + u32::from(!inherit_handles.is_empty());
+        let attr_guard = if attr_count > 0 {
+            let guard = AttrListGuard::allocate(attr_count)?;
             if appcontainer {
-                let cap_ptr = sec_caps
-                    .as_mut()
-                    .map(|c| c as *mut _ as *mut core::ffi::c_void)
-                    .unwrap_or(std::ptr::null_mut());
-                if UpdateProcThreadAttribute(
-                    attr_list,
-                    0,
-                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                    cap_ptr,
-                    std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ) == 0
+                let cap_ptr = sec_caps.as_mut().map_or(std::ptr::null_mut(), |c| {
+                    c as *mut _ as *mut core::ffi::c_void
+                });
+                if unsafe {
+                    UpdateProcThreadAttribute(
+                        guard.as_ptr(),
+                        0,
+                        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                        cap_ptr,
+                        std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                } == 0
                 {
-                    DeleteProcThreadAttributeList(attr_list);
-                    free_heap(attr_mem);
-                    CloseHandle(job);
                     return Err(SpawnError::Ffi {
                         api: "UpdateProcThreadAttribute".into(),
                         detail: "security capabilities attach failed".into(),
                     });
                 }
             }
+            if !inherit_handles.is_empty()
+                && unsafe {
+                    UpdateProcThreadAttribute(
+                        guard.as_ptr(),
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                        inherit_handles.as_mut_ptr() as *mut core::ffi::c_void,
+                        std::mem::size_of_val(inherit_handles.as_slice()),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                } == 0
+            {
+                return Err(SpawnError::Ffi {
+                    api: "UpdateProcThreadAttribute".into(),
+                    detail: "handle list attach failed".into(),
+                });
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        // ④ CREATE_SUSPENDED → assign → resume(无逃逸窗口)。
+        let cmdline = super::build_command_line(command, args);
+        let mut cmd_wide = to_wide(&cmdline);
+        let exe_wide = to_wide(command);
+        let cwd_wide = cwd.map(|p| to_wide(&p.to_string_lossy()));
+        let env_block = build_minimal_sandbox_env();
+        let mut siex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        siex.StartupInfo.cb = if attr_guard.is_some() {
+            std::mem::size_of::<STARTUPINFOEXW>() as u32
+        } else {
+            std::mem::size_of::<STARTUPINFOW>() as u32
+        };
+        if let Some((ref sr, _, _, ref ow, _, ref ew)) = pipes {
+            siex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            siex.StartupInfo.hStdInput = sr.0;
+            siex.StartupInfo.hStdOutput = ow.0;
+            siex.StartupInfo.hStdError = ew.0;
+        }
+        if let Some(ref guard) = attr_guard {
+            siex.lpAttributeList = guard.as_ptr();
         }
 
-        siex.lpAttributeList = attr_list;
+        // 修复原因/依据：attr_guard 存在时必须带上 EXTENDED_STARTUPINFO_PRESENT，
+        // 否则 Windows 会忽略 lpAttributeList 并导致 AppContainer 与 HANDLE_LIST 失效。
+        let flags = super::compute_creation_flags(attr_guard.is_some());
+        debug_assert_eq!(
+            flags,
+            CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | if attr_guard.is_some() {
+                    EXTENDED_STARTUPINFO_PRESENT
+                } else {
+                    0
+                }
+        );
 
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let create_ok = unsafe {
             CreateProcessW(
                 exe_wide.as_ptr(),
                 cmd_wide.as_mut_ptr(),
-                std::ptr::null(), // 进程安全属性(job 接管生命周期)
-                std::ptr::null(), // 线程安全属性
-                0,                // bInheritHandles = FALSE
-                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, // 挂起 + 显式最小环境块
+                std::ptr::null(),
+                std::ptr::null(),
+                i32::from(!inherit_handles.is_empty()),
+                flags,
                 env_block.as_ptr() as *const core::ffi::c_void,
-                std::ptr::null(), // cwd 继承
+                cwd_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
                 &siex.StartupInfo,
                 &mut pi,
             )
         };
-        unsafe {
-            DeleteProcThreadAttributeList(attr_list);
-            free_heap(attr_mem);
-        }
+        // attribute list / sec_caps 仅在 CreateProcessW 调用期需要。
+        drop(attr_guard);
+        let _ = sec_caps;
+
+        // 先构造管道所有权转换：无论 CreateProcessW 成功或失败，子端管道都在此释放（仅父端保留）。
+        let (stdout_file, stderr_file) = if let Some((sr, sw, or, ow, er, ew)) = pipes {
+            drop(sr);
+            drop(sw); // 关闭父侧写端，立即向子进程 stdin 传递 EOF
+            drop(ow);
+            drop(ew);
+            if create_ok == 0 {
+                drop(or);
+                drop(er);
+                (None, None)
+            } else {
+                unsafe {
+                    (
+                        Some(std::fs::File::from_raw_handle(or.into_raw())),
+                        Some(std::fs::File::from_raw_handle(er.into_raw())),
+                    )
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         if create_ok == 0 {
-            unsafe { CloseHandle(job) };
             return Err(SpawnError::Ffi {
                 api: "CreateProcessW".into(),
                 detail: "CreateProcessW returned 0 (GetLastError 需 Windows CI 取证)".into(),
             });
         }
 
-        // ④ 挂起态 assign → resume。若加入 Job Object 失败则立即终止挂起进程并关闭所有句柄，绝不放行逃逸进程。
-        let assigned = unsafe { AssignProcessToJobObject(job, pi.hProcess) } != 0;
+        // ⑤ 挂起态 assign → resume。若加入 Job Object 失败则立即终止挂起进程并关闭所有句柄，绝不放行逃逸进程。
+        let assigned = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) } != 0;
         let pid = pi.dwProcessId;
         if !assigned {
             unsafe {
                 TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
-                CloseHandle(job);
             }
             return Err(SpawnError::Ffi {
                 api: "AssignProcessToJobObject".into(),
@@ -466,14 +767,9 @@ mod imp {
         unsafe {
             ResumeThread(pi.hThread);
             CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
         }
-        // job 句柄**有意**保持打开(KILL_ON_CLOSE 要求 job 句柄存续,否则
-        // 子进程退出 job 的隔离即失效);句柄由会话生命周期管理,进程退出
-        // 时内核兜底回收。文档见 windows::JobLimits.kill_on_close。
-        let _ = job;
 
-        Ok(Spawned {
+        let spawned = Spawned {
             pid,
             assigned_to_job: assigned,
             appcontainer,
@@ -482,7 +778,51 @@ mod imp {
                 .iter()
                 .map(|c| c.as_str().to_string())
                 .collect(),
+        };
+
+        Ok(super::WindowsSandboxedChild {
+            spawned,
+            stdout: stdout_file,
+            stderr: stderr_file,
+            process_handle: pi.hProcess as isize,
+            job_handle: job.into_raw() as isize,
         })
+    }
+
+    pub fn wait_child(child: &mut super::WindowsSandboxedChild) -> Result<u32, SpawnError> {
+        if child.process_handle == 0 {
+            return Err(SpawnError::Ffi {
+                api: "WaitForSingleObject".into(),
+                detail: "process handle already closed".into(),
+            });
+        }
+        let h = child.process_handle as HANDLE;
+        let wait_res = unsafe { WaitForSingleObject(h, INFINITE) };
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(SpawnError::Ffi {
+                api: "WaitForSingleObject".into(),
+                detail: format!("unexpected wait status {wait_res}"),
+            });
+        }
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
+            return Err(SpawnError::Ffi {
+                api: "GetExitCodeProcess".into(),
+                detail: "GetExitCodeProcess returned 0".into(),
+            });
+        }
+        Ok(code)
+    }
+
+    pub fn kill_child(child: &mut super::WindowsSandboxedChild) -> bool {
+        let mut ok = false;
+        if child.job_handle != 0 {
+            ok = unsafe { TerminateJobObject(child.job_handle as HANDLE, 1) } != 0;
+        }
+        if !ok && child.process_handle != 0 {
+            ok = unsafe { TerminateProcess(child.process_handle as HANDLE, 1) } != 0;
+        }
+        ok
     }
 
     pub fn kill_tree(plan: &KillPlan) -> bool {
@@ -540,7 +880,9 @@ mod imp {
                 return Err("CreateJobObjectW returned null".into());
             }
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if job.kill_on_close {
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
             if let Some(mb) = job.memory_limit_mb {
                 limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
                 limits.ProcessMemoryLimit =
@@ -548,6 +890,15 @@ mod imp {
                         CloseHandle(handle);
                         format!("memory_limit_mb 溢出: {mb}")
                     })?;
+            }
+            // 修复原因/依据：此前 JobLimits.active_process_limit 从未写入 Win32 Job Object。
+            if let Some(max_procs) = job.active_process_limit {
+                if max_procs == 0 {
+                    CloseHandle(handle);
+                    return Err("active_process_limit must be > 0".into());
+                }
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                limits.BasicLimitInformation.ActiveProcessLimit = max_procs;
             }
             if SetInformationJobObject(
                 handle,
@@ -634,9 +985,8 @@ mod imp {
         }
     }
 
-    /// ACL 读授权:给 AppContainer SID 授予 path 的 GENERIC_READ|EXECUTE
-    /// (目录继承)。策略层 `plan.read_grants` 的落地。
-    pub fn grant_read_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
+    /// 统一 ACL 授权助手：为 AppContainer SID 授予给定访问掩码并向下继承到子目录与文件。
+    fn grant_acl_mask(path: &str, sid_bytes: &[u8], access_permissions: u32) -> Result<(), String> {
         if sid_bytes.is_empty() {
             return Err("empty SID".into());
         }
@@ -663,7 +1013,7 @@ mod imp {
             // ② 构造显式访问项(BuildExplicitAccessWithName 在 windows-sys 无
             //    导出,手工填充 —— 语义与 aclapi.h 内联实现一致)。
             let ea = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: GENERIC_READ | GENERIC_EXECUTE,
+                grfAccessPermissions: access_permissions,
                 grfAccessMode: GRANT_ACCESS,
                 grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
                 Trustee: TRUSTEE_W {
@@ -703,6 +1053,22 @@ mod imp {
         }
     }
 
+    /// ACL 读授权:给 AppContainer SID 授予 path 的 GENERIC_READ|EXECUTE
+    /// (目录继承)。策略层 `plan.read_grants` 的落地。
+    pub fn grant_read_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
+        grant_acl_mask(path, sid_bytes, GENERIC_READ | GENERIC_EXECUTE)
+    }
+
+    /// ACL 写授权:给 AppContainer SID 授予 path 的 GENERIC_READ|WRITE|EXECUTE
+    /// (目录继承)。策略层 `plan.write_grants` 的落地。
+    pub fn grant_write_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
+        grant_acl_mask(
+            path,
+            sid_bytes,
+            GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
+        )
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -736,6 +1102,23 @@ mod imp {
         Err(SpawnError::Unsupported)
     }
 
+    pub fn spawn_with_stdio(
+        _plan: &WindowsSandboxPlan,
+        _command: &str,
+        _args: &[String],
+        _cwd: Option<&std::path::Path>,
+    ) -> Result<super::WindowsSandboxedChild, SpawnError> {
+        Err(SpawnError::Unsupported)
+    }
+
+    pub fn wait_child(_child: &mut super::WindowsSandboxedChild) -> Result<u32, SpawnError> {
+        Err(SpawnError::Unsupported)
+    }
+
+    pub fn kill_child(_child: &mut super::WindowsSandboxedChild) -> bool {
+        false
+    }
+
     pub fn kill_tree(_plan: &KillPlan) -> bool {
         false
     }
@@ -746,6 +1129,11 @@ mod imp {
 
     /// 非 Windows:ACL 授权不可用。
     pub fn grant_read_acl(_path: &str, _sid: &[u8]) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+
+    /// 非 Windows:ACL 写授权不可用。
+    pub fn grant_write_acl(_path: &str, _sid: &[u8]) -> Result<(), String> {
         Err("unsupported".into())
     }
 
@@ -859,9 +1247,23 @@ mod tests {
     fn spawn_unsupported_on_non_windows() {
         let err = spawn_sandboxed(&plan(), "cmd", &[]).unwrap_err();
         assert_eq!(err, SpawnError::Unsupported);
+        let stdio_err = spawn_sandboxed_with_stdio(&plan(), "cmd", &[], None).unwrap_err();
+        assert_eq!(stdio_err, SpawnError::Unsupported);
         assert!(!kill_tree(&KillPlan::build(1, &[])));
         assert!(enumerate_process_tree(1).is_empty());
         assert!(grant_read_acl("x", &[1]).is_err());
+        assert!(grant_write_acl("x", &[1]).is_err());
+    }
+
+    #[test]
+    fn creation_flags_include_extended_startupinfo_when_attr_list_present() {
+        let plain = compute_creation_flags(false);
+        let ext = compute_creation_flags(true);
+        // EXTENDED_STARTUPINFO_PRESENT (0x0008_0000) + CREATE_SUSPENDED (0x4) + CREATE_UNICODE_ENVIRONMENT (0x400)
+        assert_eq!(plain, 0x0000_0404);
+        assert_eq!(ext, 0x0008_0404);
+        assert_ne!(ext & 0x0008_0000, 0);
+        assert_eq!(plain & 0x0008_0000, 0);
     }
 
     #[cfg(not(windows))]
@@ -999,5 +1401,34 @@ mod tests {
             assert!(!h.is_null());
             CloseHandle(h);
         }
+    }
+
+    /// 真实 stdio + RAII 句柄 spawn（Windows 真机集成测试）：
+    /// 验证 `EXTENDED_STARTUPINFO_PRESENT`、`lpCurrentDirectory`、stdout/stderr 管道与 Job 回收。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows 真机集成测试:--ignored 显式运行"]
+    fn real_spawn_with_stdio_and_cwd() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("zhuye_win_stdio_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut p = plan();
+        p.job.active_process_limit = Some(4);
+        let mut child = spawn_sandboxed_with_stdio(
+            &p,
+            "cmd.exe",
+            &["/c".into(), "echo zhuye_ok".into()],
+            Some(&dir),
+        )
+        .expect("带 stdio 管道的沙箱 spawn 应成功");
+        let exit_code = child.wait().expect("等待子进程结束");
+        assert_eq!(exit_code, 0);
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            stdout.read_to_string(&mut out).expect("读取子进程 stdout");
+        }
+        assert!(out.contains("zhuye_ok"), "stdout={out}");
+        drop(child);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

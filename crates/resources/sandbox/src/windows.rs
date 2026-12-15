@@ -86,6 +86,9 @@ pub struct WindowsSandboxConfig {
     pub job: JobLimits,
     /// 额外可读目录(ACL read grant)。
     pub read_grants: Vec<PathBuf>,
+    /// 可写根目录(ACL write grant)。
+    #[serde(default)]
+    pub write_grants: Vec<PathBuf>,
     /// 是否允许网络(不启用 InternetClient 即断网)。
     pub allow_network: bool,
 }
@@ -96,6 +99,7 @@ impl Default for WindowsSandboxConfig {
             capabilities: vec![AppContainerCapability::WorkspaceReadWrite],
             job: JobLimits::default(),
             read_grants: Vec::new(),
+            write_grants: Vec::new(),
             allow_network: false,
         }
     }
@@ -131,6 +135,12 @@ impl WindowsSandboxConfig {
         if self.job.memory_limit_mb == Some(0) {
             return Err(WindowsSandboxError::InvalidJobLimit(
                 "memory_limit_mb must be > 0".to_string(),
+            ));
+        }
+        // 修复原因/依据：active_process_limit = Some(0) 若透传到 Job Object 无意义且可能触发 SetInformationJobObject 失败。
+        if self.job.active_process_limit == Some(0) {
+            return Err(WindowsSandboxError::InvalidJobLimit(
+                "active_process_limit must be > 0".to_string(),
             ));
         }
         Ok(())
@@ -185,6 +195,11 @@ impl WindowsSandbox {
         self.config.read_grants.clone()
     }
 
+    /// 需要创建的 ACL write grant 列表（工作区与显式可写目录）。
+    pub fn acl_write_grants(&self) -> Vec<PathBuf> {
+        self.config.write_grants.clone()
+    }
+
     /// 生成后端初始化计划(供 Windows 侧的 FFI 实现消费)。
     ///
     /// 这是「策略层 → 执行层」的边界:本函数在**所有平台**可调用,
@@ -194,6 +209,7 @@ impl WindowsSandbox {
             capabilities: self.config.effective_capabilities(),
             job: self.config.job.clone(),
             read_grants: self.acl_read_grants(),
+            write_grants: self.acl_write_grants(),
             allow_network: self.config.allow_network,
         }
     }
@@ -205,6 +221,8 @@ pub struct WindowsSandboxPlan {
     pub capabilities: Vec<AppContainerCapability>,
     pub job: JobLimits,
     pub read_grants: Vec<PathBuf>,
+    #[serde(default)]
+    pub write_grants: Vec<PathBuf>,
     pub allow_network: bool,
 }
 
@@ -351,6 +369,22 @@ mod tests {
                 kill_on_close: true,
                 memory_limit_mb: Some(0),
                 active_process_limit: None,
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(WindowsSandboxError::InvalidJobLimit(_))
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_zero_active_process_limit() {
+        let cfg = WindowsSandboxConfig {
+            job: JobLimits {
+                kill_on_close: true,
+                memory_limit_mb: None,
+                active_process_limit: Some(0),
             },
             ..Default::default()
         };

@@ -102,10 +102,45 @@ impl UntrustedGate {
         }
     }
 
+    /// 按给定后端状态判断 OS 沙箱是否真正可用（已接入命令执行路径）。
+    ///
+    /// 修复原因/依据：`WindowsJobObject` 尚未接入 `bash` / `background_tasks` /
+    /// `goal/verifier` 执行链路，若在此返回 `true` 会让不可信命令放行后裸跑，
+    /// 必须排除，直到 spawn 路径接入并通过 Windows 真机测试。
+    pub fn backend_available_for(status: OsSandboxStatus) -> bool {
+        matches!(
+            status,
+            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
+        )
+    }
+
     /// 沙箱后端在当前平台是否可用(与 `OsSandbox.enabled` 无关 ——
     /// 闸门问的是"能不能包",不是"全局开没开")。
     pub fn backend_available() -> bool {
-        !matches!(detect_backend(), OsSandboxStatus::NoBackend)
+        Self::backend_available_for(detect_backend())
+    }
+
+    /// 基于显式后端状态裁决一次 spawn（便于跨平台单测覆盖）。
+    pub fn decide_for(&self, origin: CommandOrigin, status: OsSandboxStatus) -> GateDecision {
+        if origin.is_trusted() {
+            return GateDecision::TrustedPassthrough;
+        }
+        if self.allow_bare_override {
+            return GateDecision::BareByOverride;
+        }
+        if Self::backend_available_for(status) {
+            GateDecision::ForceSandbox
+        } else {
+            GateDecision::Reject {
+                reason: format!(
+                    "不可信来源命令( origin={origin:?} )在当前平台无可用沙箱后端(status={status:?}; \
+                     macOS 需 /usr/bin/sandbox-exec;Linux 需 Landlock 内核支持;Windows 后端尚未接入执行路径),\
+                     按不可信来源强制隔离规则拒绝裸执行。\
+                     这是 fail-closed 设计:即便运维关闭了全局沙箱开关,模型/流程\
+                     写的命令也不允许裸跑。如确需豁免,设置 ZHUYE_UNTRUSTED_ALLOW_BARE=1。"
+                ),
+            }
+        }
     }
 
     /// 裁决一次 spawn。裁决只依赖两件事:文本来源(`origin`)与
@@ -115,25 +150,7 @@ impl UntrustedGate {
     /// `os_sandbox` 的职责);可信任 Passthrough 的后续行为也由调用方
     /// 按既有逻辑处理。
     pub fn decide(&self, origin: CommandOrigin) -> GateDecision {
-        if origin.is_trusted() {
-            return GateDecision::TrustedPassthrough;
-        }
-        if self.allow_bare_override {
-            return GateDecision::BareByOverride;
-        }
-        if Self::backend_available() {
-            GateDecision::ForceSandbox
-        } else {
-            GateDecision::Reject {
-                reason: format!(
-                    "不可信来源命令( origin={origin:?} )在当前平台无沙箱后端可用 \
-                     (macOS 需 /usr/bin/sandbox-exec;Linux 需 Landlock 内核支持),\
-                     按不可信来源强制隔离规则拒绝裸执行。\
-                     这是 fail-closed 设计:即便运维关闭了全局沙箱开关,模型/流程\
-                     写的命令也不允许裸跑。如确需豁免,设置 ZHUYE_UNTRUSTED_ALLOW_BARE=1。"
-                ),
-            }
-        }
+        self.decide_for(origin, detect_backend())
     }
 
     /// 状态行(TUI / banner / `/sandbox` 面板)。
@@ -160,6 +177,41 @@ mod tests {
         let gate = UntrustedGate::with_allow_bare(false);
         assert_eq!(
             gate.decide(CommandOrigin::UserAuthored),
+            GateDecision::TrustedPassthrough
+        );
+    }
+
+    #[test]
+    fn windows_job_object_not_treated_as_active_backend() {
+        assert!(!UntrustedGate::backend_available_for(
+            OsSandboxStatus::WindowsJobObject
+        ));
+        assert!(!UntrustedGate::backend_available_for(
+            OsSandboxStatus::NoBackend
+        ));
+        assert!(!UntrustedGate::backend_available_for(
+            OsSandboxStatus::Disabled
+        ));
+        assert!(UntrustedGate::backend_available_for(
+            OsSandboxStatus::Seatbelt
+        ));
+        assert!(UntrustedGate::backend_available_for(
+            OsSandboxStatus::Landlock
+        ));
+
+        let gate = UntrustedGate::with_allow_bare(false);
+        assert!(matches!(
+            gate.decide_for(
+                CommandOrigin::ModelAuthored,
+                OsSandboxStatus::WindowsJobObject
+            ),
+            GateDecision::Reject { .. }
+        ));
+        assert_eq!(
+            gate.decide_for(
+                CommandOrigin::UserAuthored,
+                OsSandboxStatus::WindowsJobObject
+            ),
             GateDecision::TrustedPassthrough
         );
     }
