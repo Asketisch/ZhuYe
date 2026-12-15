@@ -133,10 +133,11 @@ pub use schema::{
     ModelSection, NotificationChannel, NotificationsSection, PermissionsSection,
     PlanCompletionSection, PostgresSessionSection, PromptGuardSection, ProvenanceSection,
     QuotaConfig, QuotaSource, ReadBeforeEditSection, ResolvedAskUserQuestion, RoutingSection,
-    SandboxSection, SanitizeSection, SearchBudgetSection, SpecSlotConfig, SseRedisSection,
-    SubagentSpecConfig, TaskBudgetSection, TelemetrySection, TestRunnerSection, TokenBudgetSection,
-    ToolJournalSection, TuiNotificationsSection, TurnSchedulingSection, VerificationSection,
-    VoiceSection, WebSearchSection, ZhuyeConfig, parse_permission_entry,
+    SandboxSection, SanitizeSection, SearchBudgetSection, SecretsBackendKind, SecretsSection,
+    SpecSlotConfig, SseRedisSection, SubagentSpecConfig, TaskBudgetSection, TelemetrySection,
+    TestRunnerSection, TokenBudgetSection, ToolJournalSection, TuiNotificationsSection,
+    TurnSchedulingSection, VerificationSection, VoiceSection, WebSearchSection, ZhuyeConfig,
+    parse_permission_entry,
 };
 pub use watch::{ConfigOverlay, ConfigWatcher, WatcherHandle};
 

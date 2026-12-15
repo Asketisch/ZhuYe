@@ -148,10 +148,10 @@ impl<'a> ToolAuthorizer<'a> {
         let resource_refs =
             permission_resources(tool.permission_target(effective_args), &workspace);
         let ref_strs: Vec<&str> = resource_refs.iter().map(String::as_str).collect();
-        let policy_decision = if let Some(resolver) = self.permission_resolver {
+        let full_decision = if let Some(resolver) = self.permission_resolver {
             Some(
                 resolver
-                    .resolve_with_resources(
+                    .resolve_with_decision(
                         call_name,
                         tool.permission_command(effective_args),
                         &ref_strs,
@@ -161,13 +161,23 @@ impl<'a> ToolAuthorizer<'a> {
         } else {
             None
         };
+        let policy_decision = full_decision.as_ref().map(|d| d.action);
         if policy_decision == Some(zhuye_permissions::RuleMatch::Deny)
             || (policy_decision == Some(zhuye_permissions::RuleMatch::Ask) && !has_gate)
         {
+            let reason_code = full_decision
+                .as_ref()
+                .map_or_else(|| "rule".to_string(), |d| d.reason.code());
+            // 保留 `"denied by rule for <tool>"` 前缀以兼容既有用例断言，同时附加稳定策略原因码便于观测。
+            let msg = if reason_code == "rule" || reason_code == "no_match" {
+                format!("denied by rule for {call_name}")
+            } else {
+                format!("denied by rule for {call_name} (policy: {reason_code})")
+            };
             return Err(block_result(
                 call_id,
-                format!("denied by rule for {call_name}"),
-                serde_json::json!({"approval": "denied"}),
+                msg,
+                serde_json::json!({"approval": "denied", "policy": reason_code}),
             ));
         }
 

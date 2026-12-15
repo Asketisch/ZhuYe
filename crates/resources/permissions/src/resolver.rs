@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::policy::PolicyEngine;
+use crate::policy::{Decision, DecisionReason, PolicyEngine};
 use crate::rules::RuleMatch;
 use crate::store::PermissionStore;
 
@@ -46,6 +46,24 @@ pub trait PermissionResolver: Send + Sync {
         _resource: Option<&str>,
     ) -> RuleMatch {
         self.resolve_with_context(tool_name, bash_command).await
+    }
+
+    /// 带资源与策略原因的完整决策解析（返回动作及稳定 [`DecisionReason`]）；
+    /// 自定义实现可维持既有 `resolve_with_resources` 接口而由默认实现推导 reason。
+    async fn resolve_with_decision(
+        &self,
+        tool_name: &str,
+        bash_command: Option<&str>,
+        resources: &[&str],
+    ) -> Decision {
+        let action = self
+            .resolve_with_resources(tool_name, bash_command, resources)
+            .await;
+        let reason = match action {
+            RuleMatch::NoMatch => DecisionReason::NoMatch,
+            _ => DecisionReason::Rule,
+        };
+        Decision { action, reason }
     }
 
     /// 多个等价资源表示;旧实现按最严格结果合并,存储实现保持规则顺序。
@@ -137,21 +155,34 @@ impl PermissionResolver for StorePermissionResolver {
             .await
     }
 
+    async fn resolve_with_decision(
+        &self,
+        tool_name: &str,
+        bash_command: Option<&str>,
+        resources: &[&str],
+    ) -> Decision {
+        let rules = match self.store.list().await {
+            Ok(rules) => rules,
+            Err(e) => {
+                tracing::warn!(error = %e, tool = %tool_name, "权限规则读取失败，拒绝工具调用");
+                return Decision {
+                    action: RuleMatch::Deny,
+                    reason: DecisionReason::NoRulesDefaultDeny,
+                };
+            }
+        };
+        self.engine
+            .evaluate_resources(&rules, tool_name, bash_command, resources)
+    }
+
     async fn resolve_with_resources(
         &self,
         tool_name: &str,
         bash_command: Option<&str>,
         resources: &[&str],
     ) -> RuleMatch {
-        let rules = match self.store.list().await {
-            Ok(rules) => rules,
-            Err(e) => {
-                tracing::warn!(error = %e, tool = %tool_name, "权限规则读取失败，拒绝工具调用");
-                return RuleMatch::Deny;
-            }
-        };
-        self.engine
-            .evaluate_resources(&rules, tool_name, bash_command, resources)
+        self.resolve_with_decision(tool_name, bash_command, resources)
+            .await
             .action
     }
 }

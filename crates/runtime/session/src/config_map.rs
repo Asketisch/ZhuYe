@@ -12,7 +12,7 @@ use zhuye_core::subagent_registry::SubagentRuntimeRegistry;
 use zhuye_llm::{CacheWarmingSettings, RoutingPolicy, SharedQuotaTracker};
 use zhuye_permissions::{
     ChainedPermissionStore, FilePermissionStore, HeuristicYoloClassifier, InMemoryPermissionStore,
-    PermissionResolver, PermissionStore, StorePermissionResolver,
+    PermissionResolver, PermissionStore, PolicyConfig, PolicyEngine, StorePermissionResolver,
 };
 use zhuye_protocol::{PermissionMode, ThreadId};
 use zhuye_sanitize::guard_stats::GuardStats;
@@ -180,8 +180,9 @@ pub fn apply_zhuye_config(
             if trimmed.is_empty() {
                 return None;
             }
-            match crate::security::resolve_secret_reference(
+            match crate::security::resolve_secret_reference_with_config(
                 trimmed,
+                zhuye_cfg.secrets.as_ref(),
                 Some(secrets_dir.as_path()),
                 audit_log_ref.as_deref(),
             ) {
@@ -359,7 +360,13 @@ pub fn apply_permission_layers(
         project_store,
         file_store,
     ]));
-    let resolver: Arc<dyn PermissionResolver> = Arc::new(StorePermissionResolver::new(chained));
+    let policy_cfg = initial_cfg
+        .permissions
+        .as_ref()
+        .map_or_else(PolicyConfig::default, |p| p.policy_config());
+    let engine = PolicyEngine::new(policy_cfg);
+    let resolver: Arc<dyn PermissionResolver> =
+        Arc::new(StorePermissionResolver::with_engine(chained, engine));
     cfg = cfg.with_permission_resolver(resolver);
     cfg.yolo_classifier = Some(Arc::new(HeuristicYoloClassifier));
     cfg
@@ -450,5 +457,47 @@ mod tests {
             serde_json::from_str(raw_chain).unwrap();
         assert_eq!(chain.backends.len(), 2);
         assert_eq!(chain.backends[1].api_key.as_deref(), Some("tavily-k"));
+    }
+
+    #[tokio::test]
+    async fn apply_zhuye_config_wires_permissions_policy_engine_and_decision_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ZhuyeConfig {
+            permissions: Some(zhuye_config::PermissionsSection {
+                precedence: Some("last_match".to_string()),
+                unspecified_default: Some("deny".to_string()),
+                self_protection: Some(true),
+                deny_labels: None,
+                unattended: Some(true),
+                allow: vec!["Read".to_string()],
+                deny: vec![],
+                rules: vec![],
+            }),
+            ..Default::default()
+        };
+        let applied = apply_zhuye_config(
+            AgentConfig::new("mock/mock-1", dir.path()),
+            &cfg,
+            AgentConfigOptions {
+                apply_permissions: true,
+                ..Default::default()
+            },
+        );
+        let resolver = applied
+            .permission_resolver
+            .expect("apply_permissions=true must wire permission_resolver");
+        // 未列明规则的工具因 unspecified_default="deny" 被拒绝，并保留稳定 reason code。
+        let dec = resolver
+            .resolve_with_decision("unknown_tool", None, &[])
+            .await;
+        assert_eq!(dec.action, zhuye_permissions::RuleMatch::Deny);
+        assert_eq!(dec.reason.code(), "no_rules_default_deny");
+
+        // 高危风险标签（sudo）直接触发 RiskLabel 硬拒，即使规则引擎配置了 last_match。
+        let sudo_dec = resolver
+            .resolve_with_decision("bash", Some("sudo rm -rf /tmp/test"), &[])
+            .await;
+        assert_eq!(sudo_dec.action, zhuye_permissions::RuleMatch::Deny);
+        assert_eq!(sudo_dec.reason.code(), "risk_label:privilege_escalation");
     }
 }

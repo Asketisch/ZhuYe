@@ -167,6 +167,9 @@ pub struct ZhuyeConfig {
     pub acp: Option<AcpSection>,
     #[serde(default)]
     pub web_search: Option<WebSearchSection>,
+    /// 密钥存储后端选择（`[secrets]`：`file` / `keychain` / `chain`）。
+    #[serde(default)]
+    pub secrets: Option<SecretsSection>,
     /// 工具权限白名单 / 黑名单规则。加载时合并进 permission store(与
     /// `~/.zhuye/permissions.toml` 并存,config 规则优先)。示例:
     /// ```toml
@@ -359,6 +362,7 @@ impl Default for ZhuyeConfig {
             dap: None,
             acp: None,
             web_search: None,
+            secrets: None,
             permissions: None,
             subagents: Vec::new(),
             config_version: CURRENT_CONFIG_VERSION,
@@ -479,6 +483,32 @@ pub struct SandboxSection {
     pub protect_git: Option<bool>,
 }
 
+/// `[secrets]` 段 —— 密钥存储与检索后端路由配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretsBackendKind {
+    /// 仅本地加密文件库（默认，AES-256-GCM + machine key）。
+    #[default]
+    File,
+    /// 仅系统原生态钥匙串/凭据管理器（macOS Keychain / Linux secret-tool / Windows CredMan）。
+    Keychain,
+    /// 级联回退：进程 env -> 系统原生态钥匙串 -> 本地加密文件库。
+    Chain,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SecretsSection {
+    /// 解析 `secret://` 引用时使用的后端模式（`file` / `keychain` / `chain`）。
+    #[serde(default)]
+    pub backend: SecretsBackendKind,
+    /// `chain` 模式下 `EnvProvider` 读取环境变量时的前缀（可选）。
+    #[serde(default)]
+    pub env_prefix: Option<String>,
+    /// 可选覆写文件密库目录。
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
 /// `[permissions]` 段 —— 工具权限规则,直接复用 `zhuye_permissions::PermissionRule`
 ///(`~/.zhuye/permissions.toml` 的同一数据结构)。加载时合并进 permission store,
 /// config 规则优先于 file 规则(first-match-wins)。
@@ -514,9 +544,82 @@ pub struct PermissionsSection {
     /// matcher 对 deny 做全局短路,故展开时置于 allow 之前以确保拒绝优先。
     #[serde(default)]
     pub deny: Vec<String>,
+    /// v2 策略引擎规则优先级：`deny_wins`（默认）/ `first_match` / `last_match`。
+    #[serde(default)]
+    pub precedence: Option<String>,
+    /// 未命中任何显式规则时的默认动作：`fallthrough`（默认）/ `deny`。
+    #[serde(default)]
+    pub unspecified_default: Option<String>,
+    /// 控制面工具自保护开关（默认 `true`，禁止规则自动放行改权限/配置/插件等控制面工具）。
+    #[serde(default)]
+    pub self_protection: Option<bool>,
+    /// 硬拒风险标签列表（默认 `["credential_export", "privilege_escalation"]`；设 `[]` 可显式清空）。
+    #[serde(default)]
+    pub deny_labels: Option<Vec<String>>,
+    /// 无人值守模式（`true` 时将 `Ask` 自动降级为 `Deny`，防止无交互场景挂死）。
+    #[serde(default)]
+    pub unattended: Option<bool>,
 }
 
 impl PermissionsSection {
+    /// 映射为 [`zhuye_permissions::PolicyConfig`]（未配置字段保留默认安全策略底线）。
+    pub fn policy_config(&self) -> zhuye_permissions::PolicyConfig {
+        use zhuye_permissions::{PolicyConfig, Precedence, RiskLabel, UnspecifiedDefault};
+        let mut cfg = PolicyConfig::default();
+        if let Some(raw) = self.precedence.as_deref() {
+            cfg.precedence = match raw.trim().to_ascii_lowercase().as_str() {
+                "deny_wins" => Precedence::DenyWins,
+                "first_match" => Precedence::FirstMatch,
+                "last_match" => Precedence::LastMatch,
+                other => {
+                    tracing::warn!(
+                        precedence = %other,
+                        "未知 [permissions].precedence 配置，回退 deny_wins"
+                    );
+                    Precedence::DenyWins
+                }
+            };
+        }
+        if let Some(raw) = self.unspecified_default.as_deref() {
+            cfg.unspecified_default = match raw.trim().to_ascii_lowercase().as_str() {
+                "fallthrough" => UnspecifiedDefault::Fallthrough,
+                "deny" => UnspecifiedDefault::Deny,
+                other => {
+                    tracing::warn!(
+                        unspecified_default = %other,
+                        "未知 [permissions].unspecified_default 配置，回退 fallthrough"
+                    );
+                    UnspecifiedDefault::Fallthrough
+                }
+            };
+        }
+        if let Some(sp) = self.self_protection {
+            cfg.self_protection = sp;
+        }
+        if let Some(labels) = &self.deny_labels {
+            cfg.deny_labels = labels
+                .iter()
+                .filter_map(|raw| {
+                    let s = raw.trim();
+                    if s.is_empty() {
+                        return None;
+                    }
+                    let lower = s.to_ascii_lowercase();
+                    Some(match lower.as_str() {
+                        "credential_export" => RiskLabel::CredentialExport,
+                        "privilege_escalation" => RiskLabel::PrivilegeEscalation,
+                        "permanent_delete" => RiskLabel::PermanentDelete,
+                        "unrestricted_shell" => RiskLabel::UnrestrictedShell,
+                        _ => RiskLabel::Custom(s.strip_prefix("custom:").unwrap_or(s).to_string()),
+                    })
+                })
+                .collect();
+        }
+        if let Some(unattended) = self.unattended {
+            cfg.unattended = unattended;
+        }
+        cfg
+    }
     /// 把 `deny` + `allow` 紧凑字符串与显式 `rules` 合并成统一的规则列表。
     ///
     /// 展开顺序:**deny → allow → 显式 rules**。

@@ -1824,3 +1824,52 @@ async fn ask_user_unblocks_on_cancel_under_event_backpressure() {
     assert!(matches!(err, zhuye_protocol::ToolError::Cancelled));
     assert!(gate.user_input_waiters().lock().is_empty());
 }
+
+#[tokio::test]
+async fn authorizer_surfaces_policy_decision_reason_in_denial_and_metadata() {
+    use crate::ToolCallRequest;
+    use crate::approval::authorizer::{AuthorizationOutcome, ToolAuthorizer};
+    use zhuye_hooks::HookEngine;
+    use zhuye_permissions::{
+        InMemoryPermissionStore, PermissionResolver, PolicyConfig, PolicyEngine,
+        StorePermissionResolver,
+    };
+
+    let hook_engine = HookEngine::default();
+    let resolver: Arc<dyn PermissionResolver> = Arc::new(StorePermissionResolver::with_engine(
+        Arc::new(InMemoryPermissionStore::new()),
+        PolicyEngine::new(PolicyConfig::default()),
+    ));
+    let authorizer = ToolAuthorizer {
+        hook_engine: &hook_engine,
+        permission_resolver: Some(&resolver),
+    };
+    let tool = crate::builtins::BashTool::default();
+    let call = ToolCallRequest {
+        id: "call-sudo".to_string(),
+        name: "bash".to_string(),
+        args: serde_json::json!({"cmd": "sudo id"}),
+    };
+    let outcome = authorizer
+        .authorize(&call, &tool, crate::ToolContext::default(), None)
+        .await;
+    match outcome {
+        AuthorizationOutcome::Blocked(res) => {
+            assert!(res.is_error);
+            let txt = match &res.content[0] {
+                zhuye_protocol::ContentBlock::Text { text } => text.as_str(),
+                other => panic!("unexpected block: {other:?}"),
+            };
+            assert!(txt.contains("denied by rule for bash"), "got: {txt}");
+            assert!(
+                txt.contains("risk_label:privilege_escalation"),
+                "got: {txt}"
+            );
+            assert_eq!(
+                res.metadata["policy"],
+                serde_json::json!("risk_label:privilege_escalation")
+            );
+        }
+        AuthorizationOutcome::Proceed { .. } => panic!("sudo must be denied by PolicyEngine"),
+    }
+}

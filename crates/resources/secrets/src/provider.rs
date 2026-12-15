@@ -149,6 +149,7 @@ enum CommandPreset {
     Macos,
     SecretService,
     VaultCli,
+    WindowsCredMan,
 }
 
 impl CommandProvider {
@@ -255,6 +256,130 @@ impl CommandProvider {
         provider
     }
 
+    /// Windows Credential Manager 预设（经 `powershell.exe` 调用 `advapi32.dll` CredReadW/CredWriteW/CredDeleteW）。
+    ///
+    /// 安全约定：目标名通过 `ZHUYE_CRED_TARGET` 环境变量传入，写入密文通过 stdin 传入，
+    /// 绝不将凭据明文或未转义 key 拼入命令行参数。
+    pub fn windows_credential_manager() -> CommandProvider {
+        const PS_COMMON_PINVOKE: &str = r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ZhuyeCredMan {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public uint Flags;
+        public uint Type;
+        public IntPtr TargetName;
+        public IntPtr Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public IntPtr TargetAlias;
+        public IntPtr UserName;
+    }
+    [DllImport("advapi32.dll", EntryPoint="CredReadW", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool CredRead(string target, uint type, uint flags, out IntPtr credPtr);
+    [DllImport("advapi32.dll", EntryPoint="CredWriteW", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool CredWrite(ref CREDENTIAL cred, uint flags);
+    [DllImport("advapi32.dll", EntryPoint="CredDeleteW", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool CredDelete(string target, uint type, uint flags);
+    [DllImport("advapi32.dll")]
+    public static extern void CredFree(IntPtr buffer);
+}
+"@
+"#;
+        let get_script = format!(
+            "{PS_COMMON_PINVOKE}\n\
+             $ptr = [IntPtr]::Zero;\n\
+             if (-not [ZhuyeCredMan]::CredRead($env:ZHUYE_CRED_TARGET, 1, 0, [ref]$ptr)) {{\n\
+                 $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error();\n\
+                 if ($err -eq 1168) {{ exit 44 }}\n\
+                 Write-Error \"CredRead failed: $err\"; exit 1\n\
+             }}\n\
+             try {{\n\
+                 $c = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [Type][ZhuyeCredMan+CREDENTIAL]);\n\
+                 $bytes = New-Object byte[] $c.CredentialBlobSize;\n\
+                 if ($c.CredentialBlobSize -gt 0) {{ [Runtime.InteropServices.Marshal]::Copy($c.CredentialBlob, $bytes, 0, $c.CredentialBlobSize) }}\n\
+                 [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($bytes));\n\
+             }} finally {{ [ZhuyeCredMan]::CredFree($ptr) }}\n"
+        );
+        let set_script = format!(
+            "{PS_COMMON_PINVOKE}\n\
+             $val = [Console]::In.ReadToEnd();\n\
+             $bytes = [System.Text.Encoding]::UTF8.GetBytes($val);\n\
+             $blob = [Runtime.InteropServices.Marshal]::AllocHGlobal([Math]::Max(1, $bytes.Length));\n\
+             $tPtr = [Runtime.InteropServices.Marshal]::StringToHGlobalUni($env:ZHUYE_CRED_TARGET);\n\
+             $uPtr = [Runtime.InteropServices.Marshal]::StringToHGlobalUni('zhuye');\n\
+             try {{\n\
+                 if ($bytes.Length -gt 0) {{ [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $blob, $bytes.Length) }}\n\
+                 $c = New-Object ZhuyeCredMan+CREDENTIAL;\n\
+                 $c.Type = 1; $c.TargetName = $tPtr; $c.UserName = $uPtr;\n\
+                 $c.CredentialBlobSize = [uint32]$bytes.Length; $c.CredentialBlob = $blob; $c.Persist = 2;\n\
+                 if (-not [ZhuyeCredMan]::CredWrite([ref]$c, 0)) {{ Write-Error (\"CredWrite failed: \" + [Runtime.InteropServices.Marshal]::GetLastWin32Error()); exit 1 }}\n\
+             }} finally {{\n\
+                 [Runtime.InteropServices.Marshal]::FreeHGlobal($blob);\n\
+                 [Runtime.InteropServices.Marshal]::FreeHGlobal($tPtr);\n\
+                 [Runtime.InteropServices.Marshal]::FreeHGlobal($uPtr);\n\
+             }}\n"
+        );
+        let del_script = format!(
+            "{PS_COMMON_PINVOKE}\n\
+             if (-not [ZhuyeCredMan]::CredDelete($env:ZHUYE_CRED_TARGET, 1, 0)) {{\n\
+                 $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error();\n\
+                 if ($err -eq 1168) {{ exit 44 }}\n\
+                 Write-Error \"CredDelete failed: $err\"; exit 1\n\
+             }}\n"
+        );
+        let mut provider = CommandProvider::new(
+            "powershell.exe",
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                get_script,
+            ],
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                set_script,
+            ],
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                del_script,
+            ],
+        );
+        provider.preset = CommandPreset::WindowsCredMan;
+        provider
+    }
+
+    /// 返回当前操作系统的原生钥匙串/凭据管理器预设（macOS / Linux / Windows）。
+    pub fn os_keychain_default() -> Option<CommandProvider> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(Self::macos_keychain())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Some(Self::linux_secret_service())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Some(Self::windows_credential_manager())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
     fn expand(template: &[String], key: &str, value: Option<&str>) -> Vec<String> {
         template
             .iter()
@@ -270,9 +395,21 @@ impl CommandProvider {
         args: &[String],
         stdin: Option<&str>,
     ) -> Result<(std::process::ExitStatus, String, String), ProviderError> {
+        self.run_with_env(args, stdin, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        args: &[String],
+        stdin: Option<&str>,
+        extra_env: &[(&str, &str)],
+    ) -> Result<(std::process::ExitStatus, String, String), ProviderError> {
         use std::io::Write;
         use std::process::Stdio;
         let mut cmd = Command::new(&self.program);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         cmd.args(args)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -306,10 +443,17 @@ impl CommandProvider {
         ))
     }
 
+    fn windows_target(key: &str) -> Result<String, String> {
+        if key.is_empty() || key.contains(['\0', '\r', '\n']) {
+            return Err("key contains disallowed control characters or is empty".into());
+        }
+        Ok(format!("zhuye:{key}"))
+    }
+
     fn missing(&self, status: std::process::ExitStatus, stderr: &str) -> bool {
         match self.preset {
             // 系统钥匙串命令将条目不存在映射为退出码 44。
-            CommandPreset::Macos => status.code() == Some(44),
+            CommandPreset::Macos | CommandPreset::WindowsCredMan => status.code() == Some(44),
             // lookup 没有匹配时返回 1 且没有错误消息；其它失败不能当作未找到。
             CommandPreset::SecretService => status.code() == Some(1) && stderr.trim().is_empty(),
             CommandPreset::Custom | CommandPreset::VaultCli => false,
@@ -357,9 +501,17 @@ impl SecretProvider for CommandProvider {
     }
 
     fn available(&self) -> bool {
+        if self.preset == CommandPreset::WindowsCredMan && !cfg!(target_os = "windows") {
+            return false;
+        }
+        let probe_arg = if self.preset == CommandPreset::WindowsCredMan {
+            "-Help"
+        } else {
+            "--version"
+        };
         // `which` 语义:直接尝试 spawn 一个无害参数,失败即不可用。
         Command::new(&self.program)
-            .arg("--version")
+            .arg(probe_arg)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -367,6 +519,26 @@ impl SecretProvider for CommandProvider {
     }
 
     fn get(&self, key: &str) -> Result<Option<String>, ProviderError> {
+        if self.preset == CommandPreset::WindowsCredMan {
+            let target =
+                Self::windows_target(key).map_err(|detail| ProviderError::LookupFailed {
+                    key: key.into(),
+                    detail,
+                })?;
+            let (status, stdout, stderr) =
+                self.run_with_env(&self.get_args, None, &[("ZHUYE_CRED_TARGET", &target)])?;
+            if !status.success() {
+                if self.missing(status, &stderr) {
+                    return Ok(None);
+                }
+                return Err(ProviderError::LookupFailed {
+                    key: key.to_string(),
+                    detail: format!("{}: {}", status, stderr.trim()),
+                });
+            }
+            let value = stdout.trim_end_matches(['\n', '\r']).to_string();
+            return Ok(if value.is_empty() { None } else { Some(value) });
+        }
         let vault_id = if self.preset == CommandPreset::VaultCli {
             match self
                 .vault_item(key)
@@ -400,6 +572,26 @@ impl SecretProvider for CommandProvider {
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), ProviderError> {
+        if self.preset == CommandPreset::WindowsCredMan {
+            let target =
+                Self::windows_target(key).map_err(|detail| ProviderError::StoreFailed {
+                    key: key.into(),
+                    detail,
+                })?;
+            let (status, _out, err) = self.run_with_env(
+                &self.set_args,
+                Some(value),
+                &[("ZHUYE_CRED_TARGET", &target)],
+            )?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(ProviderError::StoreFailed {
+                    key: key.to_string(),
+                    detail: format!("{}: {}", status, redact_value(err.trim(), value)),
+                })
+            };
+        }
         if self.preset == CommandPreset::VaultCli {
             return self.set_vault_item(key, value);
         }
@@ -432,6 +624,23 @@ impl SecretProvider for CommandProvider {
     }
 
     fn delete(&self, key: &str) -> Result<(), ProviderError> {
+        if self.preset == CommandPreset::WindowsCredMan {
+            let target =
+                Self::windows_target(key).map_err(|detail| ProviderError::DeleteFailed {
+                    key: key.into(),
+                    detail,
+                })?;
+            let (status, _out, err) =
+                self.run_with_env(&self.delete_args, None, &[("ZHUYE_CRED_TARGET", &target)])?;
+            return if status.success() || self.missing(status, &err) {
+                Ok(())
+            } else {
+                Err(ProviderError::DeleteFailed {
+                    key: key.into(),
+                    detail: format!("{}: {}", status, err.trim()),
+                })
+            };
+        }
         let vault_id = if self.preset == CommandPreset::VaultCli {
             match self
                 .vault_item(key)
@@ -994,5 +1203,23 @@ mod tests {
             CommandProvider::linux_secret_service().program,
             "secret-tool"
         );
+        let win = CommandProvider::windows_credential_manager();
+        assert_eq!(win.program, "powershell.exe");
+        assert!(win.set_args.iter().all(|a| !a.contains("{value}")));
+        assert!(matches!(
+            win.set("bad\nkey", "secret"),
+            Err(ProviderError::StoreFailed { .. })
+        ));
+        assert!(matches!(
+            win.get("bad\0key"),
+            Err(ProviderError::LookupFailed { .. })
+        ));
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) {
+            assert!(CommandProvider::os_keychain_default().is_some());
+        }
     }
 }

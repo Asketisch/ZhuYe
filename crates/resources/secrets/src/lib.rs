@@ -59,6 +59,10 @@ pub use oauth::{
     OAuthSecretKind, OAuthSecretPayload, SECRET_URI_PREFIX, format_secret_uri, lock_filename_for,
     parse_secret_uri,
 };
+pub use provider::{
+    CommandProvider, EnvProvider, FileProvider, ProviderChain, ProviderError, ProviderKind,
+    SecretProvider,
+};
 
 /// 存储格式版本(AAD 绑定,防跨版本混用密文)。
 const FORMAT_VERSION: u64 = 1;

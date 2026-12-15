@@ -47,13 +47,14 @@ pub enum ConfigSection {
     Dap,
     Acp,
     WebSearch,
+    Secrets,
     Permissions,
     Subagents,
 }
 
 impl ConfigSection {
     /// 全部用户可见配置段列表（供遍历与全覆盖测试使用）。
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Prompts,
         Self::Active,
         Self::ModelGroup,
@@ -91,6 +92,7 @@ impl ConfigSection {
         Self::Dap,
         Self::Acp,
         Self::WebSearch,
+        Self::Secrets,
         Self::Permissions,
         Self::Subagents,
     ];
@@ -135,6 +137,7 @@ impl ConfigSection {
             Self::Dap => "dap",
             Self::Acp => "acp",
             Self::WebSearch => "web_search",
+            Self::Secrets => "secrets",
             Self::Permissions => "permissions",
             Self::Subagents => "subagents",
         }
@@ -264,6 +267,7 @@ impl ZhuyeConfig {
             dap,
             acp,
             web_search,
+            secrets,
             permissions,
             subagents,
             // 内部迁移版本号仅描述文件格式版本，不属于用户配置段差异。
@@ -315,6 +319,7 @@ impl ZhuyeConfig {
         push_if_changed!(dap, &other.dap, Dap);
         push_if_changed!(acp, &other.acp, Acp);
         push_if_changed!(web_search, &other.web_search, WebSearch);
+        push_if_changed!(secrets, &other.secrets, Secrets);
         push_if_changed!(permissions, &other.permissions, Permissions);
         push_if_changed!(subagents, &other.subagents, Subagents);
 

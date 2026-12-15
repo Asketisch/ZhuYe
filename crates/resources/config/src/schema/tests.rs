@@ -882,6 +882,7 @@ fn expanded_rules_flattens_allow_deny_in_correct_order() {
         }],
         allow: vec!["Bash".into(), "Bash(git:*)".into()],
         deny: vec!["Bash(curl:*)".into()],
+        ..Default::default()
     };
     let rules = sec.expanded_rules();
     // deny 在前 → allow → 显式 rules。
@@ -914,6 +915,7 @@ fn expanded_rules_without_arrays_equals_rules() {
         rules: vec![rule.clone()],
         allow: vec![],
         deny: vec![],
+        ..Default::default()
     };
     assert_eq!(sec.expanded_rules(), vec![rule]);
 }
@@ -927,6 +929,7 @@ fn expanded_rules_end_to_end_with_matcher() {
         rules: vec![],
         allow: vec!["Bash(git:*)".into()],
         deny: vec!["Bash(curl:*)".into()],
+        ..Default::default()
     };
     let rules = sec.expanded_rules();
     assert_eq!(
@@ -1075,4 +1078,41 @@ fn 串行回合默认关闭并支持配置() {
     assert!(default.turn_scheduling.is_none());
     let configured: ZhuyeConfig = toml::from_str("[turn_scheduling]\nserial = true\n").unwrap();
     assert!(configured.turn_scheduling.unwrap().serial);
+}
+
+#[test]
+fn secrets_and_permissions_policy_sections_parse_and_map() {
+    use zhuye_permissions::{Precedence, RiskLabel, UnspecifiedDefault};
+    let cfg: ZhuyeConfig = toml::from_str(
+        r#"
+[secrets]
+backend = "chain"
+env_prefix = "MYAPP_SEC_"
+
+[permissions]
+precedence = "last_match"
+unspecified_default = "deny"
+self_protection = false
+deny_labels = ["permanent_delete", "custom:exfil"]
+unattended = true
+"#,
+    )
+    .unwrap();
+    let sec = cfg.secrets.as_ref().expect("[secrets] must parse");
+    assert_eq!(sec.backend, SecretsBackendKind::Chain);
+    assert_eq!(sec.env_prefix.as_deref(), Some("MYAPP_SEC_"));
+
+    let perm = cfg.permissions.as_ref().expect("[permissions] must parse");
+    let pc = perm.policy_config();
+    assert_eq!(pc.precedence, Precedence::LastMatch);
+    assert_eq!(pc.unspecified_default, UnspecifiedDefault::Deny);
+    assert!(!pc.self_protection);
+    assert!(pc.unattended);
+    assert_eq!(
+        pc.deny_labels,
+        vec![
+            RiskLabel::PermanentDelete,
+            RiskLabel::Custom("exfil".to_string())
+        ]
+    );
 }

@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use zhuye_audit::{AuditEntry, AuditKind, AuditLog, AuditOutcome, VecSink};
-use zhuye_secrets::{SecretError, SecretStore, parse_secret_uri};
+use zhuye_config::{SecretsBackendKind, SecretsSection};
+use zhuye_secrets::{
+    CommandProvider, EnvProvider, FileProvider, ProviderChain, ProviderError, SecretError,
+    SecretProvider, SecretStore, parse_secret_uri,
+};
 
 /// 构造仅存活于内存的 `AuditLog`（供无持久化 Builder 与单元测试使用）。
 pub fn in_memory_audit_log() -> Arc<AuditLog> {
@@ -38,22 +42,144 @@ pub fn default_secrets_dir() -> PathBuf {
     zhuye_config::paths::data_path_or_relative(&["secrets"])
 }
 
-/// 若配置值为 `secret://<key>` 引用，则从 `SecretStore` 读取真实值并通过 `AuditLog` 记账；
-/// 普通字符串原样透传，绝不在审计日志或诊断中输出密钥明文。
+fn file_store_provider(dir: PathBuf) -> FileProvider {
+    let dir_get = dir.clone();
+    let dir_set = dir.clone();
+    let dir_del = dir;
+    FileProvider::new(
+        Box::new(move |key| {
+            let store = SecretStore::open(&dir_get)
+                .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+            store.get(key).map_err(|e| ProviderError::LookupFailed {
+                key: key.to_string(),
+                detail: e.to_string(),
+            })
+        }),
+        Box::new(move |key, val| {
+            let store = SecretStore::open(&dir_set)
+                .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+            store.set(key, val).map_err(|e| ProviderError::StoreFailed {
+                key: key.to_string(),
+                detail: e.to_string(),
+            })
+        }),
+        Box::new(move |key| {
+            let store = SecretStore::open(&dir_del)
+                .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+            store
+                .delete(key)
+                .map(|_| ())
+                .map_err(|e| ProviderError::DeleteFailed {
+                    key: key.to_string(),
+                    detail: e.to_string(),
+                })
+        }),
+    )
+}
+
+/// 根据 `[secrets]` 配置构造凭据读取链（`file` / `keychain` / `chain`）。
+pub fn build_secret_chain(
+    secrets_cfg: Option<&SecretsSection>,
+    secrets_dir: Option<&Path>,
+    env_probe_key: Option<&str>,
+) -> (ProviderChain, PathBuf) {
+    let dir = secrets_cfg
+        .and_then(|s| s.dir.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| secrets_dir.map(Path::to_path_buf))
+        .unwrap_or_else(default_secrets_dir);
+    let mode = secrets_cfg.map_or_default(|s| s.backend);
+    let mut providers: Vec<Box<dyn zhuye_secrets::SecretProvider>> = Vec::new();
+    match mode {
+        SecretsBackendKind::File => {
+            providers.push(Box::new(file_store_provider(dir.clone())));
+        }
+        SecretsBackendKind::Keychain => {
+            if let Some(kc) = CommandProvider::os_keychain_default() {
+                providers.push(Box::new(kc));
+            }
+        }
+        SecretsBackendKind::Chain => {
+            let prefix = secrets_cfg
+                .and_then(|s| s.env_prefix.as_deref())
+                .unwrap_or("ZHUYE_SECRET_");
+            let env_provider = match env_probe_key {
+                Some(k) => EnvProvider::from_process(prefix, &[k]),
+                None => EnvProvider::from_process(prefix, &[]),
+            };
+            providers.push(Box::new(env_provider));
+            if let Some(kc) = CommandProvider::os_keychain_default()
+                && kc.available()
+            {
+                providers.push(Box::new(kc));
+            }
+            providers.push(Box::new(file_store_provider(dir.clone())));
+        }
+    }
+    (ProviderChain::new(providers), dir)
+}
+
+/// 若配置值为 `secret://<key>` 引用，则经加密存储（默认文件库或 `[secrets]` 配置的钥匙串/级联链）读取真实值，
+/// 并强制经 `AuditLog` 留下脱敏指纹审计记录；普通字符串原样透传。
 pub fn resolve_secret_reference(
     raw_or_uri: &str,
+    secrets_dir: Option<&Path>,
+    audit: Option<&AuditLog>,
+) -> Result<String, SecretError> {
+    resolve_secret_reference_with_config(raw_or_uri, None, secrets_dir, audit)
+}
+
+/// 同 [`resolve_secret_reference`]，额外接受 `[secrets]` 后端配置（`file` / `keychain` / `chain`）。
+pub fn resolve_secret_reference_with_config(
+    raw_or_uri: &str,
+    secrets_cfg: Option<&SecretsSection>,
     secrets_dir: Option<&Path>,
     audit: Option<&AuditLog>,
 ) -> Result<String, SecretError> {
     let Some(entry_key) = parse_secret_uri(raw_or_uri) else {
         return Ok(raw_or_uri.to_string());
     };
-    let dir = secrets_dir.map_or_else(default_secrets_dir, Path::to_path_buf);
-    let store = SecretStore::open(&dir)?;
-    let value = store.get(entry_key)?;
-    let (outcome, found) = match &value {
-        Some(_) => (AuditOutcome::Allowed, true),
-        None => (AuditOutcome::Failed, false),
+    let mode = secrets_cfg.map_or_default(|s| s.backend);
+    if matches!(mode, SecretsBackendKind::File)
+        && secrets_cfg.and_then(|s| s.dir.as_deref()).is_none()
+    {
+        let dir = secrets_dir.map_or_else(default_secrets_dir, Path::to_path_buf);
+        let store = SecretStore::open(&dir)?;
+        let value = store.get(entry_key)?;
+        let (outcome, found) = match &value {
+            Some(_) => (AuditOutcome::Allowed, true),
+            None => (AuditOutcome::Failed, false),
+        };
+        if let Some(log) = audit {
+            let _ = log.record(AuditEntry {
+                kind: AuditKind::SecretAccess,
+                subject: format!("secret://{entry_key}"),
+                outcome,
+                detail: serde_json::json!({
+                    "entry": entry_key,
+                    "found": found,
+                    "backend": "file",
+                    "store_dir": dir.display().to_string(),
+                }),
+            });
+        }
+        return value
+            .ok_or_else(|| SecretError::Corrupt(format!("secret entry '{entry_key}' not found")));
+    }
+
+    let (chain, dir) = build_secret_chain(secrets_cfg, secrets_dir, Some(entry_key));
+    let resolved = chain.get(entry_key).map_err(|e| match e {
+        ProviderError::Unavailable(msg) => {
+            SecretError::Corrupt(format!("secret backend unavailable: {msg}"))
+        }
+        ProviderError::LookupFailed { detail, .. } => SecretError::Corrupt(detail),
+        other => SecretError::Corrupt(other.to_string()),
+    })?;
+    let (outcome, found, backend_name, value) = match resolved {
+        Some((kind, val)) => (AuditOutcome::Allowed, true, format!("{kind:?}"), Some(val)),
+        None => (AuditOutcome::Failed, false, format!("{mode:?}"), None),
     };
     if let Some(log) = audit {
         let _ = log.record(AuditEntry {
@@ -63,6 +189,7 @@ pub fn resolve_secret_reference(
             detail: serde_json::json!({
                 "entry": entry_key,
                 "found": found,
+                "backend": backend_name,
                 "store_dir": dir.display().to_string(),
             }),
         });
@@ -137,5 +264,34 @@ mod tests {
         let content = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
         assert!(content.contains("session-1"));
         assert!(!content.contains("secret-inline-val"));
+    }
+
+    #[test]
+    fn chain_secret_backend_falls_back_to_file_store_and_audits_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::open(dir.path()).unwrap();
+        store.set("tavily_api_key", "tvly-phase02f-999").unwrap();
+
+        let sink = Arc::new(VecSink::default());
+        let log = AuditLog::new(sink.clone());
+        let cfg = SecretsSection {
+            backend: SecretsBackendKind::Chain,
+            env_prefix: Some("ZHUYE_TEST_NONEXISTENT_".to_string()),
+            dir: Some(dir.path().display().to_string()),
+        };
+
+        let val = resolve_secret_reference_with_config(
+            "secret://tavily_api_key",
+            Some(&cfg),
+            None,
+            Some(&log),
+        )
+        .unwrap();
+        assert_eq!(val, "tvly-phase02f-999");
+
+        let lines = sink.lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("File"));
+        assert!(!lines[0].contains("tvly-phase02f-999"));
     }
 }
