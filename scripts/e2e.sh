@@ -81,10 +81,11 @@ step "3/12 5 examples (mock provider, offline)" \
                 # crates/runtime/facade/examples/headless_run.rs:缺失即报
                 # "usage: headless_run <prompt>")。`--` 之后的参数透传给 example。
                 headless_run)
-                    ZHUYE_MODEL=mock cargo run --quiet --release --example "$ex" -- "hello from e2e"
+                    # 修复原因/依据:根 Cargo.toml default-members 收口到 cli，运行 facade example 需显式传 -p facade。
+                    ZHUYE_MODEL=mock cargo run --quiet --release -p facade --example "$ex" -- "hello from e2e"
                     ;;
                 *)
-                    ZHUYE_MODEL=mock cargo run --quiet --release --example "$ex"
+                    ZHUYE_MODEL=mock cargo run --quiet --release -p facade --example "$ex"
                     ;;
             esac
         done

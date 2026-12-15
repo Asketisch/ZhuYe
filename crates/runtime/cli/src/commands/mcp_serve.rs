@@ -1,7 +1,7 @@
 //! `zhuye mcp serve` / `zhuye mcp-serve` —— 自暴露只读工作区能力 MCP Server。
 //!
 //! 将工作区内的只读能力（`ast_search` / `code_graph` / `memory_search` / `task_list` /
-//! `lsp_query`）挂载到一个受 [`ServerConfig`] 约束的隔离 [`ToolRegistry`]，并通过
+//! `lsp_query`）挂载到一个受 [`zhuye_mcp::ServerConfig`] 约束的隔离 [`ToolRegistry`]，并通过
 //! [`zhuye_mcp::ZhuyeMcpServer`] 走 stdio JSON-RPC 向外部 MCP 客户端暴露。
 
 use std::path::{Path, PathBuf};
