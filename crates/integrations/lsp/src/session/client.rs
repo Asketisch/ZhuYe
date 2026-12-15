@@ -47,6 +47,8 @@ pub struct LspClientInner {
     pub cancel: CancellationToken,
     /// 已 `didOpen` 文档表(URI → 状态)。
     pub docs: RwLock<HashMap<Uri, DocumentState>>,
+    /// 按 URI 分片的异步文档同步锁，防止并发只读请求对同一文件重复发 `didOpen(v1)`。
+    pub(crate) doc_sync_locks: parking_lot::Mutex<HashMap<Uri, Arc<tokio::sync::Mutex<()>>>>,
     /// 单次 request 超时。
     pub timeout: Duration,
 }
@@ -71,8 +73,18 @@ impl LspClientInner {
             capabilities,
             cancel,
             docs: RwLock::new(HashMap::new()),
+            doc_sync_locks: parking_lot::Mutex::new(HashMap::new()),
             timeout,
         }
+    }
+
+    /// 取得单个 URI 对应的异步互斥锁，避免并发调用同时触发 `didOpen` 竞态。
+    pub(crate) fn doc_sync_lock(&self, uri: &Uri) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.doc_sync_locks.lock();
+        guard
+            .entry(uri.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// 报告 server 实际可用的 LSP method 集合(给 `LspLifecycleEvent::Started` 字段用)。

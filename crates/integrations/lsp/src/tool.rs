@@ -48,8 +48,9 @@ use zhuye_tools::{Tool, ToolContext};
 
 use crate::manager::LspConnectionManager;
 use crate::protocol::methods::{
-    LspAction, invoke_completion, invoke_definition, invoke_document_symbol, invoke_hover,
-    invoke_references, invoke_signature_help,
+    LspAction, invoke_completion_with_cancel, invoke_definition_with_cancel,
+    invoke_document_symbol_with_cancel, invoke_hover_with_cancel, invoke_references_with_cancel,
+    invoke_signature_help_with_cancel,
 };
 
 /// 单一 LSP tool 暴露给 LLM。
@@ -205,6 +206,9 @@ impl Tool for LspTool {
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
         let started = Instant::now();
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         // 1. 解析参数。
         let parsed: LspArgs = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
             message: format!("lsp: invalid arguments: {e}"),
@@ -250,14 +254,17 @@ impl Tool for LspTool {
                 .try_clone()
                 .map_err(|error| ToolError::Io(error.to_string()))?,
         );
-        client
-            .ensure_open_file(file, &uri, &route.language_id)
-            .await
-            .map_err(|e| match e {
-                crate::error::LspError::Spawn(io) => ToolError::Io(io.to_string()),
-                other => ToolError::Execution(format!("lsp: ensure_open: {other}")),
-            })?;
-        // 5. 构造 position + dispatch by action。
+        let open_res = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+            res = client.ensure_open_file(file, &uri, &route.language_id) => res,
+        };
+        open_res.map_err(|e| match e {
+            crate::error::LspError::Spawn(io) => ToolError::Io(io.to_string()),
+            crate::error::LspError::Cancelled => ToolError::Cancelled,
+            other => ToolError::Execution(format!("lsp: ensure_open: {other}")),
+        })?;
+        // 5. 构造 position + dispatch by action（携带 ctx.cancel 以支持 $/cancelRequest）。
         let position = Position {
             line: parsed.line.unwrap_or(0) as u32,
             character: parsed.character.unwrap_or(0) as u32,
@@ -269,6 +276,7 @@ impl Tool for LspTool {
             &uri,
             position,
             parsed.include_declaration,
+            &ctx.cancel,
         )
         .await;
         // 统一在动作完成之后统计真实耗时。
@@ -329,31 +337,34 @@ async fn dispatch_action(
     uri: &Uri,
     position: Position,
     include_declaration: bool,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<serde_json::Value, crate::error::LspError> {
     match action {
         LspAction::Definition => {
-            let resp = invoke_definition(client, uri, position).await?;
+            let resp = invoke_definition_with_cancel(client, uri, position, cancel).await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
         LspAction::References => {
-            let resp = invoke_references(client, uri, position, include_declaration).await?;
+            let resp =
+                invoke_references_with_cancel(client, uri, position, include_declaration, cancel)
+                    .await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
         LspAction::Hover => {
-            let resp = invoke_hover(client, uri, position).await?;
+            let resp = invoke_hover_with_cancel(client, uri, position, cancel).await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
         LspAction::DocumentSymbol => {
             // document_symbol 不需要 position,只跟 uri。
-            let resp = invoke_document_symbol(client, uri).await?;
+            let resp = invoke_document_symbol_with_cancel(client, uri, cancel).await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
         LspAction::Completion => {
-            let resp = invoke_completion(client, uri, position).await?;
+            let resp = invoke_completion_with_cancel(client, uri, position, cancel).await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
         LspAction::SignatureHelp => {
-            let resp = invoke_signature_help(client, uri, position).await?;
+            let resp = invoke_signature_help_with_cancel(client, uri, position, cancel).await?;
             serde_json::to_value(resp).map_err(|e| crate::error::LspError::Call(e.to_string()))
         }
         LspAction::Diagnostics => {
@@ -699,6 +710,98 @@ while True:
             other => panic!("expected Text output, got {other:?}"),
         };
         assert!(text.contains("unused test warning"), "got: {text}");
+        mgr.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsp_tool_execute_respects_cancel_and_sends_dollar_cancel_request() {
+        use crate::config::{CompiledFilePattern, LspServerConfig};
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let ws = TempDir::new().unwrap();
+        let file = ws.path().join("hang.rs");
+        std::fs::write(&file, "fn hang() {}\n").unwrap();
+        let log_file = ws.path().join("methods.log");
+
+        // 应答 initialize 后对 hover 挂起，并记录后续收到的通知（含 $/cancelRequest）。
+        let script = r#"
+import json, sys
+log_path = sys.argv[1]
+while True:
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    req = json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+    with open(log_path, "a") as f:
+        f.write(req.get("method", "") + "\n")
+    if req.get("method") == "initialize" and "id" in req:
+        resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"capabilities": {"hoverProvider": True}}}).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+        sys.stdout.buffer.flush()
+    elif req.get("method") == "shutdown" and "id" in req:
+        resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": None}).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+        sys.stdout.buffer.flush()
+        break
+"#;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mgr = Arc::new(LspConnectionManager::new(tx));
+        mgr.start_server(LspServerConfig {
+            name: "cancel-mock".into(),
+            command: "python3".into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                log_file.display().to_string(),
+            ],
+            env: HashMap::new(),
+            patterns: vec![CompiledFilePattern::compile("**/*.rs", "rust").unwrap()],
+            root_uri: None,
+            initialization_options: None,
+            timeout: Duration::from_secs(2),
+        })
+        .await
+        .unwrap();
+
+        let tool = LspTool::new(Arc::clone(&mgr));
+        let ctx = ToolContext::default();
+        *ctx.workspace.write() = ws.path().to_path_buf();
+        let cancel_trigger = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+
+        let err = tool
+            .execute(
+                ctx,
+                json!({
+                    "action": "hover",
+                    "file_path": "hang.rs",
+                    "line": 0,
+                    "character": 3,
+                }),
+            )
+            .await
+            .expect_err("取消后必须返回 Cancelled 而非 Timeout");
+        assert!(matches!(err, ToolError::Cancelled), "got: {err:?}");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log.lines().any(|l| l == "$/cancelRequest"),
+            "取消请求后必须向 LSP server 发送 $/cancelRequest，实际记录: {log:?}"
+        );
         mgr.shutdown().await;
     }
 }

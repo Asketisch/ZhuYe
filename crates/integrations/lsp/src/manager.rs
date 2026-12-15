@@ -72,7 +72,7 @@ pub enum LspLifecycleEvent {
 ///
 /// 单例由 `bootstrap_lsp` 构造,`LspTool` 持有 `Arc<LspConnectionManager>`。
 pub struct LspConnectionManager {
-    handles: RwLock<HashMap<String, LspServerHandle>>,
+    handles: Arc<RwLock<HashMap<String, LspServerHandle>>>,
     event_tx: mpsc::Sender<LspLifecycleEvent>,
     /// Phase B:被动缓存各 server 推送的 publishDiagnostics。
     diagnostics: Arc<DiagnosticRegistry>,
@@ -82,7 +82,7 @@ impl LspConnectionManager {
     /// 构造 manager(不启动任何 server)。
     pub fn new(event_tx: mpsc::Sender<LspLifecycleEvent>) -> Self {
         Self {
-            handles: RwLock::new(HashMap::new()),
+            handles: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             diagnostics: Arc::new(DiagnosticRegistry::new()),
         }
@@ -93,26 +93,34 @@ impl LspConnectionManager {
         self.diagnostics.clone()
     }
 
-    /// 当前在跑的 server 名。
+    /// 当前在跑的 server 名（自动过滤已取消退出的死实例）。
     pub async fn server_names(&self) -> Vec<String> {
-        self.handles.read().await.keys().cloned().collect()
+        self.handles
+            .read()
+            .await
+            .iter()
+            .filter(|(_, h)| !h.client.cancel.is_cancelled())
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
-    /// 拿一个 server 的 client(`LspTool::execute` 用)。
+    /// 拿一个 server 的 client(`LspTool::execute` 用；若实例已异常退出则返回 `None`)。
     pub async fn get_client(&self, name: &str) -> Option<Arc<LspClientInner>> {
         self.handles
             .read()
             .await
             .get(name)
+            .filter(|h| !h.client.cancel.is_cancelled())
             .map(|h| h.client.clone())
     }
 
-    /// 拿所有 handle(`zhuye lsp list` CLI 用)。
+    /// 拿所有活跃 handle(`zhuye lsp list` CLI 用)。
     pub async fn all_handles(&self) -> Vec<LspServerHandle> {
         self.handles
             .read()
             .await
             .values()
+            .filter(|h| !h.client.cancel.is_cancelled())
             .map(|h| LspServerHandle {
                 server_name: h.server_name.clone(),
                 client: h.client.clone(),
@@ -183,7 +191,7 @@ impl LspConnectionManager {
             language_ids: language_ids.clone(),
             startup_config: cfg,
         };
-        // 插 map。
+        // 插 map 并启动异常退出监听：若子进程非正常退出导致 peer cancel，自动摘除死句柄并补发 Stopped 事件。
         {
             let mut handles = self.handles.write().await;
             handles.insert(
@@ -196,6 +204,34 @@ impl LspConnectionManager {
                     startup_config: handle.startup_config.clone(),
                 },
             );
+        }
+        {
+            let handles = Arc::clone(&self.handles);
+            let event_tx = self.event_tx.clone();
+            let watched_client = Arc::clone(&handle.client);
+            let srv_name = name.clone();
+            // 修复原因/依据：此前 reader_loop 遇到子进程 EOF 仅触发 peer.cancel，
+            // 未通知 LspConnectionManager 摘除死句柄，导致后续 LspTool 调用长期命中失效实例报错。
+            tokio::spawn(async move {
+                watched_client.cancel.cancelled().await;
+                let evicted = {
+                    let mut map = handles.write().await;
+                    if map
+                        .get(&srv_name)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.client, &watched_client))
+                    {
+                        map.remove(&srv_name);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if evicted {
+                    let _ = event_tx
+                        .send(LspLifecycleEvent::Stopped { server: srv_name })
+                        .await;
+                }
+            });
         }
         // 推 Started 事件。
         let _ = self
@@ -555,5 +591,163 @@ while True:
         assert!(mgr.get_client("srv_b").await.is_some());
 
         mgr.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_request_workspace_configuration_answered_without_stalling() {
+        use crate::config::CompiledFilePattern;
+        use std::collections::HashMap;
+
+        // Server 收到 initialized 后主动下发整数 id + 字符串 id 的 Server->Client 请求，
+        // 必须收到正确的 JSON-RPC 2.0 响应后才回复客户端的 hover 请求。
+        let script = r#"
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+init = read_msg()
+send_msg({"jsonrpc": "2.0", "id": init["id"], "result": {"capabilities": {"hoverProvider": True}}})
+inited = read_msg()
+assert inited["method"] == "initialized"
+
+# 1. Server->Client 请求 1：id=2 与下一客户端请求可能撞号；要求返回等长 [null, null]
+send_msg({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "workspace/configuration",
+    "params": {"items": [{"section": "a"}, {"section": "b"}]}
+})
+# 2. Server->Client 请求 2：字符串 id
+send_msg({
+    "jsonrpc": "2.0",
+    "id": "srv-progress-1",
+    "method": "window/workDoneProgress/create",
+    "params": {"token": "t1"}
+})
+
+got_replies = {}
+pending_hover = None
+while len(got_replies) < 2 or pending_hover is None:
+    msg = read_msg()
+    if msg is None:
+        sys.exit(1)
+    if "method" not in msg and "id" in msg:
+        got_replies[msg["id"]] = msg
+    elif msg.get("method") == "textDocument/hover":
+        pending_hover = msg
+    elif "id" in msg:
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        if msg.get("method") == "shutdown":
+            sys.exit(0)
+
+assert got_replies[2]["result"] == [None, None], got_replies[2]
+assert got_replies["srv-progress-1"]["result"] is None, got_replies["srv-progress-1"]
+send_msg({
+    "jsonrpc": "2.0",
+    "id": pending_hover["id"],
+    "result": {"contents": "srv-req-ok"}
+})
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    if msg.get("method") == "shutdown" and "id" in msg:
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        break
+"#;
+        let cfg = LspServerConfig {
+            name: "srv-req".into(),
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: HashMap::new(),
+            patterns: vec![CompiledFilePattern::compile("**/*.rs", "rust").unwrap()],
+            root_uri: None,
+            initialization_options: None,
+            timeout: Duration::from_secs(2),
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let mgr = LspConnectionManager::new(tx);
+        let handle = mgr.start_server(cfg).await.expect("start_server");
+        let uri: lsp_types::Uri = "file:///tmp/srv_req.rs".parse().unwrap();
+        let hover = crate::protocol::methods::invoke_hover(
+            &handle.client,
+            &uri,
+            lsp_types::Position::new(0, 0),
+        )
+        .await
+        .expect("Server->Client 请求得到响应后 hover 必须成功");
+        assert!(format!("{hover:?}").contains("srv-req-ok"));
+        mgr.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_server_exit_evicts_dead_handle_and_emits_stopped() {
+        use crate::config::CompiledFilePattern;
+        use std::collections::HashMap;
+
+        let script = r#"
+import json, sys, time
+headers = {}
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line or line in (b"\r\n", b"\n"):
+        break
+    k, v = line.decode("ascii").split(":", 1)
+    headers[k.strip().lower()] = v.strip()
+n = int(headers.get("content-length", "0"))
+req = json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+resp = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"capabilities": {}}}).encode("utf-8")
+sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+sys.stdout.buffer.flush()
+time.sleep(0.05)
+sys.exit(1)
+"#;
+        let cfg = LspServerConfig {
+            name: "crash-mock".into(),
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: HashMap::new(),
+            patterns: vec![CompiledFilePattern::compile("**/*.rs", "rust").unwrap()],
+            root_uri: None,
+            initialization_options: None,
+            timeout: Duration::from_secs(3),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let mgr = LspConnectionManager::new(tx);
+        mgr.start_server(cfg).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            mgr.get_client("crash-mock").await.is_none(),
+            "服务端异常退出后死 handle 必须被剔除"
+        );
+        assert!(mgr.server_names().await.is_empty());
+
+        let mut saw_stopped = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, LspLifecycleEvent::Stopped { ref server } if server == "crash-mock") {
+                saw_stopped = true;
+            }
+        }
+        assert!(saw_stopped, "服务端意外退出后应补发 Stopped 事件");
     }
 }

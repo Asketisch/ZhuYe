@@ -239,18 +239,23 @@ impl LspPeer {
             cancel_for_task.cancelled().await;
             // _hold 在这里 drop,触发 Child 的 kill_on_drop。
         });
-        // writer channel:capacity 32,够 manager / tool 短时突发用。
+        // writer / reply channels: client 请求走 writer_tx，reader 收到的 Server->Client 请求回包走 reply_tx，
+        // 统一由独占 stdin 的 writer_loop 串行写帧，避免响应帧与请求帧互相撕裂。
         let (writer_tx, writer_rx) = mpsc::channel::<JsonRpcMessage>(32);
-        // reader 派发表:inflight + 不抛错的 notification sink(本 Phase A
-        // 不消费 notification,但仍需要个 drop-or-ignore 通道避免 reader
-        // task 在收到 notification 时无法分发)。
+        let (reply_tx, reply_rx) = mpsc::channel::<Value>(32);
         let inflight: Arc<Mutex<HashMap<i64, InflightTx>>> = Arc::new(Mutex::new(HashMap::new()));
         // writer task(写任务)
-        tokio::spawn(writer_loop(stdin, writer_rx, child_cancel.clone()));
+        tokio::spawn(writer_loop(
+            stdin,
+            writer_rx,
+            reply_rx,
+            child_cancel.clone(),
+        ));
         // reader task(读任务)
         tokio::spawn(reader_loop(
             BufReader::new(stdout),
             inflight.clone(),
+            reply_tx,
             child_cancel.clone(),
             diagnostics,
         ));
@@ -310,7 +315,7 @@ impl LspPeer {
 
     #[cfg(test)]
     pub(crate) fn recording_stub_for_tests() -> (Self, mpsc::Receiver<JsonRpcMessage>) {
-        let (writer_tx, writer_rx) = mpsc::channel::<JsonRpcMessage>(1);
+        let (writer_tx, writer_rx) = mpsc::channel::<JsonRpcMessage>(16);
         (
             Self {
                 writer_tx,
@@ -379,13 +384,32 @@ impl LspPeer {
     /// (`lsp_types::request::GotoDefinition`、`References` 等),
     /// 这里用 `R::METHOD` 拿方法名、`R::Params` 做参数类型、
     /// `R::Result` 做响应类型。
+    /// 通用 request(无额外调用级取消令牌)。
     pub async fn request<R>(&self, params: R::Params) -> Result<R::Result, LspError>
     where
         R: lsp_types::request::Request,
         R::Params: Serialize,
         R::Result: serde::de::DeserializeOwned,
     {
-        // 分配 id。
+        self.request_with_cancel::<R>(params, None).await
+    }
+
+    /// 通用 request，支持调用方级 `CancellationToken`；取消或 future 被超时丢弃时
+    /// 主动向 LSP server 发送 `$/cancelRequest` 通知，避免后端长期占用计算资源。
+    pub async fn request_with_cancel<R>(
+        &self,
+        params: R::Params,
+        call_cancel: Option<&CancellationToken>,
+    ) -> Result<R::Result, LspError>
+    where
+        R: lsp_types::request::Request,
+        R::Params: Serialize,
+        R::Result: serde::de::DeserializeOwned,
+    {
+        if self.cancel.is_cancelled() || call_cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(LspError::Cancelled);
+        }
+        // 分配 id 并登记 inflight(写 stdin 前登记,否则快速 server 先回帧时 reader 找不到 id)。
         let id = {
             let mut guard = self.next_id.lock();
             let id = *guard;
@@ -394,6 +418,13 @@ impl LspPeer {
         };
         let (tx, rx) = oneshot::channel::<Result<Value, LspError>>();
         self.inflight.lock().insert(id, tx);
+        let mut inflight_guard = InflightDropGuard {
+            inflight: &self.inflight,
+            id,
+            writer_tx: &self.writer_tx,
+            send_cancel_on_drop: false,
+            armed: true,
+        };
         // 构造消息。
         let msg = JsonRpcMessage {
             jsonrpc: "2.0",
@@ -406,18 +437,31 @@ impl LspPeer {
         };
         // 发到 writer(走 channel 不阻塞在这里;channel 满时 back-pressure 等 writer)。
         if self.writer_tx.send(msg).await.is_err() {
-            // writer task 已退出,反注册 inflight 避免 reader 持有一个永远等不到的 oneshot。
-            self.inflight.lock().remove(&id);
+            // writer task 已退出,由 InflightDropGuard 反注册 inflight 避免泄漏。
             return Err(LspError::Call("lsp peer writer closed".to_string()));
         }
-        // 等响应或 cancel。
+        // 请求已进入发送通道，后续若被调用方取消或因超时 drop，须向服务端发 $/cancelRequest。
+        inflight_guard.send_cancel_on_drop = true;
+
+        // 等响应、peer shutdown cancel 或调用方 cancel。
         let value = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => {
-                self.inflight.lock().remove(&id);
+                inflight_guard.send_cancel_on_drop = false;
                 return Err(LspError::Cancelled);
             }
-            r = rx => r.map_err(|_| LspError::Call("lsp peer response channel closed".to_string()))?,
+            _ = async {
+                match call_cancel {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(LspError::Cancelled);
+            }
+            r = rx => {
+                inflight_guard.armed = false;
+                r.map_err(|_| LspError::Call("lsp peer response channel closed".to_string()))?
+            }
         };
         let value = value?;
         // 解析响应:有 "result" → Ok, 有 "error" → ServerError。
@@ -463,9 +507,61 @@ impl LspPeer {
 
 // ── writer task:从 channel 取消息 → 写 frame 到 stdin ──────────────────
 
+/// RAII 清理在途请求槽位；当请求已入队发送后因取消/超时而 drop 时，尽力补发 `$/cancelRequest`。
+struct InflightDropGuard<'a> {
+    inflight: &'a Mutex<HashMap<i64, InflightTx>>,
+    id: i64,
+    writer_tx: &'a mpsc::Sender<JsonRpcMessage>,
+    send_cancel_on_drop: bool,
+    armed: bool,
+}
+
+impl Drop for InflightDropGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inflight.lock().remove(&self.id);
+            if self.send_cancel_on_drop {
+                let _ = self.writer_tx.try_send(JsonRpcMessage {
+                    jsonrpc: "2.0",
+                    id: None,
+                    method: "$/cancelRequest".to_string(),
+                    params: Some(serde_json::json!({ "id": self.id })),
+                });
+            }
+        }
+    }
+}
+
+async fn write_serialized_frame<T: Serialize>(
+    stdin: &mut ChildStdin,
+    buf: &mut Vec<u8>,
+    payload: &T,
+    label: &str,
+) -> bool {
+    buf.clear();
+    let body = match serde_json::to_vec(payload) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(error = %e, kind = label, "lsp writer: failed to encode message");
+            return true;
+        }
+    };
+    write_frame(buf, &body);
+    if let Err(e) = stdin.write_all(buf).await {
+        tracing::warn!(error = %e, "lsp writer: stdin write failed; exiting");
+        return false;
+    }
+    if let Err(e) = stdin.flush().await {
+        tracing::warn!(error = %e, "lsp writer: stdin flush failed");
+        return false;
+    }
+    true
+}
+
 async fn writer_loop(
     mut stdin: ChildStdin,
     mut rx: mpsc::Receiver<JsonRpcMessage>,
+    mut reply_rx: mpsc::Receiver<Value>,
     cancel: CancellationToken,
 ) {
     let mut buf = Vec::with_capacity(512);
@@ -477,36 +573,78 @@ async fn writer_loop(
                 let _ = stdin.shutdown().await;
                 break;
             }
-            maybe = rx.recv() => {
-                let Some(msg) = maybe else { break };
-                buf.clear();
-                let body = match serde_json::to_vec(&msg) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::error!(error = %e, "lsp writer: failed to encode message");
-                        continue;
-                    }
-                };
-                write_frame(&mut buf, &body);
-                if let Err(e) = stdin.write_all(&buf).await {
-                    tracing::warn!(error = %e, "lsp writer: stdin write failed; exiting");
-                    break;
-                }
-                if let Err(e) = stdin.flush().await {
-                    tracing::warn!(error = %e, "lsp writer: stdin flush failed");
-                    // flush 失败通常意味着子进程已死,break 让 outer 清理。
+            Some(msg) = rx.recv() => {
+                if !write_serialized_frame(&mut stdin, &mut buf, &msg, "request/notify").await {
                     break;
                 }
             }
+            Some(reply) = reply_rx.recv() => {
+                if !write_serialized_frame(&mut stdin, &mut buf, &reply, "server-reply").await {
+                    break;
+                }
+            }
+            else => break,
         }
     }
 }
 
-// ── reader task:从 stdout 读 frame → 派发到 inflight ──────────────────
+/// 按 LSP 协议规范构建 Server->Client 请求的 JSON-RPC 2.0 应答（避免真实 server 等待配置/能力注册而卡死）。
+fn build_server_request_reply(id: Value, method: &str, params: Option<&Value>) -> Value {
+    match method {
+        "workspace/configuration" => {
+            let count = params
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": vec![Value::Null; count],
+            })
+        }
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/workDoneProgress/create"
+        | "window/showMessageRequest"
+        | "workspace/semanticTokens/refresh"
+        | "workspace/codeLens/refresh"
+        | "workspace/inlayHint/refresh"
+        | "workspace/diagnostic/refresh"
+        | "workspace/foldingRange/refresh" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": Value::Null,
+        }),
+        "workspace/workspaceFolders" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": [],
+        }),
+        "workspace/applyEdit" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "applied": false,
+                "failureReason": "zhuye LSP client operates in read-only mode",
+            },
+        }),
+        _ => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("method not supported by zhuye lsp client: {method}"),
+            },
+        }),
+    }
+}
+
+// ── reader task:从 stdout 读 frame → 派发到 inflight / 应答 server request ──
 
 async fn reader_loop(
     mut stdout: BufReader<ChildStdout>,
     inflight: Arc<Mutex<HashMap<i64, InflightTx>>>,
+    reply_tx: mpsc::Sender<Value>,
     cancel: CancellationToken,
     diagnostics: Option<Arc<DiagnosticRegistry>>,
 ) {
@@ -544,30 +682,44 @@ async fn reader_loop(
                             match try_parse_frame(&mut buf) {
                                 Ok(FrameState::NeedMore) => break,
                                 Ok(FrameState::Done(value)) => {
-                                    // 派发:有 id → inflight;无 id → 忽略(本 Phase A
-                                    // 不实现 notification 处理,典型 publishDiagnostics
-                                    // 落到这里会被丢,Phase B 接)。
-                                    let id = value.get("id").and_then(Value::as_i64);
-                                    match id {
-                                        Some(id) => {
-                                            let mut guard = inflight.lock();
-                                            if let Some(tx) = guard.remove(&id) {
-                                                drop(guard);
-                                                let _ = tx.send(Ok(value));
+                                    // 修复原因/依据：JSON-RPC 中同时携带 `method` 与非空 `id` 的是
+                                    // Server->Client 请求；此前误按仅有 `id` 当成响应路由并丢弃，既会与
+                                    // client 自身同号请求冲突，也会使 rust-analyzer 等 server 阻塞在配置/进度请求上。
+                                    let method_opt = value.get("method").and_then(Value::as_str);
+                                    let req_id_opt =
+                                        value.get("id").filter(|v| !v.is_null()).cloned();
+                                    match (method_opt, req_id_opt) {
+                                        (Some(method), Some(req_id)) => {
+                                            let reply = build_server_request_reply(
+                                                req_id,
+                                                method,
+                                                value.get("params"),
+                                            );
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => break,
+                                                _ = reply_tx.send(reply) => {}
                                             }
-                                            // 没有 inflight(id 已超时被 cancel 移除)→ 静默丢
                                         }
-                                        None => {
-                                            let method = value
-                                                .get("method")
-                                                .and_then(serde_json::Value::as_str)
-                                                .unwrap_or("?");
+                                        (None, Some(resp_id)) => {
+                                            if let Some(id) = resp_id.as_i64() {
+                                                let mut guard = inflight.lock();
+                                                if let Some(tx) = guard.remove(&id) {
+                                                    drop(guard);
+                                                    let _ = tx.send(Ok(value));
+                                                }
+                                            }
+                                        }
+                                        (Some(method), None) => {
                                             if let Some(ref reg) = diagnostics
                                                 && let Some(params) = value.get("params")
                                             {
                                                 reg.ingest_notification(method, params);
                                             }
                                             tracing::trace!(method = %method, "lsp notification received");
+                                        }
+                                        (None, None) => {
+                                            tracing::trace!("lsp empty/untyped message ignored");
                                         }
                                     }
                                 }
@@ -847,5 +999,23 @@ mod tests {
         .unwrap();
         assert!(n.id.is_none());
         assert_eq!(n.method, "textDocument/publishDiagnostics");
+    }
+
+    #[test]
+    fn server_request_reply_handles_standard_and_unknown_methods() {
+        let cfg = build_server_request_reply(
+            json!(9),
+            "workspace/configuration",
+            Some(&json!({"items": [{"section": "a"}, {"section": "b"}]})),
+        );
+        assert_eq!(cfg["id"], 9);
+        assert_eq!(cfg["result"], json!([null, null]));
+
+        let edit = build_server_request_reply(json!("str-id"), "workspace/applyEdit", None);
+        assert_eq!(edit["id"], "str-id");
+        assert_eq!(edit["result"]["applied"], false);
+
+        let unk = build_server_request_reply(json!(11), "custom/unknown", None);
+        assert_eq!(unk["error"]["code"], -32601);
     }
 }

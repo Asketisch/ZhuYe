@@ -88,11 +88,9 @@ mod tests {
     use super::*;
     use crate::config::CompiledFilePattern;
     use crate::manager::LspServerHandle;
-    use std::collections::HashMap;
     use std::time::Duration;
 
     use lsp_types::ServerCapabilities;
-    use tokio_util::sync::CancellationToken;
 
     fn make_handle(name: &str, patterns: &[(&str, &str)]) -> LspServerHandle {
         use std::collections::HashMap as H;
@@ -112,15 +110,13 @@ mod tests {
         };
         LspServerHandle {
             server_name: name.to_string(),
-            client: Arc::new(crate::session::client::LspClientInner {
-                peer: Arc::new(crate::transport::LspPeer::stub_for_tests()),
-                server_name: name.to_string(),
-                server_info: None,
-                capabilities: ServerCapabilities::default(),
-                cancel: CancellationToken::new(),
-                docs: parking_lot::RwLock::new(HashMap::new()),
-                timeout: Duration::from_secs(30),
-            }),
+            client: Arc::new(crate::session::client::LspClientInner::new(
+                Arc::new(crate::transport::LspPeer::stub_for_tests()),
+                name.to_string(),
+                None,
+                ServerCapabilities::default(),
+                Duration::from_secs(30),
+            )),
             supported_methods: vec![],
             language_ids: patterns.iter().map(|(_, l)| l.to_string()).collect(),
             startup_config: cfg,

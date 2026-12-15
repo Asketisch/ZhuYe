@@ -62,6 +62,11 @@ impl LspClientInner {
         uri: &Uri,
         lang_id: &str,
     ) -> Result<(), LspError> {
+        // 修复原因/依据：`LspTool::is_concurrency_safe() == true`，并发查询同一未打开文件时会同时
+        // 穿透 docs 快路径并发多次 `didOpen(version=1)`。按 URI 串行加锁可消除同文件竞态，
+        // 同时不阻塞其他文件的并发查询。
+        let uri_lock = self.doc_sync_lock(uri);
+        let _sync_guard = uri_lock.lock().await;
         // 快路径:已 open 且 mtime 未变 → 直接返回(短锁拷贝,不跨 await)。
         let synced_mtime: Option<std::time::SystemTime> =
             self.docs.read().get(uri).and_then(|st| st.synced_mtime);
@@ -166,27 +171,20 @@ use lsp_types::{DidCloseTextDocumentParams, DidOpenTextDocumentParams};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::RwLock;
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio_util::sync::CancellationToken;
 
     use crate::session::client::LspClientInner;
 
     /// 构造一个不连 child 的 `LspClientInner`,只测文档 map 行为。
     fn make_inner() -> LspClientInner {
-        LspClientInner {
-            // transport.rs 公开的 `LspPeer` 字段未在 client.rs 暴露,
-            // 这里用 CancellationToken + 默认 ServerCapabilities 占位。
-            peer: Arc::new(crate::transport::LspPeer::stub_for_tests()),
-            server_name: "test".to_string(),
-            server_info: None,
-            capabilities: lsp_types::ServerCapabilities::default(),
-            cancel: CancellationToken::new(),
-            docs: RwLock::new(HashMap::new()),
-            timeout: Duration::from_secs(30),
-        }
+        LspClientInner::new(
+            Arc::new(crate::transport::LspPeer::stub_for_tests()),
+            "test".to_string(),
+            None,
+            lsp_types::ServerCapabilities::default(),
+            Duration::from_secs(30),
+        )
     }
 
     #[tokio::test]
@@ -211,8 +209,10 @@ mod tests {
         symlink(outside.path(), workspace.path().join("dir")).unwrap();
 
         let (peer, mut receiver) = crate::transport::LspPeer::recording_stub_for_tests();
-        let mut inner = make_inner();
-        inner.peer = Arc::new(peer);
+        let inner = LspClientInner {
+            peer: Arc::new(peer),
+            ..make_inner()
+        };
         let uri: Uri = url::Url::from_file_path(&path)
             .unwrap()
             .as_str()
@@ -253,5 +253,51 @@ mod tests {
         // lsp_types 0.97 用 fluent_uri::Scheme(无 PartialEq<str>),转字符串比对。
         let scheme = uri.scheme().map(|s| s.to_string());
         assert_eq!(scheme.as_deref(), Some("file"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_ensure_open_same_uri_sends_did_open_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let uri: Uri = url::Url::from_file_path(&path)
+            .unwrap()
+            .as_str()
+            .parse()
+            .unwrap();
+
+        let (peer, mut receiver) = crate::transport::LspPeer::recording_stub_for_tests();
+        let inner = Arc::new(LspClientInner {
+            peer: Arc::new(peer),
+            ..make_inner()
+        });
+
+        let collector = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            while let Some(msg) = receiver.recv().await {
+                methods.push(msg.method);
+            }
+            methods
+        });
+
+        let f1 = fs::File::open(&path).await.unwrap();
+        let f2 = fs::File::open(&path).await.unwrap();
+        let (r1, r2) = tokio::join!(
+            inner.ensure_open_file(f1, &uri, "rust"),
+            inner.ensure_open_file(f2, &uri, "rust"),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        drop(inner);
+
+        let methods = collector.await.unwrap();
+        let did_open_count = methods
+            .iter()
+            .filter(|m| m.as_str() == "textDocument/didOpen")
+            .count();
+        assert_eq!(
+            did_open_count, 1,
+            "并发打开同一 URI 仅允许发送一次 didOpen: {methods:?}"
+        );
     }
 }

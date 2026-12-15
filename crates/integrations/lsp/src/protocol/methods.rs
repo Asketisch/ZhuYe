@@ -33,6 +33,7 @@ use lsp_types::{
 };
 use serde::Deserialize;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use zhuye_protocol::PermissionMode;
 
@@ -142,15 +143,22 @@ pub async fn invoke_definition(
     uri: &Uri,
     position: Position,
 ) -> Result<Option<GotoDefinitionResponse>, LspError> {
+    invoke_definition_with_cancel(client, uri, position, &CancellationToken::new()).await
+}
+
+/// 带调用级取消令牌的 `textDocument/definition`（供 `LspTool::execute` 传入 `ctx.cancel`）。
+pub async fn invoke_definition_with_cancel(
+    client: &LspClientInner,
+    uri: &Uri,
+    position: Position,
+    cancel: &CancellationToken,
+) -> Result<Option<GotoDefinitionResponse>, LspError> {
     let params = GotoDefinitionParams {
         text_document_position_params: text_doc_pos(uri, position),
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
     };
-    timed(client, async {
-        client.peer.request::<GotoDefinition>(params).await
-    })
-    .await
+    timed_request::<GotoDefinition>(client, params, cancel).await
 }
 
 /// `textDocument/references` —— 找所有引用。
@@ -162,6 +170,24 @@ pub async fn invoke_references(
     position: Position,
     include_declaration: bool,
 ) -> Result<Vec<lsp_types::Location>, LspError> {
+    invoke_references_with_cancel(
+        client,
+        uri,
+        position,
+        include_declaration,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+/// 带调用级取消令牌的 `textDocument/references`。
+pub async fn invoke_references_with_cancel(
+    client: &LspClientInner,
+    uri: &Uri,
+    position: Position,
+    include_declaration: bool,
+    cancel: &CancellationToken,
+) -> Result<Vec<lsp_types::Location>, LspError> {
     let params = ReferenceParams {
         text_document_position: text_doc_pos(uri, position),
         work_done_progress_params: Default::default(),
@@ -170,10 +196,7 @@ pub async fn invoke_references(
             include_declaration,
         },
     };
-    let result = timed(client, async {
-        client.peer.request::<References>(params).await
-    })
-    .await?;
+    let result = timed_request::<References>(client, params, cancel).await?;
     // `References::Result = Option<Vec<Location>>`;`None` → 空 Vec。
     Ok(result.unwrap_or_default())
 }
@@ -186,14 +209,21 @@ pub async fn invoke_hover(
     uri: &Uri,
     position: Position,
 ) -> Result<Option<Hover>, LspError> {
+    invoke_hover_with_cancel(client, uri, position, &CancellationToken::new()).await
+}
+
+/// 带调用级取消令牌的 `textDocument/hover`。
+pub async fn invoke_hover_with_cancel(
+    client: &LspClientInner,
+    uri: &Uri,
+    position: Position,
+    cancel: &CancellationToken,
+) -> Result<Option<Hover>, LspError> {
     let params = HoverParams {
         text_document_position_params: text_doc_pos(uri, position),
         work_done_progress_params: Default::default(),
     };
-    timed(client, async {
-        client.peer.request::<HoverRequest>(params).await
-    })
-    .await
+    timed_request::<HoverRequest>(client, params, cancel).await
 }
 
 /// `textDocument/documentSymbol` —— 文件大纲。
@@ -204,15 +234,21 @@ pub async fn invoke_document_symbol(
     client: &LspClientInner,
     uri: &Uri,
 ) -> Result<Option<DocumentSymbolResponse>, LspError> {
+    invoke_document_symbol_with_cancel(client, uri, &CancellationToken::new()).await
+}
+
+/// 带调用级取消令牌的 `textDocument/documentSymbol`。
+pub async fn invoke_document_symbol_with_cancel(
+    client: &LspClientInner,
+    uri: &Uri,
+    cancel: &CancellationToken,
+) -> Result<Option<DocumentSymbolResponse>, LspError> {
     let params = DocumentSymbolParams {
         text_document: TextDocumentIdentifier { uri: uri.clone() },
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
     };
-    timed(client, async {
-        client.peer.request::<DocumentSymbolRequest>(params).await
-    })
-    .await
+    timed_request::<DocumentSymbolRequest>(client, params, cancel).await
 }
 
 /// `textDocument/completion` —— 上下文补全。
@@ -224,16 +260,23 @@ pub async fn invoke_completion(
     uri: &Uri,
     position: Position,
 ) -> Result<Option<CompletionResponse>, LspError> {
+    invoke_completion_with_cancel(client, uri, position, &CancellationToken::new()).await
+}
+
+/// 带调用级取消令牌的 `textDocument/completion`。
+pub async fn invoke_completion_with_cancel(
+    client: &LspClientInner,
+    uri: &Uri,
+    position: Position,
+    cancel: &CancellationToken,
+) -> Result<Option<CompletionResponse>, LspError> {
     let params = CompletionParams {
         text_document_position: text_doc_pos(uri, position),
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
         context: None,
     };
-    timed(client, async {
-        client.peer.request::<Completion>(params).await
-    })
-    .await
+    timed_request::<Completion>(client, params, cancel).await
 }
 
 /// `textDocument/signatureHelp` —— 函数签名提示。
@@ -244,15 +287,22 @@ pub async fn invoke_signature_help(
     uri: &Uri,
     position: Position,
 ) -> Result<Option<SignatureHelp>, LspError> {
+    invoke_signature_help_with_cancel(client, uri, position, &CancellationToken::new()).await
+}
+
+/// 带调用级取消令牌的 `textDocument/signatureHelp`。
+pub async fn invoke_signature_help_with_cancel(
+    client: &LspClientInner,
+    uri: &Uri,
+    position: Position,
+    cancel: &CancellationToken,
+) -> Result<Option<SignatureHelp>, LspError> {
     let params = SignatureHelpParams {
         text_document_position_params: text_doc_pos(uri, position),
         work_done_progress_params: Default::default(),
         context: None,
     };
-    timed(client, async {
-        client.peer.request::<SignatureHelpRequest>(params).await
-    })
-    .await
+    timed_request::<SignatureHelpRequest>(client, params, cancel).await
 }
 
 // ── 私有 helper ──────────────────────────────────────────────────────
@@ -265,25 +315,40 @@ fn text_doc_pos(uri: &Uri, position: Position) -> TextDocumentPositionParams {
     }
 }
 
-/// 给一个 future 加 timeout + cancel 双层保护。`LspServerConfig.timeout`
-/// 给单次 request 的硬上限;`LspClientInner::cancel` 是 manager shutdown
-/// 触发的全局 cancel。
-async fn timed<T, F>(client: &LspClientInner, fut: F) -> Result<T, LspError>
+/// 统一执行强类型 LSP 请求并附带超时、全局 shutdown 取消与单次调用取消保护；
+/// 超时或调用取消时通过子令牌触发 `LspPeer` 发送 `$/cancelRequest` 释放服务端在途计算。
+async fn timed_request<R>(
+    client: &LspClientInner,
+    params: R::Params,
+    call_cancel: &CancellationToken,
+) -> Result<R::Result, LspError>
 where
-    F: std::future::Future<Output = Result<T, LspError>>,
+    R: lsp_types::request::Request,
+    R::Params: serde::Serialize,
+    R::Result: serde::de::DeserializeOwned,
 {
     let started = Instant::now();
     let to = client.timeout;
+    let req_cancel = call_cancel.child_token();
+    let fut = client
+        .peer
+        .request_with_cancel::<R>(params, Some(&req_cancel));
     tokio::select! {
         biased;
-        _ = client.cancel.cancelled() => Err(LspError::Cancelled),
+        _ = client.cancel.cancelled() => {
+            req_cancel.cancel();
+            Err(LspError::Cancelled)
+        }
+        _ = call_cancel.cancelled() => {
+            req_cancel.cancel();
+            Err(LspError::Cancelled)
+        }
         r = timeout(to, fut) => {
             match r {
                 Ok(inner) => inner,
                 Err(_) => {
-                    let elapsed = started.elapsed().as_millis() as u64;
-                    // timeout 后用 `Duration` 默认 30s 报即可,与 `LspError::Timeout` 形态一致。
-                    let _ = elapsed;
+                    req_cancel.cancel();
+                    let _ = started.elapsed();
                     Err(LspError::Timeout {
                         elapsed_ms: to.as_millis() as u64,
                     })
