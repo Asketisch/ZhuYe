@@ -20,7 +20,9 @@ use rmcp::ClientHandler;
 #[allow(deprecated)]
 use rmcp::model::{
     CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams, ElicitResult,
-    ElicitationAction, ElicitationSchema, ErrorData as RmcpError, Implementation,
+    ElicitationAction, ElicitationSchema, ErrorData as RmcpError, Implementation, ListRootsResult,
+    ProgressNotificationParam, ResourceUpdatedNotificationParam, Root, SamplingContent,
+    SamplingMessage, SamplingMessageContentBlock,
 };
 #[allow(deprecated)]
 use rmcp::transport::{
@@ -40,30 +42,66 @@ use crate::McpError;
 use crate::client::manager::McpLifecycleEvent;
 use crate::client::tool::{McpToolDescriptor, tool_descriptor_from_rmcp};
 use crate::config::McpTransport;
+use crate::protocol_ext::sampling::{McpClientRuntimeState, SamplingMessageInput, SamplingRequest};
 
 /// 把 rmcp 的 server→client 请求桥到宿主事件通道。
-///
-/// 只有 elicitation 落地:sampling(`create_message`)需要宿主模型调用与人工授权,
-/// 尚未实现,因此 `get_info` **不声明** sampling 能力,合规服务端不会发该请求。
 struct HostClientHandler {
     server_name: String,
     lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
     /// 各 server 当前生效的工具快照(与 manager 共享):`(版本号, 描述符)`。
     /// 运行期刷新时据此算出「哪些工具消失了」。
     tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+    /// 与管理器共享的扩展运行期状态（roots / 受控 sampling / progress sink）。
+    runtime_state: Arc<McpClientRuntimeState>,
 }
 
-#[allow(deprecated)]
+#[allow(deprecated)] // 修复原因/依据：rmcp 3.10.0 依 SEP-2577 对 roots/sampling 标 deprecated，本框架保持完整 MCP 规范兼容。
 impl ClientHandler for HostClientHandler {
     fn get_info(&self) -> rmcp::model::ClientConfig {
         #[allow(deprecated)]
-        let capabilities = rmcp::model::ClientCapabilities::builder()
-            .enable_elicitation()
-            .build();
+        // 修复原因/依据：仅当调用方显式为当前 server 配置了 SamplingPolicy 时才在握手阶段
+        // 对外声明 sampling 能力，未配置时维持 fail-closed。
+        let capabilities = if self
+            .runtime_state
+            .sampling_policy()
+            .is_some_and(|policy| policy.is_server_allowed(&self.server_name))
+        {
+            rmcp::model::ClientCapabilities::builder()
+                .enable_elicitation()
+                .enable_roots()
+                .enable_roots_list_changed()
+                .enable_sampling()
+                .build()
+        } else {
+            rmcp::model::ClientCapabilities::builder()
+                .enable_elicitation()
+                .enable_roots()
+                .enable_roots_list_changed()
+                .build()
+        };
         rmcp::model::ClientConfig::new(
             capabilities,
             Implementation::new("zhuye", env!("CARGO_PKG_VERSION")),
         )
+    }
+
+    async fn list_roots(
+        &self,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ListRootsResult, RmcpError> {
+        let roots = self
+            .runtime_state
+            .roots_snapshot()
+            .into_iter()
+            .map(|r| {
+                let mut root = Root::new(r.uri);
+                if let Some(name) = r.name {
+                    root = root.with_name(name);
+                }
+                root
+            })
+            .collect();
+        Ok(ListRootsResult::new(roots))
     }
 
     async fn create_elicitation(
@@ -142,15 +180,74 @@ impl ClientHandler for HostClientHandler {
             .await;
     }
 
+    /// 服务端推送订阅资源更新 (`notifications/resources/updated`) → 转发生命周期事件。
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        let _ = self
+            .lifecycle_tx
+            .send(McpLifecycleEvent::ResourceUpdated {
+                server: self.server_name.clone(),
+                uri: params.uri,
+            })
+            .await;
+    }
+
+    /// 服务端推送 `notifications/progress` → 按 `progressToken` 路由至对应工具的 `ProgressSink`。
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        let token = params.progress_token.0.to_string();
+        let line = match (params.total, params.message.as_deref()) {
+            (Some(total), Some(msg)) => format!("[progress {}/{total}] {msg}\n", params.progress),
+            (Some(total), None) => format!("[progress {}/{total}]\n", params.progress),
+            (None, Some(msg)) => format!("[progress {}] {msg}\n", params.progress),
+            (None, None) => format!("[progress {}]\n", params.progress),
+        };
+        self.runtime_state
+            .dispatch_progress(&self.server_name, &token, &line);
+    }
+
     async fn create_message(
         &self,
-        _params: CreateMessageRequestParams,
+        params: CreateMessageRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<CreateMessageResult, RmcpError> {
-        // 兜底拒绝:能力协商已省略 sampling,这里防止不合规服务端把请求挂死。
-        Err(RmcpError::method_not_found::<
-            rmcp::model::CreateMessageRequestMethod,
-        >())
+        let Some(policy) = self.runtime_state.sampling_policy() else {
+            // 修复原因/依据：未注入 SamplingPolicy 时严格 fail-closed 拒绝服务端 sampling 请求。
+            return Err(RmcpError::method_not_found::<
+                rmcp::model::CreateMessageRequestMethod,
+            >());
+        };
+        let messages = params
+            .messages
+            .iter()
+            .map(sampling_message_to_input)
+            .collect::<Vec<_>>();
+        let model_preferences = params
+            .model_preferences
+            .as_ref()
+            .and_then(|prefs| serde_json::to_value(prefs).ok());
+        let req = SamplingRequest {
+            server: self.server_name.clone(),
+            messages,
+            system_prompt: params.system_prompt,
+            max_tokens: params.max_tokens,
+            temperature: params.temperature,
+            stop_sequences: params.stop_sequences.unwrap_or_default(),
+            model_preferences,
+        };
+        let resp = policy.execute(req).await?;
+        let mut res =
+            CreateMessageResult::new(SamplingMessage::assistant_text(resp.content), resp.model);
+        if let Some(reason) = resp.stop_reason {
+            res = res.with_stop_reason(reason);
+        }
+        Ok(res)
     }
 }
 
@@ -296,7 +393,7 @@ pub struct McpTransportHandle {
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
-/// 根据 transport 类型分发构造。
+/// 根据 transport 类型分发构造（带默认空运行期扩展状态，保持旧签名兼容）。
 #[allow(clippy::too_many_arguments)]
 pub async fn build(
     server_name: &str,
@@ -310,44 +407,100 @@ pub async fn build(
     tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
     oauth: Option<crate::config::McpOAuthConfig>,
 ) -> Result<McpTransportHandle, McpError> {
+    build_with_runtime(
+        server_name,
+        transport,
+        command,
+        args,
+        env,
+        url,
+        headers,
+        lifecycle_tx,
+        tool_snapshots,
+        oauth,
+        Arc::new(McpClientRuntimeState::default()),
+    )
+    .await
+}
+
+/// 根据 transport 类型分发构造，并绑定管理器共享的 [`McpClientRuntimeState`]。
+#[allow(clippy::too_many_arguments)]
+pub async fn build_with_runtime(
+    server_name: &str,
+    transport: McpTransport,
+    command: Option<&str>,
+    args: &[String],
+    env: &HashMap<String, String>,
+    url: Option<&str>,
+    headers: &HashMap<String, String>,
+    lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
+    tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+    oauth: Option<crate::config::McpOAuthConfig>,
+    runtime_state: Arc<McpClientRuntimeState>,
+) -> Result<McpTransportHandle, McpError> {
     match transport {
         McpTransport::Stdio => {
-            build_stdio(
+            build_stdio_with_runtime(
                 server_name,
                 command,
                 args,
                 env,
                 lifecycle_tx,
                 tool_snapshots,
+                runtime_state,
             )
             .await
         }
         McpTransport::Http => {
-            build_http(
+            build_http_with_runtime(
                 server_name,
                 url,
                 headers,
                 lifecycle_tx,
                 tool_snapshots,
                 oauth,
+                runtime_state,
             )
             .await
         }
         McpTransport::Sse => {
-            build_sse(
+            build_sse_with_runtime(
                 server_name,
                 url,
                 headers,
                 lifecycle_tx,
                 tool_snapshots,
                 oauth,
+                runtime_state,
             )
             .await
         }
     }
 }
 
-/// 构造 stdio transport。
+/// 构造 stdio transport（保持旧 6 参签名，使用默认运行期状态）。
+#[allow(clippy::too_many_arguments)]
+pub async fn build_stdio(
+    server_name: &str,
+    command: Option<&str>,
+    args: &[String],
+    env: &HashMap<String, String>,
+    lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
+    tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+) -> Result<McpTransportHandle, McpError> {
+    build_stdio_with_runtime(
+        server_name,
+        command,
+        args,
+        env,
+        lifecycle_tx,
+        tool_snapshots,
+        Arc::new(McpClientRuntimeState::default()),
+    )
+    .await
+}
+
+/// 构造 stdio transport（带共享 [`McpClientRuntimeState`]）。
 ///
 /// 完整流程:
 /// 1. 构造 `tokio::process::Command`,设 `stdin/stdout=Stdio::piped()`,
@@ -357,13 +510,14 @@ pub async fn build(
 /// 4. 用 `TokioChildProcess` 包装 `(read, write)`;
 /// 5. `().serve(transport)` 跑 initialize 握手。
 #[allow(clippy::too_many_arguments)]
-pub async fn build_stdio(
+pub async fn build_stdio_with_runtime(
     server_name: &str,
     command: Option<&str>,
     args: &[String],
     env: &HashMap<String, String>,
     lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
     tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+    runtime_state: Arc<McpClientRuntimeState>,
 ) -> Result<McpTransportHandle, McpError> {
     let cmd_str =
         command.ok_or_else(|| McpError::ConfigInvalid("stdio requires `command`".to_string()))?;
@@ -391,6 +545,7 @@ pub async fn build_stdio(
         server_name: server_name.to_string(),
         lifecycle_tx,
         tool_snapshots,
+        runtime_state,
     };
     let running = rmcp::service::ServiceExt::serve(handler, transport)
         .await
@@ -439,10 +594,7 @@ fn spawn_disconnect_watcher(
     });
 }
 
-/// 构造 streamable-http transport。
-///
-/// `headers["Authorization"]` 自动剥离到 `auth_header`,其余 header
-/// 透传到 `custom_headers`。
+/// 构造 streamable-http transport（保持旧签名，使用默认运行期状态）。
 #[allow(clippy::too_many_arguments)]
 pub async fn build_http(
     server_name: &str,
@@ -451,6 +603,32 @@ pub async fn build_http(
     lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
     tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
     oauth: Option<crate::config::McpOAuthConfig>,
+) -> Result<McpTransportHandle, McpError> {
+    build_http_with_runtime(
+        server_name,
+        url,
+        headers,
+        lifecycle_tx,
+        tool_snapshots,
+        oauth,
+        Arc::new(McpClientRuntimeState::default()),
+    )
+    .await
+}
+
+/// 构造 streamable-http transport（带共享 [`McpClientRuntimeState`]）。
+///
+/// `headers["Authorization"]` 自动剥离到 `auth_header`,其余 header
+/// 透传到 `custom_headers`。
+#[allow(clippy::too_many_arguments)]
+pub async fn build_http_with_runtime(
+    server_name: &str,
+    url: Option<&str>,
+    headers: &HashMap<String, String>,
+    lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
+    tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+    oauth: Option<crate::config::McpOAuthConfig>,
+    runtime_state: Arc<McpClientRuntimeState>,
 ) -> Result<McpTransportHandle, McpError> {
     let url_str = url.ok_or_else(|| McpError::ConfigInvalid("http requires `url`".to_string()))?;
     let mut cfg = StreamableHttpClientTransportConfig::with_uri(url_str);
@@ -506,6 +684,7 @@ pub async fn build_http(
         server_name: server_name.to_string(),
         lifecycle_tx,
         tool_snapshots,
+        runtime_state,
     };
     let running = rmcp::service::ServiceExt::serve(handler, transport)
         .await
@@ -542,11 +721,7 @@ pub async fn build_http(
     Ok(McpTransportHandle { peer, cancel })
 }
 
-/// 构造 legacy MCP HTTP+SSE transport。
-///
-/// v1+ 阶段:legacy 纯 SSE endpoint 协议与 streamable-http 在 wire 层相近,
-/// 此处复用 `StreamableHttpClientTransport`(内部走 SSE 长连接)。若服务端
-/// 仅支持旧式 `endpoint` 事件握手,请改用 `type = "stdio"` 或升级 server。
+/// 构造 legacy MCP HTTP+SSE transport（保持旧签名）。
 #[allow(clippy::too_many_arguments)]
 pub async fn build_sse(
     server_name: &str,
@@ -556,16 +731,76 @@ pub async fn build_sse(
     tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
     oauth: Option<crate::config::McpOAuthConfig>,
 ) -> Result<McpTransportHandle, McpError> {
-    tracing::debug!("mcp transport=sse: delegating to streamable-http SSE client");
-    build_http(
+    build_sse_with_runtime(
         server_name,
         url,
         headers,
         lifecycle_tx,
         tool_snapshots,
         oauth,
+        Arc::new(McpClientRuntimeState::default()),
     )
     .await
+}
+
+/// 构造 legacy MCP HTTP+SSE transport（带共享 [`McpClientRuntimeState`]）。
+///
+/// v1+ 阶段:legacy 纯 SSE endpoint 协议与 streamable-http 在 wire 层相近,
+/// 此处复用 `StreamableHttpClientTransport`(内部走 SSE 长连接)。若服务端
+/// 仅支持旧式 `endpoint` 事件握手,请改用 `type = "stdio"` 或升级 server。
+#[allow(clippy::too_many_arguments)]
+pub async fn build_sse_with_runtime(
+    server_name: &str,
+    url: Option<&str>,
+    headers: &HashMap<String, String>,
+    lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
+    tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+    oauth: Option<crate::config::McpOAuthConfig>,
+    runtime_state: Arc<McpClientRuntimeState>,
+) -> Result<McpTransportHandle, McpError> {
+    tracing::debug!("mcp transport=sse: delegating to streamable-http SSE client");
+    build_http_with_runtime(
+        server_name,
+        url,
+        headers,
+        lifecycle_tx,
+        tool_snapshots,
+        oauth,
+        runtime_state,
+    )
+    .await
+}
+
+#[allow(deprecated)] // 修复原因/依据：rmcp 3.10.0 依 SEP-2577 标记 SamplingMessage 为 deprecated。
+fn sampling_message_to_input(msg: &SamplingMessage) -> SamplingMessageInput {
+    let role = match msg.role {
+        rmcp::model::Role::User => "user",
+        rmcp::model::Role::Assistant => "assistant",
+    };
+    let render_block = |b: &SamplingMessageContentBlock| -> String {
+        match b {
+            SamplingMessageContentBlock::Text(t) => t.text.clone(),
+            SamplingMessageContentBlock::Image(img) => format!("[image/{}]", img.mime_type),
+            SamplingMessageContentBlock::Audio(aud) => format!("[audio/{}]", aud.mime_type),
+            SamplingMessageContentBlock::ToolUse(tu) => format!("[tool_use:{}]", tu.name),
+            SamplingMessageContentBlock::ToolResult(tr) => {
+                format!("[tool_result:{}]", tr.tool_use_id)
+            }
+            _ => "[sampling block]".to_string(),
+        }
+    };
+    let content = match &msg.content {
+        SamplingContent::Single(block) => render_block(block),
+        SamplingContent::Multiple(blocks) => blocks
+            .iter()
+            .map(render_block)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    SamplingMessageInput {
+        role: role.to_string(),
+        content,
+    }
 }
 
 /// 安全注入 env:`env_clear()` 后只加 `HOME`/`PATH` + 用户 env。
@@ -826,5 +1061,326 @@ mod tests {
         let mut env = HashMap::new();
         env.insert("PATH".to_string(), "/custom/path".to_string());
         assert_eq!(expand_env_vars("$PATH", &env), "/custom/path");
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)] // 测试 SEP-2577 标记为 deprecated 的 subscribe/roots/sampling 接口兼容性。
+    async fn full_mcp_spec_roots_sampling_progress_structured_ui_and_subscribe() {
+        use async_trait::async_trait;
+        use rmcp::ServerHandler;
+        use rmcp::model::{
+            CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult, MetaObject,
+            PaginatedRequestParams, ServerCapabilities, ServerConfig as RmcpServerConfig,
+            SubscribeRequestParams, Tool as RmcpTool,
+        };
+        use rmcp::service::{RoleServer, ServiceExt};
+        use std::sync::Mutex as StdMutex;
+        use tokio::sync::watch;
+        use zhuye_tools::tool::ProgressSink;
+        use zhuye_tools::{Tool, ToolContext};
+
+        use crate::client::manager::{McpClientInner, McpServerStatus};
+        use crate::client::tool::{McpToolAdapter, McpToolDescriptor};
+        use crate::protocol_ext::sampling::{
+            McpRoot, SamplingApproval, SamplingApprover, SamplingHandler, SamplingPolicy,
+            SamplingRequest, SamplingResponse,
+        };
+
+        struct SpecServer {
+            subscribed: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl ServerHandler for SpecServer {
+            fn get_info(&self) -> RmcpServerConfig {
+                RmcpServerConfig::new(
+                    ServerCapabilities::builder()
+                        .enable_tools()
+                        .enable_resources()
+                        .enable_resources_subscribe()
+                        .build(),
+                )
+            }
+
+            async fn list_tools(
+                &self,
+                _request: Option<PaginatedRequestParams>,
+                _context: RequestContext<RoleServer>,
+            ) -> Result<ListToolsResult, RmcpError> {
+                Ok(ListToolsResult::with_all_items(vec![
+                    RmcpTool::new_with_raw(
+                        "spec_op",
+                        Some("spec op".into()),
+                        Arc::new(serde_json::Map::new()),
+                    ),
+                ]))
+            }
+
+            async fn subscribe(
+                &self,
+                request: SubscribeRequestParams,
+                context: RequestContext<RoleServer>,
+            ) -> Result<(), RmcpError> {
+                self.subscribed.lock().unwrap().push(request.uri.clone());
+                let _ = context
+                    .peer
+                    .notify_resource_updated(ResourceUpdatedNotificationParam::new(request.uri))
+                    .await;
+                Ok(())
+            }
+
+            async fn call_tool(
+                &self,
+                request: CallToolRequestParams,
+                context: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, RmcpError> {
+                assert_eq!(request.name.as_ref(), "spec_op");
+                if let Some(tok) = context.meta.get_progress_token() {
+                    let _ = context
+                        .peer
+                        .notify_progress(
+                            ProgressNotificationParam::new(tok, 1.0)
+                                .with_total(2.0)
+                                .with_message("step-1"),
+                        )
+                        .await;
+                }
+                let roots = context
+                    .peer
+                    .list_roots()
+                    .await
+                    .map_err(|e| RmcpError::internal_error(e.to_string(), None))?;
+                let root_uri = roots.roots.first().map_or_default(|r| r.uri.clone());
+
+                // 触发 server -> client sampling/createMessage
+                let sampled = context
+                    .peer
+                    .create_message(CreateMessageRequestParams::new(
+                        vec![SamplingMessage::user_text("ping")],
+                        200,
+                    ))
+                    .await;
+                let sampled_text = match sampled {
+                    Ok(res) => serde_json::to_string(&res.message.content).unwrap_or_default(),
+                    Err(e) => format!("SAMPLING_ERR:{e}"),
+                };
+
+                let mut res = CallToolResult::structured(serde_json::json!({
+                    "root": root_uri,
+                    "sampled": sampled_text,
+                }));
+                let mut meta = MetaObject::default();
+                meta.0.insert(
+                    "ui".into(),
+                    serde_json::json!({ "resourceUri": "ui://spec/panel" }),
+                );
+                res.meta = Some(meta);
+                Ok(res.into())
+            }
+        }
+
+        struct FakeSample;
+        #[async_trait]
+        impl SamplingHandler for FakeSample {
+            async fn sample(&self, req: SamplingRequest) -> Result<SamplingResponse, String> {
+                Ok(SamplingResponse {
+                    model: "fake-sampler".into(),
+                    content: format!("echo:{}:{}", req.server, req.max_tokens),
+                    stop_reason: Some("endTurn".into()),
+                })
+            }
+        }
+        struct AllowAll;
+        #[async_trait]
+        impl SamplingApprover for AllowAll {
+            async fn approve(&self, _req: &SamplingRequest) -> SamplingApproval {
+                SamplingApproval::Allow
+            }
+        }
+
+        // 1) 默认 fail-closed：未设置 SamplingPolicy 时不声明能力，create_message 必须失败
+        {
+            let (tx, mut rx) = mpsc::channel(16);
+            let runtime_state = Arc::new(McpClientRuntimeState::default());
+            runtime_state.set_roots(vec![McpRoot {
+                uri: "file:///tmp/ws1".into(),
+                name: Some("ws1".into()),
+            }]);
+            let handler = HostClientHandler {
+                server_name: "specsrv".into(),
+                lifecycle_tx: tx,
+                tool_snapshots: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+                runtime_state: Arc::clone(&runtime_state),
+            };
+            let subscribed = Arc::new(StdMutex::new(Vec::new()));
+            let (s_io, c_io) = tokio::io::duplex(32 * 1024);
+            let srv_task = tokio::spawn(ServiceExt::serve(
+                SpecServer {
+                    subscribed: Arc::clone(&subscribed),
+                },
+                s_io,
+            ));
+            let client = ServiceExt::serve(handler, c_io).await.expect("client");
+            let srv_running = srv_task.await.unwrap().expect("server");
+            let peer = Arc::new(client.peer().clone());
+
+            assert!(
+                !srv_running
+                    .peer_info()
+                    .is_some_and(|i| i.capabilities.sampling.is_some()),
+                "未授权 server 不应宣传 sampling 能力"
+            );
+
+            // subscribe & notification 传递
+            peer.subscribe(rmcp::model::SubscribeRequestParams::new("file:///x.rs"))
+                .await
+                .unwrap();
+            let ev = rx.recv().await.expect("resource updated lifecycle event");
+            match ev {
+                McpLifecycleEvent::ResourceUpdated { server, uri } => {
+                    assert_eq!(server, "specsrv");
+                    assert_eq!(uri, "file:///x.rs");
+                }
+                other => panic!("unexpected lifecycle event: {other:?}"),
+            }
+
+            let (status_tx, _) = watch::channel(McpServerStatus::Started);
+            let inner = Arc::new(McpClientInner {
+                peer,
+                server_name: "specsrv".into(),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                status_tx,
+                runtime_state: Arc::clone(&runtime_state),
+            });
+            let adapter = McpToolAdapter::from_descriptor(
+                inner,
+                &McpToolDescriptor {
+                    full_name: "mcp__specsrv__spec_op".into(),
+                    original_name: "spec_op".into(),
+                    description: "spec".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    is_concurrency_safe: true,
+                },
+                "specsrv",
+                std::time::Duration::from_secs(5),
+                None,
+            );
+            let progress_buf = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let progress_clone = Arc::clone(&progress_buf);
+            let ctx = ToolContext {
+                call_id: "call-1".into(),
+                progress: Some(ProgressSink::new(move |_, chunk| {
+                    progress_clone.lock().unwrap().push(chunk.to_string());
+                })),
+                ..Default::default()
+            };
+            let out = adapter
+                .execute(ctx, serde_json::json!({}))
+                .await
+                .expect("execute ok");
+            assert_eq!(
+                out.metadata["structured_content"]["root"],
+                "file:///tmp/ws1"
+            );
+            assert!(
+                out.metadata["structured_content"]["sampled"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SAMPLING_ERR")
+            );
+            assert_eq!(
+                out.metadata["mcp_app"]["resource_uris"][0],
+                "ui://spec/panel"
+            );
+            assert!(
+                progress_buf
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains("step-1")),
+                "progress_buf={:?}",
+                *progress_buf.lock().unwrap()
+            );
+
+            drop(client);
+            let _ = srv_running.cancel().await;
+        }
+
+        // 2) 显式授权 + 审批通过后：声明 sampling 能力，成功返回模型采样文本
+        {
+            let (tx, _rx) = mpsc::channel(16);
+            let runtime_state = Arc::new(McpClientRuntimeState::default());
+            runtime_state.set_roots(vec![McpRoot {
+                uri: "file:///tmp/ws2".into(),
+                name: Some("ws2".into()),
+            }]);
+            let policy = Arc::new(
+                SamplingPolicy::new(Arc::new(FakeSample))
+                    .allow_server("specsrv")
+                    .with_approver(Arc::new(AllowAll))
+                    .with_max_tokens_cap(120),
+            );
+            runtime_state.set_sampling_policy(Some(policy));
+
+            let handler = HostClientHandler {
+                server_name: "specsrv".into(),
+                lifecycle_tx: tx,
+                tool_snapshots: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+                runtime_state: Arc::clone(&runtime_state),
+            };
+            let subscribed = Arc::new(StdMutex::new(Vec::new()));
+            let (s_io, c_io) = tokio::io::duplex(32 * 1024);
+            let srv_task = tokio::spawn(ServiceExt::serve(
+                SpecServer {
+                    subscribed: Arc::clone(&subscribed),
+                },
+                s_io,
+            ));
+            let client = ServiceExt::serve(handler, c_io).await.expect("client");
+            let srv_running = srv_task.await.unwrap().expect("server");
+            let peer = Arc::new(client.peer().clone());
+
+            assert!(
+                srv_running
+                    .peer_info()
+                    .is_some_and(|i| i.capabilities.sampling.is_some()),
+                "已授权 server 应声明 sampling 能力"
+            );
+
+            let (status_tx, _) = watch::channel(McpServerStatus::Started);
+            let inner = Arc::new(McpClientInner {
+                peer,
+                server_name: "specsrv".into(),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                status_tx,
+                runtime_state: Arc::clone(&runtime_state),
+            });
+            let adapter = McpToolAdapter::from_descriptor(
+                inner,
+                &McpToolDescriptor {
+                    full_name: "mcp__specsrv__spec_op".into(),
+                    original_name: "spec_op".into(),
+                    description: "spec".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    is_concurrency_safe: true,
+                },
+                "specsrv",
+                std::time::Duration::from_secs(5),
+                None,
+            );
+            let out = adapter
+                .execute(ToolContext::default(), serde_json::json!({}))
+                .await
+                .expect("execute ok");
+            let sampled_val = out.metadata["structured_content"]["sampled"]
+                .as_str()
+                .unwrap();
+            assert!(
+                sampled_val.contains("echo:specsrv:120"),
+                "sampled={sampled_val}"
+            );
+
+            drop(client);
+            let _ = srv_running.cancel().await;
+        }
     }
 }

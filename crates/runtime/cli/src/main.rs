@@ -49,6 +49,19 @@ enum Command {
         #[command(flatten)]
         args: ServeArgs,
     },
+    /// 将 Zhuye 工作区只读检索/图谱/记忆/任务能力作为标准 MCP Server 通过 stdio 暴露。
+    #[command(name = "mcp-serve")]
+    McpServe {
+        /// 允许暴露写类 MCP 工具（必须同时通过 `--token` 提供非空鉴权令牌）。
+        #[arg(long)]
+        allow_write: bool,
+        /// 自暴露 MCP 工具白名单（可重复；缺省暴露全部只读工具）。
+        #[arg(long = "tool", value_name = "NAME")]
+        tools: Vec<String>,
+        /// 写模式鉴权令牌（开启 `--allow-write` 时必填）。
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// 按 TOML 配置文件运行多 agent 讨论。
     Discussion {
         #[command(subcommand)]
@@ -268,6 +281,18 @@ enum McpAction {
     Auth { name: String },
     /// 美化输出某个 server 的完整配置。
     Show { name: String },
+    /// 作为标准 MCP Server (stdio) 暴露 Zhuye 工作区只读检索/图谱/记忆/任务能力。
+    Serve {
+        /// 允许暴露写类 MCP 工具（必须同时通过 `--token` 提供非空鉴权令牌）。
+        #[arg(long)]
+        allow_write: bool,
+        /// 自暴露 MCP 工具白名单（可重复；缺省暴露全部只读工具）。
+        #[arg(long = "tool", value_name = "NAME")]
+        tools: Vec<String>,
+        /// 写模式鉴权令牌（开启 `--allow-write` 时必填）。
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 /// `zhuye mcp registry` 子命令 —— 精选 catalog stub。
@@ -867,6 +892,11 @@ fn main() -> anyhow::Result<()> {
     match command {
         Command::Exec { args } => zhuye_exec::run(args),
         Command::Serve { args } => zhuye_exec::serve::run_serve(args),
+        Command::McpServe {
+            allow_write,
+            tools,
+            token,
+        } => rt.block_on(commands::mcp_serve::run(allow_write, token, tools)),
         Command::Discussion { action } => match action {
             DiscussionAction::Run { config, output } => rt
                 .block_on(zhuye_discussion::cli::run(&config, output.as_deref()))
@@ -931,6 +961,11 @@ fn main() -> anyhow::Result<()> {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(commands::mcp::test(&name))
             }
+            McpAction::Serve {
+                allow_write,
+                tools,
+                token,
+            } => rt.block_on(commands::mcp_serve::run(allow_write, token, tools)),
         },
         Command::Config { action } => match action {
             ConfigAction::Show { reveal } => commands::config::show(reveal),

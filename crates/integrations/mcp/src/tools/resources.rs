@@ -131,7 +131,15 @@ impl Tool for ReadMcpResourceTool {
                     "type": "string",
                     "description": "MCP server name (as shown by ListMcpResources)"
                 },
-                "uri": { "type": "string", "description": "Resource URI to read" }
+                "uri": { "type": "string", "description": "Resource URI to read" },
+                "subscribe": {
+                    "type": "boolean",
+                    "description": "Subscribe to future notifications/resources/updated for this URI"
+                },
+                "unsubscribe": {
+                    "type": "boolean",
+                    "description": "Unsubscribe from notifications/resources/updated for this URI"
+                }
             },
             "required": ["server", "uri"]
         })
@@ -175,6 +183,21 @@ impl Tool for ReadMcpResourceTool {
                 ))
             })?;
 
+        let unsubscribe = args
+            .get("unsubscribe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let subscribe = args
+            .get("subscribe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if unsubscribe {
+            self.manager
+                .unsubscribe_resource(server, uri)
+                .await
+                .map_err(|e| ToolError::Execution(format!("ReadMcpResource: {e}")))?;
+        }
+
         let params = rmcp::model::ReadResourceRequestParams::new(uri);
         let result = tokio::select! {
             biased;
@@ -182,6 +205,13 @@ impl Tool for ReadMcpResourceTool {
             result = peer.read_resource(params) => result,
         }
         .map_err(|e| ToolError::Execution(format!("ReadMcpResource: rmcp error: {e}")))?;
+
+        if subscribe {
+            self.manager
+                .subscribe_resource(server, uri)
+                .await
+                .map_err(|e| ToolError::Execution(format!("ReadMcpResource: {e}")))?;
+        }
 
         // 按原顺序保留所有内容；非文本资源使用带 URI、MIME 的 JSON 和 base64。
         let mut content = Vec::new();
@@ -229,6 +259,9 @@ impl Tool for ReadMcpResourceTool {
                 "uri": uri,
                 "contents": result.contents.len(),
                 "content_descriptors": descriptors,
+                "is_ui_resource": uri.starts_with("ui://"),
+                "subscribed": subscribe,
+                "unsubscribed": unsubscribe,
             }),
             elapsed_ms: 0,
         })

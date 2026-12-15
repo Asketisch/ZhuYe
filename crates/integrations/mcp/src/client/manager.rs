@@ -16,13 +16,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::protocol_ext::sampling::{McpClientRuntimeState, McpRoot, SamplingPolicy};
 use rmcp::RoleClient;
 use rmcp::service::Peer;
 use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zhuye_protocol::{
-    EVENT_ID_NONE, Event, EventMsg, McpElicitationEvent, McpElicitationResponse,
+    CustomEvent, EVENT_ID_NONE, Event, EventMsg, McpElicitationEvent, McpElicitationResponse,
     McpServerFailedEvent, McpServerStartedEvent, McpTransportMirror,
 };
 use zhuye_tools::{McpElicitationWaiters, ToolRegistry, ToolSource};
@@ -89,6 +90,8 @@ pub struct McpClientInner {
     pub cancel: CancellationToken,
     /// status 变化广播(Started / Failed / Stopped),给 TUI / 监控用。
     pub status_tx: watch::Sender<McpServerStatus>,
+    /// 与管理器共享的运行期扩展状态（roots / sampling / progress sink 路由）。
+    pub runtime_state: Arc<McpClientRuntimeState>,
 }
 
 /// MCP server 在 manager 中的 entry。
@@ -151,6 +154,11 @@ pub enum McpLifecycleEvent {
     ResourcesChanged {
         server: String,
     },
+    /// 服务端主动推送已订阅资源的变更通知 (`notifications/resources/updated`)。
+    ResourceUpdated {
+        server: String,
+        uri: String,
+    },
     /// 连接因对端退出、崩溃或网络中断意外断开（非 `stop_server` 主动关闭）。
     Disconnected {
         server: String,
@@ -175,6 +183,8 @@ pub struct McpConnectionManager {
     /// 运行时托管同步目标（由 `with_runtime_sync` 注入）。为 `Some` 时由管理器内部
     /// 串行对账 `ToolRegistry` 并驱动后台事件/Elicitation actor，无需调用方自建 `rx` 循环。
     sync_target: Option<Arc<McpSyncTarget>>,
+    /// 运行期共享扩展状态（roots / 受控 sampling / progress sink）。
+    runtime_state: Arc<McpClientRuntimeState>,
 }
 
 /// v1.0.0-rc2: 把 plugin 提供的 server name 加 plugin 命名空间。
@@ -205,6 +215,7 @@ impl McpConnectionManager {
             event_tx,
             tool_snapshots: Arc::new(RwLock::new(HashMap::new())),
             sync_target: None,
+            runtime_state: Arc::new(McpClientRuntimeState::default()),
         }
     }
 
@@ -226,6 +237,7 @@ impl McpConnectionManager {
             event_tx: internal_tx,
             tool_snapshots: Arc::new(RwLock::new(HashMap::new())),
             sync_target: Some(Arc::clone(&sync_target)),
+            runtime_state: Arc::new(McpClientRuntimeState::default()),
         });
         // 修复原因/依据：后台同步协程仅持有 `Weak<McpConnectionManager>`，
         // 避免与 `self.event_tx` 形成 Arc 循环引用导致关闭阶段无法销毁内部通道。
@@ -278,6 +290,16 @@ impl McpConnectionManager {
                         tracing::debug!(server = %server, "MCP server resource list changed");
                         continue;
                     }
+                    McpLifecycleEvent::ResourceUpdated { server, uri } => {
+                        tracing::info!(server = %server, uri = %uri, "MCP subscribed resource updated");
+                        EventMsg::Custom(CustomEvent {
+                            kind: "mcp.resource_updated".into(),
+                            payload: serde_json::json!({
+                                "server": server,
+                                "uri": uri,
+                            }),
+                        })
+                    }
                     McpLifecycleEvent::Disconnected { server, reason } => {
                         tracing::warn!(server = %server, error = %reason, "MCP server disconnected unexpectedly; cleaning up handle and tools");
                         if let Some(mgr) = weak_manager.upgrade() {
@@ -313,6 +335,63 @@ impl McpConnectionManager {
     /// 当前管理器是否启用了内置运行时同步（`with_runtime_sync`）。
     pub fn has_runtime_sync(&self) -> bool {
         self.sync_target.is_some()
+    }
+
+    /// 设置暴露给所有 MCP server（`roots/list`）的工作区根目录，并尽力推送变更通知。
+    pub async fn set_roots(&self, roots: Vec<McpRoot>) {
+        self.runtime_state.set_roots(roots);
+        let peers = self.server_peers().await;
+        for (server, peer) in peers {
+            if let Err(err) = peer.notify_roots_list_changed().await {
+                tracing::debug!(server = %server, error = %err, "notify_roots_list_changed failed");
+            }
+        }
+    }
+
+    /// 以单个本地工作区目录设置 `roots/list`（同步初始化用，握手前立即可见）。
+    pub fn set_workspace_root_sync(&self, workspace: &std::path::Path) {
+        self.runtime_state
+            .set_roots(vec![McpRoot::from_path(workspace)]);
+    }
+
+    /// 以单个本地工作区目录设置 `roots/list`。
+    pub async fn set_workspace_root(&self, workspace: &std::path::Path) {
+        self.set_roots(vec![McpRoot::from_path(workspace)]).await;
+    }
+
+    /// 注入或更新受控 `sampling/createMessage` 策略（默认不注入 = fail-closed）。
+    pub fn set_sampling_policy(&self, policy: Option<Arc<SamplingPolicy>>) {
+        self.runtime_state.set_sampling_policy(policy);
+    }
+
+    /// 订阅指定 MCP server 上的资源更新（`resources/subscribe`）。
+    #[allow(deprecated)] // 修复原因/依据：rmcp 3.10.0 依 SEP-2577 将 subscribe 标为 deprecated，保留兼容旧版 MCP server。
+    pub async fn subscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
+        let peer = self
+            .server_peers()
+            .await
+            .into_iter()
+            .find(|(name, _)| name == server)
+            .map(|(_, p)| p)
+            .ok_or_else(|| McpError::Call(format!("server '{server}' not connected")))?;
+        peer.subscribe(rmcp::model::SubscribeRequestParams::new(uri))
+            .await
+            .map_err(|e| McpError::Call(format!("resources/subscribe({uri}): {e}")))
+    }
+
+    /// 取消订阅指定 MCP server 上的资源更新（`resources/unsubscribe`）。
+    #[allow(deprecated)] // 修复原因/依据：rmcp 3.10.0 依 SEP-2577 将 unsubscribe 标为 deprecated，保留兼容旧版 MCP server。
+    pub async fn unsubscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
+        let peer = self
+            .server_peers()
+            .await
+            .into_iter()
+            .find(|(name, _)| name == server)
+            .map(|(_, p)| p)
+            .ok_or_else(|| McpError::Call(format!("server '{server}' not connected")))?;
+        peer.unsubscribe(rmcp::model::UnsubscribeRequestParams::new(uri))
+            .await
+            .map_err(|e| McpError::Call(format!("resources/unsubscribe({uri}): {e}")))
     }
 
     /// 在单一串行对账锁内同步指定 server 的工具清单。
@@ -459,7 +538,7 @@ impl McpConnectionManager {
         let will_retry = false;
         let build_result = tokio::time::timeout(
             cfg.timeout,
-            transport::build(
+            transport::build_with_runtime(
                 &name,
                 cfg.transport,
                 cfg.command.as_deref(),
@@ -470,6 +549,7 @@ impl McpConnectionManager {
                 self.event_tx.clone(),
                 self.tool_snapshots.clone(),
                 cfg.oauth.clone(),
+                Arc::clone(&self.runtime_state),
             ),
         )
         .await
@@ -553,6 +633,7 @@ impl McpConnectionManager {
             server_name: name.clone(),
             cancel: handle.cancel.clone(),
             status_tx,
+            runtime_state: Arc::clone(&self.runtime_state),
         });
         let server_handle = McpServerHandle {
             server_name: name.clone(),

@@ -30,6 +30,7 @@ pub(crate) mod init;
 pub(crate) mod login;
 pub(crate) mod lsp;
 pub(crate) mod mcp;
+pub(crate) mod mcp_serve;
 pub(crate) mod models;
 pub(crate) mod pipeline;
 pub(crate) mod preference;

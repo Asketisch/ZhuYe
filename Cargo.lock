@@ -967,6 +967,8 @@ name = "cli"
 version = "0.1.26"
 dependencies = [
  "anyhow",
+ "ast",
+ "async-trait",
  "audit",
  "clap",
  "config",
@@ -979,11 +981,13 @@ dependencies = [
  "hooks",
  "integration",
  "llm",
+ "lsp",
  "mcp",
  "memory",
  "pipeline",
  "plugin",
  "protocol",
+ "rmcp",
  "rollout",
  "secrets",
  "serde",

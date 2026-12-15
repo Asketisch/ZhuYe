@@ -753,6 +753,9 @@ pub async fn bootstrap_mcp(
             host_event_tx: Some(event_tx),
             on_tools_synced,
         });
+    if let Ok(cwd) = std::env::current_dir() {
+        manager.set_workspace_root_sync(&cwd);
+    }
     register_mcp_resource_prompt_tools(&tools, &manager);
     let configs = match initial_cfg.mcp_server_configs() {
         Ok(c) if c.is_empty() => return manager,

@@ -13,18 +13,20 @@
 //!
 //! ## 能力清单(v1.6 更正)
 //!
-//! - 已实现:Tools、Resources(`ListMcpResources` / `ReadMcpResource`,
-//!   v1.2 起真接线 —— 此前注释误标为未实现)、Prompts
-//!   (`ListMcpPrompts` / `GetMcpPrompt`,v1.6 接线)、Elicitation
-//!   (server→client `elicitation/create` 转成 `McpLifecycleEvent::Elicitation`,
-//!   由宿主经 `Op::McpElicitationResponse` 裁决;**sampling 能力不声明**,
-//!   避免宣称不存在的模型调用通道)。
+//! - 已实现:Tools、Resources(`ListMcpResources` / `ReadMcpResource` /
+//!   `resources/subscribe` / `resources/unsubscribe` /
+//!   `notifications/resources/updated`)、Prompts(`ListMcpPrompts` / `GetMcpPrompt`)、
+//!   Elicitation、Roots(`roots/list` + `roots/list_changed`)、Progress
+//!   (`progressToken` + `notifications/progress` 转发)、StructuredContent + MCP Apps
+//!   (`_meta.ui` / `ui://`)、受控 Sampling(`sampling/createMessage`, 默认 fail-closed
+//!   禁用且仅在显式配置 `SamplingPolicy` 与审批门后声明能力并执行) 以及自暴露
+//!   [`ZhuyeMcpServer`] (`zhuye mcp-serve`)。
 //! - 客户端侧 OAuth(http 传输)已接线:静态 token / `token_env` /
 //!   `client_credentials` / `refresh_token` / `authorization_code`(PKCE S256
 //!   + `LoopbackAuthServer` 临时回环回调 + `secrets` 加密存储与刷新回写);
 //!     token 端点缺省时按受保护资源元数据(RFC 9728)与授权服务器元数据(RFC 8414)
 //!     发现。浏览器打开与系统弹窗由宿主发起。
-//! - 未实现(留后续):Sampling;宿主浏览器拉起(引擎提供完整 PKCE URL 与回环回调收口)。
+//! - 未实现(留后续):宿主浏览器自动登录无头化（OAuth PKCE 浏览器弹窗交由宿主发起）。
 //!
 //! ## 关键约束
 //!
@@ -64,6 +66,14 @@ pub use protocol_ext::oauth::{
     exchange_pkce_code_and_store, generate_pkce_challenge, load_oauth_token, oauth_secret_key,
     register_dynamic_client, resolve_token_with_secrets, run_pkce_auth_flow, save_oauth_token,
 };
+pub use protocol_ext::sampling::{
+    DEFAULT_SAMPLING_MAX_TOKENS_CAP, DenyAllSamplingApprover, McpAppMeta, McpRoot,
+    SamplingApproval, SamplingApprover, SamplingHandler, SamplingMessageInput, SamplingPolicy,
+    SamplingRequest, SamplingResponse, extract_mcp_app_metadata, extract_tool_app_meta,
+    path_to_file_uri,
+};
+pub use protocol_ext::server_mode::{ExposedTool, ServerCard, ServerConfig, ServerError};
+pub use protocol_ext::server_runtime::ZhuyeMcpServer;
 pub use tools::prompts::{GetMcpPromptTool, ListMcpPromptsTool};
 pub use tools::resources::{ListMcpResourcesTool, ReadMcpResourceTool};
 

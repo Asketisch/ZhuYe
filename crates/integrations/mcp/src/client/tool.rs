@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequest, CallToolRequestParams, ClientRequest, ServerResult};
+use rmcp::service::PeerRequestOptions;
 use tokio::sync::mpsc;
 use zhuye_protocol::{
     EVENT_ID_NONE, Event, EventMsg, McpToolInvokedEvent, PermissionMode, ToolError, ToolOutput,
@@ -27,6 +28,7 @@ use zhuye_tools::{Tool, ToolContext};
 
 use crate::client::manager::McpClientInner;
 use crate::protocol::content::convert_mcp_content_checked;
+use crate::protocol_ext::sampling::extract_mcp_app_metadata;
 
 /// MCP server 暴露的单个 tool 描述符,由 `list_all_tools` 缓存。
 #[derive(Debug, Clone)]
@@ -182,35 +184,92 @@ impl Tool for McpToolAdapter {
         let cancel_token = ctx.cancel.clone();
         let inner_cancel = client.cancel.clone();
 
-        // 双 cancel:外部 ctrl-c + manager shutdown 触发任一就返 Cancelled。
-        // `biased` 保证先检查 cancel(低开销),再调实际 MCP call。
-        let call_fut = async {
-            tokio::time::timeout(
-                timeout,
-                client.peer.call_tool(
-                    CallToolRequestParams::new(self.original_name.clone()).with_arguments(args_map),
-                ),
-            )
-            .await
-        };
-        let result = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => {
-                return Err(ToolError::Cancelled);
+        // 注入进度监听：当 ToolContext 携带 progress sink 时，通过 `send_cancellable_request`
+        // 获取 rmcp 实际下发给服务端的 `progress_token`，并在调用期间实时路由 `notifications/progress`。
+        let params =
+            CallToolRequestParams::new(self.original_name.clone()).with_arguments(args_map);
+        let result = if let Some(sink) = ctx.progress.clone() {
+            let handle = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(ToolError::Cancelled),
+                _ = inner_cancel.cancelled() => return Err(ToolError::Cancelled),
+                h = client.peer.send_cancellable_request(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+                    PeerRequestOptions::with_timeout(timeout),
+                ) => h.map_err(|e| {
+                    ToolError::Execution(format!("mcp call_tool({}): {e}", self.original_name))
+                })?,
+            };
+            let token_str = handle.progress_token.0.to_string();
+            let _progress_guard =
+                client
+                    .runtime_state
+                    .register_progress(&self.server_name, &token_str, sink);
+            let server_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(ToolError::Cancelled),
+                _ = inner_cancel.cancelled() => return Err(ToolError::Cancelled),
+                r = handle.await_response() => r,
+            };
+            // 修复原因/依据：rmcp 的 notification 处理通过 `spawn_service_task` 异步派发，
+            // 极快返回的工具响应后让出一次调度以保证在 guard 清理前投递已入队的 progress 帧。
+            tokio::task::yield_now().await;
+            match server_res {
+                Ok(ServerResult::CallToolResult(res)) => res,
+                Ok(other) => {
+                    return Err(ToolError::Execution(format!(
+                        "mcp call_tool({}) returned unexpected response variant: {other:?}",
+                        self.original_name
+                    )));
+                }
+                Err(rmcp::ServiceError::Timeout { .. }) => {
+                    return Err(ToolError::Timeout {
+                        elapsed_ms: timeout.as_millis() as u64,
+                    });
+                }
+                Err(rmcp::ServiceError::Cancelled { .. }) => {
+                    return Err(ToolError::Cancelled);
+                }
+                Err(e) => {
+                    return Err(ToolError::Execution(format!(
+                        "mcp call_tool({}): {e}",
+                        self.original_name
+                    )));
+                }
             }
-            _ = inner_cancel.cancelled() => {
-                return Err(ToolError::Cancelled);
-            }
-            r = call_fut => r,
+        } else {
+            // 双 cancel:外部 ctrl-c + manager shutdown 触发任一就返 Cancelled。
+            // `biased` 保证先检查 cancel(低开销),再调实际 MCP call。
+            let call_fut =
+                async { tokio::time::timeout(timeout, client.peer.call_tool(params)).await };
+            let r = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    return Err(ToolError::Cancelled);
+                }
+                _ = inner_cancel.cancelled() => {
+                    return Err(ToolError::Cancelled);
+                }
+                r = call_fut => r,
+            };
+            let r = r.map_err(|_| ToolError::Timeout {
+                elapsed_ms: timeout.as_millis() as u64,
+            })?;
+            r.map_err(|e| {
+                ToolError::Execution(format!("mcp call_tool({}): {e}", self.original_name))
+            })?
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let result = result.map_err(|_| ToolError::Timeout {
-            elapsed_ms: timeout.as_millis() as u64,
-        })?;
-        let result = result.map_err(|e| {
-            ToolError::Execution(format!("mcp call_tool({}): {e}", self.original_name))
-        })?;
-        let (content, invalid_content) = convert_mcp_content_checked(&result.content);
+        let (mut content, invalid_content) = convert_mcp_content_checked(&result.content);
+        // 当服务端仅返回 `structuredContent` 而省略文本 `content` 时，补充序列化文本以便模型消费。
+        if content.is_empty()
+            && let Some(structured) = &result.structured_content
+        {
+            let rendered =
+                serde_json::to_string_pretty(structured).unwrap_or_else(|_| structured.to_string());
+            content.push(zhuye_protocol::ContentBlock::text(rendered));
+        }
+        let app_meta = extract_mcp_app_metadata(result.meta.as_ref(), &result.content);
         let is_error = result.is_error.unwrap_or(false) || invalid_content;
         // 调用完成(无论成功/业务错误)→ emit `McpToolInvoked`,
         // `call_id` 与 `ToolCallEnd.call_id` 一致,供前端配对渲染调用链。
@@ -226,12 +285,23 @@ impl Tool for McpToolAdapter {
             );
             emit_invoked_event(tx, ev, &cancel_token, &inner_cancel).await?;
         }
-        let metadata = serde_json::json!({
-            "server": self.server_name,
-            "original_name": self.original_name,
-            "mcp_is_error": is_error,
-            "elapsed_ms": elapsed_ms,
-        });
+        let mut metadata_map = serde_json::Map::new();
+        metadata_map.insert("server".into(), serde_json::json!(self.server_name));
+        metadata_map.insert(
+            "original_name".into(),
+            serde_json::json!(self.original_name),
+        );
+        metadata_map.insert("mcp_is_error".into(), serde_json::json!(is_error));
+        metadata_map.insert("elapsed_ms".into(), serde_json::json!(elapsed_ms));
+        if let Some(structured) = result.structured_content {
+            metadata_map.insert("structured_content".into(), structured);
+        }
+        if let Some(app) = app_meta
+            && let Ok(val) = serde_json::to_value(app)
+        {
+            metadata_map.insert("mcp_app".into(), val);
+        }
+        let metadata = serde_json::Value::Object(metadata_map);
         Ok(ToolOutput {
             content,
             is_error,
