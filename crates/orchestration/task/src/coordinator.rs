@@ -271,6 +271,90 @@ pub fn ensure_scratchpad(cfg: &CoordinatorConfig, cwd: &Path, session_id: &str) 
                 "coordinator: scratchpad mkdir 失败,worker 启动时再尝试");
         }
     }
+    sweep_stale_scratchpad_roots_once();
+}
+
+/// scratchpad 根目录所在的临时目录(路径格式 `/tmp/zhuye-<pid>/...` 的前缀)。
+fn scratchpad_base() -> PathBuf {
+    PathBuf::from("/tmp")
+}
+
+/// 每进程只清扫一次:首个 coordinator 会话建目录时触发。
+fn sweep_stale_scratchpad_roots_once() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let removed = sweep_stale_scratchpad_roots(&scratchpad_base());
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                "coordinator: 已回收退出进程遗留的 scratchpad 根目录"
+            );
+        }
+    });
+}
+
+/// 从目录名解析 `zhuye-<pid>` 的 pid;命名不符返回 `None`。
+fn scratchpad_root_pid(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("zhuye-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// 回收 `base` 下属于已退出进程的 `zhuye-<pid>` scratchpad 根目录,返回
+/// 删除的数量。
+///
+/// 修复原因/依据:根目录按进程 pid 命名,而此前只建不删 —— 每个 agent
+/// 进程(含每次 CLI 调用与测试)退出后都留下一个孤儿目录,下游实测累积
+/// 312 个。在进程首次创建自己的 scratchpad 时顺手清扫,正常退出与崩溃
+/// 遗留一并覆盖。
+///
+/// 只删除同时满足以下条件的条目:命名严格为 `zhuye-<数字>`、是真实目录
+/// (不跟随符号链接,防临时目录劫持)、属主是当前用户、对应 pid 已不存活。
+/// 当前进程与存活进程的根目录绝不触碰;任何一步出错都跳过该条目。
+pub(crate) fn sweep_stale_scratchpad_roots(base: &Path) -> usize {
+    let own_pid = current_pid();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = scratchpad_root_pid(name) else {
+            continue;
+        };
+        if pid == own_pid || zhuye_tools::child_process::process_is_alive(pid) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || !is_owned_by_current_user(&meta) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::debug!(path = %entry.path().display(), error = %e,
+                "coordinator: 回收失效 scratchpad 根目录失败"),
+        }
+    }
+    removed
+}
+
+/// 目录属主是否为当前用户(Windows 无 POSIX 属主概念,视为满足)。
+fn is_owned_by_current_user(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        zhuye_tools::child_process::current_uid() == Some(meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 /// 私有创建 scratchpad 目录层级，防止多用户共享 `/tmp/zhuye-<pid>` 被符号链接劫持或同机他用户读取。
@@ -451,6 +535,86 @@ mod tests {
     fn scratchpad_path_empty_session_id() {
         let p = build_scratchpad_path(Path::new("/x"), "");
         assert!(p.to_string_lossy().ends_with("/unknown/scratchpad"));
+    }
+
+    // ── sweep_stale_scratchpad_roots(回收退出进程的 scratchpad 根目录)──
+
+    /// 远超任何系统 pid 上限的编号,保证对应进程不存在。
+    #[cfg(unix)]
+    const IMPOSSIBLE_PID: u32 = 99_999_999;
+
+    /// 只回收「已退出进程」的根目录:存活进程、当前进程、命名不符的目录与
+    /// 符号链接一律保留。
+    ///
+    /// 修复原因/依据:根目录按 pid 命名且只建不删,每个 agent 进程(含每次
+    /// CLI 调用与测试)退出后留下一个孤儿目录,下游实测累积 312 个。
+    #[cfg(unix)]
+    #[test]
+    fn sweep_removes_only_roots_of_dead_processes() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        // 已退出进程:连同其下的会话目录一并移除。
+        let dead_root = root.join(format!("zhuye-{IMPOSSIBLE_PID}"));
+        let dead_note = dead_root
+            .join("Users-proj")
+            .join("sid")
+            .join("scratchpad")
+            .join("note.md");
+        std::fs::create_dir_all(dead_note.parent().unwrap()).unwrap();
+        std::fs::write(&dead_note, "孤儿便笺").unwrap();
+        // 存活进程:用真实子进程的 pid 代表。
+        let mut live = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let live_root = root.join(format!("zhuye-{}", live.id()));
+        std::fs::create_dir_all(&live_root).unwrap();
+        // 当前进程。
+        let own_root = root.join(format!("zhuye-{}", std::process::id()));
+        std::fs::create_dir_all(&own_root).unwrap();
+        // 命名不符的目录,以及指向真实目录的符号链接。
+        for name in ["zhuye-abc", "zhuye-", "zhuye-12x", "other-1"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let link_target = root.join("link-target");
+        std::fs::create_dir_all(&link_target).unwrap();
+        std::os::unix::fs::symlink(&link_target, root.join("zhuye-99999998")).unwrap();
+
+        let removed = sweep_stale_scratchpad_roots(root);
+        let _ = live.kill();
+        let _ = live.wait();
+
+        assert_eq!(removed, 1, "只应回收已退出进程的根目录");
+        assert!(!dead_root.exists(), "已退出进程的根目录必须被回收");
+        assert!(live_root.exists(), "存活进程的根目录不得触碰");
+        assert!(own_root.exists(), "当前进程的根目录不得触碰");
+        for name in ["zhuye-abc", "zhuye-", "zhuye-12x", "other-1"] {
+            assert!(root.join(name).exists(), "命名不符的目录不得触碰: {name}");
+        }
+        assert!(link_target.exists(), "符号链接的目标目录不得被删除");
+        assert!(
+            std::fs::symlink_metadata(root.join("zhuye-99999998"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "符号链接本身不得被跟随或删除"
+        );
+    }
+
+    /// 目录名解析:仅 `zhuye-<纯数字>` 视为 scratchpad 根目录。
+    #[test]
+    fn scratchpad_root_pid_parses_strictly() {
+        assert_eq!(scratchpad_root_pid("zhuye-123"), Some(123));
+        for name in [
+            "zhuye-abc",
+            "zhuye-",
+            "zhuye-12x",
+            "zhuye- 1",
+            "other-1",
+            "zhuye",
+        ] {
+            assert_eq!(scratchpad_root_pid(name), None, "{name:?} 不应被识别");
+        }
     }
 
     // ── INTERNAL_WORKER_TOOLS / build_worker_tool_registry 测试 ────────

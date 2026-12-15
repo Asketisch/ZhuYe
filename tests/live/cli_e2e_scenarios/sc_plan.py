@@ -93,8 +93,8 @@ def _run_plan_dev(cx: lib.Ctx) -> None:
     approved = bool(first._msgs("plan_approved"))
     modes = _mode_flow(first)
     cx.checks.add(
-        "plan 审批生效(切到 accept_edits 开发模式)",
-        approved and any("accept_edits" in m for m in modes),
+        "plan 审批生效(切回默认档 auto 开发模式)",
+        approved and any(m.endswith("→auto") for m in modes),
         f"plan_approved={approved},权限切换={modes}",
     )
 
@@ -202,7 +202,7 @@ def _run_plan_revise(cx: lib.Ctx) -> None:
     modes = _mode_flow(first)
     cx.checks.add(
         "打回后仍停留在 plan 模式(未解锁写工具)",
-        first.completed and "plan→accept_edits" not in modes,
+        first.completed and "plan→auto" not in modes,
         f"终态={'完成' if first.completed else '中断'},权限切换={modes}",
     )
     leaked = [n for n in ("a.txt", "b.txt") if cx.exists(env.ws, n)]
@@ -222,7 +222,7 @@ def _run_plan_revise(cx: lib.Ctx) -> None:
     modes = _mode_flow(second)
     cx.checks.add(
         "修订版 plan 获批并进入开发模式",
-        bool(second._msgs("plan_approved")) and any("accept_edits" in m for m in modes),
+        bool(second._msgs("plan_approved")) and any(m.endswith("→auto") for m in modes),
         f"plan_approved={len(second._msgs('plan_approved'))},权限切换={modes}",
     )
     cx.checks.add("按反馈产出 b.txt", cx.exists(env.ws, "b.txt"), "路径 b.txt")

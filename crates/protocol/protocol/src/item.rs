@@ -313,8 +313,9 @@ pub enum ReviewDecision {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanApprovalChoice {
-    /// 「Yes, use auto mode」:切到 `AcceptEdits`(自动批准编辑/写入类,
-    /// Bash 等仍走白名单/审批)。保守的"自动"——对齐业界通用的 auto mode。
+    /// 「Yes, use auto mode」:切到默认档 [`PermissionMode::Auto`](自动批准
+    /// 编辑/写入类,Bash 等仍走白名单/审批)。保守的"自动"——对齐业界通用的
+    /// auto mode。此前的目标档 `AcceptEdits` 已弃用,语义并入 `Auto`。
     AutoMode,
     /// 「Yes, manually approve edits」:切到 `Prompt`(逐工具审批,旧行为)。
     ManualApprove,

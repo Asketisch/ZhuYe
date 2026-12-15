@@ -1,0 +1,4576 @@
+{
+  "comment": "协议形状快照:由 scripts/protocol_shape.py --write 从 crates/protocol/protocol/src 生成,除 approved_breaking 外勿手改。",
+  "approved_breaking": {},
+  "enums": {
+    "Op": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "user_input": {
+          "rust": "UserInput",
+          "shape": "struct",
+          "fields": {
+            "items": {
+              "type": "Vec<UserInputItem>",
+              "optional": false
+            },
+            "thread_settings": {
+              "type": "ThreadSettingsOverrides",
+              "optional": true
+            }
+          }
+        },
+        "compact": {
+          "rust": "Compact",
+          "shape": "struct",
+          "fields": {
+            "instructions": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "interrupt": {
+          "rust": "Interrupt",
+          "shape": "struct",
+          "fields": {
+            "child_id": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "rewind": {
+          "rust": "Rewind",
+          "shape": "struct",
+          "fields": {
+            "to_turn_id": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "shutdown": {
+          "rust": "Shutdown",
+          "shape": "unit"
+        },
+        "tool_approval": {
+          "rust": "ToolApproval",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "decision": {
+              "type": "ReviewDecision",
+              "optional": false
+            }
+          }
+        },
+        "hook_approval": {
+          "rust": "HookApproval",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "decision": {
+              "type": "ReviewDecision",
+              "optional": false
+            }
+          }
+        },
+        "enter_plan_mode": {
+          "rust": "EnterPlanMode",
+          "shape": "struct",
+          "fields": {
+            "task": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "exit_plan_mode": {
+          "rust": "ExitPlanMode",
+          "shape": "unit"
+        },
+        "plan_approval": {
+          "rust": "PlanApproval",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "choice": {
+              "type": "PlanApprovalChoice",
+              "optional": false
+            }
+          }
+        },
+        "set_effort": {
+          "rust": "SetEffort",
+          "shape": "struct",
+          "fields": {
+            "effort": {
+              "type": "ReasoningEffortMirror",
+              "optional": false
+            }
+          }
+        },
+        "ask_user_question_response": {
+          "rust": "AskUserQuestionResponse",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "answers": {
+              "type": "AskUserAnswer",
+              "optional": false
+            }
+          }
+        },
+        "ask_user_input_response": {
+          "rust": "AskUserInputResponse",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "text": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "mcp_elicitation_response": {
+          "rust": "McpElicitationResponse",
+          "shape": "newtype",
+          "types": [
+            "McpElicitationResponse"
+          ]
+        },
+        "set_permission_mode": {
+          "rust": "SetPermissionMode",
+          "shape": "struct",
+          "fields": {
+            "mode": {
+              "type": "crate::item::PermissionMode",
+              "optional": false
+            }
+          }
+        },
+        "cycle_permission_mode": {
+          "rust": "CyclePermissionMode",
+          "shape": "unit"
+        },
+        "enter_goal_mode": {
+          "rust": "EnterGoalMode",
+          "shape": "struct",
+          "fields": {
+            "goal": {
+              "type": "String",
+              "optional": false
+            },
+            "verify_command": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "token_budget": {
+              "type": "Option<u64>",
+              "optional": true
+            }
+          }
+        },
+        "exit_goal_mode": {
+          "rust": "ExitGoalMode",
+          "shape": "unit"
+        },
+        "prompt_command": {
+          "rust": "PromptCommand",
+          "shape": "struct",
+          "fields": {
+            "action": {
+              "type": "PromptAction",
+              "optional": false
+            }
+          }
+        },
+        "rescan_extensions": {
+          "rust": "RescanExtensions",
+          "shape": "struct",
+          "fields": {
+            "skills": {
+              "type": "bool",
+              "optional": false
+            },
+            "commands": {
+              "type": "bool",
+              "optional": false
+            }
+          }
+        },
+        "query_guard_stats": {
+          "rust": "QueryGuardStats",
+          "shape": "unit"
+        },
+        "register_tools": {
+          "rust": "RegisterTools",
+          "shape": "struct",
+          "fields": {
+            "tools": {
+              "type": "Vec<RemoteToolSpec>",
+              "optional": false
+            }
+          }
+        },
+        "tool_execution_response": {
+          "rust": "ToolExecutionResponse",
+          "shape": "struct",
+          "fields": {
+            "call_id": {
+              "type": "String",
+              "optional": false
+            },
+            "output": {
+              "type": "ToolOutput",
+              "optional": false
+            }
+          }
+        },
+        "steer": {
+          "rust": "Steer",
+          "shape": "struct",
+          "fields": {
+            "priority": {
+              "type": "crate::item::SteeringPriorityMirror",
+              "optional": true
+            },
+            "items": {
+              "type": "Vec<UserInputItem>",
+              "optional": false
+            }
+          }
+        },
+        "query_subagents": {
+          "rust": "QuerySubagents",
+          "shape": "struct",
+          "fields": {
+            "child_id": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "start_side_channel": {
+          "rust": "StartSideChannel",
+          "shape": "struct",
+          "fields": {
+            "agent": {
+              "type": "String",
+              "optional": false
+            },
+            "prompt": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "cancel_side_channel": {
+          "rust": "CancelSideChannel",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "query_side_channels": {
+          "rust": "QuerySideChannels",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "kill_background_task": {
+          "rust": "KillBackgroundTask",
+          "shape": "struct",
+          "fields": {
+            "task_id": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "query_plugins": {
+          "rust": "QueryPlugins",
+          "shape": "unit"
+        },
+        "rename_session": {
+          "rust": "RenameSession",
+          "shape": "struct",
+          "fields": {
+            "title": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "query_pending_interactions": {
+          "rust": "QueryPendingInteractions",
+          "shape": "unit"
+        },
+        "fork_at_turn": {
+          "rust": "ForkAtTurn",
+          "shape": "struct",
+          "fields": {
+            "to_turn_id": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "restore_files": {
+              "type": "bool",
+              "optional": true
+            },
+            "label": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "unregister_tools": {
+          "rust": "UnregisterTools",
+          "shape": "struct",
+          "fields": {
+            "names": {
+              "type": "Vec<String>",
+              "optional": false
+            }
+          }
+        },
+        "tool_execution_output_delta": {
+          "rust": "ToolExecutionOutputDelta",
+          "shape": "struct",
+          "fields": {
+            "call_id": {
+              "type": "String",
+              "optional": false
+            },
+            "stream": {
+              "type": "String",
+              "optional": true
+            },
+            "chunk": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "register_hooks": {
+          "rust": "RegisterHooks",
+          "shape": "struct",
+          "fields": {
+            "hooks": {
+              "type": "Vec<RemoteHookSpec>",
+              "optional": false
+            }
+          }
+        },
+        "unregister_hooks": {
+          "rust": "UnregisterHooks",
+          "shape": "struct",
+          "fields": {
+            "names": {
+              "type": "Vec<String>",
+              "optional": false
+            }
+          }
+        },
+        "hook_invocation_response": {
+          "rust": "HookInvocationResponse",
+          "shape": "struct",
+          "fields": {
+            "invocation_id": {
+              "type": "String",
+              "optional": false
+            },
+            "decision": {
+              "type": "serde_json::Value",
+              "optional": false
+            }
+          }
+        },
+        "custom": {
+          "rust": "Custom",
+          "shape": "struct",
+          "fields": {
+            "kind": {
+              "type": "String",
+              "optional": false
+            },
+            "payload": {
+              "type": "serde_json::Value",
+              "optional": true
+            }
+          }
+        }
+      }
+    },
+    "EventMsg": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "session_configured": {
+          "rust": "SessionConfigured",
+          "shape": "newtype",
+          "types": [
+            "SessionConfiguredEvent"
+          ]
+        },
+        "turn_started": {
+          "rust": "TurnStarted",
+          "shape": "newtype",
+          "types": [
+            "TurnStartedEvent"
+          ]
+        },
+        "turn_complete": {
+          "rust": "TurnComplete",
+          "shape": "newtype",
+          "types": [
+            "TurnCompleteEvent"
+          ]
+        },
+        "turn_aborted": {
+          "rust": "TurnAborted",
+          "shape": "newtype",
+          "types": [
+            "TurnAbortedEvent"
+          ]
+        },
+        "turn_rewound": {
+          "rust": "TurnRewound",
+          "shape": "newtype",
+          "types": [
+            "TurnRewoundEvent"
+          ]
+        },
+        "submission_closed": {
+          "rust": "SubmissionClosed",
+          "shape": "unit"
+        },
+        "shutdown_complete": {
+          "rust": "ShutdownComplete",
+          "shape": "unit"
+        },
+        "agent_message": {
+          "rust": "AgentMessage",
+          "shape": "newtype",
+          "types": [
+            "AgentMessage"
+          ]
+        },
+        "agent_message_delta": {
+          "rust": "AgentMessageDelta",
+          "shape": "newtype",
+          "types": [
+            "AgentMessageDelta"
+          ]
+        },
+        "agent_message_reset": {
+          "rust": "AgentMessageReset",
+          "shape": "newtype",
+          "types": [
+            "AgentMessageResetEvent"
+          ]
+        },
+        "thinking_delta": {
+          "rust": "ThinkingDelta",
+          "shape": "newtype",
+          "types": [
+            "ThinkingDelta"
+          ]
+        },
+        "token_count": {
+          "rust": "TokenCount",
+          "shape": "newtype",
+          "types": [
+            "TokenCountEvent"
+          ]
+        },
+        "context_composition": {
+          "rust": "ContextComposition",
+          "shape": "newtype",
+          "types": [
+            "ContextCompositionEvent"
+          ]
+        },
+        "tool_call_begin": {
+          "rust": "ToolCallBegin",
+          "shape": "newtype",
+          "types": [
+            "ToolCallBeginEvent"
+          ]
+        },
+        "tool_call_args_delta": {
+          "rust": "ToolCallArgsDelta",
+          "shape": "newtype",
+          "types": [
+            "ToolCallArgsDeltaEvent"
+          ]
+        },
+        "tool_call_end": {
+          "rust": "ToolCallEnd",
+          "shape": "newtype",
+          "types": [
+            "ToolCallEndEvent"
+          ]
+        },
+        "tool_call_output_delta": {
+          "rust": "ToolCallOutputDelta",
+          "shape": "newtype",
+          "types": [
+            "ToolCallOutputDeltaEvent"
+          ]
+        },
+        "tool_execution_request": {
+          "rust": "ToolExecutionRequest",
+          "shape": "newtype",
+          "types": [
+            "ToolExecutionRequestEvent"
+          ]
+        },
+        "subagent_progress": {
+          "rust": "SubagentProgress",
+          "shape": "newtype",
+          "types": [
+            "SubagentProgressEvent"
+          ]
+        },
+        "side_channel_started": {
+          "rust": "SideChannelStarted",
+          "shape": "newtype",
+          "types": [
+            "SideChannelEvent"
+          ]
+        },
+        "side_channel_finished": {
+          "rust": "SideChannelFinished",
+          "shape": "newtype",
+          "types": [
+            "SideChannelEvent"
+          ]
+        },
+        "side_channel_status": {
+          "rust": "SideChannelStatus",
+          "shape": "newtype",
+          "types": [
+            "SideChannelStatusSnapshot"
+          ]
+        },
+        "subagent_status": {
+          "rust": "SubagentStatus",
+          "shape": "newtype",
+          "types": [
+            "SubagentStatusEvent"
+          ]
+        },
+        "approval_request": {
+          "rust": "ApprovalRequest",
+          "shape": "newtype",
+          "types": [
+            "ApprovalRequestEvent"
+          ]
+        },
+        "interaction_resolved": {
+          "rust": "InteractionResolved",
+          "shape": "newtype",
+          "types": [
+            "InteractionResolvedEvent"
+          ]
+        },
+        "ask_user_question": {
+          "rust": "AskUserQuestion",
+          "shape": "newtype",
+          "types": [
+            "AskUserQuestionEvent"
+          ]
+        },
+        "ask_user_input": {
+          "rust": "AskUserInput",
+          "shape": "newtype",
+          "types": [
+            "AskUserInputEvent"
+          ]
+        },
+        "permission_bubble": {
+          "rust": "PermissionBubble",
+          "shape": "newtype",
+          "types": [
+            "PermissionBubbleEvent"
+          ]
+        },
+        "context_compacted": {
+          "rust": "ContextCompacted",
+          "shape": "newtype",
+          "types": [
+            "ContextCompactedEvent"
+          ]
+        },
+        "error": {
+          "rust": "Error",
+          "shape": "newtype",
+          "types": [
+            "ErrorEvent"
+          ]
+        },
+        "stream_error": {
+          "rust": "StreamError",
+          "shape": "newtype",
+          "types": [
+            "StreamErrorEvent"
+          ]
+        },
+        "config_reloaded": {
+          "rust": "ConfigReloaded",
+          "shape": "newtype",
+          "types": [
+            "ConfigReloadedEvent"
+          ]
+        },
+        "routing": {
+          "rust": "Routing",
+          "shape": "newtype",
+          "types": [
+            "RoutingEvent"
+          ]
+        },
+        "collab_started": {
+          "rust": "CollabStarted",
+          "shape": "newtype",
+          "types": [
+            "CollabStartedEvent"
+          ]
+        },
+        "collab_message": {
+          "rust": "CollabMessage",
+          "shape": "newtype",
+          "types": [
+            "CollabMessageEvent"
+          ]
+        },
+        "collab_finished": {
+          "rust": "CollabFinished",
+          "shape": "newtype",
+          "types": [
+            "CollabFinishedEvent"
+          ]
+        },
+        "mcp_server_started": {
+          "rust": "McpServerStarted",
+          "shape": "newtype",
+          "types": [
+            "McpServerStartedEvent"
+          ]
+        },
+        "mcp_server_failed": {
+          "rust": "McpServerFailed",
+          "shape": "newtype",
+          "types": [
+            "McpServerFailedEvent"
+          ]
+        },
+        "mcp_tool_invoked": {
+          "rust": "McpToolInvoked",
+          "shape": "newtype",
+          "types": [
+            "McpToolInvokedEvent"
+          ]
+        },
+        "mcp_elicitation": {
+          "rust": "McpElicitation",
+          "shape": "newtype",
+          "types": [
+            "McpElicitationEvent"
+          ]
+        },
+        "lsp_server_started": {
+          "rust": "LspServerStarted",
+          "shape": "newtype",
+          "types": [
+            "LspServerStartedEvent"
+          ]
+        },
+        "lsp_server_failed": {
+          "rust": "LspServerFailed",
+          "shape": "newtype",
+          "types": [
+            "LspServerFailedEvent"
+          ]
+        },
+        "plan_request": {
+          "rust": "PlanRequest",
+          "shape": "newtype",
+          "types": [
+            "PlanRequestEvent"
+          ]
+        },
+        "plan_ready": {
+          "rust": "PlanReady",
+          "shape": "newtype",
+          "types": [
+            "PlanReadyEvent"
+          ]
+        },
+        "plan_approved": {
+          "rust": "PlanApproved",
+          "shape": "newtype",
+          "types": [
+            "PlanApprovedEvent"
+          ]
+        },
+        "plan_rejected": {
+          "rust": "PlanRejected",
+          "shape": "newtype",
+          "types": [
+            "PlanRejectedEvent"
+          ]
+        },
+        "permission_mode_changed": {
+          "rust": "PermissionModeChanged",
+          "shape": "newtype",
+          "types": [
+            "PermissionModeChangedEvent"
+          ]
+        },
+        "plan_draft_updated": {
+          "rust": "PlanDraftUpdated",
+          "shape": "newtype",
+          "types": [
+            "PlanDraftUpdatedEvent"
+          ]
+        },
+        "plan_step": {
+          "rust": "PlanStep",
+          "shape": "newtype",
+          "types": [
+            "PlanStepEvent"
+          ]
+        },
+        "plugin_loaded": {
+          "rust": "PluginLoaded",
+          "shape": "newtype",
+          "types": [
+            "PluginLoadedEvent"
+          ]
+        },
+        "quota_exhausted": {
+          "rust": "QuotaExhausted",
+          "shape": "newtype",
+          "types": [
+            "QuotaExhaustedEvent"
+          ]
+        },
+        "prompt_list": {
+          "rust": "PromptList",
+          "shape": "newtype",
+          "types": [
+            "PromptListEvent"
+          ]
+        },
+        "prompt_switched": {
+          "rust": "PromptSwitched",
+          "shape": "newtype",
+          "types": [
+            "PromptSwitchedEvent"
+          ]
+        },
+        "extensions_rescanned": {
+          "rust": "ExtensionsRescanned",
+          "shape": "newtype",
+          "types": [
+            "ExtensionsRescannedEvent"
+          ]
+        },
+        "guard_stats": {
+          "rust": "GuardStats",
+          "shape": "newtype",
+          "types": [
+            "GuardStatsEvent"
+          ]
+        },
+        "cache_warming": {
+          "rust": "CacheWarming",
+          "shape": "newtype",
+          "types": [
+            "CacheWarmingEvent"
+          ]
+        },
+        "stream_recovery_started": {
+          "rust": "StreamRecoveryStarted",
+          "shape": "newtype",
+          "types": [
+            "StreamRecoveryEvent"
+          ]
+        },
+        "stream_recovery_anchor_selected": {
+          "rust": "StreamRecoveryAnchorSelected",
+          "shape": "newtype",
+          "types": [
+            "StreamRecoveryEvent"
+          ]
+        },
+        "stream_recovery_tail_discarded": {
+          "rust": "StreamRecoveryTailDiscarded",
+          "shape": "newtype",
+          "types": [
+            "StreamRecoveryEvent"
+          ]
+        },
+        "stream_recovery_retry_started": {
+          "rust": "StreamRecoveryRetryStarted",
+          "shape": "newtype",
+          "types": [
+            "StreamRecoveryEvent"
+          ]
+        },
+        "tool_execution_uncertain": {
+          "rust": "ToolExecutionUncertain",
+          "shape": "newtype",
+          "types": [
+            "ToolExecutionUncertainEvent"
+          ]
+        },
+        "task_budget_snapshot": {
+          "rust": "TaskBudgetSnapshot",
+          "shape": "newtype",
+          "types": [
+            "TaskBudgetSnapshotEvent"
+          ]
+        },
+        "background_task_updated": {
+          "rust": "BackgroundTaskUpdated",
+          "shape": "newtype",
+          "types": [
+            "BackgroundTaskEvent"
+          ]
+        },
+        "workspace_changes": {
+          "rust": "WorkspaceChanges",
+          "shape": "newtype",
+          "types": [
+            "WorkspaceChangesEvent"
+          ]
+        },
+        "plugins_configured": {
+          "rust": "PluginsConfigured",
+          "shape": "newtype",
+          "types": [
+            "PluginsConfiguredEvent"
+          ]
+        },
+        "plugin_state": {
+          "rust": "PluginState",
+          "shape": "newtype",
+          "types": [
+            "PluginsConfiguredEvent"
+          ]
+        },
+        "hook_started": {
+          "rust": "HookStarted",
+          "shape": "newtype",
+          "types": [
+            "HookStartedEvent"
+          ]
+        },
+        "hook_finished": {
+          "rust": "HookFinished",
+          "shape": "newtype",
+          "types": [
+            "HookFinishedEvent"
+          ]
+        },
+        "steer_queued": {
+          "rust": "SteerQueued",
+          "shape": "newtype",
+          "types": [
+            "SteerQueuedEvent"
+          ]
+        },
+        "steer_drained": {
+          "rust": "SteerDrained",
+          "shape": "newtype",
+          "types": [
+            "SteerDrainedEvent"
+          ]
+        },
+        "session_title_updated": {
+          "rust": "SessionTitleUpdated",
+          "shape": "newtype",
+          "types": [
+            "SessionTitleUpdatedEvent"
+          ]
+        },
+        "pending_interactions": {
+          "rust": "PendingInteractions",
+          "shape": "newtype",
+          "types": [
+            "PendingInteractionsEvent"
+          ]
+        },
+        "session_forked": {
+          "rust": "SessionForked",
+          "shape": "newtype",
+          "types": [
+            "SessionForkedEvent"
+          ]
+        },
+        "tool_execution_cancel": {
+          "rust": "ToolExecutionCancel",
+          "shape": "newtype",
+          "types": [
+            "ToolExecutionCancelEvent"
+          ]
+        },
+        "hook_invocation_request": {
+          "rust": "HookInvocationRequest",
+          "shape": "newtype",
+          "types": [
+            "HookInvocationRequestEvent"
+          ]
+        },
+        "custom": {
+          "rust": "Custom",
+          "shape": "newtype",
+          "types": [
+            "CustomEvent"
+          ]
+        }
+      }
+    },
+    "RolloutRecord": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "prompt_selection_changed": {
+          "rust": "PromptSelectionChanged",
+          "shape": "struct",
+          "fields": {
+            "selection": {
+              "type": "Option<crate::PromptSelection>",
+              "optional": true
+            }
+          }
+        },
+        "session_meta": {
+          "rust": "SessionMeta",
+          "shape": "struct",
+          "fields": {
+            "session_id": {
+              "type": "ThreadId",
+              "optional": false
+            },
+            "model": {
+              "type": "String",
+              "optional": false
+            },
+            "started_at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            },
+            "workspace": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "parent_session_id": {
+              "type": "Option<ThreadId>",
+              "optional": true
+            }
+          }
+        },
+        "message": {
+          "rust": "Message",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "role": {
+              "type": "MessageRole",
+              "optional": false
+            },
+            "content": {
+              "type": "serde_json::Value",
+              "optional": false
+            }
+          }
+        },
+        "compaction": {
+          "rust": "Compaction",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "strategy": {
+              "type": "String",
+              "optional": false
+            },
+            "removed_count": {
+              "type": "usize",
+              "optional": false
+            },
+            "summary": {
+              "type": "String",
+              "optional": false
+            },
+            "before_tokens": {
+              "type": "u32",
+              "optional": true
+            },
+            "after_tokens": {
+              "type": "u32",
+              "optional": true
+            },
+            "context_snapshot": {
+              "type": "Option<serde_json::Value>",
+              "optional": true
+            }
+          }
+        },
+        "stream_recovery_discarded": {
+          "rust": "StreamRecoveryDiscarded",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "reason_code": {
+              "type": "String",
+              "optional": false
+            },
+            "text_chars": {
+              "type": "u64",
+              "optional": false
+            },
+            "thinking_chars": {
+              "type": "u64",
+              "optional": false
+            },
+            "preview": {
+              "type": "String",
+              "optional": false
+            },
+            "at": {
+              "type": "chrono::DateTime<chrono::Utc>",
+              "optional": false
+            }
+          }
+        },
+        "prompt_snapshot": {
+          "rust": "PromptSnapshot",
+          "shape": "struct",
+          "fields": {
+            "model": {
+              "type": "String",
+              "optional": false
+            },
+            "system_json": {
+              "type": "serde_json::Value",
+              "optional": false
+            },
+            "at": {
+              "type": "chrono::DateTime<chrono::Utc>",
+              "optional": false
+            }
+          }
+        },
+        "input_disposition": {
+          "rust": "InputDisposition",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "disposition": {
+              "type": "String",
+              "optional": false
+            },
+            "reason": {
+              "type": "String",
+              "optional": false
+            },
+            "at": {
+              "type": "chrono::DateTime<chrono::Utc>",
+              "optional": false
+            }
+          }
+        },
+        "fork": {
+          "rust": "Fork",
+          "shape": "struct",
+          "fields": {
+            "parent_session_id": {
+              "type": "ThreadId",
+              "optional": false
+            },
+            "branch_name": {
+              "type": "String",
+              "optional": false
+            },
+            "child_session_id": {
+              "type": "Option<ThreadId>",
+              "optional": true
+            }
+          }
+        },
+        "checkpoint": {
+          "rust": "Checkpoint",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "sha": {
+              "type": "String",
+              "optional": false
+            },
+            "label": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "created_at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "rewind": {
+          "rust": "Rewind",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "target_sha": {
+              "type": "String",
+              "optional": false
+            },
+            "from_sha": {
+              "type": "String",
+              "optional": false
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "discussion_transcript": {
+          "rust": "DiscussionTranscript",
+          "shape": "struct",
+          "fields": {
+            "discussion_id": {
+              "type": "Uuid",
+              "optional": false
+            },
+            "mode": {
+              "type": "String",
+              "optional": false
+            },
+            "participants": {
+              "type": "Vec<String>",
+              "optional": false
+            },
+            "agent_id": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "transcript": {
+              "type": "serde_json::Value",
+              "optional": false
+            }
+          }
+        },
+        "token_count": {
+          "rust": "TokenCount",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "usage": {
+              "type": "TokenUsage",
+              "optional": false
+            },
+            "cost_usd": {
+              "type": "Option<f64>",
+              "optional": true
+            },
+            "model": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "provider": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "plan_request": {
+          "rust": "PlanRequest",
+          "shape": "struct",
+          "fields": {
+            "plan_id": {
+              "type": "PlanId",
+              "optional": false
+            },
+            "task": {
+              "type": "String",
+              "optional": false
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "plan_ready": {
+          "rust": "PlanReady",
+          "shape": "struct",
+          "fields": {
+            "plan_id": {
+              "type": "PlanId",
+              "optional": false
+            },
+            "markdown": {
+              "type": "String",
+              "optional": false
+            },
+            "path": {
+              "type": "Option<PathBuf>",
+              "optional": true
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "plan_rejected": {
+          "rust": "PlanRejected",
+          "shape": "struct",
+          "fields": {
+            "plan_id": {
+              "type": "PlanId",
+              "optional": false
+            },
+            "reason": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "permission_mode_changed": {
+          "rust": "PermissionModeChanged",
+          "shape": "struct",
+          "fields": {
+            "from": {
+              "type": "PermissionMode",
+              "optional": false
+            },
+            "to": {
+              "type": "PermissionMode",
+              "optional": false
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "memory_access": {
+          "rust": "MemoryAccess",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "op": {
+              "type": "MemoryOp",
+              "optional": false
+            },
+            "scope": {
+              "type": "String",
+              "optional": false
+            },
+            "agent_type": {
+              "type": "String",
+              "optional": false
+            },
+            "chars": {
+              "type": "u32",
+              "optional": false
+            },
+            "entries": {
+              "type": "u32",
+              "optional": false
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "interaction_request": {
+          "rust": "InteractionRequest",
+          "shape": "struct",
+          "fields": {
+            "request_id": {
+              "type": "String",
+              "optional": false
+            },
+            "kind": {
+              "type": "crate::event_msg::InteractionKind",
+              "optional": false
+            },
+            "summary": {
+              "type": "String",
+              "optional": false
+            },
+            "created_at_ms": {
+              "type": "u64",
+              "optional": false
+            },
+            "expires_at_ms": {
+              "type": "Option<u64>",
+              "optional": true
+            },
+            "payload": {
+              "type": "serde_json::Value",
+              "optional": true
+            }
+          }
+        },
+        "interaction_resolution": {
+          "rust": "InteractionResolution",
+          "shape": "struct",
+          "fields": {
+            "request_id": {
+              "type": "String",
+              "optional": false
+            },
+            "outcome": {
+              "type": "crate::event_msg::InteractionOutcome",
+              "optional": false
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "tool_execution": {
+          "rust": "ToolExecution",
+          "shape": "struct",
+          "fields": {
+            "session_id": {
+              "type": "ThreadId",
+              "optional": false
+            },
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "call_id": {
+              "type": "String",
+              "optional": false
+            },
+            "tool_name": {
+              "type": "String",
+              "optional": false
+            },
+            "phase": {
+              "type": "ToolExecutionPhase",
+              "optional": false
+            },
+            "is_error": {
+              "type": "Option<bool>",
+              "optional": true
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "history_snapshot": {
+          "rust": "HistorySnapshot",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "replay_record_count": {
+              "type": "Option<usize>",
+              "optional": true
+            },
+            "last_message_turn_id": {
+              "type": "Option<TurnId>",
+              "optional": true
+            },
+            "visible_messages": {
+              "type": "usize",
+              "optional": false
+            }
+          }
+        },
+        "provenance_snapshot": {
+          "rust": "ProvenanceSnapshot",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "sources": {
+              "type": "Vec<String>",
+              "optional": true
+            },
+            "tainted_sources": {
+              "type": "Vec<String>",
+              "optional": false
+            }
+          }
+        },
+        "dynamic_context_snapshot": {
+          "rust": "DynamicContextSnapshot",
+          "shape": "struct",
+          "fields": {
+            "turn_id": {
+              "type": "TurnId",
+              "optional": false
+            },
+            "checklist": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "session_title": {
+          "rust": "SessionTitle",
+          "shape": "struct",
+          "fields": {
+            "title": {
+              "type": "String",
+              "optional": false
+            },
+            "source": {
+              "type": "crate::event_msg::SessionTitleSource",
+              "optional": false
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        },
+        "session_forked": {
+          "rust": "SessionForked",
+          "shape": "struct",
+          "fields": {
+            "parent_session_id": {
+              "type": "ThreadId",
+              "optional": false
+            },
+            "child_session_id": {
+              "type": "ThreadId",
+              "optional": false
+            },
+            "fork_turn_id": {
+              "type": "Option<TurnId>",
+              "optional": true
+            },
+            "branch_name": {
+              "type": "String",
+              "optional": false
+            },
+            "git_commit_sha": {
+              "type": "Option<String>",
+              "optional": true
+            },
+            "at": {
+              "type": "DateTime<Utc>",
+              "optional": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "payloads": {
+    "AbortReason": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "user_interrupt": {
+          "rust": "UserInterrupt",
+          "shape": "unit"
+        },
+        "error": {
+          "rust": "Error",
+          "shape": "struct",
+          "fields": {
+            "code": {
+              "type": "String",
+              "optional": false
+            },
+            "message": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "shutdown": {
+          "rust": "Shutdown",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "AgentMessage": {
+      "kind": "struct",
+      "fields": {
+        "text": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "AgentMessageDelta": {
+      "kind": "struct",
+      "fields": {
+        "delta": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "AgentMessageResetEvent": {
+      "kind": "struct",
+      "fields": {
+        "reason_code": {
+          "type": "String",
+          "optional": false
+        },
+        "retry_in_ms": {
+          "type": "u64",
+          "optional": false
+        }
+      }
+    },
+    "Answer": {
+      "kind": "struct",
+      "fields": {
+        "selected": {
+          "type": "Vec<usize>",
+          "optional": true
+        },
+        "custom": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "ApprovalKind": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "tool": {
+          "rust": "Tool",
+          "shape": "struct",
+          "fields": {
+            "tool_name": {
+              "type": "String",
+              "optional": false
+            },
+            "args": {
+              "type": "serde_json::Value",
+              "optional": false
+            }
+          }
+        },
+        "hook": {
+          "rust": "Hook",
+          "shape": "struct",
+          "fields": {
+            "hook_name": {
+              "type": "String",
+              "optional": false
+            },
+            "decision_preview": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "plan": {
+          "rust": "Plan",
+          "shape": "struct",
+          "fields": {
+            "plan_id": {
+              "type": "PlanId",
+              "optional": false
+            },
+            "summary": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "ApprovalPolicy": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "auto": {
+          "rust": "Auto",
+          "shape": "unit"
+        },
+        "prompt": {
+          "rust": "Prompt",
+          "shape": "unit"
+        },
+        "auto_approve": {
+          "rust": "AutoApprove",
+          "shape": "unit"
+        },
+        "full_access": {
+          "rust": "FullAccess",
+          "shape": "unit"
+        },
+        "deny": {
+          "rust": "Deny",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "ApprovalRequestEvent": {
+      "kind": "struct",
+      "fields": {
+        "request_id": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "ApprovalKind",
+          "optional": false
+        },
+        "risk": {
+          "type": "RiskLevel",
+          "optional": true
+        },
+        "source_role": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "source_session_id": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "AskUserAnswer": {
+      "kind": "struct",
+      "fields": {
+        "answers": {
+          "type": "Vec<Answer>",
+          "optional": false
+        }
+      }
+    },
+    "AskUserInputEvent": {
+      "kind": "struct",
+      "fields": {
+        "request_id": {
+          "type": "String",
+          "optional": false
+        },
+        "prompt": {
+          "type": "String",
+          "optional": false
+        },
+        "secret": {
+          "type": "Option<bool>",
+          "optional": true
+        },
+        "placeholder": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "AskUserQuestionEvent": {
+      "kind": "struct",
+      "fields": {
+        "request_id": {
+          "type": "String",
+          "optional": false
+        },
+        "questions": {
+          "type": "Vec<Question>",
+          "optional": false
+        }
+      }
+    },
+    "BackgroundTaskEvent": {
+      "kind": "struct",
+      "fields": {
+        "task_id": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "String",
+          "optional": false
+        },
+        "command": {
+          "type": "String",
+          "optional": false
+        },
+        "status": {
+          "type": "BackgroundTaskStatusMirror",
+          "optional": false
+        },
+        "exit_code": {
+          "type": "Option<i32>",
+          "optional": true
+        },
+        "elapsed_ms": {
+          "type": "u64",
+          "optional": false
+        },
+        "output_preview": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "auto_wake": {
+          "type": "bool",
+          "optional": true
+        }
+      }
+    },
+    "BackgroundTaskStatusMirror": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "pending": {
+          "rust": "Pending",
+          "shape": "unit"
+        },
+        "running": {
+          "rust": "Running",
+          "shape": "unit"
+        },
+        "completed": {
+          "rust": "Completed",
+          "shape": "unit"
+        },
+        "failed": {
+          "rust": "Failed",
+          "shape": "unit"
+        },
+        "killed": {
+          "rust": "Killed",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "BundledPluginStatus": {
+      "kind": "struct",
+      "fields": {
+        "name": {
+          "type": "String",
+          "optional": false
+        },
+        "default_enabled": {
+          "type": "bool",
+          "optional": false
+        },
+        "enabled": {
+          "type": "bool",
+          "optional": false
+        },
+        "disabled_explicitly": {
+          "type": "bool",
+          "optional": false
+        }
+      }
+    },
+    "CacheWarmingAction": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "scheduled": {
+          "rust": "Scheduled",
+          "shape": "unit"
+        },
+        "executed": {
+          "rust": "Executed",
+          "shape": "unit"
+        },
+        "skipped": {
+          "rust": "Skipped",
+          "shape": "unit"
+        },
+        "cancelled": {
+          "rust": "Cancelled",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "CacheWarmingEvent": {
+      "kind": "struct",
+      "fields": {
+        "action": {
+          "type": "CacheWarmingAction",
+          "optional": false
+        },
+        "phase": {
+          "type": "CacheWarmingPhase",
+          "optional": false
+        },
+        "reason": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "prompt_tokens": {
+          "type": "Option<u32>",
+          "optional": true
+        },
+        "warm_cached_tokens": {
+          "type": "Option<u32>",
+          "optional": true
+        },
+        "warm_cost_usd": {
+          "type": "Option<f64>",
+          "optional": true
+        },
+        "expected_savings_usd": {
+          "type": "Option<f64>",
+          "optional": true
+        },
+        "model": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "at": {
+          "type": "SystemTime",
+          "optional": false
+        }
+      }
+    },
+    "CacheWarmingPhase": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "turn": {
+          "rust": "Turn",
+          "shape": "unit"
+        },
+        "idle": {
+          "rust": "Idle",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "CollabFinishedEvent": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "outcome": {
+          "type": "String",
+          "optional": false
+        },
+        "rounds": {
+          "type": "u32",
+          "optional": false
+        }
+      }
+    },
+    "CollabMessageEvent": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "from": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "String",
+          "optional": false
+        },
+        "content": {
+          "type": "String",
+          "optional": false
+        },
+        "round": {
+          "type": "u32",
+          "optional": false
+        },
+        "token_usage": {
+          "type": "Option<TokenUsage>",
+          "optional": true
+        }
+      }
+    },
+    "CollabStartedEvent": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "participants": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "mode": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "CompositionCategory": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "CompositionCategoryId",
+          "optional": false
+        },
+        "tokens": {
+          "type": "u32",
+          "optional": false
+        }
+      }
+    },
+    "CompositionCategoryId": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "system_prompt": {
+          "rust": "SystemPrompt",
+          "shape": "unit"
+        },
+        "memory": {
+          "rust": "Memory",
+          "shape": "unit"
+        },
+        "skills": {
+          "rust": "Skills",
+          "shape": "unit"
+        },
+        "tool_schemas": {
+          "rust": "ToolSchemas",
+          "shape": "unit"
+        },
+        "mcp_tools": {
+          "rust": "McpTools",
+          "shape": "unit"
+        },
+        "messages": {
+          "rust": "Messages",
+          "shape": "unit"
+        },
+        "unknown": {
+          "rust": "Unknown",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "ConfigReloadedEvent": {
+      "kind": "struct",
+      "fields": {
+        "path": {
+          "type": "PathBuf",
+          "optional": false
+        },
+        "sections_changed": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "at": {
+          "type": "SystemTime",
+          "optional": false
+        }
+      }
+    },
+    "ContentBlock": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "text": {
+          "rust": "Text",
+          "shape": "struct",
+          "fields": {
+            "text": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "image": {
+          "rust": "Image",
+          "shape": "struct",
+          "fields": {
+            "data": {
+              "type": "Vec<u8>",
+              "optional": false
+            },
+            "mime_type": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "diff": {
+          "rust": "Diff",
+          "shape": "struct",
+          "fields": {
+            "unified_diff": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "tool_use": {
+          "rust": "ToolUse",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "name": {
+              "type": "String",
+              "optional": false
+            },
+            "args": {
+              "type": "serde_json::Value",
+              "optional": false
+            }
+          }
+        },
+        "tool_result": {
+          "rust": "ToolResult",
+          "shape": "struct",
+          "fields": {
+            "call_id": {
+              "type": "String",
+              "optional": false
+            },
+            "output": {
+              "type": "ToolOutput",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "ContextCompactedEvent": {
+      "kind": "struct",
+      "fields": {
+        "strategy": {
+          "type": "ContextCompactedStrategy",
+          "optional": false
+        },
+        "removed_messages": {
+          "type": "usize",
+          "optional": false
+        },
+        "before_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "after_tokens": {
+          "type": "u32",
+          "optional": false
+        }
+      }
+    },
+    "ContextCompactedStrategy": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "noop": {
+          "rust": "Noop",
+          "shape": "unit"
+        },
+        "microcompact": {
+          "rust": "Microcompact",
+          "shape": "unit"
+        },
+        "smart_prune": {
+          "rust": "SmartPrune",
+          "shape": "unit"
+        },
+        "ll_m_summarize": {
+          "rust": "LlMSummarize",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "ContextCompositionEvent": {
+      "kind": "struct",
+      "fields": {
+        "categories": {
+          "type": "Vec<CompositionCategory>",
+          "optional": false
+        }
+      }
+    },
+    "CustomEvent": {
+      "kind": "struct",
+      "fields": {
+        "kind": {
+          "type": "String",
+          "optional": false
+        },
+        "payload": {
+          "type": "serde_json::Value",
+          "optional": false
+        }
+      }
+    },
+    "ErrorEvent": {
+      "kind": "struct",
+      "fields": {
+        "code": {
+          "type": "String",
+          "optional": false
+        },
+        "message": {
+          "type": "String",
+          "optional": false
+        },
+        "details": {
+          "type": "Option<serde_json::Value>",
+          "optional": true
+        }
+      }
+    },
+    "ExtensionsRescannedEvent": {
+      "kind": "struct",
+      "fields": {
+        "skills": {
+          "type": "usize",
+          "optional": false
+        },
+        "commands": {
+          "type": "bool",
+          "optional": false
+        }
+      }
+    },
+    "FileRange": {
+      "kind": "struct",
+      "fields": {
+        "start_line": {
+          "type": "u32",
+          "optional": false
+        },
+        "end_line": {
+          "type": "u32",
+          "optional": false
+        }
+      }
+    },
+    "GuardStatsEvent": {
+      "kind": "struct",
+      "fields": {
+        "enabled": {
+          "type": "bool",
+          "optional": false
+        },
+        "definitions_blocked": {
+          "type": "u64",
+          "optional": false
+        },
+        "definitions_reviewed": {
+          "type": "u64",
+          "optional": false
+        },
+        "outputs_blocked": {
+          "type": "u64",
+          "optional": false
+        },
+        "outputs_reviewed": {
+          "type": "u64",
+          "optional": false
+        }
+      }
+    },
+    "HookFinishedEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "hook_name": {
+          "type": "String",
+          "optional": false
+        },
+        "event_kind": {
+          "type": "String",
+          "optional": false
+        },
+        "elapsed_ms": {
+          "type": "u64",
+          "optional": false
+        },
+        "outcome": {
+          "type": "String",
+          "optional": false
+        },
+        "reason": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "HookInvocationRequestEvent": {
+      "kind": "struct",
+      "fields": {
+        "invocation_id": {
+          "type": "String",
+          "optional": false
+        },
+        "hook_name": {
+          "type": "String",
+          "optional": false
+        },
+        "event_kind": {
+          "type": "String",
+          "optional": false
+        },
+        "payload": {
+          "type": "serde_json::Value",
+          "optional": false
+        }
+      }
+    },
+    "HookStartedEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "hook_name": {
+          "type": "String",
+          "optional": false
+        },
+        "event_kind": {
+          "type": "String",
+          "optional": false
+        },
+        "at_ms": {
+          "type": "u64",
+          "optional": false
+        }
+      }
+    },
+    "InteractionKind": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "tool": {
+          "rust": "Tool",
+          "shape": "struct",
+          "fields": {
+            "tool_name": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "hook": {
+          "rust": "Hook",
+          "shape": "struct",
+          "fields": {
+            "hook_name": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "question": {
+          "rust": "Question",
+          "shape": "unit"
+        },
+        "ask_user": {
+          "rust": "AskUser",
+          "shape": "unit"
+        },
+        "plan": {
+          "rust": "Plan",
+          "shape": "struct",
+          "fields": {
+            "plan_id": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "InteractionOutcome": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "answered": {
+          "rust": "Answered",
+          "shape": "unit"
+        },
+        "expired": {
+          "rust": "Expired",
+          "shape": "unit"
+        },
+        "cancelled": {
+          "rust": "Cancelled",
+          "shape": "unit"
+        },
+        "interrupted": {
+          "rust": "Interrupted",
+          "shape": "unit"
+        },
+        "channel_closed": {
+          "rust": "ChannelClosed",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "InteractionResolvedEvent": {
+      "kind": "struct",
+      "fields": {
+        "request_id": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "InteractionKind",
+          "optional": false
+        },
+        "outcome": {
+          "type": "InteractionOutcome",
+          "optional": false
+        }
+      }
+    },
+    "LspServerFailedEvent": {
+      "kind": "struct",
+      "fields": {
+        "server": {
+          "type": "String",
+          "optional": false
+        },
+        "error": {
+          "type": "String",
+          "optional": false
+        },
+        "will_retry": {
+          "type": "bool",
+          "optional": false
+        }
+      }
+    },
+    "LspServerStartedEvent": {
+      "kind": "struct",
+      "fields": {
+        "server": {
+          "type": "String",
+          "optional": false
+        },
+        "methods": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "language_ids": {
+          "type": "Vec<String>",
+          "optional": false
+        }
+      }
+    },
+    "McpElicitationEvent": {
+      "kind": "struct",
+      "fields": {
+        "request_id": {
+          "type": "String",
+          "optional": false
+        },
+        "server": {
+          "type": "String",
+          "optional": false
+        },
+        "message": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "McpElicitationKind",
+          "optional": false
+        }
+      }
+    },
+    "McpElicitationField": {
+      "kind": "struct",
+      "fields": {
+        "name": {
+          "type": "String",
+          "optional": false
+        },
+        "title": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "description": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "required": {
+          "type": "bool",
+          "optional": true
+        },
+        "kind": {
+          "type": "McpElicitationFieldKind",
+          "optional": false
+        }
+      }
+    },
+    "McpElicitationFieldKind": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "text": {
+          "rust": "Text",
+          "shape": "struct",
+          "fields": {
+            "secret": {
+              "type": "bool",
+              "optional": true
+            }
+          }
+        },
+        "number": {
+          "rust": "Number",
+          "shape": "struct",
+          "fields": {
+            "integer": {
+              "type": "bool",
+              "optional": true
+            }
+          }
+        },
+        "boolean": {
+          "rust": "Boolean",
+          "shape": "unit"
+        },
+        "enum": {
+          "rust": "Enum",
+          "shape": "struct",
+          "fields": {
+            "options": {
+              "type": "Vec<String>",
+              "optional": false
+            },
+            "multi": {
+              "type": "bool",
+              "optional": true
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "McpElicitationKind": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "form": {
+          "rust": "Form",
+          "shape": "struct",
+          "fields": {
+            "fields": {
+              "type": "Vec<McpElicitationField>",
+              "optional": false
+            }
+          }
+        },
+        "link": {
+          "rust": "Link",
+          "shape": "struct",
+          "fields": {
+            "url": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "McpElicitationResponse": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "action": {
+          "type": "String",
+          "optional": false
+        },
+        "content": {
+          "type": "Option<Value>",
+          "optional": true
+        }
+      }
+    },
+    "McpServerFailedEvent": {
+      "kind": "struct",
+      "fields": {
+        "server": {
+          "type": "String",
+          "optional": false
+        },
+        "error": {
+          "type": "String",
+          "optional": false
+        },
+        "will_retry": {
+          "type": "bool",
+          "optional": false
+        }
+      }
+    },
+    "McpServerStartedEvent": {
+      "kind": "struct",
+      "fields": {
+        "server": {
+          "type": "String",
+          "optional": false
+        },
+        "tool_count": {
+          "type": "usize",
+          "optional": false
+        },
+        "tool_names": {
+          "type": "Vec<String>",
+          "optional": true
+        },
+        "transport": {
+          "type": "McpTransportMirror",
+          "optional": false
+        }
+      }
+    },
+    "McpToolInvokedEvent": {
+      "kind": "struct",
+      "fields": {
+        "server": {
+          "type": "String",
+          "optional": false
+        },
+        "tool": {
+          "type": "String",
+          "optional": false
+        },
+        "call_id": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "McpTransportMirror": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "stdio": {
+          "rust": "Stdio",
+          "shape": "unit"
+        },
+        "http": {
+          "rust": "Http",
+          "shape": "unit"
+        },
+        "sse": {
+          "rust": "Sse",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "MemoryOp": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "read": {
+          "rust": "Read",
+          "shape": "unit"
+        },
+        "write": {
+          "rust": "Write",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "MessageRole": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "system": {
+          "rust": "System",
+          "shape": "unit"
+        },
+        "user": {
+          "rust": "User",
+          "shape": "unit"
+        },
+        "assistant": {
+          "rust": "Assistant",
+          "shape": "unit"
+        },
+        "tool": {
+          "rust": "Tool",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "PendingInteraction": {
+      "kind": "struct",
+      "fields": {
+        "request_id": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "InteractionKind",
+          "optional": false
+        },
+        "summary": {
+          "type": "String",
+          "optional": false
+        },
+        "created_at_ms": {
+          "type": "u64",
+          "optional": false
+        },
+        "expires_at_ms": {
+          "type": "Option<u64>",
+          "optional": true
+        },
+        "payload": {
+          "type": "serde_json::Value",
+          "optional": true
+        }
+      }
+    },
+    "PendingInteractionsEvent": {
+      "kind": "struct",
+      "fields": {
+        "session_id": {
+          "type": "crate::item::ThreadId",
+          "optional": false
+        },
+        "interactions": {
+          "type": "Vec<PendingInteraction>",
+          "optional": false
+        }
+      }
+    },
+    "PermissionBubbleEvent": {
+      "kind": "struct",
+      "fields": {
+        "tool_name": {
+          "type": "String",
+          "optional": false
+        },
+        "args_preview": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "risk": {
+          "type": "RiskLevel",
+          "optional": true
+        }
+      }
+    },
+    "PermissionMode": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "auto": {
+          "rust": "Auto",
+          "shape": "unit"
+        },
+        "prompt": {
+          "rust": "Prompt",
+          "shape": "unit"
+        },
+        "deny": {
+          "rust": "Deny",
+          "shape": "unit"
+        },
+        "plan": {
+          "rust": "Plan",
+          "shape": "unit"
+        },
+        "accept_edits": {
+          "rust": "AcceptEdits",
+          "shape": "unit"
+        },
+        "bubble": {
+          "rust": "Bubble",
+          "shape": "unit"
+        },
+        "bypass": {
+          "rust": "Bypass",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "PermissionModeChangedEvent": {
+      "kind": "struct",
+      "fields": {
+        "from": {
+          "type": "PermissionMode",
+          "optional": false
+        },
+        "to": {
+          "type": "PermissionMode",
+          "optional": false
+        }
+      }
+    },
+    "PlanApprovalChoice": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "auto_mode": {
+          "rust": "AutoMode",
+          "shape": "unit"
+        },
+        "manual_approve": {
+          "rust": "ManualApprove",
+          "shape": "unit"
+        },
+        "revise": {
+          "rust": "Revise",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "PlanApprovedEvent": {
+      "kind": "struct",
+      "fields": {
+        "plan_id": {
+          "type": "PlanId",
+          "optional": false
+        }
+      }
+    },
+    "PlanDraftUpdatedEvent": {
+      "kind": "struct",
+      "fields": {
+        "draft_id": {
+          "type": "String",
+          "optional": false
+        },
+        "markdown": {
+          "type": "String",
+          "optional": false
+        },
+        "path": {
+          "type": "Option<PathBuf>",
+          "optional": true
+        }
+      }
+    },
+    "PlanId": {
+      "kind": "tuple",
+      "types": [
+        "Uuid"
+      ]
+    },
+    "PlanReadyEvent": {
+      "kind": "struct",
+      "fields": {
+        "plan_id": {
+          "type": "PlanId",
+          "optional": false
+        },
+        "markdown": {
+          "type": "String",
+          "optional": false
+        },
+        "path": {
+          "type": "Option<PathBuf>",
+          "optional": true
+        }
+      }
+    },
+    "PlanRejectedEvent": {
+      "kind": "struct",
+      "fields": {
+        "plan_id": {
+          "type": "PlanId",
+          "optional": false
+        },
+        "reason": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "PlanRequestEvent": {
+      "kind": "struct",
+      "fields": {
+        "plan_id": {
+          "type": "PlanId",
+          "optional": true
+        },
+        "task": {
+          "type": "String",
+          "optional": true
+        }
+      }
+    },
+    "PlanStepEvent": {
+      "kind": "struct",
+      "fields": {
+        "plan_id": {
+          "type": "PlanId",
+          "optional": false
+        },
+        "index": {
+          "type": "usize",
+          "optional": false
+        },
+        "total": {
+          "type": "usize",
+          "optional": true
+        },
+        "status": {
+          "type": "PlanStepStatus",
+          "optional": false
+        },
+        "title": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "PlanStepStatus": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "pending": {
+          "rust": "Pending",
+          "shape": "unit"
+        },
+        "in_progress": {
+          "rust": "InProgress",
+          "shape": "unit"
+        },
+        "done": {
+          "rust": "Done",
+          "shape": "unit"
+        },
+        "skipped": {
+          "rust": "Skipped",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "PluginLoadedEvent": {
+      "kind": "struct",
+      "fields": {
+        "plugin": {
+          "type": "String",
+          "optional": false
+        },
+        "scope": {
+          "type": "String",
+          "optional": true
+        },
+        "version": {
+          "type": "String",
+          "optional": true
+        },
+        "skill_count": {
+          "type": "usize",
+          "optional": true
+        },
+        "command_count": {
+          "type": "usize",
+          "optional": true
+        }
+      }
+    },
+    "PluginUiHintContribution": {
+      "kind": "struct",
+      "fields": {
+        "plugin": {
+          "type": "String",
+          "optional": false
+        },
+        "entries": {
+          "type": "Vec<PluginUiHintEntry>",
+          "optional": false
+        }
+      }
+    },
+    "PluginUiHintEntry": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "slot": {
+          "type": "PluginUiSlot",
+          "optional": false
+        },
+        "label": {
+          "type": "String",
+          "optional": false
+        },
+        "description": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "command": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "PluginUiSlot": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "extension_center": {
+          "rust": "ExtensionCenter",
+          "shape": "unit"
+        },
+        "composer_menu": {
+          "rust": "ComposerMenu",
+          "shape": "unit"
+        },
+        "telemetry_tab": {
+          "rust": "TelemetryTab",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "PluginsConfiguredEvent": {
+      "kind": "struct",
+      "fields": {
+        "profile": {
+          "type": "String",
+          "optional": true
+        },
+        "active_plugins": {
+          "type": "Vec<String>",
+          "optional": true
+        },
+        "disabled_plugins": {
+          "type": "Vec<String>",
+          "optional": true
+        },
+        "bundled_plugins": {
+          "type": "Vec<BundledPluginStatus>",
+          "optional": true
+        },
+        "ui_hints": {
+          "type": "Vec<PluginUiHintContribution>",
+          "optional": true
+        }
+      }
+    },
+    "PromptAction": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "list": {
+          "rust": "List",
+          "shape": "unit"
+        },
+        "select": {
+          "rust": "Select",
+          "shape": "struct",
+          "fields": {
+            "selection": {
+              "type": "Option<PromptSelection>",
+              "optional": true
+            }
+          }
+        },
+        "save_default": {
+          "rust": "SaveDefault",
+          "shape": "struct",
+          "fields": {
+            "selection": {
+              "type": "PromptSelection",
+              "optional": false
+            }
+          }
+        },
+        "switch": {
+          "rust": "Switch",
+          "shape": "struct",
+          "fields": {
+            "layer": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "PromptGroup": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "label": {
+          "type": "String",
+          "optional": false
+        },
+        "family_layer": {
+          "type": "String",
+          "optional": true
+        },
+        "variants": {
+          "type": "Vec<PromptVariantRef>",
+          "optional": false
+        }
+      }
+    },
+    "PromptListEvent": {
+      "kind": "struct",
+      "fields": {
+        "available": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "current_spec": {
+          "type": "String",
+          "optional": false
+        },
+        "active_layers": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "selection": {
+          "type": "crate::PromptSelection",
+          "optional": true
+        },
+        "profile": {
+          "type": "String",
+          "optional": true
+        },
+        "fallback_reason": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "groups": {
+          "type": "Vec<PromptGroup>",
+          "optional": true
+        }
+      }
+    },
+    "PromptSelection": {
+      "tag": "mode",
+      "untagged": false,
+      "variants": {
+        "default": {
+          "rust": "Default",
+          "shape": "unit"
+        },
+        "auto": {
+          "rust": "Auto",
+          "shape": "unit"
+        },
+        "manual": {
+          "rust": "Manual",
+          "shape": "struct",
+          "fields": {
+            "profile": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "PromptSwitchedEvent": {
+      "kind": "struct",
+      "fields": {
+        "action": {
+          "type": "String",
+          "optional": false
+        },
+        "active_layers": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "selection": {
+          "type": "crate::PromptSelection",
+          "optional": true
+        },
+        "profile": {
+          "type": "String",
+          "optional": true
+        },
+        "fallback_reason": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "PromptVariantRef": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "label": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "Question": {
+      "kind": "struct",
+      "fields": {
+        "header": {
+          "type": "String",
+          "optional": false
+        },
+        "question": {
+          "type": "String",
+          "optional": false
+        },
+        "options": {
+          "type": "Vec<QuestionOption>",
+          "optional": false
+        },
+        "multi_select": {
+          "type": "bool",
+          "optional": false
+        }
+      }
+    },
+    "QuestionOption": {
+      "kind": "struct",
+      "fields": {
+        "label": {
+          "type": "String",
+          "optional": false
+        },
+        "description": {
+          "type": "String",
+          "optional": false
+        },
+        "preview": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "QuotaExhaustedEvent": {
+      "kind": "struct",
+      "fields": {
+        "provider": {
+          "type": "String",
+          "optional": false
+        },
+        "label": {
+          "type": "String",
+          "optional": false
+        },
+        "used_tokens": {
+          "type": "u64",
+          "optional": true
+        },
+        "max_tokens": {
+          "type": "u64",
+          "optional": true
+        },
+        "window_ends_secs": {
+          "type": "u64",
+          "optional": true
+        }
+      }
+    },
+    "ReasoningEffortMirror": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "low": {
+          "rust": "Low",
+          "shape": "unit"
+        },
+        "medium": {
+          "rust": "Medium",
+          "shape": "unit"
+        },
+        "high": {
+          "rust": "High",
+          "shape": "unit"
+        },
+        "xhigh": {
+          "rust": "XHigh",
+          "shape": "unit"
+        },
+        "max": {
+          "rust": "Max",
+          "shape": "unit"
+        },
+        "ultra": {
+          "rust": "Ultra",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "RemoteHookSpec": {
+      "kind": "struct",
+      "fields": {
+        "name": {
+          "type": "String",
+          "optional": false
+        },
+        "events": {
+          "type": "Vec<String>",
+          "optional": false
+        },
+        "matcher": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "RemoteToolSpec": {
+      "kind": "struct",
+      "fields": {
+        "name": {
+          "type": "String",
+          "optional": false
+        },
+        "description": {
+          "type": "String",
+          "optional": false
+        },
+        "parameters": {
+          "type": "serde_json::Value",
+          "optional": false
+        }
+      }
+    },
+    "ResponseFormat": {
+      "tag": "kind",
+      "untagged": false,
+      "variants": {
+        "text": {
+          "rust": "Text",
+          "shape": "unit"
+        },
+        "json_object": {
+          "rust": "JsonObject",
+          "shape": "unit"
+        },
+        "json_schema": {
+          "rust": "JsonSchema",
+          "shape": "struct",
+          "fields": {
+            "name": {
+              "type": "String",
+              "optional": false
+            },
+            "schema": {
+              "type": "serde_json::Value",
+              "optional": false
+            },
+            "strict": {
+              "type": "bool",
+              "optional": true
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "ReviewDecision": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "approve": {
+          "rust": "Approve",
+          "shape": "unit"
+        },
+        "approve_edited": {
+          "rust": "ApproveEdited",
+          "shape": "struct",
+          "fields": {
+            "edited_args": {
+              "type": "serde_json::Value",
+              "optional": false
+            }
+          }
+        },
+        "deny": {
+          "rust": "Deny",
+          "shape": "struct",
+          "fields": {
+            "reason": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "approve_for_session": {
+          "rust": "ApproveForSession",
+          "shape": "unit"
+        },
+        "reject_for_session": {
+          "rust": "RejectForSession",
+          "shape": "struct",
+          "fields": {
+            "reason": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "RiskLevel": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "low": {
+          "rust": "Low",
+          "shape": "unit"
+        },
+        "medium": {
+          "rust": "Medium",
+          "shape": "unit"
+        },
+        "high": {
+          "rust": "High",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "RoutingEvent": {
+      "kind": "struct",
+      "fields": {
+        "kind": {
+          "type": "RoutingEventKind",
+          "optional": false
+        },
+        "role": {
+          "type": "String",
+          "optional": false
+        },
+        "from_credential": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "to_credential": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "reason": {
+          "type": "String",
+          "optional": false
+        },
+        "cooldown_until_ms": {
+          "type": "Option<u64>",
+          "optional": true
+        }
+      }
+    },
+    "RoutingEventKind": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "switched": {
+          "rust": "Switched",
+          "shape": "unit"
+        },
+        "failed_over": {
+          "rust": "FailedOver",
+          "shape": "unit"
+        },
+        "cooldown_started": {
+          "rust": "CooldownStarted",
+          "shape": "unit"
+        },
+        "cooldown_cleared": {
+          "rust": "CooldownCleared",
+          "shape": "unit"
+        },
+        "spec_fallback": {
+          "rust": "SpecFallback",
+          "shape": "unit"
+        },
+        "group_drained": {
+          "rust": "GroupDrained",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "SandboxPolicy": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "workspace_only": {
+          "rust": "WorkspaceOnly",
+          "shape": "unit"
+        },
+        "os_sandbox": {
+          "rust": "OsSandbox",
+          "shape": "unit"
+        },
+        "full_access": {
+          "rust": "FullAccess",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "SessionConfiguredEvent": {
+      "kind": "struct",
+      "fields": {
+        "session_id": {
+          "type": "ThreadId",
+          "optional": false
+        },
+        "model": {
+          "type": "String",
+          "optional": false
+        },
+        "provider": {
+          "type": "String",
+          "optional": false
+        },
+        "approval_policy": {
+          "type": "ApprovalPolicy",
+          "optional": false
+        },
+        "sandbox_policy": {
+          "type": "SandboxPolicy",
+          "optional": false
+        },
+        "context_window_size": {
+          "type": "Option<u32>",
+          "optional": true
+        },
+        "protocol_version": {
+          "type": "u32",
+          "optional": true
+        },
+        "capabilities": {
+          "type": "Vec<String>",
+          "optional": true
+        }
+      }
+    },
+    "SessionForkedEvent": {
+      "kind": "struct",
+      "fields": {
+        "parent_session_id": {
+          "type": "crate::item::ThreadId",
+          "optional": false
+        },
+        "child_session_id": {
+          "type": "crate::item::ThreadId",
+          "optional": false
+        },
+        "fork_turn_id": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "branch_name": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "git_commit_sha": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "restored_files": {
+          "type": "usize",
+          "optional": true
+        }
+      }
+    },
+    "SessionTitleSource": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "user": {
+          "rust": "User",
+          "shape": "unit"
+        },
+        "auto_generated": {
+          "rust": "AutoGenerated",
+          "shape": "unit"
+        },
+        "plugin": {
+          "rust": "Plugin",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "SessionTitleUpdatedEvent": {
+      "kind": "struct",
+      "fields": {
+        "session_id": {
+          "type": "crate::item::ThreadId",
+          "optional": false
+        },
+        "title": {
+          "type": "String",
+          "optional": false
+        },
+        "source": {
+          "type": "SessionTitleSource",
+          "optional": false
+        }
+      }
+    },
+    "SideChannelEvent": {
+      "tag": "kind",
+      "untagged": false,
+      "variants": {
+        "started": {
+          "rust": "Started",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "agent_name": {
+              "type": "String",
+              "optional": false
+            },
+            "prompt": {
+              "type": "String",
+              "optional": false
+            },
+            "started_at_ms": {
+              "type": "i64",
+              "optional": false
+            }
+          }
+        },
+        "done": {
+          "rust": "Done",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "finished_at_ms": {
+              "type": "i64",
+              "optional": false
+            },
+            "summary": {
+              "type": "Option<String>",
+              "optional": true
+            }
+          }
+        },
+        "cancelled": {
+          "rust": "Cancelled",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "finished_at_ms": {
+              "type": "i64",
+              "optional": false
+            }
+          }
+        },
+        "error": {
+          "rust": "Error",
+          "shape": "struct",
+          "fields": {
+            "id": {
+              "type": "String",
+              "optional": false
+            },
+            "finished_at_ms": {
+              "type": "i64",
+              "optional": false
+            },
+            "message": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "SideChannelInfo": {
+      "kind": "struct",
+      "fields": {
+        "id": {
+          "type": "String",
+          "optional": false
+        },
+        "agentName": {
+          "type": "String",
+          "optional": false
+        },
+        "prompt": {
+          "type": "String",
+          "optional": false
+        },
+        "startedAtMs": {
+          "type": "i64",
+          "optional": false
+        },
+        "status": {
+          "type": "String",
+          "optional": false
+        },
+        "durationMs": {
+          "type": "Option<i64>",
+          "optional": true
+        }
+      }
+    },
+    "SideChannelStatusSnapshot": {
+      "kind": "struct",
+      "fields": {
+        "channels": {
+          "type": "Vec<SideChannelInfo>",
+          "optional": false
+        }
+      }
+    },
+    "SteerDrainedEvent": {
+      "kind": "struct",
+      "fields": {
+        "turn_id": {
+          "type": "TurnId",
+          "optional": false
+        },
+        "boundary": {
+          "type": "String",
+          "optional": false
+        },
+        "drained_count": {
+          "type": "usize",
+          "optional": false
+        },
+        "dropped_count": {
+          "type": "usize",
+          "optional": true
+        }
+      }
+    },
+    "SteerQueuedEvent": {
+      "kind": "struct",
+      "fields": {
+        "priority": {
+          "type": "crate::item::SteeringPriorityMirror",
+          "optional": false
+        },
+        "item_count": {
+          "type": "usize",
+          "optional": false
+        },
+        "queue_depth": {
+          "type": "usize",
+          "optional": false
+        }
+      }
+    },
+    "SteeringPriorityMirror": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "attachment": {
+          "rust": "Attachment",
+          "shape": "unit"
+        },
+        "now": {
+          "rust": "Now",
+          "shape": "unit"
+        },
+        "step": {
+          "rust": "Step",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "StreamErrorEvent": {
+      "kind": "struct",
+      "fields": {
+        "code": {
+          "type": "String",
+          "optional": false
+        },
+        "message": {
+          "type": "String",
+          "optional": false
+        },
+        "retry_in_ms": {
+          "type": "u64",
+          "optional": false
+        },
+        "provider": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "credential_label": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "tried": {
+          "type": "Option<Vec<TriedCredential>>",
+          "optional": true
+        }
+      }
+    },
+    "StreamRecoveryEvent": {
+      "kind": "struct",
+      "fields": {
+        "attempt": {
+          "type": "u32",
+          "optional": false
+        },
+        "reason_code": {
+          "type": "String",
+          "optional": false
+        },
+        "transient": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "anchor": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "discarded_text_chars": {
+          "type": "Option<u64>",
+          "optional": true
+        },
+        "discarded_thinking_chars": {
+          "type": "Option<u64>",
+          "optional": true
+        },
+        "retry_in_ms": {
+          "type": "Option<u64>",
+          "optional": true
+        }
+      }
+    },
+    "SubagentProgressEvent": {
+      "kind": "struct",
+      "fields": {
+        "child_id": {
+          "type": "String",
+          "optional": false
+        },
+        "role": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "SubagentProgressKind",
+          "optional": false
+        },
+        "text": {
+          "type": "String",
+          "optional": false
+        },
+        "call_id": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "SubagentProgressKind": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "message": {
+          "rust": "Message",
+          "shape": "unit"
+        },
+        "tool_begin": {
+          "rust": "ToolBegin",
+          "shape": "unit"
+        },
+        "tool_end": {
+          "rust": "ToolEnd",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "SubagentRunStateMirror": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "running": {
+          "rust": "Running",
+          "shape": "unit"
+        },
+        "completed": {
+          "rust": "Completed",
+          "shape": "unit"
+        },
+        "failed": {
+          "rust": "Failed",
+          "shape": "unit"
+        },
+        "cancelled": {
+          "rust": "Cancelled",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "SubagentStatusEvent": {
+      "kind": "struct",
+      "fields": {
+        "children": {
+          "type": "Vec<SubagentStatusSnapshot>",
+          "optional": false
+        }
+      }
+    },
+    "SubagentStatusSnapshot": {
+      "kind": "struct",
+      "fields": {
+        "child_id": {
+          "type": "String",
+          "optional": false
+        },
+        "role": {
+          "type": "String",
+          "optional": false
+        },
+        "state": {
+          "type": "SubagentRunStateMirror",
+          "optional": false
+        },
+        "started_at": {
+          "type": "chrono::DateTime<chrono::Utc>",
+          "optional": false
+        },
+        "finished_at": {
+          "type": "Option<chrono::DateTime<chrono::Utc>>",
+          "optional": true
+        },
+        "iteration": {
+          "type": "u32",
+          "optional": false
+        },
+        "current_tool": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "total_tokens": {
+          "type": "u64",
+          "optional": false
+        },
+        "last_event": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "TaskBudgetSnapshotEvent": {
+      "kind": "struct",
+      "fields": {
+        "task_id": {
+          "type": "String",
+          "optional": false
+        },
+        "turn_id": {
+          "type": "TurnId",
+          "optional": false
+        },
+        "estimated_tokens": {
+          "type": "u64",
+          "optional": false
+        },
+        "actual_tokens": {
+          "type": "u64",
+          "optional": false
+        },
+        "reserved_tokens": {
+          "type": "u64",
+          "optional": false
+        },
+        "unknown_estimated_tokens": {
+          "type": "u64",
+          "optional": false
+        },
+        "unknown_calls": {
+          "type": "u64",
+          "optional": false
+        },
+        "estimate_overrun_tokens": {
+          "type": "u64",
+          "optional": false
+        },
+        "dispatched_subagents": {
+          "type": "u64",
+          "optional": false
+        }
+      }
+    },
+    "ThinkingDelta": {
+      "kind": "struct",
+      "fields": {
+        "delta": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "ThinkingDeltaKind",
+          "optional": true
+        }
+      }
+    },
+    "ThinkingDeltaKind": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "raw": {
+          "rust": "Raw",
+          "shape": "unit"
+        },
+        "summary": {
+          "rust": "Summary",
+          "shape": "unit"
+        },
+        "unknown": {
+          "rust": "Unknown",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "ThreadId": {
+      "kind": "tuple",
+      "types": [
+        "Uuid"
+      ]
+    },
+    "ThreadSettingsOverrides": {
+      "kind": "struct",
+      "fields": {
+        "model": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "approval_policy": {
+          "type": "Option<ApprovalPolicy>",
+          "optional": true
+        },
+        "sandbox_policy": {
+          "type": "Option<SandboxPolicy>",
+          "optional": true
+        },
+        "max_tool_concurrency": {
+          "type": "Option<usize>",
+          "optional": true
+        },
+        "response_format": {
+          "type": "Option<ResponseFormat>",
+          "optional": true
+        }
+      }
+    },
+    "TokenCountEvent": {
+      "kind": "struct",
+      "fields": {
+        "input_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "output_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "cached_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "cache_write_tokens": {
+          "type": "u32",
+          "optional": true
+        },
+        "total_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "cost_usd": {
+          "type": "Option<f64>",
+          "optional": true
+        },
+        "provider": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "credential_label": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "model": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "turn_total": {
+          "type": "bool",
+          "optional": true
+        }
+      }
+    },
+    "TokenUsage": {
+      "kind": "struct",
+      "fields": {
+        "input_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "output_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "cached_tokens": {
+          "type": "u32",
+          "optional": false
+        },
+        "cache_write_tokens": {
+          "type": "u32",
+          "optional": true
+        },
+        "total_tokens": {
+          "type": "u32",
+          "optional": false
+        }
+      }
+    },
+    "ToolCallArgsDeltaEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "delta": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "ToolCallBeginEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "tool_name": {
+          "type": "String",
+          "optional": false
+        },
+        "args": {
+          "type": "serde_json::Value",
+          "optional": false
+        },
+        "child_id": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "ToolCallEndEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "output": {
+          "type": "ToolOutput",
+          "optional": false
+        },
+        "is_error": {
+          "type": "bool",
+          "optional": false
+        },
+        "elapsed_ms": {
+          "type": "u64",
+          "optional": false
+        },
+        "child_id": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "args": {
+          "type": "Option<serde_json::Value>",
+          "optional": true
+        }
+      }
+    },
+    "ToolCallOutputDeltaEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "delta": {
+          "type": "String",
+          "optional": false
+        },
+        "is_stderr": {
+          "type": "bool",
+          "optional": true
+        }
+      }
+    },
+    "ToolExecutionCancelEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "reason": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "ToolExecutionPhase": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "started": {
+          "rust": "Started",
+          "shape": "unit"
+        },
+        "completed": {
+          "rust": "Completed",
+          "shape": "unit"
+        },
+        "unknown": {
+          "rust": "Unknown",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "ToolExecutionRequestEvent": {
+      "kind": "struct",
+      "fields": {
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "tool": {
+          "type": "String",
+          "optional": false
+        },
+        "args": {
+          "type": "serde_json::Value",
+          "optional": false
+        }
+      }
+    },
+    "ToolExecutionUncertainEvent": {
+      "kind": "struct",
+      "fields": {
+        "session_id": {
+          "type": "crate::ThreadId",
+          "optional": false
+        },
+        "turn_id": {
+          "type": "crate::TurnId",
+          "optional": false
+        },
+        "call_id": {
+          "type": "String",
+          "optional": false
+        },
+        "tool_name": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "ToolOutput": {
+      "kind": "struct",
+      "fields": {
+        "content": {
+          "type": "Vec<ContentBlock>",
+          "optional": false
+        },
+        "is_error": {
+          "type": "bool",
+          "optional": false
+        },
+        "metadata": {
+          "type": "serde_json::Value",
+          "optional": false
+        },
+        "elapsed_ms": {
+          "type": "u64",
+          "optional": false
+        }
+      }
+    },
+    "TriedCredential": {
+      "kind": "struct",
+      "fields": {
+        "label": {
+          "type": "String",
+          "optional": false
+        },
+        "outcome": {
+          "type": "String",
+          "optional": false
+        }
+      }
+    },
+    "TurnAbortedEvent": {
+      "kind": "struct",
+      "fields": {
+        "turn_id": {
+          "type": "TurnId",
+          "optional": false
+        },
+        "reason": {
+          "type": "AbortReason",
+          "optional": false
+        }
+      }
+    },
+    "TurnCompleteEvent": {
+      "kind": "struct",
+      "fields": {
+        "turn_id": {
+          "type": "TurnId",
+          "optional": false
+        },
+        "usage": {
+          "type": "TokenUsage",
+          "optional": false
+        },
+        "status": {
+          "type": "TurnStatus",
+          "optional": false
+        }
+      }
+    },
+    "TurnId": {
+      "kind": "tuple",
+      "types": [
+        "Uuid"
+      ]
+    },
+    "TurnRewoundEvent": {
+      "kind": "struct",
+      "fields": {
+        "to_turn_id": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "truncated_after": {
+          "type": "usize",
+          "optional": false
+        }
+      }
+    },
+    "TurnStartedEvent": {
+      "kind": "struct",
+      "fields": {
+        "turn_id": {
+          "type": "TurnId",
+          "optional": false
+        },
+        "user_message_id": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "TurnStatus": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "success": {
+          "rust": "Success",
+          "shape": "unit"
+        },
+        "max_iterations": {
+          "rust": "MaxIterations",
+          "shape": "unit"
+        },
+        "stopped": {
+          "rust": "Stopped",
+          "shape": "unit"
+        },
+        "token_budget_exceeded": {
+          "rust": "TokenBudgetExceeded",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "UserInputItem": {
+      "tag": "type",
+      "untagged": false,
+      "variants": {
+        "text": {
+          "rust": "Text",
+          "shape": "struct",
+          "fields": {
+            "text": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "image": {
+          "rust": "Image",
+          "shape": "struct",
+          "fields": {
+            "data": {
+              "type": "Vec<u8>",
+              "optional": false
+            },
+            "mime_type": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "local_image": {
+          "rust": "LocalImage",
+          "shape": "struct",
+          "fields": {
+            "path": {
+              "type": "PathBuf",
+              "optional": false
+            }
+          }
+        },
+        "skill": {
+          "rust": "Skill",
+          "shape": "struct",
+          "fields": {
+            "name": {
+              "type": "String",
+              "optional": false
+            },
+            "args": {
+              "type": "Option<serde_json::Value>",
+              "optional": true
+            }
+          }
+        },
+        "question_answer": {
+          "rust": "QuestionAnswer",
+          "shape": "struct",
+          "fields": {
+            "request_id": {
+              "type": "String",
+              "optional": false
+            },
+            "answers": {
+              "type": "AskUserAnswer",
+              "optional": false
+            }
+          }
+        },
+        "file": {
+          "rust": "File",
+          "shape": "struct",
+          "fields": {
+            "path": {
+              "type": "String",
+              "optional": false
+            },
+            "range": {
+              "type": "Option<FileRange>",
+              "optional": true
+            }
+          }
+        }
+      },
+      "kind": "enum"
+    },
+    "WorkspaceChangeFile": {
+      "kind": "struct",
+      "fields": {
+        "path": {
+          "type": "String",
+          "optional": false
+        },
+        "kind": {
+          "type": "WorkspaceChangeKind",
+          "optional": false
+        },
+        "added_lines": {
+          "type": "u32",
+          "optional": true
+        },
+        "deleted_lines": {
+          "type": "u32",
+          "optional": true
+        },
+        "presented": {
+          "type": "bool",
+          "optional": true
+        },
+        "diff_preview": {
+          "type": "Option<String>",
+          "optional": true
+        }
+      }
+    },
+    "WorkspaceChangeKind": {
+      "tag": null,
+      "untagged": false,
+      "variants": {
+        "added": {
+          "rust": "Added",
+          "shape": "unit"
+        },
+        "modified": {
+          "rust": "Modified",
+          "shape": "unit"
+        },
+        "deleted": {
+          "rust": "Deleted",
+          "shape": "unit"
+        },
+        "renamed": {
+          "rust": "Renamed",
+          "shape": "unit"
+        }
+      },
+      "kind": "enum"
+    },
+    "WorkspaceChangesEvent": {
+      "kind": "struct",
+      "fields": {
+        "turn_id": {
+          "type": "TurnId",
+          "optional": false
+        },
+        "workspace": {
+          "type": "String",
+          "optional": false
+        },
+        "files": {
+          "type": "Vec<WorkspaceChangeFile>",
+          "optional": true
+        },
+        "total_added": {
+          "type": "u32",
+          "optional": true
+        },
+        "total_deleted": {
+          "type": "u32",
+          "optional": true
+        },
+        "presented_files": {
+          "type": "Vec<String>",
+          "optional": true
+        }
+      }
+    }
+  }
+}

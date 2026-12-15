@@ -96,7 +96,7 @@
 上述 12 个声明了受控 UI 提示（`PluginUiHints`）的默认插件（上表除 `plan-mode`、`goal-mode`、`smart-prompt`、`background-watch` 外的默认 `RuntimePlugin`）可在宿主桌面端预定义槽位（扩展中心 `ExtensionCenter` / 输入框菜单 `ComposerMenu` / 观测页签 `TelemetryTab`）渲染安全入口；所有内置插件均支持在 `[plugins.config.<name>]` 下调优或写入 `[plugins].disabled_plugins` 完整卸载。
 
 - **插件预设档位（`[plugins].profile`）**：`"standard"`（默认）开启所有默认内置与门控插件；`"pure"`（纯粹基座内核）将非 `[plugins].enabled_plugins` / `--plugin` 显式白名单内的默认 `RuntimePlugin` 与默认门控插件（如 `web-search` / `notebook` / `smart-switch` / `plan-mode` / `goal-mode` / `smart-prompt`）统一置为关闭，仅保留纯 Agent Loop + 基础核心工具 + Skill + MCP + Hook。
-- 纯工具门控型插件与 `smart-switch` 的 `enabled_plugins` 开关变更需重启会话；进程内 `RuntimePlugin` 与磁盘声明式插件支持在 `[plugins]` / `[plugins.config.<name>]` 变更时热重载。注意 `PluginRuntime` 虽实现了 `PluginReloadMode::DeferredForActiveSessions` 状态机，但核心会话循环尚未接入 `begin_session_turn` / `finish_session_turn`，当前热重载会在变更后立即切换。
+- 纯工具门控型插件与 `smart-switch` 的 `enabled_plugins` 开关变更需重启会话；进程内 `RuntimePlugin` 与磁盘声明式插件支持在 `[plugins]` / `[plugins.config.<name>]` 变更时热重载。`PluginRuntime` 的 `PluginReloadMode::DeferredForActiveSessions` 状态机已由核心会话循环经 `SessionTurnLifecycle` 接入（回合开始 / 结束调用 `begin_session_turn` / `finish_session_turn`）：回合进行中的会话钉在旧代际，挂起的热重载在该会话在途计数归零且全部会话空闲时才应用。
 
 ⚠️ 注意 `plugin-demo` 的目录名是 `plugin-demo`,但 manifest 的
 `name = "demo"` —— **目录名与清单名可以不同,插件 id 以清单

@@ -4,12 +4,13 @@
 
 ## 目录是什么
 
-`zhuye` 二进制的 19 个工具类子命令实现所在，一文件对应一个子命令；`mod.rs` 只放模块登记，分发逻辑在 `src/main.rs`。
+`zhuye` 二进制的 20 个工具类子命令实现所在，一文件对应一个子命令；`mod.rs` 只放模块登记，分发逻辑在 `src/main.rs`。
 
 ## 子命令速览
 
 | 文件 | 子命令 | 职责 |
 |---|---|---|
+| `capabilities.rs` | `capabilities` | 打印本二进制的协议能力清单（线格式变体全集，`--json`） |
 | `config.rs` | `config` | 查看 / 修改配置项 |
 | `doctor.rs` | `doctor` | 环境体检与配置导出 |
 | `eval.rs` | `eval` | 离线评测打分（`score`）、场景回放（`scenario`）与 VCR 检查（`vcr-check`） |

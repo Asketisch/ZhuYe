@@ -36,6 +36,44 @@ fn child_factory_shares_depth_counter() {
     assert_eq!(child.depth(), 1, "child sees the same counter");
 }
 
+/// `set_approval_context` 注入后,工厂与子工厂读出的审批上下文都和注入
+/// 实例共享同一组表(审批 waiter / 挂起交互),而不是各自的默认实例。
+///
+/// 修复原因/依据:此前该字段构造时写死默认实例且无 setter,宿主自建的
+/// 工厂无法与父会话共享审批路由。
+#[test]
+fn set_approval_context_is_shared_by_child_factory() {
+    let factory = SubAgentFactory::new(
+        ThreadId::new(),
+        "openai/gpt-4o",
+        std::sync::Arc::new(zhuye_llm::ModelRegistry::new()),
+        None, // child_registry: 回退父级 registry
+        Arc::new(ToolRegistry::default()),
+        CancellationToken::new(),
+        None,
+    );
+    let injected = zhuye_tools::ApprovalContext::default();
+    // 注入前:工厂持有的是独立的默认实例。
+    assert!(!Arc::ptr_eq(
+        &factory.approval_context().waiters,
+        &injected.waiters
+    ));
+    factory.set_approval_context(injected.clone());
+    for observed in [
+        factory.approval_context(),
+        factory.child_factory().approval_context(),
+    ] {
+        assert!(
+            Arc::ptr_eq(&observed.waiters, &injected.waiters),
+            "审批 waiter 表必须共享"
+        );
+        assert!(
+            Arc::ptr_eq(&observed.pending, &injected.pending),
+            "挂起交互注册表必须共享"
+        );
+    }
+}
+
 #[test]
 fn max_depth_refuses_after_max_in_flight() {
     let factory = SubAgentFactory::new(

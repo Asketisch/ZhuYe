@@ -315,6 +315,36 @@ impl ToolResult {
         }
         out
     }
+
+    /// 线格式用文本:在 [`Self::content_as_text`] 的基础上,把空结果(无内容
+    /// 块或仅空白)归一为 [`EMPTY_TOOL_RESULT_PLACEHOLDER`]。
+    ///
+    /// 供各 provider 的工具结果序列化统一调用;`content_as_text` 自身保持
+    /// 原样(mock 脚本匹配等非 wire 消费方依赖逐字内容)。
+    pub fn wire_text(&self) -> String {
+        let text = self.content_as_text();
+        if text.trim().is_empty() {
+            EMPTY_TOOL_RESULT_PLACEHOLDER.to_string()
+        } else {
+            text
+        }
+    }
+}
+
+/// 空工具结果在线格式中的占位文本。
+///
+/// 修复原因/依据:部分 OpenAI 兼容网关路线对 `"content": ""` 的工具结果
+/// 直接返回 400,上游接口也不接受空内容块;空结果对模型没有信息量,各
+/// provider 序列化时统一把「无内容块或仅空白」归一为该占位。
+pub const EMPTY_TOOL_RESULT_PLACEHOLDER: &str = "(no output)";
+
+/// 单个文本块的非空归一:空白文本替换为占位,其余原样返回。
+pub fn non_empty_tool_text(text: &str) -> &str {
+    if text.trim().is_empty() {
+        EMPTY_TOOL_RESULT_PLACEHOLDER
+    } else {
+        text
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

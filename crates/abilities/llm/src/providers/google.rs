@@ -853,7 +853,7 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>, call_names: &HashMap<Strin
                 .cloned()
                 .unwrap_or_else(|| t.call_id.clone());
             let mut response = serde_json::Map::new();
-            response.insert("output".into(), serde_json::json!(t.content_as_text()));
+            response.insert("output".into(), serde_json::json!(t.wire_text()));
             if t.is_error {
                 response.insert("is_error".into(), serde_json::json!(true));
             }
@@ -879,6 +879,27 @@ mod tests {
     }
 
     // ── 请求映射 ─────────────────────────────────────────────────
+
+    /// 回归:空工具结果的 `functionResponse.response.output` 不得为空串。
+    ///
+    /// 修复原因/依据:与 OpenAI Chat 同源 —— 部分兼容网关拒绝空串工具
+    /// 结果(400);线格式层统一归一为占位文本。
+    #[test]
+    fn 空工具结果输出归一为占位文本() {
+        let req = ChatRequest {
+            messages: vec![ChatMessage::Tool(ToolResult {
+                call_id: "c1".into(),
+                content: vec![],
+                is_error: false,
+            })],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(GeminiRequest::from(req)).unwrap();
+        assert_eq!(
+            wire["contents"][0]["parts"][0]["functionResponse"]["response"]["output"],
+            "(no output)"
+        );
+    }
 
     #[test]
     fn 请求映射_基础文本与system块() {

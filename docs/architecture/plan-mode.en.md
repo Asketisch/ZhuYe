@@ -57,7 +57,7 @@ plus targeted exceptions:
 - `ExitPlanMode`: agent-side closer; declares the plan ready at `.zhuye/plan/<plan_id>.md`, emits `EventMsg::PlanReady { plan_id, markdown, path }`, and blocks awaiting user approval;
 - `PlanCompletionHook` is a separate **Stop hook**: before allowing a turn to end with `AgentDecision`, it checks for explicit verification (under strict mode, injects a reminder and Denies, up to 3 times) — it is **not** a plan-step-completion tracker;
 - User decisions go through `Op::PlanApproval { id, choice }`, paired with `PlanRequestEvent.plan_id` / `PlanReadyEvent.plan_id` in the waiter. `PlanApprovalChoice` has **3 variants** (there is no option `3 = abort`):
-  - `auto_mode`: approve (`Enter` → switch to `Plan`; `Exit` → switch to `PermissionMode::AcceptEdits`);
+  - `auto_mode`: approve (`Enter` → switch to `Plan`; `Exit` → switch back to the default `PermissionMode::Auto`; `accept_edits` is deprecated);
   - `manual_approve`: approve (`Enter` → switch to `Plan`; `Exit` → switch to `PermissionMode::Prompt`);
   - `revise`: reject / request revision (`Enter` → remain unchanged; `Exit` → stay in `Plan` and emit `EventMsg::PlanRejected` so the agent revises the plan).
 - If the user interrupts a Plan mode turn via `Op::Interrupt`, the next `pre_loop` injects a `## Previous Turn` continuity hint.

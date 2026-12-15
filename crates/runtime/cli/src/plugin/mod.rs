@@ -131,6 +131,73 @@ pub async fn install(path: &Path, scope: PluginScope) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `zhuye plugin install-release <name> --repo <owner/repo>` —— 从 GitHub Release 直装平台包。
+///
+/// triple 缺省取宿主;校验和取自同一 Release 的 `SHA256SUMS.txt`,不一致即拒绝
+/// (实现见 `zhuye_plugin::release`)。装完的 id 与本地直装一致(`<name>@inline`),
+/// 摘要记入 `installed_plugins.json` 的 `checksum_sha256`。
+pub async fn install_release(
+    name: &str,
+    repo: &str,
+    tag: Option<&str>,
+    triple: Option<&str>,
+    api_base: Option<&str>,
+    scope: PluginScope,
+) -> anyhow::Result<()> {
+    let root = plugins_root_for_scope(scope)?;
+    let mut mgr = PluginManager::load(&root)?;
+    let mut locator = zhuye_plugin::ReleaseLocator::parse(repo, tag)?;
+    if let Some(api_base) = api_base {
+        locator = locator.with_api_base(api_base);
+    }
+    let triple: &str = triple.unwrap_or(zhuye_plugin::host_target_triple());
+    let installed = match zhuye_plugin::install_from_release(
+        &mut mgr, &locator, name, triple, scope,
+    )
+    .await
+    {
+        Ok(installed) => installed,
+        Err(error) => {
+            // 结构化的摘要不一致:补一条可行动指引(重试下载 / 人工核对清单)。
+            let error = anyhow::Error::from(error);
+            let sums = zhuye_plugin::CHECKSUM_FILE;
+            if error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<zhuye_plugin::PluginError>(),
+                    Some(zhuye_plugin::PluginError::ChecksumMismatch { .. })
+                )
+            }) {
+                eprintln!(
+                    "提示:下载件与 Release 的 {sums} 不一致,可能是下载损坏或附件被替换。\n\
+                         请重试,或从 Release 页面核对 {sums} 后用 `zhuye plugin install <path>` 手动安装。"
+                );
+            }
+            return Err(error.context(format!(
+                "install-release failed for '{name}' ({triple}) from {repo}"
+            )));
+        }
+    };
+    let checksum = installed
+        .entry
+        .checksum_sha256
+        .as_deref()
+        .unwrap_or_default();
+    println!(
+        "installed {} {} -> {}",
+        installed.id,
+        installed.entry.version,
+        installed.entry.install_path.display()
+    );
+    println!(
+        "asset: {} ({} bytes, sha256 verified {}…)",
+        installed.asset.name,
+        installed.asset.size.unwrap_or(0),
+        &checksum[..checksum.len().min(16)]
+    );
+    println!("Restart `zhuye exec` to load capabilities.");
+    Ok(())
+}
+
 /// 渲染 `InstallReport` 到 stdout —— Phase F 多行聚合(成功 / 失败分块)。
 ///
 /// 失败块非空时调用方应 `std::process::exit(1)`,本函数只负责打印。

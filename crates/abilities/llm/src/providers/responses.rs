@@ -830,7 +830,7 @@ fn push_input_message(m: crate::request::ChatMessage, out: &mut Vec<Value>) {
             {
                 blocks_to_responses_content(t.content)
             } else {
-                Value::String(t.content_as_text())
+                Value::String(t.wire_text())
             };
             out.push(serde_json::json!({
                 "type": "function_call_output",
@@ -900,6 +900,27 @@ fn blocks_to_responses_content(blocks: Vec<ContentBlock>) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 回归:空工具结果的 `function_call_output.output` 不得为空串。
+    ///
+    /// 修复原因/依据:与 OpenAI Chat 同源 —— 部分兼容网关拒绝空串工具
+    /// 结果(400);线格式层统一归一为占位文本。
+    #[test]
+    fn 空工具结果输出归一为占位文本() {
+        use crate::request::{ChatMessage, ChatRequest, ContentBlock, ToolResult};
+        for content in [vec![], vec![ContentBlock::text(" ")]] {
+            let req = ChatRequest {
+                messages: vec![ChatMessage::Tool(ToolResult {
+                    call_id: "c1".into(),
+                    content,
+                    is_error: false,
+                })],
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(ResponsesRequest::from(req)).unwrap();
+            assert_eq!(wire["input"][0]["output"], "(no output)");
+        }
+    }
 
     #[test]
     fn endpoint_is_v1_responses() {
@@ -1170,7 +1191,8 @@ mod tests {
             wire["input"][1]["output"][1]["image_url"],
             "data:image/png;base64,iVBORw=="
         );
-        assert_eq!(wire["input"][2]["output"], "");
+        // 无图片的空结果走纯字符串分支,并按空结果归一契约输出占位文本。
+        assert_eq!(wire["input"][2]["output"], "(no output)");
     }
 
     #[test]

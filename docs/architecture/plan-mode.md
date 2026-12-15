@@ -49,7 +49,7 @@
 - `ExitPlanMode`:agent 侧的收口工具,声明计划已写入 `.zhuye/plan/<plan_id>.md` 并发出 `EventMsg::PlanReady { plan_id, markdown, path }`,阻塞等待用户审批;
 - `PlanCompletionHook` 是独立的 **Stop hook**:在允许 turn 以 `AgentDecision` 原因结束前要求显式验证(`strict` 时注入提醒并 Deny,最多 3 次),**不是**计划步骤完成度跟踪器;
 - 用户决策走 `Op::PlanApproval { id, choice }`,与 `PlanRequestEvent.plan_id` / `PlanReadyEvent.plan_id` 配对回送 waiter。`PlanApprovalChoice` 共 **3 个枚举变体**(无「3 = 中止」):
-  - `auto_mode`:批准(`Enter` 切入 `Plan`;`Exit` 切回 `PermissionMode::AcceptEdits`);
+  - `auto_mode`:批准(`Enter` 切入 `Plan`;`Exit` 切回默认档 `PermissionMode::Auto`,`accept_edits` 已弃用);
   - `manual_approve`:批准(`Enter` 切入 `Plan`;`Exit` 切回 `PermissionMode::Prompt`);
   - `revise`:拒绝/修订(`Enter` 保持原模式;`Exit` 保持 `Plan` 并发出 `EventMsg::PlanRejected`,让 agent 继续修改计划)。
 - 若用户在 Plan 模式下通过 `Op::Interrupt` 打断回合,下一轮 `pre_loop` 会注入 `## Previous Turn` 提示帮助模型恢复上下文。

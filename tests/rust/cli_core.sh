@@ -3,7 +3,7 @@
 #
 # 覆盖:exec(单轮/工具调用/plan-mode/resume 三选一/参数互斥)、
 #       serve(握手/远程工具/interrupt/优雅退出)、session 全生命周期、
-#       traces、login、config、doctor、version、update、--cwd 全局旗标、
+#       traces、login、config、doctor、version、capabilities、update、--cwd 全局旗标、
 #       --help 子命令清单。
 #
 # 用法:由 tests/rust/run.sh source;也可独立执行。
@@ -24,11 +24,21 @@ cli_core_info() {
     tcase "update 打印升级说明" "$ZHUYE_BIN" update
     tcase "doctor 干净配置下退出 0" "$ZHUYE_BIN" doctor
 
+    # capabilities --json 输出三组线格式变体清单(字段级对齐见 functional/cli)。
+    "$ZHUYE_BIN" capabilities --json > capabilities.json 2>&1
+    tcase "capabilities --json 含 Op 清单" grep -q '"op_count"' capabilities.json
+    tcase "capabilities --json 含 EventMsg 清单" grep -q '"event_count"' capabilities.json
+    tcase "capabilities --json 含 RolloutRecord 清单" grep -q '"rollout_record_count"' capabilities.json
+    # plugin install-release 的参数面(直装闭环的字段级断言见 functional/runtime)。
+    "$ZHUYE_BIN" plugin --help > plugin_help.txt 2>&1
+    tcase "plugin --help 含 install-release" grep -q 'install-release' plugin_help.txt
+    tcase "plugin install-release 缺 --repo 报参数错误" test "$("$ZHUYE_BIN" plugin install-release demo 2>/dev/null; echo $?)" = 2
+
     # --help 应列出全部核心与扩展子命令(防意外删改命令)
     "$ZHUYE_BIN" --help > help.txt 2>&1
     local sub
     for sub in exec serve mcp-serve discussion login mcp config session traces secrets doctor \
-        models eval plugin lsp hooks preference task pipeline security workspace update init skill version; do
+        models eval plugin lsp hooks preference task pipeline security workspace update init skill version capabilities; do
         tcase "--help 含子命令 $sub" grep -qE "^  $sub" help.txt
     done
 

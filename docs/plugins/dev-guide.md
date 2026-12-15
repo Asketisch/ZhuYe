@@ -424,6 +424,21 @@ zhuye plugin enable my-formatter@my-tools
 `directory` 源的 marketplace 时仅清理元数据并保留你的源目录，详见
 [`marketplace.md`](marketplace.md)）。
 
+### 6.1 随主仓 Release 分发的二进制插件:直装
+
+外部二进制插件（`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill`）由
+`scripts/package_plugin.sh` 按平台打成 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`，随主仓
+Release 发布并附 `SHA256SUMS.txt`。用户不必手动挑平台附件：
+
+```bash
+zhuye plugin install-release shell --repo Asketisch/ZhuYe          # 最新 Release、当前宿主平台
+zhuye plugin install-release shell --repo Asketisch/ZhuYe --tag v0.1.26 --triple x86_64-unknown-linux-gnu
+```
+
+选包、下载、校验的实现都在引擎 crate（`zhuye_plugin::release`）：有正式版时只在正式版里择优；
+附件**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验，缺清单或摘要不一致一律拒绝。
+因此走这条链路的 Release 必须随附件发布 `SHA256SUMS.txt`（`release.yml` 已汇总生成）。
+
 ---
 
 ## 7. 测试建议(插件作者)
@@ -449,7 +464,7 @@ zhuye plugin enable my-formatter@my-tools
   `@0.2.0` WASM 组件走 `get-config()`),字段类型 / 边界由宿主校验;未填值时
   回落 `default`（标有 `sensitive = true` 的字段会原文透传）。
 - **受控 UI 插槽（`[ui_hints]`）**：`plugin.toml`（或 `RuntimePlugin::ui_hints()`）可声明 `[[ui_hints.entries]]`，仅限挂载到宿主桌面端预定义槽位（`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`），包含 `id` / `slot` / `label` 与可选 `description` / `command`，不允许注入任意 UI 组件。
-- **代际隔离热重载**：`reload_plugins_v2` 在 `plugin` 中默认实现 `PluginReloadMode::DeferredForActiveSessions` 与 `SessionGenerationState`；由于核心会话循环尚未接入 `begin_session_turn` / `finish_session_turn`，当前热重载会在变更时立即切换。
+- **代际隔离热重载**：`reload_plugins_v2` 在 `plugin` 中默认实现 `PluginReloadMode::DeferredForActiveSessions` 与 `SessionGenerationState`；核心会话循环经 `SessionTurnLifecycle`（`session` 的 `PluginTurnLifecycleHook`）在回合开始 / 结束时调用 `begin_session_turn` / `finish_session_turn`：回合进行中的会话钉在旧代际，挂起的热重载只在该会话在途计数归零且全部会话空闲时应用。
 - **进程内 `RuntimePlugin` 扩展面**：除 tools / hooks / 后台任务外，`PluginContributions` 还支持声明 `PromptSectionContributor`（向冻结或动态系统提示词槽贡献段落）、`LlmTrafficTransform`（双向流量变换及 `StreamDeltaUnmasker` 跨 chunk 流式还原）、`InteractionSource`（挂起人机交互水合源，如 `PlanModePlugin`）、`GoalSnapshotSource`（只读目标状态快照，如 `GoalModePlugin`）、`OpHandler`（协议 `Op` 插件分派处理器）以及 `PromptCacheInvalidator` / `prompt_tool_descriptions` 提示词工具描述覆写接口；`bundled_plugin_enabled_with_profile` 统一判定 `[plugins].profile`（`standard` / `pure`）下的启用决策。
 
 ---

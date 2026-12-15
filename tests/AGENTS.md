@@ -18,11 +18,13 @@
 | `tests/native-python/` | 原生 Python 绑定：安装实际构建的 PyO3 wheel 并验证 |
 | `tests/live/` | 实模型演练层：真实模型下引擎行为，默认 SKIP；亦支持网关后端 |
 | `tests/e2e_gateway/` | 真实 LLM 调用路径的网关门禁入口（`cli_e2e` + `live` + `eval` 三段，零 token） |
-| `tests/contracts/` | 协议契约样本（EventMsg 全变体线格式） |
+| `tests/contracts/` | 协议契约样本（EventMsg 全变体线格式）与协议形状快照 `protocol_shape.json`（`Op` / `EventMsg` / `RolloutRecord` 及可达载荷的逐字段形状，由 `scripts/protocol_shape.py --write` 生成） |
 | `tests/eval/` | 评测用例与质量跑批 |
 | `tests/verification/` | 事故回放与核心语义差分；Protocol v0 加变体走 `event:<TYPE>` / `rollout:<TYPE>` 逐条批准 |
 | `tests/run_all.sh`、`tests/lib.sh` | 套件入口与公共助手（隔离环境 / 断言助手 / 超时） |
-| `tests/runner.py`、`tests/test_registry.py`、`tests/test_cross_platform_guards.py` | 按 `tests/PLAN.md` 调度测试及跨平台源码 L2 守卫（`ci.yml` `runner-tests` 运行） |
+| `tests/runner.py`、`tests/test_registry.py`、`tests/test_cross_platform_guards.py`、`tests/test_workflow_guards.py` | 按 `tests/PLAN.md` 调度测试、跨平台源码与 workflow 过滤器 / 包名 / 资产匹配的 L2 守卫（`ci.yml` `runner-tests` 运行） |
+| `tests/test_dependency_mirror.py` | workspace 依赖镜像导出与下游奇偶校验的 L2 自测（合成清单 + 真实根清单自洽；`ci.yml` `runner-tests` 运行） |
+| `tests/test_protocol_contract.py` | 协议形状解析器与冻结判定的 L2 自测（合成源码 + 真实快照 ↔ `events.json` 样本表；`docs-gate.yml` 运行） |
 
 ## 各分区本地契约
 

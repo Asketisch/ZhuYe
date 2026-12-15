@@ -361,6 +361,28 @@ impl PluginManager {
         Ok(())
     }
 
+    /// 记录已装条目的校验和摘要。
+    ///
+    /// Release 直装在 `SHA256SUMS.txt` 校验通过后写入,作为该次安装的 provenance;
+    /// 本地安装不经过校验,`checksum_sha256` 保持 `None`。
+    pub fn record_checksum(
+        &mut self,
+        id: &PluginId,
+        scope: PluginScope,
+        checksum_sha256: &str,
+    ) -> Result<()> {
+        let mut entry = self
+            .state
+            .entries_for(id)
+            .into_iter()
+            .find(|entry| entry.scope == scope)
+            .cloned()
+            .ok_or_else(|| PluginError::NotInstalled(id.to_string()))?;
+        entry.checksum_sha256 = Some(checksum_sha256.to_ascii_lowercase());
+        self.state.upsert(id.clone(), entry);
+        self.save()
+    }
+
     /// 列出所有已装 plugin 的 (id, entry) 对 —— 按 id 字典序。
     pub fn list_installed(&self) -> Vec<(PluginId, InstallationEntry)> {
         let mut out: Vec<(PluginId, InstallationEntry)> = Vec::new();

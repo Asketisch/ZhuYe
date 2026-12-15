@@ -112,10 +112,10 @@ def _run_ladder(path: str, sandbox, session) -> None:
     # 唯一一次「切出 plan」发生在 plan_ready 批准之后(阶梯期间无切换);
     # --plan-mode / tool 路径的进入方向切换(to == "plan")被排除。
     exits = [m for m in mode_changes(events) if m[1] != "plan"]
-    assert exits == [("plan", "accept_edits")], (exits, mode_changes(events))
+    assert exits == [("plan", "auto")], (exits, mode_changes(events))
     switch_pos = next(i for i, e in enumerate(events)
                       if e["msg"].get("type") == "permission_mode_changed"
-                      and e["msg"].get("to") == "accept_edits")
+                      and e["msg"].get("to") == "auto")
     ready_pos = next(i for i, e in enumerate(events)
                      if e["msg"].get("type") == "plan_ready")
     assert switch_pos > ready_pos

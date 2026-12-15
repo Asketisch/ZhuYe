@@ -223,7 +223,9 @@ pub(crate) fn expand_plugin_root(s: &str, plugin_root: &std::path::Path) -> Stri
 }
 
 /// 返回当前宿主对应的 Rust target triple（覆盖发布矩阵 5 目标，未知目标按 `os-arch` 拼接）。
-pub(crate) fn host_target_triple() -> &'static str {
+///
+/// Release 直装（[`crate::release`]）用它选平台包,故对外暴露。
+pub fn host_target_triple() -> &'static str {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "aarch64-apple-darwin"
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {

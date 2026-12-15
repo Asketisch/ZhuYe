@@ -58,7 +58,7 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 
 ### 发布文档与门禁
 
-- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/protocol/src/op.rs` 与 `crates/protocol/protocol/src/event_msg/mod.rs` 提取 `Op`（30 种）与 `EventMsg`（66 种）全集，校验四处收录：`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
+- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/protocol/src/op.rs` 与 `crates/protocol/protocol/src/event_msg/mod.rs` 提取 `Op`（39 种）与 `EventMsg`（76 种）全集，校验四处收录：`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
 - 英文版 `sdks/python/README.en.md`、`sdks/typescript/README.en.md` **不在门禁范围**,但改了协议仍要同步翻译。
 - 协议变更属 additive 时,新变体同样要进两份 README 的 Op 表与两个类型层,否则发布前直接失败。
 

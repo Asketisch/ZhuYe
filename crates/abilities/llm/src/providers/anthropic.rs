@@ -28,7 +28,7 @@ use crate::event::ChatEvent;
 use crate::model_catalog::ModelInfo;
 use crate::request::{
     CacheControl, CacheControlKind, CacheTtl, ChatMessage, ChatRequest, ContentBlock,
-    ThinkingConfig, ToolSpec,
+    EMPTY_TOOL_RESULT_PLACEHOLDER, ThinkingConfig, ToolSpec, non_empty_tool_text,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -1168,12 +1168,12 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             out.push(serde_json::json!({"role": "assistant", "content": content}));
         }
         ChatMessage::Tool(t) => {
-            let blocks: Vec<Value> = t
+            let mut blocks: Vec<Value> = t
                 .content
                 .into_iter()
                 .map(|b| match b {
                     ContentBlock::Text { text } => {
-                        serde_json::json!({"type": "text", "text": text})
+                        serde_json::json!({"type": "text", "text": non_empty_tool_text(&text)})
                     }
                     ContentBlock::Image { data, mime_type } => {
                         let b64 = super::encode_base64(&data);
@@ -1212,6 +1212,13 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
                     }
                 })
                 .collect();
+            // 修复原因/依据:上游不接受空 `content: []`;无内容块时补占位文本块。
+            if blocks.is_empty() {
+                blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": EMPTY_TOOL_RESULT_PLACEHOLDER,
+                }));
+            }
             out.push(serde_json::json!({
                 "role": "user",
                 "content": [{
@@ -1229,6 +1236,32 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
 mod tests {
     use super::*;
     use crate::request::{CacheBreak, ContentBlock as CB, SystemBlock, SystemBlocks, UserContent};
+
+    /// 回归:空工具结果的 `tool_result` 必须带一个非空文本块。
+    ///
+    /// 修复原因/依据:上游对空内容块/空文本块直接拒收,空 `content: []`
+    /// 同样不合法;无内容块与仅空白两种形态都归一为占位文本块。
+    #[test]
+    fn 空工具结果归一为占位文本块() {
+        use crate::request::{ChatMessage, ToolResult};
+        for content in [vec![], vec![CB::text(" ")]] {
+            let req = ChatRequest {
+                messages: vec![ChatMessage::Tool(ToolResult {
+                    call_id: "c1".into(),
+                    content,
+                    is_error: false,
+                })],
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+            let block = &wire["messages"][0]["content"][0]["content"];
+            assert_eq!(
+                block,
+                &serde_json::json!([{"type": "text", "text": "(no output)"}]),
+                "空工具结果不得产出空块或空文本块"
+            );
+        }
+    }
 
     #[test]
     fn system_gets_cache_control_injected() {

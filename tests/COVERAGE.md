@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 576 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 583 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -58,6 +58,8 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 质量门禁判定(observe/enforce) | — | — | — | ✅(`tests/eval/eval_policy.py` 纯函数 + `test_policy.py` 合成报告 24 条;退化可阻断、infra 不误判) | — |
 | 已修复事故回放与语义差分(Ask/Deny 击穿 / 重定向写 / 默认档语义 / 崩溃恢复 / 工具错误恢复) | `agent.contract.differential`:新旧二进制重放同一 mock 输入,比较回合终态/工具序列/审批/文件副作用/事件类型;INC-002 独立验证重定向写在双防线下都被挡下(Prompt 硬拒绝 + Auto 审批拒绝、不落盘,e82aa4e 询问档只读语义口径);INC-001 独立验证三档 放行/拒绝/放行 且全程不弹审批;需 ZHUYE_DIFF=1 | — | — | ✅(`tests/verification/test_differential.py`:9 类变异及两版同错必被抓 + 语料自洽) | — |
 | Protocol v0 加变体的差分批准通道(wire 事件类型 + rollout 记录类型) | — | — | — | ✅(`event:<TYPE>` / `rollout:<TYPE>` 逐条批准:未批准的新类型必被抓、基线丢失不可豁免、剔除已批准类型后顺序与条数仍严格) | — |
+| 协议形状冻结守卫(`Op` / `EventMsg` / `RolloutRecord` 逐字段;编译期线名清单 ↔ 形状快照 ↔ 双 SDK 类型层) | `zhuye capabilities --json` 的三组 wire 名与 `tests/contracts/protocol_shape.json` 逐名相等且计数一致,双 SDK 类型层逐名收录(`functional/cli/test_cli.py` C4b);静态侧 `scripts/protocol_shape.py --check` 对删变体 / 删改字段 / 改类型 / 新增必填判破坏必红 | — | — | ✅(`tests/test_protocol_contract.py` 19 条:合成源码解析 + 判定矩阵 + 真实快照 ↔ `events.json` 样本表;Rust 侧 `every_generated_wire_name_is_a_real_serde_tag` 与全变体穷举集合相等) | — |
+| 插件 Release 直装(`zhuye plugin install-release`:选包 / 下载 / `SHA256SUMS.txt` 强制校验 / 摘要入账) | 本地 HTTP 桩模拟 Releases API 与附件直链:宿主 triple 选包、`installed_plugins.json.checksum_sha256` 等于归档完整 sha256、缓存内容落地;篡改 / 缺清单拒绝且无记账无缓存;平台不匹配与未发布的可行动报文且不发起下载;参数面(`functional/runtime/test_plugin_release.py` R1–R6) | — | — | ✅(Rust 侧 `release::tests` 8 条,含 wiremock 端到端:成功入账 / 篡改拒绝 / 缺清单 / 404;禁用摘要比对必红) | — |
 | 提示词选择的持久化落盘 | — | — | — | ✅(会话启动落 `prompt_selection_changed` 且 `selection: null`;`prompt_command select` 后追加携带实际选择) | — |
 | 协议事件变异回归(截断 / 字节替换 / 判别子破坏 / 多种子多重变异) | — | — | — | ✅(`event_mutation_fuzz`,默认 1 万次可配置) | — |
 | Rollout 只读目录写失败 | — | — | — | ✅(返回错误、已有会话文件字节不变) | — |
@@ -828,6 +830,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/orchestration/test_goal_queue.py` | 2 条(v1.11 基建#6:队列多 goal) |
 | `functional/persistence/test_memory_v11.py` | 8 条(v1.11 基建#8:deepagents 式记忆 + M5a SQLite 后端) |
 | `functional/runtime/test_plugin_discover.py` | 2 条(v1.11 基建#13:GitHub topic 插件发现;网络用例 ZHUYE_FUNCTIONAL_NETWORK=1 才跑) |
+| `functional/runtime/test_plugin_release.py` | 6 条(插件 Release 直装:宿主 triple 入账 / 显式 triple 与 tag / 校验不一致拒绝 / 缺清单拒绝 / 可行动报文 / 参数面) |
 | `functional/runtime/test_complexity_routing.py` | 2 条(v1.11 桌面#3:复杂度分级路由) |
 | `functional/runtime/test_v110.py` | 12 条(V 组) |
 | `functional/protocol/test_scenarios.py` | 7 条(并行工具及恢复、限流切换、修改审批、中断及迟到回执) |
@@ -859,6 +862,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/orchestration/test_worker_isolation.py` | 4 条(三种工作树创建场景 / Coordinator 便笺路径边界) |
 | `functional/persistence/test_persona_preferences.py` | 5 条(v1.x F19:persona 注入 / 显式关闭 / 偏好 pending 不注入 / accept 后同会话注入 + CLI 状态机 / 跨进程并发拒绝) |
 | `functional/runtime/test_plugin_discover.py` | 2 条(v1.11 基建#13:参数面 / 真网络条件跳) |
+| `functional/runtime/test_plugin_release.py` | 6 条(本地 HTTP 桩模拟 Releases API 与附件直链,全离线) |
 | `functional/runtime/test_complexity_routing.py` | 2 条(v1.11 桌面#3:档位命中映射 / 回退 primary) |
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
@@ -867,7 +871,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/runtime/test_bundled_runtime_plugins.py` | 4 条(默认 `RuntimePlugin` 与 `ui_hints` 握手上报 / 禁用 `btw`/`arena`/`workflow-dag` 隐藏工具 / `[token_budget].per_turn_input_tokens` 预检拦截 / CLI help·`mcp auth`·`update` 路径与 `compact.trigger_ratio` 保留) |
 | `functional/cli/test_cli.py`（含 `test_C20`） | 新增 `eval score/vcr-check`、`skill lock/verify-lock`、`security audit-verify`、`zhuye mcp-serve` 字段级与防篡改校验 |
 | `functional/protocol/test_serve.py`（含 `test_A31`） | 新增 `custom`、`register_hooks`/`hook_invocation_response`/`unregister_hooks`、`unregister_tools`、`fork_at_turn` 扩展 wire 闭环 |
-| **能力覆盖层合计** | **576 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **583 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |

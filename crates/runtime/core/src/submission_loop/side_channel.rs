@@ -36,13 +36,20 @@ pub(super) async fn handle_start_side_channel(
         Ok((id, _cancel)) => {
             let side_id = id.clone();
             tracing::info!(%id, %agent, "side-channel started");
+            // 修复原因/依据:时间戳取注册表句柄的打点(`registry.start` 内唯一
+            // 一次取时),与 `SideChannelStatus` 查询快照及终态事件同一时间源;
+            // 此前现场另取一次 `now_ms()`,毫秒翻边时两者相差 1ms。
+            let started_at_ms = driver
+                .registry()
+                .get(&id)
+                .map_or_else(now_ms, |info| info.started_at_ms);
             let ev = Event::new(
                 sub_id,
                 EventMsg::SideChannelStarted(zhuye_protocol::SideChannelEvent::Started {
                     id,
                     agent_name: agent,
                     prompt,
-                    started_at_ms: now_ms(),
+                    started_at_ms,
                 }),
             );
             shared.emit_both(turn_tx, ev).await;
@@ -207,5 +214,60 @@ mod tests {
             q.msg,
             EventMsg::SideChannelStatus(s) if s.channels.is_empty()
         ));
+    }
+
+    /// 协议 `SideChannelStarted` 的时间戳必须取自注册表句柄的打点,并与查询
+    /// 快照严格相等 —— 同一逻辑属性只允许一个时间源。
+    ///
+    /// 修复原因/依据:此前 Started 事件现场另取一次 `now_ms()`,毫秒翻边时
+    /// 与注册表打点相差 1ms,下游按身份字段做严格相等断言会偶发失败。两次
+    /// 取时的偏差只在翻边处出现,故循环多次以放大捕获概率。
+    #[tokio::test]
+    async fn started_event_timestamp_comes_from_registry_stamp() {
+        use crate::side_channel::{
+            SideChannelDriver, SideChannelEvent as CoreEvent, SideChannelRegistry,
+        };
+        use crate::submission_loop::test_support::new_harness_with;
+
+        let registry = SideChannelRegistry::new();
+        let mut reg_events = registry.subscribe_events();
+        let driver = SideChannelDriver::without_factory(registry);
+        let cfg =
+            crate::config::AgentConfig::new("mock", ".").with_side_channel_driver(driver.clone());
+        let (shared, _state, turn_tx, mut turn_rx, _sub_rx) = new_harness_with(cfg);
+
+        for _ in 0..2000 {
+            handle_start_side_channel(
+                &shared,
+                "sub-sc-ts".into(),
+                &turn_tx,
+                "reviewer".into(),
+                "inspect".into(),
+            )
+            .await;
+            let ev = turn_rx.recv().await.expect("SideChannelStarted");
+            let EventMsg::SideChannelStarted(zhuye_protocol::SideChannelEvent::Started {
+                id,
+                started_at_ms,
+                ..
+            }) = ev.msg
+            else {
+                panic!("expected SideChannelStarted, got {:?}", ev.msg);
+            };
+            let stamp = driver
+                .registry()
+                .get(&id)
+                .expect("快照应存在")
+                .started_at_ms;
+            assert_eq!(started_at_ms, stamp, "Started 事件时间戳必须取注册表打点");
+            // 等终态落定、释放并发名额后再进入下一轮。
+            loop {
+                match reg_events.recv().await {
+                    Ok(CoreEvent::Started { .. }) => continue,
+                    Ok(_) => break,
+                    Err(_) => panic!("注册表事件流不应关闭"),
+                }
+            }
+        }
     }
 }

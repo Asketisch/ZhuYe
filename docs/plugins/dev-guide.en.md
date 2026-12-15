@@ -470,6 +470,24 @@ Sources support five kinds: `github` / `git` / `url` / `file` /
 metadata and preserves your source directory; see
 [`marketplace.en.md`](marketplace.en.md)).
 
+### 6.1 Binary plugins shipped with the main repo's Release: direct install
+
+External binary plugins (`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill`)
+are packaged per platform by `scripts/package_plugin.sh` as
+`zhuye-plugin-<name>-<ver>-<triple>.tar.gz` and published with a `SHA256SUMS.txt` on the
+main repo's Release. Users do not have to pick the asset by hand:
+
+```bash
+zhuye plugin install-release shell --repo Asketisch/ZhuYe          # latest Release, host platform
+zhuye plugin install-release shell --repo Asketisch/ZhuYe --tag v0.1.26 --triple x86_64-unknown-linux-gnu
+```
+
+Asset selection, download and verification live in the engine crate (`zhuye_plugin::release`):
+stable releases win over prereleases, and the archive **must** verify against the
+`SHA256SUMS.txt` of the same Release — a missing manifest or a digest mismatch aborts. A
+Release that uses this path therefore has to publish `SHA256SUMS.txt` alongside its assets
+(`release.yml` already consolidates it).
+
 ---
 
 ## 7. Testing advice (for plugin authors)
@@ -503,7 +521,7 @@ For the Rust part of a plugin repo:
   unset keys fall back to `default` (note `sensitive = true` values are
   passed unredacted to these plugin handlers).
 - **Controlled UI slots (`[ui_hints]`)**: `plugin.toml` (or `RuntimePlugin::ui_hints()`) may declare `[[ui_hints.entries]]` bound strictly to predefined host desktop slots (`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`), specifying `id`, `slot`, `label`, and optional `description` / `command`. Arbitrary UI injection is not permitted.
-- **Generation-isolated hot reload**: `reload_plugins_v2` defaults to `PluginReloadMode::DeferredForActiveSessions` with `SessionGenerationState` staging in `plugin`. Note that session turn hooks (`begin_session_turn` / `finish_session_turn`) are not yet wired into `core` / `exec`, so hot reloads currently swap immediately rather than deferring mid-turn.
+- **Generation-isolated hot reload**: `reload_plugins_v2` defaults to `PluginReloadMode::DeferredForActiveSessions` with `SessionGenerationState` staging in `plugin`. The core session loop calls `begin_session_turn` / `finish_session_turn` at turn start / finish through `SessionTurnLifecycle` (`PluginTurnLifecycleHook` in `session`): a session mid-turn stays pinned to its old generation, and a pending hot reload is applied only once that session has no turn in flight and all sessions are idle.
 - **In-process `RuntimePlugin` extensions**: alongside tools, hooks, and background tasks, `PluginContributions` also supports `PromptSectionContributor` (frozen/dynamic system prompt sections), `LlmTrafficTransform` (bidirectional outbound/stream transforms with `StreamDeltaUnmasker`), `InteractionSource` (pending interaction hydration, e.g. `PlanModePlugin`), `GoalSnapshotSource` (read-only goal snapshot, e.g. `GoalModePlugin`), protocol `OpHandler` hooks, and `PromptCacheInvalidator` / `prompt_tool_descriptions`; `bundled_plugin_enabled_with_profile` evaluates enablement uniformly across `[plugins].profile` (`standard` / `pure`).
 
 ---

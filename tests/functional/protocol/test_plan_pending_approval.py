@@ -107,7 +107,7 @@ def test_C4_乱序与孤儿审批回执(case, sandbox, serve_session, mock_scrip
         events, timeline = drive_plan_turn(session, [{"type": "text", "text": "出方案"}], APPROVE)
         single_terminal(events, "turn_complete")
         pid = timeline.of("plan_ready")[0]
-        switches_before = mode_changes(session.all_events()).count(("plan", "accept_edits"))
+        switches_before = mode_changes(session.all_events()).count(("plan", "auto"))
         if case == "late_revise":
             session.send({"type": "plan_approval", "id": pid, "choice": "revise"})
             poll_absent(session, lambda e: e["msg"].get("type") == "plan_rejected")
@@ -123,7 +123,7 @@ def test_C4_乱序与孤儿审批回执(case, sandbox, serve_session, mock_scrip
         final = session.submit({"type": "user_input", "items": [{"type": "text", "text": "存活探针"}]})
         single_terminal(final, "turn_complete")
         assert "error" not in msg_types(final), msg_types(final)
-        switches_after = mode_changes(session.all_events()).count(("plan", "accept_edits"))
+        switches_after = mode_changes(session.all_events()).count(("plan", "auto"))
         assert switches_after == switches_before == 1, (switches_before, switches_after)
         assert (sandbox.cwd / "c4.txt").exists()
 
@@ -158,7 +158,7 @@ def test_C5_旧plan_id的批准不得命中新plan(sandbox, serve_session, mock_
         approved_ids = timeline.of("plan_approved")
         assert len(approved_ids) == 1 and approved_ids[0] != state["pid1"], timeline.entries
         assert timeline.of("plan_rejected") == [state["pid1"]], timeline.entries
-        assert mode_changes(events).count(("plan", "accept_edits")) == 1, mode_changes(events)
+        assert mode_changes(events).count(("plan", "auto")) == 1, mode_changes(events)
         assert (sandbox.cwd / "c5.txt").read_text() == "C5 产物"
 
 

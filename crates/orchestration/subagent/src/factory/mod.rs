@@ -219,8 +219,9 @@ pub struct SubAgentFactory {
     /// exec bootstrap 创建一个 `Arc` 同时注入父配置与本工厂。
     runtime_registry: Mutex<Option<Arc<zhuye_core::SubagentRuntimeRegistry>>>,
     /// 父会话的审批 waiter / session allow;子代理共享后才能把审批回执
-    /// 路由回真正等待的 gate。
-    approval_context: zhuye_tools::ApprovalContext,
+    /// 路由回真正等待的 gate。`Mutex` + setter:宿主常在构造工厂之后才拿到
+    /// 父配置(桌面 / 插件宿主先建工厂再装配),与 `set_parent_config` 同一模式。
+    approval_context: Mutex<zhuye_tools::ApprovalContext>,
     /// 父会话权限/沙箱策略模板。仅继承安全相关字段,子代理仍保留自己的
     /// 工作区、M4、recorder 和状态槽。
     parent_config: Mutex<Option<AgentConfig>>,
@@ -272,7 +273,7 @@ impl SubAgentFactory {
             worktree_coordinator: Mutex::new(Ok(None)),
             telemetry: Mutex::new(None),
             runtime_registry: Mutex::new(None),
-            approval_context: zhuye_tools::ApprovalContext::default(),
+            approval_context: Mutex::new(zhuye_tools::ApprovalContext::default()),
             parent_config: Mutex::new(None),
         }
     }
@@ -403,7 +404,15 @@ impl SubAgentFactory {
 
     /// 返回与父会话共享的审批路由状态。
     pub fn approval_context(&self) -> zhuye_tools::ApprovalContext {
-        self.approval_context.clone()
+        self.approval_context.lock().clone()
+    }
+
+    /// 注入父会话的审批路由状态。修复原因/依据:此前该字段构造时写死
+    /// 默认实例且无 setter,宿主自建的工厂(如桌面 / 插件宿主)只能靠
+    /// `set_parent_config` 在 spawn 时间接继承,`approval_context()` 读到的
+    /// 仍是另一张表;显式共享后两条路径指向同一组 waiter 与挂起交互表。
+    pub fn set_approval_context(&self, context: zhuye_tools::ApprovalContext) {
+        *self.approval_context.lock() = context;
     }
 
     /// v1.12:设置父会话工作区(子会话 SessionMeta.workspace 继承)。
@@ -681,7 +690,7 @@ impl SubAgentFactory {
             // v1.4 A1:运行注册表在父子间共享同一 Arc —— 孙级 spawn 也登记
             // 进同一张表,`Op::Interrupt { child_id }` 可跨级定向路由。
             runtime_registry: Mutex::new(self.runtime_registry.lock().clone()),
-            approval_context: self.approval_context.clone(),
+            approval_context: Mutex::new(self.approval_context.lock().clone()),
             parent_config: Mutex::new(self.parent_config.lock().clone()),
         }
     }
@@ -851,7 +860,7 @@ impl SubAgentFactory {
         let mut cfg = AgentConfig::new(child_model, workspace)
             .with_session_id(child_thread_id)
             .with_preload_messages(history)
-            .with_approval_context(self.approval_context.clone());
+            .with_approval_context(self.approval_context.lock().clone());
         // 子代理的文件系统沙箱是硬边界:写类工具对越界写保持 PathEscape
         // 硬拒,不走强制审批(ask_tool_forced 会被父级权限规则短路直通,
         // 让子代理模型输出逃逸出写根)。主线程的「越界写经审批」语义不变。

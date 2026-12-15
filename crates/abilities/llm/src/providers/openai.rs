@@ -998,7 +998,7 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             out.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": t.call_id,
-                "content": t.content_as_text(),
+                "content": t.wire_text(),
             }));
         }
     }
@@ -1358,6 +1358,35 @@ mod tests {
             wire["messages"][3]["content"][1]["image_url"]["url"],
             "data:image/png;base64,iVBORw=="
         );
+    }
+
+    /// 回归:空工具结果必须序列化为占位文本,而不是空串。
+    ///
+    /// 修复原因/依据:部分 OpenAI 兼容网关路线对 `"content": ""` 的 tool
+    /// 消息直接返回 400(空信箱场景的 `read_messages` 即稳定触发),空串对
+    /// 模型也无信息量。无内容块与仅空白两种形态都归一为占位。
+    #[test]
+    fn 空工具结果序列化为占位文本而非空串() {
+        use crate::request::{ChatMessage, ChatRequest, ContentBlock, ToolResult};
+        for content in [
+            vec![],
+            vec![ContentBlock::text("")],
+            vec![ContentBlock::text("  \n")],
+        ] {
+            let req = ChatRequest {
+                messages: vec![ChatMessage::Tool(ToolResult {
+                    call_id: "c1".into(),
+                    content,
+                    is_error: false,
+                })],
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(OpenAIRequest::from(req)).unwrap();
+            assert_eq!(
+                wire["messages"][0]["content"], "(no output)",
+                "空工具结果不得以空串上 wire"
+            );
+        }
     }
 
     #[test]

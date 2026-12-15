@@ -189,6 +189,13 @@ enum Command {
     },
     /// 打印版本号并退出。
     Version,
+    /// 打印本二进制的协议能力清单(`Op` / `EventMsg` / `RolloutRecord` 线格式
+    /// 变体全集,编译期取自协议源码;`--json` 供脚本与下游消费)。
+    Capabilities {
+        /// 以 JSON 输出机器可读清单。
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `zhuye skill` 子命令。
@@ -663,6 +670,27 @@ enum PluginAction {
         #[arg(long, value_enum, default_value_t = CliPluginScope::User)]
         scope: CliPluginScope,
     },
+    /// 从 GitHub Release 直装平台匹配的插件包:自动选 triple、下载,并按同批发布的
+    /// `SHA256SUMS.txt` 强制校验(不一致即拒绝)。
+    InstallRelease {
+        /// 插件名(kebab-case),如 `shell` / `kms` / `git-tools`。
+        name: String,
+        /// Release 所在仓库 `owner/repo`。
+        #[arg(long)]
+        repo: String,
+        /// Release tag;缺省取最新 Release。
+        #[arg(long)]
+        tag: Option<String>,
+        /// 目标 triple;缺省为当前宿主。
+        #[arg(long)]
+        triple: Option<String>,
+        /// GitHub API 根(GitHub Enterprise 或测试桩);缺省 `https://api.github.com`。
+        #[arg(long)]
+        api_base: Option<String>,
+        /// 安装作用域(默认:user)。
+        #[arg(long, value_enum, default_value_t = CliPluginScope::User)]
+        scope: CliPluginScope,
+    },
     /// 列出已安装插件(与 config 中的 enabled_plugins 合并)。
     List,
     /// 显示某个插件的元数据(scope / version / install_path / status)。
@@ -1110,6 +1138,21 @@ fn main() -> anyhow::Result<()> {
             PluginAction::Install { path, scope } => {
                 rt.block_on(plugin::install(&path, scope.into()))
             }
+            PluginAction::InstallRelease {
+                name,
+                repo,
+                tag,
+                triple,
+                api_base,
+                scope,
+            } => rt.block_on(plugin::install_release(
+                &name,
+                &repo,
+                tag.as_deref(),
+                triple.as_deref(),
+                api_base.as_deref(),
+                scope.into(),
+            )),
             PluginAction::List => plugin::list(),
             PluginAction::Info { id } => plugin::info(&id),
             PluginAction::Enable { id } => plugin::enable(&id),
@@ -1266,6 +1309,7 @@ fn main() -> anyhow::Result<()> {
             println!("zhuye {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Command::Capabilities { json } => commands::capabilities::run(json),
     }
 }
 

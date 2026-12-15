@@ -101,7 +101,7 @@ The **5 prebuilt standalone plugins** above package executables under `bin/<targ
 All 12 UI-annotated default `RuntimePlugin`s (`PluginUiHints`, every default runtime plugin above except `plan-mode`, `goal-mode`, `smart-prompt`, and `background-watch`) populate predefined host desktop slots (`ExtensionCenter`, `ComposerMenu`, `TelemetryTab`).
 
 - **Plugin profile presets (`[plugins].profile`)**: `"standard"` (default) enables all default-ON runtime and gated plugins; `"pure"` strips all default bundled/gated capabilities not explicitly listed in `[plugins].enabled_plugins` / `--plugin`, leaving pure Agent Loop + unconditional core tools + skills + MCP + hooks.
-- Pure tool-gated flags and `smart-switch` `enabled_plugins` changes require a session restart, whereas in-process `RuntimePlugin`s and disk plugins hot-reload on `[plugins]` / `[plugins.config.<name>]` edits. (While `PluginRuntime` implements `PluginReloadMode::DeferredForActiveSessions`, session turn hooks `begin_session_turn` / `finish_session_turn` are not yet wired into the core loop, so reloads swap immediately.)
+- Pure tool-gated flags and `smart-switch` `enabled_plugins` changes require a session restart, whereas in-process `RuntimePlugin`s and disk plugins hot-reload on `[plugins]` / `[plugins.config.<name>]` edits. (The `PluginReloadMode::DeferredForActiveSessions` state machine in `PluginRuntime` is wired into the core session loop through `SessionTurnLifecycle`: a session mid-turn stays pinned to its old generation, and a pending reload is applied once no session has a turn in flight.)
 
 ⚠️ Note that `plugin-demo`'s directory name is `plugin-demo`, but its
 manifest says `name = "demo"` — **the directory name and the manifest name

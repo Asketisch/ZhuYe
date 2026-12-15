@@ -32,6 +32,13 @@ pub mod stats;
 pub mod submission;
 pub mod text;
 
+/// 编译期生成的线格式变体名单(由 `build.rs` 从枚举源码解析,与 serde tag 同源)。
+///
+/// `zhuye capabilities` 与契约守卫读取这里;常量随源码自动更新,禁止手改。
+pub mod wire {
+    include!(concat!(env!("OUT_DIR"), "/wire_names.rs"));
+}
+
 pub use actor::{Actor, ActorKind, ActorType};
 pub use bash_command::{BASH_COMMAND_KEYS, resolve_bash_command, split_shell_segments};
 pub use error::ProtocolError;

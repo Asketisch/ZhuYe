@@ -35,8 +35,8 @@ def test_A1_完整生命周期_进入_批准_执行(sandbox, serve_session, mock
                                            lambda i, msg: APPROVE)
         single_terminal(events, "turn_complete")
         assert first_event(events, "turn_complete")["msg"]["status"] == "success", msg_types(events)
-        # 模式轨迹:进入批准 → plan;退出批准 → accept_edits。
-        assert mode_changes(events) == [("auto", "plan"), ("plan", "accept_edits")], mode_changes(events)
+        # 模式轨迹:进入批准 → plan;退出批准 → 默认档 auto(accept_edits 已弃用)。
+        assert mode_changes(events) == [("auto", "plan"), ("plan", "auto")], mode_changes(events)
         readys = timeline.of("plan_ready")
         assert len(readys) == 1, timeline.entries
         assert timeline.of("plan_approved") == readys, timeline.entries
@@ -69,8 +69,8 @@ def test_A2_同一回合连续三次打回后批准(sandbox, serve_session, mock
         # 2 次打回,plan_id 与前两份 plan 配对;批准发生在第三份。
         assert timeline.of("plan_rejected") == readys[:2], timeline.entries
         assert timeline.of("plan_approved") == [readys[2]], timeline.entries
-        # 打回期间不切模式;唯一一次切换是批准 → accept_edits。
-        assert mode_changes(events) == [("plan", "accept_edits")], mode_changes(events)
+        # 打回期间不切模式;唯一一次切换是批准 → 默认档 auto(accept_edits 已弃用)。
+        assert mode_changes(events) == [("plan", "auto")], mode_changes(events)
         # 打回期间写被 hook 拒:无文件、错误结果。
         assert not (sandbox.cwd / "nope.txt").exists()
         denied = [e for e in events if e["msg"].get("type") == "tool_call_end"
@@ -201,7 +201,7 @@ def test_A6_进入请求按选择处置(choice, sandbox, serve_session, mock_scr
             second, timeline = drive_plan_turn(session, [{"type": "text", "text": "出方案"}], APPROVE)
             single_terminal(second, "turn_complete")
             assert timeline.of("plan_ready"), timeline.entries
-            assert mode_changes(second) == [("plan", "accept_edits")], mode_changes(second)
+            assert mode_changes(second) == [("plan", "auto")], mode_changes(second)
 
 
 def test_A7_非plan模式直接提交计划(sandbox, serve_session, mock_script) -> None:
@@ -212,7 +212,8 @@ def test_A7_非plan模式直接提交计划(sandbox, serve_session, mock_script)
         events, timeline = drive_plan_turn(session, [{"type": "text", "text": "直接提交"}], APPROVE)
         single_terminal(events, "turn_complete")
         assert timeline.of("plan_ready") and timeline.of("plan_approved"), timeline.entries
-        assert mode_changes(events) == [("auto", "accept_edits")], mode_changes(events)
+        # 会话本就处默认档 auto:「use auto mode」批准后无模式变更(accept_edits 已弃用)。
+        assert mode_changes(events) == [], mode_changes(events)
         assert (sandbox.cwd / "a7.txt").read_text() == "A7 产物"
 
 
@@ -320,8 +321,9 @@ def test_A12_多次打回的会话存活与幂等回执(sandbox, serve_session, 
         single_terminal(events, "turn_complete")
         assert len(timeline.of("plan_ready")) == 3, timeline.entries
         assert (sandbox.cwd / "a12.txt").exists()
+        # 会话本就处默认档 auto:「use auto mode」批准不产生模式变更(accept_edits 已弃用)。
         switches = mode_changes(events)
-        assert switches.count(("auto", "accept_edits")) == 1, switches
+        assert switches == [], switches
         # 迟到 / 重复回执:无 waiter 时静默丢弃,无 error、模式不再变化。
         for pid in timeline.of("plan_ready"):
             session.send({"type": "plan_approval", "id": pid, "choice": "auto_mode"})
@@ -329,5 +331,5 @@ def test_A12_多次打回的会话存活与幂等回执(sandbox, serve_session, 
                       "choice": "auto_mode"})
         final = session.submit({"type": "user_input", "items": [{"type": "text", "text": "存活探针"}]})
         single_terminal(final, "turn_complete")
-        assert mode_changes(session.all_events()).count(("auto", "accept_edits")) == 1
+        assert mode_changes(session.all_events()) == [], mode_changes(session.all_events())
         assert "error" not in msg_types(final), msg_types(final)

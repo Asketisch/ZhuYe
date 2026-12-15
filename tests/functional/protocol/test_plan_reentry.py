@@ -73,11 +73,12 @@ def test_B2_三周期含一次打回_模式轨迹完整落盘(sandbox, serve_ses
     time.sleep(0.8)
     recs = [r for r in rollout_records(sandbox.home) if r.get("type") == "permission_mode_changed"]
     recs.sort(key=lambda r: datetime.fromisoformat(r["at"].replace("Z", "+00:00")))
-    # 轨迹:一(auto→accept_edits) 二(→plan→accept_edits) 三(→plan,打回不动,→accept_edits)。
+    # 轨迹:周期一未进入 plan,批准 auto_mode 时会话已处默认档 auto(无模式变更);
+    # 二(auto→plan→auto) 三(→plan,打回不动,→auto)。
+    # 「use auto mode」的目标档是默认档 `auto`;`accept_edits` 已弃用。
     assert [(r["from"], r["to"]) for r in recs] == [
-        ("auto", "accept_edits"),
-        ("accept_edits", "plan"), ("plan", "accept_edits"),
-        ("accept_edits", "plan"), ("plan", "accept_edits"),
+        ("auto", "plan"), ("plan", "auto"),
+        ("auto", "plan"), ("plan", "auto"),
     ], [(r["from"], r["to"]) for r in recs]
 
 
@@ -103,10 +104,7 @@ def test_B3_重入路径_工具与op等价(path, sandbox, serve_session, mock_sc
                               "choice": "auto_mode"})
             elif path == "set":
                 session.send({"type": "set_permission_mode", "mode": "plan"})
-            else:  # cycle:先回 auto 再两跳(UI 循环 Auto→Prompt→Plan)
-                session.send({"type": "set_permission_mode", "mode": "auto"})
-                wait_any(session, lambda e: e["msg"].get("type") == "permission_mode_changed"
-                         and e["msg"].get("to") == "auto")
+            else:  # cycle:批准后已是默认档 auto,两跳(UI 循环 Auto→Prompt→Plan)
                 session.send({"type": "cycle_permission_mode"})
                 wait_any(session, lambda e: e["msg"].get("type") == "permission_mode_changed"
                          and e["msg"].get("to") == "prompt")
@@ -157,7 +155,7 @@ def test_B4_周期间手动压缩_强制压缩后重入(sandbox, serve_session, 
         assert compacted[0]["before_tokens"] == 4294967295, compacted[0]
         assert compacted[0]["strategy"] == "smart_prune", compacted[0]
         assert timeline.of("plan_ready"), timeline.entries
-        assert mode_changes(second) == [("accept_edits", "plan"), ("plan", "accept_edits")]
+        assert mode_changes(second) == [("auto", "plan"), ("plan", "auto")]
         assert (sandbox.cwd / "b4-2.txt").read_text() == "二"
 
 
@@ -183,7 +181,7 @@ def test_B6_周期间rewind_对话回退_模式与快照不动(sandbox, serve_se
         assert (plan_dir / f"{pid2}.md").read_text().startswith("# plan v2")
         # 文件不回滚、模式不回退。
         assert (sandbox.cwd / "b6.txt").read_text() == "一"
-        assert mode_changes(second) == [("accept_edits", "plan"), ("plan", "accept_edits")]
+        assert mode_changes(second) == [("auto", "plan"), ("plan", "auto")]
 
 
 def test_B7_执行中打断后再入plan_不重放已执行步骤(sandbox, serve_session, mock_script) -> None:

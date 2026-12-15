@@ -305,10 +305,35 @@ async fn session_stream_events_have_monotonic_seq() {
     // 首条提交触发 SessionConfigured,Shutdown 后再收终态。
     let _ = thread.submit(shutdown_sub("s-seq-shut")).await;
 
+    let (stamped_seen, saw_shutdown_complete) =
+        drain_session_stream_asserting_monotonic_seq(&mut session_rx).await;
+    assert!(
+        saw_shutdown_complete,
+        "必须在死线内等到 ShutdownComplete(赋号事件数 {stamped_seen})"
+    );
+    assert!(
+        stamped_seen >= 2,
+        "至少应收到 SessionConfigured 与 ShutdownComplete 两条赋号事件,实际 {stamped_seen}"
+    );
+}
+
+/// 在宽裕死线内持续接收 session 流事件,断言 `seq` 严格 +1 单调,
+/// 返回 `(赋号事件数, 是否见到 ShutdownComplete)`。
+///
+/// 修复原因/依据:此前的循环把单次 300ms 接收超时当作「流已空」直接
+/// `break` —— 慢机上 `SessionConfigured` 与下一条赋号事件之间只要出现一次
+/// 超过 300ms 的空档(首轮提示词装配、模型调用准备都可能),循环就提前退出,
+/// 随即因「至少两条赋号事件」断言失败。接收超时只说明「此刻没有新事件」,
+/// 是否终态只能由 `ShutdownComplete`、流关闭或总死线判定;总死线按慢机
+/// 余量放宽到 30s,快机命中 `ShutdownComplete` 即返回,不拖慢测试。
+async fn drain_session_stream_asserting_monotonic_seq(
+    session_rx: &mut tokio::sync::mpsc::Receiver<zhuye_protocol::Event>,
+) -> (usize, bool) {
     let mut last_seq = 0u64;
     let mut stamped_seen = 0usize;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
+    let mut saw_shutdown_complete = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !saw_shutdown_complete && std::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(300), session_rx.recv()).await {
             Ok(Some(ev)) => {
                 if ev.seq > 0 {
@@ -324,16 +349,60 @@ async fn session_stream_events_have_monotonic_seq() {
                     panic!("session 流事件不允许 seq = 0(必须由扇出出口赋号)");
                 }
                 if matches!(ev.msg, EventMsg::ShutdownComplete) {
-                    break;
+                    saw_shutdown_complete = true;
                 }
             }
             Ok(None) => break,
-            Err(_) => break,
+            // 单次接收超时不是终态:继续等到 ShutdownComplete 或总死线。
+            Err(_) => continue,
         }
     }
+    (stamped_seen, saw_shutdown_complete)
+}
+
+/// 回归:两条赋号事件之间出现 >300ms 空档时,单调序号校验不得提前退出。
+///
+/// 修复原因/依据:原循环把单次接收超时当作流结束,慢机上偶发在只收到
+/// `SessionConfigured` 一条时就退出并断言失败(下游记为抖动用例)。这里
+/// 让 `Shutdown` 延迟 450ms 提交,在校验循环运行期间确定性地制造空档,
+/// 不依赖机器快慢。
+#[tokio::test]
+async fn session_stream_seq_check_tolerates_gap_between_events() {
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::new(StubClient::new(vec![])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let thread = Arc::new(build_thread(registry));
+
+    let mut session_rx = thread.subscribe_session();
+    let _handle = thread.submit(user_input_sub("s-seq-gap", "hi")).await;
+    let delayed_shutdown = tokio::spawn({
+        let thread = Arc::clone(&thread);
+        async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = thread.submit(shutdown_sub("s-seq-gap-shut")).await;
+        }
+    });
+
+    let (stamped_seen, saw_shutdown_complete) =
+        drain_session_stream_asserting_monotonic_seq(&mut session_rx).await;
+    delayed_shutdown.await.expect("延迟提交任务不应 panic");
+    assert!(
+        saw_shutdown_complete,
+        "事件间存在 >300ms 空档时仍必须等到 ShutdownComplete(赋号事件数 {stamped_seen})"
+    );
+    // session 流上带序号的是生命周期事件(SessionConfigured / ShutdownComplete),
+    // 模型增量走 per-turn 通道(seq = 0);旧逻辑在空档后只剩第一条。
     assert!(
         stamped_seen >= 2,
-        "至少应收到 SessionConfigured 与 ShutdownComplete 两条赋号事件,实际 {stamped_seen}"
+        "空档之后仍须收到 ShutdownComplete 这第二条赋号事件,实际 {stamped_seen}"
     );
 }
 

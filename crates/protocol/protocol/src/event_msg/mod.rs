@@ -478,6 +478,7 @@ pub fn default_protocol_capabilities() -> Vec<String> {
 mod tests {
     use super::*;
     use crate::item::{ContentBlock, PermissionMode, PlanId, RiskLevel, ToolOutput, TurnId};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::time::SystemTime;
 
@@ -863,6 +864,141 @@ mod tests {
                 kind: "ext.ping".into(),
                 payload: serde_json::json!({"ok": true}),
             }),
+            // 以下 21 个变体此前长期缺席于本穷举:测试只断言「非空 + 无重复」,
+            // 55 / 76 也恒绿;补入「与编译期 wire 名集合相等」断言后暴露,逐个补齐。
+            EventMsg::AgentMessageReset(AgentMessageResetEvent {
+                reason_code: "reset".into(),
+                retry_in_ms: 0,
+            }),
+            EventMsg::AskUserInput(AskUserInputEvent {
+                request_id: "req-1".into(),
+                prompt: "继续?".into(),
+                secret: Some(false),
+                placeholder: None,
+            }),
+            EventMsg::BackgroundTaskUpdated(BackgroundTaskEvent {
+                task_id: "task-1".into(),
+                kind: "bash".into(),
+                command: "sleep 1".into(),
+                status: BackgroundTaskStatusMirror::Running,
+                exit_code: None,
+                elapsed_ms: 0,
+                output_preview: None,
+                auto_wake: false,
+            }),
+            EventMsg::ExtensionsRescanned(ExtensionsRescannedEvent {
+                skills: 0,
+                commands: false,
+            }),
+            EventMsg::GuardStats(GuardStatsEvent {
+                enabled: true,
+                definitions_blocked: 0,
+                definitions_reviewed: 0,
+                outputs_blocked: 0,
+                outputs_reviewed: 0,
+            }),
+            EventMsg::McpElicitation(McpElicitationEvent {
+                request_id: "elicit-1".into(),
+                server: "demo".into(),
+                message: "填表".into(),
+                kind: McpElicitationKind::Link {
+                    url: "https://example.com".into(),
+                },
+            }),
+            EventMsg::PermissionBubble(PermissionBubbleEvent {
+                tool_name: "bash".into(),
+                args_preview: None,
+                risk: RiskLevel::Medium,
+            }),
+            EventMsg::PromptList(PromptListEvent {
+                available: vec![],
+                current_spec: "default".into(),
+                active_layers: vec![],
+                selection: crate::PromptSelection::Default,
+                profile: "default".into(),
+                fallback_reason: None,
+                groups: vec![],
+            }),
+            EventMsg::PromptSwitched(PromptSwitchedEvent {
+                action: "select".into(),
+                active_layers: vec![],
+                selection: crate::PromptSelection::Default,
+                profile: "default".into(),
+                fallback_reason: None,
+            }),
+            EventMsg::QuotaExhausted(QuotaExhaustedEvent {
+                provider: "openai".into(),
+                label: "main".into(),
+                used_tokens: 0,
+                max_tokens: 0,
+                window_ends_secs: 0,
+            }),
+            EventMsg::Routing(RoutingEvent {
+                kind: RoutingEventKind::Switched,
+                role: "primary".into(),
+                from_credential: None,
+                to_credential: None,
+                reason: "cooldown".into(),
+                cooldown_until_ms: None,
+            }),
+            EventMsg::SideChannelStarted(SideChannelEvent::Started {
+                id: "sc-1".into(),
+                agent_name: "explore".into(),
+                prompt: "survey".into(),
+                started_at_ms: 0,
+            }),
+            EventMsg::SideChannelFinished(SideChannelEvent::Done {
+                id: "sc-1".into(),
+                finished_at_ms: 0,
+                summary: None,
+            }),
+            EventMsg::SideChannelStatus(SideChannelStatusSnapshot { channels: vec![] }),
+            EventMsg::SubagentProgress(SubagentProgressEvent {
+                child_id: "child-1".into(),
+                role: "worker".into(),
+                kind: SubagentProgressKind::Message,
+                text: "ok".into(),
+                call_id: None,
+            }),
+            EventMsg::SubagentStatus(SubagentStatusEvent { children: vec![] }),
+            EventMsg::TaskBudgetSnapshot(TaskBudgetSnapshotEvent {
+                task_id: "task-1".into(),
+                turn_id: crate::TurnId::new(),
+                estimated_tokens: 0,
+                actual_tokens: 0,
+                reserved_tokens: 0,
+                unknown_estimated_tokens: 0,
+                unknown_calls: 0,
+                estimate_overrun_tokens: 0,
+                dispatched_subagents: 0,
+            }),
+            EventMsg::ToolCallEnd(ToolCallEndEvent {
+                call_id: "call-1".into(),
+                output: ToolOutput {
+                    content: vec![ContentBlock::text("ok")],
+                    is_error: false,
+                    metadata: serde_json::json!({}),
+                    elapsed_ms: 0,
+                },
+                is_error: false,
+                elapsed_ms: 0,
+                child_id: None,
+                args: None,
+            }),
+            EventMsg::ToolCallOutputDelta(ToolCallOutputDeltaEvent {
+                call_id: "call-1".into(),
+                delta: "chunk".into(),
+                is_stderr: false,
+            }),
+            EventMsg::ToolExecutionRequest(ToolExecutionRequestEvent {
+                call_id: "call-1".into(),
+                tool: "bash".into(),
+                args: serde_json::json!({}),
+            }),
+            EventMsg::TurnRewound(TurnRewoundEvent {
+                to_turn_id: None,
+                truncated_after: 0,
+            }),
         ];
         for v in &all {
             assert!(!v.discriminant().is_empty());
@@ -872,6 +1008,15 @@ mod tests {
         d.sort();
         d.dedup();
         assert_eq!(d.len(), all.len());
+        // 手工穷举的变体集合必须与编译期从源码生成的 wire 名集合完全一致:
+        // 新增变体却漏进本穷举,或 build.rs 解析漏项,这里都会暴露。
+        let constructed: BTreeSet<&'static str> = d.into_iter().collect();
+        let generated: BTreeSet<&'static str> =
+            crate::wire::EVENT_MSG_WIRE_NAMES.iter().copied().collect();
+        assert_eq!(
+            constructed, generated,
+            "EventMsg 手工穷举与编译期 wire 名清单不一致"
+        );
     }
 
     #[test]

@@ -643,7 +643,7 @@ fn push_message(m: ChatMessage, out: &mut Vec<Value>) {
             // 块占位,而非字节数组文本)。
             out.push(serde_json::json!({
                 "role": "tool",
-                "content": t.content_as_text(),
+                "content": t.wire_text(),
             }));
         }
     }
@@ -703,6 +703,25 @@ fn push_user(u: UserContent, out: &mut Vec<Value>) {
 mod tests {
     use super::*;
     use crate::request::SystemBlocks;
+
+    /// 回归:空工具结果的 tool 消息 `content` 不得为空串。
+    ///
+    /// 修复原因/依据:与 OpenAI Chat 同源 —— 部分兼容网关拒绝空串工具
+    /// 结果(400);线格式层统一归一为占位文本。
+    #[test]
+    fn 空工具结果输出归一为占位文本() {
+        use crate::request::{ChatMessage, ChatRequest, ToolResult};
+        let req = ChatRequest {
+            messages: vec![ChatMessage::Tool(ToolResult {
+                call_id: "c1".into(),
+                content: vec![],
+                is_error: false,
+            })],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(OllamaRequest::from(req)).unwrap();
+        assert_eq!(wire["messages"][0]["content"], "(no output)");
+    }
 
     #[test]
     fn tool_images_follow_the_complete_tool_result_batch() {

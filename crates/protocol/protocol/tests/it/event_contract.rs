@@ -163,3 +163,62 @@ fn populated_event_fields_round_trip_without_loss() {
         assert_eq!(actual, sample, "事件 {name} 的完整字段发生变化");
     }
 }
+
+/// 测试侧独立解析的 EventMsg 变体集合必须等于编译期(`build.rs`)生成的 wire 名集合。
+///
+/// 两处解析互为对照:`build.rs` 漏项或口径漂移,`zhuye capabilities` 报出的
+/// 清单就会少变体,这里直接红灯。
+#[test]
+fn compiled_wire_names_match_independent_source_parse() {
+    let parsed = rust_event_types();
+    let generated: BTreeSet<String> = zhuye_protocol::wire::EVENT_MSG_WIRE_NAMES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    assert_eq!(
+        parsed, generated,
+        "build.rs 与测试侧的 EventMsg 解析结果不一致"
+    );
+}
+
+/// 编译期生成的每个 wire 名都必须是真实 serde tag。
+///
+/// 以 `{"type": name}` 反序列化:单元变体直接成功;带字段的变体报「missing
+/// field」;唯独不允许出现 `unknown variant` —— 那说明生成清单里有不存在的
+/// tag(解析口径失效或 rename 未同步),下游照清单发请求必然被拒。
+#[test]
+fn every_generated_wire_name_is_a_real_serde_tag() {
+    fn assert_all_tags_are_real<T: serde::de::DeserializeOwned>(enum_name: &str, names: &[&str]) {
+        for name in names {
+            let error = match serde_json::from_value::<T>(json!({ "type": name })) {
+                Ok(_) => continue,
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                !error.contains("unknown variant"),
+                "{enum_name} 的编译期 wire 名 `{name}` 不是真实 serde tag:{error}"
+            );
+        }
+    }
+    assert_all_tags_are_real::<zhuye_protocol::Op>("Op", zhuye_protocol::wire::OP_WIRE_NAMES);
+    assert_all_tags_are_real::<EventMsg>("EventMsg", zhuye_protocol::wire::EVENT_MSG_WIRE_NAMES);
+    assert_all_tags_are_real::<zhuye_protocol::RolloutRecord>(
+        "RolloutRecord",
+        zhuye_protocol::wire::ROLLOUT_RECORD_WIRE_NAMES,
+    );
+
+    // 探针自检:不存在的 tag 必须确实报 `unknown variant`,否则上面的断言空转。
+    fn assert_unknown_tag_is_rejected<T: serde::de::DeserializeOwned>(enum_name: &str) {
+        let rejects = serde_json::from_value::<T>(json!({ "type": "not_a_real_variant_v1" }))
+            .map(|_| ())
+            .expect_err("未知 tag 竟被接受")
+            .to_string();
+        assert!(
+            rejects.contains("unknown variant"),
+            "{enum_name} 对未知 tag 的报错不是 unknown variant:{rejects}"
+        );
+    }
+    assert_unknown_tag_is_rejected::<zhuye_protocol::Op>("Op");
+    assert_unknown_tag_is_rejected::<EventMsg>("EventMsg");
+    assert_unknown_tag_is_rejected::<zhuye_protocol::RolloutRecord>("RolloutRecord");
+}

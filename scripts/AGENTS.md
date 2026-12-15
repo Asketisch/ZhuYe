@@ -74,6 +74,9 @@
 | `check_brand_names.py` | 品牌名手动扫描（工作树 + 提交历史；豁免须窄至 `EXEMPT_PATTERNS` 与 `EXEMPT_SCOPED_PATTERNS`，2026-12-13 起移出 CI/e2e 非门禁） |
 | `check_stale_doc_phrases.py` | 作废说法门禁：扫描现状文档是否残留 `STALE_PHRASES`（进 `docs-gate.yml`） |
 | `check_agents_map.py` | AGENTS 地图、治理文档链接、行数预算、路径断言与映射表 CI 门禁（进 `docs-gate.yml`） |
+| `check_protocol_counts.py` | 协议变体计数门禁：按 `check_docs` 同口径从源码提取 `Op` / `EventMsg` 全集数，核对正式文档里的计数表述（进 `docs-gate.yml`） |
+| `export_dependency_mirror.py` | 嵌套 workspace 依赖镜像：导出可直接粘贴到下游根 `Cargo.toml` 的 `[workspace.dependencies]` / `[workspace.lints]` 块（`--prefix zhuye-agent/` 改写 path）；`--check <下游根>` 做语义级奇偶（缺键 / 版本与 features 漂移 / 别名指向 / lints / 被继承的 `workspace.package` 字段），供 CLI / Desktop / Flow 升级 `zhuye-agent` 时统一调用 |
+| `protocol_shape.py` | 协议形状快照与冻结守卫：`--write` 生成 / `--check` 校验 `tests/contracts/protocol_shape.json`（删变体 / 删改字段 / 改类型 / 新增必填即红）；`diff <旧> <新>` 输出跨版本接线差异（进 `docs-gate.yml`） |
 | `fetch-models-dev.sh` | 拉取 models.dev 原始 api.json 生成 `crates/abilities/llm/assets/api.json.gz` + `.meta`（聚合由 `crates/abilities/llm/src/models_dev.rs` 加载期完成） |
 | `dev/ime-test/` | 非脚本开发辅助（独立 Rust 小程序，不进 workspace，排查中文 IME 终端 panic） |
 

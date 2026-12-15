@@ -600,13 +600,13 @@ def test_A8b_plan审批_工具路径全链路(serve_session, mock_script) -> Non
         ready = first_event(evs, "plan_ready")
         assert ready is not None, f"未见 plan_ready:{msg_types(evs)}"
         assert state["approved"], "未回 plan_approval"
-        # 审批落地:权限模式切 accept_edits + 发 plan_approved。
-        # 注意:工具路径下这两个事件落在**turn 自己的通道**上(sub_id = turn 的
+        # 审批落地:发 plan_approved。会话本就处默认档 auto,「use auto mode」
+        # 批准后模式不变(accept_edits 已弃用),不应出现 permission_mode_changed。
+        # 注意:工具路径下 plan_approved 落在**turn 自己的通道**上(sub_id = turn 的
         # submission id),不是全局事件 —— 与 `set_permission_mode` op 路径
         # (走 apply_permission_mode_change,id 为空)不同。
         pmc = first_event(evs, "permission_mode_changed")
-        assert pmc is not None, f"未见 permission_mode_changed:{msg_types(evs)}"
-        assert pmc["msg"].get("to") == "accept_edits", f"权限模式未切:{pmc['msg']}"
+        assert pmc is None, f"已是默认档 auto,批准不应产生模式切换:{pmc['msg']}"
         approved = first_event(evs, "plan_approved")
         assert approved is not None, f"Exit 方向审批应发 plan_approved:{msg_types(evs)}"
         assert approved["msg"].get("plan_id") == ready["msg"]["plan_id"], (
@@ -1334,11 +1334,11 @@ def test_A29_plan审批revise_拒绝分支(serve_session, mock_script) -> None:
         assert rejected is not None, "revise 未触发 plan_rejected"
         assert rejected["msg"].get("plan_id") == pid1, rejected["msg"]
 
-        # 留在 plan 模式:未发生 accept_edits 权限切换。
+        # 留在 plan 模式:未发生任何「切出 plan」的权限切换。
         accept = [
             e for e in s.global_events()
             if e.get("msg", {}).get("type") == "permission_mode_changed"
-            and e["msg"].get("to") == "accept_edits"
+            and e["msg"].get("from") == "plan"
         ]
         assert not accept, "revise 不应切出 plan 模式"
 

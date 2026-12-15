@@ -4534,6 +4534,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "skills",
  "subagent",
  "tar",

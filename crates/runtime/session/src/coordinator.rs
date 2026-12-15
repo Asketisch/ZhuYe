@@ -89,6 +89,10 @@ pub fn configure_plugin_subagents(
 ) {
     // 修复原因:插件子代理此前回落到默认策略,会绕过父会话的严格工具记录。
     factory.set_parent_config(parent.clone());
+    // 修复原因/依据:显式共享父会话审批上下文(waiter / session allow /
+    // 挂起交互表)。宿主先建工厂再装配时,仅靠 spawn 期的策略继承不足以
+    // 让 `factory.approval_context()` 与父会话指向同一张表。
+    factory.set_approval_context(parent.approval_context.clone());
     if parent.m4.as_ref().is_some_and(|m4| m4.recorder.is_some()) {
         factory.set_rollout_base(
             rollout_base.map_or_else(zhuye_rollout::path::default_base, Path::to_path_buf),
@@ -223,6 +227,50 @@ mod tests {
         assert!(
             prompt.ends_with(&footer),
             "footer must be an ordered suffix of the prompt"
+        );
+    }
+
+    /// 回归:插件子代理工厂必须与父会话共享同一份审批上下文。
+    ///
+    /// 修复原因/依据:工厂的 `approval_context` 此前构造时写死默认实例且
+    /// 无 setter —— 宿主自建的插件工厂与父会话各持一张 waiter / 挂起交互
+    /// 表,插件子代理发出的审批在父会话侧查不到、回执也路由不回去。
+    #[test]
+    fn 插件子代理工厂共享父会话审批上下文() {
+        use tokio_util::sync::CancellationToken;
+        use zhuye_tools::ApprovalContext;
+
+        let factory = SubAgentFactory::new(
+            zhuye_protocol::ThreadId::new(),
+            "stub",
+            Arc::new(zhuye_llm::ModelRegistry::new()),
+            None,
+            Arc::new(ToolRegistry::default()),
+            CancellationToken::new(),
+            None,
+        );
+        let parent =
+            AgentConfig::new("stub", ".").with_approval_context(ApprovalContext::default());
+        configure_plugin_subagents(
+            &factory,
+            &ToolRegistry::default(),
+            &parent,
+            &ZhuyeConfig::default(),
+            None,
+        );
+        assert!(
+            Arc::ptr_eq(
+                &factory.approval_context().waiters,
+                &parent.approval_context.waiters
+            ),
+            "插件工厂必须共享父会话的审批 waiter 表"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &factory.approval_context().pending,
+                &parent.approval_context.pending
+            ),
+            "插件工厂必须共享父会话的挂起交互注册表"
         );
     }
 }

@@ -41,12 +41,18 @@
 - `bundled_plugin_enabled_with_profile(name, profile, enabled, disabled)`(兼容旧封装 `bundled_plugin_enabled`):显式禁用 > 显式启用 > `PluginProfile::Pure` 关闭非白名单默认插件 > `BUNDLED_PLUGIN_DEFAULTS`(共 23 项，含默认开启的 `plan-mode`、`goal-mode`、`smart-prompt`) 默认开关;`bundled_tool_gates_with_profile(profile, enabled, disabled)` 是「插件名 → builtin 工具门」映射的**唯一维护处**,新增门控插件时同步默认表与该函数。
 - 判定不依赖插件安装(纯名字比对，支持 bare 名与 `@builtin` 后缀)；门控工具门不热重载，`RuntimePlugin` 支持 `[plugins]` 热重挂。
 
+### 5. 远程插件安装必须经过校验和
+
+- `release::install_from_release` 是 Release 直装的唯一入口。资产名按 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` 解析(`parse_plugin_asset` 以已知架构段定位 triple 起点,版本段可含 `-beta.1`),有正式版时只在正式版里择优;附件流式落临时文件(`MAX_ASSET_BYTES` 限长),**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验,缺清单 / 缺条目 / 摘要不一致一律拒绝,且不触碰插件缓存与 `installed_plugins.json`。摘要不一致返回结构化 `PluginError::ChecksumMismatch`,CLI 据此补可行动指引。
+- 校验通过的摘要经 `PluginManager::record_checksum` 写入 `InstallationEntry.checksum_sha256`;本地安装不经校验,保持 `None`。
+
 ## 核心文件导航
 
 | 文件 | 一句话职责 |
 |---|---|
 | `src/manifest.rs` | manifest schema 唯一权威 |
 | `src/identifier.rs` | `PluginId` / `MarketplaceName` 标识符 |
+| `src/release.rs` | GitHub Release 插件资产直装:资产名解析与择优(正式版优先)、限长下载、按 `SHA256SUMS.txt` 强制校验、摘要经 `PluginManager::record_checksum` 入账 |
 | `src/bundled.rs` | 门控型 / 默认开关 bundled 插件判定与工具门构造(单一事实源,含 `model-routing` / `smart-switch` / `background-watch` / 扩展内建插件套件默认开启) |
 | `src/privacy_masking.rs` | `privacy-masking` 默认插件（可逆密钥/PII 出站脱敏 + 流式与工具参数还原 + 审计计数;`safe_markers` 承载 `[sanitize].marker`,自定义标记不被二次掩码) |
 | `src/spill_locator.rs` | `spill-locator` 默认插件（`fetch_artifact` 按线程作用域读取溢出工件） |

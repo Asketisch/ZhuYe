@@ -3,7 +3,7 @@
 <p align="center">  <b>中文</b> · <a href="cli.en.md">English</a>  </p>
 
 > `zhuye` 二进制的子命令全量一览与用法。单一 `zhuye` 二进制由
-> `cli` crate 产出,共 25 个顶层子命令,**不含 `tui` 子命令**
+> `cli` crate 产出,共 26 个顶层子命令,**不含 `tui` 子命令**
 > (TUI 已拆至独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) /
 > [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)),
 > **也没有 `import` 子命令**。
@@ -53,6 +53,7 @@
 | `update` | 打印升级说明(不联网) |
 | `init` | 在当前目录生成 AGENTS.md 项目说明(agent 上下文锚点) |
 | `version` | 打印版本号并退出 |
+| `capabilities` | 打印本二进制的协议能力清单（`Op` / `EventMsg` / `RolloutRecord` 线格式变体全集，编译期取自协议源码；`--json` 供脚本与下游消费） |
 
 ## exec —— headless 单轮
 
@@ -106,6 +107,13 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 `project` / `local` / `managed`;本地安装 ID 为 `name@inline`)、`list`、
 `info <id>`、`enable <id>`、`disable <id>`、`uninstall <id> [--scope ...]
 --yes`、`show <id>`。其中 `BUNDLED_PLUGIN_DEFAULTS` 登记的 **23 项**内置与门控插件（如 `plan-mode`、`goal-mode`、`smart-prompt`、`web-search`、`notebook` 等）无需预先 `install` 即可直接 `list`（标注 `[builtin]`）/ `info` / `enable` / `disable`（写入 `[plugins].disabled_plugins`）。
+
+`zhuye plugin install-release <name> --repo <owner/repo> [--tag <tag>] [--triple <triple>]
+[--api-base <url>] [--scope ...]` 从 GitHub Release 直装平台包:按宿主 triple(或显式
+`--triple`)在附件里选 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`(有正式版取最高正式版),
+流式下载后**强制**对照同批发布的 `SHA256SUMS.txt` 校验,缺清单或摘要不一致即拒绝且不留痕;
+校验通过的摘要记入 `installed_plugins.json` 的 `checksum_sha256`,安装 ID 同本地直装
+(`<name>@inline`)。
 
 `zhuye plugin marketplace` 管理插件市场:`add <名> --from
 <github|git|url|file|directory>`(`--repo` / `--url` / `--ref` / `--sha` /

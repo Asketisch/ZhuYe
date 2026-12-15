@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import shlex
 import time
 
@@ -113,6 +114,49 @@ def test_C4_doctor与version(sandbox) -> None:
     ver = run_cli(sandbox, "version", timeout=30)
     assert ver.returncode == 0, f"version 退出码={ver.returncode}:{ver.stderr}"
     assert "zhuye" in ver.stdout.lower(), f"version 输出异常:{ver.stdout!r}"
+
+
+def test_C4b_capabilities协议能力清单三方对齐(sandbox) -> None:
+    """`zhuye capabilities --json` 的线格式变体全集 = 协议形状快照,且双 SDK 类型层逐名收录。
+
+    对齐链:协议源码 →(`build.rs` 编译期生成)→ 二进制清单 →(本用例)→
+    `tests/contracts/protocol_shape.json` 与 `sdks/{python,typescript}` 类型层。
+    任何一环脱节(清单漏变体 / 快照过期 / SDK 未收录)都在这里红灯。
+    """
+    require_binary()
+    root = pathlib.Path(__file__).resolve().parents[3]
+    human = run_cli(sandbox, "capabilities", timeout=30)
+    assert human.returncode == 0, f"capabilities 退出码={human.returncode}:{human.stderr}"
+    assert "protocol v" in human.stdout and "Op" in human.stdout and "EventMsg" in human.stdout, (
+        f"capabilities 人读输出缺组:{human.stdout!r}"
+    )
+
+    raw = run_cli(sandbox, "capabilities", "--json", timeout=30)
+    assert raw.returncode == 0, f"capabilities --json 退出码={raw.returncode}:{raw.stderr}"
+    doc = json.loads(raw.stdout)
+    version = run_cli(sandbox, "version", timeout=30).stdout.split()[-1]
+    assert doc["zhuye_version"] == version, f"清单版本 {doc['zhuye_version']!r} 与 `zhuye version` 不一致"
+    assert isinstance(doc["protocol_version"], int) and doc["protocol_version"] >= 1, doc
+
+    snapshot = json.loads((root / "tests/contracts/protocol_shape.json").read_text(encoding="utf-8"))
+    py_proto = (root / "sdks/python/zhuye/protocol.py").read_text(encoding="utf-8")
+    ts_proto = (root / "sdks/typescript/src/protocol.ts").read_text(encoding="utf-8")
+    for key, count_key, enum_name, py_fmt, ts_fmt in (
+        ("ops", "op_count", "Op", 'Literal["{}"]', "type: '{}'"),
+        ("events", "event_count", "EventMsg", '"{}"', "'{}'"),
+        ("rollout_records", "rollout_record_count", "RolloutRecord", None, None),
+    ):
+        expected = list(snapshot["enums"][enum_name]["variants"])
+        assert doc[key] == expected, f"{enum_name}:二进制清单与协议形状快照不一致"
+        assert doc[count_key] == len(expected), f"{count_key} 与清单长度不一致"
+        if py_fmt:
+            # 与 `scripts/release_sdk.sh check_docs` 同口径:SDK 类型层逐名收录。
+            assert [name for name in expected if py_fmt.format(name) not in py_proto] == [], (
+                f"Python SDK 类型层缺少 {enum_name} 变体"
+            )
+            assert [name for name in expected if ts_fmt.format(name) not in ts_proto] == [], (
+                f"TypeScript SDK 类型层缺少 {enum_name} 变体"
+            )
 
 
 def test_C5_session_search_跨会话全文搜索(sandbox, serve_session, mock_script) -> None:

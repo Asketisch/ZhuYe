@@ -16,8 +16,8 @@
 引擎事实依据(写用例前已逐条核对源码):
 - 修订循环在**同一 turn 内**:revise → 引擎把 ExitPlanMode 的工具输出
   改写为「留在 Plan 模式,按反馈修改后重新提交」→ 模型继续 → 再调
-  ExitPlanMode → 新 plan_id → 新 plan_ready。批准 auto_mode→accept_edits,
-  manual_approve→prompt。
+  ExitPlanMode → 新 plan_id → 新 plan_ready。批准 auto_mode→auto(默认档,
+  accept_edits 已弃用),manual_approve→prompt。
 - plan 事件两条通道:plan_request / plan_ready / plan_draft_updated 在
   turn 通道;plan_approved / plan_rejected / permission_mode_changed 走
   session 扇出(工具路径下携带 turn 的 sub id,op 路径携带对应 op 的

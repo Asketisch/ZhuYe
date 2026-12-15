@@ -44,11 +44,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install pytest
+      - run: pip install pytest pyyaml
       # 质量门禁策略判定(P0)与差分验证器变异自测(P1)纳入调度器自检。
       # 文档相关检查(test_release_catalog / update_coverage_count /
       # sync_plugin_tables --check)已迁至 docs-gate.yml 常驻运行。
-      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential tests.test_cross_platform_guards tests.test_release_gate
+      # test_workflow_guards 需 PyYAML:workflow 语法 / 路径过滤器 / cargo 包名与
+      # 测试过滤器 / 运行时归档 pattern 的源码守卫(LESSONS「构建、CI 与测试探针同步」)。
+      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential tests.test_cross_platform_guards tests.test_release_gate tests.test_workflow_guards tests.test_protocol_contract tests.test_dependency_mirror
 
 
   # F12(gap-report §6):框架 CI 此前全 ubuntu —— Windows/macOS 上的原生

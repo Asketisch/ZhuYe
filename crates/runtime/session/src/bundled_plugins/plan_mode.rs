@@ -70,7 +70,7 @@ const WRAPUP_PLAN_REMINDER: &str = "You have reached the maximum number of tool-
 /// Plan 审批方向，决定同一个 [`PlanApprovalChoice`] 落入哪个目标权限模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanDirection {
-    /// `ExitPlanMode`：离开 Plan 模式进入执行（`AutoMode` -> `AcceptEdits`，`ManualApprove` -> `Prompt`）。
+    /// `ExitPlanMode`：离开 Plan 模式进入执行（`AutoMode` -> `Auto`，`ManualApprove` -> `Prompt`）。
     Exit,
     /// `EnterPlanMode`：进入 `PermissionMode::Plan`。
     Enter,
@@ -433,7 +433,8 @@ impl PlanPluginRuntimeState {
             PlanApprovalChoice::AutoMode | PlanApprovalChoice::ManualApprove => {
                 let target_mode = match direction {
                     PlanDirection::Exit => match choice {
-                        PlanApprovalChoice::AutoMode => PermissionMode::AcceptEdits,
+                        // 「use auto mode」落到默认档:`AcceptEdits` 已弃用且语义并入 `Auto`。
+                        PlanApprovalChoice::AutoMode => PermissionMode::Auto,
                         PlanApprovalChoice::ManualApprove => PermissionMode::Prompt,
                         PlanApprovalChoice::Revise => unreachable!(),
                     },
@@ -1473,5 +1474,49 @@ mod tests {
             resolve_plan_markdown_from_texts(&empty, &[]),
             FALLBACK_PLAN_MARKDOWN
         );
+    }
+
+    /// 回归:计划批准的「use auto mode」必须切到默认档 `Auto`,而不是已弃用的 `AcceptEdits`。
+    ///
+    /// 修复原因/依据:`AcceptEdits` 仅保留线/rollout 兼容,语义已并入 `Auto`
+    /// (见 `PermissionMode::auto_approves_tool`);引擎自己切到弃用档,会让
+    /// 客户端在计划批准后看到 `[accept_edits]`,被迫在写入入口做归一化。
+    #[tokio::test]
+    async fn 计划批准_use_auto_mode_切到默认档而非弃用档() {
+        let mode = Arc::new(RwLock::new(PermissionMode::Plan));
+        let state = PlanPluginRuntimeState {
+            gate: Arc::new(PlanApprovalGate::new()),
+            host: None,
+            fallback_permission_mode: Some(Arc::clone(&mode)),
+            fallback_workspace: PathBuf::from("."),
+            prompt_library: Arc::new(RwLock::new(zhuye_prompt::library())),
+            turn_states: Mutex::new(HashMap::new()),
+            active_plan: Arc::new(Mutex::new(None)),
+        };
+        state
+            .apply_approval_choice(
+                PlanApprovalChoice::AutoMode,
+                PlanId::new(),
+                PlanDirection::Exit,
+                "sub-auto",
+            )
+            .await;
+        assert_eq!(
+            *mode.read(),
+            PermissionMode::Auto,
+            "「use auto mode」必须落到默认档 Auto"
+        );
+
+        // 「manually approve edits」的目标档不受影响。
+        *mode.write() = PermissionMode::Plan;
+        state
+            .apply_approval_choice(
+                PlanApprovalChoice::ManualApprove,
+                PlanId::new(),
+                PlanDirection::Exit,
+                "sub-manual",
+            )
+            .await;
+        assert_eq!(*mode.read(), PermissionMode::Prompt);
     }
 }

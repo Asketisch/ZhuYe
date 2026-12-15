@@ -115,7 +115,7 @@ def test_F3_执行完成后跨进程resume继续周期(sandbox, serve_session, m
         second, timeline = drive_plan_turn(session2, [{"type": "text", "text": "周期二"}], APPROVE)
         single_terminal(second, "turn_complete")
         assert timeline.of("plan_request") and timeline.of("plan_approved"), timeline.entries
-        assert mode_changes(second) == [("auto", "plan"), ("plan", "accept_edits")]
+        assert mode_changes(second) == [("auto", "plan"), ("plan", "auto")]
         assert (sandbox.cwd / "f3-2.txt").read_text() == "周期二产物"
 
 

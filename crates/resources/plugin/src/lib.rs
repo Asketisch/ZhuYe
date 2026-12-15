@@ -30,6 +30,7 @@ pub mod manifest;
 pub mod marketplace;
 pub mod native;
 pub mod privacy_masking;
+pub mod release;
 pub mod runtime;
 pub mod skill_curator;
 pub mod spill_locator;
@@ -44,6 +45,7 @@ pub use bundled::{
     bundled_plugin_enabled_with_profile, bundled_tool_gates, bundled_tool_gates_with_profile,
     compute_plugin_capabilities_snapshot, is_bundled_plugin,
 };
+pub use capabilities::host_target_triple;
 pub use capabilities::{
     CapabilityError, LoadedPlugin,
     agents::LoadedAgent,
@@ -74,6 +76,11 @@ pub use native::{
     ToolSpecTransform, TrafficTransformError, compute_sections_fingerprint,
 };
 pub use privacy_masking::{PrivacyMaskingConfig, PrivacyMaskingPlugin, PrivacyVault};
+pub use release::{
+    CHECKSUM_FILE, DEFAULT_API_BASE, ParsedAsset, ReleaseAsset, ReleaseInstall, ReleaseLocator,
+    install_from_release, parse_plugin_asset, parse_sha256_sums, select_asset, sha256_file,
+    verify_against_sums,
+};
 pub use runtime::{
     PluginBootstrapOptions, PluginReloadMode, PluginReloadOptions, PluginReloadOutcome,
     PluginRuntime, RuntimePluginExtras, RuntimePluginSinks, SessionGenerationState,

@@ -81,6 +81,45 @@ impl Drop for GroupedChild {
     }
 }
 
+/// 当前进程的真实用户 ID;Windows 无对应概念,返回 `None`。
+#[cfg(unix)]
+pub fn current_uid() -> Option<u32> {
+    Some(rustix::process::getuid().as_raw())
+}
+
+/// Windows 无 POSIX uid。
+#[cfg(not(unix))]
+pub fn current_uid() -> Option<u32> {
+    None
+}
+
+/// 探测进程是否存活(`kill(pid, 0)` 语义):进程存在即视为存活,无权限
+/// 信号也算存活;`pid <= 1` 或探测出错时保守返回 `true`。
+///
+/// 修复原因/依据:coordinator scratchpad 按 pid 命名且只建不删,需要在不
+/// 引入新依赖的前提下判断「拥有该目录的进程是否已退出」,才能安全回收
+/// 孤儿目录。
+#[cfg(unix)]
+pub fn process_is_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return true;
+    }
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return true;
+    };
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
+/// Windows 无等价的零成本探测:保守视为存活,调用方不得据此删除任何目录。
+#[cfg(not(unix))]
+pub fn process_is_alive(pid: u32) -> bool {
+    let _ = pid;
+    true
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

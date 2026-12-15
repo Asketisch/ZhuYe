@@ -45,7 +45,7 @@ def test_W1_三次打回后批准_修订请求含反馈(dialect, sandbox, serve_
         readys = timeline.of("plan_ready")
         assert len(readys) == 3 and len(set(readys)) == 3, timeline.entries
         assert timeline.of("plan_rejected") == readys[:2], timeline.entries
-        assert mode_changes(events) == [("plan", "accept_edits")], mode_changes(events)
+        assert mode_changes(events) == [("plan", "auto")], mode_changes(events)
         assert (sandbox.cwd / "w1.txt").read_text() == "W1 产物"
         # 修订后的第一次请求(第 3 次 POST)携带改写文本与反馈。
         flat = json.dumps(gateway.requests[2], ensure_ascii=False)

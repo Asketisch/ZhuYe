@@ -155,7 +155,7 @@ pub(crate) fn build_cursor_run(req: &ChatRequest) -> BuiltCursorRun {
             ChatMessage::Tool(tr) => {
                 if let Some(pos) = pending_calls.iter().position(|id| id == &tr.call_id) {
                     pending_calls.remove(pos);
-                    let raw_text = tr.content_as_text();
+                    let raw_text = tr.wire_text();
                     let parsed_result: Value = serde_json::from_str(&raw_text)
                         .unwrap_or_else(|_| Value::String(raw_text.clone()));
                     let mut obj = json!({

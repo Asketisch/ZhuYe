@@ -9,6 +9,7 @@
 **重构测试布局或 release 归档命名时，同步更新 `.github/workflows/` 过滤器与匹配模式。**
 - 证据：`dc8c38b`（2026-12-12，nightly 下载发布基线仅按前缀匹配误取独立插件包）、`2256a31`（2026-12-14，集成测试并入 `tests/it` 后 `ci.yml` nightly 过滤参数含空格未加引号触发 YAML 解析错误致零 job 启动）。
 - 检查动作：改动 `tests/`、`plugins/` 打包命名或 `scripts/` 后，执行 YAML 校验并核对 `.github/workflows/ci.yml` 与 `release*.yml` 中的 `--exact`/模块过滤与包名通配符。
+- L2 守卫：`tests/test_workflow_guards.py`（ci.yml `runner-tests`）——workflow 必须可被 YAML 解析（语法错 = 零 job 静默跳过）、`paths*` 静态前缀指向真实路径、所有 `cargo -p` 包名与 `cargo test --test <目标> <过滤器>` 解析到真实测试（过滤器匹配零测试时 cargo 退出码为 0）、运行时归档 `--pattern` 不命中 `zhuye-plugin-*`。
 - Seen 2× (2026-12-12, 2026-12-14).
 
 **放宽或重定义生产 fail-closed 触发条件时，同轮排查以旧条件为故障探针的测试。**
@@ -36,4 +37,4 @@
 
 ## 已归档 / 已接管（Retired / Superseded）
 
-- **文档计数 / 表格 / 协议 Op 全集 / 作废措辞同步漂移**（retired 2026-12-14）：已由 `.github/workflows/docs-gate.yml` 中 `scripts/sync_plugin_tables.py --check`、`tests/update_coverage_count.py --check`、`scripts/release_sdk.sh check_docs` 与 `scripts/check_stale_doc_phrases.py` 自动化门禁强制接管（历史凭证：`049b237`、`ae1f0ce`、`cd21df9`、`5745371`）。
+- **文档计数 / 表格 / 协议 Op 全集 / 作废措辞同步漂移**（retired 2026-12-14）：已由 `.github/workflows/docs-gate.yml` 中 `scripts/sync_plugin_tables.py --check`、`tests/update_coverage_count.py --check`、`scripts/release_sdk.sh check_docs`、`scripts/check_protocol_counts.py`（`Op` / `EventMsg` 全集数的散文表述）与 `scripts/check_stale_doc_phrases.py` 自动化门禁强制接管（历史凭证：`049b237`、`ae1f0ce`、`cd21df9`、`5745371`）。

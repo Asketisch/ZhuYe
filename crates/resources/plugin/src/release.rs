@@ -1,0 +1,909 @@
+//! GitHub Release 插件资产直装:列资产 → 按插件名与目标 triple 选包 → 流式下载 →
+//! 对照同批发布的 `SHA256SUMS.txt` 强制校验 → 交给 [`PluginManager::install_local`]。
+//!
+//! 修复原因/依据:外部二进制插件(shell / kms / git-tools / computer-use /
+//! memory-distill)按平台发布为 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`,
+//! 此前用户只能自己在 Release 附件里找对 triple、手动下载、再
+//! `zhuye plugin install <path>`——选错平台或下到残包都要等运行期才发现,
+//! `InstallationEntry::checksum_sha256` 也因此恒为 `None`。本模块把这条分发链
+//! 下沉到 plugin crate:
+//!
+//! - triple 由调用方给定(CLI 传宿主 triple),资产名解析与版本择优是纯函数;
+//! - 校验和只认同一 Release 的 `SHA256SUMS.txt`(`release.yml` 汇总逐包 `.sha256`
+//!   后发布),缺清单或摘要不一致一律拒绝——远程插件是可执行代码,不做无校验安装;
+//! - 校验通过的摘要写入 `checksum_sha256`,作为该次安装的 provenance。
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::errors::{PluginError, Result};
+use crate::identifier::{MarketplaceName, PluginId};
+use crate::manager::PluginManager;
+use crate::state::{InstallationEntry, PluginScope};
+
+/// Release 附件的固定前缀(与 `scripts/package_plugin.sh` 的 `OUT_BASE` 一致)。
+pub const ASSET_PREFIX: &str = "zhuye-plugin-";
+/// Release 汇总的校验和清单文件名(`release.yml` 合并逐包 `.sha256` 后发布)。
+pub const CHECKSUM_FILE: &str = "SHA256SUMS.txt";
+/// 公共 GitHub API 根(GitHub Enterprise / 测试桩经 [`ReleaseLocator::with_api_base`] 覆盖)。
+pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+/// 单个附件的字节上限:附件流式落盘,上限只防异常响应把磁盘写满。
+pub const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 校验和清单 / Release 元数据 JSON 的字节上限。
+const MAX_SMALL_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+/// 已知 CPU 架构段:资产名里 triple 的起点(版本段可能带 `-beta.1` 这类连字符,
+/// 不能简单按「第 N 段」切)。
+const KNOWN_ARCHES: &[&str] = &[
+    "x86_64",
+    "aarch64",
+    "i686",
+    "i586",
+    "arm",
+    "armv7",
+    "riscv64gc",
+    "riscv64",
+    "loongarch64",
+    "powerpc64",
+    "powerpc64le",
+    "s390x",
+];
+
+/// Release 定位:`owner/repo` + 可选 tag(缺省取 latest)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseLocator {
+    /// `owner/repo`。
+    pub repo: String,
+    /// Release tag;`None` = 最新 Release。
+    pub tag: Option<String>,
+    /// API 根,缺省 [`DEFAULT_API_BASE`]。
+    pub api_base: String,
+}
+
+impl ReleaseLocator {
+    /// 解析 `owner/repo`(也接受完整的 `https://github.com/owner/repo`)与可选 tag。
+    pub fn parse(repo: &str, tag: Option<&str>) -> Result<Self> {
+        let trimmed = repo.trim().trim_end_matches('/');
+        let repo = trimmed
+            .strip_prefix("https://github.com/")
+            .or_else(|| trimmed.strip_prefix("http://github.com/"))
+            .unwrap_or(trimmed);
+        let (owner, name) = repo
+            .split_once('/')
+            .filter(|(owner, name)| valid_repo_segment(owner) && valid_repo_segment(name))
+            .ok_or_else(|| {
+                PluginError::Validation(format!(
+                    "--repo 需为 owner/repo 形态(收到 {repo:?});owner / name 只允许字母、数字、- _ ."
+                ))
+            })?;
+        if let Some(tag) = tag
+            && (tag.is_empty() || tag.chars().any(char::is_whitespace) || tag.contains('/'))
+        {
+            return Err(PluginError::Validation(format!(
+                "--tag 不能为空、含空白或 `/`(收到 {tag:?})"
+            )));
+        }
+        Ok(Self {
+            repo: format!("{owner}/{name}"),
+            tag: tag.map(str::to_string),
+            api_base: DEFAULT_API_BASE.to_string(),
+        })
+    }
+
+    /// 覆盖 API 根(GitHub Enterprise 或测试桩)。
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Release 元数据接口:`/repos/{owner}/{repo}/releases/tags/{tag}` 或 `/releases/latest`。
+    pub fn release_api_url(&self) -> String {
+        match &self.tag {
+            Some(tag) => format!("{}/repos/{}/releases/tags/{tag}", self.api_base, self.repo),
+            None => format!("{}/repos/{}/releases/latest", self.api_base, self.repo),
+        }
+    }
+}
+
+/// 校验 repo 段:非空且只含安全字符(该段会拼进 URL 与错误信息)。
+fn valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains('/')
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// Release 中的一个附件(只保留直装需要的字段)。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReleaseAsset {
+    /// 附件文件名,如 `zhuye-plugin-shell-0.1.26-aarch64-apple-darwin.tar.gz`。
+    pub name: String,
+    /// 附件字节数(GitHub 可能缺省)。
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// 公网下载地址(302 到对象存储,客户端需跟随重定向)。
+    #[serde(default)]
+    pub browser_download_url: String,
+}
+
+/// GitHub Releases API 的响应骨架。
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+/// 资产名拆解结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAsset {
+    /// 插件名(kebab-case)。
+    pub plugin: String,
+    /// 版本段(可含 `-beta.1` 这类预发布后缀)。
+    pub version: String,
+    /// 目标 triple,如 `x86_64-unknown-linux-gnu`。
+    pub triple: String,
+}
+
+/// 解析 `zhuye-plugin-<name>-<version>-<triple>.tar.gz`。
+///
+/// 版本段 = 第一个形如 `数字.数字.数字` 起头的段;triple = 其后第一个已知架构段
+/// 起到结尾(至少 `arch-vendor-os` 三段)。插件名不可能是别的形态:manifest 强制
+/// kebab-case 且以字母开头。
+pub fn parse_plugin_asset(file_name: &str) -> Option<ParsedAsset> {
+    let stem = file_name
+        .strip_prefix(ASSET_PREFIX)?
+        .strip_suffix(".tar.gz")?;
+    let segments: Vec<&str> = stem.split('-').collect();
+    let version_at = segments.iter().position(|segment| {
+        let mut parts = segment.split('.');
+        (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        })
+    })?;
+    let triple_at = version_at
+        + 1
+        + segments[version_at + 1..]
+            .iter()
+            .position(|segment| KNOWN_ARCHES.contains(segment))?;
+    if version_at == 0 || triple_at + 3 > segments.len() {
+        return None;
+    }
+    Some(ParsedAsset {
+        plugin: segments[..version_at].join("-"),
+        version: segments[version_at..triple_at].join("-"),
+        triple: segments[triple_at..].join("-"),
+    })
+}
+
+/// 语义化版本比较(数字段逐位比较;预发布后缀按字符串序,小于正式版)。
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let core = |v: &str| {
+        v.split('-')
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let (pre_a, pre_b) = (a.contains('-'), b.contains('-'));
+    core(a)
+        .cmp(&core(b))
+        .then_with(|| pre_b.cmp(&pre_a))
+        .then_with(|| a.cmp(b))
+}
+
+/// 在 Release 资产里选出 `<plugin>` + `<triple>` 的附件:有正式版取最高正式版,
+/// 只有预发布时才取最高预发布。
+pub fn select_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    plugin: &str,
+    triple: &str,
+) -> Result<&'a ReleaseAsset> {
+    let candidates: Vec<(ParsedAsset, &ReleaseAsset)> = assets
+        .iter()
+        .filter_map(|asset| {
+            parse_plugin_asset(&asset.name)
+                .filter(|parsed| parsed.plugin == plugin && parsed.triple == triple)
+                .map(|parsed| (parsed, asset))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(PluginError::Validation(describe_missing_asset(
+            assets, plugin, triple,
+        )));
+    }
+    // 有正式版就只在正式版里择优:预发布包只在 Release 没有任何正式包时才作为候选。
+    // 修复原因/依据:按纯 semver,`0.1.27-beta.1` 高于 `0.1.26`;但这里装的是可执行
+    // 代码,「静默装上 beta 包」比「少用一个预发布版本」风险大得多。
+    let (stable, prerelease): (Vec<_>, Vec<_>) = candidates
+        .iter()
+        .partition(|(parsed, _)| !parsed.version.contains('-'));
+    let pool = if stable.is_empty() {
+        &prerelease
+    } else {
+        &stable
+    };
+    pool.iter()
+        .max_by(|(a, _), (b, _)| compare_versions(&a.version, &b.version))
+        .map(|(_, asset)| *asset)
+        .ok_or_else(|| PluginError::Validation(describe_missing_asset(assets, plugin, triple)))
+}
+
+/// 「找不到可用资产」的可行动错误:区分「插件未发布」与「平台不匹配」。
+fn describe_missing_asset(assets: &[ReleaseAsset], plugin: &str, triple: &str) -> String {
+    let parsed: Vec<ParsedAsset> = assets
+        .iter()
+        .filter_map(|asset| parse_plugin_asset(&asset.name))
+        .collect();
+    let other_triples: Vec<&str> = parsed
+        .iter()
+        .filter(|p| p.plugin == plugin && p.triple != triple)
+        .map(|p| p.triple.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !other_triples.is_empty() {
+        return format!(
+            "Release 未发布插件 {plugin} 的 {triple} 包(仅有 {});请换平台或从源码构建",
+            other_triples.join(", ")
+        );
+    }
+    let published: Vec<&str> = parsed
+        .iter()
+        .map(|p| p.plugin.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if published.is_empty() {
+        format!("Release 未发布任何 {ASSET_PREFIX}* 插件附件,无法安装 {plugin}")
+    } else {
+        format!(
+            "Release 未发布插件 {plugin};可用插件:{}",
+            published.join(", ")
+        )
+    }
+}
+
+/// 解析 `sha256sum` 风格清单(`<hex>  <file>` 或 `<hex> *<file>`)→ 文件名 → 小写摘要。
+pub fn parse_sha256_sums(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (digest, name) = line.split_once(char::is_whitespace)?;
+            let name = name.trim_start_matches([' ', '*']);
+            (digest.len() == 64
+                && digest.chars().all(|c| c.is_ascii_hexdigit())
+                && !name.is_empty())
+            .then(|| (name.to_string(), digest.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
+/// 流式计算文件 SHA-256。
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path).map_err(|e| PluginError::StateIo {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|e| PluginError::StateIo {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+/// 对照清单校验下载件;通过则返回其小写摘要。
+///
+/// 摘要不一致返回结构化的 [`PluginError::ChecksumMismatch`](调用方可按变体匹配并给出
+/// 「重新下载 / 核对清单」一类的指引);清单缺条目或缺文件属入参校验问题,返回
+/// [`PluginError::Validation`]。
+pub fn verify_against_sums(sums_text: &str, asset_name: &str, file: &Path) -> Result<String> {
+    let sums = parse_sha256_sums(sums_text);
+    let Some(expected) = sums.get(asset_name) else {
+        return Err(PluginError::Validation(format!(
+            "{CHECKSUM_FILE} 中没有 {asset_name} 的摘要条目(共 {} 条),拒绝安装",
+            sums.len()
+        )));
+    };
+    let actual = sha256_file(file)?;
+    if *expected != actual {
+        return Err(PluginError::ChecksumMismatch {
+            expected: expected.clone(),
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
+/// 一次成功的 Release 直装结果。
+#[derive(Debug, Clone)]
+pub struct ReleaseInstall {
+    /// 装入的 plugin id(`<name>@inline`,与本地直装同一身份)。
+    pub id: PluginId,
+    /// 记账条目(`checksum_sha256` 已填入校验通过的摘要)。
+    pub entry: InstallationEntry,
+    /// 选中的附件。
+    pub asset: ReleaseAsset,
+}
+
+/// 从 GitHub Release 安装 `<plugin>` 的 `<triple>` 包:列资产 → 选包 → 下载 → 校验 → 安装。
+///
+/// 任一步失败都不留下半成品:下载件在临时目录,校验失败时尚未触碰插件缓存与
+/// `installed_plugins.json`。
+pub async fn install_from_release(
+    manager: &mut PluginManager,
+    locator: &ReleaseLocator,
+    plugin: &str,
+    triple: &str,
+    scope: PluginScope,
+) -> Result<ReleaseInstall> {
+    if plugin.is_empty()
+        || plugin.starts_with('-')
+        || !plugin
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(PluginError::Validation(format!(
+            "插件名必须是 kebab-case(收到 {plugin:?})"
+        )));
+    }
+    let release: GithubRelease = serde_json::from_slice(
+        &http_get_bytes(&locator.release_api_url(), MAX_SMALL_RESPONSE_BYTES).await?,
+    )
+    .map_err(|e| PluginError::Validation(format!("Release 元数据不是合法 JSON:{e}")))?;
+    let asset = select_asset(&release.assets, plugin, triple)?.clone();
+    // 远程插件是可执行代码:没有校验和清单就不装,不做「尽力而为」降级。
+    let sums_asset = release
+        .assets
+        .iter()
+        .find(|candidate| candidate.name == CHECKSUM_FILE)
+        .ok_or_else(|| {
+            PluginError::Validation(format!(
+                "Release 缺少 {CHECKSUM_FILE},拒绝安装未经校验的远程插件 {plugin}"
+            ))
+        })?
+        .clone();
+    if asset.browser_download_url.is_empty() || sums_asset.browser_download_url.is_empty() {
+        return Err(PluginError::Http(
+            "Release 附件缺少 browser_download_url".into(),
+        ));
+    }
+
+    // 后缀必须是 .tar.gz:`install_local` 靠后缀识别归档并走安全解包,无后缀会被当成目录。
+    let archive = tempfile::Builder::new()
+        .suffix(".tar.gz")
+        .tempfile()
+        .map_err(|e| PluginError::StateIo {
+            path: std::env::temp_dir(),
+            source: e,
+        })?;
+    let bytes = http_download(&asset.browser_download_url, MAX_ASSET_BYTES, archive.path()).await?;
+    if bytes == 0 {
+        return Err(PluginError::Validation(format!(
+            "附件 {} 下载为空,已拒绝安装",
+            asset.name
+        )));
+    }
+    let sums_text = String::from_utf8(
+        http_get_bytes(&sums_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES).await?,
+    )
+    .map_err(|_| PluginError::Validation(format!("{CHECKSUM_FILE} 不是 UTF-8 文本")))?;
+    let checksum_sha256 = verify_against_sums(&sums_text, &asset.name, archive.path())?;
+
+    let (id, entry) = manager.install_local(archive.path(), &MarketplaceName::inline(), scope)?;
+    manager.record_checksum(&id, scope, &checksum_sha256)?;
+    let entry = manager
+        .entries_for(&id)
+        .into_iter()
+        .find(|candidate| candidate.scope == scope)
+        .cloned()
+        .unwrap_or(entry);
+    Ok(ReleaseInstall { id, entry, asset })
+}
+
+/// GET 并限长读入内存(Release 元数据 / 校验和清单这类小响应)。
+async fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut collected = Vec::new();
+    http_stream(url, max_bytes, &mut |chunk| {
+        collected.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
+    Ok(collected)
+}
+
+/// GET 并限长流式落盘,返回写入字节数(插件附件可达数百 MiB,不进内存)。
+async fn http_download(url: &str, max_bytes: u64, path: &Path) -> Result<u64> {
+    let mut file = std::fs::File::create(path).map_err(|e| PluginError::StateIo {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    http_stream(url, max_bytes, &mut |chunk| {
+        std::io::Write::write_all(&mut file, chunk).map_err(|e| PluginError::StateIo {
+            path: path.to_path_buf(),
+            source: e,
+        })
+    })
+    .await
+}
+
+/// 共享 HTTP 客户端:大附件下载耗时,整体超时放宽到 15 分钟、连接超时 30 秒。
+///
+/// GitHub API 对缺少 `User-Agent` 的请求返回 403,故必须显式带上。
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(900))
+            .user_agent(concat!("zhuye/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// GET 限长读取的共同实现:每个分片交给 `sink`,累计超过上限即中止。
+async fn http_stream(
+    url: &str,
+    max_bytes: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
+    let mut response = http_client()
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .map_err(|e| PluginError::Http(format!("GET {url} 失败:{e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(PluginError::Http(format!(
+            "GET {url} 返回 {}:可能是不存在的 Release / 仓库,或触发 API 限流",
+            status.as_u16()
+        )));
+    }
+    if let Some(length) = response.content_length()
+        && length > max_bytes
+    {
+        return Err(PluginError::Validation(format!(
+            "{url} 声明长度 {length} 超过上限 {max_bytes} 字节,已拒绝"
+        )));
+    }
+    let mut total: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| PluginError::Http(format!("读取 {url} 响应体失败:{e}")))?
+    {
+        total += chunk.len() as u64;
+        if total > max_bytes {
+            return Err(PluginError::Validation(format!(
+                "{url} 超过上限 {max_bytes} 字节,已中止下载"
+            )));
+        }
+        sink(&chunk)?;
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn asset(name: &str, url: Option<&str>) -> ReleaseAsset {
+        ReleaseAsset {
+            name: name.to_string(),
+            size: None,
+            browser_download_url: url.unwrap_or("https://dl.example.invalid/x").to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_kebab_names_preflags_and_multi_vendor_triples() {
+        let parsed =
+            parse_plugin_asset("zhuye-plugin-git-tools-0.1.26-aarch64-apple-darwin.tar.gz")
+                .expect("应解析");
+        assert_eq!(
+            (
+                parsed.plugin.as_str(),
+                parsed.version.as_str(),
+                parsed.triple.as_str()
+            ),
+            ("git-tools", "0.1.26", "aarch64-apple-darwin")
+        );
+        let parsed = parse_plugin_asset(
+            "zhuye-plugin-computer-use-0.2.0-beta.1-x86_64-unknown-linux-gnu.tar.gz",
+        )
+        .expect("应解析预发布版本");
+        assert_eq!(
+            (
+                parsed.plugin.as_str(),
+                parsed.version.as_str(),
+                parsed.triple.as_str()
+            ),
+            ("computer-use", "0.2.0-beta.1", "x86_64-unknown-linux-gnu")
+        );
+    }
+
+    #[test]
+    fn rejects_non_plugin_archives() {
+        for name in [
+            "zhuye-aarch64-apple-darwin.tar.gz",
+            "zhuye-plugin-shell-0.1.26-aarch64-apple-darwin.zip",
+            "zhuye-plugin-shell-aarch64-apple-darwin.tar.gz",
+            "zhuye-plugin-0.1.26-aarch64-apple-darwin.tar.gz",
+            "zhuye-plugin-shell-0.1.26-darwin.tar.gz",
+        ] {
+            assert!(
+                parse_plugin_asset(name).is_none(),
+                "{name} 不应被当作插件附件"
+            );
+        }
+    }
+
+    #[test]
+    fn selects_highest_version_and_explains_missing_assets() {
+        let assets = vec![
+            asset(
+                "zhuye-plugin-shell-0.1.25-x86_64-unknown-linux-gnu.tar.gz",
+                None,
+            ),
+            asset(
+                "zhuye-plugin-shell-0.1.26-x86_64-unknown-linux-gnu.tar.gz",
+                Some("v26"),
+            ),
+            asset(
+                "zhuye-plugin-shell-0.1.27-beta.1-x86_64-unknown-linux-gnu.tar.gz",
+                Some("pre"),
+            ),
+            asset("zhuye-plugin-kms-0.1.26-aarch64-apple-darwin.tar.gz", None),
+            asset("SHA256SUMS.txt", None),
+        ];
+        let chosen = select_asset(&assets, "shell", "x86_64-unknown-linux-gnu").expect("应选中");
+        assert_eq!(chosen.browser_download_url, "v26", "正式版高于预发布版");
+
+        let message = select_asset(&assets, "kms", "x86_64-unknown-linux-gnu")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("仅有 aarch64-apple-darwin"), "{message}");
+        let message = select_asset(&assets, "browser", "x86_64-unknown-linux-gnu")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("可用插件:kms, shell"), "{message}");
+    }
+
+    #[test]
+    fn checksum_verification_rejects_tampered_and_unlisted_files() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let file = dir.path().join("payload.bin");
+        std::fs::write(&file, b"hello").unwrap();
+        let digest = sha256_file(&file).unwrap();
+        let sums = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n{digest} *payload.bin\n"
+        );
+        assert_eq!(
+            verify_against_sums(&sums, "payload.bin", &file).unwrap(),
+            digest
+        );
+        assert!(
+            verify_against_sums("abc  x", "payload.bin", &file)
+                .unwrap_err()
+                .to_string()
+                .contains("没有 payload.bin 的摘要条目")
+        );
+        std::fs::write(&file, b"hellO").unwrap();
+        assert!(matches!(
+            verify_against_sums(&sums, "payload.bin", &file),
+            Err(PluginError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn locator_validates_repo_and_tag() {
+        let locator =
+            ReleaseLocator::parse("https://github.com/Asketisch/ZhuYe/", Some("v0.1.26")).unwrap();
+        assert_eq!(locator.repo, "Asketisch/ZhuYe");
+        assert!(
+            locator
+                .release_api_url()
+                .ends_with("/repos/Asketisch/ZhuYe/releases/tags/v0.1.26")
+        );
+        assert!(
+            ReleaseLocator::parse("Asketisch/ZhuYe", None)
+                .unwrap()
+                .release_api_url()
+                .ends_with("/releases/latest")
+        );
+        for bad in ["ZhuYe", "a/b/c", "../etc/passwd", "a b/c"] {
+            assert!(ReleaseLocator::parse(bad, None).is_err(), "{bad} 应被拒绝");
+        }
+        assert!(ReleaseLocator::parse("a/b", Some("v1/../x")).is_err());
+        assert!(ReleaseLocator::parse("a/b", Some("")).is_err());
+    }
+
+    // ── 端到端(wiremock 桩):元数据 → 选包 → 下载 → 校验 → install_local → 记账 ──
+
+    const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+    const OTHER_TRIPLE: &str = "aarch64-apple-darwin";
+
+    /// 内存里构建合法插件归档:`<name>/plugin.toml` + 一个负载文件。
+    fn build_plugin_tar_gz(name: &str, version: &str) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, body) in [
+            (
+                format!("{name}/plugin.toml"),
+                format!("name = \"{name}\"\nversion = \"{version}\"\n").into_bytes(),
+            ),
+            (format!("{name}/payload.txt"), b"payload".to_vec()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, body.as_slice())
+                .expect("写入归档条目");
+        }
+        builder
+            .into_inner()
+            .expect("封口 tar")
+            .finish()
+            .expect("封口 gz")
+    }
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// 本平台包 + 另一平台包的文件名与内容。
+    fn release_files() -> (String, Vec<u8>, String, Vec<u8>) {
+        (
+            format!("zhuye-plugin-demo-0.1.0-{TRIPLE}.tar.gz"),
+            build_plugin_tar_gz("demo", "0.1.0"),
+            format!("zhuye-plugin-demo-0.1.0-{OTHER_TRIPLE}.tar.gz"),
+            build_plugin_tar_gz("demo", "0.1.0"),
+        )
+    }
+
+    /// 起桩:`latest` 元数据 + 各附件直链;`sums = None` 表示该 Release 没发校验和清单。
+    async fn mount_release(server: &MockServer, files: [(&str, &Vec<u8>); 2], sums: Option<&str>) {
+        let base = server.uri();
+        let mut assets = Vec::new();
+        for (name, _) in &files {
+            assets.push(serde_json::json!({
+                "name": name,
+                "size": files[0].1.len(),
+                "browser_download_url": format!("{base}/dl/{name}"),
+            }));
+        }
+        if sums.is_some() {
+            assets.push(serde_json::json!({
+                "name": CHECKSUM_FILE,
+                "size": 0,
+                "browser_download_url": format!("{base}/dl/{CHECKSUM_FILE}"),
+            }));
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/releases/latest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"tag_name": "v9.9.9", "assets": assets})),
+            )
+            .mount(server)
+            .await;
+        for (name, body) in files {
+            Mock::given(method("GET"))
+                .and(path(format!("/dl/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_slice()))
+                .mount(server)
+                .await;
+        }
+        if let Some(sums) = sums {
+            Mock::given(method("GET"))
+                .and(path(format!("/dl/{CHECKSUM_FILE}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(sums.to_string()))
+                .mount(server)
+                .await;
+        }
+    }
+
+    fn locator(server: &MockServer) -> ReleaseLocator {
+        ReleaseLocator::parse("acme/widgets", None)
+            .expect("定位")
+            .with_api_base(server.uri())
+    }
+
+    #[tokio::test]
+    async fn release_install_downloads_verifies_and_records_checksum() {
+        let server = MockServer::start().await;
+        let (name, archive, other_name, other) = release_files();
+        let sums = format!(
+            "{}  {other_name}\n{}  {name}\n",
+            sha256_bytes(&other),
+            sha256_bytes(&archive)
+        );
+        mount_release(
+            &server,
+            [(&name, &archive), (&other_name, &other)],
+            Some(&sums),
+        )
+        .await;
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+
+        let installed = install_from_release(
+            &mut manager,
+            &locator(&server),
+            "demo",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect("直装应成功");
+        assert_eq!(installed.id.to_string(), "demo@inline");
+        assert_eq!(installed.asset.name, name);
+        assert_eq!(installed.entry.version, "0.1.0");
+        assert_eq!(
+            installed.entry.checksum_sha256.as_deref(),
+            Some(sha256_bytes(&archive).as_str()),
+            "记账条目必须带校验通过的摘要"
+        );
+        assert!(installed.entry.install_path.join("payload.txt").is_file());
+        // 摘要已落盘:重新加载后仍在。
+        let reloaded = PluginManager::load(root.path()).expect("重新加载");
+        assert_eq!(
+            reloaded.entries_for(&installed.id)[0]
+                .checksum_sha256
+                .as_deref(),
+            Some(sha256_bytes(&archive).as_str())
+        );
+        // 同 (id, scope) 重复安装被拒,不会产生第二份缓存。
+        assert!(
+            install_from_release(
+                &mut manager,
+                &locator(&server),
+                "demo",
+                TRIPLE,
+                PluginScope::User
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(manager.list_installed().len(), 1);
+
+        // 平台不匹配:错误里列出已有平台,且不发起下载。
+        let message = install_from_release(
+            &mut manager,
+            &locator(&server),
+            "demo",
+            "riscv64gc-unknown-linux-gnu",
+            PluginScope::User,
+        )
+        .await
+        .expect_err("缺包应报错")
+        .to_string();
+        assert!(
+            message.contains("仅有 aarch64-apple-darwin, x86_64-unknown-linux-gnu"),
+            "{message}"
+        );
+        let downloads = server
+            .received_requests()
+            .await
+            .expect("请求记录")
+            .iter()
+            .filter(|request| request.url.path() == format!("/dl/{name}"))
+            .count();
+        // 首次安装 + 重复安装尝试各下载一次;平台不匹配那次不得再下载。
+        assert_eq!(downloads, 2);
+    }
+
+    #[tokio::test]
+    async fn release_install_rejects_tampered_assets_without_touching_state() {
+        let server = MockServer::start().await;
+        let (name, archive, other_name, other) = release_files();
+        // 清单里本平台包的摘要是别的文件的:模拟下载损坏或附件被替换。
+        let tampered = format!(
+            "{}  {other_name}\n{}  {name}\n",
+            sha256_bytes(&other),
+            sha256_bytes(b"replaced")
+        );
+        mount_release(
+            &server,
+            [(&name, &archive), (&other_name, &other)],
+            Some(&tampered),
+        )
+        .await;
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+        let message = install_from_release(
+            &mut manager,
+            &locator(&server),
+            "demo",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect_err("篡改应被拒")
+        .to_string();
+        assert!(message.contains("checksum 不匹配"), "{message}");
+        assert!(
+            manager.list_installed().is_empty(),
+            "校验失败不得留下安装记录"
+        );
+        assert!(
+            !root.path().join("cache").exists(),
+            "校验失败不得触碰插件缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_install_requires_a_published_checksum_manifest() {
+        let server = MockServer::start().await;
+        let (name, archive, other_name, other) = release_files();
+        mount_release(&server, [(&name, &archive), (&other_name, &other)], None).await;
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+        let message = install_from_release(
+            &mut manager,
+            &locator(&server),
+            "demo",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect_err("缺清单应被拒")
+        .to_string();
+        assert!(message.contains("缺少 SHA256SUMS.txt"), "{message}");
+        assert!(manager.list_installed().is_empty());
+
+        // 不存在的 tag:HTTP 404 要以可读错误浮出,而不是 panic 或静默成功。
+        let missing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/releases/tags/v0.0.1"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&missing)
+            .await;
+        let locator = ReleaseLocator::parse("acme/widgets", Some("v0.0.1"))
+            .unwrap()
+            .with_api_base(missing.uri());
+        let message =
+            install_from_release(&mut manager, &locator, "demo", TRIPLE, PluginScope::User)
+                .await
+                .expect_err("404 应报错")
+                .to_string();
+        assert!(message.contains("404"), "{message}");
+    }
+}
