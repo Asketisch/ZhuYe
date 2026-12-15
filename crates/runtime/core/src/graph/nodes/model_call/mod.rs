@@ -49,6 +49,17 @@ fn retry_budget_exhausted(elapsed: Duration) -> bool {
 
 /// `model_call` —— 调用 LLM 并流式返回响应。
 pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<GraphNode> {
+    // 修复原因/依据：恢复会话或上回合已触发预算上限后，必须在步号推进和 LLM 请求前直接熔断，
+    // 防止每次 `--resume` 仍白白发送一轮模型调用。
+    if crate::config::is_token_budget_exceeded(
+        &ctx.session_usage,
+        &ctx.session_total_tokens_u64,
+        &ctx.token_budget,
+    ) {
+        state.budget_exceeded = true;
+        return None;
+    }
+
     state.iteration = state.iteration.saturating_add(1);
     // v1.x:会话级模型步号 +1 —— rapid-refill 熔断器等跨 turn 机制的单调时间轴。
     ctx.compaction
@@ -922,16 +933,11 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 修复原因/依据(L159):把本次单次请求真实上下文 input_tokens 同步到共享槽,
     // 使 `get_context_remaining` 按当前上下文占用而非累计 session_usage 计算窗口剩余。
     *ctx.cache.last_context_tokens.write() = Some(usage.input_tokens);
-    {
-        let mut su = ctx.session_usage.write();
-        su.input_tokens = su.input_tokens.saturating_add(usage.input_tokens);
-        su.output_tokens = su.output_tokens.saturating_add(usage.output_tokens);
-        su.cached_tokens = su.cached_tokens.saturating_add(usage.cached_tokens);
-        su.cache_write_tokens = su
-            .cache_write_tokens
-            .saturating_add(usage.cache_write_tokens);
-        su.total_tokens = su.total_tokens.saturating_add(usage.total_tokens);
-    }
+    crate::config::accumulate_token_usage(&mut ctx.session_usage.write(), &usage);
+    ctx.session_total_tokens_u64.fetch_add(
+        u64::from(usage.total_tokens),
+        std::sync::atomic::Ordering::AcqRel,
+    );
     // Plugin v2:模型单次流式调用完成钩子(配额统计/耗尽冷却与观测插件均由钩子执行)。
     let after_decision = ctx
         .hook_engine
@@ -980,10 +986,11 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 .await;
         }
     }
-    let budget_exceeded = ctx
-        .token_budget
-        .read()
-        .is_some_and(|limit| ctx.session_usage.read().total_tokens as u64 >= limit);
+    let budget_exceeded = crate::config::is_token_budget_exceeded(
+        &ctx.session_usage,
+        &ctx.session_total_tokens_u64,
+        &ctx.token_budget,
+    );
     // 修复原因/依据(L100):line 1088 已完成本步助手内容增量落盘;此前超预算分支在发 TokenCount
     // 与写遥测前就重复 persist 并提前 return None,导致超预算那一步丢失计费/TokenCount/telemetry。
     // 统一先完成事件、rollout 记账和 telemetry 记录后再检查 `budget_exceeded` 退出。

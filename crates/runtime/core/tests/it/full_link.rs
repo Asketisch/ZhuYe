@@ -728,6 +728,76 @@ async fn full_link_multi_turn_rollout_replay() {
     );
 }
 
+/// 回归(P0-3)：超预算后的会话经 `--resume` 重建时，必须从 rollout 恢复累计 token 用量，
+/// 并在下次调用 LLM 之前直接触发 `TokenBudgetExceeded`，绝不再白白发起一轮模型请求。
+#[tokio::test]
+async fn full_link_resume_hydrates_token_budget_and_blocks_before_model_call() {
+    let recorder = Arc::new(InMemoryRecorder::default());
+    let session_id = zhuye_protocol::ThreadId::new();
+    let compactor = Arc::new(Compactor::new(
+        CompactorConfig {
+            summarize_after: false,
+            ..Default::default()
+        },
+        Arc::new(CannedSummarizer {
+            text: String::new(),
+            fail: true,
+        }),
+    ));
+
+    // 第 1 轮：预算 100，实际消耗 120，本轮结束后耗尽并把 TokenCount 落盘。
+    let client1 = ScriptedClient::new(vec![text_script("first turn spent 120")]);
+    let cfg1 = AgentConfig::new("scripted/m1", Path::new("."))
+        .with_session_id(session_id)
+        .with_token_budget(Some(100))
+        .with_m4(make_m4(Some(recorder.clone()), compactor.clone()));
+    let thread1 = build_scripted_thread("scripted", cfg1, client1.clone());
+    let mut h1 = thread1.submit(sub("r1", user_input("第一轮"))).await;
+    let ev1 = drain_until_terminal(&mut h1).await;
+    assert!(matches!(
+        ev1.last().map(|e| &e.msg),
+        Some(EventMsg::TurnComplete(tc))
+            if tc.status == zhuye_protocol::TurnStatus::TokenBudgetExceeded
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(client1.requests().len(), 1);
+
+    // 模拟重启 `--resume`：新建 AgentConfig / AgentThread，仅复用 session_id 与 recorder。
+    let client2 = ScriptedClient::new(vec![text_script("must never call llm")]);
+    let cfg2 = AgentConfig::new("scripted/m1", Path::new("."))
+        .with_session_id(session_id)
+        .with_token_budget(Some(100))
+        .with_m4(make_m4(Some(recorder.clone()), compactor));
+    let cfg2_probe = cfg2.clone();
+    let thread2 = build_scripted_thread("scripted", cfg2, client2.clone());
+
+    let mut h2 = thread2.submit(sub("r2", user_input("恢复后继续"))).await;
+    let ev2 = drain_until_terminal(&mut h2).await;
+
+    assert_eq!(
+        client2.requests().len(),
+        0,
+        "恢复后预算已耗尽，严禁再次请求模型"
+    );
+    assert_eq!(
+        cfg2_probe.current_session_usage().total_tokens,
+        120,
+        "SessionLedger 必须从历史 TokenCount 水合恢复累计用量"
+    );
+    assert!(
+        ev2.iter().any(|e| matches!(
+            &e.msg,
+            EventMsg::Error(err) if err.code == "token_budget_exhausted"
+        )),
+        "零模型输出场景必须发出 token_budget_exhausted 错误事件: {ev2:?}"
+    );
+    assert!(matches!(
+        ev2.last().map(|e| &e.msg),
+        Some(EventMsg::TurnComplete(tc))
+            if tc.status == zhuye_protocol::TurnStatus::TokenBudgetExceeded
+    ));
+}
+
 // ── 3. Rewind 截断持久化 ────────────────────────────────────────
 
 /// 全链路:第 1 轮后 Rewind 到第 1 回合起始 → TurnRewound 事件携带

@@ -54,6 +54,8 @@ pub struct NodeContext {
     pub effort_explicit: Arc<std::sync::atomic::AtomicBool>,
     /// v1.2 P1-12:会话级累计 token 用量(跨 turn 累加)。
     pub session_usage: Arc<parking_lot::RwLock<zhuye_protocol::TokenUsage>>,
+    /// 会话级 64 位精确累计总 token（与 `session_usage` 同步累加，避免 u32 饱和绕过高额预算）。
+    pub session_total_tokens_u64: Arc<std::sync::atomic::AtomicU64>,
     /// v1.2 P1-12:会话级 token 预算硬上限。
     pub token_budget: Arc<parking_lot::RwLock<Option<u64>>>,
     /// v1.2 P1:本地 Langfuse 式日志 sink。
@@ -132,6 +134,7 @@ impl NodeContext {
             effort: Arc::clone(&cfg.effort),
             effort_explicit: Arc::clone(&cfg.effort_explicit),
             session_usage: Arc::clone(&cfg.session_usage),
+            session_total_tokens_u64: Arc::clone(&cfg.session_total_tokens_u64),
             token_budget: Arc::clone(&cfg.token_budget),
             telemetry: None,
             todos_slot: Arc::clone(&cfg.todos_slot),
@@ -806,6 +809,7 @@ fn build_node_context(
         effort: Arc::clone(&shared.cfg.effort),
         effort_explicit: Arc::clone(&shared.cfg.effort_explicit),
         session_usage: Arc::clone(&shared.cfg.session_usage),
+        session_total_tokens_u64: Arc::clone(&shared.cfg.session_total_tokens_u64),
         token_budget: Arc::clone(&shared.cfg.token_budget),
         telemetry: shared.cfg.telemetry.clone(),
         todos_slot,
@@ -1043,15 +1047,20 @@ async fn finalize_turn(
                     ))
                     .await;
             } else if final_state.budget_exceeded && final_state.deferred_error.is_none() {
+                let session_spent = shared
+                    .cfg
+                    .session_total_tokens_u64
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .max(u64::from(shared.cfg.session_usage.read().total_tokens));
                 let _ = turn_tx
                     .send(Event::new(
                         sub_id.to_string(),
                         EventMsg::Error(ErrorEvent {
                             code: "token_budget_exhausted".into(),
                             message: format!(
-                                "token 预算耗尽(total_tokens={},且模型未产出\
+                                "token 预算耗尽(turn_tokens={}, session_tokens={},且模型未产出\
                                  任何文本回复)",
-                                turn_usage_snapshot.total_tokens
+                                turn_usage_snapshot.total_tokens, session_spent
                             ),
                             details: None,
                         }),

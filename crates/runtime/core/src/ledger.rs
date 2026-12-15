@@ -41,6 +41,10 @@ pub struct HydratedSession {
     pub existing_session: bool,
     pub provenance_sources: Vec<String>,
     pub provenance_tainted: Vec<String>,
+    /// 历史 `TokenCount` 记录聚合后的会话累计用量。
+    pub session_usage: zhuye_protocol::TokenUsage,
+    /// 64 位精确累计总 token（防止超长会话超过 `u32::MAX` 后饱和失真）。
+    pub session_total_tokens_u64: u64,
 }
 
 /// 回合启动时的历史基底切片（来自持久化重放或内存串行历史）。
@@ -81,6 +85,17 @@ impl SessionLedger {
             _ => None,
         });
 
+        let mut session_usage = zhuye_protocol::TokenUsage::default();
+        let mut session_total_tokens_u64 = 0u64;
+        for record in records {
+            if let RolloutRecord::TokenCount { usage, .. } = record {
+                let repaired = usage.repair_unfolded_cache_segments();
+                crate::config::accumulate_token_usage(&mut session_usage, &repaired);
+                session_total_tokens_u64 =
+                    session_total_tokens_u64.saturating_add(u64::from(repaired.total_tokens));
+            }
+        }
+
         HydratedSession {
             thread_id,
             record_count: records.len(),
@@ -96,6 +111,8 @@ impl SessionLedger {
             existing_session,
             provenance_sources: temp_tracker.sources(),
             provenance_tainted: temp_tracker.tainted_sources(),
+            session_usage,
+            session_total_tokens_u64,
         }
     }
 
@@ -168,6 +185,19 @@ impl SessionLedger {
         }
         if !hydrated.initial_messages.is_empty() && cfg.preload_messages.read().is_empty() {
             *cfg.preload_messages.write() = hydrated.initial_messages.clone();
+        }
+        // 修复原因/依据：此前 `--resume` 恢复会话时漏掉历史 `TokenCount` 回填，导致重启后
+        // `[token_budget]` 重新归零计算。仅在非 rewind（`!reset_taint`）恢复时写入，
+        // 避免 rewind 截断历史时把已真实消费的 API 配额回退。
+        if !reset_taint
+            && (hydrated.session_total_tokens_u64 > 0
+                || hydrated.session_usage != zhuye_protocol::TokenUsage::default())
+        {
+            *cfg.session_usage.write() = hydrated.session_usage.clone();
+            cfg.session_total_tokens_u64.store(
+                hydrated.session_total_tokens_u64,
+                std::sync::atomic::Ordering::Release,
+            );
         }
     }
 
@@ -422,5 +452,55 @@ mod tests {
         let (mem, persona) = extract_mutable_sections_from_system_json(&system_json);
         assert_eq!(mem, "fact-1\nfact-2");
         assert_eq!(persona, persona_text);
+    }
+
+    #[test]
+    fn hydrate_accumulates_token_counts_without_u32_overflow() {
+        let tid = ThreadId::new();
+        let records = vec![
+            RolloutRecord::TokenCount {
+                turn_id: TurnId::new(),
+                usage: zhuye_protocol::TokenUsage {
+                    input_tokens: u32::MAX - 10,
+                    output_tokens: 10,
+                    cached_tokens: 0,
+                    cache_write_tokens: 0,
+                    total_tokens: u32::MAX,
+                },
+                cost_usd: None,
+                model: None,
+                provider: None,
+                at: chrono::Utc::now(),
+            },
+            RolloutRecord::TokenCount {
+                turn_id: TurnId::new(),
+                usage: zhuye_protocol::TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cached_tokens: 0,
+                    cache_write_tokens: 0,
+                    total_tokens: 150,
+                },
+                cost_usd: None,
+                model: None,
+                provider: None,
+                at: chrono::Utc::now(),
+            },
+        ];
+
+        let hydrated = SessionLedger::hydrate_from_records(tid, &records);
+        assert_eq!(
+            hydrated.session_total_tokens_u64,
+            u64::from(u32::MAX) + 150,
+            "64 位累计总量不得因 u32 饱和而丢失超出部分"
+        );
+
+        let cfg =
+            AgentConfig::new("mock/m1", ".").with_token_budget(Some(u64::from(u32::MAX) + 100));
+        SessionLedger::apply_hydrated_to_config(&hydrated, &cfg, false);
+        assert!(
+            cfg.session_budget_exceeded(),
+            "超过 u32::MAX 的预算上限也应精确判超"
+        );
     }
 }

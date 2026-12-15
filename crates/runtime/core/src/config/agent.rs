@@ -139,6 +139,8 @@ pub struct AgentConfig {
     /// 累加 `_usage`;`get_context_remaining` 工具 / 预算检查都读这把锁。
     /// 与 `AgentState.total_usage`(单 turn 累加、每 turn reset)正交。
     pub session_usage: Arc<RwLock<zhuye_protocol::TokenUsage>>,
+    /// 会话级 64 位精确累计总 token（与 `session_usage` 同源原子累加，防止超长会话突破 `u32` 上限后失真）。
+    pub session_total_tokens_u64: Arc<std::sync::atomic::AtomicU64>,
     /// v1.2 P1-12:会话级 token 预算硬上限。`None` = 仅靠 `max_iterations`;
     /// `Some(n)` = `session_usage.total_tokens >= n` 时终止当前 turn
     /// (`TurnStatus::TokenBudgetExceeded`)。`exec` 启动期从
@@ -513,6 +515,7 @@ impl AgentConfig {
             yolo_classifier: None,
             yolo_threshold: 0.8,
             session_usage: Arc::new(RwLock::new(zhuye_protocol::TokenUsage::default())),
+            session_total_tokens_u64: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             token_budget: Arc::new(RwLock::new(None)),
             per_turn_input_tokens: Arc::new(RwLock::new(None)),
             ask_user_question_timeout_secs: Arc::new(RwLock::new(None)),
@@ -1231,23 +1234,47 @@ impl AgentConfig {
     /// `model_call` 每次调用后调;`Clone` 后多副本共享同一把 RwLock,
     /// 与单 turn 的 `AgentState.total_usage`(每 turn reset)正交。
     pub fn add_session_usage(&self, delta: &zhuye_protocol::TokenUsage) {
-        let mut s = self.session_usage.write();
-        s.input_tokens = s.input_tokens.saturating_add(delta.input_tokens);
-        s.output_tokens = s.output_tokens.saturating_add(delta.output_tokens);
-        s.cached_tokens = s.cached_tokens.saturating_add(delta.cached_tokens);
-        s.cache_write_tokens = s
-            .cache_write_tokens
-            .saturating_add(delta.cache_write_tokens);
-        s.total_tokens = s.total_tokens.saturating_add(delta.total_tokens);
+        accumulate_token_usage(&mut self.session_usage.write(), delta);
+        self.session_total_tokens_u64.fetch_add(
+            u64::from(delta.total_tokens),
+            std::sync::atomic::Ordering::AcqRel,
+        );
     }
 
     /// v1.2 P1-12:会话预算是否已耗尽。`None` budget 永不耗尽。
     pub fn session_budget_exceeded(&self) -> bool {
-        match *self.token_budget.read() {
-            Some(limit) => self.session_usage.read().total_tokens as u64 >= limit,
-            None => false,
-        }
+        is_token_budget_exceeded(
+            &self.session_usage,
+            &self.session_total_tokens_u64,
+            &self.token_budget,
+        )
     }
+}
+
+/// 累加单次模型调用用量到目标 `TokenUsage`（统一饱和加法，避免各处手写遗漏字段）。
+pub(crate) fn accumulate_token_usage(
+    dst: &mut zhuye_protocol::TokenUsage,
+    delta: &zhuye_protocol::TokenUsage,
+) {
+    dst.input_tokens = dst.input_tokens.saturating_add(delta.input_tokens);
+    dst.output_tokens = dst.output_tokens.saturating_add(delta.output_tokens);
+    dst.cached_tokens = dst.cached_tokens.saturating_add(delta.cached_tokens);
+    dst.cache_write_tokens = dst
+        .cache_write_tokens
+        .saturating_add(delta.cache_write_tokens);
+    dst.total_tokens = dst.total_tokens.saturating_add(delta.total_tokens);
+}
+
+/// 判断累计会话用量是否已达到 `token_budget` 硬上限（同时兼容 `u64` 累加器与测试直接写入 `session_usage` 的场景）。
+pub(crate) fn is_token_budget_exceeded(
+    usage: &RwLock<zhuye_protocol::TokenUsage>,
+    total_u64: &std::sync::atomic::AtomicU64,
+    budget: &RwLock<Option<u64>>,
+) -> bool {
+    let spent = total_u64
+        .load(std::sync::atomic::Ordering::Acquire)
+        .max(u64::from(usage.read().total_tokens));
+    budget.read().is_some_and(|limit| spent >= limit)
 }
 
 impl std::fmt::Debug for AgentConfig {
