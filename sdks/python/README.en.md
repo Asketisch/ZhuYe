@@ -294,7 +294,7 @@ kinds, one-to-one with the Rust protocol; types in `zhuye.Op`):
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
 | background task | `kill_background_task` | **new (additive)**: terminate a running background process (`task_id`) and suppress idle completion wake |
 | plugins | `query_plugins` | **new (additive)**: query active `profile`, `active_plugins`, and `disabled_plugins`; replies with `plugin_state` and closes with `submission_closed` |
-| session | `rename_session` / `query_pending_interactions` | **new (additive)**: explicitly rename session (`session_title_updated`) or query pending human-in-the-loop interaction snapshots (`pending_interactions`) |
+| session | `rename_session` / `query_pending_interactions` / `fork_at_turn` | **new (additive)**: explicitly rename session (`session_title_updated`), query pending interaction snapshots (`pending_interactions`), or fork from a turn checkpoint (`session_forked`) |
 
 Examples: switching to plan mode, submitting with thread_settings
 
@@ -384,6 +384,7 @@ Unread global events are stored in a private temporary file and returned in orde
 | `plugin_state` | submission | **new (additive)**: reply to `query_plugins` / `agent.query_plugins()`, terminated by `submission_closed` |
 | `session_title_updated` | submission / global | **new (additive)**: session title update notification after `rename_session` |
 | `pending_interactions` | submission | **new (additive)**: reply to `query_pending_interactions` carrying active `PendingInteraction[]` |
+| `session_forked` | submission | **new (additive)**: reply to `fork_at_turn` reporting child branch session and optional git snapshot restoration |
 | `hook_started` / `hook_finished` | global | **new (additive)**: per-hook lifecycle start/finish telemetry (`call_id`, `hook_name`, `elapsed_ms`, `outcome`) |
 | `steer_queued` / `steer_drained` | submission / global | **new (additive)**: steering queue enqueue & boundary drain events (`step`, `turn_boundary` / `step_boundary`) |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |

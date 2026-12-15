@@ -243,7 +243,7 @@ event = agent.next_global_event(timeout_secs=5)   # 阻塞读一条;超时抛 qu
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
 | 安全 | `query_guard_stats` | **F01 新增**:查询 prompt_guard 裁决统计(定义侧/输出侧的 block 与 review 四计数);回 `guard_stats` |
 | 插件 | `query_plugins` | **新增(additive)**:查询当前会话生效 `profile`、`active_plugins` 与 `disabled_plugins`;不开 turn,应答 `plugin_state` 并以 `submission_closed` 收尾 |
-| 会话 | `rename_session` / `query_pending_interactions` | **新增(additive)**:`rename_session(title)` 显式重命名会话并持久化(应答 `session_title_updated`);`query_pending_interactions` 查询当前仍在等待人机应答的全部挂起交互快照(应答 `pending_interactions`) |
+| 会话 | `rename_session` / `query_pending_interactions` / `fork_at_turn` | **新增(additive)**:`rename_session(title)` 显式重命名会话并持久化(应答 `session_title_updated`);`query_pending_interactions` 查询当前仍在等待人机应答的全部挂起交互快照(应答 `pending_interactions`);`fork_at_turn` 从历史回合点分叉独立子会话（应答 `session_forked`） |
 
 示例:切计划模式、带 thread_settings 提交
 
@@ -321,6 +321,7 @@ evs = list(agent.submit_op({
 | `plugin_state` | submission | **新增(additive)**:`query_plugins` / `agent.query_plugins()` 的应答（含受控 `ui_hints`），以 `submission_closed` 收尾 |
 | `session_title_updated` | submission / 全局 | **新增(additive)**:`rename_session` 生效后的标题同步事件(`session_id` / `title` / `source`) |
 | `pending_interactions` | submission | **新增(additive)**:`query_pending_interactions` 返回的当前挂起交互快照列表 |
+| `session_forked` | submission | **新增(additive)**:`fork_at_turn` 分叉创建子会话完成事件(`parent_session_id` / `child_session_id` / `fork_turn_id?` / `branch_name?` / `git_commit_sha?`) |
 | `hook_started` / `hook_finished` | 全局 | **新增(additive)**:单次钩子执行的起止事件(`call_id` / `hook_name` / `event_kind` / `elapsed_ms` / `outcome` / `reason?`) |
 | `steer_queued` / `steer_drained` | submission / 全局 | **新增(additive)**:引导队列入队(`queue_depth` / `priority`)与回合/步骤边界排空注入(`boundary` / `drained_count` / `dropped_count?`) |
 | `session_configured` | 全局 | 握手(session_id / model / provider / 策略) |

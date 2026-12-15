@@ -170,6 +170,9 @@ pub struct ZhuyeConfig {
     /// 密钥存储后端选择（`[secrets]`：`file` / `keychain` / `chain`）。
     #[serde(default)]
     pub secrets: Option<SecretsSection>,
+    /// Rollout 持久化存储配置（`[rollout]`：`hybrid` / `sqlite` / `jsonl`）。
+    #[serde(default)]
+    pub rollout: Option<RolloutSection>,
     /// 工具权限白名单 / 黑名单规则。加载时合并进 permission store(与
     /// `~/.zhuye/permissions.toml` 并存,config 规则优先)。示例:
     /// ```toml
@@ -363,6 +366,7 @@ impl Default for ZhuyeConfig {
             acp: None,
             web_search: None,
             secrets: None,
+            rollout: None,
             permissions: None,
             subagents: Vec::new(),
             config_version: CURRENT_CONFIG_VERSION,
@@ -507,6 +511,30 @@ pub struct SecretsSection {
     /// 可选覆写文件密库目录。
     #[serde(default)]
     pub dir: Option<String>,
+}
+
+/// `[rollout]` 持久化存储后端选择。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutBackendKind {
+    /// SQLite WAL + BlobStore 无损主库，并同步最佳努力写入兼容 JSONL（推荐默认）。
+    #[default]
+    Hybrid,
+    /// 纯 SQLite WAL + SHA-256 BlobStore 无损存储。
+    Sqlite,
+    /// 仅写传统 JSONL（受 256 KiB×3 轮转与 16 KiB 字段截断限制）。
+    Jsonl,
+}
+
+/// `[rollout]` 段：控制会话历史与检查点持久化后端。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RolloutSection {
+    /// 持久化后端（`hybrid` / `sqlite` / `jsonl`）。
+    #[serde(default)]
+    pub backend: RolloutBackendKind,
+    /// 超过该字节数的 JSON 记录外置写入 SHA-256 BlobStore（缺省 64 KiB）。
+    #[serde(default)]
+    pub blob_threshold_bytes: Option<usize>,
 }
 
 /// `[permissions]` 段 —— 工具权限规则,直接复用 `zhuye_permissions::PermissionRule`

@@ -430,6 +430,18 @@ class QueryPendingInteractionsOp(TypedDict):
     type: Literal["query_pending_interactions"]
 
 
+class _ForkAtTurnOpOptionalFields(TypedDict, total=False):
+    to_turn_id: str | None
+    restore_files: bool
+    label: str | None
+
+
+class ForkAtTurnOp(_ForkAtTurnOpOptionalFields):
+    """从历史回合边界分叉创建独立子会话（可选联动恢复工作区快照），应答 `session_forked`。"""
+
+    type: Literal["fork_at_turn"]
+
+
 Op = Union[
     UserInputOp,
     CompactOp,
@@ -463,6 +475,7 @@ Op = Union[
     QueryPluginsOp,
     RenameSessionOp,
     QueryPendingInteractionsOp,
+    ForkAtTurnOp,
 ]
 
 
@@ -1398,6 +1411,21 @@ class SessionTitleUpdated(TypedDict):
     source: Literal["user", "auto_generated", "plugin"]
 
 
+class _SessionForkedOptionalFields(TypedDict, total=False):
+    fork_turn_id: str | None
+    branch_name: str | None
+    git_commit_sha: str | None
+    restored_files: int
+
+
+class SessionForked(_SessionForkedOptionalFields):
+    """会话分叉完成事件（`Op::ForkAtTurn` 应答）。"""
+
+    type: Literal["session_forked"]
+    parent_session_id: str
+    child_session_id: str
+
+
 class SideChannelStarted(TypedDict):
     """side-channel 启动事件。"""
 
@@ -1577,6 +1605,7 @@ EventMsg = Union[
     SteerDrained,
     SessionTitleUpdated,
     PendingInteractions,
+    SessionForked,
     QuotaExhausted,
     Routing,
     WorkspaceChanges,

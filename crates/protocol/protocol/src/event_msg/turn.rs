@@ -120,6 +120,27 @@ pub struct SessionTitleUpdatedEvent {
     pub source: SessionTitleSource,
 }
 
+/// 从某回合边界分叉创建独立子会话完成事件（`Op::ForkAtTurn` 应答）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkedEvent {
+    /// 原父会话 ID。
+    pub parent_session_id: crate::item::ThreadId,
+    /// 新分叉子会话 ID。
+    pub child_session_id: crate::item::ThreadId,
+    /// 截断分叉截止的回合 ID；`None` 表示从当前边界全量分叉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_turn_id: Option<String>,
+    /// 分叉分支标签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    /// 关联或还原的工作区 Git 提交 SHA（若存在）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit_sha: Option<String>,
+    /// 联动还原的文件数（未请求 `restore_files` 时为 0）。
+    #[serde(default)]
+    pub restored_files: usize,
+}
+
 /// Token 用量快照。镜像 `llm` 的 `ChatEvent::Usage`。
 ///
 /// **Token 计费口径(M8)**:`input_tokens` 是本次 prompt 的**全部**输入

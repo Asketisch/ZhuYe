@@ -692,3 +692,165 @@ async fn protocol_v1_session_configured_hook_lifecycle_rename_and_pending_query(
     assert!(saw_hook_start, "激活钩子执行前必发 HookStarted");
     assert!(saw_hook_finish, "激活钩子执行后必发 HookFinished");
 }
+
+#[tokio::test]
+async fn fork_at_turn_hybrid_recorder_creates_child_lineage_and_resumes() {
+    use zhuye_protocol::{MessageRole, RolloutRecord, RolloutRecorder};
+    use zhuye_rollout::HybridRolloutRecorder;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: Arc::new(StubClient::new(vec![
+                    ChatEvent::MessageStart {
+                        id: "m-fork".into(),
+                        model: "stub-1".into(),
+                    },
+                    ChatEvent::ContentDelta("turn-reply".into()),
+                    ChatEvent::MessageStop,
+                ])),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let sid = zhuye_protocol::ThreadId::new();
+    let hybrid = Arc::new(HybridRolloutRecorder::open(tmp.path(), sid).unwrap());
+    let mut m4 = zhuye_core::config::default_m4_deps("stub");
+    m4.recorder = Some(hybrid.clone());
+    let cfg = AgentConfig::new("stub/m1", tmp.path())
+        .with_session_id(sid)
+        .with_m4(m4);
+
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+
+    // 运行第 1 回合，记录 turn_id
+    let mut h1 = thread
+        .submit(user_input_sub("t1", "first turn prompt"))
+        .await;
+    let mut turn1_id = None;
+    while let Some(ev) = timeout(Duration::from_secs(2), h1.next()).await.unwrap() {
+        if let EventMsg::TurnComplete(tc) = ev.msg {
+            turn1_id = Some(tc.turn_id);
+            break;
+        }
+    }
+    let turn1_id = turn1_id.expect("turn 1 必须产出 TurnComplete");
+
+    // 运行第 2 回合，作为分叉裁剪对比基线
+    let mut h2 = thread
+        .submit(user_input_sub("t2", "second turn prompt"))
+        .await;
+    while let Some(ev) = timeout(Duration::from_secs(2), h2.next()).await.unwrap() {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            break;
+        }
+    }
+
+    // 非法 turn_id 必须返回 ErrorEvent{code: "invalid_turn_id"}
+    let mut bad_fork = thread
+        .submit(Submission {
+            id: "fork-bad".into(),
+            op: Op::ForkAtTurn {
+                to_turn_id: Some("not-a-uuid".into()),
+                restore_files: false,
+                label: None,
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    let mut saw_invalid = false;
+    while let Some(ev) = timeout(Duration::from_secs(2), bad_fork.next())
+        .await
+        .unwrap()
+    {
+        if let EventMsg::Error(e) = ev.msg {
+            assert_eq!(e.code, "invalid_turn_id");
+            saw_invalid = true;
+            break;
+        }
+    }
+    assert!(saw_invalid, "非法 to_turn_id 必须上报 invalid_turn_id 错误");
+
+    // 按第 1 回合分叉并命名分支
+    let mut fork_handle = thread
+        .submit(Submission {
+            id: "fork-ok".into(),
+            op: Op::ForkAtTurn {
+                to_turn_id: Some(turn1_id.to_string()),
+                restore_files: false,
+                label: Some("exp-branch".into()),
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+
+    let mut forked_ev = None;
+    while let Some(ev) = timeout(Duration::from_secs(2), fork_handle.next())
+        .await
+        .unwrap()
+    {
+        if let EventMsg::SessionForked(sf) = ev.msg {
+            forked_ev = Some(sf);
+            break;
+        }
+    }
+    let forked_ev = forked_ev.expect("ForkAtTurn 必须发出 SessionForked 事件");
+    assert_eq!(forked_ev.parent_session_id, sid);
+    assert_eq!(
+        forked_ev.fork_turn_id.as_deref(),
+        Some(turn1_id.to_string().as_str())
+    );
+    assert_eq!(forked_ev.branch_name.as_deref(), Some("exp-branch"));
+    assert_eq!(forked_ev.restored_files, 0);
+
+    assert!(thread.shutdown_and_wait(Duration::from_secs(2)).await);
+
+    // 验证 Hybrid 后端已写 rollout.db 与 JSONL 镜像，且子会话仅含第 1 回合历史
+    assert!(tmp.path().join("rollout.db").is_file());
+    let child_records = hybrid.replay(forked_ev.child_session_id).await.unwrap();
+    let user_joined = child_records
+        .iter()
+        .filter_map(|r| match r {
+            RolloutRecord::Message {
+                role: MessageRole::User,
+                content,
+                ..
+            } => Some(content.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        user_joined.contains("first turn prompt"),
+        "分叉子会话应保留第 1 回合用户消息: {user_joined}"
+    );
+    assert!(
+        !user_joined.contains("second turn prompt"),
+        "分叉子会话不得包含第 2 回合（分叉点之后）的消息: {user_joined}"
+    );
+    assert!(
+        child_records
+            .iter()
+            .any(|r| matches!(r, RolloutRecord::SessionForked { parent_session_id, .. } if *parent_session_id == sid)),
+        "子会话必须落盘 RolloutRecord::SessionForked 血缘记录"
+    );
+
+    let sessions = hybrid.list_sessions().await.unwrap();
+    assert!(sessions.iter().any(|s| s.session_id == sid));
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.session_id == forked_ev.child_session_id)
+    );
+}

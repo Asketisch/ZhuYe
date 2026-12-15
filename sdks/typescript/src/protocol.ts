@@ -84,7 +84,9 @@ export type Op =
   /** 显式重命名当前会话标题，并持久化与广播 `session_title_updated`。 */
   | { type: 'rename_session'; title: string }
   /** 查询当前会话仍在等待人机应答的全部挂起交互快照(应答 pending_interactions)。 */
-  | { type: 'query_pending_interactions' };
+  | { type: 'query_pending_interactions' }
+  /** 从历史某一回合边界分叉出独立子会话（可选恢复文件快照），应答 `session_forked`。 */
+  | { type: 'fork_at_turn'; to_turn_id?: string | null; restore_files?: boolean; label?: string | null };
 
 export interface FileRange {
   start_line: number;
@@ -262,6 +264,7 @@ export type EventMsg =
   | SteerDrained
   | SessionTitleUpdated
   | PendingInteractions
+  | SessionForked
   | QuotaExhausted
   | Routing
   | WorkspaceChanges
@@ -902,6 +905,16 @@ export interface SessionTitleUpdated {
   session_id: string;
   title: string;
   source: 'user' | 'auto_generated' | 'plugin';
+}
+
+export interface SessionForked {
+  type: 'session_forked';
+  parent_session_id: string;
+  child_session_id: string;
+  fork_turn_id?: string | null;
+  branch_name?: string | null;
+  git_commit_sha?: string | null;
+  restored_files?: number;
 }
 
 export interface SideChannelStarted {

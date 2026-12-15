@@ -656,6 +656,15 @@
       "type": "pending_interactions",
       "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
       "interactions": []
+    },
+    "session_forked": {
+      "type": "session_forked",
+      "parent_session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      "child_session_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f",
+      "fork_turn_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f",
+      "branch_name": "fork-1",
+      "git_commit_sha": "abc1234",
+      "restored_files": 0
     }
   }
 }

@@ -14,7 +14,9 @@ use zhuye_notes::NoteStore;
 use zhuye_prompt::PromptBuilder;
 use zhuye_protocol::{RolloutRecorder, ThreadId};
 use zhuye_recovery::{ActiveFileRecovery, SubagentRegistry};
-use zhuye_rollout::{JsonlRolloutWriter, path::default_base};
+use zhuye_rollout::{
+    HybridRolloutRecorder, JsonlRolloutWriter, SqliteRolloutStore, path::default_base,
+};
 use zhuye_skills::SkillsCatalog;
 use zhuye_task::coordinator::CoordinatorConfig;
 use zhuye_telemetry::TelemetrySink;
@@ -289,12 +291,40 @@ pub fn bootstrap_m4(opts: M4BootstrapOptions<'_>) -> M4BootstrapOutput {
         );
     }
 
-    // 8. Rollout 记录器。
+    // 8. Rollout 记录器（默认采用 Hybrid：SQLite WAL + BlobStore 无损主库 + JSONL 兼容镜像）。
     let recorder: Option<Arc<dyn RolloutRecorder>> = if opts.rollout_enabled {
         let base = opts
             .rollout_base
             .map_or_else(default_base, Path::to_path_buf);
-        Some(Arc::new(JsonlRolloutWriter::new(base, opts.thread_id)))
+        let rollout_cfg = opts.cfg.rollout.as_ref();
+        let backend = rollout_cfg.map_or_default(|r| r.backend);
+        match backend {
+            zhuye_config::RolloutBackendKind::Jsonl => {
+                Some(Arc::new(JsonlRolloutWriter::new(base, opts.thread_id)))
+            }
+            zhuye_config::RolloutBackendKind::Sqlite => match SqliteRolloutStore::open(&base) {
+                Ok(store) => {
+                    let mut rec = store.recorder(opts.thread_id);
+                    if let Some(threshold) = rollout_cfg.and_then(|r| r.blob_threshold_bytes) {
+                        rec = rec.with_blob_threshold(threshold);
+                    }
+                    Some(Arc::new(rec))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "sqlite rollout init failed; falling back to jsonl");
+                    Some(Arc::new(JsonlRolloutWriter::new(base, opts.thread_id)))
+                }
+            },
+            zhuye_config::RolloutBackendKind::Hybrid => {
+                match HybridRolloutRecorder::open(&base, opts.thread_id) {
+                    Ok(hybrid) => Some(Arc::new(hybrid)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "hybrid rollout init failed; falling back to jsonl");
+                        Some(Arc::new(JsonlRolloutWriter::new(base, opts.thread_id)))
+                    }
+                }
+            }
+        }
     } else {
         None
     };

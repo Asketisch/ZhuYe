@@ -243,6 +243,7 @@ where
                             | EventMsg::SteerQueued(_)
                             | EventMsg::SessionTitleUpdated(_)
                             | EventMsg::PendingInteractions(_)
+                            | EventMsg::SessionForked(_)
                     )
                 {
                     continue;

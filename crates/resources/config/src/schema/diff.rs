@@ -48,13 +48,14 @@ pub enum ConfigSection {
     Acp,
     WebSearch,
     Secrets,
+    Rollout,
     Permissions,
     Subagents,
 }
 
 impl ConfigSection {
     /// 全部用户可见配置段列表（供遍历与全覆盖测试使用）。
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Prompts,
         Self::Active,
         Self::ModelGroup,
@@ -93,6 +94,7 @@ impl ConfigSection {
         Self::Acp,
         Self::WebSearch,
         Self::Secrets,
+        Self::Rollout,
         Self::Permissions,
         Self::Subagents,
     ];
@@ -138,6 +140,7 @@ impl ConfigSection {
             Self::Acp => "acp",
             Self::WebSearch => "web_search",
             Self::Secrets => "secrets",
+            Self::Rollout => "rollout",
             Self::Permissions => "permissions",
             Self::Subagents => "subagents",
         }
@@ -183,6 +186,7 @@ impl ConfigSection {
                 | Self::TurnScheduling
                 | Self::WebSearch
                 | Self::Secrets
+                | Self::Rollout
                 | Self::Permissions
         )
     }
@@ -350,6 +354,7 @@ impl ZhuyeConfig {
             acp,
             web_search,
             secrets,
+            rollout,
             permissions,
             subagents,
             // 内部迁移版本号仅描述文件格式版本，不属于用户配置段差异。
@@ -402,6 +407,7 @@ impl ZhuyeConfig {
         push_if_changed!(acp, &other.acp, Acp);
         push_if_changed!(web_search, &other.web_search, WebSearch);
         push_if_changed!(secrets, &other.secrets, Secrets);
+        push_if_changed!(rollout, &other.rollout, Rollout);
         push_if_changed!(permissions, &other.permissions, Permissions);
         push_if_changed!(subagents, &other.subagents, Subagents);
 

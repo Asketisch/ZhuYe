@@ -489,6 +489,23 @@ pub enum RolloutRecord {
         /// 记录写入时间（UTC）。
         at: DateTime<Utc>,
     },
+    /// 时间旅行分叉记录（保留分叉源回合与关联工作区 Git SHA，构建分支树视图）。
+    SessionForked {
+        /// 原父会话标识。
+        parent_session_id: ThreadId,
+        /// 分叉创建出的子会话标识。
+        child_session_id: ThreadId,
+        /// 分叉截止回合标识；`None` 表示基于全量历史分叉。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_turn_id: Option<TurnId>,
+        /// 分支标签或名称。
+        branch_name: String,
+        /// 分叉点对应的 Git checkpoint SHA（若有）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_commit_sha: Option<String>,
+        /// 分叉时刻（UTC）。
+        at: DateTime<Utc>,
+    },
 }
 
 impl RolloutRecord {
@@ -617,6 +634,9 @@ pub enum RolloutError {
     /// 目标会话没有已落盘的 rollout 文件可操作(如尚未写过任何记录)。
     #[error("rollout: no active rollout file")]
     NoActiveFile,
+    /// 持久化引擎（SQLite / BlobStore 等）底层存储操作失败。
+    #[error("rollout storage error: {0}")]
+    Storage(String),
 }
 
 /// [`RolloutRecord`] 的可插拔持久化后端。
@@ -659,6 +679,83 @@ pub trait RolloutRecorder: Send + Sync + std::fmt::Debug {
     /// 将仍在缓冲区的持久化数据刷写到底层存储（`flush` + `sync`），供线程关机前优雅收敛使用。
     async fn flush(&self) -> Result<(), RolloutError> {
         Ok(())
+    }
+
+    /// 增量回放：`after_seq` 为上一次返回的游标，返回 `(新增记录, 最新游标)`。
+    async fn replay_since(
+        &self,
+        session_id: ThreadId,
+        after_seq: u64,
+    ) -> Result<(Vec<RolloutRecord>, u64), RolloutError> {
+        let all = self.replay(session_id).await?;
+        let total = all.len() as u64;
+        let offset = (after_seq as usize).min(all.len());
+        Ok((all.into_iter().skip(offset).collect(), total))
+    }
+
+    /// 保存 StateGraph 回合/节点检查点，供崩溃后精准续跑（含挂起交互点）。
+    async fn save_graph_checkpoint(
+        &self,
+        _turn_id: TurnId,
+        _node: &str,
+        _state: serde_json::Value,
+    ) -> Result<(), RolloutError> {
+        Ok(())
+    }
+
+    /// 读取最近一次尚未结算的 StateGraph 检查点 `(turn_id, node, state_json)`。
+    async fn load_latest_graph_checkpoint(
+        &self,
+        _session_id: ThreadId,
+    ) -> Result<Option<(TurnId, String, serde_json::Value)>, RolloutError> {
+        Ok(None)
+    }
+
+    /// 持久化登记一条正在等待人机应答的挂起交互（供进程崩溃重启后在 `--resume` 原地复活）。
+    async fn save_pending_interaction(
+        &self,
+        _interaction: &crate::PendingInteraction,
+        _turn_id: Option<TurnId>,
+    ) -> Result<(), RolloutError> {
+        Ok(())
+    }
+
+    /// 将持久化挂起交互标记为已了结（应答/取消/过期/中断）。
+    async fn mark_interaction_resolved(
+        &self,
+        _request_id: &str,
+        _outcome: crate::InteractionOutcome,
+    ) -> Result<(), RolloutError> {
+        Ok(())
+    }
+
+    /// 加载指定会话所有仍处于 `pending` 状态的挂起交互快照。
+    async fn load_pending_interactions(
+        &self,
+        _session_id: ThreadId,
+    ) -> Result<Vec<crate::PendingInteraction>, RolloutError> {
+        Ok(Vec::new())
+    }
+
+    /// 从源会话截止到 `up_to_turn_id` 的历史分叉到新会话 `target_session_id`，返回复制的记录条数。
+    async fn fork_session(
+        &self,
+        source_session_id: ThreadId,
+        target_session_id: ThreadId,
+        up_to_turn_id: Option<TurnId>,
+        branch_name: &str,
+        git_commit_sha: Option<&str>,
+    ) -> Result<usize, RolloutError> {
+        let _ = (
+            source_session_id,
+            target_session_id,
+            up_to_turn_id,
+            branch_name,
+            git_commit_sha,
+        );
+        Err(RolloutError::Storage(
+            "当前 rollout 后端不支持原生会话分叉".into(),
+        ))
     }
 }
 

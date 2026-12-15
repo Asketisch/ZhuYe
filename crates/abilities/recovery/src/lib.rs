@@ -27,7 +27,8 @@ pub mod subagent;
 /// F47:时间旅行(三粒度 checkpoint + 文件联动还原 + 恢复配方)。
 pub mod timetravel;
 pub use timetravel::{
-    CheckpointKind, CheckpointMeta, CheckpointStore, RecoveryRecipe, RewindPlan, plan_rewind,
+    CheckpointKind, CheckpointMeta, CheckpointStore, CheckpointTreeNode, RecoveryRecipe,
+    RewindPlan, create_git_checkpoint, plan_rewind, restore_git_checkpoint,
 };
 
 pub use active_files::{

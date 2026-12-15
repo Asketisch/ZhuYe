@@ -611,7 +611,7 @@ pub fn derive_title_from_body(body: &str) -> Option<String> {
 ///   `to_string()` 把整段 JSON 序列化结果当标题,列表里满屏
 ///   `[{"type":"text"...`;
 /// - 其它(数字 / 对象)—— 保持旧回退:`to_string()` 去掉首尾引号。
-fn extract_message_text(content: &serde_json::Value) -> String {
+pub(crate) fn extract_message_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(blocks) => {
@@ -1052,6 +1052,17 @@ pub fn fork_with_history(
     branch_name: &str,
     up_to_turn_id: Option<&TurnId>,
 ) -> std::io::Result<ThreadId> {
+    fork_session_with_id_up_to(base, parent_id, ThreadId::new(), branch_name, up_to_turn_id)
+}
+
+/// 按给定子会话 ID 从父会话截取至 `up_to_turn_id` 的历史并落盘为兼容 JSONL 分叉副本。
+pub fn fork_session_with_id_up_to(
+    base: &Path,
+    parent_id: ThreadId,
+    child_id: ThreadId,
+    branch_name: &str,
+    up_to_turn_id: Option<&TurnId>,
+) -> std::io::Result<ThreadId> {
     use std::io::Write;
 
     // 1) 校验父会话存在并按时间序读取全部保留文件(含已轮转 `.N.jsonl` 副本与活跃文件,
@@ -1090,8 +1101,7 @@ pub fn fork_with_history(
         })
         .unwrap_or_default();
 
-    // 3) 分配子 id + 计算子文件路径(按当前 UTC 日期分桶)。
-    let child_id = ThreadId::new();
+    // 3) 按传入子会话 ID 计算子文件路径(按当前 UTC 日期分桶)。
     let child_path = crate::path::session_path_at(base, child_id, Utc::now());
     if let Some(parent_dir) = child_path.parent() {
         std::fs::create_dir_all(parent_dir)?;

@@ -20,9 +20,13 @@ use crate::steering_queue::{SteeringPriority, SteeringQueue};
 use crate::submission_loop::{LoopSharedHandles, submission_loop_with_handles};
 use crate::turn::TurnHandle;
 
-/// 单个 session 事件订阅者的容量。生命周期事件(`SessionConfigured`、
-/// `ShutdownComplete`)出现频率低,小缓冲即可;慢订阅者会丢弃最早挂起的事件。
-const SESSION_SUB_CAPACITY: usize = 16;
+/// 单个 session 事件订阅者的容量。
+///
+/// 修复原因/依据：session 订阅流除低频生命周期事件外，还承载 `HookStarted`/`HookFinished`、
+/// `SteerQueued`/`SteerDrained` 以及 Goal 自动续跑 / cron / 后台唤醒通过 forwarder
+/// 扇出的整回合事件；原容量 `16` 在多轮工具调用与 `TurnSettled` 并发窗口极易写满，
+/// 导致 `try_send` 静默丢弃后续关键帧（`TurnComplete`、`ToolCallEnd`、`Error`）。
+const SESSION_SUB_CAPACITY: usize = 2048;
 
 /// M1 thread —— 一次一个 submission。M2 支持并发 turn。
 pub struct AgentThread {

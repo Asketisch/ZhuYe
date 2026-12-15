@@ -319,6 +319,19 @@ pub enum Op {
 
     /// 查询当前会话尚未了结的全部挂起人机交互快照（应答为 `EventMsg::PendingInteractions`）。
     QueryPendingInteractions,
+
+    /// 从历史某一回合边界分叉出独立子会话（可选联动恢复工作区文件快照，应答为 `EventMsg::SessionForked`）。
+    ForkAtTurn {
+        /// 目标分叉截止的 turn id（含该 turn 全部记录）；`None` 表示从最近一次边界全量分叉。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_turn_id: Option<String>,
+        /// 是否同步恢复对应 checkpoint / Git 文件快照到工作区。
+        #[serde(default)]
+        restore_files: bool,
+        /// 可选分叉分支标签（缺省使用时间戳或自动命名）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
 }
 
 /// v1.3 SDK:客户端注册的自定义工具声明(spec 由客户端提供,
@@ -377,6 +390,7 @@ impl Op {
             Op::QueryPlugins => "query_plugins",
             Op::RenameSession { .. } => "rename_session",
             Op::QueryPendingInteractions => "query_pending_interactions",
+            Op::ForkAtTurn { .. } => "fork_at_turn",
         }
     }
 }

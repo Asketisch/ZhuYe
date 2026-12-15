@@ -24,6 +24,7 @@
 /// F42:GenUI 产物(内容寻址 + 可见性 + 沙箱渲染策略)。
 #[cfg(feature = "experimental")]
 pub mod artifacts;
+pub mod blob_store;
 pub mod export;
 pub mod index;
 pub mod path;
@@ -33,6 +34,7 @@ pub mod search;
 /// F48:会话索引 + 血缘 + 变更捕获。
 #[cfg(feature = "experimental")]
 pub mod session_store;
+pub mod sqlite_store;
 #[cfg(feature = "experimental")]
 pub use artifacts::{
     Artifact, ArtifactError, ArtifactKind, ArtifactStore, ArtifactVisibility, RenderPolicy,
@@ -42,6 +44,7 @@ pub use session_store::{ChangeEvent, ChangeLog, Lineage, SessionEntry, SessionIn
 pub mod types;
 pub mod writer;
 
+pub use blob_store::{BlobStore, DEFAULT_BLOB_THRESHOLD_BYTES, sha256_hex};
 pub use export::{
     MAX_MARKDOWN_CHARS, MarkdownExport, export_session_markdown, exports_dir, render_transcript,
     render_usage_section, to_markdown,
@@ -52,6 +55,9 @@ pub use index::{
 };
 pub use reader::{replay, replay_blocking, replay_path};
 pub use search::{SearchHit, SearchOptions, search_sessions};
+pub use sqlite_store::{
+    HybridRolloutRecorder, SqliteRolloutRecorder, SqliteRolloutStore, resolve_session_index_any,
+};
 pub use writer::JsonlRolloutWriter;
 
 // `RolloutRecord` 在此 re-export,是因为 `redact.rs` 通过

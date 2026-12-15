@@ -58,6 +58,7 @@ from .protocol import (
     PluginState,
     RemoteToolSpec,
     ReviewDecision,
+    SessionForked,
     SessionTitleUpdated,
     Submission,
     ToolOutput,
@@ -536,6 +537,32 @@ class ZhuyeAgent:
                 if t == "error":
                     raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
             raise RuntimeError("zhuye stream ended before pending_interactions")
+        finally:
+            it.close()
+
+    def fork_at_turn(
+        self,
+        to_turn_id: Optional[str] = None,
+        *,
+        restore_files: bool = False,
+        label: Optional[str] = None,
+    ) -> SessionForked:
+        """从历史回合点分叉出独立子会话（发送 `Op::ForkAtTurn`）。"""
+        op: dict[str, Any] = {"type": "fork_at_turn", "restore_files": restore_files}
+        if to_turn_id is not None:
+            op["to_turn_id"] = to_turn_id
+        if label is not None:
+            op["label"] = label
+        it = self._submit_op(op)
+        try:
+            for ev in it:
+                msg = ev["msg"]
+                t = msg.get("type")
+                if t == "session_forked":
+                    return msg  # type: ignore[return-value]
+                if t == "error":
+                    raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
+            raise RuntimeError("zhuye stream ended before session_forked")
         finally:
             it.close()
 

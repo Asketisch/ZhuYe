@@ -34,6 +34,7 @@ import {
   PluginsConfigured,
   RemoteToolSpec,
   ReviewDecision,
+  SessionForked,
   SessionTitleUpdated,
   Submission,
   ToolOutput,
@@ -549,6 +550,29 @@ export class ZhuyeAgent {
       }
     }
     throw new Error('zhuye stream ended before pending_interactions');
+  }
+
+  /** 从历史回合点分叉出独立子会话（发送 `Op::ForkAtTurn`）。 */
+  async forkAtTurn(opts?: {
+    toTurnId?: string | null;
+    restoreFiles?: boolean;
+    label?: string | null;
+  }): Promise<SessionForked> {
+    const op: Op = {
+      type: 'fork_at_turn',
+      to_turn_id: opts?.toTurnId ?? null,
+      restore_files: opts?.restoreFiles ?? false,
+      label: opts?.label ?? null,
+    };
+    for await (const ev of await this.submit(op)) {
+      if (ev.msg.type === 'session_forked') {
+        return ev.msg as SessionForked;
+      }
+      if (ev.msg.type === 'error') {
+        throw new Error(`zhuye error: ${String(ev.msg.code)}: ${String(ev.msg.message)}`);
+      }
+    }
+    throw new Error('zhuye stream ended before session_forked');
   }
 
   /**

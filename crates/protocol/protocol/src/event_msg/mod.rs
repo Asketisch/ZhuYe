@@ -88,9 +88,9 @@ pub use tool::{
     ToolExecutionRequestEvent, ToolExecutionUncertainEvent,
 };
 pub use turn::{
-    AbortReason, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent, SteerQueuedEvent,
-    TaskBudgetSnapshotEvent, TokenUsage, TurnAbortedEvent, TurnCompleteEvent, TurnRewoundEvent,
-    TurnStartedEvent, TurnStatus,
+    AbortReason, SessionForkedEvent, SessionTitleSource, SessionTitleUpdatedEvent,
+    SteerDrainedEvent, SteerQueuedEvent, TaskBudgetSnapshotEvent, TokenUsage, TurnAbortedEvent,
+    TurnCompleteEvent, TurnRewoundEvent, TurnStartedEvent, TurnStatus,
 };
 pub use workspace::{WorkspaceChangeFile, WorkspaceChangeKind, WorkspaceChangesEvent};
 
@@ -350,6 +350,8 @@ pub enum EventMsg {
     SessionTitleUpdated(SessionTitleUpdatedEvent),
     /// `Op::QueryPendingInteractions` 的应答：返回当前仍在等待应答的挂起交互快照。
     PendingInteractions(PendingInteractionsEvent),
+    /// `Op::ForkAtTurn` 的应答：已创建分叉子会话并复制前缀历史（与可选文件快照还原）。
+    SessionForked(SessionForkedEvent),
 }
 
 impl EventMsg {
@@ -429,6 +431,7 @@ impl EventMsg {
             EventMsg::SteerDrained(_) => "steer_drained",
             EventMsg::SessionTitleUpdated(_) => "session_title_updated",
             EventMsg::PendingInteractions(_) => "pending_interactions",
+            EventMsg::SessionForked(_) => "session_forked",
         }
     }
 }
@@ -828,6 +831,14 @@ mod tests {
             EventMsg::PendingInteractions(PendingInteractionsEvent {
                 session_id: ThreadId::new(),
                 interactions: vec![],
+            }),
+            EventMsg::SessionForked(SessionForkedEvent {
+                parent_session_id: ThreadId::new(),
+                child_session_id: ThreadId::new(),
+                fork_turn_id: Some("t1".into()),
+                branch_name: Some("exp".into()),
+                git_commit_sha: None,
+                restored_files: 0,
             }),
         ];
         for v in &all {

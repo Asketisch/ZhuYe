@@ -53,6 +53,33 @@ pub(crate) fn redact_value(v: &mut serde_json::Value) {
     }
 }
 
+/// 就地仅执行密钥 pattern 脱敏（保留完整长度、不做 16 KiB 截断），供 SQLite+BlobStore 无损后端使用。
+pub(crate) fn redact_secrets_only(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            *s = redact_string(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_secrets_only(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_k, val) in map.iter_mut() {
+                redact_secrets_only(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 对一条 record 仅做密钥脱敏并保留全量长度序列化为 JSON（不做 16 KiB 字符串截断）。
+pub fn serialize_lossless_redacted(r: &crate::RolloutRecord) -> serde_json::Result<String> {
+    let mut v = serde_json::to_value(r)?;
+    redact_secrets_only(&mut v);
+    serde_json::to_string(&v)
+}
+
 /// 便捷函数:对一条 record 先脱敏再序列化为单行 JSONL。
 pub fn serialize_redacted(r: &crate::RolloutRecord) -> serde_json::Result<String> {
     let mut v = serde_json::to_value(r)?;

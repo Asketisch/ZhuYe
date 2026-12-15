@@ -129,6 +129,7 @@ Common Ops (full definitions in
 | `query_plugins` | — | **new (additive)**: query the active plugin preset and enabled/disabled snapshot; does not open a turn — replies with `plugin_state` and closes with `submission_closed` |
 | `rename_session` | `title` | **new (additive)**: explicitly rename the active session title and persist `SessionTitle`; replies with `session_title_updated` and closes with `submission_closed` |
 | `query_pending_interactions` | — | **new (additive)**: query active pending human-in-the-loop interaction snapshots; replies with `pending_interactions` and closes with `submission_closed` |
+| `fork_at_turn` | `to_turn_id?`, `restore_files?`, `label?` | **new (additive)**: fork an isolated child session from a turn boundary (optionally restoring its git checkpoint), replies with `session_forked` and closes with `submission_closed` |
 
 Fail-closed contract: when `plan-mode`, `goal-mode`, or `smart-prompt` is disabled via `--disable-plugin`, `[plugins].disabled_plugins`, or `--plugin-profile pure`, submitting its interactive Ops (`enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command`) fails closed with a single per-submission `error` (`code: "plugin_disabled"`) followed cleanly by `submission_closed`.
 
@@ -183,6 +184,7 @@ Core variants the SDK cares about (full list in
 | `steer_queued` / `steer_drained` | `priority`, `item_count`, `queue_depth` / `turn_id`, `boundary`, `drained_count` | **new (additive)**: confirmation of `steer` enqueue (`now`/`attachment`/`step`) and boundary drain (`turn_boundary`/`step_boundary`) |
 | `session_title_updated` | `session_id`, `title`, `source` | **new (additive)**: session title change notification (`source ∈ user/auto_generated/plugin`) |
 | `pending_interactions` | `session_id`, `interactions[]` | **new (additive)**: response to `query_pending_interactions` containing active `PendingInteraction[]` |
+| `session_forked` | `parent_session_id`, `child_session_id`, `fork_turn_id?`, `branch_name?`, `git_commit_sha?`, `restored_files` | **new (additive)**: response to `fork_at_turn` returning the forked child thread and optional workspace snapshot details |
 | `turn_started` | `turn_id` | Turn begins |
 | `agent_message_delta` | `delta` | Incremental text |
 | `agent_message` | `text` | Complete message (non-streaming provider) |

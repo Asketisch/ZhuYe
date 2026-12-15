@@ -556,6 +556,21 @@ pub struct ToolOutput {
     pub elapsed_ms: u64,
 }
 
+/// 内容寻址二进制/大对象引用（SHA-256 校验，供 Rollout 大载荷外置与多模态媒体共享）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// 对象字节的 SHA-256 小写十六进制摘要（64 字符）。
+    pub sha256: String,
+    /// 原始字节长度。
+    pub byte_len: u64,
+    /// 可选 MIME 类型（例如 `"image/png"` / `"application/pdf"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// 可选原始文件名（供提示词与 UI 展示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 /// 工具执行错误。放在 protocol(而非 `tools`)中,以便
 /// `hooks` 能在 `HookEvent::PostToolUseFailure` 中携带它,
 /// 避免出现 `tools ↔ hooks` 循环依赖。

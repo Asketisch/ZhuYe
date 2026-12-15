@@ -623,6 +623,22 @@ pub(crate) async fn submission_loop_with_handles(
             zhuye_protocol::Op::QueryPendingInteractions => {
                 session_ops::handle_query_pending_interactions(&shared, sub.id, &turn_tx).await;
             }
+            zhuye_protocol::Op::ForkAtTurn {
+                to_turn_id,
+                restore_files,
+                label,
+            } => {
+                session_ops::handle_fork_at_turn(
+                    &shared,
+                    &state,
+                    sub.id,
+                    &turn_tx,
+                    to_turn_id,
+                    restore_files,
+                    label,
+                )
+                .await;
+            }
             // v1.3 SDK:`RegisterTools` / `ToolExecutionResponse` 是 serve
             // 模式的**进程内控制 Op**,由 `zhuye serve` 的 stdin 循环就
             // 地处理,正常不进 submission_loop。误入时(如 exec 转发 /

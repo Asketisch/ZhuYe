@@ -132,12 +132,12 @@ pub use schema::{
     McpServerEntry, McpServersSection, McpTransport, ModelDiscoverySection, ModelGroupSection,
     ModelSection, NotificationChannel, NotificationsSection, PermissionsSection,
     PlanCompletionSection, PostgresSessionSection, PromptGuardSection, ProvenanceSection,
-    QuotaConfig, QuotaSource, ReadBeforeEditSection, ResolvedAskUserQuestion, RoutingSection,
-    SandboxSection, SanitizeSection, SearchBudgetSection, SecretsBackendKind, SecretsSection,
-    SpecSlotConfig, SseRedisSection, SubagentSpecConfig, TaskBudgetSection, TelemetrySection,
-    TestRunnerSection, TokenBudgetSection, ToolJournalSection, TuiNotificationsSection,
-    TurnSchedulingSection, VerificationSection, VoiceSection, WebSearchSection, ZhuyeConfig,
-    parse_permission_entry,
+    QuotaConfig, QuotaSource, ReadBeforeEditSection, ResolvedAskUserQuestion, RolloutBackendKind,
+    RolloutSection, RoutingSection, SandboxSection, SanitizeSection, SearchBudgetSection,
+    SecretsBackendKind, SecretsSection, SpecSlotConfig, SseRedisSection, SubagentSpecConfig,
+    TaskBudgetSection, TelemetrySection, TestRunnerSection, TokenBudgetSection, ToolJournalSection,
+    TuiNotificationsSection, TurnSchedulingSection, VerificationSection, VoiceSection,
+    WebSearchSection, ZhuyeConfig, parse_permission_entry,
 };
 pub use watch::{ConfigOverlay, ConfigWatcher, WatcherHandle};
 

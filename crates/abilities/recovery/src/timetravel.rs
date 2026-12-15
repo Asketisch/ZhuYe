@@ -81,13 +81,41 @@ impl CheckpointMeta {
     }
 }
 
-/// checkpoint 存储(内存 + 上限)。
+/// checkpoint 存储(内存 + 上限 + 分叉血缘树)。
 #[derive(Debug)]
 pub struct CheckpointStore {
     checkpoints: Vec<CheckpointMeta>,
     next_id: u64,
     /// 最多保留多少个(超出丢最旧 —— 细粒度 checkpoint 会很多)。
     max_entries: usize,
+    /// 每个 checkpoint 关联的血缘元数据（父 checkpoint、分支标签、Git SHA）。
+    lineage: BTreeMap<u64, CheckpointLineage>,
+}
+
+/// 单个时间旅行节点的可选分叉与工作区快照血缘。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointLineage {
+    /// 父 checkpoint id；根节点为 `None`。
+    pub parent_id: Option<u64>,
+    /// 分支名或人工标签。
+    pub branch_label: Option<String>,
+    /// 关联的 Git checkpoint commit SHA。
+    pub git_commit_sha: Option<String>,
+}
+
+/// 时间旅行分叉 DAG 树节点，供 CLI/UI 展示对话分叉血缘。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTreeNode {
+    /// 节点关联的 checkpoint 元数据。
+    pub checkpoint: CheckpointMeta,
+    /// 父 checkpoint id（根为 `None`）。
+    pub parent_id: Option<u64>,
+    /// 可选分支标签。
+    pub branch_label: Option<String>,
+    /// 可选关联工作区 Git SHA。
+    pub git_commit_sha: Option<String>,
+    /// 由此节点分叉出的子分支节点列表（按 id 升序）。
+    pub children: Vec<CheckpointTreeNode>,
 }
 
 impl Default for CheckpointStore {
@@ -96,6 +124,7 @@ impl Default for CheckpointStore {
             checkpoints: Vec::new(),
             next_id: 1,
             max_entries: 200,
+            lineage: BTreeMap::new(),
         }
     }
 }
@@ -106,6 +135,74 @@ impl CheckpointStore {
             max_entries: if max_entries == 0 { 200 } else { max_entries },
             ..Default::default()
         }
+    }
+
+    /// 记录一个带分叉血缘（父 checkpoint、分支标签、Git 提交 SHA）的 checkpoint。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_lineage(
+        &mut self,
+        kind: CheckpointKind,
+        turn_id: impl Into<String>,
+        trigger: impl Into<String>,
+        at: u64,
+        message_count: usize,
+        file_hashes: BTreeMap<String, String>,
+        parent_id: Option<u64>,
+        branch_label: Option<String>,
+        git_commit_sha: Option<String>,
+    ) -> u64 {
+        let inferred_parent = parent_id.or_else(|| self.checkpoints.last().map(|c| c.id));
+        let id = self.record(kind, turn_id, trigger, at, message_count, file_hashes);
+        self.lineage.insert(
+            id,
+            CheckpointLineage {
+                parent_id: inferred_parent,
+                branch_label,
+                git_commit_sha,
+            },
+        );
+        // 同步清理已从窗口淘汰的旧 lineage 键。
+        self.lineage
+            .retain(|k, _| self.checkpoints.iter().any(|c| c.id == *k));
+        id
+    }
+
+    /// 将所有保留节点组装为有序分叉 DAG 森林（根节点列表，每节点携带后代子树）。
+    pub fn build_fork_tree(&self) -> Vec<CheckpointTreeNode> {
+        let mut children_by_parent: BTreeMap<Option<u64>, Vec<&CheckpointMeta>> = BTreeMap::new();
+        for cp in &self.checkpoints {
+            let parent = self
+                .lineage
+                .get(&cp.id)
+                .and_then(|l| l.parent_id)
+                .filter(|pid| self.checkpoints.iter().any(|c| c.id == *pid));
+            children_by_parent.entry(parent).or_default().push(cp);
+        }
+        fn build_subtree(
+            cp: &CheckpointMeta,
+            children_by_parent: &BTreeMap<Option<u64>, Vec<&CheckpointMeta>>,
+            lineage: &BTreeMap<u64, CheckpointLineage>,
+        ) -> CheckpointTreeNode {
+            let lin = lineage.get(&cp.id);
+            let kids = children_by_parent.get(&Some(cp.id)).map_or_default(|list| {
+                list.iter()
+                    .map(|c| build_subtree(c, children_by_parent, lineage))
+                    .collect()
+            });
+            CheckpointTreeNode {
+                checkpoint: cp.clone(),
+                parent_id: lin.and_then(|l| l.parent_id),
+                branch_label: lin.and_then(|l| l.branch_label.clone()),
+                git_commit_sha: lin.and_then(|l| l.git_commit_sha.clone()),
+                children: kids,
+            }
+        }
+        children_by_parent.get(&None).map_or_default(|roots| {
+            roots
+                .iter()
+                .map(|c| build_subtree(c, &children_by_parent, &self.lineage))
+                .collect()
+        })
     }
 
     /// 记录一个 checkpoint,返回分配到的 id。
@@ -304,6 +401,29 @@ impl RecoveryRecipe {
     }
 }
 
+/// 在工作区（若为 Git 仓库）创建真实 Git checkpoint 标签，非 Git 仓库返回 `Ok(None)`。
+pub fn create_git_checkpoint(
+    workspace: &std::path::Path,
+    label: &str,
+) -> Result<Option<String>, String> {
+    if !zhuye_git::checkpoint::is_repo(workspace) {
+        return Ok(None);
+    }
+    zhuye_git::checkpoint::create(workspace, label)
+        .map(|opt| opt.map(|cp| cp.sha))
+        .map_err(|e| e.to_string())
+}
+
+/// 在工作区回退到指定 Git checkpoint（先创建安全快照防止反悔，返回 `(target_sha, safety_sha)`）。
+pub fn restore_git_checkpoint(
+    workspace: &std::path::Path,
+    sha: &str,
+) -> Result<(String, Option<String>), String> {
+    let (target, safety) =
+        zhuye_git::checkpoint::rewind(workspace, sha).map_err(|e| e.to_string())?;
+    Ok((target.sha, safety.map(|s| s.sha)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +616,53 @@ mod tests {
         let json = serde_json::to_string(&plan).expect("serialize");
         let back: RewindPlan = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, plan);
+    }
+
+    #[test]
+    fn fork_tree_builds_parent_child_branches_and_respects_linear_root() {
+        let mut s = CheckpointStore::new(100);
+        let c1 = s.record_with_lineage(
+            CheckpointKind::Turn,
+            "t1",
+            "turn-1",
+            10,
+            2,
+            hashes(&[("a.rs", "h1")]),
+            None,
+            Some("main".into()),
+            Some("sha1".into()),
+        );
+        let c2 = s.record_with_lineage(
+            CheckpointKind::Turn,
+            "t2",
+            "turn-2",
+            20,
+            4,
+            hashes(&[("a.rs", "h2")]),
+            Some(c1),
+            Some("main".into()),
+            Some("sha2".into()),
+        );
+        let c3 = s.record_with_lineage(
+            CheckpointKind::Turn,
+            "t1-fork",
+            "fork-exp",
+            30,
+            2,
+            hashes(&[("a.rs", "h1")]),
+            Some(c1),
+            Some("experiment".into()),
+            Some("sha1".into()),
+        );
+        let tree = s.build_fork_tree();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].checkpoint.id, c1);
+        assert_eq!(tree[0].children.len(), 2);
+        assert_eq!(tree[0].children[0].checkpoint.id, c2);
+        assert_eq!(tree[0].children[1].checkpoint.id, c3);
+        assert_eq!(
+            tree[0].children[1].branch_label.as_deref(),
+            Some("experiment")
+        );
     }
 }

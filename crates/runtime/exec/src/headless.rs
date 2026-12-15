@@ -953,7 +953,7 @@ pub fn resolve_resume_thread_id(
     }
     if continue_last || resume_by.is_some() {
         let base = zhuye_rollout::path::default_base();
-        let tid = zhuye_rollout::index::resolve_session_index(&base, continue_last, resume_by)?;
+        let tid = zhuye_rollout::resolve_session_index_any(&base, continue_last, resume_by)?;
         return Ok(Some(tid.to_string()));
     }
     Ok(None)

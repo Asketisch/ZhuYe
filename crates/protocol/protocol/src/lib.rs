@@ -56,7 +56,7 @@ pub use event_msg::{
     PlanRejectedEvent, PlanRequestEvent, PlanStepEvent, PlanStepStatus, PluginLoadedEvent,
     PluginProfile, PluginUiHintContribution, PluginUiHintEntry, PluginUiHints, PluginUiSlot,
     PluginsConfiguredEvent, PromptGroup, PromptListEvent, PromptSwitchedEvent, PromptVariantRef,
-    QuotaExhaustedEvent, RoutingEvent, RoutingEventKind, SessionTitleSource,
+    QuotaExhaustedEvent, RoutingEvent, RoutingEventKind, SessionForkedEvent, SessionTitleSource,
     SessionTitleUpdatedEvent, SideChannelEvent, SideChannelInfo, SideChannelStatusMirror,
     SideChannelStatusSnapshot, SteerDrainedEvent, SteerQueuedEvent, StreamErrorEvent,
     StreamRecoveryEvent, SubagentProgressEvent, SubagentProgressKind, SubagentRunStateMirror,
@@ -72,7 +72,7 @@ pub use goal::{
     GoalVerdict, NO_PROGRESS_THRESHOLD,
 };
 pub use item::{
-    ApprovalPolicy, ContentBlock, FileRange, PermissionMode, PlanApprovalChoice, PlanId,
+    ApprovalPolicy, BlobRef, ContentBlock, FileRange, PermissionMode, PlanApprovalChoice, PlanId,
     ReasoningEffortMirror, ResponseFormat, ReviewDecision, RiskLevel, SandboxPolicy,
     SessionConfiguredEvent, SteeringPriorityMirror, ThreadId, ThreadSettingsOverrides, ToolError,
     ToolOutput, TurnId, UserInputItem, is_edit_tool_name,

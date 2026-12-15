@@ -374,6 +374,149 @@ pub(super) async fn handle_query_pending_interactions(
     shared.emit_both(turn_tx, ev).await;
 }
 
+/// 从历史某个回合边界分叉出新会话，可选联动还原对应工作区 Git Checkpoint 快照。
+pub(super) async fn handle_fork_at_turn(
+    shared: &SessionShared,
+    _state: &LoopState,
+    sub_id: String,
+    turn_tx: &mpsc::Sender<Event>,
+    to_turn_id: Option<String>,
+    restore_files: bool,
+    label: Option<String>,
+) {
+    let Some(recorder) = shared.cfg.m4.as_ref().and_then(|m| m.recorder.as_ref()) else {
+        let ev = Event::new(
+            sub_id,
+            EventMsg::Error(zhuye_protocol::ErrorEvent {
+                code: "recorder_unavailable".into(),
+                message: "当前线程未启用 rollout 持久化，无法执行会话分叉".into(),
+                details: None,
+            }),
+        );
+        shared.emit_both(turn_tx, ev).await;
+        return;
+    };
+
+    let target_turn = match to_turn_id.as_deref() {
+        Some(raw) => match TurnId::parse_str(raw) {
+            Ok(tid) => Some(tid),
+            Err(err) => {
+                let ev = Event::new(
+                    sub_id,
+                    EventMsg::Error(zhuye_protocol::ErrorEvent {
+                        code: "invalid_turn_id".into(),
+                        message: format!("非法的目标回合 ID `{raw}`: {err}"),
+                        details: None,
+                    }),
+                );
+                shared.emit_both(turn_tx, ev).await;
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let history = match recorder.replay(shared.session_id).await {
+        Ok(recs) => recs,
+        Err(err) => {
+            let ev = Event::new(
+                sub_id,
+                EventMsg::Error(zhuye_protocol::ErrorEvent {
+                    code: "fork_replay_failed".into(),
+                    message: format!("重放源会话记录失败: {err}"),
+                    details: None,
+                }),
+            );
+            shared.emit_both(turn_tx, ev).await;
+            return;
+        }
+    };
+
+    // 查找目标分叉回合或其之前最近的 Git Checkpoint SHA。
+    let mut matched_sha: Option<String> = None;
+    for rec in &history {
+        if let zhuye_protocol::RolloutRecord::Checkpoint { turn_id, sha, .. } = rec {
+            if target_turn.is_none_or(|t| t == *turn_id) {
+                matched_sha = Some(sha.clone());
+                if target_turn == Some(*turn_id) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut restored_files = 0usize;
+    if restore_files {
+        let Some(ref sha) = matched_sha else {
+            let ev = Event::new(
+                sub_id,
+                EventMsg::Error(zhuye_protocol::ErrorEvent {
+                    code: "checkpoint_not_found".into(),
+                    message: "所选分叉点缺少可恢复的 Git Checkpoint SHA".into(),
+                    details: None,
+                }),
+            );
+            shared.emit_both(turn_tx, ev).await;
+            return;
+        };
+        let ws = shared.cfg.current_workspace();
+        if let Err(err) = zhuye_recovery::restore_git_checkpoint(&ws, sha) {
+            let ev = Event::new(
+                sub_id,
+                EventMsg::Error(zhuye_protocol::ErrorEvent {
+                    code: "restore_git_checkpoint_failed".into(),
+                    message: format!("恢复工作区快照失败: {err}"),
+                    details: None,
+                }),
+            );
+            shared.emit_both(turn_tx, ev).await;
+            return;
+        }
+        restored_files = 1;
+    }
+
+    let child_id = zhuye_protocol::ThreadId::new();
+    let branch_name = label
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("fork-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+
+    if let Err(err) = recorder
+        .fork_session(
+            shared.session_id,
+            child_id,
+            target_turn,
+            &branch_name,
+            matched_sha.as_deref(),
+        )
+        .await
+    {
+        let ev = Event::new(
+            sub_id,
+            EventMsg::Error(zhuye_protocol::ErrorEvent {
+                code: "fork_session_failed".into(),
+                message: format!("创建分叉会话失败: {err}"),
+                details: None,
+            }),
+        );
+        shared.emit_both(turn_tx, ev).await;
+        return;
+    }
+
+    let ev = Event::new(
+        sub_id,
+        EventMsg::SessionForked(zhuye_protocol::SessionForkedEvent {
+            parent_session_id: shared.session_id,
+            child_session_id: child_id,
+            fork_turn_id: target_turn.map(|t| t.to_string()),
+            branch_name: Some(branch_name),
+            git_commit_sha: matched_sha,
+            restored_files,
+        }),
+    );
+    shared.emit_both(turn_tx, ev).await;
+}
+
 /// v1.3 安全基线:legacy `PermissionMode::Bypass` 仅因序列化兼容保留，入口一律降级为 `Prompt`。
 pub(super) fn sanitize_permission_mode_for_baseline(
     requested: zhuye_protocol::PermissionMode,

@@ -55,6 +55,7 @@ import type {
   SteerDrained,
   SessionTitleUpdated,
   PendingInteractions,
+  SessionForked,
 } from '../src/index.js';
 
 it('共享事件样本与未知字段完整透传', async () => {
@@ -989,9 +990,9 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
     }
   }, 15_000);
 
-  it('支持 protocol v1 的 renameSession / queryPendingInteractions 与新增事件类型', async () => {
+  it('支持 protocol v1 的 renameSession / queryPendingInteractions / forkAtTurn 与新增事件类型', async () => {
     const _v1Types: Array<
-      HookStarted | HookFinished | SteerQueued | SteerDrained | SessionTitleUpdated | PendingInteractions
+      HookStarted | HookFinished | SteerQueued | SteerDrained | SessionTitleUpdated | PendingInteractions | SessionForked
     > = [];
     void _v1Types;
 
@@ -1031,6 +1032,22 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
             }) + '\n',
           );
           stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }) + '\n');
+        } else if (sub.op.type === 'fork_at_turn') {
+          stdout.write(
+            JSON.stringify({
+              id: sub.id,
+              msg: {
+                type: 'session_forked',
+                parent_session_id: 's-ts-v1',
+                child_session_id: 's-ts-child',
+                fork_turn_id: sub.op.to_turn_id ?? null,
+                branch_name: sub.op.label ?? 'fork-ts',
+                git_commit_sha: null,
+                restored_files: 0,
+              },
+            }) + '\n',
+          );
+          stdout.write(JSON.stringify({ id: sub.id, msg: { type: 'submission_closed' } }) + '\n');
         }
         callback();
       },
@@ -1047,7 +1064,7 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
           approval_policy: 'auto',
           sandbox_policy: 'workspace_only',
           protocol_version: 1,
-          capabilities: ['session_rename', 'pending_interactions_query'],
+          capabilities: ['session_rename', 'pending_interactions_query', 'fork_at_turn'],
         },
       }) + '\n',
     );
@@ -1058,6 +1075,11 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
       const pending = await agent.queryPendingInteractions();
       expect(pending.interactions).toHaveLength(1);
       expect(pending.interactions[0]?.request_id).toBe('req-ts-1');
+      const forked = await agent.forkAtTurn({ toTurnId: 't-ts-1', restoreFiles: false, label: 'ts-branch' });
+      expect(forked.parent_session_id).toBe('s-ts-v1');
+      expect(forked.child_session_id).toBe('s-ts-child');
+      expect(forked.fork_turn_id).toBe('t-ts-1');
+      expect(forked.branch_name).toBe('ts-branch');
     } finally {
       stdout.end();
       await agent.close();

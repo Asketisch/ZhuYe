@@ -142,7 +142,25 @@ pub(crate) async fn bootstrap_resume(thread_id_str: &str) -> anyhow::Result<Resu
         .map_err(|e| anyhow::anyhow!("invalid thread id '{thread_id_str}': {e}"))?;
     let tid = ThreadId(parsed);
     let base = zhuye_rollout::path::default_base();
-    let records = zhuye_rollout::reader::replay(&base, tid).await?;
+    // 优先从 SQLite WAL + BlobStore 无损主库重放；空库或旧数据平滑回退 JSONL reader。
+    let db_path = base.join("rollout.db");
+    let sql_records = if db_path.exists() {
+        let base_c = base.clone();
+        tokio::task::spawn_blocking(move || {
+            zhuye_rollout::SqliteRolloutStore::open(&base_c).and_then(|s| s.replay_sync(tid))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let records = if !sql_records.is_empty() {
+        sql_records
+    } else {
+        zhuye_rollout::reader::replay(&base, tid).await?
+    };
     let hydrated = zhuye_core::SessionLedger::hydrate_from_records(tid, &records);
 
     Ok(ResumeBundle {

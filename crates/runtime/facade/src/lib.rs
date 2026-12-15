@@ -72,14 +72,14 @@ pub use zhuye_llm::{
 // ── 协议(Protocol)───────────────────────────────────────────────────────
 pub use zhuye_protocol::{
     AbortReason, AgentMessage, AgentMessageDelta, AgentMessageResetEvent, ApprovalKind,
-    ApprovalRequestEvent, BundledPluginStatus, ContentBlock, ContextCompactedEvent,
+    ApprovalRequestEvent, BlobRef, BundledPluginStatus, ContentBlock, ContextCompactedEvent,
     ContextCompactedStrategy, ErrorEvent, Event, EventMsg, HookFinishedEvent, HookStartedEvent,
     InteractionKind, InteractionOutcome, InteractionResolvedEvent, MessageRole, ModelUsage,
     NullRecorder, Op, PROTOCOL_VERSION, PendingInteraction, PendingInteractionsEvent,
     PluginProfile, PluginsConfiguredEvent, PromptAction, PromptListEvent, PromptSelection,
     PromptSwitchedEvent, ProtocolError, ResponseFormat, ReviewDecision, RiskLevel, RolloutError,
-    RolloutRecord, RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionInfo,
-    SessionStats, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent,
+    RolloutRecord, RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionForkedEvent,
+    SessionInfo, SessionStats, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent,
     SteerQueuedEvent, StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId,
     TokenCountEvent, TokenUsage, ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase,
     ToolExecutionUncertainEvent, ToolOutput, TurnAbortedEvent, TurnCompleteEvent, TurnId,
@@ -117,7 +117,9 @@ pub use zhuye_prompt::{PromptLibrary, PromptSet, init_library, library, split_sp
 pub use zhuye_compact::Compactor;
 
 // ── Rollout(新暴露)─────────────────────────────────────────────────────────
-pub use zhuye_rollout::JsonlRolloutWriter;
+pub use zhuye_rollout::{
+    BlobStore, HybridRolloutRecorder, JsonlRolloutWriter, SqliteRolloutRecorder, SqliteRolloutStore,
+};
 // v1.x 读取侧:SDK 消费者(TUI / GUI)不依赖 cli 即可查询历史会话
 // —— 列表、按 id 定位、回放、markdown 导出、按模型统计。
 pub use zhuye_rollout::index::{

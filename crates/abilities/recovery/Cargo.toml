@@ -11,6 +11,8 @@ name = "zhuye_recovery"
 
 [dependencies]
 llm      = { workspace = true }
+git      = { workspace = true }
+sha2     = { workspace = true }
 chrono             = { workspace = true }
 parking_lot        = { workspace = true }
 serde              = { workspace = true }

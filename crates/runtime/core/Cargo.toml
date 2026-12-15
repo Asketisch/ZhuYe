@@ -63,6 +63,7 @@ prompt = { workspace = true }
 agent-def = { workspace = true }
 notes = { workspace = true }
 recovery = { workspace = true }
+rollout = { workspace = true }
 model-routing = { workspace = true }
 
 [lints]

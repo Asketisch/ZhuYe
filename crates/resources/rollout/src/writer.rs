@@ -579,6 +579,56 @@ impl RolloutRecorder for JsonlRolloutWriter {
         }
         Ok(())
     }
+
+    async fn fork_session(
+        &self,
+        source_session_id: ThreadId,
+        target_session_id: ThreadId,
+        up_to_turn_id: Option<TurnId>,
+        branch_name: &str,
+        git_commit_sha: Option<&str>,
+    ) -> Result<usize, RolloutError> {
+        // 确保缓冲先刷盘再执行同步 JSONL 前缀复制。
+        self.flush().await?;
+        let base = self.base_dir.clone();
+        let branch = branch_name.to_string();
+        let sha = git_commit_sha.map(str::to_string);
+        tokio::task::spawn_blocking(move || -> Result<usize, RolloutError> {
+            crate::index::fork_session_with_id_up_to(
+                &base,
+                source_session_id,
+                target_session_id,
+                &branch,
+                up_to_turn_id.as_ref(),
+            )?;
+            let marker = RolloutRecord::SessionForked {
+                parent_session_id: source_session_id,
+                child_session_id: target_session_id,
+                fork_turn_id: up_to_turn_id,
+                branch_name: branch,
+                git_commit_sha: sha,
+                at: chrono::Utc::now(),
+            };
+            if let Some(child_path) = crate::index::find_session_path(&base, target_session_id)
+                && let Ok(line) = crate::redact::serialize_redacted(&marker)
+                && let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(child_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+            if let Some(parent_path) = crate::index::find_session_path(&base, source_session_id)
+                && let Ok(line) = crate::redact::serialize_redacted(&marker)
+                && let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(parent_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+            let recs = crate::reader::replay_blocking(&base, target_session_id)?;
+            Ok(recs.len())
+        })
+        .await
+        .map_err(|e| RolloutError::Storage(format!("spawn_blocking 失败: {e}")))?
+    }
 }
 
 impl JsonlRolloutWriter {

@@ -106,6 +106,7 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--pl
 | `query_plugins` | — | **新增(additive)**:查询当前会话生效插件预设与开关快照；不开 turn，应答 `plugin_state` 后 `submission_closed` 收尾 |
 | `rename_session` | `title` | **新增(additive)**:显式重命名会话标题，保证首行 `SessionMeta` 先落地后写入标题记录，广播 `session_title_updated` 后 `submission_closed` 收尾 |
 | `query_pending_interactions` | — | **新增(additive)**:查询当前会话仍在等待人机应答的所有挂起交互快照；应答 `pending_interactions` 后 `submission_closed` 收尾 |
+| `fork_at_turn` | `to_turn_id?`, `restore_files?`, `label?` | **新增(additive)**:从历史回合分叉出独立子会话（可选还原关联工作区 Git Checkpoint），应答 `session_forked` 后 `submission_closed` 收尾 |
 
 Fail-closed 契约：若宿主通过 `--disable-plugin`、`[plugins].disabled_plugins` 或 `--plugin-profile pure` 禁用了 `plan-mode`、`goal-mode` 或 `smart-prompt`，向对应通道提交交互 Op（`enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`）不会静默忽略，而是以该 submission `id` 返回 `error`（`code: "plugin_disabled"`）并以 `submission_closed` 收尾（不会触发重复 `error` 事件）。
 
@@ -156,6 +157,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `steer_queued` / `steer_drained` | `priority`, `item_count`, `queue_depth` / `turn_id`, `boundary`, `drained_count` | **新增(additive)**:`steer`(支持 `step` 优先级)入队确认与在 `turn_boundary`/`step_boundary` 排空注入的通知 |
 | `session_title_updated` | `session_id`, `title`, `source` | **新增(additive)**:会话标题更新事件(`source ∈ user/auto_generated/plugin`) |
 | `pending_interactions` | `session_id`, `interactions[]` | **新增(additive)**:`query_pending_interactions` 的快照应答 |
+| `session_forked` | `parent_session_id`, `child_session_id`, `fork_turn_id?`, `branch_name?`, `git_commit_sha?`, `restored_files` | **新增(additive)**:`fork_at_turn` 创建分叉子会话的结果事件 |
 | `turn_started` | `turn_id` | turn 开始 |
 | `agent_message_delta` | `delta` | 增量文本 |
 | `agent_message` | `text` | 完整消息(非流式 provider) |

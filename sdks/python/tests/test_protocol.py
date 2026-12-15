@@ -1050,6 +1050,20 @@ for line in sys.stdin:
             },
         }), flush=True)
         print(json.dumps({"id": sid, "msg": {"type": "submission_closed"}}), flush=True)
+    elif op["type"] == "fork_at_turn":
+        print(json.dumps({
+            "id": sid,
+            "msg": {
+                "type": "session_forked",
+                "parent_session_id": "s-py-v1",
+                "child_session_id": "s-py-child",
+                "fork_turn_id": op.get("to_turn_id"),
+                "branch_name": op.get("label") or "fork-auto",
+                "git_commit_sha": None,
+                "restored_files": 0,
+            },
+        }), flush=True)
+        print(json.dumps({"id": sid, "msg": {"type": "submission_closed"}}), flush=True)
     elif op["type"] == "shutdown":
         print(json.dumps({"id": sid, "msg": {"type": "shutdown_complete"}}), flush=True)
         break
@@ -1072,6 +1086,11 @@ for line in sys.stdin:
         pending = agent.query_pending_interactions()
         assert len(pending["interactions"]) == 1
         assert pending["interactions"][0]["request_id"] == "req-1"
+        forked = agent.fork_at_turn("t-42", restore_files=False, label="py-fork")
+        assert forked["parent_session_id"] == "s-py-v1"
+        assert forked["child_session_id"] == "s-py-child"
+        assert forked["fork_turn_id"] == "t-42"
+        assert forked["branch_name"] == "py-fork"
     finally:
         agent.close()
         import os
