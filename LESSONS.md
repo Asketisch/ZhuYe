@@ -29,7 +29,7 @@
 
 ## 已晋升至永久规范
 
-- **跨平台假设不得泄漏进生产代码与测试**（2026-11-30, 2026-12-03, 2026-12-10, 2026-12-11, 2026-12-13）：`9d7def3`、`95307a8`、`f7b4861`、`3d52376`、`4994c67`、`bb11837`。已晋升至 [docs/code-standards.md](docs/code-standards.md#跨平台与编译门禁)。
+- **跨平台假设不得泄漏进生产代码与测试**（2026-11-30, 2026-12-03, 2026-12-10, 2026-12-11, 2026-12-13, 2026-12-15）：`9d7def3`、`95307a8`、`f7b4861`、`3d52376`、`4994c67`、`bb11837`、`4145a38`（run 49583123712，Windows/Linux CI 双绿假象的新变体：`#[cfg]` 编译期引用边已有 L2 守卫拦截，但 `cfg!(target_os)` **运行时策略分叉**泄漏进跨平台测试断言拦不到 —— `4145a38` 的 `windows_backend_strict_mode_fails_closed_until_spawn_path_wired` 无条件断言「非 strict 降级放行」，与 `enforce_or_fail` 的 Linux 平台策略（非 strict 也要求沙箱可用）冲突，macOS/Windows 腿全绿而 Linux 腿连红两轮）。对生产平台策略差异的断言必须写成 `assert_eq!(结论, cfg!(target_os = …))` 同口径分叉（参照 `enforce_or_fail_non_strict_respects_platform_policy`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#跨平台与编译门禁)。
 - **保持 Prompt 前缀缓存稳定与动态提醒尾注隔离**（2026-12-02, 2026-12-09, 2026-12-13）：`d79b2d8`、`0bfcc2e`、`bb48931`、`e1dcba5`（Twin Guard：`dynamic_reminder_preserves_frozen_prefix_*`、`test_v1x_恢复会话不重复落盘prompt_snapshot`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#项目特定规则与守卫)。
 - **多入口（`build` / `build_async` / `exec` / `reload` / `subagent`）共享唯一装配源并保留策略覆盖层**（2026-12-07, 2026-12-09, 2026-12-11, 2026-12-13）：`2ab9ff2`、`6933840`、`c4fee41`、`8a77f40`、`41fb600`（Twin Guard：`default_runtime_plugins_mount_all_capabilities_and_support_hot_disable`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#项目特定规则与守卫)。
 - **测试隔离进程竞态、使用宽裕超时并等待异步落盘后再断言**（2026-12-03, 2026-12-08, 2026-12-10, 2026-12-13）：`5b91ca9`、`049b237`、`e790f44`、`6b452e1`、`4355f85`（Twin Guard：`SPAWN_LOCK` / `SANDBOX_ENV_LOCK`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#测试纪律)。

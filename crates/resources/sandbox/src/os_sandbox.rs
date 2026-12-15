@@ -2147,6 +2147,11 @@ mod tests {
         assert!(s.enforce_or_fail().is_ok());
     }
 
+    /// 修复依据(CI run 49583123712,2026-12-15):本用例三平台共跑(显式构造
+    /// `WindowsJobObject`,避免「只在 Windows runner 才红」的盲区),但「非 strict
+    /// 允许降级」仅是非 Linux 平台策略 —— Linux 无论 strict 与否均要求所请求的
+    /// 沙箱可用(见 `enforce_or_fail` 文档),降级断言必须按平台分叉,与
+    /// `enforce_or_fail_non_strict_respects_platform_policy` 同口径。
     #[test]
     fn windows_backend_strict_mode_fails_closed_until_spawn_path_wired() {
         // Windows Job Object 后端在尚未接入 bash/后台任务/goal-verifier 执行路径前，
@@ -2171,9 +2176,13 @@ mod tests {
             backend: OsSandboxStatus::WindowsJobObject,
             ..Default::default()
         };
-        assert!(
-            non_strict_win.enforce_or_fail().is_ok(),
-            "非 strict 模式应允许按显式策略降级"
+        // 非 strict 降级仅在非 Linux 平台生效;Linux 一律要求沙箱可用,未接入的
+        // Windows 后端同样拒绝执行。
+        let non_strict_ok = non_strict_win.enforce_or_fail().is_ok();
+        assert_eq!(
+            non_strict_ok,
+            !cfg!(target_os = "linux"),
+            "非 strict 模式仅允许在非 Linux 平台按显式策略降级(Linux 一律要求沙箱可用)"
         );
     }
 
