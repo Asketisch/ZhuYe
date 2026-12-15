@@ -1122,8 +1122,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             req_record["tool_schemas"] =
                 serde_json::to_value(&request.tools).unwrap_or(serde_json::Value::Null);
         }
-        sink.record_model_call(
-            None,
+        let model_span_id = sink.record_model_call_with_span(
+            ctx.telemetry_turn_span_id.as_deref(),
             Some(&ctx.turn_id.to_string()),
             model_ref,
             req_record,
@@ -1141,6 +1141,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             zhuye_telemetry::SpanStatus::Completed,
             "main_turn",
         );
+        state.active_model_span_id = (!model_span_id.is_empty()).then_some(model_span_id);
     }
     if budget_exceeded {
         state.budget_exceeded = true;
@@ -2235,7 +2236,7 @@ fn record_failed_model_call(
         source: Some("main_turn".into()),
     };
     sink.record_model_call(
-        None,
+        ctx.telemetry_turn_span_id.as_deref(),
         Some(&ctx.turn_id.to_string()),
         model_ref,
         serde_json::json!({ "model": model, "attempt": attempt }),

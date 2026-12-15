@@ -66,7 +66,16 @@ pub fn bootstrap_stack(workspace: &Path, user_data_dir: &Path) -> MemoryStack {
     let backend = backend_from_env();
     match backend {
         MemoryBackend::Sqlite => {
-            let sqlite = Arc::new(SqliteMemoryStore::open(workspace, user_data_dir));
+            let mut sqlite_store = SqliteMemoryStore::open(workspace, user_data_dir);
+            let embed_mode = std::env::var("ZHUYE_MEMORY_EMBEDDING")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(embed_mode.as_str(), "local" | "hashed" | "hybrid") {
+                sqlite_store =
+                    sqlite_store.with_embedder(Arc::new(crate::HashedNgramEmbedder::default()));
+            }
+            let sqlite = Arc::new(sqlite_store);
             MemoryStack {
                 backend,
                 store: sqlite.clone(),

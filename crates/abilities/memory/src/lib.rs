@@ -56,9 +56,10 @@ pub use lifecycle::extract::{
     extract_candidates, injection_budget,
 };
 pub use model::{MemoryError, MemoryScope};
-#[cfg(feature = "experimental")]
 pub use retrieval::hybrid::{
-    HybridHit, HybridRetriever, InMemoryVectorIndex, RetrievalSource, cosine_similarity, fuse_rrf,
+    DEFAULT_HASH_EMBED_DIMS, EmbeddingProvider, HashedNgramEmbedder, HybridHit, HybridRetriever,
+    InMemoryVectorIndex, OpenAiEmbeddingRequest, RetrievalSource, cosine_similarity,
+    decode_f32_vec, encode_f32_vec, fuse_rrf, parse_openai_embedding_response,
 };
 pub use retrieval::sections::{
     MemorySection, retrieve_relevant, retrieve_relevant_arc, split_sections,

@@ -43,6 +43,8 @@ pub mod schema_fold;
 pub mod smart_switch;
 /// 任务树共享预算的原子预留与结算。
 pub mod task_budget;
+/// VCR 录制与离线确定性回放客户端。
+pub mod vcr;
 
 pub use auth::{AuthRequestProfile, CredentialAuthResolver, ResolvedCredentialAuth};
 pub use billing::accounts;
@@ -59,7 +61,7 @@ pub use cache_warming::{
     evaluate, refresh_delay, refresh_delay_secs,
 };
 pub use capabilities::{Capabilities, ProviderKind};
-pub use client::ModelClient;
+pub use client::{BoxedModelClient, CompleteOutput, ModelClient};
 pub use cooldown::{CooldownEntry, CooldownErrorKind, CooldownKey, CooldownReason};
 pub use credential::Credential;
 pub use error::LlmError;
@@ -104,3 +106,4 @@ pub use request::{
 };
 pub use schema_fold::{FoldedSchema, fold_to_strict, notes_to_description};
 pub use smart_switch::{SMART_SWITCH_POLL_SECS, SmartSwitchController, cooldown_from_snapshot};
+pub use vcr::{VcrCassette, VcrClient, VcrEntry, VcrMode};

@@ -75,6 +75,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
     content = '',
     tokenize = "unicode61 tokenchars '_'"
 );
+
+-- 记忆条目向量缓存：按 (entry_id, provider) 增量嵌入，content_hash 变更时自动重算。
+CREATE TABLE IF NOT EXISTS entry_vectors (
+    entry_id     TEXT    NOT NULL,
+    provider     TEXT    NOT NULL,
+    content_hash TEXT    NOT NULL,
+    dims         INTEGER NOT NULL,
+    vector       BLOB    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    PRIMARY KEY (entry_id, provider)
+);
 "#;
 
 /// 打开后的连接级 PRAGMA:WAL(读写并发)、busy timeout(跨进程写竞争

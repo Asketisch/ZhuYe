@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::EvalError;
 
 /// 单条断言。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Assertion {
     /// 输出必须包含该子串(大小写敏感)。
@@ -26,6 +26,8 @@ pub enum Assertion {
     NotContains { text: String },
     /// 输出必须匹配该正则。
     Matches { pattern: String },
+    /// 输出作为 JSON 必须满足给定 JSON Schema 约束。
+    JsonSchema { schema: serde_json::Value },
     /// 输出必须等于该字符串(去首尾空白后)。
     Equals { text: String },
     /// 输出长度下限(字符数)。
@@ -47,6 +49,7 @@ impl Assertion {
             Assertion::Contains { .. } => "contains",
             Assertion::NotContains { .. } => "not_contains",
             Assertion::Matches { .. } => "matches",
+            Assertion::JsonSchema { .. } => "json_schema",
             Assertion::Equals { .. } => "equals",
             Assertion::MinChars { .. } => "min_chars",
             Assertion::MaxChars { .. } => "max_chars",
@@ -87,7 +90,7 @@ impl Assertion {
             }
             Assertion::Matches { pattern } => {
                 // 正则编译失败 → 断言本身非法,记 fail 并给出原因。
-                match regex_lite_match(pattern, text) {
+                match regex_match(pattern, text) {
                     Ok(true) => AssertionResult {
                         kind: self.kind_label().to_string(),
                         passed: true,
@@ -102,6 +105,27 @@ impl Assertion {
                         kind: self.kind_label().to_string(),
                         passed: false,
                         detail: format!("非法正则 /{pattern}/: {e}"),
+                    },
+                }
+            }
+            Assertion::JsonSchema { schema } => {
+                match serde_json::from_str::<serde_json::Value>(text.trim()) {
+                    Ok(val) => match validate_json_schema(&val, schema, "$") {
+                        Ok(()) => AssertionResult {
+                            kind: self.kind_label().to_string(),
+                            passed: true,
+                            detail: "满足 JSON Schema 约束".to_string(),
+                        },
+                        Err(reason) => AssertionResult {
+                            kind: self.kind_label().to_string(),
+                            passed: false,
+                            detail: format!("JSON Schema 不匹配: {reason}"),
+                        },
+                    },
+                    Err(e) => AssertionResult {
+                        kind: self.kind_label().to_string(),
+                        passed: false,
+                        detail: format!("输出不是合法 JSON: {e}"),
                     },
                 }
             }
@@ -175,9 +199,12 @@ impl Assertion {
     /// 构造期校验(未知字段 / 空模式)。
     pub fn validate(&self) -> Result<(), EvalError> {
         match self {
-            Assertion::Matches { pattern } => regex_lite_match(pattern, "")
+            Assertion::Matches { pattern } => regex_match(pattern, "")
                 .map(|_| ())
                 .map_err(|e| EvalError::InvalidAssertion(format!("matches /{pattern}/: {e}"))),
+            Assertion::JsonSchema { schema } if !schema.is_object() => Err(
+                EvalError::InvalidAssertion("json_schema 的 schema 必须是 JSON 对象".to_string()),
+            ),
             Assertion::Contains { text } | Assertion::NotContains { text } if text.is_empty() => {
                 Err(EvalError::InvalidAssertion(
                     "contains/not_contains 的 text 不能为空".to_string(),
@@ -200,10 +227,98 @@ pub struct AssertionResult {
     pub detail: String,
 }
 
-/// 极简正则匹配。
-///
-/// 不引入 `regex` 依赖(本 crate 保持叶级):支持 `^` / `$` / `.*` / 字面量
-/// 与 `\d` / `\w` / `\s`。复杂正则请改用 `Contains` 或把断言交给 judge。
+/// 完整正则匹配（由 `regex` crate 驱动，显式拒绝空正则）。
+fn regex_match(pattern: &str, text: &str) -> Result<bool, String> {
+    if pattern.is_empty() {
+        return Err("empty pattern".to_string());
+    }
+    let re = regex::Regex::new(pattern).map_err(|e| e.to_string())?;
+    Ok(re.is_match(text))
+}
+
+/// 纯 Rust JSON Schema 常用子集校验（`type` / `required` / `properties` / `items` / `enum` / 数值及长度边界）。
+fn validate_json_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let Some(obj) = schema.as_object() else {
+        return Err(format!("{path}: schema 不是对象"));
+    };
+    if let Some(expected_type) = obj.get("type").and_then(|v| v.as_str()) {
+        let ok = match expected_type {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            other => return Err(format!("{path}: 不支持的 schema type `{other}`")),
+        };
+        if !ok {
+            return Err(format!("{path}: 期望类型 `{expected_type}`"));
+        }
+    }
+    if let Some(variants) = obj.get("enum").and_then(|v| v.as_array())
+        && !variants.iter().any(|v| v == value)
+    {
+        return Err(format!("{path}: 值不在枚举集合内"));
+    }
+    if let Some(s) = value.as_str() {
+        let len = s.chars().count();
+        if let Some(min_len) = obj.get("minLength").and_then(|v| v.as_u64())
+            && (len as u64) < min_len
+        {
+            return Err(format!("{path}: 字符串长度 {len} 小于 minLength {min_len}"));
+        }
+        if let Some(max_len) = obj.get("maxLength").and_then(|v| v.as_u64())
+            && (len as u64) > max_len
+        {
+            return Err(format!("{path}: 字符串长度 {len} 超过 maxLength {max_len}"));
+        }
+    }
+    if let Some(num) = value.as_f64() {
+        if let Some(min) = obj.get("minimum").and_then(|v| v.as_f64())
+            && num < min
+        {
+            return Err(format!("{path}: 数值 {num} 小于 minimum {min}"));
+        }
+        if let Some(max) = obj.get("maximum").and_then(|v| v.as_f64())
+            && num > max
+        {
+            return Err(format!("{path}: 数值 {num} 大于 maximum {max}"));
+        }
+    }
+    if let Some(map) = value.as_object() {
+        if let Some(reqs) = obj.get("required").and_then(|v| v.as_array()) {
+            for r in reqs {
+                if let Some(key) = r.as_str()
+                    && !map.contains_key(key)
+                {
+                    return Err(format!("{path}: 缺少必需字段 `{key}`"));
+                }
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+            for (k, sub_schema) in props {
+                if let Some(sub_val) = map.get(k) {
+                    validate_json_schema(sub_val, sub_schema, &format!("{path}.{k}"))?;
+                }
+            }
+        }
+    }
+    if let Some(arr) = value.as_array()
+        && let Some(item_schema) = obj.get("items")
+    {
+        for (i, elem) in arr.iter().enumerate() {
+            validate_json_schema(elem, item_schema, &format!("{path}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn regex_lite_match(pattern: &str, text: &str) -> Result<bool, String> {
     if pattern.is_empty() {
         return Err("empty pattern".to_string());
@@ -472,5 +587,27 @@ mod tests {
         // 字符数按 Unicode 计,不是字节数。
         assert!(Assertion::MaxChars { n: 3 }.evaluate("中文测", &[]).passed);
         assert!(!Assertion::MaxChars { n: 2 }.evaluate("中文测", &[]).passed);
+    }
+
+    #[test]
+    fn full_regex_and_json_schema_assertions_work() {
+        let re = Assertion::Matches {
+            pattern: r"\b(foo|bar)-[0-9]{2,3}\b".into(),
+        };
+        assert!(re.evaluate("result foo-12 ok", &[]).passed);
+        assert!(!re.evaluate("result foo-1 ok", &[]).passed);
+
+        let schema = Assertion::JsonSchema {
+            schema: serde_json::json!({
+                "type": "object",
+                "required": ["status", "count"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["ok", "done"] },
+                    "count": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        };
+        assert!(schema.evaluate(r#"{"status":"ok","count":3}"#, &[]).passed);
+        assert!(!schema.evaluate(r#"{"status":"bad","count":0}"#, &[]).passed);
     }
 }

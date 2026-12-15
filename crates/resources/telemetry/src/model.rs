@@ -232,6 +232,79 @@ pub fn new_trace_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// 生成完整 32 字符 hex trace id（去掉连字符，兼容 W3C traceparent）。
+pub fn trace_id_hex(trace_id: &str) -> String {
+    let hex: String = trace_id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() >= 32 {
+        hex[..32].to_string()
+    } else {
+        format!("{hex:0>32}")
+    }
+}
+
+/// 生成 16 字符 hex span id（兼容 W3C traceparent）。
+pub fn span_id_hex(span_id: &str) -> String {
+    let hex: String = span_id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let padded = if hex.len() >= 16 {
+        hex[..16].to_string()
+    } else {
+        format!("{hex:0>16}")
+    };
+    if padded.chars().all(|c| c == '0') {
+        "0000000000000001".to_string()
+    } else {
+        padded
+    }
+}
+
+/// 按 W3C Trace Context 构造 `traceparent` 头（`00-<trace_id_32>-<span_id_16>-01`），供子代理/MCP/外部进程透传。
+pub fn format_traceparent(trace_id: &str, span_id: &str) -> String {
+    format!("00-{}-{}-01", trace_id_hex(trace_id), span_id_hex(span_id))
+}
+
+/// 解析 W3C `traceparent` 头，提取 `(trace_id_hex, parent_span_id_hex)`。
+pub fn parse_traceparent(header: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = header.trim().split('-').collect();
+    if parts.len() != 4 || parts[0].len() != 2 || parts[1].len() != 32 || parts[2].len() != 16 {
+        return None;
+    }
+    if parts[1].chars().all(|c| c.is_ascii_hexdigit())
+        && parts[2].chars().all(|c| c.is_ascii_hexdigit())
+        && !parts[1].chars().all(|c| c == '0')
+        && !parts[2].chars().all(|c| c == '0')
+    {
+        Some((parts[1].to_ascii_lowercase(), parts[2].to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// 构造 OpenTelemetry GenAI Semantic Conventions (`gen_ai.*`) 标准属性对象。
+pub fn gen_ai_attributes(model: &ModelRef, usage: &UsageSnapshot) -> serde_json::Value {
+    let system = model.provider_id.as_deref().unwrap_or("unknown");
+    let mut obj = serde_json::json!({
+        "gen_ai.operation.name": "chat",
+        "gen_ai.system": system,
+        "gen_ai.request.model": model.model_id,
+        "gen_ai.usage.input_tokens": usage.input_tokens,
+        "gen_ai.usage.output_tokens": usage.output_tokens,
+        "gen_ai.usage.cache_read_input_tokens": usage.cached_tokens,
+        "gen_ai.usage.cache_creation_input_tokens": usage.cache_write_tokens,
+    });
+    if let Some(source) = &model.source {
+        obj["zhuye.query_source"] = serde_json::json!(source);
+    }
+    obj
+}
+
 /// v1.x:telemetry 写入配置(`[telemetry]` 段的 `redact` / `max_bytes`)。
 ///
 /// 此前这两个配置项在 schema 里定义了但 `build_telemetry_sink` 从未读取

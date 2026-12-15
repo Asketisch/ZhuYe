@@ -49,6 +49,214 @@ pub(crate) struct ScoredEntry {
     pub rank: usize,
 }
 
+/// 纯向量召回最低余弦阈值：低于该阈值视为无关语义，不注入以免噪声污染上下文。
+const MIN_SEMANTIC_COSINE: f32 = 0.22;
+
+/// 当配置了 [`crate::EmbeddingProvider`] 时执行 FTS5 BM25 + 向量 RRF 混合检索。
+///
+/// 流程：
+/// 1. 增量检查当前活跃条目的 `content_hash`，为缺失/过期条目批量生成向量并缓存至 `entry_vectors`；
+/// 2. 对 `query` 编码并用余弦相似度召回 top-K 语义条目（过滤 `MIN_SEMANTIC_COSINE`）；
+/// 3. 与 `search_scope` 的 BM25 FTS5 结果做 RRF (`k = 60`) 融合，同时兜底 FTS 未覆盖的纯语义匹配；
+/// 4. 若向量化调用失败，自动降级为纯 FTS5 结果并记 warning。
+pub(crate) fn search_scope_hybrid(
+    conn: &Connection,
+    scope: MemoryScope,
+    query: &str,
+    now: &chrono::DateTime<chrono::Utc>,
+    cap: usize,
+    embedder: Option<&dyn crate::retrieval::hybrid::EmbeddingProvider>,
+) -> Result<Vec<ScoredEntry>, MemoryError> {
+    let fts_entries = search_scope(conn, scope, query, now, cap)?;
+    let Some(embedder) = embedder else {
+        return Ok(fts_entries);
+    };
+    if query.trim().is_empty() {
+        return Ok(fts_entries);
+    }
+
+    match sync_and_fuse_vectors(conn, &fts_entries, scope, query, now, cap, embedder) {
+        Ok(Some(fused)) => Ok(fused),
+        Ok(None) => Ok(fts_entries),
+        Err(msg) => {
+            tracing::warn!(scope = %scope, provider = embedder.name(), error = %msg, "向量混合检索降级为纯 FTS5");
+            Ok(fts_entries)
+        }
+    }
+}
+
+fn sync_and_fuse_vectors(
+    conn: &Connection,
+    fts_entries: &[ScoredEntry],
+    scope: MemoryScope,
+    query: &str,
+    now: &chrono::DateTime<chrono::Utc>,
+    cap: usize,
+    embedder: &dyn crate::retrieval::hybrid::EmbeddingProvider,
+) -> Result<Option<Vec<ScoredEntry>>, String> {
+    use crate::retrieval::hybrid::{InMemoryVectorIndex, decode_f32_vec, encode_f32_vec, fuse_rrf};
+
+    let now_ts = canonical_ts(*now);
+    let provider = embedder.name();
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT v.version_id, v.entry_id, v.title, v.content, v.content_hash, vec.content_hash, vec.vector
+             FROM entry_versions v
+             LEFT JOIN entry_vectors vec
+               ON vec.entry_id = v.entry_id AND vec.provider = ?1
+             WHERE v.state = 'active'
+               AND v.recorded_to IS NULL
+               AND (v.valid_from IS NULL OR v.valid_from <= ?2)
+               AND (v.valid_to IS NULL OR v.valid_to > ?2)
+               AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.title = v.title)",
+        )
+        .map_err(|e| e.to_string())?;
+
+    struct ActiveRow {
+        version_id: i64,
+        entry_id: String,
+        title: String,
+        content: String,
+        content_hash: String,
+        vec_hash: Option<String>,
+        vec_blob: Option<Vec<u8>>,
+    }
+
+    let rows = stmt
+        .query_map(params![provider, now_ts], |r| {
+            Ok(ActiveRow {
+                version_id: r.get(0)?,
+                entry_id: r.get(1)?,
+                title: r.get(2)?,
+                content: r.get(3)?,
+                content_hash: r.get(4)?,
+                vec_hash: r.get(5)?,
+                vec_blob: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut active = Vec::new();
+    for r in rows {
+        active.push(r.map_err(|e| e.to_string())?);
+    }
+    drop(stmt);
+
+    // 1. 增量嵌入缺失或内容已变更的条目，并缓存进 SQLite `entry_vectors`。
+    let mut to_embed_idx = Vec::new();
+    let mut to_embed_texts = Vec::new();
+    for (idx, row) in active.iter().enumerate() {
+        let up_to_date =
+            row.vec_hash.as_deref() == Some(row.content_hash.as_str()) && row.vec_blob.is_some();
+        if !up_to_date {
+            to_embed_idx.push(idx);
+            to_embed_texts.push(format!("{}\n{}", row.title, row.content));
+        }
+    }
+
+    let query_vec = {
+        let mut refs: Vec<&str> = Vec::with_capacity(to_embed_texts.len() + 1);
+        refs.push(query);
+        for t in &to_embed_texts {
+            refs.push(t.as_str());
+        }
+        let mut embedded = embedder.embed(&refs).map_err(|e| e.to_string())?;
+        if embedded.is_empty() {
+            return Err("embedding 结果为空".into());
+        }
+        let qv = embedded.remove(0);
+        if !to_embed_idx.is_empty() && embedded.len() == to_embed_idx.len() {
+            let mut upsert = conn
+                .prepare_cached(
+                    "INSERT INTO entry_vectors(entry_id, provider, content_hash, dims, vector, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(entry_id, provider) DO UPDATE SET
+                       content_hash = excluded.content_hash,
+                       dims = excluded.dims,
+                       vector = excluded.vector,
+                       updated_at = excluded.updated_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for (&row_idx, vec) in to_embed_idx.iter().zip(embedded) {
+                let blob = encode_f32_vec(&vec);
+                upsert
+                    .execute(params![
+                        active[row_idx].entry_id,
+                        provider,
+                        active[row_idx].content_hash,
+                        vec.len() as i64,
+                        blob.as_slice(),
+                        now_ts,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                active[row_idx].vec_blob = Some(blob);
+            }
+        }
+        qv
+    };
+
+    // 2. 构建内存向量索引并筛选语义 top-K。
+    let mut vec_index = InMemoryVectorIndex::new();
+    let mut by_title: std::collections::HashMap<String, &ActiveRow> =
+        std::collections::HashMap::with_capacity(active.len());
+    for row in &active {
+        if let Some(blob) = &row.vec_blob {
+            let vec = decode_f32_vec(blob);
+            if vec.len() == query_vec.len() {
+                vec_index.upsert(row.title.clone(), vec);
+            }
+        }
+        by_title.insert(row.title.clone(), row);
+    }
+
+    let semantic_hits: Vec<(String, f32)> = vec_index
+        .search(&query_vec, cap)
+        .into_iter()
+        .filter(|(_, sim)| *sim >= MIN_SEMANTIC_COSINE)
+        .collect();
+    if semantic_hits.is_empty() {
+        return Ok(None);
+    }
+
+    let kw_ids: Vec<String> = fts_entries.iter().map(|e| e.title.clone()).collect();
+    let sem_ids: Vec<String> = semantic_hits.iter().map(|(id, _)| id.clone()).collect();
+    let fused = fuse_rrf(&kw_ids, &sem_ids, cap);
+
+    let fts_map: std::collections::HashMap<&str, &ScoredEntry> =
+        fts_entries.iter().map(|e| (e.title.as_str(), e)).collect();
+    let sim_map: std::collections::HashMap<&str, f32> = semantic_hits
+        .iter()
+        .map(|(id, sim)| (id.as_str(), *sim))
+        .collect();
+    let query_terms = zhuye_bm25::tokenize(query);
+
+    let mut out = Vec::with_capacity(fused.len());
+    for (rank, hit) in fused.into_iter().enumerate() {
+        if let Some(fts) = fts_map.get(hit.id.as_str()) {
+            let mut item = (*fts).clone();
+            // 双路均命中时保留更高覆盖度并在 RRF 次序上优先。
+            item.rank = rank;
+            if hit.source == crate::retrieval::hybrid::RetrievalSource::Hybrid {
+                item.coverage = item.coverage.max(0.85);
+            }
+            out.push(item);
+        } else if let Some(row) = by_title.get(&hit.id) {
+            let sim = f64::from(sim_map.get(hit.id.as_str()).copied().unwrap_or(0.0));
+            let title_hit = query_terms.iter().any(|t| row.title.contains(t.as_str()));
+            out.push(ScoredEntry {
+                scope,
+                version_id: Some(row.version_id),
+                title: row.title.clone(),
+                content: row.content.clone(),
+                coverage: sim.clamp(0.35, 1.0),
+                title_hit,
+                rank,
+            });
+        }
+    }
+    Ok(Some(out))
+}
+
 /// 单 scope 检索:FTS 召回 + 状态/时间/墓碑过滤 + 覆盖度门控与重排。
 /// 返回已按(覆盖度, 标题命中, bm25)排好序的候选。
 pub(crate) fn search_scope(

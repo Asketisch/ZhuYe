@@ -28,7 +28,9 @@ use rusqlite::Connection;
 use change::apply_changes as tx_apply_changes;
 pub use change::{ChangeAction, ChangeReport, EntryKind, MemoryChange};
 use project::reconcile_on_open;
-use retrieve::{CANDIDATE_CAP, pack_and_render_with_ids, record_version_reads, search_scope};
+use retrieve::{
+    CANDIDATE_CAP, pack_and_render_with_ids, record_version_reads, search_scope_hybrid,
+};
 use schema::{init, revision as read_revision};
 
 use crate::edit::{EntryWriteOptions, MemoryEntry};
@@ -67,6 +69,8 @@ pub struct SqliteMemoryStore {
     topics: FileMemoryStore,
     /// (scope, agent) → 已初始化(含首次导入对账)的库连接。
     namespaces: RwLock<NamespaceMap>,
+    /// 可选文本向量嵌入器：配置后检索启用 FTS5 + 向量余弦 RRF 混合融合。
+    embedder: Option<Arc<dyn crate::retrieval::hybrid::EmbeddingProvider>>,
 }
 
 impl std::fmt::Debug for SqliteMemoryStore {
@@ -88,7 +92,17 @@ impl SqliteMemoryStore {
             workspace,
             user_data_dir,
             namespaces: RwLock::new(HashMap::new()),
+            embedder: None,
         }
+    }
+
+    /// 绑定向量嵌入器（如 [`crate::HashedNgramEmbedder`] 或远端 `/v1/embeddings` 客户端）以启用混合检索。
+    pub fn with_embedder(
+        mut self,
+        embedder: Arc<dyn crate::retrieval::hybrid::EmbeddingProvider>,
+    ) -> Self {
+        self.embedder = Some(embedder);
+        self
     }
 
     fn memory_md_path(&self, scope: MemoryScope, agent: &str) -> Result<PathBuf, MemoryError> {
@@ -286,7 +300,14 @@ impl MemoryStore for SqliteMemoryStore {
             }
             let ns = self.namespace(*scope, agent_type)?;
             let conn = ns.lock();
-            fts_batches.push(search_scope(&conn, *scope, query, &now, CANDIDATE_CAP)?);
+            fts_batches.push(search_scope_hybrid(
+                &conn,
+                *scope,
+                query,
+                &now,
+                CANDIDATE_CAP,
+                self.embedder.as_deref(),
+            )?);
         }
         // topic 候选:文件侧 wiki 知识库,沿用 BM25 词法(已升级 CJK
         // bigram)—— 与 FTS 候选同构包装后交给统一装箱。
@@ -1028,5 +1049,40 @@ mod tests {
         assert!(matches!(err, MemoryError::ClaimBusy { .. }));
         drop(guard);
         assert!(s.consolidate_entries(MemoryScope::Project, "agent").is_ok());
+    }
+
+    #[test]
+    fn hybrid_sqlite_retrieve_fuses_vectors_when_embedder_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let s = SqliteMemoryStore::open(dir.path(), home.path())
+            .with_embedder(Arc::new(crate::HashedNgramEmbedder::default()));
+        s.write_entry(
+            MemoryScope::Project,
+            "agent",
+            "auth-incident",
+            "oauth2 refresh token expiration caused 401 unauthorized login errors",
+            &EntryWriteOptions::default(),
+        )
+        .unwrap();
+        s.write_entry(
+            MemoryScope::Project,
+            "agent",
+            "pasta",
+            "boil water and cook tomato pasta for ten minutes",
+            &EntryWriteOptions::default(),
+        )
+        .unwrap();
+
+        let hit = s
+            .retrieve(
+                &[MemoryScope::Project],
+                "agent",
+                "oauth login 401 unauthorized",
+                8000,
+            )
+            .unwrap();
+        assert!(hit.contains("auth-incident"), "{hit}");
+        assert!(!hit.contains("pasta"), "{hit}");
     }
 }

@@ -37,6 +37,7 @@ pipeline   = { workspace = true }
 subagent   = { workspace = true }
 tools      = { workspace = true }
 llm        = { workspace = true }
+eval       = { workspace = true }
 telemetry  = { workspace = true }
 anyhow         = { workspace = true }
 clap           = { workspace = true }
@@ -45,6 +46,7 @@ tokio-util     = { workspace = true }
 toml           = { workspace = true }
 toml_edit      = "0.22"
 fs2            = "0.4"
+serde          = { workspace = true }
 serde_json     = { workspace = true }
 uuid           = { workspace = true }
 tracing        = { workspace = true }

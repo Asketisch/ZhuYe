@@ -41,6 +41,16 @@ pub struct TurnSpan {
 }
 
 impl TurnSpan {
+    /// 返回当前回合根 span 的唯一标识，供下属模型/工具调用串联 `parent_span_id`。
+    pub fn span_id(&self) -> &str {
+        &self.span_id
+    }
+
+    /// 返回当前回合所属 trace id。
+    pub fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
     /// 显式写一条 `turn.completed`(带 status + context)。
     pub fn complete(&self, status: SpanStatus, context: serde_json::Value) {
         let mut done = self.completed.lock();
@@ -183,6 +193,11 @@ impl TelemetrySink {
         self.enabled
     }
 
+    /// 返回当前会话根 trace id。
+    pub fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
     /// 进入一个 turn span,返回 RAII guard。
     /// guard drop 时自动写 `turn.completed`。
     ///
@@ -226,8 +241,37 @@ impl TelemetrySink {
         status: SpanStatus,
         query_source: &str,
     ) {
+        let _ = self.record_model_call_with_span(
+            parent_span_id,
+            turn_id,
+            model,
+            request,
+            response,
+            usage,
+            duration_ms,
+            attempt,
+            status,
+            query_source,
+        );
+    }
+
+    /// 记录一次完整 LLM 调用并返回生成的 `span_id`，供随后发起的 `tool.call` 挂载父节点。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_call_with_span(
+        &self,
+        parent_span_id: Option<&str>,
+        turn_id: Option<&str>,
+        model: ModelRef,
+        request: serde_json::Value,
+        response: serde_json::Value,
+        usage: UsageSnapshot,
+        duration_ms: u64,
+        attempt: u32,
+        status: SpanStatus,
+        query_source: &str,
+    ) -> String {
         if !self.enabled {
-            return;
+            return String::new();
         }
         let request_id = Uuid::new_v4().to_string();
         let span_id = new_span_id();
@@ -249,7 +293,8 @@ impl TelemetrySink {
             usage: usage.clone(),
         };
         self.model_io.append(&rec);
-        // span 事件(精简 context,token/cost 给 TUI 用)。
+        // span 事件(精简 context,token/cost 给 TUI 用，同时携带 OpenTelemetry `gen_ai.*` 语义属性)。
+        let gen_ai = crate::model::gen_ai_attributes(&model, &usage);
         let context = serde_json::json!({
             "model": model.model_id,
             "provider": model.provider_id,
@@ -264,6 +309,7 @@ impl TelemetrySink {
                 "cost_usd": usage.cost_usd,
             },
             "finish_reason": response.get("finish_reason"),
+            "gen_ai": gen_ai,
         });
         let ev = TraceEvent {
             timestamp: now,
@@ -280,7 +326,7 @@ impl TelemetrySink {
             .into(),
             module: "zhuye_core::graph::nodes".into(),
             trace_id: self.trace_id.clone(),
-            span_id,
+            span_id: span_id.clone(),
             parent_span_id: parent_span_id.map(String::from),
             session_id: Some(self.session_id.clone()),
             turn_id: turn_id.map(String::from),
@@ -290,6 +336,7 @@ impl TelemetrySink {
             context: Some(context),
         };
         self.emit_span(&ev);
+        span_id
     }
 
     /// 记录一次工具调用(写一条 tool.call.ended span)。

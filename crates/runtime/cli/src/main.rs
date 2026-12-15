@@ -22,7 +22,7 @@ mod test_home;
 #[command(
     name = "zhuye",
     version,
-    about = "ZhuYe — Rust agent runtime CLI (subcommands: exec, serve, discussion, login, init, mcp, config, session, traces, secrets, doctor, models, plugin, lsp, hooks, preference, skill, task, pipeline, security, workspace, update, version). 交互式 TUI 见独立仓库 Zhuye-TUI.",
+    about = "ZhuYe — Rust agent runtime CLI (subcommands: exec, serve, eval, discussion, login, init, mcp, config, session, traces, secrets, doctor, models, plugin, lsp, hooks, preference, skill, task, pipeline, security, workspace, update, version). 交互式 TUI 见独立仓库 Zhuye-TUI.",
     propagate_version = true
 )]
 struct Cli {
@@ -105,6 +105,11 @@ enum Command {
     Models {
         #[command(subcommand)]
         action: ModelsAction,
+    },
+    /// 离线评测（断言/Schema/pass@k 打分、场景脚本回放与 VCR 磁带检查）。
+    Eval {
+        #[command(subcommand)]
+        action: EvalAction,
     },
     /// 安装 / 列出 / 启用 / 禁用 / 卸载插件。
     Plugin {
@@ -694,6 +699,41 @@ enum LspAction {
     Status { name: String },
 }
 
+/// `zhuye eval` 子命令。
+#[derive(Debug, Subcommand)]
+enum EvalAction {
+    /// 对评测用例集 JSON（或分离的 --outputs 文件）执行确定性评分与 pass@k 汇总。
+    Score {
+        /// 评测集 JSON 文件路径（支持单一 `{cases, outputs}`/`{cases, trials}` 或 `Vec<EvalCase>`）。
+        suite: PathBuf,
+        /// 可选的独立输出 JSON 文件（与 `Vec<EvalCase>` 配对）。
+        #[arg(long)]
+        outputs: Option<PathBuf>,
+        /// 指定试验采样 k，启用 `pass@k` / `pass^k` 统计输出。
+        #[arg(long)]
+        k: Option<usize>,
+        /// 以结构化 JSON 输出报告。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 在临时隔离工作区运行 `EvalScenario` 端到端离线回放。
+    Scenario {
+        /// 场景 JSON 文件路径。
+        scenario: PathBuf,
+        /// 以结构化 JSON 输出报告。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 检查 VCR 离线磁带文件格式与录制条目摘要。
+    VcrCheck {
+        /// VCR 磁带 JSON 文件路径。
+        cassette: PathBuf,
+        /// 以结构化 JSON 输出磁带内容。
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// `zhuye plugin marketplace` 子命令(Phase D:Git/File/Directory 真接通,Phase E:Url/Github/refresh)。
 #[derive(Debug, Subcommand)]
 enum MarketplaceAction {
@@ -1091,6 +1131,20 @@ fn main() -> anyhow::Result<()> {
                 branch,
                 depth,
             } => commands::workspace::run_clone(url, dest, branch, depth),
+        },
+        Command::Eval { action } => match action {
+            EvalAction::Score {
+                suite,
+                outputs,
+                k,
+                json,
+            } => commands::eval::run_score(&suite, outputs.as_deref(), k, json),
+            EvalAction::Scenario { scenario, json } => {
+                rt.block_on(commands::eval::run_scenario(&scenario, json))
+            }
+            EvalAction::VcrCheck { cassette, json } => {
+                commands::eval::check_vcr_cassette(&cassette, json)
+            }
         },
         Command::Version => {
             println!("zhuye {}", env!("CARGO_PKG_VERSION"));

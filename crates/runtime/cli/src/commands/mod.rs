@@ -24,6 +24,7 @@
 
 pub(crate) mod config;
 pub(crate) mod doctor;
+pub(crate) mod eval;
 pub(crate) mod hooks;
 pub(crate) mod init;
 pub(crate) mod login;

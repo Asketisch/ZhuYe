@@ -23,7 +23,7 @@ use crate::assertion::{Assertion, AssertionResult};
 use crate::judge::{JudgeOutcome, LlmJudge};
 
 /// 一个评测用例。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalCase {
     /// 用例名(报告里的行标识)。
     pub name: String,
@@ -163,6 +163,51 @@ impl EvalReport {
     }
 }
 
+/// 计算无偏 pass@k（Chen et al.）：在 `n` 次独立采样中有 `c` 次通过时，任取 `k` 次至少有一次通过的概率。
+pub fn pass_at_k(n: usize, c: usize, k: usize) -> f64 {
+    if k == 0 || n == 0 || c == 0 {
+        return 0.0;
+    }
+    let eff_k = k.min(n);
+    if n.saturating_sub(c) < eff_k {
+        return 1.0;
+    }
+    let mut prob_all_fail = 1.0f64;
+    for i in 0..eff_k {
+        prob_all_fail *= (n - c - i) as f64 / (n - i) as f64;
+    }
+    (1.0 - prob_all_fail).clamp(0.0, 1.0)
+}
+
+/// 计算 pass^k（稳定性指标）：连续 `k` 次独立采样全部通过的估计概率 `(c / n)^k`。
+pub fn pass_power_k(n: usize, c: usize, k: usize) -> f64 {
+    if k == 0 || n == 0 || c == 0 {
+        return 0.0;
+    }
+    (c as f64 / n as f64).powi(k.min(i32::MAX as usize) as i32)
+}
+
+/// 单个评测用例在 `n` 次独立试验中的 pass@k / pass^k 统计结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrialCaseStats {
+    pub name: String,
+    pub trials: usize,
+    pub passed: usize,
+    pub pass_at_k: f64,
+    pub pass_power_k: f64,
+    pub k: usize,
+}
+
+/// 多试验（pass@k / pass^k）评测汇总报告。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PassAtKReport {
+    pub k: usize,
+    pub total_cases: usize,
+    pub mean_pass_at_k: f64,
+    pub mean_pass_power_k: f64,
+    pub cases: Vec<TrialCaseStats>,
+}
+
 /// 批量 runner。
 pub struct EvalRunner {
     /// 可选的 judge(`None` = 只跑确定性断言)。
@@ -268,6 +313,57 @@ impl EvalRunner {
             report.cases.push(outcome);
         }
         Ok(report)
+    }
+
+    /// 运行多样本试验评测并计算各用例与均值 `pass@k` / `pass^k` 指标。
+    pub fn run_trials(
+        &self,
+        cases: &[EvalCase],
+        trials: &BTreeMap<String, Vec<(String, Vec<String>)>>,
+        k: usize,
+    ) -> Result<PassAtKReport, EvalError> {
+        let mut out_cases = Vec::with_capacity(cases.len());
+        let mut sum_at_k = 0.0;
+        let mut sum_pow_k = 0.0;
+        for case in cases {
+            let samples: &[(String, Vec<String>)] =
+                trials.get(&case.name).map_or(&[], Vec::as_slice);
+            let mut passed = 0usize;
+            for (text, tools) in samples {
+                if self.run_case(case, text, tools)?.passed {
+                    passed += 1;
+                }
+            }
+            let n = samples.len();
+            let p_at_k = pass_at_k(n, passed, k);
+            let p_pow_k = pass_power_k(n, passed, k);
+            sum_at_k += p_at_k;
+            sum_pow_k += p_pow_k;
+            out_cases.push(TrialCaseStats {
+                name: case.name.clone(),
+                trials: n,
+                passed,
+                pass_at_k: p_at_k,
+                pass_power_k: p_pow_k,
+                k,
+            });
+        }
+        let total = out_cases.len();
+        Ok(PassAtKReport {
+            k,
+            total_cases: total,
+            mean_pass_at_k: if total == 0 {
+                1.0
+            } else {
+                sum_at_k / total as f64
+            },
+            mean_pass_power_k: if total == 0 {
+                1.0
+            } else {
+                sum_pow_k / total as f64
+            },
+            cases: out_cases,
+        })
     }
 }
 
@@ -447,5 +543,32 @@ mod tests {
             .run_set(&cases, &outputs)
             .expect("run");
         assert!(report.all_passed());
+    }
+
+    #[test]
+    fn pass_at_k_and_pass_power_k_aggregate_correctly() {
+        assert!((pass_at_k(4, 2, 2) - (1.0 - 1.0 / 6.0)).abs() < 1e-9);
+        assert!((pass_power_k(4, 2, 2) - 0.25).abs() < 1e-9);
+
+        let cases = vec![
+            EvalCase::new("c1", "t")
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+        ];
+        let mut trials = BTreeMap::new();
+        trials.insert(
+            "c1".into(),
+            vec![
+                ("ok".into(), vec![]),
+                ("fail".into(), vec![]),
+                ("ok".into(), vec![]),
+                ("fail".into(), vec![]),
+            ],
+        );
+        let report = EvalRunner::deterministic_only()
+            .run_trials(&cases, &trials, 2)
+            .unwrap();
+        assert_eq!(report.total_cases, 1);
+        assert!((report.mean_pass_at_k - (1.0 - 1.0 / 6.0)).abs() < 1e-9);
+        assert!((report.mean_pass_power_k - 0.25).abs() < 1e-9);
     }
 }

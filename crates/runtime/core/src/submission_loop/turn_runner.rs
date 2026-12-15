@@ -64,6 +64,8 @@ pub struct NodeContext {
     pub spend_ledger: Arc<parking_lot::Mutex<zhuye_llm::SpendLedger>>,
     /// v1.2 P1:本地 Langfuse 式日志 sink。
     pub telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
+    /// 本回合根 `turn.started` span id（用于构建 turn → model.request → tool.call 树）。
+    pub telemetry_turn_span_id: Option<String>,
     /// 会话级「当前 todo 清单」槽。
     pub todos_slot: Arc<parking_lot::RwLock<Option<String>>>,
     /// 在同一会话中串行持久化待办更新与压缩快照。
@@ -145,6 +147,7 @@ impl NodeContext {
             max_cost_usd: Arc::clone(&cfg.max_cost_usd),
             spend_ledger: Arc::clone(&cfg.spend_ledger),
             telemetry: None,
+            telemetry_turn_span_id: None,
             todos_slot: Arc::clone(&cfg.todos_slot),
             todo_persistence: Arc::new(tokio::sync::Mutex::new(())),
             steering_queue: None,
@@ -447,6 +450,8 @@ async fn run_spawned_turn_body(
         .telemetry
         .as_ref()
         .map(|sink| sink.enter_turn(&turn_id.to_string()));
+    let mut ctx = ctx;
+    ctx.telemetry_turn_span_id = turn_span_guard.as_ref().map(|g| g.span_id().to_string());
     let mut final_state = run_graph_with_budget(
         StateGraph::new(AgentState::default(), ctx),
         turn_cancel,
@@ -849,6 +854,7 @@ fn build_node_context(
         max_cost_usd: Arc::clone(&shared.cfg.max_cost_usd),
         spend_ledger: Arc::clone(&shared.cfg.spend_ledger),
         telemetry: shared.cfg.telemetry.clone(),
+        telemetry_turn_span_id: None,
         todos_slot,
         todo_persistence,
         steering_queue: Some(Arc::clone(&shared.steering_queue)),

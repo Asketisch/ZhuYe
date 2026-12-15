@@ -746,6 +746,12 @@ fn default_max_vm_steps() -> usize {
     128
 }
 
+/// 单个 PTC 脚本步骤数硬顶（防超大 `max_steps` 绕过有界控制）。
+pub const MAX_SCRIPT_STEPS_CAP: usize = 512;
+
+/// 受限 AST 控制流块最大嵌套深度（防畸形深层 `ForEach`/`IfContains` 栈溢出）。
+pub const MAX_SCRIPT_NESTING_DEPTH: usize = 16;
+
 impl Default for ScriptBudget {
     fn default() -> Self {
         Self {
@@ -1023,9 +1029,16 @@ where
     fn exec_block<'b>(
         &'b mut self,
         stmts: &'b [ScriptStmt],
+        depth: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, PlanError>> + Send + 'b>>
     {
         Box::pin(async move {
+            if depth > MAX_SCRIPT_NESTING_DEPTH {
+                return Err(PlanError::TooManySteps {
+                    got: depth,
+                    max: MAX_SCRIPT_NESTING_DEPTH,
+                });
+            }
             for stmt in stmts {
                 if self.return_value.is_some() {
                     return Ok(true);
@@ -1105,7 +1118,7 @@ where
                         } else {
                             else_body
                         };
-                        if self.exec_block(branch).await? {
+                        if self.exec_block(branch, depth + 1).await? {
                             return Ok(true);
                         }
                     }
@@ -1122,7 +1135,7 @@ where
                         };
                         for item in list {
                             self.vars.insert(var.clone(), item);
-                            if self.exec_block(body).await? {
+                            if self.exec_block(body, depth + 1).await? {
                                 return Ok(true);
                             }
                         }
@@ -1155,9 +1168,12 @@ where
     if program.statements.is_empty() {
         return Err(PlanError::Empty);
     }
+    let mut clamped_budget = program.budget;
+    clamped_budget.max_calls = clamped_budget.max_calls.clamp(1, MAX_PLAN_STEPS_CAP);
+    clamped_budget.max_steps = clamped_budget.max_steps.clamp(1, MAX_SCRIPT_STEPS_CAP);
     let mut vm = ScriptVm {
         store,
-        budget: program.budget,
+        budget: clamped_budget,
         vars: HashMap::new(),
         step_results: Vec::new(),
         tool_calls: 0,
@@ -1166,7 +1182,7 @@ where
         return_value: None,
         execute,
     };
-    vm.exec_block(&program.statements).await?;
+    vm.exec_block(&program.statements, 0).await?;
     Ok(ScriptReceipt {
         tool_calls: vm.tool_calls,
         steps_executed: vm.steps_executed,
@@ -1245,5 +1261,40 @@ return $b
         .await
         .unwrap_err();
         assert!(matches!(err, PlanError::TooManySteps { max: 2, .. }));
+    }
+
+    #[tokio::test]
+    async fn restricted_script_rejects_excessive_nesting_and_clamps_huge_budget() {
+        let store = CodeModeStore::new();
+        let mut inner = vec![ScriptStmt::Call {
+            tool: "echo".into(),
+            args: serde_json::json!({}),
+            bind: None,
+        }];
+        for _ in 0..=MAX_SCRIPT_NESTING_DEPTH {
+            inner = vec![ScriptStmt::IfContains {
+                var: "missing".into(),
+                needle: "never".into(),
+                then_body: vec![],
+                else_body: inner,
+            }];
+        }
+        let prog = ScriptProgram {
+            statements: inner,
+            budget: ScriptBudget {
+                max_calls: usize::MAX,
+                max_steps: usize::MAX,
+            },
+        };
+        let err = execute_script(&prog, &store, |_t, _a| async { ("".into(), false) })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PlanError::TooManySteps {
+                max: MAX_SCRIPT_NESTING_DEPTH,
+                ..
+            }
+        ));
     }
 }

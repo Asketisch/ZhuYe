@@ -215,13 +215,48 @@ fn event_to_langfuse(ev: &TraceEvent) -> Value {
                 "metadata": metadata(ev),
             }),
         )
+    } else if ev.event == "model.request.completed" || ev.event == "model.request.failed" {
+        // LLM 调用映射到 Langfuse generation-create，并携带 usage/model/parentObservationId。
+        let start_ts = ev.duration_ms.map_or_else(
+            || ts.clone(),
+            |ms| (ev.timestamp - chrono::Duration::milliseconds(ms as i64)).to_rfc3339(),
+        );
+        let model_name = ev
+            .context
+            .as_ref()
+            .and_then(|c| c.get("model"))
+            .and_then(|v| v.as_str());
+        let usage = ev.context.as_ref().and_then(|c| c.get("usage")).map(|u| {
+            json!({
+                "input": u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                "output": u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                "total": u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                "totalCost": u.get("cost_usd").and_then(|v| v.as_f64()),
+            })
+        });
+        (
+            "generation-create",
+            json!({
+                "id": ev.span_id,
+                "traceId": ev.trace_id,
+                "parentObservationId": ev.parent_span_id,
+                "name": ev.event,
+                "model": model_name,
+                "startTime": start_ts,
+                "endTime": ts,
+                "usage": usage,
+                "statusMessage": ev.status.map(|s| s.as_str()),
+                "metadata": metadata(ev),
+            }),
+        )
     } else {
-        // completed/failed:span-update,补 endTime + status + metadata。
+        // completed/failed/tool.call.ended: span-update 合并状态与父节点关系。
         (
             "span-update",
             json!({
                 "id": ev.span_id,
                 "traceId": ev.trace_id,
+                "parentObservationId": ev.parent_span_id,
                 "endTime": ts,
                 "statusMessage": ev.status.map(|s| s.as_str()),
                 "metadata": metadata(ev),
@@ -342,5 +377,26 @@ mod tests {
         }
         // shutdown 关 channel → 后台 flush 剩余(投递到不可达端口会 warn 但不阻塞)。
         exp.shutdown().await;
+    }
+
+    #[test]
+    fn model_request_completed_maps_to_generation_create_with_parent_and_usage() {
+        let mut ev = sample_event("model.request.completed", false);
+        ev.parent_span_id = Some("turn-parent-1".into());
+        ev.context = Some(json!({
+            "model": "claude-sonnet-4",
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "total_tokens": 150,
+                "cost_usd": 0.0025
+            }
+        }));
+        let out = event_to_langfuse(&ev);
+        assert_eq!(out["type"], "generation-create");
+        assert_eq!(out["body"]["parentObservationId"], "turn-parent-1");
+        assert_eq!(out["body"]["model"], "claude-sonnet-4");
+        assert_eq!(out["body"]["usage"]["input"], 120);
+        assert_eq!(out["body"]["usage"]["output"], 30);
     }
 }

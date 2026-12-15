@@ -261,8 +261,12 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
                 .get(&r.call_id)
                 .cloned()
                 .unwrap_or(("unknown".into(), serde_json::Value::Null));
+            let parent_span = state
+                .active_model_span_id
+                .as_deref()
+                .or(ctx.telemetry_turn_span_id.as_deref());
             sink.record_tool_call(
-                None,
+                parent_span,
                 Some(&ctx.turn_id.to_string()),
                 &r.call_id,
                 &tool_name,

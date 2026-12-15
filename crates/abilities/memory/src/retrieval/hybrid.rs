@@ -62,6 +62,154 @@ pub struct HybridHit {
     pub semantic_rank: Option<usize>,
 }
 
+/// 文本向量化提供方抽象（本地 HashedNgram 或远端 `/v1/embeddings` 等）。
+pub trait EmbeddingProvider: Send + Sync {
+    /// 提供方名称 + 参数指纹（作 SQLite `entry_vectors.provider` 隔离键）。
+    fn name(&self) -> &str;
+
+    /// 输出向量维度。
+    fn dimensions(&self) -> usize;
+
+    /// 批量将文本切片编码为等长密集浮点向量。
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, crate::model::MemoryError>;
+}
+
+/// 默认本地 3-gram + CJK bigram 哈希嵌入维度。
+pub const DEFAULT_HASH_EMBED_DIMS: usize = 128;
+
+/// 本地离线、零外部依赖的确定性 N-gram 哈希稠密嵌入器。
+///
+/// 对 ASCII/Latin 混合提取单词 + 字符 3-gram，对 CJK 提取单字 + 相邻双字（bigram），
+/// 经签名 FNV-1a 投影到固定维空间后做 L2 归一化，使形近词/多语种同义碎片在无网络下
+/// 也能提供稳定的余弦相似度信号，与 BM25 RRF 互补。
+#[derive(Debug, Clone)]
+pub struct HashedNgramEmbedder {
+    dims: usize,
+    label: String,
+}
+
+impl Default for HashedNgramEmbedder {
+    fn default() -> Self {
+        Self::new(DEFAULT_HASH_EMBED_DIMS)
+    }
+}
+
+impl HashedNgramEmbedder {
+    /// 构造指定维度的哈希嵌入器（至少 16 维）。
+    pub fn new(dims: usize) -> Self {
+        let dims = dims.max(16);
+        Self {
+            dims,
+            label: format!("hashed-ngram-{dims}"),
+        }
+    }
+
+    fn embed_one(&self, text: &str) -> Vec<f32> {
+        let mut vec = vec![0.0f32; self.dims];
+        let lower = text.to_ascii_lowercase();
+        let chars: Vec<char> = lower.chars().filter(|c| !c.is_control()).collect();
+
+        // 1. 词法 token（复用 zhuye_bm25 分词：CJK bigram + ASCII 词项，权重较高）。
+        for tok in zhuye_bm25::tokenize(text) {
+            add_signed_hash(&mut vec, tok.as_bytes(), 2.0);
+        }
+        // 2. 滑动 3-char ngram，捕捉拼写变体、词缀与模糊子串语义。
+        for win in chars.windows(3) {
+            let s: String = win.iter().collect();
+            if !s.trim().is_empty() {
+                add_signed_hash(&mut vec, s.as_bytes(), 1.0);
+            }
+        }
+        // 3. 极短文本兜底单字特征。
+        if chars.len() < 3 {
+            for ch in &chars {
+                let mut buf = [0u8; 4];
+                add_signed_hash(&mut vec, ch.encode_utf8(&mut buf).as_bytes(), 1.0);
+            }
+        }
+
+        let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for v in &mut vec {
+                *v /= norm;
+            }
+        }
+        vec
+    }
+}
+
+fn add_signed_hash(target: &mut [f32], bytes: &[u8], weight: f32) {
+    // 64 位 FNV-1a 散列：低位选桶，最高位定符号，减小碰撞偏置。
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let idx = (h as usize) % target.len();
+    let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+    target[idx] += sign * weight;
+}
+
+impl EmbeddingProvider for HashedNgramEmbedder {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dims
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, crate::model::MemoryError> {
+        Ok(texts.iter().map(|t| self.embed_one(t)).collect())
+    }
+}
+
+/// 将 `f32` 向量编码为紧凑小端字节序（存入 SQLite BLOB）。
+pub fn encode_f32_vec(vec: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vec.len() * 4);
+    for &v in vec {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// 从小端 `BLOB` 解码 `f32` 向量（字节长非 4 倍数时忽略尾字节）。
+pub fn decode_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+/// OpenAI `/v1/embeddings` 标准请求载荷（供异步宿主复用并保持无网络叶子测试）。
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenAiEmbeddingRequest<'a> {
+    pub model: &'a str,
+    pub input: &'a [&'a str],
+}
+
+/// 解析 OpenAI `/v1/embeddings` JSON 响应并按 `index` 排序还原向量序列。
+pub fn parse_openai_embedding_response(
+    body: &str,
+) -> Result<Vec<Vec<f32>>, crate::model::MemoryError> {
+    #[derive(Deserialize)]
+    struct Item {
+        index: usize,
+        embedding: Vec<f32>,
+    }
+    #[derive(Deserialize)]
+    struct Resp {
+        data: Vec<Item>,
+    }
+    let mut parsed: Resp = serde_json::from_str(body).map_err(|e| {
+        crate::model::MemoryError::Invalid(format!("解析 /v1/embeddings 响应失败: {e}"))
+    })?;
+    parsed.data.sort_by_key(|i| i.index);
+    Ok(parsed.data.into_iter().map(|i| i.embedding).collect())
+}
+
 /// RRF 常数(业界常用 60)。
 pub const RRF_K: f64 = 60.0;
 
@@ -357,5 +505,34 @@ mod tests {
     fn hybrid_zero_limit_defaults_to_ten() {
         let r = HybridRetriever::new(0);
         assert_eq!(r.limit, 10);
+    }
+
+    #[test]
+    fn hashed_ngram_embedder_captures_cjk_and_ascii_overlap() {
+        let emb = HashedNgramEmbedder::default();
+        assert_eq!(emb.dimensions(), DEFAULT_HASH_EMBED_DIMS);
+        let vs = emb
+            .embed(&[
+                "postgres database connection pool pgbouncer",
+                "数据库使用 postgres 连接池 pgbouncer 配置",
+                "cooking recipe pasta tomato sauce",
+            ])
+            .unwrap();
+        let sim_related = cosine_similarity(&vs[0], &vs[1]);
+        let sim_unrelated = cosine_similarity(&vs[0], &vs[2]);
+        assert!(
+            sim_related > sim_unrelated && sim_related > 0.15,
+            "related={sim_related} unrelated={sim_unrelated}"
+        );
+        let encoded = encode_f32_vec(&vs[0]);
+        assert_eq!(decode_f32_vec(&encoded), vs[0]);
+    }
+
+    #[test]
+    fn openai_embedding_response_parser_orders_by_index() {
+        let json =
+            r#"{"data":[{"index":1,"embedding":[0.2,0.8]},{"index":0,"embedding":[0.9,0.1]}]}"#;
+        let out = parse_openai_embedding_response(json).unwrap();
+        assert_eq!(out, vec![vec![0.9, 0.1], vec![0.2, 0.8]]);
     }
 }
