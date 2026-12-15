@@ -86,6 +86,37 @@ UserInputItem = Union[
 ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
 
+class ResponseFormatText(TypedDict):
+    """显式纯文本输出格式。"""
+
+    kind: Literal["text"]
+
+
+class ResponseFormatJsonObject(TypedDict):
+    """约束输出合法 JSON 对象。"""
+
+    kind: Literal["json_object"]
+
+
+class _ResponseFormatJsonSchemaOptionalFields(TypedDict, total=False):
+    strict: bool
+
+
+class ResponseFormatJsonSchema(_ResponseFormatJsonSchemaOptionalFields):
+    """按 JSON Schema 约束输出结构。"""
+
+    kind: Literal["json_schema"]
+    name: str
+    schema: dict[str, Any]
+
+
+ResponseFormat = Union[
+    ResponseFormatText,
+    ResponseFormatJsonObject,
+    ResponseFormatJsonSchema,
+]
+
+
 class ThreadSettings(TypedDict, total=False):
     # 旧字段为兼容保留;服务端不读取,请改用对应的独立 Op。
     effort: ReasoningEffort | None
@@ -94,6 +125,7 @@ class ThreadSettings(TypedDict, total=False):
     approval_policy: Literal["auto", "prompt", "deny", "auto_approve", "full_access"] | None
     sandbox_policy: Literal["workspace_only", "os_sandbox", "full_access"] | None
     max_tool_concurrency: int | None
+    response_format: ResponseFormat | None
 
 
 class _UserInputOpOptionalFields(TypedDict, total=False):

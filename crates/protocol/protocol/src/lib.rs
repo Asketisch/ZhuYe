@@ -66,9 +66,9 @@ pub use goal::{
 };
 pub use item::{
     ApprovalPolicy, ContentBlock, FileRange, PermissionMode, PlanApprovalChoice, PlanId,
-    ReasoningEffortMirror, ReviewDecision, RiskLevel, SandboxPolicy, SessionConfiguredEvent,
-    SteeringPriorityMirror, ThreadId, ThreadSettingsOverrides, ToolError, ToolOutput, TurnId,
-    UserInputItem, is_edit_tool_name,
+    ReasoningEffortMirror, ResponseFormat, ReviewDecision, RiskLevel, SandboxPolicy,
+    SessionConfiguredEvent, SteeringPriorityMirror, ThreadId, ThreadSettingsOverrides, ToolError,
+    ToolOutput, TurnId, UserInputItem, is_edit_tool_name,
 };
 pub use op::{Op, RemoteToolSpec};
 pub use op_prompt::{PromptAction, PromptSelection};

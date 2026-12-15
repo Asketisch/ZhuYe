@@ -680,20 +680,35 @@ impl From<ChatRequest> for ResponsesRequest {
         for m in req.messages {
             push_input_message(m, &mut input);
         }
+        let strict_tools = req.metadata.get("strict_tools").map(String::as_str) == Some("true");
         let tools: Vec<Value> = req
             .tools
             .iter()
-            .map(|t| match t {
-                ToolSpec::Function {
-                    name,
-                    description,
-                    parameters,
-                } => serde_json::json!({
-                    "type": "function",
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters,
-                }),
+            .map(|t| {
+                if strict_tools {
+                    let (name, description, parameters, strict) = t.strict_folded_parts();
+                    if strict {
+                        return serde_json::json!({
+                            "type": "function",
+                            "name": name,
+                            "description": description,
+                            "parameters": parameters,
+                            "strict": true,
+                        });
+                    }
+                }
+                match t {
+                    ToolSpec::Function {
+                        name,
+                        description,
+                        parameters,
+                    } => serde_json::json!({
+                        "type": "function",
+                        "name": name,
+                        "description": description,
+                        "parameters": parameters,
+                    }),
+                }
             })
             .collect();
         // v1.4 B1:结构化输出 → Responses `text.format`。Responses 的
@@ -710,12 +725,16 @@ impl From<ChatRequest> for ResponsesRequest {
                     name,
                     schema,
                     strict,
-                } => serde_json::json!({
-                    "type": "json_schema",
-                    "name": name,
-                    "schema": schema,
-                    "strict": strict,
-                }),
+                } => {
+                    let (folded_schema, _) =
+                        crate::schema_fold::fold_schema_for_provider(schema, *strict);
+                    serde_json::json!({
+                        "type": "json_schema",
+                        "name": name,
+                        "schema": folded_schema,
+                        "strict": strict,
+                    })
+                }
             };
             serde_json::json!({"format": format})
         });

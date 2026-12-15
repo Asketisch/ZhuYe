@@ -159,6 +159,57 @@ pub fn notes_to_description(notes: &[String]) -> String {
     out
 }
 
+/// 统一按 provider strict 需求折叠 JSON Schema，并把被剥离的约束附加回说明文本（幂等）。
+///
+/// 返回 `(准备好的 schema, 折叠自然语言说明)`：
+/// - 若 `strict == false` 或 schema 不可折叠，原样透传且说明为空；
+/// - 若成功折叠且存在被移除的关键字，把 `notes_to_description` 合并写入根 `description`。
+pub fn fold_schema_for_provider(schema: &Value, strict: bool) -> (Value, String) {
+    if !strict {
+        return (schema.clone(), String::new());
+    }
+    let Some(mut folded) = fold_to_strict(schema) else {
+        return (schema.clone(), String::new());
+    };
+    let note = notes_to_description(&folded.folded_notes);
+    if !note.is_empty()
+        && let Some(obj) = folded.schema.as_object_mut()
+    {
+        let merged = match obj.get("description").and_then(Value::as_str) {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}{note}"),
+            _ => note.trim_start().to_string(),
+        };
+        obj.insert("description".into(), Value::String(merged));
+    }
+    (folded.schema, note)
+}
+
+/// 为工具定义计算 strict 折叠后的 `(description, parameters, strict)`。
+///
+/// 不可折叠为 strict 子集时诚实降级为 `strict = false` 并保留原始 schema，
+/// 避免直接拒发或触发上游 400。
+pub fn fold_tool_parameters(
+    description: &str,
+    parameters: &Value,
+    strict: bool,
+) -> (String, Value, bool) {
+    if !strict {
+        return (description.to_string(), parameters.clone(), false);
+    }
+    match fold_to_strict(parameters) {
+        Some(folded) => {
+            let note = notes_to_description(&folded.folded_notes);
+            let merged_desc = if note.is_empty() {
+                description.to_string()
+            } else {
+                format!("{description}{note}")
+            };
+            (merged_desc, folded.schema, true)
+        }
+        None => (description.to_string(), parameters.clone(), false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -124,6 +124,8 @@ pub struct ZhuyeBuilder {
     /// 按 `~/.zhuye/config.toml` 的 `[cache_warming]` 段(缺省关闭);
     /// `Some` = 嵌入方显式设置(优先于文件)。
     cache_warming: Option<zhuye_llm::CacheWarmingSettings>,
+    /// 会话默认结构化输出格式（可被单回合 `ThreadSettingsOverrides.response_format` 覆盖）。
+    response_format: Option<zhuye_protocol::ResponseFormat>,
 }
 
 impl std::fmt::Debug for ZhuyeBuilder {
@@ -170,7 +172,17 @@ impl ZhuyeBuilder {
             extra_hooks: Vec::new(),
             skills_dirs: Vec::new(),
             cache_warming: None,
+            response_format: None,
         }
+    }
+
+    /// 配置会话默认结构化输出格式（`ResponseFormat::JsonObject` / `JsonSchema` / `Text`）。
+    pub fn with_response_format(
+        mut self,
+        format: impl Into<Option<zhuye_protocol::ResponseFormat>>,
+    ) -> Self {
+        self.response_format = format.into();
+        self
     }
 
     /// v1.x:prompt cache 保温设置(空闲期 / 回合内以廉价重放刷新
@@ -557,7 +569,8 @@ impl ZhuyeBuilder {
                 extra_tool_env: Default::default(),
                 apply_permissions: true,
             },
-        );
+        )
+        .with_response_format(self.response_format.map(Into::into));
         validate_prompt_selection(&validation_dirs, self.prompt_selection.as_ref())?;
         zhuye_session::configure_plugin_subagents(
             &factory,
@@ -2374,5 +2387,22 @@ mod tests {
         ] {
             assert!(tools.iter().any(|t| t == required), "{tools:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn builder_wires_default_response_format() {
+        let _g = env_lock().lock().unwrap();
+        let _env = ProviderEnvGuard::clear();
+        let agent = Zhuye::builder("mock")
+            .workspace("/tmp")
+            .without_rollout()
+            .with_telemetry(None)
+            .with_response_format(zhuye_protocol::ResponseFormat::JsonObject)
+            .build()
+            .expect("build with response_format");
+        assert_eq!(
+            *agent.thread().config().default_response_format.read(),
+            Some(zhuye_llm::ResponseFormat::JsonObject)
+        );
     }
 }

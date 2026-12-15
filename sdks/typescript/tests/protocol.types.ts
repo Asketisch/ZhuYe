@@ -7,6 +7,7 @@ import type {
   McpToolInvoked,
   PlanApprovalChoice,
   ReasoningEffort,
+  ResponseFormat,
   ReviewDecision,
   ThreadSettings,
   ToolCallOutputDelta,
@@ -43,6 +44,9 @@ export type SandboxPolicyCheck = Assert<Equal<
 >>;
 export type ToolConcurrencyCheck = Assert<Equal<
   ThreadSettings['max_tool_concurrency'], number | null | undefined
+>>;
+export type ResponseFormatCheck = Assert<Equal<
+  ThreadSettings['response_format'], ResponseFormat | null | undefined
 >>;
 export type AskUserInputCheck = Assert<Equal<
   AskUserInput['type'], 'ask_user_input'

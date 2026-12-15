@@ -323,6 +323,30 @@ pub enum PlanApprovalChoice {
     Revise,
 }
 
+/// 结构化输出格式声明：通过 `ThreadSettingsOverrides` 在单回合上指定（或作为线程默认配置）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// 显式纯文本输出。
+    Text,
+    /// 仅保证输出合法 JSON 对象。
+    JsonObject,
+    /// 按指定 JSON Schema 约束输出结构。
+    JsonSchema {
+        /// schema 名称（OpenAI `json_schema.name` 必填）。
+        name: String,
+        /// JSON Schema 定义。
+        schema: serde_json::Value,
+        /// 是否启用 strict 子集折叠与严格校验（默认 `true`）。
+        #[serde(default = "default_response_format_strict")]
+        strict: bool,
+    },
+}
+
+fn default_response_format_strict() -> bool {
+    true
+}
+
 /// `Op::UserInput.thread_settings` 携带的设置覆盖,在处理该条输入时生效;
 /// 各字段 `None` 表示不覆盖、沿用会话配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -342,6 +366,9 @@ pub struct ThreadSettingsOverrides {
     /// 对后续回合持续生效直到再次覆盖。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_concurrency: Option<usize>,
+    /// 本回合结构化输出格式约束；`None` 沿用线程默认设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
 }
 
 /// 审批策略:用于 `ThreadSettingsOverrides` 的回合级覆盖,以及

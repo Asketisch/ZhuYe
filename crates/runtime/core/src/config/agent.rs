@@ -379,6 +379,8 @@ pub struct AgentConfig {
     pub commands_rescanner: Arc<RwLock<Option<Arc<dyn CommandsRescanner>>>>,
     /// 会话级不可绕过审计日志（用于记录审批改参、凭据访问与关键系统变更）。
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
+    /// 对话历史 / 默认结构化输出格式（可通过 `ThreadSettingsOverrides.response_format` 按回合覆盖）。
+    pub default_response_format: Arc<RwLock<Option<zhuye_llm::ResponseFormat>>>,
     /// 仅测试用于压缩重试指数退避等待上界（毫秒）；`None` 表示沿用默认退避，
     /// 避免测试侧引入 `tokio/test-util` 导致全仓特征分裂与双份编译。
     #[doc(hidden)]
@@ -574,8 +576,23 @@ impl AgentConfig {
             turn_lifecycle_hooks: Arc::new(RwLock::new(Vec::new())),
             commands_rescanner: Arc::new(RwLock::new(None)),
             audit_log: None,
+            default_response_format: Arc::new(RwLock::new(None)),
             retry_backoff_cap_ms: None,
         }
+    }
+
+    /// 设置会话默认结构化输出格式（可被单回合 `ThreadSettingsOverrides.response_format` 覆盖）。
+    pub fn with_response_format(
+        self,
+        format: impl Into<Option<zhuye_llm::ResponseFormat>>,
+    ) -> Self {
+        *self.default_response_format.write() = format.into();
+        self
+    }
+
+    /// 运行期更新会话默认结构化输出格式。
+    pub fn set_response_format(&self, format: impl Into<Option<zhuye_llm::ResponseFormat>>) {
+        *self.default_response_format.write() = format.into();
     }
 
     /// 测试专用：限制重试退避实际 sleep 上界（毫秒），不影响上报给事件的 `retry_in_ms`。

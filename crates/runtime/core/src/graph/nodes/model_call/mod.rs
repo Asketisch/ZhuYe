@@ -445,6 +445,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         tools,
         system,
         thinking: Some(thinking),
+        response_format: ctx.response_format.clone(),
         ..Default::default()
     };
     // v1.12:上下文组成计量(六类估算分解)—— 对标同类 agent 的 context

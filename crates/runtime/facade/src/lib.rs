@@ -71,12 +71,12 @@ pub use zhuye_protocol::{
     ApprovalRequestEvent, BundledPluginStatus, ContentBlock, ContextCompactedEvent,
     ContextCompactedStrategy, ErrorEvent, Event, EventMsg, MessageRole, ModelUsage, NullRecorder,
     Op, PluginProfile, PluginsConfiguredEvent, PromptAction, PromptListEvent, PromptSelection,
-    PromptSwitchedEvent, ProtocolError, ReviewDecision, RiskLevel, RolloutError, RolloutRecord,
-    RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionInfo, SessionStats,
-    StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId, TokenCountEvent, TokenUsage,
-    ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase, ToolExecutionUncertainEvent,
-    ToolOutput, TurnAbortedEvent, TurnCompleteEvent, TurnId, TurnStartedEvent, TurnStatus,
-    UserInputItem,
+    PromptSwitchedEvent, ProtocolError, ResponseFormat, ReviewDecision, RiskLevel, RolloutError,
+    RolloutRecord, RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionInfo,
+    SessionStats, StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId, TokenCountEvent,
+    TokenUsage, ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionPhase,
+    ToolExecutionUncertainEvent, ToolOutput, TurnAbortedEvent, TurnCompleteEvent, TurnId,
+    TurnStartedEvent, TurnStatus, UserInputItem,
 };
 
 // ── Tools ──────────────────────────────────────────────────────────────────

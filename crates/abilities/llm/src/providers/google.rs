@@ -724,12 +724,13 @@ fn generation_config(req: &ChatRequest) -> Option<Value> {
         // `responseJsonSchema` 接受完整 JSON Schema(v1beta 新字段;
         // 旧 `responseSchema` 只认 OpenAPI 子集)。strict 标志 Gemini
         // 无对应语义,忽略。
-        Some(ResponseFormat::JsonSchema { schema, .. }) => {
+        Some(ResponseFormat::JsonSchema { schema, strict, .. }) => {
+            let (folded_schema, _) = crate::schema_fold::fold_schema_for_provider(schema, *strict);
             cfg.insert(
                 "responseMimeType".into(),
                 serde_json::json!("application/json"),
             );
-            cfg.insert("responseJsonSchema".into(), schema.clone());
+            cfg.insert("responseJsonSchema".into(), folded_schema);
         }
         Some(ResponseFormat::JsonObject) => {
             cfg.insert(

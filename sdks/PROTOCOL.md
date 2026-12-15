@@ -108,8 +108,8 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--pl
 Fail-closed 契约：若宿主通过 `--disable-plugin`、`[plugins].disabled_plugins` 或 `--plugin-profile pure` 禁用了 `plan-mode`、`goal-mode` 或 `smart-prompt`，向对应通道提交交互 Op（`enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`）不会静默忽略，而是以该 submission `id` 返回 `error`（`code: "plugin_disabled"`）并以 `submission_closed` 收尾（不会触发重复 `error` 事件）。
 
 `thread_settings` 支持 `model`、`approval_policy`(`auto` / `prompt` / `deny` / `auto_approve` / `full_access`)、
-`sandbox_policy`(`workspace_only` / `os_sandbox` / `full_access`)和
-`max_tool_concurrency`。旧 SDK 类型中的 `effort` 与 `permission_mode` 不被该
+`sandbox_policy`(`workspace_only` / `os_sandbox` / `full_access`)、`max_tool_concurrency` 与
+`response_format`(`text` / `json_object` / `json_schema`)。旧 SDK 类型中的 `effort` 与 `permission_mode` 不被该
 对象读取,应分别通过 `set_effort`、`set_permission_mode` 提交。
 
 `register_tools` / `tool_execution_response` 由 serve 进程在 stdin 循环里就地

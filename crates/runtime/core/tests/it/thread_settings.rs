@@ -786,5 +786,91 @@ async fn thread_settings_model_overrides_routing_policy_and_explicit_effort_maps
     ));
 }
 
+#[tokio::test]
+async fn thread_settings_response_format_and_default_flow_reach_model_call() {
+    struct RfCaptureClient {
+        seen: std::sync::Mutex<Vec<ChatRequest>>,
+    }
+    #[async_trait]
+    impl ModelClient for RfCaptureClient {
+        fn name(&self) -> &str {
+            "capture"
+        }
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            self.seen.lock().unwrap().push(request);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ChatEvent::ContentDelta("{}".into())),
+                Ok(ChatEvent::MessageStop),
+            ])))
+        }
+    }
+
+    let client = Arc::new(RfCaptureClient {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "openai",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: client.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+
+    let default_rf = zhuye_llm::ResponseFormat::JsonObject;
+    let cfg = AgentConfig::new("openai/gpt-4o", Path::new(".")).with_response_format(default_rf);
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+
+    // 1. 回合 1 未显式指定 response_format 时应继承 AgentConfig 默认 JsonObject。
+    let mut h1 = thread
+        .submit(sub_with_settings(
+            "rf-default",
+            "hello",
+            ThreadSettingsOverrides::default(),
+        ))
+        .await;
+    let _ = drain_until_terminal(&mut h1).await;
+
+    // 2. 回合 2 显式覆盖为 JsonSchema，应覆盖线程默认。
+    let schema_rf = zhuye_protocol::ResponseFormat::JsonSchema {
+        name: "result".into(),
+        schema: serde_json::json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}}
+        }),
+        strict: true,
+    };
+    let mut h2 = thread
+        .submit(sub_with_settings(
+            "rf-override",
+            "hello schema",
+            ThreadSettingsOverrides {
+                response_format: Some(schema_rf),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let _ = drain_until_terminal(&mut h2).await;
+
+    let captured = client.seen.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].response_format,
+        Some(zhuye_llm::ResponseFormat::JsonObject)
+    );
+    assert!(matches!(
+        &captured[1].response_format,
+        Some(zhuye_llm::ResponseFormat::JsonSchema { name, strict: true, .. }) if name == "result"
+    ));
+}
+
 // 注:Goal 续跑权限继承回归已随 `goal-mode` 插件迁至
 // `crates/runtime/session/tests/goal_mode_e2e.rs`。

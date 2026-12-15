@@ -132,12 +132,10 @@ impl ModelClient for AnthropicClient {
         request: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError> {
-        // v1.4 B1:结构化输出经强制工具调用实现(`AnthropicRequest::from`
-        // 注入 `structured_output` 工具 + tool_choice)。此处记录是否
-        // 启用,启用则对流做解包适配 —— 模型的 tool_use 参数在流侧被
-        // 还原为 ContentDelta 文本,上层无感知(声明 json_mode 的既有
-        // 注释 "via tool-forced JSON" 由此真正落地)。
-        let structured = request.response_format.is_some();
+        // v1.4 B1:结构化输出经强制工具调用实现，仅在 JsonObject/JsonSchema 时对流做解包；
+        // 修复原因/依据：此前 `response_format.is_some()` 会把显式 `ResponseFormat::Text` 也包进
+        // `unwrap_structured_output`，应只对 JSON 结构化变体开启解包。
+        let structured = is_structured_response_format(request.response_format.as_ref());
         // provider 段配置的 temperature / max_tokens 作为默认值回填
         // (请求侧显式值优先)。
         let mut request = request;
@@ -273,6 +271,17 @@ impl ModelClient for AnthropicClient {
         // 不编造。
         Ok(Some(crate::providers::openai::parse_model_listing(&body)))
     }
+}
+
+/// 仅对 `JsonObject` / `JsonSchema` 启用 `structured_output` 流解包（`Text` 显式纯文本不包装）。
+pub(crate) fn is_structured_response_format(rf: Option<&crate::request::ResponseFormat>) -> bool {
+    matches!(
+        rf,
+        Some(
+            crate::request::ResponseFormat::JsonObject
+                | crate::request::ResponseFormat::JsonSchema { .. }
+        )
+    )
 }
 
 /// v1.4 B1:结构化输出内部工具名(`AnthropicRequest::from` 注入,
@@ -906,28 +915,31 @@ impl From<ChatRequest> for AnthropicRequest {
 
         // v1.4 B1:结构化输出 —— Anthropic 无原生 response_format,经强制
         // 工具调用实现:注入 `structured_output` 工具(schema 来自请求的
-        // JsonSchema;JsonObject 用「任意对象」宽松 schema)+ `tool_choice`
-        // 强制选择。流侧由 `unwrap_structured_output` 把参数解包回文本,
-        // 上层无感知。
+        // JsonSchema;JsonObject 用「任意对象」宽松 schema)+ `tool_choice`。
+        // 若调用方同时提供业务工具（如 read_file），保留 `auto` 允许模型先取证再调用
+        // `structured_output`；无业务工具时强制选择 `structured_output`。
+        let had_caller_tools = !tools.is_empty();
+        let thinking_enabled = matches!(req.thinking, Some(ThinkingConfig::Enabled { .. }));
         let tool_choice = match &req.response_format {
-            Some(crate::request::ResponseFormat::JsonSchema { name, schema, .. }) => {
-                // v1.x:strict schema 折叠 —— 支持的关键字收紧为 strict 子集,
-                // 不支持的约束以自然语言附进 description(双保险:模型仍读
-                // 得到,引擎侧校验器仍强制);折不掉(anyOf/oneOf/非 object
-                // 根)回退原样发送。
-                let (input_schema, extra_desc) = match crate::schema_fold::fold_to_strict(schema) {
-                    Some(folded) => {
-                        let note = crate::schema_fold::notes_to_description(&folded.folded_notes);
-                        (folded.schema, note)
-                    }
-                    None => (schema.clone(), String::new()),
-                };
+            Some(crate::request::ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+            }) => {
+                let (input_schema, extra_desc) =
+                    crate::schema_fold::fold_schema_for_provider(schema, *strict);
                 tools.push(serde_json::json!({
                     "name": STRUCTURED_OUTPUT_TOOL,
                     "description": format!("Output the final answer as a JSON value conforming to this schema ({name}).{extra_desc}"),
                     "input_schema": input_schema,
                 }));
-                Some(serde_json::json!({"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}))
+                if !had_caller_tools {
+                    Some(serde_json::json!({"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}))
+                } else if !thinking_enabled {
+                    Some(serde_json::json!({"type": "auto"}))
+                } else {
+                    None
+                }
             }
             Some(crate::request::ResponseFormat::JsonObject) => {
                 tools.push(serde_json::json!({
@@ -935,7 +947,13 @@ impl From<ChatRequest> for AnthropicRequest {
                     "description": "Output the final answer as a single JSON object.",
                     "input_schema": serde_json::json!({"type": "object"}),
                 }));
-                Some(serde_json::json!({"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}))
+                if !had_caller_tools {
+                    Some(serde_json::json!({"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}))
+                } else if !thinking_enabled {
+                    Some(serde_json::json!({"type": "auto"}))
+                } else {
+                    None
+                }
             }
             // `Text` 与 `None`:纯文本,不注入内部工具。
             _ => None,
@@ -1755,6 +1773,42 @@ mod tests {
         }
         assert!(saw_json, "应产出包含 JSON 的 ContentDelta,实际: {out:?}");
         assert!(matches!(out.last(), Some(ChatEvent::MessageStop)));
+    }
+
+    #[test]
+    fn anthropic_caller_tools_with_response_format_keeps_auto_tool_choice() {
+        let req = ChatRequest {
+            model: "claude-3-5-sonnet-latest".into(),
+            tools: vec![ToolSpec::Function {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }],
+            response_format: Some(crate::ResponseFormat::JsonObject),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let tools = wire["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(wire["tool_choice"]["type"], "auto");
+    }
+
+    #[test]
+    fn anthropic_text_response_format_does_not_unwrap_normal_tools() {
+        assert!(!is_structured_response_format(Some(
+            &crate::ResponseFormat::Text
+        )));
+        assert!(!is_structured_response_format(None));
+        assert!(is_structured_response_format(Some(
+            &crate::ResponseFormat::JsonObject
+        )));
+        assert!(is_structured_response_format(Some(
+            &crate::ResponseFormat::JsonSchema {
+                name: "x".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+                strict: true,
+            }
+        )));
     }
 
     /// 清单端点拼接:官方 base 补 /v1;已含 /v1 不重复追加;尾斜杠归一。

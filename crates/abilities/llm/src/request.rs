@@ -141,6 +141,48 @@ fn default_strict() -> bool {
     true
 }
 
+impl From<zhuye_protocol::ResponseFormat> for ResponseFormat {
+    fn from(rf: zhuye_protocol::ResponseFormat) -> Self {
+        match rf {
+            zhuye_protocol::ResponseFormat::Text => Self::Text,
+            zhuye_protocol::ResponseFormat::JsonObject => Self::JsonObject,
+            zhuye_protocol::ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+            } => Self::JsonSchema {
+                name,
+                schema,
+                strict,
+            },
+        }
+    }
+}
+
+impl From<&zhuye_protocol::ResponseFormat> for ResponseFormat {
+    fn from(rf: &zhuye_protocol::ResponseFormat) -> Self {
+        rf.clone().into()
+    }
+}
+
+impl From<ResponseFormat> for zhuye_protocol::ResponseFormat {
+    fn from(rf: ResponseFormat) -> Self {
+        match rf {
+            ResponseFormat::Text => Self::Text,
+            ResponseFormat::JsonObject => Self::JsonObject,
+            ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+            } => Self::JsonSchema {
+                name,
+                schema,
+                strict,
+            },
+        }
+    }
+}
+
 // ── 消息 ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,6 +470,21 @@ impl ToolSpec {
     pub fn name(&self) -> &str {
         match self {
             ToolSpec::Function { name, .. } => name,
+        }
+    }
+
+    /// 按需折叠工具参数 schema 为 provider strict 子集，返回 `(name, description, parameters, strict)`。
+    pub fn strict_folded_parts(&self) -> (&str, String, Value, bool) {
+        match self {
+            ToolSpec::Function {
+                name,
+                description,
+                parameters,
+            } => {
+                let (desc, schema, strict) =
+                    crate::schema_fold::fold_tool_parameters(description, parameters, true);
+                (name.as_str(), desc, schema, strict)
+            }
         }
     }
 }

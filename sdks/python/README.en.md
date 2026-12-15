@@ -276,7 +276,7 @@ kinds, one-to-one with the Rust protocol; types in `zhuye.Op`):
 
 | Category | Op | Key fields |
 |---|---|---|
-| conversation | `user_input` | `items` (text/image), optional `thread_settings{model, approval_policy, sandbox_policy, max_tool_concurrency}` |
+| conversation | `user_input` | `items` (text/image), optional `thread_settings{model, approval_policy, sandbox_policy, max_tool_concurrency, response_format}` |
 | conversation | `compact` / `rewind` | rewind optionally with `to_turn_id` |
 | control | `interrupt` / `shutdown` | interrupt optionally with `child_id` |
 | approval | `tool_approval` / `hook_approval` | `id` + `decision` |

@@ -225,7 +225,7 @@ event = agent.next_global_event(timeout_secs=5)   # 阻塞读一条;超时抛 qu
 
 | 类别 | Op | 关键字段 |
 |---|---|---|
-| 对话 | `user_input` | `items`(text/image)、可选 `thread_settings{model, approval_policy, sandbox_policy, max_tool_concurrency}` |
+| 对话 | `user_input` | `items`(text/image)、可选 `thread_settings{model, approval_policy, sandbox_policy, max_tool_concurrency, response_format}` |
 | 对话 | `compact` / `rewind` | rewind 可选 `to_turn_id` |
 | 控制 | `interrupt` / `shutdown` | interrupt 可选 `child_id` |
 | 审批 | `tool_approval` / `hook_approval` | `id` + `decision` |

@@ -798,6 +798,8 @@ pub struct OpenAIRequest {
 
 /// v1.4 B1:`ResponseFormat` → OpenAI `response_format` wire 形态。
 /// `Text` 映射为 `{"type":"text"}`(显式纯文本);`None` 完全省略。
+/// `JsonSchema` 在 `strict == true` 时先经 `fold_schema_for_provider` 收紧，
+/// 避免 unsupported keywords 触发上游 400 且将约束说明保留在 schema description 中。
 pub(crate) fn openai_response_format(rf: &crate::request::ResponseFormat) -> Value {
     use crate::request::ResponseFormat;
     match rf {
@@ -807,10 +809,13 @@ pub(crate) fn openai_response_format(rf: &crate::request::ResponseFormat) -> Val
             name,
             schema,
             strict,
-        } => serde_json::json!({
-            "type": "json_schema",
-            "json_schema": {"name": name, "schema": schema, "strict": strict}
-        }),
+        } => {
+            let (folded_schema, _) = crate::schema_fold::fold_schema_for_provider(schema, *strict);
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {"name": name, "schema": folded_schema, "strict": strict}
+            })
+        }
     }
 }
 
@@ -829,18 +834,35 @@ impl From<ChatRequest> for OpenAIRequest {
         for m in crate::request::lift_tool_images(req.messages) {
             push_message(m, &mut messages);
         }
+        let strict_tools = req.metadata.get("strict_tools").map(String::as_str) == Some("true");
         let tools: Vec<Value> = req
             .tools
             .iter()
-            .map(|t| match t {
-                ToolSpec::Function {
-                    name,
-                    description,
-                    parameters,
-                } => serde_json::json!({
-                    "type": "function",
-                    "function": {"name": name, "description": description, "parameters": parameters}
-                }),
+            .map(|t| {
+                if strict_tools {
+                    let (name, description, parameters, strict) = t.strict_folded_parts();
+                    if strict {
+                        return serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "description": description,
+                                "parameters": parameters,
+                                "strict": true,
+                            }
+                        });
+                    }
+                }
+                match t {
+                    ToolSpec::Function {
+                        name,
+                        description,
+                        parameters,
+                    } => serde_json::json!({
+                        "type": "function",
+                        "function": {"name": name, "description": description, "parameters": parameters}
+                    }),
+                }
             })
             .collect();
         let reasoning_effort = match &req.thinking {
@@ -1689,6 +1711,51 @@ mod tests {
         assert_eq!(wire["response_format"]["type"], "json_schema");
         assert_eq!(wire["response_format"]["json_schema"]["name"], "answer");
         assert_eq!(wire["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(
+            wire["response_format"]["json_schema"]["schema"]["additionalProperties"],
+            false
+        );
+    }
+
+    #[test]
+    fn openai_response_format_and_tools_fold_strict_constraints() {
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("strict_tools".into(), "true".into());
+        let req = ChatRequest {
+            model: "gpt-4o".into(),
+            tools: vec![ToolSpec::Function {
+                name: "calc".into(),
+                description: "calc".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"age": {"type": "integer", "minimum": 18}}
+                }),
+            }],
+            metadata: meta,
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "profile".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"code": {"type": "string", "pattern": "^[A-Z]+$"}}
+                }),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(OpenAIRequest::from(req)).unwrap();
+        let rf_schema = &wire["response_format"]["json_schema"]["schema"];
+        assert!(rf_schema["properties"]["code"].get("pattern").is_none());
+        assert!(
+            rf_schema["description"]
+                .as_str()
+                .unwrap()
+                .contains("pattern"),
+            "被折叠约束应写进 schema description: {rf_schema}"
+        );
+        let fn_tool = &wire["tools"][0]["function"];
+        assert_eq!(fn_tool["strict"], true);
+        assert_eq!(fn_tool["parameters"]["additionalProperties"], false);
+        assert!(fn_tool["description"].as_str().unwrap().contains("minimum"));
     }
 }
 

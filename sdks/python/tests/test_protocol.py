@@ -497,7 +497,7 @@ def test_optional_fields_preserve_required_keys() -> None:
     assert protocol.ThreadSettings.__required_keys__ == set()
     assert protocol.ThreadSettings.__optional_keys__ == {
         "effort", "permission_mode", "model", "approval_policy",
-        "sandbox_policy", "max_tool_concurrency",
+        "sandbox_policy", "max_tool_concurrency", "response_format",
     }
     assert protocol.ErrorEvent.__required_keys__ == {"type", "code", "message"}
     assert protocol.ErrorEvent.__optional_keys__ == {"details"}

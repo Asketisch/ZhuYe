@@ -95,6 +95,16 @@ export type UserInputItem =
   | { type: 'file'; path: string; range?: FileRange | null }
   | { type: 'question_answer'; request_id: string; answers: AskUserAnswer };
 
+export type ResponseFormat =
+  | { kind: 'text' }
+  | { kind: 'json_object' }
+  | {
+      kind: 'json_schema';
+      name: string;
+      schema: Record<string, unknown>;
+      strict?: boolean;
+    };
+
 export interface ThreadSettings {
   /** @deprecated 服务端不读取此字段;请使用 set_effort Op。 */
   effort?: ReasoningEffort | null;
@@ -104,6 +114,7 @@ export interface ThreadSettings {
   approval_policy?: 'auto' | 'prompt' | 'deny' | 'auto_approve' | 'full_access' | null;
   sandbox_policy?: 'workspace_only' | 'os_sandbox' | 'full_access' | null;
   max_tool_concurrency?: number | null;
+  response_format?: ResponseFormat | null;
 }
 
 // v1.10+ 思考强度档位:xhigh / max / ultra(不同模型族上限不同,由引擎按模型钳制)

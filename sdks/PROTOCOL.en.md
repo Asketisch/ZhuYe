@@ -133,7 +133,8 @@ Fail-closed contract: when `plan-mode`, `goal-mode`, or `smart-prompt` is disabl
 `thread_settings` supports `model`, `approval_policy`
 (`auto` / `prompt` / `deny` / `auto_approve` /
 `full_access`), `sandbox_policy` (`workspace_only` /
-`os_sandbox` / `full_access`) and `max_tool_concurrency`. The
+`os_sandbox` / `full_access`), `max_tool_concurrency`, and
+`response_format` (`text` / `json_object` / `json_schema`). The
 `effort` and `permission_mode` fields in older SDK types are not
 read by this object and should be submitted via `set_effort` and
 `set_permission_mode` respectively.

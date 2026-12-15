@@ -76,6 +76,8 @@ pub struct NodeContext {
     pub approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
     /// 本回合有效的沙箱策略（`ThreadSettingsOverrides.sandbox_policy`），透传给子代理等复合工具。
     pub sandbox_policy: Option<zhuye_protocol::SandboxPolicy>,
+    /// 本回合结构化输出格式（优先级：`ThreadSettingsOverrides.response_format` > `AgentConfig.default_response_format`）。
+    pub response_format: Option<zhuye_llm::ResponseFormat>,
     /// 运行时环境策略视图（替代原先整颗 65+ 字段 `AgentConfig`）。
     pub env: NodeRuntimeEnv,
     /// 压缩与 rapid-refill 熔断句柄。
@@ -145,6 +147,7 @@ impl NodeContext {
             allow_git_write: None,
             approval_policy: None,
             sandbox_policy: None,
+            response_format: None,
             env: NodeRuntimeEnv::from_config(&cfg),
             compaction: CompactionHandles::from_config(&cfg),
             cache: CacheHandles::from_config(&cfg),
@@ -790,6 +793,12 @@ fn build_node_context(
         thread_settings.approval_policy,
     );
 
+    let response_format = thread_settings
+        .response_format
+        .clone()
+        .map(Into::into)
+        .or_else(|| shared.cfg.default_response_format.read().clone());
+
     NodeContext {
         turn_id,
         session_id: shared.session_id,
@@ -820,6 +829,7 @@ fn build_node_context(
         allow_git_write,
         approval_policy: thread_settings.approval_policy,
         sandbox_policy: thread_settings.sandbox_policy,
+        response_format,
         env: NodeRuntimeEnv::from_config(&shared.cfg),
         compaction: CompactionHandles::from_config(&shared.cfg),
         cache: CacheHandles::from_config(&shared.cfg),
