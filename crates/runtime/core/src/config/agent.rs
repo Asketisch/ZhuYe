@@ -132,6 +132,8 @@ pub struct AgentConfig {
     /// `ApprovalGate`(经 `submission_loop` per-turn 设置)。`None` = Auto
     /// 模式落到 modal(向后兼容)。
     pub yolo_classifier: Option<Arc<dyn zhuye_permissions::YoloClassifier>>,
+    /// 异步 YOLO 审批分类器（如 [`super::LlmYoloClassifier`]），未配置时回退同步 `yolo_classifier`。
+    pub async_yolo_classifier: Option<Arc<dyn zhuye_permissions::AsyncYoloClassifier>>,
     /// YOLO 自动批准的置信度阈值(>= 此值才信任 Allow 建议)。默认 0.8。
     pub yolo_threshold: f32,
     /// v1.2 P1-12:会话级累计 token 用量(跨所有 turn 累加,镜像 `model` /
@@ -451,6 +453,7 @@ pub struct InheritablePolicy {
     pub inherited_approval_mode: Option<Arc<RwLock<PermissionMode>>>,
     pub permission_resolver: Option<Arc<dyn zhuye_permissions::PermissionResolver>>,
     pub yolo_classifier: Option<Arc<dyn zhuye_permissions::YoloClassifier>>,
+    pub async_yolo_classifier: Option<Arc<dyn zhuye_permissions::AsyncYoloClassifier>>,
     pub yolo_threshold: f32,
     pub sandbox_default: Option<bool>,
     pub sandbox_writable: Vec<PathBuf>,
@@ -523,6 +526,7 @@ impl AgentConfig {
             effort_explicit: Arc::new(AtomicBool::new(false)),
             permission_resolver: None,
             yolo_classifier: None,
+            async_yolo_classifier: None,
             yolo_threshold: 0.8,
             session_usage: Arc::new(RwLock::new(zhuye_protocol::TokenUsage::default())),
             session_total_tokens_u64: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -688,6 +692,7 @@ impl AgentConfig {
             inherited_approval_mode: self.inherited_approval_mode.clone(),
             permission_resolver: self.permission_resolver.clone(),
             yolo_classifier: self.yolo_classifier.clone(),
+            async_yolo_classifier: self.async_yolo_classifier.clone(),
             yolo_threshold: self.yolo_threshold,
             sandbox_default: self.sandbox_default,
             sandbox_writable: self.sandbox_writable.clone(),
@@ -729,6 +734,7 @@ impl AgentConfig {
         self.inherited_approval_mode = inherited.inherited_approval_mode;
         self.permission_resolver = inherited.permission_resolver;
         self.yolo_classifier = inherited.yolo_classifier;
+        self.async_yolo_classifier = inherited.async_yolo_classifier;
         self.yolo_threshold = inherited.yolo_threshold;
         self.sandbox_default = inherited.sandbox_default;
         self.sandbox_writable = inherited.sandbox_writable;

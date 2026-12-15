@@ -1125,6 +1125,7 @@ mod side_channel_security_tests {
             zhuye_session::SideChannelSecurity {
                 permission_resolver: None,
                 yolo_classifier: Some(classifier.clone()),
+                async_yolo_classifier: None,
                 yolo_threshold: 0.93,
                 parent_mode: Arc::new(parking_lot::RwLock::new(
                     zhuye_protocol::PermissionMode::Auto,

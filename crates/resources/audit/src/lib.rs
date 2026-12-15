@@ -100,7 +100,11 @@ pub struct AuditEntry {
     pub detail: serde_json::Value,
 }
 
-/// 落盘的一条审计记录(已脱敏 + 指纹 + 序号 + 时间戳)。
+/// 审计哈希链创世前驱摘要（64 位 `'0'`）。
+pub const GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// 落盘的一条审计记录(已脱敏 + 指纹 + 序号 + 时间戳 + SHA-256 哈希链)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditRecord {
     /// 单调递增序号(跨进程续号)。
@@ -114,6 +118,56 @@ pub struct AuditRecord {
     pub detail: serde_json::Value,
     /// 脱敏前原始 detail 的 SHA-256(小写 hex)。
     pub fingerprint: String,
+    /// 前驱审计记录的 `entry_hash`（首条为 [`GENESIS_PREV_HASH`]；旧历史缺失时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    /// 本条记录除 `entry_hash` 外字段的规范 JSON SHA-256（小写 hex）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_hash: Option<String>,
+}
+
+/// 审计哈希链校验报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainReport {
+    /// 文件中解析到的有效记录总数。
+    pub total_records: usize,
+    /// 已纳入哈希链验证的记录数。
+    pub chained_records: usize,
+    /// 链开启之前的历史无链记录数。
+    pub unchained_legacy_records: usize,
+    /// 整条日志链是否完整无篡改。
+    pub verified: bool,
+    /// 首个破坏链条的行号（1-based），完整时为 `None`。
+    pub first_broken_line: Option<usize>,
+    /// 破坏原因说明，完整时为 `None`。
+    pub reason: Option<String>,
+    /// 最后一条有效加签记录的 `entry_hash`。
+    pub head_hash: Option<String>,
+}
+
+impl AuditRecord {
+    /// 计算本条记录（不含 `entry_hash`）的规范 SHA-256 摘要。
+    pub fn compute_entry_hash(&self) -> Result<String, AuditError> {
+        let canonical = serde_json::json!({
+            "seq": self.seq,
+            "ts": self.ts,
+            "kind": self.kind,
+            "subject": self.subject,
+            "outcome": self.outcome,
+            "detail": self.detail,
+            "fingerprint": self.fingerprint,
+            "prev_hash": self.prev_hash,
+        });
+        let raw = serde_json::to_vec(&canonical)?;
+        Ok(fingerprint(&raw))
+    }
+
+    /// 绑定前驱摘要并签算本条记录的 `entry_hash`。
+    pub fn seal(&mut self, prev_hash: impl Into<String>) -> Result<(), AuditError> {
+        self.prev_hash = Some(prev_hash.into());
+        self.entry_hash = Some(self.compute_entry_hash()?);
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -176,14 +230,15 @@ impl FileSink {
         }
     }
 
-    // 检查历史并兼容旧版本留下的序号重复或不连续。
-    fn baseline(&self) -> Result<u64, AuditError> {
+    // 检查历史并兼容旧版本留下的序号重复或不连续，同时提取最后一条哈希链头。
+    fn baseline(&self) -> Result<(u64, String), AuditError> {
         self.with_lock(|file| {
             file.seek(SeekFrom::Start(0))?;
             let mut reader = BufReader::new(file);
             let mut line = String::new();
             let mut count = 0u64;
             let mut max_seq = 0u64;
+            let mut last_hash = GENESIS_PREV_HASH.to_string();
             loop {
                 line.clear();
                 if reader.read_line(&mut line)? == 0 {
@@ -199,20 +254,23 @@ impl FileSink {
                 if !line.trim().is_empty() {
                     let record: AuditRecord = serde_json::from_str(&line)?;
                     max_seq = max_seq.max(record.seq);
+                    last_hash = record
+                        .entry_hash
+                        .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| std::io::Error::other("审计序号溢出"))?;
                 }
             }
-            Ok(max_seq.max(count))
+            Ok((max_seq.max(count), last_hash))
         })
     }
 
-    // 从文件末尾向前读取最后一条完整记录,避免每次写入都扫描全文件。
-    fn last_seq(file: &mut std::fs::File) -> Result<u64, AuditError> {
+    // 从文件末尾向前读取最后一条完整记录的序号与链尾哈希,避免每次写入都扫描全文件。
+    fn last_tail(file: &mut std::fs::File) -> Result<(u64, String), AuditError> {
         let len = file.metadata()?.len();
         if len == 0 {
-            return Ok(0);
+            return Ok((0, GENESIS_PREV_HASH.to_string()));
         }
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0u8; 1];
@@ -233,7 +291,7 @@ impl FileSink {
             end -= 1;
         }
         if end == 0 {
-            return Ok(0);
+            return Ok((0, GENESIS_PREV_HASH.to_string()));
         }
         let mut chunks = Vec::new();
         while end > 0 {
@@ -256,15 +314,20 @@ impl FileSink {
             );
         }
         let record: AuditRecord = serde_json::from_slice(&bytes)?;
-        Ok(record.seq)
+        let prev_hash = record
+            .entry_hash
+            .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
+        Ok((record.seq, prev_hash))
     }
 
     fn append_sequenced(&self, record: &mut AuditRecord, baseline: u64) -> Result<(), AuditError> {
         self.with_lock(|file| {
-            record.seq = Self::last_seq(file)?
+            let (last_seq, prev_hash) = Self::last_tail(file)?;
+            record.seq = last_seq
                 .max(baseline)
                 .checked_add(1)
                 .ok_or_else(|| std::io::Error::other("审计序号溢出"))?;
+            record.seal(prev_hash)?;
             let mut line = serde_json::to_vec(record)?;
             line.push(b'\n');
             file.write_all(&line)?;
@@ -373,12 +436,17 @@ pub fn fingerprint(bytes: &[u8]) -> String {
     out
 }
 
-/// 审计日志。通过 [`AuditLog::open`] 打开的文件在进程间同步序号;
-/// 自定义 sink 的序号在当前实例内递增。
+struct ChainState {
+    seq: u64,
+    prev_hash: String,
+}
+
+/// 审计日志。通过 [`AuditLog::open`] 打开的文件在进程间同步序号与 SHA-256 哈希链;
+/// 自定义 sink 的序号在当前实例内递增并维护链式摘要。
 pub struct AuditLog {
     sink: std::sync::Arc<dyn AuditSink>,
     file_sink: Option<std::sync::Arc<FileSink>>,
-    seq: Mutex<u64>,
+    chain: Mutex<ChainState>,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -393,7 +461,10 @@ impl AuditLog {
         AuditLog {
             sink,
             file_sink: None,
-            seq: Mutex::new(0),
+            chain: Mutex::new(ChainState {
+                seq: 0,
+                prev_hash: GENESIS_PREV_HASH.to_string(),
+            }),
         }
     }
 
@@ -404,14 +475,136 @@ impl AuditLog {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("audit.jsonl");
         let sink = std::sync::Arc::new(FileSink::open_inner(&path)?);
-        let baseline = sink.baseline().map_err(|error| match error {
+        let (baseline, prev_hash) = sink.baseline().map_err(|error| match error {
             AuditError::Io(error) => error,
             error => std::io::Error::new(std::io::ErrorKind::InvalidData, error),
         })?;
         Ok(AuditLog {
             sink: sink.clone(),
             file_sink: Some(sink),
-            seq: Mutex::new(baseline),
+            chain: Mutex::new(ChainState {
+                seq: baseline,
+                prev_hash,
+            }),
+        })
+    }
+
+    /// 离线校验 `<path>`（或 `<path>/audit.jsonl`）中记录的 SHA-256 哈希链完整性。
+    ///
+    /// 允许链开启前存在未加签的旧格式前缀；一旦开始加签，任何缺链、篡改、删除或乱序插入都会
+    /// 返回 `verified = false` 与首个破坏行号（fail-closed，不静默放过）。
+    pub fn verify_chain(path: impl AsRef<Path>) -> Result<AuditChainReport, AuditError> {
+        let target = if path.as_ref().is_dir() {
+            path.as_ref().join("audit.jsonl")
+        } else {
+            path.as_ref().to_path_buf()
+        };
+        let file = std::fs::File::open(&target)?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        let mut total_records = 0usize;
+        let mut chained_records = 0usize;
+        let mut unchained_legacy_records = 0usize;
+        let mut expected_prev = GENESIS_PREV_HASH.to_string();
+        let mut chain_started = false;
+        let mut head_hash = None;
+
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            line_no += 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: AuditRecord = match serde_json::from_str(&line) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    return Ok(AuditChainReport {
+                        total_records,
+                        chained_records,
+                        unchained_legacy_records,
+                        verified: false,
+                        first_broken_line: Some(line_no),
+                        reason: Some(format!("JSON 解析失败: {err}")),
+                        head_hash,
+                    });
+                }
+            };
+            total_records += 1;
+            match (&record.prev_hash, &record.entry_hash) {
+                (None, None) => {
+                    if chain_started {
+                        // 修复原因/依据：哈希链开启后再出现无链字段记录，等价于中间剥离/注入伪造行。
+                        return Ok(AuditChainReport {
+                            total_records,
+                            chained_records,
+                            unchained_legacy_records,
+                            verified: false,
+                            first_broken_line: Some(line_no),
+                            reason: Some("哈希链开启后出现未加签记录".to_string()),
+                            head_hash,
+                        });
+                    }
+                    unchained_legacy_records += 1;
+                }
+                (Some(prev), Some(entry)) => {
+                    chain_started = true;
+                    if prev != &expected_prev {
+                        return Ok(AuditChainReport {
+                            total_records,
+                            chained_records,
+                            unchained_legacy_records,
+                            verified: false,
+                            first_broken_line: Some(line_no),
+                            reason: Some(format!(
+                                "前驱哈希不匹配（期望 {expected_prev}，实际 {prev}），可能存在删行或乱序"
+                            )),
+                            head_hash,
+                        });
+                    }
+                    let computed = record.compute_entry_hash()?;
+                    if &computed != entry {
+                        return Ok(AuditChainReport {
+                            total_records,
+                            chained_records,
+                            unchained_legacy_records,
+                            verified: false,
+                            first_broken_line: Some(line_no),
+                            reason: Some(format!(
+                                "记录摘要不匹配（期望 {computed}，实际 {entry}），内容疑似被篡改"
+                            )),
+                            head_hash,
+                        });
+                    }
+                    chained_records += 1;
+                    expected_prev = entry.clone();
+                    head_hash = Some(entry.clone());
+                }
+                _ => {
+                    return Ok(AuditChainReport {
+                        total_records,
+                        chained_records,
+                        unchained_legacy_records,
+                        verified: false,
+                        first_broken_line: Some(line_no),
+                        reason: Some("记录仅包含半边哈希链字段".to_string()),
+                        head_hash,
+                    });
+                }
+            }
+        }
+
+        Ok(AuditChainReport {
+            total_records,
+            chained_records,
+            unchained_legacy_records,
+            verified: true,
+            first_broken_line: None,
+            reason: None,
+            head_hash,
         })
     }
 
@@ -420,9 +613,10 @@ impl AuditLog {
         let raw = serde_json::to_string(&entry.detail)?;
         let fingerprint = fingerprint(raw.as_bytes());
         let detail = redact_value(&entry.detail);
-        let mut seq = self.seq.lock();
+        let mut chain = self.chain.lock();
         let mut rec = AuditRecord {
-            seq: seq
+            seq: chain
+                .seq
                 .checked_add(1)
                 .ok_or_else(|| std::io::Error::other("审计序号溢出"))?,
             ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -431,14 +625,20 @@ impl AuditLog {
             outcome: entry.outcome,
             detail,
             fingerprint,
+            prev_hash: None,
+            entry_hash: None,
         };
         if let Some(sink) = &self.file_sink {
-            sink.append_sequenced(&mut rec, *seq)?;
+            sink.append_sequenced(&mut rec, chain.seq)?;
         } else {
+            rec.seal(chain.prev_hash.clone())?;
             let line = serde_json::to_string(&rec)?;
             self.sink.append(line.as_str())?;
         }
-        *seq = rec.seq;
+        chain.seq = rec.seq;
+        if let Some(hash) = &rec.entry_hash {
+            chain.prev_hash = hash.clone();
+        }
         Ok(rec)
     }
 
@@ -773,6 +973,12 @@ mod tests {
                 .iter()
                 .all(|record| record.detail["padding"].as_str().unwrap().len() == 12000)
         );
+        let chain = AuditLog::verify_chain(dir.path()).unwrap();
+        assert!(
+            chain.verified,
+            "多进程并发追加后哈希链必须保持完整: {chain:?}"
+        );
+        assert_eq!(chain.chained_records, 160);
     }
 
     #[test]
@@ -850,5 +1056,77 @@ mod tests {
         let back: AuditRecord = serde_json::from_str(&sink.lines()[0]).unwrap();
         assert_eq!(back.kind, AuditKind::SandboxDecision);
         assert_eq!(back.outcome, AuditOutcome::Denied);
+    }
+
+    #[test]
+    fn hash_chain_links_concurrent_processes_and_detects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let log = AuditLog::open(dir.path()).unwrap();
+            let r1 = log.record(sample_entry(json!({"step": 1}))).unwrap();
+            let r2 = log.record(sample_entry(json!({"step": 2}))).unwrap();
+            let r3 = log.record(sample_entry(json!({"step": 3}))).unwrap();
+            assert_eq!(r1.prev_hash.as_deref(), Some(GENESIS_PREV_HASH));
+            assert_eq!(r2.prev_hash, r1.entry_hash);
+            assert_eq!(r3.prev_hash, r2.entry_hash);
+        }
+        let report = AuditLog::verify_chain(dir.path()).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.total_records, 3);
+        assert_eq!(report.chained_records, 3);
+
+        // 篡改第 2 行内容 → verify_chain 精确报出第 2 行异常。
+        let path = dir.path().join("audit.jsonl");
+        let lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let mut tampered = lines.clone();
+        tampered[1] = tampered[1].replace("bash", "tampered");
+        std::fs::write(&path, format!("{}\n", tampered.join("\n"))).unwrap();
+        let bad = AuditLog::verify_chain(&path).unwrap();
+        assert!(!bad.verified);
+        assert_eq!(bad.first_broken_line, Some(2));
+
+        // 删掉第 2 行（保留第 1 与第 3 行）→ 第 2 行前驱不匹配。
+        let deleted = [lines[0].clone(), lines[2].clone()];
+        std::fs::write(&path, format!("{}\n", deleted.join("\n"))).unwrap();
+        let del_report = AuditLog::verify_chain(&path).unwrap();
+        assert!(!del_report.verified);
+        assert_eq!(del_report.first_broken_line, Some(2));
+    }
+
+    #[test]
+    fn hash_chain_allows_unchained_legacy_prefix_but_rejects_tail_splice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let legacy = json!({
+            "seq": 1,
+            "ts": "2026-01-01T00:00:00.000Z",
+            "kind": "tool_call",
+            "subject": "read",
+            "outcome": "executed",
+            "detail": {},
+            "fingerprint": "abcd"
+        });
+        std::fs::write(&path, format!("{legacy}\n")).unwrap();
+        let log = AuditLog::open(dir.path()).unwrap();
+        log.record(sample_entry(json!({"after": "legacy"})))
+            .unwrap();
+        let ok_report = AuditLog::verify_chain(&path).unwrap();
+        assert!(ok_report.verified);
+        assert_eq!(ok_report.unchained_legacy_records, 1);
+        assert_eq!(ok_report.chained_records, 1);
+
+        // 链开启后再追加未加签行 → 必须拒绝。
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{legacy}").unwrap();
+        let spliced = AuditLog::verify_chain(&path).unwrap();
+        assert!(!spliced.verified);
+        assert_eq!(spliced.first_broken_line, Some(3));
     }
 }

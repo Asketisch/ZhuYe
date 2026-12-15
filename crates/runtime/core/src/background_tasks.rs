@@ -711,9 +711,20 @@ pub fn spawn_command(
                 command.pre_exec(move || pre_exec());
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(unix)]
+        if !landlock {
+            unsafe {
+                command.pre_exec(zhuye_sandbox::unix_harden_pre_exec);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let _ = &sandbox;
+        #[cfg(windows)]
         let _ = (landlock, &sandbox);
         for key in ["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"] {
+            if zhuye_sandbox::is_sensitive_env_key(key) {
+                continue;
+            }
             if let Ok(v) = std::env::var(key) {
                 command.env(key, v);
             }

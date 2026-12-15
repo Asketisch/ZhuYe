@@ -17,6 +17,7 @@ experimental = []
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 thiserror   = { workspace = true }
+tokio       = { workspace = true, features = ["net", "io-util", "rt", "sync", "time"] }
 
 # F24:Windows FFI 执行层(AppContainer / Job Object / ACL / ToolHelp)。
 # 仅 Windows target 编译;feature 清单按使用的 Win32 API 面配置。
@@ -37,7 +38,7 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = "3"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]

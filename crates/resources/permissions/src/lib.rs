@@ -55,4 +55,7 @@ pub use store::{
     ChainedPermissionStore, FilePermissionStore, InMemoryPermissionStore, PermissionStore,
     PermissionsError,
 };
-pub use yolo::{HeuristicYoloClassifier, YoloClassification, YoloClassifier, YoloSuggestion};
+pub use yolo::{
+    AsyncYoloClassifier, HeuristicYoloClassifier, RiskAwareYoloClassifier, RiskWindowConfig,
+    YoloClassification, YoloClassifier, YoloSuggestion, contains_sensitive_path_hint,
+};

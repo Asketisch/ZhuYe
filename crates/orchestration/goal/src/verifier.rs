@@ -303,6 +303,12 @@ pub async fn run_verify_command_detailed(
             command.pre_exec(move || pre());
         }
     }
+    #[cfg(unix)]
+    if sandbox.status() != zhuye_sandbox::OsSandboxStatus::Landlock {
+        unsafe {
+            command.pre_exec(zhuye_sandbox::unix_harden_pre_exec);
+        }
+    }
     command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

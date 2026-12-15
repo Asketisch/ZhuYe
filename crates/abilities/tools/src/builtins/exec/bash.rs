@@ -571,6 +571,14 @@ impl Tool for BashTool {
                 command.pre_exec(move || pre_exec());
             }
         }
+        #[cfg(unix)]
+        if !landlock_applied {
+            // 修复原因/依据：所有 Unix 子进程均统一安装 FD_CLOEXEC + RLIMIT_CORE=0 护栏，
+            // 防止父进程未标 CLOEXEC 的句柄或崩溃核心转储泄露宿主敏感信息。
+            unsafe {
+                command.pre_exec(zhuye_sandbox::unix_harden_pre_exec);
+            }
+        }
         command
             .current_dir(&workspace)
             .env_clear()
@@ -580,10 +588,46 @@ impl Tool for BashTool {
             .kill_on_drop(true);
 
         for key in ENV_WHITELIST {
+            if zhuye_sandbox::is_sensitive_env_key(key) {
+                continue;
+            }
             if let Ok(v) = std::env::var(key) {
                 command.env(key, v);
             }
         }
+
+        // 若开启了网络且配置了域名白名单，自动启动本机回环出站代理把 HTTP_PROXY / HTTPS_PROXY /
+        // ALL_PROXY 收口到白名单控制点（严格模式若代理绑定失败则返回 SandboxUnavailable）。
+        let _egress_proxy = if sandbox.allow_network && !sandbox.network_allowlist.is_empty() {
+            match zhuye_sandbox::EgressProxyHandle::start(zhuye_sandbox::EgressProxyConfig {
+                policy: sandbox.egress_policy(),
+                credentials: Vec::new(),
+                ..Default::default()
+            })
+            .await
+            {
+                Ok(proxy) => {
+                    for (k, v) in proxy.env_pairs() {
+                        command.env(k, v);
+                    }
+                    Some(proxy)
+                }
+                Err(e) if sandbox.strict_network => {
+                    if let Some(p) = &seatbelt_profile_path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(ToolError::SandboxUnavailable {
+                        reason: format!("无法启动本地出站白名单代理: {e}"),
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, "egress proxy bind failed; proceeding without proxy env");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let mut child = match crate::execution::child_process::GroupedChild::spawn(&mut command) {
             Ok(c) => c,

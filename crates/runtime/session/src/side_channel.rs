@@ -12,7 +12,7 @@ use zhuye_core::side_channel::{
 };
 use zhuye_core::{AgentConfig, AgentThread};
 use zhuye_llm::SharedModelRegistry;
-use zhuye_permissions::{PermissionResolver, YoloClassifier};
+use zhuye_permissions::{AsyncYoloClassifier, PermissionResolver, YoloClassifier};
 use zhuye_protocol::{PermissionMode, ThreadId};
 use zhuye_telemetry::TelemetrySink;
 use zhuye_tools::ToolRegistry;
@@ -26,6 +26,7 @@ use crate::observability::build_sanitizer;
 pub struct SideChannelSecurity {
     pub permission_resolver: Option<Arc<dyn PermissionResolver>>,
     pub yolo_classifier: Option<Arc<dyn YoloClassifier>>,
+    pub async_yolo_classifier: Option<Arc<dyn AsyncYoloClassifier>>,
     pub yolo_threshold: f32,
     pub parent_mode: Arc<RwLock<PermissionMode>>,
     pub approvals: bool,
@@ -47,6 +48,7 @@ pub fn build_side_channel_driver(
     let security = SideChannelSecurity {
         permission_resolver: parent_cfg.permission_resolver.clone(),
         yolo_classifier: parent_cfg.yolo_classifier.clone(),
+        async_yolo_classifier: parent_cfg.async_yolo_classifier.clone(),
         yolo_threshold: parent_cfg.yolo_threshold,
         parent_mode: parent_cfg.permission_mode.clone(),
         approvals: parent_cfg.approvals,
@@ -123,6 +125,7 @@ pub fn build_side_channel_factory(
             );
             thread_cfg.inherited_approval_mode = Some(security.parent_mode.clone());
             thread_cfg.yolo_classifier = security.yolo_classifier.clone();
+            thread_cfg.async_yolo_classifier = security.async_yolo_classifier.clone();
             thread_cfg.yolo_threshold = security.yolo_threshold;
             if let Some(resolver) = &security.permission_resolver {
                 thread_cfg = thread_cfg.with_permission_resolver(resolver.clone());

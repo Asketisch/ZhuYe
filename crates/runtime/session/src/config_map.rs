@@ -11,8 +11,8 @@ use zhuye_core::config::{CompactPrefixSlot, M4Deps};
 use zhuye_core::subagent_registry::SubagentRuntimeRegistry;
 use zhuye_llm::{CacheWarmingSettings, RoutingPolicy, SharedQuotaTracker};
 use zhuye_permissions::{
-    ChainedPermissionStore, FilePermissionStore, HeuristicYoloClassifier, InMemoryPermissionStore,
-    PermissionResolver, PermissionStore, PolicyConfig, PolicyEngine, StorePermissionResolver,
+    ChainedPermissionStore, FilePermissionStore, InMemoryPermissionStore, PermissionResolver,
+    PermissionStore, PolicyConfig, PolicyEngine, RiskAwareYoloClassifier, StorePermissionResolver,
 };
 use zhuye_protocol::{PermissionMode, ThreadId};
 use zhuye_sanitize::guard_stats::GuardStats;
@@ -368,7 +368,7 @@ pub fn apply_permission_layers(
     let resolver: Arc<dyn PermissionResolver> =
         Arc::new(StorePermissionResolver::with_engine(chained, engine));
     cfg = cfg.with_permission_resolver(resolver);
-    cfg.yolo_classifier = Some(Arc::new(HeuristicYoloClassifier));
+    cfg.yolo_classifier = Some(Arc::new(RiskAwareYoloClassifier::default()));
     cfg
 }
 

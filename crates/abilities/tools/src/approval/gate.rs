@@ -57,6 +57,9 @@ pub struct ApprovalGate {
     /// 且 resolver 无规则、mode 未自动批准时,查分类器:Allow(高置信)→ 自动批准,
     /// Deny → 拒绝,Ask / 低置信 → modal。
     pub(super) yolo_classifier: Mutex<Option<Arc<dyn zhuye_permissions::YoloClassifier>>>,
+    /// 异步 YOLO 分类器（优先于同步分类器，可用于模型侧安全复核，失败/超时自动 fail-closed 降级人工确认）。
+    pub(super) async_yolo_classifier:
+        Mutex<Option<Arc<dyn zhuye_permissions::AsyncYoloClassifier>>>,
     /// YOLO 自动批准的置信度阈值(>= 此值才信任 Allow 建议)。默认 0.8。
     pub(super) yolo_threshold: Mutex<f32>,
     /// 本回合的**回合级**取消令牌(`Op::Interrupt` 取消它)。
@@ -119,6 +122,10 @@ impl std::fmt::Debug for ApprovalGate {
                     .map(|_| "<RwLock<PermissionMode>>"),
             )
             .field("yolo_classifier", &self.yolo_classifier.lock().is_some())
+            .field(
+                "async_yolo_classifier",
+                &self.async_yolo_classifier.lock().is_some(),
+            )
             .field("yolo_threshold", &*self.yolo_threshold.lock())
             .field("approval_ttl", &self.approval_ttl)
             .field("pending_count", &self.pending.lock().len())
@@ -301,6 +308,7 @@ impl ApprovalGate {
                 .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
             session_permission_mode,
             yolo_classifier: Mutex::new(None),
+            async_yolo_classifier: Mutex::new(None),
             yolo_threshold: Mutex::new(0.8),
             approval_ttl: Some(std::time::Duration::from_secs(
                 super::DEFAULT_APPROVAL_TTL_SECS,
@@ -631,6 +639,20 @@ impl ApprovalGate {
         }
     }
 
+    /// 注入异步 YOLO 审批分类器（如 `LlmYoloClassifier`）与可选阈值。
+    pub fn set_async_yolo_classifier(
+        &self,
+        classifier: Option<Arc<dyn zhuye_permissions::AsyncYoloClassifier>>,
+        threshold: Option<f32>,
+    ) {
+        *self.async_yolo_classifier.lock() = classifier;
+        if let Some(t) = threshold
+            && t >= 0.0
+        {
+            *self.yolo_threshold.lock() = t;
+        }
+    }
+
     pub fn sub_id(&self) -> &str {
         &self.sub_id
     }
@@ -943,9 +965,18 @@ impl ApprovalGate {
                 .turn_policy
                 .is_none_or(|p| p == zhuye_protocol::ApprovalPolicy::Auto)
         {
-            if let Some(classifier) = self.yolo_classifier.lock().clone() {
+            let async_cls = self.async_yolo_classifier.lock().clone();
+            let sync_cls = self.yolo_classifier.lock().clone();
+            let class_opt = if let Some(classifier) = async_cls {
                 let args_str = serde_json::to_string(args).unwrap_or_default();
-                let class = classifier.classify(tool_name, &args_str);
+                Some(classifier.classify_async(tool_name, &args_str).await)
+            } else if let Some(classifier) = sync_cls {
+                let args_str = serde_json::to_string(args).unwrap_or_default();
+                Some(classifier.classify(tool_name, &args_str))
+            } else {
+                None
+            };
+            if let Some(class) = class_opt {
                 let threshold = *self.yolo_threshold.lock();
                 match class.suggestion {
                     zhuye_permissions::YoloSuggestion::Allow if class.confidence >= threshold => {

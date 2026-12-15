@@ -13,6 +13,7 @@ mod agent;
 mod env;
 mod handles;
 mod m4;
+mod yolo_llm;
 
 pub use agent::{
     AgentConfig, CommandsRescanner, CompactPrefixSlot, InheritablePolicy, PromptSnapshotSlot,
@@ -26,3 +27,4 @@ pub use env::{
 };
 pub use handles::{CacheHandles, CompactionHandles, NodeRuntimeEnv};
 pub use m4::{M4Deps, default_m4_deps, subagent_m4_deps};
+pub use yolo_llm::LlmYoloClassifier;

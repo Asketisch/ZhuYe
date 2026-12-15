@@ -270,6 +270,15 @@ enum SecurityAction {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// 校验审计日志 (`audit.jsonl`) 的 SHA-256 防篡改哈希链。
+    AuditVerify {
+        /// `audit.jsonl` 文件或目录路径（默认 `$ZHUYE_HOME/audit.jsonl`）。
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// 以 JSON 格式输出验证报告。
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `zhuye workspace` 子命令。
@@ -1122,6 +1131,9 @@ fn main() -> anyhow::Result<()> {
         },
         Command::Security { action } => match action {
             SecurityAction::Audit { path } => commands::security::run_audit(path),
+            SecurityAction::AuditVerify { path, json } => {
+                commands::security::run_audit_verify(path, json)
+            }
         },
         Command::Workspace { action } => match action {
             WorkspaceAction::Ls => commands::workspace::run_ls_hint(),

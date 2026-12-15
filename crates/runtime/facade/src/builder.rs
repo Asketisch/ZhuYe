@@ -1540,6 +1540,7 @@ mod tests {
             zhuye_session::SideChannelSecurity {
                 permission_resolver: expected.permission_resolver.clone(),
                 yolo_classifier: expected.yolo_classifier.clone(),
+                async_yolo_classifier: expected.async_yolo_classifier.clone(),
                 yolo_threshold: expected.yolo_threshold,
                 parent_mode: expected.permission_mode.clone(),
                 approvals: false,
@@ -1794,6 +1795,7 @@ mod tests {
             zhuye_session::SideChannelSecurity {
                 permission_resolver: parent.permission_resolver.clone(),
                 yolo_classifier: parent.yolo_classifier.clone(),
+                async_yolo_classifier: parent.async_yolo_classifier.clone(),
                 yolo_threshold: parent.yolo_threshold,
                 parent_mode: parent.permission_mode.clone(),
                 approvals: false,

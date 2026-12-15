@@ -363,7 +363,8 @@ pub struct OsSandbox {
     /// 提权面、敏感读拒绝与工作区外系统路径保护。
     pub allow_git_write: bool,
     /// 探测到的 backend(`enabled=false` 时为 `Disabled`)。
-    backend: OsSandboxStatus,
+    /// 可选显式覆盖后端（仅 crate 内测试构造跨平台边界场景使用）。
+    pub(crate) backend: OsSandboxStatus,
 }
 
 impl Default for OsSandbox {
@@ -1201,6 +1202,7 @@ impl OsSandbox {
             let paths = paths
                 .as_ref()
                 .map_err(|errno| std::io::Error::from_raw_os_error(*errno))?;
+            crate::backend::unix_harden_pre_exec()?;
             landlock::apply_prepared(paths, true)?;
             if restrict_network {
                 network_filter::install(&filter)?;

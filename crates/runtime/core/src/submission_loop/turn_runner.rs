@@ -903,6 +903,12 @@ fn build_node_context(
                     Some(shared.cfg.yolo_threshold),
                 );
             }
+            if shared.cfg.async_yolo_classifier.is_some() {
+                g.set_async_yolo_classifier(
+                    shared.cfg.async_yolo_classifier.clone(),
+                    Some(shared.cfg.yolo_threshold),
+                );
+            }
             if matches!(
                 thread_settings.approval_policy,
                 Some(zhuye_protocol::ApprovalPolicy::Deny)

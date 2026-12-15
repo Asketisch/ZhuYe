@@ -5,8 +5,21 @@
 //! v1.9 S2:`untrusted` 不可信来源强制隔离闸门 —— 模型/流程写的
 //! 命令永不因全局沙箱开关关闭而裸跑。
 
+pub mod backend;
+pub mod egress_proxy;
 pub mod os_sandbox;
 pub mod untrusted;
+
+#[cfg(unix)]
+pub use backend::unix_harden_pre_exec;
+pub use backend::{
+    LandlockBackend, PassthroughBackend, SandboxBackend, SandboxLaunch, SeatbeltBackend,
+    WindowsBackend, prepare_sandboxed_shell, resolve_backend,
+};
+pub use egress_proxy::{
+    CredentialBrokerRule, EgressProxyConfig, EgressProxyHandle, EgressProxyStats,
+    is_sensitive_env_key,
+};
 
 pub use os_sandbox::{
     DEFAULT_PROTECTED_ENTRIES, GitProtectionSnapshot, NetworkEnforcementVerdict, OsSandbox,
