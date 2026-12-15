@@ -31,5 +31,8 @@
   "steer_drained": {"type": "steer_drained", "turn_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f", "boundary": "step_boundary", "drained_count": 1, "dropped_count": 1},
   "session_title_updated": {"type": "session_title_updated", "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "title": "重构架构", "source": "user"},
   "pending_interactions": {"type": "pending_interactions", "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "interactions": [{"request_id": "req-1", "kind": {"type": "tool", "tool_name": "bash"}, "summary": "echo hi", "created_at_ms": 123, "expires_at_ms": 456, "payload": {"cmd": "echo hi"}}]},
-  "session_forked": {"type": "session_forked", "parent_session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "child_session_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f", "fork_turn_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f", "branch_name": "exp", "git_commit_sha": "abc1234", "restored_files": 1}
+  "session_forked": {"type": "session_forked", "parent_session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "child_session_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f", "fork_turn_id": "5f8a3c1e-9b2d-4c6a-8e7f-1a2b3c4d5e6f", "branch_name": "exp", "git_commit_sha": "abc1234", "restored_files": 1},
+  "tool_execution_cancel": {"type": "tool_execution_cancel", "call_id": "call-cancel-1", "reason": "timeout"},
+  "hook_invocation_request": {"type": "hook_invocation_request", "invocation_id": "inv-1", "hook_name": "remote-guard", "event_kind": "PreToolUse", "payload": {"tool": "bash", "args": {}}},
+  "custom": {"type": "custom", "kind": "ext.ping", "payload": {"ok": true}}
 }

@@ -332,6 +332,52 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+
+    /// 客户端动态反注册此前注册的远程自定义工具。
+    UnregisterTools {
+        /// 待反注册的工具名列表（仅允许移除 Remote 源工具）。
+        names: Vec<String>,
+    },
+
+    /// 远程工具运行期间流式推送的 stdout / stderr 增量片段。
+    ToolExecutionOutputDelta {
+        /// 配对中的远程工具调用标识 (`call_id`)。
+        call_id: String,
+        /// 流名称（`"stdout"` 或 `"stderr"`）。
+        #[serde(default)]
+        stream: String,
+        /// 增量文本片段。
+        chunk: String,
+    },
+
+    /// 客户端注册远程生命周期钩子（实现留在 SDK 客户端，经 `HookInvocationRequest` 异步回呼）。
+    RegisterHooks {
+        /// 待注册钩子声明列表。
+        hooks: Vec<RemoteHookSpec>,
+    },
+
+    /// 客户端反注册此前通过 `RegisterHooks` 注册的远程钩子。
+    UnregisterHooks {
+        /// 待移除的远程钩子名列表。
+        names: Vec<String>,
+    },
+
+    /// 客户端对 `EventMsg::HookInvocationRequest` 的裁决回执（失败/超时则引擎 fail-closed 拒绝）。
+    HookInvocationResponse {
+        /// 与 `HookInvocationRequestEvent.invocation_id` 配对的唯一请求标识。
+        invocation_id: String,
+        /// 与 shell / WASM hook 同口径的 JSON 决策对象（如 `{"decision":"allow"}` / `{"decision":"deny","reason":...}`）。
+        decision: serde_json::Value,
+    },
+
+    /// 开放定制控制面 Op：按 `custom:<kind>` 或 `custom` 路由到已挂载插件，未认领则广播 `EventMsg::Custom`。
+    Custom {
+        /// 自定义操作标识（建议 `<namespace>.<action>`）。
+        kind: String,
+        /// 任意结构化 JSON 载荷。
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
 }
 
 /// v1.3 SDK:客户端注册的自定义工具声明(spec 由客户端提供,
@@ -344,6 +390,18 @@ pub struct RemoteToolSpec {
     pub description: String,
     /// 入参 JSON Schema(原样透传给 LLM)。
     pub parameters: serde_json::Value,
+}
+
+/// SDK 客户端注册的远程钩子声明。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteHookSpec {
+    /// 钩子名称（同进程唯一，建议 `<sdk>.<name>`）。
+    pub name: String,
+    /// 订阅的钩子事件名清单（如 `["PreToolUse", "Stop"]` 或 `["pre_tool_use"]`）。
+    pub events: Vec<String>,
+    /// 可选工具名通配符（对工具类事件生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
 }
 
 impl Op {
@@ -391,6 +449,12 @@ impl Op {
             Op::RenameSession { .. } => "rename_session",
             Op::QueryPendingInteractions => "query_pending_interactions",
             Op::ForkAtTurn { .. } => "fork_at_turn",
+            Op::UnregisterTools { .. } => "unregister_tools",
+            Op::ToolExecutionOutputDelta { .. } => "tool_execution_output_delta",
+            Op::RegisterHooks { .. } => "register_hooks",
+            Op::UnregisterHooks { .. } => "unregister_hooks",
+            Op::HookInvocationResponse { .. } => "hook_invocation_response",
+            Op::Custom { .. } => "custom",
         }
     }
 }

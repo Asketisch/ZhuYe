@@ -24,19 +24,24 @@ import { StringDecoder } from 'node:string_decoder';
 import { resolveBundledBinary } from './binary.js';
 import { EventSpool } from './event-spool.js';
 import {
+  AskUserAnswer,
+  CustomEvent,
   EVENT_ID_NONE,
   Event,
   EventMsg,
+  HookInvocationRequest,
   Op,
   PendingInteractions,
   PluginProfile,
   PluginState,
   PluginsConfigured,
+  RemoteHookSpec,
   RemoteToolSpec,
   ReviewDecision,
   SessionForked,
   SessionTitleUpdated,
   Submission,
+  ToolExecutionCancel,
   ToolOutput,
 } from './protocol.js';
 
@@ -60,10 +65,34 @@ export type ToolHandler = (
   args: Record<string, unknown>,
 ) => Promise<ToolOutput> | ToolOutput;
 
+/** 远程生命周期钩子的本地裁决 handler（返回 JSON 决策对象，如 `{ decision: 'allow' }`）。 */
+export type HookHandler = (
+  payload: Record<string, unknown>,
+) => Promise<Record<string, unknown>> | Record<string, unknown>;
+
+export type ApprovalCallback = (
+  req: Record<string, unknown>,
+) => Promise<ReviewDecision> | ReviewDecision;
+export type AskQuestionCallback = (
+  req: Record<string, unknown>,
+) => Promise<AskUserAnswer> | AskUserAnswer;
+export type AskInputCallback = (req: Record<string, unknown>) => Promise<string> | string;
+export type ElicitationCallback = (
+  req: Record<string, unknown>,
+) =>
+  | Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> | null }>
+  | { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> | null };
+export type ToolCancelCallback = (callId: string, reason?: string | null) => void;
+
 /** 已注册工具的内部记录。 */
 interface RegisteredTool {
   spec: RemoteToolSpec;
   handler: ToolHandler;
+}
+
+interface RegisteredHook {
+  spec: RemoteHookSpec;
+  handler: HookHandler;
 }
 
 /** ZhuyeAgent 启动选项。 */
@@ -103,6 +132,12 @@ export interface ZhuyeAgentOptions {
   disabledPlugins?: string[];
   /** 插件装配预设档位(`'standard'` 默认全开 | `'pure'` 纯净基座)。 */
   pluginProfile?: PluginProfile;
+  /** 可选人机交互与远程工具取消自动回调。 */
+  onApproval?: ApprovalCallback;
+  onAskQuestion?: AskQuestionCallback;
+  onAskInput?: AskInputCallback;
+  onElicitation?: ElicitationCallback;
+  onToolCancel?: ToolCancelCallback;
 }
 
 interface SpawnOptions {
@@ -147,9 +182,15 @@ interface ServeProcess {
 export class ZhuyeAgent {
   private readonly proc: ServeProcess;
   private readonly tools = new Map<string, RegisteredTool>();
+  private readonly hooks = new Map<string, RegisteredHook>();
   private readonly pending = new Map<string, (output: ToolOutput) => void>();
   private readonly ready: Promise<void>;
   private readonly _closeListeners: Array<(err?: Error) => void> = [];
+  private _onApproval?: ApprovalCallback;
+  private _onAskQuestion?: AskQuestionCallback;
+  private _onAskInput?: AskInputCallback;
+  private _onElicitation?: ElicitationCallback;
+  private _onToolCancel?: ToolCancelCallback;
   private _pluginsConfigured: PluginsConfigured | undefined;
   private handshakeComplete = false;
   private closesHandled = false;
@@ -222,6 +263,11 @@ export class ZhuyeAgent {
     // 避免 unhandled rejection 打爆宿主。后续 await 仍能拿到该错误。
     ready.catch(() => {});
     const agent = new ZhuyeAgent(proc, ready);
+    agent._onApproval = options.onApproval;
+    agent._onAskQuestion = options.onAskQuestion;
+    agent._onAskInput = options.onAskInput;
+    agent._onElicitation = options.onElicitation;
+    agent._onToolCancel = options.onToolCancel;
     // 握手是否仍在进行 —— 子进程在握手期退出时,ready 立刻拒绝
     // (带 stderr 尾部),不再傻等满握手超时后报泛化的 timed out。
     let handshakeSettled = false;
@@ -353,6 +399,92 @@ export class ZhuyeAgent {
       op: { type: 'register_tools', tools: [spec] },
     };
     await this.writeSubmission(sub);
+  }
+
+  /** 动态卸载客户端注册的远程工具（发送 `Op::UnregisterTools`）。 */
+  async unregisterTools(names: string[]): Promise<void> {
+    await this.ready;
+    for (const n of names) this.tools.delete(n);
+    if (names.length > 0) {
+      await this.writeSubmission({
+        id: randomUUID(),
+        op: { type: 'unregister_tools', names: [...names] },
+      });
+    }
+  }
+
+  /** 远程工具执行期间流式上报 stdout/stderr 输出增量。 */
+  async emitToolDelta(
+    callId: string,
+    chunk: string,
+    stream: 'stdout' | 'stderr' | string = 'stdout',
+  ): Promise<void> {
+    await this.writeSubmission({
+      id: randomUUID(),
+      op: {
+        type: 'tool_execution_output_delta',
+        call_id: callId,
+        stream,
+        chunk,
+      },
+    });
+  }
+
+  /** 注册客户端托管的远程生命周期钩子（发送 `Op::RegisterHooks`）。 */
+  async registerHook(
+    name: string,
+    events: string[],
+    handler: HookHandler,
+    matcher?: string | null,
+  ): Promise<void> {
+    await this.ready;
+    const spec: RemoteHookSpec =
+      matcher !== undefined ? { name, events: [...events], matcher } : { name, events: [...events] };
+    this.hooks.set(name, { spec, handler });
+    await this.writeSubmission({
+      id: randomUUID(),
+      op: { type: 'register_hooks', hooks: [spec] },
+    });
+  }
+
+  /** 动态卸载此前通过 `registerHook` 注册的远程钩子。 */
+  async unregisterHooks(names: string[]): Promise<void> {
+    await this.ready;
+    for (const n of names) this.hooks.delete(n);
+    if (names.length > 0) {
+      await this.writeSubmission({
+        id: randomUUID(),
+        op: { type: 'unregister_hooks', names: [...names] },
+      });
+    }
+  }
+
+  /** 发送 `Op::Custom` 扩展控制指令，并等待对应 `custom` 事件回执。 */
+  async sendCustom(kind: string, payload: unknown = null): Promise<CustomEvent> {
+    for await (const ev of await this.submit({ type: 'custom', kind, payload })) {
+      if (ev.msg.type === 'custom') {
+        return ev.msg as CustomEvent;
+      }
+      if (ev.msg.type === 'error') {
+        throw new Error(`zhuye error: ${String(ev.msg.code)}: ${String(ev.msg.message)}`);
+      }
+    }
+    throw new Error('zhuye stream ended before custom');
+  }
+
+  /** 设置 / 更新人机交互或工具取消自动回调。 */
+  setHitlCallbacks(callbacks: {
+    onApproval?: ApprovalCallback;
+    onAskQuestion?: AskQuestionCallback;
+    onAskInput?: AskInputCallback;
+    onElicitation?: ElicitationCallback;
+    onToolCancel?: ToolCancelCallback;
+  }): void {
+    if (callbacks.onApproval !== undefined) this._onApproval = callbacks.onApproval;
+    if (callbacks.onAskQuestion !== undefined) this._onAskQuestion = callbacks.onAskQuestion;
+    if (callbacks.onAskInput !== undefined) this._onAskInput = callbacks.onAskInput;
+    if (callbacks.onElicitation !== undefined) this._onElicitation = callbacks.onElicitation;
+    if (callbacks.onToolCancel !== undefined) this._onToolCancel = callbacks.onToolCancel;
   }
 
   /** 提交一条用户 prompt;返回该 submission 的事件 AsyncIterable。 */
@@ -692,6 +824,35 @@ export class ZhuyeAgent {
         void this.handleToolRequest(req.call_id, req.tool, req.args).catch(() => {});
         continue;
       }
+      if (ev.msg.type === 'hook_invocation_request') {
+        const req = ev.msg as HookInvocationRequest;
+        void this.handleHookRequest(req).catch(() => {});
+        continue;
+      }
+      if (ev.msg.type === 'tool_execution_cancel' && this._onToolCancel) {
+        const c = ev.msg as ToolExecutionCancel;
+        try {
+          this._onToolCancel(c.call_id, c.reason);
+        } catch {
+          // 忽略取消通知回调中的非致命异常。
+        }
+      }
+      if (ev.msg.type === 'approval_request' && this._onApproval) {
+        void this.handleApprovalCallback(this._onApproval, ev.msg as Record<string, unknown>).catch(() => {});
+        continue;
+      }
+      if (ev.msg.type === 'ask_user_question' && this._onAskQuestion) {
+        void this.handleAskQuestionCallback(this._onAskQuestion, ev.msg as Record<string, unknown>).catch(() => {});
+        continue;
+      }
+      if (ev.msg.type === 'ask_user_input' && this._onAskInput) {
+        void this.handleAskInputCallback(this._onAskInput, ev.msg as Record<string, unknown>).catch(() => {});
+        continue;
+      }
+      if (ev.msg.type === 'mcp_elicitation' && this._onElicitation) {
+        void this.handleElicitationCallback(this._onElicitation, ev.msg as Record<string, unknown>).catch(() => {});
+        continue;
+      }
       // 其他事件交给按 submission id 过滤的消费者。
       this.dispatchEvent(ev);
     }
@@ -737,6 +898,90 @@ export class ZhuyeAgent {
           output: errorOutput(message),
         },
       });
+    }
+  }
+
+  private async handleHookRequest(req: HookInvocationRequest): Promise<void> {
+    const entry = this.hooks.get(req.hook_name);
+    let decision: Record<string, unknown>;
+    if (!entry) {
+      decision = { decision: 'deny', reason: `remote hook '${req.hook_name}' not registered in SDK` };
+    } else {
+      try {
+        const out = await entry.handler(req.payload ?? {});
+        decision =
+          out && typeof out === 'object'
+            ? out
+            : { decision: 'deny', reason: 'invalid hook return object' };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        decision = { decision: 'deny', reason: `hook exception: ${message}` };
+      }
+    }
+    await this.writeSubmission({
+      id: randomUUID(),
+      op: {
+        type: 'hook_invocation_response',
+        invocation_id: req.invocation_id,
+        decision,
+      },
+    });
+  }
+
+  private async handleApprovalCallback(
+    cb: ApprovalCallback,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    const reqId = String(msg.request_id ?? '');
+    let decision: ReviewDecision;
+    try {
+      decision = await cb(msg);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      decision = { deny: { reason: `approval callback error: ${message}` } };
+    }
+    const kindObj = msg.kind as Record<string, unknown> | undefined;
+    const opType = kindObj?.type === 'hook' ? 'hook_approval' : 'tool_approval';
+    await this.writeSubmission({
+      id: randomUUID(),
+      op: { type: opType, id: reqId, decision },
+    });
+  }
+
+  private async handleAskQuestionCallback(
+    cb: AskQuestionCallback,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    const reqId = String(msg.id ?? msg.request_id ?? '');
+    const answers = await cb(msg);
+    await this.writeSubmission({
+      id: randomUUID(),
+      op: { type: 'ask_user_question_response', id: reqId, answers },
+    });
+  }
+
+  private async handleAskInputCallback(
+    cb: AskInputCallback,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    const reqId = String(msg.id ?? msg.request_id ?? '');
+    const text = await cb(msg);
+    await this.writeSubmission({
+      id: randomUUID(),
+      op: { type: 'ask_user_input_response', id: reqId, text },
+    });
+  }
+
+  private async handleElicitationCallback(
+    cb: ElicitationCallback,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    const reqId = String(msg.request_id ?? '');
+    try {
+      const res = await cb(msg);
+      await this.respondMcpElicitation(reqId, res.action, res.content ?? null);
+    } catch {
+      await this.respondMcpElicitation(reqId, 'cancel', null);
     }
   }
 

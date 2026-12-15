@@ -13,6 +13,7 @@
 //! 生命周期:一个进程 = 一个常驻 `AgentThread`(多轮共享内存状态);
 //! stdin EOF 或 `Op::Shutdown` → core 优雅收尾(emit `ShutdownComplete`)→ 退出。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 
 use zhuye_core::AgentThread;
+use zhuye_hooks::{DEFAULT_REMOTE_HOOK_TIMEOUT, HookEventKind, RemoteHook, RemoteHookBridge};
 use zhuye_plugin::runtime::SharedPluginRuntime;
 use zhuye_protocol::{EVENT_ID_NONE, ErrorEvent, Event, EventMsg, Op, Submission, UserInputItem};
 use zhuye_tools::remote::{RemoteBridge, RemoteTool};
@@ -196,8 +198,10 @@ where
     // 修复原因/依据：审计落盘统一由 `SessionEventBus` 单通道 tee 负责（logger 实例
     // 由 `headless::bootstrap_session` 按 `[telemetry].activity` 开关构建并随会话
     // 传递），移除此处冗余的 `ActivityLogger` 避免每条事件重复双写。
-    // 远程工具桥:请求事件经独立通道产出,由专职 task 转发到 sink。
+    // 远程工具与钩子桥:请求事件经独立通道产出,由专职 task 转发到 sink。
     let (bridge, mut bridge_rx) = RemoteBridge::new(64);
+    let (hook_bridge, mut hook_bridge_rx) = RemoteHookBridge::new(64);
+    let mut registered_remote_hooks: HashSet<String> = HashSet::new();
     let mut session_rx = thread.subscribe_session();
     let mut fwd_handles = Vec::new();
     {
@@ -205,6 +209,16 @@ where
         fwd_handles.push(tokio::spawn(async move {
             while let Some(ev) = bridge_rx.recv().await {
                 if sink2.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    {
+        let sink_h = sink.clone();
+        fwd_handles.push(tokio::spawn(async move {
+            while let Some(ev) = hook_bridge_rx.recv().await {
+                if sink_h.send(ev).await.is_err() {
                     break;
                 }
             }
@@ -244,6 +258,7 @@ where
                             | EventMsg::SessionTitleUpdated(_)
                             | EventMsg::PendingInteractions(_)
                             | EventMsg::SessionForked(_)
+                            | EventMsg::Custom(_)
                     )
                 {
                     continue;
@@ -300,8 +315,109 @@ where
                 // 的 tools 段变化,保温候选 fire 时失效重验)。
                 thread.config().bump_cache_generation();
             }
+            Op::UnregisterTools { names } => {
+                let mut changed = false;
+                for name in names {
+                    match tools.source_of(name) {
+                        Some(ToolSource::Remote) => {
+                            if tools.unregister(name) {
+                                changed = true;
+                            }
+                        }
+                        Some(_) => {
+                            let _ = sink
+                                .send(Event::new(
+                                    EVENT_ID_NONE,
+                                    EventMsg::Error(ErrorEvent {
+                                        code: "tool_unregister_denied".into(),
+                                        message: format!(
+                                            "serve: 拒绝反注册非 Remote 来源工具 '{name}'"
+                                        ),
+                                        details: None,
+                                    }),
+                                ))
+                                .await;
+                        }
+                        None => {}
+                    }
+                }
+                if changed {
+                    thread.config().bump_cache_generation();
+                }
+            }
+            Op::ToolExecutionOutputDelta {
+                call_id,
+                stream,
+                chunk,
+            } => {
+                bridge.emit_output_delta(call_id, stream, chunk);
+            }
             Op::ToolExecutionResponse { call_id, output } => {
                 bridge.complete(call_id, output.clone());
+            }
+            Op::RegisterHooks { hooks } => {
+                for spec in hooks {
+                    if spec.name.trim().is_empty() {
+                        let _ = sink
+                            .send(Event::new(
+                                EVENT_ID_NONE,
+                                EventMsg::Error(ErrorEvent {
+                                    code: "hook_name_invalid".into(),
+                                    message: "serve: register_hooks 收到空钩子名,已跳过".into(),
+                                    details: None,
+                                }),
+                            ))
+                            .await;
+                        continue;
+                    }
+                    let parsed_events: Vec<HookEventKind> = spec
+                        .events
+                        .iter()
+                        .filter_map(|e| HookEventKind::from_name(e))
+                        .collect();
+                    if parsed_events.is_empty() {
+                        let _ = sink
+                            .send(Event::new(
+                                EVENT_ID_NONE,
+                                EventMsg::Error(ErrorEvent {
+                                    code: "hook_events_invalid".into(),
+                                    message: format!(
+                                        "serve: 钩子 '{}' 未包含可识别事件名",
+                                        spec.name
+                                    ),
+                                    details: None,
+                                }),
+                            ))
+                            .await;
+                        continue;
+                    }
+                    if registered_remote_hooks.contains(&spec.name) {
+                        thread.hook_engine().unregister(&spec.name);
+                    }
+                    let remote_hook = RemoteHook::new(
+                        spec.name.clone(),
+                        parsed_events,
+                        spec.matcher.clone(),
+                        Arc::clone(&hook_bridge),
+                        DEFAULT_REMOTE_HOOK_TIMEOUT,
+                    );
+                    thread.register_hook(remote_hook);
+                    registered_remote_hooks.insert(spec.name.clone());
+                }
+            }
+            Op::UnregisterHooks { names } => {
+                for name in names {
+                    // 安全边界：仅允许移除本 serve 会话通过 `RegisterHooks` 注册的远程钩子。
+                    if registered_remote_hooks.remove(name) {
+                        thread.hook_engine().unregister(name);
+                    }
+                }
+            }
+            Op::HookInvocationResponse {
+                invocation_id,
+                decision,
+            } => {
+                hook_bridge.complete(invocation_id, decision.clone());
             }
             _ if matches!(sub.op, Op::Shutdown) => {
                 // 转发给 core:触发 cancel + emit ShutdownComplete(turn

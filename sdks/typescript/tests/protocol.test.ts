@@ -61,10 +61,14 @@ import type {
 it('共享事件样本与未知字段完整透传', async () => {
   const samples = JSON.parse(readFileSync(new URL('../../../tests/contracts/events.json', import.meta.url), 'utf8')).events;
   const events = Object.entries(samples)
-    .filter(([key]) => key !== 'tool_execution_request')
+    .filter(([key]) => key !== 'tool_execution_request' && key !== 'hook_invocation_request')
     .map(([, value]) => ({ ...(value as object), future_field: { version: 2 } }));
   const full = JSON.parse(readFileSync(new URL('../../../tests/contracts/events_full.json', import.meta.url), 'utf8'));
-  events.push(...Object.values(full) as never[]);
+  events.push(
+    ...Object.entries(full)
+      .filter(([key]) => key !== 'tool_execution_request' && key !== 'hook_invocation_request')
+      .map(([, v]) => v) as never[],
+  );
   events.push({ type: 'future_event', payload: { version: 2 } } as never);
   const stdout = new PassThrough();
   const stdin = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
@@ -1084,5 +1088,99 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
       stdout.end();
       await agent.close();
     }
+  });
+
+  it('supports remote hooks, tool unregister, streaming deltas, custom ops, and HITL callbacks', async () => {
+    const stdinChunks: string[] = [];
+    const stdin = new Writable({
+      write(chunk, _enc, cb) {
+        stdinChunks.push(chunk.toString());
+        cb();
+      },
+    });
+    const stdout = new PassThrough();
+    const agent = await ZhuyeAgent.fromStdio(stdin, stdout);
+
+    let cancelledCall: string | undefined;
+    agent.setHitlCallbacks({
+      onApproval: async () => 'approve',
+      onToolCancel: (callId) => {
+        cancelledCall = callId;
+      },
+    });
+
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'session_configured',
+          session_id: 's-ts-ext',
+          model: 'mock/m1',
+          provider: 'mock',
+          approval_policy: 'auto',
+          sandbox_policy: 'workspace_only',
+        },
+      }) + '\n',
+    );
+    await agent.waitReady();
+
+    await agent.registerHook('ts.guard', ['PreToolUse'], async () => ({
+      decision: 'allow',
+    }));
+    await agent.emitToolDelta('c-1', 'chunk-line\n', 'stdout');
+    await agent.unregisterHooks(['ts.guard']);
+    await agent.unregisterTools(['unused_tool']);
+
+    // 模拟宿主发来 hook_invocation_request 与 approval_request + tool_execution_cancel。
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'hook_invocation_request',
+          invocation_id: 'inv-ts-1',
+          hook_name: 'ts.guard',
+          event_kind: 'PreToolUse',
+          payload: { tool: 'bash' },
+        },
+      }) + '\n',
+    );
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'tool_execution_cancel',
+          call_id: 'c-cancel-1',
+          reason: 'timeout',
+        },
+      }) + '\n',
+    );
+    stdout.write(
+      JSON.stringify({
+        id: '',
+        msg: {
+          type: 'approval_request',
+          request_id: 'apr-ts-1',
+          kind: { type: 'tool', tool_name: 'write', args: {} },
+          risk: 'medium',
+        },
+      }) + '\n',
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    const ops = stdinChunks
+      .join('')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l).op);
+    expect(ops.some((o) => o.type === 'register_hooks')).toBe(true);
+    expect(ops.some((o) => o.type === 'tool_execution_output_delta')).toBe(true);
+    expect(ops.some((o) => o.type === 'unregister_hooks')).toBe(true);
+    expect(ops.some((o) => o.type === 'unregister_tools')).toBe(true);
+    expect(ops.some((o) => o.type === 'hook_invocation_response' && o.invocation_id === 'inv-ts-1')).toBe(true);
+    expect(ops.some((o) => o.type === 'tool_approval' && o.id === 'apr-ts-1')).toBe(true);
+    expect(cancelledCall).toBe('c-cancel-1');
+
+    stdout.end();
+    await agent.close();
   });
 });

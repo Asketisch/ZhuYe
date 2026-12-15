@@ -650,12 +650,59 @@ pub(crate) async fn submission_loop_with_handles(
                 )
                 .await;
             }
-            // v1.3 SDK:`RegisterTools` / `ToolExecutionResponse` 是 serve
-            // 模式的**进程内控制 Op**,由 `zhuye serve` 的 stdin 循环就
-            // 地处理,正常不进 submission_loop。误入时(如 exec 转发 /
-            // 未来其它入口)安全忽略并留审计日志,不影响 turn 状态。
+            ref op @ zhuye_protocol::Op::Custom {
+                ref kind,
+                ref payload,
+            } => {
+                let custom_key = format!("custom:{kind}");
+                let matched_handler = {
+                    let handlers = shared.cfg.plugin_op_handlers.read();
+                    handlers
+                        .get(&custom_key)
+                        .or_else(|| handlers.get("custom"))
+                        .cloned()
+                };
+                if let Some(handler) = matched_handler {
+                    let op_ctx = zhuye_tools::extension::PluginOpContext {
+                        sub_id: sub.id.clone(),
+                        source_command: sub.source_command.clone(),
+                        has_persisted_session: shared.has_persisted_session(&state),
+                        turn_tx: turn_tx.clone(),
+                        host: shared.host_bridge(),
+                    };
+                    if let Err(err) = handler.handle_op(op, &op_ctx).await {
+                        let ev = Event::new(
+                            &sub.id,
+                            zhuye_protocol::EventMsg::Error(zhuye_protocol::ErrorEvent {
+                                code: "plugin_op_failed".into(),
+                                message: err,
+                                details: Some(serde_json::json!({
+                                    "op": "custom",
+                                    "kind": kind,
+                                })),
+                            }),
+                        );
+                        shared.emit_both(&turn_tx, ev).await;
+                    }
+                } else {
+                    let ev = Event::new(
+                        sub.id,
+                        zhuye_protocol::EventMsg::Custom(zhuye_protocol::CustomEvent {
+                            kind: kind.clone(),
+                            payload: payload.clone(),
+                        }),
+                    );
+                    shared.emit_both(&turn_tx, ev).await;
+                }
+            }
+            // v1.3+ SDK:以下控制面 Op 由 `zhuye serve` 的 stdin 循环就地处理,正常不进 submission_loop。
             zhuye_protocol::Op::RegisterTools { .. }
-            | zhuye_protocol::Op::ToolExecutionResponse { .. } => {
+            | zhuye_protocol::Op::ToolExecutionResponse { .. }
+            | zhuye_protocol::Op::UnregisterTools { .. }
+            | zhuye_protocol::Op::ToolExecutionOutputDelta { .. }
+            | zhuye_protocol::Op::RegisterHooks { .. }
+            | zhuye_protocol::Op::UnregisterHooks { .. }
+            | zhuye_protocol::Op::HookInvocationResponse { .. } => {
                 tracing::debug!(
                     op = sub.op.discriminant(),
                     "serve-local op reached core loop; ignored"

@@ -317,6 +317,183 @@ impl PyZhuye {
             runtime: Arc::clone(&self.runtime),
         })
     }
+
+    /// 便捷运行并在每条协议事件到达时同步回调 Python 函数（适合流式打印与实时交互观测）。
+    #[pyo3(signature = (prompt, on_event=None))]
+    fn run_with_callback(
+        &self,
+        py: Python<'_>,
+        prompt: String,
+        on_event: Option<Py<PyAny>>,
+    ) -> PyResult<PyRunResult> {
+        let iter = self.submit(py, prompt)?;
+        let started = Instant::now();
+        let mut text = String::new();
+        let mut status = "success".to_string();
+        let mut input_tokens: u32 = 0;
+        let mut output_tokens: u32 = 0;
+        while let Some(ev_py) = iter.__next__(py)? {
+            if let Some(ref cb) = on_event {
+                cb.call1(py, (ev_py.clone_ref(py),))?;
+            }
+            if let Ok(dict) = ev_py.bind(py).cast::<PyDict>()
+                && let Ok(Some(msg_any)) = dict.get_item("msg")
+                && let Ok(msg) = msg_any.cast::<PyDict>()
+                && let Ok(Some(t_any)) = msg.get_item("type")
+                && let Ok(t) = t_any.extract::<String>()
+            {
+                match t.as_str() {
+                    "agent_message_delta" => {
+                        if let Ok(Some(d)) = msg.get_item("delta")
+                            && let Ok(s) = d.extract::<String>()
+                        {
+                            text.push_str(&s);
+                        }
+                    }
+                    "agent_message_reset" => text.clear(),
+                    "agent_message" => {
+                        if let Ok(Some(s_any)) = msg.get_item("text")
+                            && let Ok(s) = s_any.extract::<String>()
+                        {
+                            text = s;
+                        }
+                    }
+                    "turn_complete" => {
+                        if let Ok(Some(s_any)) = msg.get_item("status")
+                            && let Ok(s) = s_any.extract::<String>()
+                        {
+                            status = s;
+                        }
+                        if let Ok(Some(u_any)) = msg.get_item("usage")
+                            && let Ok(u) = u_any.cast::<PyDict>()
+                        {
+                            input_tokens = u
+                                .get_item("input_tokens")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.extract::<u32>().ok())
+                                .unwrap_or(0);
+                            output_tokens = u
+                                .get_item("output_tokens")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.extract::<u32>().ok())
+                                .unwrap_or(0);
+                        }
+                        break;
+                    }
+                    "turn_aborted" => {
+                        status = "aborted".to_string();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(PyRunResult {
+            text,
+            status,
+            input_tokens,
+            output_tokens,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// 从历史某一回合边界分叉出独立子会话，返回解包后的 `session_forked` 事件字典。
+    #[pyo3(signature = (to_turn_id=None, restore_files=false, label=None))]
+    fn fork_at_turn<'py>(
+        &self,
+        py: Python<'py>,
+        to_turn_id: Option<String>,
+        restore_files: bool,
+        label: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let op = Op::ForkAtTurn {
+            to_turn_id,
+            restore_files,
+            label,
+        };
+        let sub = Submission::with_id(next_py_submission_id(), op);
+        let agent = self.inner.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let fork_ev = py.detach(move || {
+            runtime.block_on(async move {
+                let mut stream = agent.submit(sub).await;
+                while let Some(ev) = stream.next().await {
+                    match &ev.msg {
+                        EventMsg::SessionForked(_) => {
+                            return Ok(serde_json::to_value(&ev.msg).unwrap_or_default());
+                        }
+                        EventMsg::Error(e) => {
+                            return Err(format!("fork_at_turn 失败: {}: {}", e.code, e.message));
+                        }
+                        _ => {}
+                    }
+                }
+                Err("fork_at_turn 流提前结束".to_string())
+            })
+        });
+        let val = fork_ev.map_err(PyRuntimeError::new_err)?;
+        json_value_to_py(py, &val)
+    }
+
+    /// 发送开放定制 `Op::Custom` 并返回对应的 `custom` 事件字典。
+    #[pyo3(signature = (kind, payload=None))]
+    fn send_custom<'py>(
+        &self,
+        py: Python<'py>,
+        kind: String,
+        payload: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let payload_val = if let Some(p) = payload {
+            let json_s = PyModule::import(py, "json")?
+                .call_method1("dumps", (p,))?
+                .extract::<String>()?;
+            serde_json::from_str(&json_s)
+                .map_err(|e| PyValueError::new_err(format!("custom payload 无效 JSON: {e}")))?
+        } else {
+            serde_json::Value::Null
+        };
+        let sub = Submission::with_id(
+            next_py_submission_id(),
+            Op::Custom {
+                kind,
+                payload: payload_val,
+            },
+        );
+        let agent = self.inner.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let res = py.detach(move || {
+            runtime.block_on(async move {
+                let mut stream = agent.submit(sub).await;
+                while let Some(ev) = stream.next().await {
+                    if let EventMsg::Custom(_) = &ev.msg {
+                        return Ok(serde_json::to_value(&ev.msg).unwrap_or_default());
+                    }
+                    if let EventMsg::Error(e) = &ev.msg {
+                        return Err(format!("custom 失败: {}: {}", e.code, e.message));
+                    }
+                }
+                Err("custom 流提前结束".to_string())
+            })
+        });
+        let val = res.map_err(PyRuntimeError::new_err)?;
+        json_value_to_py(py, &val)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        // PyZhuye 持有内部资源由 Drop 收尾，支持标准 with 上下文语法。
+    }
 }
 
 /// 同步阻塞的事件流迭代器,把 Rust `Event` 转成 Python `dict`。
@@ -888,6 +1065,31 @@ mod tests {
                 op_types.push(t);
             }
             assert!(op_types.iter().any(|t| t == "plugin_state"), "{op_types:?}");
+
+            // 验证 run_with_callback、send_custom 与 __enter__/__exit__。
+            let builtins = PyModule::import(py, "builtins").unwrap();
+            let list_type = builtins.getattr("list").unwrap();
+            let events_list = list_type.call0().unwrap();
+            let append_fn = events_list.getattr("append").unwrap().unbind();
+            let res_cb = agent
+                .run_with_callback(py, "hello cb".into(), Some(append_fn))
+                .unwrap();
+            assert!(!res_cb.status.is_empty());
+            let cb_len: usize = events_list.len().unwrap();
+            assert!(cb_len > 0);
+
+            let p_dict = PyDict::new(py);
+            p_dict.set_item("x", 123).unwrap();
+            let custom_ev = agent
+                .send_custom(py, "py.ping".into(), Some(p_dict.as_any()))
+                .unwrap();
+            let custom_kind: String = custom_ev
+                .bind(py)
+                .get_item("kind")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(custom_kind, "py.ping");
         });
     }
 }

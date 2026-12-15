@@ -23,13 +23,18 @@ use tokio_util::sync::CancellationToken;
 
 use zhuye_protocol::{
     ContentBlock, EVENT_ID_NONE, Event, EventMsg, PermissionMode, RemoteToolSpec, ToolError,
-    ToolExecutionRequestEvent, ToolOutput,
+    ToolExecutionCancelEvent, ToolExecutionRequestEvent, ToolOutput,
 };
 
-use crate::tool::{Tool, ToolContext};
+use crate::tool::{ProgressSink, Tool, ToolContext};
 
-/// 待处理远程工具执行的 `call_id` → oneshot waiter 映射。
-type RemoteWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<ToolOutput>>>>;
+struct RemoteWaiter {
+    tx: oneshot::Sender<ToolOutput>,
+    progress: Option<ProgressSink>,
+}
+
+/// 待处理远程工具执行的 `call_id` → waiter 映射。
+type RemoteWaiters = Arc<Mutex<HashMap<String, RemoteWaiter>>>;
 
 struct RemoteWaiterGuard {
     waiters: RemoteWaiters,
@@ -74,9 +79,24 @@ impl RemoteBridge {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<ToolOutput, ToolError> {
+        self.request_with_progress(tool, args, cancel, timeout, None)
+            .await
+    }
+
+    /// 发起一次远程工具执行（可选附带进度回调接收 `Op::ToolExecutionOutputDelta` 流式分片）。
+    pub async fn request_with_progress(
+        &self,
+        tool: &str,
+        args: Value,
+        cancel: &CancellationToken,
+        timeout: Duration,
+        progress: Option<ProgressSink>,
+    ) -> Result<ToolOutput, ToolError> {
         let call_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel::<ToolOutput>();
-        self.waiters.lock().insert(call_id.clone(), tx);
+        self.waiters
+            .lock()
+            .insert(call_id.clone(), RemoteWaiter { tx, progress });
         let _waiter_guard = RemoteWaiterGuard {
             waiters: Arc::clone(&self.waiters),
             call_id: call_id.clone(),
@@ -91,7 +111,17 @@ impl RemoteBridge {
             }),
         );
         let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+        let notify_cancel = |reason: &str| {
+            let _ = self.event_tx.try_send(Event::new(
+                EVENT_ID_NONE,
+                EventMsg::ToolExecutionCancel(ToolExecutionCancelEvent {
+                    call_id: call_id.clone(),
+                    reason: Some(reason.to_string()),
+                }),
+            ));
+        };
         let timeout_err = || {
+            notify_cancel("timeout");
             Err(ToolError::Execution(format!(
                 "remote tool '{tool}': timed out after {}ms",
                 timeout.as_millis()
@@ -108,7 +138,10 @@ impl RemoteBridge {
         // 取消与超时均被阻塞并遗留 waiter;现同步受 cancel 与同一绝对死线约束。
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+            _ = cancel.cancelled() => {
+                notify_cancel("cancelled");
+                return Err(ToolError::Cancelled);
+            }
             _ = timeout_sleep() => return timeout_err(),
             send_res = self.event_tx.send(ev) => {
                 if send_res.is_err() {
@@ -121,7 +154,10 @@ impl RemoteBridge {
 
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(ToolError::Cancelled),
+            _ = cancel.cancelled() => {
+                notify_cancel("cancelled");
+                Err(ToolError::Cancelled)
+            }
             _ = timeout_sleep() => timeout_err(),
             res = rx => {
                 res.map_err(|_| ToolError::Execution(format!(
@@ -131,11 +167,25 @@ impl RemoteBridge {
         }
     }
 
+    /// 推送进行中远程工具的流式输出增量（serve 收到 `Op::ToolExecutionOutputDelta` 时调用）。
+    pub fn emit_output_delta(&self, call_id: &str, stream: &str, chunk: &str) -> bool {
+        let guard = self.waiters.lock();
+        let Some(waiter) = guard.get(call_id) else {
+            return false;
+        };
+        if let Some(sink) = &waiter.progress {
+            sink.emit(stream.eq_ignore_ascii_case("stderr"), chunk);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 投递客户端回执(serve 收到 `Op::ToolExecutionResponse` 时调用)。
     /// 返回 `false` 表示没有匹配的 waiter(已超时 / 取消 / 未知 call_id)。
     pub fn complete(&self, call_id: &str, output: ToolOutput) -> bool {
         match self.waiters.lock().remove(call_id) {
-            Some(tx) => tx.send(output).is_ok(),
+            Some(waiter) => waiter.tx.send(output).is_ok(),
             None => {
                 tracing::debug!(
                     call_id = %call_id,
@@ -200,7 +250,13 @@ impl Tool for RemoteTool {
     async fn execute(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         match self
             .bridge
-            .request(&self.spec.name, args, &ctx.cancel, self.timeout)
+            .request_with_progress(
+                &self.spec.name,
+                args,
+                &ctx.cancel,
+                self.timeout,
+                ctx.progress.clone(),
+            )
             .await
         {
             Ok(output) => Ok(output),

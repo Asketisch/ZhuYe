@@ -52,7 +52,7 @@ pub use config::{
     ConfigReloadedEvent, ExtensionsRescannedEvent, GuardStatsEvent, PromptGroup, PromptListEvent,
     PromptSwitchedEvent, PromptVariantRef,
 };
-pub use hook::{HookFinishedEvent, HookStartedEvent};
+pub use hook::{CustomEvent, HookFinishedEvent, HookInvocationRequestEvent, HookStartedEvent};
 pub use interaction::{
     InteractionKind, InteractionOutcome, InteractionResolvedEvent, PendingInteraction,
     PendingInteractionsEvent,
@@ -85,7 +85,7 @@ pub use subagent::{
 };
 pub use tool::{
     ToolCallArgsDeltaEvent, ToolCallBeginEvent, ToolCallEndEvent, ToolCallOutputDeltaEvent,
-    ToolExecutionRequestEvent, ToolExecutionUncertainEvent,
+    ToolExecutionCancelEvent, ToolExecutionRequestEvent, ToolExecutionUncertainEvent,
 };
 pub use turn::{
     AbortReason, SessionForkedEvent, SessionTitleSource, SessionTitleUpdatedEvent,
@@ -352,6 +352,12 @@ pub enum EventMsg {
     PendingInteractions(PendingInteractionsEvent),
     /// `Op::ForkAtTurn` 的应答：已创建分叉子会话并复制前缀历史（与可选文件快照还原）。
     SessionForked(SessionForkedEvent),
+    /// 宿主通知客户端取消正在执行的远程工具调用（超时或回合取消）。
+    ToolExecutionCancel(ToolExecutionCancelEvent),
+    /// 宿主请求客户端执行已注册的远程钩子并将 JSON 决策经 `Op::HookInvocationResponse` 回传。
+    HookInvocationRequest(HookInvocationRequestEvent),
+    /// 开放定制控制面/扩展事件（由 `Op::Custom` 或插件发射）。
+    Custom(CustomEvent),
 }
 
 impl EventMsg {
@@ -432,6 +438,9 @@ impl EventMsg {
             EventMsg::SessionTitleUpdated(_) => "session_title_updated",
             EventMsg::PendingInteractions(_) => "pending_interactions",
             EventMsg::SessionForked(_) => "session_forked",
+            EventMsg::ToolExecutionCancel(_) => "tool_execution_cancel",
+            EventMsg::HookInvocationRequest(_) => "hook_invocation_request",
+            EventMsg::Custom(_) => "custom",
         }
     }
 }
@@ -839,6 +848,20 @@ mod tests {
                 branch_name: Some("exp".into()),
                 git_commit_sha: None,
                 restored_files: 0,
+            }),
+            EventMsg::ToolExecutionCancel(ToolExecutionCancelEvent {
+                call_id: "c1".into(),
+                reason: Some("cancelled".into()),
+            }),
+            EventMsg::HookInvocationRequest(HookInvocationRequestEvent {
+                invocation_id: "inv-1".into(),
+                hook_name: "remote-guard".into(),
+                event_kind: "PreToolUse".into(),
+                payload: serde_json::json!({}),
+            }),
+            EventMsg::Custom(CustomEvent {
+                kind: "ext.ping".into(),
+                payload: serde_json::json!({"ok": true}),
             }),
         ];
         for v in &all {

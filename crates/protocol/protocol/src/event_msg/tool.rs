@@ -90,6 +90,16 @@ pub struct ToolExecutionRequestEvent {
     pub args: serde_json::Value,
 }
 
+/// 宿主通知客户端取消进行中的远程工具调用（超时或父回合已中断）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExecutionCancelEvent {
+    /// 与 [`ToolExecutionRequestEvent`] 对应的调用标识。
+    pub call_id: String,
+    /// 取消原因说明（如 `"cancelled"` / `"timeout"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// v1.4 A3:工具输出流式增量 —— 长时间运行的工具(bash 构建 / 测试等)
 /// 在执行期间逐段上报输出,客户端无需等 `ToolCallEnd` 才能看到进展。
 ///

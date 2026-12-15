@@ -107,6 +107,9 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--pl
 | `rename_session` | `title` | **新增(additive)**:显式重命名会话标题，保证首行 `SessionMeta` 先落地后写入标题记录，广播 `session_title_updated` 后 `submission_closed` 收尾 |
 | `query_pending_interactions` | — | **新增(additive)**:查询当前会话仍在等待人机应答的所有挂起交互快照；应答 `pending_interactions` 后 `submission_closed` 收尾 |
 | `fork_at_turn` | `to_turn_id?`, `restore_files?`, `label?` | **新增(additive)**:从历史回合分叉出独立子会话（可选还原关联工作区 Git Checkpoint），应答 `session_forked` 后 `submission_closed` 收尾 |
+| `unregister_tools` / `tool_execution_output_delta` | `names` / `call_id`, `stream?`, `chunk` | **新增(additive)**:动态卸载远程工具；以及在远程工具运行期向宿主实时流式转发 stdout/stderr 分片 |
+| `register_hooks` / `unregister_hooks` / `hook_invocation_response` | `hooks[]` / `names` / `invocation_id`, `decision` | **新增(additive)**:注册/卸载客户端远程钩子，并对 `hook_invocation_request` 回传决策 JSON（超时或异常一律 fail-closed 拒绝） |
+| `custom` | `kind`, `payload?` | **新增(additive)**:开放定制控制面通道，按 `custom:<kind>` / `custom` 交插件处理或广播回 `custom` 事件 |
 
 Fail-closed 契约：若宿主通过 `--disable-plugin`、`[plugins].disabled_plugins` 或 `--plugin-profile pure` 禁用了 `plan-mode`、`goal-mode` 或 `smart-prompt`，向对应通道提交交互 Op（`enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`）不会静默忽略，而是以该 submission `id` 返回 `error`（`code: "plugin_disabled"`）并以 `submission_closed` 收尾（不会触发重复 `error` 事件）。
 
@@ -158,6 +161,9 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `session_title_updated` | `session_id`, `title`, `source` | **新增(additive)**:会话标题更新事件(`source ∈ user/auto_generated/plugin`) |
 | `pending_interactions` | `session_id`, `interactions[]` | **新增(additive)**:`query_pending_interactions` 的快照应答 |
 | `session_forked` | `parent_session_id`, `child_session_id`, `fork_turn_id?`, `branch_name?`, `git_commit_sha?`, `restored_files` | **新增(additive)**:`fork_at_turn` 创建分叉子会话的结果事件 |
+| `tool_execution_cancel` | `call_id`, `reason?` | **新增(additive)**:宿主回合取消或远程调用超时时通知客户端中止对应 `call_id` 执行 |
+| `hook_invocation_request` | `invocation_id`, `hook_name`, `event_kind`, `payload` | **新增(additive)**:宿主向客户端派发远程钩子回调，要求以 `hook_invocation_response` 回执 |
+| `custom` | `kind`, `payload` | **新增(additive)**:开放定制控制面或插件发射的扩展事件 |
 | `turn_started` | `turn_id` | turn 开始 |
 | `agent_message_delta` | `delta` | 增量文本 |
 | `agent_message` | `text` | 完整消息(非流式 provider) |

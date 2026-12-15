@@ -50,6 +50,54 @@ pub enum HookEventKind {
     TurnSettled,
 }
 
+impl HookEventKind {
+    /// 返回标准 `PascalCase` 事件名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookEventKind::PreToolUse => "PreToolUse",
+            HookEventKind::PostToolUse => "PostToolUse",
+            HookEventKind::PostToolUseFailure => "PostToolUseFailure",
+            HookEventKind::Stop => "Stop",
+            HookEventKind::SessionStart => "SessionStart",
+            HookEventKind::UserPromptSubmit => "UserPromptSubmit",
+            HookEventKind::PreCompact => "PreCompact",
+            HookEventKind::PostCompact => "PostCompact",
+            HookEventKind::SessionEnd => "SessionEnd",
+            HookEventKind::TaskCreated => "TaskCreated",
+            HookEventKind::TaskCompleted => "TaskCompleted",
+            HookEventKind::TaskUpdated => "TaskUpdated",
+            HookEventKind::BeforeModelCall => "BeforeModelCall",
+            HookEventKind::OnModelPoolExhausted => "OnModelPoolExhausted",
+            HookEventKind::AfterModelCall => "AfterModelCall",
+            HookEventKind::TurnSettled => "TurnSettled",
+        }
+    }
+
+    /// 兼容解析 `PascalCase` 或 `snake_case` 钩子事件名；未识别则返回 `None`。
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "pretooluse" | "pre_tool_use" => Some(Self::PreToolUse),
+            "posttooluse" | "post_tool_use" => Some(Self::PostToolUse),
+            "posttoolusefailure" | "post_tool_use_failure" => Some(Self::PostToolUseFailure),
+            "stop" => Some(Self::Stop),
+            "sessionstart" | "session_start" => Some(Self::SessionStart),
+            "userpromptsubmit" | "user_prompt_submit" => Some(Self::UserPromptSubmit),
+            "precompact" | "pre_compact" => Some(Self::PreCompact),
+            "postcompact" | "post_compact" => Some(Self::PostCompact),
+            "sessionend" | "session_end" => Some(Self::SessionEnd),
+            "taskcreated" | "task_created" => Some(Self::TaskCreated),
+            "taskcompleted" | "task_completed" => Some(Self::TaskCompleted),
+            "taskupdated" | "task_updated" => Some(Self::TaskUpdated),
+            "beforemodelcall" | "before_model_call" => Some(Self::BeforeModelCall),
+            "onmodelpoolexhausted" | "on_model_pool_exhausted" => Some(Self::OnModelPoolExhausted),
+            "aftermodelcall" | "after_model_call" => Some(Self::AfterModelCall),
+            "turnsettled" | "turn_settled" => Some(Self::TurnSettled),
+            _ => None,
+        }
+    }
+}
+
 /// 触发 stop 的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

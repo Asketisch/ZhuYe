@@ -49,18 +49,22 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 from .protocol import (
     EVENT_ID_NONE,
     ContentBlock,
+    CustomEvent,
     Event,
     EventMsg,
+    HookInvocationRequest,
     Op,
     PendingInteractions,
     PluginProfile,
     PluginsConfigured,
     PluginState,
+    RemoteHookSpec,
     RemoteToolSpec,
     ReviewDecision,
     SessionForked,
     SessionTitleUpdated,
     Submission,
+    ToolExecutionCancel,
     ToolOutput,
 )
 
@@ -71,6 +75,12 @@ DEFAULT_HANDSHAKE_TIMEOUT = 30.0
 
 
 ToolHandler = Callable[[dict[str, Any]], ToolOutput]
+HookHandler = Callable[[dict[str, Any]], dict[str, Any]]
+ApprovalCallback = Callable[[dict[str, Any]], ReviewDecision]
+AskQuestionCallback = Callable[[dict[str, Any]], dict[str, Any]]
+AskInputCallback = Callable[[dict[str, Any]], str]
+ElicitationCallback = Callable[[dict[str, Any]], tuple[str, Optional[dict[str, Any]]]]
+ToolCancelCallback = Callable[[str, Optional[str]], None]
 
 
 class _GlobalEventQueue:
@@ -176,12 +186,24 @@ class ZhuyeAgentOptions:
     disabled_plugins: Optional[list[str]] = None
     # 插件装配预设档位("standard" 默认全开 | "pure" 纯净基座)。
     plugin_profile: Optional[PluginProfile] = None
+    # 可选人机交互与取消自动回调（未设置时仍照旧推入全局队列）。
+    on_approval: Optional[ApprovalCallback] = None
+    on_ask_question: Optional[AskQuestionCallback] = None
+    on_ask_input: Optional[AskInputCallback] = None
+    on_elicitation: Optional[ElicitationCallback] = None
+    on_tool_cancel: Optional[ToolCancelCallback] = None
 
 
 @dataclass
 class _RegisteredTool:
     spec: RemoteToolSpec
     handler: ToolHandler
+
+
+@dataclass
+class _RegisteredHook:
+    spec: RemoteHookSpec
+    handler: HookHandler
 
 
 def _serve_args(options: "ZhuyeAgentOptions") -> list[str]:
@@ -257,6 +279,13 @@ class ZhuyeAgent:
         # stderr 尾部 ring buffer(spawn 路径注入;from_popen 为 None)。
         self._stderr_tail = stderr_tail if stderr_tail is not None else collections.deque(maxlen=32)
         self._tools: dict[str, _RegisteredTool] = {}
+        self._hooks: dict[str, _RegisteredHook] = {}
+        self._options = options
+        self._on_approval: Optional[ApprovalCallback] = options.on_approval
+        self._on_ask_question: Optional[AskQuestionCallback] = options.on_ask_question
+        self._on_ask_input: Optional[AskInputCallback] = options.on_ask_input
+        self._on_elicitation: Optional[ElicitationCallback] = options.on_elicitation
+        self._on_tool_cancel: Optional[ToolCancelCallback] = options.on_tool_cancel
         self._global_queue = _GlobalEventQueue()
         # sub.id → 订阅该 submission 事件的回调
         self._sub_listeners: dict[str, Callable[[dict[str, Any]], None]] = {}
@@ -362,6 +391,90 @@ class ZhuyeAgent:
         )
         self._tools[name] = _RegisteredTool(spec, handler)
         self._write_submission(_build_submission({"type": "register_tools", "tools": [spec]}))
+
+    def unregister_tools(self, names: list[str]) -> None:
+        """动态卸载此前注册的客户端远程工具（发送 `Op::UnregisterTools`）。"""
+        for n in names:
+            self._tools.pop(n, None)
+        if names:
+            self._write_submission(_build_submission({"type": "unregister_tools", "names": list(names)}))
+
+    def emit_tool_delta(self, call_id: str, chunk: str, *, stream: str = "stdout") -> None:
+        """远程工具执行期间实时推送 stdout/stderr 输出分片。"""
+        self._write_submission(
+            _build_submission(
+                {
+                    "type": "tool_execution_output_delta",
+                    "call_id": call_id,
+                    "stream": stream,
+                    "chunk": chunk,
+                }
+            )
+        )
+
+    def register_hook(
+        self,
+        name: str,
+        events: list[str],
+        handler: HookHandler,
+        *,
+        matcher: Optional[str] = None,
+    ) -> None:
+        """注册客户端托管的远程生命周期钩子（发送 `Op::RegisterHooks`）。"""
+        spec: RemoteHookSpec = {"name": name, "events": list(events)}
+        if matcher is not None:
+            spec["matcher"] = matcher
+        self._hooks[name] = _RegisteredHook(spec, handler)
+        self._write_submission(_build_submission({"type": "register_hooks", "hooks": [spec]}))
+
+    def unregister_hooks(self, names: list[str]) -> None:
+        """动态移除此前通过 `register_hook` 注册的远程钩子。"""
+        for n in names:
+            self._hooks.pop(n, None)
+        if names:
+            self._write_submission(_build_submission({"type": "unregister_hooks", "names": list(names)}))
+
+    def send_custom(self, kind: str, payload: Any = None) -> CustomEvent:
+        """发送 `Op::Custom` 控制面载荷，并等待对应的 `custom` 事件回执。"""
+        it = self._submit_op({"type": "custom", "kind": kind, "payload": payload})
+        try:
+            for ev in it:
+                msg = ev["msg"]
+                t = msg.get("type")
+                if t == "custom":
+                    return msg  # type: ignore[return-value]
+                if t == "error":
+                    raise RuntimeError(f"zhuye error: {msg.get('code')}: {msg.get('message')}")
+            raise RuntimeError("zhuye stream ended before custom")
+        finally:
+            it.close()
+
+    def set_hitl_callbacks(
+        self,
+        *,
+        on_approval: Optional[ApprovalCallback] = None,
+        on_ask_question: Optional[AskQuestionCallback] = None,
+        on_ask_input: Optional[AskInputCallback] = None,
+        on_elicitation: Optional[ElicitationCallback] = None,
+        on_tool_cancel: Optional[ToolCancelCallback] = None,
+    ) -> None:
+        """动态更新人机交互 / 工具取消自动回调。"""
+        if on_approval is not None:
+            self._on_approval = on_approval
+        if on_ask_question is not None:
+            self._on_ask_question = on_ask_question
+        if on_ask_input is not None:
+            self._on_ask_input = on_ask_input
+        if on_elicitation is not None:
+            self._on_elicitation = on_elicitation
+        if on_tool_cancel is not None:
+            self._on_tool_cancel = on_tool_cancel
+
+    def __enter__(self) -> "ZhuyeAgent":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def submit(self, text: str) -> Iterator[dict[str, Any]]:
         """提交一条用户 prompt;返回该 submission 的事件迭代器(字典)。
@@ -686,6 +799,52 @@ class ZhuyeAgent:
                 daemon=True,
             ).start()
             return
+        if msg.get("type") == "hook_invocation_request":
+            threading.Thread(
+                target=self._handle_hook_request_safely,
+                args=(msg,),
+                daemon=True,
+            ).start()
+            return
+        if msg.get("type") == "tool_execution_cancel" and self._on_tool_cancel is not None:
+            cb = self._on_tool_cancel
+            threading.Thread(
+                target=cb,
+                args=(msg.get("call_id", ""), msg.get("reason")),
+                daemon=True,
+            ).start()
+        if msg.get("type") == "approval_request" and self._on_approval is not None:
+            cb = self._on_approval
+            threading.Thread(
+                target=self._handle_approval_callback,
+                args=(cb, msg),
+                daemon=True,
+            ).start()
+            return
+        if msg.get("type") == "ask_user_question" and self._on_ask_question is not None:
+            cb_q = self._on_ask_question
+            threading.Thread(
+                target=self._handle_ask_question_callback,
+                args=(cb_q, msg),
+                daemon=True,
+            ).start()
+            return
+        if msg.get("type") == "ask_user_input" and self._on_ask_input is not None:
+            cb_i = self._on_ask_input
+            threading.Thread(
+                target=self._handle_ask_input_callback,
+                args=(cb_i, msg),
+                daemon=True,
+            ).start()
+            return
+        if msg.get("type") == "mcp_elicitation" and self._on_elicitation is not None:
+            cb_e = self._on_elicitation
+            threading.Thread(
+                target=self._handle_elicitation_callback,
+                args=(cb_e, msg),
+                daemon=True,
+            ).start()
+            return
         ev_id = obj.get("id", "")
         if ev_id == EVENT_ID_NONE:
             self._global_queue.put(obj)
@@ -794,6 +953,84 @@ class ZhuyeAgent:
                 }
             )
         )
+
+    def _handle_hook_request_safely(self, msg: dict[str, Any]) -> None:
+        invocation_id = msg.get("invocation_id", "")
+        hook_name = msg.get("hook_name", "")
+        entry = self._hooks.get(hook_name)
+        if entry is None:
+            decision: dict[str, Any] = {
+                "decision": "deny",
+                "reason": f"remote hook '{hook_name}' not registered in SDK",
+            }
+        else:
+            try:
+                res = entry.handler(msg.get("payload") or {})
+                decision = res if isinstance(res, dict) else {"decision": "deny", "reason": "invalid hook return type"}
+            except Exception as exc:  # noqa: BLE001
+                decision = {"decision": "deny", "reason": f"hook exception: {exc}"}
+        try:
+            self._write_submission(
+                _build_submission(
+                    {
+                        "type": "hook_invocation_response",
+                        "invocation_id": invocation_id,
+                        "decision": decision,
+                    }
+                )
+            )
+        except Exception:
+            pass
+
+    def _handle_approval_callback(self, cb: ApprovalCallback, msg: dict[str, Any]) -> None:
+        req_id = msg.get("request_id", "")
+        try:
+            decision = cb(msg)
+        except Exception as exc:  # noqa: BLE001
+            decision = {"deny": {"reason": f"approval callback error: {exc}"}}
+        kind = (msg.get("kind") or {}).get("type", "tool")
+        op_type = "hook_approval" if kind == "hook" else "tool_approval"
+        try:
+            self._write_submission(
+                _build_submission({"type": op_type, "id": req_id, "decision": decision})
+            )
+        except Exception:
+            pass
+
+    def _handle_ask_question_callback(self, cb: AskQuestionCallback, msg: dict[str, Any]) -> None:
+        req_id = msg.get("id", "") or msg.get("request_id", "")
+        try:
+            answers = cb(msg)
+            self._write_submission(
+                _build_submission(
+                    {"type": "ask_user_question_response", "id": req_id, "answers": answers}
+                )
+            )
+        except Exception:
+            pass
+
+    def _handle_ask_input_callback(self, cb: AskInputCallback, msg: dict[str, Any]) -> None:
+        req_id = msg.get("id", "") or msg.get("request_id", "")
+        try:
+            text = cb(msg)
+            self._write_submission(
+                _build_submission(
+                    {"type": "ask_user_input_response", "id": req_id, "text": text}
+                )
+            )
+        except Exception:
+            pass
+
+    def _handle_elicitation_callback(self, cb: ElicitationCallback, msg: dict[str, Any]) -> None:
+        req_id = msg.get("request_id", "")
+        try:
+            action, content = cb(msg)
+            self.respond_mcp_elicitation(req_id, action, content)
+        except Exception:
+            try:
+                self.respond_mcp_elicitation(req_id, "cancel", None)
+            except Exception:
+                pass
 
 
 class _SubmissionIterator(Iterator[dict[str, Any]]):

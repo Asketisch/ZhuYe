@@ -289,7 +289,9 @@ kinds, one-to-one with the Rust protocol; types in `zhuye.Op`):
 | subagent | `query_subagents` | optional `child_id`; answered with a `subagent_status` snapshot |
 | goal | `enter_goal_mode` / `exit_goal_mode` | goal + optional verify_command / token_budget |
 | side-channel | `start_side_channel` / `cancel_side_channel` / `query_side_channels` | user-driven concurrent agent: start (`agent`+`prompt`) / cancel (`id`) / query (optional `id`, returns `side_channel_status`) |
-| tools | `register_tools` / `tool_execution_response` | usually use the `register_tool()` wrapper; no need to hand-write |
+| tools | `register_tools` / `unregister_tools` / `tool_execution_output_delta` / `tool_execution_response` | remote tool registration, unregistration, and streaming output deltas (wrapped via `register_tool()`) |
+| hooks | `register_hooks` / `unregister_hooks` / `hook_invocation_response` | **new (additive)**: register client-hosted lifecycle hooks and reply to `hook_invocation_request` |
+| custom | `custom` | **new (additive)**: extensible custom control-plane Op routed to plugins or echoed as `custom` |
 | extensions | `rescan_extensions` | **new in v1.x**: runtime rescan of the skills directory (`.zhuye/skills`, workspace + user-level; plugin injection unaffected); returns `extensions_rescanned` (skills count, commands always false) |
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
 | background task | `kill_background_task` | **new (additive)**: terminate a running background process (`task_id`) and suppress idle completion wake |
@@ -385,6 +387,9 @@ Unread global events are stored in a private temporary file and returned in orde
 | `session_title_updated` | submission / global | **new (additive)**: session title update notification after `rename_session` |
 | `pending_interactions` | submission | **new (additive)**: reply to `query_pending_interactions` carrying active `PendingInteraction[]` |
 | `session_forked` | submission | **new (additive)**: reply to `fork_at_turn` reporting child branch session and optional git snapshot restoration |
+| `tool_execution_cancel` | global | **new (additive)**: host notification cancelling an in-flight remote tool call |
+| `hook_invocation_request` | global | **new (additive)**: host callback request for a registered remote hook |
+| `custom` | submission / global | **new (additive)**: extensible custom event payload |
 | `hook_started` / `hook_finished` | global | **new (additive)**: per-hook lifecycle start/finish telemetry (`call_id`, `hook_name`, `elapsed_ms`, `outcome`) |
 | `steer_queued` / `steer_drained` | submission / global | **new (additive)**: steering queue enqueue & boundary drain events (`step`, `turn_boundary` / `step_boundary`) |
 | `session_configured` | global | Handshake (session_id / model / provider / policies) |

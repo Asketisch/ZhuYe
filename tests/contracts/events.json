@@ -665,6 +665,23 @@
       "branch_name": "fork-1",
       "git_commit_sha": "abc1234",
       "restored_files": 0
+    },
+    "tool_execution_cancel": {
+      "type": "tool_execution_cancel",
+      "call_id": "call-cancel-1",
+      "reason": "cancelled"
+    },
+    "hook_invocation_request": {
+      "type": "hook_invocation_request",
+      "invocation_id": "inv-1",
+      "hook_name": "remote-guard",
+      "event_kind": "PreToolUse",
+      "payload": {"tool": "bash"}
+    },
+    "custom": {
+      "type": "custom",
+      "kind": "ext.ping",
+      "payload": {"ok": true}
     }
   }
 }

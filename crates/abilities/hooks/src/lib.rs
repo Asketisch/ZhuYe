@@ -16,6 +16,7 @@ pub mod event;
 pub mod extended;
 pub mod file_read_state;
 pub mod hook;
+pub mod remote;
 /// F07:LLM 审批评审器 + 不变地板 + 连续拒绝熔断。
 #[cfg(feature = "experimental")]
 pub mod reviewer;
@@ -37,6 +38,7 @@ pub use extended::{
 };
 pub use file_read_state::{DenyReason, FileReadStateTracker, ReadRecord, SharedFileReadState};
 pub use hook::{Hook, HookError};
+pub use remote::{DEFAULT_REMOTE_HOOK_TIMEOUT, RemoteHook, RemoteHookBridge};
 #[cfg(feature = "experimental")]
 pub use reviewer::{
     InvariantFloor, JudgeFn, ModelReviewer, ReviewOutcome, ReviewRequest, ReviewVerdict,

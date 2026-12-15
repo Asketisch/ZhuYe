@@ -130,6 +130,9 @@ Common Ops (full definitions in
 | `rename_session` | `title` | **new (additive)**: explicitly rename the active session title and persist `SessionTitle`; replies with `session_title_updated` and closes with `submission_closed` |
 | `query_pending_interactions` | — | **new (additive)**: query active pending human-in-the-loop interaction snapshots; replies with `pending_interactions` and closes with `submission_closed` |
 | `fork_at_turn` | `to_turn_id?`, `restore_files?`, `label?` | **new (additive)**: fork an isolated child session from a turn boundary (optionally restoring its git checkpoint), replies with `session_forked` and closes with `submission_closed` |
+| `unregister_tools` / `tool_execution_output_delta` | `names` / `call_id`, `stream?`, `chunk` | **new (additive)**: dynamically unregister client-owned remote tools and stream partial stdout/stderr chunks while a remote tool executes |
+| `register_hooks` / `unregister_hooks` / `hook_invocation_response` | `hooks[]` / `names` / `invocation_id`, `decision` | **new (additive)**: register/unregister client-hosted lifecycle hooks and reply to `hook_invocation_request` with JSON decision payloads (fail-closed on timeout/error) |
+| `custom` | `kind`, `payload?` | **new (additive)**: extensible custom control-plane channel routed to plugins or echoed as a `custom` event |
 
 Fail-closed contract: when `plan-mode`, `goal-mode`, or `smart-prompt` is disabled via `--disable-plugin`, `[plugins].disabled_plugins`, or `--plugin-profile pure`, submitting its interactive Ops (`enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command`) fails closed with a single per-submission `error` (`code: "plugin_disabled"`) followed cleanly by `submission_closed`.
 
@@ -185,6 +188,9 @@ Core variants the SDK cares about (full list in
 | `session_title_updated` | `session_id`, `title`, `source` | **new (additive)**: session title change notification (`source ∈ user/auto_generated/plugin`) |
 | `pending_interactions` | `session_id`, `interactions[]` | **new (additive)**: response to `query_pending_interactions` containing active `PendingInteraction[]` |
 | `session_forked` | `parent_session_id`, `child_session_id`, `fork_turn_id?`, `branch_name?`, `git_commit_sha?`, `restored_files` | **new (additive)**: response to `fork_at_turn` returning the forked child thread and optional workspace snapshot details |
+| `tool_execution_cancel` | `call_id`, `reason?` | **new (additive)**: host notification asking the SDK to cancel an in-flight remote tool invocation |
+| `hook_invocation_request` | `invocation_id`, `hook_name`, `event_kind`, `payload` | **new (additive)**: host dispatch asking the SDK to evaluate a registered remote hook and reply with `hook_invocation_response` |
+| `custom` | `kind`, `payload` | **new (additive)**: extensible custom event emitted by `Op::Custom` or plugins |
 | `turn_started` | `turn_id` | Turn begins |
 | `agent_message_delta` | `delta` | Incremental text |
 | `agent_message` | `text` | Complete message (non-streaming provider) |

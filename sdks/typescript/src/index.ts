@@ -3,6 +3,12 @@
 export * from './protocol.js';
 export {
   ZhuyeAgent,
+  ApprovalCallback,
+  AskInputCallback,
+  AskQuestionCallback,
+  ElicitationCallback,
+  HookHandler,
+  ToolCancelCallback,
   ToolHandler,
   ZhuyeAgentOptions,
 } from './agent.js';

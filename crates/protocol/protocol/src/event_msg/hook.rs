@@ -33,6 +33,28 @@ pub struct HookFinishedEvent {
     pub reason: Option<String>,
 }
 
+/// 宿主向客户端派发远程钩子回调请求（客户端须回执 `Op::HookInvocationResponse`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookInvocationRequestEvent {
+    /// 单次回调请求唯一标识。
+    pub invocation_id: String,
+    /// 注册的远程钩子名。
+    pub hook_name: String,
+    /// 触发钩子的事件点名称（如 `"PreToolUse"`）。
+    pub event_kind: String,
+    /// 与本地 Hook 一致的序列化事件 JSON 载荷。
+    pub payload: serde_json::Value,
+}
+
+/// 开放定制控制面事件（用于插件或未直接认领的 `Op::Custom` 回传）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomEvent {
+    /// 自定义事件类型标识。
+    pub kind: String,
+    /// 自定义 JSON 载荷。
+    pub payload: serde_json::Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

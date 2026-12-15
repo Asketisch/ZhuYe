@@ -86,7 +86,25 @@ export type Op =
   /** 查询当前会话仍在等待人机应答的全部挂起交互快照(应答 pending_interactions)。 */
   | { type: 'query_pending_interactions' }
   /** 从历史某一回合边界分叉出独立子会话（可选恢复文件快照），应答 `session_forked`。 */
-  | { type: 'fork_at_turn'; to_turn_id?: string | null; restore_files?: boolean; label?: string | null };
+  | { type: 'fork_at_turn'; to_turn_id?: string | null; restore_files?: boolean; label?: string | null }
+  /** 动态移除客户端注册的远程自定义工具。 */
+  | { type: 'unregister_tools'; names: string[] }
+  /** 远程工具运行期间实时上报流式 stdout/stderr 片段。 */
+  | { type: 'tool_execution_output_delta'; call_id: string; stream?: 'stdout' | 'stderr' | string; chunk: string }
+  /** 客户端注册远程生命周期钩子（实现留在 SDK，宿主发 `hook_invocation_request` 回调）。 */
+  | { type: 'register_hooks'; hooks: RemoteHookSpec[] }
+  /** 客户端移除此前通过 `register_hooks` 注册的远程钩子。 */
+  | { type: 'unregister_hooks'; names: string[] }
+  /** 客户端对 `hook_invocation_request` 的 JSON 裁决回执。 */
+  | { type: 'hook_invocation_response'; invocation_id: string; decision: Record<string, unknown> }
+  /** 开放定制控制面 Op（由插件认领或广播回 `custom` 事件）。 */
+  | { type: 'custom'; kind: string; payload?: unknown };
+
+export interface RemoteHookSpec {
+  name: string;
+  events: string[];
+  matcher?: string | null;
+}
 
 export interface FileRange {
   start_line: number;
@@ -265,6 +283,9 @@ export type EventMsg =
   | SessionTitleUpdated
   | PendingInteractions
   | SessionForked
+  | ToolExecutionCancel
+  | HookInvocationRequest
+  | CustomEvent
   | QuotaExhausted
   | Routing
   | WorkspaceChanges
@@ -915,6 +936,26 @@ export interface SessionForked {
   branch_name?: string | null;
   git_commit_sha?: string | null;
   restored_files?: number;
+}
+
+export interface ToolExecutionCancel {
+  type: 'tool_execution_cancel';
+  call_id: string;
+  reason?: string | null;
+}
+
+export interface HookInvocationRequest {
+  type: 'hook_invocation_request';
+  invocation_id: string;
+  hook_name: string;
+  event_kind: string;
+  payload: Record<string, unknown>;
+}
+
+export interface CustomEvent {
+  type: 'custom';
+  kind: string;
+  payload: unknown;
 }
 
 export interface SideChannelStarted {

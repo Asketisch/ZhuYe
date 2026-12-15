@@ -241,7 +241,9 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 | side-channel | `start_side_channel` / `cancel_side_channel` / `query_side_channels` | 用户驱动的并发 agent:start(`agent`+`prompt`)/ cancel(`id`)/ query(可选 `id`,回 `side_channel_status` 快照) |
 | 后台任务 | `kill_background_task` | **新增(additive)**:`task_id`(如 `bg-...`);主动终止后台命令并禁止后续无意义自动唤醒 |
 | 目标 | `enter_goal_mode` / `exit_goal_mode` | goal + 可选 verify_command / token_budget |
-| 工具 | `register_tools` / `tool_execution_response` | 通常用 `registerTool()` 封装,不必手写 |
+| 工具 | `register_tools` / `unregister_tools` / `tool_execution_output_delta` / `tool_execution_response` | 远程工具注册、动态卸除与执行中流式增量上报（通常经 `registerTool()` 封装） |
+| 钩子 | `register_hooks` / `unregister_hooks` / `hook_invocation_response` | **新增(additive)**:注册客户端托管远程钩子，并对 `hook_invocation_request` 回传 JSON 裁决 |
+| 定制 | `custom` | **新增(additive)**:开放定制 `Op::Custom`（由插件处理或回传 `custom` 事件） |
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
 | 安全 | `query_guard_stats` | **F01 新增**:查询 prompt_guard 裁决统计(定义侧/输出侧的 block 与 review 四计数);回 `guard_stats` |
 | 插件 | `query_plugins` | **新增(additive)**:查询当前会话生效 `profile`、`active_plugins` 与 `disabled_plugins`;回 `plugin_state` 并以 `submission_closed` 收尾 |
@@ -335,6 +337,9 @@ for await (const e of await agent.submit({
 | `session_title_updated` | submission / 全局 | **新增(additive)**:`rename_session` 生效后的标题同步事件(`session_id` / `title` / `source`) |
 | `pending_interactions` | submission | **新增(additive)**:`query_pending_interactions` 返回的当前挂起交互快照列表 |
 | `session_forked` | submission | **新增(additive)**:`fork_at_turn` 分叉创建子会话完成事件(`parent_session_id` / `child_session_id` / `fork_turn_id?` / `branch_name?` / `git_commit_sha?`) |
+| `tool_execution_cancel` | 全局 | **新增(additive)**:宿主中止/超时时下发的远程工具取消通知 |
+| `hook_invocation_request` | 全局(SDK 回调) | **新增(additive)**:宿主派发给客户端的远程钩子执行请求 |
+| `custom` | submission / 全局 | **新增(additive)**:开放定制控制面或插件发射的扩展事件 |
 | `hook_started` / `hook_finished` | 全局 | **新增(additive)**:单次钩子执行的起止事件(`call_id` / `hook_name` / `event_kind` / `elapsed_ms` / `outcome` / `reason?`) |
 | `steer_queued` / `steer_drained` | submission / 全局 | **新增(additive)**:引导队列入队(`queue_depth` / `priority`)与回合/步骤边界排空注入(`boundary` / `drained_count` / `dropped_count?`) |
 | `session_configured` | 全局 | 握手(session_id / model / provider / 策略) |

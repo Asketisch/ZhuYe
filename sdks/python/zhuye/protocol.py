@@ -442,6 +442,69 @@ class ForkAtTurnOp(_ForkAtTurnOpOptionalFields):
     type: Literal["fork_at_turn"]
 
 
+class UnregisterToolsOp(TypedDict):
+    """动态移除客户端注册的远程工具。"""
+
+    type: Literal["unregister_tools"]
+    names: list[str]
+
+
+class _ToolExecutionOutputDeltaOptionalFields(TypedDict, total=False):
+    stream: str
+
+
+class ToolExecutionOutputDeltaOp(_ToolExecutionOutputDeltaOptionalFields):
+    """远程工具执行期间实时推送的输出分片。"""
+
+    type: Literal["tool_execution_output_delta"]
+    call_id: str
+    chunk: str
+
+
+class _RemoteHookSpecOptionalFields(TypedDict, total=False):
+    matcher: Optional[str]
+
+
+class RemoteHookSpec(_RemoteHookSpecOptionalFields):
+    """客户端注册远程钩子时的声明结构。"""
+
+    name: str
+    events: list[str]
+
+
+class RegisterHooksOp(TypedDict):
+    """向宿主引擎注册客户端托管的远程生命周期钩子。"""
+
+    type: Literal["register_hooks"]
+    hooks: list[RemoteHookSpec]
+
+
+class UnregisterHooksOp(TypedDict):
+    """移除此前注册的远程钩子。"""
+
+    type: Literal["unregister_hooks"]
+    names: list[str]
+
+
+class HookInvocationResponseOp(TypedDict):
+    """对 `hook_invocation_request` 的 JSON 决策回执。"""
+
+    type: Literal["hook_invocation_response"]
+    invocation_id: str
+    decision: dict[str, Any]
+
+
+class _CustomOpOptionalFields(TypedDict, total=False):
+    payload: Any
+
+
+class CustomOp(_CustomOpOptionalFields):
+    """开放定制控制面 Op（按 `custom:<kind>` 分发插件或透传回 `custom` 事件）。"""
+
+    type: Literal["custom"]
+    kind: str
+
+
 Op = Union[
     UserInputOp,
     CompactOp,
@@ -476,6 +539,12 @@ Op = Union[
     RenameSessionOp,
     QueryPendingInteractionsOp,
     ForkAtTurnOp,
+    UnregisterToolsOp,
+    ToolExecutionOutputDeltaOp,
+    RegisterHooksOp,
+    UnregisterHooksOp,
+    HookInvocationResponseOp,
+    CustomOp,
 ]
 
 
@@ -1426,6 +1495,35 @@ class SessionForked(_SessionForkedOptionalFields):
     child_session_id: str
 
 
+class _ToolExecutionCancelOptionalFields(TypedDict, total=False):
+    reason: Optional[str]
+
+
+class ToolExecutionCancel(_ToolExecutionCancelOptionalFields):
+    """宿主通知取消进行中的远程工具调用。"""
+
+    type: Literal["tool_execution_cancel"]
+    call_id: str
+
+
+class HookInvocationRequest(TypedDict):
+    """宿主触发远程钩子的异步回调请求。"""
+
+    type: Literal["hook_invocation_request"]
+    invocation_id: str
+    hook_name: str
+    event_kind: str
+    payload: dict[str, Any]
+
+
+class CustomEvent(TypedDict):
+    """开放定制控制面/插件事件。"""
+
+    type: Literal["custom"]
+    kind: str
+    payload: Any
+
+
 class SideChannelStarted(TypedDict):
     """side-channel 启动事件。"""
 
@@ -1606,6 +1704,9 @@ EventMsg = Union[
     SessionTitleUpdated,
     PendingInteractions,
     SessionForked,
+    ToolExecutionCancel,
+    HookInvocationRequest,
+    CustomEvent,
     QuotaExhausted,
     Routing,
     WorkspaceChanges,

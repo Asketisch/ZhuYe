@@ -70,9 +70,9 @@ def test_共享事件样本与未知字段完整透传() -> None:
         pytest.skip("node 不可用")
     samples = json.loads((Path(__file__).resolve().parents[3] / "tests/contracts/events.json").read_text())["events"]
     events = [dict(value, future_field={"version": 2}) for key, value in samples.items()
-              if key != "tool_execution_request"]
+              if key not in ("tool_execution_request", "hook_invocation_request")]
     full = json.loads((Path(__file__).resolve().parents[3] / "tests/contracts/events_full.json").read_text())
-    events.extend(full.values())
+    events.extend(v for k, v in full.items() if k not in ("tool_execution_request", "hook_invocation_request"))
     events.append({"type": "future_event", "payload": {"version": 2}})
     script = r"""
 const corpus = JSON.parse(process.argv[1]);
@@ -1095,4 +1095,98 @@ for line in sys.stdin:
         agent.close()
         import os
 
+        os.unlink(script_path)
+
+
+def test_python_remote_hooks_hitl_and_async_agent():
+    import asyncio
+    import os
+    import tempfile
+    from zhuye import AsyncZhuyeAgent
+
+    script = r"""
+import json, sys
+print(json.dumps({
+    "id": "",
+    "msg": {
+        "type": "session_configured",
+        "session_id": "s-py-ext",
+        "model": "mock/m1",
+        "provider": "mock",
+        "approval_policy": "auto",
+        "sandbox_policy": "workspace_only",
+    },
+}), flush=True)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    sub = json.loads(line)
+    sid, op = sub["id"], sub["op"]
+    if op["type"] == "register_hooks":
+        print(json.dumps({
+            "id": "",
+            "msg": {
+                "type": "hook_invocation_request",
+                "invocation_id": "inv-py-1",
+                "hook_name": op["hooks"][0]["name"],
+                "event_kind": "PreToolUse",
+                "payload": {"tool": "bash"},
+            },
+        }), flush=True)
+        print(json.dumps({
+            "id": "",
+            "msg": {
+                "type": "approval_request",
+                "request_id": "apr-py-1",
+                "kind": {"type": "tool", "tool_name": "write", "args": {}},
+                "risk": "low",
+            },
+        }), flush=True)
+    elif op["type"] == "custom":
+        print(json.dumps({
+            "id": sid,
+            "msg": {"type": "custom", "kind": op["kind"], "payload": op.get("payload")},
+        }), flush=True)
+        print(json.dumps({"id": sid, "msg": {"type": "submission_closed"}}), flush=True)
+    elif op["type"] == "shutdown":
+        print(json.dumps({"id": sid, "msg": {"type": "shutdown_complete"}}), flush=True)
+        break
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+        tf.write(script)
+        script_path = tf.name
+
+    async def _run():
+        proc = subprocess.Popen(
+            ["python3", "-u", script_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        seen_hook = []
+        seen_apr = []
+
+        async with await AsyncZhuyeAgent.from_popen(proc, handshake_timeout_secs=5.0) as aagent:
+            aagent.set_hitl_callbacks(
+                on_approval=lambda req: (seen_apr.append(req["request_id"]), "approve")[1]
+            )
+            await aagent.register_hook(
+                "py.guard",
+                ["PreToolUse"],
+                lambda payload: (seen_hook.append(payload), {"decision": "allow"})[1],
+            )
+            await asyncio.sleep(0.05)
+            custom = await aagent.send_custom("demo.echo", {"n": 7})
+            assert custom["kind"] == "demo.echo"
+            assert custom["payload"] == {"n": 7}
+            await aagent.emit_tool_delta("c-py", "hello\n")
+            await aagent.unregister_hooks(["py.guard"])
+            await aagent.unregister_tools(["none"])
+            assert len(seen_hook) == 1
+            assert seen_apr == ["apr-py-1"]
+
+    try:
+        asyncio.run(_run())
+    finally:
         os.unlink(script_path)
