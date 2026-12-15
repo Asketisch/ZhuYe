@@ -144,7 +144,12 @@ pub fn rename_across_files(
     };
 
     for (path, source) in sources {
-        let (new_source, diff, hits) = crate::edit::apply_rename(source, from, to)?;
+        let (new_source, diff, hits) = if let Some(lang) = grid.for_ext(path) {
+            let tree = grid.parse(lang, source)?;
+            crate::edit::apply_ast_rename(source, &tree, from, to)?
+        } else {
+            crate::edit::apply_rename(source, from, to)?
+        };
         // 语法预验证:只在真的改了才校验(省钱,也避免把既有坏文件算账)。
         let (syntax_ok, syntax_error) = if hits > 0 {
             validate_syntax(path, &new_source, grid)

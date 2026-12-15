@@ -267,8 +267,10 @@ mod tests {
         reg.register(Arc::new(ToolSearchTool::new(reg.clone())));
 
         let slot = Arc::new(parking_lot::RwLock::new(Vec::new()));
-        let mut ctx = ToolContext::default();
-        ctx.activated_deferred_tools = Some(slot);
+        let ctx = ToolContext {
+            activated_deferred_tools: Some(slot),
+            ..Default::default()
+        };
 
         let tool = ToolSearchTool::new(reg.clone());
         let out = tool
@@ -318,8 +320,10 @@ mod tests {
         reg.register(Arc::new(ReadTool));
         reg.register_with_source(ToolSource::Mcp, Arc::new(MockMcpSearchTool));
         let slot = Arc::new(parking_lot::RwLock::new(Vec::new()));
-        let mut ctx = ToolContext::default();
-        ctx.activated_deferred_tools = Some(slot.clone());
+        let ctx = ToolContext {
+            activated_deferred_tools: Some(slot.clone()),
+            ..Default::default()
+        };
 
         let tool = ToolSearchTool::new(reg);
         let out = tool

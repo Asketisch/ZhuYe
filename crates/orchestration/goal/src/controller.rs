@@ -337,7 +337,7 @@ impl GoalController {
         let result = TurnResult {
             continuation_prompt,
             status: new_status,
-            verdict: verdict.clone(),
+            verdict,
             turn_count: state.turn_count,
             tokens_used: state.tokens_used,
             stop_reason,

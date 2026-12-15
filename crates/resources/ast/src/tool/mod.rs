@@ -110,8 +110,8 @@ impl Tool for AstTool {
     }
 
     fn description(&self) -> &str {
-        "基于 tree-sitter 做结构化代码搜索或重写。通过 action 选择 \
-         `list_languages` / `search` / `replace` / `rename_symbol`。"
+        "基于 tree-sitter 做结构化代码搜索、重写与代码图谱查询。通过 action 选择 \
+         `list_languages` / `search` / `replace` / `rename_symbol` / `code_graph`。"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -120,16 +120,16 @@ impl Tool for AstTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list_languages", "search", "replace", "rename_symbol"],
+                    "enum": ["list_languages", "search", "replace", "rename_symbol", "code_graph"],
                     "description": "AST action to perform"
                 },
                 "path": {
                     "type": "string",
-                    "description": "File path relative to workspace (search/replace/rename_symbol); for text: mode it's the search root (default: workspace)"
+                    "description": "File or directory path relative to workspace (default: workspace root for text:/query:/code_graph)"
                 },
                 "pattern": {
                     "type": "string",
-                    "description": "Search pattern with prefix (kind:<node> | regex:<re> | text:<literal>)"
+                    "description": "Search pattern with prefix (kind:<node> | regex:<re> | text:<literal> | query:<sexpr>)"
                 },
                 "replacement": {
                     "type": "string",
@@ -145,12 +145,21 @@ impl Tool for AstTool {
                 },
                 "include": {
                     "type": "string",
-                    "description": "Glob filter for text: mode only (e.g. '*.rs')"
+                    "description": "Glob filter for directory search (e.g. '*.rs')"
                 },
                 "max_results": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Max hits to return (text: mode only, default 100)"
+                    "description": "Max hits to return (directory search, default 100)"
+                },
+                "graph_op": {
+                    "type": "string",
+                    "enum": ["impact", "definitions", "references", "callers", "imports", "imported_by", "stats"],
+                    "description": "CodeGraph query operation for action=code_graph (default: 'impact' if symbol provided else 'stats')"
+                },
+                "symbol": {
+                    "type": "string",
+                    "description": "Target symbol/module name (or file path for imports) used by code_graph"
                 }
             },
             "required": ["action"],
@@ -211,6 +220,7 @@ impl Tool for AstTool {
             AstAction::Search => self.exec_search(&ctx, &args).await?,
             AstAction::Replace => self.exec_replace(&ctx, &args).await?,
             AstAction::RenameSymbol => self.exec_rename_symbol(&ctx, &args).await?,
+            AstAction::CodeGraph => self.exec_code_graph(&ctx, &args).await?,
         };
         out.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(out)
@@ -273,29 +283,55 @@ impl AstTool {
                     .map_err(ast_error_to_tool_error)?;
                 Ok(self.hits_to_tool_output(hits, "text"))
             }
-            CompiledPattern::Kind(_) | CompiledPattern::Regex(_) => {
-                // kind:/regex: 必须有 path(单文件),走 sandbox + grid.parse。
-                let path_str = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| ToolError::InvalidArgs {
-                        message: format!(
-                            "ast search: kind:/regex: 模式必须指定 'path'(单文件);pattern = {pattern_raw:?}"
-                        ),
-                    })?;
-                let abs = zhuye_tools::sandbox::resolve_readable_path(
-                    &ctx.workspace_path(),
-                    Path::new(path_str),
-                )?;
+            CompiledPattern::Kind(_) | CompiledPattern::Regex(_) | CompiledPattern::Query(_) => {
+                let include = args.get("include").and_then(|v| v.as_str());
+                let max_results = args
+                    .get("max_results")
+                    .and_then(|v| v.as_u64())
+                    .map_or(TEXT_DEFAULT_MAX_RESULTS, |n| n as usize);
+                let path_opt = args.get("path").and_then(|v| v.as_str());
+                let (abs, path_label) = match (path_opt, &compiled) {
+                    (Some(p), _) => (
+                        zhuye_tools::sandbox::resolve_readable_path(
+                            &ctx.workspace_path(),
+                            Path::new(p),
+                        )?,
+                        p.to_string(),
+                    ),
+                    (None, CompiledPattern::Query(_)) => (ctx.workspace_path(), ".".to_string()),
+                    (None, _) => {
+                        return Err(ToolError::InvalidArgs {
+                            message: format!(
+                                "ast search: kind:/regex: 模式必须指定 'path'(单文件或目录);pattern = {pattern_raw:?}"
+                            ),
+                        });
+                    }
+                };
+                if abs.is_dir() {
+                    let hits = matcher::search_tree_files(
+                        &self.grid,
+                        &abs,
+                        &compiled,
+                        include,
+                        max_results,
+                    )
+                    .map_err(ast_error_to_tool_error)?;
+                    let mode = if matches!(compiled, CompiledPattern::Query(_)) {
+                        "query"
+                    } else {
+                        "kind_or_regex"
+                    };
+                    return Ok(self.hits_to_tool_output(hits, mode));
+                }
                 let source = fs::read_to_string(&abs)
-                    .map_err(|e| ToolError::Io(format!("read {path_str}: {e}")))?;
+                    .map_err(|e| ToolError::Io(format!("read {path_label}: {e}")))?;
                 let lang = self
                     .grid
                     .for_ext(&abs)
                     .ok_or_else(|| ToolError::InvalidArgs {
                         message: format!(
-                            "ast search: no grammar for extension of {path_str}\
-                             (supported: {:?})",
+                            "ast search: no grammar for extension of {path_label}\
+                         (supported: {:?})",
                             self.grid.list()
                         ),
                     })?;
@@ -303,9 +339,14 @@ impl AstTool {
                     .map_err(ast_error_to_tool_error)?;
                 // 写入 file 字段(walk 阶段 file 为空字符串占位)。
                 for h in &mut hits {
-                    h.file = path_str.to_string();
+                    h.file = path_label.clone();
                 }
-                Ok(self.hits_to_tool_output(hits, "kind_or_regex"))
+                let mode = if matches!(compiled, CompiledPattern::Query(_)) {
+                    "query"
+                } else {
+                    "kind_or_regex"
+                };
+                Ok(self.hits_to_tool_output(hits, mode))
             }
         }
     }
@@ -525,8 +566,33 @@ impl AstTool {
 
         let source =
             fs::read_to_string(&abs).map_err(|e| ToolError::Io(format!("read {path_str}: {e}")))?;
-        let (new_source, unified_diff, count) =
-            edit::apply_rename(&source, from, to).map_err(ast_error_to_tool_error)?;
+        let parsed_lang = self.grid.for_ext(&abs);
+        let (new_source, unified_diff, count) = if let Some(lang) = parsed_lang {
+            let orig_tree = self
+                .grid
+                .parse(lang, &source)
+                .map_err(ast_error_to_tool_error)?;
+            let orig_has_error = orig_tree.root_node().has_error();
+            let (candidate, diff, hits) = edit::apply_ast_rename(&source, &orig_tree, from, to)
+                .map_err(ast_error_to_tool_error)?;
+            // 写盘前执行语法校验：若原文件语法完整而重命名后引入新语法错误，拒绝写盘。
+            if hits > 0 {
+                let new_tree = self
+                    .grid
+                    .parse(lang, &candidate)
+                    .map_err(ast_error_to_tool_error)?;
+                if !orig_has_error && new_tree.root_node().has_error() {
+                    return Err(ToolError::InvalidArgs {
+                        message: format!(
+                            "ast rename_symbol: renaming '{from}' to '{to}' in {path_str} produces invalid syntax; aborted before write"
+                        ),
+                    });
+                }
+            }
+            (candidate, diff, hits)
+        } else {
+            edit::apply_rename(&source, from, to).map_err(ast_error_to_tool_error)?
+        };
 
         if count == 0 {
             return Ok(ToolOutput {
@@ -558,6 +624,124 @@ impl AstTool {
                 "to": to,
                 "replacements": count,
                 "diff": unified_diff,
+            }),
+            elapsed_ms: 0,
+        })
+    }
+
+    /// `action = code_graph` —— 对工作区（或指定子路径）建/增量刷新 `CodeGraph` 并执行只读查询。
+    async fn exec_code_graph(
+        &self,
+        ctx: &zhuye_tools::ToolContext,
+        args: &serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let workspace = ctx.workspace_path();
+        let root = match args.get("path").and_then(|v| v.as_str()) {
+            Some(p) => zhuye_tools::sandbox::resolve_readable_path(&workspace, Path::new(p))?,
+            None => workspace.clone(),
+        };
+        let symbol = args
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let graph_op = args
+            .get("graph_op")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if symbol.is_some() { "impact" } else { "stats" });
+
+        let mut graph = crate::graph::CodeGraph::new();
+        let mut files_indexed = 0usize;
+        if root.is_file() {
+            if let Ok(src) = fs::read_to_string(&root) {
+                let rel = root.strip_prefix(&workspace).unwrap_or(&root);
+                let _ = graph.index_file(rel, &src, &self.grid);
+                files_indexed += 1;
+            }
+        } else {
+            const IGNORE_DIRS: &[&str] = &["target", "node_modules", ".git"];
+            let walker = ignore::WalkBuilder::new(&root)
+                .standard_filters(true)
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    !IGNORE_DIRS.iter().any(|d| name == *d)
+                })
+                .build();
+            for entry in walker.flatten() {
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let p = entry.path();
+                if self.grid.for_ext(p).is_none() {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata()
+                    && meta.len() > 2 * 1024 * 1024
+                {
+                    continue;
+                }
+                let Ok(src) = fs::read_to_string(p) else {
+                    continue;
+                };
+                let rel = p.strip_prefix(&workspace).unwrap_or(p);
+                let _ = graph.index_file(rel, &src, &self.grid);
+                files_indexed += 1;
+            }
+        }
+
+        let stats = graph.stats();
+        let require_symbol = || -> Result<&str, ToolError> {
+            symbol.ok_or_else(|| ToolError::InvalidArgs {
+                message: format!("ast code_graph ({graph_op}): missing non-empty 'symbol'"),
+            })
+        };
+
+        let payload = match graph_op {
+            "stats" => json!({ "stats": stats, "symbols": graph.symbol_names() }),
+            "definitions" => {
+                let sym = require_symbol()?;
+                json!({ "symbol": sym, "definitions": graph.find_definitions(sym) })
+            }
+            "references" => {
+                let sym = require_symbol()?;
+                json!({ "symbol": sym, "references": graph.find_references(sym) })
+            }
+            "callers" => {
+                let sym = require_symbol()?;
+                json!({ "symbol": sym, "callers": graph.callers_of(sym) })
+            }
+            "impact" => {
+                let sym = require_symbol()?;
+                json!({ "symbol": sym, "impact": graph.impact_of(sym) })
+            }
+            "imports" => {
+                let target = symbol
+                    .or_else(|| args.get("path").and_then(|v| v.as_str()))
+                    .ok_or_else(|| ToolError::InvalidArgs {
+                        message: "ast code_graph (imports): missing 'symbol' or 'path'".into(),
+                    })?;
+                json!({ "file": target, "imports": graph.imports_of(Path::new(target)) })
+            }
+            "imported_by" => {
+                let sym = require_symbol()?;
+                json!({ "module": sym, "imported_by": graph.imported_by(sym) })
+            }
+            other => {
+                return Err(ToolError::InvalidArgs {
+                    message: format!("ast code_graph: unknown graph_op {other:?}"),
+                });
+            }
+        };
+
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        Ok(ToolOutput {
+            content: vec![ContentBlock::text(body)],
+            is_error: false,
+            metadata: json!({
+                "action": "code_graph",
+                "graph_op": graph_op,
+                "files_indexed": files_indexed,
+                "stats": stats,
             }),
             elapsed_ms: 0,
         })

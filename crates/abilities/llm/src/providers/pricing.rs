@@ -114,7 +114,7 @@ where
         }
         let output_price = output_opt
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or_else(|| input_price * 4.0);
+            .unwrap_or(input_price * 4.0);
         let bare = trimmed
             .rsplit_once('/')
             .map_or(trimmed.as_str(), |(_, m)| m)

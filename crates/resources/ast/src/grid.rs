@@ -291,6 +291,16 @@ impl LanguageGrid {
         self.specs.iter().map(|s| s.id.0).collect()
     }
 
+    /// 返回指定 grammar ID 对应的 `tree_sitter::Language`（供 Tree-sitter Query 等直接调用）。
+    pub fn language_for(&self, lang: LanguageId) -> Result<Language, AstError> {
+        let spec = self
+            .specs
+            .iter()
+            .find(|s| s.id == lang)
+            .ok_or_else(|| AstError::UnsupportedLanguage(lang.0.to_string()))?;
+        Ok((spec.language)())
+    }
+
     /// 解析源代码为 tree-sitter `Tree`：复用线程本地 `Parser` 实例，仅在切换语言时重设 grammar。
     pub fn parse(&self, lang: LanguageId, source: &str) -> Result<Tree, AstError> {
         let spec = self

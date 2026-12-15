@@ -147,6 +147,7 @@ pub fn apply_zhuye_config(
     if let Some(sink) = opts.telemetry {
         cfg = cfg.with_telemetry(Some(sink));
     }
+    let audit_log_ref = opts.audit_log.clone();
     if let Some(audit_log) = opts.audit_log {
         cfg = cfg.with_audit_log(Some(audit_log));
     }
@@ -170,13 +171,78 @@ pub fn apply_zhuye_config(
         .with_context_window_overrides(zhuye_cfg.effective_context_window_overrides(&model))
         .with_initial_effort(zhuye_cfg.resolve_reasoning_effort());
 
-    // `[web_search].api_key` → 工具级 env `BRAVE_API_KEY`（与调用方追加项合并）。
+    // `[web_search]` → 工具级 env（含 secret:// 引用解引用、多后端 FailoverChain 与代理配置）。
     let mut tool_env = opts.extra_tool_env;
-    if let Some(ws) = &zhuye_cfg.web_search
-        && let Some(key) = &ws.api_key
-        && !key.is_empty()
-    {
-        tool_env.insert("BRAVE_API_KEY".to_string(), key.clone());
+    if let Some(ws) = &zhuye_cfg.web_search {
+        let secrets_dir = crate::security::default_secrets_dir();
+        let resolve_opt = |raw: &Option<String>| -> Option<String> {
+            let trimmed = raw.as_deref()?.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match crate::security::resolve_secret_reference(
+                trimmed,
+                Some(secrets_dir.as_path()),
+                audit_log_ref.as_deref(),
+            ) {
+                Ok(val) => Some(val),
+                Err(e) => {
+                    tracing::warn!(error = %e, "解析 web_search secret 引用失败，跳过该后端字段");
+                    None
+                }
+            }
+        };
+        let brave_key = resolve_opt(&ws.api_key);
+        let tavily_key = resolve_opt(&ws.tavily_api_key);
+        if let Some(key) = &brave_key {
+            tool_env.insert("BRAVE_API_KEY".to_string(), key.clone());
+        }
+        if let Some(key) = &tavily_key {
+            tool_env.insert("TAVILY_API_KEY".to_string(), key.clone());
+        }
+        if let Some(proxy) = resolve_opt(&ws.proxy) {
+            tool_env.insert("WEB_SEARCH_PROXY".to_string(), proxy);
+        }
+        let mut chain: Vec<zhuye_tools::guards::web_guard::BackendConfig> = Vec::new();
+        for entry in &ws.backends {
+            if let Some(kind) = zhuye_tools::guards::web_guard::SearchBackend::parse(&entry.backend)
+            {
+                chain.push(zhuye_tools::guards::web_guard::BackendConfig {
+                    backend: kind,
+                    endpoint: entry.endpoint.clone(),
+                    api_key: resolve_opt(&entry.api_key).or_else(|| match kind {
+                        zhuye_tools::guards::web_guard::SearchBackend::Brave => brave_key.clone(),
+                        zhuye_tools::guards::web_guard::SearchBackend::Tavily => tavily_key.clone(),
+                        _ => None,
+                    }),
+                });
+            }
+        }
+        if chain.is_empty()
+            && let Some(kind_str) = ws.backend.as_deref()
+            && let Some(kind) = zhuye_tools::guards::web_guard::SearchBackend::parse(kind_str)
+        {
+            chain.push(zhuye_tools::guards::web_guard::BackendConfig {
+                backend: kind,
+                endpoint: ws.endpoint.clone(),
+                api_key: match kind {
+                    zhuye_tools::guards::web_guard::SearchBackend::Brave => brave_key,
+                    zhuye_tools::guards::web_guard::SearchBackend::Tavily => tavily_key,
+                    _ => brave_key.or(tavily_key),
+                },
+            });
+        } else if ws.endpoint.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+            tool_env.insert(
+                "SEARXNG_ENDPOINT".to_string(),
+                ws.endpoint.clone().unwrap_or_default(),
+            );
+        }
+        if !chain.is_empty()
+            && let Ok(serialized) =
+                serde_json::to_string(&zhuye_tools::guards::web_guard::FailoverChain::new(chain))
+        {
+            tool_env.insert("WEB_SEARCH_BACKENDS".to_string(), serialized);
+        }
     }
     if !tool_env.is_empty() {
         cfg = cfg.with_tool_env(tool_env);
@@ -199,7 +265,7 @@ pub fn apply_zhuye_config(
         && let Some(input_usd) = m.input_price_usd_per_mtok()
     {
         zhuye_llm::set_model_pricing_overrides(std::iter::once((
-            model.clone(),
+            model,
             input_usd,
             m.output_price_usd_per_mtok(),
         )));
@@ -330,4 +396,59 @@ pub fn default_tool_registry(
         gates,
     );
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zhuye_config::schema::integrations::{WebSearchBackendEntry, WebSearchSection};
+
+    #[test]
+    fn apply_zhuye_config_maps_web_search_failover_chain_and_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ZhuyeConfig {
+            web_search: Some(WebSearchSection {
+                api_key: Some("brave-k".to_string()),
+                tavily_api_key: Some("tavily-k".to_string()),
+                backend: Some("brave".to_string()),
+                endpoint: None,
+                backends: vec![
+                    WebSearchBackendEntry {
+                        backend: "brave".to_string(),
+                        endpoint: None,
+                        api_key: None,
+                    },
+                    WebSearchBackendEntry {
+                        backend: "tavily".to_string(),
+                        endpoint: None,
+                        api_key: None,
+                    },
+                ],
+                proxy: Some("http://127.0.0.1:8888".to_string()),
+            }),
+            ..Default::default()
+        };
+        let applied = apply_zhuye_config(
+            AgentConfig::new("mock/mock-1", dir.path()),
+            &cfg,
+            AgentConfigOptions::default(),
+        );
+        assert_eq!(
+            applied.tool_env.get("BRAVE_API_KEY").map(String::as_str),
+            Some("brave-k")
+        );
+        assert_eq!(
+            applied.tool_env.get("TAVILY_API_KEY").map(String::as_str),
+            Some("tavily-k")
+        );
+        assert_eq!(
+            applied.tool_env.get("WEB_SEARCH_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:8888")
+        );
+        let raw_chain = applied.tool_env.get("WEB_SEARCH_BACKENDS").unwrap();
+        let chain: zhuye_tools::guards::web_guard::FailoverChain =
+            serde_json::from_str(raw_chain).unwrap();
+        assert_eq!(chain.backends.len(), 2);
+        assert_eq!(chain.backends[1].api_key.as_deref(), Some("tavily-k"));
+    }
 }

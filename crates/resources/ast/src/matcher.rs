@@ -18,13 +18,14 @@
 //!
 //! `Search` action 把 `Vec<Hit>` 序列化成 JSON 文本返回 `ContentBlock::text`。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::Serialize;
-use tree_sitter::Tree;
+use tree_sitter::{Language, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::grid::{AstError, LanguageGrid, LanguageId};
 
@@ -40,6 +41,8 @@ pub enum CompiledPattern {
     Regex(Regex),
     /// `text:<literal>` —— 行级 `String::contains`。
     Text(String),
+    /// `query:<sexpr>` —— Tree-sitter S-expression 查询。
+    Query(String),
 }
 
 impl CompiledPattern {
@@ -48,11 +51,12 @@ impl CompiledPattern {
     /// - `kind:<x>` → `Kind(x)`
     /// - `regex:<x>` → `Regex(Regex::new(x)?)`
     /// - `text:<x>` → `Text(x)`
+    /// - `query:<x>` → `Query(x)`
     /// - 其他 → `AstError::BadPattern`
     pub fn compile(raw: &str) -> Result<Self, AstError> {
         let (prefix, body) = raw.split_once(':').ok_or_else(|| {
             AstError::BadPattern(format!(
-                "missing prefix; expected kind:<node> | regex:<re> | text:<literal>, got {raw:?}"
+                "missing prefix; expected kind:<node> | regex:<re> | text:<literal> | query:<sexpr>, got {raw:?}"
             ))
         })?;
         let body = body.trim();
@@ -67,8 +71,9 @@ impl CompiledPattern {
                 .map(Self::Regex)
                 .map_err(|e| AstError::BadPattern(format!("regex compile: {e}"))),
             "text" => Ok(Self::Text(body.to_string())),
+            "query" => Ok(Self::Query(body.to_string())),
             other => Err(AstError::BadPattern(format!(
-                "unknown prefix {other:?}; expected kind | regex | text"
+                "unknown prefix {other:?}; expected kind | regex | text | query"
             ))),
         }
     }
@@ -194,6 +199,119 @@ fn walk_regex(
 /// `target/` / `node_modules`,这里显式跳过。
 const TEXT_IGNORE_DIRS: &[&str] = &["target", "node_modules", ".git"];
 
+/// 在已 parse 的 `Tree` 上跑 Tree-sitter S-expression `query:<sexpr>`。
+///
+/// 若 `sexpr` 未写明 `@capture`（例如 `(function_item)`），自动补全 `[@_match]` 捕获外层节点；
+/// 已写明 `@name` 时按 capture 顺序收集并按 `(line, col, kind)` 去重。
+pub fn search_query(
+    tree: &Tree,
+    lang: &Language,
+    source: &str,
+    sexpr: &str,
+) -> Result<Vec<Hit>, AstError> {
+    let compiled = Query::new(lang, sexpr)
+        .map_err(|e| AstError::BadPattern(format!("invalid tree-sitter query: {e}")))?;
+    let query = if compiled.capture_names().is_empty() {
+        let wrapped = format!("[{sexpr}] @_match");
+        Query::new(lang, &wrapped).unwrap_or(compiled)
+    } else {
+        compiled
+    };
+
+    let lines: Vec<&str> = source.lines().collect();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut seen: BTreeSet<(usize, usize, String)> = BTreeSet::new();
+    let mut hits = Vec::new();
+    while let Some(m) = matches.next() {
+        for cap in m.captures {
+            let start = cap.node.start_position();
+            let line = start.row + 1;
+            let col = start.column + 1;
+            let kind = cap.node.kind().to_string();
+            if !seen.insert((line, col, kind.clone())) {
+                continue;
+            }
+            let line_text = lines
+                .get(start.row)
+                .copied()
+                .unwrap_or("")
+                .trim_end()
+                .to_string();
+            hits.push(Hit {
+                file: String::new(),
+                line,
+                col,
+                kind,
+                text: line_text,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn matches_include(path: &Path, include: Option<&str>) -> bool {
+    let Some(glob) = include else {
+        return true;
+    };
+    // review 修复:`trim_start_matches("*.")` 会把 `"*.rs"` 剥成
+    // `"rs"` 再做 ends_with,名为 `errors` / `managers`(不带点)
+    // 的文件被误命中。改按 `.ext` 带点比较。
+    let path_s = path.to_string_lossy();
+    let dotted = format!(".{}", glob.trim_start_matches("*."));
+    path_s.ends_with(&dotted) || path_s.ends_with(glob)
+}
+
+/// 在目录树内按 AST pattern（`kind:` / `regex:` / `query:`）跨文件搜索，自动按扩展名选 grammar 并跳过无 grammar 文件。
+pub fn search_tree_files(
+    grid: &LanguageGrid,
+    root: &Path,
+    pattern: &CompiledPattern,
+    include: Option<&str>,
+    max_results: usize,
+) -> Result<Vec<Hit>, AstError> {
+    if max_results == 0 {
+        return Ok(Vec::new());
+    }
+    let mut hits: Vec<Hit> = Vec::new();
+    let walker = WalkBuilder::new(root)
+        .standard_filters(true)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !TEXT_IGNORE_DIRS.iter().any(|d| name == *d)
+        })
+        .build();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if !matches_include(path, include) {
+            continue;
+        }
+        let Some(lang) = grid.for_ext(path) else {
+            continue;
+        };
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        let file_hits = search_in_tree(grid, lang, &source, pattern)?;
+        let display = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        for mut hit in file_hits {
+            hit.file = display.clone();
+            hits.push(hit);
+            if hits.len() >= max_results {
+                return Ok(hits);
+            }
+        }
+    }
+    Ok(hits)
+}
+
 /// 走 workspace 收集 `String::contains` 命中(`text:` 模式)。
 ///
 /// `text:` 模式不解析 AST,只对每行做子串匹配;`Hit::kind` 留空。
@@ -221,15 +339,8 @@ pub fn search_text(
             continue;
         }
         let path = entry.path();
-        if let Some(glob) = include {
-            // review 修复:`trim_start_matches("*.")` 会把 `"*.rs"` 剥成
-            // `"rs"` 再做 ends_with,名为 `errors` / `managers`(不带点)
-            // 的文件被误命中。改按 `.ext` 带点比较。
-            let path_s = path.to_string_lossy();
-            let dotted = format!(".{}", glob.trim_start_matches("*."));
-            if !path_s.ends_with(&dotted) && !path_s.ends_with(glob) {
-                continue;
-            }
+        if !matches_include(path, include) {
+            continue;
         }
         let Ok(text) = fs::read_to_string(path) else {
             continue;
@@ -263,12 +374,16 @@ pub fn search_in_tree(
     pattern: &CompiledPattern,
 ) -> Result<Vec<Hit>, AstError> {
     let tree = grid.parse(lang, source)?;
-    Ok(match pattern {
-        CompiledPattern::Kind(k) => search_kind(&tree, source, k),
-        CompiledPattern::Regex(re) => search_regex(&tree, source, re),
+    match pattern {
+        CompiledPattern::Kind(k) => Ok(search_kind(&tree, source, k)),
+        CompiledPattern::Regex(re) => Ok(search_regex(&tree, source, re)),
+        CompiledPattern::Query(sexpr) => {
+            let ts_lang = grid.language_for(lang)?;
+            search_query(&tree, &ts_lang, source, sexpr)
+        }
         // text: 在调用方单独处理(需要 walk 文件系统)
-        CompiledPattern::Text(_) => Vec::new(),
-    })
+        CompiledPattern::Text(_) => Ok(Vec::new()),
+    }
 }
 
 #[cfg(test)]

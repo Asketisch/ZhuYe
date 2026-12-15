@@ -151,6 +151,104 @@ fn walk_collect(
     }
 }
 
+/// AST 感知符号重命名：仅替换抽象语法树中的标识符节点（跳过注释与字符串/字符字面量）。
+///
+/// 相比正则 `\b<from>\b`，可彻底避免误伤注释文本与字符串字面量；在包含局部语法错误的容错树里，
+/// 仍对顶层已解析出的 identifier / type_identifier / field_identifier 等节点生效。
+pub fn apply_ast_rename(
+    source: &str,
+    tree: &tree_sitter::Tree,
+    from: &str,
+    to: &str,
+) -> Result<(String, String, usize), AstError> {
+    if from.is_empty() {
+        return Err(AstError::BadPattern("rename_symbol: from is empty".into()));
+    }
+    if from == to {
+        return Ok((source.to_string(), String::new(), 0));
+    }
+    let mut ranges = Vec::new();
+    let mut cursor = tree.walk();
+    collect_ast_identifier_ranges(&mut cursor, source, from, false, &mut ranges);
+    let count = ranges.len();
+    if count == 0 {
+        return Ok((source.to_string(), String::new(), 0));
+    }
+    let new_source = splice_replacements(source, &ranges, to);
+    let diff = TextDiff::from_lines(source, &new_source);
+    let unified = format!("{}", diff.unified_diff());
+    Ok((new_source, unified, count))
+}
+
+fn is_non_code_literal_or_comment(kind: &str) -> bool {
+    matches!(
+        kind,
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "doc_comment"
+            | "string_literal"
+            | "raw_string_literal"
+            | "char_literal"
+            | "string_content"
+            | "string_fragment"
+            | "interpreted_string_literal"
+            | "verbatim_string_literal"
+            | "heredoc_body"
+            | "escape_sequence"
+    )
+}
+
+fn is_identifier_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "shorthand_field_identifier"
+            | "shorthand_field_initializer"
+            | "property_identifier"
+            | "namespace_identifier"
+            | "simple_identifier"
+            | "label"
+            | "constant"
+    )
+}
+
+fn collect_ast_identifier_ranges(
+    cursor: &mut tree_sitter::TreeCursor<'_>,
+    source: &str,
+    from: &str,
+    in_non_code: bool,
+    ranges: &mut Vec<ByteRange>,
+) {
+    let node = cursor.node();
+    let next_non_code = in_non_code || is_non_code_literal_or_comment(node.kind());
+    if next_non_code {
+        return;
+    }
+    if node.child_count() == 0
+        && is_identifier_node_kind(node.kind())
+        && let Ok(text) = node.utf8_text(source.as_bytes())
+        && text == from
+    {
+        ranges.push(ByteRange {
+            start: node.start_byte(),
+            end: node.end_byte(),
+        });
+        return;
+    }
+    if cursor.goto_first_child() {
+        loop {
+            collect_ast_identifier_ranges(cursor, source, from, next_non_code, ranges);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
+    }
+}
+
 /// `RenameSymbol` action 核心逻辑:单文件 word-boundary 正则替换。
 ///
 /// 用 `\b<from>\b` 强制整词匹配,避免 `foo` 匹配到 `foobar`;接受编译后

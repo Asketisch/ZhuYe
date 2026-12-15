@@ -46,9 +46,12 @@ pub mod refactor;
 pub mod tool;
 
 pub use action::AstAction;
-pub use edit::{apply_rename, apply_replace};
+pub use edit::{apply_ast_rename, apply_rename, apply_replace};
 pub use graph::{CodeGraph, FileIndex, GraphStats, ImpactReport, ImportEdge, SymbolDef, SymbolRef};
 pub use grid::{AstError, LanguageGrid, LanguageId, LanguageSpec};
-pub use matcher::{CompiledPattern, Hit, search_in_tree, search_kind, search_regex, search_text};
+pub use matcher::{
+    CompiledPattern, Hit, search_in_tree, search_kind, search_query, search_regex, search_text,
+    search_tree_files,
+};
 pub use refactor::{FileRenameOutcome, RenamePlan, rename_across_files, validate_syntax};
 pub use tool::AstTool;

@@ -63,7 +63,13 @@ fn parameters_schema_has_action_required() {
     let values: Vec<&str> = enums.iter().filter_map(|v| v.as_str()).collect();
     assert_eq!(
         values,
-        vec!["list_languages", "search", "replace", "rename_symbol"]
+        vec![
+            "list_languages",
+            "search",
+            "replace",
+            "rename_symbol",
+            "code_graph"
+        ]
     );
 }
 
@@ -726,4 +732,131 @@ async fn replace_and_rename_validate_args_and_sandbox_before_approval() {
     .expect_err("空 from 应报错");
     assert!(matches!(err, ToolError::InvalidArgs { .. }));
     assert!(rx.try_recv().is_err(), "空 from 不得触发审批弹窗");
+}
+
+#[tokio::test]
+async fn search_query_and_multifile_directory_work() {
+    let ws = tmp_workspace();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::write(ws.join("src/b.rs"), "fn beta() { alpha(); }\n").unwrap();
+    std::fs::write(ws.join("src/readme.txt"), "fn not_rust() {}\n").unwrap();
+    let tool = AstTool::new();
+
+    // 1. query:<sexpr> 跨目录匹配 Rust 函数名
+    let out = tool
+        .execute(
+            make_ctx(&ws),
+            json!({
+                "action": "search",
+                "pattern": "query:(function_item name: (identifier) @fn)",
+            }),
+        )
+        .await
+        .expect("query search");
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.metadata["count"].as_u64(), Some(2), "{out:?}");
+    assert_eq!(out.metadata["mode"], "query");
+
+    // 2. kind:<node> 传入目录时跨多文件检索
+    let out_dir = tool
+        .execute(
+            make_ctx(&ws),
+            json!({
+                "action": "search",
+                "path": "src",
+                "pattern": "kind:function_item",
+            }),
+        )
+        .await
+        .expect("dir kind search");
+    assert_eq!(out_dir.metadata["count"].as_u64(), Some(2));
+}
+
+#[tokio::test]
+async fn rename_symbol_skips_comments_and_strings_and_aborts_on_syntax_error() {
+    let ws = tmp_workspace();
+    std::fs::write(
+        ws.join("a.rs"),
+        "// foo in comment\nfn foo() -> &'static str {\n    \"foo in string\"\n}\nfn caller() { foo(); }\n",
+    )
+    .unwrap();
+    let tool = AstTool::new();
+
+    // 1. 重命名非法标识符会因语法预校验失败而在写盘前中止
+    let err = tool
+        .execute(
+            make_ctx(&ws),
+            json!({
+                "action": "rename_symbol",
+                "path": "a.rs",
+                "from": "foo",
+                "to": "123invalid",
+            }),
+        )
+        .await
+        .expect_err("invalid identifier rename must abort before write");
+    assert!(matches!(err, ToolError::InvalidArgs { .. }), "{err:?}");
+    let untouched = std::fs::read_to_string(ws.join("a.rs")).unwrap();
+    assert!(untouched.contains("fn foo()"));
+
+    // 2. 合法 AST 重命名：跳过注释与字符串字面量，仅改代码标识符
+    let out = tool
+        .execute(
+            make_ctx(&ws),
+            json!({
+                "action": "rename_symbol",
+                "path": "a.rs",
+                "from": "foo",
+                "to": "bar",
+            }),
+        )
+        .await
+        .expect("ast rename");
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.metadata["replacements"].as_u64(), Some(2));
+    let updated = std::fs::read_to_string(ws.join("a.rs")).unwrap();
+    assert!(
+        updated.contains("// foo in comment"),
+        "注释不应被改: {updated}"
+    );
+    assert!(
+        updated.contains("\"foo in string\""),
+        "字符串不应被改: {updated}"
+    );
+    assert!(updated.contains("fn bar()"));
+    assert!(updated.contains("bar();"));
+}
+
+#[tokio::test]
+async fn code_graph_returns_definitions_callers_and_impact() {
+    let ws = tmp_workspace();
+    std::fs::write(ws.join("def.rs"), "pub fn target_fn() -> i32 { 1 }\n").unwrap();
+    std::fs::write(ws.join("caller.rs"), "fn main() { let _ = target_fn(); }\n").unwrap();
+    let tool = AstTool::new();
+
+    let out = tool
+        .execute(
+            make_ctx(&ws),
+            json!({
+                "action": "code_graph",
+                "graph_op": "impact",
+                "symbol": "target_fn",
+            }),
+        )
+        .await
+        .expect("code_graph impact");
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.metadata["action"], "code_graph");
+    assert_eq!(out.metadata["files_indexed"].as_u64(), Some(2));
+    let body = match &out.content[0] {
+        zhuye_protocol::ContentBlock::Text { text } => text,
+        other => panic!("unexpected content: {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["impact"]["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        parsed["impact"]["affected_files"].as_array().unwrap().len(),
+        1
+    );
 }

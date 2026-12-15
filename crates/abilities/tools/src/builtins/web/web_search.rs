@@ -34,9 +34,14 @@ use serde_json::Value;
 use url::Url;
 
 use crate::builtins::web::url_safety::sanitize_url_for_metadata;
+use crate::guards::web_guard::{
+    BackendConfig, FailoverChain, ProxyConfig, SearchBackend, redact_url_params,
+};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
+const DUCKDUCKGO_ENDPOINT: &str = "https://api.duckduckgo.com/";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_COUNT: usize = 5;
 const MAX_COUNT: usize = 20;
@@ -44,6 +49,13 @@ const MAX_COUNT: usize = 20;
 const MAX_OUTPUT_CHARS: usize = 8_000;
 /// 单次响应最大读取字节数 —— 超过即截断并在 metadata.truncated 标记。
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct SearchHit {
+    title: String,
+    url: String,
+    snippet: String,
+}
 
 pub struct WebSearchTool {
     client: reqwest::Client,
@@ -57,6 +69,161 @@ impl WebSearchTool {
             .build()
             .expect("reqwest client build");
         Self { client }
+    }
+
+    fn resolve_var(ctx: &ToolContext, key: &str) -> Option<String> {
+        ctx.env
+            .get(key)
+            .cloned()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+    }
+
+    fn resolve_chain(ctx: &ToolContext, requested: Option<SearchBackend>) -> Vec<BackendConfig> {
+        let mut candidates = Vec::new();
+        if let Some(raw) = Self::resolve_var(ctx, "WEB_SEARCH_BACKENDS")
+            && let Ok(chain) = serde_json::from_str::<FailoverChain>(&raw)
+        {
+            candidates.extend(chain.backends);
+        }
+        if let Some(key) = Self::resolve_var(ctx, "BRAVE_API_KEY")
+            && !candidates
+                .iter()
+                .any(|c| c.backend == SearchBackend::Brave && c.is_usable())
+        {
+            candidates.push(BackendConfig {
+                backend: SearchBackend::Brave,
+                endpoint: Self::resolve_var(ctx, "BRAVE_ENDPOINT"),
+                api_key: Some(key),
+            });
+        }
+        if let Some(key) = Self::resolve_var(ctx, "TAVILY_API_KEY")
+            && !candidates
+                .iter()
+                .any(|c| c.backend == SearchBackend::Tavily && c.is_usable())
+        {
+            candidates.push(BackendConfig {
+                backend: SearchBackend::Tavily,
+                endpoint: Self::resolve_var(ctx, "TAVILY_ENDPOINT"),
+                api_key: Some(key),
+            });
+        }
+        if let Some(ep) = Self::resolve_var(ctx, "SEARXNG_ENDPOINT")
+            && !candidates
+                .iter()
+                .any(|c| c.backend == SearchBackend::SearXNG && c.is_usable())
+        {
+            candidates.push(BackendConfig {
+                backend: SearchBackend::SearXNG,
+                endpoint: Some(ep),
+                api_key: None,
+            });
+        }
+        if let Some(ep) = Self::resolve_var(ctx, "WEB_SEARCH_CUSTOM_ENDPOINT")
+            && let Some(key) = Self::resolve_var(ctx, "WEB_SEARCH_CUSTOM_API_KEY")
+            && !candidates
+                .iter()
+                .any(|c| c.backend == SearchBackend::Custom && c.is_usable())
+        {
+            candidates.push(BackendConfig {
+                backend: SearchBackend::Custom,
+                endpoint: Some(ep),
+                api_key: Some(key),
+            });
+        }
+        if Self::resolve_var(ctx, "WEB_SEARCH_ALLOW_DUCKDUCKGO").as_deref() == Some("1")
+            && !candidates
+                .iter()
+                .any(|c| c.backend == SearchBackend::DuckDuckGo)
+        {
+            candidates.push(BackendConfig::new(SearchBackend::DuckDuckGo));
+        }
+
+        if let Some(want) = requested {
+            let mut filtered: Vec<BackendConfig> = candidates
+                .into_iter()
+                .filter(|c| c.backend == want)
+                .collect();
+            if filtered.is_empty() && want == SearchBackend::DuckDuckGo {
+                filtered.push(BackendConfig::new(SearchBackend::DuckDuckGo));
+            }
+            return filtered;
+        }
+        candidates
+    }
+
+    fn backend_endpoint(cfg: &BackendConfig) -> &str {
+        match cfg.backend {
+            SearchBackend::Brave => cfg.endpoint.as_deref().unwrap_or(BRAVE_ENDPOINT),
+            SearchBackend::Tavily => cfg.endpoint.as_deref().unwrap_or(TAVILY_ENDPOINT),
+            SearchBackend::DuckDuckGo => cfg.endpoint.as_deref().unwrap_or(DUCKDUCKGO_ENDPOINT),
+            SearchBackend::SearXNG | SearchBackend::Custom => cfg.endpoint.as_deref().unwrap_or(""),
+        }
+    }
+
+    fn resolve_proxy_config(ctx: &ToolContext) -> ProxyConfig {
+        let explicit = Self::resolve_var(ctx, "WEB_SEARCH_PROXY");
+        let http_proxy = explicit
+            .clone()
+            .or_else(|| Self::resolve_var(ctx, "HTTP_PROXY"))
+            .or_else(|| Self::resolve_var(ctx, "http_proxy"));
+        let https_proxy = explicit
+            .or_else(|| Self::resolve_var(ctx, "HTTPS_PROXY"))
+            .or_else(|| Self::resolve_var(ctx, "https_proxy"));
+        let no_proxy = Self::resolve_var(ctx, "NO_PROXY")
+            .or_else(|| Self::resolve_var(ctx, "no_proxy"))
+            .map_or_default(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        ProxyConfig {
+            http_proxy,
+            https_proxy,
+            no_proxy,
+            use_system_ca: false,
+        }
+    }
+
+    fn client_for_endpoint(
+        &self,
+        proxy_cfg: &ProxyConfig,
+        endpoint: &str,
+        timeout: Duration,
+    ) -> reqwest::Client {
+        let parsed = Url::parse(endpoint).ok();
+        let host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .unwrap_or_default();
+        if host.is_empty() || !proxy_cfg.should_proxy(host) {
+            return self.client.clone();
+        }
+        let scheme = parsed.as_ref().map_or("https", |u| u.scheme());
+        let proxy_url = if scheme == "http" {
+            proxy_cfg
+                .http_proxy
+                .as_ref()
+                .or(proxy_cfg.https_proxy.as_ref())
+        } else {
+            proxy_cfg
+                .https_proxy
+                .as_ref()
+                .or(proxy_cfg.http_proxy.as_ref())
+        };
+        let Some(proxy_url) = proxy_url else {
+            return self.client.clone();
+        };
+        let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
+            return self.client.clone();
+        };
+        reqwest::Client::builder()
+            .user_agent("ZhuYe/1.0 (web_search)")
+            .timeout(timeout)
+            .proxy(proxy)
+            .build()
+            .unwrap_or_else(|_| self.client.clone())
     }
 }
 
@@ -82,6 +249,11 @@ impl Tool for WebSearchTool {
             "properties": {
                 "query": {"type": "string", "description": "Search query (non-empty)"},
                 "count": {"type": "integer", "description": "Result count (default 5, max 20)"},
+                "backend": {
+                    "type": "string",
+                    "enum": ["brave", "tavily", "searxng", "duckduckgo", "custom"],
+                    "description": "Optional preferred search backend override"
+                },
             },
             "required": ["query"],
         })
@@ -115,33 +287,34 @@ impl Tool for WebSearchTool {
             .and_then(|v| v.as_u64())
             .map_or(DEFAULT_COUNT, |n| (n as usize).clamp(1, MAX_COUNT));
 
-        let api_key = ctx
-            .env
-            .get("BRAVE_API_KEY")
-            .cloned()
-            .filter(|k| !k.is_empty())
-            .or_else(|| {
-                std::env::var("BRAVE_API_KEY")
-                    .ok()
-                    .filter(|k| !k.is_empty())
-            })
-            .ok_or_else(|| {
-                ToolError::Execution(
-                    "BRAVE_API_KEY not set (configure via config.toml [web_search].api_key \
-                     or export BRAVE_API_KEY)"
-                        .into(),
-                )
-            })?;
+        let requested_backend = match args.get("backend").and_then(|v| v.as_str()) {
+            Some(raw) => Some(
+                SearchBackend::parse(raw).ok_or_else(|| ToolError::InvalidArgs {
+                    message: format!("unknown web_search backend: {raw}"),
+                })?,
+            ),
+            None => None,
+        };
+
+        let chain: Vec<BackendConfig> = Self::resolve_chain(&ctx, requested_backend)
+            .into_iter()
+            .filter(BackendConfig::is_usable)
+            .collect();
+        if chain.is_empty() {
+            return Err(ToolError::Execution(
+                "No usable web_search backend configured (set BRAVE_API_KEY, TAVILY_API_KEY, \
+                 SEARXNG_ENDPOINT, or configure [web_search].backends)"
+                    .into(),
+            ));
+        }
 
         let timeout = DEFAULT_TIMEOUT.min(if ctx.timeout.is_zero() {
             DEFAULT_TIMEOUT
         } else {
             ctx.timeout
         });
+        let proxy_cfg = Self::resolve_proxy_config(&ctx);
 
-        // 顶层 span:`query` 与 `count` 是入参常量,直接 record;`returned` /
-        // `status` / `truncated` 在请求结束后回填,便于事后追查 agent
-        // 究竟搜了什么、命中几条、最终状态码多少。
         let span = tracing::info_span!(
             "web_search.execute",
             query = %query,
@@ -152,114 +325,275 @@ impl Tool for WebSearchTool {
         );
         let _enter = span.enter();
 
-        if !ctx.os_sandbox_network_allowlist.is_empty() {
-            let policy = zhuye_sandbox::EgressPolicy::Allowlist {
-                domains: ctx.os_sandbox_network_allowlist.clone(),
-            };
-            let host = zhuye_sandbox::host_of(BRAVE_ENDPOINT).unwrap_or_default();
-            let dec = policy.check(&host);
-            if !dec.allowed {
-                return Err(ToolError::PermissionDenied { reason: dec.reason });
+        let mut errors = Vec::new();
+        let mut attempts = 0usize;
+        for cfg in &chain {
+            attempts += 1;
+            let endpoint = Self::backend_endpoint(cfg);
+            if !ctx.os_sandbox_network_allowlist.is_empty() {
+                let policy = zhuye_sandbox::EgressPolicy::Allowlist {
+                    domains: ctx.os_sandbox_network_allowlist.clone(),
+                };
+                let host = zhuye_sandbox::host_of(endpoint).unwrap_or_default();
+                let dec = policy.check(&host);
+                if !dec.allowed {
+                    return Err(ToolError::PermissionDenied { reason: dec.reason });
+                }
+            }
+            let http = self.client_for_endpoint(&proxy_cfg, endpoint, timeout);
+            match execute_backend(&http, cfg, endpoint, query, count, timeout).await {
+                Ok((hits, truncated_body, status_code)) => {
+                    tracing::Span::current().record("status", status_code);
+                    tracing::Span::current().record("truncated", truncated_body);
+
+                    let mut text = String::new();
+                    let mut emitted = 0usize;
+                    for h in hits.iter().take(count) {
+                        let safe_url = match Url::parse(&h.url) {
+                            Ok(parsed) => redact_url_params(&sanitize_url_for_metadata(&parsed)),
+                            Err(_) => String::new(),
+                        };
+                        text.push_str(&format!(
+                            "{}. {}\n   {safe_url}\n   {}\n\n",
+                            emitted + 1,
+                            h.title,
+                            h.snippet
+                        ));
+                        emitted += 1;
+                        if text.len() >= MAX_OUTPUT_CHARS {
+                            text.push_str("[... truncated ...]");
+                            break;
+                        }
+                    }
+                    if text.is_empty() {
+                        text = "(no results)".into();
+                    }
+                    tracing::Span::current().record("returned", emitted as u64);
+
+                    return Ok(ToolOutput {
+                        content: vec![zhuye_protocol::ContentBlock::text(text)],
+                        is_error: false,
+                        metadata: serde_json::json!({
+                            "query": query,
+                            "requested": count,
+                            "returned": emitted,
+                            "provider": cfg.backend.as_str(),
+                            "attempts": attempts,
+                            "truncated": truncated_body,
+                        }),
+                        elapsed_ms: 0,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        backend = cfg.backend.as_str(),
+                        error = %e,
+                        "web_search backend failed, trying next in failover chain"
+                    );
+                    errors.push(format!("{}: {e}", cfg.backend.as_str()));
+                }
             }
         }
 
-        let resp = tokio::time::timeout(
-            timeout,
-            self.client
-                .get(BRAVE_ENDPOINT)
-                .header("X-Subscription-Token", api_key)
+        Err(ToolError::Io(format!(
+            "all web_search backends failed ({}): {}",
+            chain.len(),
+            errors.join("; ")
+        )))
+    }
+}
+
+async fn read_bounded_json(
+    mut resp: reqwest::Response,
+    label: &str,
+) -> Result<(Value, bool, u16), ToolError> {
+    let status = resp.status();
+    let code = status.as_u16();
+    if !status.is_success() {
+        return Err(ToolError::Io(format!("{label} API HTTP {status}")));
+    }
+    let mut bytes = Vec::new();
+    let mut truncated_body = false;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ToolError::Io(format!("{label} body read: {e}")))?
+    {
+        if bytes.len() + chunk.len() > MAX_BODY_BYTES {
+            let remaining = MAX_BODY_BYTES.saturating_sub(bytes.len());
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated_body = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| ToolError::Io(format!("{label} json decode: {e}")))?;
+    Ok((body, truncated_body, code))
+}
+
+async fn execute_backend(
+    client: &reqwest::Client,
+    cfg: &BackendConfig,
+    endpoint: &str,
+    query: &str,
+    count: usize,
+    timeout: Duration,
+) -> Result<(Vec<SearchHit>, bool, u16), ToolError> {
+    let api_key = cfg.api_key.as_deref().unwrap_or("");
+    let send_fut = match cfg.backend {
+        SearchBackend::Brave => client
+            .get(endpoint)
+            .header("X-Subscription-Token", api_key)
+            .header("Accept", "application/json")
+            .query(&[("q", query), ("count", &count.to_string())])
+            .send(),
+        SearchBackend::Tavily => client
+            .post(endpoint)
+            .json(&serde_json::json!({
+                "api_key": api_key,
+                "query": query,
+                "max_results": count,
+            }))
+            .send(),
+        SearchBackend::SearXNG => {
+            let base = endpoint.trim_end_matches('/');
+            let search_url = if base.ends_with("/search") {
+                base.to_string()
+            } else {
+                format!("{base}/search")
+            };
+            client
+                .get(search_url)
                 .header("Accept", "application/json")
-                .query(&[("q", query), ("count", &count.to_string())])
-                .send(),
-        )
+                .query(&[("q", query), ("format", "json")])
+                .send()
+        }
+        SearchBackend::DuckDuckGo => client
+            .get(endpoint)
+            .header("Accept", "application/json")
+            .query(&[
+                ("q", query),
+                ("format", "json"),
+                ("no_html", "1"),
+                ("skip_disambig", "1"),
+            ])
+            .send(),
+        SearchBackend::Custom => {
+            let mut req = client.post(endpoint).json(&serde_json::json!({
+                "query": query,
+                "count": count,
+            }));
+            if !api_key.is_empty() {
+                req = req.bearer_auth(api_key);
+            }
+            req.send()
+        }
+    };
+
+    let resp = tokio::time::timeout(timeout, send_fut)
         .await
         .map_err(|_| ToolError::Timeout {
             elapsed_ms: timeout.as_millis() as u64,
         })?
-        .map_err(|e| ToolError::Io(format!("brave request: {e}")))?;
+        .map_err(|e| ToolError::Io(format!("{} request: {e}", cfg.backend.as_str())))?;
 
-        let status = resp.status();
-        tracing::Span::current().record("status", status.as_u16());
+    let (body, truncated, code) = read_bounded_json(resp, cfg.backend.as_str()).await?;
+    let hits = parse_backend_hits(cfg.backend, &body);
+    Ok((hits, truncated, code))
+}
 
-        if !status.is_success() {
-            return Err(ToolError::Io(format!("Brave API HTTP {status}")));
-        }
-
-        // 累积 body 直到 MAX_BODY_BYTES 上限(reqwest 0.12 不直接提供
-        // bytes_with_limit,故手动用 chunk() 累加),防止 server misconfig /
-        // 大响应 OOM。
-        let mut bytes = Vec::new();
-        let mut truncated_body = false;
-        let mut resp = resp;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| ToolError::Io(format!("body read: {e}")))?
-        {
-            if bytes.len() + chunk.len() > MAX_BODY_BYTES {
-                let remaining = MAX_BODY_BYTES.saturating_sub(bytes.len());
-                bytes.extend_from_slice(&chunk[..remaining]);
-                truncated_body = true;
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        tracing::Span::current().record("truncated", truncated_body);
-
-        let body: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| ToolError::Io(format!("brave json decode: {e}")))?;
-
-        let results = body
+fn parse_backend_hits(backend: SearchBackend, body: &Value) -> Vec<SearchHit> {
+    match backend {
+        SearchBackend::Brave => body
             .get("web")
             .and_then(|w| w.get("results"))
             .and_then(|r| r.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let mut text = String::new();
-        let mut emitted = 0usize;
-        for r in results.iter().take(count) {
-            let title = r
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(no title)");
-            // URL 消毒:parse + 剥 query / fragment / userinfo,避免
-            // spammed SEO 结果 / 内网文档站带 `?token=…` / `#access_token=…`
-            // 之类敏感字段被 LLM 当作输入读取。web_search 是 Auto 权限,
-            // 没有 Prompt 门,这一步是工具内部的最后一道防线。
-            let raw_url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let safe_url = match Url::parse(raw_url) {
-                Ok(parsed) => sanitize_url_for_metadata(&parsed),
-                Err(_) => String::new(), // 解析失败时不让垃圾字符串进 LLM context
-            };
-            let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("");
-            text.push_str(&format!(
-                "{}. {title}\n   {safe_url}\n   {desc}\n\n",
-                emitted + 1
-            ));
-            emitted += 1;
-            if text.len() >= MAX_OUTPUT_CHARS {
-                text.push_str("[... truncated ...]");
-                break;
-            }
-        }
-        if text.is_empty() {
-            text = "(no results)".into();
-        }
-        tracing::Span::current().record("returned", emitted as u64);
-
-        Ok(ToolOutput {
-            content: vec![zhuye_protocol::ContentBlock::text(text)],
-            is_error: false,
-            metadata: serde_json::json!({
-                "query": query,
-                "requested": count,
-                "returned": emitted,
-                "provider": "brave",
-                "truncated": truncated_body,
+            .map_or_default(|arr| {
+                arr.iter()
+                    .map(|r| SearchHit {
+                        title: r
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(no title)")
+                            .to_string(),
+                        url: r
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        snippet: r
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
             }),
-            elapsed_ms: 0,
-        })
+        SearchBackend::Tavily | SearchBackend::SearXNG | SearchBackend::Custom => body
+            .get("results")
+            .and_then(|r| r.as_array())
+            .map_or_default(|arr| {
+                arr.iter()
+                    .map(|r| SearchHit {
+                        title: r
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(no title)")
+                            .to_string(),
+                        url: r
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        snippet: r
+                            .get("content")
+                            .or_else(|| r.get("description"))
+                            .or_else(|| r.get("snippet"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
+            }),
+        SearchBackend::DuckDuckGo => {
+            let mut hits = Vec::new();
+            let abstract_url = body
+                .get("AbstractURL")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let abstract_text = body
+                .get("AbstractText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !abstract_url.is_empty() || !abstract_text.is_empty() {
+                hits.push(SearchHit {
+                    title: body
+                        .get("Heading")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("DuckDuckGo Summary")
+                        .to_string(),
+                    url: abstract_url.to_string(),
+                    snippet: abstract_text.to_string(),
+                });
+            }
+            if let Some(topics) = body.get("RelatedTopics").and_then(|v| v.as_array()) {
+                for t in topics {
+                    if let (Some(url), Some(text)) = (
+                        t.get("FirstURL").and_then(|v| v.as_str()),
+                        t.get("Text").and_then(|v| v.as_str()),
+                    ) {
+                        hits.push(SearchHit {
+                            title: text.chars().take(80).collect(),
+                            url: url.to_string(),
+                            snippet: text.to_string(),
+                        });
+                    }
+                }
+            }
+            hits
+        }
     }
 }
 
@@ -490,5 +824,76 @@ mod tests {
                 "URL should have no `#` (sanitization regressed): {url}\nbody={body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failover_chain_falls_back_from_failing_brave_to_tavily() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ok_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "results": [
+                        {"title": "Tavily Hit", "url": "https://example.com/doc?token=secret", "content": "ok snippet"}
+                    ]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let chain = FailoverChain::new(vec![
+            BackendConfig {
+                backend: SearchBackend::Brave,
+                endpoint: Some(format!("http://{bad_addr}/search")),
+                api_key: Some("brave-test".into()),
+            },
+            BackendConfig {
+                backend: SearchBackend::Tavily,
+                endpoint: Some(format!("http://{ok_addr}/search")),
+                api_key: Some("tavily-test".into()),
+            },
+        ]);
+        let mut env = HashMap::new();
+        env.insert(
+            "WEB_SEARCH_BACKENDS".into(),
+            serde_json::to_string(&chain).unwrap(),
+        );
+        let t = WebSearchTool::new();
+        let out = t
+            .execute(
+                make_ctx_with_env(env),
+                serde_json::json!({"query": "rust ast"}),
+            )
+            .await
+            .expect("failover to tavily should succeed");
+        assert_eq!(out.metadata["provider"], "tavily");
+        assert_eq!(out.metadata["attempts"], 2);
+        let text = match &out.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.as_str(),
+            _ => panic!("expected text"),
+        };
+        assert!(text.contains("Tavily Hit"));
+        assert!(!text.contains("token=secret"));
     }
 }

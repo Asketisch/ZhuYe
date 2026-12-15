@@ -184,9 +184,29 @@ fn default_acp_bind() -> String {
     ACP_DEFAULT_BIND.into()
 }
 
-/// `[web_search]` 段。控制 Brave Search API key 等参数。
+/// `[web_search]` 单个备用后端条目。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WebSearchBackendEntry {
+    pub backend: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// `[web_search]` 段。控制 Brave / Tavily / SearXNG / DuckDuckGo / Custom 多后端故障切换。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WebSearchSection {
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub backends: Vec<WebSearchBackendEntry>,
+    #[serde(default)]
+    pub proxy: Option<String>,
 }

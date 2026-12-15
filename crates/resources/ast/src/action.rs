@@ -28,6 +28,8 @@ pub enum AstAction {
     Replace,
     /// 单文件内 symbol 重命名(写,经 approval gate)。
     RenameSymbol,
+    /// 代码知识图谱查询:定义 / 引用 / 调用方 / 影响面 / 导入关系(只读)。
+    CodeGraph,
 }
 
 impl AstAction {
@@ -37,7 +39,7 @@ impl AstAction {
     /// 写盘,返回 `false`。
     pub fn is_read_only(self) -> bool {
         match self {
-            AstAction::ListLanguages | AstAction::Search => true,
+            AstAction::ListLanguages | AstAction::Search | AstAction::CodeGraph => true,
             AstAction::Replace | AstAction::RenameSymbol => false,
         }
     }
@@ -53,18 +55,19 @@ impl AstAction {
             AstAction::ListLanguages
             | AstAction::Search
             | AstAction::Replace
-            | AstAction::RenameSymbol => PermissionMode::Auto,
+            | AstAction::RenameSymbol
+            | AstAction::CodeGraph => PermissionMode::Auto,
         }
     }
 
     /// Per-action 并发安全标记。
     ///
-    /// `ListLanguages` / `Search` 只读且文件无关(`true`);
+    /// `ListLanguages` / `Search` / `CodeGraph` 只读且文件无关(`true`);
     /// `Replace` / `RenameSymbol` 按文件写盘(`false`)。工具级
     /// `AstTool::is_concurrency_safe` 恒为 `false`(保守串行)。
     pub fn is_concurrency_safe(self) -> bool {
         match self {
-            AstAction::ListLanguages | AstAction::Search => true,
+            AstAction::ListLanguages | AstAction::Search | AstAction::CodeGraph => true,
             AstAction::Replace | AstAction::RenameSymbol => false,
         }
     }
@@ -81,6 +84,7 @@ mod tests {
             (r#""search""#, AstAction::Search),
             (r#""replace""#, AstAction::Replace),
             (r#""rename_symbol""#, AstAction::RenameSymbol),
+            (r#""code_graph""#, AstAction::CodeGraph),
         ] {
             let parsed: AstAction = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, want);
@@ -104,6 +108,7 @@ mod tests {
             AstAction::Search,
             AstAction::Replace,
             AstAction::RenameSymbol,
+            AstAction::CodeGraph,
         ] {
             assert_eq!(
                 action.required_permission(),
@@ -112,10 +117,11 @@ mod tests {
             );
         }
         // Replace / RenameSymbol 是写 action,必须返回 false;
-        // ListLanguages / Search 是只读,必须返回 true。
+        // ListLanguages / Search / CodeGraph 是只读,必须返回 true。
         assert!(!AstAction::Replace.is_read_only());
         assert!(!AstAction::RenameSymbol.is_read_only());
         assert!(AstAction::ListLanguages.is_read_only());
         assert!(AstAction::Search.is_read_only());
+        assert!(AstAction::CodeGraph.is_read_only());
     }
 }
