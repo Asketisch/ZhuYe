@@ -1,0 +1,302 @@
+//! WASM 插件签名校验（Ed25519 + SHA-256）与 `@0.3.0` 受控 `host-http` 执行器。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zhuye_sandbox::{EgressPolicy, host_of};
+
+use crate::WasmError;
+
+/// `.wasm.sig.json` 旁路签名清单。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmSignatureSidecar {
+    /// `.wasm` 文件原始字节的 SHA-256（小写 hex）。
+    pub sha256: String,
+    /// 使用 Ed25519 私钥对原始 `.wasm` 字节签名的 64 字节十六进制编码。
+    pub signature_hex: String,
+    /// 可选密钥标识（便于轮换与审计追踪）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+/// WASM 插件二进制签名信任策略。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WasmTrustPolicy {
+    /// 关闭校验（仅兼容纯开发态本地自写模块）。
+    #[default]
+    Off,
+    /// 若 `.wasm.sig.json` 存在则强制按内含 sha256 与可信公钥验签；缺失则放行。
+    OptionalVerified {
+        trusted_public_keys_hex: Vec<String>,
+    },
+    /// 严格强制模式：必须存在 `.wasm.sig.json` 且匹配至少一把可信 Ed25519 公钥（fail-closed）。
+    RequireSignature {
+        trusted_public_keys_hex: Vec<String>,
+    },
+}
+
+/// 计算字节切片的小写 SHA-256 hex。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// 小写十六进制编码。
+pub fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// 解码严格十六进制字符串（拒绝奇数长度或非法字符）。
+pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err("hex string length must be even".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[b0, b1] in pairs {
+        let hi = hex_nibble(b0)?;
+        let lo = hex_nibble(b1)?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex byte: {b:#x}")),
+    }
+}
+
+/// 使用 PKCS#8 DER 编码的 Ed25519 私钥对 `.wasm` 字节生成规范旁路签名清单。
+pub fn sign_wasm_bytes_ed25519(
+    pkcs8_der: &[u8],
+    wasm_bytes: &[u8],
+    key_id: Option<String>,
+) -> Result<(WasmSignatureSidecar, String), WasmError> {
+    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8_der)
+        .map_err(|e| WasmError::Call(format!("无效 Ed25519 PKCS8 密钥: {e}")))?;
+    let sig = key_pair.sign(wasm_bytes);
+    let pk_hex = encode_hex(key_pair.public_key().as_ref());
+    let sidecar = WasmSignatureSidecar {
+        sha256: sha256_hex(wasm_bytes),
+        signature_hex: encode_hex(sig.as_ref()),
+        key_id,
+    };
+    Ok((sidecar, pk_hex))
+}
+
+/// 依据 [`WasmTrustPolicy`] 校验磁盘 `.wasm` 文件完整性与 Ed25519 签名（fail-closed）。
+pub fn verify_wasm_file_signature(
+    wasm_path: &Path,
+    policy: &WasmTrustPolicy,
+) -> Result<(), WasmError> {
+    let trusted_keys = match policy {
+        WasmTrustPolicy::Off => return Ok(()),
+        WasmTrustPolicy::OptionalVerified {
+            trusted_public_keys_hex,
+        }
+        | WasmTrustPolicy::RequireSignature {
+            trusted_public_keys_hex,
+        } => trusted_public_keys_hex,
+    };
+
+    let sidecar_path = sidecar_path_for(wasm_path);
+    if !sidecar_path.exists() {
+        return match policy {
+            WasmTrustPolicy::RequireSignature { .. } => Err(WasmError::Call(format!(
+                "WASM 严格签名校验失败：缺少旁路签名清单 {}",
+                sidecar_path.display()
+            ))),
+            _ => Ok(()),
+        };
+    }
+
+    if trusted_keys.is_empty() {
+        return Err(WasmError::Call(
+            "WASM 签名校验失败：策略要求验签但未配置任何可信 Ed25519 公钥".to_string(),
+        ));
+    }
+
+    let raw_sidecar = std::fs::read_to_string(&sidecar_path).map_err(|e| {
+        WasmError::Call(format!(
+            "读取 WASM 签名清单 {}: {e}",
+            sidecar_path.display()
+        ))
+    })?;
+    let sidecar: WasmSignatureSidecar = serde_json::from_str(&raw_sidecar).map_err(|e| {
+        WasmError::Json(format!(
+            "解析 WASM 签名清单 {}: {e}",
+            sidecar_path.display()
+        ))
+    })?;
+
+    let wasm_bytes = std::fs::read(wasm_path)
+        .map_err(|e| WasmError::Call(format!("读取 WASM 组件 {}: {e}", wasm_path.display())))?;
+    let actual_sha = sha256_hex(&wasm_bytes);
+    if !actual_sha.eq_ignore_ascii_case(&sidecar.sha256) {
+        return Err(WasmError::Call(format!(
+            "WASM SHA-256 摘要不匹配（期望 {}，实际 {actual_sha}）",
+            sidecar.sha256
+        )));
+    }
+
+    let sig_bytes = decode_hex(&sidecar.signature_hex)
+        .map_err(|e| WasmError::Call(format!("WASM 签名 hex 格式非法: {e}")))?;
+    for pk_hex in trusted_keys {
+        let Ok(pk_bytes) = decode_hex(pk_hex) else {
+            continue;
+        };
+        if UnparsedPublicKey::new(&ED25519, &pk_bytes)
+            .verify(&wasm_bytes, &sig_bytes)
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    Err(WasmError::Call(format!(
+        "WASM Ed25519 签名验证失败（key_id={:?}）：未命中任何可信公钥",
+        sidecar.key_id
+    )))
+}
+
+/// 返回 `.wasm` 对应的标准旁路签名清单路径（`<file>.wasm.sig.json`）。
+pub fn sidecar_path_for(wasm_path: &Path) -> std::path::PathBuf {
+    let mut os = wasm_path.as_os_str().to_os_string();
+    os.push(".sig.json");
+    std::path::PathBuf::from(os)
+}
+
+/// `@0.3.0 host-http` 宿主侧有界请求策略（默认 `DenyAll`）。
+#[derive(Debug, Clone)]
+pub struct HostHttpConfig {
+    /// 出站域名白名单策略（复用 `zhuye_sandbox::EgressPolicy` 边界 matcher）。
+    pub policy: EgressPolicy,
+    /// 单次 HTTP 请求超时（默认 10s）。
+    pub timeout: Duration,
+    /// 响应体最大字节数（默认 512 KiB，超限截断并标记 `truncated: true`）。
+    pub max_response_bytes: usize,
+}
+
+impl Default for HostHttpConfig {
+    fn default() -> Self {
+        Self {
+            policy: EgressPolicy::DenyAll,
+            timeout: Duration::from_secs(10),
+            max_response_bytes: 512 * 1024,
+        }
+    }
+}
+
+/// 在宿主侧执行经过域名白名单、方法规范与体积上限约束的同步 HTTP 请求。
+pub fn execute_host_http(
+    cfg: &HostHttpConfig,
+    method: &str,
+    url: &str,
+    headers_json: &str,
+    body: &str,
+) -> Result<String, String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("仅允许 http/https URL，收到: {url}"));
+    }
+    let Some(host) = host_of(url) else {
+        return Err(format!("无法解析 URL 主机名: {url}"));
+    };
+    let decision = cfg.policy.check(&host);
+    if !decision.allowed {
+        return Err(format!("host-http 出站拦截: {}", decision.reason));
+    }
+
+    let req_method = match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        "PATCH" => reqwest::Method::PATCH,
+        "HEAD" => reqwest::Method::HEAD,
+        other => return Err(format!("不支持的 HTTP 方法: {other}")),
+    };
+
+    let extra_headers: BTreeMap<String, String> = if headers_json.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_str(headers_json)
+            .map_err(|e| format!("host-http headers-json 解析失败: {e}"))?
+    };
+
+    let timeout = cfg.timeout;
+    let max_bytes = cfg.max_response_bytes;
+    let url_owned = url.to_string();
+    let body_owned = body.to_string();
+
+    // 在独立单线程 tokio runtime 执行短 HTTP，避免阻塞调用方现有 worker 线程或死锁 current_thread 测试。
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化 HTTP runtime 失败: {e}"))?;
+
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("构造 HTTP client 失败: {e}"))?;
+        let mut builder = client.request(req_method, &url_owned);
+        for (k, v) in extra_headers {
+            builder = builder.header(&k, &v);
+        }
+        if !body_owned.is_empty() {
+            builder = builder.body(body_owned);
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| format!("host-http 请求失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let mut resp_headers = serde_json::Map::new();
+        for (k, v) in resp.headers() {
+            if let Ok(s) = v.to_str() {
+                resp_headers.insert(
+                    k.as_str().to_string(),
+                    serde_json::Value::String(s.to_string()),
+                );
+            }
+        }
+        let raw_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 host-http 响应体失败: {e}"))?;
+        let truncated = raw_bytes.len() > max_bytes;
+        let slice = if truncated {
+            &raw_bytes[..max_bytes]
+        } else {
+            &raw_bytes[..]
+        };
+        let body_text = String::from_utf8_lossy(slice).into_owned();
+        serde_json::to_string(&serde_json::json!({
+            "status": status,
+            "headers": resp_headers,
+            "body": body_text,
+            "truncated": truncated,
+        }))
+        .map_err(|e| format!("序列化 host-http 响应失败: {e}"))
+    })
+}

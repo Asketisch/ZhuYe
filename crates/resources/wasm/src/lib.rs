@@ -17,8 +17,16 @@
 //!   工具同基线 —— 组件声明 `Auto` 不会生效。
 //! - **沙箱边界**:组件默认无 FS / 无网络 / 无环境变量(空 store)。
 
+pub mod security;
+pub use security::{
+    HostHttpConfig, WasmSignatureSidecar, WasmTrustPolicy, decode_hex, encode_hex,
+    execute_host_http, sha256_hex, sidecar_path_for, sign_wasm_bytes_ed25519,
+    verify_wasm_file_signature,
+};
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -69,24 +77,85 @@ mod wit_v2_tool {
     });
 }
 
+mod wit_v3_hook {
+    wasmtime::component::bindgen!({
+        path: "wit/v0.3.0",
+        world: "zhuye:plugin/zhuye-hook@0.3.0",
+    });
+}
+
+mod wit_v3_tool {
+    wasmtime::component::bindgen!({
+        path: "wit/v0.3.0",
+        world: "zhuye:plugin/zhuye-tool@0.3.0",
+    });
+}
+
+mod wit_v3_prompt {
+    wasmtime::component::bindgen!({
+        path: "wit/v0.3.0",
+        world: "zhuye:plugin/zhuye-prompt-contributor@0.3.0",
+    });
+}
+
 /// 单个 WASM 插件实例的会话期 KV 键数上限(防恶意组件撑爆宿主内存)。
 pub const MAX_KV_KEYS: usize = 64;
 /// 单个 WASM 插件实例的会话期 KV 总字节上限(key + value <= 64 KiB)。
 pub const MAX_KV_TOTAL_BYTES: usize = 64 * 1024;
 
-/// WASM 插件跨调用有界内存 KV 存储(供 `zhuye:plugin@0.2.0/host-context` 使用)。
-///
-/// 同一个插件下的 Hook 与 Tool 可共享同一个 `PluginKvStore` 实例,实现跨轮状态累计
-/// (例如迟滞计数器、限流滑窗)的同时保留严格内存上限与零持久化隔离。
+/// WASM 插件跨调用有界 KV 存储（支持会话内存态或原子落盘持久化）。
 #[derive(Debug, Clone, Default)]
 pub struct PluginKvStore {
     inner: Arc<Mutex<BTreeMap<String, String>>>,
+    persist_path: Option<Arc<PathBuf>>,
 }
 
 impl PluginKvStore {
-    /// 创建一个空的有界 KV 存储实例。
+    /// 创建一个空的有界内存 KV 存储实例。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 打开带原子持久化文件的有界 KV 存储（重启恢复且不超过键数与字节上限）。
+    pub fn open_persisted(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        let mut map = BTreeMap::new();
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("读取持久化 KV {}: {e}", path.display()))?;
+            let loaded: BTreeMap<String, String> = serde_json::from_str(&raw)
+                .map_err(|e| format!("解析持久化 KV {}: {e}", path.display()))?;
+            if loaded.len() > MAX_KV_KEYS {
+                return Err(format!("kv key limit exceeded (max {MAX_KV_KEYS})"));
+            }
+            let total_bytes: usize = loaded.iter().map(|(k, v)| k.len() + v.len()).sum();
+            if total_bytes > MAX_KV_TOTAL_BYTES {
+                return Err(format!(
+                    "kv byte limit exceeded (max {MAX_KV_TOTAL_BYTES} bytes)"
+                ));
+            }
+            map = loaded;
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(map)),
+            persist_path: Some(Arc::new(path)),
+        })
+    }
+
+    fn flush_if_persisted(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 KV 目录 {}: {e}", parent.display()))?;
+        }
+        let encoded =
+            serde_json::to_vec_pretty(map).map_err(|e| format!("序列化持久化 KV 失败: {e}"))?;
+        zhuye_fs::write_atomic(path, &encoded)
+            .map_err(|e| format!("原子落盘持久化 KV {}: {e}", path.display()))
     }
 
     /// 读取键对应的字符串值。
@@ -121,7 +190,19 @@ impl PluginKvStore {
                 "kv byte limit exceeded (max {MAX_KV_TOTAL_BYTES} bytes)"
             ));
         }
-        guard.insert(key.to_string(), value.to_string());
+        let prev_val = guard.insert(key.to_string(), value.to_string());
+        if let Err(err) = self.flush_if_persisted(&guard) {
+            // 修复原因/依据：原子落盘失败时回滚内存快照，保证内存与磁盘一致。
+            match prev_val {
+                Some(old) => {
+                    guard.insert(key.to_string(), old);
+                }
+                None => {
+                    guard.remove(key);
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -130,7 +211,18 @@ impl PluginKvStore {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
-        guard.remove(key).is_some()
+        let removed = guard.remove(key);
+        if removed.is_some() {
+            if self.flush_if_persisted(&guard).is_err() {
+                if let Some(old) = removed {
+                    guard.insert(key.to_string(), old);
+                }
+                return false;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// 返回当前键数量(便于调试与测试断言)。
@@ -185,8 +277,34 @@ impl Drop for ActiveEpochGuard {
     }
 }
 
-/// 进程级单例引擎(epoch 中断开启 + 按需 ticker 线程)。构造一次全仓共享
-/// (编译产物缓存归 Engine)。
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static PRE_INSTANTIATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// WASM 宿主编译缓存与预实例化复用指标快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WasmHostMetrics {
+    pub component_cache_hits: u64,
+    pub component_cache_misses: u64,
+    pub component_cache_entries: usize,
+    pub pre_instantiations: u64,
+}
+
+/// 读取进程级 WASM 组件缓存命中率与 `InstancePre` 预实例化统计快照。
+pub fn wasm_host_metrics() -> WasmHostMetrics {
+    let entries = COMPONENT_CACHE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map_or(0, |g| g.len());
+    WasmHostMetrics {
+        component_cache_hits: CACHE_HITS.load(Ordering::Relaxed),
+        component_cache_misses: CACHE_MISSES.load(Ordering::Relaxed),
+        component_cache_entries: entries,
+        pre_instantiations: PRE_INSTANTIATIONS.load(Ordering::Relaxed),
+    }
+}
+
+/// 进程级单例引擎(epoch 中断开启 + 按需 ticker 线程；支持环境变量调优线性内存与预实例化缓存)。
 pub fn shared_engine() -> &'static WasmEngine {
     static ENGINE: std::sync::OnceLock<WasmEngine> = std::sync::OnceLock::new();
     let engine = ENGINE.get_or_init(|| {
@@ -225,7 +343,7 @@ const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// WASM guest 返回字符串上限（1 MiB），防超大 JSON 串打爆解析内存。
 const MAX_GUEST_STR_BYTES: usize = 1024 * 1024;
 
-/// 进程级 Hook Linker（WASI + `@0.2.0 host-context`），只构建并绑定宿主符号一次。
+/// 进程级 Hook Linker（WASI + `@0.2.0` + `@0.3.0 host-context / host-http`），只构建并绑定宿主符号一次。
 fn shared_hook_linker() -> Result<&'static Linker<HostState>, String> {
     static LINKER: std::sync::OnceLock<Result<Linker<HostState>, String>> =
         std::sync::OnceLock::new();
@@ -239,13 +357,18 @@ fn shared_hook_linker() -> Result<&'static Linker<HostState>, String> {
                 |state| state,
             )
             .map_err(|e| format!("{e}"))?;
+            wit_v3_hook::ZhuyeHook::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
+                &mut linker,
+                |state| state,
+            )
+            .map_err(|e| format!("{e}"))?;
             Ok(linker)
         })
         .as_ref()
         .map_err(Clone::clone)
 }
 
-/// 进程级 Tool Linker（WASI + `@0.2.0 host-context`），只构建并绑定宿主符号一次。
+/// 进程级 Tool Linker（WASI + `@0.2.0` + `@0.3.0 host-context / host-http`），只构建并绑定宿主符号一次。
 fn shared_tool_linker() -> Result<&'static Linker<HostState>, String> {
     static LINKER: std::sync::OnceLock<Result<Linker<HostState>, String>> =
         std::sync::OnceLock::new();
@@ -258,6 +381,30 @@ fn shared_tool_linker() -> Result<&'static Linker<HostState>, String> {
                 |state| state,
             )
             .map_err(|e| format!("{e}"))?;
+            wit_v3_tool::ZhuyeTool::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
+                &mut linker,
+                |state| state,
+            )
+            .map_err(|e| format!("{e}"))?;
+            Ok(linker)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// 进程级 PromptContributor Linker（WASI + `@0.3.0 host-context`）。
+fn shared_prompt_linker() -> Result<&'static Linker<HostState>, String> {
+    static LINKER: std::sync::OnceLock<Result<Linker<HostState>, String>> =
+        std::sync::OnceLock::new();
+    LINKER
+        .get_or_init(|| {
+            let mut linker = Linker::new(shared_engine());
+            wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| format!("{e}"))?;
+            wit_v3_prompt::ZhuyePromptContributor::add_to_linker::<
+                _,
+                wasmtime::component::HasSelf<_>,
+            >(&mut linker, |state| state)
+            .map_err(|e| format!("{e}"))?;
             Ok(linker)
         })
         .as_ref()
@@ -266,12 +413,14 @@ fn shared_tool_linker() -> Result<&'static Linker<HostState>, String> {
 
 #[derive(Clone)]
 enum HookPre {
+    V3(wit_v3_hook::ZhuyeHookPre<HostState>),
     V2(wit_v2_hook::ZhuyeHookPre<HostState>),
     V1(ZhuyeHookPre<HostState>),
 }
 
 #[derive(Clone)]
 enum ToolPre {
+    V3(wit_v3_tool::ZhuyeToolPre<HostState>),
     V2(wit_v2_tool::ZhuyeToolPre<HostState>),
     V1(ZhuyeToolPre<HostState>),
 }
@@ -287,7 +436,10 @@ fn get_or_init_hook_pre(
         let instance_pre = linker
             .instantiate_pre(component)
             .map_err(|e| format!("{e}"))?;
-        if let Ok(pre) = wit_v2_hook::ZhuyeHookPre::new(instance_pre.clone()) {
+        PRE_INSTANTIATIONS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(pre) = wit_v3_hook::ZhuyeHookPre::new(instance_pre.clone()) {
+            Ok(HookPre::V3(pre))
+        } else if let Ok(pre) = wit_v2_hook::ZhuyeHookPre::new(instance_pre.clone()) {
             Ok(HookPre::V2(pre))
         } else {
             ZhuyeHookPre::new(instance_pre)
@@ -307,7 +459,10 @@ fn get_or_init_tool_pre(
         let instance_pre = linker
             .instantiate_pre(component)
             .map_err(|e| format!("{e}"))?;
-        if let Ok(pre) = wit_v2_tool::ZhuyeToolPre::new(instance_pre.clone()) {
+        PRE_INSTANTIATIONS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(pre) = wit_v3_tool::ZhuyeToolPre::new(instance_pre.clone()) {
+            Ok(ToolPre::V3(pre))
+        } else if let Ok(pre) = wit_v2_tool::ZhuyeToolPre::new(instance_pre.clone()) {
             Ok(ToolPre::V2(pre))
         } else {
             ZhuyeToolPre::new(instance_pre)
@@ -320,12 +475,13 @@ fn get_or_init_tool_pre(
 
 /// Store 数据:WASI 上下文(wasip2 组件规范隐式 import `wasi:io/poll`;
 /// guest 经 wasip2 target 产出时必带)。默认无 stdio / 无 FS / 无 env
-/// —— 组件拿不到任何宿主能力。
+/// —— 组件拿不到任何宿主能力（`@0.3.0` 增加受控 `host-http` 域名白名单）。
 struct HostState {
     wasi: WasiCtx,
     table: wasmtime::component::ResourceTable,
     config_json: Arc<String>,
     kv_store: PluginKvStore,
+    http_config: Arc<HostHttpConfig>,
     limits: StoreLimits,
 }
 
@@ -360,11 +516,36 @@ macro_rules! impl_v2_host_context {
     };
 }
 
+macro_rules! impl_v3_host_http {
+    ($mod_path:ident) => {
+        impl $mod_path::zhuye::plugin::host_http::Host for HostState {
+            fn request(
+                &mut self,
+                method: String,
+                url: String,
+                headers_json: String,
+                body: String,
+            ) -> Result<String, String> {
+                execute_host_http(&self.http_config, &method, &url, &headers_json, &body)
+            }
+        }
+    };
+}
+
 impl_v2_host_context!(wit_v2_hook);
 impl_v2_host_context!(wit_v2_tool);
+impl_v2_host_context!(wit_v3_hook);
+impl_v2_host_context!(wit_v3_tool);
+impl_v2_host_context!(wit_v3_prompt);
+impl_v3_host_http!(wit_v3_hook);
+impl_v3_host_http!(wit_v3_tool);
 
 impl HostState {
-    fn with_context(config_json: Arc<String>, kv_store: PluginKvStore) -> Self {
+    fn with_context(
+        config_json: Arc<String>,
+        kv_store: PluginKvStore,
+        http_config: Arc<HostHttpConfig>,
+    ) -> Self {
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_GUEST_MEMORY_BYTES)
             .tables(16)
@@ -375,6 +556,7 @@ impl HostState {
             table: wasmtime::component::ResourceTable::new(),
             config_json,
             kv_store,
+            http_config,
             limits,
         }
     }
@@ -392,19 +574,31 @@ fn new_bounded_store(
     engine: &WasmEngine,
     config_json: Arc<String>,
     kv_store: PluginKvStore,
+    http_config: Arc<HostHttpConfig>,
     deadline_ticks: u64,
 ) -> Store<HostState> {
-    new_bounded_store_with_cancel(engine, config_json, kv_store, deadline_ticks, None)
+    new_bounded_store_with_cancel(
+        engine,
+        config_json,
+        kv_store,
+        http_config,
+        deadline_ticks,
+        None,
+    )
 }
 
 fn new_bounded_store_with_cancel(
     engine: &WasmEngine,
     config_json: Arc<String>,
     kv_store: PluginKvStore,
+    http_config: Arc<HostHttpConfig>,
     deadline_ticks: u64,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Store<HostState> {
-    let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
+    let mut store = Store::new(
+        engine,
+        HostState::with_context(config_json, kv_store, http_config),
+    );
     store.limiter(|s| &mut s.limits);
     if deadline_ticks == 0 {
         store.set_epoch_deadline(0);
@@ -500,17 +694,27 @@ fn component_cache_key(path: &Path) -> Option<ComponentCacheKey> {
 ///
 /// 相同路径、文件长度与修改时间的组件复用内存编译缓存；文件内容变化时自动重新编译。
 pub fn load_component(path: &Path) -> Result<Component, WasmError> {
-    // 修复原因/依据: 热重载或多 hook/tool 共用同一 .wasm 时每次 `Component::from_file`
-    // 都会触发 Cranelift 全量编译，拖慢挂载与重载；按规范路径 + 文件长度 + 修改时间缓存并在重建时失效，
-    // 且不跨编译持锁，兼顾冷启动吞吐与安全替换。
+    load_component_verified(path, &WasmTrustPolicy::Off)
+}
+
+/// 按信任策略验证签名与完整性后从文件加载组件（支持内存缓存与复用命中计数）。
+pub fn load_component_verified(
+    path: &Path,
+    policy: &WasmTrustPolicy,
+) -> Result<Component, WasmError> {
+    // 修复原因/依据: 先执行签名/摘要 fail-closed 校验再查缓存或触发 Cranelift 编译，
+    // 确保策略变更或磁盘替换后绝不会直接放行未验签组件。
+    verify_wasm_file_signature(path, policy)?;
     let cache = COMPONENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = component_cache_key(path);
     if let Some(ref k) = key
         && let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(k)
     {
+        CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(cached.clone());
     }
+    CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
 
     let component = Component::from_file(shared_engine(), path).map_err(WasmError::Component)?;
     if let Some(k) = key
@@ -560,21 +764,31 @@ pub struct WasmHook {
     config_json: Arc<String>,
     /// 插件实例共享的会话期内存 KV(透传给 `host-context::state-*`)。
     kv_store: PluginKvStore,
+    /// `@0.3.0 host-http` 出站白名单配置（默认 `DenyAll`）。
+    http_config: Arc<HostHttpConfig>,
 }
 
 impl WasmHook {
-    /// 从 `.wasm` 文件构造。`name` 即引擎注册名(如
-    /// `plugin:<id>:<event>#<i>`,与 shell hook 同款);`kind` 是事件
-    /// 订阅(hooks.json 的 event 名解析结果),`matcher` 是可选的工具名
-    /// 通配(仅对 PreToolUse / PostToolUse 生效)。
+    /// 从 `.wasm` 文件构造（按默认 Off 签名策略）。
     pub fn from_file(
         path: &Path,
         name: impl Into<String>,
         kind: zhuye_hooks::HookEventKind,
         matcher: Option<String>,
     ) -> Result<Self, WasmError> {
+        Self::from_file_with_trust(path, name, kind, matcher, &WasmTrustPolicy::Off)
+    }
+
+    /// 显式带 [`WasmTrustPolicy`] 从 `.wasm` 文件构造 Hook（严格模式在加载期直接 fail-closed）。
+    pub fn from_file_with_trust(
+        path: &Path,
+        name: impl Into<String>,
+        kind: zhuye_hooks::HookEventKind,
+        matcher: Option<String>,
+        policy: &WasmTrustPolicy,
+    ) -> Result<Self, WasmError> {
         Ok(Self {
-            component: load_component(path)?,
+            component: load_component_verified(path, policy)?,
             pre: Arc::new(std::sync::OnceLock::new()),
             name: name.into(),
             kind,
@@ -582,7 +796,14 @@ impl WasmHook {
             deadline: DEFAULT_CALL_DEADLINE,
             config_json: Arc::new("{}".to_string()),
             kv_store: PluginKvStore::new(),
+            http_config: Arc::new(HostHttpConfig::default()),
         })
+    }
+
+    /// 配置 `@0.3.0 host-http` 域名白名单出站策略。
+    pub fn with_http_config(mut self, http_config: HostHttpConfig) -> Self {
+        self.http_config = Arc::new(http_config);
+        self
     }
 
     /// 自定义 deadline(测试用;生产默认 [`DEFAULT_CALL_DEADLINE`])。
@@ -723,14 +944,24 @@ impl zhuye_hooks::Hook for WasmHook {
         let pre_cell = Arc::clone(&self.pre);
         let config_json = Arc::clone(&self.config_json);
         let kv_store = self.kv_store.clone();
+        let http_config = Arc::clone(&self.http_config);
         let deadline_ticks = deadline_ticks_from(self.deadline);
         let call_result =
             tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
                 let engine = shared_engine();
                 let _epoch_guard = ActiveEpochGuard::enter();
                 let pre = get_or_init_hook_pre(&component, &pre_cell)?;
-                let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
+                let mut store =
+                    new_bounded_store(engine, config_json, kv_store, http_config, deadline_ticks);
                 match pre {
+                    HookPre::V3(hook_pre) => {
+                        let world = hook_pre
+                            .instantiate(&mut store)
+                            .map_err(|e| format!("{e}"))?;
+                        world
+                            .call_handle(&mut store, &event_json)
+                            .map_err(|e| format!("{e:#}"))
+                    }
                     HookPre::V2(hook_pre) => {
                         let world = hook_pre
                             .instantiate(&mut store)
@@ -800,8 +1031,10 @@ pub struct WasmTool {
     deadline: Duration,
     /// 合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串(透传给 `host-context::get-config`)。
     config_json: Arc<String>,
-    /// 插件实例共享的会话期内存 KV(透传给 `host-context::state-*`)。
+    /// 注入共享的有界内存 KV(供 `zhuye:plugin@0.2.0`/`@0.3.0` 访问)。
     kv_store: PluginKvStore,
+    /// `@0.3.0 host-http` 出站白名单配置（默认 `DenyAll`）。
+    http_config: Arc<HostHttpConfig>,
 }
 
 impl WasmTool {
@@ -812,11 +1045,29 @@ impl WasmTool {
         Self::from_file_with_context(path, "{}", PluginKvStore::new()).await
     }
 
-    /// 从 `.wasm` 文件构造并预先绑定配置 JSON 与共享 KV(确保 `@0.2.0` 组件在 `describe()` 期也可访问 `host-context`)。
+    /// 从 `.wasm` 文件构造并预先绑定配置 JSON 与共享 KV(确保组件在 `describe()` 期也可访问)。
     pub async fn from_file_with_context(
         path: &Path,
         config_json: impl Into<String>,
         kv_store: PluginKvStore,
+    ) -> Result<Self, WasmError> {
+        Self::from_file_with_options(
+            path,
+            config_json,
+            kv_store,
+            HostHttpConfig::default(),
+            WasmTrustPolicy::Off,
+        )
+        .await
+    }
+
+    /// 完整可配构造函数：同时注入配置 JSON、KV、`host-http` 策略与签名信任策略。
+    pub async fn from_file_with_options(
+        path: &Path,
+        config_json: impl Into<String>,
+        kv_store: PluginKvStore,
+        http_config: HostHttpConfig,
+        policy: WasmTrustPolicy,
     ) -> Result<Self, WasmError> {
         let path_buf = path.to_path_buf();
         let raw_cfg = config_json.into();
@@ -827,17 +1078,32 @@ impl WasmTool {
         });
         let cfg_for_blocking = Arc::clone(&config_json);
         let kv_for_blocking = kv_store.clone();
+        let http_config = Arc::new(http_config);
+        let http_for_blocking = Arc::clone(&http_config);
         let (component, pre_cell, desc) = tokio::task::spawn_blocking(
             move || -> Result<(Component, SharedToolPre, String), WasmError> {
-                let component = load_component(&path_buf)?;
+                let component = load_component_verified(&path_buf, &policy)?;
                 let engine = shared_engine();
                 let _epoch_guard = ActiveEpochGuard::enter();
                 let pre_cell = Arc::new(std::sync::OnceLock::new());
                 let pre = get_or_init_tool_pre(&component, &pre_cell).map_err(WasmError::Call)?;
                 let deadline_ticks = deadline_ticks_from(DEFAULT_CALL_DEADLINE);
-                let mut store =
-                    new_bounded_store(engine, cfg_for_blocking, kv_for_blocking, deadline_ticks);
+                let mut store = new_bounded_store(
+                    engine,
+                    cfg_for_blocking,
+                    kv_for_blocking,
+                    http_for_blocking,
+                    deadline_ticks,
+                );
                 let desc = match pre {
+                    ToolPre::V3(tool_pre) => {
+                        let world = tool_pre
+                            .instantiate(&mut store)
+                            .map_err(WasmError::Component)?;
+                        world
+                            .call_describe(&mut store)
+                            .map_err(|e| WasmError::Call(format!("describe: {e}")))?
+                    }
                     ToolPre::V2(tool_pre) => {
                         let world = tool_pre
                             .instantiate(&mut store)
@@ -902,7 +1168,14 @@ impl WasmTool {
             deadline: DEFAULT_CALL_DEADLINE,
             config_json,
             kv_store,
+            http_config,
         })
+    }
+
+    /// 注入 HTTP 出站域名白名单策略。
+    pub fn with_http_config(mut self, http_config: HostHttpConfig) -> Self {
+        self.http_config = Arc::new(http_config);
+        self
     }
 
     /// 注入插件配置 JSON(供 `@0.2.0` 组件读取)。
@@ -1021,6 +1294,7 @@ impl zhuye_tools::Tool for WasmTool {
         let kv_store = self.kv_store.clone();
         let deadline_ticks = deadline_ticks_from(self.deadline);
         let started = std::time::Instant::now();
+        let http_config = Arc::clone(&self.http_config);
         let call_result = execute_blocking_with_cancel(
             ctx.cancel.is_cancelled(),
             ctx.cancel.cancelled(),
@@ -1032,10 +1306,19 @@ impl zhuye_tools::Tool for WasmTool {
                     engine,
                     config_json,
                     kv_store,
+                    http_config,
                     deadline_ticks,
                     Some(cancel_flag),
                 );
                 match pre {
+                    ToolPre::V3(tool_pre) => {
+                        let world = tool_pre
+                            .instantiate(&mut store)
+                            .map_err(|e| format!("{e}"))?;
+                        world
+                            .call_invoke(&mut store, &args_json)
+                            .map_err(|e| format!("{e:#}"))
+                    }
                     ToolPre::V2(tool_pre) => {
                         let world = tool_pre
                             .instantiate(&mut store)
@@ -1346,8 +1629,13 @@ mod contract_tests {
     fn v2_host_context_shares_kv_and_config_across_worlds() {
         let shared_kv = PluginKvStore::new();
         let cfg = Arc::new(r#"{"hysteresis":2}"#.to_string());
-        let mut hook_host = HostState::with_context(Arc::clone(&cfg), shared_kv.clone());
-        let mut tool_host = HostState::with_context(cfg, shared_kv);
+        let mut hook_host = HostState::with_context(
+            Arc::clone(&cfg),
+            shared_kv.clone(),
+            Arc::new(HostHttpConfig::default()),
+        );
+        let mut tool_host =
+            HostState::with_context(cfg, shared_kv, Arc::new(HostHttpConfig::default()));
 
         use wit_v2_hook::zhuye::plugin::host_context::Host as HookHost;
         use wit_v2_tool::zhuye::plugin::host_context::Host as ToolHost;
@@ -1535,6 +1823,7 @@ mod contract_tests {
             deadline: DEFAULT_CALL_DEADLINE,
             config_json: Arc::new("{}".into()),
             kv_store: PluginKvStore::new(),
+            http_config: Arc::new(HostHttpConfig::default()),
         };
         let ctx = ToolContext::default();
         ctx.cancel.cancel();
@@ -1583,6 +1872,7 @@ mod contract_tests {
                         shared_engine(),
                         Arc::new("{}".into()),
                         PluginKvStore::new(),
+                        Arc::new(HostHttpConfig::default()),
                         deadline_ticks,
                         Some(flag_for_worker),
                     );
@@ -1615,6 +1905,7 @@ mod contract_tests {
                         shared_engine(),
                         Arc::new("{}".into()),
                         PluginKvStore::new(),
+                        Arc::new(HostHttpConfig::default()),
                         short_ticks,
                         Some(flag),
                     );
@@ -1631,5 +1922,191 @@ mod contract_tests {
             let err_msg = timeout_res.expect_err("有限 deadline 必须因 epoch 过期而 trap");
             assert!(err_msg.contains("epoch"), "unexpected error: {err_msg}");
         });
+    }
+}
+
+/// `@0.3.0` 进程内 WASM 提示词段落贡献器（`zhuye-prompt-contributor` 世界）。
+pub struct WasmPromptContributor {
+    component: Component,
+    pre: Arc<
+        std::sync::OnceLock<Result<wit_v3_prompt::ZhuyePromptContributorPre<HostState>, String>>,
+    >,
+    config_json: Arc<String>,
+    kv_store: PluginKvStore,
+    deadline: Duration,
+}
+
+impl std::fmt::Debug for WasmPromptContributor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasmPromptContributor")
+            .finish_non_exhaustive()
+    }
+}
+
+impl WasmPromptContributor {
+    /// 从已签或本地 `.wasm` 文件构造 Prompt 贡献器。
+    pub fn from_file(path: &Path, policy: &WasmTrustPolicy) -> Result<Self, WasmError> {
+        Ok(Self {
+            component: load_component_verified(path, policy)?,
+            pre: Arc::new(std::sync::OnceLock::new()),
+            config_json: Arc::new("{}".to_string()),
+            kv_store: PluginKvStore::new(),
+            deadline: DEFAULT_CALL_DEADLINE,
+        })
+    }
+
+    pub fn with_config_json(mut self, cfg: impl Into<String>) -> Self {
+        let s = cfg.into();
+        if !s.is_empty() {
+            self.config_json = Arc::new(s);
+        }
+        self
+    }
+
+    pub fn with_kv_store(mut self, kv: PluginKvStore) -> Self {
+        self.kv_store = kv;
+        self
+    }
+
+    /// 异步执行 `contribute(context_json)` 并返回生成的提示词片段。
+    pub async fn contribute(&self, context_json: impl Into<String>) -> Result<String, WasmError> {
+        let ctx_json = context_json.into();
+        let component = self.component.clone();
+        let pre_cell = Arc::clone(&self.pre);
+        let config_json = Arc::clone(&self.config_json);
+        let kv_store = self.kv_store.clone();
+        let ticks = deadline_ticks_from(self.deadline);
+
+        let call_res =
+            tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+                let engine = shared_engine();
+                let _epoch_guard = ActiveEpochGuard::enter();
+                let pre = pre_cell
+                    .get_or_init(|| {
+                        let linker = shared_prompt_linker()?;
+                        let ip = linker
+                            .instantiate_pre(&component)
+                            .map_err(|e| format!("{e}"))?;
+                        PRE_INSTANTIATIONS.fetch_add(1, Ordering::Relaxed);
+                        wit_v3_prompt::ZhuyePromptContributorPre::new(ip)
+                            .map_err(|e| format!("{e}"))
+                    })
+                    .clone()?;
+                let mut store = new_bounded_store(
+                    engine,
+                    config_json,
+                    kv_store,
+                    Arc::new(HostHttpConfig::default()),
+                    ticks,
+                );
+                let world = pre.instantiate(&mut store).map_err(|e| format!("{e}"))?;
+                world
+                    .call_contribute(&mut store, &ctx_json)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| WasmError::Call(format!("prompt contributor join: {e}")))?;
+
+        match call_res {
+            Ok(Ok(text)) if text.len() <= MAX_GUEST_STR_BYTES => Ok(text),
+            Ok(Ok(_)) => Err(WasmError::Json("prompt contributor 输出超限".into())),
+            Ok(Err(e)) => Err(WasmError::Call(format!(
+                "prompt contributor returned Err: {e}"
+            ))),
+            Err(e) => Err(WasmError::Call(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod v3_security_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::Ed25519KeyPair;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn persisted_kv_roundtrips_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv_path = dir.path().join("kv.json");
+        {
+            let kv = PluginKvStore::open_persisted(&kv_path).unwrap();
+            kv.set("counter", "42").unwrap();
+            assert_eq!(kv.get("counter").as_deref(), Some("42"));
+        }
+        let reopened = PluginKvStore::open_persisted(&kv_path).unwrap();
+        assert_eq!(reopened.get("counter").as_deref(), Some("42"));
+        assert!(reopened.delete("counter"));
+        let reopened2 = PluginKvStore::open_persisted(&kv_path).unwrap();
+        assert!(reopened2.is_empty());
+    }
+
+    #[test]
+    fn ed25519_signature_verification_accepts_valid_and_rejects_tampered_wasm() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wasm_path = dir.path().join("plugin.wasm");
+        let bytes = b"\x00asm\x01\x00\x00\x00dummy-payload";
+        std::fs::write(&wasm_path, bytes).unwrap();
+
+        let (sidecar, pk_hex) =
+            sign_wasm_bytes_ed25519(pkcs8.as_ref(), bytes, Some("key-1".into())).unwrap();
+        std::fs::write(
+            sidecar_path_for(&wasm_path),
+            serde_json::to_vec_pretty(&sidecar).unwrap(),
+        )
+        .unwrap();
+
+        let policy = WasmTrustPolicy::RequireSignature {
+            trusted_public_keys_hex: vec![pk_hex],
+        };
+        assert!(verify_wasm_file_signature(&wasm_path, &policy).is_ok());
+
+        // 篡改 .wasm 字节后 SHA-256 立即拒绝。
+        std::fs::write(&wasm_path, b"\x00asm\x01\x00\x00\x00evil-payload").unwrap();
+        assert!(verify_wasm_file_signature(&wasm_path, &policy).is_err());
+
+        // 恢复原内容但缺旁路清单 → RequireSignature 必须拒绝。
+        std::fs::write(&wasm_path, bytes).unwrap();
+        std::fs::remove_file(sidecar_path_for(&wasm_path)).unwrap();
+        assert!(verify_wasm_file_signature(&wasm_path, &policy).is_err());
+    }
+
+    #[test]
+    fn host_http_enforces_egress_allowlist_and_hits_local_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            );
+        });
+
+        let deny_cfg = HostHttpConfig::default();
+        assert!(
+            execute_host_http(&deny_cfg, "GET", &format!("http://{addr}/x"), "{}", "").is_err()
+        );
+
+        let allow_cfg = HostHttpConfig {
+            policy: zhuye_sandbox::EgressPolicy::Allowlist {
+                domains: vec!["127.0.0.1".into()],
+            },
+            ..Default::default()
+        };
+        assert!(
+            execute_host_http(&allow_cfg, "GET", "https://evil.example.com", "{}", "").is_err()
+        );
+        let ok =
+            execute_host_http(&allow_cfg, "GET", &format!("http://{addr}/ping"), "{}", "").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&ok).unwrap();
+        assert_eq!(parsed["status"], 200);
+        assert_eq!(parsed["body"], "hello");
+        assert_eq!(parsed["truncated"], false);
+        handle.join().unwrap();
     }
 }

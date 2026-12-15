@@ -7235,9 +7235,16 @@ name = "wasm"
 version = "0.1.26"
 dependencies = [
  "async-trait",
+ "fs",
  "hooks",
  "protocol",
+ "reqwest",
+ "ring",
+ "sandbox",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tools",

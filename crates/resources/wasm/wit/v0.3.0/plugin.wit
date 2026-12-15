@@ -1,0 +1,37 @@
+package zhuye:plugin@0.3.0;
+
+/// 宿主向插件暴露的受控上下文能力（无文件系统直接访问、带持久化选项的有界 KV）。
+interface host-context {
+    /// 获取当前插件合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串。
+    get-config: func() -> string;
+    /// 读取本插件实例在当前会话/持久化命名空间内的 KV 状态。
+    state-get: func(key: string) -> option<string>;
+    /// 写入 KV 状态（受宿主键数与总字节上限约束；开启持久化时原子落盘）。
+    state-set: func(key: string, value: string) -> result<_, string>;
+    /// 删除指定状态键，若原本存在则返回 true。
+    state-delete: func(key: string) -> bool;
+}
+
+/// 宿主受控 HTTP 出站能力（默认 DenyAll；仅允许宿主白名单匹配域名，响应字节有界）。
+interface host-http {
+    /// 发起单次受控 HTTP 请求，返回 JSON 字符串 `{"status":u16,"headers":object,"body":string,"truncated":bool}`。
+    request: func(method: string, url: string, headers-json: string, body: string) -> result<string, string>;
+}
+
+world zhuye-hook {
+    import host-context;
+    import host-http;
+    export handle: func(event: string) -> result<string, string>;
+}
+
+world zhuye-tool {
+    import host-context;
+    import host-http;
+    export describe: func() -> string;
+    export invoke: func(args: string) -> result<string, string>;
+}
+
+world zhuye-prompt-contributor {
+    import host-context;
+    export contribute: func(context-json: string) -> result<string, string>;
+}

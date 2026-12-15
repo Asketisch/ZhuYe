@@ -94,6 +94,35 @@ impl SkillsLock {
         serde_json::from_str(s).map_err(|e| format!("parse skills.lock: {e}"))
     }
 
+    /// 写入磁盘 `skills.lock.json`（使用 `zhuye_fs::write_atomic` 原子替换）。
+    pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        zhuye_fs::write_atomic(path, self.to_json().as_bytes())
+    }
+
+    /// 从磁盘读取 `skills.lock.json`（缺失则返回 `Ok(None)`）。
+    pub fn load_from_file(path: &std::path::Path) -> Result<Option<SkillsLock>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("读取锁文件 {}: {e}", path.display()))?;
+        SkillsLock::from_json(&raw).map(Some)
+    }
+
+    /// 对 `<skills_dir>` 下所有已落盘技能目录计算确定性摘要并与本锁做 frozen 校验。
+    pub fn verify_directory(
+        &self,
+        skills_dir: &std::path::Path,
+    ) -> Result<Vec<LockMismatch>, String> {
+        let hashes = collect_skill_dir_hashes(skills_dir)?;
+        Ok(self.verify_frozen(&hashes))
+    }
+
     /// frozen 校验:给定实际安装的技能内容哈希,检查是否与锁一致。
     ///
     /// 返回不一致的条目(空 = 全部一致)。
@@ -125,6 +154,107 @@ pub struct LockMismatch {
     pub expected: String,
     /// `None` = 未安装。
     pub actual: Option<String>,
+}
+
+/// 计算单个技能目录的规范 SHA-256（排序相对文件名 + 内容，跨平台确定性）。
+pub fn hash_skill_directory(skill_dir: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut files = Vec::new();
+    collect_files_rel(skill_dir, skill_dir, &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for rel in files {
+        let abs = skill_dir.join(&rel);
+        let bytes =
+            std::fs::read(&abs).map_err(|e| format!("读取技能文件 {}: {e}", abs.display()))?;
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn collect_files_rel(
+    root: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(cur).map_err(|e| format!("扫描目录 {}: {e}", cur.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历目录项失败: {e}"))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("读取元数据 {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files_rel(root, &path, out)?;
+        } else if meta.is_file() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if name == "skills.lock.json" {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let norm = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(norm);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 扫描 `<skills_dir>/<name>/` 收集技能名 -> 目录 SHA-256 映射。
+pub fn collect_skill_dir_hashes(
+    skills_dir: &std::path::Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    if !skills_dir.exists() {
+        return Ok(map);
+    }
+    let entries = std::fs::read_dir(skills_dir)
+        .map_err(|e| format!("读取技能目录 {}: {e}", skills_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历技能目录失败: {e}"))?;
+        let path = entry.path();
+        if !path.is_dir() || !path.join("SKILL.md").exists() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            let digest = hash_skill_directory(&path)?;
+            map.insert(name.to_string(), digest);
+        }
+    }
+    Ok(map)
+}
+
+/// 为 `<skills_dir>` 生成完整 [`SkillsLock`] 快照（默认落盘源标为 `local:<name>`）。
+pub fn generate_lock_for_directory(skills_dir: &std::path::Path) -> Result<SkillsLock, String> {
+    let hashes = collect_skill_dir_hashes(skills_dir)?;
+    let mut lock = SkillsLock::new();
+    for (name, sha256) in hashes {
+        lock.record(LockedSkill {
+            source: format!("local:{name}"),
+            name,
+            pinned: None,
+            sha256,
+        });
+    }
+    Ok(lock)
 }
 
 /// 完整性校验:内容哈希是否等于期望值。
@@ -537,5 +667,29 @@ mod tests {
         assert!(lock.remove("x"));
         assert!(!lock.remove("x"));
         assert!(lock.is_empty());
+    }
+
+    #[test]
+    fn dir_lock_generate_and_verify_detects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+
+        let lock = generate_lock_for_directory(dir.path()).unwrap();
+        let lock_file = dir.path().join("skills.lock.json");
+        lock.save_to_file(&lock_file).unwrap();
+        let loaded = SkillsLock::load_from_file(&lock_file).unwrap().unwrap();
+        assert!(loaded.verify_directory(dir.path()).unwrap().is_empty());
+
+        // 篡改技能正文 → 立即报 mismatch。
+        std::fs::write(skill_dir.join("SKILL.md"), "tampered").unwrap();
+        let mismatches = loaded.verify_directory(dir.path()).unwrap();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].name, "demo");
     }
 }

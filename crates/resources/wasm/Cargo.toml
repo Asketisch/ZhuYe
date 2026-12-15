@@ -19,6 +19,15 @@ tokio        = { workspace = true }
 hooks    = { workspace = true }
 tools    = { workspace = true }
 protocol = { workspace = true }
+fs       = { workspace = true }
+sandbox  = { workspace = true }
+sha2     = { workspace = true }
+serde    = { workspace = true }
+reqwest  = { workspace = true }
+ring     = "0.17"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -189,6 +189,24 @@ enum SkillAction {
         #[arg(long)]
         dir: Option<String>,
     },
+    /// 为已安装技能目录生成 `skills.lock.json` 完整性锁文件。
+    Lock {
+        /// 技能根目录（默认 `$ZHUYE_HOME/skills`）。
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 锁文件输出路径（默认 `<dir>/skills.lock.json`）。
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 依据 `skills.lock.json` 执行 frozen 完整性校验。
+    VerifyLock {
+        /// 技能根目录（默认 `$ZHUYE_HOME/skills`）。
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 锁文件路径（默认 `<dir>/skills.lock.json`）。
+        #[arg(long)]
+        lock_file: Option<PathBuf>,
+    },
 }
 
 /// `zhuye secrets` 子命令。
@@ -948,6 +966,57 @@ fn main() -> anyhow::Result<()> {
                     .enable_all()
                     .build()?;
                 rt.block_on(plugin::skill_install(&repo, dir.as_deref()))
+            }
+            SkillAction::Lock { dir, out } => {
+                let skills_dir = match dir {
+                    Some(d) => d,
+                    None => zhuye_fs::data_dir()
+                        .ok_or_else(|| anyhow::anyhow!("无法解析用户数据目录，请传入 --dir"))?
+                        .join("skills"),
+                };
+                let lock_path = out.unwrap_or_else(|| skills_dir.join("skills.lock.json"));
+                let lock =
+                    zhuye_skills::market::supply_chain::generate_lock_for_directory(&skills_dir)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                lock.save_to_file(&lock_path)?;
+                println!(
+                    "已写入技能锁文件：{}（共 {} 项）",
+                    lock_path.display(),
+                    lock.len()
+                );
+                Ok(())
+            }
+            SkillAction::VerifyLock { dir, lock_file } => {
+                let skills_dir = match dir {
+                    Some(d) => d,
+                    None => zhuye_fs::data_dir()
+                        .ok_or_else(|| anyhow::anyhow!("无法解析用户数据目录，请传入 --dir"))?
+                        .join("skills"),
+                };
+                let lock_path = lock_file.unwrap_or_else(|| skills_dir.join("skills.lock.json"));
+                let lock =
+                    zhuye_skills::market::supply_chain::SkillsLock::load_from_file(&lock_path)
+                        .map_err(|e| anyhow::anyhow!(e))?
+                        .ok_or_else(|| anyhow::anyhow!("锁文件不存在：{}", lock_path.display()))?;
+                let mismatches = lock
+                    .verify_directory(&skills_dir)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                if mismatches.is_empty() {
+                    println!(
+                        "技能完整性校验通过：{}（共 {} 项）",
+                        lock_path.display(),
+                        lock.len()
+                    );
+                    Ok(())
+                } else {
+                    for m in &mismatches {
+                        eprintln!(
+                            "锁不一致 {}: expected={}, actual={:?}",
+                            m.name, m.expected, m.actual
+                        );
+                    }
+                    anyhow::bail!("技能完整性校验失败（{} 项不一致）", mismatches.len());
+                }
             }
         },
         Command::Traces { action } => match action {
