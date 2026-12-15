@@ -394,10 +394,76 @@ fn new_bounded_store(
     kv_store: PluginKvStore,
     deadline_ticks: u64,
 ) -> Store<HostState> {
+    new_bounded_store_with_cancel(engine, config_json, kv_store, deadline_ticks, None)
+}
+
+fn new_bounded_store_with_cancel(
+    engine: &WasmEngine,
+    config_json: Arc<String>,
+    kv_store: PluginKvStore,
+    deadline_ticks: u64,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Store<HostState> {
     let mut store = Store::new(engine, HostState::with_context(config_json, kv_store));
     store.limiter(|s| &mut s.limits);
-    store.set_epoch_deadline(deadline_ticks);
+    if deadline_ticks == 0 {
+        store.set_epoch_deadline(0);
+    } else if let Some(flag) = cancel_flag {
+        if flag.load(std::sync::atomic::Ordering::Acquire) {
+            store.set_epoch_deadline(0);
+        } else {
+            let mut remaining = deadline_ticks;
+            store.set_epoch_deadline(1);
+            // 修复原因/依据：此前 `WasmTool::execute` 在取消分支仅提前 return，未向 Wasmtime Store
+            // 通知终止，导致 `spawn_blocking` 后台线程持续满载运行到 30s deadline。
+            // 现逐 epoch tick 轮询取消标志并在取消或耗尽 ticks 时立即 trap，快速释放工作线程。
+            store.epoch_deadline_callback(move |_ctx| {
+                if flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(wasmtime::Error::msg("wasm execution cancelled"));
+                }
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    Err(wasmtime::Error::msg("wasm epoch deadline exceeded"))
+                } else {
+                    Ok(wasmtime::UpdateDeadline::Continue(1))
+                }
+            });
+        }
+    } else {
+        store.set_epoch_deadline(deadline_ticks);
+    }
     store
+}
+
+/// 在 `spawn_blocking` 中运行阻塞式 WASM 调用，并支持取消信号发生时主动推进 epoch 抢占中断后台执行。
+async fn execute_blocking_with_cancel<F, T, CFut>(
+    already_cancelled: bool,
+    cancelled: CFut,
+    f: F,
+) -> Result<T, zhuye_protocol::ToolError>
+where
+    F: FnOnce(Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
+    T: Send + 'static,
+    CFut: std::future::Future<Output = ()>,
+{
+    if already_cancelled {
+        return Err(zhuye_protocol::ToolError::Cancelled);
+    }
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_for_worker = Arc::clone(&cancel_flag);
+    let mut handle = tokio::task::spawn_blocking(move || f(flag_for_worker));
+    tokio::select! {
+        biased;
+        _ = cancelled => {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            shared_engine().increment_epoch();
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+            Err(zhuye_protocol::ToolError::Cancelled)
+        }
+        joined = &mut handle => joined.map_err(|e| {
+            zhuye_protocol::ToolError::Execution(format!("wasm tool: blocking join: {e}"))
+        }),
+    }
 }
 
 /// 已编译 WASM 组件缓存键：规范路径 + 文件长度 + 修改时间戳（纳秒）。
@@ -671,16 +737,16 @@ impl zhuye_hooks::Hook for WasmHook {
                             .map_err(|e| format!("{e}"))?;
                         world
                             .call_handle(&mut store, &event_json)
-                            .map_err(|e| format!("{e}"))
+                            .map_err(|e| format!("{e:#}"))
                     }
                     HookPre::V1(hook_pre) => {
                         // 向后兼容 @0.1.0 无状态纯计算组件。
                         let world = hook_pre
                             .instantiate(&mut store)
-                            .map_err(|e| format!("{e}"))?;
+                            .map_err(|e| format!("{e:#}"))?;
                         world
                             .call_handle(&mut store, &event_json)
-                            .map_err(|e| format!("{e}"))
+                            .map_err(|e| format!("{e:#}"))
                     }
                 }
             })
@@ -955,12 +1021,20 @@ impl zhuye_tools::Tool for WasmTool {
         let kv_store = self.kv_store.clone();
         let deadline_ticks = deadline_ticks_from(self.deadline);
         let started = std::time::Instant::now();
-        let handle =
-            tokio::task::spawn_blocking(move || -> Result<Result<String, String>, String> {
+        let call_result = execute_blocking_with_cancel(
+            ctx.cancel.is_cancelled(),
+            ctx.cancel.cancelled(),
+            move |cancel_flag| -> Result<Result<String, String>, String> {
                 let engine = shared_engine();
                 let _epoch_guard = ActiveEpochGuard::enter();
                 let pre = get_or_init_tool_pre(&component, &pre_cell)?;
-                let mut store = new_bounded_store(engine, config_json, kv_store, deadline_ticks);
+                let mut store = new_bounded_store_with_cancel(
+                    engine,
+                    config_json,
+                    kv_store,
+                    deadline_ticks,
+                    Some(cancel_flag),
+                );
                 match pre {
                     ToolPre::V2(tool_pre) => {
                         let world = tool_pre
@@ -968,7 +1042,7 @@ impl zhuye_tools::Tool for WasmTool {
                             .map_err(|e| format!("{e}"))?;
                         world
                             .call_invoke(&mut store, &args_json)
-                            .map_err(|e| format!("{e}"))
+                            .map_err(|e| format!("{e:#}"))
                     }
                     ToolPre::V1(tool_pre) => {
                         let world = tool_pre
@@ -976,18 +1050,12 @@ impl zhuye_tools::Tool for WasmTool {
                             .map_err(|e| format!("{e}"))?;
                         world
                             .call_invoke(&mut store, &args_json)
-                            .map_err(|e| format!("{e}"))
+                            .map_err(|e| format!("{e:#}"))
                     }
                 }
-            });
-        // biased 确保已处于 cancelled 状态时不与恰巧同时完成的分支竞争，立即返回 Cancelled。
-        let call_result = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(zhuye_protocol::ToolError::Cancelled),
-            joined = handle => joined.map_err(|e| {
-                zhuye_protocol::ToolError::Execution(format!("wasm tool: blocking join: {e}"))
-            })?,
-        };
+            },
+        )
+        .await?;
         match call_result {
             Ok(Ok(out_json)) => guest_output_to_tool_output(&out_json, started),
             Ok(Err(user_err)) => Err(zhuye_protocol::ToolError::Execution(format!(
@@ -1479,5 +1547,89 @@ mod contract_tests {
             ))
             .expect_err("已取消应返回 Cancelled");
         assert!(matches!(err, zhuye_protocol::ToolError::Cancelled));
+    }
+
+    #[test]
+    fn 取消令牌必须中断后台阻塞的_wasm_线程() {
+        // 最小核心 WASM 无限循环模块: (module (func (export "spin") (loop (br 0))))
+        const SPIN_WASM: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version 1
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+            0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+            0x07, 0x08, 0x01, 0x04, b's', b'p', b'i', b'n', 0x00, 0x00, // export "spin"
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b, // loop br 0
+        ];
+        let engine = shared_engine();
+        let module = wasmtime::Module::new(engine, SPIN_WASM).expect("编译无限循环 WASM 模块");
+        let module2 = module.clone();
+        let cancel = ToolContext::default().cancel;
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_probe = Arc::clone(&finished);
+
+        let rt = tokio_runtime();
+        rt.block_on(async move {
+            let deadline_ticks = deadline_ticks_from(Duration::from_secs(5));
+            let cancel_trigger = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                cancel_trigger.cancel();
+            });
+            let res = execute_blocking_with_cancel(
+                cancel.is_cancelled(),
+                cancel.cancelled(),
+                move |flag_for_worker| -> Result<(), String> {
+                    let _guard = ActiveEpochGuard::enter();
+                    let mut store = new_bounded_store_with_cancel(
+                        shared_engine(),
+                        Arc::new("{}".into()),
+                        PluginKvStore::new(),
+                        deadline_ticks,
+                        Some(flag_for_worker),
+                    );
+                    let inst =
+                        wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiate");
+                    let spin = inst
+                        .get_typed_func::<(), ()>(&mut store, "spin")
+                        .expect("get spin");
+                    let call_res = spin.call(&mut store, ()).map_err(|e| format!("{e}"));
+                    finished_probe.store(true, std::sync::atomic::Ordering::Release);
+                    call_res
+                },
+            )
+            .await;
+            assert!(matches!(res, Err(zhuye_protocol::ToolError::Cancelled)));
+            assert!(
+                finished.load(std::sync::atomic::Ordering::Acquire),
+                "触发取消后 WASM 后台执行线程必须在 epoch 抢占下退出，不能继续空转到超时"
+            );
+
+            // 验证未取消时的正常有限时间 deadline 依然通过 epoch trap 报超时错误。
+            let short_ticks = deadline_ticks_from(Duration::from_millis(40));
+            let never_cancel = ToolContext::default().cancel;
+            let timeout_res = execute_blocking_with_cancel(
+                false,
+                never_cancel.cancelled(),
+                move |flag| -> Result<(), String> {
+                    let _guard = ActiveEpochGuard::enter();
+                    let mut store = new_bounded_store_with_cancel(
+                        shared_engine(),
+                        Arc::new("{}".into()),
+                        PluginKvStore::new(),
+                        short_ticks,
+                        Some(flag),
+                    );
+                    let inst =
+                        wasmtime::Instance::new(&mut store, &module2, &[]).expect("instantiate");
+                    let spin = inst
+                        .get_typed_func::<(), ()>(&mut store, "spin")
+                        .expect("get spin");
+                    spin.call(&mut store, ()).map_err(|e| format!("{e:#}"))
+                },
+            )
+            .await
+            .expect("blocking call should finish with timeout error");
+            let err_msg = timeout_res.expect_err("有限 deadline 必须因 epoch 过期而 trap");
+            assert!(err_msg.contains("epoch"), "unexpected error: {err_msg}");
+        });
     }
 }

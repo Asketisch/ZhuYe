@@ -717,7 +717,10 @@ impl PluginRuntime {
         self.enabled = active_enabled;
 
         // 2. 进程内 `RuntimePlugin`:按 `disabled > enabled > profile > default_enabled` 与配置变更热插拔。
-        self.sync_runtime_plugins(enabled_list, disabled_list).await;
+        // 修复原因/依据：此前此处误传未合并的原始 `enabled_list` / `disabled_list`，
+        // 导致项目级 `.zhuye/settings.toml` `[plugins]` 配置对进程内 RuntimePlugin 完全不生效。
+        self.sync_runtime_plugins(&merged_enabled, &merged_disabled)
+            .await;
         // 即使没有进程内插件重挂（例如仅门控工具/外部列表变更），也刷新一次能力快照与全部外部槽。
         self.sync_external_sinks();
     }
@@ -1923,5 +1926,51 @@ default = "strict"
         assert!(!rt.has_pending_reload());
         assert_eq!(rt.finish_session_turn(session_id).await, None);
         assert_eq!(rt.generation_snapshot(session_id).active_generation, 3);
+    }
+
+    #[tokio::test]
+    async fn workspace_settings_disabled_plugins_applies_to_runtime_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let zhuye_dir = dir.path().join(".zhuye");
+        std::fs::create_dir_all(&zhuye_dir).unwrap();
+        std::fs::write(
+            zhuye_dir.join("settings.toml"),
+            "[plugins]\ndisabled_plugins = [\"full-demo\"]\n",
+        )
+        .unwrap();
+
+        let (registries, _, registry) = test_registries_and_hooks();
+        let sections_sink: SharedPromptSectionsSink = Arc::new(RwLock::new(Vec::new()));
+        let transforms_sink: SharedTrafficTransformsSink = Arc::new(RwLock::new(Vec::new()));
+
+        let shared = bootstrap_plugins_v2(
+            registries.tools,
+            registries.hooks,
+            registries.mcp,
+            registries.skills,
+            registries.subagent_factory,
+            PluginBootstrapOptions {
+                workspace: dir.path().to_path_buf(),
+                session_id: zhuye_protocol::ThreadId::new(),
+                model_registry: registry,
+                enabled_plugins: Vec::new(),
+                disabled_plugins: Vec::new(),
+                plugin_configs: HashMap::new(),
+                event_tx: None,
+                runtime_plugins: vec![Arc::new(FullRuntimeDemo)],
+                prompt_sections_sink: Some(Arc::clone(&sections_sink)),
+                traffic_transforms_sink: Some(Arc::clone(&transforms_sink)),
+                extra: Default::default(),
+            },
+        )
+        .await;
+
+        assert!(
+            sections_sink.read().is_empty(),
+            "工作区 .zhuye/settings.toml 中的 disabled_plugins 必须作用于 RuntimePlugin"
+        );
+        assert!(transforms_sink.read().is_empty());
+        let guard = shared.lock().await;
+        assert!(guard.as_ref().unwrap().all_ui_hints().is_empty());
     }
 }
