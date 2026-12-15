@@ -736,7 +736,7 @@ pub struct TurnSchedulingSection {
 }
 
 /// 任务树共享预算配置。
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TaskBudgetSection {
     /// 任务树 token 估算上限。
     pub total_tokens: Option<u64>,
@@ -747,6 +747,9 @@ pub struct TaskBudgetSection {
     /// 为最终答复保留的 token 额度。
     #[serde(default)]
     pub final_answer_tokens: u64,
+    /// 任务树最大 USD 费用上限。
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
 }
 
 impl TaskBudgetSection {
@@ -757,6 +760,7 @@ impl TaskBudgetSection {
             duration: self.deadline_seconds.map(std::time::Duration::from_secs),
             subagent_dispatches: self.subagent_dispatches,
             final_answer_tokens: self.final_answer_tokens,
+            max_cost_usd: self.max_cost_usd,
         }
     }
 }

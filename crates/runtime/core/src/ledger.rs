@@ -45,6 +45,8 @@ pub struct HydratedSession {
     pub session_usage: zhuye_protocol::TokenUsage,
     /// 64 位精确累计总 token（防止超长会话超过 `u32::MAX` 后饱和失真）。
     pub session_total_tokens_u64: u64,
+    /// 历史 `TokenCount` 记录聚合后的累计美元花费（用于 `--resume` 恢复成本预算）。
+    pub session_cost_usd: f64,
 }
 
 /// 回合启动时的历史基底切片（来自持久化重放或内存串行历史）。
@@ -87,12 +89,26 @@ impl SessionLedger {
 
         let mut session_usage = zhuye_protocol::TokenUsage::default();
         let mut session_total_tokens_u64 = 0u64;
+        let mut session_cost_usd = 0.0f64;
         for record in records {
-            if let RolloutRecord::TokenCount { usage, .. } = record {
+            if let RolloutRecord::TokenCount {
+                usage,
+                cost_usd,
+                model,
+                ..
+            } = record
+            {
                 let repaired = usage.repair_unfolded_cache_segments();
                 crate::config::accumulate_token_usage(&mut session_usage, &repaired);
                 session_total_tokens_u64 =
                     session_total_tokens_u64.saturating_add(u64::from(repaired.total_tokens));
+                if let Some(c) = cost_usd.filter(|v| v.is_finite() && *v > 0.0).or_else(|| {
+                    model
+                        .as_deref()
+                        .and_then(|m| zhuye_llm::providers::price(m, &repaired))
+                }) {
+                    session_cost_usd += c;
+                }
             }
         }
 
@@ -113,6 +129,7 @@ impl SessionLedger {
             provenance_tainted: temp_tracker.tainted_sources(),
             session_usage,
             session_total_tokens_u64,
+            session_cost_usd,
         }
     }
 
@@ -198,6 +215,21 @@ impl SessionLedger {
                 hydrated.session_total_tokens_u64,
                 std::sync::atomic::Ordering::Release,
             );
+        }
+        if !reset_taint && hydrated.session_cost_usd > 0.0 {
+            let mut ledger = cfg.spend_ledger.lock();
+            if ledger.total_spent() == 0.0 {
+                ledger.settle(
+                    0.0,
+                    zhuye_llm::SpendEntry {
+                        attribution: "resume:hydrated".into(),
+                        usd: hydrated.session_cost_usd,
+                        input_tokens: u64::from(hydrated.session_usage.input_tokens),
+                        output_tokens: u64::from(hydrated.session_usage.output_tokens),
+                        cached: hydrated.session_usage.cached_tokens > 0,
+                    },
+                );
+            }
         }
     }
 

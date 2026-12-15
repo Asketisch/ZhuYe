@@ -50,7 +50,9 @@ pub use billing::cooldown;
 pub use billing::credential;
 pub use billing::exhaustion::{ExhaustionKind, classify_exhaustion};
 pub use billing::quota;
-pub use billing::spend;
+pub use billing::spend::{
+    self, BudgetCheck, BudgetScope, CostAttribution, OverBudgetAction, SpendEntry, SpendLedger,
+};
 pub use cache_warming::{
     CacheObservation, CacheWarmingDecision, CacheWarmingSettings, METADATA_WARM_REPLAY,
     METADATA_WARM_REPLAY_VALUE, SkipReason, WarmingAction, WarmingPhase, effective_ttl_secs,
@@ -67,9 +69,9 @@ pub use model_catalog::{
     free_tier_hint,
 };
 pub use models_dev::{
-    CACHE_TTL_SECS, DevCatalog, LEAST_WINDOW, MODELS_DEV_URL, ModelAbilities, abilities_for,
-    enrich_model_info, install_catalog, refresh, refresh_if_stale, with_snapshot_catalog,
-    with_test_catalog,
+    CACHE_TTL_SECS, DevCatalog, LEAST_WINDOW, MODELS_DEV_URL, ModelAbilities, ModelCost,
+    abilities_for, cost_for, enrich_model_info, install_catalog, refresh, refresh_if_stale,
+    with_snapshot_catalog, with_test_catalog,
 };
 pub use policy::{Role, RoutingPolicy, RoutingStrategy, SpecSlot};
 pub use providers::{
@@ -78,11 +80,12 @@ pub use providers::{
     GoogleConfig, KimiQuotaProvider, MinimaxQuotaProvider, MockClient, MockReply, ModelPricing,
     MoonshotQuotaProvider, NewapiQuotaProvider, NovitaQuotaProvider, OllamaClient, OllamaConfig,
     OpenAIClient, OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig,
-    OpenrouterQuotaProvider, QuotaError, QuotaProvider, QuotaSnapshot, RateCard,
+    OpenrouterQuotaProvider, QuotaError, QuotaProvider, QuotaSnapshot, RateCard, ResolvedPricing,
     SiliconflowQuotaProvider, StepfunQuotaProvider, ZenmuxQuotaProvider, ZhipuBalanceQuotaProvider,
     ZhipuQuotaProvider, context_window_for, context_window_override_for, cumulative_cost_usd,
     detect_wallet_provider, is_priced, normalize_model_spec, price, pricing_for, pricing_table,
-    rate_card, rate_cards, set_context_window_overrides,
+    rate_card, rate_cards, resolve_pricing, set_context_window_overrides,
+    set_model_pricing_overrides,
 };
 pub use quota::{
     CredentialKey, DEFAULT_API_EXHAUSTION_COOLDOWN, MIN_SNAPSHOT_COOLDOWN, QuotaConfig,

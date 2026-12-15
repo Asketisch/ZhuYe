@@ -150,6 +150,10 @@ pub struct AgentConfig {
     pub token_budget: Arc<RwLock<Option<u64>>>,
     /// `[token_budget].per_turn_input_tokens` 单次 LLM 请求估算输入 token 硬上限（`None` = 不限制）。
     pub per_turn_input_tokens: Arc<RwLock<Option<u32>>>,
+    /// `[token_budget].max_cost_usd` 会话累计美元支出上限（`None` = 不限制）。
+    pub max_cost_usd: Arc<RwLock<Option<f64>>>,
+    /// 会话与子代理共享的美元开销账本（支撑 pre-check 熔断、跨 `--resume` 水合与归因统计）。
+    pub spend_ledger: Arc<parking_lot::Mutex<zhuye_llm::SpendLedger>>,
     /// `[ask_user_question].default_timeout_secs` 覆盖（`None` = 使用 ApprovalGate 默认 900s）。
     pub ask_user_question_timeout_secs: Arc<RwLock<Option<u64>>>,
     /// v1.x:agent 主循环全局迭代上限(`model_call` 进入次数)。默认
@@ -470,6 +474,8 @@ pub struct InheritablePolicy {
     pub plugin_prompt_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::PromptTransform>>>>,
     pub plugin_tool_spec_transforms: Arc<RwLock<Vec<Arc<dyn zhuye_prompt::ToolSpecTransform>>>>,
     pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
+    pub max_cost_usd: Arc<RwLock<Option<f64>>>,
+    pub spend_ledger: Arc<parking_lot::Mutex<zhuye_llm::SpendLedger>>,
 }
 
 impl AgentConfig {
@@ -520,6 +526,8 @@ impl AgentConfig {
             session_total_tokens_u64: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             token_budget: Arc::new(RwLock::new(None)),
             per_turn_input_tokens: Arc::new(RwLock::new(None)),
+            max_cost_usd: Arc::new(RwLock::new(None)),
+            spend_ledger: Arc::new(parking_lot::Mutex::new(zhuye_llm::SpendLedger::new())),
             ask_user_question_timeout_secs: Arc::new(RwLock::new(None)),
             max_iterations: Arc::new(RwLock::new(DEFAULT_MAX_ITERATIONS)),
             context_window_size: Arc::new(RwLock::new(None)),
@@ -701,6 +709,8 @@ impl AgentConfig {
             plugin_prompt_transforms: Arc::clone(&self.plugin_prompt_transforms),
             plugin_tool_spec_transforms: Arc::clone(&self.plugin_tool_spec_transforms),
             audit_log: self.audit_log.clone(),
+            max_cost_usd: Arc::clone(&self.max_cost_usd),
+            spend_ledger: Arc::clone(&self.spend_ledger),
         }
     }
 
@@ -739,6 +749,8 @@ impl AgentConfig {
         self.plugin_prompt_transforms = inherited.plugin_prompt_transforms;
         self.plugin_tool_spec_transforms = inherited.plugin_tool_spec_transforms;
         self.audit_log = inherited.audit_log;
+        self.max_cost_usd = inherited.max_cost_usd;
+        self.spend_ledger = inherited.spend_ledger;
         if let (Some(compactor), Some(m4)) = (inherited.compactor, self.m4.as_mut()) {
             m4.compactor = compactor;
         }
@@ -1175,6 +1187,25 @@ impl AgentConfig {
         *self.per_turn_input_tokens.read()
     }
 
+    /// 设置会话最大美元预算（同步更新 [`SpendLedger`] Session 上限）。
+    pub fn with_max_cost_usd(self, limit: Option<f64>) -> Self {
+        self.set_max_cost_usd(limit);
+        self
+    }
+
+    /// 热重载更新会话最大美元预算（同步更新 [`SpendLedger`] Session 上限）。
+    pub fn set_max_cost_usd(&self, limit: Option<f64>) {
+        *self.max_cost_usd.write() = limit;
+        self.spend_ledger
+            .lock()
+            .set_limit(zhuye_llm::BudgetScope::Session, limit);
+    }
+
+    /// 读取当前会话累计美元费用（来自共享 [`SpendLedger`]）。
+    pub fn current_spent_usd(&self) -> f64 {
+        self.spend_ledger.lock().total_spent()
+    }
+
     /// 设置 `ask_user_question` 等待超时的覆盖秒数（`None` 保持默认 900s）。
     pub fn with_ask_user_question_timeout_secs(self, secs: Option<u64>) -> Self {
         *self.ask_user_question_timeout_secs.write() = secs;
@@ -1258,13 +1289,13 @@ impl AgentConfig {
         );
     }
 
-    /// v1.2 P1-12:会话预算是否已耗尽。`None` budget 永不耗尽。
+    /// v1.2 P1-12:会话预算是否已耗尽（涵盖 token 与 USD 成本上限）。`None` budget 永不耗尽。
     pub fn session_budget_exceeded(&self) -> bool {
         is_token_budget_exceeded(
             &self.session_usage,
             &self.session_total_tokens_u64,
             &self.token_budget,
-        )
+        ) || is_cost_budget_exceeded(&self.spend_ledger, &self.max_cost_usd)
     }
 }
 
@@ -1292,6 +1323,22 @@ pub(crate) fn is_token_budget_exceeded(
         .load(std::sync::atomic::Ordering::Acquire)
         .max(u64::from(usage.read().total_tokens));
     budget.read().is_some_and(|limit| spent >= limit)
+}
+
+/// 判断累计美元费用是否已达到 `[token_budget].max_cost_usd` 或 `SpendLedger` 任一档位上限。
+pub(crate) fn is_cost_budget_exceeded(
+    ledger: &parking_lot::Mutex<zhuye_llm::SpendLedger>,
+    max_cost_usd: &RwLock<Option<f64>>,
+) -> bool {
+    let limit = *max_cost_usd.read();
+    let ledger_guard = ledger.lock();
+    if let Some(max_usd) = limit
+        && max_usd.is_finite()
+        && (max_usd <= 0.0 || ledger_guard.total_spent() >= max_usd)
+    {
+        return true;
+    }
+    !ledger_guard.check(0.0).allowed
 }
 
 impl std::fmt::Debug for AgentConfig {

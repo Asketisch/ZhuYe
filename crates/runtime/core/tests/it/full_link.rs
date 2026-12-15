@@ -798,6 +798,66 @@ async fn full_link_resume_hydrates_token_budget_and_blocks_before_model_call() {
     ));
 }
 
+/// 回归(Phase 0.2-B)：`[token_budget].max_cost_usd` + `SpendLedger` 真实生效，
+/// 且 `--resume` 重建会话时从 `TokenCount.cost_usd` 水合累计 USD 花费并在超限前阻断下一次调用。
+#[tokio::test]
+async fn full_link_resume_hydrates_cost_budget_and_blocks_before_model_call() {
+    let recorder = Arc::new(InMemoryRecorder::default());
+    let session_id = zhuye_protocol::ThreadId::new();
+    let compactor = Arc::new(Compactor::new(
+        CompactorConfig {
+            summarize_after: false,
+            ..Default::default()
+        },
+        Arc::new(CannedSummarizer {
+            text: String::new(),
+            fail: true,
+        }),
+    ));
+
+    // claude-3-5-sonnet-latest: input 100 @ $3/M ($0.0003) + output 20 @ $15/M ($0.0003) = $0.0006
+    // text_script 默认返回 input=100, output=20；上限设为 $0.0005 → 首轮结算后触发成本超限。
+    let client1 = ScriptedClient::new(vec![text_script("spent $0.0006")]);
+    let cfg1 = AgentConfig::new("anthropic/claude-3-5-sonnet-latest", Path::new("."))
+        .with_session_id(session_id)
+        .with_max_cost_usd(Some(0.0005))
+        .with_m4(make_m4(Some(recorder.clone()), compactor.clone()));
+    let cfg1_probe = cfg1.clone();
+    let thread1 = build_scripted_thread("anthropic", cfg1, client1.clone());
+    let mut h1 = thread1.submit(sub("c1", user_input("第一轮计费"))).await;
+    let ev1 = drain_until_terminal(&mut h1).await;
+    assert!(matches!(
+        ev1.last().map(|e| &e.msg),
+        Some(EventMsg::TurnComplete(tc))
+            if tc.status == zhuye_protocol::TurnStatus::TokenBudgetExceeded
+    ));
+    assert!(cfg1_probe.current_spent_usd() > 0.0005);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 模拟 `--resume` 重建，复用相同 recorder 与 max_cost_usd=0.0005：应被前置成本检查阻断。
+    let client2 = ScriptedClient::new(vec![text_script("must never call llm")]);
+    let cfg2 = AgentConfig::new("anthropic/claude-3-5-sonnet-latest", Path::new("."))
+        .with_session_id(session_id)
+        .with_max_cost_usd(Some(0.0005))
+        .with_m4(make_m4(Some(recorder.clone()), compactor));
+    let cfg2_probe = cfg2.clone();
+    let thread2 = build_scripted_thread("anthropic", cfg2, client2.clone());
+    let mut h2 = thread2.submit(sub("c2", user_input("恢复后继续"))).await;
+    let ev2 = drain_until_terminal(&mut h2).await;
+
+    assert_eq!(
+        client2.requests().len(),
+        0,
+        "USD 成本超限恢复后严禁再请求模型"
+    );
+    assert!(cfg2_probe.current_spent_usd() > 0.0005);
+    assert!(matches!(
+        ev2.last().map(|e| &e.msg),
+        Some(EventMsg::TurnComplete(tc))
+            if tc.status == zhuye_protocol::TurnStatus::TokenBudgetExceeded
+    ));
+}
+
 // ── 3. Rewind 截断持久化 ────────────────────────────────────────
 
 /// 全链路:第 1 轮后 Rewind 到第 1 回合起始 → TurnRewound 事件携带

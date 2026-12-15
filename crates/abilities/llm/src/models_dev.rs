@@ -73,6 +73,19 @@ fn snapshot_at() -> i64 {
     })
 }
 
+/// 单个模型的社区目录计价结论（USD / 1M token）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelCost {
+    /// 非缓存输入单价（USD / 1M token）。
+    pub input: f64,
+    /// 输出单价（USD / 1M token）。
+    pub output: f64,
+    /// 缓存读取单价（USD / 1M token，缺省按未披露处理）。
+    pub cache_read: Option<f64>,
+    /// 缓存写入单价（USD / 1M token，缺省按未披露处理）。
+    pub cache_write: Option<f64>,
+}
+
 /// 一个模型在四个能力维度上的目录结论(全部可选:目录没说就是 `None`)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelAbilities {
@@ -96,6 +109,12 @@ pub struct DevCatalog {
     /// 变体拼写别名(只留字母数字的归一形态 → 规范 key),如
     /// `gemini-2-5-pro` → `gemini-2.5-pro`。仅兜底用,冲突取首见(确定性)。
     aliases: HashMap<String, String>,
+    /// 按归一化 bare id 聚合的目录费率（保留 `:tag` 区分，避免把 `:7b` 等标签误归并）。
+    costs: HashMap<String, ModelCost>,
+    /// 费率变体拼写别名（仅对不含 `:` 标签的模型建立）。
+    cost_aliases: HashMap<String, String>,
+    /// `(provider, bare_id)` 精确厂商计价索引。
+    provider_costs: HashMap<(String, String), ModelCost>,
 }
 
 /// api.json 中单个模型对象的形状(字段全可选,容错解析)。
@@ -106,6 +125,15 @@ struct ApiModel {
     reasoning: Option<bool>,
     #[serde(default, rename = "reasoning_options")]
     reasoning_options: Option<Vec<ApiReasoningOption>>,
+    cost: Option<ApiCost>,
+}
+
+#[derive(Deserialize)]
+struct ApiCost {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +168,46 @@ struct Vote {
     level_sets: Vec<Vec<String>>,
 }
 
+/// 提取有限非负 USD/Mtok 费率。
+fn parse_api_cost(c: Option<&ApiCost>) -> Option<ModelCost> {
+    let c = c?;
+    let input = c.input?;
+    let output = c.output?;
+    if !input.is_finite() || input < 0.0 || !output.is_finite() || output < 0.0 {
+        return None;
+    }
+    let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0);
+    Some(ModelCost {
+        input,
+        output,
+        cache_read: clean_opt(c.cache_read),
+        cache_write: clean_opt(c.cache_write),
+    })
+}
+
+/// 提取计价查询用的 bare model key（去 `provider/` 前缀并小写，保留 `:tag`）。
+fn normalize_cost_model_key(spec: &str) -> String {
+    let s = spec.trim();
+    let bare = s.rsplit_once('/').map_or(s, |(_, m)| m);
+    bare.to_ascii_lowercase()
+}
+
+/// 跨提供方汇总模型单价：若存在真实付费定价，优先排除捆绑套餐 `0.0` 干扰，取中位数。
+fn reduce_costs(mut costs: Vec<ModelCost>) -> Option<ModelCost> {
+    if costs.is_empty() {
+        return None;
+    }
+    if costs.iter().any(|c| c.input > 0.0 || c.output > 0.0) {
+        costs.retain(|c| c.input > 0.0 || c.output > 0.0);
+    }
+    costs.sort_by(|a, b| {
+        a.input
+            .total_cmp(&b.input)
+            .then_with(|| a.output.total_cmp(&b.output))
+    });
+    Some(costs[costs.len() / 2])
+}
+
 impl DevCatalog {
     /// 解析原始 api.json(与内嵌快照、磁盘缓存、运行时拉取同一路径)。
     pub fn parse_api(bytes: &[u8]) -> Result<Self, String> {
@@ -154,7 +222,9 @@ impl DevCatalog {
             .as_object()
             .ok_or_else(|| "api.json root is not an object".to_string())?;
         let mut votes: HashMap<String, Vote> = HashMap::new();
-        for (_provider, provider_value) in root {
+        let mut cost_votes: HashMap<String, Vec<ModelCost>> = HashMap::new();
+        let mut provider_costs: HashMap<(String, String), ModelCost> = HashMap::new();
+        for (provider_name, provider_value) in root {
             // 容错:顶层值不是 provider 形状(无 models 对象)就跳过。
             let Ok(provider) = serde_json::from_value::<HashMap<String, serde_json::Value>>(
                 provider_value.clone(),
@@ -167,7 +237,19 @@ impl DevCatalog {
             let Ok(models) = serde_json::from_value::<HashMap<String, ApiModel>>(models) else {
                 continue;
             };
+            let prov_key = provider_name.trim().to_ascii_lowercase();
             for (_id, m) in models {
+                if let Some(cost) = parse_api_cost(m.cost.as_ref()) {
+                    let cost_key = normalize_cost_model_key(&_id);
+                    if !cost_key.is_empty() {
+                        cost_votes.entry(cost_key.clone()).or_default().push(cost);
+                        if !prov_key.is_empty() {
+                            provider_costs
+                                .entry((prov_key.clone(), cost_key))
+                                .or_insert(cost);
+                        }
+                    }
+                }
                 let key = normalize_model_spec(&_id);
                 if key.is_empty() {
                     continue;
@@ -200,7 +282,23 @@ impl DevCatalog {
             .into_iter()
             .map(|(key, v)| (key, v.reduce()))
             .collect();
-        Ok(Self::from_entries(entries))
+        let costs: HashMap<String, ModelCost> = cost_votes
+            .into_iter()
+            .filter_map(|(k, v)| reduce_costs(v).map(|c| (k, c)))
+            .collect();
+        let mut catalog = Self::from_entries(entries);
+        catalog.costs = costs;
+        catalog.provider_costs = provider_costs;
+        let cost_keys: Vec<String> = catalog.costs.keys().cloned().collect();
+        for key in cost_keys {
+            if !key.contains(':') {
+                let alias: String = alnum_key(&key);
+                if alias != key && !alias.is_empty() {
+                    catalog.cost_aliases.entry(alias).or_insert(key);
+                }
+            }
+        }
+        Ok(catalog)
     }
 
     /// 由已聚合条目构建(构建别名索引;测试与装配入口复用)。
@@ -208,6 +306,9 @@ impl DevCatalog {
         let mut catalog = Self {
             entries: entries.into_iter().collect(),
             aliases: HashMap::new(),
+            costs: HashMap::new(),
+            cost_aliases: HashMap::new(),
+            provider_costs: HashMap::new(),
         };
         let keys: Vec<String> = catalog.entries.keys().cloned().collect();
         for key in keys {
@@ -250,6 +351,37 @@ impl DevCatalog {
             },
             None => ModelAbilities::default(),
         }
+    }
+
+    /// 查询 `model_spec` 的目录单价（优先匹配 `provider/model`，否则按归一化模型名与别名查找）。
+    pub fn cost_for(&self, model_spec: &str) -> Option<ModelCost> {
+        let trimmed = model_spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bare = normalize_cost_model_key(trimmed);
+        if bare.is_empty() {
+            return None;
+        }
+        if let Some((prov, _)) = trimmed.split_once('/') {
+            let prov_lower = prov.trim().to_ascii_lowercase();
+            if let Some(cost) = self.provider_costs.get(&(prov_lower, bare.clone())) {
+                return Some(*cost);
+            }
+        }
+        if let Some(cost) = self.costs.get(&bare) {
+            return Some(*cost);
+        }
+        if !bare.contains(':') {
+            let alias = alnum_key(&bare);
+            if !alias.is_empty()
+                && let Some(canon) = self.cost_aliases.get(&alias)
+                && let Some(cost) = self.costs.get(canon)
+            {
+                return Some(*cost);
+            }
+        }
+        None
     }
 }
 
@@ -456,6 +588,11 @@ pub fn with_test_catalog<R>(catalog: DevCatalog, f: impl FnOnce() -> R) -> R {
 /// 查 `model_spec` 的目录能力(进程级懒加载;空目录 = 全未知)。
 pub fn abilities_for(model_spec: &str) -> ModelAbilities {
     global_catalog().read().get(model_spec)
+}
+
+/// 查询 `model_spec` 的目录费率（USD / 1M token；优先匹配精确提供方，未命中返回 `None`）。
+pub fn cost_for(model_spec: &str) -> Option<ModelCost> {
+    global_catalog().read().cost_for(model_spec)
 }
 
 /// 装配 / 测试钩子:整体替换进程内目录。常规调用方无需使用。

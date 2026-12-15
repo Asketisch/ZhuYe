@@ -49,13 +49,14 @@ fn retry_budget_exhausted(elapsed: Duration) -> bool {
 
 /// `model_call` —— 调用 LLM 并流式返回响应。
 pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<GraphNode> {
-    // 修复原因/依据：恢复会话或上回合已触发预算上限后，必须在步号推进和 LLM 请求前直接熔断，
+    // 修复原因/依据：恢复会话或上回合已触发 token/USD 预算上限后，必须在步号推进和 LLM 请求前直接熔断，
     // 防止每次 `--resume` 仍白白发送一轮模型调用。
     if crate::config::is_token_budget_exceeded(
         &ctx.session_usage,
         &ctx.session_total_tokens_u64,
         &ctx.token_budget,
-    ) {
+    ) || crate::config::is_cost_budget_exceeded(&ctx.spend_ledger, &ctx.max_cost_usd)
+    {
         state.budget_exceeded = true;
         return None;
     }
@@ -987,16 +988,40 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 .await;
         }
     }
-    let budget_exceeded = crate::config::is_token_budget_exceeded(
-        &ctx.session_usage,
-        &ctx.session_total_tokens_u64,
-        &ctx.token_budget,
-    );
+    let cost_usd = zhuye_llm::providers::price(&spec, &usage);
+    if let Some(usd) = cost_usd {
+        let mut ledger = ctx.spend_ledger.lock();
+        ledger.settle(
+            0.0,
+            zhuye_llm::SpendEntry {
+                attribution: format!("step:{}:{}", ctx.turn_id, spec),
+                usd,
+                input_tokens: u64::from(usage.input_tokens),
+                output_tokens: u64::from(usage.output_tokens),
+                cached: usage.cached_tokens > 0,
+            },
+        );
+        let check = ledger.check(0.0);
+        if check.warn && !check.reason.is_empty() {
+            tracing::warn!(model = %spec, usd, reason = %check.reason, "SpendLedger budget notice");
+        }
+        drop(ledger);
+        if let Some(tb) = zhuye_llm::task_budget::current_task_budget()
+            && let Err(err) = tb.record_cost(usd)
+        {
+            tracing::warn!(model = %spec, usd, error = %err, "TaskBudget max_cost_usd reached");
+        }
+    }
+    let budget_exceeded =
+        crate::config::is_token_budget_exceeded(
+            &ctx.session_usage,
+            &ctx.session_total_tokens_u64,
+            &ctx.token_budget,
+        ) || crate::config::is_cost_budget_exceeded(&ctx.spend_ledger, &ctx.max_cost_usd);
     // 修复原因/依据(L100):line 1088 已完成本步助手内容增量落盘;此前超预算分支在发 TokenCount
     // 与写遥测前就重复 persist 并提前 return None,导致超预算那一步丢失计费/TokenCount/telemetry。
     // 统一先完成事件、rollout 记账和 telemetry 记录后再检查 `budget_exceeded` 退出。
     let bare_model = spec.split_once('/').map_or(spec.as_str(), |(_, m)| m);
-    let cost_usd = zhuye_llm::providers::price(bare_model, &usage);
     let _ = ctx
         .event_tx
         .send(Event::new(

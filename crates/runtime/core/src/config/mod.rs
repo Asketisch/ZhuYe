@@ -18,7 +18,7 @@ pub use agent::{
     AgentConfig, CommandsRescanner, CompactPrefixSlot, InheritablePolicy, PromptSnapshotSlot,
     SessionTurnLifecycle,
 };
-pub(crate) use agent::{accumulate_token_usage, is_token_budget_exceeded};
+pub(crate) use agent::{accumulate_token_usage, is_cost_budget_exceeded, is_token_budget_exceeded};
 pub use env::{
     AUTO_COMPACT_INPUT_TOKENS_ENV, DEFAULT_MAX_ITERATIONS, MAX_ITERATIONS_ENV, TOKEN_BUDGET_ENV,
     compact_trigger_policy, compactor_config_from_env_and_toml, compactor_config_with_window,

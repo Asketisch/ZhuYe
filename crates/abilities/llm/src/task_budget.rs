@@ -41,6 +41,8 @@ pub struct TaskBudgetLimits {
     pub duration: Option<Duration>,
     /// 整棵任务树可派发的子代理总数。
     pub subagent_dispatches: Option<u64>,
+    /// 整棵任务树的美元花费硬上限（USD，与 [`SpendLedger`] 口径对齐）。
+    pub max_cost_usd: Option<f64>,
 }
 
 /// 当前账本快照。
@@ -64,6 +66,8 @@ pub struct TaskBudgetSnapshot {
     pub dispatched_subagents: u64,
     /// 尚未提交的子代理派发预留。
     pub reserved_subagents: u64,
+    /// 累计已结算模型开销（微美元，1 USD = 1_000_000 micro-USD，保持整型可 Eq 语义）。
+    pub actual_cost_micro_usd: u64,
 }
 
 /// 预留被拒绝的原因。
@@ -78,6 +82,9 @@ pub enum TaskBudgetError {
     /// 子代理派发数已达上限。
     #[error("任务树子代理派发预算不足")]
     Subagents,
+    /// 累计 USD 费用已达到或超出上限。
+    #[error("任务树费用预算已耗尽")]
+    CostBudget,
 }
 
 /// 被根任务和子任务共同持有的预算账本。
@@ -154,6 +161,14 @@ impl TaskBudget {
         if self.expired() {
             return Err(TaskBudgetError::Deadline);
         }
+        if let Some(max_usd) = self.limits.max_cost_usd
+            && max_usd.is_finite()
+        {
+            let spent_usd = (state.actual_cost_micro_usd as f64) / 1_000_000.0;
+            if max_usd <= 0.0 || spent_usd >= max_usd {
+                return Err(TaskBudgetError::CostBudget);
+            }
+        }
         // 修复原因:无限额模式也允许多个并发预留,饱和加法会丢失超出
         // u64 的部分,使句柄释放时发生下溢;无法表示时直接拒绝预留。
         let reserved = state
@@ -192,6 +207,14 @@ impl TaskBudget {
         if self.expired() {
             return Err(TaskBudgetError::Deadline);
         }
+        if let Some(max_usd) = self.limits.max_cost_usd
+            && max_usd.is_finite()
+        {
+            let spent_usd = (state.actual_cost_micro_usd as f64) / 1_000_000.0;
+            if max_usd <= 0.0 || spent_usd >= max_usd {
+                return Err(TaskBudgetError::CostBudget);
+            }
+        }
         if self.limits.subagent_dispatches.is_some_and(|limit| {
             state
                 .dispatched_subagents
@@ -208,6 +231,25 @@ impl TaskBudget {
             budget: self.clone(),
             committed: false,
         })
+    }
+
+    /// 登记一次已结算的 USD 花费（若配置 `max_cost_usd` 且超限则返回 `Err`）。
+    pub fn record_cost(&self, usd: f64) -> Result<(), TaskBudgetError> {
+        if !usd.is_finite() || usd < 0.0 {
+            return Ok(());
+        }
+        let micros = (usd * 1_000_000.0).round() as u64;
+        let mut state = self.state.lock();
+        state.actual_cost_micro_usd = state.actual_cost_micro_usd.saturating_add(micros);
+        if let Some(max_usd) = self.limits.max_cost_usd
+            && max_usd.is_finite()
+        {
+            let spent_usd = (state.actual_cost_micro_usd as f64) / 1_000_000.0;
+            if spent_usd >= max_usd {
+                return Err(TaskBudgetError::CostBudget);
+            }
+        }
+        Ok(())
     }
 }
 

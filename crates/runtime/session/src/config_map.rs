@@ -187,12 +187,23 @@ pub fn apply_zhuye_config(
     cfg.strict_tool_journal = zhuye_cfg.tool_journal.as_ref().is_some_and(|s| s.strict);
     cfg.serial_turns = zhuye_cfg.turn_scheduling.as_ref().is_some_and(|s| s.serial);
     cfg.task_budget_limits = zhuye_cfg.task_budget.as_ref().map(|s| s.limits());
-    cfg = cfg.with_per_turn_input_tokens(
-        zhuye_cfg
-            .token_budget
-            .as_ref()
-            .and_then(|s| s.per_turn_input_tokens),
-    );
+    cfg = cfg
+        .with_per_turn_input_tokens(
+            zhuye_cfg
+                .token_budget
+                .as_ref()
+                .and_then(|s| s.per_turn_input_tokens),
+        )
+        .with_max_cost_usd(zhuye_cfg.token_budget.as_ref().and_then(|s| s.max_cost_usd));
+    if let Some(m) = zhuye_cfg.model.as_ref()
+        && let Some(input_usd) = m.input_price_usd_per_mtok()
+    {
+        zhuye_llm::set_model_pricing_overrides(std::iter::once((
+            model.clone(),
+            input_usd,
+            m.output_price_usd_per_mtok(),
+        )));
+    }
     cfg = cfg.with_ask_user_question_timeout_secs(
         zhuye_cfg
             .ask_user_question

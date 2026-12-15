@@ -26,7 +26,117 @@
 //! 提供方调整公开牌价需要发版（代码改动 + 一个 M-x.y 版本）。
 //! `cost_usd` 字段仅为参考信息；对账时务必以提供方 dashboard 为准。
 
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
 use zhuye_protocol::TokenUsage;
+
+/// 解析后的统一计价口径（涵盖静态牌价表、`[model]` 覆盖配置与 models.dev 动态目录）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedPricing {
+    /// 命中的规范模型名。
+    pub canonical_id: String,
+    /// 每 1M 非缓存输入 token 单价（USD）。
+    pub input_price: f64,
+    /// 每 1M 输出 token 单价（USD）。
+    pub output_price: f64,
+    /// 每 1M 缓存读取 token 单价（USD）。
+    pub cache_read_price: f64,
+    /// 每 1M 缓存写入 token 单价（USD）。
+    pub cache_write_price: f64,
+    /// 输出倍率（`output_price / input_price`，基准价为 0 时按 1.0 处理）。
+    pub output_factor: f64,
+    /// 缓存读取倍率。
+    pub cache_read_factor: f64,
+    /// 缓存写入倍率。
+    pub cache_write_factor: f64,
+}
+
+impl ResolvedPricing {
+    fn from_static(p: &ModelPricing) -> Self {
+        Self {
+            canonical_id: p.canonical_id.to_string(),
+            input_price: p.input_price,
+            output_price: p.input_price * p.output_factor,
+            cache_read_price: p.input_price * p.cache_read_factor,
+            cache_write_price: p.input_price * p.cache_write_factor,
+            output_factor: p.output_factor,
+            cache_read_factor: p.cache_read_factor,
+            cache_write_factor: p.cache_write_factor,
+        }
+    }
+
+    fn from_segments(
+        canonical_id: String,
+        input_price: f64,
+        output_price: f64,
+        cache_read_price: f64,
+        cache_write_price: f64,
+    ) -> Self {
+        let ratio = |seg: f64, fallback: f64| {
+            if input_price > 0.0 {
+                seg / input_price
+            } else {
+                fallback
+            }
+        };
+        Self {
+            canonical_id,
+            input_price,
+            output_price,
+            cache_read_price,
+            cache_write_price,
+            output_factor: ratio(output_price, if output_price == 0.0 { 1.0 } else { 0.0 }),
+            cache_read_factor: ratio(cache_read_price, 0.0),
+            cache_write_factor: ratio(cache_write_price, 0.0),
+        }
+    }
+}
+
+/// 进程级运行时费率覆盖表（来自 config.toml `[model]` 段配置）。
+static MODEL_PRICING_OVERRIDES: OnceLock<RwLock<HashMap<String, ResolvedPricing>>> =
+    OnceLock::new();
+
+fn override_table() -> &'static RwLock<HashMap<String, ResolvedPricing>> {
+    MODEL_PRICING_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 注册或替换运行时模型单价覆盖（key 不区分大小写，可带或不带 `provider/` 前缀）。
+pub fn set_model_pricing_overrides<I>(entries: I)
+where
+    I: IntoIterator<Item = (String, f64, Option<f64>)>,
+{
+    let mut map = HashMap::new();
+    for (spec, input_price, output_opt) in entries {
+        let trimmed = spec.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || !input_price.is_finite() || input_price < 0.0 {
+            continue;
+        }
+        let output_price = output_opt
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| input_price * 4.0);
+        let bare = trimmed
+            .rsplit_once('/')
+            .map_or(trimmed.as_str(), |(_, m)| m)
+            .to_string();
+        let base_factors = resolve_unoverridden_pricing(&trimmed);
+        let cache_read_price = base_factors
+            .as_ref()
+            .map_or(0.0, |b| input_price * b.cache_read_factor);
+        let cache_write_price = base_factors
+            .as_ref()
+            .map_or(0.0, |b| input_price * b.cache_write_factor);
+        let resolved = ResolvedPricing::from_segments(
+            bare,
+            input_price,
+            output_price,
+            cache_read_price,
+            cache_write_price,
+        );
+        map.insert(trimmed, resolved);
+    }
+    *override_table().write().unwrap() = map;
+}
 
 /// 每 1M token 的 USD 费率，按四个计费分段拆分。
 /// `*_factor` 字段以 `input_price` 为基准；绝对价格推导为
@@ -164,39 +274,65 @@ const PRICING_TABLE: &[ModelPricing] = &[
     },
 ];
 
-/// 按 `model_id` 查找费率（大小写不敏感）。model id 匹配时不包含 `provider/` 前缀；
-/// `core::graph::nodes` 在调用前已经剥离该前缀。
+/// 按 `model_id` 查找静态费率条目（大小写不敏感；支持 `provider/` 前缀）。
 fn lookup(model_id: &str) -> Option<&'static ModelPricing> {
-    let needle = model_id.to_ascii_lowercase();
+    let bare = model_id
+        .trim()
+        .rsplit_once('/')
+        .map_or(model_id.trim(), |(_, m)| m);
+    let needle = bare.to_ascii_lowercase();
     PRICING_TABLE
         .iter()
         .find(|p| p.canonical_id.eq_ignore_ascii_case(&needle))
 }
 
-/// 判断 `model_id` 是否在静态费率表中有条目（大小写不敏感，`canonical_id` 精确匹配 —— 与 [`price`] 规则一致）。
-///
-/// 用于 TUI 状态栏指标，区分「本地免费模型」与「未定价/未知模型」，
-/// 无需为探测而调用 [`price`]。未知模型返回 `false`。
-pub fn is_priced(model_id: &str) -> bool {
-    lookup(model_id).is_some()
+fn resolve_unoverridden_pricing(model_id: &str) -> Option<ResolvedPricing> {
+    if let Some(p) = lookup(model_id) {
+        return Some(ResolvedPricing::from_static(p));
+    }
+    let cost = crate::models_dev::cost_for(model_id)?;
+    let bare = model_id
+        .trim()
+        .rsplit_once('/')
+        .map_or(model_id.trim(), |(_, m)| m)
+        .to_ascii_lowercase();
+    Some(ResolvedPricing::from_segments(
+        bare,
+        cost.input,
+        cost.output,
+        cost.cache_read.unwrap_or(0.0),
+        cost.cache_write.unwrap_or(0.0),
+    ))
 }
 
-/// 计算指定 `model_id` 一次 `TokenUsage` 的 USD 成本。
-///
-/// 模型未识别时返回 `None`；调用方应将缺失显式呈现，而非默认回退为 0.0。
-///
-/// ## 公式
-/// ```text
-/// non_cached_input = max(0, input - cached - cache_write)
-/// cost_usd = (non_cached_input * input_price
-///           + cached * cache_read_factor * input_price
-///           + cache_write * cache_write_factor * input_price
-///           + output * output_factor * input_price) / 1_000_000
-/// ```
-///
-/// 各字段含义与边界情形参见函数体与 [`TokenUsage`] 文档注释。
+/// 解析模型费率：运行时覆盖 > 静态 curated 表 > models.dev 动态目录。
+pub fn resolve_pricing(model_id: &str) -> Option<ResolvedPricing> {
+    let trimmed = model_id.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(guard) = override_table().read() {
+        if let Some(hit) = guard.get(&trimmed) {
+            return Some(hit.clone());
+        }
+        let bare = trimmed
+            .rsplit_once('/')
+            .map_or(trimmed.as_str(), |(_, m)| m);
+        if let Some(hit) = guard.get(bare) {
+            return Some(hit.clone());
+        }
+    }
+    resolve_unoverridden_pricing(model_id)
+}
+
+/// 判断 `model_id` 是否可计价（涵盖覆盖表、静态牌价表与 models.dev 目录）。
+pub fn is_priced(model_id: &str) -> bool {
+    resolve_pricing(model_id).is_some()
+}
+
+/// 计算指定 `model_id` 一次 `TokenUsage` 的 USD 成本（兼容静态牌价、config 覆盖与 models.dev 动态目录）。
 pub fn price(model_id: &str, usage: &TokenUsage) -> Option<f64> {
-    let p = lookup(model_id)?;
+    let p = resolve_pricing(model_id)?;
     let u = &usage;
     // 饱和减法：防御 `(cached + cache_write) > input` 这种病态情形
     // （例如上游计数字段出现 bug）。
@@ -204,11 +340,12 @@ pub fn price(model_id: &str, usage: &TokenUsage) -> Option<f64> {
         .input_tokens
         .saturating_sub(u.cached_tokens)
         .saturating_sub(u.cache_write_tokens);
-    let per_mtok = (non_cached as f64)
-        + (u.cached_tokens as f64) * p.cache_read_factor
-        + (u.cache_write_tokens as f64) * p.cache_write_factor
-        + (u.output_tokens as f64) * p.output_factor;
-    Some((per_mtok * p.input_price) / 1_000_000.0)
+    let usd = ((non_cached as f64) * p.input_price
+        + (u.cached_tokens as f64) * p.cache_read_price
+        + (u.cache_write_tokens as f64) * p.cache_write_price
+        + (u.output_tokens as f64) * p.output_price)
+        / 1_000_000.0;
+    Some(usd)
 }
 
 /// 对一个会话的 `TokenUsage` 历史求和得到累计 USD 成本。
@@ -308,9 +445,9 @@ impl RateCard {
     }
 }
 
-/// 查某模型的费率卡(读表,不做反解)。`provider/` 前缀容忍。
+/// 查某模型的费率卡（依次查配置覆盖表、静态牌价表、models.dev 目录；支持 `provider/` 前缀）。
 pub fn rate_card(model: &str) -> RateCard {
-    let Some(p) = pricing_for(model) else {
+    let Some(p) = resolve_pricing(model) else {
         return RateCard::unpriced(model);
     };
     RateCard {
@@ -320,10 +457,9 @@ pub fn rate_card(model: &str) -> RateCard {
         output_factor: Some(p.output_factor),
         cache_read_factor: Some(p.cache_read_factor),
         cache_write_factor: Some(p.cache_write_factor),
-        // 绝对价 = 基准价 × 倍率,与 price() 的分段公式同源。
-        output_price: Some(p.input_price * p.output_factor),
-        cache_read_price: Some(p.input_price * p.cache_read_factor),
-        cache_write_price: Some(p.input_price * p.cache_write_factor),
+        output_price: Some(p.output_price),
+        cache_read_price: Some(p.cache_read_price),
+        cache_write_price: Some(p.cache_write_price),
     }
 }
 
@@ -336,9 +472,8 @@ pub fn rate_cards(models: &[String]) -> Vec<RateCard> {
 
 /// 保温决策用的分段单价(USD / **token**,注意不是 USD / 1M)。
 ///
-/// 与 [`ModelPricing`] 倍率同源(`input_price × factor / 1M`),把决策
-/// 需要的四个绝对价一次给全,决策模块不再自行换算。`provider/` 前缀
-/// 容忍,与 [`pricing_for`] 同口径;未定价模型返回 `None`。
+/// 与 [`ResolvedPricing`] 同源,把决策需要的四个绝对价一次给全,
+/// 决策模块不再自行换算。`provider/` 前缀容忍;未定价模型返回 `None`。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WarmingPrices {
     /// 非缓存输入单价。
@@ -355,12 +490,12 @@ pub struct WarmingPrices {
 
 /// 查某模型的保温分段单价。未定价模型返回 `None`(不编造数字)。
 pub fn warming_prices(model_id: &str) -> Option<WarmingPrices> {
-    let p = pricing_for(model_id)?;
+    let p = resolve_pricing(model_id)?;
     Some(WarmingPrices {
         input: p.input_price / 1_000_000.0,
-        output: (p.input_price * p.output_factor) / 1_000_000.0,
-        cache_read: (p.input_price * p.cache_read_factor) / 1_000_000.0,
-        cache_write: (p.input_price * p.cache_write_factor) / 1_000_000.0,
+        output: p.output_price / 1_000_000.0,
+        cache_read: p.cache_read_price / 1_000_000.0,
+        cache_write: p.cache_write_price / 1_000_000.0,
     })
 }
 
@@ -688,5 +823,34 @@ mod tests {
         assert_eq!(price("llama3.2:7b", &u), None);
         assert_eq!(price("qwen2.5:latest", &u), None);
         assert_eq!(price("mistral", &u), None); // 短名不在表里
+    }
+
+    #[test]
+    fn dynamic_models_dev_and_config_override_pricing_work() {
+        // 1. models.dev 快照内未写入静态表的真实模型应可查到 rate_card 与单价（如 openai/o3）。
+        crate::models_dev::with_snapshot_catalog(|| {
+            let o3 = rate_card("openai/o3");
+            assert!(o3.priced, "models.dev 中 openai/o3 应自动获价");
+            assert!((o3.input_price.unwrap() - 2.0).abs() < 1e-6);
+            assert!((o3.output_price.unwrap() - 8.0).abs() < 1e-6);
+
+            let sonnet45 = rate_card("anthropic/claude-sonnet-4-5");
+            assert!(sonnet45.priced);
+            assert!((sonnet45.input_price.unwrap() - 3.0).abs() < 1e-6);
+            assert!((sonnet45.output_price.unwrap() - 15.0).abs() < 1e-6);
+
+            // 2. 运行时 `[model]` 覆盖应优先于目录/静态表。
+            set_model_pricing_overrides([("custom/my-private-model".into(), 2.5, Some(10.0))]);
+            let u = TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 500_000,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                total_tokens: 1_500_000,
+            };
+            let usd = price("custom/my-private-model", &u).unwrap();
+            assert!((usd - 7.5).abs() < 1e-9);
+            set_model_pricing_overrides(std::iter::empty());
+        });
     }
 }

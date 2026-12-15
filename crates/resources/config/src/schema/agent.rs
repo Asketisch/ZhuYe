@@ -195,11 +195,14 @@ pub struct CompactSection {
     pub trigger_ratio: Option<f32>,
 }
 
-/// v1.2 P1-12:Token 预算上限(`[token_budget]` 段)。
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+/// v1.2 P1-12:Token 与美元成本预算上限(`[token_budget]` 段)。
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TokenBudgetSection {
     #[serde(default)]
     pub session_total_tokens: Option<u64>,
     #[serde(default)]
     pub per_turn_input_tokens: Option<u32>,
+    /// 单会话最大 USD 开销上限；达到后在 `model_call` 熔断（与 `session_total_tokens` 独立生效）。
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
 }

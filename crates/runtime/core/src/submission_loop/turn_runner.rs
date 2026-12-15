@@ -58,6 +58,10 @@ pub struct NodeContext {
     pub session_total_tokens_u64: Arc<std::sync::atomic::AtomicU64>,
     /// v1.2 P1-12:会话级 token 预算硬上限。
     pub token_budget: Arc<parking_lot::RwLock<Option<u64>>>,
+    /// `[token_budget].max_cost_usd` 会话累计美元预算上限。
+    pub max_cost_usd: Arc<parking_lot::RwLock<Option<f64>>>,
+    /// 会话共享美元花费账本（跨回合累计 + 前置预算熔断）。
+    pub spend_ledger: Arc<parking_lot::Mutex<zhuye_llm::SpendLedger>>,
     /// v1.2 P1:本地 Langfuse 式日志 sink。
     pub telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
     /// 会话级「当前 todo 清单」槽。
@@ -138,6 +142,8 @@ impl NodeContext {
             session_usage: Arc::clone(&cfg.session_usage),
             session_total_tokens_u64: Arc::clone(&cfg.session_total_tokens_u64),
             token_budget: Arc::clone(&cfg.token_budget),
+            max_cost_usd: Arc::clone(&cfg.max_cost_usd),
+            spend_ledger: Arc::clone(&cfg.spend_ledger),
             telemetry: None,
             todos_slot: Arc::clone(&cfg.todos_slot),
             todo_persistence: Arc::new(tokio::sync::Mutex::new(())),
@@ -314,6 +320,7 @@ pub(super) async fn handle_user_input(
                 }),
             ))
             .await;
+        shared.cfg.spend_ledger.lock().reset_turn();
 
         let serial_guard = shared.cfg.serial_turns.then(|| {
             state.serial_running = true;
@@ -820,6 +827,8 @@ fn build_node_context(
         session_usage: Arc::clone(&shared.cfg.session_usage),
         session_total_tokens_u64: Arc::clone(&shared.cfg.session_total_tokens_u64),
         token_budget: Arc::clone(&shared.cfg.token_budget),
+        max_cost_usd: Arc::clone(&shared.cfg.max_cost_usd),
+        spend_ledger: Arc::clone(&shared.cfg.spend_ledger),
         telemetry: shared.cfg.telemetry.clone(),
         todos_slot,
         todo_persistence,

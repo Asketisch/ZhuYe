@@ -57,12 +57,14 @@ pub use zhuye_core::side_channel::{
 
 // ── LLM ────────────────────────────────────────────────────────────────────
 pub use zhuye_llm::{
-    AnthropicClient, AnthropicConfig, Capabilities, ChatEvent, ChatMessage, ChatRequest,
-    ContentBlock as LlmContentBlock, CredentialPool, CursorClient, CursorConfig, GoogleClient,
-    GoogleConfig, LlmError, ModelClient, ModelRegistry, OllamaClient, OllamaConfig, OpenAIClient,
-    OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig, PoolEntry, ProviderKind, RateCard,
-    SharedModelRegistry, SystemBlocks, ThinkingConfig, price, pricing_for, pricing_table,
-    providers, rate_card, rate_cards,
+    AnthropicClient, AnthropicConfig, BudgetCheck, BudgetScope, Capabilities, ChatEvent,
+    ChatMessage, ChatRequest, ContentBlock as LlmContentBlock, CostAttribution, CredentialPool,
+    CursorClient, CursorConfig, GoogleClient, GoogleConfig, LlmError, ModelClient, ModelCost,
+    ModelRegistry, OllamaClient, OllamaConfig, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
+    OpenAIResponsesConfig, OverBudgetAction, PoolEntry, ProviderKind, RateCard, ResolvedPricing,
+    SharedModelRegistry, SpendEntry, SpendLedger, SystemBlocks, ThinkingConfig, cost_for, price,
+    pricing_for, pricing_table, providers, rate_card, rate_cards, resolve_pricing,
+    set_model_pricing_overrides,
 };
 
 // ── 协议(Protocol)───────────────────────────────────────────────────────
