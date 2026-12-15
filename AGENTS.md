@@ -21,6 +21,7 @@
 | 外部集成：MCP / LSP / computer-use / browser / shell / git | [crates/integrations/](crates/integrations/AGENTS.md) |
 | 运行时与入口：StateGraph / session / headless / CLI / PyO3 | [crates/runtime/](crates/runtime/AGENTS.md) · [core/](crates/runtime/core/AGENTS.md) · [session/](crates/runtime/session/AGENTS.md) · [exec/](crates/runtime/exec/AGENTS.md) · [cli/](crates/runtime/cli/AGENTS.md) |
 | 构建 · 发布 · 冒烟 · 插件打包脚本 | [scripts/](scripts/AGENTS.md) |
+| 跨平台 Docker CI 容器底座 | [docker/](docker/AGENTS.md) |
 | 双 SDK：Python / TypeScript | [sdks/](sdks/AGENTS.md) |
 | 测试分层与覆盖矩阵 | [tests/](tests/AGENTS.md) |
 | 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md) · [wasm/wit/](crates/resources/wasm/wit/plugin.wit) |
@@ -82,6 +83,7 @@ make dist                           # DMG / tar.gz / zip 到 dist/（make gc 清
 | `crates/integrations/**` | [crates/integrations/](crates/integrations/AGENTS.md) |
 | `crates/runtime/**` | [crates/runtime/](crates/runtime/AGENTS.md) · [core/](crates/runtime/core/AGENTS.md) · [session/](crates/runtime/session/AGENTS.md) · [exec/](crates/runtime/exec/AGENTS.md) · [cli/](crates/runtime/cli/AGENTS.md) |
 | `scripts/**` | [scripts/](scripts/AGENTS.md) |
+| `docker/**` | [docker/](docker/AGENTS.md) |
 | `sdks/**` | [sdks/](sdks/AGENTS.md) |
 | `tests/**` | [tests/](tests/AGENTS.md) |
 | `docs/**` | [docs/](docs/AGENTS.md) |

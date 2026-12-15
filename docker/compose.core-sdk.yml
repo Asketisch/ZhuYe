@@ -1,0 +1,14 @@
+# 仅针对 ZhuYe 核心仓库附加，持久化 TS SDK node_modules 而不污染宿主机目录
+services:
+  ci-arm64:
+    volumes:
+      - zhuye_core_ts_node_modules:/workspace/sdks/typescript/node_modules
+
+  ci-amd64:
+    volumes:
+      - zhuye_core_ts_node_modules:/workspace/sdks/typescript/node_modules
+
+volumes:
+  zhuye_core_ts_node_modules:
+    name: zhuye_ci_core_ts_node_modules
+    external: true

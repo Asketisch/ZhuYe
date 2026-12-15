@@ -1,0 +1,80 @@
+services:
+  ci-arm64: &base
+    image: zhuye-cross-ci:ubuntu24.04-arm64
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/arm64
+    init: true
+    working_dir: /workspace
+    environment: &common_env
+      HOME: /home/runner
+      USER: runner
+      CARGO_HOME: /usr/local/cargo
+      RUSTC_WRAPPER: sccache
+      SCCACHE_CACHE_SIZE: "15G"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "${ZHUYE_DOCKER_JOBS:-6}"
+      CARGO_TERM_COLOR: always
+      SCCACHE_DIR: /cache/sccache
+      XWIN_CACHE_DIR: /opt/xwin
+      CEF_PATH: /cache/cef-arm64
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GATE_STRICT: "1"
+      RUST_BACKTRACE: "1"
+    volumes:
+      - ${ZHUYE_REPO_DIR:?ZHUYE_REPO_DIR required}:/workspace
+      - ${ZHUYE_RESULTS_DIR:?ZHUYE_RESULTS_DIR required}:/workspace/.test-results
+      - zhuye_target_${ZHUYE_REPO_NAME:?ZHUYE_REPO_NAME required}_arm64:/workspace/target
+      - zhuye_cargo_registry:/usr/local/cargo/registry
+      - zhuye_cargo_git:/usr/local/cargo/git
+      - zhuye_sccache_arm64:/cache/sccache
+      - zhuye_cef_arm64:/cache/cef-arm64
+
+  ci-amd64:
+    <<: *base
+    image: zhuye-cross-ci:ubuntu24.04-amd64
+    platform: linux/amd64
+    environment:
+      <<: *common_env
+      CEF_PATH: /cache/cef-amd64
+    volumes:
+      - ${ZHUYE_REPO_DIR:?ZHUYE_REPO_DIR required}:/workspace
+      - ${ZHUYE_RESULTS_DIR:?ZHUYE_RESULTS_DIR required}:/workspace/.test-results
+      - zhuye_target_${ZHUYE_REPO_NAME:?ZHUYE_REPO_NAME required}_amd64:/workspace/target
+      - zhuye_cargo_registry:/usr/local/cargo/registry
+      - zhuye_cargo_git:/usr/local/cargo/git
+      - zhuye_sccache_amd64:/cache/sccache
+      - zhuye_cef_amd64:/cache/cef-amd64
+
+volumes:
+  zhuye_cargo_registry:
+    name: zhuye_ci_cargo_registry
+    external: true
+  zhuye_cargo_git:
+    name: zhuye_ci_cargo_git
+    external: true
+  zhuye_sccache_arm64:
+    name: zhuye_ci_sccache_arm64
+    external: true
+  zhuye_sccache_amd64:
+    name: zhuye_ci_sccache_amd64
+    external: true
+  zhuye_cef_arm64:
+    name: zhuye_ci_cef_arm64
+    external: true
+  zhuye_cef_amd64:
+    name: zhuye_ci_cef_amd64
+    external: true
+  zhuye_target_core_arm64:
+    name: zhuye_ci_target_core_arm64
+  zhuye_target_core_amd64:
+    name: zhuye_ci_target_core_amd64
+  zhuye_target_cli_arm64:
+    name: zhuye_ci_target_cli_arm64
+  zhuye_target_cli_amd64:
+    name: zhuye_ci_target_cli_amd64
+  zhuye_target_desktop_arm64:
+    name: zhuye_ci_target_desktop_arm64
+  zhuye_target_desktop_amd64:
+    name: zhuye_ci_target_desktop_amd64

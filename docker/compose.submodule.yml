@@ -1,0 +1,19 @@
+# 仅针对带 zhuye-agent submodule 的仓库（cli / desktop）附加，避免在 ZhuYe 主仓创建空目录
+services:
+  ci-arm64:
+    volumes:
+      - zhuye_subtarget_${ZHUYE_REPO_NAME:?ZHUYE_REPO_NAME required}_arm64:/workspace/zhuye-agent/target
+
+  ci-amd64:
+    volumes:
+      - zhuye_subtarget_${ZHUYE_REPO_NAME:?ZHUYE_REPO_NAME required}_amd64:/workspace/zhuye-agent/target
+
+volumes:
+  zhuye_subtarget_cli_arm64:
+    name: zhuye_ci_subtarget_cli_arm64
+  zhuye_subtarget_cli_amd64:
+    name: zhuye_ci_subtarget_cli_amd64
+  zhuye_subtarget_desktop_arm64:
+    name: zhuye_ci_subtarget_desktop_arm64
+  zhuye_subtarget_desktop_amd64:
+    name: zhuye_ci_subtarget_desktop_amd64
