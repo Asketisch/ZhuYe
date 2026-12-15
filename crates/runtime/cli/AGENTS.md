@@ -11,7 +11,7 @@
 | 文件 | 一句话职责 |
 |------|-----------|
 | `src/main.rs` | `enum Command` 子命令枚举、全局参数与 dispatch 分发 |
-| `src/commands/` | 17 个工具类子命令的实现（一文件一子命令），速览与契约见 [commands/AGENTS.md](src/commands/AGENTS.md) |
+| `src/commands/` | 19 个工具类子命令的实现（一文件一子命令），速览与契约见 [commands/AGENTS.md](src/commands/AGENTS.md) |
 | `src/plugin/mod.rs` | `zhuye plugin` 安装 / 列表 / 启停 / 卸载（`skill` 安装亦由 plugin 模块承载） |
 | `src/plugin/marketplace.rs` | `zhuye plugin marketplace` 增删 / 刷新 / 移除 |
 
@@ -21,7 +21,7 @@
 - `zhuye plugin list / info / enable / disable` 同时接管 `zhuye_plugin::bundled::BUNDLED_PLUGIN_DEFAULTS` 登记的 23 项内置与门控插件（标注 `[builtin]`，支持 bare 名与 `@builtin`，无需提前 `install`，启停直接读写 `[plugins].disabled_plugins` / `enabled_plugins`）；`exec` / `serve` 投影 `--disable-plugin` 与 `--plugin-profile`；`doctor --dump-config` 输出包含 `plugins.profile` 与 `plugins.disabled_plugins` 生效快照。
 - `doctor` 展示静态可解析模型的窗口、压缩阈值及来源；未解析模型应明确说明阈值尚未确定（Postgres 连通性探针随 `experimental = ["stream/experimental"]` 门控）。
 - **新增子命令的同步点**：① `src/commands/` 新增实现文件并在其 `mod.rs` 登记 + `src/main.rs` 的 `enum Command` 变体与 dispatch 分支；② `docs/guides/cli.md` 的总览表与对应小节；③ `tests/functional/` 下的参数面用例（能力面统一用 Python 写）；④ 若因此新增了 crate，补 runtime 层篇的 crate 速览导航。
-- **clap 外壳与逻辑下沉的分工**：`exec` / `serve` 的参数结构与业务逻辑都在 `exec`，本 crate 只做投影与转发；工具类子命令在本 crate 内直接实现——17 个落 `src/commands/`（速览见其子目录篇），`plugin` 族落 `src/plugin/`。
+- **clap 外壳与逻辑下沉的分工**：`exec` / `serve` 的参数结构与业务逻辑都在 `exec`，本 crate 只做投影与转发；工具类子命令在本 crate 内直接实现——19 个落 `src/commands/`（速览见其子目录篇），`plugin` 族落 `src/plugin/`。
 - **本二进制不含 `tui` 子命令**：交互式 TUI 已拆至独立仓库，这里只提供 headless 与工具类子命令。
 - **`marketplace remove` 的缓存删除不可逆**：目录来源是用户原目录，必须保留；其他来源仅能清理插件根目录下该市场的预期缓存，并拒绝异常注册路径和符号链接。改动时保留危险行为提示注释。
 - 改子命令参数面后按根 `AGENTS.md` 的验证矩阵跑 `./tests/run_all.sh rust`（CLI 参数面）与 `./tests/run_all.sh functional`（能力面）。

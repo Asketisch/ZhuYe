@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-from wire import require_binary, rollout_files, run_cli
+from wire import require_binary, rollout_files, run_cli, first_event
 
 pytestmark = pytest.mark.usefixtures("sandbox")
 
@@ -943,3 +943,100 @@ def test_C19_secrets加密存储全链路(sandbox) -> None:
         assert "insecure permissions" in p.stdout + p.stderr
         key.chmod(0o600)
         assert run_cli(sandbox, "secrets", "get", "again").stdout == "v2\n"
+
+
+def test_C20_扩展子命令_eval_skill锁_audit校验与mcp_serve(sandbox, serve_session, mock_script) -> None:
+    """新基座 CLI 能力闭环：eval score/vcr-check、skill lock/verify-lock、security audit-verify 与 mcp-serve。"""
+    require_binary()
+    import subprocess
+
+    # 1. zhuye eval score --json
+    suite = sandbox.cwd / "suite.json"
+    suite.write_text(json.dumps({
+        "cases": [{
+            "name": "eval-c1",
+            "task": "return ok",
+            "assertions": [
+                {"kind": "contains", "text": "ok"},
+                {"kind": "no_tools"},
+            ],
+        }],
+        "outputs": {
+            "eval-c1": ["status=ok", []],
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    p = run_cli(sandbox, "eval", "score", str(suite), "--json")
+    assert p.returncode == 0, p.stderr
+    report = json.loads(p.stdout)
+    assert report["total"] == 1 and report["passed"] == 1 and report["failed"] == 0, report
+
+    # vcr-check 对缺失磁带清晰报错
+    p_vcr = run_cli(sandbox, "eval", "vcr-check", str(sandbox.cwd / "missing-vcr.json"))
+    assert p_vcr.returncode != 0
+
+    # 2. zhuye skill lock & verify-lock
+    skills_root = sandbox.cwd / "custom_skills"
+    skill_dir = skills_root / "demo"
+    skill_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("# Demo Skill\n用于测试锁完整性校验。\n", encoding="utf-8")
+    p_lock = run_cli(sandbox, "skill", "lock", "--dir", str(skills_root))
+    assert p_lock.returncode == 0, p_lock.stderr
+    assert (skills_root / "skills.lock.json").is_file()
+    p_ver = run_cli(sandbox, "skill", "verify-lock", "--dir", str(skills_root))
+    assert p_ver.returncode == 0, p_ver.stderr
+
+    # 篡改技能文件后 verify-lock 必须 fail-closed
+    skill_md.write_text("# Tampered\n", encoding="utf-8")
+    p_bad = run_cli(sandbox, "skill", "verify-lock", "--dir", str(skills_root))
+    assert p_bad.returncode != 0
+
+    # 3. zhuye security audit-verify（secret:// 引用触发真实 audit.jsonl 哈希链 → 校验通过 → 篡改校验失败）
+    assert run_cli(sandbox, "secrets", "set", "audit_probe", input_text="probe-secret-val").returncode == 0
+    sandbox.write_config('\n[web_search]\napi_key = "secret://audit_probe"\n')
+    script = mock_script([json.dumps({"type": "text", "text": "done"})])
+    with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)}) as s:
+        evs = s.submit({"type": "user_input", "items": [{"type": "text", "text": "ping"}]})
+        assert first_event(evs, "turn_complete")["msg"]["status"] == "success"
+    audit_path = sandbox.home / ".zhuye" / "audit.jsonl"
+    assert audit_path.is_file(), "secret:// 解析后应写入 audit.jsonl"
+    p_audit = run_cli(sandbox, "security", "audit-verify", "--path", str(audit_path), "--json")
+    assert p_audit.returncode == 0, p_audit.stderr
+    audit_rep = json.loads(p_audit.stdout)
+    assert audit_rep["verified"] is True and audit_rep["chained_records"] >= 1, audit_rep
+
+    raw_audit = audit_path.read_text(encoding="utf-8")
+    assert "audit_probe" in raw_audit, raw_audit
+    audit_path.write_text(raw_audit.replace("audit_probe", "tampered_key", 1), encoding="utf-8")
+    p_audit_bad = run_cli(sandbox, "security", "audit-verify", "--path", str(audit_path), "--json")
+    assert p_audit_bad.returncode != 0
+
+    # 4. zhuye mcp-serve stdio JSON-RPC initialize + tools/list
+    from wire import ZHUYE_BIN
+    rpc_in = "\n".join([
+        json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "functional-test", "version": "0.1"},
+            },
+        }),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ]) + "\n"
+    mcp_proc = subprocess.run(
+        [str(ZHUYE_BIN), "--cwd", str(sandbox.cwd), "mcp-serve"],
+        input=rpc_in,
+        capture_output=True,
+        text=True,
+        env=sandbox.env(),
+        timeout=20,
+    )
+    assert mcp_proc.returncode == 0, mcp_proc.stderr
+    responses = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
+    by_id = {r.get("id"): r for r in responses if "id" in r}
+    assert 1 in by_id and "result" in by_id[1], responses
+    assert 2 in by_id and "tools" in by_id[2].get("result", {}), responses
+    tool_names = {t["name"] for t in by_id[2]["result"]["tools"]}
+    assert {"ast_search", "code_graph", "memory_search", "task_list"}.issubset(tool_names), tool_names

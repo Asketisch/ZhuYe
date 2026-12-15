@@ -69,7 +69,7 @@
 
 ## 实验特性门控
 
-- `subagent` (`external`/`governance`)、`goal` (`autonomy`) 与 `task` (`task_graph`) 的零调用方前瞻模块收敛在 `#[cfg(feature = "experimental")]` 下，改动需同步检查 `--features experimental`；`pipeline` 的 `durable`/`flow`/`flow_runner` 已正式导出供工作流编排消费。
+- `subagent` (`governance`)、`goal` (`autonomy`) 与 `task` (`task_graph`) 的零调用方前瞻模块收敛在 `#[cfg(feature = "experimental")]` 下，改动需同步检查 `--features experimental`；`subagent::external`（`ExternalAgentTransport` / `SubprocessJsonlTransport`）与 `pipeline` 的 `durable`/`flow`/`flow_runner` 已正式导出供外部调度与工作流编排消费。
 
 ## 本层通用规则
 

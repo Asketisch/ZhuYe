@@ -70,7 +70,6 @@ struct ContinuableSession {
     tools: Arc<ToolRegistry>,
     coordinator: bool,
     isolation: Option<Arc<zhuye_tools::WorktreeCoordinator>>,
-    worktree_task_id: String,
     thread: Arc<AgentThread>,
     cancel: CancellationToken,
     status: Option<Arc<zhuye_core::subagent_registry::SubagentStatusSlot>>,
@@ -83,12 +82,10 @@ struct ContinuableSession {
 impl Drop for ContinuableSession {
     fn drop(&mut self) {
         self.cancel.cancel();
-        // 修复原因/依据：子代理工作树隔离开启时，会话回收/驱逐若直接丢弃协调器引用会
-        // 在 `.zhuye/worktrees/` 留下无人清理的干净分支与目录；仅清理无未提交改动的工作树，
-        // 保留存在未提交变更的工作树供宿主审阅或合并。
-        if let Some(ref coordinator) = self.isolation {
-            let _ = coordinator.cleanup_task_if_clean(&self.worktree_task_id);
-        }
+        // 修复原因/依据：子代理工作树在会话结束或进程退出（SubAgentFactory 析构）时需保留现场
+        // 供宿主/父代理或测试审阅其 `.git` 状态与改动；显式清理统一由
+        // `SubAgentFactory::cleanup_idle_worktrees` 或 `WorktreeCoordinator::merge_task` 触发，
+        // 不得在 `Drop` 阶段静默删除。
     }
 }
 
@@ -989,7 +986,6 @@ impl SubAgentFactory {
                     tools: child_tools,
                     coordinator: coordinator_mode,
                     isolation,
-                    worktree_task_id: child_thread_id.to_string(),
                     thread: child_thread,
                     cancel: child_cancel,
                     status: status_slot,

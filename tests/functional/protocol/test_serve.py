@@ -1429,3 +1429,67 @@ def test_A31_local_image进入模型上下文(serve_session, mock_script, sandbo
     payload = json.loads(text)
     user_texts = [m["text"] for m in payload["messages"] if m["role"] == "user"]
     assert any("[image: image/png" in t and "看这张图" in t for t in user_texts), payload["messages"]
+
+
+def test_A31_扩展协议_Custom_RemoteHook_与_ForkAtTurn(sandbox, serve_session, mock_script) -> None:
+    """扩展 Wire Op/Event：`custom`、`register_hooks`/`hook_invocation_response`/`unregister_hooks`、`unregister_tools` 与 `fork_at_turn`。"""
+    require_binary()
+    (sandbox.cwd / "f_hook.txt").write_text("hook content\n", encoding="utf-8")
+    script = mock_script([
+        json.dumps({"type": "tool_call", "name": "read", "args": {"path": "f_hook.txt"}}),
+        json.dumps({"type": "text", "text": "第一轮完成"}),
+    ])
+    with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)}) as s:
+        # 1. Op::Custom 未被插件拦截时广播 EventMsg::Custom
+        custom_evs = s.submit({"type": "custom", "kind": "probe.ping", "payload": {"n": 7}})
+        ce = first_event(custom_evs, "custom")
+        assert ce is not None, custom_evs
+        assert ce["msg"]["kind"] == "probe.ping" and ce["msg"]["payload"] == {"n": 7}, ce
+        assert "submission_closed" in msg_types(custom_evs)
+
+        # 2. 注册 & 反注册 remote tool
+        s.send({
+            "type": "register_tools",
+            "tools": [{"name": "temp_remote", "description": "tmp", "parameters": {"type": "object"}}],
+        })
+        s.send({"type": "unregister_tools", "names": ["temp_remote"]})
+
+        # 3. 注册 remote PreToolUse hook 并拦截响应
+        s.send({
+            "type": "register_hooks",
+            "hooks": [{"name": "py.guard", "events": ["PreToolUse"], "matcher": "read"}],
+        })
+        seen_invocations: list[dict[str, Any]] = []
+
+        def _respond_hook(ev: dict[str, Any]) -> None:
+            msg = ev.get("msg", {})
+            if msg.get("type") == "hook_invocation_request":
+                seen_invocations.append(msg)
+                s.send({
+                    "type": "hook_invocation_response",
+                    "invocation_id": msg["invocation_id"],
+                    "decision": {"decision": "allow"},
+                })
+
+        sub = s.send({"type": "user_input", "items": [{"type": "text", "text": "读文件"}]})
+        turn_evs = s.collect(sub, timeout=DRAIN_TIMEOUT, on_session_event=_respond_hook)
+        assert first_event(turn_evs, "turn_complete")["msg"]["status"] == "success", turn_evs
+        assert any(
+            inv.get("hook_name") == "py.guard" and inv.get("event_kind") == "PreToolUse"
+            for inv in seen_invocations
+        ), seen_invocations
+
+        # 反注册 remote hook 后会话仍存活
+        s.send({"type": "unregister_hooks", "names": ["py.guard"]})
+
+        # 4. Op::ForkAtTurn → EventMsg::SessionForked
+        fork_evs = s.submit({
+            "type": "fork_at_turn",
+            "restore_files": False,
+            "label": "branch-f1",
+        })
+        forked = first_event(fork_evs, "session_forked")
+        assert forked is not None, fork_evs
+        assert forked["msg"]["branch_name"] == "branch-f1"
+        assert forked["msg"]["child_session_id"]
+        assert forked["msg"]["restored_files"] == 0

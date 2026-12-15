@@ -3,7 +3,7 @@
 <p align="center">  <b>中文</b> · <a href="cli.en.md">English</a>  </p>
 
 > `zhuye` 二进制的子命令全量一览与用法。单一 `zhuye` 二进制由
-> `cli` crate 产出,共 23 个顶层子命令,**不含 `tui` 子命令**
+> `cli` crate 产出,共 25 个顶层子命令,**不含 `tui` 子命令**
 > (TUI 已拆至独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) /
 > [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)),
 > **也没有 `import` 子命令**。
@@ -30,6 +30,7 @@
 |------|--------|
 | `exec` | 跑一轮 headless 对话就走,事件以 JSONL 写 stdout |
 | `serve` | 常驻 stdio JSONL 会话服务(Python / TS SDK 的协议入口) |
+| `mcp-serve` | 作为标准 stdio MCP Server 自暴露工作区检索 / 图谱 / 记忆 / 任务只读工具 |
 | `discussion` | 按 TOML 配置文件运行多 agent 讨论 |
 | `task` | 结构化任务 + 团队管理(TaskCreate / TaskList / TeamCreate 等) |
 | `pipeline` | 运行 DAG 流水线(team-plan → team-prd → team-exec → team-verify) |
@@ -44,6 +45,7 @@
 | `traces` | 查看本地 LLM 调用记录(`~/.zhuye/traces/model-io/`) |
 | `login` | 配置 provider 凭据(写入 `~/.zhuye/config.toml`) |
 | `models` | 列出 / 挑选 provider 当前可用的模型(清单实时取自接口) |
+| `eval` | 离线评测打分(`score`)、场景回放(`scenario`)与 VCR 磁带校验(`vcr-check`) |
 | `secrets` | 加密密钥存储(set / get / list / delete;AES-256-GCM + machine key) |
 | `security` | 安全扫描(cargo audit) |
 | `workspace` | workspace 的 git clone / sync |
@@ -125,7 +127,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
   (`--ephemeral-*` 可改用内存)。
 - **mcp**:`ls` / `add <名>`(`--command` `--args` stdio 与 `--url`
   `--header` http 互斥；`--timeout-ms` 默认 `30000`)/ `remove <名>` /
-  `registry ls|show` / `test <名>`(超时 3 秒) / `auth <名>`(OAuth PKCE 登录并存 secrets) / `show <名>`;配置在
+  `registry ls|show` / `test <名>`(超时 3 秒) / `auth <名>`(OAuth PKCE 登录并存 secrets) / `show <名>` / `serve`(`[--allow-write --token ...]` `[--tool ...]`,等效顶层 `mcp-serve`);配置在
   `[mcp_servers]`。
 - **lsp**:`list` / `status <名>` 查看 LSP server 配置。
 - **hooks**:`ls` / `enable <名>` / `disable <名>`,状态持久化在
@@ -136,8 +138,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
   prompt 的 `## 用户偏好` 段;`reject` 之后该 key 不再被学习。状态存
   `$ZHUYE_HOME/preferences.json`,与运行时共用同一份(见
   [configuration.md](configuration.md) 的 Persona / 用户偏好一节)。
-- **skill install <repo>**:从 GitHub 仓库(根含 SKILL.md)安装技能到
-  用户级 `~/.zhuye/skills/`(`--dir` 可改)。
+- **skill**:`install <repo>`(从 GitHub 仓库安装技能到用户级 `~/.zhuye/skills/`, `--dir` 可改) / `lock [--dir] [--out]`(生成 SHA-256 `skills.lock.json`) / `verify-lock [--dir] [--lock-file]`(执行 frozen 锁完整性校验)。
 - **config**:`show [--reveal]` / `set <key> <value>` / `unset <key>` /
   `edit`(调用 `$EDITOR`,回退 `vi`)/ `ls`,操作 `~/.zhuye/config.toml`
   (39 个配置段中 16 个支持运行时热重载,见
@@ -155,7 +156,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
   `3` = 无匹配模型）。
 - **secrets**:`set`(明文从 stdin 读,argv 不落密钥)/ `get` /
   `list` / `delete --yes`;AES-256-GCM + machine key。
-- **security**:`audit [--path <DIR>]` 运行 cargo audit 安全扫描。
+- **security**:`audit [--path <DIR>]` 运行 cargo audit 安全扫描;`audit-verify [--path <FILE|DIR>] [--json]` 校验 `audit.jsonl` SHA-256 防篡改哈希链。
 - **workspace**:`ls` / `clone <URL> -d <DEST> [-b <BRANCH>] [--depth <N>]`。
 - **doctor**:显示可解析模型的上下文窗口、压缩阈值及配置来源；`--check-network` 执行 3 秒 TCP 建连与 `GET /models` 元数据探测(不发 1-token 对话探测);
   `--dump-config` 打印当前生效配置的 JSON 快照(密钥只出 label)。

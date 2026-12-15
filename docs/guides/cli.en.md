@@ -4,7 +4,7 @@
 
 > Full list and usage of the subcommands of the `zhuye` binary. The
 > single `zhuye` binary is produced by the `cli` crate and has
-> 23 top-level subcommands, **no `tui` subcommand** (the TUI has been
+> 25 top-level subcommands, **no `tui` subcommand** (the TUI has been
 > split out into the separate repository
 > [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) / [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)), and **no
 > `import` subcommand either**. For the complete parameter list of each
@@ -32,6 +32,7 @@ Prebuilt `zhuye` CLI archives ship with every `v*` release on [GitHub Releases](
 |---------|--------------|
 | `exec` | run one headless turn and exit; events written to stdout as JSONL |
 | `serve` | persistent stdio JSONL session server (the protocol entry point for the Python / TS SDKs) |
+| `mcp-serve` | expose workspace search / graph / memory / task read-only tools as a standard stdio MCP server |
 | `discussion` | run a multi-agent discussion from a TOML config file |
 | `task` | structured tasks + team management (TaskCreate / TaskList / TeamCreate, etc.) |
 | `pipeline` | run a DAG pipeline (team-plan → team-prd → team-exec → team-verify) |
@@ -40,14 +41,15 @@ Prebuilt `zhuye` CLI archives ship with every `v*` release on [GitHub Releases](
 | `lsp` | list / view LSP server configuration |
 | `hooks` | built-in hook on/off management (state persisted in `[hooks].disabled`) |
 | `preference` | user-preference review and confirmation (personalization approval gate; state persisted in `preferences.json`) |
-| `skill` | Skill marketplace: install skills from a GitHub repo into `~/.zhuye/skills/` |
+| `skill` | Skill marketplace & integrity: `install` from GitHub, `lock` (`skills.lock.json`), `verify-lock` |
 | `config` | view or edit `~/.zhuye/config.toml` (show / set / unset / edit / ls) |
 | `session` | list / view / delete persisted sessions |
 | `traces` | view local LLM call records (`~/.zhuye/traces/model-io/`) |
 | `login` | configure provider credentials (written to `~/.zhuye/config.toml`) |
 | `models` | list / pick the models currently available on a provider (the list is fetched live from the API) |
+| `eval` | offline scoring (`score`), isolated scenario replay (`scenario`), and VCR cassette check (`vcr-check`) |
 | `secrets` | encrypted key store (set / get / list / delete; AES-256-GCM + machine key) |
-| `security` | security scan (cargo audit) |
+| `security` | security scan (`audit`) and audit log hash-chain verification (`audit-verify`) |
 | `workspace` | git clone / sync of workspaces |
 | `doctor` | environment self-check (config / rollout / mcp / rustc; `--dump-config` prints a snapshot of the effective configuration) |
 | `update` | print upgrade notes (offline) |

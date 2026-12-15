@@ -1103,7 +1103,7 @@ describe('修复回归:prompt 去重 / 握手失败定位 / stderr 接管', () =
 
     let cancelledCall: string | undefined;
     agent.setHitlCallbacks({
-      onApproval: async () => 'approve',
+      onApproval: async () => 'approve' as const,
       onToolCancel: (callId) => {
         cancelledCall = callId;
       },

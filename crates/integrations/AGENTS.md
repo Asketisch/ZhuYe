@@ -31,8 +31,8 @@
 
 - transport 三态：`McpTransport::Stdio`（默认）/ `Http`（`streamable-http`）/ `Sse`（legacy 委托 streamable-http），落点 `crates/integrations/mcp/src/config.rs` 与 `crates/integrations/mcp/src/client/transport.rs`；协议版本由 `crates/integrations/mcp/src/protocol/version.rs` 的 `PROTOCOL_VERSION` 固定。
 - 工具全名强制 `mcp__<server>__<tool>` 前缀（`crates/integrations/mcp/src/client/tool.rs`），`emit_invoked_event` 先 `try_send` 再短超时 `select!` 防通道背压阻塞；热重载 `entry_unchanged` 同时比对 `timeout` 与 `oauth`；`timeout_ms` 覆盖握手、首次 `tools/list` 与单次调用，超时报 `McpServerFailed` 并清理连接；断开或列表失败必须取消共享 token 防遗留子进程。
-- stdio env 用 `env_clear()` 仅放行 `HOME` / `PATH` + 显式 env（`inject_safe_env`）；资源按服务端顺序保留文本/二进制（base64 JSON）及嵌入/链接并响应取消；自暴露 server（`crates/integrations/mcp/src/protocol_ext/server_mode.rs`）默认只读、随机 token 鉴权、仅回环、工具白名单。
-- OAuth（`[mcp_servers.<name>.oauth]`）支持静态/env/`client_credentials`/`refresh_token`/`authorization_code`（PKCE S256 + `127.0.0.1:0` 回环 + `secrets` 缓存），缺端点走 RFC 9728 / RFC 8414 发现，无凭据报 `McpError::AuthRequired`；`with_runtime_sync` 用 `Weak` actor + `sync_lock` 处理 `list_changed` 并透传 `HostClientHandler` 的 `Elicitation`（form 按 schema 还原、link 只带 URL）。未实现能力（Sampling）登记在 `crates/integrations/mcp/src/lib.rs` 头部。
+- stdio env 用 `env_clear()` 仅放行 `HOME` / `PATH` + 显式 env（`inject_safe_env`）；资源按服务端顺序保留文本/二进制（base64 JSON）、`resources/subscribe` 变更订阅（转 `EventMsg::Custom("mcp.resource_updated")`）及嵌入/链接，透传 `structured_content` 与 `_meta.ui`/`ui://` MCP App 元数据；`progressToken`（`ProgressSink`）与请求取消、`roots/list` 自动通告工作区均已接入；自暴露 server（HTTP `crates/integrations/mcp/src/protocol_ext/server_mode.rs` 与 stdio `crates/integrations/mcp/src/protocol_ext/server_runtime.rs` `zhuye mcp-serve`）默认只读、支持 `--tool` 白名单与 `--allow-write --token` 鉴权。
+- OAuth（`[mcp_servers.<name>.oauth]`）支持静态/env/`client_credentials`/`refresh_token`/`authorization_code`（PKCE S256 + `127.0.0.1:0` 回环 + `secrets` 缓存），缺端点走 RFC 9728 / RFC 8414 发现，无凭据报 `McpError::AuthRequired`；`with_runtime_sync` 用 `Weak` actor + `sync_lock` 处理 `list_changed` 并透传 `HostClientHandler` 的 `Elicitation`（form 按 schema 还原、link 只带 URL）与 `Sampling`（`SamplingPolicy` + `DenyAllSamplingApprover` 默认 fail-closed，仅白名单 server 开放 `.enable_sampling()`）。
 
 ### LSP 客户端（`lsp`）
 

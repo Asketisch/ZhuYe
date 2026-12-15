@@ -880,6 +880,12 @@ impl SqliteRolloutRecorder {
 
 #[async_trait]
 impl RolloutRecorder for SqliteRolloutRecorder {
+    fn supports_strict_tool_journal(&self) -> bool {
+        // 修复原因/依据：SQLite WAL 在事务 commit 返回前已同步落盘 WAL 帧，跨进程
+        // `--resume` 与 `SIGKILL` 后立即可见，满足严格工具开始记录契约。
+        true
+    }
+
     async fn record(&self, r: RolloutRecord) -> Result<(), RolloutError> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.record_sync(r))
@@ -1136,6 +1142,12 @@ impl HybridRolloutRecorder {
 
 #[async_trait]
 impl RolloutRecorder for HybridRolloutRecorder {
+    fn supports_strict_tool_journal(&self) -> bool {
+        // 修复原因/依据：Hybrid 默认后端同时同步写入无损 SQLite WAL 主库与 JSONL `.tool-journal`
+        // 镜像，二者任一支持（实际两者皆支持）即满足 `[tool_journal].strict = true`。
+        self.sqlite.supports_strict_tool_journal() || self.jsonl.supports_strict_tool_journal()
+    }
+
     async fn record(&self, r: RolloutRecord) -> Result<(), RolloutError> {
         self.sqlite.record(r.clone()).await?;
         // 兼容镜像最佳努力写入 JSONL（即使因超大文件/特殊权限失败也不阻塞无损主库，记 warn 即可）。
@@ -1444,6 +1456,41 @@ mod tests {
         assert!(after.iter().all(|r| !matches!(
             r,
             RolloutRecord::Message { turn_id, .. } if *turn_id == t2
+        )));
+    }
+
+    #[tokio::test]
+    async fn sqlite_and_hybrid_recorders_support_strict_tool_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteRolloutStore::open(tmp.path()).unwrap();
+        let sid = ThreadId::new();
+        let t1 = TurnId::new();
+        let sql_rec = store.recorder(sid);
+        assert!(sql_rec.supports_strict_tool_journal());
+
+        let hybrid = HybridRolloutRecorder::open(tmp.path(), sid).unwrap();
+        assert!(hybrid.supports_strict_tool_journal());
+        hybrid
+            .record(RolloutRecord::session_meta(sid, "mock/m1"))
+            .await
+            .unwrap();
+        hybrid
+            .record(RolloutRecord::ToolExecution {
+                session_id: sid,
+                turn_id: t1,
+                call_id: "call-strict-1".into(),
+                tool_name: "bash".into(),
+                phase: zhuye_protocol::ToolExecutionPhase::Started,
+                is_error: None,
+                at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let replayed = hybrid.replay(sid).await.unwrap();
+        assert!(replayed.iter().any(|r| matches!(
+            r,
+            RolloutRecord::ToolExecution { call_id, .. } if call_id == "call-strict-1"
         )));
     }
 }

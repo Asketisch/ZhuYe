@@ -4,7 +4,7 @@
 
 ## 目录是什么
 
-`zhuye` 二进制的 17 个工具类子命令实现所在，一文件对应一个子命令；`mod.rs` 只放模块登记，分发逻辑在 `src/main.rs`。
+`zhuye` 二进制的 19 个工具类子命令实现所在，一文件对应一个子命令；`mod.rs` 只放模块登记，分发逻辑在 `src/main.rs`。
 
 ## 子命令速览
 
@@ -12,16 +12,18 @@
 |---|---|---|
 | `config.rs` | `config` | 查看 / 修改配置项 |
 | `doctor.rs` | `doctor` | 环境体检与配置导出 |
+| `eval.rs` | `eval` | 离线评测打分（`score`）、场景回放（`scenario`）与 VCR 检查（`vcr-check`） |
 | `hooks.rs` | `hooks` | 内置 hook 的启用与停用 |
 | `preference.rs` | `preference` | 用户偏好确认与查看（个性化审批门：ls / accept / reject / forget，读写 `$ZHUYE_HOME/preferences.json`） |
 | `init.rs` | `init` | 初始化工作区 |
 | `login.rs` | `login` | 账号登录与凭据管理 |
 | `lsp.rs` | `lsp` | LSP server 列表与状态 |
-| `mcp.rs` | `mcp` | MCP server 的增删查与连通性测试 |
+| `mcp.rs` | `mcp` | MCP server 的增删查、连通性测试与 `serve` 自暴露入口 |
+| `mcp_serve.rs` | `mcp-serve` | 作为标准 stdio MCP Server 自暴露工作区检索 / 图谱 / 记忆 / 任务能力 |
 | `models.rs` | `models` | 模型列表与交互选择 |
 | `pipeline.rs` | `pipeline` | DAG 流水线运行 |
 | `secrets.rs` | `secrets` | 加密密钥的存取 |
-| `security.rs` | `security` | 安全策略配置 |
+| `security.rs` | `security` | 安全策略扫描与审计哈希链校验（`audit-verify`） |
 | `session.rs` | `session` | 会话列表 / 查看 / 分叉 / 导出 / 搜索 |
 | `task.rs` | `task` | 任务列表 / 查看 / 创建 |
 | `traces.rs` | `traces` | 链路追踪记录 |

@@ -24,11 +24,11 @@ cli_core_info() {
     tcase "update 打印升级说明" "$ZHUYE_BIN" update
     tcase "doctor 干净配置下退出 0" "$ZHUYE_BIN" doctor
 
-    # --help 应列出全部 18 个子命令(防意外删改命令)
+    # --help 应列出全部核心与扩展子命令(防意外删改命令)
     "$ZHUYE_BIN" --help > help.txt 2>&1
     local sub
-    for sub in exec serve discussion login mcp config session traces secrets doctor \
-        plugin lsp task pipeline security workspace update version; do
+    for sub in exec serve mcp-serve discussion login mcp config session traces secrets doctor \
+        models eval plugin lsp hooks preference task pipeline security workspace update init skill version; do
         tcase "--help 含子命令 $sub" grep -qE "^  $sub" help.txt
     done
 

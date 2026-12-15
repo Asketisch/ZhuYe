@@ -8,7 +8,7 @@ crate,注册由插件启用状态决定,判定单一事实源是
 覆盖:
 - G1 默认态零变化(金测试):空 `[plugins]` 配置下 web_search /
   notebook_edit 照常注册 —— tool_search 命中(来源标注 builtin)、
-  直调 web_search 报 BRAVE_API_KEY 缺失(执行错误)而非 tool not
+  直调 web_search 报缺少可用后端配置(含 BRAVE_API_KEY 提示)而非 tool not
   found(未注册错误),证明「默认开 + 外部用法零影响」;
 - G2 插件禁用 = 注册门控:`[plugins].disabled_plugins` 写入后
   tool_search 不再命中(No tools matched)、直调报
@@ -96,9 +96,10 @@ def test_G1_默认态门控插件零变化(serve_session, mock_script, sandbox) 
     assert any(line.startswith("web_search [builtin]:") for line in _text(ends[0]).splitlines()), \
         f"tool_search 应命中 web_search [builtin]:{_text(ends[0])!r}"
     assert ends[0]["is_error"] is False
-    # 直调 web_search:已注册但缺 key → 执行错误文案;绝不能是未注册错误。
+    # 直调 web_search:已注册但未配置后端密钥 → 多后端缺失执行错误;绝不能是未注册错误。
     assert ends[1]["is_error"] is True, ends[1]
-    assert "BRAVE_API_KEY not set" in _text(ends[1]), _text(ends[1])
+    assert "No usable web_search backend configured" in _text(ends[1]), _text(ends[1])
+    assert "BRAVE_API_KEY" in _text(ends[1]), _text(ends[1])
     assert "tool not found" not in _text(ends[1]), "默认态不应出现未注册错误"
     # notebook_edit 同样照常注册。
     assert any(line.startswith("notebook_edit [builtin]:") for line in _text(ends[2]).splitlines()), \
