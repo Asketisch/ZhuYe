@@ -29,6 +29,7 @@
 //! 过滤掉,避免 agent 跑的 bash 命令能从 `/proc/self/environ` 读到密钥。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use thiserror::Error;
@@ -406,7 +407,12 @@ public static class ZhuyeCredMan {
     ) -> Result<(std::process::ExitStatus, String, String), ProviderError> {
         use std::io::Write;
         use std::process::Stdio;
-        let mut cmd = Command::new(&self.program);
+        // 修复原因/依据: x86_64 Rosetta 下 glibc posix_spawnp 对不存在命令不返回 ENOENT，
+        // 而是子进程以退出码 127 收尾；先在父进程校验可执行路径存在性，确保缺失时稳定返回 Unavailable。
+        let resolved = resolve_program(&self.program).ok_or_else(|| {
+            ProviderError::Unavailable(format!("{}: command not found", self.program))
+        })?;
+        let mut cmd = Command::new(resolved);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -504,13 +510,17 @@ impl SecretProvider for CommandProvider {
         if self.preset == CommandPreset::WindowsCredMan && !cfg!(target_os = "windows") {
             return false;
         }
+        // 修复原因/依据: 先解析 PATH / 可执行位，避免 Rosetta 仿真下缺失程序经 posix_spawnp 返回 127 假装可用。
+        let Some(resolved) = resolve_program(&self.program) else {
+            return false;
+        };
         let probe_arg = if self.preset == CommandPreset::WindowsCredMan {
             "-Help"
         } else {
             "--version"
         };
-        // `which` 语义:直接尝试 spawn 一个无害参数,失败即不可用。
-        Command::new(&self.program)
+        // `which` 语义:对已解析到的可执行文件尝试无害参数探测,可拉起即视为可用。
+        Command::new(resolved)
             .arg(probe_arg)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -677,6 +687,67 @@ fn redact_value(text: &str, value: &str) -> String {
     } else {
         text.replace(value, "[redacted]")
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_candidate(candidate: &Path) -> Option<PathBuf> {
+    if is_executable_file(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    if candidate.extension().is_none() {
+        let pathext = std::env::var_os("PATHEXT")
+            .unwrap_or_else(|| std::ffi::OsString::from(".EXE;.CMD;.BAT;.COM"));
+        for ext in pathext.to_string_lossy().split(';') {
+            let ext = ext.trim().trim_start_matches('.');
+            if ext.is_empty() {
+                continue;
+            }
+            let with_ext = candidate.with_extension(ext);
+            if is_executable_file(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+/// 在不实际 fork/spawn 的情况下解析外部命令路径。
+///
+/// 修复原因/依据: 避免在 x86_64 Rosetta 等环境中依赖 `Command::spawn()` 的 ENOENT；
+/// 显式路径直接校验文件与可执行位，裸命令名按 `PATH`（Windows 含 `PATHEXT`）查找。
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return resolve_candidate(Path::new(trimmed));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if let Some(found) = resolve_candidate(&dir.join(trimmed)) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl CommandProvider {
@@ -1188,9 +1259,41 @@ mod tests {
         let p = CommandProvider::new(
             "definitely-not-installed-xyz",
             vec!["get".into()],
-            vec!["set".into()],
+            vec!["set".into(), "{value}".into()],
             vec!["del".into()],
         );
+        assert!(!p.available());
+        assert!(matches!(p.get("k"), Err(ProviderError::Unavailable(_))));
+        assert!(matches!(
+            p.set("k", "v"),
+            Err(ProviderError::Unavailable(_))
+        ));
+        assert!(matches!(p.delete("k"), Err(ProviderError::Unavailable(_))));
+
+        let missing_path = std::env::temp_dir().join("zhuye-missing-secret-provider-bin");
+        let by_path = CommandProvider::new(
+            missing_path.to_string_lossy(),
+            vec!["get".into()],
+            vec![],
+            vec![],
+        );
+        assert!(!by_path.available());
+        assert!(matches!(
+            by_path.get("k"),
+            Err(ProviderError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_provider_non_executable_file_reports_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = spawn_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-exec");
+        std::fs::write(&file, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let p = CommandProvider::new(file.to_string_lossy(), vec!["get".into()], vec![], vec![]);
         assert!(!p.available());
         assert!(matches!(p.get("k"), Err(ProviderError::Unavailable(_))));
     }
