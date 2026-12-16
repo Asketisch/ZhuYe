@@ -693,17 +693,16 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
+    // 按 cfg 拆分为两个自洽分支：共享的 `is_file` 早退守卫会在 Windows 下
+    // 使剩余分支退化为 `return true`，触发 clippy::needless_bool（CI 仅 Windows 编译路径报红）。
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
