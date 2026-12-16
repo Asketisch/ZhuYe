@@ -40,8 +40,9 @@ pub use observability::{
     build_sanitizer, build_telemetry_sink, maybe_build_activity_logger, maybe_spawn_activity_logger,
 };
 pub use plugins::{
-    DefaultRuntimePluginContext, default_runtime_plugins, reload_runtime_plugins,
-    thread_plugin_sinks, thread_runtime_plugin_extras, thread_runtime_plugin_extras_with_selection,
+    DefaultRuntimePluginContext, default_runtime_plugins, goal_mode_plugin_from_config,
+    reload_runtime_plugins, thread_plugin_sinks, thread_runtime_plugin_extras,
+    thread_runtime_plugin_extras_with_selection,
 };
 pub use queue_driver::start_queue_driver;
 pub use security::{

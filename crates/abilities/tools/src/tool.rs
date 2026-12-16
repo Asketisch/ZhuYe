@@ -502,17 +502,24 @@ pub struct BackgroundBashSandbox {
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
     /// 是否显式放行 `.git` 写入（与前台 bash 同源）。
     pub allow_git_write: Option<bool>,
+    /// 显式完全访问放行（`ApprovalPolicy::FullAccess` + `SandboxPolicy::FullAccess`），
+    /// 允许保留 SSH/凭据环境用于 `git push` 等需本机认证的命令。
+    pub full_access_bare: bool,
 }
 
 impl BackgroundBashSandbox {
     /// 从工具上下文切出后台 bash 所需的沙箱配置。
     pub fn from_context(ctx: &ToolContext) -> Self {
+        let full_access_bare = ctx.os_sandbox == Some(false)
+            && ctx.sandbox_policy == Some(zhuye_protocol::SandboxPolicy::FullAccess)
+            && ctx.approval_policy == Some(zhuye_protocol::ApprovalPolicy::FullAccess);
         Self {
             os_sandbox: ctx.os_sandbox,
             writable_dirs: ctx.os_sandbox_writable.clone(),
             network: ctx.os_sandbox_network,
             git_protection: ctx.git_protection.clone(),
             allow_git_write: ctx.allow_git_write,
+            full_access_bare,
         }
     }
 }

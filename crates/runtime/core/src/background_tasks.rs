@@ -652,6 +652,7 @@ pub struct BackgroundCommand {
     pub landlock: bool,
     pub sandbox: zhuye_sandbox::OsSandbox,
     pub seatbelt_profile: Option<std::path::PathBuf>,
+    pub full_access_bare: bool,
 }
 
 /// v1.5 R2:真实现 —— 后台执行一条命令(规格由调用方完成 OS 沙箱
@@ -672,6 +673,7 @@ pub fn spawn_command(
         landlock,
         sandbox,
         seatbelt_profile,
+        full_access_bare,
     } = spec;
     let id = format!("bg-{}", uuid_stub_like());
     let task_cancel = session_cancel.child_token();
@@ -727,6 +729,23 @@ pub fn spawn_command(
             }
             if let Ok(v) = std::env::var(key) {
                 command.env(key, v);
+            }
+        }
+        if full_access_bare {
+            for key in [
+                "SSH_AUTH_SOCK",
+                "SSH_AGENT_PID",
+                "XDG_CONFIG_HOME",
+                "GIT_ASKPASS",
+                "GIT_SSH",
+                "GIT_SSH_COMMAND",
+            ] {
+                if zhuye_sandbox::is_sensitive_env_key(key) {
+                    continue;
+                }
+                if let Ok(v) = std::env::var(key) {
+                    command.env(key, v);
+                }
             }
         }
         // 与前台一致，Linux 沙箱安装失败时不能重试裸命令。
@@ -936,6 +955,10 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
             Some(on) => zhuye_sandbox::OsSandbox::with_enabled(on),
             None => zhuye_sandbox::OsSandbox::from_env(),
         };
+        if sandbox_ctx.full_access_bare {
+            sandbox.enabled = false;
+            sandbox.strict = false;
+        }
         if !sandbox_ctx.writable_dirs.is_empty() {
             sandbox.writable_dirs = sandbox_ctx.writable_dirs.clone();
         }
@@ -984,6 +1007,7 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
                 landlock,
                 sandbox,
                 seatbelt_profile,
+                full_access_bare: sandbox_ctx.full_access_bare,
             },
         ))
     }
@@ -1049,6 +1073,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1099,6 +1124,7 @@ mod spawn_command_tests {
                 // 它被 cfg 排除,编译不到,Linux CI 直接 E0063。
                 git_protection: None,
                 allow_git_write: None,
+                full_access_bare: false,
             };
             let id = spawner.spawn_bash(&cmd, workspace.path(), &policy).unwrap();
             let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1164,6 +1190,7 @@ mod spawn_command_tests {
                 landlock: true,
                 sandbox,
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1219,6 +1246,7 @@ mod spawn_command_tests {
                 landlock: true,
                 sandbox,
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1262,6 +1290,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1310,6 +1339,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         for _ in 0..200 {
@@ -1351,6 +1381,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         // 等任务进入 Running 后取消。
@@ -1403,6 +1434,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1450,6 +1482,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         let report = queue
@@ -1484,6 +1517,7 @@ mod spawn_command_tests {
                 landlock: false,
                 sandbox: zhuye_sandbox::OsSandbox::passthrough(),
                 seatbelt_profile: None,
+                full_access_bare: false,
             },
         );
         assert!(queue.kill(&slow_id));

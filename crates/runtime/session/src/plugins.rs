@@ -37,6 +37,27 @@ pub struct DefaultRuntimePluginContext<'a> {
     pub initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
 }
 
+/// 从配置构造 `GoalModePlugin`，可选注入需断点恢复或跨重绑保活的 `GoalState`。
+pub fn goal_mode_plugin_from_config(
+    cfg: &ZhuyeConfig,
+    initial_goal_state: Option<(zhuye_protocol::GoalState, bool)>,
+) -> crate::bundled_plugins::GoalModePlugin {
+    crate::bundled_plugins::GoalModePlugin::new()
+        .with_default_max_turns(
+            cfg.goal
+                .as_ref()
+                .and_then(|g| g.max_turns)
+                .filter(|n| *n > 0),
+        )
+        .with_default_verification_model(
+            cfg.goal.as_ref().and_then(|g| g.verification_model.clone()),
+        )
+        .with_default_verify_timeout_seconds(
+            cfg.goal.as_ref().and_then(|g| g.verify_timeout_seconds),
+        )
+        .with_initial_state(initial_goal_state)
+}
+
 /// 生成供 `bootstrap_plugins_v2` 挂载的全部内置进程内 `RuntimePlugin` 清单。
 ///
 /// 所有受 `[plugins].disabled_plugins` / `[plugins].enabled_plugins` / `default_enabled`
@@ -61,25 +82,7 @@ pub fn default_runtime_plugins(
         ),
         // 规划模式、目标自驱、智能提示词、安全脱敏、交付物汇总、旁白问答与多模型对比
         Arc::new(crate::bundled_plugins::PlanModePlugin::new()),
-        Arc::new(
-            crate::bundled_plugins::GoalModePlugin::new()
-                .with_default_max_turns(
-                    ctx.cfg
-                        .goal
-                        .as_ref()
-                        .and_then(|g| g.max_turns)
-                        .filter(|n| *n > 0),
-                )
-                .with_default_verification_model(
-                    ctx.cfg
-                        .goal
-                        .as_ref()
-                        .and_then(|g| g.verification_model.clone()),
-                )
-                .with_default_verify_timeout_seconds(
-                    ctx.cfg.goal.as_ref().and_then(|g| g.verify_timeout_seconds),
-                ),
-        ),
+        Arc::new(goal_mode_plugin_from_config(ctx.cfg, None)),
         Arc::new(
             crate::bundled_plugins::SmartPromptPlugin::new()
                 .with_default_selection(ctx.cfg.prompts.clone())

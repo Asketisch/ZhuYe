@@ -16,8 +16,10 @@
 
 use std::any::Any;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -67,6 +69,102 @@ struct GoalPluginRuntimeState {
     goal_max_turns: u32,
     goal_verification_model: Option<String>,
     goal_verify_timeout_secs: Option<u64>,
+    turn_baseline: AtomicU32,
+}
+
+static GOAL_RESTORE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_goal_client(
+    registry: &SharedModelRegistry,
+    main_spec: &str,
+    configured: Option<&str>,
+) -> Option<(String, zhuye_llm::NextClient)> {
+    match configured {
+        Some(configured) => {
+            let pool_candidate = (!configured.contains('/')).then(|| {
+                main_spec
+                    .split_once('/')
+                    .map(|(pool, _)| format!("{pool}/{configured}"))
+            });
+            if let Some(found) = registry.next_for(configured, &[]) {
+                Some((configured.to_string(), found))
+            } else if let Some(Some(joined)) = pool_candidate
+                && let Some(found) = registry.next_for(&joined, &[])
+            {
+                Some((joined, found))
+            } else if let Some(fallback) = registry.next_for(main_spec, &[]) {
+                tracing::warn!(
+                    verification_model = %configured,
+                    fallback_model = %main_spec,
+                    "goal-mode: [goal].verification_model 未命中已注册模型，回退主模型"
+                );
+                Some((main_spec.to_string(), fallback))
+            } else {
+                None
+            }
+        }
+        None => registry
+            .next_for(main_spec, &[])
+            .map(|nc| (main_spec.to_string(), nc)),
+    }
+}
+
+fn build_goal_controller_common(
+    spec: &str,
+    nc: &zhuye_llm::NextClient,
+    workspace: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+    telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
+    verify_timeout_secs: Option<u64>,
+    externally_driven: bool,
+    source: GoalControllerSource<'_>,
+) -> Arc<GoalController> {
+    let verify_model = spec.split_once('/').map_or(spec, |(_, m)| m).to_string();
+    let mut builder = match source {
+        GoalControllerSource::Fresh {
+            goal,
+            verify_command,
+            token_budget,
+        } => GoalController::new(
+            goal,
+            verify_command,
+            token_budget,
+            nc.client.clone(),
+            cancel,
+            telemetry,
+        ),
+        GoalControllerSource::Restored {
+            state,
+            reset_stop_counters,
+        } => GoalController::from_state(
+            state.clone(),
+            reset_stop_counters,
+            nc.client.clone(),
+            cancel,
+            telemetry,
+        ),
+    }
+    .with_workspace(workspace)
+    .with_model(verify_model)
+    .with_external_driver(externally_driven);
+    if let Some(secs) = verify_timeout_secs
+        && secs > 0
+    {
+        builder = builder.with_verify_timeout(std::time::Duration::from_secs(secs));
+    }
+    Arc::new(builder)
+}
+
+enum GoalControllerSource<'a> {
+    Fresh {
+        goal: &'a str,
+        verify_command: Option<String>,
+        token_budget: Option<u64>,
+    },
+    Restored {
+        state: &'a GoalState,
+        reset_stop_counters: bool,
+    },
 }
 
 impl GoalPluginRuntimeState {
@@ -116,67 +214,25 @@ impl PluginOpHandler for GoalOpHandler {
                 token_budget,
             } => {
                 let main_spec = ctx.host.main_model_spec();
-                let (spec, nc) = match self.state.goal_verification_model.as_deref() {
-                    Some(configured) => {
-                        let pool_candidate = (!configured.contains('/')).then(|| {
-                            main_spec
-                                .split_once('/')
-                                .map(|(pool, _)| format!("{pool}/{configured}"))
-                        });
-                        if let Some(found) = self.state.model_registry.next_for(configured, &[]) {
-                            (configured.to_string(), found)
-                        } else if let Some(Some(joined)) = pool_candidate
-                            && let Some(found) = self.state.model_registry.next_for(&joined, &[])
-                        {
-                            (joined, found)
-                        } else if let Some(fallback) =
-                            self.state.model_registry.next_for(&main_spec, &[])
-                        {
-                            tracing::warn!(
-                                verification_model = %configured,
-                                fallback_model = %main_spec,
-                                "goal-mode: [goal].verification_model 未命中已注册模型，回退主模型"
-                            );
-                            (main_spec, fallback)
-                        } else {
-                            tracing::warn!("goal-mode: no LLM client available for verification");
-                            let ev = Event::new(
-                                zhuye_protocol::EVENT_ID_NONE,
-                                EventMsg::Error(ErrorEvent {
-                                    code: "GOAL_NO_CLIENT".into(),
-                                    message:
-                                        "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
-                                            .into(),
-                                    details: None,
-                                }),
-                            );
-                            ctx.host.emit_turn_and_session(&ctx.turn_tx, ev).await;
-                            return Ok(());
-                        }
-                    }
-                    None => {
-                        let Some(nc) = self.state.model_registry.next_for(&main_spec, &[]) else {
-                            tracing::warn!("goal-mode: no LLM client available for verification");
-                            let ev = Event::new(
-                                zhuye_protocol::EVENT_ID_NONE,
-                                EventMsg::Error(ErrorEvent {
-                                    code: "GOAL_NO_CLIENT".into(),
-                                    message:
-                                        "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
-                                            .into(),
-                                    details: None,
-                                }),
-                            );
-                            ctx.host.emit_turn_and_session(&ctx.turn_tx, ev).await;
-                            return Ok(());
-                        };
-                        (main_spec, nc)
-                    }
+                let Some((spec, nc)) = resolve_goal_client(
+                    &self.state.model_registry,
+                    &main_spec,
+                    self.state.goal_verification_model.as_deref(),
+                ) else {
+                    tracing::warn!("goal-mode: no LLM client available for verification");
+                    let ev = Event::new(
+                        zhuye_protocol::EVENT_ID_NONE,
+                        EventMsg::Error(ErrorEvent {
+                            code: "GOAL_NO_CLIENT".into(),
+                            message:
+                                "目标模式未开启:没有可用的 LLM 客户端(检查 provider / api_key 配置)"
+                                    .into(),
+                            details: None,
+                        }),
+                    );
+                    ctx.host.emit_turn_and_session(&ctx.turn_tx, ev).await;
+                    return Ok(());
                 };
-                let verify_model = spec
-                    .split_once('/')
-                    .map_or(spec.as_str(), |(_, m)| m)
-                    .to_string();
                 let externally_driven =
                     ctx.source_command.as_deref() == Some(QUEUE_GOAL_DRIVER_SOURCE);
                 let telemetry = ctx
@@ -189,24 +245,21 @@ impl PluginOpHandler for GoalOpHandler {
                     skip.clear();
                     skip.extend(in_flight);
                 }
-                let mut controller_builder = GoalController::new(
-                    goal,
-                    verify_command.clone(),
-                    *token_budget,
-                    nc.client.clone(),
+                self.state.turn_baseline.store(0, Ordering::Release);
+                let controller = build_goal_controller_common(
+                    &spec,
+                    &nc,
+                    ctx.host.current_workspace(),
                     ctx.host.cancel_token(),
                     telemetry,
-                )
-                .with_workspace(ctx.host.current_workspace())
-                .with_model(verify_model)
-                .with_external_driver(externally_driven);
-                if let Some(secs) = self.state.goal_verify_timeout_secs
-                    && secs > 0
-                {
-                    controller_builder = controller_builder
-                        .with_verify_timeout(std::time::Duration::from_secs(secs));
-                }
-                let controller = Arc::new(controller_builder);
+                    self.state.goal_verify_timeout_secs,
+                    externally_driven,
+                    GoalControllerSource::Fresh {
+                        goal,
+                        verify_command: verify_command.clone(),
+                        token_budget: *token_budget,
+                    },
+                );
                 *self.state.controller.write() = Some(controller);
                 ctx.host.invalidate_prompt_cache();
                 tracing::info!(goal = %goal, externally_driven, "goal-mode entered");
@@ -397,7 +450,8 @@ impl Hook for GoalLifecycleHook {
                                 && !cancel_requested
                                 && self.state.controller.read().is_some();
                             if standalone_still_armed {
-                                let turns_done = tr.turn_count;
+                                let baseline = self.state.turn_baseline.load(Ordering::Acquire);
+                                let turns_done = tr.turn_count.saturating_sub(baseline);
                                 let cap = self.state.goal_max_turns;
                                 if turns_done >= cap {
                                     if let Some(c) = self.state.controller.write().take() {
@@ -668,6 +722,8 @@ pub struct GoalModePlugin {
     default_max_turns: Option<u32>,
     default_verification_model: Option<String>,
     default_verify_timeout_secs: Option<u64>,
+    initial_state: Option<(GoalState, bool)>,
+    initial_restore_tag: u64,
 }
 
 impl GoalModePlugin {
@@ -695,6 +751,26 @@ impl GoalModePlugin {
         self.default_verify_timeout_secs = secs.filter(|s| *s > 0);
         self
     }
+
+    /// 注入需随线程构造/热重载恢复挂载的 `GoalState` 与停机计数器重置标识。
+    pub fn with_initial_state(mut self, initial: Option<(GoalState, bool)>) -> Self {
+        self.initial_restore_tag = match &initial {
+            Some((st, reset)) => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                st.goal.hash(&mut h);
+                st.turn_count.hash(&mut h);
+                st.tokens_used.hash(&mut h);
+                reset.hash(&mut h);
+                GOAL_RESTORE_SEQ
+                    .fetch_add(1, Ordering::Relaxed)
+                    .hash(&mut h);
+                h.finish() | 1
+            }
+            None => 0,
+        };
+        self.initial_state = initial;
+        self
+    }
 }
 
 #[async_trait]
@@ -717,6 +793,7 @@ impl RuntimePlugin for GoalModePlugin {
                 h = h.wrapping_mul(131).wrapping_add(u64::from(*b));
             }
         }
+        h ^= self.initial_restore_tag.rotate_left(7);
         h
     }
 
@@ -753,6 +830,57 @@ impl RuntimePlugin for GoalModePlugin {
             .filter(|s| *s > 0);
         let goal_verify_timeout_secs = config_verify_timeout.or(self.default_verify_timeout_secs);
 
+        let mut initial_turn_baseline = 0u32;
+        if let Some((ref initial_goal, reset_stop_counters)) = self.initial_state {
+            let main_spec = ctx
+                .host_bridge
+                .as_ref()
+                .map(|h| h.main_model_spec())
+                .unwrap_or_default();
+            if let Some((spec, nc)) = resolve_goal_client(
+                &ctx.model_registry,
+                &main_spec,
+                goal_verification_model.as_deref(),
+            ) {
+                let workspace = ctx
+                    .host_bridge
+                    .as_ref()
+                    .map_or_else(|| ctx.workspace.clone(), |h| h.current_workspace());
+                let cancel = ctx
+                    .host_bridge
+                    .as_ref()
+                    .map_or_else(|| ctx.cancel.clone(), |h| h.cancel_token());
+                let telemetry = ctx
+                    .host_bridge
+                    .as_ref()
+                    .and_then(|h| h.telemetry_sink_any())
+                    .and_then(|any| any.downcast::<zhuye_telemetry::TelemetrySink>().ok());
+                let restored = build_goal_controller_common(
+                    &spec,
+                    &nc,
+                    workspace,
+                    cancel,
+                    telemetry,
+                    goal_verify_timeout_secs,
+                    false,
+                    GoalControllerSource::Restored {
+                        state: initial_goal,
+                        reset_stop_counters,
+                    },
+                );
+                *controller.write() = Some(restored);
+                initial_turn_baseline = initial_goal.turn_count;
+                if let Some(host) = &ctx.host_bridge {
+                    host.invalidate_prompt_cache();
+                }
+            } else {
+                tracing::warn!(
+                    main_spec = %main_spec,
+                    "goal-mode mount: 无法解析自校验 LLM 客户端，跳过初始 GoalState 恢复"
+                );
+            }
+        }
+
         let state = Arc::new(GoalPluginRuntimeState {
             controller: Arc::clone(&controller),
             skip_turns: Mutex::new(HashSet::new()),
@@ -762,6 +890,7 @@ impl RuntimePlugin for GoalModePlugin {
             goal_max_turns,
             goal_verification_model,
             goal_verify_timeout_secs,
+            turn_baseline: AtomicU32::new(initial_turn_baseline),
         });
 
         let mut tools: Vec<(PluginToolTrust, Arc<dyn zhuye_tools::Tool>)> = Vec::new();

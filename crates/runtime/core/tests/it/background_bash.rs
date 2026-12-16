@@ -471,6 +471,7 @@ async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
             landlock: false,
             sandbox: zhuye_sandbox::OsSandbox::passthrough(),
             seatbelt_profile: None,
+            full_access_bare: false,
         },
     );
     let _ = thread

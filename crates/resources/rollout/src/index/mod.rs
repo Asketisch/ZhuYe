@@ -669,20 +669,31 @@ pub fn resolve_display_title(
     }
 }
 
-/// 扫描 `path` 的同级轮转副本(`.1.jsonl` 到 `.MAX_ROTATED_FILES.jsonl`),
-/// 返回第一份带 SessionMeta 的内容。每份轮转文件只检查首行,首个命中
-/// 即胜出。若没有同级文件首行是 SessionMeta(或 `path` 没有 stem),
+/// 扫描 `path` 的同级轮转副本（`<stem>.<n>.jsonl`，`n >= 1`），
+/// 返回第一份带 SessionMeta 的内容。每份轮转文件只检查首行，首个命中
+/// 即胜出。若没有同级文件首行是 SessionMeta（或 `path` 没有 stem），
 /// 返回 `None`。
-///
-/// 调用方已持本文件正文;每个同级文件至多读一行,故总开销很低
-/// (≤ 3 行 read)。
 fn session_meta_from_rotated_sibling(path: &Path) -> Option<SessionMetaFields> {
-    use crate::types::MAX_ROTATED_FILES;
     let stem = path.file_name()?.to_str()?;
     let stem = stem.strip_suffix(".jsonl")?;
     let parent = path.parent()?;
-    for n in 1..=MAX_ROTATED_FILES {
-        let sibling = parent.join(format!("{stem}.{n}.jsonl"));
+    let prefix = format!("{stem}.");
+    let mut siblings: Vec<(usize, std::path::PathBuf)> = std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let num = s
+                .strip_prefix(&prefix)?
+                .strip_suffix(".jsonl")?
+                .parse::<usize>()
+                .ok()?;
+            (num >= 1).then(|| (num, e.path()))
+        })
+        .collect();
+    siblings.sort_by_key(|(n, _)| *n);
+    for (_, sibling) in siblings {
         let Ok(mut f) = std::fs::File::open(&sibling) else {
             continue;
         };

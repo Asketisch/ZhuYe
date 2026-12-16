@@ -43,6 +43,21 @@ use zhuye_protocol::{PermissionMode, RiskLevel};
 const OUTPUT_LIMIT: usize = 100 * 1024;
 
 const ENV_WHITELIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"];
+/// 显式 `FullAccess` 无约束模式额外透传的 SSH/Git 认证环境键（不含密钥原文）。
+const FULL_ACCESS_ENV_WHITELIST: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "XDG_CONFIG_HOME",
+    "GIT_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+];
+
+fn is_explicit_full_access_bare(ctx: &ToolContext) -> bool {
+    ctx.os_sandbox == Some(false)
+        && ctx.sandbox_policy == Some(zhuye_protocol::SandboxPolicy::FullAccess)
+        && ctx.approval_policy == Some(zhuye_protocol::ApprovalPolicy::FullAccess)
+}
 
 /// v1.7 持久 cwd:sentinel 行前缀。命令组结束后由 `printf` 打到 stdout
 /// 的一行,格式 `__ZHUYE_STATE__ rc=<n> cwd=<path>`(cwd 可含空格,
@@ -468,40 +483,52 @@ impl Tool for BashTool {
         sandbox.allow_git_write = ctx.allow_git_write.unwrap_or(false);
         // v1.9 S2:不可信来源强制隔离闸门。模型/流程写的命令不受全局
         // 沙箱开关约束 —— 后端可用时强制沙箱,后端不可用时拒绝执行。
-        // 见 zhuye_sandbox::untrusted 模块文档(模块文档即规则)。
-        let origin = ctx
-            .command_origin
-            .unwrap_or(zhuye_sandbox::CommandOrigin::ModelAuthored);
-        let gate = zhuye_sandbox::UntrustedGate::from_env();
-        match gate.decide(origin) {
-            zhuye_sandbox::GateDecision::ForceSandbox => {
-                if !sandbox.is_active() {
-                    // 全局关闭时重建沙箱,保留可写目录与网络配置。
-                    warn!(origin = ?origin, "untrusted gate: forcing sandbox despite global off-switch");
-                    let mut forced = zhuye_sandbox::OsSandbox::enabled(std::mem::take(
-                        &mut sandbox.writable_dirs,
-                    ));
-                    forced.allow_network = sandbox.allow_network;
-                    forced.network_allowlist = std::mem::take(&mut sandbox.network_allowlist);
-                    forced.strict_network = sandbox.strict_network;
-                    forced.protected_paths = std::mem::take(&mut sandbox.protected_paths);
-                    forced.strict_paths = sandbox.strict_paths;
-                    forced.git_snapshot = sandbox.git_snapshot.clone();
-                    forced.allow_git_write = sandbox.allow_git_write;
-                    sandbox = forced;
+        // 例外：仅当用户明确确认 `ApprovalPolicy::FullAccess` 且协议层下发
+        // `SandboxPolicy::FullAccess`（`os_sandbox = Some(false)`）时，尊重
+        // 完全访问授权以支持 SSH/Keychain 认证与 `git push`。
+        let full_access_bare = is_explicit_full_access_bare(&ctx);
+        if full_access_bare {
+            tracing::debug!(
+                "explicit FullAccess + SandboxPolicy::FullAccess: running without OS sandbox"
+            );
+            sandbox.enabled = false;
+            sandbox.strict = false;
+            sandbox.strict_paths = false;
+        } else {
+            let origin = ctx
+                .command_origin
+                .unwrap_or(zhuye_sandbox::CommandOrigin::ModelAuthored);
+            let gate = zhuye_sandbox::UntrustedGate::from_env();
+            match gate.decide(origin) {
+                zhuye_sandbox::GateDecision::ForceSandbox => {
+                    if !sandbox.is_active() {
+                        // 全局关闭时重建沙箱,保留可写目录与网络配置。
+                        warn!(origin = ?origin, "untrusted gate: forcing sandbox despite global off-switch");
+                        let mut forced = zhuye_sandbox::OsSandbox::enabled(std::mem::take(
+                            &mut sandbox.writable_dirs,
+                        ));
+                        forced.allow_network = sandbox.allow_network;
+                        forced.network_allowlist = std::mem::take(&mut sandbox.network_allowlist);
+                        forced.strict_network = sandbox.strict_network;
+                        forced.protected_paths = std::mem::take(&mut sandbox.protected_paths);
+                        forced.strict_paths = sandbox.strict_paths;
+                        forced.git_snapshot = sandbox.git_snapshot.clone();
+                        forced.allow_git_write = sandbox.allow_git_write;
+                        sandbox = forced;
+                    }
+                    // 即使沙箱原本已启用,初始化失败也不能降级为裸执行。
+                    sandbox.strict = true;
                 }
-                // 即使沙箱原本已启用,初始化失败也不能降级为裸执行。
-                sandbox.strict = true;
+                zhuye_sandbox::GateDecision::Reject { reason } => {
+                    warn!(origin = ?origin, "untrusted gate: rejecting bare exec");
+                    return Err(ToolError::SandboxUnavailable { reason });
+                }
+                zhuye_sandbox::GateDecision::BareByOverride => {
+                    warn!(origin = ?origin,
+                          "untrusted gate: ZHUYE_UNTRUSTED_ALLOW_BARE=1 explicit override, running bare");
+                }
+                _ => {}
             }
-            zhuye_sandbox::GateDecision::Reject { reason } => {
-                warn!(origin = ?origin, "untrusted gate: rejecting bare exec");
-                return Err(ToolError::SandboxUnavailable { reason });
-            }
-            zhuye_sandbox::GateDecision::BareByOverride => {
-                warn!(origin = ?origin,
-                      "untrusted gate: ZHUYE_UNTRUSTED_ALLOW_BARE=1 explicit override, running bare");
-            }
-            _ => {}
         }
         // 严格模式 fail-closed:后端 / 初始化失败 → 直接报错,不裸执行。
         if let Err(reason) = sandbox.enforce_or_fail() {
@@ -593,6 +620,16 @@ impl Tool for BashTool {
             }
             if let Ok(v) = std::env::var(key) {
                 command.env(key, v);
+            }
+        }
+        if full_access_bare {
+            for key in FULL_ACCESS_ENV_WHITELIST {
+                if zhuye_sandbox::is_sensitive_env_key(key) {
+                    continue;
+                }
+                if let Ok(v) = std::env::var(key) {
+                    command.env(key, v);
+                }
             }
         }
 
@@ -1836,5 +1873,50 @@ mod tests {
                 "非 Unix 平台无私有落盘能力,不应输出落盘路径"
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn full_access_bare_bypasses_untrusted_gate_and_preserves_ssh_env() {
+        let _g = SANDBOX_ENV_LOCK.lock().unwrap();
+        let ws = tmp_ws();
+        let prior_sock = std::env::var("SSH_AUTH_SOCK").ok();
+        unsafe {
+            std::env::set_var("SSH_AUTH_SOCK", "/tmp/zhuye-test-agent.sock");
+        }
+
+        let mut ctx = unsandboxed_ctx(ws.clone());
+        ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
+        ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::FullAccess);
+        ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
+        assert!(super::is_explicit_full_access_bare(&ctx));
+
+        // 若 sandbox_policy 仍锁定为 OsSandbox（如 protect_git=true 或降级策略），不得放开裸跑。
+        let mut protected_ctx = ctx.clone();
+        protected_ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::OsSandbox);
+        assert!(!super::is_explicit_full_access_bare(&protected_ctx));
+
+        let out = BashTool::default()
+            .execute(
+                ctx,
+                serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
+            )
+            .await
+            .expect("FullAccess 应允许无沙箱执行并透传 SSH_AUTH_SOCK");
+
+        unsafe {
+            match prior_sock {
+                Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
+                None => std::env::remove_var("SSH_AUTH_SOCK"),
+            }
+        }
+        let text = match &out.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            text.contains("SSH=/tmp/zhuye-test-agent.sock"),
+            "FullAccess 下应保留 SSH_AUTH_SOCK 以便 git push 认证: {text}"
+        );
     }
 }

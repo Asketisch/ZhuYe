@@ -76,7 +76,41 @@ impl GoalController {
         cancel: CancellationToken,
         telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
     ) -> Self {
-        let state = GoalState::new(goal, verify_command, token_budget);
+        Self::from_parts(
+            GoalState::new(goal, verify_command, token_budget),
+            client,
+            cancel,
+            telemetry,
+        )
+    }
+
+    /// 从持久化的 [`GoalState`] 恢复控制器（用于切模型热重绑或冷重启断点续跑）。
+    ///
+    /// - 强制将恢复后的状态设为 [`GoalStatus::Active`]；
+    /// - `reset_stop_counters == true` 时重置连续阻塞/无进展熔断计数（手动点击恢复时给模型全新尝试机会），
+    ///   否则保留历史计数（配置热重载无感保活时延续防死循环熔断边界）。
+    pub fn from_state(
+        mut state: GoalState,
+        reset_stop_counters: bool,
+        client: Arc<dyn zhuye_llm::client::ModelClient>,
+        cancel: CancellationToken,
+        telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
+    ) -> Self {
+        state.status = GoalStatus::Active;
+        if reset_stop_counters {
+            state.consecutive_blocked_turns = 0;
+            state.last_blocker_reason = None;
+            state.consecutive_no_progress_turns = 0;
+        }
+        Self::from_parts(state, client, cancel, telemetry)
+    }
+
+    fn from_parts(
+        state: GoalState,
+        client: Arc<dyn zhuye_llm::client::ModelClient>,
+        cancel: CancellationToken,
+        telemetry: Option<Arc<zhuye_telemetry::TelemetrySink>>,
+    ) -> Self {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
             state: Arc::new(RwLock::new(Some(state))),

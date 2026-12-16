@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 
 use crate::path::session_path_at;
 use crate::redact::serialize_redacted;
-use crate::types::{MAX_ROTATED_FILES, ROTATE_AFTER_BYTES};
+use crate::types::ROTATE_AFTER_BYTES;
 use chrono::{DateTime, Utc};
 use zhuye_protocol::{RolloutError, RolloutRecord, RolloutRecorder, SessionInfo, ThreadId, TurnId};
 
@@ -290,18 +290,31 @@ impl JsonlRolloutWriter {
             return Ok(());
         };
 
-        // 从最大索引向下移动,使每份 .N 拿到前一份 .N-1。
-        for n in (1..=MAX_ROTATED_FILES).rev() {
+        let raw_stem = stem.trim_end_matches(".jsonl");
+        let prefix = format!("{raw_stem}.");
+        // 无损保留全部历史分片：探测当前目录已有最大分片编号后整体后移一位，不再删除旧分片。
+        let max_existing = fs::read_dir(parent)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()?
+                    .strip_prefix(&prefix)?
+                    .strip_suffix(".jsonl")?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0);
+        for n in (1..=max_existing + 1).rev() {
             let src = if n == 1 {
                 current.clone()
             } else {
-                parent.join(format!(
-                    "{}.{}.jsonl",
-                    stem.trim_end_matches(".jsonl"),
-                    n - 1
-                ))
+                parent.join(format!("{raw_stem}.{}.jsonl", n - 1))
             };
-            let dst = parent.join(format!("{}.{}.jsonl", stem.trim_end_matches(".jsonl"), n));
+            let dst = parent.join(format!("{raw_stem}.{n}.jsonl"));
             if src.exists() {
                 if dst.exists() {
                     fs::remove_file(&dst)?;
@@ -1243,8 +1256,9 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(
-            max_idx <= MAX_ROTATED_FILES,
-            "max rotated index {max_idx} > MAX_ROTATED_FILES {MAX_ROTATED_FILES}"
+            max_idx > crate::types::MAX_ROTATED_FILES,
+            "无损轮转应保留超过 MAX_ROTATED_FILES({}) 份的历史分片，实际 max_idx={max_idx}",
+            crate::types::MAX_ROTATED_FILES
         );
     }
 
@@ -1527,9 +1541,10 @@ mod tests {
                 .unwrap();
         }
 
-        // 新建 writer 直接追加记录(不再写 SessionMeta),并触发超过 MAX_ROTATED_FILES 次轮转。
+        // 新建 writer 直接追加记录(不再写 SessionMeta),并触发超过历史 3 分片阈值的多次轮转。
+        let rot_cap = crate::types::MAX_ROTATED_FILES;
         let reopened = JsonlRolloutWriter::new(dir.path(), sid);
-        for i in 0..=(MAX_ROTATED_FILES + 1) {
+        for i in 0..=(rot_cap + 1) {
             reopened
                 .record(RolloutRecord::message(
                     TurnId::new(),

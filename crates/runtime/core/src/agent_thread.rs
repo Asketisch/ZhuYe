@@ -444,6 +444,11 @@ impl AgentThread {
         converged
     }
 
+    /// 返回当前线程是否仍有未终结的活跃回合（用于宿主前/后台运行态对账）。
+    pub fn has_active_turns(&self) -> bool {
+        !self.active_turns.lock().is_empty()
+    }
+
     /// 返回向当前活跃 `session_subs` 广播会话级事件的轻量转发通道（如后台 MCP 生命周期事件）。
     /// 当调用方持有 `AgentThread` 而没有单独会话级 `event_tx`（例如 SDK `ZhuyeBuilder`）时使用。
     pub fn session_event_sender(&self) -> mpsc::Sender<Event> {

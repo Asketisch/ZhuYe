@@ -495,6 +495,7 @@ async fn failed_turn_suppresses_auto_bg_wake_until_next_user_input() {
             landlock: false,
             sandbox: zhuye_sandbox::OsSandbox::passthrough(),
             seatbelt_profile: None,
+            full_access_bare: false,
         },
     );
 

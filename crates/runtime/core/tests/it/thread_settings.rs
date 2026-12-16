@@ -595,6 +595,88 @@ async fn full_access_unlocks_existing_git_repo_writes_while_keeping_sandbox() {
 }
 
 #[tokio::test]
+async fn full_access_with_sandbox_full_access_preserves_ssh_auth_sock() {
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
+    let ws = tempfile::tempdir().unwrap();
+    let ws_path = ws.path().canonicalize().unwrap();
+    let prior_sock = std::env::var("SSH_AUTH_SOCK").ok();
+    unsafe {
+        std::env::set_var("SSH_AUTH_SOCK", "/tmp/zhuye-it-ssh.sock");
+    }
+
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            tool_call_script(
+                "c1",
+                "bash",
+                serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
+            ),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+        ]),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(zhuye_tools::builtins::BashTool::default()));
+    let cfg = AgentConfig::new("scripted/m1", &ws_path).with_sandbox_default(Some(false));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let mut h = thread
+        .submit(sub_with_settings(
+            "fa-ssh",
+            "push",
+            ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                sandbox_policy: Some(zhuye_protocol::SandboxPolicy::FullAccess),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let evs = drain_until_terminal(&mut h).await;
+    unsafe {
+        match prior_sock {
+            Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
+            None => std::env::remove_var("SSH_AUTH_SOCK"),
+        }
+    }
+    let out_text = evs
+        .iter()
+        .filter_map(|e| match &e.msg {
+            EventMsg::ToolCallEnd(end) => Some(
+                end.output
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        zhuye_protocol::ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(
+        out_text.contains("SSH=/tmp/zhuye-it-ssh.sock"),
+        "FullAccess + SandboxPolicy::FullAccess 应透传 SSH_AUTH_SOCK: {out_text}"
+    );
+}
+
+#[tokio::test]
 async fn pinned_approval_policy_applies_to_default_turns_and_switches_live() {
     let client = Arc::new(ScriptedClient {
         scripts: std::sync::Mutex::new(vec![
