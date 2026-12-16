@@ -221,7 +221,8 @@ if [ "$ZHUYE_MODE" = "full" ]; then
         # 整体放在子 shell 中确保 trap EXIT 在成功或失败返回时都清理临时目录。
         export CARGO_BUILD_JOBS="$REL_JOBS"
         HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
-        ./scripts/dist/build.sh --dist
+        # 修复原因: 统一沿用 RUSTFLAGS="-D warnings"，使 build.sh --dist 直接复用 release-bins 编译缓存。
+        RUSTFLAGS="-D warnings" ./scripts/dist/build.sh --dist
         RUSTFLAGS="-D warnings" cargo build --release --locked -p kms -p shell -p git-tools --bins
         for p in kms shell git-tools; do
             ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/release --target "$HOST_TRIPLE" --package
@@ -323,16 +324,17 @@ PYEOF
     run_linux_step "doctest" env RUSTFLAGS="-D warnings" cargo test --workspace --doc
     run_linux_step "cross-platform-lib" env ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" cargo test -p tools -p config -p core -p rollout -p shell --lib
     run_linux_step "env-lock-stress" bash tests/rust/env_lock_stress.sh
+    run_linux_step "aux-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --locked -p mcp -p lsp -p eval
+    run_linux_step "native-python" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" ./tests/run_all.sh native-python
 
-    # 修复原因: Kiri 63 GiB 虚拟盘同时承载 debug+release+xwin 易触发 ENOSPC，debug 测试后立即修剪中间目录。
+    # 修复原因: 先完成复用 target/debug 缓存的 aux-bins 与 native-python 再清理 debug 中间目录，
+    # 并对齐 RUSTFLAGS="-D warnings" 与 CARGO_BUILD_JOBS 限流，避免重编整棵依赖树及触发 Kiri 8 GiB OOM（exit=255）。
     rm -rf /workspace/target/debug/build /workspace/target/debug/incremental /tmp/zhuye-* /tmp/pytest-of-* 2>/dev/null || true
 
     run_linux_step "ts-node-modules" sync_ts_node_modules
     run_linux_step "release-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --release --locked -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
-    run_linux_step "aux-bins" env RUSTFLAGS="-D warnings" cargo build --locked -p mcp -p lsp -p eval
-    run_linux_step "examples" env CARGO_BUILD_JOBS="$REL_JOBS" bash tests/rust/examples_e2e.sh
+    run_linux_step "examples" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" bash tests/rust/examples_e2e.sh
     rm -rf /workspace/target/release/examples 2>/dev/null || true
-    run_linux_step "native-python" ./tests/run_all.sh native-python
     run_linux_step "functional" env ZHUYE_FUNCTIONAL_DELEGATED="examples env-stress native-python" ./tests/run_all.sh functional
     rm -rf /tmp/zhuye-* /tmp/pytest-of-* 2>/dev/null || true
     run_linux_step "e2e-gateway" ./tests/run_all.sh e2e-gateway
