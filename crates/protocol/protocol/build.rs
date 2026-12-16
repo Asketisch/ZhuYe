@@ -3,8 +3,8 @@
 //! 修复原因/依据:`Op` / `EventMsg` / `RolloutRecord` 的变体名单此前只存在于
 //! 源码,运行中的二进制无法报告自己支持的线格式集,下游(CLI / Desktop /
 //! 双 SDK)只能各自手抄清单、必然漂移。这里在编译期解析同一份源码,清单永不
-//! 过期。解析口径与 `tests/it/event_contract.rs`、`scripts/release_sdk.sh
-//! check_docs`、`scripts/protocol_shape.py` 一致:枚举体内缩进 4 空格、以大写
+//! 过期。解析口径与 `tests/it/event_contract.rs`、`scripts/release/release_sdk.sh
+//! check_docs`、`scripts/checks/protocol_shape.py` 一致:枚举体内缩进 4 空格、以大写
 //! 标识符开头的行即变体,serde `rename_all = "snake_case"` 同步换算为 wire 名。
 //!
 //! 本脚本零依赖(只用 std),不给协议 crate 引入任何 build-dependency。

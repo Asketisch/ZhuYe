@@ -47,4 +47,4 @@
   - 同步/异步 `ZhuyeBuilder`、`exec`/`serve` 与 `reload` 必须共用 `zhuye_session` 装配与 `ConfigWatcher::spawn_with_overlay`（保留 CLI `--disable-plugin` 覆盖）；子代理策略统一走 `zhuye_core::InheritablePolicy` 与 `subagent_m4_deps`；详见 [docs/subsystems/plugin-runtime.md](subsystems/plugin-runtime.md) 与 [docs/subsystems/subagent-and-orchestration.md](subsystems/subagent-and-orchestration.md)。
   - **活体守卫（Twin Guard）**：`crates/runtime/facade/tests/it/default_plugins.rs::default_runtime_plugins_mount_all_capabilities_and_support_hot_disable`、`crates/runtime/core` `approval_flow` / `subagent_status`。
 - **文档与协议门禁（L2/L3）**：
-  - `.github/workflows/docs-gate.yml` 强制执行 `scripts/sync_plugin_tables.py --check`、`tests/update_coverage_count.py --check`、`scripts/release_sdk.sh check_docs`（`Op` 与 `EventMsg` 全集）、`scripts/check_stale_doc_phrases.py` 与 `scripts/check_agents_map.py`。
+  - `.github/workflows/docs-gate.yml` 强制执行 `scripts/release/sync_plugin_tables.py --check`、`tests/update_coverage_count.py --check`、`scripts/release/release_sdk.sh check_docs`（`Op` 与 `EventMsg` 全集）、`scripts/checks/check_stale_doc_phrases.py` 与 `scripts/checks/check_agents_map.py`。

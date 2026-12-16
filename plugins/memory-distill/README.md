@@ -38,7 +38,7 @@ zhuye plugin enable memory-distill@inline
 需已安装 `cmake` 与 C++17 编译链（Apple Silicon 自动开启 Metal GPU 加速；纯测试可加 `--mock`）：
 
 ```bash
-./scripts/build_memory_distill_plugin.sh                 # 构建二进制到 plugins/memory-distill/bin/<triple>/
+./scripts/plugins/build_memory_distill_plugin.sh                 # 构建二进制到 plugins/memory-distill/bin/<triple>/
 zhuye plugin install plugins/memory-distill --scope user
 zhuye plugin enable memory-distill@inline
 ```
@@ -50,7 +50,7 @@ zhuye plugin enable memory-distill@inline
 1. 按需下载推荐模型（或自行准备任意兼容 `llama.cpp` 的 GGUF 模型）：
 
 ```bash
-./scripts/download_lfm_model.sh                          # 拉取 LFM2.5-350M-QAD-Q4_0.gguf (~209 MiB) 到 ~/.zhuye/models/
+./scripts/models/download_lfm_model.sh                          # 拉取 LFM2.5-350M-QAD-Q4_0.gguf (~209 MiB) 到 ~/.zhuye/models/
 ```
 
 2. 在 `~/.zhuye/config.toml`（或在桌面端插件面板）配置模型路径：

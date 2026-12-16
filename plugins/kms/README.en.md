@@ -32,7 +32,7 @@ zhuye plugin enable kms@inline
 ### Option B: Build from source
 
 ```bash
-./scripts/build_kms_plugin.sh                       # build binary into plugins/kms/bin/<triple>/
+./scripts/plugins/build_kms_plugin.sh                       # build binary into plugins/kms/bin/<triple>/
 zhuye plugin install plugins/kms --scope user       # copy into the plugin cache
 zhuye plugin enable kms@inline                      # write config.toml#plugins.enabled_plugins
 ```

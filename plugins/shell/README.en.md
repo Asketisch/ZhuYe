@@ -35,7 +35,7 @@ On Windows, `shell_run` uses `sh -c` if `sh` is on `PATH`, or falls back to `%Co
 ### Option B: Build from source
 
 ```bash
-./scripts/build_shell_plugin.sh                     # build binary into plugins/shell/bin/<triple>/
+./scripts/plugins/build_shell_plugin.sh                     # build binary into plugins/shell/bin/<triple>/
 zhuye plugin install plugins/shell --scope user
 zhuye plugin enable shell@inline
 ```

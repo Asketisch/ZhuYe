@@ -30,7 +30,7 @@ zhuye plugin enable computer-use@inline
 ### 方式 B：从源码自行构建
 
 ```bash
-./scripts/build_computer_use_plugin.sh             # 默认 --features real，落盘 plugins/computer-use/bin/<triple>/
+./scripts/plugins/build_computer_use_plugin.sh             # 默认 --features real，落盘 plugins/computer-use/bin/<triple>/
 zhuye plugin install plugins/computer-use --scope user
 zhuye plugin enable computer-use@inline
 ```

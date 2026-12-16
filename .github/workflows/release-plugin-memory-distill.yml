@@ -66,7 +66,7 @@ jobs:
         run: brew install cmake
       - name: Build and package memory-distill plugin
         shell: bash
-        run: ./scripts/build_memory_distill_plugin.sh ${{ matrix.args }} --package
+        run: ./scripts/plugins/build_memory_distill_plugin.sh ${{ matrix.args }} --package
       - name: Upload plugin archive artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -89,7 +89,7 @@ jobs:
           workspaces: '. -> target'
       - name: Build and package memory-distill plugin (windows-11-arm)
         shell: bash
-        run: ./scripts/build_memory_distill_plugin.sh --cpu-only --package
+        run: ./scripts/plugins/build_memory_distill_plugin.sh --cpu-only --package
       - name: Upload experimental windows-arm64 artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -135,7 +135,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
             TAG_LABEL="${INPUT_TAG}"
           fi
-          python3 scripts/gen_release_notes.py \
+          python3 scripts/release/gen_release_notes.py \
             --mode plugin \
             --plugin memory-distill \
             --tag "${TAG_LABEL}" \

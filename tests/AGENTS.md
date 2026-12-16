@@ -18,7 +18,7 @@
 | `tests/native-python/` | 原生 Python 绑定：安装实际构建的 PyO3 wheel 并验证 |
 | `tests/live/` | 实模型演练层：真实模型下引擎行为，默认 SKIP；亦支持网关后端 |
 | `tests/e2e_gateway/` | 真实 LLM 调用路径的网关门禁入口（`cli_e2e` + `live` + `eval` 三段，零 token） |
-| `tests/contracts/` | 协议契约样本（EventMsg 全变体线格式）与协议形状快照 `protocol_shape.json`（`Op` / `EventMsg` / `RolloutRecord` 及可达载荷的逐字段形状，由 `scripts/protocol_shape.py --write` 生成） |
+| `tests/contracts/` | 协议契约样本（EventMsg 全变体线格式）与协议形状快照 `protocol_shape.json`（`Op` / `EventMsg` / `RolloutRecord` 及可达载荷的逐字段形状，由 `scripts/checks/protocol_shape.py --write` 生成） |
 | `tests/eval/` | 评测用例与质量跑批 |
 | `tests/verification/` | 事故回放与核心语义差分；Protocol v0 加变体走 `event:<TYPE>` / `rollout:<TYPE>` 逐条批准 |
 | `tests/run_all.sh`、`tests/lib.sh` | 套件入口与公共助手（隔离环境 / 断言助手 / 超时） |
@@ -53,7 +53,7 @@
 ### 网关门禁 vs 实模型演练
 
 - `./tests/run_all.sh e2e-gateway`（`tests/e2e_gateway/run.sh`）串联三段零 token HTTP/SSE 链路：`ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh`（19 组 87 场景全 CLI/serve 矩阵，`stage_repo_plugin` 隔离插件产物）、`ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 python3 -m pytest tests/live`（16 条协议形状硬断言）与 `python3 tests/eval/run.py --gateway …`。
-- **网关不可替代真模型**：`tests/eval/run_quality.sh`、`scripts/free_model_practice.sh`、上游限流/断流延迟及真实 prompt cache 命中必须使用真模型；确定性套件缺必需依赖直接失败不 skip。
+- **网关不可替代真模型**：`tests/eval/run_quality.sh`、`scripts/models/free_model_practice.sh`、上游限流/断流延迟及真实 prompt cache 命中必须使用真模型；确定性套件缺必需依赖直接失败不 skip。
 
 ### 覆盖矩阵同步（`tests/COVERAGE.md`）
 

@@ -48,9 +48,9 @@ zhuye plugin enable <清单名>@inline
 
 | 目录 | 清单名 (id) | 源码实现 | 构建脚本 | 定位 |
 |---|---|---|---|---|
-| [`browser/`](browser/) | `browser` | [`crates/integrations/browser`](../crates/integrations/browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | 受控浏览器接口:提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 接入 shim(页面能力由桌面端 CEF 扩展或外部自研后端承载,需先构建 shim 二进制) |
-| [`code-search/`](code-search/) | `code-search` | [`crates/integrations/code-search`](../crates/integrations/code-search) | [`build_code_search_plugin.sh`](../scripts/build_code_search_plugin.sh) | 持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制） |
-| [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/build_plugin_demo_wasm.sh) | 全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`) |
+| [`browser/`](browser/) | `browser` | [`crates/integrations/browser`](../crates/integrations/browser) | [`build_browser_plugin.sh`](../scripts/plugins/build_browser_plugin.sh) | 受控浏览器接口:提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 接入 shim(页面能力由桌面端 CEF 扩展或外部自研后端承载,需先构建 shim 二进制) |
+| [`code-search/`](code-search/) | `code-search` | [`crates/integrations/code-search`](../crates/integrations/code-search) | [`build_code_search_plugin.sh`](../scripts/plugins/build_code_search_plugin.sh) | 持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制） |
+| [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/plugins/build_plugin_demo_wasm.sh) | 全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`) |
 
 ### 3. 门控型与进程内运行时插件
 
@@ -75,7 +75,7 @@ zhuye plugin enable <清单名>@inline
 
 ## 约定
 
-- **目录索引单一事实源**：新增 / 删除插件或调整源码路径后，同步更新 [`catalog.toml`](catalog.toml) 并运行 `python3 scripts/sync_plugin_tables.py` 刷新双语表格（CI 会运行 `--check` 校验）。
+- **目录索引单一事实源**：新增 / 删除插件或调整源码路径后，同步更新 [`catalog.toml`](catalog.toml) 并运行 `python3 scripts/release/sync_plugin_tables.py` 刷新双语表格（CI 会运行 `--check` 校验）。
 - 二进制类插件把可执行文件放 `bin/<triple>/`(或兼容 `bin/`),`.mcp.json` / hooks 用
   `${PLUGIN_ROOT}/bin/<name>` 引用(加载时自动按当前平台/架构解析),`bin/` 内容由构建脚本生成、不入库;除 `browser`（纯接口与扩展接入 shim）与 `code-search` 外,`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use` 均在 GitHub Release 提供独立多平台 `.tar.gz`/`.zip` 附件（其中 `kms` / `shell` / `git-tools` / `computer-use` 支持 6 目标含 Windows ARM64，`memory-distill` 支持 5 目标）,可用 `zhuye plugin install <archive>.tar.gz` 直装。
 - 纯声明资源(commands / skills / agents / hooks)直接放对应子目录。

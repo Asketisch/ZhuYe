@@ -14,7 +14,7 @@
 # 非文档推送,实测一次推送约 123 runner 分钟、8 个 macOS job,并与同一次推送里的
 # release-sdks 演练抢 macOS runner(排队最长实测 12 分钟)。
 #
-# 本地一次性构建无需此 workflow —— 直接 `scripts/build.sh --dist`。
+# 本地一次性构建无需此 workflow —— 直接 `scripts/dist/build.sh --dist`。
 # develop / PR 推送不触发。
 
 name: release
@@ -111,12 +111,12 @@ jobs:
       - name: Build + package (unix)
         if: runner.os != 'Windows'
         shell: bash
-        run: scripts/build.sh --dist ${{ matrix.cross-target != '' && format('--target={0}', matrix.cross-target) || '' }}
+        run: scripts/dist/build.sh --dist ${{ matrix.cross-target != '' && format('--target={0}', matrix.cross-target) || '' }}
 
       - name: Build + package (windows)
         if: runner.os == 'Windows'
         shell: bash
-        run: scripts/build.sh --dist
+        run: scripts/dist/build.sh --dist
 
       - name: Locate artifacts
         id: artifacts
@@ -194,7 +194,7 @@ jobs:
 
       - name: Build and package memory-distill plugin
         shell: bash
-        run: ./scripts/build_memory_distill_plugin.sh ${{ matrix.args }} --package
+        run: ./scripts/plugins/build_memory_distill_plugin.sh ${{ matrix.args }} --package
 
       - name: Upload memory-distill artifacts
         uses: actions/upload-artifact@v7
@@ -272,7 +272,7 @@ jobs:
           cargo build --release ${{ matrix.target_flag }} \
             -p kms -p shell -p git-tools --bins
           for p in kms shell git-tools; do
-            ./scripts/package_plugin.sh \
+            ./scripts/plugins/package_plugin.sh \
               --plugin "$p" \
               --from-target-dir "${{ matrix.target_dir }}" \
               --target "${{ matrix.target }}" \
@@ -351,7 +351,7 @@ jobs:
 
       - name: Build and package computer-use plugin (real feature)
         shell: bash
-        run: ./scripts/build_computer_use_plugin.sh --target "${{ matrix.target }}" --package
+        run: ./scripts/plugins/build_computer_use_plugin.sh --target "${{ matrix.target }}" --package
 
       - name: Upload computer-use artifacts
         uses: actions/upload-artifact@v7
@@ -417,7 +417,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
             TAG_LABEL="dry-run"
           fi
-          python3 scripts/gen_release_notes.py \
+          python3 scripts/release/gen_release_notes.py \
             --mode main \
             --tag "${TAG_LABEL}" \
             --repo "${GITHUB_REPOSITORY}" \

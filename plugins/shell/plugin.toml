@@ -3,7 +3,7 @@
 # 使用前必须先构建二进制(装插件 = 授权任意代码执行,本插件的会话
 # env_clear 不继承宿主凭据,但进程仍有本机用户权限,请仅在信任的环境
 # 安装):
-#   ./scripts/build_shell_plugin.sh
+#   ./scripts/plugins/build_shell_plugin.sh
 #   zhuye plugin install plugins/shell --scope user
 #   zhuye plugin enable shell@inline
 name = "shell"

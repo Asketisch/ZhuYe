@@ -329,7 +329,7 @@ jobs:
       - name: Run lock contention
         run: 'cargo test -p task --test it file_store_lock_contention:: --locked'
       - name: Run performance baseline
-        run: BENCH_RUNS=10 ./scripts/bench.sh
+        run: BENCH_RUNS=10 ./scripts/bench/bench.sh
       - name: Run env lock soak
         run: ZHUYE_ENV_STRESS_RUNS=30 ./tests/rust/env_lock_stress.sh
       # 核心语义差分(P1):同一提交的 release/debug 两个二进制对 5 个事故

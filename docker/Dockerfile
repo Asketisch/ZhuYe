@@ -18,7 +18,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build clang lld llvm libclang-dev pkg-config \
-        jq git curl wget ca-certificates xz-utils unzip zip dpkg file gosu tar gzip openssh-client \
+        jq git curl wget ca-certificates xz-utils unzip zip dpkg file gosu tar gzip openssh-client time \
         python3 python3-dev python3-pip python3-venv python3-pil python3-pytest python3-yaml \
         libssl-dev patchelf libpipewire-0.3-dev libasound2-dev libgbm-dev libdrm-dev \
         libegl-dev libwayland-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev \

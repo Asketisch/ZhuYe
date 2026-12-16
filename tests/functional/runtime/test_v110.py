@@ -327,7 +327,7 @@ def test_V12_wasm插件_工具与hook字段级(sandbox, mock_script) -> None:
 
     依据:wasm(WasmTool/WasmHook)+ manifest [[wasm_tools]] +
     hooks.json wasm 条目 + loader wasm 分支。样例产物随插件入库
-    (重建用 scripts/build_plugin_demo_wasm.sh)。断言字段级:demo_echo
+    (重建用 scripts/plugins/build_plugin_demo_wasm.sh)。断言字段级:demo_echo
     的 tool_call_end 回显输入文本(is_error=false,覆盖注册 → 模型可见
     → invoke → 输出全链路);stderr 出现 `wasm hook registered` /
     `wasm tool registered`(hooks.json 的 `wasm` 字段曾在解析层被丢弃,
@@ -338,7 +338,7 @@ def test_V12_wasm插件_工具与hook字段级(sandbox, mock_script) -> None:
     if not (wasm_dir / "zhuye-demo-tool.wasm").exists() or not (
         wasm_dir / "zhuye-demo-hook.wasm"
     ).exists():
-        pytest.skip("WASM 样例产物缺失(先跑 scripts/build_plugin_demo_wasm.sh)")
+        pytest.skip("WASM 样例产物缺失(先跑 scripts/plugins/build_plugin_demo_wasm.sh)")
 
     # demo 插件装进 sandbox 的 ZHUYE_HOME(直装;state 文件必须是 V2
     # schema —— 此前 fixture 写的是 `{"installed":[...]}` 旧形态,

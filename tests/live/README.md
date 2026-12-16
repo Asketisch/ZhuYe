@@ -42,8 +42,8 @@ OpenCode 车道有 **v2 客户端指纹门**:UA 必须是 `opencode/latest/2.0.2
 ```bash
 # 启停网关(不自动 npm install —— 装依赖会改宿主状态,需显式触发)
 cd ../dsh-our-free-model && npm install
-scripts/ofm_gateway.sh start
-scripts/ofm_gateway.sh status
+scripts/models/ofm_gateway.sh start
+scripts/models/ofm_gateway.sh status
 ```
 
 ## 模型从哪来(不写死)
@@ -194,8 +194,8 @@ zhuye doctor --check-network          # 自检(含模型清单检查)
 ### 横向对比演练
 
 ```bash
-scripts/free_model_practice.sh --count 3
-scripts/free_model_practice.sh --models cohere/north-mini-code:free --out report.md
+scripts/models/free_model_practice.sh --count 3
+scripts/models/free_model_practice.sh --models cohere/north-mini-code:free --out report.md
 ```
 
 输出 Markdown 对比表(终态 / 耗时 / token / 工具调用数 / 错误分类)。

@@ -31,7 +31,7 @@ zhuye plugin enable computer-use@inline
 ### Option B: Build from source
 
 ```bash
-./scripts/build_computer_use_plugin.sh             # enables --features real, writes plugins/computer-use/bin/<triple>/
+./scripts/plugins/build_computer_use_plugin.sh             # enables --features real, writes plugins/computer-use/bin/<triple>/
 zhuye plugin install plugins/computer-use --scope user
 zhuye plugin enable computer-use@inline
 ```

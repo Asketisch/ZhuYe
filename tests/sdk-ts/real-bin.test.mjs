@@ -31,7 +31,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-// 直接 import 构建产物 dist(与 scripts/sdk_smoke.sh 同路径约定),
+// 直接 import 构建产物 dist(与 scripts/smoke/sdk_smoke.sh 同路径约定),
 // 避免 vitest 配置;run.sh 会先确保 dist 已构建。
 const { ZhuyeAgent } = await import(process.env.ZHUYE_SDK_ENTRY ??
   new URL('../../sdks/typescript/dist/index.js', import.meta.url).href);

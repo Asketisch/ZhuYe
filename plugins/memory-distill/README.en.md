@@ -38,7 +38,7 @@ To merge multiple platforms into one shared plugin directory (e.g., macOS host +
 Requires `cmake` and a C++17 toolchain (`--mock` builds without `llama-cpp-2`):
 
 ```bash
-./scripts/build_memory_distill_plugin.sh
+./scripts/plugins/build_memory_distill_plugin.sh
 zhuye plugin install plugins/memory-distill --scope user
 zhuye plugin enable memory-distill@inline
 ```
@@ -48,7 +48,7 @@ Flags: `--fast`, `--target <triple>`, `--cuda`, `--vulkan`, `--cpu-only`, `--sta
 ## Model Setup & Configuration
 
 ```bash
-./scripts/download_lfm_model.sh    # Downloads LFM2.5-350M-QAD-Q4_0.gguf (~209 MiB) to ~/.zhuye/models/
+./scripts/models/download_lfm_model.sh    # Downloads LFM2.5-350M-QAD-Q4_0.gguf (~209 MiB) to ~/.zhuye/models/
 ```
 
 Add to `~/.zhuye/config.toml` (or configure via Desktop Extension Center):

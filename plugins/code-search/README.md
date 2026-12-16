@@ -12,11 +12,11 @@
 
 ```bash
 # 1. 构建 shim 二进制到 plugins/code-search/bin/<triple>/
-./scripts/build_code_search_plugin.sh
+./scripts/plugins/build_code_search_plugin.sh
 
 # 若要在 Local 模式下使用本机已编译的 coidx（例如 /path/to/coidx/target/release），
 # 可在构建时一并捆绑 coidx-mcp-server 与 coidx-build-index：
-./scripts/build_code_search_plugin.sh --coidx-bin-dir /Users/admin/Code/coidx/target/release
+./scripts/plugins/build_code_search_plugin.sh --coidx-bin-dir /Users/admin/Code/coidx/target/release
 
 # 2. 安装并启用（安装是缓存复制，重编后请重新 install）
 zhuye plugin install plugins/code-search --scope user

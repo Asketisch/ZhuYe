@@ -4,7 +4,7 @@
 Cargo.toml。此前三个下游各自维护校验脚本、口径不一：CLI 的脚本对 path 依赖只比对路径
 （漏 features 漂移），Desktop 的脚本只比键名（漏版本、features 与 lint 级别）。
 
-守卫面（`scripts/export_dependency_mirror.py`）：
+守卫面（`scripts/checks/export_dependency_mirror.py`）：
 1. 导出的镜像块能被 TOML 解析器读回，且与上游语义逐项相等（path 改写到前缀下）；
 2. 缺键 / 版本漂移 / 缺 features / path 前缀与别名指向 / lints 键与级别 / 被继承的
    workspace.package 字段 → 错误；
@@ -23,7 +23,7 @@ import tomllib
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "scripts" / "export_dependency_mirror.py"
+SCRIPT = ROOT / "scripts" / "checks" / "export_dependency_mirror.py"
 
 _spec = importlib.util.spec_from_file_location("export_dependency_mirror", SCRIPT)
 assert _spec and _spec.loader

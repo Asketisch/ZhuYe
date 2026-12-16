@@ -2,9 +2,9 @@
 #
 # 使用前准备（本插件含 C++/GGUF 本地推理依赖，不随主 agent 同步分发）：
 #   1. 本地构建或下载独立插件包解压到插件目录：
-#        ./scripts/build_memory_distill_plugin.sh
+#        ./scripts/plugins/build_memory_distill_plugin.sh
 #   2. 可选下载推荐模型（或自行准备任意兼容 llama.cpp 的 GGUF 模型）：
-#        ./scripts/download_lfm_model.sh
+#        ./scripts/models/download_lfm_model.sh
 #   3. 安装并启用（CLI 与桌面端共享 ~/.zhuye/plugins 与 config.toml）：
 #        zhuye plugin install plugins/memory-distill --scope user
 #        zhuye plugin enable memory-distill@inline

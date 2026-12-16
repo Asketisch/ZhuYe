@@ -58,7 +58,7 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 
 ### 发布文档与门禁
 
-- `./scripts/release_sdk.sh check_docs` 从 `crates/protocol/protocol/src/op.rs` 与 `crates/protocol/protocol/src/event_msg/mod.rs` 提取 `Op`（39 种）与 `EventMsg`（76 种）全集，校验四处收录：`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
+- `./scripts/release/release_sdk.sh check_docs` 从 `crates/protocol/protocol/src/op.rs` 与 `crates/protocol/protocol/src/event_msg/mod.rs` 提取 `Op`（39 种）与 `EventMsg`（76 种）全集，校验四处收录：`sdks/python/README.md`、`sdks/typescript/README.md`、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`。
 - 英文版 `sdks/python/README.en.md`、`sdks/typescript/README.en.md` **不在门禁范围**,但改了协议仍要同步翻译。
 - 协议变更属 additive 时,新变体同样要进两份 README 的 Op 表与两个类型层,否则发布前直接失败。
 
@@ -81,4 +81,4 @@ options.bin  →  env ZHUYE_BIN  →  随包安装的平台子包内嵌二进制
 - [PROTOCOL.md](PROTOCOL.md) —— serve wire 语义的权威说明
 - [docs/guides/sdk.md](../docs/guides/sdk.md) —— SDK 接入指南与三种用法总览
 - [python/README.md](python/README.md) / [typescript/README.md](typescript/README.md) —— PyPI / npm 发布页正式文档
-- [scripts/release_sdk.sh](../scripts/release_sdk.sh) —— 版本一致性校验与 `check_docs` 文档门禁
+- [scripts/release/release_sdk.sh](../scripts/release/release_sdk.sh) —— 版本一致性校验与 `check_docs` 文档门禁

@@ -43,8 +43,8 @@ fn real_lfm25_distill_consolidate_and_bm25_enrichment() {
     let staging = StagingStore::for_workspace(&ws, &data);
 
     let conversation = "\
-[User] 我们这个 Rust 仓库以后运行功能测试不要直接 cargo test，容易漏掉二进制门禁，统一用 ./tests/run_all.sh functional，然后提交前必须跑 python3 scripts/check_brand_names.py。\n\
-[Assistant] 收到，已核实：运行功能覆盖门禁使用 `./tests/run_all.sh functional`，提交前运行 `python3 scripts/check_brand_names.py` 扫描工作树与提交历史。";
+[User] 我们这个 Rust 仓库以后运行功能测试不要直接 cargo test，容易漏掉二进制门禁，统一用 ./tests/run_all.sh functional，然后提交前必须跑 python3 scripts/checks/check_brand_names.py。\n\
+[Assistant] 收到，已核实：运行功能覆盖门禁使用 `./tests/run_all.sh functional`，提交前运行 `python3 scripts/checks/check_brand_names.py` 扫描工作树与提交历史。";
 
     let report = distill_text(
         engine.as_ref(),

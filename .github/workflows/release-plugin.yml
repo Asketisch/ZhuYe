@@ -115,7 +115,7 @@ jobs:
       - name: Build and package single plugin
         shell: bash
         run: |
-          ./scripts/package_plugin.sh \
+          ./scripts/plugins/package_plugin.sh \
             --plugin "${{ needs.resolve.outputs.plugin }}" \
             ${{ needs.resolve.outputs.features }} \
             --target "${{ matrix.target }}" \
@@ -166,7 +166,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
             TAG_LABEL="${INPUT_TAG}"
           fi
-          python3 scripts/gen_release_notes.py \
+          python3 scripts/release/gen_release_notes.py \
             --mode plugin \
             --plugin "${{ needs.resolve.outputs.plugin }}" \
             --tag "${TAG_LABEL}" \

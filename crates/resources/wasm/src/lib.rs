@@ -1455,7 +1455,7 @@ mod contract_tests {
     use zhuye_hooks::Hook as _;
     use zhuye_tools::Tool as _;
 
-    /// 样例组件路径(由 scripts/build_plugin_demo_wasm.sh 产出)。
+    /// 样例组件路径(由 scripts/plugins/build_plugin_demo_wasm.sh 产出)。
     fn demo_wasm(name: &str) -> Option<std::path::PathBuf> {
         // 测试 cwd = crate 目录(crates/resources/wasm)。
         let p =
@@ -1475,7 +1475,7 @@ mod contract_tests {
     #[test]
     fn wasm_hook_demo_allow_roundtrip() {
         let Some(path) = demo_wasm("zhuye-demo-hook") else {
-            eprintln!("skip:样例组件缺失(先跑 scripts/build_plugin_demo_wasm.sh)");
+            eprintln!("skip:样例组件缺失(先跑 scripts/plugins/build_plugin_demo_wasm.sh)");
             return;
         };
         let hook = WasmHook::from_file(
@@ -1560,7 +1560,7 @@ mod contract_tests {
     #[test]
     fn wasm_tool_demo_describe_and_invoke() {
         let Some(path) = demo_wasm("zhuye-demo-tool") else {
-            eprintln!("skip:样例组件缺失(先跑 scripts/build_plugin_demo_wasm.sh)");
+            eprintln!("skip:样例组件缺失(先跑 scripts/plugins/build_plugin_demo_wasm.sh)");
             return;
         };
         let rt = tokio_runtime();

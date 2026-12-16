@@ -76,7 +76,7 @@ pub fn build_engine(cfg: &MemoryDistillConfig) -> Arc<dyn DistillEngine> {
             None => Arc::new(mock::UnconfiguredEngine::with_reason(
                 true,
                 None,
-                "尚未配置 `model_path`。请在 `~/.zhuye/config.toml` 的 `[plugins.config.memory-distill]` 中设置本地 GGUF 模型路径（推荐运行 `./scripts/download_lfm_model.sh` 获取 LFM2.5-350M-QAD-Q4_0.gguf）。".to_string(),
+                "尚未配置 `model_path`。请在 `~/.zhuye/config.toml` 的 `[plugins.config.memory-distill]` 中设置本地 GGUF 模型路径（推荐运行 `./scripts/models/download_lfm_model.sh` 获取 LFM2.5-350M-QAD-Q4_0.gguf）。".to_string(),
             )),
         }
     }
@@ -84,10 +84,10 @@ pub fn build_engine(cfg: &MemoryDistillConfig) -> Arc<dyn DistillEngine> {
     {
         let reason = match &cfg.model_path {
             Some(path) => format!(
-                "当前二进制未启用 `local-llm` feature 编译（已配置模型 {}）。请运行 `./scripts/build_memory_distill_plugin.sh` 重新构建含 llama-cpp-2 后端的插件二进制。",
+                "当前二进制未启用 `local-llm` feature 编译（已配置模型 {}）。请运行 `./scripts/plugins/build_memory_distill_plugin.sh` 重新构建含 llama-cpp-2 后端的插件二进制。",
                 path.display()
             ),
-            None => "当前二进制未启用 `local-llm` feature 编译且未配置 `model_path`。请运行 `./scripts/build_memory_distill_plugin.sh` 构建插件并配置本地 GGUF 路径。".to_string(),
+            None => "当前二进制未启用 `local-llm` feature 编译且未配置 `model_path`。请运行 `./scripts/plugins/build_memory_distill_plugin.sh` 构建插件并配置本地 GGUF 路径。".to_string(),
         };
         Arc::new(mock::UnconfiguredEngine::with_reason(
             false,

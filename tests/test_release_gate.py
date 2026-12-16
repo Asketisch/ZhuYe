@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = ROOT / "scripts"
+SCRIPTS_DIR = ROOT / "scripts" / "release"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_release_ready  # noqa: E402

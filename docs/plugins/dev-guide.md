@@ -359,7 +359,7 @@ name = "my_tool"
 4. 插件 id 的 `<name>` 部分取 manifest 的 `name` 字段,目录名可以不同
    (先例:`plugins/plugin-demo/` 的 manifest `name = "demo"`,启用写
    `demo@inline`);路径声明必须存在(预留路径 warn 不阻断);
-5. WASM:`scripts/build_plugin_demo_wasm.sh` 的产物在
+5. WASM:`scripts/plugins/build_plugin_demo_wasm.sh` 的产物在
    `plugins/plugin-demo/bin/`;加载失败会以 RegisterError 显式报错。
 
 ### 5.2 常见错误速查
@@ -427,7 +427,7 @@ zhuye plugin enable my-formatter@my-tools
 ### 6.1 随主仓 Release 分发的二进制插件:直装
 
 外部二进制插件（`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill`）由
-`scripts/package_plugin.sh` 按平台打成 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`，随主仓
+`scripts/plugins/package_plugin.sh` 按平台打成 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`，随主仓
 Release 发布并附 `SHA256SUMS.txt`。用户不必手动挑平台附件：
 
 ```bash
@@ -474,6 +474,6 @@ zhuye plugin install-release shell --repo Asketisch/ZhuYe --tag v0.1.26 --triple
 - 参考手册(字段级):[`overview.md`](overview.md)
 - marketplace 发布:[`marketplace.md`](marketplace.md)
 - 完整样例插件:[`plugins/plugin-demo/`](../../plugins/plugin-demo/)(五类目录能力 + WASM 组件,
-  `scripts/build_plugin_demo_wasm.sh` 一键构建)
+  `scripts/plugins/build_plugin_demo_wasm.sh` 一键构建)
 - WASM 契约：[`@0.1.0 plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit)（规范与版本策略见本文第 4 节）
 - hook 决策协议权威:[`crates/abilities/hooks/src/shell.rs`](../../crates/abilities/hooks/src/shell.rs)

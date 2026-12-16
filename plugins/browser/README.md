@@ -27,7 +27,7 @@
 ## 构建与安装（接口 shim）
 
 ```bash
-./scripts/build_browser_plugin.sh
+./scripts/plugins/build_browser_plugin.sh
 zhuye plugin install plugins/browser --scope user
 zhuye plugin enable browser@inline
 ```

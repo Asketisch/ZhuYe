@@ -8,13 +8,13 @@ CLI 二进制与 5 个独立外部二进制插件(`memory-distill` / `kms` / `sh
 (`memory-distill` 保留 `.github/workflows/release-plugin-memory-distill.yml` 供 `plugin-memory-distill-v*` 独立发版;其余四插件共走参数化 `.github/workflows/release-plugin.yml`,支持 `plugin-<name>-v*` tag 或手动 dispatch 独立提前/热修发版。)
 
 **四处**版本统一管理(单一版本号贯穿 Rust workspace / Python pyproject /
-Python `__version__` / TS package.json),用 `scripts/release_sdk.sh` 维护:
+Python `__version__` / TS package.json),用 `scripts/release/release_sdk.sh` 维护:
 
 ```bash
-./scripts/release_sdk.sh check        # 版本一致性 + check_docs + 本地构建双包 + 元数据检查(不发布)
-./scripts/release_sdk.sh check_docs   # 校验协议 Op 全集在双 README 与协议类型层的收录一致性
-./scripts/release_sdk.sh bump 0.2.0   # 四处版本同步 bump(幂等),记得提交改动
-./scripts/release_sdk.sh tag 0.2.0    # 正式发布:创建并推送 v0.2.0(不带 v;⚠️ 触发下面两条流水线)
+./scripts/release/release_sdk.sh check        # 版本一致性 + check_docs + 本地构建双包 + 元数据检查(不发布)
+./scripts/release/release_sdk.sh check_docs   # 校验协议 Op 全集在双 README 与协议类型层的收录一致性
+./scripts/release/release_sdk.sh bump 0.2.0   # 四处版本同步 bump(幂等),记得提交改动
+./scripts/release/release_sdk.sh tag 0.2.0    # 正式发布:创建并推送 v0.2.0(不带 v;⚠️ 触发下面两条流水线)
 ```
 
 ## 流水线结构
@@ -98,7 +98,7 @@ Publisher**,不能只登记主包。
 
 在配置 PyPI Pending Publisher / npm Trusted Publisher 或推送 `v*` tag 前，可先零副作用验证完整打包流水线：
 
-1. 本地跑 `./scripts/release_sdk.sh check_docs` 与 `./scripts/release_sdk.sh check`，确认协议文档与双包构建检查通过；
+1. 本地跑 `./scripts/release/release_sdk.sh check_docs` 与 `./scripts/release/release_sdk.sh check`，确认协议文档与双包构建检查通过；
 2. 推送后在 GitHub **Actions → release-sdks → Run workflow** 手动触发，保持 `dry_run = true`；
 3. 下载 `pypi-wheel-<slug>`、`pypi-sdist`、`npm-pack`、`npm-platform-<slug>` 核对内容与元数据，确认无误后再推真实 `v*` tag。
 
@@ -141,18 +141,18 @@ npm publish                        # 首版手动发布
 
 ```bash
 # 阶段一：本地发布终检 + 四处版本 bump + 刷新 Cargo.lock + 推 main + 触发远端 6 平台演练（不打 tag）
-./scripts/create_tag.sh --prepare X.Y.Z --dispatch
+./scripts/release/create_tag.sh --prepare X.Y.Z --dispatch
 
 # 随时查看当前 HEAD 在远端 4 条工作流的绿灯状态（CI / docs-gate / release / release-sdks）
-./scripts/create_tag.sh --status X.Y.Z
+./scripts/release/create_tag.sh --status X.Y.Z
 
 # 阶段二：确认 4 条工作流全绿后，对当前 HEAD 原地打 tag 并推送正式发布
-./scripts/create_tag.sh --tag X.Y.Z
+./scripts/release/create_tag.sh --tag X.Y.Z
 ```
 
 - 如本轮包含核心运行时/协议大改，阶段一可追加 `--full` 执行真二进制 `functional` 与 `e2e-gateway` 本地全量终检；
-- 仓库可通过 `./scripts/git_pre_push_tag_gate.sh --install` 安装 `pre-push` 钩子：平时推分支零阻塞，仅当推送 `v*` / `plugin-*` tag 时自动校验本地静态门禁与远端演练全绿；
-- `./scripts/release_sdk.sh tag X.Y.Z` 亦已接入同一校验门禁（应急绕过可传 `--skip-remote-check`）。
+- 仓库可通过 `./scripts/release/git_pre_push_tag_gate.sh --install` 安装 `pre-push` 钩子：平时推分支零阻塞，仅当推送 `v*` / `plugin-*` tag 时自动校验本地静态门禁与远端演练全绿；
+- `./scripts/release/release_sdk.sh tag X.Y.Z` 亦已接入同一校验门禁（应急绕过可传 `--skip-remote-check`）。
 
 推 tag 后在 Actions 页观察 `release`(CLI → GitHub Release)与
 `release-sdks`(SDK → PyPI / npm)两个 workflow。任一 registry 发布失败,
@@ -190,10 +190,10 @@ npm publish                        # 首版手动发布
 
 ## 插件 Release 下载矩阵与目录维护
 
-随着独立预编译插件增加，主版本 GitHub Release 会在 `body_path` 置顶输出结构化的**CLI 与插件多平台下载矩阵**（由 `scripts/gen_release_notes.py` 扫描实际构建产物并结合 [`plugins/catalog.toml`](../../plugins/catalog.toml) 生成，置于自动 PR 变更列表上方），单插件发布流水线亦复用同一脚本生成单插件多平台下载表：
+随着独立预编译插件增加，主版本 GitHub Release 会在 `body_path` 置顶输出结构化的**CLI 与插件多平台下载矩阵**（由 `scripts/release/gen_release_notes.py` 扫描实际构建产物并结合 [`plugins/catalog.toml`](../../plugins/catalog.toml) 生成，置于自动 PR 变更列表上方），单插件发布流水线亦复用同一脚本生成单插件多平台下载表：
 
 1. **防 `latest` 劫持保护**：独立插件发布（`release-plugin.yml`、`release-plugin-memory-distill.yml`）显式设置 `make_latest: 'false'`，仅主版本 `v*` Release 保留 `make_latest: 'true'`，确保 `releases/latest` 始终指向主版本。
 2. **新增或升级独立插件版本（3 步同步）**：
    - 更新 `plugins/<dir>/plugin.toml` 的 `version`（及首次接入时在 `plugins/catalog.toml` 登记条目）；
-   - 若为单独推送 `plugin-<name>-vX.Y.Z` 热修且领先于下一次主 `v*` 发布，临时将该插件在 `plugins/catalog.toml` 的 `release_tag` 设为 `"plugin-<name>-vX.Y.Z"`，避免 README 的 `releases/latest/download/...` 出现 404；下一次推主 `v*` tag 前务必重置为 `"latest"`（`scripts/create_tag.sh` 与 `scripts/release_sdk.sh tag` 均会通过 `--require-latest` 校验并拦截未归位项）；
-   - 运行 `python3 scripts/sync_plugin_tables.py` 刷新双语 README / 插件目录表格并提交（CI `docs-gate` 会执行 `--check` 校验）。
+   - 若为单独推送 `plugin-<name>-vX.Y.Z` 热修且领先于下一次主 `v*` 发布，临时将该插件在 `plugins/catalog.toml` 的 `release_tag` 设为 `"plugin-<name>-vX.Y.Z"`，避免 README 的 `releases/latest/download/...` 出现 404；下一次推主 `v*` tag 前务必重置为 `"latest"`（`scripts/release/create_tag.sh` 与 `scripts/release/release_sdk.sh tag` 均会通过 `--require-latest` 校验并拦截未归位项）；
+   - 运行 `python3 scripts/release/sync_plugin_tables.py` 刷新双语 README / 插件目录表格并提交（CI `docs-gate` 会执行 `--check` 校验）。

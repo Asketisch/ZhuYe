@@ -5,7 +5,7 @@
 # 2. 插件的 manifest name 与 version 不在此重复声明，一律由脚本直接从
 #    plugins/<dir>/plugin.toml 读取，避免版本多处抄写引发漂移；
 # 3. 增删插件、变更源码归属或调整分发形态后，运行：
-#      python3 scripts/sync_plugin_tables.py
+#      python3 scripts/release/sync_plugin_tables.py
 #    同步更新 README(.en).md、plugins/README(.en).md 与 docs/plugins/overview(.en).md；
 #    CI 与发版脚本会执行 `--check` 强制校验一致性。
 
@@ -21,7 +21,7 @@ kind = "binary-release"
 source_crate = "crates/integrations/kms"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-kms-v"
-build_script = "scripts/build_kms_plugin.sh"
+build_script = "scripts/plugins/build_kms_plugin.sh"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -42,7 +42,7 @@ kind = "binary-release"
 source_crate = "crates/integrations/shell"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-shell-v"
-build_script = "scripts/build_shell_plugin.sh"
+build_script = "scripts/plugins/build_shell_plugin.sh"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -63,7 +63,7 @@ kind = "binary-release"
 source_crate = "crates/integrations/git-tools"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-git-tools-v"
-build_script = "scripts/build_git_tools_plugin.sh"
+build_script = "scripts/plugins/build_git_tools_plugin.sh"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -84,7 +84,7 @@ kind = "binary-release"
 source_crate = "crates/integrations/computer-use"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-computer-use-v"
-build_script = "scripts/build_computer_use_plugin.sh"
+build_script = "scripts/plugins/build_computer_use_plugin.sh"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -107,7 +107,7 @@ kind = "binary-release"
 source_crate = "crates/integrations/memory-distill"
 release_tag = "latest"
 standalone_tag_prefix = "plugin-memory-distill-v"
-build_script = "scripts/build_memory_distill_plugin.sh"
+build_script = "scripts/plugins/build_memory_distill_plugin.sh"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -127,7 +127,7 @@ summary_en = "On-device GGUF write-side memory distillation & two-stage semantic
 dir = "browser"
 kind = "binary-local"
 source_crate = "crates/integrations/browser"
-build_script = "scripts/build_browser_plugin.sh"
+build_script = "scripts/plugins/build_browser_plugin.sh"
 short_zh = "浏览器控制接口与发现 shim（DevToolsActivePort 契约 + 外部 MCP / 桌面 CEF 扩展接入面）"
 short_en = "Browser control interface & discovery shim (`DevToolsActivePort` + external MCP / desktop CEF extension)"
 summary_zh = "受控浏览器接口:提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 接入 shim(页面能力由桌面端 CEF 扩展或外部自研后端承载,需先构建 shim 二进制)"
@@ -137,7 +137,7 @@ summary_en = "Controlled browser interface: `BrowserBackend` trait, cross-repo `
 dir = "code-search"
 kind = "binary-local"
 source_crate = "crates/integrations/code-search"
-build_script = "scripts/build_code_search_plugin.sh"
+build_script = "scripts/plugins/build_code_search_plugin.sh"
 short_zh = "高性能代码索引检索 shim（兼容 coidx HTTP/MCP，支持远程与本机双模式）"
 short_en = "Persistent code index search shim (coidx-compatible HTTP/MCP, remote + local modes)"
 summary_zh = "持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制）"
@@ -147,7 +147,7 @@ summary_en = "Persistent code index search enhancement (coidx-compatible): Remot
 dir = "plugin-demo"
 kind = "example"
 source_crate = "plugins/plugin-demo/wasm"
-build_script = "scripts/build_plugin_demo_wasm.sh"
+build_script = "scripts/plugins/build_plugin_demo_wasm.sh"
 short_zh = "全能力示例插件（commands / 子代理 / 技能 / hook / MCP / WASM 六类样例）"
 short_en = "Full-capability demo (commands / sub-agents / skills / hooks / MCP / WASM)"
 summary_zh = "全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`)"

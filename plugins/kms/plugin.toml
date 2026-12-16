@@ -2,7 +2,7 @@
 #
 # 使用前必须先构建二进制(装插件 = 授权任意代码执行,二进制由本仓库
 # 源码构建,可信;来源不明的插件请勿安装):
-#   ./scripts/build_kms_plugin.sh
+#   ./scripts/plugins/build_kms_plugin.sh
 #   zhuye plugin install plugins/kms --scope user
 #   zhuye plugin enable kms@inline
 name = "kms"

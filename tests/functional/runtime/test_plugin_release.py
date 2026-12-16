@@ -52,7 +52,7 @@ def asset_name(version: str, triple: str) -> str:
 
 
 def plugin_tar_gz(name: str = "demo", version: str = "0.1.0") -> bytes:
-    """与 `scripts/package_plugin.sh` 同形的插件归档:`<name>/plugin.toml` + 一个负载文件。"""
+    """与 `scripts/plugins/package_plugin.sh` 同形的插件归档:`<name>/plugin.toml` + 一个负载文件。"""
     buffer = io.BytesIO()
     members = (
         (f"{name}/plugin.toml", f'name = "{name}"\nversion = "{version}"\n'.encode()),

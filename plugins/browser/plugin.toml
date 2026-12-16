@@ -5,7 +5,7 @@
 # - 或使用自研/外部兼容 MCP server（通过 ZHUYE_BROWSER_MCP_BIN 指定或放入 PATH）。
 #
 # 本地构建与安装接口 shim：
-#   ./scripts/build_browser_plugin.sh
+#   ./scripts/plugins/build_browser_plugin.sh
 #   zhuye plugin install plugins/browser --scope user
 #   zhuye plugin enable browser@inline
 name = "browser"

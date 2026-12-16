@@ -58,7 +58,7 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 质量门禁判定(observe/enforce) | — | — | — | ✅(`tests/eval/eval_policy.py` 纯函数 + `test_policy.py` 合成报告 24 条;退化可阻断、infra 不误判) | — |
 | 已修复事故回放与语义差分(Ask/Deny 击穿 / 重定向写 / 默认档语义 / 崩溃恢复 / 工具错误恢复) | `agent.contract.differential`:新旧二进制重放同一 mock 输入,比较回合终态/工具序列/审批/文件副作用/事件类型;INC-002 独立验证重定向写在双防线下都被挡下(Prompt 硬拒绝 + Auto 审批拒绝、不落盘,e82aa4e 询问档只读语义口径);INC-001 独立验证三档 放行/拒绝/放行 且全程不弹审批;需 ZHUYE_DIFF=1 | — | — | ✅(`tests/verification/test_differential.py`:9 类变异及两版同错必被抓 + 语料自洽) | — |
 | Protocol v0 加变体的差分批准通道(wire 事件类型 + rollout 记录类型) | — | — | — | ✅(`event:<TYPE>` / `rollout:<TYPE>` 逐条批准:未批准的新类型必被抓、基线丢失不可豁免、剔除已批准类型后顺序与条数仍严格) | — |
-| 协议形状冻结守卫(`Op` / `EventMsg` / `RolloutRecord` 逐字段;编译期线名清单 ↔ 形状快照 ↔ 双 SDK 类型层) | `zhuye capabilities --json` 的三组 wire 名与 `tests/contracts/protocol_shape.json` 逐名相等且计数一致,双 SDK 类型层逐名收录(`functional/cli/test_cli.py` C4b);静态侧 `scripts/protocol_shape.py --check` 对删变体 / 删改字段 / 改类型 / 新增必填判破坏必红 | — | — | ✅(`tests/test_protocol_contract.py` 19 条:合成源码解析 + 判定矩阵 + 真实快照 ↔ `events.json` 样本表;Rust 侧 `every_generated_wire_name_is_a_real_serde_tag` 与全变体穷举集合相等) | — |
+| 协议形状冻结守卫(`Op` / `EventMsg` / `RolloutRecord` 逐字段;编译期线名清单 ↔ 形状快照 ↔ 双 SDK 类型层) | `zhuye capabilities --json` 的三组 wire 名与 `tests/contracts/protocol_shape.json` 逐名相等且计数一致,双 SDK 类型层逐名收录(`functional/cli/test_cli.py` C4b);静态侧 `scripts/checks/protocol_shape.py --check` 对删变体 / 删改字段 / 改类型 / 新增必填判破坏必红 | — | — | ✅(`tests/test_protocol_contract.py` 19 条:合成源码解析 + 判定矩阵 + 真实快照 ↔ `events.json` 样本表;Rust 侧 `every_generated_wire_name_is_a_real_serde_tag` 与全变体穷举集合相等) | — |
 | 插件 Release 直装(`zhuye plugin install-release`:选包 / 下载 / `SHA256SUMS.txt` 强制校验 / 摘要入账) | 本地 HTTP 桩模拟 Releases API 与附件直链:宿主 triple 选包、`installed_plugins.json.checksum_sha256` 等于归档完整 sha256、缓存内容落地;篡改 / 缺清单拒绝且无记账无缓存;平台不匹配与未发布的可行动报文且不发起下载;参数面(`functional/runtime/test_plugin_release.py` R1–R6) | — | — | ✅(Rust 侧 `release::tests` 8 条,含 wiremock 端到端:成功入账 / 篡改拒绝 / 缺清单 / 404;禁用摘要比对必红) | — |
 | 提示词选择的持久化落盘 | — | — | — | ✅(会话启动落 `prompt_selection_changed` 且 `selection: null`;`prompt_command select` 后追加携带实际选择) | — |
 | 协议事件变异回归(截断 / 字节替换 / 判别子破坏 / 多种子多重变异) | — | — | — | ✅(`event_mutation_fuzz`,默认 1 万次可配置) | — |
@@ -479,7 +479,7 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
   `wasm tool registered`(hooks.json 的 `wasm` 字段曾在解析层被丢弃、
   `WasmHook::events()` 曾返回空切片,wasm hook 从未注册 / 派发过 ——
   两处断言即防回归)。样例产物随插件入库(重建用
-  `scripts/build_plugin_demo_wasm.sh`)。宿主-组件契约闭环(allow /
+  `scripts/plugins/build_plugin_demo_wasm.sh`)。宿主-组件契约闭环(allow /
   inject / matcher 不命中 Allow / 超时 Deny / describe / invoke)与
   决策协议双键兼容(`action` / `decision`、`block` / `message` 别名)、
   工具输出缺省字段(`metadata` / `elapsed_ms` 可省)由 `wasm`

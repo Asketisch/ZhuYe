@@ -30,24 +30,17 @@
 ## 常用命令
 
 ```bash
-# 构建与快查（dev / release；离线冒烟用 ZHUYE_MODEL=mock）
-cargo build -p cli                  # 产出 target/debug/zhuye（make build 走 release）
-make check                          # cargo check --workspace --exclude py --tests --bins（单一依赖图）
-make check-all                      # cargo check --workspace --all-targets（CI 对齐）
-make check-fast C=core              # 单 crate 快查
+# 日常开发快查与轻量验证（离线冒烟用 ZHUYE_MODEL=mock）
+cargo build -p cli                  # 产出 target/debug/zhuye
+make check                          # cargo check --workspace --exclude py --tests --bins（或 make check-fast C=<crate>）
+cargo fmt --all                     # 格式化（CI 检查 cargo fmt --all -- --check）
+cargo clippy -p <crate> --all-targets -- -D warnings   # 针对改动 crate（发版/跨层大改时再跑全仓）
 
-# 测试与功能门禁
-cargo test --workspace              # 全量（CI 用 --all-targets；make test-fast / test-core / test-changed）
-make test-doc                       # 全 workspace 文档测试
-./tests/run_all.sh functional       # 功能覆盖门禁（能力覆盖层 + Rust 参数面 + 双 SDK；单跑加 functional-layer）
-
-# Lint / 格式 / 文档 / 冒烟 / 基准 / 磁盘治理 / SDK 校验
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo doc --no-deps
-./scripts/e2e.sh                    # 12 步冒烟（./scripts/bench.sh 基准；./scripts/discussion_smoke.sh 讨论）
-make dist                           # DMG / tar.gz / zip 到 dist/（make gc 清理过期构建单元）
-./scripts/release_sdk.sh check      # 版本一致性 + 双包构建检查（check_docs 校验 Op 同步）
+# 轻量局部测试（按改动范围选跑；跨系统/发布前全量预检见 README.md）
+cargo test -p <crate>               # 单 crate 单元/集成测试（或 make test-fast / make test-core / make test-changed）
+make test-doc                       # 文档测试
+pytest tests/functional/<suite>.py  # 局部能力回归（全套功能/发布门禁在发版前执行）
+./scripts/release/release_sdk.sh check_docs # 仅改协议或双 SDK 时校验 Op 同步
 ```
 
 ## 架构与核心数据流
@@ -66,13 +59,13 @@ make dist                           # DMG / tar.gz / zip 到 dist/（make gc 清
 
 ## 开发流程检查表与代码改动映射
 
-提交**新功能**或 **bug 修复**前，按顺序核对（验收细则见 [docs/code-standards.md](docs/code-standards.md)）：
+提交**新功能**或 **bug 修复**前，按改动范围轻量核对（完整准则见 [docs/code-standards.md](docs/code-standards.md)；发布前多系统全量检查与打 Tag 门禁见 [README.md](README.md#测试与评测) 与 [docs/development/release.md](docs/development/release.md)）：
 
-1. **形态判断（主循环 vs 插件）**：过 [docs/architecture/features.md](docs/architecture/features.md)「形态判断」决策矩阵并写进 commit/PR；拿不准先做插件。
-2. **品牌名规范（手动，非门禁）**：不得出现其它产品归属表述或私有格式耦合（不限制厂商 API/模型 id 与外部生态格式符）；手动扫描 `python3 scripts/check_brand_names.py`（豁免须窄到具体字面量）。
-3. **能力覆盖与覆盖矩阵同步**：改了协议/工具/审批/编排/持久化/恢复/CLI 能力面 → 在 `tests/functional/` 补字段级断言（非 SDK 测试；`tests/rust/` 只保留 CLI 参数面），并同步 [tests/COVERAGE.md](tests/COVERAGE.md)。
-4. **SDK 与发布文档同步**：协议或公开 API 变更需同步双 SDK 实现、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`、`sdks/python/README.md`、`sdks/typescript/README.md` 与 `sdks/PROTOCOL.md`，并过 `./scripts/release_sdk.sh check_docs`（校验 `Op` 与 `EventMsg` 全集）。
-5. **反假绿验证、中文注释与留痕**：按验证矩阵跑全对应命令；所有注释与 commit（`type(scope): 描述`）一律中文；非显然的守卫/熔断/兜底路径必须留「修复原因/依据」中文注释。
+1. **形态判断（主循环 vs 插件）**：过 [docs/architecture/features.md](docs/architecture/features.md)「形态判断」决策矩阵，拿不准先做插件。
+2. **品牌名规范（手动，非门禁）**：不得出现其它产品归属表述或私有格式耦合（不限制厂商 API/模型 id 与外部生态格式符）；涉及对外文案/模块命名时可手动跑 `python3 scripts/checks/check_brand_names.py`。
+3. **能力覆盖与覆盖矩阵同步**：新增或改动协议/工具/审批/编排/持久化/恢复/CLI 能力面时 → 在 `tests/functional/` 补字段级断言（非 SDK 测试；`tests/rust/` 只保留 CLI 参数面），并同步 [tests/COVERAGE.md](tests/COVERAGE.md)。
+4. **协议与 SDK 同步**：仅当协议或 SDK 公开 API 变更时，同步双 SDK、`sdks/python/zhuye/protocol.py`、`sdks/typescript/src/protocol.ts`、`sdks/*/README.md` 与 `sdks/PROTOCOL.md`，并过 `./scripts/release/release_sdk.sh check_docs`。
+5. **反假绿验证与中文留痕**：按下方轻量验证矩阵跑对应受影响测试即可（无需每次跑全仓与发布全量检查）；所有注释与 commit（`type(scope): 描述`）一律中文；非显然的守卫/熔断/兜底路径必须留「修复原因/依据」中文注释。
 
 | 代码改动 | 同步更新 |
 |---|---|
@@ -91,19 +84,21 @@ make dist                           # DMG / tar.gz / zip 到 dist/（make gc 清
 ## 自主约束与进化协议
 
 1. **改前读图**：修改代码前先按导航表只读命中的目录 `AGENTS.md`、对应 [docs/subsystems/](docs/subsystems/README.md) 契约，以及 [LESSONS.md](LESSONS.md) 与 [docs/code-standards.md](docs/code-standards.md)。
-2. **反假绿验收**：修复 Bug 必须用旧代码或破坏改动验证新测试真实 `FAIL` 再恢复跑绿；不以「main 上也挂」或「只跑单个测试」跳过所属包与守卫测试；汇报写明已跑完命令、结果与未跑项。
+2. **反假绿验收**：修复 Bug 必须用旧代码或破坏改动验证新测试真实 `FAIL` 再恢复跑绿；所属改动包与对应守卫测试必须跑通，汇报写明实际跑过的命令、结果与未跑项（无需每次代跑发布前全量套件）。
 3. **契约同步**：变更公开面、目录边界或子系统行为时，同轮更新对应 `AGENTS.md` / `docs/subsystems/` 最小差异并校验链接有效。
 4. **错题沉淀与下沉**：发生返工、revert 或纠错时，将「规则 + 真实 commit/现象证据 + `Seen N× (日期)`」记入 [LESSONS.md](LESSONS.md)；同类教训在 ≥3 个不同日期复现即晋升 [docs/code-standards.md](docs/code-standards.md)，能机器判定的优先下沉为自动化守卫测试（含 Twin Guard）。
 
-## 验证矩阵（按改动范围选跑）
+## 轻量验证矩阵（日常开发按改动范围选跑）
 
-| 改动范围 | 必跑命令 |
+日常开发按最小影响面跑通对应检查即可；发版打 Tag 前的多系统全量顺序检查（`workflow.sh` / `verify_all.sh` / `release_preflight.sh`）由维护者按 [README.md](README.md#测试与评测) 统一触发，不要求每次日常开发执行。
+
+| 改动范围 | 建议轻量检查 |
 |---|---|
-| 任何改动 | `cargo fmt --all` + `cargo clippy --workspace --all-targets -- -D warnings` |
-| Rust 核心 / crate | `cargo test --workspace`（可选覆盖率：`cargo llvm-cov --workspace --lib --summary-only`） |
-| serve 协议 / 事件 / 工具 / 编排 / 持久化 / 恢复 | `./tests/run_all.sh functional` |
-| 仅 SDK 绑定 / 发布文档 | `./tests/run_all.sh sdk-python` + `./tests/run_all.sh sdk-ts` + `./scripts/release_sdk.sh check_docs` |
-| CLI 子命令参数面 / 品牌名检查 | `./tests/run_all.sh rust` / `python3 scripts/check_brand_names.py`（手动） |
+| 任何 Rust 改动 | `cargo fmt --all -- --check` + `cargo check -p <crate>`（或 `make check`）+ `cargo clippy -p <crate> --all-targets -- -D warnings` |
+| Rust 核心 / crate 逻辑 | `cargo test -p <crate>`（或 `make test-changed` / `make test-fast`） |
+| serve 协议 / 工具 / 编排 / CLI | 对应 `pytest tests/functional/<模块>.py` 或 `./tests/run_all.sh rust` |
+| SDK 绑定 / 协议文档 | `./tests/run_all.sh sdk-python` / `./tests/run_all.sh sdk-ts` + `./scripts/release/release_sdk.sh check_docs` |
+| `AGENTS.md` / 脚本 / 文档映射 | `python3 scripts/checks/check_agents_map.py` + `python3 scripts/checks/check_stale_doc_phrases.py` |
 
 ## 约定
 

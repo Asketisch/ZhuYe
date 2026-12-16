@@ -125,7 +125,7 @@ git 和 jq。入口默认通过 Cargo 更新二进制;功能层还会构建导�
 - **三个 id 互不相同**(易踩坑):`session_configured.session_id`、
   rollout 内 `session_meta.session_id`、**会话文件名**里的 thread id 是
   三个不同的 uuid。`--resume` 的参数必须用**文件名**里的 id。
-- 与 `scripts/e2e.sh` 的关系:该脚本是 CI 冒烟;本目录是**功能覆盖
+- 与 `scripts/smoke/e2e.sh` 的关系:该脚本是 CI 冒烟;本目录是**功能覆盖
   套件**(按能力域逐条断言),两者互补。
 
 ## 统一测试调度器(PLAN.md §1.4 接口)

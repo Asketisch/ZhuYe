@@ -399,7 +399,7 @@ Check in order:
    field; the directory name may differ (precedent: `plugins/plugin-demo/`
    has manifest `name = "demo"`, enable with `demo@inline`); declared paths
    must exist (reserved paths warn without blocking);
-5. WASM: the artifact of `scripts/build_plugin_demo_wasm.sh` lives in
+5. WASM: the artifact of `scripts/plugins/build_plugin_demo_wasm.sh` lives in
    `plugins/plugin-demo/bin/`; a load failure reports an explicit
    RegisterError.
 
@@ -473,7 +473,7 @@ metadata and preserves your source directory; see
 ### 6.1 Binary plugins shipped with the main repo's Release: direct install
 
 External binary plugins (`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill`)
-are packaged per platform by `scripts/package_plugin.sh` as
+are packaged per platform by `scripts/plugins/package_plugin.sh` as
 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` and published with a `SHA256SUMS.txt` on the
 main repo's Release. Users do not have to pick the asset by hand:
 
@@ -532,6 +532,6 @@ For the Rust part of a plugin repo:
 - Marketplace publishing: [`marketplace.en.md`](marketplace.en.md)
 - Complete sample plugin: [`plugins/plugin-demo/`](../../plugins/plugin-demo/) (five directory-declared
   capabilities + a WASM component, one-click build via
-  `scripts/build_plugin_demo_wasm.sh`)
+  `scripts/plugins/build_plugin_demo_wasm.sh`)
 - WASM contract: [`@0.1.0 plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit) (spec and versioning policy in §4 above)
 - Authoritative hook decision protocol: [`crates/abilities/hooks/src/shell.rs`](../../crates/abilities/hooks/src/shell.rs)

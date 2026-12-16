@@ -254,7 +254,7 @@ pub async fn register_with_config(
                     plugin = %loaded.plugin_id,
                     event = %hook.event,
                     path = %resolved,
-                    "plugin wasm hook: artifact missing, skipping (run scripts/build_plugin_demo_wasm.sh or build the component)"
+                    "plugin wasm hook: artifact missing, skipping (run scripts/plugins/build_plugin_demo_wasm.sh or build the component)"
                 );
                 continue;
             }

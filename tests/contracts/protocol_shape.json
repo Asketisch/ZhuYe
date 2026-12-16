@@ -1,5 +1,5 @@
 {
-  "comment": "协议形状快照:由 scripts/protocol_shape.py --write 从 crates/protocol/protocol/src 生成,除 approved_breaking 外勿手改。",
+  "comment": "协议形状快照:由 scripts/checks/protocol_shape.py --write 从 crates/protocol/protocol/src 生成,除 approved_breaking 外勿手改。",
   "approved_breaking": {},
   "enums": {
     "Op": {

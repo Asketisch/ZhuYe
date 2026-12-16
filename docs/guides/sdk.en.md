@@ -302,7 +302,7 @@ Type discriminators are snake_case.
 
 ```bash
 # No API key, no network: built-in mock provider (ZHUYE_MOCK_SCRIPT can script each model reply)
-ZHUYE_MODEL=mock ./scripts/sdk_smoke.sh   # runs both SDKs end-to-end against the real binary (requires a release build first)
+ZHUYE_MODEL=mock ./scripts/smoke/sdk_smoke.sh   # runs both SDKs end-to-end against the real binary (requires a release build first)
 ```
 
 Session resume (via the serve / SDK submission channel or the CLI):

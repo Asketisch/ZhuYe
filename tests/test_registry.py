@@ -32,12 +32,12 @@ TASKS: dict[str, dict] = {
     },
     "agent.docs": {
         # A-S08 协议文档门禁 + A-S10 发布检查(dry-run)
-        "command": ["scripts/release_sdk.sh", "check_docs"],
+        "command": ["scripts/release/release_sdk.sh", "check_docs"],
         "note": "A-S08:双 README 与双类型层的 Op 收录校验",
     },
     "agent.release": {
         # A-S10 / A-Q13~A-Q16 的发布前检查入口:版本一致性 + 双包构建(dry-run)
-        "command": ["scripts/release_sdk.sh", "check"],
+        "command": ["scripts/release/release_sdk.sh", "check"],
         "note": "A-S10:版本一致性 + 双包构建检查(不发布)",
         "uses_artifact": True,
     },
@@ -126,7 +126,7 @@ TASKS: dict[str, dict] = {
         # A-X19~A-X26:讨论 / pipeline / goal 编排冒烟 —— 真实 LLM(discussion_smoke
         # 硬性要求 API key),按工作区规则归入 live 车道:不进日常门禁,无 key 判跳过
         "coverage": "conditional",
-        "command": ["scripts/discussion_smoke.sh"],
+        "command": ["scripts/smoke/discussion_smoke.sh"],
         "note": "A-X19~A-X26:discussion 编排冒烟(真 LLM;需 ZHUYE_LIVE=1 与真实凭据;其余编排随 functional)",
         "timeout_s": 1800,
     },
@@ -201,7 +201,7 @@ TASKS: dict[str, dict] = {
         "note": "A-Q07:协议事件确定性变异 + 万级可配置多种子多重变异",
     },
     "agent.performance": {
-        "command": ["scripts/bench.sh"],
+        "command": ["scripts/bench/bench.sh"],
         "note": "A-Q10~A-Q12:性能基线(冷启动 / 首事件 / RSS)",
         "timeout_s": 1800,
     },
@@ -239,7 +239,7 @@ TASKS: dict[str, dict] = {
         "note": "质量门禁策略判定(pass/regression/incomplete 与退出码映射)合成报告自测",
     },
     "agent.e2e": {
-        "command": ["scripts/e2e.sh"],
+        "command": ["scripts/smoke/e2e.sh"],
         "note": "13 步端到端冒烟:构建 + examples + headless + test + clippy",
         "timeout_s": 5400,
     },

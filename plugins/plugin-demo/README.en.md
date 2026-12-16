@@ -4,7 +4,7 @@
 
 A demo plugin with one minimal runnable sample for each capability
 (five directory-declared types + a WASM component; sample source in
-`wasm/rust/`, built via `scripts/build_plugin_demo_wasm.sh`):
+`wasm/rust/`, built via `scripts/plugins/build_plugin_demo_wasm.sh`):
 
 | Capability | File | Effect |
 |---|---|---|

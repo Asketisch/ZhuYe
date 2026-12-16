@@ -8,7 +8,7 @@
 - `discriminant_covers_all_variants`（Rust 侧）曾名为「全变体穷举」却只构造 55 / 76 个
   变体：只断言「非空 + 无重复」的覆盖测试是假绿。
 
-守卫面（`scripts/protocol_shape.py`）：
+守卫面（`scripts/checks/protocol_shape.py`）：
 1. 已提交快照与当前源码一致——任何协议形状变化都必须经 `--write` 留下可评审的 diff；
 2. 破坏性变更（删变体 / 删改字段 / 改类型 / 可选变必填 / 新增必填）未在
    `approved_breaking` 登记即红；
@@ -28,7 +28,7 @@ import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "scripts" / "protocol_shape.py"
+SCRIPT = ROOT / "scripts" / "checks" / "protocol_shape.py"
 
 _spec = importlib.util.spec_from_file_location("protocol_shape", SCRIPT)
 assert _spec and _spec.loader

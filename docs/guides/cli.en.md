@@ -24,7 +24,7 @@ Prebuilt `zhuye` CLI archives ship with every `v*` release on [GitHub Releases](
 | Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `windows-latest` (MSVC) |
 | Windows | `arm64` | `aarch64-pc-windows-msvc` | `.zip` | `windows-11-arm` (MSVC) |
 
-- Other targets (such as Linux `musl` / Alpine): build from source with `cargo build --release -p cli` or `./scripts/build.sh --dist`.
+- Other targets (such as Linux `musl` / Alpine): build from source with `cargo build --release -p cli` or `./scripts/dist/build.sh --dist`.
 
 ## Overview
 

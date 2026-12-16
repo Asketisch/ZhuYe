@@ -1,7 +1,7 @@
 # Git 工作流插件 —— 分支/PR 探测 + checkpoint 快照 + Stop 自动 checkpoint。
 #
 # 使用前必须先构建二进制(装插件 = 授权任意代码执行):
-#   ./scripts/build_git_tools_plugin.sh
+#   ./scripts/plugins/build_git_tools_plugin.sh
 #   zhuye plugin install plugins/git-tools --scope user
 #   zhuye plugin enable git-tools@inline
 #

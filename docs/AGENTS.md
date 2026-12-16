@@ -10,7 +10,7 @@
 ## 正式文档 vs Agent 治理参考
 
 - **五组两级用户面双语文档**（下表 5×3 主题 × 2 语言）：面向用户与贡献者，必须严格双语同步（`.md` + `.en.md`）。
-- **Agent 治理与横向子系统参考**（[code-standards.md](code-standards.md)、[subsystems/README.md](subsystems/README.md)）：面向开发与审查 Agent 的长期验收纪律及跨 crate 子系统契约，沿用项目 `AGENTS.md` 中文单语约定，**不列入**用户面 5×3 双语目录；仍受 [check_stale_doc_phrases.py](../scripts/check_stale_doc_phrases.py) 扫描约束。
+- **Agent 治理与横向子系统参考**（[code-standards.md](code-standards.md)、[subsystems/README.md](subsystems/README.md)）：面向开发与审查 Agent 的长期验收纪律及跨 crate 子系统契约，沿用项目 `AGENTS.md` 中文单语约定，**不列入**用户面 5×3 双语目录；仍受 [check_stale_doc_phrases.py](../scripts/checks/check_stale_doc_phrases.py) 扫描约束。
 
 ## 主题 × 语言对照(15 主题 × 2 语言)
 
@@ -43,9 +43,9 @@
   `guides/`、`plugins/`、`specs/`、`development/` 五个子目录（各 3 个主题）,
   `docs/AGENTS.md` 留在根目录作总导航。增删移动文件时须同步根 README
   索引表、既有互链与仓库源码注释。
-- **门禁**:[check_stale_doc_phrases.py](../scripts/check_stale_doc_phrases.py)
+- **门禁**:[check_stale_doc_phrases.py](../scripts/checks/check_stale_doc_phrases.py)
   递归扫描 `docs/**/*.md` 的过期措辞;
-  [check_brand_names.py](../scripts/check_brand_names.py)(手动工具,非门禁)对
+  [check_brand_names.py](../scripts/checks/check_brand_names.py)(手动工具,非门禁)对
   `docs/specs/prompts.md` / `docs/specs/prompts.en.md` 有**路径限定**的品牌名豁免
   (上游数据集格式标识符)—— 若移动或改名这两个文件必须同步脚本中的
   `EXEMPT_SCOPED_PATTERNS`,否则手动扫描会误报。

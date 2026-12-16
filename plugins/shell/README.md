@@ -33,7 +33,7 @@ Windows 下若 `PATH` 中有 `sh` 则走 `sh -c`，否则自动回退 `%ComSpec%
 ### 方式 B：从源码自行构建
 
 ```bash
-./scripts/build_shell_plugin.sh                     # 构建二进制到 plugins/shell/bin/<triple>/
+./scripts/plugins/build_shell_plugin.sh                     # 构建二进制到 plugins/shell/bin/<triple>/
 zhuye plugin install plugins/shell --scope user
 zhuye plugin enable shell@inline
 ```

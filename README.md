@@ -68,7 +68,7 @@
 
 </details>
 
-- **其它系统与架构（如 Linux `musl` / Alpine）**：可使用 **Rust 1.89+**（edition 2024）从源码构建（`make build` 或 `scripts/build.sh --release`）；SDK 未命中预置二进制时按 `options.bin` → `ZHUYE_BIN` → `PATH` 回退加载本机 `zhuye`。
+- **其它系统与架构（如 Linux `musl` / Alpine）**：可使用 **Rust 1.89+**（edition 2024）从源码构建（`make build` 或 `scripts/dist/build.sh --release`）；SDK 未命中预置二进制时按 `options.bin` → `ZHUYE_BIN` → `PATH` 回退加载本机 `zhuye`。
 - **SDK 宿主运行时门槛**：Python SDK 需 **Python ≥ 3.10**；TypeScript SDK 需 **Node.js ≥ 18**。更多分发与沙箱细节见 [docs/guides/cli.md](docs/guides/cli.md)、[docs/guides/sdk.md](docs/guides/sdk.md) 与 [docs/architecture/features.md](docs/architecture/features.md)。
 
 ## 预编译插件与扩展
@@ -179,9 +179,21 @@ agent.close()
 
 | 脚本 | 测什么 | 是否调用真实模型 | 说明与输出 |
 |---|---|---|---|
+| `./scripts/release/workflow.sh` | 交互式顺序测试工作台（`[1-9]` 直选） | 否 | 日常按需抽检与发版前多系统全量测试统一入口（详见下方）；不要求每次日常改动全量运行 |
+| `./scripts/release/verify_all.sh` | 发布新 Tag 前的多系统 GitHub Actions 顺序全量预检 | 否 | 依次执行静态/文档、`host-rust`、`host-e2e`、macOS 双架构打包、Docker Linux x64 / Windows xwin 打包、Nightly 离线质量与产物校验（日志写 `target/verify-all/`） |
+| `./scripts/release/release_preflight.sh` | 发版前单机快速静态（`--fast`）或全量（`--full`）检查 | 否 | 可配合 `--docker` 联动 Kiri 跨平台检查 |
 | `./tests/run_all.sh functional` | 功能覆盖与双 SDK 绑定 | 否（`mock` 模型，零费用） | CI 必过功能门禁 |
 | `tests/live/run.sh` | 真实流式响应下的协议形状、事件顺序、用量与工具调用配对 | 是（需配凭据与配额） | 不设 `ZHUYE_LIVE=1` 时跳过不发请求；详见 [实模型测试说明](tests/live/README.md) |
 | `tests/eval/run_quality.sh` | 固定任务集上「基线 vs 候选」二进制的成对质量与成本评测 | 是（需配凭据与配额） | 报告写 `target/eval-quality/report.json`，门禁写 `gate.json`（默认 `observe` 只记录不报错） |
+
+**发布新 Tag 前的本地全量顺序预检（推荐人工发版前执行，日常开发无需全跑）：**
+
+```bash
+./scripts/release/workflow.sh             # 打开 [1-9] 直选菜单（选 [1] 顺序跑完汇总，[6] 断点续跑）
+./scripts/release/verify_all.sh           # 或直接顺序执行全部离线阶段（支持 --ci-only / --from / --keep-going）
+```
+
+正式打 Tag 与发布流水线详见 [docs/development/release.md](docs/development/release.md)（`./scripts/release/create_tag.sh`）。
 
 **运行实模型协议演练：**
 

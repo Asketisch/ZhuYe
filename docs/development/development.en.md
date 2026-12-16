@@ -16,13 +16,13 @@ make check-fast C=core                          # single-crate fast type check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                                # or make test-fast + make test-doc (parallel via nextest) / make test-core
 ./tests/run_all.sh functional                         # capability coverage layer
-./scripts/e2e.sh                                      # end-to-end smoke
+./scripts/smoke/e2e.sh                                      # end-to-end smoke
 ```
 
 Examples and e2e both run on the offline `ZHUYE_MODEL=mock` model — no
 API key needed.
 
-`Makefile` shortcuts: `build` (release), `build-cranelift` (optional nightly Cranelift fast debug build), `run`, `headless`, `check`, `check-all`, `check-fast C=<crate>`, `test`, `test-core`, `test-fast`, `test-doc`, `test-changed`, `dist`, `dist-dry`, `dmg`, `gc`, `gc-deep` (note: `make install` invokes `scripts/build.sh` without `--install`; run `./scripts/build.sh --install` directly to install the binary).
+`Makefile` shortcuts: `build` (release), `build-cranelift` (optional nightly Cranelift fast debug build), `run`, `headless`, `check`, `check-all`, `check-fast C=<crate>`, `test`, `test-core`, `test-fast`, `test-doc`, `test-changed`, `dist`, `dist-dry`, `dmg`, `gc`, `gc-deep` (note: `make install` invokes `scripts/dist/build.sh` without `--install`; run `./scripts/dist/build.sh --install` directly to install the binary).
 
 ## Crate naming convention
 
@@ -34,7 +34,7 @@ Crate directory = Cargo package name = capability name, with no brand prefix. Ea
 |---|---|---|
 | **Core toolchain** | Rust stable **1.89+** (edition 2024) | Workspace MSRV; single codebase compiles across all targets |
 | **SDK dev/runtime floors** | Python **≥ 3.10** / Node.js **≥ 18** | Zero runtime third-party dependencies in either SDK |
-| **Release/build targets** | `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | On macOS cross-compile Intel via `./scripts/build.sh --dist --target=x86_64-apple-darwin`; on Windows run build/packaging scripts under Git Bash + MSVC |
+| **Release/build targets** | `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | On macOS cross-compile Intel via `./scripts/dist/build.sh --dist --target=x86_64-apple-darwin`; on Windows run build/packaging scripts under Git Bash + MSVC |
 | **CI regression matrix** | [`ci.yml`](../../.github/workflows/ci.yml) (`paths-ignore: ['**.md', 'docs/**']`: `ubuntu-latest` check / fmt / clippy / test / docs / SDKs + `cross-platform-tests` on `macos-latest`, `windows-latest`, `windows-11-arm`); [`docs-gate.yml`](../../.github/workflows/docs-gate.yml) (always runs for doc/plugin tables, release catalog, coverage count, SDK doc sync, and stale-phrase gates) | Configured under `.github/workflows/` |
 
 ## Build Caching & Disk Cleanup

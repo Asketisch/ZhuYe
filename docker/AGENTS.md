@@ -18,4 +18,4 @@
 
 - **禁止在本目录挂载宿主机 `target/`**：宿主机为 Mach-O 缓存，容器为 ELF，必须使用 Compose 命名卷隔离。
 - **非 root 硬约束**：下游 `desktop-host` 含 `0o444` / `set_readonly` 只读权限拦截测试，容器必须保留 `runner` 非 root 执行。
-- 三仓各自通过自身 `scripts/docker_ci.sh` 调用本底座；更新本目录并合入 `ZhuYe/main` 后，下游同步 `zhuye-agent` 指针即可生效。
+- 三仓各自通过自身 `scripts/release/docker_ci.sh` 调用本底座；更新本目录并合入 `ZhuYe/main` 后，下游同步 `zhuye-agent` 指针即可生效。

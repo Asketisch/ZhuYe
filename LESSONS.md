@@ -37,4 +37,4 @@
 
 ## 已归档 / 已接管（Retired / Superseded）
 
-- **文档计数 / 表格 / 协议 Op 全集 / 作废措辞同步漂移**（retired 2026-12-14）：已由 `.github/workflows/docs-gate.yml` 中 `scripts/sync_plugin_tables.py --check`、`tests/update_coverage_count.py --check`、`scripts/release_sdk.sh check_docs`、`scripts/check_protocol_counts.py`（`Op` / `EventMsg` 全集数的散文表述）与 `scripts/check_stale_doc_phrases.py` 自动化门禁强制接管（历史凭证：`049b237`、`ae1f0ce`、`cd21df9`、`5745371`）。
+- **文档计数 / 表格 / 协议 Op 全集 / 作废措辞同步漂移**（retired 2026-12-14）：已由 `.github/workflows/docs-gate.yml` 中 `scripts/release/sync_plugin_tables.py --check`、`tests/update_coverage_count.py --check`、`scripts/release/release_sdk.sh check_docs`、`scripts/checks/check_protocol_counts.py`（`Op` / `EventMsg` 全集数的散文表述）与 `scripts/checks/check_stale_doc_phrases.py` 自动化门禁强制接管（历史凭证：`049b237`、`ae1f0ce`、`cd21df9`、`5745371`）。

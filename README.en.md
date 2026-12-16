@@ -68,7 +68,7 @@ It is not a ready-made terminal coding assistant — a finished product is the h
 
 </details>
 
-- **Other targets (e.g., Linux `musl` / Alpine)**: Build from source with **Rust 1.89+** (edition 2024) via `make build` or `scripts/build.sh --release`; when no bundled binary exists, both SDKs fall back along `options.bin` → `ZHUYE_BIN` → `zhuye` on `PATH`.
+- **Other targets (e.g., Linux `musl` / Alpine)**: Build from source with **Rust 1.89+** (edition 2024) via `make build` or `scripts/dist/build.sh --release`; when no bundled binary exists, both SDKs fall back along `options.bin` → `ZHUYE_BIN` → `zhuye` on `PATH`.
 - **SDK host runtimes**: **Python ≥ 3.10** (Python SDK) and **Node.js ≥ 18** (TypeScript SDK). See [docs/guides/cli.en.md](docs/guides/cli.en.md), [docs/guides/sdk.en.md](docs/guides/sdk.en.md), and [docs/architecture/features.en.md](docs/architecture/features.en.md) for details.
 
 ## Prebuilt Plugins & Extensions
@@ -179,9 +179,21 @@ See [docs/guides/sdk.en.md](docs/guides/sdk.en.md) for complete SDK integration 
 
 | Script | What It Verifies | Calls Real Models? | Notes & Output |
 |---|---|---|---|
+| `./scripts/release/workflow.sh` | Interactive sequential test workbench (single-digit `[1-9]` menu) | No | Unified menu for selective checks or pre-tag multi-OS sequential verification (not required for routine dev edits) |
+| `./scripts/release/verify_all.sh` | Pre-tag multi-OS GitHub Actions sequential verification | No | Sequentially runs static/docs, `host-rust`, `host-e2e`, macOS dual-arch packaging, Docker Linux x64 / Windows xwin packaging, offline Nightly quality, and artifact/checksum checks (logs under `target/verify-all/`) |
+| `./scripts/release/release_preflight.sh` | Local fast static (`--fast`) or full (`--full`) preflight | No | Supports `--docker` for Kiri cross-platform checks |
 | `./tests/run_all.sh functional` | Functional coverage & Python/TS SDK bindings | No (`mock` model, zero cost) | Mandatory CI functional gate |
 | `tests/live/run.sh` | Protocol shape, event order, usage, and tool-call pairing on real streams | Yes (requires key & quota) | Skips without `ZHUYE_LIVE=1`; see [Live Tests README](tests/live/README.md) |
 | `tests/eval/run_quality.sh` | Paired quality and cost evaluation of baseline vs. candidate binaries on a fixed task set | Yes (requires key & quota) | Writes `target/eval-quality/report.json` & `gate.json` (defaults to `observe`, which only records and never fails) |
+
+**Pre-tag full sequential verification (recommended before cutting a new release tag; not needed on every dev change):**
+
+```bash
+./scripts/release/workflow.sh             # Direct [1-9] menu ([1] run all & summarize, [6] resume from stage)
+./scripts/release/verify_all.sh           # Or run all offline stages sequentially (--ci-only / --from / --keep-going)
+```
+
+See [docs/development/release.en.md](docs/development/release.en.md) (`./scripts/release/create_tag.sh`) for the tag-driven release pipeline.
 
 **Run live-model protocol checks:**
 

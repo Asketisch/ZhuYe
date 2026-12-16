@@ -12,10 +12,10 @@ Persistent trigram + Tree-sitter code search plugin for ZhuYe (compatible with `
 
 ```bash
 # 1. Build the shim binary into plugins/code-search/bin/<triple>/
-./scripts/build_code_search_plugin.sh
+./scripts/plugins/build_code_search_plugin.sh
 
 # Optional: bundle prebuilt local coidx-mcp-server / coidx-build-index binaries for Local mode
-./scripts/build_code_search_plugin.sh --coidx-bin-dir /Users/admin/Code/coidx/target/release
+./scripts/plugins/build_code_search_plugin.sh --coidx-bin-dir /Users/admin/Code/coidx/target/release
 
 # 2. Install and enable (install copies files into plugin cache; reinstall after rebuilds)
 zhuye plugin install plugins/code-search --scope user

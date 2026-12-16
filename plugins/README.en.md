@@ -51,9 +51,9 @@ The repository contains **16** plugin directories, grouped by distribution and r
 
 | Directory | Manifest (id) | Source Crate | Build Script | Purpose |
 |---|---|---|---|---|
-| [`browser/`](browser/) | `browser` | [`crates/integrations/browser`](../crates/integrations/browser) | [`build_browser_plugin.sh`](../scripts/build_browser_plugin.sh) | Controlled browser interface: `BrowserBackend` trait, cross-repo `DevToolsActivePort` discovery contract, and external MCP proxy shim (actual page control is provided by desktop CEF extension or user backend; build the shim binary first) |
-| [`code-search/`](code-search/) | `code-search` | [`crates/integrations/code-search`](../crates/integrations/code-search) | [`build_code_search_plugin.sh`](../scripts/build_code_search_plugin.sh) | Persistent code index search enhancement (coidx-compatible): Remote HTTP + Local stdio dual-mode trigram/Tree-sitter symbol, multi-repo, and multi-branch search (build the shim binary first) |
-| [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/build_plugin_demo_wasm.sh) | Full-capability demo: one minimal runnable sample for each of the six capability types (directory `plugin-demo`, manifest `demo`) |
+| [`browser/`](browser/) | `browser` | [`crates/integrations/browser`](../crates/integrations/browser) | [`build_browser_plugin.sh`](../scripts/plugins/build_browser_plugin.sh) | Controlled browser interface: `BrowserBackend` trait, cross-repo `DevToolsActivePort` discovery contract, and external MCP proxy shim (actual page control is provided by desktop CEF extension or user backend; build the shim binary first) |
+| [`code-search/`](code-search/) | `code-search` | [`crates/integrations/code-search`](../crates/integrations/code-search) | [`build_code_search_plugin.sh`](../scripts/plugins/build_code_search_plugin.sh) | Persistent code index search enhancement (coidx-compatible): Remote HTTP + Local stdio dual-mode trigram/Tree-sitter symbol, multi-repo, and multi-branch search (build the shim binary first) |
+| [`plugin-demo/`](plugin-demo/) | `demo` | [`plugins/plugin-demo/wasm`](../plugins/plugin-demo/wasm) | [`build_plugin_demo_wasm.sh`](../scripts/plugins/build_plugin_demo_wasm.sh) | Full-capability demo: one minimal runnable sample for each of the six capability types (directory `plugin-demo`, manifest `demo`) |
 
 ### 3. Gated & In-Process Runtime Plugins
 
@@ -79,7 +79,7 @@ example: the directory name is `plugin-demo`, the manifest name is
 
 ## Conventions
 
-- **Catalog SSOT**: when adding/removing a plugin or changing source paths, update [`catalog.toml`](catalog.toml) and run `python3 scripts/sync_plugin_tables.py` to refresh bilingual tables (checked in CI via `--check`).
+- **Catalog SSOT**: when adding/removing a plugin or changing source paths, update [`catalog.toml`](catalog.toml) and run `python3 scripts/release/sync_plugin_tables.py` to refresh bilingual tables (checked in CI via `--check`).
 - Binary plugins place executables under `bin/<triple>/` (with flat
   `bin/` fallback; `.mcp.json` / hooks reference `${PLUGIN_ROOT}/bin/<name>`
   and the loader resolves the host target automatically); `bin/` contents are

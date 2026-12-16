@@ -22,7 +22,7 @@
 | Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `windows-latest`（MSVC） |
 | Windows | `arm64` | `aarch64-pc-windows-msvc` | `.zip` | `windows-11-arm`（MSVC） |
 
-- 其它目标（如 Linux `musl` / Alpine）：运行 `cargo build --release -p cli` 或 `./scripts/build.sh --dist`。
+- 其它目标（如 Linux `musl` / Alpine）：运行 `cargo build --release -p cli` 或 `./scripts/dist/build.sh --dist`。
 
 ## 总览
 

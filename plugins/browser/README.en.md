@@ -28,7 +28,7 @@ Host (mcp client, tool names mcp__plugin:browser:*)
 ## Build & Install (Interface Shim)
 
 ```bash
-./scripts/build_browser_plugin.sh
+./scripts/plugins/build_browser_plugin.sh
 zhuye plugin install plugins/browser --scope user
 zhuye plugin enable browser@inline
 ```

@@ -15,12 +15,12 @@ make check-fast C=core                          # 单 crate 快速类型检查
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                                # 或 make test-fast + make test-doc（nextest 并行加速） / make test-core
 ./tests/run_all.sh functional                         # 能力覆盖层
-./scripts/e2e.sh                                      # 端到端冒烟
+./scripts/smoke/e2e.sh                                      # 端到端冒烟
 ```
 
 examples 和 e2e 都走 `ZHUYE_MODEL=mock` 离线模型，不需要 API key。
 
-`Makefile` 常用目标：`build`（release）、`build-cranelift`（可选 nightly Cranelift 本地极速构建）、`run`、`headless`、`check`、`check-all`、`check-fast C=<crate>`、`test`、`test-core`、`test-fast`、`test-doc`、`test-changed`、`dist`、`dist-dry`、`dmg`、`gc`、`gc-deep`（注意 `make install` 调用 `scripts/build.sh` 时未传 `--install`，安装二进制请直接运行 `./scripts/build.sh --install`）。
+`Makefile` 常用目标：`build`（release）、`build-cranelift`（可选 nightly Cranelift 本地极速构建）、`run`、`headless`、`check`、`check-all`、`check-fast C=<crate>`、`test`、`test-core`、`test-fast`、`test-doc`、`test-changed`、`dist`、`dist-dry`、`dmg`、`gc`、`gc-deep`（注意 `make install` 调用 `scripts/dist/build.sh` 时未传 `--install`，安装二进制请直接运行 `./scripts/dist/build.sh --install`）。
 
 ## crate 命名约定
 
@@ -32,7 +32,7 @@ crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate �
 |---|---|---|
 | **核心工具链** | Rust stable **1.89+**（edition 2024） | workspace MSRV 要求；运行库与 CLI 全平台同源编译 |
 | **SDK 运行时与开发门槛** | Python **≥ 3.10** / Node.js **≥ 18** | 双 SDK 均为零第三方运行时依赖 |
-| **支持编译与打包的目标** | `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | macOS 可用 `./scripts/build.sh --dist --target=x86_64-apple-darwin` 交叉编译；Windows 通过 Git Bash + MSVC 运行构建/打包脚本 |
+| **支持编译与打包的目标** | `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | macOS 可用 `./scripts/dist/build.sh --dist --target=x86_64-apple-darwin` 交叉编译；Windows 通过 Git Bash + MSVC 运行构建/打包脚本 |
 | **CI 跨平台回归矩阵** | [`ci.yml`](../../.github/workflows/ci.yml)（配置 `paths-ignore: ['**.md', 'docs/**']`：`ubuntu-latest` check / fmt / clippy / test / docs / SDK + `macos-latest`、`windows-latest`、`windows-11-arm` 跨平台测试）；[`docs-gate.yml`](../../.github/workflows/docs-gate.yml)（文档/插件表、发版目录、覆盖计数、SDK 文档同步与过期表述门禁常驻运行） | 见 `.github/workflows/` |
 
 ## 编译缓存与磁盘清理

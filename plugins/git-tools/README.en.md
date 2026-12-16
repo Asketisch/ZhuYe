@@ -30,7 +30,7 @@ zhuye plugin enable git-tools@inline
 ### Option B: Build from source
 
 ```bash
-./scripts/build_git_tools_plugin.sh                 # build binaries into plugins/git-tools/bin/<triple>/
+./scripts/plugins/build_git_tools_plugin.sh                 # build binaries into plugins/git-tools/bin/<triple>/
 zhuye plugin install plugins/git-tools --scope user
 zhuye plugin enable git-tools@inline
 ```

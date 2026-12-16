@@ -252,7 +252,7 @@ stderr 是日志(不污染事件流)。类型判别符 snake_case。
 
 ```bash
 # 免 API key、无网络:内置 mock provider(ZHUYE_MOCK_SCRIPT 可脚本化每次模型回复)
-ZHUYE_MODEL=mock ./scripts/sdk_smoke.sh   # 对真实二进制跑两套 SDK 全链路(需先构建 release)
+ZHUYE_MODEL=mock ./scripts/smoke/sdk_smoke.sh   # 对真实二进制跑两套 SDK 全链路(需先构建 release)
 ```
 
 会话恢复(经 serve / SDK 的提交通道或 CLI):

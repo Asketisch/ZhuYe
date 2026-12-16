@@ -6,7 +6,7 @@ INSTALL_DIR := /usr/local/bin
 # gc 保留最近几天的 Cargo 1.100 构建单元与活跃增量会话（可用 `make gc GC_DAYS=1` 覆盖）
 GC_DAYS ?= 3
 
-## build: 以 release 模式编译(等价于 scripts/build.sh --dry)
+## build: 以 release 模式编译(等价于 scripts/dist/build.sh --dry)
 build:
 	cargo build --release -p cli
 
@@ -30,19 +30,19 @@ headless: build
 
 ## install: 构建 + 安装到 /usr/local/bin
 install:
-	scripts/build.sh
+	scripts/dist/build.sh
 
 ## dmg: 构建 macOS DMG 安装包(dist/zhuye-<ver>-<triple>.dmg)
 dmg:
-	scripts/build-dmg.sh
+	scripts/dist/build-dmg.sh
 
 ## dist: 构建并打包当前平台分发包到 dist/(DMG / tar.gz / zip)
 dist:
-	scripts/build.sh --dist
+	scripts/dist/build.sh --dist
 
 ## dist-dry: 预览 dist 打包命令(不实际执行)
 dist-dry:
-	scripts/build.sh --dist --dry-run
+	scripts/dist/build.sh --dist --dry-run
 
 ## test: 跑全部测试(cargo test,全量兼容;--all-targets 与 CI 对齐)
 test:

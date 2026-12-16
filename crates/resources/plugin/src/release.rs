@@ -27,7 +27,7 @@ use crate::identifier::{MarketplaceName, PluginId};
 use crate::manager::PluginManager;
 use crate::state::{InstallationEntry, PluginScope};
 
-/// Release 附件的固定前缀(与 `scripts/package_plugin.sh` 的 `OUT_BASE` 一致)。
+/// Release 附件的固定前缀(与 `scripts/plugins/package_plugin.sh` 的 `OUT_BASE` 一致)。
 pub const ASSET_PREFIX: &str = "zhuye-plugin-";
 /// Release 汇总的校验和清单文件名(`release.yml` 合并逐包 `.sha256` 后发布)。
 pub const CHECKSUM_FILE: &str = "SHA256SUMS.txt";

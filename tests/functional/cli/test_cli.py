@@ -150,7 +150,7 @@ def test_C4b_capabilities协议能力清单三方对齐(sandbox) -> None:
         assert doc[key] == expected, f"{enum_name}:二进制清单与协议形状快照不一致"
         assert doc[count_key] == len(expected), f"{count_key} 与清单长度不一致"
         if py_fmt:
-            # 与 `scripts/release_sdk.sh check_docs` 同口径:SDK 类型层逐名收录。
+            # 与 `scripts/release/release_sdk.sh check_docs` 同口径:SDK 类型层逐名收录。
             assert [name for name in expected if py_fmt.format(name) not in py_proto] == [], (
                 f"Python SDK 类型层缺少 {enum_name} 变体"
             )

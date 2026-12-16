@@ -29,7 +29,7 @@ zhuye plugin enable git-tools@inline
 ### 方式 B：从源码自行构建
 
 ```bash
-./scripts/build_git_tools_plugin.sh                 # 构建二进制到 plugins/git-tools/bin/<triple>/
+./scripts/plugins/build_git_tools_plugin.sh                 # 构建二进制到 plugins/git-tools/bin/<triple>/
 zhuye plugin install plugins/git-tools --scope user
 zhuye plugin enable git-tools@inline
 ```

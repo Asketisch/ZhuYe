@@ -166,7 +166,7 @@ impl DegradeReason {
                     format!(
                         "code-search 未找到本机 {UPSTREAM_MCP_BIN} 二进制（已探测：{}）。\
                          修复方式（任选其一）：\
-                         ① 运行 ./scripts/build_code_search_plugin.sh --coidx-bin-dir <coidx发布目录> 并重新安装插件；\
+                         ① 运行 ./scripts/plugins/build_code_search_plugin.sh --coidx-bin-dir <coidx发布目录> 并重新安装插件；\
                          ② 将 {UPSTREAM_MCP_BIN} 所在目录写入 PATH 或设置 {COIDX_BIN_DIR_ENV}；\
                          ③ 在 [plugins.config.code-search] 配置远程服务的 base_url。",
                         searched.join(" -> ")
@@ -177,7 +177,7 @@ impl DegradeReason {
                 "code-search 尚未配置可用后端（既未设置远程 base_url，本机也未探测到 {UPSTREAM_MCP_BIN}；已探测：{}）。\
                  修复方式（任选其一）：\
                  ① 连接远程共享索引：在 [plugins.config.code-search] 设置 base_url = \"http://<host>:43210\"（或环境变量 {COIDX_URL_ENV}）；\
-                 ② 使用本机离线索引：运行 ./scripts/build_code_search_plugin.sh --coidx-bin-dir <coidx发布目录>，或将 {UPSTREAM_MCP_BIN} 加入 PATH / 设置 {COIDX_BIN_DIR_ENV}。",
+                 ② 使用本机离线索引：运行 ./scripts/plugins/build_code_search_plugin.sh --coidx-bin-dir <coidx发布目录>，或将 {UPSTREAM_MCP_BIN} 加入 PATH / 设置 {COIDX_BIN_DIR_ENV}。",
                 searched.join(" -> ")
             ),
         }

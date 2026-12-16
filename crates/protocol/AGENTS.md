@@ -35,9 +35,9 @@
 ## 本层通用规则
 
 1. **协议 v0 已冻结**：只允许 additive 新增变体，既有变体不可改字段名、改类型、改语义。
-2. **枚举形态就是门禁输入**：`scripts/release_sdk.sh` 的 `check_docs` 会解析 `Op` 与 `EventMsg` 的变体全集，解析不到或遗漏就 FAIL。改动枚举形态前先读该脚本的解析规则。
+2. **枚举形态就是门禁输入**：`scripts/release/release_sdk.sh` 的 `check_docs` 会解析 `Op` 与 `EventMsg` 的变体全集，解析不到或遗漏就 FAIL。改动枚举形态前先读该脚本的解析规则。
 3. 新增 Op / EventMsg 变体后的完整同步链路（双 SDK 类型层、双 README 协议表、`sdks/PROTOCOL.md`）写在 [protocol/AGENTS.md](protocol/AGENTS.md)，本篇不重复。
-4. 改本层后必跑 `./scripts/release_sdk.sh check_docs`——文档落后协议会在发布前直接失败。
+4. 改本层后必跑 `./scripts/release/release_sdk.sh check_docs`——文档落后协议会在发布前直接失败。
 5. 注释与文档一律中文；库 crate 的错误类型用 `thiserror`。
 
 ## 深入阅读

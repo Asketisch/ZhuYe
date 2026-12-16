@@ -30,7 +30,7 @@ zhuye plugin enable kms@inline
 ### 方式 B：从源码自行构建
 
 ```bash
-./scripts/build_kms_plugin.sh                       # 构建二进制到 plugins/kms/bin/<triple>/
+./scripts/plugins/build_kms_plugin.sh                       # 构建二进制到 plugins/kms/bin/<triple>/
 zhuye plugin install plugins/kms --scope user       # 复制进插件 cache
 zhuye plugin enable kms@inline                      # 写 config.toml#plugins.enabled_plugins
 ```
