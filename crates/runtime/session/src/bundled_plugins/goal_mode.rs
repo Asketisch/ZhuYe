@@ -836,8 +836,7 @@ impl RuntimePlugin for GoalModePlugin {
             let main_spec = ctx
                 .host_bridge
                 .as_ref()
-                .map(|h| h.main_model_spec())
-                .unwrap_or_default();
+                .map_or(Default::default(), |h| h.main_model_spec());
             if let Some((spec, nc)) = resolve_goal_client(
                 &ctx.model_registry,
                 &main_spec,
