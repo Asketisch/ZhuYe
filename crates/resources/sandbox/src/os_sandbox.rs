@@ -2113,19 +2113,22 @@ mod tests {
 
     #[test]
     fn enforce_or_fail_strict_with_backend_returns_ok() {
-        // macOS / Linux 上 strict + 有已接入执行路径的 backend →
-        // Ok,BashTool 走 sandbox 路径；WindowsJobObject 尚未接入执行路径，与 NoBackend 同按 Err 处理。
+        // macOS 上 strict + Seatbelt → Ok；Linux 上 detect_backend() 乐观返回 Landlock，
+        // 但是否放行取决于内核实际支持探测（与上方 enforce_or_fail_strict_probes_kernel_support 同口径）；
+        // WindowsJobObject 尚未接入执行路径，与 NoBackend 同按 Err 处理。
         let mut s = OsSandbox::enabled(Vec::new());
         s.strict = true;
-        if matches!(
-            s.status(),
-            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
-        ) {
-            assert!(s.enforce_or_fail().is_ok());
-        } else {
-            // 后端不可用(老 macOS / 非 Linux / 未接入的 Windows 后端)→ 应返回 Err。
-            assert!(s.enforce_or_fail().is_err());
-        }
+        let expected_ok = match s.status() {
+            OsSandboxStatus::Seatbelt => true,
+            OsSandboxStatus::Landlock => landlock_kernel_supported(),
+            _ => false,
+        };
+        assert_eq!(
+            s.enforce_or_fail().is_ok(),
+            expected_ok,
+            "strict 模式结果必须与后端及内核支持探测一致(status={:?})",
+            s.status()
+        );
     }
 
     #[test]
