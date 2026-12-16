@@ -109,6 +109,7 @@ fn resolve_goal_client(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_goal_controller_common(
     spec: &str,
     nc: &zhuye_llm::NextClient,
