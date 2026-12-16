@@ -96,22 +96,54 @@ fn user_input(text: &str) -> Op {
     }
 }
 
+/// 锁内显式关闭并豁免 OS 沙箱的 RAII 守卫（析构时自动恢复，确保 panic 下也不泄漏 env）。
+///
+/// 修复原因/依据: 本文件测试覆盖后台任务队列、空闲自动唤醒与审批策略继承链路本身，
+/// 真实 Landlock/Seatbelt 隔离由 `background_tasks::spawn_command_tests` 与 `tests/functional/` 覆盖；
+/// 对齐 `full_link::full_link_tool_output_delta_on_wire` 口径，避免因 Windows 或无 Landlock 内核误挂。
+struct UnsandboxedEnvGuard {
+    prior_os_level: Option<String>,
+    prior_strict: Option<String>,
+    prior_allow_bare: Option<String>,
+}
+
+impl UnsandboxedEnvGuard {
+    fn enter() -> Self {
+        let guard = Self {
+            prior_os_level: std::env::var("ZHUYE_SANDBOX_OS_LEVEL").ok(),
+            prior_strict: std::env::var("ZHUYE_SANDBOX_STRICT").ok(),
+            prior_allow_bare: std::env::var("ZHUYE_UNTRUSTED_ALLOW_BARE").ok(),
+        };
+        unsafe {
+            std::env::set_var("ZHUYE_SANDBOX_OS_LEVEL", "0");
+            std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
+            std::env::set_var("ZHUYE_UNTRUSTED_ALLOW_BARE", "1");
+        }
+        guard
+    }
+}
+
+impl Drop for UnsandboxedEnvGuard {
+    fn drop(&mut self) {
+        for (key, val) in [
+            ("ZHUYE_SANDBOX_OS_LEVEL", &self.prior_os_level),
+            ("ZHUYE_SANDBOX_STRICT", &self.prior_strict),
+            ("ZHUYE_UNTRUSTED_ALLOW_BARE", &self.prior_allow_bare),
+        ] {
+            match val {
+                Some(p) => unsafe { std::env::set_var(key, p) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+    }
+}
+
 /// 全链路:后台 bash → 立即返回 id → 完成输出在下一回合边界注入 →
 /// background_status 实时可查。
-///
-/// GHA runner 等 landlock 异常环境下,bash 工具的降级重试路径
-/// (spawn EACCES → 无沙箱重试)会被本测试真实覆盖。
 #[tokio::test]
 async fn background_bash_full_link() {
     let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
-    // Windows 无 OS 沙箱后端:严格模式 fail-closed 会直接拒绝后台 bash,
-    // 而本测试覆盖的是后台任务链路本身。按引擎文档在 Windows 上临时降级。
-    #[cfg(target_os = "windows")]
-    let prior_strict = std::env::var("ZHUYE_SANDBOX_STRICT").ok();
-    #[cfg(target_os = "windows")]
-    unsafe {
-        std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
-    }
+    let _env = UnsandboxedEnvGuard::enter();
     let client = Arc::new(ScriptedClient {
         scripts: std::sync::Mutex::new(vec![
             // turn1:发起后台任务 → 收口。
@@ -290,16 +322,12 @@ async fn background_bash_full_link() {
         queue_after.is_empty(),
         "边界注入应消费已完成任务: {queue_after:?}"
     );
-    #[cfg(target_os = "windows")]
-    match prior_strict {
-        Some(p) => unsafe { std::env::set_var("ZHUYE_SANDBOX_STRICT", p) },
-        None => unsafe { std::env::remove_var("ZHUYE_SANDBOX_STRICT") },
-    }
 }
 
 #[tokio::test]
 async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
     let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
+    let _env = UnsandboxedEnvGuard::enter();
     let client = Arc::new(ScriptedClient {
         scripts: std::sync::Mutex::new(vec![
             // turn1: 启动延时后台命令 → 收尾等待自动唤醒
@@ -475,6 +503,7 @@ async fn idle_auto_wake_resumes_thread_and_kill_suppresses_wake() {
 #[tokio::test]
 async fn idle_auto_wake_inherits_turn_approval_policy() {
     let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
+    let _env = UnsandboxedEnvGuard::enter();
     struct ProbeTool;
     #[async_trait]
     impl zhuye_tools::Tool for ProbeTool {

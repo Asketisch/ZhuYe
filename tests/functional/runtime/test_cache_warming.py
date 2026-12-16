@@ -22,6 +22,7 @@ from wire import (
     DRAIN_TIMEOUT,
     rollout_records,
     require_binary,
+    wait_rollout_record_type,
 )
 
 pytestmark = pytest.mark.usefixtures("sandbox")
@@ -104,8 +105,12 @@ def test_cache_warming_开启后空闲排程与重放_脚本行不被消耗(
             {"type": "user_input", "items": [{"type": "text", "text": "第一问"}]},
             timeout=DRAIN_TIMEOUT,
         )
-        # turn 完成后 rollout 快照(重放前)。
-        before = [r.get("type") for r in rollout_records(sandbox.home)]
+        # 修复原因: turn 终态 ledger(input_disposition)在 turn_complete 之后经 tokio::spawn
+        # 异步落盘，须先等待首轮终态落盘再取基线快照，避免延迟刷盘被误判为保温重放污染 rollout。
+        before = [
+            r.get("type")
+            for r in wait_rollout_record_type(sandbox.home, "input_disposition")
+        ]
 
         scheduled = _wait_warming(s, "scheduled")
         assert scheduled.get("phase") == "idle", f"scheduled.phase 字段:{scheduled}"

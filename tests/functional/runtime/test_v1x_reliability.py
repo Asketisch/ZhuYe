@@ -18,7 +18,6 @@
 
 import json
 import re
-import time
 from pathlib import Path
 
 import pytest
@@ -30,6 +29,7 @@ from wire import (
     mock_mcp_available,
     rollout_records,
     require_binary,
+    wait_rollout_record_type,
 )
 
 pytestmark = pytest.mark.usefixtures("sandbox")
@@ -111,10 +111,11 @@ def test_v1x_prompt_snapshot与input_disposition落盘(serve_session, mock_scrip
             {"type": "user_input", "items": [{"type": "text", "text": "你好"}]},
             timeout=DRAIN_TIMEOUT,
         )
-        records = rollout_records(sandbox.home)
+        # 修复原因: 终态 ledger(input_disposition)在 turn_complete 之后经 tokio::spawn
+        # 尽力而为落盘，不能在 submit() 返回后立刻读取一次性快照。
+        records = wait_rollout_record_type(sandbox.home, "input_disposition")
         types = [r.get("type") for r in records]
         assert "prompt_snapshot" in types, f"缺 prompt_snapshot 记录:{types}"
-        assert "input_disposition" in types, f"缺 input_disposition 记录:{types}"
         snap = next(r for r in records if r.get("type") == "prompt_snapshot")
         assert snap.get("model") == "mock/mock-1", f"快照 model 字段:{snap}"
         assert isinstance(snap.get("system_json"), list), f"system_json 字段:{snap!r}"
@@ -148,14 +149,7 @@ def test_v1x_恢复会话不重复落盘prompt_snapshot(
         )
         # 等终态 ledger(input_disposition)落盘再取 thread_id,避免把
         # 崩溃窗口内的未结清回合当成"已完成首轮"(与差分场景同口径)。
-        deadline = time.time() + DRAIN_TIMEOUT
-        while time.time() < deadline:
-            types = [r.get("type") for r in rollout_records(sandbox.home)]
-            if "input_disposition" in types:
-                break
-            time.sleep(0.1)
-        else:
-            raise AssertionError(f"首轮终态未落盘: {types}")
+        wait_rollout_record_type(sandbox.home, "input_disposition")
         thread_id = rollout_thread_id(sandbox.home)
 
     with serve_session(args=["--resume", thread_id], env=env) as resumed:

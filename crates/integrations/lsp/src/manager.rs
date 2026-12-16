@@ -488,7 +488,9 @@ time.sleep(30)
             patterns: vec![CompiledFilePattern::compile("**/*.rs", "rust").unwrap()],
             root_uri: None,
             initialization_options: None,
-            timeout: Duration::from_millis(200),
+            // 修复原因/依据: Rosetta 仿真或高负载 runner 下拉起 python3 与完成 initialize 握手
+            // 易超过 200ms；脚本内 sleep(30) 长达 30s，放宽到 2s 仍可确定性验证 stop_server 超时强杀。
+            timeout: Duration::from_secs(2),
         };
         let (tx, _rx) = mpsc::channel(8);
         let mgr = LspConnectionManager::new(tx);

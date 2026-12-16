@@ -503,6 +503,35 @@ def wait_for(
     raise AssertionError(f"{timeout}s 内{message}")
 
 
+def wait_rollout_record_type(
+    home: Path,
+    record_type: str,
+    *,
+    min_count: int = 1,
+    timeout: float = DRAIN_TIMEOUT,
+) -> list[dict[str, Any]]:
+    """等待指定类型的 rollout 记录异步落盘，返回完整记录列表。"""
+    # 修复原因: turn 终态 ledger(如 InputDisposition)在 TurnComplete 发出后
+    # 经 tokio::spawn 尽力而为落盘，慢机或 Rosetta 环境下 submit() 返回后可能尚未刷入 JSONL。
+    records: list[dict[str, Any]] = []
+
+    def _arrived() -> bool:
+        nonlocal records
+        records = rollout_records(home)
+        return sum(1 for r in records if r.get("type") == record_type) >= min_count
+
+    try:
+        wait_for(
+            _arrived,
+            timeout=timeout,
+            message=f"未等到 {record_type}（>= {min_count} 条）落盘",
+        )
+    except AssertionError as exc:
+        types = [r.get("type") for r in records]
+        raise AssertionError(f"{exc}: 当前记录类型={types}") from exc
+    return records
+
+
 def require_binary() -> None:
     """被测二进制不存在时跳过整个模块(而不是失败)。"""
     import pytest
