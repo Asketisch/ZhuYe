@@ -95,6 +95,9 @@ if [ "${ZHUYE_SKIP_REMOTE_TAG_GATE:-0}" = "1" ]; then
   REMOTE_FLAG+=(--skip-remote)
 fi
 
+# 修复原因：macOS 自带 bash 3.2 在 set -u 下展开空数组 "${ARR[@]}" 报 unbound variable
+# （bash 4.4+ 才修复），会把正常发版的 pre-push 门禁误杀。改用条件展开语法，
+# bash 3.2 与 5.x 行为一致：数组为空时整体省略，非空时逐词展开。
 for entry in "${RELEASE_TAGS[@]}"; do
   tag_name="${entry%%:*}"
   obj_sha="${entry##*:}"
@@ -113,7 +116,7 @@ for entry in "${RELEASE_TAGS[@]}"; do
   python3 "$ROOT/scripts/release/check_release_ready.py" \
     --tag "$tag_name" \
     --commit "$commit_sha" \
-    "${REMOTE_FLAG[@]}"
+    ${REMOTE_FLAG[@]+"${REMOTE_FLAG[@]}"}
 done
 
 echo "✅ 发布 tag 门禁全部通过，允许推送。"
