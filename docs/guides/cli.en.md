@@ -112,7 +112,7 @@ the live session via `Op::PromptCommand`).
 `zhuye plugin install <path or name@marketplace>` (`--scope` supports
 `user` / `project` / `local` / `managed`; local path installs get id
 `name@inline`), `list`, `info <id>`, `enable <id>`, `disable <id>`,
-`uninstall <id> [--scope ...] --yes`, `show <id>`. All **23** bundled and gated entries in `BUNDLED_PLUGIN_DEFAULTS` (`plan-mode`, `goal-mode`, `smart-prompt`, `web-search`, `notebook`, etc.) support `list` (tagged `[builtin]`), `info`, `enable`, and `disable` directly without a prior `install`.
+`uninstall <id> [--scope ...] --yes`, `show <id>`. All **24** bundled and gated entries in `BUNDLED_PLUGIN_DEFAULTS` (`plan-mode`, `goal-mode`, `smart-prompt`, `web-search`, `notebook`, etc.) support `list` (tagged `[builtin]`), `info`, `enable`, and `disable` directly without a prior `install`.
 
 `zhuye plugin install-release <name> [--repo <owner/repo>] [--tag <tag>] [--triple <triple>]
 [--api-base <url>] [--scope ...]` installs a platform package straight from a GitHub

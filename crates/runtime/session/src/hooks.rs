@@ -241,11 +241,16 @@ pub fn register_plan_and_edit_hooks(thread: &AgentThread, cfg: &ZhuyeConfig) {
 }
 
 /// 注册会话上下文注入钩子（`AgentsMdHook` + `CrossSessionRecallHook`），供 `exec` 与门面共享。
+///
+/// 跨会话召回受门控插件 `notes-recall`（默认开）管控：`disabled_plugins` 显式禁用
+/// 或 `Pure` 档位未白名单时完全不挂载；`AgentsMdHook` 属核心基座，不参与门控。
 pub fn register_context_injection_hooks(
     thread: &AgentThread,
     cfg: &ZhuyeConfig,
     workspace: &Path,
     thread_id: ThreadId,
+    enabled_plugins: &[String],
+    disabled_plugins: &[String],
 ) {
     if cfg.active.agents_md.unwrap_or(true) {
         let user_data_dir = zhuye_config::data_path_or_relative(&[]);
@@ -254,13 +259,21 @@ pub fn register_context_injection_hooks(
             Some(user_data_dir),
         ));
     }
-    let recall_hook = CrossSessionRecallHook::new(thread_id.to_string());
-    let recall_hook = if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite {
-        recall_hook.with_workspace_filter(workspace.display().to_string())
-    } else {
-        recall_hook
-    };
-    thread.register_hook(recall_hook);
+    if zhuye_plugin::bundled_plugin_enabled_with_profile(
+        "notes-recall",
+        cfg.plugins.profile,
+        enabled_plugins,
+        disabled_plugins,
+    ) {
+        let recall_hook = CrossSessionRecallHook::new(thread_id.to_string());
+        let recall_hook = if zhuye_memory::backend_from_env() == zhuye_memory::MemoryBackend::Sqlite
+        {
+            recall_hook.with_workspace_filter(workspace.display().to_string())
+        } else {
+            recall_hook
+        };
+        thread.register_hook(recall_hook);
+    }
 }
 
 /// 可选环境上下文首轮注入钩子（在首次 `UserPromptSubmit` 时注入 OS / workspace 概览，单源供宿主按需挂接）。

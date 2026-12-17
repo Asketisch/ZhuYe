@@ -68,9 +68,9 @@
 
 ### 门控型与进程内 RuntimePlugin 插件
 
-`BUNDLED_PLUGIN_DEFAULTS`（定义于 `crates/resources/plugin/src/bundled.rs`，共 **23 项**）统一管理所有门控型插件与内置进程内 `RuntimePlugin` 的默认开关；可通过 `[plugins].profile`（`"standard"` 默认全开启 / `"pure"` 纯基座内核）、`[plugins].disabled_plugins`、CLI 旗标 `--plugin-profile` / `--disable-plugin` 或 `zhuye plugin disable <name>` 关闭（内置插件无需预先 `install` 即可直接 `list` / `info` / `enable` / `disable`）：
+`BUNDLED_PLUGIN_DEFAULTS`（定义于 `crates/resources/plugin/src/bundled.rs`，共 **24 项**）统一管理所有门控型插件与内置进程内 `RuntimePlugin` 的默认开关；可通过 `[plugins].profile`（`"standard"` 默认全开启 / `"pure"` 纯基座内核）、`[plugins].disabled_plugins`、CLI 旗标 `--plugin-profile` / `--disable-plugin` 或 `zhuye plugin disable <name>` 关闭（内置插件无需预先 `install` 即可直接 `list` / `info` / `enable` / `disable`）：
 
-- **默认开（门控型）**：`web-search`、`notebook`、`smart-switch`（可配置余额/套餐主动轮询；无 quota 声明时零开销）。
+- **默认开（门控型）**：`web-search`、`notebook`、`smart-switch`（可配置余额/套餐主动轮询；无 quota 声明时零开销）、`notes-recall`（跨会话笔记召回 hook；禁用即卸除 UserPromptSubmit 注入）。
 - **默认关（门控型）**：`goal-queue`（FIFO `queue` 队列与 driver，与常规 `goal-mode` 分离）、`verify-hooks`、`lsp`、`tool-defer`（`BUNDLED_PLUGIN_DEFAULTS` 进程内门控项；`enable` 后按需启用对应工具或挂接）。
 - **默认开（进程内 `RuntimePlugin` 套件，由 `zhuye_session::default_runtime_plugins` 统一装配并支持配置热重载，共 16 项）**：
 

@@ -74,9 +74,9 @@ Prebuilt binary plugins in `Asketisch/ZhuYe-Plugins` package binaries under `bin
 
 ### Gated and in-process RuntimePlugin plugins
 
-`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/plugin/src/bundled.rs`, **23 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].profile` (`"standard"` default-on suite vs `"pure"` pure core base), `[plugins].disabled_plugins`, CLI flags `--plugin-profile` / `--disable-plugin`, or `zhuye plugin disable <name>` (bundled plugins support `list` / `info` / `enable` / `disable` directly without a prior `install`):
+`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/plugin/src/bundled.rs`, **24 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].profile` (`"standard"` default-on suite vs `"pure"` pure core base), `[plugins].disabled_plugins`, CLI flags `--plugin-profile` / `--disable-plugin`, or `zhuye plugin disable <name>` (bundled plugins support `list` / `info` / `enable` / `disable` directly without a prior `install`):
 
-- **On by default (gated)**: `web-search`, `notebook`, `smart-switch` (active quota polling when credentials declare `check_via`; zero overhead otherwise).
+- **On by default (gated)**: `web-search`, `notebook`, `smart-switch` (active quota polling when credentials declare `check_via`; zero overhead otherwise), `notes-recall` (cross-session note-recall hook; disabling removes the UserPromptSubmit injection entirely).
 - **Off by default (gated)**: `goal-queue` (FIFO `queue` tool + queue driver, separate from `goal-mode`), `verify-hooks`, `lsp`, `tool-defer` (in-process `BUNDLED_PLUGIN_DEFAULTS` entry).
 - **On by default (in-process `RuntimePlugin` suite, 16 plugins assembled via `zhuye_session::default_runtime_plugins` with hot-reload support)**:
 

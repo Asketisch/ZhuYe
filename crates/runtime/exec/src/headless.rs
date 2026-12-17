@@ -787,7 +787,14 @@ async fn bootstrap_session(
 
     // Plan mode hooks + read_before_edit + exec 上下文注入 hooks。
     zhuye_session::register_plan_and_edit_hooks(&thread, &initial_cfg);
-    zhuye_session::register_context_injection_hooks(&thread, &initial_cfg, &workspace, thread_id);
+    zhuye_session::register_context_injection_hooks(
+        &thread,
+        &initial_cfg,
+        &workspace,
+        thread_id,
+        &enabled_plugins,
+        &initial_cfg.plugins.disabled_plugins,
+    );
 
     if args.plan_mode {
         tracing::info!("exec started with --plan-mode; only read-only tools are usable");

@@ -106,7 +106,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 `zhuye plugin install <路径或 name@marketplace>`(`--scope` 支持 `user` /
 `project` / `local` / `managed`;本地安装 ID 为 `name@inline`)、`list`、
 `info <id>`、`enable <id>`、`disable <id>`、`uninstall <id> [--scope ...]
---yes`、`show <id>`。其中 `BUNDLED_PLUGIN_DEFAULTS` 登记的 **23 项**内置与门控插件（如 `plan-mode`、`goal-mode`、`smart-prompt`、`web-search`、`notebook` 等）无需预先 `install` 即可直接 `list`（标注 `[builtin]`）/ `info` / `enable` / `disable`（写入 `[plugins].disabled_plugins`）。
+--yes`、`show <id>`。其中 `BUNDLED_PLUGIN_DEFAULTS` 登记的 **24 项**内置与门控插件（如 `plan-mode`、`goal-mode`、`smart-prompt`、`web-search`、`notebook` 等）无需预先 `install` 即可直接 `list`（标注 `[builtin]`）/ `info` / `enable` / `disable`（写入 `[plugins].disabled_plugins`）。
 
 `zhuye plugin install-release <name> [--repo <owner/repo>] [--tag <tag>] [--triple <triple>]
 [--api-base <url>] [--scope ...]` 从 GitHub Release 直装平台包（`--repo` 默认 `Asketisch/ZhuYe-Plugins`，可用环境变量 `ZHUYE_PLUGIN_REPO` 覆盖）：未指定 `--tag` 时优先查询 `catalog` Release 中的 `plugins-index.json`，校对 `hosts` 含 `"cli"` 并定位独立插件标签（如 `kms-v0.1.0`），按宿主 triple(或显式

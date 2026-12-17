@@ -62,7 +62,7 @@
 | 定义期·可见性过滤 | `[active] tools` / `[active].disallowed_tools`(工具名级) | 工具已注册,仅 **LLM 不可见**(白名单 ∩ / 黑名单 ∪,可与 agent 文件 frontmatter 组合) |
 | 执行期·审批 | 权限规则 / floor(操作级) | 决定能否执行;`bash` 默认 Prompt,`web_search` 默认 Auto |
 
-门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **23 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
+门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **24 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`notes-recall`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
 
 ## 形态判断(主循环 vs 插件)
 

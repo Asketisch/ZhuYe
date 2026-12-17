@@ -725,6 +725,8 @@ impl ZhuyeBuilder {
             &prep.app_cfg,
             &prep.workspace,
             prep.thread_id,
+            &prep.enabled_plugins,
+            &prep.app_cfg.plugins.disabled_plugins,
         );
         let (mcp_tx, _mcp_rx) = mpsc::channel(16);
         let mcp = Arc::new(zhuye_mcp::McpConnectionManager::new(mcp_tx));
@@ -801,6 +803,8 @@ impl ZhuyeBuilder {
             &prep.app_cfg,
             &prep.workspace,
             prep.thread_id,
+            &prep.enabled_plugins,
+            &prep.app_cfg.plugins.disabled_plugins,
         );
         let _cron = zhuye_session::wire_cron_scheduler(
             &prep.tools,

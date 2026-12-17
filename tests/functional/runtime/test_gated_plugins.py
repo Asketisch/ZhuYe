@@ -20,6 +20,9 @@ crate,注册由插件启用状态决定,判定单一事实源是
 - G4 verify-hooks 双路径(插件路径):`enabled_plugins` 启用 + 失败
   校验命令(`exit 1`)→ Stop 被否决两轮(MAX_ATTEMPTS=2)后续作放行,
   单 turn 消费 3 条 mock 回复;未启用的对照组只消费 1 条。
+- G5 notes-recall 门控:跨会话笔记召回 hook 原先无条件常挂,插件化后
+  默认开(默认态注入召回不变),`disabled_plugins = ["notes-recall@inline"]`
+  后同一份笔记同一查询不再注入。
 
 运行:tests/run_all.sh functional,或
   ZHUYE_BIN=... python3 -m pytest tests/functional/test_gated_plugins.py -v
@@ -223,3 +226,61 @@ def test_G4_verify_hooks_插件路径否决与续作(serve_session, mock_script,
         'enabled_plugins = ["verify-hooks@inline"]',
         "",
     ]), expect_consumed="第一次第二次第三次")
+
+
+def test_G5_notes_recall_插件禁用即卸除跨会话召回(serve_session, mock_script, sandbox) -> None:
+    """notes-recall 门控(默认开):同一份笔记同一查询,翻转 disabled_plugins 即卸除召回。
+
+    能力本体是 UserPromptSubmit 的 CrossSessionRecallHook(原先无条件常挂,
+    现经 bundled_plugin_enabled_with_profile("notes-recall") 门控)。阶段 1
+    默认态照常注入(默认开金测试);阶段 2 写 disabled_plugins 后同数据不再
+    注入 —— 注入块的有无即门控生效证据(字段级:引擎发给模型的 messages,
+    观测走 mock provider request_echo 快照,与 v1.11 记忆测试同一通路)。
+    """
+    require_binary()
+
+    def query_and_collect(query: str) -> str:
+        """提交查询,返回引擎发给模型的 user 消息拼接(request_echo 观测)。"""
+        script = mock_script([json.dumps({"type": "request_echo"})])
+        with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)}) as session:
+            events = session.submit(
+                {"type": "user_input", "items": [{"type": "text", "text": query}]},
+                timeout=DRAIN_TIMEOUT)
+        text = _agent_text(events)
+        assert text, "request_echo 应回复 JSON 快照"
+        payload = json.loads(text)
+        return "\n".join(
+            m.get("text", "") for m in payload.get("messages", []) if m.get("role") == "user")
+
+    # 落盘一条可检索笔记(会话 A:add_session_note;排除本会话只影响自身 thread,
+    # 后续两个阶段均为新 thread,召回应命中)。
+    seed_script = mock_script([
+        json.dumps({"type": "tool_call", "name": "add_session_note",
+                    "args": {"text": "staging deploy needs ZHUYE_TOKEN env var"}}),
+        json.dumps({"type": "text", "text": "noted"}),
+    ])
+    with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(seed_script)}) as seed:
+        seed.submit({"type": "user_input", "items": [{"type": "text", "text": "记一下部署要点"}]},
+                    timeout=DRAIN_TIMEOUT)
+    notes_dir = sandbox.home / ".zhuye" / "session-notes"
+    assert any("ZHUYE_TOKEN" in p.read_text() for p in notes_dir.glob("*.jsonl")), \
+        f"笔记未落盘:{notes_dir}"
+
+    # 阶段 1:默认态(不写任何 [plugins] 配置)→ 照常注入召回(默认开金测试)。
+    _write_config(sandbox, "[hooks]\nenabled = []\n")
+    joined = query_and_collect("staging deploy 需要什么")
+    assert "来自其他会话的相关笔记" in joined, f"默认态应注入召回:{joined[:600]}"
+    assert "ZHUYE_TOKEN" in joined, f"召回应含笔记原文:{joined[:600]}"
+
+    # 阶段 2:disabled_plugins 显式禁用 → 同一份笔记同查询不再注入(门控生效)。
+    _write_config(sandbox, "\n".join([
+        "[hooks]",
+        "enabled = []",
+        "",
+        "[plugins]",
+        'disabled_plugins = ["notes-recall@inline"]',
+        "",
+    ]))
+    joined = query_and_collect("staging deploy 需要什么")
+    assert "来自其他会话的相关笔记" not in joined, f"禁用后不得注入:{joined[:600]}"
+    assert "ZHUYE_TOKEN" not in joined, f"禁用后召回原文也不得出现:{joined[:600]}"
