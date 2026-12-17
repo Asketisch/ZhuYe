@@ -32,7 +32,13 @@ cli_core_info() {
     # plugin install-release 的参数面(直装闭环的字段级断言见 functional/runtime)。
     "$ZHUYE_BIN" plugin --help > plugin_help.txt 2>&1
     tcase "plugin --help 含 install-release" grep -q 'install-release' plugin_help.txt
-    tcase "plugin install-release 缺 --repo 报参数错误" test "$("$ZHUYE_BIN" plugin install-release demo 2>/dev/null; echo $?)" = 2
+    # 修复原因/依据:ef496a76 起 --repo 改为可选项(默认 Asketisch/ZhuYe-Plugins),
+    # 裸跑 install-release 不再是 clap 参数错误(exit 2),而会真连 api.github.com ——
+    # CI 不触网。改用不可达 api-base 离线验证「参数面通过、失败发生在网络阶段」:
+    # 退出码必须是 1(anyhow 错误)而非 2(参数解析);NO_PROXY 防环境代理劫持 localhost。
+    tcase "plugin install-release --help 含 --repo" "$ZHUYE_BIN" plugin install-release --help
+    tcase "plugin install-release 缺 --repo 走默认仓库(离线桩失败退出 1)" \
+        test "$(env NO_PROXY='*' no_proxy='*' "$ZHUYE_BIN" plugin install-release demo --api-base http://127.0.0.1:9 >/dev/null 2>&1; echo $?)" = 1
 
     # --help 应列出全部核心与扩展子命令(防意外删改命令)
     "$ZHUYE_BIN" --help > help.txt 2>&1
