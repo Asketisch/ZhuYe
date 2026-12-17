@@ -1224,3 +1224,141 @@ async fn goal_mode_plugin_wires_verification_model_and_verify_timeout() {
     );
     assert_eq!(recorded[0].model, "judge-mini");
 }
+
+#[tokio::test]
+async fn goal_mode_plugin_restores_initial_state_and_offsets_turn_baseline() {
+    use zhuye_plugin::native::RuntimePlugin;
+    use zhuye_protocol::{GoalState, GoalStatus};
+
+    let mut restored_state = GoalState::new("finish resumed goal", None, None);
+    restored_state.status = GoalStatus::Blocked;
+    restored_state.turn_count = 2;
+    restored_state.tokens_used = 150;
+    restored_state.consecutive_blocked_turns = 2;
+    restored_state.consecutive_no_progress_turns = 2;
+
+    let app_cfg = ZhuyeConfig {
+        goal: Some(zhuye_config::GoalSection {
+            max_turns: Some(2),
+            verification_model: None,
+            verify_timeout_seconds: None,
+        }),
+        ..Default::default()
+    };
+    // 同状态连续两次构造恢复插件，config_fingerprint 必须互异，避免热重载误复用跳过重挂。
+    let plugin_a =
+        zhuye_session::goal_mode_plugin_from_config(&app_cfg, Some((restored_state.clone(), true)));
+    let plugin_b =
+        zhuye_session::goal_mode_plugin_from_config(&app_cfg, Some((restored_state.clone(), true)));
+    assert_ne!(
+        plugin_a.config_fingerprint(),
+        plugin_b.config_fingerprint(),
+        "每次注入恢复状态都应生成唯一指纹，确保热重绑时重新挂载"
+    );
+
+    let client = Arc::new(
+        ScriptedGoalClient::from_events(vec![
+            tool_call_script("r1", "echo", serde_json::json!({"text": "step1"})),
+            usage_reply("step1 done", 10, 5, 0),
+            usage_reply(r#"{"verdict":"unmet","remaining":["step2"]}"#, 8, 4, 0),
+            tool_call_script("r2", "echo", serde_json::json!({"text": "step2"})),
+            usage_reply("step2 done", 10, 5, 0),
+            usage_reply(
+                r#"{"verdict":"met","evidence":["all resumed steps done"]}"#,
+                8,
+                4,
+                0,
+            ),
+        ])
+        .with_tools(),
+    );
+    let reg = Arc::new(ModelRegistry::new());
+    reg.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(EchoTool));
+    let cfg = AgentConfig::new("scripted/m1", Path::new("."));
+    let thread = Arc::new(AgentThread::new(
+        cfg,
+        Arc::clone(&reg),
+        Arc::clone(&tools),
+        None,
+        None,
+    ));
+
+    let (mcp_tx, _mcp_rx) = tokio::sync::mpsc::channel(8);
+    let mcp = Arc::new(McpConnectionManager::new(mcp_tx));
+    let skills = Arc::new(SkillsCatalog::new());
+    let factory = Arc::new(SubAgentFactory::new(
+        ThreadId::new(),
+        "scripted/m1",
+        Arc::clone(&reg),
+        None,
+        Arc::clone(&tools),
+        thread.cancel_token().clone(),
+        None,
+    ));
+    let extras = thread_runtime_plugin_extras(&thread, &app_cfg);
+    let _rt = bootstrap_plugins_v2(
+        tools,
+        thread.hook_engine(),
+        mcp,
+        skills,
+        factory,
+        PluginBootstrapOptions {
+            workspace: thread.config().current_workspace(),
+            session_id: ThreadId::new(),
+            model_registry: reg,
+            enabled_plugins: Vec::new(),
+            disabled_plugins: Vec::new(),
+            plugin_configs: HashMap::new(),
+            event_tx: Some(thread.session_event_sender()),
+            runtime_plugins: vec![Arc::new(plugin_a)],
+            prompt_sections_sink: Some(thread.plugin_prompt_sections_handle()),
+            traffic_transforms_sink: Some(thread.plugin_traffic_transforms_handle()),
+            extra: extras,
+        },
+    )
+    .await;
+
+    let snap = thread
+        .goal_snapshot()
+        .expect("挂载恢复插件后无需再发 EnterGoalMode 即应暴露活跃快照");
+    assert_eq!(snap.status, GoalStatus::Active);
+    assert_eq!(snap.turn_count, 2);
+    assert_eq!(snap.consecutive_blocked_turns, 0);
+
+    let mut session_rx = thread.subscribe_session();
+    let mut h1 = thread.submit(make_sub("resume execution")).await;
+    let ev1 = drain_until_terminal(&mut h1).await;
+    assert!(
+        !ev1.iter()
+            .any(|e| matches!(&e.msg, EventMsg::Error(err) if err.code == "GOAL_TURN_CAP")),
+        "turn_baseline 抵扣历史轮次 2 后，恢复第 1 轮（累计 3）不应提前触发 cap=2 上限"
+    );
+
+    let mut cont_done = false;
+    while let Ok(Some(ev)) = timeout(Duration::from_secs(5), session_rx.recv()).await {
+        match &ev.msg {
+            EventMsg::Error(err) => panic!("恢复后续跑不应报错: {err:?}"),
+            EventMsg::TurnComplete(_) if ev.id.starts_with("goal-cont-") => {
+                cont_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(cont_done, "恢复后的 Goal 应自动续跑并完成");
+    assert!(
+        thread.goal_snapshot().is_none(),
+        "Goal 达成 Complete 后应清空活跃快照"
+    );
+}

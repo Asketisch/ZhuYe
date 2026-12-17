@@ -43,21 +43,6 @@ use zhuye_protocol::{PermissionMode, RiskLevel};
 const OUTPUT_LIMIT: usize = 100 * 1024;
 
 const ENV_WHITELIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"];
-/// 显式 `FullAccess` 无约束模式额外透传的 SSH/Git 认证环境键（不含密钥原文）。
-const FULL_ACCESS_ENV_WHITELIST: &[&str] = &[
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "XDG_CONFIG_HOME",
-    "GIT_ASKPASS",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-];
-
-fn is_explicit_full_access_bare(ctx: &ToolContext) -> bool {
-    ctx.os_sandbox == Some(false)
-        && ctx.sandbox_policy == Some(zhuye_protocol::SandboxPolicy::FullAccess)
-        && ctx.approval_policy == Some(zhuye_protocol::ApprovalPolicy::FullAccess)
-}
 
 /// v1.7 持久 cwd:sentinel 行前缀。命令组结束后由 `printf` 打到 stdout
 /// 的一行,格式 `__ZHUYE_STATE__ rc=<n> cwd=<path>`(cwd 可含空格,
@@ -484,9 +469,9 @@ impl Tool for BashTool {
         // v1.9 S2:不可信来源强制隔离闸门。模型/流程写的命令不受全局
         // 沙箱开关约束 —— 后端可用时强制沙箱,后端不可用时拒绝执行。
         // 例外：仅当用户明确确认 `ApprovalPolicy::FullAccess` 且协议层下发
-        // `SandboxPolicy::FullAccess`（`os_sandbox = Some(false)`）时，尊重
-        // 完全访问授权以支持 SSH/Keychain 认证与 `git push`。
-        let full_access_bare = is_explicit_full_access_bare(&ctx);
+        // `SandboxPolicy::FullAccess`（`os_sandbox = Some(false)`），且未受
+        // `protect_git = true` / `subagent_scope` 限制时，尊重完全访问授权以支持 SSH/Keychain 认证与 `git push`。
+        let full_access_bare = ctx.is_explicit_full_access_bare();
         if full_access_bare {
             tracing::debug!(
                 "explicit FullAccess + SandboxPolicy::FullAccess: running without OS sandbox"
@@ -623,13 +608,8 @@ impl Tool for BashTool {
             }
         }
         if full_access_bare {
-            for key in FULL_ACCESS_ENV_WHITELIST {
-                if zhuye_sandbox::is_sensitive_env_key(key) {
-                    continue;
-                }
-                if let Ok(v) = std::env::var(key) {
-                    command.env(key, v);
-                }
+            for (key, v) in zhuye_sandbox::collect_full_access_env() {
+                command.env(key, v);
             }
         }
 
@@ -1889,12 +1869,12 @@ mod tests {
         ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
         ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::FullAccess);
         ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
-        assert!(super::is_explicit_full_access_bare(&ctx));
+        assert!(ctx.is_explicit_full_access_bare());
 
         // 若 sandbox_policy 仍锁定为 OsSandbox（如 protect_git=true 或降级策略），不得放开裸跑。
         let mut protected_ctx = ctx.clone();
         protected_ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::OsSandbox);
-        assert!(!super::is_explicit_full_access_bare(&protected_ctx));
+        assert!(!protected_ctx.is_explicit_full_access_bare());
 
         let out = BashTool::default()
             .execute(
@@ -1917,6 +1897,71 @@ mod tests {
         assert!(
             text.contains("SSH=/tmp/zhuye-test-agent.sock"),
             "FullAccess 下应保留 SSH_AUTH_SOCK 以便 git push 认证: {text}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn protect_git_and_subagent_scope_block_full_access_bare_bypass() {
+        let _g = SANDBOX_ENV_LOCK.lock().unwrap();
+        let ws = tmp_ws();
+        let prior_sock = std::env::var("SSH_AUTH_SOCK").ok();
+        unsafe {
+            std::env::set_var("SSH_AUTH_SOCK", "/tmp/zhuye-test-agent-blocked.sock");
+        }
+
+        // 1) allow_git_write == Some(false)（即 [sandbox].protect_git = true）时，
+        // 即使同时传了 FullAccess 策略也不得裸执行或透传 SSH_AUTH_SOCK。
+        let mut protected_git_ctx = unsandboxed_ctx(ws.clone());
+        protected_git_ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
+        protected_git_ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::FullAccess);
+        protected_git_ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
+        protected_git_ctx.allow_git_write = Some(false);
+
+        let out_git = BashTool::default()
+            .execute(
+                protected_git_ctx,
+                serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
+            )
+            .await
+            .expect("protect_git=true 回落强制沙箱时应执行成功且剥离 SSH_AUTH_SOCK");
+        let text_git = match &out_git.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            text_git.contains("SSH=missing"),
+            "protect_git=true 时不得透传 SSH_AUTH_SOCK 或裸执行: {text_git}"
+        );
+
+        // 2) subagent_scope == true 时子代理不得借 FullAccess 脱离 OS 沙箱。
+        let mut subagent_ctx = unsandboxed_ctx(ws);
+        subagent_ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
+        subagent_ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::FullAccess);
+        subagent_ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
+        subagent_ctx.subagent_scope = true;
+
+        let out_sub = BashTool::default()
+            .execute(
+                subagent_ctx,
+                serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
+            )
+            .await
+            .expect("subagent_scope=true 回落强制沙箱时应执行成功且剥离 SSH_AUTH_SOCK");
+
+        unsafe {
+            match prior_sock {
+                Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
+                None => std::env::remove_var("SSH_AUTH_SOCK"),
+            }
+        }
+        let text_sub = match &out_sub.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            text_sub.contains("SSH=missing"),
+            "subagent_scope=true 时不得透传 SSH_AUTH_SOCK 或裸执行: {text_sub}"
         );
     }
 }

@@ -677,6 +677,103 @@ async fn full_access_with_sandbox_full_access_preserves_ssh_auth_sock() {
 }
 
 #[tokio::test]
+async fn protect_git_true_clamps_full_access_sandbox_policy_and_strips_ssh_env() {
+    let _g = crate::common::SANDBOX_ENV_LOCK.lock().await;
+    let ws = tempfile::tempdir().unwrap();
+    let ws_path = ws.path().canonicalize().unwrap();
+    // 构造已有提交记录的 .git 目录（protect_git=true 时必须保持只读）。
+    std::fs::create_dir_all(ws_path.join(".git/refs/heads")).unwrap();
+    std::fs::write(ws_path.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(ws_path.join(".git/refs/heads/main"), "0000000\n").unwrap();
+
+    let prior_sock = std::env::var("SSH_AUTH_SOCK").ok();
+    unsafe {
+        std::env::set_var("SSH_AUTH_SOCK", "/tmp/zhuye-it-ssh-clamped.sock");
+    }
+
+    let client = Arc::new(ScriptedClient {
+        scripts: std::sync::Mutex::new(vec![
+            tool_call_script(
+                "c1",
+                "bash",
+                serde_json::json!({
+                    "cmd": "(echo x > .git/index.lock) 2>/dev/null; test -f .git/index.lock && echo GIT_WROTE || echo GIT_LOCKED; echo \"SSH=${SSH_AUTH_SOCK:-missing}\""
+                }),
+            ),
+            vec![
+                ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "scripted".into(),
+                },
+                ChatEvent::MessageStop,
+            ],
+        ]),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "scripted",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(zhuye_tools::builtins::BashTool::default()));
+    let cfg = AgentConfig::new("scripted/m1", &ws_path)
+        .with_sandbox_default(Some(false))
+        .with_sandbox_protect_git(Some(true));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let mut h = thread
+        .submit(sub_with_settings(
+            "fa-protect-git",
+            "push",
+            ThreadSettingsOverrides {
+                approval_policy: Some(zhuye_protocol::ApprovalPolicy::FullAccess),
+                sandbox_policy: Some(zhuye_protocol::SandboxPolicy::FullAccess),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let evs = drain_until_terminal(&mut h).await;
+    unsafe {
+        match prior_sock {
+            Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
+            None => std::env::remove_var("SSH_AUTH_SOCK"),
+        }
+    }
+    let out_text = evs
+        .iter()
+        .filter_map(|e| match &e.msg {
+            EventMsg::ToolCallEnd(end) => Some(
+                end.output
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        zhuye_protocol::ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(
+        out_text.contains("SSH=missing"),
+        "protect_git=true 时不得在 FullAccess 下透传 SSH_AUTH_SOCK: {out_text}"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            out_text.contains("GIT_LOCKED"),
+            "protect_git=true 时 macOS Seatbelt 应保持 .git 只读: {out_text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn pinned_approval_policy_applies_to_default_turns_and_switches_live() {
     let client = Arc::new(ScriptedClient {
         scripts: std::sync::Mutex::new(vec![
@@ -952,6 +1049,81 @@ async fn thread_settings_response_format_and_default_flow_reach_model_call() {
         &captured[1].response_format,
         Some(zhuye_llm::ResponseFormat::JsonSchema { name, strict: true, .. }) if name == "result"
     ));
+}
+
+#[tokio::test]
+async fn has_active_turns_reflects_turn_lifecycle() {
+    struct GatedClient {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ModelClient for GatedClient {
+        fn name(&self) -> &str {
+            "gated"
+        }
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError>
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ChatEvent::MessageStart {
+                    id: "m1".into(),
+                    model: "gated".into(),
+                }),
+                Ok(ChatEvent::ContentDelta("done".into())),
+                Ok(ChatEvent::MessageStop),
+            ])))
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let client = Arc::new(GatedClient {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let registry = Arc::new(ModelRegistry::new());
+    registry.register_pool(
+        "gated",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let cfg = AgentConfig::new("gated/m1", Path::new("."));
+    let thread = AgentThread::new(cfg, registry, Arc::new(ToolRegistry::default()), None, None);
+
+    assert!(!thread.has_active_turns(), "空闲线程不应有活跃回合");
+    let mut handle = thread.submit(Submission::user_input("hello")).await;
+
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("回合应进入模型调用");
+    assert!(
+        thread.has_active_turns(),
+        "模型流执行期间 has_active_turns 应为 true"
+    );
+
+    release.notify_one();
+    // 消费到通道自然关闭，确保 finalize_turn 已完成 active_turns 摘除。
+    while timeout(Duration::from_secs(5), handle.next())
+        .await
+        .expect("事件流应及时收尾")
+        .is_some()
+    {}
+    assert!(
+        !thread.has_active_turns(),
+        "回合终结后 has_active_turns 应回落为 false"
+    );
 }
 
 // 注:Goal 续跑权限继承回归已随 `goal-mode` 插件迁至

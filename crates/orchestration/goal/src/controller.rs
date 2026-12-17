@@ -808,4 +808,66 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn from_state_restores_active_and_respects_stop_counter_reset_flag() {
+        let mut base_state = GoalState::new("resume goal", None, Some(5_000));
+        base_state.status = GoalStatus::Blocked;
+        base_state.turn_count = 3;
+        base_state.tokens_used = 420;
+        base_state.consecutive_blocked_turns = 2;
+        base_state.last_blocker_reason = Some("missing key".into());
+        base_state.consecutive_no_progress_turns = 2;
+
+        // 1) reset_stop_counters == true：强制切回 Active 并清零阻塞/无进展计数，同时保留累计进度。
+        let reset_ctl = GoalController::from_state(
+            base_state.clone(),
+            true,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"missing key"}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        );
+        let reset_snap = reset_ctl.snapshot().expect("恢复后应有活跃快照");
+        assert_eq!(reset_snap.status, GoalStatus::Active);
+        assert_eq!(reset_snap.turn_count, 3);
+        assert_eq!(reset_snap.tokens_used, 420);
+        assert_eq!(reset_snap.consecutive_blocked_turns, 0);
+        assert_eq!(reset_snap.last_blocker_reason, None);
+        assert_eq!(reset_snap.consecutive_no_progress_turns, 0);
+        let r1 = reset_ctl.on_turn_end("retry", 10).await.unwrap();
+        assert_eq!(
+            r1.status,
+            GoalStatus::Active,
+            "清零计数后首次遇到相同阻塞应保持 Active（1/3）"
+        );
+        assert_eq!(reset_ctl.snapshot().unwrap().consecutive_blocked_turns, 1);
+
+        // 2) reset_stop_counters == false：保留历史阻塞计数，第 3 次相同阻塞立即熔断为 Blocked。
+        let keep_ctl = GoalController::from_state(
+            base_state,
+            false,
+            Arc::new(zhuye_llm::providers::mock::MockClient::with_script(vec![
+                zhuye_llm::MockReply::Text {
+                    text: r#"{"verdict":"blocked","reason":"missing key"}"#.into(),
+                },
+            ])),
+            CancellationToken::new(),
+            None,
+        );
+        let keep_snap = keep_ctl.snapshot().expect("保活恢复后应有活跃快照");
+        assert_eq!(keep_snap.status, GoalStatus::Active);
+        assert_eq!(keep_snap.consecutive_blocked_turns, 2);
+        assert_eq!(keep_snap.consecutive_no_progress_turns, 2);
+        let r2 = keep_ctl.on_turn_end("still blocked", 10).await.unwrap();
+        assert_eq!(
+            r2.status,
+            GoalStatus::Blocked,
+            "保留计数时第 3 次相同阻塞应立即触发 Blocked 熔断"
+        );
+        assert_eq!(r2.stop_reason, Some(GoalStopReason::RepeatedBlocker));
+    }
 }

@@ -2,7 +2,7 @@
 //!
 //! 布局:`<base>/YYYY/MM/DD/<thread_id>.jsonl`,其中日期为打开 session
 //! 那一刻的 UTC 日期。轮转文件是
-//! `<base>/YYYY/MM/DD/<thread_id>.<n>.jsonl`,`n in 1..=MAX_ROTATED_FILES`。
+//! `<base>/YYYY/MM/DD/<thread_id>.<n>.jsonl`（`n >= 1`，无损保留全部分片）。
 
 use std::path::{Path, PathBuf};
 

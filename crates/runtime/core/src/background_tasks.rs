@@ -732,20 +732,8 @@ pub fn spawn_command(
             }
         }
         if full_access_bare {
-            for key in [
-                "SSH_AUTH_SOCK",
-                "SSH_AGENT_PID",
-                "XDG_CONFIG_HOME",
-                "GIT_ASKPASS",
-                "GIT_SSH",
-                "GIT_SSH_COMMAND",
-            ] {
-                if zhuye_sandbox::is_sensitive_env_key(key) {
-                    continue;
-                }
-                if let Ok(v) = std::env::var(key) {
-                    command.env(key, v);
-                }
+            for (key, v) in zhuye_sandbox::collect_full_access_env() {
+                command.env(key, v);
             }
         }
         // 与前台一致，Linux 沙箱安装失败时不能重试裸命令。
@@ -958,6 +946,7 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
         if sandbox_ctx.full_access_bare {
             sandbox.enabled = false;
             sandbox.strict = false;
+            sandbox.strict_paths = false;
         }
         if !sandbox_ctx.writable_dirs.is_empty() {
             sandbox.writable_dirs = sandbox_ctx.writable_dirs.clone();
@@ -1524,6 +1513,120 @@ mod spawn_command_tests {
         assert!(
             !queue.has_undelivered_finished(true),
             "主动终止后不应触发自动唤醒"
+        );
+    }
+
+    /// 验证 `CoreTaskSpawner::spawn_bash` 对 `full_access_bare` 与 `allow_git_write = Some(false)` 的前后台同源语义。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_access_bare_background_preserves_ssh_env_and_respects_protect_git() {
+        use zhuye_tools::TaskSpawner;
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _g = ENV_LOCK.lock().await;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let prior_sock = std::env::var("SSH_AUTH_SOCK").ok();
+        unsafe {
+            std::env::set_var("SSH_AUTH_SOCK", "/tmp/zhuye-bg-test-ssh.sock");
+        }
+
+        let queue = Arc::new(BackgroundTaskQueue::new());
+        let spawner = CoreTaskSpawner::new(
+            queue.clone(),
+            Arc::new(parking_lot::RwLock::new(workspace.path().to_owned())),
+            CancellationToken::new(),
+        );
+
+        let mut bare_ctx = zhuye_tools::ToolContext::for_workspace(workspace.path());
+        bare_ctx.os_sandbox = Some(false);
+        bare_ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::FullAccess);
+        bare_ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
+        let bare_policy = zhuye_tools::BackgroundBashSandbox::from_context(&bare_ctx);
+        assert!(bare_policy.full_access_bare);
+
+        let bare_id = spawner
+            .spawn_bash(
+                "echo \"BG_SSH=${SSH_AUTH_SOCK:-missing}\"",
+                workspace.path(),
+                &bare_policy,
+            )
+            .unwrap();
+        let bare_task = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let task = queue
+                    .snapshot()
+                    .into_iter()
+                    .find(|t| t.id == bare_id)
+                    .unwrap();
+                if matches!(
+                    task.status,
+                    BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                ) {
+                    break task;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut protected_ctx = bare_ctx.clone();
+        protected_ctx.allow_git_write = Some(false);
+        let protected_policy = zhuye_tools::BackgroundBashSandbox::from_context(&protected_ctx);
+        assert!(
+            !protected_policy.full_access_bare,
+            "allow_git_write=false 时后台 bash 不得进入 full_access_bare"
+        );
+        let protected_id = spawner
+            .spawn_bash(
+                "echo \"BG_SSH=${SSH_AUTH_SOCK:-missing}\"",
+                workspace.path(),
+                &protected_policy,
+            )
+            .unwrap();
+        let protected_task = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let task = queue
+                    .snapshot()
+                    .into_iter()
+                    .find(|t| t.id == protected_id)
+                    .unwrap();
+                if matches!(
+                    task.status,
+                    BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                ) {
+                    break task;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        unsafe {
+            match prior_sock {
+                Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
+                None => std::env::remove_var("SSH_AUTH_SOCK"),
+            }
+        }
+
+        assert_eq!(bare_task.status, BackgroundTaskStatus::Completed);
+        assert!(
+            bare_task
+                .result
+                .as_deref()
+                .is_some_and(|s| s.contains("BG_SSH=/tmp/zhuye-bg-test-ssh.sock")),
+            "后台 FullAccess 应透传 SSH_AUTH_SOCK: {:?}",
+            bare_task.result
+        );
+        assert_eq!(protected_task.status, BackgroundTaskStatus::Completed);
+        assert!(
+            protected_task
+                .result
+                .as_deref()
+                .is_some_and(|s| s.contains("BG_SSH=missing")),
+            "allow_git_write=false 时后台 bash 不得透传 SSH_AUTH_SOCK: {:?}",
+            protected_task.result
         );
     }
 }

@@ -14,7 +14,7 @@
 | `config` | 统一 TOML 配置加载与热重载 | 并入本篇 |
 | `permissions` | 持久化工具权限规则、审批 resolver 与命令语义分类(`CommandSemantics`) | 并入本篇 |
 | `plugin` | 插件 manifest、lifecycle 与能力 loader | [plugin/](plugin/AGENTS.md) |
-| `rollout` | SQLite WAL + BlobStore 无损持久化与 JSONL 兼容轮转 / 脱敏 | 并入本篇 |
+| `rollout` | SQLite WAL + BlobStore 无损持久化与 JSONL 兼容全分片无损轮转 / 脱敏 | 并入本篇 |
 | `telemetry` | 本地 Langfuse 式日志(两层 JSONL) | 并入本篇 |
 | `sandbox` | OS 级沙箱(Seatbelt / Landlock) | 并入本篇 |
 | `audit` | 审计语义日志(区别于可观测性) | 并入本篇 |

@@ -127,7 +127,8 @@ CI 功能门禁构建 KMS、Computer Use(无 real feature)、Shell、Git Tools �
 | 重连与恢复(resume / -c / -r / 崩溃 / EOF) | R1–R6 | cli_core(exec --resume) | — | ✅ | P2 |
 | 工具在途崩溃后恢复 | 本地网关与真进程:已落盘历史可见、恢复后工具调用和回执配对、下一轮成功 | — | — | — | — |
 | 容错与失败恢复 | X1–X6 | — | K7 | ✅ | X1 |
-| 持久化(rollout / 截断 / 索引 / 标题 / 导出 / cron store / cron 触发 / autopilot) | P1–P15、C13(session 生命周期) | — | — | ✅ | P1–P2 |
+| 持久化(rollout / 无损分片轮转 / 截断 / 索引 / 标题 / 导出 / cron store / cron 触发 / autopilot) | P1–P15、C13(session 生命周期) | — | — | ✅(`rollout` `rotation.rs` 无损分片与全量回放 + 损坏分片容错恢复) | P1–P2 |
+| `FullAccess` 裸执行边界与 `protect_git` 钳制 / Goal 断点恢复 / `AgentThread::has_active_turns` | —(桌面宿主与会话级装配能力) | — | — | ✅(`tools` / `core` `thread_settings` + `background_tasks` 前后台同源、`goal` `from_state`、`session` `goal_mode_e2e` `with_initial_state` 恢复) | — |
 | 循环守卫参数预览脱敏与停滞阻断(库调用方注入) | —(CLI 未暴露配置) | — | — | ✅(提醒、阻断、进展后再次停滞及零长度窗口) | — |
 | 独立审计库(跨进程记录、顺序与损坏文件保护) | —(库接口无 serve 入口) | — | — | ✅(多进程及自定义 sink) | — |
 | 加密密钥存储(CLI 接线 + 损坏字段处理) | C19(secrets 全链路) | — | — | ✅(secrets) | — |

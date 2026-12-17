@@ -27,6 +27,7 @@
 
 - **失败即未知（fail-closed）**：权限/沙箱配置读取失败不得退回「允许」；OS 沙箱启用后若初始化失败，绝不回退裸执行（`unopenable_workspace` 等真失败场景必拒）。
 - **子代理沙箱不随父权限扩大**：`ToolContext.subagent_scope == true` 时越界写一律 `PathEscape` 硬拒，不进入 `ask_tool_forced` 询问门。
+- **完全访问（FullAccess）不绕过显式 `.git` 保护与子代理隔离**：仅当 `!subagent_scope`、`allow_git_write != Some(false)`（未开启 `[sandbox].protect_git = true`）且同时下发 `ApprovalPolicy::FullAccess` + `SandboxPolicy::FullAccess`（`os_sandbox = Some(false)`）时，前后台 bash 方可跳过 `UntrustedGate` 并透传 `zhuye_sandbox::collect_full_access_env` 环境变量。
 - **密钥访问必留脱敏审计**：[`security.rs`](../../crates/runtime/session/src/security.rs) 解析 `secret://` 引用经 `AuditLog` 记录指纹，严禁将明文写进日志或诊断错误。
 
 ## 验证命令

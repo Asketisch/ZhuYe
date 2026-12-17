@@ -405,6 +405,58 @@ fn recovers_meta_from_rotated_sibling() {
     assert_eq!(sessions[0].message_count, 2);
 }
 
+/// 当较新的轮转分片（`.1.jsonl`）首行含非法 UTF-8 导致读行失败时，不得用 `.ok()?`
+/// 提前终止扫描，应继续尝试 `.2.jsonl` 并成功恢复 `SessionMeta`。
+#[test]
+fn recovers_meta_from_later_rotated_sibling_when_earlier_shard_has_invalid_utf8() {
+    let dir = tempdir().unwrap();
+    let day_dir = dir.path().join("2026/06/18");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let sid = ThreadId::new();
+    let started = Utc.with_ymd_and_hms(2026, 6, 18, 12, 0, 0).unwrap();
+
+    // `.1.jsonl` 首行损坏（非 UTF-8 字节），触发 BufRead::read_line Err。
+    std::fs::write(day_dir.join(format!("{sid}.1.jsonl")), b"\xff\xfe\nbad\n").unwrap();
+
+    // `.2.jsonl` 仍完整保存原始 SessionMeta。
+    let meta_line = serde_json::to_string(&RolloutRecord::SessionMeta {
+        session_id: sid,
+        model: "anthropic/claude-sonnet".into(),
+        started_at: started,
+        parent_session_id: None,
+        workspace: None,
+    })
+    .unwrap();
+    std::fs::write(
+        day_dir.join(format!("{sid}.2.jsonl")),
+        format!("{meta_line}\n"),
+    )
+    .unwrap();
+
+    let active = day_dir.join(format!("{sid}.jsonl"));
+    let msg = serde_json::to_string(&RolloutRecord::message(
+        TurnId::new(),
+        MessageRole::User,
+        serde_json::json!("recent"),
+    ))
+    .unwrap();
+    std::fs::write(&active, format!("{msg}\n")).unwrap();
+
+    let sessions = list_sessions(dir.path()).unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "应跳过首行损坏的分片并从 .2.jsonl 恢复会话"
+    );
+    assert_eq!(sessions[0].session_id, sid);
+    assert_eq!(sessions[0].model, "anthropic/claude-sonnet");
+    assert_eq!(
+        sessions[0].message_count, 1,
+        "必须经 active 文件的 rotated sibling 恢复而非丢失 active 消息计数"
+    );
+    assert_eq!(sessions[0].title.as_deref(), Some("recent"));
+}
+
 /// v0.2.4: `list_sessions_with_discussion` 只列出包含指定 `discussion_id`
 /// 的 `DiscussionTranscript` record 的 session。
 #[test]

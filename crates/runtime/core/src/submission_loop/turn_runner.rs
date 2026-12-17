@@ -815,8 +815,21 @@ fn build_node_context(
         ) => true,
         Some(zhuye_protocol::ApprovalPolicy::Auto) | None => shared.approval_enabled,
     };
-    let sandbox_override = thread_settings
-        .sandbox_policy
+    // 修复原因/依据：当配置显式强制 `[sandbox].protect_git = true` 时，即使调用方在
+    // `thread_settings` 中请求 `SandboxPolicy::FullAccess`，也必须钳制回 `OsSandbox`
+    // （并同源下传 `NodeContext.sandbox_policy`），防止前台/后台/子代理绕开 `.git` 只读保护。
+    let effective_sandbox_policy = match thread_settings.sandbox_policy {
+        Some(zhuye_protocol::SandboxPolicy::FullAccess)
+            if shared.cfg.sandbox_protect_git == Some(true) =>
+        {
+            tracing::warn!(
+                "[sandbox].protect_git = true 已开启，将本回合 SandboxPolicy::FullAccess 收敛为 OsSandbox"
+            );
+            Some(zhuye_protocol::SandboxPolicy::OsSandbox)
+        }
+        other => other,
+    };
+    let sandbox_override = effective_sandbox_policy
         .map(|p| matches!(p, zhuye_protocol::SandboxPolicy::OsSandbox))
         .or(shared.cfg.sandbox_default);
     let allow_git_write = resolve_allow_git_write(
@@ -862,7 +875,7 @@ fn build_node_context(
         sandbox_override,
         allow_git_write,
         approval_policy: thread_settings.approval_policy,
-        sandbox_policy: thread_settings.sandbox_policy,
+        sandbox_policy: effective_sandbox_policy,
         response_format,
         env: NodeRuntimeEnv::from_config(&shared.cfg),
         compaction: CompactionHandles::from_config(&shared.cfg),

@@ -22,10 +22,10 @@ pub use egress_proxy::{
 };
 
 pub use os_sandbox::{
-    DEFAULT_PROTECTED_ENTRIES, GitProtectionSnapshot, NetworkEnforcementVerdict, OsSandbox,
-    OsSandboxStatus, OsSandboxStubStatus, PROTECTED_ZHUYE_CHILDREN, PathProtection,
-    PathProtectionVerdict, SENSITIVE_READ_SUFFIXES, candidate_homes, detect_backend,
-    probe_landlock_exec,
+    DEFAULT_PROTECTED_ENTRIES, FULL_ACCESS_ENV_WHITELIST, GitProtectionSnapshot,
+    NetworkEnforcementVerdict, OsSandbox, OsSandboxStatus, OsSandboxStubStatus,
+    PROTECTED_ZHUYE_CHILDREN, PathProtection, PathProtectionVerdict, SENSITIVE_READ_SUFFIXES,
+    candidate_homes, collect_full_access_env, detect_backend, probe_landlock_exec,
 };
 pub use untrusted::{CommandOrigin, GateDecision, UntrustedGate};
 

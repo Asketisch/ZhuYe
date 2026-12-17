@@ -510,16 +510,13 @@ pub struct BackgroundBashSandbox {
 impl BackgroundBashSandbox {
     /// 从工具上下文切出后台 bash 所需的沙箱配置。
     pub fn from_context(ctx: &ToolContext) -> Self {
-        let full_access_bare = ctx.os_sandbox == Some(false)
-            && ctx.sandbox_policy == Some(zhuye_protocol::SandboxPolicy::FullAccess)
-            && ctx.approval_policy == Some(zhuye_protocol::ApprovalPolicy::FullAccess);
         Self {
             os_sandbox: ctx.os_sandbox,
             writable_dirs: ctx.os_sandbox_writable.clone(),
             network: ctx.os_sandbox_network,
             git_protection: ctx.git_protection.clone(),
             allow_git_write: ctx.allow_git_write,
-            full_access_bare,
+            full_access_bare: ctx.is_explicit_full_access_bare(),
         }
     }
 }
@@ -609,6 +606,20 @@ impl ToolContext {
     /// 写入 worktree 会话状态。
     pub fn set_worktree_state(&self, state: Option<SessionWorktreeState>) {
         *self.worktree.write() = state;
+    }
+
+    /// 仅当请求层明确以 `ApprovalPolicy::FullAccess` + `SandboxPolicy::FullAccess`
+    /// （`os_sandbox == Some(false)`）且未开启 `.git` 强制只读保护（`allow_git_write != Some(false)`）、
+    /// 非子代理作用域（`!subagent_scope`）时，允许跳过 `UntrustedGate` 并透传 SSH/Git 认证环境。
+    ///
+    /// 修复原因/依据：防止 `[sandbox].protect_git = true` 或受限子代理借助协议下发的
+    /// `SandboxPolicy::FullAccess` 绕开 OS 沙箱只读边界。
+    pub fn is_explicit_full_access_bare(&self) -> bool {
+        self.os_sandbox == Some(false)
+            && self.sandbox_policy == Some(zhuye_protocol::SandboxPolicy::FullAccess)
+            && self.approval_policy == Some(zhuye_protocol::ApprovalPolicy::FullAccess)
+            && self.allow_git_write != Some(false)
+            && !self.subagent_scope
     }
 }
 

@@ -12,7 +12,7 @@
 |---|---|
 | `src/lib.rs` | 门面出口：聚合暴露共享装配函数、扩展工具与安全/观测辅助 |
 | `src/config_map.rs` | `apply_zhuye_config` / `apply_permission_layers` / `apply_sandbox_config`、`default_tool_registry*` 与 `resolve_prompt_guard` |
-| `src/plugins.rs` | `default_runtime_plugins`（16 项默认插件唯一清单）、`reload_runtime_plugins` 与 `thread_runtime_plugin_extras*` |
+| `src/plugins.rs` | `default_runtime_plugins`（16 项默认插件唯一清单）、`goal_mode_plugin_from_config`、`reload_runtime_plugins` 与 `thread_runtime_plugin_extras*` |
 | `src/extensions.rs` | `register_session_m4_tools`、`wire_cron_scheduler`、`wire_goal_queue_plugin*`、`mount_sync_bundled_plugins*` |
 | `src/bundled_plugins/` | 8 个默认内建有状态插件实现：`plan_mode` / `goal_mode` / `smart_prompt` / `deliverables` / `btw` / `arena` / `memory_curator` / `workflow_dag` |
 | `src/hooks.rs` | `build_hook_engine`、`AgentsMdHook`（首轮注入用户级 + 项目级 `AGENTS.md`，单文件上限 32 KiB）与 `CrossSessionRecallHook` |

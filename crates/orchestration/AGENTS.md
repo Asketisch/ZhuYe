@@ -65,7 +65,7 @@
 
 ## 目标模式
 
-- 目标模式只负责「自校验 + 续作文本」（并经 `last_verify_error()` 暴露最近校验失败原因），是否真的开下一轮及结算时机由引擎决定 —— `core` 在 `finalize_turn` 发射 `EventMsg::TurnComplete` **之前** 调用 `GoalController::on_turn_end`，使协议完成事件即反映已结算状态，队列驱动层无需轮询或探针；`[goal].{verification_model, verify_timeout_seconds}` 由 `GoalModePlugin` 注入 `GoalController`。
+- 目标模式只负责「自校验 + 续作文本」（并经 `last_verify_error()` 暴露最近校验失败原因，`GoalController::from_state` 支持跨重绑保活与断点恢复），是否真的开下一轮及结算时机由引擎决定 —— `core` 在 `finalize_turn` 发射 `EventMsg::TurnComplete` **之前** 调用 `GoalController::on_turn_end`，使协议完成事件即反映已结算状态，队列驱动层无需轮询或探针；`[goal].{verification_model, verify_timeout_seconds}` 由 `GoalModePlugin` 注入 `GoalController`。
 
 ## 实验特性门控
 

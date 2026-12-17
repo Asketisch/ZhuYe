@@ -5,13 +5,19 @@ use zhuye_protocol::{MessageRole, RolloutRecord, RolloutRecorder, ThreadId, Turn
 use zhuye_rollout::JsonlRolloutWriter;
 
 #[tokio::test]
-async fn rotates_at_256kb_and_keeps_at_most_3_copies() {
+async fn rotates_at_256kb_and_retains_all_rotated_shards() {
     let dir = tempdir().unwrap();
     let sid = ThreadId::new();
     let writer = JsonlRolloutWriter::new(dir.path(), sid);
 
-    // 每条记录约 2 KiB;200 条 => ~400 KiB => 至少触发 1 次轮转。
-    for i in 0..200 {
+    writer
+        .record(RolloutRecord::session_meta(sid, "mock/model"))
+        .await
+        .unwrap();
+
+    // 每条记录约 2 KiB；1000 条 => ~2 MiB => 触发 ≥ 4 次轮转，验证全分片无损保留。
+    let total_msgs = 5 * 200;
+    for i in 0..total_msgs {
         writer
             .record(RolloutRecord::message(
                 TurnId::new(),
@@ -22,7 +28,6 @@ async fn rotates_at_256kb_and_keeps_at_most_3_copies() {
             .unwrap();
     }
 
-    // 遍历日期目录检查:至少出现一个 `.1.jsonl`,绝不出现 `.4.jsonl`。
     let mut found_one = false;
     let mut found_four = false;
     walk(dir.path(), &mut |path| {
@@ -35,7 +40,17 @@ async fn rotates_at_256kb_and_keeps_at_most_3_copies() {
         }
     });
     assert!(found_one, "应存在 .1.jsonl 轮转文件");
-    assert!(!found_four, "不应出现 .4.jsonl");
+    assert!(found_four, "无损轮转应保留 .4.jsonl 及更早分片");
+
+    let replayed = writer.replay(sid).await.unwrap();
+    let msg_count = replayed
+        .iter()
+        .filter(|r| matches!(r, RolloutRecord::Message { .. }))
+        .count();
+    assert_eq!(
+        msg_count, total_msgs,
+        "多次轮转后全量回放不得丢失任何历史消息"
+    );
 }
 
 #[tokio::test]

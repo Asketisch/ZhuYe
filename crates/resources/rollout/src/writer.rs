@@ -2,24 +2,21 @@
 //!
 //! 一个 [`JsonlRolloutWriter`] 实例绑定一个 [`ThreadId`],把记录写到
 //! `<base>/YYYY/MM/DD/<thread_id>.jsonl`。当文件超过
-//! [`crate::types::ROTATE_AFTER_BYTES`] 时触发轮转:
+//! [`crate::types::ROTATE_AFTER_BYTES`] 时触发无损轮转:
 //!
 //! 1. 关闭当前文件。
-//! 2. 移动 `<id>.jsonl → <id>.1.jsonl`、
-//!    `<id>.1.jsonl → <id>.2.jsonl`、
-//!    `<id>.2.jsonl → <id>.3.jsonl`。
-//! 3. 删除 `<id>.3.jsonl`(最多保留 [`crate::types::MAX_ROTATED_FILES`]
-//!    份轮转副本)。
-//! 4. 重新打开一份新的 `<id>.jsonl`,并**重写 `SessionMeta` 行**。
+//! 2. 探测当前目录最大历史分片编号 `M`，依次将 `<id>.M.jsonl → <id>.(M+1).jsonl`、
+//!    ……、`<id>.1.jsonl → <id>.2.jsonl`、`<id>.jsonl → <id>.1.jsonl` 整体后移一位，
+//!    **无损保留全部历史分片**（不再截断删除旧副本）。
+//! 3. 重新打开一份新的 `<id>.jsonl`,并**重写 `SessionMeta` 行**。
 //!
 //! # 为什么轮转时要重写 `SessionMeta`
 //!
 //! session 索引(`crate::index::parse_first_session_meta`)要求
 //! 每个 `<id>[.N].jsonl` 文件的第一行必须是 `SessionMeta`。`SessionMeta`
 //! 在 thread 生命周期里通常由 `submission_loop` 一次性产出;
-//! 若不在轮转时重写,经过 `MAX_ROTATED_FILES + 1` 次轮转后
-//! 唯一带 `SessionMeta` 的文件就会被删,整个 session 从
-//! `/session` 中消失。为维持「首行 = SessionMeta」不变量,
+//! 若不在轮转时重写,每次轮转新开的活跃 `<id>.jsonl` 首行就会是 `Message`,
+//! 导致索引与恢复扫描退化。为维持「首行 = SessionMeta」不变量,
 //! writer 在首次见到 `SessionMeta` 时缓存之,每份轮转新文件
 //! 都把这条 meta 重新写到首行。
 //!
@@ -308,7 +305,7 @@ impl JsonlRolloutWriter {
             })
             .max()
             .unwrap_or(0);
-        for n in (1..=max_existing + 1).rev() {
+        for n in (1..=max_existing.saturating_add(1)).rev() {
             let src = if n == 1 {
                 current.clone()
             } else {
@@ -1231,7 +1228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caps_rotated_files_at_max() {
+    async fn retains_all_rotated_shards_beyond_legacy_cap() {
         let dir = tempdir().unwrap();
         let sid = ThreadId::new();
         let w = JsonlRolloutWriter::new(dir.path(), sid);

@@ -543,10 +543,9 @@ fn parse_first_session_meta(path: &Path) -> Option<SessionInfo> {
     // Recovery path:本文件首行不是 SessionMeta。这种情况发生在:
     // 较早的 rollout 文件(writer 还没有在轮转时重写 SessionMeta),
     // 或者文件本身就是某份轮转的 `.N` 副本。此时去扫描同级轮转副本
-    // (`<stem>.1.jsonl` / `.2.jsonl` / `.3.jsonl`) —— 它们之中
-    // 至少有一份的首行带原 SessionMeta。不这么做的话,经过轮转
-    // 把唯一带 SessionMeta 的文件挤掉之后,长 session 就会从
-    // `/session` 中消失。
+    // (`<stem>.<n>.jsonl`，`n >= 1`；当前为全分片无损保留) —— 它们之中
+    // 至少有一份的首行带原 SessionMeta。不这么做的话,轮转后的
+    // 活跃文件缺乏 SessionMeta,整个 session 就会从 `/session` 中消失。
     // 这里 *本* 文件没有 meta 行,所以每条非空行都是消息 —— 不减 1。
     //
     // 注意:此处 token 聚合只取当前文件。rotated sibling 通常不含 TokenCount
@@ -699,11 +698,14 @@ fn session_meta_from_rotated_sibling(path: &Path) -> Option<SessionMetaFields> {
         };
         use std::io::BufRead;
         let mut reader = std::io::BufReader::new(&mut f);
-        let mut first_line = String::new();
-        if reader.read_line(&mut first_line).ok()? == 0 {
+        // 修复原因/依据：旧实现使用 `read_line(...).ok()?`，当某一分片首行含非法 UTF-8
+        // 或读取失败时会提前中止整条扫描链；改为逐行读字节并在异常时跳过该分片继续向后查找。
+        let mut first_line = Vec::new();
+        if !matches!(reader.read_until(b'\n', &mut first_line), Ok(n) if n > 0) {
             continue;
         }
-        if let Ok(record) = serde_json::from_str::<RolloutRecord>(first_line.trim())
+        let first_str = String::from_utf8_lossy(&first_line);
+        if let Ok(record) = serde_json::from_str::<RolloutRecord>(first_str.trim())
             && let RolloutRecord::SessionMeta {
                 session_id,
                 model,

@@ -6,8 +6,9 @@
 /// 超过此字节数时活动 JSONL 文件被 rotate。
 pub const ROTATE_AFTER_BYTES: u64 = 256 * 1024;
 
-/// 最多保留此数量的 rotated 副本(`foo.1.jsonl`、`foo.2.jsonl`、
-/// `foo.3.jsonl`)。更早的副本会被删除。
+/// 历史保留分片阈值常量（早期版本仅保留 `.1.jsonl`..`.3.jsonl`）。
+///
+/// 当前 [`crate::JsonlRolloutWriter`] 已改为全历史分片无损保留，本常量仅作兼容参考与测试下限基准保留。
 pub const MAX_ROTATED_FILES: usize = 3;
 
 /// 超过此字符数时单个 JSON 字符串被截断,并附加

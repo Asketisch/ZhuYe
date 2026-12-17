@@ -113,6 +113,26 @@ pub const PROTECTED_ZHUYE_CHILDREN: [&str; 13] = [
     ".machine.key",
 ];
 
+/// 显式 `FullAccess` 无约束模式额外透传的 SSH/Git 认证环境键（不含密钥原文）。
+pub const FULL_ACCESS_ENV_WHITELIST: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "XDG_CONFIG_HOME",
+    "GIT_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+];
+
+/// 收集当前进程中可透传的 `FullAccess` 非敏感 SSH/Git 环境变量键值对（前后台 bash 共用唯一事实源）。
+pub fn collect_full_access_env() -> Vec<(&'static str, String)> {
+    FULL_ACCESS_ENV_WHITELIST
+        .iter()
+        .copied()
+        .filter(|key| !crate::is_sensitive_env_key(key))
+        .filter_map(|key| std::env::var(key).ok().map(|val| (key, val)))
+        .collect()
+}
+
 /// 候选用户主目录:当前 `$HOME` + (macOS) `/Users` 下的真实用户目录。
 /// 工具层读路径校验与 macOS Seatbelt 规则生成共用此列表。
 pub fn candidate_homes() -> Vec<PathBuf> {
