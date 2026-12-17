@@ -10,6 +10,9 @@
 //! - 未显式指定 `--tag` 时优先查询 `catalog` Release 的 `plugins-index.json` 定位目标插件的
 //!   独立 `release_tag` 并校验 `hosts` 包含 `"cli"`,若远端无 `catalog` 则自动回退 `/releases/latest`;
 //! - 校验和只认同一 Release 的 `SHA256SUMS.txt`,缺清单或摘要不一致一律拒绝——远程插件是可执行代码,不做无校验安装;
+//! - 清单含同名重复条目时 fail-closed 拒绝(防重复条目掩盖真实摘要);
+//! - 安装前将归档内 manifest `name` 与请求名交叉校验,不一致即回滚拒绝(防同名资产伪装);
+//! - 所有请求支持 `ZHUYE_GITHUB_TOKEN` Bearer 鉴权(与 `marketplace::discover` 同键,缓解匿名限流);
 //! - 校验通过的摘要写入 `checksum_sha256`,作为该次安装的 provenance。
 
 use std::collections::BTreeMap;
@@ -318,21 +321,36 @@ fn describe_missing_asset(assets: &[ReleaseAsset], plugin: &str, triple: &str) -
 }
 
 /// 解析 `sha256sum` 风格清单(`<hex>  <file>` 或 `<hex> *<file>`)→ 文件名 → 小写摘要。
-pub fn parse_sha256_sums(text: &str) -> BTreeMap<String, String> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let (digest, name) = line.split_once(char::is_whitespace)?;
-            let name = name.trim_start_matches([' ', '*']);
-            (digest.len() == 64
-                && digest.chars().all(|c| c.is_ascii_hexdigit())
-                && !name.is_empty())
-            .then(|| (name.to_string(), digest.to_ascii_lowercase()))
-        })
-        .collect()
+///
+/// 修复原因/依据:此前用 `BTreeMap::collect` 聚合,同名条目「后者静默覆盖前者」——
+/// 被篡改的清单可借重复条目掩盖真实摘要。合法的 `SHA256SUMS.txt` 由发布流水线生成,
+/// 同名条目不应出现,故任何重复一律 fail-closed 拒绝。
+pub fn parse_sha256_sums(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut sums = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((digest, name)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let name = name.trim_start_matches([' ', '*']);
+        if !(digest.len() == 64
+            && digest.chars().all(|c| c.is_ascii_hexdigit())
+            && !name.is_empty())
+        {
+            continue;
+        }
+        let name = name.to_string();
+        let digest = digest.to_ascii_lowercase();
+        if let Some(previous) = sums.insert(name.clone(), digest) {
+            return Err(PluginError::Validation(format!(
+                "{CHECKSUM_FILE} 中文件 {name} 存在重复摘要条目({previous}),合法清单不应重复,拒绝安装"
+            )));
+        }
+    }
+    Ok(sums)
 }
 
 /// 流式计算文件 SHA-256。
@@ -368,7 +386,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 /// 「重新下载 / 核对清单」一类的指引);清单缺条目或缺文件属入参校验问题,返回
 /// [`PluginError::Validation`]。
 pub fn verify_against_sums(sums_text: &str, asset_name: &str, file: &Path) -> Result<String> {
-    let sums = parse_sha256_sums(sums_text);
+    let sums = parse_sha256_sums(sums_text)?;
     let Some(expected) = sums.get(asset_name) else {
         return Err(PluginError::Validation(format!(
             "{CHECKSUM_FILE} 中没有 {asset_name} 的摘要条目(共 {} 条),拒绝安装",
@@ -461,6 +479,27 @@ pub async fn install_from_release(
     let checksum_sha256 = verify_against_sums(&sums_text, &asset.name, archive.path())?;
 
     let (id, entry) = manager.install_local(archive.path(), &MarketplaceName::inline(), scope)?;
+    // 修复原因/依据:选包只按附件文件名匹配,此前不与归档内 plugin.toml 的 `name`
+    // 交叉校验 —— 名为 `zhuye-plugin-shell-*.tar.gz` 的(恶意/损坏)发布可装入任意
+    // name 的插件(id 随 manifest 变化),再经 enable 面伪装成正常插件。发现不一致
+    // 立即卸载回滚(此刻尚未 record_checksum、未触碰 enabled 列表),fail-closed。
+    if id.name() != plugin {
+        let mismatch = PluginError::Validation(format!(
+            "附件 {} 内 manifest name 为 {:?},与请求安装的插件 {:?} 不一致,已回滚拒绝安装",
+            asset.name,
+            id.name(),
+            plugin
+        ));
+        if let Err(rollback_err) = manager.uninstall(&id, scope) {
+            tracing::warn!(
+                id = %id,
+                error = %rollback_err,
+                "release: manifest 名不一致回滚失败,请手动 `zhuye plugin uninstall {}` 清理",
+                id
+            );
+        }
+        return Err(mismatch);
+    }
     manager.record_checksum(&id, scope, &checksum_sha256)?;
     let entry = manager
         .entries_for(&id)
@@ -474,15 +513,22 @@ pub async fn install_from_release(
 /// 当未显式传入 `tag` 时,优先查浮动 `catalog` Release 中的 `plugins-index.json`
 /// 解析 `<plugin>` 对应的独立 `release_tag` 并核对 `hosts` 包含 `"cli"`;
 /// 若远端仓库不存在 `catalog` tag(如单次测试桩或自定义单 Release 仓),平滑回退 `/releases/latest`。
+///
+/// 修复原因/依据:回退分支此前全程无日志,排障时无法区分「仓库本无 catalog」与
+/// 「catalog 存在但查询失败」。`catalog` Release **存在**而 `plugins-index.json`
+/// 下载/解析失败仍保持硬失败不回退 —— 此时回退 latest 会选到任意插件的 Release,
+/// 静默装错比显式报错风险更大;但先 `warn` 留痕便于定位。
 async fn resolve_release_url(locator: &ReleaseLocator, plugin: &str) -> Result<String> {
     if locator.tag.is_some() {
         return Ok(locator.release_api_url());
     }
     let catalog_url = locator.release_tag_api_url(CATALOG_RELEASE_TAG);
     let Ok(bytes) = http_get_bytes(&catalog_url, MAX_SMALL_RESPONSE_BYTES).await else {
+        tracing::warn!("catalog Release({catalog_url}) 查询失败,回退 /releases/latest");
         return Ok(locator.release_api_url());
     };
     let Ok(catalog_rel) = serde_json::from_slice::<GithubRelease>(&bytes) else {
+        tracing::warn!("catalog Release({catalog_url}) 元数据不是合法 JSON,回退 /releases/latest");
         return Ok(locator.release_api_url());
     };
     let Some(index_asset) = catalog_rel
@@ -490,10 +536,16 @@ async fn resolve_release_url(locator: &ReleaseLocator, plugin: &str) -> Result<S
         .iter()
         .find(|a| a.name == PLUGIN_INDEX_FILE && !a.browser_download_url.is_empty())
     else {
+        tracing::warn!(
+            "catalog Release({catalog_url}) 缺少 {PLUGIN_INDEX_FILE} 附件,回退 /releases/latest"
+        );
         return Ok(locator.release_api_url());
     };
-    let index_bytes =
-        http_get_bytes(&index_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES).await?;
+    let index_bytes = http_get_bytes(&index_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES)
+        .await
+        .inspect_err(|_| {
+            tracing::warn!("catalog 索引存在但下载失败,不再回退 latest 以免装错 Release");
+        })?;
     let index: PluginsIndexFile = serde_json::from_slice(&index_bytes)
         .map_err(|e| PluginError::Validation(format!("{PLUGIN_INDEX_FILE} 解析失败:{e}")))?;
     if let Some(entry) = index
@@ -561,9 +613,18 @@ async fn http_stream(
     max_bytes: u64,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
-    let mut response = http_client()
+    let mut request = http_client()
         .get(url)
-        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .header(reqwest::header::ACCEPT, "application/octet-stream");
+    // 修复原因/依据:与 marketplace::discover 对齐 —— 单次直装最多 5 个 API 请求
+    // (catalog 元数据 + index + Release 元数据 + 附件 + 校验和清单),匿名 60 req/h
+    // 配额极易耗尽,`ZHUYE_GITHUB_TOKEN` 非空时附加 Bearer 鉴权。
+    if let Ok(token) = std::env::var("ZHUYE_GITHUB_TOKEN")
+        && !token.trim().is_empty()
+    {
+        request = request.bearer_auth(token.trim());
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|e| PluginError::Http(format!("GET {url} 失败:{e}")))?;
@@ -601,8 +662,46 @@ async fn http_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use std::sync::Mutex;
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// 环境变量是进程级全局状态:读写 `ZHUYE_GITHUB_TOKEN` 的测试须串行化。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// RAII 守卫:测试结束或 panic 时自动恢复环境变量原值,防止污染后续用例。
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = std::env::var_os(key);
+            // edition 2024 起 set_var/remove_var 为 unsafe(进程级全局状态),以 ENV_LOCK 串行化。
+            unsafe { std::env::set_var(key, value) };
+            Self {
+                key,
+                prev,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
 
     fn asset(name: &str, url: Option<&str>) -> ReleaseAsset {
         ReleaseAsset {
@@ -712,6 +811,25 @@ mod tests {
         ));
     }
 
+    /// 修复回归测试:同名重复条目必须 fail-closed 拒绝(此前 BTreeMap collect
+    /// 会让后者静默覆盖前者,被篡改清单可借此掩盖真实摘要)。
+    #[test]
+    fn checksum_manifest_rejects_duplicate_entries() {
+        let a = "1111111111111111111111111111111111111111111111111111111111111111";
+        let b = "2222222222222222222222222222222222222222222222222222222222222222";
+        // 摘要不同:典型的「重复条目掩盖真实摘要」形态。
+        let message = parse_sha256_sums(&format!("{a}  x.tar.gz\n{b}  x.tar.gz\n"))
+            .expect_err("摘要不同的重复条目应被拒绝")
+            .to_string();
+        assert!(message.contains("重复"), "{message}");
+        assert!(message.contains("x.tar.gz"), "{message}");
+        // 摘要相同的重复条目同样拒绝:合法生成器不应产出,fail-closed 不做豁免。
+        assert!(parse_sha256_sums(&format!("{a}  x.tar.gz\n{a} *x.tar.gz\n")).is_err());
+        // 正常清单(含空行与注释)不受影响。
+        let sums = parse_sha256_sums(&format!("# comment\n\n{a}  x.tar.gz\n")).expect("应解析");
+        assert_eq!(sums.get("x.tar.gz").map(String::as_str), Some(a));
+    }
+
     #[test]
     fn locator_validates_repo_and_tag() {
         let locator =
@@ -776,6 +894,23 @@ mod tests {
         out
     }
 
+    /// 递归收集缓存根下残留的 plugin.toml(回滚干净性断言用)。
+    fn walk_cache_for_manifests(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(walk_cache_for_manifests(&path));
+            } else if path.file_name().is_some_and(|n| n == "plugin.toml") {
+                found.push(path);
+            }
+        }
+        found
+    }
+
     /// 本平台包 + 另一平台包的文件名与内容。
     fn release_files() -> (String, Vec<u8>, String, Vec<u8>) {
         (
@@ -787,7 +922,11 @@ mod tests {
     }
 
     /// 起桩:`latest` 元数据 + 各附件直链;`sums = None` 表示该 Release 没发校验和清单。
-    async fn mount_release(server: &MockServer, files: [(&str, &Vec<u8>); 2], sums: Option<&str>) {
+    async fn mount_release<const N: usize>(
+        server: &MockServer,
+        files: [(&str, &Vec<u8>); N],
+        sums: Option<&str>,
+    ) {
         let base = server.uri();
         let mut assets = Vec::new();
         for (name, _) in &files {
@@ -1082,5 +1221,102 @@ mod tests {
         .expect_err("desktop 专用插件在 CLI 侧应被清晰拒绝")
         .to_string();
         assert!(denied.contains("desktop"), "{denied}");
+    }
+
+    /// 修复回归测试:附件文件名与归档内 manifest `name` 不一致时必须回滚拒绝 ——
+    /// 此前按文件名选包后直接落盘,`install-release demo` 可装入任意 name 的插件。
+    #[tokio::test]
+    async fn release_install_rolls_back_when_manifest_name_differs() {
+        let server = MockServer::start().await;
+        // 资产名叫 demo,归档内 manifest 却是 renamed:模拟借名伪装的发布。
+        let name = format!("zhuye-plugin-demo-0.1.0-{TRIPLE}.tar.gz");
+        let archive = build_plugin_tar_gz("renamed", "0.1.0");
+        let sums = format!("{}  {name}\n", sha256_bytes(&archive));
+        mount_release(&server, [(&name, &archive)], Some(&sums)).await;
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+
+        let message = install_from_release(
+            &mut manager,
+            &locator(&server),
+            "demo",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect_err("manifest 名不一致应被拒")
+        .to_string();
+        assert!(message.contains("不一致"), "{message}");
+        assert!(message.contains("renamed"), "{message}");
+        assert!(message.contains("已回滚"), "{message}");
+        // 回滚必须干净:无记账残留、伪装插件的缓存内容已删除
+        // (uninstall 只删 install_path 叶子目录,空父级目录链允许残留)。
+        assert!(
+            manager.list_installed().is_empty(),
+            "回滚后不得留下安装记录"
+        );
+        assert!(
+            !root.path().join("cache/inline/renamed/0.1.0").exists(),
+            "回滚后不得留下伪装插件的缓存内容"
+        );
+        let cache = root.path().join("cache");
+        let leftover_manifests: Vec<_> = walk_cache_for_manifests(&cache);
+        assert!(
+            leftover_manifests.is_empty(),
+            "缓存根下不得残留任何插件 manifest:{leftover_manifests:?}"
+        );
+    }
+
+    /// 修复回归测试:`ZHUYE_GITHUB_TOKEN` 非空时必须附加 Bearer 鉴权 ——
+    /// 桩只接受带正确 Authorization 头的请求,缺头即 404,安装必然失败。
+    #[tokio::test]
+    // 环境变量须在 await 期间保持已设置(直装全程读 `ZHUYE_GITHUB_TOKEN`),
+    // 与 CLI 侧 plugin/tests.rs 同先例:ENV_LOCK 守卫有意跨 await 持有。
+    #[allow(clippy::await_holding_lock)]
+    async fn release_install_uses_github_token_when_set() {
+        let _env_guard = EnvVarGuard::set("ZHUYE_GITHUB_TOKEN", "t0k3n");
+        let server = MockServer::start().await;
+        let (name, archive, other_name, other) = release_files();
+        let sums = format!("{}  {name}\n", sha256_bytes(&archive));
+        let base = server.uri();
+        // Release 元数据接口只接受 Bearer t0k3n:缺头 → 404 → 安装失败,以此断言鉴权真的带上了。
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/releases/latest"))
+            .and(header("authorization", "Bearer t0k3n"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": [
+                    { "name": name, "browser_download_url": format!("{base}/dl/{name}") },
+                    { "name": other_name, "browser_download_url": format!("{base}/dl/{other_name}") },
+                    { "name": CHECKSUM_FILE, "browser_download_url": format!("{base}/dl/{CHECKSUM_FILE}") }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        for (asset_name, body) in [(&name, &archive), (&other_name, &other)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/dl/{asset_name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_slice()))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{CHECKSUM_FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sums))
+            .mount(&server)
+            .await;
+
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+        let installed = install_from_release(
+            &mut manager,
+            &locator(&server),
+            "demo",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect("带 token 鉴权应直装成功");
+        assert_eq!(installed.id.to_string(), "demo@inline");
     }
 }
