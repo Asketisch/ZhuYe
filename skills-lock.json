@@ -8,8 +8,8 @@
       "sourceType": "github"
     },
     "find-skills": {
-      "commit": "e097e34892e30a76539f93a228a84a321321c2f7",
-      "computedHash": "7bc223e2aafbdbf6e50ea243ba6ef67fe432bb069ab439fea0390795dac0bf7f",
+      "commit": "aa68c188ed117887708f51c7cc051a837e2f955f",
+      "computedHash": "eef1286b68248a1e06278bc21833a44f61d0bc9bea17a3191cc2a254b15313c7",
       "skillPath": "skills/find-skills/SKILL.md",
       "source": "vercel-labs/skills",
       "sourceType": "github"
@@ -22,21 +22,21 @@
       "sourceType": "github"
     },
     "improve-codebase-architecture": {
-      "commit": "4536c43243015826ff5a107fa6379f3f2419ae6c",
-      "computedHash": "5d69191136d3a0d622ff3a4a07dfa96ec286326380946b8a5e335d5cb6f6b8bc",
+      "commit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "computedHash": "ba3c687d1f7e318ce14494332edac52d2ee8acc79ed5026b2772ee2fbc4212d3",
       "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
     "rust-async-patterns": {
-      "commit": "c96b5f6552dba32e4492307493ee613581430715",
+      "commit": "ec7a90c03fcb6a453bf79e14de611b23d04c1c53",
       "computedHash": "286b73077a434af5844dd480e5b98026bea5b31fcfafce3c04405a7392331601",
       "skillPath": "plugins/systems-programming/skills/rust-async-patterns/SKILL.md",
       "source": "wshobson/agents",
       "sourceType": "github"
     },
     "rust-best-practices": {
-      "commit": "1490046f6e50c44b2658705264e7d0dbcbc64f80",
+      "commit": "7bb6475737811c4e20d6cee177d582b091ad44e0",
       "computedHash": "7e12e68aa50152eb7ba9ea1f88ca5380c846ea0175f8ab6788bb79b7faf12ca0",
       "skillPath": "skills/rust-best-practices/SKILL.md",
       "source": "apollographql/skills",
@@ -64,7 +64,7 @@
       "sourceType": "github"
     },
     "rust-testing": {
-      "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "commit": "bf100d562a6643406a67a0ec3c63a6b68058112f",
       "computedHash": "4a16853504a8d9ee1af3abb29e4db9b506ddc46f5ef6bafff45193a1a1a1e520",
       "skillPath": "skills/rust-testing/SKILL.md",
       "source": "affaan-m/ECC",
