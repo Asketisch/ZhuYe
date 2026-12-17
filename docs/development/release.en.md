@@ -4,7 +4,7 @@
 
 The Python SDK and the TS SDK are published automatically by
 `.github/workflows/release-sdks.yml`: **tag `v*` driven + OIDC Trusted
-Publishing (no tokens stored in repo secrets)**. The CLI binary release and standalone multi-arch plugin archives for five external binary plugins (`memory-distill`, `kms`, `shell`, `git-tools`, and `computer-use`; `browser` and `code-search` stay local interface/extension shims) in `release.yml` → GitHub Release (with a unified `SHA256SUMS.txt`) are triggered by the same tag with isolated build matrices (`release-plugin-memory-distill.yml` handles `plugin-memory-distill-v*` and keeps Windows ARM64 opt-in via manual `workflow_dispatch` `include_windows_arm64` until validated on `windows-11-arm`, while the other four ship 6 targets including Windows ARM64 and share parameterized `.github/workflows/release-plugin.yml` for `plugin-<name>-v*` out-of-band releases or `workflow_dispatch` dry-runs).
+Publishing (no tokens stored in repo secrets)**. The CLI binary archives and unified `SHA256SUMS.txt` are built automatically by `.github/workflows/release.yml` on `v*` tags. Standalone external plugins have moved to [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins), where each plugin builds and releases independently on `<plugin>-v<version>` tags only when added or updated.
 
 Versions are managed in **four places** (one version number across the
 Rust workspace / Python pyproject / Python `__version__` / TS
@@ -37,14 +37,14 @@ The platform matrix is 6: `darwin-arm64` / `darwin-x64` / `linux-x64` /
 
 ### Cross-Pipeline Platform, Runner & Artifact Matrix
 
-| OS + Architecture | Target Triple / SDK Slug | Main CLI (`release.yml`) | Python & TS SDKs (`release-sdks.yml`) | Core & GUI Plugins (`kms` / `shell` / `git-tools` / `computer-use`) | `memory-distill` Plugin | Runner & Libc Baseline |
-|---|---|---|---|---|---|---|
-| macOS `arm64` | `aarch64-apple-darwin` / `darwin-arm64` | `.dmg` | wheel + `zhuye-darwin-arm64` | `.tar.gz` | `.tar.gz` (`--metal`) | `macos-15` (native) |
-| macOS `x86_64` | `x86_64-apple-darwin` / `darwin-x64` | `.dmg` | wheel + `zhuye-darwin-x64` | `.tar.gz` | `.tar.gz` (`--cpu-only`) | `macos-15` (cross-compile) |
-| Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `.tar.gz` | `.tar.gz` (`--cpu-only --static-stdcxx`) | `ubuntu-22.04` (glibc ≥ 2.35) for CLI/SDK/core/`memory-distill`; `ubuntu-24.04` (glibc ≥ 2.39) for `computer-use` |
-| Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `.tar.gz` | `.tar.gz` (`--cpu-only --static-stdcxx`) | `ubuntu-24.04-arm` (glibc ≥ 2.39) |
-| Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `.tar.gz` + `.zip` | `.tar.gz` + `.zip` (`--cpu-only`) | `windows-latest` |
-| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `.tar.gz` + `.zip` | Phase 2 deferred (manual `include_windows_arm64` validation in `release-plugin-memory-distill.yml`) | `windows-11-arm` |
+| OS + Architecture | Target Triple / SDK Slug | Main CLI (`release.yml`) | Python & TS SDKs (`release-sdks.yml`) | Runner & Libc Baseline |
+|---|---|---|---|---|
+| macOS `arm64` | `aarch64-apple-darwin` / `darwin-arm64` | `.dmg` | wheel + `zhuye-darwin-arm64` | `macos-15` (native) |
+| macOS `x86_64` | `x86_64-apple-darwin` / `darwin-x64` | `.dmg` | wheel + `zhuye-darwin-x64` | `macos-15` (cross-compile) |
+| Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `ubuntu-22.04` (glibc ≥ 2.35) |
+| Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `ubuntu-24.04-arm` (glibc ≥ 2.39) |
+| Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `windows-latest` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `windows-11-arm` |
 
 Five artifact classes are produced: `binary-<slug>` /
 `npm-platform-<slug>` / `pypi-wheel-<slug>` / `pypi-sdist` / `npm-pack`.
@@ -75,7 +75,7 @@ will not get stuck on building or packaging. Triggers (since 2026-12-14):
 
 | workflow | runs in the rehearsal | tag-only steps |
 |---|---|---|
-| `release` | 6-target main distribution packaging + 6-target independent plugin archives (`kms` / `shell` / `git-tools` / `computer-use`) + 5-target `memory-distill` archives + artifact upload + `SHA256SUMS.txt` verification & `gen_release_notes.py` asset-completeness check | attach to GitHub Release (`softprops/action-gh-release`) |
+| `release` | 6-target main CLI distribution packaging + artifact upload + `SHA256SUMS.txt` verification & `gen_release_notes.py` asset-completeness check (plugins release independently in `Asketisch/ZhuYe-Plugins`) | attach to GitHub Release (`softprops/action-gh-release`) |
 | `release-sdks` | gate, 6-platform binaries, wheels / sdist, sub-package assembly, `npm publish --dry-run`, `twine check`, pre-publish install smoke tests | the three publish steps (PyPI upload, npm sub-packages and main package) and npm post-publish install verification |
 
 - **The rehearsal never publishes**: every publish step requires the ref
@@ -212,12 +212,9 @@ entry import failure" class issues:
   corresponding job on the Actions page — the tag does not need to be
   re-created.
 
-## Plugin Release Download Matrix & Catalog Sync
+## Plugin Release Distribution
 
-As the number of prebuilt binary plugins grows, main `v*` GitHub Releases render a structured **CLI & Plugin Download Matrix** at the top of the release body (generated by `scripts/release/gen_release_notes.py` from actual staged archives and [`plugins/catalog.toml`](../../plugins/catalog.toml), placed above GitHub's auto-generated PR list), and standalone plugin workflows reuse the same generator:
+All standalone plugins (`kms`, `shell`, `git-tools`, `computer-use`, `memory-distill`, `code-search`, `browser`, `plugin-demo`, plus Desktop-only `remote-connect`) are maintained and released independently in [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins):
 
-1. **Protecting `/releases/latest`**: Standalone plugin workflows (`release-plugin.yml` and `release-plugin-memory-distill.yml`) explicitly set `make_latest: 'false'`, while main `v*` releases keep `make_latest: 'true'` so `/releases/latest` never shifts away from the main release.
-2. **Adding or bumping a prebuilt plugin (3-step sync)**:
-   - Update `version` in `plugins/<dir>/plugin.toml` (and register new plugins in `plugins/catalog.toml`);
-   - If publishing an out-of-band `plugin-<name>-vX.Y.Z` hotfix ahead of the next main `v*` release, temporarily set `release_tag = "plugin-<name>-vX.Y.Z"` in `plugins/catalog.toml` so README download links point to that tag instead of 404ing under `/releases/latest`, and reset it to `"latest"` before cutting the next main `v*` tag (enforced by `scripts/release/create_tag.sh` and `scripts/release/release_sdk.sh tag` via `--require-latest`);
-   - Run `python3 scripts/release/sync_plugin_tables.py` to refresh the bilingual README and plugin catalog tables and commit (enforced in CI via `--check` in the `docs-gate` workflow).
+1. **Protecting `/releases/latest`**: Main `ZhuYe` releases (`release.yml`) ship only CLI distribution archives with `make_latest: 'true'`; `scripts/release/gen_release_notes.py` renders the CLI download matrix with a pointer to `Asketisch/ZhuYe-Plugins`, and `scripts/release/sync_plugin_tables.py --check` in `docs-gate` enforces that main-repo docs keep pointing to `Asketisch/ZhuYe-Plugins`.
+2. **Adding or bumping a plugin**: Update the plugin in `ZhuYe-Plugins` (`plugins/<dir>/plugin.toml` + `plugins/catalog.toml`) and release a `<plugin>-v<version>` tag, which also refreshes the floating `catalog` release (`plugins-index.json`) without rebuilding the main CLI.

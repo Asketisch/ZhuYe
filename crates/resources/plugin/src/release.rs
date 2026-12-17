@@ -1,16 +1,15 @@
 //! GitHub Release 插件资产直装:列资产 → 按插件名与目标 triple 选包 → 流式下载 →
 //! 对照同批发布的 `SHA256SUMS.txt` 强制校验 → 交给 [`PluginManager::install_local`]。
 //!
-//! 修复原因/依据:外部二进制插件(shell / kms / git-tools / computer-use /
-//! memory-distill)按平台发布为 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`,
-//! 此前用户只能自己在 Release 附件里找对 triple、手动下载、再
-//! `zhuye plugin install <path>`——选错平台或下到残包都要等运行期才发现,
-//! `InstallationEntry::checksum_sha256` 也因此恒为 `None`。本模块把这条分发链
-//! 下沉到 plugin crate:
+//! 修复原因/依据:独立可分发插件统一托管在 `Asketisch/ZhuYe-Plugins`,各插件按
+//! `<plugin>-v<version>` 独立发版(`make_latest: false`),并通过浮动 `catalog` Release
+//! 中的 `plugins-index.json` 对外索引每个插件的最新独立 tag 与适用宿主(`hosts`):
 //!
-//! - triple 由调用方给定(CLI 传宿主 triple),资产名解析与版本择优是纯函数;
-//! - 校验和只认同一 Release 的 `SHA256SUMS.txt`(`release.yml` 汇总逐包 `.sha256`
-//!   后发布),缺清单或摘要不一致一律拒绝——远程插件是可执行代码,不做无校验安装;
+//! - 默认仓库指向 [`DEFAULT_PLUGIN_REPO`] (`Asketisch/ZhuYe-Plugins`),支持
+//!   `ZHUYE_PLUGIN_REPO` 与 CLI `--repo` 覆写;
+//! - 未显式指定 `--tag` 时优先查询 `catalog` Release 的 `plugins-index.json` 定位目标插件的
+//!   独立 `release_tag` 并校验 `hosts` 包含 `"cli"`,若远端无 `catalog` 则自动回退 `/releases/latest`;
+//! - 校验和只认同一 Release 的 `SHA256SUMS.txt`,缺清单或摘要不一致一律拒绝——远程插件是可执行代码,不做无校验安装;
 //! - 校验通过的摘要写入 `checksum_sha256`,作为该次安装的 provenance。
 
 use std::collections::BTreeMap;
@@ -27,9 +26,17 @@ use crate::identifier::{MarketplaceName, PluginId};
 use crate::manager::PluginManager;
 use crate::state::{InstallationEntry, PluginScope};
 
-/// Release 附件的固定前缀(与 `scripts/plugins/package_plugin.sh` 的 `OUT_BASE` 一致)。
+/// 默认插件发布仓库(`Asketisch/ZhuYe-Plugins`)。
+pub const DEFAULT_PLUGIN_REPO: &str = "Asketisch/ZhuYe-Plugins";
+/// 插件发布仓库环境变量覆写键。
+pub const PLUGIN_REPO_ENV: &str = "ZHUYE_PLUGIN_REPO";
+/// 统一插件仓库的浮动目录索引 Release tag。
+pub const CATALOG_RELEASE_TAG: &str = "catalog";
+/// 浮动 catalog Release 内附带的机器可读索引文件名。
+pub const PLUGIN_INDEX_FILE: &str = "plugins-index.json";
+/// Release 附件的固定前缀(与 `ZhuYe-Plugins/scripts/package_plugin.sh` 一致)。
 pub const ASSET_PREFIX: &str = "zhuye-plugin-";
-/// Release 汇总的校验和清单文件名(`release.yml` 合并逐包 `.sha256` 后发布)。
+/// Release 汇总的校验和清单文件名。
 pub const CHECKSUM_FILE: &str = "SHA256SUMS.txt";
 /// 公共 GitHub API 根(GitHub Enterprise / 测试桩经 [`ReleaseLocator::with_api_base`] 覆盖)。
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
@@ -108,6 +115,30 @@ impl ReleaseLocator {
             None => format!("{}/repos/{}/releases/latest", self.api_base, self.repo),
         }
     }
+
+    /// 指定 tag 的 Release 元数据接口。
+    pub fn release_tag_api_url(&self, tag: &str) -> String {
+        format!("{}/repos/{}/releases/tags/{tag}", self.api_base, self.repo)
+    }
+}
+
+/// 浮动 `catalog` Release 中的 `plugins-index.json` 结构。
+#[derive(Debug, Deserialize)]
+struct PluginsIndexFile {
+    #[serde(default)]
+    plugins: Vec<PluginsIndexEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginsIndexEntry {
+    #[serde(default)]
+    dir: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    release_tag: String,
 }
 
 /// 校验 repo 段:非空且只含安全字符(该段会拼进 URL 与错误信息)。
@@ -172,8 +203,9 @@ pub fn parse_plugin_asset(file_name: &str) -> Option<ParsedAsset> {
         + 1
         + segments[version_at + 1..]
             .iter()
-            .position(|segment| KNOWN_ARCHES.contains(segment))?;
-    if version_at == 0 || triple_at + 3 > segments.len() {
+            .position(|segment| *segment == "any" || KNOWN_ARCHES.contains(segment))?;
+    let triple_segs = &segments[triple_at..];
+    if version_at == 0 || (triple_segs != ["any"] && triple_segs.len() < 3) {
         return None;
     }
     Some(ParsedAsset {
@@ -207,14 +239,27 @@ pub fn select_asset<'a>(
     plugin: &str,
     triple: &str,
 ) -> Result<&'a ReleaseAsset> {
-    let candidates: Vec<(ParsedAsset, &ReleaseAsset)> = assets
+    let parsed_assets: Vec<(ParsedAsset, &ReleaseAsset)> = assets
         .iter()
         .filter_map(|asset| {
             parse_plugin_asset(&asset.name)
-                .filter(|parsed| parsed.plugin == plugin && parsed.triple == triple)
+                .filter(|parsed| parsed.plugin == plugin)
                 .map(|parsed| (parsed, asset))
         })
         .collect();
+    let exact: Vec<(ParsedAsset, &ReleaseAsset)> = parsed_assets
+        .iter()
+        .filter(|(parsed, _)| parsed.triple == triple)
+        .cloned()
+        .collect();
+    let candidates = if !exact.is_empty() {
+        exact
+    } else {
+        parsed_assets
+            .into_iter()
+            .filter(|(parsed, _)| parsed.triple == "any")
+            .collect()
+    };
     if candidates.is_empty() {
         return Err(PluginError::Validation(describe_missing_asset(
             assets, plugin, triple,
@@ -372,10 +417,10 @@ pub async fn install_from_release(
             "插件名必须是 kebab-case(收到 {plugin:?})"
         )));
     }
-    let release: GithubRelease = serde_json::from_slice(
-        &http_get_bytes(&locator.release_api_url(), MAX_SMALL_RESPONSE_BYTES).await?,
-    )
-    .map_err(|e| PluginError::Validation(format!("Release 元数据不是合法 JSON:{e}")))?;
+    let release_url = resolve_release_url(locator, plugin).await?;
+    let release: GithubRelease =
+        serde_json::from_slice(&http_get_bytes(&release_url, MAX_SMALL_RESPONSE_BYTES).await?)
+            .map_err(|e| PluginError::Validation(format!("Release 元数据不是合法 JSON:{e}")))?;
     let asset = select_asset(&release.assets, plugin, triple)?.clone();
     // 远程插件是可执行代码:没有校验和清单就不装,不做「尽力而为」降级。
     let sums_asset = release
@@ -424,6 +469,49 @@ pub async fn install_from_release(
         .cloned()
         .unwrap_or(entry);
     Ok(ReleaseInstall { id, entry, asset })
+}
+
+/// 当未显式传入 `tag` 时,优先查浮动 `catalog` Release 中的 `plugins-index.json`
+/// 解析 `<plugin>` 对应的独立 `release_tag` 并核对 `hosts` 包含 `"cli"`;
+/// 若远端仓库不存在 `catalog` tag(如单次测试桩或自定义单 Release 仓),平滑回退 `/releases/latest`。
+async fn resolve_release_url(locator: &ReleaseLocator, plugin: &str) -> Result<String> {
+    if locator.tag.is_some() {
+        return Ok(locator.release_api_url());
+    }
+    let catalog_url = locator.release_tag_api_url(CATALOG_RELEASE_TAG);
+    let Ok(bytes) = http_get_bytes(&catalog_url, MAX_SMALL_RESPONSE_BYTES).await else {
+        return Ok(locator.release_api_url());
+    };
+    let Ok(catalog_rel) = serde_json::from_slice::<GithubRelease>(&bytes) else {
+        return Ok(locator.release_api_url());
+    };
+    let Some(index_asset) = catalog_rel
+        .assets
+        .iter()
+        .find(|a| a.name == PLUGIN_INDEX_FILE && !a.browser_download_url.is_empty())
+    else {
+        return Ok(locator.release_api_url());
+    };
+    let index_bytes =
+        http_get_bytes(&index_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES).await?;
+    let index: PluginsIndexFile = serde_json::from_slice(&index_bytes)
+        .map_err(|e| PluginError::Validation(format!("{PLUGIN_INDEX_FILE} 解析失败:{e}")))?;
+    if let Some(entry) = index
+        .plugins
+        .iter()
+        .find(|e| e.name == plugin || e.dir == plugin)
+    {
+        if !entry.hosts.is_empty() && !entry.hosts.iter().any(|h| h == "cli") {
+            return Err(PluginError::Validation(format!(
+                "插件 '{plugin}' 仅面向 {} 宿主(当前为 CLI);请安装适用 cli 或双端的插件",
+                entry.hosts.join(", ")
+            )));
+        }
+        if !entry.release_tag.is_empty() {
+            return Ok(locator.release_tag_api_url(&entry.release_tag));
+        }
+    }
+    Ok(locator.release_api_url())
 }
 
 /// GET 并限长读入内存(Release 元数据 / 校验和清单这类小响应)。
@@ -905,5 +993,94 @@ mod tests {
                 .expect_err("404 应报错")
                 .to_string();
         assert!(message.contains("404"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn catalog_index_resolves_per_plugin_tag_and_enforces_cli_host() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let pkg_name = "zhuye-plugin-demo-0.2.0-any.tar.gz";
+        let pkg_bytes = build_plugin_tar_gz("demo", "0.2.0");
+        let sums = format!("{}  {pkg_name}\n", sha256_bytes(&pkg_bytes));
+        let index_json = serde_json::json!({
+            "schema_version": 1,
+            "repo": DEFAULT_PLUGIN_REPO,
+            "plugins": [
+                {
+                    "dir": "plugin-demo",
+                    "name": "demo",
+                    "hosts": ["cli", "desktop"],
+                    "release_tag": "plugin-demo-v0.2.0"
+                },
+                {
+                    "dir": "remote-connect",
+                    "name": "remote-connect",
+                    "hosts": ["desktop"],
+                    "release_tag": "remote-connect-v0.1.2"
+                }
+            ]
+        })
+        .to_string();
+
+        Mock::given(method("GET"))
+            .and(path("/repos/Asketisch/ZhuYe-Plugins/releases/tags/catalog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "assets": [{
+                    "name": PLUGIN_INDEX_FILE,
+                    "browser_download_url": format!("{base}/dl/{PLUGIN_INDEX_FILE}")
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{PLUGIN_INDEX_FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(index_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/Asketisch/ZhuYe-Plugins/releases/tags/plugin-demo-v0.2.0",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "assets": [
+                    { "name": pkg_name, "browser_download_url": format!("{base}/dl/{pkg_name}") },
+                    { "name": CHECKSUM_FILE, "browser_download_url": format!("{base}/dl/{CHECKSUM_FILE}") }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{pkg_name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(pkg_bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{CHECKSUM_FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sums))
+            .mount(&server)
+            .await;
+
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+        let locator = ReleaseLocator::parse(DEFAULT_PLUGIN_REPO, None)
+            .unwrap()
+            .with_api_base(&base);
+        let installed =
+            install_from_release(&mut manager, &locator, "demo", TRIPLE, PluginScope::User)
+                .await
+                .expect("经 catalog 索引与 any 包回退应直装成功");
+        assert_eq!(installed.entry.version, "0.2.0");
+
+        let denied = install_from_release(
+            &mut manager,
+            &locator,
+            "remote-connect",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect_err("desktop 专用插件在 CLI 侧应被清晰拒绝")
+        .to_string();
+        assert!(denied.contains("desktop"), "{denied}");
     }
 }

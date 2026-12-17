@@ -99,8 +99,8 @@ def _host_target_triple() -> str:
 def _stage_memory_distill_plugin(
     sandbox: Sandbox, tmp_path: Path, *, arch_subdir: str | None = None
 ) -> Path:
-    """将 plugins/memory-distill 复制到隔离临时目录并注入二进制，不污染工作树。"""
-    src_dir = ROOT / "plugins" / "memory-distill"
+    """将 tests/fixtures/plugins/memory-distill 复制到隔离临时目录并注入二进制，不污染工作树。"""
+    src_dir = ROOT / "tests" / "fixtures" / "plugins" / "memory-distill"
     assert src_dir.is_dir(), f"插件目录缺失:{src_dir}"
     staged = tmp_path / "staged-memory-distill"
     if staged.exists():

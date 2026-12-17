@@ -269,13 +269,23 @@ def test_R5_可行动报文_不发起下载(sandbox: Sandbox, release_stub: Rele
 
 def test_R6_参数面(sandbox: Sandbox, release_stub: ReleaseStubServer) -> None:
     require_binary()
-    missing = run_cli(
-        sandbox, "plugin", "install-release", "demo", env=STUB_ENV, timeout=30
-    )
-    assert missing.returncode == 2, "缺 --repo 应是参数错误"
-    assert "--repo" in missing.stderr
-
     base = publish(release_stub, {})
+    default_repo_attempt = run_cli(
+        sandbox,
+        "plugin",
+        "install-release",
+        "demo",
+        "--api-base",
+        base,
+        env=STUB_ENV,
+        timeout=30,
+    )
+    assert default_repo_attempt.returncode != 0
+    assert any(
+        "/repos/Asketisch/ZhuYe-Plugins/" in hit for hit in release_stub.hits
+    ), f"缺省 --repo 应默认请求 Asketisch/ZhuYe-Plugins: {release_stub.hits}"
+
+    release_stub.hits.clear()
     malformed = run_cli(
         sandbox,
         "plugin",

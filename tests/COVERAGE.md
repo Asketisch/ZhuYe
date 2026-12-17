@@ -479,8 +479,8 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
   输出全链路);serve stderr 出现 `wasm hook registered` /
   `wasm tool registered`(hooks.json 的 `wasm` 字段曾在解析层被丢弃、
   `WasmHook::events()` 曾返回空切片,wasm hook 从未注册 / 派发过 ——
-  两处断言即防回归)。样例产物随插件入库(重建用
-  `scripts/plugins/build_plugin_demo_wasm.sh`)。宿主-组件契约闭环(allow /
+  两处断言即防回归)。测试夹具随 `tests/fixtures/plugins/plugin-demo/` 入库(插件成品构建脚本已迁至
+  `Asketisch/ZhuYe-Plugins`)。宿主-组件契约闭环(allow /
   inject / matcher 不命中 Allow / 超时 Deny / describe / invoke)与
   决策协议双键兼容(`action` / `decision`、`block` / `message` 别名)、
   工具输出缺省字段(`metadata` / `elapsed_ms` 可省)由 `wasm`

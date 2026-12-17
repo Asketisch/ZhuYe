@@ -71,8 +71,8 @@ def _host_target_triple() -> str:
 
 
 def _stage_code_search_plugin(tmp_path: Path) -> Path:
-    """将 plugins/code-search 复制到临时目录并放入对应架构可执行文件。"""
-    src_dir = ROOT / "plugins" / "code-search"
+    """将 tests/fixtures/plugins/code-search 复制到临时目录并放入对应架构可执行文件。"""
+    src_dir = ROOT / "tests" / "fixtures" / "plugins" / "code-search"
     assert src_dir.is_dir(), f"插件目录缺失:{src_dir}"
     staged = tmp_path / "staged-code-search"
     if staged.exists():

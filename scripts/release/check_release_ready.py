@@ -30,7 +30,6 @@ from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
-SINGLE_PLUGIN_TARGETS = ("kms", "shell", "git-tools", "computer-use")
 
 
 @dataclass(frozen=True)
@@ -105,55 +104,12 @@ def parse_tag_target(tag_name: str | None) -> TagTarget:
             ),
         )
 
-    if tag_name.startswith("plugin-memory-distill-v"):
-        ver = tag_name.removeprefix("plugin-memory-distill-v")
-        if not SEMVER_RE.match(ver):
-            raise ValueError(f"独立插件 tag 版本格式非法: {tag_name}")
-        return TagTarget(
-            kind="plugin",
-            tag_name=tag_name,
-            version=ver,
-            plugin="memory-distill",
-            workflows=(
-                WorkflowSpec("CI", "ci.yml", "gh workflow run ci.yml --ref main"),
-                WorkflowSpec("docs-gate", "docs-gate.yml", "gh workflow run docs-gate.yml --ref main"),
-                WorkflowSpec(
-                    "Release Plugin memory-distill",
-                    "release-plugin-memory-distill.yml",
-                    "gh workflow run release-plugin-memory-distill.yml --ref main",
-                ),
-            ),
-        )
-
     if tag_name.startswith("plugin-"):
-        rest = tag_name.removeprefix("plugin-")
-        if "-v" not in rest:
-            raise ValueError(f"独立插件 tag 缺少 `-v<semver>` 后缀: {tag_name}")
-        plugin, ver = rest.split("-v", 1)
-        if plugin not in SINGLE_PLUGIN_TARGETS:
-            raise ValueError(
-                f"不受支持的独立插件 tag `{tag_name}`（仅支持: {', '.join(SINGLE_PLUGIN_TARGETS)}, memory-distill）"
-            )
-        if not SEMVER_RE.match(ver):
-            raise ValueError(f"独立插件 tag 版本格式非法: {tag_name}")
-        return TagTarget(
-            kind="plugin",
-            tag_name=tag_name,
-            version=ver,
-            plugin=plugin,
-            workflows=(
-                WorkflowSpec("CI", "ci.yml", "gh workflow run ci.yml --ref main"),
-                WorkflowSpec("docs-gate", "docs-gate.yml", "gh workflow run docs-gate.yml --ref main"),
-                WorkflowSpec(
-                    "Release Single Plugin",
-                    "release-plugin.yml",
-                    f"gh workflow run release-plugin.yml --ref main -f plugin={plugin}",
-                    required_job_substring=f"Build {plugin} (",
-                ),
-            ),
+        raise ValueError(
+            f"独立插件发布与打标已迁移至 https://github.com/Asketisch/ZhuYe-Plugins（拒绝主仓 tag `{tag_name}`）"
         )
 
-    raise ValueError(f"不支持的发布 tag 命名: {tag_name}（主发布用 vX.Y.Z，插件用 plugin-<name>-vX.Y.Z）")
+    raise ValueError(f"不支持的发布 tag 命名: {tag_name}（主仓发版仅使用 vX.Y.Z）")
 
 
 def read_main_versions(root_dir: Path) -> dict[str, str]:
@@ -194,22 +150,11 @@ def validate_local_versions(root_dir: Path, target: TagTarget) -> list[str]:
                 errors.append(f"本地版本 `{cur}` 与目标 tag `{target.tag_name}` 不一致")
         return errors
 
-    assert target.plugin is not None
-    manifest_path = root_dir / "plugins" / target.plugin / "plugin.toml"
-    if not manifest_path.is_file():
-        errors.append(f"缺少插件清单: {manifest_path.relative_to(root_dir)}")
-        return errors
-    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    ver = str(manifest.get("version", ""))
-    if ver != target.version:
-        errors.append(
-            f"{manifest_path.relative_to(root_dir)} 版本 `{ver}` 与 tag `{target.tag_name}` 不一致"
-        )
     return errors
 
 
 def resolve_repo_slug(root_dir: Path, explicit_repo: str = "") -> str:
-    """优先从 git origin 解析 `owner/repo`，回退读取 `plugins/catalog.toml`。"""
+    """从 git origin 解析 `owner/repo`。"""
     if explicit_repo:
         return explicit_repo
     proc = subprocess.run(
@@ -223,12 +168,6 @@ def resolve_repo_slug(root_dir: Path, explicit_repo: str = "") -> str:
         m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
         if m:
             return m.group(1)
-    catalog_path = root_dir / "plugins/catalog.toml"
-    if catalog_path.is_file():
-        data = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
-        gh_repo = data.get("repo", {}).get("github", "")
-        if gh_repo:
-            return str(gh_repo)
     raise RuntimeError("无法解析 GitHub 仓库 owner/repo（请检查 git origin 或传入 --repo）")
 
 

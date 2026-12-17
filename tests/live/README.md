@@ -300,7 +300,7 @@ ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
 
 1. **字段级断言协议形状与副作用产物,不断言自由文本** —— 网关轨下全部检查均为确定性硬断言;真模型轨下对依赖特定工具调用顺序的检查按实际触发情况校验或显式 skip;
 2. **每个场景完全隔离** —— 独立假 `HOME`(`ZHUYE_HOME`)+ 独立配置 + 独立工作区,绝不触碰真实 `~/.zhuye`;
-3. **插件工作树零污染** —— 仓库自带插件一律经 `stage_repo_plugin` 拷入场景临时目录注入二进制后再安装,禁止向工作树 `plugins/*/bin/` 直接写文件(同时规避 macOS ad-hoc 签名缓存覆写 `SIGKILL`)。
+3. **插件工作树零污染** —— 测试夹具插件一律经 `stage_repo_plugin` 拷入场景临时目录注入二进制后再安装,禁止向工作树 `tests/fixtures/plugins/*/bin/` 直接写文件(同时规避 macOS ad-hoc 签名缓存覆写 `SIGKILL`)。
 
 ## 排障
 

@@ -18,10 +18,10 @@
 | `browser` | 浏览器接口与扩展 shim：`BrowserBackend` trait + `DevToolsActivePort` 发现 + 外部 MCP 代理 | 本篇「浏览器控制」 |
 | `shell` | 常驻 shell 会话池：启动进程 / 增量读 / 写 stdin / kill | 本篇「常驻 shell」 |
 | `git-tools` | git 工作流 MCP server 协议层：分支摘要 / checkpoint 快照 | 本篇「git 工作流」 |
-| `kms` | 本地知识库 wiki（grep 检索 + dream 固化），`plugins/kms` 本体 | [kms/](kms/AGENTS.md) |
-| `model-routing` | 自动切换模型插件本体：`TierRouter`、`effort` 映射、`fallbacks`、`QuotaTracker`、`SmartSwitchController` 与 `models.dev` 刷新 | `plugins/model-routing/` + `RuntimePlugin` |
+| `kms` | 本地知识库 wiki（grep 检索 + dream 固化），独立插件在 `ZhuYe-Plugins` 分发 | [kms/](kms/AGENTS.md) |
+| `model-routing` | 自动切换模型插件本体：`TierRouter`、`effort` 映射、`fallbacks`、`QuotaTracker`、`SmartSwitchController` 与 `models.dev` 刷新 | 进程内 `RuntimePlugin` |
 | `memory-distill` | 端侧 GGUF 小模型写侧沉淀与两阶段整理（`local-llm` feature 门控 `llama-cpp-2`） | [memory-distill/](memory-distill/AGENTS.md) |
-| `code-search` | 代码索引检索 shim（`plugins/code-search` 本体）：Remote HTTP 与 Local stdio `coidx-mcp-server` 代理 | 本篇「代码索引检索」 |
+| `code-search` | 代码索引检索 shim（`zhuye-code-search-server`）：Remote HTTP 与 Local stdio `coidx-mcp-server` 代理 | 本篇「代码索引检索」 |
 
 ## 本层本地契约
 

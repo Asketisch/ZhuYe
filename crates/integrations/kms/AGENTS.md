@@ -6,8 +6,7 @@
 
 基于 grep 的本地知识库 wiki(KMS):知识库以 Markdown 存于
 `~/.zhuye/kms/<name>/pages/*.md`,提供 list / get / search / dream(会话洞察
-固化)等操作。交付形态是独立二进制 `zhuye-kms-server`(MCP stdio),由
-`plugins/kms` 挂载,**不进 SDK facade**。
+固化)等操作。交付形态是独立二进制 `zhuye-kms-server`(MCP stdio),由独立插件仓 `Asketisch/ZhuYe-Plugins` 的 `kms` 插件打包分发,**不进 SDK facade**。
 
 ## 核心文件导航
 

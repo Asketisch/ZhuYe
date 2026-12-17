@@ -24,7 +24,7 @@
 | 跨平台 Docker CI 容器底座 | [docker/](docker/AGENTS.md) |
 | 双 SDK：Python / TypeScript | [sdks/](sdks/AGENTS.md) |
 | 测试分层与覆盖矩阵 | [tests/](tests/AGENTS.md) |
-| 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md) · [wasm/wit/](crates/resources/wasm/wit/plugin.wit) |
+| 插件与 WASM 宿主 | [docs/plugins/overview.md](docs/plugins/overview.md) · [wasm/wit/](crates/resources/wasm/wit/plugin.wit) |
 | 正式文档与架构总览 | [docs/](docs/AGENTS.md) · [architecture.md](docs/architecture/architecture.md) · [features.md](docs/architecture/features.md) · [dev-guide.md](docs/plugins/dev-guide.md) · [README.md](README.md) |
 
 ## 常用命令

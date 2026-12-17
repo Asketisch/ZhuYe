@@ -1455,11 +1455,11 @@ mod contract_tests {
     use zhuye_hooks::Hook as _;
     use zhuye_tools::Tool as _;
 
-    /// 样例组件路径(由 scripts/plugins/build_plugin_demo_wasm.sh 产出)。
+    /// 样例组件夹具路径(源码与构建脚本已迁至 Asketisch/ZhuYe-Plugins)。
     fn demo_wasm(name: &str) -> Option<std::path::PathBuf> {
         // 测试 cwd = crate 目录(crates/resources/wasm)。
-        let p =
-            std::path::Path::new("../../../plugins/plugin-demo/bin").join(format!("{name}.wasm"));
+        let p = std::path::Path::new("../../../tests/fixtures/plugins/plugin-demo/bin")
+            .join(format!("{name}.wasm"));
         p.exists().then_some(p)
     }
 
@@ -1475,7 +1475,7 @@ mod contract_tests {
     #[test]
     fn wasm_hook_demo_allow_roundtrip() {
         let Some(path) = demo_wasm("zhuye-demo-hook") else {
-            eprintln!("skip:样例组件缺失(先跑 scripts/plugins/build_plugin_demo_wasm.sh)");
+            eprintln!("skip:样例组件夹具缺失(tests/fixtures/plugins/plugin-demo/bin)");
             return;
         };
         let hook = WasmHook::from_file(
@@ -1560,7 +1560,7 @@ mod contract_tests {
     #[test]
     fn wasm_tool_demo_describe_and_invoke() {
         let Some(path) = demo_wasm("zhuye-demo-tool") else {
-            eprintln!("skip:样例组件缺失(先跑 scripts/plugins/build_plugin_demo_wasm.sh)");
+            eprintln!("skip:样例组件夹具缺失(tests/fixtures/plugins/plugin-demo/bin)");
             return;
         };
         let rt = tokio_runtime();

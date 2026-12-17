@@ -43,7 +43,7 @@
 
 ### 5. 远程插件安装必须经过校验和
 
-- `release::install_from_release` 是 Release 直装的唯一入口。资产名按 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` 解析(`parse_plugin_asset` 以已知架构段定位 triple 起点,版本段可含 `-beta.1`),有正式版时只在正式版里择优;附件流式落临时文件(`MAX_ASSET_BYTES` 限长),**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验,缺清单 / 缺条目 / 摘要不一致一律拒绝,且不触碰插件缓存与 `installed_plugins.json`。摘要不一致返回结构化 `PluginError::ChecksumMismatch`,CLI 据此补可行动指引。
+- `release::install_from_release` 是 Release 直装的唯一入口（默认指向 `Asketisch/ZhuYe-Plugins`）。未显式传 `--tag` 时优先查询 `catalog` Release 中的 `plugins-index.json`，校对 `hosts` 含 `"cli"` 并解析该插件独立 `release_tag`（如 `kms-v0.1.0`），找不到索引时回退 `/releases/latest`。资产名按 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` 解析(`parse_plugin_asset` 以已知架构段或 `"any"` 定位 triple 起点,版本段可含 `-beta.1`),有正式版时只在正式版里择优;附件流式落临时文件(`MAX_ASSET_BYTES` 限长),**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验,缺清单 / 缺条目 / 摘要不一致一律拒绝,且不触碰插件缓存与 `installed_plugins.json`。摘要不一致返回结构化 `PluginError::ChecksumMismatch`,CLI 据此补可行动指引。
 - 校验通过的摘要经 `PluginManager::record_checksum` 写入 `InstallationEntry.checksum_sha256`;本地安装不经校验,保持 `None`。
 
 ## 核心文件导航

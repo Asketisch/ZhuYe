@@ -302,21 +302,19 @@ provide un-bypassable audit records and at-rest key protection. Note: auditing c
   (`notifications/tools/list_changed`);
 - **LSP** (`lsp`) — language server integration; activation is driven by
   `[lsp_servers]` config (semantics unchanged), with the `lsp` gated plugin
-  carrying a **coarse switch** (explicit disable turns it fully off — see
-  [plugins/lsp/](../../plugins/lsp/));
+  carrying a **coarse switch** (explicit disable turns it fully off);
 - **Computer-use** (`computer-use`) — screenshot / keyboard-mouse,
 gated by the `real` feature (default is mock; real operations require explicitly enabling the feature);
 - **Git capability family** (`git` / `git-tools`) —
 checkpoint / rewind (tag-based snapshots, still reachable after rewinding) + branch / PR probing;
-- **On-device GGUF memory distillation** (`memory-distill`) — gates `llama-cpp-2` behind the `local-llm` feature and distributes independently via `plugins/memory-distill` (not bundled into the main runtime binary), providing background `TurnSettled` fact extraction, write-time keyword enrichment for BM25/FTS5, and two-stage semantic consolidation;
-- **Local wiki knowledge base** (`kms`) — distributes via `plugins/kms` as an independent plugin MCP server + REST/WebSocket wiki knowledge base;
-- **Browser control & code search shims** (`browser` / `code-search`) — `browser` preserves the browser control interface/discovery shim so external desktop or extension hosts can plug in directly, while `code-search` + `plugins/code-search` integrate local code-index search;
+- **On-device GGUF memory distillation** (`memory-distill`) — gates `llama-cpp-2` behind the `local-llm` feature and distributes independently via `Asketisch/ZhuYe-Plugins` (`memory-distill`, not bundled into the main runtime binary), providing background `TurnSettled` fact extraction, write-time keyword enrichment for BM25/FTS5, and two-stage semantic consolidation;
+- **Local wiki knowledge base** (`kms`) — distributes via `Asketisch/ZhuYe-Plugins` (`kms`) as an independent plugin MCP server + REST/WebSocket wiki knowledge base;
+- **Browser control & code search shims** (`browser` / `code-search`) — `browser` preserves the browser control interface/discovery shim (with its CLI plugin package in `Asketisch/ZhuYe-Plugins`), while `code-search` integrates local/remote code-index search;
 - **WASM component plugin host** (`wasm`) — Wasmtime component
 model, multi-language plugin runtime; 30s deadline, no fs / network / env inheritance;
 - **Verification hook pair** (`verification` / `test_runner`) — off by default;
   enable via either equivalent path: list them explicitly in config `[hooks]
-  enabled`, or install and enable the `verify-hooks` gated plugin (see
-  [plugins/verify-hooks/](../../plugins/verify-hooks/)).
+  enabled`, or enable the `verify-hooks` gated plugin (`verify-hooks@builtin`).
 
 ## Persistence and Recovery (default)
 

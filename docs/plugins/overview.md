@@ -22,56 +22,56 @@
 | MCP server | `mcp_servers` | `.mcp.json`,stdio / streamable-http 工具注入 |
 | WASM 组件工具 | `wasm_tools` | 实现 `zhuye:plugin` WIT 世界的 `.wasm` 文件 |
 
-一个插件可以只挂载其中一类,也可以全部挂载(示例插件
-[`plugins/plugin-demo/`](../../plugins/plugin-demo/) 六类都有)。
+一个插件可以只挂载其中一类,也可以全部挂载(完整示例见
+[Asketisch/ZhuYe-Plugins `plugin-demo`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/plugin-demo))。
 
 安装与启用是两个独立动作:**install 把插件目录复制到
 `~/.zhuye/plugins/cache` 并登记,enable 把插件 id 写进启用列表**;
 引擎启动(或运行中热重载)时按启用列表挂载 —— 装了不等于生效,
 必须 enable。
 
-## 仓库内置插件
+## 独立插件与仓库内源码划分
 
 <!-- BEGIN:DOCS_PLUGINS_ZH -->
-仓库自带 **16** 个插件目录,集中在 [`plugins/`](../../plugins/) 目录(约定见其 README)。下表中的「id」是启用 / 卸载时用的 `name@marketplace` 全名;本地安装时 marketplace 固定为 `inline`:
+所有可分发独立插件已统一迁移至 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)，仅在插件自身新增或变更时按 `<plugin>-v<version>` 独立构建发版，并明确区分适用宿主（`hosts`）；核心引擎源码与桌面端/CLI 复用的底层 integration crate 仍保留在本仓 `crates/integrations/` 下：
 
-| 目录 | 清单名 | id | 源码实现 | 分发 / 获取 | 定位 |
+| 插件 | id | 适用宿主（`hosts`） | 本仓源码 | 分发 / 获取 | 定位 |
 |---|---|---|---|---|---|
-| [`kms/`](../../plugins/kms/) | `kms` | `kms@inline` | [`kms`](../../crates/integrations/kms) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.zip) | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 6 平台插件包发布,或从源码构建) |
-| [`shell/`](../../plugins/shell/) | `shell` | `shell@inline` | [`shell`](../../crates/integrations/shell) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-pc-windows-msvc.zip) | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill,适合 REPL / dev server(独立 6 平台插件包发布,或从源码构建) |
-| [`git-tools/`](../../plugins/git-tools/) | `git-tools` | `git-tools@inline` | [`git-tools`](../../crates/integrations/git-tools) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.zip) | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint(独立 6 平台插件包发布,或从源码构建) |
-| [`computer-use/`](../../plugins/computer-use/) | `computer-use` | `computer-use@inline` | [`computer-use`](../../crates/integrations/computer-use) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.zip) | 屏幕 / 鼠标 / 键盘操作(`--features real`: xcap + enigo,独立 6 平台插件包发布或从源码构建;macOS 需授予屏幕录制与辅助功能权限) |
-| [`memory-distill/`](../../plugins/memory-distill/) | `memory-distill` | `memory-distill@inline` | [`memory-distill`](../../crates/integrations/memory-distill) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.zip) | 端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(`llama-cpp-2` 可选 feature 独立发版,推荐 `LFM2.5-350M-GGUF`;需构建或下载独立插件包) |
-| [`browser/`](../../plugins/browser/) | `browser` | `browser@inline` | [`browser`](../../crates/integrations/browser) | 本地构建 ([`build_browser_plugin.sh`](../../scripts/plugins/build_browser_plugin.sh)) | 受控浏览器接口:提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 接入 shim(页面能力由桌面端 CEF 扩展或外部自研后端承载,需先构建 shim 二进制) |
-| [`code-search/`](../../plugins/code-search/) | `code-search` | `code-search@inline` | [`code-search`](../../crates/integrations/code-search) | 本地构建 ([`build_code_search_plugin.sh`](../../scripts/plugins/build_code_search_plugin.sh)) | 持久化代码索引检索增强（兼容 coidx）:支持 Remote HTTP 与 Local stdio 双模式、布尔/正则/Tree-sitter 符号与多仓库多分支检索（需先构建 shim 二进制） |
-| [`plugin-demo/`](../../plugins/plugin-demo/) | `demo` | `demo@inline` | [`wasm`](../../plugins/plugin-demo/wasm) | 仓库内置示例 | 全能力示例:六类 capability(commands / 子代理 / 技能 / hook / MCP / WASM)各配一个最小可运行样例(目录名 `plugin-demo`,清单名 `demo`) |
-| [`web-search/`](../../plugins/web-search/) | `web-search` | `web-search@inline` | [`web_search.rs`](../../crates/abilities/tools/src/builtins/web/web_search.rs) | 门控型（**默认开**） | `web_search` 工具(Brave API)。**门控型,默认开**;disable 即工具不注册(区别于 `[active].disallowed_tools` 仅隐藏) |
-| [`notebook/`](../../plugins/notebook/) | `notebook` | `notebook@inline` | [`notebook_edit.rs`](../../crates/abilities/tools/src/builtins/fs/notebook_edit.rs) | 门控型（**默认开**） | `notebook_edit` 工具(Jupyter cell 级编辑)。**门控型,默认开** |
-| [`smart-switch/`](../../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | [`smart_switch.rs`](../../crates/abilities/llm/src/smart_switch.rs) | 门控型（**默认开**） | 智能切换编排器:对声明 `check_via` 的凭据周期轮询余额/套餐 API(默认 5 分钟),耗尽提前冷却、充值恢复解除,组级耗尽发 `Routing{group_drained}`。**门控型,默认开** |
-| [`goal-queue/`](../../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`goal`](../../crates/orchestration/goal) | 门控型（默认关） | FIFO 队列模式:启用后注册 `queue` 工具并启动队列 driver(**门控型,默认关**;常规自验证目标循环已由默认开启的 `goal-mode` 内置插件提供) |
-| [`verify-hooks/`](../../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | [`builtins`](../../crates/abilities/hooks/src/builtins) | 门控型（默认关） | `verification` / `test_runner` 校验双 hook 的插件启用路径。**门控型,默认关**(双路径:与 config `[hooks] enabled` 等价) |
-| [`lsp/`](../../plugins/lsp/) | `lsp` | `lsp@inline` | [`lsp`](../../crates/integrations/lsp) | 门控型（默认关） | LSP 集成的**粗粒度开关**与文档载体:激活始终由 `[lsp_servers]` 配置驱动;disable 即整体关闭。**门控型** |
-| [`model-routing/`](../../plugins/model-routing/) | `model-routing` | `model-routing@inline` | [`model-routing`](../../crates/integrations/model-routing) | 进程内 `RuntimePlugin`（**默认开**） | 自动切换模型插件:`TierRouter` 启发式分级与迟滞防抖、`effort` 映射、`fallbacks` 降级、配额冷却与 `models.dev` 后台刷新(**进程内 RuntimePlugin,默认开,支持热重载**) |
-| [`background-watch/`](../../plugins/background-watch/) | `background-watch` | `background-watch@inline` | [`background_watch.rs`](../../crates/resources/plugin/src/background_watch.rs) | 进程内 `RuntimePlugin`（**默认开**） | 后台进程完成事件监听插件:事件驱动 `background_wait` / `background_kill` 工具、防轮询提示钩子与空闲期自动唤醒续跑(**进程内 RuntimePlugin,默认开,支持热重载**) |
+| `kms` | `kms@inline` | `cli`, `desktop` | [`kms`](../../crates/integrations/kms) | `zhuye plugin install-release kms` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 6 平台插件包) |
+| `shell` | `shell@inline` | `cli`, `desktop` | [`shell`](../../crates/integrations/shell) | `zhuye plugin install-release shell` | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill |
+| `git-tools` | `git-tools@inline` | `cli`, `desktop` | [`git-tools`](../../crates/integrations/git-tools) | `zhuye plugin install-release git-tools` | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint |
+| `computer-use` | `computer-use@inline` | `cli`, `desktop` | [`computer-use`](../../crates/integrations/computer-use) | `zhuye plugin install-release computer-use` | 屏幕 / 鼠标 / 键盘操作(`xcap` + `enigo`;macOS 需授予屏幕录制与辅助功能权限) |
+| `memory-distill` | `memory-distill@inline` | `cli`, `desktop` | [`memory-distill`](../../crates/integrations/memory-distill) | `zhuye plugin install-release memory-distill` | 端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(推荐 `LFM2.5-350M-GGUF`) |
+| `code-search` | `code-search@inline` | `cli`, `desktop` | [`code-search`](../../crates/integrations/code-search) | `zhuye plugin install-release code-search` | 持久化代码索引检索增强（兼容 `coidx` Remote HTTP 与 Local stdio 双模式） |
+| `browser` | `browser@inline` | `cli`（CLI 专属） | [`browser`](../../crates/integrations/browser) | `zhuye plugin install-release browser` | 受控浏览器 MCP / `DevToolsActivePort` 发现 shim（桌面端自带内置 CEF 扩展，无需该插件） |
+| `demo` (`plugin-demo`) | `demo@inline` | `cli`, `desktop` | [`wasm`](../../crates/resources/wasm) | `zhuye plugin install-release plugin-demo` | 全能力示例:commands / 子代理 / 技能 / hook / MCP / WASM 六类样例（纯 WASM + 声明，归档目标 `any`） |
+| `remote-connect` | `remote-connect@inline` | `desktop`（Desktop 专属） | — | `ZhuYe-Desktop` / `ZhuYe-Plugins` | GUI 桌面端 SSH / 远程会话侧栏守护包；CLI `install-release` 会因 `hosts` 不含 `"cli"` 自动拒绝 |
+| `web-search` | `web-search@builtin` | 内置门控（**默认开**） | [`web_search.rs`](../../crates/abilities/tools/src/builtins/web/web_search.rs) | 内置，无需 install | `web_search` 工具(Brave API)。disable 即工具不注册 |
+| `notebook` | `notebook@builtin` | 内置门控（**默认开**） | [`notebook_edit.rs`](../../crates/abilities/tools/src/builtins/fs/notebook_edit.rs) | 内置，无需 install | `notebook_edit` 工具(Jupyter cell 级编辑) |
+| `smart-switch` | `smart-switch@builtin` | 内置门控（**默认开**） | [`smart_switch.rs`](../../crates/abilities/llm/src/smart_switch.rs) | 内置，无需 install | 智能切换编排器:周期轮询 `check_via` 凭据余额/套餐，耗尽提前冷却、充值恢复解除 |
+| `goal-queue` | `goal-queue@builtin` | 内置门控（默认关） | [`goal`](../../crates/orchestration/goal) | 内置，无需 install | FIFO 队列模式:启用后注册 `queue` 工具并启动队列 driver |
+| `verify-hooks` | `verify-hooks@builtin` | 内置门控（默认关） | [`builtins`](../../crates/abilities/hooks/src/builtins) | 内置，无需 install | `verification` / `test_runner` 校验双 hook 的插件启用路径 |
+| `lsp` | `lsp@builtin` | 内置门控（默认关） | [`lsp`](../../crates/integrations/lsp) | 内置，无需 install | LSP 集成的**粗粒度开关**（实际配置由 `[lsp_servers]` 驱动） |
+| `model-routing` | `model-routing@builtin` | 进程内 `RuntimePlugin`（**默认开**） | [`model-routing`](../../crates/integrations/model-routing) | 内置，支持热重载 | 自动切换模型插件:`TierRouter` 分级、`effort` 映射、`fallbacks`、配额冷却与 `models.dev` 刷新 |
+| `background-watch` | `background-watch@builtin` | 进程内 `RuntimePlugin`（**默认开**） | [`background_watch.rs`](../../crates/resources/plugin/src/background_watch.rs) | 内置，支持热重载 | 后台进程完成事件监听插件:`background_wait` / `background_kill`、防轮询钩子与空闲唤醒 |
 <!-- END:DOCS_PLUGINS_ZH -->
 
 ### 预编译插件平台与架构覆盖
 
-上述 **5 个预编译独立插件**均按「`bin/<target-triple>/` 多架构共存」规范打包（纯声明或 WASM 插件与宿主 OS/架构无关）：
+`Asketisch/ZhuYe-Plugins` 中的预编译插件按「`bin/<target-triple>/` 多架构共存」规范打包（纯声明或 WASM 插件与宿主 OS/架构无关，归档目标标识为 `any`）：
 
-| 操作系统 | 架构 | Target Triple | 归档格式 | 插件覆盖与系统基线 |
+| 操作系统 | 架构 | Target Triple | 归档格式 | 说明 |
 |---|---|---|---|---|
-| macOS | `arm64` / `x86_64` | `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 全部 5 个（`memory-distill` `arm64` 含 Metal） |
-| Linux | `x86_64` / `aarch64` | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | 全部 5 个（`x86_64` 常规插件 glibc ≥ 2.35；`aarch64` 与 `computer-use` 需 glibc ≥ 2.39） |
-| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.tar.gz` / `.zip` | 全部 5 个 |
-| Windows | `arm64` | `aarch64-pc-windows-msvc` | `.tar.gz` / `.zip` | `kms` / `shell` / `git-tools` / `computer-use`（`memory-distill` 暂未纳入 Release 正式矩阵，可源码构建） |
+| macOS | `arm64` / `x86_64` | `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 覆盖 `cli` / `desktop` 全部二进制插件（`memory-distill` `arm64` 含 Metal） |
+| Linux | `x86_64` / `aarch64` | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | glibc ≥ 2.35（`aarch64` 与 `computer-use` 等需 glibc ≥ 2.39） |
+| Windows | `x86_64` / `arm64` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `.tar.gz` / `.zip` | 全平台插件归档随 `Asketisch/ZhuYe-Plugins` 独立 Tag 发版 |
 
 ### 门控型与进程内 RuntimePlugin 插件
 
 `BUNDLED_PLUGIN_DEFAULTS`（定义于 `crates/resources/plugin/src/bundled.rs`，共 **23 项**）统一管理所有门控型插件与内置进程内 `RuntimePlugin` 的默认开关；可通过 `[plugins].profile`（`"standard"` 默认全开启 / `"pure"` 纯基座内核）、`[plugins].disabled_plugins`、CLI 旗标 `--plugin-profile` / `--disable-plugin` 或 `zhuye plugin disable <name>` 关闭（内置插件无需预先 `install` 即可直接 `list` / `info` / `enable` / `disable`）：
 
 - **默认开（门控型）**：`web-search`、`notebook`、`smart-switch`（可配置余额/套餐主动轮询；无 quota 声明时零开销）。
-- **默认关（门控型）**：`goal-queue`（FIFO `queue` 队列与 driver，与常规 `goal-mode` 分离）、`verify-hooks`、`lsp`、`tool-defer`（`BUNDLED_PLUGIN_DEFAULTS` 进程内门控项，无独立 `plugins/tool-defer/` 目录；`enable` 后按需启用对应工具或挂接）。
+- **默认关（门控型）**：`goal-queue`（FIFO `queue` 队列与 driver，与常规 `goal-mode` 分离）、`verify-hooks`、`lsp`、`tool-defer`（`BUNDLED_PLUGIN_DEFAULTS` 进程内门控项；`enable` 后按需启用对应工具或挂接）。
 - **默认开（进程内 `RuntimePlugin` 套件，由 `zhuye_session::default_runtime_plugins` 统一装配并支持配置热重载，共 16 项）**：
 
 | 插件名 | 能力与暴露工具 | 说明 |
@@ -119,10 +119,11 @@
 | `show` | `<id>` | 打印该插件安装目录里的 `plugin.toml` 原文（目前仅读取 `plugin.toml`） |
 
 ```bash
-# 1. 安装:本地目录(或从已注册 marketplace 装 name@marketplace)
-zhuye plugin install plugins/plugin-demo          # 本地安装,id 为 name@inline
-zhuye plugin install plugins/plugin-demo --scope local   # 指定作用域(默认 user)
-zhuye plugin install formatter@my-tools           # 从已注册 marketplace 装(含依赖闭包)
+# 1. 安装:从 Asketisch/ZhuYe-Plugins Release 直装、本地目录或已注册 marketplace 安装
+zhuye plugin install-release kms                   # 默认查 Asketisch/ZhuYe-Plugins 索引并校验 SHA256SUMS.txt
+zhuye plugin install ./my-local-plugin             # 本地安装,id 为 name@inline
+zhuye plugin install ./my-local-plugin --scope local   # 指定作用域(默认 user)
+zhuye plugin install formatter@my-tools            # 从已注册 marketplace 装(含依赖闭包)
 
 # 2. 启用:写进 ~/.zhuye/config.toml 的 [plugins].enabled_plugins
 zhuye plugin enable demo@inline
@@ -226,9 +227,8 @@ zhuye plugin marketplace remove local-mkt
 ② stderr 日志 —— 单插件 / 单能力失败只 `tracing::warn!`
 (如 hook 未知事件名、缺 command、MCP server 启动失败都在这里);
 ③ 二进制 / 外部运行时类插件(`computer-use` / `git-tools` / `shell` /
-`kms` / `memory-distill` / `code-search`)确认已跑对应构建脚本
-(`./scripts/build_*_plugin.sh`；其中 `memory-distill` 还需本地 `.gguf`
-模型，`code-search` 需远程服务或本机 `coidx` 索引器),否则
+`kms` / `memory-distill` / `code-search`)确认来自 `Asketisch/ZhuYe-Plugins` 的对应平台包或已本地构建（其中 `memory-distill` 还需本地 `.gguf`
+模型，`code-search` 需远程服务或本机 `coidx` 索引器）,否则
 `${PLUGIN_ROOT}/bin/...` 指向缺失文件;④ CLI 改完 enable / disable
 后重启 `zhuye exec`(CLI 不跨进程热重载)。
 
@@ -239,4 +239,4 @@ zhuye plugin marketplace remove local-mkt
 | [marketplace.md](marketplace.md) | marketplace:manifest 格式、来源类型、发布与刷新流程 |
 | [dev-guide.md](dev-guide.md) | 插件开发:manifest 字段、capability 声明、安全模型、WASM 多语言 |
 | [architecture.md](../architecture/architecture.md) | 六层架构与 `plugin` 定位 |
-| [plugins/README.md](../../plugins/README.md) | 仓库自带插件目录与约定 |
+| [Asketisch/ZhuYe-Plugins](https://github.com/Asketisch/ZhuYe-Plugins) | 独立插件发布仓库与各宿主 插件矩阵 |

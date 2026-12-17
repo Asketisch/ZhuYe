@@ -220,15 +220,8 @@ if [ "$ZHUYE_MODE" = "full" ]; then
         # 统一用 ZHUYE_DOCKER_RELEASE_JOBS（默认 2）限制 release 链接并发并分步修剪 build 中间目录防爆盘；
         # 整体放在子 shell 中确保 trap EXIT 在成功或失败返回时都清理临时目录。
         export CARGO_BUILD_JOBS="$REL_JOBS"
-        HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
         # 修复原因: 统一沿用 RUSTFLAGS="-D warnings"，使 build.sh --dist 直接复用 release-bins 编译缓存。
         RUSTFLAGS="-D warnings" ./scripts/dist/build.sh --dist
-        RUSTFLAGS="-D warnings" cargo build --release --locked -p kms -p shell -p git-tools --bins
-        for p in kms shell git-tools; do
-            ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/release --target "$HOST_TRIPLE" --package
-        done
-        ./scripts/plugins/build_computer_use_plugin.sh --package
-        ./scripts/plugins/build_memory_distill_plugin.sh --cpu-only --static-stdcxx --package
 
         # 修复原因: release-sdks.yml 会向 sdks/python/zhuye/bin 拷贝二进制并改写 sdks/typescript/package.json，
         # 在独立临时目录执行以保证宿主绑定挂载工作区零污染。
@@ -374,12 +367,8 @@ else
     RUSTFLAGS="-D warnings" cargo xwin check --workspace --exclude py --locked --target x86_64-pc-windows-msvc
 fi
 if [ "$ZHUYE_WITH_PKG" = "true" ]; then
-    echo "── [core/win-x64] cargo xwin build --release + 插件打包校验 ──"
-    CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}" RUSTFLAGS="-D warnings" cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p cli -p kms -p shell -p git-tools --bins
-    CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}" RUSTFLAGS="-D warnings" cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p computer-use --features real --bins
-    for p in kms shell git-tools computer-use; do
-        ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/x86_64-pc-windows-msvc/release --target x86_64-pc-windows-msvc --package
-    done
+    echo "── [core/win-x64] cargo xwin build --release (CLI) ──"
+    CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}" RUSTFLAGS="-D warnings" cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p cli --bins
 fi
 rm -rf /workspace/target/x86_64-pc-windows-msvc/*/build /workspace/target/x86_64-pc-windows-msvc/*/incremental 2>/dev/null || true
 EOF
@@ -407,13 +396,9 @@ set -euo pipefail
         cargo check --workspace --exclude py --locked --target aarch64-pc-windows-msvc
     fi
     if [ "$ZHUYE_WITH_PKG" = "true" ]; then
-        echo "── [core/win-arm64] cargo xwin build --release + 插件打包校验 ──"
+        echo "── [core/win-arm64] cargo xwin build --release (CLI) ──"
         export CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}"
-        cargo build --release --locked --target aarch64-pc-windows-msvc -p cli -p kms -p shell -p git-tools --bins
-        cargo build --release --locked --target aarch64-pc-windows-msvc -p computer-use --features real --bins
-        for p in kms shell git-tools computer-use; do
-            ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/aarch64-pc-windows-msvc/release --target aarch64-pc-windows-msvc --package
-        done
+        cargo build --release --locked --target aarch64-pc-windows-msvc -p cli --bins
     fi
 )
 rm -rf /workspace/target/aarch64-pc-windows-msvc/*/build /workspace/target/aarch64-pc-windows-msvc/*/incremental 2>/dev/null || true

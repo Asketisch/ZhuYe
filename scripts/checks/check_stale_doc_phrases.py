@@ -63,7 +63,6 @@ SCAN_GLOBS = (
     "crates/**/AGENTS.md",
     "sdks/*.md",
     "sdks/*/README.md",
-    "plugins/*.md",
     "tests/COVERAGE.md",
 )
 

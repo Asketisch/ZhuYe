@@ -1164,7 +1164,7 @@ def stage_repo_plugin(
     覆写会导致内核签名缓存失效、后续启动直接 SIGKILL。此处统一拷入 `env.work`
     下的独立副本并以临时文件 + `os.replace` 原子落位。
     """
-    src_dir = os.path.join(REPO_ROOT, "plugins", plugin_dir_name)
+    src_dir = os.path.join(REPO_ROOT, "tests", "fixtures", "plugins", plugin_dir_name)
     staged_dir = os.path.join(env.work, f"staged-{plugin_dir_name}")
     if os.path.exists(staged_dir):
         shutil.rmtree(staged_dir)

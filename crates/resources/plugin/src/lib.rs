@@ -77,7 +77,8 @@ pub use native::{
 };
 pub use privacy_masking::{PrivacyMaskingConfig, PrivacyMaskingPlugin, PrivacyVault};
 pub use release::{
-    CHECKSUM_FILE, DEFAULT_API_BASE, ParsedAsset, ReleaseAsset, ReleaseInstall, ReleaseLocator,
+    CATALOG_RELEASE_TAG, CHECKSUM_FILE, DEFAULT_API_BASE, DEFAULT_PLUGIN_REPO, PLUGIN_INDEX_FILE,
+    PLUGIN_REPO_ENV, ParsedAsset, ReleaseAsset, ReleaseInstall, ReleaseLocator,
     install_from_release, parse_plugin_asset, parse_sha256_sums, select_asset, sha256_file,
     verify_against_sums,
 };

@@ -351,44 +351,17 @@ stage_host_e2e() {
 }
 
 stage_macos_pkg() {
-    local host_triple p
+    local host_triple
     host_triple="$(rustc -vV | sed -n 's/^host: //p')"
     run_step "macOS 原生 CLI 打包 (${host_triple}, --dist)" "$ROOT/scripts/dist/build.sh" --dist
-    run_step "macOS 原生核心插件编译 (kms / shell / git-tools)" \
-        cargo build --release -p kms -p shell -p git-tools --bins
-    for p in kms shell git-tools; do
-        run_step "macOS 原生插件打包 ($p)" \
-            "$ROOT/scripts/plugins/package_plugin.sh" --plugin "$p" --from-target-dir target/release --target "$host_triple" --package
-    done
-    run_step "macOS 原生 computer-use 插件打包 (--features real)" \
-        "$ROOT/scripts/plugins/build_computer_use_plugin.sh" --target "$host_triple" --package
-    run_step "macOS 原生 memory-distill 插件打包" \
-        "$ROOT/scripts/plugins/build_memory_distill_plugin.sh" --package
 
     if [ "$host_triple" = "aarch64-apple-darwin" ] && rustup target list --installed 2>/dev/null | grep -qx "x86_64-apple-darwin"; then
         run_step "macOS x86_64 全仓交叉检查 (exclude py)" \
             env RUSTFLAGS="-D warnings" cargo check --workspace --exclude py --target x86_64-apple-darwin
         run_step "macOS x86_64 CLI 交叉打包 (--dist --target=x86_64-apple-darwin)" \
             "$ROOT/scripts/dist/build.sh" --dist --target=x86_64-apple-darwin
-        run_step "macOS x86_64 核心插件交叉编译 (kms / shell / git-tools)" \
-            cargo build --release --target x86_64-apple-darwin -p kms -p shell -p git-tools --bins
-        for p in kms shell git-tools; do
-            run_step "macOS x86_64 插件交叉打包 ($p)" \
-                "$ROOT/scripts/plugins/package_plugin.sh" --plugin "$p" --from-target-dir target/x86_64-apple-darwin/release --target x86_64-apple-darwin --package
-        done
-        run_step "macOS x86_64 computer-use 插件交叉打包" \
-            "$ROOT/scripts/plugins/build_computer_use_plugin.sh" --target x86_64-apple-darwin --package
-        run_step "macOS x86_64 memory-distill 插件交叉打包 (--cpu-only)" \
-            "$ROOT/scripts/plugins/build_memory_distill_plugin.sh" --target x86_64-apple-darwin --cpu-only --package
     else
         echo "  提示: 跳过 x86_64-apple-darwin 交叉检查（宿主非 arm64 或未装该 target）"
-    fi
-
-    if rustup target list --installed 2>/dev/null | grep -qx "wasm32-wasip2"; then
-        run_step "WASM 样例编译检查 (zhuye-demo-hook)" \
-            cargo check --manifest-path "$ROOT/plugins/plugin-demo/wasm/rust/zhuye-demo-hook/Cargo.toml" --target wasm32-wasip2
-        run_step "WASM 样例编译检查 (zhuye-demo-tool)" \
-            cargo check --manifest-path "$ROOT/plugins/plugin-demo/wasm/rust/zhuye-demo-tool/Cargo.toml" --target wasm32-wasip2
     fi
 }
 

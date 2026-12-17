@@ -4,7 +4,7 @@
 
 ## 本 crate 是什么
 
-基于本地 GGUF 小模型（推荐 `LiquidAI/LFM2.5-350M-GGUF`，接口模型无关）与 `llama-cpp-2` 的**写侧记忆沉淀与语义整理引擎**，对应独立发布插件 `plugins/memory-distill/`，**不进 SDK facade**，也不随主 agent 同步发版。
+基于本地 GGUF 小模型（推荐 `LiquidAI/LFM2.5-350M-GGUF`，接口模型无关）与 `llama-cpp-2` 的**写侧记忆沉淀与语义整理引擎**，对应独立插件 `memory-distill`（在 `Asketisch/ZhuYe-Plugins` 独立发布），**不进 SDK facade**，也不随主 agent 同步发版。
 
 核心分工：**读侧零新增延迟**（继续由主循环经 `bm25` / SQLite FTS5 召回），本 crate 专注：
 1. `TurnSettled` 后异步读取本轮脱敏 rollout 对话，用 GBNF 约束解码沉淀结构化事实与中英文检索锚点（反哺既有 BM25/FTS5）；
@@ -51,4 +51,4 @@
 
 - [crates/integrations/AGENTS.md](../AGENTS.md) —— 外部系统接入层契约
 - [docs/architecture/features.md](../../../docs/architecture/features.md) —— 形态判断决策矩阵
-- [plugins/memory-distill/README.md](../../../plugins/memory-distill/README.md) —— 安装、独立发布与模型许可说明
+- [docs/plugins/overview.md](../../../docs/plugins/overview.md) —— 插件总览与独立发布仓库 `Asketisch/ZhuYe-Plugins` 说明

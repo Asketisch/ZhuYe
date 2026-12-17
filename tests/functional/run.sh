@@ -35,10 +35,10 @@ if require_cmd python3 && python3 -m pytest --version >/dev/null 2>&1; then
         echo "  [FAIL] 缺少可执行的 mock MCP server:$ROOT/target/debug/mock_mcp_server" >&2
         exit 1
     fi
-    for path in "$ROOT/plugins/plugin-demo/bin/zhuye-demo-tool.wasm" \
-        "$ROOT/plugins/plugin-demo/bin/zhuye-demo-hook.wasm" \
-        "$ROOT/plugins/kms" \
-        "$ROOT/plugins/computer-use" "$ROOT/plugins/shell" "$ROOT/plugins/git-tools" "$ROOT/plugins/memory-distill"; do
+    for path in "$ROOT/tests/fixtures/plugins/plugin-demo/bin/zhuye-demo-tool.wasm" \
+        "$ROOT/tests/fixtures/plugins/plugin-demo/bin/zhuye-demo-hook.wasm" \
+        "$ROOT/tests/fixtures/plugins/kms" \
+        "$ROOT/tests/fixtures/plugins/computer-use" "$ROOT/tests/fixtures/plugins/shell" "$ROOT/tests/fixtures/plugins/git-tools" "$ROOT/tests/fixtures/plugins/memory-distill"; do
         if [ ! -e "$path" ]; then
             echo "  [FAIL] 缺少能力测试资源:$path" >&2
             exit 1

@@ -393,9 +393,9 @@ def test_K9_plugins选项_显式加载并上报PluginLoaded(env_home: Path) -> N
 
     from zhuye import ZhuyeAgentOptions
 
-    plugin_dir = Path(__file__).resolve().parents[2] / "plugins" / "plugin-demo"
+    plugin_dir = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "plugins" / "plugin-demo"
     if not plugin_dir.is_dir():
-        pytest.skip("plugins/plugin-demo 不存在(仓库不完整?)")
+        pytest.skip("tests/fixtures/plugins/plugin-demo 不存在(仓库不完整?)")
 
     # 先把 demo 插件装入隔离 HOME(等价 zhuye plugin install)。
     subprocess.run(

@@ -19,7 +19,7 @@ import check_release_ready  # noqa: E402
 class ReleaseGateTest(unittest.TestCase):
     """覆盖 tag 解析、远端工作流判定、本地版本校验与 pre-push 钩子行为。"""
 
-    def test_tag解析覆盖主发版与独立插件并拒绝非法命名(self) -> None:
+    def test_tag解析覆盖主发版并拒绝独立插件迁移前旧命名(self) -> None:
         main_target = check_release_ready.parse_tag_target("v0.1.27")
         self.assertEqual(main_target.kind, "main")
         self.assertEqual(main_target.version, "0.1.27")
@@ -28,22 +28,14 @@ class ReleaseGateTest(unittest.TestCase):
             ["CI", "docs-gate", "release", "release-sdks"],
         )
 
-        md_target = check_release_ready.parse_tag_target("plugin-memory-distill-v0.2.0")
-        self.assertEqual(md_target.plugin, "memory-distill")
-        self.assertEqual(
-            [w.workflow_name for w in md_target.workflows],
-            ["CI", "docs-gate", "Release Plugin memory-distill"],
-        )
-
-        kms_target = check_release_ready.parse_tag_target("plugin-kms-v0.1.0")
-        self.assertEqual(kms_target.plugin, "kms")
-        single_spec = next(
-            w for w in kms_target.workflows if w.workflow_name == "Release Single Plugin"
-        )
-        self.assertEqual(single_spec.required_job_substring, "Build kms (")
-
-        for bad in ("v1", "0.1.27", "plugin-unknown-v0.1.0", "plugin-kms-0.1.0"):
-            with self.assertRaises(ValueError, msg=f"应拒绝非法 tag: {bad}"):
+        for bad in (
+            "v1",
+            "0.1.27",
+            "plugin-kms-v0.1.0",
+            "plugin-memory-distill-v0.2.0",
+            "plugin-unknown-v0.1.0",
+        ):
+            with self.assertRaises(ValueError, msg=f"应拒绝非法或已迁移 tag: {bad}"):
                 check_release_ready.parse_tag_target(bad)
 
     def test_远端运行状态判定覆盖取消重跑和单插件隔离(self) -> None:
@@ -126,32 +118,6 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertFalse(ok_fail)
         sdks_state = next(s for s in statuses_fail if s.spec.workflow_name == "release-sdks")
         self.assertEqual(sdks_state.state, "fail")
-
-        # 场景3: 参数化 Release Single Plugin 仅有 kms 成功时，不得放行 shell tag
-        shell_target = check_release_ready.parse_tag_target("plugin-shell-v0.1.0")
-        plugin_runs = [
-            *runs_ok[:2],
-            {
-                "databaseId": 20,
-                "workflowName": "Release Single Plugin",
-                "status": "completed",
-                "conclusion": "success",
-                "event": "workflow_dispatch",
-                "headBranch": "main",
-                "createdAt": "2026-12-14T10:30:00Z",
-                "url": "https://example.com/20",
-            },
-        ]
-        ok_shell, statuses_shell = check_release_ready.evaluate_workflow_runs(
-            plugin_runs,
-            shell_target.workflows,
-            job_fetcher=lambda _rid: ["Resolve plugin target", "Build kms (aarch64-apple-darwin)"],
-        )
-        self.assertFalse(ok_shell)
-        single_status = next(
-            s for s in statuses_shell if s.spec.workflow_name == "Release Single Plugin"
-        )
-        self.assertEqual(single_status.state, "missing")
 
     def test_当前仓库版本一致性校验与漂移拦截(self) -> None:
         versions = check_release_ready.read_main_versions(ROOT)
@@ -236,14 +202,15 @@ class ReleaseGateTest(unittest.TestCase):
             release_job_block,
         )
         self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", release_job_block)
-
-        for wf in (
+        # 独立插件发布已迁移至 ZhuYe-Plugins，主仓不再保留 release-plugin*.yml
+        for removed in (
             ".github/workflows/release-plugin.yml",
             ".github/workflows/release-plugin-memory-distill.yml",
         ):
-            block = (ROOT / wf).read_text(encoding="utf-8").split("  publish-release:", 1)[1]
-            self.assertNotIn("runs-on: ubuntu-latest\n    if: startsWith(github.ref", block)
-            self.assertIn("if: startsWith(github.ref, 'refs/tags/plugin-", block)
+            self.assertFalse(
+                (ROOT / removed).exists(),
+                f"已迁移至 ZhuYe-Plugins 的工作流不应继续保留: {removed}",
+            )
 
         # create_tag.sh 无模式参数时应提示两段式用法并退出非 0
         bare = subprocess.run(

@@ -52,9 +52,9 @@ async fn mount_and_lookup(
     home: &std::path::Path,
     ws: &std::path::Path,
 ) -> anyhow::Result<zhuye_plugin::SharedPluginRuntime> {
-    // 真实安装示例插件(复制进隔离 HOME 的 plugins cache)。
-    let demo =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../plugins/plugin-demo");
+    // 真实安装示例插件测试夹具(复制进隔离 HOME 的 plugins cache)。
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/plugins/plugin-demo");
     let plugins_root = home.join(".zhuye").join("plugins");
     let mut manager = zhuye_plugin::PluginManager::load(&plugins_root)?;
     manager.install_local(
