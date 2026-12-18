@@ -480,6 +480,10 @@ npm run typecheck    # tsc --noEmit
 npm test             # protocol-layer vitest (mock serve, offline)
 ```
 
+> Running the tests locally requires Node >= 20.19 (the `vite` 7 engines
+> floor; CI runs on Node 20 / 22 / 24). The Node requirement for SDK
+> consumers is unchanged (`engines: >=18`).
+
 The mock serve process is run directly on Node by an embedded test
 script and does not depend on a real `zhuye` binary — fully
 offline, no network / API key needed. Coverage: handshake, prompt

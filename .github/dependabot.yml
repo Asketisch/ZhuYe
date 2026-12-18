@@ -15,8 +15,18 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 3
   # TS SDK 的 npm 依赖:只收补丁与次版本。major 升级需要人工改代码
-  # (实测 vitest 1→5 / vite→8 要求 @types/node >=22.12.0,与项目当前的
-  # ^20.11.0 冲突,CI 必红),一律交给维护窗口手工处理。
+  # (实测 vitest 5 / vite 8 要求 Node >=22.12 且 peer @types/node >=22,
+  # 与本仓库 CI 的 Node 20 + @types/node ^20.11.0 冲突,`npm ci` 直接
+  # ERESOLVE 必红),一律交给维护窗口手工处理。
+  #
+  # 当前基线(2026-12-18 手工升级):vitest ^3.2.4 + vite ^7.3.8 —— vite
+  # 5.4.21 命中 critical 公告 GHSA-p4f5-76q4-ffq7(dev server 远程代码
+  # 执行,修复版 6.4.6+ / 7.3.8+ / 8.1.7+)。7.3.8 同时满足 Node ^20.19,
+  # 故不动 CI 的 Node 版本即可闭环。vite 显式钉版本是安全基线的可见化。
+  #
+  # 注意:**安全更新不受上面的 ignore 约束** —— 出现新的 vite 安全公告时
+  # 仍会自动提 major PR,那类 PR 需人工复核后再合(通常伴随 Node 版本
+  # 升级一起做,别直接点 merge)。
   - package-ecosystem: "npm_and_yarn"
     directory: "/sdks/typescript"
     schedule:

@@ -406,6 +406,9 @@ npm run typecheck    # tsc --noEmit
 npm test             # 协议层 vitest(mock serve,离线)
 ```
 
+> 本地跑测试需 Node ≥ 20.19(`vite` 7 的 engines 下限;CI 的 Node 20 / 22 / 24
+> 均可)。SDK 本身对使用者的 Node 要求不变(`engines: >=18`)。
+
 mock serve 进程由测试内嵌脚本直接跑在 Node 上,不依赖真 `zhuye` 二进制 ——
 完全离线,不需要网络/API key。覆盖:握手、prompt 聚合、远程工具、未知
 事件降级、`side_channel_*` 新变体透传与查询 Op(`query_side_channels` →
