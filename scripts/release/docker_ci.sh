@@ -193,7 +193,8 @@ if [ "$ZHUYE_MODE" = "full" ]; then
             tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality \
             tests.eval.test_policy tests.verification.test_differential \
             tests.test_cross_platform_guards tests.test_release_gate \
-            tests.test_workflow_guards tests.test_dependency_mirror tests.test_verify_scripts
+            tests.test_workflow_guards tests.test_dependency_mirror tests.test_plugin_path_guards \
+            tests.test_verify_scripts
     }
 
     sync_ts_node_modules() {

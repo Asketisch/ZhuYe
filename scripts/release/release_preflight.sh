@@ -102,6 +102,9 @@ RUNNER_TESTS=(
   tests.test_cross_platform_guards
   tests.test_workflow_guards
   tests.test_dependency_mirror
+  # 修复依据：9f3409f0 下沉插件路径守卫新增 tests.test_plugin_path_guards（ci.yml runner 已含），
+  # Twin Guard（tests.test_verify_scripts）要求本地门禁与 ci.yml 同步覆盖，漏加则发版 preflight 必红。
+  tests.test_plugin_path_guards
   tests.test_verify_scripts
 )
 # 单测调用 pre-push 门禁时跳过自我递归，避免嵌套无限重入。

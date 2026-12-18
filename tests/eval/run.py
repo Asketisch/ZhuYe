@@ -49,6 +49,35 @@ def failure_status(reason: str) -> str:
     )) else "fail"
 
 
+def _sandbox_interpreter_roots(executable: str, host_home: Path) -> list[str]:
+    """沿符号链接逐跳收集解释器执行链的只读放行前缀（路径字面、不展开）。
+
+    修复依据：Seatbelt 按路径字面匹配，exec 链上会出现未展开的符号链接别名
+    （如 uv 的 cpython-312 → cpython-3.12.14），对 resolve() 后真实前缀的放行
+    覆盖不到别名路径，导致 HOME 下安装的解释器（venv / uv 默认布局）在沙箱内
+    execvp 报 EPERM（exit 71）。逐跳放行文件、父目录与祖父目录，把 HOME 内的
+    暴露面限制在解释器安装链必需的路径上。
+    """
+    roots: list[str] = []
+    path = Path(executable)
+    if not path.is_absolute():
+        # 裸命令名由 PATH 解析（通常 /usr/bin、/opt/homebrew），不在 HOME 内，无需放行。
+        return roots
+    seen: set[Path] = set()
+    while len(seen) < 16:  # 防御：异常超长或成环的符号链接链直接截断。
+        if path in seen:
+            break
+        seen.add(path)
+        for cand in (path.parent.parent, path.parent, path):
+            text = str(cand)
+            if cand.is_relative_to(host_home) and text not in roots:
+                roots.append(text)
+        if not path.is_symlink():
+            break
+        path = path.parent / os.readlink(path)
+    return roots
+
+
 def sandbox_command(workspace: Path, command: list[str]) -> list[str]:
     """对模型生成的程序强制系统沙箱,禁止网络和工作区外写入。"""
     workspace = workspace.resolve()
@@ -56,10 +85,19 @@ def sandbox_command(workspace: Path, command: list[str]) -> list[str]:
     if workspace == host_home or host_home in workspace.parents:
         raise EvaluationInfrastructureError("评测临时工作区不能位于宿主 HOME 内")
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        # 修复依据：解释器常安装在宿主 HOME 下（uv 管理 ~/.local、项目内 .venv 等），
+        # 裸 deny 读 HOME 会连解释器二进制、标准库与动态库一并拒绝，沙箱冒烟恒以 exit 71 失败。
+        # 解释器安装目录（sys.prefix / sys.base_prefix，含标准库）属于基础设施而非用户敏感数据；
+        # Seatbelt 后匹配优先，放行规则置于 HOME deny 之后，仅覆盖解释器安装链与安装树的只读。
         profile = ('(version 1)(allow default)(deny network*)(deny process-fork)'
                    '(deny file-write*)(allow file-write* (subpath '
                    + json.dumps(str(workspace)) + '))(allow file-write* (literal "/dev/null"))'
                    '(deny file-read* (subpath ' + json.dumps(str(host_home)) + '))')
+        read_roots = dict.fromkeys(
+            [str(Path(sys.prefix).resolve()), str(Path(sys.base_prefix).resolve()),
+             *_sandbox_interpreter_roots(command[0], host_home)])
+        for root in read_roots:
+            profile += '(allow file-read* (subpath ' + json.dumps(root) + '))'
         return ["/usr/bin/sandbox-exec", "-p", profile, *command]
     if sys.platform.startswith("linux"):
         bubblewrap = shutil.which("bwrap")

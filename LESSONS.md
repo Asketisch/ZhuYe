@@ -29,6 +29,16 @@
 - 已落地:`release.yml` 与 `release-sdks.yml` 的演练共用 group `dryrun-release-slot`(tag 发版各自独立),串行后 release-sdks 还能命中 release.yml 落下的 `release-cli` 共享缓存。
 - Seen 1× (2026-12-17).
 
+**新增 runner-tests 模块必须同轮同步三处清单：ci.yml、release_preflight.sh、docker_ci.sh（Twin Guard 只在本地门禁跑，CI 不覆盖）。**
+- 证据：`9f3409f0`（2026-12-18）下沉插件路径守卫时把 `tests.test_plugin_path_guards` 加进了 ci.yml 的 `python -m unittest` runner 行,但 `release_preflight.sh` 与 `docker_ci.sh` 两份本地门禁清单均漏加。ci.yml 的 runner-tests **不含** Twin Guard(`tests.test_verify_scripts`)自身,远端 CI 全绿掩盖了漂移;2026-12-19 发版跑 preflight 第 2/4 步时守卫才以「release_preflight.sh 缺少 runner-tests 模块: tests.test_plugin_path_guards」连红拦下。
+- 检查动作:改 ci.yml 的 runner 行时,同一提交内同步 preflight 与 docker_ci 两份清单;验证本地门禁不能只看 CI 绿灯,发版前必跑 `release_preflight.sh`(至少 `--fast`,runner-tests 属标准档)。
+- Seen 1× (2026-12-19).
+
+**macOS 沙箱 profile 裸 deny 读 HOME 时,必须逐跳放行解释器符号链接执行链（别名目录不展开也要放行）。**
+- 证据:2026-12-19 发版 preflight 中 `tests.test_eval_quality` 的真实进程沙箱冒烟在本机恒报 `infra_error`(sandbox-exec exit 71):`tests/eval/run.py` 的 profile 裸 `deny file-read* $HOME`,而 uv 管理的解释器装在 `~/.local`,项目 `.venv/bin/python` 又经**未展开的别名链接**(`cpython-312` → `cpython-3.12.14`)指向基础解释器 —— 仅放行 resolve() 后的真实前缀覆盖不到别名路径,execvp 仍 EPERM。CI 的解释器在 `/usr/local/bin`、`/opt/homebrew`(HOME 外)从不触发。
+- 检查动作:改动 seatbelt/bwrap profile 的路径 deny/allow 时,先确认本机解释器安装布局(uv/venv/pyenv 均可能落 HOME 内);放行规则置于 HOME deny 之后(Seatbelt 后匹配优先),沿 `sys.executable` 符号链接逐跳收集前缀,并保留「模型代码不能读宿主 HOME」探针(读仓库内非解释器文件)验证 deny 语义未放宽。
+- Seen 1× (2026-12-19).
+
 ## 已晋升至永久规范
 
 - **放宽或重定义生产契约/触发条件时，同轮排查以旧行为为断言的测试探针**（2026-12-13, 2026-12-14, 2026-12-18）：`109d5fa`（`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红）；`cac2495` 后 run `49257199016`（check_stop 收割转向并续跑多耗一轮模型请求，使 D2 反序 steer 用例的固定脚本步数错位）；`ef496a76`（2026-12-17）把 `plugin install-release --repo` 改为可选（默认 `Asketisch/ZhuYe-Plugins`）后，`tests/rust/cli_core.sh` 仍保留「缺 --repo 报参数错误 exit 2」的旧契约断言——该探针不再可能命中且会**真连 api.github.com**（CI 不隔离网络），2026-12-18 改为 `--api-base` 指向不可达地址的离线探针；`c3972f9e`（2026-12-18）把独立插件夹具从仓库根 `plugins/` 迁到 `tests/fixtures/plugins/`，`test_v110.py` 的同名助手改了、`test_goal_queue.py` 的**孪生副本漏改**，仍指向已不存在的 `plugins/goal-queue` → `plugin install` 因目录缺失失败，3 个用例在 run `50280235554` 连红（与平台无关，Linux 必红）。已下沉 L2 守卫 `tests/test_plugin_path_guards.py`（仓库根 `plugins/` 死路径拦截 + 被引用夹具目录存在性，守卫自身以历史坏样例自证检出能力）。晋升至 [docs/code-standards.md](docs/code-standards.md#测试纪律)。
