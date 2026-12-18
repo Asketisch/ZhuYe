@@ -23,6 +23,12 @@
 - 检查动作:同类场景的修复须以队列预置的确定性单测锁定(pending_steering_at_stop_is_harvested_and_turn_continues),并做禁用修复必红的反向验证;不得以加 sleep 或放宽断言代替。
 - Seen 1× (2026-12-14).
 
+**托管 macOS runner 排队满 15 分钟会被平台直接取消,且不会自动重试。**
+- 证据：run `50179777848`（2026-12-17）`release-sdks` 演练的 `binaries(darwin-arm64)` 排队 900s 后以 `cancelled` 收场 —— 无 step、无 `runner_id`(压根没拿到 runner),不是编译或测试失败。同夜 `release` 演练的 `build(macos-arm64)` 排队 910s 险过,另一次演练 `binaries(darwin-x64)` 排队 619s。根因是平台 macOS 池供给紧张,而两条演练的 cron(19:00 / 19:20 UTC)被平台一起延后到同一时段(22:37 / 23:06),macOS 腿同时抢 runner。
+- 检查动作:改动发版 workflow 的矩阵 / 调度时,先核对同一时段还有哪些 workflow 也要 macOS runner,并让演练类 workflow **共用同一个仓库级 concurrency group**(跨 workflow 同名即互斥,GitHub 的并发队列按仓库级 group 生效);遇到 `cancelled` 且无 `runner_id` 的 job,按平台容量事件处理(重跑 + 查并发争抢),不要当代码缺陷排查。
+- 已落地:`release.yml` 与 `release-sdks.yml` 的演练共用 group `dryrun-release-slot`(tag 发版各自独立),串行后 release-sdks 还能命中 release.yml 落下的 `release-cli` 共享缓存。
+- Seen 1× (2026-12-17).
+
 ## 已晋升至永久规范
 
 - **放宽或重定义生产契约/触发条件时，同轮排查以旧行为为断言的测试探针**（2026-12-13, 2026-12-14, 2026-12-18）：`109d5fa`（`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红）；`cac2495` 后 run `49257199016`（check_stop 收割转向并续跑多耗一轮模型请求，使 D2 反序 steer 用例的固定脚本步数错位）；`ef496a76`（2026-12-17）把 `plugin install-release --repo` 改为可选（默认 `Asketisch/ZhuYe-Plugins`）后，`tests/rust/cli_core.sh` 仍保留「缺 --repo 报参数错误 exit 2」的旧契约断言——该探针不再可能命中且会**真连 api.github.com**（CI 不隔离网络），2026-12-18 改为 `--api-base` 指向不可达地址的离线探针；`c3972f9e`（2026-12-18）把独立插件夹具从仓库根 `plugins/` 迁到 `tests/fixtures/plugins/`，`test_v110.py` 的同名助手改了、`test_goal_queue.py` 的**孪生副本漏改**，仍指向已不存在的 `plugins/goal-queue` → `plugin install` 因目录缺失失败，3 个用例在 run `50280235554` 连红（与平台无关，Linux 必红）。已下沉 L2 守卫 `tests/test_plugin_path_guards.py`（仓库根 `plugins/` 死路径拦截 + 被引用夹具目录存在性，守卫自身以历史坏样例自证检出能力）。晋升至 [docs/code-standards.md](docs/code-standards.md#测试纪律)。

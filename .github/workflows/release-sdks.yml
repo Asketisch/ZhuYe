@@ -56,7 +56,20 @@ permissions:
   id-token: write       # PyPI / npm Trusted Publishing 的 OIDC 令牌所需
 
 concurrency:
-  group: release-sdks-${{ github.ref }}
+  # 演练(定时 / 手动 dispatch)与 release.yml **共用同一个 group**:
+  # GitHub 的并发队列按仓库级 group 生效,跨 workflow 同名即互斥,后到者排队等待。
+  #
+  # 修复原因/依据:2026-12-17 两条演练的定时触发被平台一起延后到同一时段,
+  # macOS 腿同时抢 runner —— 本 workflow 的 `binaries(darwin-arm64)` 排队满
+  # 15 分钟仍未拿到 runner,被平台以 `cancelled` 掐掉(run 50179777848:
+  # 无 step、无 runner_id)。托管 macOS runner 的排队硬上限就是 15 分钟,
+  # 平台不会自动重试,只能靠「不同时抢」或手动重跑。
+  #
+  # 互斥后两条演练串行:release.yml 先跑并落下 `release-cli` 共享缓存,
+  # 本 workflow 的 binaries 随后直接命中该缓存,少一次全量编译。
+  #
+  # tag 发版各自独立(发布链不能互相排队)。
+  group: ${{ github.ref_type == 'tag' && format('release-sdks-{0}', github.ref) || 'dryrun-release-slot' }}
   # 同一 ref 上一次只跑一个,且不打断进行中的那次:定时演练、手动 dispatch 与
   # tag 发版都完整跑完。原先「main 上的演练被更新提交取代即取消」是为连续推送
   # 省 runner,分支推送不再触发演练后没有可取消的对象,一并移除。
