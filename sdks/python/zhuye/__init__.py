@@ -176,4 +176,4 @@ __all__ = [
     "EVENT_ID_NONE",
 ]
 
-__version__ = "0.1.27"
+__version__ = "0.1.28"
