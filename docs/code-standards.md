@@ -30,7 +30,7 @@
 | 环境隔离与退出清理 | 测试禁用真实 `$HOME`、真实凭据与外网（用隔离 `ZHUYE_HOME`、`ZHUYE_MODEL=mock` 或 `tests/functional/gateway.py`）；启动的子进程与后台任务必须在返回前退出回收 |
 | 锁序、宽裕超时与异步落盘 | 并发改环境变量或 Linux `write -> exec` 用例须持 `SANDBOX_ENV_LOCK` / `SPAWN_LOCK` 避免 `ETXTBSY`；CI 超时留足慢机余量；强杀恢复测试前等待终态 ledger 落盘（`5b91ca9`、`6b452e1`、`e790f44`、`4355f85`） |
 | 不逃避全量与守卫 | 禁止以「main 上也挂」「只跑单个 `-run`」「结果回头补」跳过所属包与 `docs-gate` 检查；跑测试保留完整日志再检索 |
-| 契约放宽后同轮排查旧契约探针 | 生产行为、默认值或参数面变更（如必选改可选、错误分支改名）时，`git grep` 以旧行为为断言的测试探针（shell / functional / Rust）并同轮更新；探针不得保留真实网络路径 —— 需要失败路径时用离线桩（如不可达 `--api-base http://127.0.0.1:9`），CI 不提供网络隔离兜底（`109d5fa`、`cac2495`、`ef496a76` 后 cli_core.sh 旧断言） |
+| 契约放宽后同轮排查旧契约探针 | 生产行为、默认值或参数面变更（如必选改可选、错误分支改名），以及**目录 / 夹具迁移**（如插件夹具从仓库根 `plugins/` 移到 `tests/fixtures/plugins/`）时，`git grep` 以旧行为/旧路径为断言的测试探针（shell / functional / Rust）并同轮更新；探针不得保留真实网络路径 —— 需要失败路径时用离线桩（如不可达 `--api-base http://127.0.0.1:9`），CI 不提供网络隔离兜底（`109d5fa`、`cac2495`、`ef496a76` 后 cli_core.sh 旧断言、`c3972f9e` 后 test_goal_queue.py 残留 `plugins/goal-queue`）；迁移类改动须下沉路径守卫（`tests/test_plugin_path_guards.py`） |
 
 ## 验收与提交记录
 

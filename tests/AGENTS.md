@@ -25,6 +25,7 @@
 | `tests/runner.py`、`tests/test_registry.py`、`tests/test_cross_platform_guards.py`、`tests/test_workflow_guards.py` | 按 `tests/PLAN.md` 调度测试、跨平台源码与 workflow 过滤器 / 包名 / 资产匹配的 L2 守卫（`ci.yml` `runner-tests` 运行） |
 | `tests/test_dependency_mirror.py` | workspace 依赖镜像导出与下游奇偶校验的 L2 自测（合成清单 + 真实根清单自洽；`ci.yml` `runner-tests` 运行） |
 | `tests/test_protocol_contract.py` | 协议形状解析器与冻结判定的 L2 自测（合成源码 + 真实快照 ↔ `events.json` 样本表；`docs-gate.yml` 运行） |
+| `tests/test_plugin_path_guards.py` | 插件夹具路径 L2 守卫：仓库根 `plugins/` 死路径拦截 + 被引用夹具目录存在性校验（`ci.yml` `runner-tests` 运行） |
 
 ## 各分区本地契约
 

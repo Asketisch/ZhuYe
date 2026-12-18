@@ -50,7 +50,8 @@ jobs:
       # sync_plugin_tables --check)已迁至 docs-gate.yml 常驻运行。
       # test_workflow_guards 需 PyYAML:workflow 语法 / 路径过滤器 / cargo 包名与
       # 测试过滤器 / 运行时归档 pattern 的源码守卫(LESSONS「构建、CI 与测试探针同步」)。
-      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential tests.test_cross_platform_guards tests.test_release_gate tests.test_workflow_guards tests.test_protocol_contract tests.test_dependency_mirror
+      # test_plugin_path_guards:插件夹具路径守卫(仓库根 plugins/ 死路径 + 夹具存在性)。
+      - run: python -m unittest -v tests.test_runner tests.test_bench tests.test_diagnostics tests.test_eval_quality tests.eval.test_policy tests.verification.test_differential tests.test_cross_platform_guards tests.test_release_gate tests.test_workflow_guards tests.test_protocol_contract tests.test_dependency_mirror tests.test_plugin_path_guards
 
 
   # F12(gap-report §6):框架 CI 此前全 ubuntu —— Windows/macOS 上的原生

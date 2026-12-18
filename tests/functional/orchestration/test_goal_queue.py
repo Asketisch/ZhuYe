@@ -29,8 +29,15 @@ REPO_ROOT = Path(ZHUYE_BIN).resolve().parents[2]
 
 
 def _install_goal_queue_plugin(sandbox) -> None:
-    """安装并启用 goal-queue 插件(与 test_v110 V7 同款)。"""
-    src = REPO_ROOT / "plugins" / "goal-queue"
+    """安装并启用 goal-queue 插件(与 test_v110 V7 同款)。
+
+    修复原因/依据:独立插件仓外迁后,goal-queue 夹具从仓库根 `plugins/`
+    移到 `tests/fixtures/plugins/`(见 test_v110.py 同款助手)。本文件是那份
+    助手的孪生副本,迁移时漏改,导致 `plugin install` 因目录不存在而失败、
+    三个用例连红(2026-12-18 CI run 50280235554)。
+    """
+    src = REPO_ROOT / "tests" / "fixtures" / "plugins" / "goal-queue"
+    assert src.is_dir(), f"插件夹具目录缺失:{src}"
     install = run_cli(sandbox, "plugin", "install", str(src), timeout=60)
     assert install.returncode == 0, f"plugin install 失败:{install.stdout + install.stderr}"
     enable = run_cli(sandbox, "plugin", "enable", "goal-queue@inline", timeout=30)
