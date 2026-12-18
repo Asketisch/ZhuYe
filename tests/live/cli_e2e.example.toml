@@ -273,17 +273,10 @@ session_total_tokens = 1
 # 插件斜杠命令(/demo:hello)与用户斜杠命令(/greet)展开。
 
 [scenarios.plugin_gated_and_verify_hooks]
-# 门控插件开关:checkpoint-hooks / verify-hooks / autopilot / kms disabled_plugins 门控。
+# 门控插件开关:verify-hooks / disabled_plugins / disallowed_tools 门控。
 
-[scenarios.plugin_kms_and_shell]
-# kms 与 shell 插件真实 MCP server 二进制端到端读写与持久会话状态保持。
-
-[scenarios.plugin_git_tools]
-# git-tools 插件真实 MCP server 二进制端到端(status / commit / log / diff)。
-
-[scenarios.plugin_computer_use_and_browser]
-# computer-use 与 browser 插件真实 MCP server 握手、Prompt 强制审批下限与无环境优雅降级
-# (支持 ZHUYE_E2E_REAL_GUI=1 / ZHUYE_E2E_REAL_BROWSER=1 真环境扩展)。
+[scenarios.plugin_binary_host]
+# 外部二进制插件宿主协议:mock_plugin_server 握手 / Prompt 审批 / ZHUYE_PLUGIN_CONFIG_JSON 透传 / Stop Hook。
 
 # ── 新增内置工具组(tools)─────────────────────────────────────────────────
 [scenarios.tools_fs_and_search]

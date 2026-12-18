@@ -112,12 +112,15 @@ the live session via `Op::PromptCommand`).
 `zhuye plugin install <path or name@marketplace>` (`--scope` supports
 `user` / `project` / `local` / `managed`; local path installs get id
 `name@inline`), `list`, `info <id>`, `enable <id>`, `disable <id>`,
-`uninstall <id> [--scope ...] --yes`, `show <id>`. All **23** bundled and gated entries in `BUNDLED_PLUGIN_DEFAULTS` (`plan-mode`, `goal-mode`, `smart-prompt`, `web-search`, `notebook`, etc.) support `list` (tagged `[builtin]`), `info`, `enable`, and `disable` directly without a prior `install`.
+`uninstall <id> [--scope ...] --yes`, `show <id>`. All **24** bundled and gated entries in `BUNDLED_PLUGIN_DEFAULTS` (`plan-mode`, `goal-mode`, `smart-prompt`, `web-search`, `notebook`, etc.) support `list` (tagged `[builtin]`), `info`, `enable`, and `disable` directly without a prior `install`.
 
-`zhuye plugin install-release <name> --repo <owner/repo> [--tag <tag>] [--triple <triple>]
+`zhuye plugin install-release <name> [--repo <owner/repo>] [--tag <tag>] [--triple <triple>]
 [--api-base <url>] [--scope ...]` installs a platform package straight from a GitHub
-Release: it picks `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` for the host triple (or an
-explicit `--triple`; stable releases win over prereleases), streams it to disk and
+Release (`--repo` defaults to `Asketisch/ZhuYe-Plugins`, or `$ZHUYE_PLUGIN_REPO`): when
+`--tag` is omitted, it queries the `catalog` release's `plugins-index.json`, verifies that
+`hosts` allows `"cli"`, resolves the per-plugin release tag (e.g. `kms-v0.1.0`), picks
+`zhuye-plugin-<name>-<ver>-<triple>.tar.gz` for the host triple (or explicit `--triple` or
+arch-independent `any`; stable releases win over prereleases), streams it to disk and
 **must** verify it against the `SHA256SUMS.txt` published in the same Release — a missing
 manifest or a digest mismatch aborts without touching state. The verified digest is
 recorded as `checksum_sha256` in `installed_plugins.json`; the id is `name@inline`, same

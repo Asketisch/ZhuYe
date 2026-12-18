@@ -27,8 +27,6 @@
 #   ZHUYE_E2E_SCENARIOS    —— 只跑指定场景(空格分隔,默认全部)
 #   ZHUYE_E2E_KEEP=1       —— 保留临时目录(事件 JSONL / serve 日志)供翻查
 #   ZHUYE_E2E_TIMEOUT      —— 单场景超时秒数(默认 900;网关模式默认 150)
-#   ZHUYE_E2E_REAL_GUI=1   —— 开启 computer-use 真机截屏附加断言
-#   ZHUYE_E2E_REAL_BROWSER=1 —— 开启 browser 本机无头浏览器 CDP 附加断言
 
 set -u
 
@@ -58,34 +56,25 @@ if [ ! -x "$BIN" ] && [ "$GATEWAY" = "1" ]; then
 fi
 if [ ! -x "$BIN" ]; then
     echo "  未找到 $BIN,执行 cargo build -p cli …"
-    if ! (cd "$ROOT" && cargo build -p cli -p kms -p computer-use -p browser -p shell -p git-tools --bins && cargo build -p mcp) > "$WORK/cli-e2e-build.log" 2>&1; then
-        tail -30 "$WORK/cli-e2e-build.log" | sed 's/^/         │ /'
-        tcase "构建 cli 与插件二进制" false
+    if ! (cd "$ROOT" && cargo build -p cli --bins && cargo build -p plugin -p mcp -p lsp --bins) > "$WORK/cli-e2e-build.log" 2>&1; then
+        tail -30 "$WORK/cli_e2e-build.log" 2>/dev/null || tail -30 "$WORK/cli-e2e-build.log" | sed 's/^/         │ /'
+        tcase "构建 cli 与测辅二进制" false
         tfinish
         exit 1
     fi
 fi
 [ -x "$BIN" ] || { tcase "zhuye 二进制可执行" false; tfinish; exit 1; }
 
-# 非门禁本地开发时若缺插件服务或 mock_mcp_server,按需补齐一次构建。
+# 非门禁本地开发时若缺测辅插件、mock_mcp_server 或 mock_lsp_server,按需补齐一次构建。
 if [ "$GATEWAY" != "1" ]; then
     BIN_DIR="$(dirname "$BIN")"
-    NEED_PLUGIN_BUILD=0
-    for srv in zhuye-kms-server zhuye-computer-use-server zhuye-browser-server zhuye-shell-server zhuye-git-tools-server zhuye-cp-hook; do
+    for spec in "plugin:mock_plugin_server" "plugin:mock_plugin_hook" "mcp:mock_mcp_server" "lsp:mock_lsp_server"; do
+        pkg="${spec%%:*}"
+        srv="${spec#*:}"
         if [ ! -x "$BIN_DIR/$srv" ] && [ ! -x "$ROOT/target/release/$srv" ] && [ ! -x "$ROOT/target/debug/$srv" ]; then
-            NEED_PLUGIN_BUILD=1
-            break
+            (cd "$ROOT" && cargo build -p "$pkg" --bin "$srv" --quiet) || exit 1
         fi
     done
-    if [ "$NEED_PLUGIN_BUILD" = "1" ]; then
-        (cd "$ROOT" && cargo build -p kms -p computer-use -p browser -p shell -p git-tools --bins --quiet) || exit 1
-    fi
-    if [ ! -x "$ROOT/target/debug/mock_mcp_server" ] && [ ! -x "$ROOT/target/release/mock_mcp_server" ]; then
-        (cd "$ROOT" && cargo build -p mcp --quiet) || exit 1
-    fi
-    if [ ! -x "$ROOT/target/debug/mock_lsp_server" ] && [ ! -x "$ROOT/target/release/mock_lsp_server" ]; then
-        (cd "$ROOT" && cargo build -p lsp --bin mock_lsp_server --quiet) || exit 1
-    fi
 fi
 
 # ── 3. 配置加载 ────────────────────────────────────────────────────────────
@@ -152,7 +141,8 @@ for scenario in $SCENARIOS; do
           --toml "$TOML" --result "$RESULT")
     [ "$GATEWAY" = "1" ] && ARGS+=(--gateway)
 
-    timeout "$TIMEOUT" python3 "$HERE/cli_e2e_run.py" "${ARGS[@]}" \
+    # 修复原因/依据:macOS 默认无 GNU coreutils timeout,复用 tests/lib.sh::run_with_timeout 保持跨平台超时语义(超时返回 124)
+    run_with_timeout "$TIMEOUT" python3 "$HERE/cli_e2e_run.py" "${ARGS[@]}" \
         > "$SC_DIR/run.out" 2> "$SC_DIR/run.err"
     rc=$?
     if [ "$rc" = "124" ]; then

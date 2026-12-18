@@ -62,7 +62,7 @@
 | 定义期·可见性过滤 | `[active] tools` / `[active].disallowed_tools`(工具名级) | 工具已注册,仅 **LLM 不可见**(白名单 ∩ / 黑名单 ∪,可与 agent 文件 frontmatter 组合) |
 | 执行期·审批 | 权限规则 / floor(操作级) | 决定能否执行;`bash` 默认 Prompt,`web_search` 默认 Auto |
 
-门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **23 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
+门控与捆绑插件的默认开关表(`BUNDLED_PLUGIN_DEFAULTS` 共 **24 项** / `bundled_plugin_enabled_with_profile` 判定优先级:显式禁用 > 显式启用 > `profile == Pure` 关闭非白名单 > 默认开关)定义在 `plugin`。其中 `[plugins].profile` 可选 `"standard"`(默认全开套件)或 `"pure"`(纯基座内核:仅保留核心 Agent Loop + 基础工具 + skill + MCP + hook,并剥离未入白名单的默认插件)。纯工具/Hook 门控(如 `web-search`、`notebook`、`notes-recall`、`goal-queue`、`verify-hooks`、`lsp`、`tool-defer`)变更后需**重启会话生效**;进程内 `RuntimePlugin`(包括 `plan-mode`、`goal-mode`、`smart-prompt`、`model-routing`、`background-watch`、`privacy-masking` 等 16 项)支持通过 `reload_plugins_v2` 对 `[plugins]` 与 `[plugins.config.<name>]` 热重载(`smart-switch` 随 `model-routing` / `[routing]` 变更重载)。
 
 ## 形态判断(主循环 vs 插件)
 
@@ -264,20 +264,20 @@ rollout、不进 session_usage、不发 TokenCount、不喂 CacheBreakDetector)�
   服务端增删工具( `notifications/tools/list_changed`)时工具注册表同步刷新;
 - **LSP**(`lsp`)—— 语言服务器集成;激活由 `[lsp_servers]` 配置驱动
   (语义不变),另有 `lsp` 门控插件承载**粗粒度开关**(显式禁用即整体
-  关闭,见 [plugins/lsp/](../../plugins/lsp/));
-- **受控浏览器接口**(`browser`)—— 提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 代理 shim,配合桌面端 CEF 扩展或自研后端使用([plugins/browser/](../../plugins/browser/));
-- **代码索引检索**(`code-search`)—— 兼容 `coidx` 的 Remote HTTP / Local stdio 代码索引检索插件([plugins/code-search/](../../plugins/code-search/));
-- **本地 Markdown 知识库**(`kms`)—— 多 wiki 分页、grep 检索与 dream 洞见固化,随 6 平台预编译独立插件分发([plugins/kms/](../../plugins/kms/));
+  关闭);
+- **受控浏览器接口**(`browser`)—— 提供 `BrowserBackend` trait、`DevToolsActivePort` 跨仓发现契约与外部 MCP 代理 shim,配合桌面端 CEF 扩展或自研后端使用(CLI 独立插件由 `Asketisch/ZhuYe-Plugins` 的 `browser` 分发);
+- **代码索引检索**(`code-search`)—— 兼容 `coidx` 的 Remote HTTP / Local stdio 代码索引检索插件(独立包在 `Asketisch/ZhuYe-Plugins` 的 `code-search` 分发);
+- **本地 Markdown 知识库**(`kms`)—— 多 wiki 分页、grep 检索与 dream 洞见固化,在 `Asketisch/ZhuYe-Plugins` 随 6 平台预编译独立插件分发;
 - **computer-use**(`computer-use`)—— 截屏 / 键鼠,`real` feature
   门控(默认 mock,真实操作需显式启用 feature);
 - **git 能力族**(`git` / `git-tools`)—— checkpoint / rewind(打
   tag 的快照,回退之后依然可达)+ 分支 / PR 探测;
-- **端侧 GGUF 记忆沉淀**(`memory-distill`)—— `local-llm` feature 门控 `llama-cpp-2`,以独立插件 `plugins/memory-distill` 分发(不随主二进制发版),负责 `TurnSettled` 后台事实沉淀、写时检索关键词富化与 BM25+小模型两阶段语义整理;
+- **端侧 GGUF 记忆沉淀**(`memory-distill`)—— `local-llm` feature 门控 `llama-cpp-2`,在 `Asketisch/ZhuYe-Plugins` 以独立插件 `memory-distill` 分发(不随主二进制发版),负责 `TurnSettled` 后台事实沉淀、写时检索关键词富化与 BM25+小模型两阶段语义整理;
 - **WASM 组件插件宿主**(`wasm`)—— Wasmtime 组件模型,多语言插件运行
   时;30s deadline,无 fs / 网络 / env 继承;
 - **校验双 hook**(`verification` / `test_runner`)—— 默认关;启用走双路径
   (等价):config `[hooks] enabled` 显式列出,或安装启用 `verify-hooks`
-  门控插件(见 [plugins/verify-hooks/](../../plugins/verify-hooks/))。
+  门控插件(`verify-hooks@builtin`)。
 
 ## 持久化与恢复(默认)
 

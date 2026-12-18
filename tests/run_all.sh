@@ -83,8 +83,7 @@ if [ -z "$CUSTOM_ZHUYE_BIN" ] && [ "$NEED_ZHUYE_BIN" -eq 1 ]; then
     cargo build --release -p cli --quiet || exit 2
     for s in "${SUITES[@]}"; do
         if [ "$s" = "functional" ] || [ "$s" = "functional-layer" ] || [ "$s" = "e2e-gateway" ]; then
-            cargo build --release -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins --quiet || exit 2
-            cargo build -p mcp -p lsp --bins --quiet || exit 2
+            cargo build -p plugin -p mcp -p lsp --bins --quiet || exit 2
             break
         fi
     done

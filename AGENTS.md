@@ -3,7 +3,7 @@
 烛夜（ZhuYe）— Rust 编写的 AI agent 运行时**框架**：4 节点 StateGraph 引擎、内置工具 + hooks、多 LLM provider、MCP/LSP 集成、JSONL rollout 持久化。本仓库是**纯框架层**：主接口为 `zhuye` 库门面（Builder + re-exports）与 Rust / Python 集成入口；`cli` 只是薄 headless CLI 入口（单一 `zhuye` 二进制，**不含** `tui` 子命令）。
 
 - Rust stable，`edition = "2024"`，MSRV 1.89（安全依赖面要求）
-- 49 crate workspace，按 6 层分组于 `crates/<layer>/<crate>/`
+- 42 crate workspace，按 6 层分组于 `crates/<layer>/<crate>/`
 - **命名约定**：目录名 = Cargo 包名 = 功能名（`crates/abilities/llm` → `cargo build -p llm`），不带品牌前缀；每个 crate 的 `[lib] name` 固定为 `zhuye_<功能>`（如 `core` → `zhuye_core`），门面 `facade` 的 lib 名为 `zhuye`。**新增 crate 必须显式写 `[lib] name`**（防 `core` 等撞名）。详见 [docs/development/development.md](docs/development/development.md)
 
 ## AGENTS.md 体系导航
@@ -18,13 +18,13 @@
 | 能力原语：模型 / 工具 / hook / 提示词 / 检索 | [crates/abilities/](crates/abilities/AGENTS.md) · [llm/](crates/abilities/llm/AGENTS.md) · [tools/](crates/abilities/tools/AGENTS.md) · [hooks/](crates/abilities/hooks/AGENTS.md) |
 | 资源层：配置 / 权限 / 插件 / 持久化 / 文件 | [crates/resources/](crates/resources/AGENTS.md) · [plugin/](crates/resources/plugin/AGENTS.md) |
 | 多 agent 编排：子代理 / 讨论 / 任务 / 流水线 / 目标 | [crates/orchestration/](crates/orchestration/AGENTS.md) |
-| 外部集成：MCP / LSP / computer-use / browser / shell / git | [crates/integrations/](crates/integrations/AGENTS.md) |
+| 外部集成：MCP / LSP / 流式后端 / 安全扫描 / 模型路由 | [crates/integrations/](crates/integrations/AGENTS.md) |
 | 运行时与入口：StateGraph / session / headless / CLI / PyO3 | [crates/runtime/](crates/runtime/AGENTS.md) · [core/](crates/runtime/core/AGENTS.md) · [session/](crates/runtime/session/AGENTS.md) · [exec/](crates/runtime/exec/AGENTS.md) · [cli/](crates/runtime/cli/AGENTS.md) |
 | 构建 · 发布 · 冒烟 · 插件打包脚本 | [scripts/](scripts/AGENTS.md) |
 | 跨平台 Docker CI 容器底座 | [docker/](docker/AGENTS.md) |
 | 双 SDK：Python / TypeScript | [sdks/](sdks/AGENTS.md) |
 | 测试分层与覆盖矩阵 | [tests/](tests/AGENTS.md) |
-| 插件与 WASM 宿主 | [plugins/README.md](plugins/README.md) · [wasm/wit/](crates/resources/wasm/wit/plugin.wit) |
+| 插件与 WASM 宿主 | [docs/plugins/overview.md](docs/plugins/overview.md) · [wasm/wit/](crates/resources/wasm/wit/plugin.wit) |
 | 正式文档与架构总览 | [docs/](docs/AGENTS.md) · [architecture.md](docs/architecture/architecture.md) · [features.md](docs/architecture/features.md) · [dev-guide.md](docs/plugins/dev-guide.md) · [README.md](README.md) |
 
 ## 常用命令
@@ -51,7 +51,7 @@ pytest tests/functional/<suite>.py  # 局部能力回归（全套功能/发布�
 | `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | 能力原语：`ModelClient`（自适应熔断）、`Tool` + 内置工具（`code_mode` 批沙箱）、BM25、`HookEngine`（16 事件 / 13 决策）、压缩、双向脱敏、评测 |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `ast`, `fs`, `git`, `wasm` | 配置热重载、权限规则、插件 lifecycle（代际热重载）、JSONL 持久化、OS 沙箱与出站白名单、AST、审计、密钥、文件/git 原语、WASM 宿主 |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | 多 agent 编排：子代理（在途≤16）、讨论、任务/squad、DAG 流水线（`flow_runner`）、目标模式 |
-| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing`, `memory-distill`, `code-search` | MCP（stdio/HTTP+PKCE OAuth）、LSP、流式后端（cron/autopilot）、Computer Use、浏览器 shim、shell 池、git/kms/路由/端侧记忆/代码检索插件本体（后 8 者不进 SDK facade） |
+| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `model-routing` | MCP（stdio/HTTP+PKCE OAuth）、LSP、流式后端（cron/autopilot/queue）、安全扫描/Webhook、自动路由插件（不进 SDK facade；独立插件已迁至 `ZhuYe-Plugins`） |
 | `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + 4 节点 StateGraph、`session`（托管 16 项默认内置插件与 `PluginProfile`）、headless/serve、CLI、lib 门面、PyO3 |
 
 - **执行循环**：`AgentThread`（`core`）消费 `Submission` 驱动 4 节点 `StateGraph`：**PreLoop → ModelCall → (ToolExec → PreLoop)\* → CheckStop**（手写 `enum` + `match`，不引 petgraph）；无新工具调用时经 `CheckStop` 结算并结束（Stop hook 可否决续跑）。

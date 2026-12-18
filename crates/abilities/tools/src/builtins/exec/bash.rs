@@ -1918,21 +1918,12 @@ mod tests {
         protected_git_ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
         protected_git_ctx.allow_git_write = Some(false);
 
-        let out_git = BashTool::default()
+        let res_git = BashTool::default()
             .execute(
                 protected_git_ctx,
                 serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
             )
-            .await
-            .expect("protect_git=true 回落强制沙箱时应执行成功且剥离 SSH_AUTH_SOCK");
-        let text_git = match &out_git.content[0] {
-            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
-            _ => panic!("expected text"),
-        };
-        assert!(
-            text_git.contains("SSH=missing"),
-            "protect_git=true 时不得透传 SSH_AUTH_SOCK 或裸执行: {text_git}"
-        );
+            .await;
 
         // 2) subagent_scope == true 时子代理不得借 FullAccess 脱离 OS 沙箱。
         let mut subagent_ctx = unsandboxed_ctx(ws);
@@ -1941,27 +1932,53 @@ mod tests {
         subagent_ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
         subagent_ctx.subagent_scope = true;
 
-        let out_sub = BashTool::default()
+        let res_sub = BashTool::default()
             .execute(
                 subagent_ctx,
                 serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
             )
-            .await
-            .expect("subagent_scope=true 回落强制沙箱时应执行成功且剥离 SSH_AUTH_SOCK");
+            .await;
 
+        // 修复原因/依据：先恢复环境变量再断言，避免 Windows fail-closed 或任一分支失败泄漏全局环境。
         unsafe {
             match prior_sock {
                 Some(v) => std::env::set_var("SSH_AUTH_SOCK", v),
                 None => std::env::remove_var("SSH_AUTH_SOCK"),
             }
         }
-        let text_sub = match &out_sub.content[0] {
-            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
-            _ => panic!("expected text"),
+
+        let assert_blocked_or_sandboxed = |res: Result<ToolOutput, ToolError>, label: &str| {
+            // 修复原因/依据：Windows 目前 OsSandbox 处于 WindowsJobObject 占位状态且 spawn
+            // 隔离尚未接线，ForceSandbox(strict=true) 会 fail-closed 返回 SandboxUnavailable，
+            // 同样证明已被拦截而绝未回退裸执行（对齐 bash_fail_closed_when_strict_and_no_backend）。
+            if cfg!(target_os = "windows") {
+                match res {
+                    Err(ToolError::SandboxUnavailable { reason }) => {
+                        assert!(
+                            !reason.is_empty(),
+                            "{label} 在 Windows strict 沙箱回退时 reason 不应为空"
+                        );
+                    }
+                    other => panic!(
+                        "{label} 在 Windows strict 沙箱应 fail-closed 返回 SandboxUnavailable，得到: {other:?}"
+                    ),
+                }
+            } else {
+                let out = res.unwrap_or_else(|e| {
+                    panic!("{label} 回落强制沙箱时应执行成功且剥离 SSH_AUTH_SOCK: {e:?}")
+                });
+                let text = match &out.content[0] {
+                    zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+                    _ => panic!("expected text"),
+                };
+                assert!(
+                    text.contains("SSH=missing"),
+                    "{label} 不得透传 SSH_AUTH_SOCK 或裸执行: {text}"
+                );
+            }
         };
-        assert!(
-            text_sub.contains("SSH=missing"),
-            "subagent_scope=true 时不得透传 SSH_AUTH_SOCK 或裸执行: {text_sub}"
-        );
+
+        assert_blocked_or_sandboxed(res_git, "protect_git=true");
+        assert_blocked_or_sandboxed(res_sub, "subagent_scope=true");
     }
 }

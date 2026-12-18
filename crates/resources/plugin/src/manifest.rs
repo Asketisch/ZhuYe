@@ -2,9 +2,10 @@
 //!
 //! v0 覆盖核心字段,其余字段留 v1 扩展。
 //!
-//! 所有字段缺省 `None` / `Default`,未知 TOML 键会被 `serde` 静默丢弃
-//! (顶层);嵌套对象(`userConfig`、`mcpServers` 等)保持 strict,
-//! 错拼会被 `ManifestParse` 捕获。
+//! 所有字段缺省 `None` / `Default`,本 crate 未启用 `deny_unknown_fields`:
+//! 顶层与嵌套对象(`userConfig`、`mcpServers`、`uiHints` 等)的未知键都会被
+//! `serde` **静默丢弃**,键名错拼不会报错、只会静默失效 —— 写文档时不得把
+//! 嵌套描述成 strict;排查「配置不生效」类问题时优先怀疑键名拼写。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

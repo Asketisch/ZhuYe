@@ -249,13 +249,13 @@ def release_pattern_problems(pattern: str, plugin_archives: list[str]) -> list[s
 
 
 def plugin_archive_samples() -> list[str]:
-    """按 `package_plugin.sh` 的命名 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` 生成样本。"""
+    """按插件归档命名 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` 生成碰撞测试样本。"""
     triples = [
         "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu",
         "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
     ]
     samples: list[str] = []
-    for manifest in sorted((ROOT / "plugins").glob("*/plugin.toml")):
+    for manifest in sorted((ROOT / "tests" / "fixtures" / "plugins").glob("*/plugin.toml")):
         match = re.search(r'^\s*name\s*=\s*"([^"]+)"', manifest.read_text(encoding="utf-8"), re.M)
         if match:
             samples.extend(f"zhuye-plugin-{match.group(1)}-0.1.26-{triple}.tar.gz" for triple in triples)

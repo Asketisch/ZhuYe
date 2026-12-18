@@ -1157,14 +1157,14 @@ def stage_repo_plugin(
     *,
     scope: str = "user",
 ) -> tuple[bool, str, str]:
-    """把仓库 `plugins/<plugin_dir_name>` 复制到场景隔离目录并注入二进制后安装。
+    """把仓库 `tests/fixtures/plugins/<plugin_dir_name>` 复制到场景隔离目录并注入二进制后安装。
 
-    修复原因/依据:不能向工作树 `plugins/<name>/bin/` 直接写文件 —— 一来会制造
+    修复原因/依据:不能向工作树 `tests/fixtures/plugins/<name>/bin/` 直接写文件 —— 一来会制造
     git 未跟踪脏文件,二来 macOS 上对已执行过的 ad-hoc 签名二进制做原地 cp
     覆写会导致内核签名缓存失效、后续启动直接 SIGKILL。此处统一拷入 `env.work`
     下的独立副本并以临时文件 + `os.replace` 原子落位。
     """
-    src_dir = os.path.join(REPO_ROOT, "plugins", plugin_dir_name)
+    src_dir = os.path.join(REPO_ROOT, "tests", "fixtures", "plugins", plugin_dir_name)
     staged_dir = os.path.join(env.work, f"staged-{plugin_dir_name}")
     if os.path.exists(staged_dir):
         shutil.rmtree(staged_dir)

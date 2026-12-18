@@ -27,8 +27,11 @@ use zhuye_skills::SkillsCatalog;
 use zhuye_subagent::SubAgentFactory;
 use zhuye_tools::ToolRegistry;
 
-/// 仓库内示例插件(`crates/runtime/exec` → 仓库根 3 级向上)。
-const DEMO_PLUGIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../plugins/plugin-demo");
+/// 仓库内示例插件测试夹具(`crates/runtime/exec` → 仓库根 3 级向上)。
+const DEMO_PLUGIN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../tests/fixtures/plugins/plugin-demo"
+);
 
 /// 改写 `$HOME` 的互斥锁(锁横跨 await,用 tokio Mutex 避免
 /// `clippy::await_holding_lock`)。

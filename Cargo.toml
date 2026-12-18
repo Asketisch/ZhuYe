@@ -1,12 +1,10 @@
+# 核心框架 workspace（独立插件与 WASM 示例源码及发布流已迁至 https://github.com/Asketisch/ZhuYe-Plugins）
 [workspace]
 resolver = "2"
-# WASM 样例是独立 cargo 项目(不进主构建面,免 wasm target 传染依赖)。
-# exclude 防止独立子项目被主 workspace 捕获导致锁文件/依赖面被并轨。
-exclude = [
-    "plugins/plugin-demo/wasm",
-]
+# 独立插件（kms / shell / git-tools / computer-use / browser / memory-distill / code-search）已迁至
+# https://github.com/Asketisch/ZhuYe-Plugins。
 # 默认成员收口到主 CLI 与其核心运行时依赖链（日常不带 `-p`/`--workspace` 时跳过
-# `py` cdylib、`examples` 与各独立插件 server，全仓检查/测试与 CI 仍显式传 `--workspace`）。
+# `py` cdylib 与底层工具/测辅二进制，全仓检查/测试与 CI 仍显式传 `--workspace`）。
 default-members = [
     "crates/runtime/cli",
 ]
@@ -50,24 +48,13 @@ members = [
     "crates/orchestration/pipeline",
     "crates/orchestration/goal",
 
-    # ── integrations ── 外部协议/平台集成
+    # ── integrations ── 外部协议/平台集成（独立插件 crate 已迁至 Asketisch/ZhuYe-Plugins）
     "crates/integrations/mcp",
     "crates/integrations/lsp",
     "crates/integrations/integration",
     "crates/integrations/stream",
-    "crates/integrations/computer-use",
-    "crates/integrations/browser",
-    "crates/integrations/shell",
-    "crates/integrations/git-tools",
-    # kms:本地知识库 wiki,plugins/kms 的能力本体(plugins/* 能力核心
-    # 不进 SDK facade,与 computer-use/shell/git-tools 同款归位)。
-    "crates/integrations/kms",
-    # model-routing:自动切换模型插件本体(TierRouter / complexity / fallbacks / quota / models.dev)。
+    # model-routing:自动切换模型内置 RuntimePlugin 本体(TierRouter / complexity / fallbacks / quota / models.dev)。
     "crates/integrations/model-routing",
-    # memory-distill:端侧本地 GGUF 模型记忆沉淀与语义整理插件本体(plugins/memory-distill)。
-    "crates/integrations/memory-distill",
-    # code-search:高性能代码索引检索插件本体(plugins/code-search,兼容 coidx)。
-    "crates/integrations/code-search",
 
     # ── runtime ── 运行时与入口
     # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),

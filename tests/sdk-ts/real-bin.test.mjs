@@ -509,10 +509,10 @@ describe('TS SDK 绑定层 × 真二进制', () => {
     // 而非配置驱动);启动时上报 plugin_loaded 全局事件。
     // 依据:crates/runtime/exec/src/headless.rs resolve_enabled_plugins、
     // sdks/typescript/src/agent.ts serveArgs。
-    const pluginDir = join(ROOT, 'plugins', 'plugin-demo');
+    const pluginDir = join(ROOT, 'tests', 'fixtures', 'plugins', 'plugin-demo');
     if (!existsSync(pluginDir)) {
       // 仓库不完整时跳过(node:test 无原生 skip,以断言占位)。
-      assert.ok(true, 'plugins/plugin-demo 不存在,跳过');
+      assert.ok(true, 'tests/fixtures/plugins/plugin-demo 不存在,跳过');
       return;
     }
     // 先把 demo 插件装入隔离 HOME(等价 zhuye plugin install)。

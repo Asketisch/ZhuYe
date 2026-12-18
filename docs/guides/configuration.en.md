@@ -297,7 +297,7 @@ default_models = []               # default candidate models for arena_compare
 [plugins.config.skill-curator]
 candidates_dir = ""               # defaults to default_skill_candidates_dir (skills-candidates/)
 
-# External plugins (when installed via `zhuye plugin install plugins/<name>`):
+# External plugins (when installed via `zhuye plugin install-release <name>` from Asketisch/ZhuYe-Plugins or a local directory):
 # [plugins.config.memory-distill] # model_path, write_mode ("staging"|"auto"), auto_distill_on_turn, enrich_keywords, auto_consolidate_every, min_confidence
 # [plugins.config.code-search]    # mode ("auto"|"remote"|"local"), base_url, default_repo, default_branch, index_dir, bin_dir, timeout_secs
 ```

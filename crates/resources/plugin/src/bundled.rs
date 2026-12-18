@@ -58,6 +58,10 @@ pub const BUNDLED_PLUGIN_DEFAULTS: &[(&str, bool)] = &[
     ("spill-locator", true),
     // 记忆租约并发锁、访问热度统计与自动巩固策展。
     ("memory-curator", true),
+    // 跨会话笔记召回 hook(UserPromptSubmit 时按 BM25 top-k 注入其他会话的
+    // 相关笔记)—— 原先无条件常挂,默认开保持行为不变;禁用即完全卸除召回
+    // 注入,`Pure` 档位下需显式白名单才开启(对齐「纯基座」语义)。
+    ("notes-recall", true),
     // 候选技能隔离区 staging、供应链扫描与审批晋升工作流。
     ("skill-curator", true),
     // 回合级上下文计量与压缩压力 DynamicReminder。
@@ -208,7 +212,8 @@ pub fn compute_plugin_capabilities_snapshot<'a>(
 mod tests {
     use super::*;
 
-    /// 默认开关表口径:web-search / notebook / model-routing / smart-switch 开,其余关。
+    /// 默认开关表口径:web-search / notebook / model-routing / smart-switch 等
+    /// 20 项默认开,verify-hooks / lsp / goal-queue / tool-defer 默认关。
     #[test]
     fn defaults_table_matches_plan() {
         assert!(bundled_plugin_default_on("web-search"));
@@ -228,6 +233,7 @@ mod tests {
             "arena",
             "spill-locator",
             "memory-curator",
+            "notes-recall",
             "skill-curator",
             "turn-meter",
             "harness-profile",

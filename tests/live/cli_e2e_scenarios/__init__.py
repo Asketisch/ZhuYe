@@ -1,4 +1,4 @@
-"""cli_e2e 场景注册表(共 19 组、87 个端到端场景)。
+"""cli_e2e 场景注册表(共 19 组、85 个端到端场景)。
 
 每个场景模块导出若干 `lib.Scenario`,这里汇总成 `SCENARIOS`。新增场景:
 写模块 → 在此登记 → 在 cli_e2e.example.toml 的 [scenarios.<name>] 补
@@ -22,7 +22,7 @@
 - hooks         —— 钩子(PreToolUse deny / Stop 否决 / UserPromptSubmit 门控 / fail-closed / PreToolUse ask+PostToolUse/Failure+搜索预算);
 - skills        —— 技能(索引与激活 / 附属资源);
 - mcp_lsp       —— 外部协议集成(stdio MCP 全能力 / 动态增删+Elicitation / Streamable HTTP+OAuth PKCE / LSP 代码导航+写入门控);
-- plugins       —— 插件生态(agents+skills / WASM hook+斜杠命令 / 门控插件与校验钩子 / kms+shell 真二进制 / git-tools 真二进制 / computer-use+browser 真二进制);
+- plugins       —— 插件生态(agents+skills / WASM hook+斜杠命令 / 门控插件与校验钩子 / 外部二进制插件宿主协议);
 - cli           —— 单轮 `zhuye exec` 全模式与全部 21 个顶层 CLI 子命令。
 """
 
@@ -133,9 +133,7 @@ _ALL = (
     sc_plugins.PLUGIN_CAPS,
     sc_plugins.PLUGIN_DEMO_WASM_SLASH,
     sc_plugins.PLUGIN_GATED_VERIFY,
-    sc_plugins.PLUGIN_KMS_SHELL,
-    sc_plugins.PLUGIN_GIT_TOOLS,
-    sc_plugins.PLUGIN_COMPUTER_BROWSER,
+    sc_plugins.PLUGIN_BINARY_HOST,
     # cli
     sc_cli.CLI_EXEC_HEADLESS,
     sc_cli.CLI_SESSION_AND_TRACES,

@@ -49,14 +49,12 @@
   `docs/specs/prompts.md` / `docs/specs/prompts.en.md` 有**路径限定**的品牌名豁免
   (上游数据集格式标识符)—— 若移动或改名这两个文件必须同步脚本中的
   `EXEMPT_SCOPED_PATTERNS`,否则手动扫描会误报。
-- **文档门禁的 CI 落点**:上述检查与插件表 SSOT(`sync_plugin_tables.py
-  --check`,含 `docs/plugins/overview(.en).md` 锚点块)、SDK README 的 Op 全集
-  (`release_sdk.sh check_docs`)、COVERAGE.md 计数一并常驻在
-  `.github/workflows/docs-gate.yml`(每次 push/PR 都跑);ci / release 等
-  workflow 对 docs-only 变更(仅 `**.md` 与 `docs/**`)有 `paths-ignore`
-  不触发 —— 文档漂移由 docs-gate 独立拦截。`docs/plugins/overview(.en).md` 的
-  锚点块是**脚本生成的**,手改会被 `--check` 拦截,改内容要动
-  `plugins/catalog.toml` 后重跑脚本。
+- **文档门禁的 CI 落点**:上述检查与独立插件指针校验(`sync_plugin_tables.py
+  --check`)、SDK README 的 Op 全集(`release_sdk.sh check_docs`)、COVERAGE.md
+  计数一并常驻在 `.github/workflows/docs-gate.yml`(每次 push/PR 都跑);ci / release
+  等 workflow 对 docs-only 变更(仅 `**.md` 与 `docs/**`)有 `paths-ignore`
+  不触发 —— 文档漂移由 docs-gate 独立拦截。独立可分发插件清单与发布表已迁移至
+  [Asketisch/ZhuYe-Plugins](https://github.com/Asketisch/ZhuYe-Plugins)。
 - 行号会漂移:引用代码位置时优先写「文件 + 符号名」,少写「文件:行号」。
 
 ## 禁止事项

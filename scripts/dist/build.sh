@@ -201,6 +201,25 @@ if $DO_DIST; then
     esac
 
     if ! $DRY_RUN; then
+        # 修复原因/依据:verify_all.sh(verify_dist_checksums)与 release.yml 校验段均期望
+        # 每个分发包在 dist/ 附带同名 `.sha256` 侧车文件(`<hex>  <filename>`);
+        # 此前 build.sh --dist 未产出侧车文件导致本地/CI 校验段循环 0 次静默放行。
+        if [[ -d "${REPO_ROOT}/dist" ]]; then
+            (
+                shopt -s nullglob
+                cd "${REPO_ROOT}/dist"
+                for pkg in *.dmg *.tar.gz *.zip; do
+                    [[ -f "${pkg}" ]] || continue
+                    if command -v sha256sum >/dev/null 2>&1; then
+                        sha256sum "${pkg}" > "${pkg}.sha256"
+                    elif command -v shasum >/dev/null 2>&1; then
+                        shasum -a 256 "${pkg}" > "${pkg}.sha256"
+                    else
+                        python3 -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); print(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.name)' "${pkg}" > "${pkg}.sha256"
+                    fi
+                done
+            )
+        fi
         echo ""
         echo "── 产物 ────────────────────────────────────────────────────"
         if [[ -d "${REPO_ROOT}/dist" ]]; then
@@ -213,6 +232,8 @@ if $DO_DIST; then
             echo "WARN: dist/ 目录不存在" >&2
         fi
         echo "───────────────────────────────────────────────────────────"
+    else
+        echo "+ generate dist/*.sha256 sidecar checksums"
     fi
     exit 0
 fi

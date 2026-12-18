@@ -7,7 +7,7 @@
 #   ./scripts/release/docker_ci.sh down        [--arch amd64|arm64|all]
 #   ./scripts/release/docker_ci.sh shell       [--arch amd64|arm64]
 #   ./scripts/release/docker_ci.sh exec        [--arch amd64|arm64] -- <命令...>
-#   ./scripts/release/docker_ci.sh check       [--arch amd64|arm64] [--mode quick|full] [--targets linux,win-x64,win-arm64] [--with-pkg] [--require-latest] [--clean-after]
+#   ./scripts/release/docker_ci.sh check       [--arch amd64|arm64] [--mode quick|full] [--targets linux,win-x64,win-arm64] [--with-pkg] [--clean-after]
 #   ./scripts/release/docker_ci.sh pkg         [--arch amd64|arm64]
 #   ./scripts/release/docker_ci.sh gc          [--arch amd64|arm64|all] [--deep] [--host]
 
@@ -146,14 +146,13 @@ clean_docker_target() {
 }
 
 run_check() {
-    local arch="$1" mode="$2" targets="$3" with_pkg="$4" require_latest="$5"
+    local arch="$1" mode="$2" targets="$3" with_pkg="$4"
     echo "── ZhuYe Docker 跨平台检查: arch=${arch} | mode=${mode} | targets=${targets} | with_pkg=${with_pkg} ──"
 
     if has_target "$targets" "linux"; then
         exec_in_repo_stdin "$arch" \
             "ZHUYE_MODE=$mode" \
-            "ZHUYE_WITH_PKG=$with_pkg" \
-            "ZHUYE_REQUIRE_LATEST=$require_latest" <<'EOF'
+            "ZHUYE_WITH_PKG=$with_pkg" <<'EOF'
 set -euo pipefail
 echo "── [core/linux] fmt + sdk docs + clippy ──"
 cargo fmt --all -- --check
@@ -182,11 +181,7 @@ if [ "$ZHUYE_MODE" = "full" ]; then
     }
 
     run_docs_and_runner() {
-        if [ "$ZHUYE_REQUIRE_LATEST" = "true" ]; then
-            python3 scripts/release/sync_plugin_tables.py --check --require-latest
-        else
-            python3 scripts/release/sync_plugin_tables.py --check
-        fi
+        python3 scripts/release/sync_plugin_tables.py --check
         python3 -m unittest -v tests.test_release_catalog
         python3 tests/update_coverage_count.py --check
         python3 scripts/checks/check_protocol_counts.py
@@ -220,15 +215,8 @@ if [ "$ZHUYE_MODE" = "full" ]; then
         # 统一用 ZHUYE_DOCKER_RELEASE_JOBS（默认 2）限制 release 链接并发并分步修剪 build 中间目录防爆盘；
         # 整体放在子 shell 中确保 trap EXIT 在成功或失败返回时都清理临时目录。
         export CARGO_BUILD_JOBS="$REL_JOBS"
-        HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
         # 修复原因: 统一沿用 RUSTFLAGS="-D warnings"，使 build.sh --dist 直接复用 release-bins 编译缓存。
         RUSTFLAGS="-D warnings" ./scripts/dist/build.sh --dist
-        RUSTFLAGS="-D warnings" cargo build --release --locked -p kms -p shell -p git-tools --bins
-        for p in kms shell git-tools; do
-            ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/release --target "$HOST_TRIPLE" --package
-        done
-        ./scripts/plugins/build_computer_use_plugin.sh --package
-        ./scripts/plugins/build_memory_distill_plugin.sh --cpu-only --static-stdcxx --package
 
         # 修复原因: release-sdks.yml 会向 sdks/python/zhuye/bin 拷贝二进制并改写 sdks/typescript/package.json，
         # 在独立临时目录执行以保证宿主绑定挂载工作区零污染。
@@ -322,9 +310,9 @@ PYEOF
     run_linux_step "cargo-check" env RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked
     run_linux_step "nextest" env RUSTFLAGS="-D warnings" cargo nextest run --workspace --all-targets --no-fail-fast
     run_linux_step "doctest" env RUSTFLAGS="-D warnings" cargo test --workspace --doc
-    run_linux_step "cross-platform-lib" env ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" cargo test -p tools -p config -p core -p rollout -p shell --lib
+    run_linux_step "cross-platform-lib" env ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" cargo test -p tools -p config -p core -p rollout --lib
     run_linux_step "env-lock-stress" bash tests/rust/env_lock_stress.sh
-    run_linux_step "aux-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --locked -p mcp -p lsp -p eval
+    run_linux_step "aux-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --locked -p plugin -p mcp -p lsp -p eval --bins
     run_linux_step "native-python" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" ./tests/run_all.sh native-python
 
     # 修复原因: 先完成复用 target/debug 缓存的 aux-bins 与 native-python 再清理 debug 中间目录，
@@ -332,7 +320,7 @@ PYEOF
     rm -rf /workspace/target/debug/build /workspace/target/debug/incremental /tmp/zhuye-* /tmp/pytest-of-* 2>/dev/null || true
 
     run_linux_step "ts-node-modules" sync_ts_node_modules
-    run_linux_step "release-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --release --locked -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
+    run_linux_step "release-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --release --locked -p cli --bins
     run_linux_step "examples" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" bash tests/rust/examples_e2e.sh
     rm -rf /workspace/target/release/examples 2>/dev/null || true
     run_linux_step "functional" env ZHUYE_FUNCTIONAL_DELEGATED="examples env-stress native-python" ./tests/run_all.sh functional
@@ -374,12 +362,8 @@ else
     RUSTFLAGS="-D warnings" cargo xwin check --workspace --exclude py --locked --target x86_64-pc-windows-msvc
 fi
 if [ "$ZHUYE_WITH_PKG" = "true" ]; then
-    echo "── [core/win-x64] cargo xwin build --release + 插件打包校验 ──"
-    CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}" RUSTFLAGS="-D warnings" cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p cli -p kms -p shell -p git-tools --bins
-    CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}" RUSTFLAGS="-D warnings" cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p computer-use --features real --bins
-    for p in kms shell git-tools computer-use; do
-        ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/x86_64-pc-windows-msvc/release --target x86_64-pc-windows-msvc --package
-    done
+    echo "── [core/win-x64] cargo xwin build --release (CLI) ──"
+    CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}" RUSTFLAGS="-D warnings" cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p cli --bins
 fi
 rm -rf /workspace/target/x86_64-pc-windows-msvc/*/build /workspace/target/x86_64-pc-windows-msvc/*/incremental 2>/dev/null || true
 EOF
@@ -407,13 +391,9 @@ set -euo pipefail
         cargo check --workspace --exclude py --locked --target aarch64-pc-windows-msvc
     fi
     if [ "$ZHUYE_WITH_PKG" = "true" ]; then
-        echo "── [core/win-arm64] cargo xwin build --release + 插件打包校验 ──"
+        echo "── [core/win-arm64] cargo xwin build --release (CLI) ──"
         export CARGO_BUILD_JOBS="${ZHUYE_DOCKER_RELEASE_JOBS:-2}"
-        cargo build --release --locked --target aarch64-pc-windows-msvc -p cli -p kms -p shell -p git-tools --bins
-        cargo build --release --locked --target aarch64-pc-windows-msvc -p computer-use --features real --bins
-        for p in kms shell git-tools computer-use; do
-            ./scripts/plugins/package_plugin.sh --plugin "$p" --from-target-dir target/aarch64-pc-windows-msvc/release --target aarch64-pc-windows-msvc --package
-        done
+        cargo build --release --locked --target aarch64-pc-windows-msvc -p cli --bins
     fi
 )
 rm -rf /workspace/target/aarch64-pc-windows-msvc/*/build /workspace/target/aarch64-pc-windows-msvc/*/incremental 2>/dev/null || true
@@ -431,7 +411,6 @@ ARCH="amd64"
 MODE="quick"
 TARGETS="all"
 WITH_PKG=false
-REQUIRE_LATEST=false
 CLEAN_AFTER=false
 DEEP=false
 CLEAN_HOST=false
@@ -446,7 +425,6 @@ while [ $# -gt 0 ]; do
         --targets)        TARGETS="${2:?--targets 需要参数}"; shift 2 ;;
         --targets=*)      TARGETS="${1#--targets=}"; shift ;;
         --with-pkg)       WITH_PKG=true; shift ;;
-        --require-latest) REQUIRE_LATEST=true; shift ;;
         --clean-after)    CLEAN_AFTER=true; shift ;;
         --deep)           DEEP=true; shift ;;
         --host)           CLEAN_HOST=true; shift ;;
@@ -486,7 +464,7 @@ case "$SUBCMD" in
         ;;
     check)
         [ "$ARCH" != "all" ] || die "check 请指定 amd64 或 arm64"
-        run_check "$ARCH" "$MODE" "$TARGETS" "$WITH_PKG" "$REQUIRE_LATEST"
+        run_check "$ARCH" "$MODE" "$TARGETS" "$WITH_PKG"
         if $CLEAN_AFTER; then clean_docker_target "$ARCH" false; fi
         ;;
     pkg)

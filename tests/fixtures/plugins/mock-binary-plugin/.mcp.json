@@ -1,0 +1,6 @@
+{
+  "mock": {
+    "command": "${PLUGIN_ROOT}/bin/mock_plugin_server",
+    "timeout_secs": 30
+  }
+}

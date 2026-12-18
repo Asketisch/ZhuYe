@@ -384,9 +384,8 @@ Linux 默认在 Landlock 外叠加 seccomp，阻止新建/连接套接字、关�
 
 ### §10.2 插件与 hook
 
-- `plugins/git-tools`:MCP 工具 `git_branch_summary`(分支 + 与默认分支
-  的 diff 统计 + 打开的 PR,gh 尽力而为)+ `git_checkpoint_create`;
-- `plugins/git-tools/hooks/hooks.json`:Stop hook `zhuye-cp-hook` 每轮
+- 独立插件 `git-tools`（托管于 `Asketisch/ZhuYe-Plugins`）提供 MCP 工具 `git_branch_summary`（分支 + 与默认分支的 diff 统计 + 打开的 PR，gh 尽力而为）+ `git_checkpoint_create`；
+- 其 `hooks/hooks.json` 配置 Stop hook `zhuye-cp-hook` 每轮
   结束自动快照。**永远退出 0** —— 外部 hook fail-closed(非零 = Deny),
   而 Stop 的 Deny 语义是否决完成、强制续跑;checkpoint 失败不能造成
   无限续跑循环(失败详情走 stderr)。

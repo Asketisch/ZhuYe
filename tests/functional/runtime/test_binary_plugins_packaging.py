@@ -1,8 +1,14 @@
-"""能力覆盖层 · 独立外部二进制插件（kms / shell / git-tools / computer-use）多架构归档直装与执行全链路。
+"""能力覆盖层 · 外部二进制插件多架构归档直装、配置透传与宿主协议全链路。
 
-验证从独立发布 `.tar.gz` 压缩包（含多架构 `bin/<triple>/` 与异构架构假二进制干扰）直装后，
-`zhuye` 能按当前宿主 triple 精确解析插件 MCP server 与 Hook 二进制，并在真实 `zhuye serve`
-回合内完成工具调用与 Hook 执行。
+使用本仓轻量测辅二进制（`mock_plugin_server` 与 `mock_plugin_hook`）和夹具
+`tests/fixtures/plugins/mock-binary-plugin` 覆盖插件宿主自身的全部核心契约：
+1. 独立多架构 `.tar.gz`（含当前宿主 `bin/<triple>/` 真二进制与异构假二进制干扰）
+   直装、`zhuye plugin enable` 与按宿主 triple 精确解析 MCP/Hook 可执行文件；
+2. `[user_config]` 默认值合并 `[plugins.config.mock-binary-plugin]` 覆写后，
+   经 `ZHUYE_PLUGIN_CONFIG_JSON` 精确透传给 MCP Server 与 Stop Hook，且 `ZHUYE_HOME`
+   正确注入沙箱目录；
+3. 外部插件非只读 MCP 工具（`mock_write_note`）在启用审批下保留 `Prompt` 下限：
+   拒绝时阻止执行、批准后正常完成调用。
 """
 
 from __future__ import annotations
@@ -11,10 +17,10 @@ import json
 import os
 import platform
 import shutil
-import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -24,13 +30,21 @@ pytestmark = pytest.mark.usefixtures("sandbox")
 
 
 def _plugin_bin(name: str) -> Path:
-    """定位与被测 zhuye 同目录的插件二进制（由 tests/run_all.sh --bins 构建）。"""
+    """定位测辅二进制（兼容 ZHUYE_BIN 同目录 release 与 cargo build -p plugin --bins debug 产物）。"""
     zhuye_bin = Path(os.environ.get("ZHUYE_BIN", str(ZHUYE_BIN))).resolve()
     exe_ext = ".exe" if sys.platform == "win32" else ""
-    target = zhuye_bin.parent / f"{name}{exe_ext}"
-    if not target.is_file():
-        pytest.skip(f"缺少插件二进制: {target}")
-    return target
+    filename = f"{name}{exe_ext}"
+    candidates = [
+        zhuye_bin.parent / filename,
+        ROOT / "target" / "debug" / filename,
+        ROOT / "target" / "release" / filename,
+    ]
+    for target in candidates:
+        if target.is_file():
+            return target
+    pytest.fail(
+        f"缺少测辅二进制 {filename}（已检查 {[str(c) for c in candidates]}；请先运行 cargo build -p plugin --bins）"
+    )
 
 
 def _host_target_triple() -> str:
@@ -56,9 +70,9 @@ def _other_target_triple(host_triple: str) -> str:
 def _pack_multiarch_plugin_tar(
     plugin_name: str, bins: list[str], tmp_path: Path
 ) -> Path:
-    """在临时目录构造含 host + decoy 双架构 bin/<triple>/ 的独立插件 .tar.gz。"""
-    src_dir = ROOT / "plugins" / plugin_name
-    assert src_dir.is_dir(), f"缺少插件目录: {src_dir}"
+    """在临时目录构造含 host + decoy 双架构 `bin/<triple>/` 的独立插件 `.tar.gz`。"""
+    src_dir = ROOT / "tests" / "fixtures" / "plugins" / plugin_name
+    assert src_dir.is_dir(), f"缺少插件夹具目录: {src_dir}"
 
     host_triple = _host_target_triple()
     other_triple = _other_target_triple(host_triple)
@@ -69,12 +83,11 @@ def _pack_multiarch_plugin_tar(
         shutil.rmtree(staged)
     staged.mkdir(parents=True)
 
-    # 仅复制真实发布产物所含清单与资产（避免混入本地旧 bin/ 文件）。
     shutil.copy2(src_dir / "plugin.toml", staged / "plugin.toml")
     for opt_file in (".mcp.json", "README.md", "README.en.md"):
         if (src_dir / opt_file).is_file():
             shutil.copy2(src_dir / opt_file, staged / opt_file)
-    for opt_dir in ("commands", "hooks"):
+    for opt_dir in ("commands", "hooks", "agents", "skills"):
         if (src_dir / opt_dir).is_dir():
             shutil.copytree(src_dir / opt_dir, staged / opt_dir)
 
@@ -96,7 +109,7 @@ def _pack_multiarch_plugin_tar(
     return archive
 
 
-def _tool_output_text(tool_end_msg: dict) -> str:
+def _tool_output_text(tool_end_msg: dict[str, Any]) -> str:
     return "".join(
         b.get("text", "")
         for b in tool_end_msg.get("output", {}).get("content", [])
@@ -104,221 +117,160 @@ def _tool_output_text(tool_end_msg: dict) -> str:
     )
 
 
-def test_kms_多架构归档打包直装与知识库写入全链路(
+def test_多架构二进制插件直装与MCP及Hook配置透传全链路(
     serve_session, mock_script, sandbox: Sandbox, tmp_path: Path
 ) -> None:
-    """kms 独立 .tar.gz 直装、按宿主架构解析 bin/<triple>/ 并成功建库。"""
-    require_binary()
-    archive = _pack_multiarch_plugin_tar("kms", ["zhuye-kms-server"], tmp_path)
-
-    inst = run_cli(sandbox, "plugin", "install", str(archive), "--scope", "user", timeout=60)
-    assert inst.returncode == 0, f"kms install 失败: {inst.stdout + inst.stderr}"
-    en = run_cli(sandbox, "plugin", "enable", "kms@inline", timeout=30)
-    assert en.returncode == 0, f"kms enable 失败: {en.stdout + en.stderr}"
-
-    script = mock_script(
-        [
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "mcp__plugin:kms@inline:kms__kms_create_wiki",
-                    "args": {"name": "pkg-smoke", "description": "tar.gz packaging check"},
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "mcp__plugin:kms@inline:kms__kms_list_wikis",
-                    "args": {},
-                }
-            ),
-            '{"type":"text","text":"kms archive ok"}',
-        ]
-    )
-    with serve_session(
-        args=["--full-auto"],
-        env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)},
-    ) as s:
-        evs = s.submit(
-            {"type": "user_input", "items": [{"type": "text", "text": "验证 kms 归档直装"}]},
-            timeout=DRAIN_TIMEOUT,
-        )
-
-    ends = [e["msg"] for e in evs if e["msg"]["type"] == "tool_call_end"]
-    assert len(ends) == 2, f"kms 应执行 2 次工具调用: {ends}"
-    assert ends[0]["is_error"] is False, f"kms_create_wiki 失败: {ends[0]}"
-    assert ends[1]["is_error"] is False, f"kms_list_wikis 失败: {ends[1]}"
-    assert "pkg-smoke" in _tool_output_text(ends[1])
-
-    completes = [e["msg"] for e in evs if e["msg"]["type"] == "turn_complete"]
-    assert completes and completes[0]["status"] == "success"
-
-
-def test_shell_多架构归档打包直装与会话启动全链路(
-    serve_session, mock_script, sandbox: Sandbox, tmp_path: Path
-) -> None:
-    """shell 独立 .tar.gz 直装、跨平台命令构造启动会话并返回 session_id。"""
-    require_binary()
-    archive = _pack_multiarch_plugin_tar("shell", ["zhuye-shell-server"], tmp_path)
-
-    inst = run_cli(sandbox, "plugin", "install", str(archive), "--scope", "user", timeout=60)
-    assert inst.returncode == 0, f"shell install 失败: {inst.stdout + inst.stderr}"
-    en = run_cli(sandbox, "plugin", "enable", "shell@inline", timeout=30)
-    assert en.returncode == 0, f"shell enable 失败: {en.stdout + en.stderr}"
-
-    script = mock_script(
-        [
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "mcp__plugin:shell@inline:shell__shell_run",
-                    "args": {"command": "echo pkg-shell-ok"},
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "tool_call",
-                    "name": "mcp__plugin:shell@inline:shell__shell_list",
-                    "args": {},
-                }
-            ),
-            '{"type":"text","text":"shell archive ok"}',
-        ]
-    )
-    with serve_session(
-        args=["--full-auto"],
-        env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)},
-    ) as s:
-        evs = s.submit(
-            {"type": "user_input", "items": [{"type": "text", "text": "验证 shell 归档直装"}]},
-            timeout=DRAIN_TIMEOUT,
-        )
-
-    ends = [e["msg"] for e in evs if e["msg"]["type"] == "tool_call_end"]
-    assert len(ends) == 2, f"shell 应执行 2 次工具调用: {ends}"
-    assert ends[0]["is_error"] is False, f"shell_run 失败: {ends[0]}"
-    assert "session " in _tool_output_text(ends[0])
-    assert ends[1]["is_error"] is False, f"shell_list 失败: {ends[1]}"
-
-    completes = [e["msg"] for e in evs if e["msg"]["type"] == "turn_complete"]
-    assert completes and completes[0]["status"] == "success"
-
-
-def test_git_tools_多架构归档打包直装与StopHook全链路(
-    serve_session, mock_script, sandbox: Sandbox, tmp_path: Path
-) -> None:
-    """git-tools 独立 .tar.gz 直装，同时解析 zhuye-git-tools-server 与 Stop hook zhuye-cp-hook。"""
+    """含 host + decoy 双架构 bin/<triple>/ 的 .tar.gz 直装，验证 MCP 与 Stop Hook 均精确解析与收参。"""
     require_binary()
     archive = _pack_multiarch_plugin_tar(
-        "git-tools", ["zhuye-git-tools-server", "zhuye-cp-hook"], tmp_path
-    )
-
-    # 在隔离 workspace 初始化真实 git 仓库，供 git_branch_summary 与 zhuye-cp-hook 验证。
-    git_env = sandbox.env()
-    for cmd in (
-        ["git", "init", "-b", "main"],
-        ["git", "config", "user.email", "test@zhuye.local"],
-        ["git", "config", "user.name", "ZhuYe Test"],
-    ):
-        subprocess.run(cmd, cwd=sandbox.cwd, env=git_env, check=True, capture_output=True)
-    (sandbox.cwd / "README.txt").write_text("init\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=sandbox.cwd, env=git_env, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"], cwd=sandbox.cwd, env=git_env, check=True, capture_output=True
+        "mock-binary-plugin", ["mock_plugin_server", "mock_plugin_hook"], tmp_path
     )
 
     inst = run_cli(sandbox, "plugin", "install", str(archive), "--scope", "user", timeout=60)
-    assert inst.returncode == 0, f"git-tools install 失败: {inst.stdout + inst.stderr}"
-    en = run_cli(sandbox, "plugin", "enable", "git-tools@inline", timeout=30)
-    assert en.returncode == 0, f"git-tools enable 失败: {en.stdout + en.stderr}"
+    assert inst.returncode == 0, f"install 失败: {inst.stdout + inst.stderr}"
+    en = run_cli(sandbox, "plugin", "enable", "mock-binary-plugin@inline", timeout=30)
+    assert en.returncode == 0, f"enable 失败: {en.stdout + en.stderr}"
 
-    # 修改未提交文件，触发 turn 结束时的 Stop hook（zhuye-cp-hook）。
-    (sandbox.cwd / "dirty.txt").write_text("pending change\n", encoding="utf-8")
-
+    # 只覆写部分 user_config 字段，验证默认值与用户配置合并后再透传。
+    sandbox.write_config(
+        '\n[plugins.config.mock-binary-plugin]\ngreeting = "custom-hi"\nretry_limit = 7\n'
+    )
+    hook_record = tmp_path / "stop-hook-records.jsonl"
+    tool_name = "mcp__plugin:mock-binary-plugin@inline:mock__mock_echo"
     script = mock_script(
         [
             json.dumps(
                 {
                     "type": "tool_call",
-                    "name": "mcp__plugin:git-tools@inline:git__git_branch_summary",
-                    "args": {"cwd": str(sandbox.cwd)},
+                    "name": tool_name,
+                    "args": {"message": "ping-multiarch"},
                 }
             ),
-            '{"type":"text","text":"git-tools archive ok"}',
+            '{"type":"text","text":"binary host ok"}',
         ]
     )
+
     with serve_session(
         args=["--full-auto"],
-        env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)},
+        env={
+            "ZHUYE_MODEL": "mock",
+            "ZHUYE_MOCK_SCRIPT": str(script),
+            "ZHUYE_MOCK_HOOK_RECORD": str(hook_record),
+        },
     ) as s:
+        loaded = s.wait_global(
+            lambda e: e.get("msg", {}).get("type") == "plugin_loaded"
+            and e["msg"].get("plugin") == "mock-binary-plugin@inline",
+            timeout=15.0,
+        )
+        assert loaded["msg"]["version"] == "0.1.0", loaded
         evs = s.submit(
-            {"type": "user_input", "items": [{"type": "text", "text": "验证 git-tools 归档直装"}]},
+            {"type": "user_input", "items": [{"type": "text", "text": "验证二进制插件宿主"}]},
             timeout=DRAIN_TIMEOUT,
         )
 
     ends = [e["msg"] for e in evs if e["msg"]["type"] == "tool_call_end"]
-    assert ends and ends[0]["is_error"] is False, f"git_branch_summary 失败: {ends}"
-    assert "branch: main" in _tool_output_text(ends[0])
+    assert len(ends) == 1 and ends[0]["is_error"] is False, f"mock_echo 调用失败: {ends}"
+    payload = json.loads(_tool_output_text(ends[0]))
+    assert payload["ok"] is True
+    assert payload["echo"] == "ping-multiarch"
+    assert payload["config"] == {
+        "greeting": "custom-hi",
+        "retry_limit": 7,
+        "strict_mode": True,
+    }, f"MCP ZHUYE_PLUGIN_CONFIG_JSON 合并或透传异常: {payload}"
+    assert payload["zhuye_home"] == str(sandbox.home / ".zhuye"), payload
 
-    # Stop hook zhuye-cp-hook 若解析失败会 fail-closed 拦截，能走到 turn_complete 即证明 Hook 正常退出 0。
     completes = [e["msg"] for e in evs if e["msg"]["type"] == "turn_complete"]
     assert completes and completes[0]["status"] == "success"
 
+    assert hook_record.is_file(), f"Stop hook mock_plugin_hook 未被执行: {hook_record}"
+    records = [json.loads(line) for line in hook_record.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) >= 1, records
+    stop_rec = records[-1]
+    assert stop_rec["event"]["kind"] == "stop", stop_rec
+    assert stop_rec["config_json"] == {
+        "greeting": "custom-hi",
+        "retry_limit": 7,
+        "strict_mode": True,
+    }, f"Stop Hook 未收到合并后的 ZHUYE_PLUGIN_CONFIG_JSON: {stop_rec}"
 
-def test_computer_use_多架构归档打包直装与工具响应全链路(
+
+def test_外部二进制MCP工具强制Prompt审批下限(
     serve_session, mock_script, sandbox: Sandbox, tmp_path: Path
 ) -> None:
-    """computer-use 独立 .tar.gz 直装、按宿主架构解析 bin/<triple>/ 并结构化返回截屏或 Unavailable。"""
+    """开启审批时外部插件非只读 MCP 工具必须触发 approval_request；拒绝阻断、批准放行。"""
     require_binary()
     archive = _pack_multiarch_plugin_tar(
-        "computer-use", ["zhuye-computer-use-server"], tmp_path
+        "mock-binary-plugin", ["mock_plugin_server", "mock_plugin_hook"], tmp_path
     )
 
     inst = run_cli(sandbox, "plugin", "install", str(archive), "--scope", "user", timeout=60)
-    assert inst.returncode == 0, f"computer-use install 失败: {inst.stdout + inst.stderr}"
-    en = run_cli(sandbox, "plugin", "enable", "computer-use@inline", timeout=30)
-    assert en.returncode == 0, f"computer-use enable 失败: {en.stdout + en.stderr}"
+    assert inst.returncode == 0, f"install 失败: {inst.stdout + inst.stderr}"
+    en = run_cli(sandbox, "plugin", "enable", "mock-binary-plugin@inline", timeout=30)
+    assert en.returncode == 0, f"enable 失败: {en.stdout + en.stderr}"
 
+    tool_name = "mcp__plugin:mock-binary-plugin@inline:mock__mock_write_note"
     script = mock_script(
         [
             json.dumps(
                 {
                     "type": "tool_call",
-                    "name": "mcp__plugin:computer-use@inline:computer__computer_screenshot",
-                    "args": {},
+                    "name": tool_name,
+                    "args": {"key": "k1", "value": "should-deny"},
                 }
             ),
-            '{"type":"text","text":"computer-use archive ok"}',
+            json.dumps(
+                {
+                    "type": "tool_call",
+                    "name": tool_name,
+                    "args": {"key": "k2", "value": "should-allow"},
+                }
+            ),
+            '{"type":"text","text":"approval floor checked"}',
         ]
     )
+
+    approvals: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     with serve_session(
-        args=["--full-auto"],
-        env={"ZHUYE_MODEL": "mock", "ZHUYE_MOCK_SCRIPT": str(script)},
+        env={
+            "ZHUYE_MODEL": "mock",
+            "ZHUYE_MOCK_SCRIPT": str(script),
+            "ZHUYE_APPROVALS": "1",
+        },
     ) as s:
-        evs = s.submit(
-            {"type": "user_input", "items": [{"type": "text", "text": "验证 computer-use 归档直装"}]},
-            timeout=DRAIN_TIMEOUT,
+        s.wait_global(
+            lambda e: e.get("msg", {}).get("type") == "plugin_loaded"
+            and e["msg"].get("plugin") == "mock-binary-plugin@inline",
+            timeout=15.0,
         )
 
-    ends = [e["msg"] for e in evs if e["msg"]["type"] == "tool_call_end"]
-    assert len(ends) == 1, f"computer_screenshot 应触发 1 次调用: {ends}"
-    content = ends[0].get("output", {}).get("content", [])
-    if ends[0]["is_error"]:
-        err_text = _tool_output_text(ends[0])
-        assert err_text, f"降级报错正文不应为空: {ends[0]}"
-        lower = err_text.lower()
-        assert any(
-            k in lower or k in err_text
-            for k in ("unavailable", "real", "permission", "display", "screen", "不可用", "权限")
-        ), f"非预期 computer-use 错误: {err_text}"
-    else:
-        assert any(
-            isinstance(b, dict)
-            and b.get("type") == "image"
-            and b.get("mimeType") == "image/png"
-            and b.get("data")
-            for b in content
-        ), f"成功态应返回 PNG image 块: {content}"
+        def _on_event(ev: dict[str, Any]) -> None:
+            m = ev.get("msg", {})
+            if m.get("type") == "approval_request":
+                req_id = m["request_id"]
+                if req_id in seen_ids:
+                    return
+                seen_ids.add(req_id)
+                approvals.append(m)
+                decision: Any = (
+                    {"deny": {"reason": "test-deny"}}
+                    if len(approvals) == 1
+                    else "approve"
+                )
+                s.send({"type": "tool_approval", "id": req_id, "decision": decision})
 
-    completes = [e["msg"] for e in evs if e["msg"]["type"] == "turn_complete"]
-    assert completes and completes[0]["status"] == "success"
+        evs = s.submit(
+            {"type": "user_input", "items": [{"type": "text", "text": "验证外部MCP审批下限"}]},
+            timeout=DRAIN_TIMEOUT,
+            on_event=_on_event,
+        )
+
+    assert len(approvals) == 2, f"两次外部 MCP 写入均应触发审批请求: {approvals}"
+    ends = [e["msg"] for e in evs if e["msg"]["type"] == "tool_call_end"]
+    assert len(ends) == 2, ends
+    assert ends[0]["is_error"] is True, f"第一次审批拒绝后工具应报错阻断: {ends[0]}"
+    assert ends[1]["is_error"] is False, f"第二次审批批准后工具应成功执行: {ends[1]}"
+    allowed = json.loads(_tool_output_text(ends[1]))
+    assert allowed["ok"] is True and allowed["key"] == "k2" and allowed["value"] == "should-allow"

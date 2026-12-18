@@ -131,22 +131,33 @@ pub async fn install(path: &Path, scope: PluginScope) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `zhuye plugin install-release <name> --repo <owner/repo>` —— 从 GitHub Release 直装平台包。
+/// `zhuye plugin install-release <name> [--repo <owner/repo>]` —— 从 GitHub Release 直装平台包。
 ///
-/// triple 缺省取宿主;校验和取自同一 Release 的 `SHA256SUMS.txt`,不一致即拒绝
+/// `repo` 缺省按 `ZHUYE_PLUGIN_REPO` → `Asketisch/ZhuYe-Plugins` 解析；triple 缺省取宿主；
+/// 校验和取自同一 Release 的 `SHA256SUMS.txt`,不一致即拒绝
 /// (实现见 `zhuye_plugin::release`)。装完的 id 与本地直装一致(`<name>@inline`),
 /// 摘要记入 `installed_plugins.json` 的 `checksum_sha256`。
 pub async fn install_release(
     name: &str,
-    repo: &str,
+    repo: Option<&str>,
     tag: Option<&str>,
     triple: Option<&str>,
     api_base: Option<&str>,
     scope: PluginScope,
 ) -> anyhow::Result<()> {
+    let env_repo = std::env::var(zhuye_plugin::PLUGIN_REPO_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved_repo = repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_repo)
+        .unwrap_or_else(|| zhuye_plugin::DEFAULT_PLUGIN_REPO.to_string());
     let root = plugins_root_for_scope(scope)?;
     let mut mgr = PluginManager::load(&root)?;
-    let mut locator = zhuye_plugin::ReleaseLocator::parse(repo, tag)?;
+    let mut locator = zhuye_plugin::ReleaseLocator::parse(&resolved_repo, tag)?;
     if let Some(api_base) = api_base {
         locator = locator.with_api_base(api_base);
     }
@@ -173,7 +184,7 @@ pub async fn install_release(
                 );
             }
             return Err(error.context(format!(
-                "install-release failed for '{name}' ({triple}) from {repo}"
+                "install-release failed for '{name}' ({triple}) from {resolved_repo}"
             )));
         }
     };

@@ -76,10 +76,9 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       # Windows 上文件锁(code 5)对并发 cargo 进程敏感 —— 单线程测试进程。
-      # shell 须在列:其 Job Object 降级日志只在 #[cfg(windows)] 块内引用
-      # tracing(修复原因:0b4f36d 依赖裁剪误删该边,Unix 构建看不到,
-      # release 的 windows 腿才爆 E0433;纳入门禁后每个 PR 在三平台编译)。
-      - run: cargo test -p tools -p config -p core -p rollout -p shell --lib
+      # 核心跨平台 crate 在三平台持续编译并单测，防止 #[cfg(windows)] 漏依赖边（独立插件
+      # crate 已迁至 Asketisch/ZhuYe-Plugins，由其 CI 各自覆盖跨平台）。
+      - run: cargo test -p tools -p config -p core -p rollout --lib
 
   check:
     name: cargo check
@@ -221,12 +220,9 @@ jobs:
       - run: pip install pytest
       - name: build zhuye binary (release)
         run: cargo build --release -p cli
-      # 这些产物缺失时对应能力用例会跳过，必须在门禁中显式构建。
-      # computer-use / browser / memory-distill 不启用重依赖 feature，以覆盖无图形/无本地模型环境降级。
-      - name: build plugin servers (插件能力用例需要)
-        run: cargo build --release -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
-      - name: build mock MCP server (审批用例需要)
-        run: cargo build -p mcp
+      # 构建轻量测辅二进制（多架构插件打包/配置透传与 MCP/LSP 测试需要）。
+      - name: build mock helper binaries (plugin / mcp / lsp)
+        run: cargo build -p plugin -p mcp -p lsp --bins
       - run: npm ci
         working-directory: sdks/typescript
       - run: ./tests/run_all.sh functional
@@ -278,7 +274,7 @@ jobs:
       - run: pip install maturin
       - run: ./tests/run_all.sh native-python
 
-  # 真实 LLM 调用路径的网关门禁:cli_e2e 43 场景 + 实模型层 14 条 + 评测
+  # 真实 LLM 调用路径的网关门禁:cli_e2e 85 场景 + 实模型层 16 条 + 评测
   # 流水线,全部走本地假 provider(真实 HTTP/SSE wire,零 token)。此前只注册
   # 在调度器(test_registry 的 agent.e2e.gateway)而工作流未执行 —— 本 job
   # 让门禁真正在 CI 生效;新增 cli_e2e 场景自动纳入。
@@ -297,10 +293,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest
-      - name: build zhuye and plugin binaries (release)
+      - name: build zhuye and test helper binaries
         run: |
-          cargo build --release -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
-          cargo build -p mcp -p lsp -p eval
+          cargo build --release -p cli --bins
+          cargo build -p plugin -p mcp -p lsp -p eval --bins
       - run: ./tests/run_all.sh e2e-gateway
 
   nightly-quality:
@@ -350,11 +346,7 @@ jobs:
           set -euo pipefail
           mkdir -p target/previous-release
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          # 修复原因:release 同时附带 zhuye-plugin-*-x86_64-unknown-linux-gnu.tar.gz 等
-          # 插件包,旧 glob `*x86_64-unknown-linux-gnu.tar.gz` 会把它们一并下载,
-          # 随后 `tar -xzf *.tar.gz` 把插件包当作 tar 的成员名而报 "Not found in archive"
-          # 使 nightly 连续失败。现仅匹配主运行时 `zhuye-<版本>-...`(版本以数字开头,
-          # 与 `zhuye-plugin-*` 不会相交),并只解压该单一归档。
+          # 修复原因:历史发布资产可能含 zhuye-plugin-* 归档，保留以数字开头的版本匹配以精准筛选主 CLI 归档。
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'zhuye-[0-9]*-x86_64-unknown-linux-gnu.tar.gz' --dir target/previous-release
           archive=$(find target/previous-release -maxdepth 1 -type f -name 'zhuye-[0-9]*-x86_64-unknown-linux-gnu.tar.gz' -print -quit)
           test -n "$archive"

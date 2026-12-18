@@ -523,10 +523,10 @@ mode, see [plan-mode.en.md](../architecture/plan-mode.en.md).
 
 ### §10.2 Plugin and hooks
 
-- `plugins/git-tools`: MCP tools `git_branch_summary` (branches + diff
+- Standalone `git-tools` plugin (in `Asketisch/ZhuYe-Plugins`): MCP tools `git_branch_summary` (branches + diff
   stats against the default branch + open PRs, gh best-effort) +
   `git_checkpoint_create`;
-- `plugins/git-tools/hooks/hooks.json`: the Stop hook `zhuye-cp-hook`
+- Its `hooks/hooks.json`: the Stop hook `zhuye-cp-hook`
   auto-snapshots at the end of every turn. It **always exits 0** —
   external hooks are fail-closed (non-zero = Deny), and a Stop Deny
   means vetoing completion and forcing the turn to continue; a

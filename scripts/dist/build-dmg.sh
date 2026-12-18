@@ -213,8 +213,7 @@ if command -v "${BIN_NAME}" >/dev/null 2>&1; then
     echo "✓ Installed: $(${BIN_NAME} --version)"
     echo "  Location:  $(command -v "${BIN_NAME}")"
     echo ""
-    echo "  Run '${BIN_NAME}' for the interactive TUI."
-    echo "  Run '${BIN_NAME} --help' to see all subcommands."
+    echo "  Run '${BIN_NAME} exec \"hello\"' for a headless run, or '${BIN_NAME} --help' for all subcommands."
 else
     echo ""
     echo "✓ Installed to ${INSTALL_DIR}/${BIN_NAME}"
@@ -256,11 +255,22 @@ chmod +x "${STAGING_DIR}/uninstall.sh"
 ln -sf /Applications "${STAGING_DIR}/Applications"
 
 # (e) README.txt — DMG 打开后用户第一眼看到的说明
+case "${TARGET_TRIPLE}" in
+    aarch64-apple-darwin*)
+        PLATFORM_NOTICE="本包仅适用于 macOS arm64 (Apple Silicon)。Intel Mac 请使用 x86_64 包;Linux 请使用 tar.gz 包。"
+        ;;
+    x86_64-apple-darwin*)
+        PLATFORM_NOTICE="本包仅适用于 macOS x86_64 (Intel)。Apple Silicon Mac 请使用 arm64 包;Linux 请使用 tar.gz 包。"
+        ;;
+    *)
+        PLATFORM_NOTICE="本包目标三元组为 ${TARGET_TRIPLE}。"
+        ;;
+esac
 cat > "${STAGING_DIR}/README.txt" <<README_EOF
-ZhuYe ${VERSION}  (${ARCH}-apple-darwin)
+ZhuYe ${VERSION}  (${TARGET_TRIPLE})
 =========================================================
 
-烛夜是一个 Rust 编写的 agent 运行时(默认进入 TUI)。
+烛夜（ZhuYe）是一个 Rust 编写的 AI agent 运行时框架 CLI（headless / serve；不含 TUI）。
 
 【安装】两种方式任选其一:
 
@@ -277,18 +287,22 @@ ZhuYe ${VERSION}  (${ARCH}-apple-darwin)
 【验证】安装后新开一个终端:
     zhuye --version
     zhuye --help
-    zhuye              # 进入交互式 TUI
+    zhuye exec "你好"            # 无头运行一轮并输出 JSONL 事件流
+    zhuye serve                  # 启动常驻 stdio JSONL 会话服务
 
 【首次配置】登录 LLM provider:
     zhuye login --provider anthropic
     zhuye login --provider openai
     或直接编辑 ~/.zhuye/config.toml
 
+【插件扩展】独立插件已迁至 https://github.com/Asketisch/ZhuYe-Plugins:
+    zhuye plugin install-release kms --scope user
+    zhuye plugin enable kms@inline
+
 【卸载】
     sh /Volumes/ZhuYe\\ ${VERSION}/uninstall.sh
 
-【平台】本包仅适用于 macOS ${ARCH}(Apple Silicon)。
-        Intel Mac 请使用 x86_64 包;Linux 请使用 tar.gz 包。
+【平台】${PLATFORM_NOTICE}
 
 详见 https://github.com/Asketisch/ZhuYe
 README_EOF

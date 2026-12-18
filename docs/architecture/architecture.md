@@ -30,15 +30,16 @@
 - **PyO3 绑定(`py` crate)** —— 走独立 crate,不进 `zhuye` 库门面,供
   Python 宿主直接链接。
 - **WASM 插件宿主 / 扩展插件本体** —— `wasm` 位于 `resources` 层提供进程内
-  组件宿主;`git-tools` / `computer-use` / `shell` / `kms` / `memory-distill` /
-  `browser` / `code-search` / `model-routing` 等扩展能力本体位于 `integrations` 层,
-  均**不进** SDK facade,按插件形态挂载。
+  组件宿主;`model-routing` 位于 `integrations` 层作为内置 `RuntimePlugin`
+  挂载(不进 SDK facade);可独立分发的二进制插件(`kms` / `shell` /
+  `git-tools` / `computer-use` / `browser` / `memory-distill` / `code-search`)
+  源码与发版已迁至 [Asketisch/ZhuYe-Plugins](https://github.com/Asketisch/ZhuYe-Plugins)。
 
 一句话:引擎是库,二进制只是它的一个薄壳。
 
 ## 2. Workspace 六层分层
 
-workspace 共 **49 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
+workspace 共 **42 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 依赖方向**自上而下**(上层依赖下层;`protocol` 是所有层的公共契约,被所有
 层依赖)。完整成员清单以根目录 [Cargo.toml](../../Cargo.toml) 的 `members` 段
 为唯一事实源;下表与其逐行对应。
@@ -49,7 +50,7 @@ workspace 共 **49 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 | `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | 能力原语:`ModelClient` trait + providers(含 `ProviderCircuitRegistry` 自适应熔断)、`Tool` trait + 内置工具(`execution::code_mode` 有界脚本编排模块供 `CodeModePlugin` 挂载)、BM25 相关性排序、`HookEngine`(16 事件/13 变体决策)、skills 目录与候选隔离区、跨会话记忆、Agent 定义、`PromptSectionContributor` 与提示词库、压缩 escalation、断点恢复、会话笔记、单向与 `LlmTrafficTransform` 双向脱敏、评测体系 |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | 配置热重载、权限规则、插件 lifecycle(含 `PluginUiHints` 与代际隔离热重载)、JSONL 持久化、可观测性遥测、OS 沙箱(macOS Seatbelt / Linux Landlock 与 seccomp + 出站域名白名单与严格网络门控)、审计日志、密钥加密存储、共享文件原语(原子写)、git 能力族(checkpoint/branch/指令解析)、tree-sitter AST 搜索、WASM 组件插件宿主 |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | 多 agent 编排:子代理工厂(并发在途 ≤16)、角色讨论、任务/团队/squad 委派、DAG 流水线(含 `flow_runner` 条件流执行)、目标模式 |
-| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing`, `memory-distill`, `code-search` | MCP 客户端(stdio / streamable-http 含 PKCE OAuth)、LSP、外部集成、流式会话后端(含 cron / autopilot / 队列)、Computer Use(截屏/键鼠,`real` feature 门控)、浏览器控制接口与扩展接入 shim、常驻 shell 会话池、git 工作流 MCP server、本地知识库 wiki、自动切换模型插件本体、端侧 GGUF 记忆沉淀插件本体、代码索引检索 shim |
+| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `model-routing` | MCP 客户端(stdio / streamable-http 含 PKCE OAuth)、LSP、外部集成(安全扫描 / Webhook)、流式会话后端(含 cron / autopilot / 队列)、自动切换模型内置 `RuntimePlugin` 本体 |
 | `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph`(core)、共享会话装配(session 托管 `default_runtime_plugins` 与会话审计)、headless + serve(exec)、CLI 入口(cli)、库门面 + Builder(zhuye)、PyO3 绑定(py) |
 
 分层规则:依赖只允许从上往下流动。`protocol` 在最底,任何层都可以依赖它;

@@ -12,10 +12,6 @@
 - L2 守卫：`tests/test_workflow_guards.py`（ci.yml `runner-tests`）——workflow 必须可被 YAML 解析（语法错 = 零 job 静默跳过）、`paths*` 静态前缀指向真实路径、所有 `cargo -p` 包名与 `cargo test --test <目标> <过滤器>` 解析到真实测试（过滤器匹配零测试时 cargo 退出码为 0）、运行时归档 `--pattern` 不命中 `zhuye-plugin-*`。
 - Seen 2× (2026-12-12, 2026-12-14).
 
-**放宽或重定义生产 fail-closed 触发条件时，同轮排查以旧条件为故障探针的测试。**
-- 证据：`109d5fa`（2026-12-13，`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红，需拆分为新契约用例 + `unopenable_workspace` 真 fail-closed 探针）；`cac2495` 后 run `49257199016`（2026-12-14，check_stop 收割转向并续跑多耗一轮模型请求，使 D2 反序 steer 用例的固定脚本步数错位——探测回合拿到尾步纯文本而非回显 JSON）。
-- 检查动作：修改错误边界或降级条件前，`git grep` 原错误分支名与对应测试探针，确保不变量测试仍指向真实可触发的失败路径；改时序/收割类行为时同步核对消费脚本步数的功能用例（plan_harness 的 echo 步序）。
-- Seen 2× (2026-12-13, 2026-12-14).
 
 **依赖裁剪或跨平台 `#[cfg]` 改动须核对各平台编译路径与 Clippy。**
 - 证据：`0b4f36d`（2026-12-14，run 49243086420）删 shell 的 tracing 边，但 Job Object 降级日志仅在 `#[cfg(windows)]` 内引用——Unix/macOS 全绿、Windows release 腿 E0433；`49243086474`（2026-12-14）zhuye-win32-arm64 从未建包故 OIDC 首发 PUT 404，手动首发又撞 npm 垃圾检测 403；`454cc765`（2026-12-17）`secrets::provider::is_executable_file` 因 Unix 早退守卫在 Windows `#[cfg(not(unix))]` 退化为 `return true` 触发 `clippy::needless_bool` 致 Windows CI 报红。
@@ -29,6 +25,7 @@
 
 ## 已晋升至永久规范
 
+- **放宽或重定义生产契约/触发条件时，同轮排查以旧行为为断言的测试探针**（2026-12-13, 2026-12-14, 2026-12-18）：`109d5fa`（`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红）；`cac2495` 后 run `49257199016`（check_stop 收割转向并续跑多耗一轮模型请求，使 D2 反序 steer 用例的固定脚本步数错位）；`ef496a76`（2026-12-17）把 `plugin install-release --repo` 改为可选（默认 `Asketisch/ZhuYe-Plugins`）后，`tests/rust/cli_core.sh` 仍保留「缺 --repo 报参数错误 exit 2」的旧契约断言——该探针不再可能命中且会**真连 api.github.com**（CI 不隔离网络），2026-12-18 改为 `--api-base` 指向不可达地址的离线探针。晋升至 [docs/code-standards.md](docs/code-standards.md#测试纪律)。
 - **跨平台假设不得泄漏进生产代码与测试**（2026-11-30, 2026-12-03, 2026-12-10, 2026-12-11, 2026-12-13, 2026-12-15）：`9d7def3`、`95307a8`、`f7b4861`、`3d52376`、`4994c67`、`bb11837`、`4145a38`（run 49583123712，Windows/Linux CI 双绿假象的新变体：`#[cfg]` 编译期引用边已有 L2 守卫拦截，但 `cfg!(target_os)` **运行时策略分叉**泄漏进跨平台测试断言拦不到 —— `4145a38` 的 `windows_backend_strict_mode_fails_closed_until_spawn_path_wired` 无条件断言「非 strict 降级放行」，与 `enforce_or_fail` 的 Linux 平台策略（非 strict 也要求沙箱可用）冲突，macOS/Windows 腿全绿而 Linux 腿连红两轮）。对生产平台策略差异的断言必须写成 `assert_eq!(结论, cfg!(target_os = …))` 同口径分叉（参照 `enforce_or_fail_non_strict_respects_platform_policy`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#跨平台与编译门禁)。
 - **保持 Prompt 前缀缓存稳定与动态提醒尾注隔离**（2026-12-02, 2026-12-09, 2026-12-13）：`d79b2d8`、`0bfcc2e`、`bb48931`、`e1dcba5`（Twin Guard：`dynamic_reminder_preserves_frozen_prefix_*`、`test_v1x_恢复会话不重复落盘prompt_snapshot`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#项目特定规则与守卫)。
 - **多入口（`build` / `build_async` / `exec` / `reload` / `subagent`）共享唯一装配源并保留策略覆盖层**（2026-12-07, 2026-12-09, 2026-12-11, 2026-12-13）：`2ab9ff2`、`6933840`、`c4fee41`、`8a77f40`、`41fb600`（Twin Guard：`default_runtime_plugins_mount_all_capabilities_and_support_hot_disable`）。已晋升至 [docs/code-standards.md](docs/code-standards.md#项目特定规则与守卫)。

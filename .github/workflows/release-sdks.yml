@@ -5,7 +5,7 @@
 #
 # 触发:
 #   - `git push --tags v*` → 正式发布;
-#   - 每晚定时(UTC 19:45)→ 发版演练:gate / 六平台二进制 / wheel / 子包组装 /
+#   - 每晚定时(UTC 19:20)→ 发版演练:gate / 六平台二进制 / wheel / 子包组装 /
 #     dry-run 校验 / 安装冒烟全部照跑,但三个发布步骤都要求 ref 是 v* tag,
 #     演练绝不发布 —— 在打 tag 之前暴露 SDK 侧的构建与打包问题;
 #   - Actions 页手动 dispatch → 默认 dry_run=true,只做构建 + 检查 +
@@ -32,9 +32,9 @@ name: release-sdks
 
 on:
   schedule:
-    # UTC 19:45(北京 03:45):比 release.yml 的演练(19:00)晚,避开 macOS runner
+    # UTC 19:20(北京 03:20):比 release.yml 的演练(19:00)晚,避开 macOS runner
     # 争抢;binaries 与它的 build 共用缓存,届时那份缓存已落盘可直接复用。
-    - cron: '45 19 * * *'
+    - cron: '20 19 * * *'
   push:
     # 仅 v* tag 触发正式发布;分支推送不再触发(演练改走 schedule / dispatch)。
     tags:

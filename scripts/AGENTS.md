@@ -1,10 +1,10 @@
 **何时读我**:你要在 `scripts/` 下新增、修改、移动或删除脚本,或要跑构建打包 / 冒烟 / 发版流程时,先读本篇。
 
-# scripts —— 构建、冒烟、发布与插件打包脚本(按用途分子目录)
+# scripts —— 构建、冒烟与发布编排脚本(按用途分子目录)
 
 ## 本目录是什么
 
-仓库的**自动化入口层**:把构建分发、插件打包、端到端冒烟、SDK 发布、基准采样与门禁固化成脚本。产品能力在 `crates/`,脚本只负责编排、校验与打包。
+仓库的**自动化入口层**:把构建分发、端到端冒烟、SDK 发布、基准采样与门禁固化成脚本。产品能力在 `crates/`（独立二进制插件源码及打包脚本在 `Asketisch/ZhuYe-Plugins`）,脚本只负责编排、校验与 CLI 打包。
 
 > **字条:本目录按用途分子目录** —— 脚本一律放所属子目录,以 `dirname $0/../..`(Python 用 `parents[2]`)解析仓库根;跨子目录互调用 `$ROOT/scripts/<dir>/x` 绝对写法或 `cd "$ROOT"` 后的 `./scripts/<dir>/x`。新增脚本必须登记进所属子目录的表;开新子目录须先在本篇开节。**移动/改名脚本前必读「调用链与耦合契约」。**
 
@@ -27,19 +27,6 @@
 
 - `make dist` → `dist/build.sh --dist`(`--dist` 强制 release,否则走 `release-fast`)。`build-dmg.sh` 对 `hdiutil create`/`convert` 遇后台安全扫描 `Resource busy` 最多退避重试 6 次(3→48s),重试前只卸载**本脚本临时镜像**挂载并清半成品;`verify` 不重试。
 
-### plugins/ —— 插件打包
-
-| 脚本 | 一句话职责 |
-|---|---|
-| `package_plugin.sh` | 外部二进制插件统一构建、多架构落盘(`plugins/<name>/bin/<triple>/`)与单平台包打包核心(支持 `--from-target-dir`) |
-| `build_computer_use_plugin.sh` / `build_git_tools_plugin.sh` / `build_kms_plugin.sh` / `build_shell_plugin.sh` | 调 `package_plugin.sh` 构建对应插件(`computer-use` 开 `--features real`),透传 `--fast` / `--target` / `--package` |
-| `build_memory_distill_plugin.sh` | 构建 `memory-distill` 二进制(`llama-cpp-2` GPU、Linux `--static-stdcxx`、多架构 `bin/<triple>/`) |
-| `build_browser_plugin.sh` | 构建浏览器接口 shim(`zhuye-browser-server`,不含第三方实现) |
-| `build_code_search_plugin.sh` | 构建代码索引 shim(`zhuye-code-search-server`,支持 `--coidx-bin-dir` 原子捆绑) |
-| `build_plugin_demo_wasm.sh` | 构建 `plugins/plugin-demo` 的 Rust WASM 样例(独立项目,需先 `rustup target add wasm32-wasip2`) |
-
-- 改插件源码后必须**重跑构建脚本并 reinstall**(「安装是缓存复制」模型)。**外部二进制拷贝必须原子替换**(临时名 + `mv`,见 `build_browser_plugin.sh` `install_copy`),避免 macOS 原地 `cp` 覆写触发 ad-hoc 签名失效被 SIGKILL。
-
 ### release/ —— 发布与预检
 
 | 脚本 | 一句话职责 |
@@ -53,11 +40,11 @@
 | `ci_dispatch.sh` | 手动触发本仓 GitHub Actions 预演(`--ref develop\|main`、`--with-release`、`--watch`、`--timeout`、`--dry-run`)并聚合校验运行结论 |
 | `check_release_ready.py` | 校验本地版本与当前 commit 远端 `CI` / `docs-gate` / `release` / `release-sdks` 演练全绿状态 |
 | `git_pre_push_tag_gate.sh` | Git `pre-push` 发布 tag 专属守卫(普通分支零开销放行,推发布 tag 时自动拦截未演练提交;`--install` 安装) |
-| `gen_release_notes.py` | 扫描资产与 `plugins/catalog.toml` 生成 Release 分类下载矩阵(`main` / `plugin` 双模式,缺包 fail-closed) |
-| `sync_plugin_tables.py` | 以 `plugins/catalog.toml` + `plugins/*/plugin.toml` 为 SSOT 同步/校验 16 个锚点块(`--check` / `--require-latest`) |
+| `gen_release_notes.py` | 扫描 CLI 资产生成主仓 Release 分类下载矩阵(缺包 fail-closed,独立插件已迁至 `Asketisch/ZhuYe-Plugins`) |
+| `sync_plugin_tables.py` | 校验主仓双语文档已统一指向 `Asketisch/ZhuYe-Plugins` 且无旧插件 Release 死链(`--check`) |
 
 - **版本四处同步**:`Cargo.toml`、`sdks/python/pyproject.toml`、`sdks/python/zhuye/__init__.py`、`sdks/typescript/package.json`。
-- `check_docs` 校验 `Op` 全集同步(规则见 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md))。`release.yml` 与 `release-sdks.yml` 演练仅每晚定时(UTC 19:00/19:45)及 main 手动触发(共用 `shared-key: release-cli` 缓存,总上限 10 GB),打 `v*` tag 触发公开发布。**测试阶段严禁跑 `release_sdk.sh tag` 或 `create_tag.sh`。**
+- `check_docs` 校验 `Op` 全集同步(规则见 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md))。`release.yml` 与 `release-sdks.yml` 演练仅每晚定时(UTC 19:00/19:20)及 main 手动触发(共用 `shared-key: release-cli` 缓存,总上限 10 GB),打 `v*` tag 触发公开发布。**测试阶段严禁跑 `release_sdk.sh tag` 或 `create_tag.sh`。**
 
 ### smoke/ —— 冒烟与端到端
 
@@ -90,6 +77,7 @@
 | `check_brand_names.py` | 品牌名手动扫描(工作树 + 提交历史;豁免须窄至 `EXEMPT_PATTERNS` 与 `EXEMPT_SCOPED_PATTERNS`,2026-12-13 起移出 CI/e2e 非门禁) |
 | `check_prompt_sources.py` | 对比固定版与上游提示词分支(读取 `crates/abilities/prompt/prompts/sources.json`,由 `.github/workflows/prompt-sources.yml` 定期产出审核报告) |
 | `export_dependency_mirror.py` | 嵌套 workspace 依赖镜像:导出可直接粘贴到下游根 `Cargo.toml` 的 `[workspace.dependencies]` / `[workspace.lints]` 块(`--prefix zhuye-agent/` 改写 path);`--check <下游根>` 做语义级奇偶(缺键 / 版本与 features 漂移 / 别名指向 / lints / 被继承的 `workspace.package` 字段),供 CLI / Desktop / Flow 升级 `zhuye-agent` 时统一调用 |
+| `check_plugins_upstream_sync.py` | 按需跨仓对齐检查（不进无网络 CI）：校验兄弟目录 `../ZhuYe-Plugins` 锁定的 `Asketisch/ZhuYe` rev、共享外部依赖/lints 与 `wit/` 一致性 |
 
 ### bench/ —— 性能基准
 
@@ -105,16 +93,16 @@
 
 ## 调用链与耦合契约
 
-- **三层编排链(全图无环)**:`workflow.sh` → `verify_all.sh` → { `release_preflight.sh` · `release_sdk.sh check` · `docker_ci.sh` · `dist/build.sh` · `plugins/` 打包 · `bench/bench.sh` };`release_preflight.sh --docker*` 联动 `docker_ci.sh`;`create_tag.sh` 与 `release_sdk.sh tag` 共用 `release_preflight.sh` + `check_release_ready.py`;pre-push hook → `git_pre_push_tag_gate.sh`。
-- **高入边脚本(改动前先查调用方)**:`package_plugin.sh`(7)、`release_preflight.sh`(5)、`sync_plugin_tables.py`(4+docs-gate)、`docker_ci.sh`(3)、`release_sdk.sh`(3+docs-gate)、`check_release_ready.py`(3+`.git/hooks/pre-push`)、`build.sh`(3+Makefile)。
-- **docs-gate 五件套三处同步**:checks/ 门禁清单在 `release_preflight.sh`、`docker_ci.sh`(容器内段)与 `.github/workflows/docs-gate.yml` 各有一份等价拷贝,增删门禁脚本须三处同步。
-- **外部硬路径(移动/改名前必查)**:Makefile、7 个 workflow、`plugins/catalog.toml` 的 `build_script`、`tests/` 下 `test_verify_scripts.py`(Twin Guard 正则)/`test_release_gate.py`/`test_release_catalog.py`/`test_bench.py`/`test_protocol_contract.py`/`test_dependency_mirror.py`/`test_registry.py`、crates 内用户可见指路文案(code-search / memory-distill / plugin loader / wasm)、`.git/hooks/pre-push`(改后需重装)。
+- **三层编排链(全图无环)**:`workflow.sh` → `verify_all.sh` → { `release_preflight.sh` · `release_sdk.sh check` · `docker_ci.sh` · `dist/build.sh` · `bench/bench.sh` };`release_preflight.sh --docker*` 联动 `docker_ci.sh`;`create_tag.sh` 与 `release_sdk.sh tag` 共用 `release_preflight.sh` + `check_release_ready.py`;pre-push hook → `git_pre_push_tag_gate.sh`。
+- **高入边脚本(改动前先查调用方)**:`release_preflight.sh`(5)、`sync_plugin_tables.py`(3+docs-gate)、`docker_ci.sh`(3)、`release_sdk.sh`(3+docs-gate)、`check_release_ready.py`(3+`.git/hooks/pre-push`)、`build.sh`(3+Makefile)。
+- **docs-gate 门禁清单同步**:`check_docs`、checks/ 门禁与插件文档指针检查在 `release_preflight.sh`、`docker_ci.sh` 与 `.github/workflows/docs-gate.yml` 各有一份等价拷贝,增删门禁脚本须三处同步。
+- **外部硬路径(移动/改名前必查)**:Makefile、各 CI/Release workflow、`tests/` 下 `test_verify_scripts.py`(Twin Guard 正则)/`test_release_gate.py`/`test_release_catalog.py`/`test_bench.py`/`test_protocol_contract.py`/`test_dependency_mirror.py`/`test_registry.py`、crates 内用户可见指路文案(plugin release / wasm)、`.git/hooks/pre-push`(改后需重装)。
 - **cwd 契约**:全部脚本自定位仓库根,任意 cwd 可运行;仅 usage 示例与失败续跑提示假设 cwd=仓库根。
 
 ## 禁止事项
 
 - **不新增会改宿主状态的隐式操作**(`npm install`、`cargo install`、写全局配置);**新增脚本必须登记进所属子目录表**。
-- **移动 / 改名 / 增删门禁脚本前,必须按「调用链与耦合契约」同步全部调用点、workflow、tests 硬路径与 `catalog.toml`**,改完跑 `release_preflight.sh --fast` 验证。
+- **移动 / 改名 / 增删门禁脚本前,必须按「调用链与耦合契约」同步全部调用点、workflow 与 tests 硬路径**,改完跑 `release_preflight.sh --fast` 验证。
 - 测试阶段严禁跑 `release_sdk.sh tag` / `create_tag.sh`,严禁提交 `dist/` 或通过放宽冒烟断言换绿。
 
 ## 深入阅读

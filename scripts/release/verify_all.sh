@@ -11,7 +11,6 @@
 #   ./scripts/release/verify_all.sh --from <stage>         # 从指定编号或阶段名断点续跑（如 --from 5 或 --from linux-x64）
 #   ./scripts/release/verify_all.sh --only <s1,s2,...>     # 仅顺序执行指定阶段（逗号分隔编号或阶段名）
 #   ./scripts/release/verify_all.sh --skip <s1,s2,...>     # 跳过指定阶段（逗号分隔编号或阶段名）
-#   ./scripts/release/verify_all.sh --require-latest       # 强校验插件 catalog release_tag == "latest"
 #   ./scripts/release/verify_all.sh --clean-after          # Docker 阶段结束后自动修剪容器构建缓存
 #   ./scripts/release/verify_all.sh --keep-going           # 某阶段失败后仍继续执行后续阶段（最终非零退出，绝不假绿）
 #   ./scripts/release/verify_all.sh --list                 # 列出全部阶段定义与对应 GitHub Actions 工作流
@@ -32,7 +31,6 @@ SKIP_STAGES=""
 HAS_SKIP=false
 CI_ONLY=false
 WITH_LINUX_ARM64=false
-REQUIRE_LATEST=false
 CLEAN_AFTER=false
 KEEP_GOING=false
 LIST_ONLY=false
@@ -62,7 +60,7 @@ stage_desc() {
         static)           echo "静态与文档门禁 (docs-gate + runner-tests + YAML + cargo fmt)" ;;
         host-rust)        echo "宿主 Rust 检查、Clippy、全量单测、文档测试与 env 竞态压测" ;;
         host-e2e)         echo "宿主真二进制功能覆盖、Examples、双 SDK 与网关门禁" ;;
-        macos-pkg)        echo "macOS 双架构 (arm64 + x86_64) 交叉检查、DMG 与插件打包" ;;
+        macos-pkg)        echo "macOS 双架构 (arm64 + x86_64) 交叉检查与 CLI DMG 打包" ;;
         linux-x64)        echo "Docker Linux x64 全量门禁与发布/SDK 打包校验" ;;
         windows-xwin)     echo "Docker Windows MSVC (x64 + ARM64) 跨平台全目标检查与编译" ;;
         linux-arm64)      echo "Docker Linux ARM64 全量门禁与打包校验 (可选 --with-linux-arm64)" ;;
@@ -77,7 +75,7 @@ stage_ci_map() {
         static)           echo "docs-gate.yml + ci.yml(runner-tests, fmt)" ;;
         host-rust)        echo "ci.yml(check, clippy, test, cross-platform-tests[macos])" ;;
         host-e2e)         echo "ci.yml(functional-suite, examples-smoke, sdk-*, e2e-gateway)" ;;
-        macos-pkg)        echo "release.yml(macos-arm64/x86_64) + release-plugin*.yml" ;;
+        macos-pkg)        echo "release.yml(macos-arm64/x86_64)" ;;
         linux-x64)        echo "ci.yml(ubuntu) + release.yml(linux) + release-sdks.yml" ;;
         windows-xwin)     echo "ci.yml(windows-*) + release.yml(windows / windows-arm64)" ;;
         linux-arm64)      echo "release.yml(linux-arm64) + release-sdks.yml(linux-arm64)" ;;
@@ -137,7 +135,6 @@ while [ $# -gt 0 ]; do
             HAS_SKIP=true; SKIP_STAGES="${1#--skip=}"; shift ;;
         --ci-only)          CI_ONLY=true; shift ;;
         --with-linux-arm64) WITH_LINUX_ARM64=true; shift ;;
-        --require-latest)   REQUIRE_LATEST=true; shift ;;
         --clean-after)      CLEAN_AFTER=true; shift ;;
         --keep-going)       KEEP_GOING=true; shift ;;
         --list)             LIST_ONLY=true; shift ;;
@@ -252,14 +249,22 @@ PY
 verify_dist_checksums() {
     local dist_dir="$ROOT/dist"
     [ -d "$dist_dir" ] || { echo "  提示: dist/ 目录不存在，跳过 SHA256 校验"; return 0; }
-    local sums=() f
+    local archives=() sums=() f
+    for f in "$dist_dir"/*.dmg "$dist_dir"/*.tar.gz "$dist_dir"/*.zip; do
+        [ -e "$f" ] || continue
+        archives+=("$f")
+    done
     for f in "$dist_dir"/*.sha256; do
         [ -e "$f" ] || continue
         sums+=("$f")
     done
-    if [ "${#sums[@]}" -eq 0 ]; then
-        echo "  提示: dist/ 中无 *.sha256 文件"
+    if [ "${#archives[@]}" -eq 0 ] && [ "${#sums[@]}" -eq 0 ]; then
+        echo "  提示: dist/ 中暂无分发包，跳过 SHA256 校验"
         return 0
+    fi
+    if [ "${#archives[@]}" -gt 0 ] && [ "${#sums[@]}" -eq 0 ]; then
+        echo "FAIL: dist/ 中存在分发包但缺少 *.sha256 侧车文件（请用 scripts/dist/build.sh --dist 生成）" >&2
+        return 1
     fi
     (
         cd "$dist_dir"
@@ -286,7 +291,6 @@ verify_clean_git_delta() {
 
 stage_static() {
     local args=("$ROOT/scripts/release/release_preflight.sh" --fast)
-    $REQUIRE_LATEST && args+=(--require-latest)
     run_step "执行 docs-gate + runner-tests + YAML + cargo fmt" "${args[@]}"
 }
 
@@ -308,7 +312,7 @@ stage_host_rust() {
         env RUSTFLAGS="-D warnings" PYO3_PYTHON="$pyo3_py" cargo test --workspace --doc
     run_step "cross-platform-tests 核心 crate 离线回归 (ZHUYE_MODEL=mock)" \
         env ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" PYO3_PYTHON="$pyo3_py" \
-        cargo test -p tools -p config -p core -p rollout -p shell --lib
+        cargo test -p tools -p config -p core -p rollout --lib
     run_step "cargo doc --no-deps" \
         env RUSTFLAGS="-D warnings" PYO3_PYTHON="$pyo3_py" cargo doc --no-deps
     run_step "config env 竞态回归压测 (20 轮)" \
@@ -324,12 +328,12 @@ stage_host_rust() {
 stage_host_e2e() {
     local pyo3_py
     pyo3_py="$(detect_pyo3_python)"
-    run_step "构建 release CLI 与插件服务端二进制" \
+    run_step "构建 release CLI 二进制" \
         env RUSTFLAGS="-D warnings" PYO3_PYTHON="$pyo3_py" \
-        cargo build --release -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
-    run_step "构建测试辅助二进制 (mcp / lsp / eval)" \
+        cargo build --release -p cli --bins
+    run_step "构建测试辅助二进制 (plugin / mcp / lsp / eval)" \
         env RUSTFLAGS="-D warnings" PYO3_PYTHON="$pyo3_py" \
-        cargo build -p mcp -p lsp -p eval
+        cargo build -p plugin -p mcp -p lsp -p eval --bins
     run_step "库门面 examples 冒烟" bash "$ROOT/tests/rust/examples_e2e.sh"
     if $DRY_RUN || python3 -m maturin --version >/dev/null 2>&1; then
         if $DRY_RUN; then
@@ -351,44 +355,17 @@ stage_host_e2e() {
 }
 
 stage_macos_pkg() {
-    local host_triple p
+    local host_triple
     host_triple="$(rustc -vV | sed -n 's/^host: //p')"
     run_step "macOS 原生 CLI 打包 (${host_triple}, --dist)" "$ROOT/scripts/dist/build.sh" --dist
-    run_step "macOS 原生核心插件编译 (kms / shell / git-tools)" \
-        cargo build --release -p kms -p shell -p git-tools --bins
-    for p in kms shell git-tools; do
-        run_step "macOS 原生插件打包 ($p)" \
-            "$ROOT/scripts/plugins/package_plugin.sh" --plugin "$p" --from-target-dir target/release --target "$host_triple" --package
-    done
-    run_step "macOS 原生 computer-use 插件打包 (--features real)" \
-        "$ROOT/scripts/plugins/build_computer_use_plugin.sh" --target "$host_triple" --package
-    run_step "macOS 原生 memory-distill 插件打包" \
-        "$ROOT/scripts/plugins/build_memory_distill_plugin.sh" --package
 
     if [ "$host_triple" = "aarch64-apple-darwin" ] && rustup target list --installed 2>/dev/null | grep -qx "x86_64-apple-darwin"; then
         run_step "macOS x86_64 全仓交叉检查 (exclude py)" \
             env RUSTFLAGS="-D warnings" cargo check --workspace --exclude py --target x86_64-apple-darwin
         run_step "macOS x86_64 CLI 交叉打包 (--dist --target=x86_64-apple-darwin)" \
             "$ROOT/scripts/dist/build.sh" --dist --target=x86_64-apple-darwin
-        run_step "macOS x86_64 核心插件交叉编译 (kms / shell / git-tools)" \
-            cargo build --release --target x86_64-apple-darwin -p kms -p shell -p git-tools --bins
-        for p in kms shell git-tools; do
-            run_step "macOS x86_64 插件交叉打包 ($p)" \
-                "$ROOT/scripts/plugins/package_plugin.sh" --plugin "$p" --from-target-dir target/x86_64-apple-darwin/release --target x86_64-apple-darwin --package
-        done
-        run_step "macOS x86_64 computer-use 插件交叉打包" \
-            "$ROOT/scripts/plugins/build_computer_use_plugin.sh" --target x86_64-apple-darwin --package
-        run_step "macOS x86_64 memory-distill 插件交叉打包 (--cpu-only)" \
-            "$ROOT/scripts/plugins/build_memory_distill_plugin.sh" --target x86_64-apple-darwin --cpu-only --package
     else
         echo "  提示: 跳过 x86_64-apple-darwin 交叉检查（宿主非 arm64 或未装该 target）"
-    fi
-
-    if rustup target list --installed 2>/dev/null | grep -qx "wasm32-wasip2"; then
-        run_step "WASM 样例编译检查 (zhuye-demo-hook)" \
-            cargo check --manifest-path "$ROOT/plugins/plugin-demo/wasm/rust/zhuye-demo-hook/Cargo.toml" --target wasm32-wasip2
-        run_step "WASM 样例编译检查 (zhuye-demo-tool)" \
-            cargo check --manifest-path "$ROOT/plugins/plugin-demo/wasm/rust/zhuye-demo-tool/Cargo.toml" --target wasm32-wasip2
     fi
 }
 
@@ -397,9 +374,6 @@ run_docker_stage() {
     local args=("$ROOT/scripts/release/docker_ci.sh" check --arch "$arch" --mode full --targets "$targets")
     if [ "$include_pkg" = "true" ] && ! $CI_ONLY; then
         args+=(--with-pkg)
-    fi
-    if $REQUIRE_LATEST; then
-        args+=(--require-latest)
     fi
     if $CLEAN_AFTER; then
         args+=(--clean-after)
@@ -610,7 +584,6 @@ for i in "${!STAGE_IDS[@]}"; do
         resume_cmd="./scripts/release/verify_all.sh --from ${id}"
         $CI_ONLY && resume_cmd="${resume_cmd} --ci-only"
         $WITH_LINUX_ARM64 && resume_cmd="${resume_cmd} --with-linux-arm64"
-        $REQUIRE_LATEST && resume_cmd="${resume_cmd} --require-latest"
         $CLEAN_AFTER && resume_cmd="${resume_cmd} --clean-after"
         $KEEP_GOING && resume_cmd="${resume_cmd} --keep-going"
         [ -n "$SKIP_STAGES" ] && resume_cmd="${resume_cmd} --skip ${SKIP_STAGES}"
@@ -634,7 +607,6 @@ if [ "${#FAILED_STAGE_NAMES[@]}" -gt 0 ]; then
     resume_cmd="./scripts/release/verify_all.sh --from ${FIRST_FAIL_ID}"
     $CI_ONLY && resume_cmd="${resume_cmd} --ci-only"
     $WITH_LINUX_ARM64 && resume_cmd="${resume_cmd} --with-linux-arm64"
-    $REQUIRE_LATEST && resume_cmd="${resume_cmd} --require-latest"
     $CLEAN_AFTER && resume_cmd="${resume_cmd} --clean-after"
     $KEEP_GOING && resume_cmd="${resume_cmd} --keep-going"
     [ -n "$SKIP_STAGES" ] && resume_cmd="${resume_cmd} --skip ${SKIP_STAGES}"

@@ -675,10 +675,10 @@ enum PluginAction {
     InstallRelease {
         /// 插件名(kebab-case),如 `shell` / `kms` / `git-tools`。
         name: String,
-        /// Release 所在仓库 `owner/repo`。
+        /// Release 所在仓库 `owner/repo`(缺省取 `$ZHUYE_PLUGIN_REPO` 或 `Asketisch/ZhuYe-Plugins`)。
         #[arg(long)]
-        repo: String,
-        /// Release tag;缺省取最新 Release。
+        repo: Option<String>,
+        /// Release tag;缺省优先从浮动 `catalog` 索引解析插件独立 tag,否则回退 latest。
         #[arg(long)]
         tag: Option<String>,
         /// 目标 triple;缺省为当前宿主。
@@ -1147,7 +1147,7 @@ fn main() -> anyhow::Result<()> {
                 scope,
             } => rt.block_on(plugin::install_release(
                 &name,
-                &repo,
+                repo.as_deref(),
                 tag.as_deref(),
                 triple.as_deref(),
                 api_base.as_deref(),

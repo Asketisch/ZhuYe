@@ -7,10 +7,9 @@
 #   ./scripts/release/release_preflight.sh --full      # 全量深度终检:标准 + nextest + doc + functional + e2e-gateway + dist-dry
 #
 # 选项:
-#   --require-latest       校验所有预编译插件 release_tag == "latest"（主版本发版前必选）
 #   --skip-windows-check   跳过 x86_64-pc-windows-gnu 交叉 typecheck
 #   --docker               追加在 Docker 容器内运行跨平台检查（Linux clippy + Windows MSVC xwin）
-#   --docker-full          在 Docker 容器内运行全量门禁（含 nextest / functional / SDK / 插件）
+#   --docker-full          在 Docker 容器内运行全量门禁（含 nextest / functional / SDK / dist）
 #   --docker-arch=<arch>   指定 Docker 架构（amd64 / arm64，默认 amd64）
 #   -h, --help             显示帮助
 
@@ -20,7 +19,6 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 MODE="standard"
-REQUIRE_LATEST=false
 SKIP_WINDOWS_CHECK=false
 DOCKER_MODE=""
 DOCKER_ARCH="amd64"
@@ -30,7 +28,6 @@ for arg in "$@"; do
     --fast) MODE="fast" ;;
     --standard) MODE="standard" ;;
     --full) MODE="full" ;;
-    --require-latest) REQUIRE_LATEST=true ;;
     --skip-windows-check) SKIP_WINDOWS_CHECK=true ;;
     --docker) DOCKER_MODE="quick" ;;
     --docker-full) DOCKER_MODE="full" ;;
@@ -83,12 +80,8 @@ detect_pyo3_python() {
 }
 
 # ── 1. 秒级纯静态 / 文档 / 守卫门禁（--fast / standard / --full 共用）──────────
-step "1/4 插件目录 SSOT 与文档门禁 (docs-gate 全套)"
-if $REQUIRE_LATEST; then
-  python3 scripts/release/sync_plugin_tables.py --check --require-latest
-else
-  python3 scripts/release/sync_plugin_tables.py --check
-fi
+step "1/4 插件迁移文档指针与全部文档门禁 (docs-gate 全套)"
+python3 scripts/release/sync_plugin_tables.py --check
 python3 -m unittest -v tests.test_release_catalog
 python3 tests/update_coverage_count.py --check
 ./scripts/release/release_sdk.sh check_docs
@@ -179,10 +172,10 @@ fi
 RUSTFLAGS="-D warnings" PYO3_PYTHON="$PYO3_PY" \
   cargo test --workspace --doc
 ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" PYO3_PYTHON="$PYO3_PY" \
-  cargo test -p tools -p config -p core -p rollout -p shell --lib
+  cargo test -p tools -p config -p core -p rollout --lib
 
-cargo build --release -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
-cargo build -p mcp -p lsp -p eval
+cargo build --release -p cli --bins
+cargo build -p plugin -p mcp -p lsp -p eval --bins
 bash tests/rust/examples_e2e.sh
 bash tests/rust/env_lock_stress.sh
 if python3 -m maturin --version >/dev/null 2>&1; then

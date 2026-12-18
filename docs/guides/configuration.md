@@ -311,7 +311,7 @@ default_models = []               # /arena 与 arena_compare 未显式传 models
 [plugins.config.skill-curator]
 candidates_dir = ""               # 留空默认使用 default_skill_candidates_dir（skills-candidates/）
 
-# 外部插件（经 `zhuye plugin install plugins/<name>` 安装后生效）：
+# 外部插件（经 `zhuye plugin install-release <name>` 从 Asketisch/ZhuYe-Plugins 或本地目录安装后生效）：
 # [plugins.config.memory-distill] # model_path, write_mode ("staging"|"auto"), auto_distill_on_turn, enrich_keywords, auto_consolidate_every, min_confidence
 # [plugins.config.code-search]    # mode ("auto"|"remote"|"local"), base_url, default_repo, default_branch, index_dir, bin_dir, timeout_secs
 ```

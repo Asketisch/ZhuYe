@@ -52,7 +52,7 @@
 
 ### 网关门禁 vs 实模型演练
 
-- `./tests/run_all.sh e2e-gateway`（`tests/e2e_gateway/run.sh`）串联三段零 token HTTP/SSE 链路：`ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh`（19 组 87 场景全 CLI/serve 矩阵，`stage_repo_plugin` 隔离插件产物）、`ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 python3 -m pytest tests/live`（16 条协议形状硬断言）与 `python3 tests/eval/run.py --gateway …`。
+- `./tests/run_all.sh e2e-gateway`（`tests/e2e_gateway/run.sh`）串联三段零 token HTTP/SSE 链路：`ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh`（19 组 85 场景全 CLI/serve 矩阵，`stage_repo_plugin` 隔离插件产物）、`ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 python3 -m pytest tests/live`（16 条协议形状硬断言）与 `python3 tests/eval/run.py --gateway …`。
 - **网关不可替代真模型**：`tests/eval/run_quality.sh`、`scripts/models/free_model_practice.sh`、上游限流/断流延迟及真实 prompt cache 命中必须使用真模型；确定性套件缺必需依赖直接失败不 skip。
 
 ### 覆盖矩阵同步（`tests/COVERAGE.md`）

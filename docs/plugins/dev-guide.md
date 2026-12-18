@@ -357,10 +357,10 @@ name = "my_tool"
    `name@marketplace` 全名;
 3. stderr 找 `plugin` 相关 warn(单类能力失败不阻断其他类);
 4. 插件 id 的 `<name>` 部分取 manifest 的 `name` 字段,目录名可以不同
-   (先例:`plugins/plugin-demo/` 的 manifest `name = "demo"`,启用写
+   (先例:插件目录为 `plugin-demo`,其 manifest `name = "demo"`,启用写
    `demo@inline`);路径声明必须存在(预留路径 warn 不阻断);
-5. WASM:`scripts/plugins/build_plugin_demo_wasm.sh` 的产物在
-   `plugins/plugin-demo/bin/`;加载失败会以 RegisterError 显式报错。
+5. WASM:由 `ZhuYe-Plugins` 中的 `scripts/build_plugin_demo_wasm.sh` 产物放入
+   `bin/` 目录;加载失败会以 RegisterError 显式报错。
 
 ### 5.2 常见错误速查
 
@@ -424,20 +424,16 @@ zhuye plugin enable my-formatter@my-tools
 `directory` 源的 marketplace 时仅清理元数据并保留你的源目录，详见
 [`marketplace.md`](marketplace.md)）。
 
-### 6.1 随主仓 Release 分发的二进制插件:直装
+### 6.1 从 `ZhuYe-Plugins` Release 分发的独立插件:直装
 
-外部二进制插件（`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill`）由
-`scripts/plugins/package_plugin.sh` 按平台打成 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`，随主仓
-Release 发布并附 `SHA256SUMS.txt`。用户不必手动挑平台附件：
+独立插件（`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill` / `code-search` / `browser` / `plugin-demo`；以及桌面端专属 `remote-connect`）统一托管在 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)，由 `ZhuYe-Plugins` 的 `scripts/package_plugin.sh` 按平台打成 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz`（跨平台声明/WASM 插件使用 `any` 目标），随各自 `<plugin>-v<ver>` tag 发布并附 `SHA256SUMS.txt`，同时写入浮动 `catalog` Release 的 `plugins-index.json`。用户不必手动挑平台附件或传 `--repo`：
 
 ```bash
-zhuye plugin install-release shell --repo Asketisch/ZhuYe          # 最新 Release、当前宿主平台
-zhuye plugin install-release shell --repo Asketisch/ZhuYe --tag v0.1.26 --triple x86_64-unknown-linux-gnu
+zhuye plugin install-release shell                                  # 默认从 Asketisch/ZhuYe-Plugins catalog 索引直装
+zhuye plugin install-release shell --tag shell-v0.1.0 --triple x86_64-unknown-linux-gnu
 ```
 
-选包、下载、校验的实现都在引擎 crate（`zhuye_plugin::release`）：有正式版时只在正式版里择优；
-附件**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验，缺清单或摘要不一致一律拒绝。
-因此走这条链路的 Release 必须随附件发布 `SHA256SUMS.txt`（`release.yml` 已汇总生成）。
+选包、宿主兼容校验（CLI 会拒绝不含 `"cli"` 的 `desktop` 专属包）、下载与校验实现都在引擎 crate（`zhuye_plugin::release`）：有正式版时只在正式版里择优；附件**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验，缺清单或摘要不一致一律拒绝。
 
 ---
 
@@ -473,7 +469,7 @@ zhuye plugin install-release shell --repo Asketisch/ZhuYe --tag v0.1.26 --triple
 
 - 参考手册(字段级):[`overview.md`](overview.md)
 - marketplace 发布:[`marketplace.md`](marketplace.md)
-- 完整样例插件:[`plugins/plugin-demo/`](../../plugins/plugin-demo/)(五类目录能力 + WASM 组件,
-  `scripts/plugins/build_plugin_demo_wasm.sh` 一键构建)
+- 完整样例插件:[Asketisch/ZhuYe-Plugins `plugin-demo`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/plugin-demo)(五类目录能力 + WASM 组件,
+  `ZhuYe-Plugins` `scripts/build_plugin_demo_wasm.sh` 一键构建)
 - WASM 契约：[`@0.1.0 plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit)（规范与版本策略见本文第 4 节）
 - hook 决策协议权威:[`crates/abilities/hooks/src/shell.rs`](../../crates/abilities/hooks/src/shell.rs)

@@ -28,7 +28,7 @@
 | 能力 | 能做什么 | 更多细节 |
 |---|---|---|
 | **一套引擎，三种用法** | 支持作为 Rust 库直接嵌入、通过命令行单轮运行，或经 Python / TypeScript SDK 常驻调用；业务代码里的函数注册后就能直接让模型调用 | [SDK 指南](docs/guides/sdk.md) |
-| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；按模型自动匹配提示词，提供策略路由（`sticky` / `rotate` / `usage` / `expiry_first`）、意图分级与自适应熔断，额度耗尽或异常时自动切换凭据/模型档位 | [提示词](docs/specs/prompts.md) · [模型路由](plugins/model-routing/README.md) · [智能切换](plugins/smart-switch/README.md) |
+| **多模型与智能切换** | 原生接入 Anthropic、OpenAI、Ollama、Google AI（Gemini）及 OpenAI 兼容网关；按模型自动匹配提示词，提供策略路由（`sticky` / `rotate` / `usage` / `expiry_first`）、意图分级与自适应熔断，额度耗尽或异常时自动切换凭据/模型档位 | [提示词](docs/specs/prompts.md) · [模型路由与智能切换](docs/plugins/overview.md#门控型与进程内-runtimeplugin-插件) |
 | **长会话与成本优化** | 接近上下文上限时先本地裁剪、必要时再生成摘要；超长工具输出自动截断或落盘按需按行定位读取（`spill-locator`）；支持按需开启提示词缓存保温，按预期收益自动续热 | [特性与边界](docs/architecture/features.md) · [配置说明](docs/guides/configuration.md) |
 | **长期记忆与偏好** | 按项目、用户和 agent 隔离存放长期记忆，每轮按当前提问按需召回并支持并发租约巩固（`memory-curator`）；agent 学到的用户偏好需经确认后才生效 | [记忆机制](#长期记忆机制) |
 | **多 Agent 编排** | 内置同步/异步子代理、互不干扰的并发侧通道（含 `/btw` 旁白只读问答与盲测对比 `arena`），以及多角色讨论、团队任务、条件并行 DAG 流水线和目标模式 | [架构详解](docs/architecture/architecture.md) |
@@ -55,16 +55,16 @@
 | **Windows** `arm64` | `.zip` | Wheel (`win_arm64`) · `zhuye-win32-arm64` | 原生运行；**bash OS 文件/网络沙箱暂未接入** |
 
 <details>
-<summary>完整矩阵（Target Triple · 预编译插件覆盖 · 构建方式 · 沙箱细节）</summary>
+<summary>完整矩阵（Target Triple · 构建方式 · 沙箱细节）</summary>
 
-| 操作系统 | CPU 架构 | Target Triple | 独立 CLI | Python / TS SDK | 预编译插件 | 运行环境与系统沙箱说明 |
-|---|---|---|---|---|---|---|
-| **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `.dmg` | Wheel (`arm64`) · `zhuye-darwin-arm64` | 全部 5 个（`memory-distill` 含 Metal） | **Seatbelt** 沙箱完整支持（含敏感目录只读 deny 规则） |
-| **macOS** | Intel (`x86_64`) | `x86_64-apple-darwin` | `.dmg`（`macos-15` 交叉编译） | Wheel (`x86_64`) · `zhuye-darwin-x64` | 全部 5 个（`memory-distill` `--cpu-only`） | **Seatbelt** 沙箱完整支持 |
-| **Linux** | `x86_64` | `x86_64-unknown-linux-gnu` | `.tar.gz`（glibc ≥ 2.35） | Wheel (`x86_64`) · `zhuye-linux-x64` | 全部 5 个（`computer-use` 需 glibc ≥ 2.39） | **Landlock ABI v3 + seccomp** 沙箱（不支持嵌套路径 deny，可配 `strict_paths`） |
-| **Linux** | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | `.tar.gz`（glibc ≥ 2.39） | Wheel (`aarch64`) · `zhuye-linux-arm64` | 全部 5 个（glibc ≥ 2.39） | **Landlock ABI v3 + seccomp** 沙箱 |
-| **Windows** | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `win_amd64` Wheel · `zhuye-win32-x64` | 全部 5 个（`.tar.gz` + `.zip`） | 原生运行；**bash OS 文件/网络沙箱暂未接入**（强隔离请用 macOS / Linux） |
-| **Windows** | `arm64` | `aarch64-pc-windows-msvc` | `.zip`（`windows-11-arm`） | `win_arm64` Wheel · `zhuye-win32-arm64` | `kms` / `shell` / `git-tools` / `computer-use`（`.tar.gz` + `.zip`）；`memory-distill` 暂处于第二阶段验证 | 原生运行；**bash OS 文件/网络沙箱暂未接入** |
+| 操作系统 | CPU 架构 | Target Triple | 独立 CLI | Python / TS SDK | 运行环境与系统沙箱说明 |
+|---|---|---|---|---|---|
+| **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `.dmg` | Wheel (`arm64`) · `zhuye-darwin-arm64` | **Seatbelt** 沙箱完整支持（含敏感目录只读 deny 规则） |
+| **macOS** | Intel (`x86_64`) | `x86_64-apple-darwin` | `.dmg`（`macos-15` 交叉编译） | Wheel (`x86_64`) · `zhuye-darwin-x64` | **Seatbelt** 沙箱完整支持 |
+| **Linux** | `x86_64` | `x86_64-unknown-linux-gnu` | `.tar.gz`（glibc ≥ 2.35） | Wheel (`x86_64`) · `zhuye-linux-x64` | **Landlock ABI v3 + seccomp** 沙箱（不支持嵌套路径 deny，可配 `strict_paths`） |
+| **Linux** | `arm64` (`aarch64`) | `aarch64-unknown-linux-gnu` | `.tar.gz`（glibc ≥ 2.39） | Wheel (`aarch64`) · `zhuye-linux-arm64` | **Landlock ABI v3 + seccomp** 沙箱 |
+| **Windows** | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` | `win_amd64` Wheel · `zhuye-win32-x64` | 原生运行；**bash OS 文件/网络沙箱暂未接入**（强隔离请用 macOS / Linux） |
+| **Windows** | `arm64` | `aarch64-pc-windows-msvc` | `.zip`（`windows-11-arm`） | `win_arm64` Wheel · `zhuye-win32-arm64` | 原生运行；**bash OS 文件/网络沙箱暂未接入** |
 
 </details>
 
@@ -73,31 +73,19 @@
 
 ## 预编译插件与扩展
 
-以下独立二进制插件随每次 GitHub Release 自动产出多平台/架构的独立压缩包，按本机操作系统与架构下载 `.tar.gz` 后即可通过 `zhuye plugin install <archive>.tar.gz --scope user` 直装（Windows `.zip` 需先手动解压后安装目录）；其余平台直链与源码路径见下方折叠矩阵，各插件亦可从对应源码目录自行构建：
+独立外部插件已统一迁移至 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)，仅在插件自身新增或变更时按 `<plugin>-v<version>` 独立构建发版，不再捆绑在主 CLI Release 中。主 CLI 可直接使用 `zhuye plugin install-release <name>` 默认从该仓库解析 `catalog` 索引与校验和后自动下载安装（例如 `kms`、`shell`、`git-tools`、`computer-use`、`memory-distill`、`code-search`、`browser`、`plugin-demo`；桌面端专属 `remote-connect` 会在 CLI 侧被自动过滤拦截）：
 
 <!-- BEGIN:PLUGIN_PREBUILT_ZH -->
-| 插件 | 版本 | 说明 | 快捷下载 |
-|---|---|---|---|
-| [**kms**](plugins/kms/README.md) | `0.1.0` | 本地 Markdown 知识库（多 wiki 分页、grep 检索、dream 洞见固化） | [tar.gz（macOS arm64）](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-apple-darwin.tar.gz) |
-| [**shell**](plugins/shell/README.md) | `0.1.0` | 常驻交互式 shell 会话池（后台启动、增量读输出、stdin 写入、kill） | [tar.gz（macOS arm64）](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz) |
-| [**git-tools**](plugins/git-tools/README.md) | `0.1.0` | git 工作流工具集（分支/PR/diff 探测、checkpoint 快照与 Stop 自动存档） | [tar.gz（macOS arm64）](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz) |
-| [**computer-use**](plugins/computer-use/README.md) | `0.1.0` | 屏幕截取与键鼠控制（xcap + enigo，macOS 需授屏幕录制与辅助功能权限） | [tar.gz（macOS arm64）](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) |
-| [**memory-distill**](plugins/memory-distill/README.md) | `0.1.0` | 端侧 GGUF 小模型记忆沉淀与两阶段语义整理（推荐 LFM2.5-350M-GGUF） | [tar.gz（macOS arm64）](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) |
+```bash
+# 从 Asketisch/ZhuYe-Plugins 自动发现当前平台插件包、校验 SHA256SUMS.txt 并安装
+zhuye plugin install-release kms --scope user
+zhuye plugin install-release memory-distill --scope user
+```
 
-<details>
-<summary>全部平台下载直链矩阵（源码路径 · macOS / Linux / Windows）</summary>
-
-| 插件 | 版本 | 源码路径 | macOS | Linux | Windows | 说明 |
-|---|---|---|---|---|---|---|
-| [**kms**](plugins/kms/README.md) | `0.1.0` | [`plugins/kms/`](plugins/kms/) · [`kms`](crates/integrations/kms) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.zip) | 本地 Markdown 知识库（多 wiki 分页、grep 检索、dream 洞见固化） |
-| [**shell**](plugins/shell/README.md) | `0.1.0` | [`plugins/shell/`](plugins/shell/) · [`shell`](crates/integrations/shell) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-pc-windows-msvc.zip) | 常驻交互式 shell 会话池（后台启动、增量读输出、stdin 写入、kill） |
-| [**git-tools**](plugins/git-tools/README.md) | `0.1.0` | [`plugins/git-tools/`](plugins/git-tools/) · [`git-tools`](crates/integrations/git-tools) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.zip) | git 工作流工具集（分支/PR/diff 探测、checkpoint 快照与 Stop 自动存档） |
-| [**computer-use**](plugins/computer-use/README.md) | `0.1.0` | [`plugins/computer-use/`](plugins/computer-use/) · [`computer-use`](crates/integrations/computer-use) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.zip) | 屏幕截取与键鼠控制（xcap + enigo，macOS 需授屏幕录制与辅助功能权限） |
-| [**memory-distill**](plugins/memory-distill/README.md) | `0.1.0` | [`plugins/memory-distill/`](plugins/memory-distill/) · [`memory-distill`](crates/integrations/memory-distill) | [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-apple-darwin.tar.gz) | [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-unknown-linux-gnu.tar.gz) | x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.zip) | 端侧 GGUF 小模型记忆沉淀与两阶段语义整理（推荐 LFM2.5-350M-GGUF） |
-
-</details>
-
-> 仓库共含 **16** 个插件目录（除上述 5 个预编译独立插件外，另含本地构建的 `browser`、`code-search`、示例 `plugin-demo` 与 8 个门控/进程内插件），完整索引与源码/安装方式见 [plugins/README.md](plugins/README.md) 与 [docs/plugins/overview.md](docs/plugins/overview.md)。
+- **通用插件（CLI + Desktop 共用）**：`kms`、`shell`、`git-tools`、`computer-use`、`memory-distill`、`code-search`、`plugin-demo`
+- **CLI 专属插件**：`browser`（浏览器 MCP/DevTools 发现 shim；桌面端内置 CEF 浏览器）
+- **Desktop 专属插件**：`remote-connect`（GUI SSH / 远程连接侧栏守护包）
+- **内置门控 / 进程内 `RuntimePlugin`（随核心运行时直接可用）**：`web-search`、`notebook`、`smart-switch`、`goal-queue`、`verify-hooks`、`lsp`、`model-routing`、`background-watch` 等（完整说明见 [docs/plugins/overview.md](docs/plugins/overview.md) 与 [Asketisch/ZhuYe-Plugins](https://github.com/Asketisch/ZhuYe-Plugins)）。
 <!-- END:PLUGIN_PREBUILT_ZH -->
 
 ## 快速开始与三种用法

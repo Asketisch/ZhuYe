@@ -4,7 +4,7 @@
 # ## 定位:「真调用 LLM 的脚本」也能零成本进 CI
 #
 # 仓库里真正向模型发请求的有三处:
-#   - tests/live/cli_e2e.sh  —— CLI agent 全量端到端场景套件(87 场景);
+#   - tests/live/cli_e2e.sh  —— CLI agent 全量端到端场景套件(85 场景);
 #   - tests/live/           —— 实模型演练层 pytest(16 条);
 #   - tests/eval/run.py     —— 质量评测流水线(18 个固定用例 × 2 侧)。
 #
@@ -58,11 +58,11 @@ if [ -z "${ZHUYE_BIN:-}" ]; then
     export ZHUYE_BIN="$BIN"
 fi
 
-# 评测流水线的评分器与集成插件二进制(网关门禁包含一等插件与 MCP 场景,缺产物直接失败)。
+# 评测流水线的评分器与测辅 MCP/Hook/LSP 二进制（缺产物直接失败或按需补构）。
 BIN_DIR="$(dirname "$ZHUYE_BIN")"
-for srv in zhuye-kms-server zhuye-computer-use-server zhuye-browser-server zhuye-shell-server zhuye-git-tools-server zhuye-cp-hook; do
-    if [ ! -x "$BIN_DIR/$srv" ]; then
-        echo "  [FAIL] 缺少插件服务二进制:$BIN_DIR/$srv(先执行 cargo build --release -p kms -p computer-use -p browser -p shell -p git-tools --bins)" >&2
+for srv in mock_plugin_server mock_plugin_hook; do
+    if [ ! -x "$BIN_DIR/$srv" ] && [ ! -x "$ROOT/target/debug/$srv" ]; then
+        echo "  [FAIL] 缺少测辅插件二进制:$srv(先执行 cargo build -p plugin --bins)" >&2
         exit 1
     fi
 done
@@ -80,7 +80,7 @@ if [ ! -x "$SCORER" ]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" -p eval --bin zhuye-eval-score --quiet || exit 2
 fi
 
-# ── 1. CLI agent 端到端演练(87 场景,真实 wire)───────────────────────────
+# ── 1. CLI agent 端到端演练(85 场景,真实 wire)───────────────────────────
 echo
 echo "  [1/3] cli_e2e 场景套件(网关后端)"
 if ZHUYE_E2E_GATEWAY=1 bash "$HERE/../live/cli_e2e.sh"; then

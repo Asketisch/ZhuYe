@@ -26,8 +26,9 @@ plugin mounts into the engine; there are six:
 | WASM component tools | `wasm_tools` | `.wasm` files implementing the `zhuye:plugin` WIT world |
 
 A plugin may mount just one of these categories, or all of them (the
-sample plugin [`plugins/plugin-demo/`](../../plugins/plugin-demo/) has all
-six).
+complete sample plugin in
+[Asketisch/ZhuYe-Plugins `plugin-demo`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/plugin-demo)
+has all six).
 
 Installing and enabling are two independent actions: **install copies the
 plugin directory into `~/.zhuye/plugins/cache` and registers it, while
@@ -35,48 +36,48 @@ enable writes the plugin id into the enabled list**. The engine (or the
 runtime hot-reload) mounts plugins according to the enabled list —
 installed does not mean active; you must enable.
 
-## Plugins bundled in the repo
+## Standalone Plugins & In-Repo Source Crates
 
 <!-- BEGIN:DOCS_PLUGINS_EN -->
-The repo ships **16** plugin directories under [`plugins/`](../../plugins/) (conventions in its README). The "id" column below is the full `name@marketplace` name used for enabling / uninstalling; for local installs the marketplace is always `inline`:
+All distributable standalone plugins (both manifests and Rust crate sources) now live in [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins), where each plugin is built and released independently on `<plugin>-v<version>` tags with explicit host targeting (`hosts`). This repository retains only the core runtime framework and built-in/in-process plugins:
 
-| Directory | Manifest name | id | Source | Distribution | Purpose |
+| Plugin | id | Host scope (`hosts`) | Source location | Distribution | Purpose |
 |---|---|---|---|---|---|
-| [`kms/`](../../plugins/kms/) | `kms` | `kms@inline` | [`kms`](../../crates/integrations/kms) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-kms-0.1.0-aarch64-pc-windows-msvc.zip) | Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (dream) (standalone 6-target plugin archives or build from source) |
-| [`shell/`](../../plugins/shell/) | `shell` | `shell@inline` | [`shell`](../../crates/integrations/shell) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-shell-0.1.0-aarch64-pc-windows-msvc.zip) | Resident shell session pool: launch background processes, read output incrementally, write stdin, kill — good for REPL / dev servers (standalone 6-target plugin archives or build from source) |
-| [`git-tools/`](../../plugins/git-tools/) | `git-tools` | `git-tools@inline` | [`git-tools`](../../crates/integrations/git-tools) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-git-tools-0.1.0-aarch64-pc-windows-msvc.zip) | git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint (standalone 6-target plugin archives or build from source) |
-| [`computer-use/`](../../plugins/computer-use/) | `computer-use` | `computer-use@inline` | [`computer-use`](../../crates/integrations/computer-use) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-x86_64-pc-windows-msvc.zip) · arm64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-computer-use-0.1.0-aarch64-pc-windows-msvc.zip) | Screen / mouse / keyboard control (`--features real`: xcap + enigo; standalone 6-target plugin archives or build from source; on macOS grant Screen Recording and Accessibility permissions) |
-| [`memory-distill/`](../../plugins/memory-distill/) | `memory-distill` | `memory-distill@inline` | [`memory-distill`](../../crates/integrations/memory-distill) | macOS: [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-apple-darwin.tar.gz) · [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-apple-darwin.tar.gz) / Linux: [x64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [arm64](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-aarch64-unknown-linux-gnu.tar.gz) / Win: x64: [tar.gz](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.tar.gz) / [zip](https://github.com/Asketisch/ZhuYe/releases/latest/download/zhuye-plugin-memory-distill-0.1.0-x86_64-pc-windows-msvc.zip) | On-device GGUF write-side memory distillation & two-stage semantic consolidation (`llama-cpp-2` optional feature, independently packaged, recommended `LFM2.5-350M-GGUF`; build or download plugin archive first) |
-| [`browser/`](../../plugins/browser/) | `browser` | `browser@inline` | [`browser`](../../crates/integrations/browser) | Local build ([`build_browser_plugin.sh`](../../scripts/plugins/build_browser_plugin.sh)) | Controlled browser interface: `BrowserBackend` trait, cross-repo `DevToolsActivePort` discovery contract, and external MCP proxy shim (actual page control is provided by desktop CEF extension or user backend; build the shim binary first) |
-| [`code-search/`](../../plugins/code-search/) | `code-search` | `code-search@inline` | [`code-search`](../../crates/integrations/code-search) | Local build ([`build_code_search_plugin.sh`](../../scripts/plugins/build_code_search_plugin.sh)) | Persistent code index search enhancement (coidx-compatible): Remote HTTP + Local stdio dual-mode trigram/Tree-sitter symbol, multi-repo, and multi-branch search (build the shim binary first) |
-| [`plugin-demo/`](../../plugins/plugin-demo/) | `demo` | `demo@inline` | [`wasm`](../../plugins/plugin-demo/wasm) | Bundled example | Full-capability demo: one minimal runnable sample for each of the six capability types (directory `plugin-demo`, manifest `demo`) |
-| [`web-search/`](../../plugins/web-search/) | `web-search` | `web-search@inline` | [`web_search.rs`](../../crates/abilities/tools/src/builtins/web/web_search.rs) | Gated (**on by default**) | The `web_search` tool (Brave API). **Gated, on by default**; disable removes the tool from the registry (unlike `[active].disallowed_tools`, which only hides it) |
-| [`notebook/`](../../plugins/notebook/) | `notebook` | `notebook@inline` | [`notebook_edit.rs`](../../crates/abilities/tools/src/builtins/fs/notebook_edit.rs) | Gated (**on by default**) | The `notebook_edit` tool (Jupyter cell editing). **Gated, on by default** |
-| [`smart-switch/`](../../plugins/smart-switch/) | `smart-switch` | `smart-switch@inline` | [`smart_switch.rs`](../../crates/abilities/llm/src/smart_switch.rs) | Gated (**on by default**) | Smart-switch orchestrator: periodically polls balance/plan APIs for credentials declaring `check_via` (default 5 min), proactively cools down exhausted credentials, clears cooldown on top-up recovery, and emits `Routing{group_drained}` when a group drains. **Gated, on by default** |
-| [`goal-queue/`](../../plugins/goal-queue/) | `goal-queue` | `goal-queue@inline` | [`goal`](../../crates/orchestration/goal) | Gated (off by default) | FIFO queue mode: enabling registers the `queue` tool and starts the queue driver (**gated, off by default**; standard self-verified goal loop lives in the default-ON `goal-mode` plugin) |
-| [`verify-hooks/`](../../plugins/verify-hooks/) | `verify-hooks` | `verify-hooks@inline` | [`builtins`](../../crates/abilities/hooks/src/builtins) | Gated (off by default) | Plugin enable path for the `verification` / `test_runner` hook pair. **Gated, off by default** (dual path: equivalent to listing them in config `[hooks] enabled`) |
-| [`lsp/`](../../plugins/lsp/) | `lsp` | `lsp@inline` | [`lsp`](../../crates/integrations/lsp) | Gated (off by default) | **Coarse switch** and docs for the LSP integration: activation is always driven by `[lsp_servers]` config; disable turns it fully off. **Gated** |
-| [`model-routing/`](../../plugins/model-routing/) | `model-routing` | `model-routing@inline` | [`model-routing`](../../crates/integrations/model-routing) | In-process `RuntimePlugin` (**on by default**) | Model auto-routing plugin: `TierRouter` heuristic tiering with hysteresis, `effort` mapping, `fallbacks` downgrade, quota cooldown and `models.dev` background refresh (**in-process RuntimePlugin, on by default, hot-reloadable**) |
-| [`background-watch/`](../../plugins/background-watch/) | `background-watch` | `background-watch@inline` | [`background_watch.rs`](../../crates/resources/plugin/src/background_watch.rs) | In-process `RuntimePlugin` (**on by default**) | Event-driven background process watcher: `background_wait` / `background_kill` tools, anti-polling hook, and idle completion auto-wake (**in-process RuntimePlugin, on by default, hot-reloadable**) |
+| `kms` | `kms@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/kms`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/kms) | `zhuye plugin install-release kms` | Local Markdown knowledge base: multi-wiki pagination + grep search + insight consolidation (`dream`) |
+| `shell` | `shell@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/shell`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/shell) | `zhuye plugin install-release shell` | Resident shell session pool: background processes, incremental output, stdin, kill |
+| `git-tools` | `git-tools@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/git-tools`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/git-tools) | `zhuye plugin install-release git-tools` | Git workflow: branch / PR / diff probing + checkpoint snapshots + Stop auto-checkpoint |
+| `computer-use` | `computer-use@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/computer-use`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/computer-use) | `zhuye plugin install-release computer-use` | Screen / mouse / keyboard control (`xcap` + `enigo`; macOS Screen Recording & Accessibility permissions required) |
+| `memory-distill` | `memory-distill@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/memory-distill`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/memory-distill) | `zhuye plugin install-release memory-distill` | On-device GGUF write-side memory distillation & two-stage semantic consolidation (`LFM2.5-350M-GGUF`) |
+| `code-search` | `code-search@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/code-search`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/code-search) | `zhuye plugin install-release code-search` | Persistent code index search (`coidx`-compatible Remote HTTP + Local stdio dual-mode) |
+| `browser` | `browser@inline` | `cli` (CLI-only) | [`ZhuYe-Plugins/crates/browser`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/browser) | `zhuye plugin install-release browser` | Controlled browser MCP / `DevToolsActivePort` discovery shim (Desktop bundles CEF natively and excludes this plugin) |
+| `demo` (`plugin-demo`) | `demo@inline` | `cli`, `desktop` | [`wasm`](../../crates/resources/wasm) · [`plugin-demo`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/plugin-demo) | `zhuye plugin install-release plugin-demo` | Full-capability sample (commands, agents, skills, hooks, MCP, WASM; architecture-independent `any` archive) |
+| `remote-connect` | `remote-connect@inline` | `desktop` (Desktop-only) | [`ZhuYe-Plugins/plugins/remote-connect`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/remote-connect) | `ZhuYe-Desktop` / `ZhuYe-Plugins` | GUI SSH / remote-session daemon bundle; `zhuye plugin install-release` rejects it on CLI because `hosts` excludes `"cli"` |
+| `web-search` | `web-search@builtin` | Built-in gated (**on by default**) | [`web_search.rs`](../../crates/abilities/tools/src/builtins/web/web_search.rs) | Built in | `web_search` tool (Brave API). Disable removes registration completely |
+| `notebook` | `notebook@builtin` | Built-in gated (**on by default**) | [`notebook_edit.rs`](../../crates/abilities/tools/src/builtins/fs/notebook_edit.rs) | Built in | `notebook_edit` tool (Jupyter cell editing) |
+| `smart-switch` | `smart-switch@builtin` | Built-in gated (**on by default**) | [`smart_switch.rs`](../../crates/abilities/llm/src/smart_switch.rs) | Built in | Smart-switch orchestrator polling `check_via` credentials and managing proactive cooldowns |
+| `goal-queue` | `goal-queue@builtin` | Built-in gated (off by default) | [`goal`](../../crates/orchestration/goal) | Built in | FIFO queue mode (`queue` tool + driver) |
+| `verify-hooks` | `verify-hooks@builtin` | Built-in gated (off by default) | [`builtins`](../../crates/abilities/hooks/src/builtins) | Built in | Plugin enable path for `verification` / `test_runner` hook pair |
+| `lsp` | `lsp@builtin` | Built-in gated (off by default) | [`lsp`](../../crates/integrations/lsp) | Built in | Coarse toggle for LSP integration (`[lsp_servers]` drives activation) |
+| `model-routing` | `model-routing@builtin` | In-process `RuntimePlugin` (**on by default**) | [`model-routing`](../../crates/integrations/model-routing) | Built in (hot-reloadable) | Tiered routing, effort mapping, fallbacks, quota cooldowns & `models.dev` refresh |
+| `background-watch` | `background-watch@builtin` | In-process `RuntimePlugin` (**on by default**) | [`background_watch.rs`](../../crates/resources/plugin/src/background_watch.rs) | Built in (hot-reloadable) | Event-driven background watcher (`background_wait` / `background_kill`, anti-polling hook, idle wake) |
 <!-- END:DOCS_PLUGINS_EN -->
 
 ### Prebuilt Plugin Platform & Architecture Coverage
 
-The **5 prebuilt standalone plugins** above package executables under `bin/<target-triple>/` so multi-arch archives can share one directory cleanly (declarative and WASM capabilities are platform-independent):
+Prebuilt binary plugins in `Asketisch/ZhuYe-Plugins` package binaries under `bin/<target-triple>/` (declarative/WASM plugins use the OS-independent `any` target):
 
-| OS | Architecture | Target Triple | Formats | Coverage & Baseline |
+| OS | Architecture | Target Triple | Formats | Notes |
 |---|---|---|---|---|
-| macOS | `arm64` / `x86_64` | `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | All 5 (`memory-distill` ships Metal on `arm64`) |
-| Linux | `x86_64` / `aarch64` | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | All 5 (`x86_64` core/memory plugins target glibc ≥ 2.35; `aarch64` and `computer-use` target glibc ≥ 2.39) |
-| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.tar.gz` / `.zip` | All 5 |
-| Windows | `arm64` | `aarch64-pc-windows-msvc` | `.tar.gz` / `.zip` | `kms` / `shell` / `git-tools` / `computer-use` (`memory-distill` deferred in Phase 1; build from source if needed) |
+| macOS | `arm64` / `x86_64` | `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | Covers all CLI / Desktop binary plugins (`memory-distill` ships Metal on `arm64`) |
+| Linux | `x86_64` / `aarch64` | `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | glibc ≥ 2.35 (`aarch64` and `computer-use` target glibc ≥ 2.39) |
+| Windows | `x86_64` / `arm64` | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | `.tar.gz` / `.zip` | Independently released per plugin tag on `Asketisch/ZhuYe-Plugins` |
 
 ### Gated and in-process RuntimePlugin plugins
 
-`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/plugin/src/bundled.rs`, **23 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].profile` (`"standard"` default-on suite vs `"pure"` pure core base), `[plugins].disabled_plugins`, CLI flags `--plugin-profile` / `--disable-plugin`, or `zhuye plugin disable <name>` (bundled plugins support `list` / `info` / `enable` / `disable` directly without a prior `install`):
+`BUNDLED_PLUGIN_DEFAULTS` (in `crates/resources/plugin/src/bundled.rs`, **24 entries** total) defines the default on/off state for every gated and in-process bundled plugin. Any default-on entry can be disabled via `[plugins].profile` (`"standard"` default-on suite vs `"pure"` pure core base), `[plugins].disabled_plugins`, CLI flags `--plugin-profile` / `--disable-plugin`, or `zhuye plugin disable <name>` (bundled plugins support `list` / `info` / `enable` / `disable` directly without a prior `install`):
 
-- **On by default (gated)**: `web-search`, `notebook`, `smart-switch` (active quota polling when credentials declare `check_via`; zero overhead otherwise).
-- **Off by default (gated)**: `goal-queue` (FIFO `queue` tool + queue driver, separate from `goal-mode`), `verify-hooks`, `lsp`, `tool-defer` (in-process `BUNDLED_PLUGIN_DEFAULTS` entry with no standalone `plugins/tool-defer/` directory).
+- **On by default (gated)**: `web-search`, `notebook`, `smart-switch` (active quota polling when credentials declare `check_via`; zero overhead otherwise), `notes-recall` (cross-session note-recall hook; disabling removes the UserPromptSubmit injection entirely).
+- **Off by default (gated)**: `goal-queue` (FIFO `queue` tool + queue driver, separate from `goal-mode`), `verify-hooks`, `lsp`, `tool-defer` (in-process `BUNDLED_PLUGIN_DEFAULTS` entry).
 - **On by default (in-process `RuntimePlugin` suite, 16 plugins assembled via `zhuye_session::default_runtime_plugins` with hot-reload support)**:
 
 | Plugin | Capabilities & Exposed Tools | Role |
@@ -124,10 +125,11 @@ has 5; definitions in `crates/runtime/cli/src/main.rs`):
 | `show` | `<id>` | Print the raw `plugin.toml` from the plugin's install directory (currently reads `plugin.toml` only) |
 
 ```bash
-# 1. Install: local directory (or install name@marketplace from a registered marketplace)
-zhuye plugin install plugins/plugin-demo          # local install, id is name@inline
-zhuye plugin install plugins/plugin-demo --scope local   # pick the scope (default user)
-zhuye plugin install formatter@my-tools           # install from a registered marketplace (with dependency closure)
+# 1. Install: directly from Asketisch/ZhuYe-Plugins releases, local path, or marketplace
+zhuye plugin install-release kms                   # queries Asketisch/ZhuYe-Plugins catalog index & verifies SHA256SUMS.txt
+zhuye plugin install ./my-local-plugin             # local install, id is name@inline
+zhuye plugin install ./my-local-plugin --scope local   # pick the scope (default user)
+zhuye plugin install formatter@my-tools            # install from a registered marketplace (with dependency closure)
 
 # 2. Enable: written into [plugins].enabled_plugins in ~/.zhuye/config.toml
 zhuye plugin enable demo@inline
@@ -252,8 +254,7 @@ Deeper investigation: ① find `plugin_loaded` in the JSONL event stream
 failure only `tracing::warn!`s (unknown hook event names, missing
 commands, MCP server start failures all land here); ③ for binary /
 external-runtime plugins (`computer-use` / `git-tools` / `shell` / `kms`
-/ `memory-distill` / `code-search`), make sure the corresponding build
-script (`./scripts/build_*_plugin.sh`) has been run (and for `code-search` /
+/ `memory-distill` / `code-search`), ensure you installed the platform archive from `Asketisch/ZhuYe-Plugins` (or built the binary locally, and for `code-search` /
 `memory-distill`, ensure `coidx` or a local `.gguf` model is configured),
 otherwise `${PLUGIN_ROOT}/bin/...` points at a missing binary; ④ note
 `zhuye plugin uninstall` cleans both `enabled_plugins` and
@@ -267,4 +268,4 @@ restart `zhuye exec` (the CLI does not hot-reload across processes).
 | [marketplace.en.md](marketplace.en.md) | marketplaces: manifest format, source types, publishing and refresh flow |
 | [dev-guide.en.md](dev-guide.en.md) | plugin development: manifest fields, capability declarations, security model, multi-language WASM |
 | [architecture.en.md](../architecture/architecture.en.md) | the six-layer architecture and where `plugin` sits |
-| [plugins/README.en.md](../../plugins/README.en.md) | the repo's built-in plugin directory and conventions |
+| [Asketisch/ZhuYe-Plugins](https://github.com/Asketisch/ZhuYe-Plugins) | standalone plugin distribution repository and CLI/Desktop host matrix |

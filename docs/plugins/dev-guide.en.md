@@ -396,11 +396,11 @@ Check in order:
 3. search stderr for `plugin`-related warnings (a single capability
    failure does not block the others);
 4. the `<name>` part of the plugin id comes from the manifest's `name`
-   field; the directory name may differ (precedent: `plugins/plugin-demo/`
+   field; the directory name may differ (precedent: directory `plugin-demo`
    has manifest `name = "demo"`, enable with `demo@inline`); declared paths
    must exist (reserved paths warn without blocking);
-5. WASM: the artifact of `scripts/plugins/build_plugin_demo_wasm.sh` lives in
-   `plugins/plugin-demo/bin/`; a load failure reports an explicit
+5. WASM: built by `scripts/build_plugin_demo_wasm.sh` in `ZhuYe-Plugins` into
+   `bin/`; a load failure reports an explicit
    RegisterError.
 
 ### 5.2 Common errors quick reference
@@ -470,23 +470,16 @@ Sources support five kinds: `github` / `git` / `url` / `file` /
 metadata and preserves your source directory; see
 [`marketplace.en.md`](marketplace.en.md)).
 
-### 6.1 Binary plugins shipped with the main repo's Release: direct install
+### 6.1 Standalone plugins shipped from `ZhuYe-Plugins`: direct install
 
-External binary plugins (`shell` / `kms` / `git-tools` / `computer-use` / `memory-distill`)
-are packaged per platform by `scripts/plugins/package_plugin.sh` as
-`zhuye-plugin-<name>-<ver>-<triple>.tar.gz` and published with a `SHA256SUMS.txt` on the
-main repo's Release. Users do not have to pick the asset by hand:
+Standalone plugins (`shell`, `kms`, `git-tools`, `computer-use`, `memory-distill`, `code-search`, `browser`, `plugin-demo`, plus Desktop-only `remote-connect`) live in [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins). They are packaged by `scripts/package_plugin.sh` in `ZhuYe-Plugins` as `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` (or `any` for platform-independent WASM/declarative plugins), released independently per `<plugin>-v<ver>` tag with `SHA256SUMS.txt`, and indexed by the floating `catalog` release's `plugins-index.json`. Users do not have to pass `--repo` or pick platform files by hand:
 
 ```bash
-zhuye plugin install-release shell --repo Asketisch/ZhuYe          # latest Release, host platform
-zhuye plugin install-release shell --repo Asketisch/ZhuYe --tag v0.1.26 --triple x86_64-unknown-linux-gnu
+zhuye plugin install-release shell                                  # defaults to Asketisch/ZhuYe-Plugins catalog index
+zhuye plugin install-release shell --tag shell-v0.1.0 --triple x86_64-unknown-linux-gnu
 ```
 
-Asset selection, download and verification live in the engine crate (`zhuye_plugin::release`):
-stable releases win over prereleases, and the archive **must** verify against the
-`SHA256SUMS.txt` of the same Release — a missing manifest or a digest mismatch aborts. A
-Release that uses this path therefore has to publish `SHA256SUMS.txt` alongside its assets
-(`release.yml` already consolidates it).
+Asset selection, host compatibility filtering (CLI rejects Desktop-only packages whose `hosts` exclude `"cli"`), download, and verification live in the engine crate (`zhuye_plugin::release`): stable releases win over prereleases, and the archive **must** verify against `SHA256SUMS.txt` of the same Release.
 
 ---
 
@@ -530,8 +523,7 @@ For the Rust part of a plugin repo:
 
 - Reference manual (field level): [`overview.en.md`](overview.en.md)
 - Marketplace publishing: [`marketplace.en.md`](marketplace.en.md)
-- Complete sample plugin: [`plugins/plugin-demo/`](../../plugins/plugin-demo/) (five directory-declared
-  capabilities + a WASM component, one-click build via
-  `scripts/plugins/build_plugin_demo_wasm.sh`)
+- Complete sample plugin: [Asketisch/ZhuYe-Plugins `plugin-demo`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/plugin-demo) (five directory-declared
+  capabilities + a WASM component, built via `scripts/build_plugin_demo_wasm.sh` in `ZhuYe-Plugins`)
 - WASM contract: [`@0.1.0 plugin.wit`](../../crates/resources/wasm/wit/plugin.wit) · [`@0.2.0 plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit) (spec and versioning policy in §4 above)
 - Authoritative hook decision protocol: [`crates/abilities/hooks/src/shell.rs`](../../crates/abilities/hooks/src/shell.rs)

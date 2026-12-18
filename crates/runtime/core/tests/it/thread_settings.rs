@@ -761,10 +761,23 @@ async fn protect_git_true_clamps_full_access_sandbox_policy_and_strips_ssh_env()
             _ => None,
         })
         .collect::<String>();
-    assert!(
-        out_text.contains("SSH=missing"),
-        "protect_git=true 时不得在 FullAccess 下透传 SSH_AUTH_SOCK: {out_text}"
-    );
+    if cfg!(target_os = "windows") {
+        // 修复原因/依据：Windows 尚无原生 OS 隔离，protect_git=true 回落 ForceSandbox(strict)
+        // 会 fail-closed 返回 SandboxUnavailable，绝不会回退裸执行。
+        let any_err = evs.iter().any(|e| match &e.msg {
+            EventMsg::ToolCallEnd(end) => end.output.is_error,
+            _ => false,
+        });
+        assert!(
+            any_err && out_text.contains("sandbox unavailable:"),
+            "protect_git=true 在 Windows strict 沙箱应 fail-closed 返回 SandboxUnavailable: {out_text}"
+        );
+    } else {
+        assert!(
+            out_text.contains("SSH=missing"),
+            "protect_git=true 时不得在 FullAccess 下透传 SSH_AUTH_SOCK: {out_text}"
+        );
+    }
     if cfg!(target_os = "macos") {
         assert!(
             out_text.contains("GIT_LOCKED"),

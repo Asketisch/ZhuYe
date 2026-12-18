@@ -1,0 +1,26 @@
+name = "mock-binary-plugin"
+version = "0.1.0"
+description = "宿主多架构二进制解析、配置透传、MCP 审批下限与 Stop Hook 测辅夹具"
+license = "Apache-2.0"
+mcp_servers = "./.mcp.json"
+hooks = "./hooks/hooks.json"
+
+[user_config.greeting]
+type = "string"
+title = "测试问候语"
+description = "验证 [user_config] 默认值注入与 [plugins.config.*] 覆写"
+default = "default-greeting"
+
+[user_config.retry_limit]
+type = "number"
+title = "测试数值上限"
+description = "验证数值配置校验与透传"
+default = 3
+min = 1
+max = 10
+
+[user_config.strict_mode]
+type = "boolean"
+title = "测试布尔开关"
+description = "验证布尔配置透传"
+default = true

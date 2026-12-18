@@ -4,8 +4,7 @@
 
 Python SDK 与 TS SDK 通过 `.github/workflows/release-sdks.yml` 自动发布:
 **tag `v*` 驱动 + OIDC Trusted Publishing(仓库 secrets 不存任何 token)**。
-CLI 二进制与 5 个独立外部二进制插件(`memory-distill` / `kms` / `shell` / `git-tools` / `computer-use`;`browser` 与 `code-search` 为本地接口/扩展 shim)的多平台独立压缩包附件(`release.yml` → GitHub Release + 统一 `SHA256SUMS.txt`；其中 CLI 与 `kms` / `shell` / `git-tools` / `computer-use` 覆盖 6 目标含 Windows ARM64，`memory-distill` 暂保留 5 目标并通过 `release-plugin-memory-distill.yml` 手动 `include_windows_arm64` 验证后并入)由同一条 tag 一并触发,各构建隔离互不依赖。
-(`memory-distill` 保留 `.github/workflows/release-plugin-memory-distill.yml` 供 `plugin-memory-distill-v*` 独立发版;其余四插件共走参数化 `.github/workflows/release-plugin.yml`,支持 `plugin-<name>-v*` tag 或手动 dispatch 独立提前/热修发版。)
+CLI 二进制的多平台压缩包附件与统一 `SHA256SUMS.txt` 由 `release.yml` 随 `v*` tag 自动构建发布（独立插件已迁移至 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)，仅在插件自身新增或变更时按 `<plugin>-v<version>` 独立构建发布，不再随主 CLI 每次打包全量构建）。
 
 **四处**版本统一管理(单一版本号贯穿 Rust workspace / Python pyproject /
 Python `__version__` / TS package.json),用 `scripts/release/release_sdk.sh` 维护:
@@ -37,14 +36,14 @@ Python `__version__` / TS package.json),用 `scripts/release/release_sdk.sh` 维
 
 ### 全流水线平台、Runner 与产物矩阵
 
-| 系统 + 架构 | Target Triple / SDK Slug | 主 CLI（`release.yml`） | 双 SDK（`release-sdks.yml`） | 核心/GUI 插件（`kms` / `shell` / `git-tools` / `computer-use`） | `memory-distill` 插件 | 构建 Runner 与系统基线 |
-|---|---|---|---|---|---|---|
-| macOS `arm64` | `aarch64-apple-darwin` / `darwin-arm64` | `.dmg` | wheel + `zhuye-darwin-arm64` | `.tar.gz` | `.tar.gz`（`--metal`） | `macos-15`（原生） |
-| macOS `x86_64` | `x86_64-apple-darwin` / `darwin-x64` | `.dmg` | wheel + `zhuye-darwin-x64` | `.tar.gz` | `.tar.gz`（`--cpu-only`） | `macos-15`（交叉编译） |
-| Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `.tar.gz` | `.tar.gz`（`--cpu-only --static-stdcxx`） | CLI/SDK/核心/`memory-distill` 用 `ubuntu-22.04`（glibc ≥ 2.35）；`computer-use` 用 `ubuntu-24.04`（glibc ≥ 2.39） |
-| Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `.tar.gz` | `.tar.gz`（`--cpu-only --static-stdcxx`） | `ubuntu-24.04-arm`（glibc ≥ 2.39） |
-| Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `.tar.gz` + `.zip` | `.tar.gz` + `.zip`（`--cpu-only`） | `windows-latest` |
-| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `.tar.gz` + `.zip` | 第二阶段暂缓（`release-plugin-memory-distill.yml` 手动 `include_windows_arm64` 验证） | `windows-11-arm` |
+| 系统 + 架构 | Target Triple / SDK Slug | 主 CLI（`release.yml`） | 双 SDK（`release-sdks.yml`） | 构建 Runner 与系统基线 |
+|---|---|---|---|---|
+| macOS `arm64` | `aarch64-apple-darwin` / `darwin-arm64` | `.dmg` | wheel + `zhuye-darwin-arm64` | `macos-15`（原生） |
+| macOS `x86_64` | `x86_64-apple-darwin` / `darwin-x64` | `.dmg` | wheel + `zhuye-darwin-x64` | `macos-15`（交叉编译） |
+| Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `ubuntu-22.04`（glibc ≥ 2.35） |
+| Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `ubuntu-24.04-arm`（glibc ≥ 2.39） |
+| Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `windows-latest` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `windows-11-arm` |
 
 产出 artifact 共 5 类:`binary-<slug>` / `npm-platform-<slug>` /
 `pypi-wheel-<slug>` / `pypi-sdist` / `npm-pack`。
@@ -71,7 +70,7 @@ Publisher**,不能只登记主包。
 
 | workflow | 演练照跑的部分 | 只在 tag 上执行的部分 |
 |---|---|---|
-| `release` | 6 目标主程序分发包 + 4 个插件（`kms` / `shell` / `git-tools` / `computer-use`）6 平台插件包 + `memory-distill` 5 平台插件包 + artifacts 暂存 + `sha256sum` 校验汇总与 `gen_release_notes.py` 资产完整性检查 | Attach 到正式 GitHub Release（`softprops/action-gh-release`） |
+| `release` | 6 目标主程序 CLI 分发包 + artifacts 暂存 + `sha256sum` 校验汇总与 `gen_release_notes.py` 资产完整性检查（独立插件改由 `Asketisch/ZhuYe-Plugins` 独立发版） | Attach 到正式 GitHub Release（`softprops/action-gh-release`） |
 | `release-sdks` | gate、六平台二进制、wheel / sdist、子包组装、`npm publish --dry-run`、`twine check`、发布前安装冒烟 | 三个发布步骤(PyPI 上传、npm 子包与主包发布)与 npm 发布后验证 |
 
 - **演练不会发布**:所有发布步骤的执行条件都是 ref 为 `v*` tag,演练跑在 main
@@ -87,8 +86,8 @@ Publisher**,不能只登记主包。
   重跑的统一发布被首个同名文件拒绝)。npm 侧同理由 `publish --dry-run` +
   `npm view` 回退保证幂等。
 - 两条演练的 `cli` release 编译共用同一份 Actions 缓存(`shared-key:
-  release-cli`),`release-sdks` 因此排在 `release` 之后调度;插件腿不挂缓存,
-  把 10 GB 的仓库级缓存额度留给 CI。
+  release-cli`),`release-sdks` 因此排在 `release` 之后调度(UTC 19:20),
+  直接复用缓存并把 10 GB 的仓库级缓存额度留给 CI。
 
 **打 tag 前先手动触发这两条演练并确认全绿**(两条并行约 20–30 分钟)。隔夜的
 定时演练验证的是当时 main 上的提交,不是待发布的那个 —— v0.1.19 的 DMG 打包
@@ -188,12 +187,9 @@ npm publish                        # 首版手动发布
   (dry-run 下平台子包尚未发布,该子断言被跳过,由发布后验证把关);
 - **发布后(仅 npm job)**：从 npm registry 真实安装 `zhuye@<tag 版本>`（含 CDN 重试；`pypi-publish` 在上传前已执行 `twine check` 与产物数量核对，目前未单独配置 PyPI 发布后 registry 拉取安装 job）。失败时可在 Actions 页单独重跑对应 job,tag 不必重打。
 
-## 插件 Release 下载矩阵与目录维护
+## 插件 Release 下载矩阵与独立发版
 
-随着独立预编译插件增加，主版本 GitHub Release 会在 `body_path` 置顶输出结构化的**CLI 与插件多平台下载矩阵**（由 `scripts/release/gen_release_notes.py` 扫描实际构建产物并结合 [`plugins/catalog.toml`](../../plugins/catalog.toml) 生成，置于自动 PR 变更列表上方），单插件发布流水线亦复用同一脚本生成单插件多平台下载表：
+所有外部插件（`kms`、`shell`、`git-tools`、`computer-use`、`memory-distill`、`code-search`、`browser`、`plugin-demo` 以及桌面端 `remote-connect`）统一托管在 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)：
 
-1. **防 `latest` 劫持保护**：独立插件发布（`release-plugin.yml`、`release-plugin-memory-distill.yml`）显式设置 `make_latest: 'false'`，仅主版本 `v*` Release 保留 `make_latest: 'true'`，确保 `releases/latest` 始终指向主版本。
-2. **新增或升级独立插件版本（3 步同步）**：
-   - 更新 `plugins/<dir>/plugin.toml` 的 `version`（及首次接入时在 `plugins/catalog.toml` 登记条目）；
-   - 若为单独推送 `plugin-<name>-vX.Y.Z` 热修且领先于下一次主 `v*` 发布，临时将该插件在 `plugins/catalog.toml` 的 `release_tag` 设为 `"plugin-<name>-vX.Y.Z"`，避免 README 的 `releases/latest/download/...` 出现 404；下一次推主 `v*` tag 前务必重置为 `"latest"`（`scripts/release/create_tag.sh` 与 `scripts/release/release_sdk.sh tag` 均会通过 `--require-latest` 校验并拦截未归位项）；
-   - 运行 `python3 scripts/release/sync_plugin_tables.py` 刷新双语 README / 插件目录表格并提交（CI `docs-gate` 会执行 `--check` 校验）。
+1. **防 `latest` 劫持保护**：主仓 `release.yml` 仅发布 CLI 分发包并保留 `make_latest: 'true'`，Release 顶部表格由 `scripts/release/gen_release_notes.py` 生成并附独立插件仓库跳转提示；`scripts/release/sync_plugin_tables.py --check` 在 `docs-gate` 中校对主仓文档对 `Asketisch/ZhuYe-Plugins` 的引用。
+2. **新增或升级独立插件**：直接在 `ZhuYe-Plugins` 更新对应 `plugins/<dir>/plugin.toml` 与 `plugins/catalog.toml` 后按 `<plugin>-v<version>` 触发独立打包并自动刷新浮动的 `catalog` Release（`plugins-index.json`）；主仓无需重复发布。

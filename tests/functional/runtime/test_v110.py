@@ -164,8 +164,8 @@ def test_V5_anthropic空key加base_url_可推出active_provider(sandbox) -> None
 
 
 def _install_goal_queue_plugin(sandbox) -> None:
-    """安装并启用 goal-queue 插件(从仓库路径;本地路径安装的 id 后缀为 @inline)。"""
-    src = REPO_ROOT / "plugins" / "goal-queue"
+    """安装并启用 goal-queue 插件(从测试夹具路径;本地路径安装的 id 后缀为 @inline)。"""
+    src = REPO_ROOT / "tests" / "fixtures" / "plugins" / "goal-queue"
     assert src.is_dir(), f"插件目录缺失:{src}"
     install = run_cli(sandbox, "plugin", "install", str(src), timeout=60)
     assert install.returncode == 0, f"plugin install 失败:{install.stdout + install.stderr}"
@@ -327,25 +327,25 @@ def test_V12_wasm插件_工具与hook字段级(sandbox, mock_script) -> None:
 
     依据:wasm(WasmTool/WasmHook)+ manifest [[wasm_tools]] +
     hooks.json wasm 条目 + loader wasm 分支。样例产物随插件入库
-    (重建用 scripts/plugins/build_plugin_demo_wasm.sh)。断言字段级:demo_echo
+    (构建脚本在 Asketisch/ZhuYe-Plugins)。断言字段级:demo_echo
     的 tool_call_end 回显输入文本(is_error=false,覆盖注册 → 模型可见
     → invoke → 输出全链路);stderr 出现 `wasm hook registered` /
     `wasm tool registered`(hooks.json 的 `wasm` 字段曾在解析层被丢弃,
     wasm hook 从未注册过 —— 本行断言即防回归)。
     """
     require_binary()
-    wasm_dir = REPO_ROOT / "plugins" / "plugin-demo" / "bin"
+    wasm_dir = REPO_ROOT / "tests" / "fixtures" / "plugins" / "plugin-demo" / "bin"
     if not (wasm_dir / "zhuye-demo-tool.wasm").exists() or not (
         wasm_dir / "zhuye-demo-hook.wasm"
     ).exists():
-        pytest.skip("WASM 样例产物缺失(先跑 scripts/plugins/build_plugin_demo_wasm.sh)")
+        pytest.skip("WASM 样例夹具缺失(tests/fixtures/plugins/plugin-demo/bin)")
 
     # demo 插件装进 sandbox 的 ZHUYE_HOME(直装;state 文件必须是 V2
     # schema —— 此前 fixture 写的是 `{"installed":[...]}` 旧形态,
     # PluginManager::load 反序列化失败 → plugin runtime 静默 skip,
     # 「回合无 error」的弱断言从未暴露这一点)。
     home = sandbox.home / ".zhuye" / "plugins" / "cache" / "inline" / "demo" / "0.1.0"
-    shutil.copytree(REPO_ROOT / "plugins" / "plugin-demo", home, dirs_exist_ok=True)
+    shutil.copytree(REPO_ROOT / "tests" / "fixtures" / "plugins" / "plugin-demo", home, dirs_exist_ok=True)
     state = sandbox.home / ".zhuye" / "plugins" / "installed_plugins.json"
     state.parent.mkdir(parents=True, exist_ok=True)
     now = "2026-01-01T00:00:00Z"
