@@ -19,14 +19,19 @@ updates:
   # 与本仓库 CI 的 Node 20 + @types/node ^20.11.0 冲突,`npm ci` 直接
   # ERESOLVE 必红),一律交给维护窗口手工处理。
   #
-  # 当前基线(2026-12-18 手工升级):vitest ^3.2.4 + vite ^7.3.8 —— vite
-  # 5.4.21 命中 critical 公告 GHSA-p4f5-76q4-ffq7(dev server 远程代码
-  # 执行,修复版 6.4.6+ / 7.3.8+ / 8.1.7+)。7.3.8 同时满足 Node ^20.19,
-  # 故不动 CI 的 Node 版本即可闭环。vite 显式钉版本是安全基线的可见化。
+  # 当前基线(2026-12-18 手工升级):vitest ^4.1.12 + vite ^7.3.8 ——
+  # vite 5.4.21 命中 critical 公告 GHSA-p4f5-76q4-ffq7(dev server 远程代码
+  # 执行,修复版 6.4.6+ / 7.3.8+ / 8.1.7+);vitest 3.x 命中 medium 公告
+  # GHSA-82fw-gwwq-j7x9(@vitest/mocker 重定向 mock 导致的路径穿越 / 任意文件
+  # 读取,修复版 4.1.11+)。7.3.8 满足 Node ^20.19、4.1.12 满足 Node ^20,
+  # 故不动 CI 的 Node 版本即可闭环。vite / vitest 显式钉版本是安全基线的
+  # 可见化(否则 dependabot 会对传递依赖反复提 major PR)。
   #
-  # 注意:**安全更新不受上面的 ignore 约束** —— 出现新的 vite 安全公告时
-  # 仍会自动提 major PR,那类 PR 需人工复核后再合(通常伴随 Node 版本
-  # 升级一起做,别直接点 merge)。
+  # 注意:**安全更新不受上面的 ignore 约束** —— 出现新的 vite / vitest 安全
+  # 公告时仍会自动提 major PR,那类 PR 需人工复核后再合:vitest 5 要求
+  # Node >= 22.12 且 peer @types/node >= 22,vite 8 与 vitest 3 的 peer 互斥,
+  # 两者都会在 CI 的 Node 20 + npm 10 下 ERESOLVE。真要升,连同 CI 的 Node
+  # 版本与 @types/node 一起做,别直接点 merge。
   - package-ecosystem: "npm_and_yarn"
     directory: "/sdks/typescript"
     schedule:
