@@ -29,9 +29,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
-import time
 
 import cli_e2e_lib as lib
 
@@ -364,337 +362,112 @@ PLUGIN_GATED_VERIFY = lib.Scenario(
 )
 
 
-# ── 4) plugin_kms_and_shell:真实二进制 KMS 知识库 + 常驻 Shell 会话池 ─────────
+# ── 4) plugin_binary_host:外部二进制插件多架构装配 / 审批下限 / 配置透传 ──
 
 
-def _run_plugin_kms_and_shell(cx: lib.Ctx) -> None:
-    shell_sids: list[str] = []
-    step_state = {"n": 0}
-
-    def router(request: dict, _req_no: int):
-        for m in request.get("messages") or []:
-            if m.get("role") == "tool":
-                txt = lib._wire_content_text(m.get("content"))
-                found = re.search(r"session\s+(\S+)\s+started", txt)
-                if found and found.group(1) not in shell_sids:
-                    shell_sids.append(found.group(1))
-
-        step_state["n"] += 1
-        st = step_state["n"]
-        kms = "mcp__plugin:kms@inline:kms__"
-        sh = "mcp__plugin:shell@inline:shell__"
-        if st == 1:
-            return [_tool(f"{kms}kms_create_wiki", {"name": "eng", "description": "工程手册"})]
-        if st == 2:
-            return [_tool(f"{kms}kms_save_page", {
-                "wiki": "eng",
-                "page": "architecture",
-                "title": "系统架构",
-                "tags": ["core"],
-                "content": "StateGraph 含四个核心节点:PreLoop/ModelCall/ToolExec/CheckStop。",
-            })]
-        if st == 3:
-            return [_tool(f"{kms}kms_get_page", {"wiki": "eng", "page": "architecture"})]
-        if st == 4:
-            return [_tool(f"{kms}kms_search", {"query": "StateGraph"})]
-        if st == 5:
-            return [_tool(f"{kms}kms_dream", {"insights": ["插件二进制应在隔离目录装配"]})]
-        if st == 6:
-            return [_tool(f"{kms}kms_list_wikis", {})]
-        if st == 7:
-            return [_tool(f"{kms}kms_delete_wiki", {"name": "eng"})]
-        if st == 8:
-            return [_tool(f"{sh}shell_run", {"command": "cat"})]
-        if st == 9:
-            sid = shell_sids[0] if shell_sids else "1"
-            return [_tool(f"{sh}shell_write", {"session_id": sid, "input": "REPL_LINE_42\n"})]
-        if st == 10:
-            time.sleep(0.2)
-            sid = shell_sids[0] if shell_sids else "1"
-            return [_tool(f"{sh}shell_read", {"session_id": sid})]
-        if st == 11:
-            return [_tool(f"{sh}shell_list", {})]
-        if st == 12:
-            sid = shell_sids[0] if shell_sids else "1"
-            return [_tool(f"{sh}shell_kill", {"session_id": sid})]
-        return [_text("KMS 知识库与常驻 Shell 会话池全链路验证完成。")]
-
+def _run_plugin_binary_host(cx: lib.Ctx) -> None:
+    record_path = os.path.join(cx.work, "mock-binary-hook.jsonl")
     env = cx.env(
-        plugins=["kms@inline", "shell@inline"],
-        router_override=router if cx.gateway else None,
+        plugins=["mock-binary-plugin@inline"],
+        extra_toml=(
+            '[plugins.config.mock-binary-plugin]\n'
+            'greeting = "gateway-hi"\n'
+            "retry_limit = 5\n"
+        ),
+        env_extra={
+            "ZHUYE_APPROVALS": "1",
+            "ZHUYE_MOCK_HOOK_RECORD": record_path,
+        },
     )
-    ok_kms, _, d_kms = lib.stage_repo_plugin(cx, env, "kms", bins=["zhuye-kms-server"])
-    ok_sh, _, d_sh = lib.stage_repo_plugin(cx, env, "shell", bins=["zhuye-shell-server"])
-    cx.checks.add("隔离安装真实二进制插件 kms 与 shell", ok_kms and ok_sh, f"{d_kms} | {d_sh}")
+    ok_bin, _, d_bin = lib.stage_repo_plugin(
+        cx, env, "mock-binary-plugin", bins=["mock_plugin_server", "mock_plugin_hook"]
+    )
+    cx.checks.add("隔离安装外部二进制插件 mock-binary-plugin 成功", ok_bin, d_bin)
 
     s = cx.session(env)
-    # 修复原因/依据:插件携带的 MCP server 由 PluginRuntime 在挂载期调用
-    # start_server_with_namespace 同步握手后发出 plugin_loaded(仅握手成功才发出),
-    # 不走顶层 config.toml 的 mcp_server_started 通道。
-    ev_kms = s.wait_or_seen(
-        lambda e: lib.etype(e) == "plugin_loaded" and lib._msg(e).get("plugin") == "kms@inline",
+    ev_loaded = s.wait_or_seen(
+        lambda e: lib.etype(e) == "plugin_loaded"
+        and lib._msg(e).get("plugin") == "mock-binary-plugin@inline",
         20,
-        what="plugin_loaded(kms@inline)",
+        what="plugin_loaded(mock-binary-plugin@inline)",
     )
-    ev_sh = s.wait_or_seen(
-        lambda e: lib.etype(e) == "plugin_loaded" and lib._msg(e).get("plugin") == "shell@inline",
-        20,
-        what="plugin_loaded(shell@inline)",
-    )
-    cx.checks.add(
-        "zhuye-kms-server 与 zhuye-shell-server 真实进程启动成功",
-        ev_kms is not None and ev_sh is not None,
-        f"kms={lib._msg(ev_kms)}, shell={lib._msg(ev_sh)}",
-    )
-
-    turn = s.turn(
-        "请用 kms 插件创建 eng 库、保存并读取 architecture 页、检索 StateGraph、执行 kms_dream 后删掉 eng 库;"
-        "再用 shell 插件启动 `cat` 会话、写入 REPL_LINE_42、读取增量输出、列出会话并终止它。",
-        timeout=cx.timeout(),
-    )
-    kms_search = lib.tool_calls_by_name(turn, "mcp__plugin:kms@inline:kms__kms_search")
-    kms_dream = lib.tool_calls_by_name(turn, "mcp__plugin:kms@inline:kms__kms_dream")
-    sh_read = lib.tool_calls_by_name(turn, "mcp__plugin:shell@inline:shell__shell_read")
-    sh_kill = lib.tool_calls_by_name(turn, "mcp__plugin:shell@inline:shell__shell_kill")
-
-    if not kms_search and not sh_read and not cx.gateway:
-        lib.skip_all(
-            cx,
-            [
-                "KMS create/save/get/search/dream/delete 读写闭环且 dream-insights 落盘",
-                "Shell 常驻会话 run -> write(stdin) -> read(增量 stdout) -> kill 全链路通过",
-            ],
-            "真模型未完整调用 kms / shell MCP 工具",
-        )
-        return
-
-    dream_dir = os.path.join(env.zhuye_home, "kms", "dream-insights")
-    eng_dir = os.path.join(env.zhuye_home, "kms", "eng")
-    cx.checks.add(
-        "KMS create/save/get/search/dream/delete 读写闭环且 dream-insights 落盘",
-        bool(kms_search)
-        and "StateGraph" in kms_search[0]["text"]
-        and bool(kms_dream)
-        and os.path.isdir(dream_dir)
-        and not os.path.exists(eng_dir),
-        f"search={kms_search[:1]}, dream_exists={os.path.isdir(dream_dir)}, eng_exists={os.path.exists(eng_dir)}",
-    )
-    cx.checks.add(
-        "Shell 常驻会话 run -> write(stdin) -> read(增量 stdout) -> kill 全链路通过",
-        bool(sh_read)
-        and "REPL_LINE_42" in sh_read[0]["text"]
-        and bool(sh_kill)
-        and not sh_kill[0]["is_error"],
-        f"read={sh_read[:1]}, kill={sh_kill[:1]}",
-    )
-
-
-PLUGIN_KMS_SHELL = lib.Scenario(
-    "plugin_kms_and_shell",
-    "一等插件真二进制:KMS 多库检索固化 + Shell 常驻交互式会话池全链路",
-    _run_plugin_kms_and_shell,
-    effort="low",
-)
-
-
-# ── 5) plugin_git_tools:Git 分支摘要 + Checkpoint 快照 + Stop 自动快照钩子 ──
-
-
-def _run_plugin_git_tools(cx: lib.Ctx) -> None:
-    def setup_git(ws: str) -> None:
-        subprocess.run(["git", "init", "-q", ws], check=True)
-        with open(os.path.join(ws, "app.txt"), "w", encoding="utf-8") as f:
-            f.write("v1\n")
-        subprocess.run(["git", "-C", ws, "add", "app.txt"], check=True)
-        subprocess.run(
-            ["git", "-C", ws, "-c", "user.name=e2e", "-c", "user.email=e2e@example.com",
-             "commit", "-qm", "initial"],
-            check=True,
-        )
-
-    ws_holder: list[str] = []
-
-    def router(_request: dict, req_no: int):
-        gt = "mcp__plugin:git-tools@inline:git__"
-        cwd = ws_holder[0]
-        if req_no == 1:
-            return [_tool("write", {"path": "app.txt", "content": "v2-dirty\n"})]
-        if req_no == 2:
-            return [_tool(f"{gt}git_branch_summary", {"cwd": cwd})]
-        if req_no == 3:
-            return [_tool(f"{gt}git_checkpoint_create", {"cwd": cwd, "label": "manual-cp"})]
-        if req_no == 4:
-            # 再产生一处新改动,供回合收尾时 zhuye-cp-hook(Stop hook)自动打快照
-            return [_tool("write", {"path": "stop_hook_note.txt", "content": "auto-cp\n"})]
-        return [_text("Git 分支摘要与手动/Stop 自动快照均已完成。")]
-
-    env = cx.env(
-        plugins=["git-tools@inline"],
-        setup=setup_git,
-        router_override=router if cx.gateway else None,
-    )
-    ws_holder.append(env.ws)
-    ok_gt, _, d_gt = lib.stage_repo_plugin(
-        cx, env, "git-tools", bins=["zhuye-git-tools-server", "zhuye-cp-hook"]
-    )
-    cx.checks.add("隔离安装 git-tools(含 server 与 Stop hook 二进制)", ok_gt, d_gt)
-
-    s = cx.session(env)
-    ev_gt = s.wait_or_seen(
-        lambda e: lib.etype(e) == "plugin_loaded" and lib._msg(e).get("plugin") == "git-tools@inline",
-        20,
-        what="plugin_loaded(git-tools@inline)",
-    )
-    cx.checks.add("zhuye-git-tools-server 握手就绪", ev_gt is not None, f"evt={lib._msg(ev_gt)}")
-
-    turn = s.turn(
-        f"请修改 app.txt,调用 git_branch_summary(cwd={env.ws!r}) 与 git_checkpoint_create(cwd={env.ws!r}, label='manual-cp'),"
-        "再写入 stop_hook_note.txt 后结束本回合。",
-        timeout=cx.timeout(),
-    )
-    sum_calls = lib.tool_calls_by_name(turn, "mcp__plugin:git-tools@inline:git__git_branch_summary")
-    cp_calls = lib.tool_calls_by_name(turn, "mcp__plugin:git-tools@inline:git__git_checkpoint_create")
-
-    if not sum_calls and not cp_calls and not cx.gateway:
-        lib.skip_all(
-            cx,
-            [
-                "git_branch_summary 返回当前分支与 diff 统计",
-                "git_checkpoint_create + zhuye-cp-hook(Stop) 生成 zhuye-cp/* 标签且不阻塞收尾",
-            ],
-            "真模型未调用 git-tools MCP 工具",
-        )
-        return
-
-    cx.checks.add(
-        "git_branch_summary 返回当前分支与 diff 统计",
-        bool(sum_calls) and not sum_calls[0]["is_error"] and "branch:" in sum_calls[0]["text"],
-        f"out={sum_calls[0]['text'][:140] if sum_calls else ''}",
-    )
-    tags = subprocess.run(
-        ["git", "-C", env.ws, "tag", "-l", "zhuye-cp/*"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip().splitlines()
-    cx.checks.add(
-        "git_checkpoint_create + zhuye-cp-hook(Stop) 生成 zhuye-cp/* 标签且不阻塞收尾",
-        turn.completed and len(tags) >= 1,
-        f"completed={turn.completed}, tags={tags}",
-    )
-
-
-PLUGIN_GIT_TOOLS = lib.Scenario(
-    "plugin_git_tools",
-    "一等插件真二进制:git-tools 分支探测 + 手动快照 + Stop 自动快照钩子",
-    _run_plugin_git_tools,
-    effort="low",
-)
-
-
-# ── 6) plugin_computer_use_and_browser:桌面与浏览器插件双层覆盖 ─────────────
-
-
-def _run_plugin_computer_use_and_browser(cx: lib.Ctx) -> None:
-    real_gui = os.environ.get("ZHUYE_E2E_REAL_GUI") == "1"
-    real_browser = os.environ.get("ZHUYE_E2E_REAL_BROWSER") == "1"
-
-    env_extra = {"ZHUYE_APPROVALS": "1"}
-    if not real_browser:
-        # 默认不拉起宿主机真实浏览器:显式注入不存在的浏览器路径进入 shim 受控降级态。
-        env_extra["ZHUYE_BROWSER_EXECUTABLE"] = os.path.join(cx.work, "no-such-browser-bin")
-
-    env = cx.env(
-        plugins=["computer-use@inline", "browser@inline"],
-        env_extra=env_extra,
-    )
-    ok_cu, _, d_cu = lib.stage_repo_plugin(cx, env, "computer-use", bins=["zhuye-computer-use-server"])
-    ok_br, _, d_br = lib.stage_repo_plugin(cx, env, "browser", bins=["zhuye-browser-server"])
-    cx.checks.add("隔离安装 computer-use 与 browser 真实服务二进制", ok_cu and ok_br, f"{d_cu} | {d_br}")
-
-    s = cx.session(env)
-    ev_cu = s.wait_or_seen(
-        lambda e: lib.etype(e) == "plugin_loaded" and lib._msg(e).get("plugin") == "computer-use@inline",
-        20,
-        what="plugin_loaded(computer-use@inline)",
-    )
-    ev_br = s.wait_or_seen(
-        lambda e: lib.etype(e) == "plugin_loaded" and lib._msg(e).get("plugin") == "browser@inline",
-        20,
-        what="plugin_loaded(browser@inline)",
-    )
-    cx.checks.add(
-        "computer-use 与 browser 真实 MCP 服务握手并挂载成功",
-        ev_cu is not None and ev_br is not None,
-        f"cu={lib._msg(ev_cu)}, br={lib._msg(ev_br)}",
-    )
+    cx.checks.add("mock_plugin_server 握手并挂载成功", ev_loaded is not None, f"evt={lib._msg(ev_loaded)}")
 
     approvals: list[dict] = []
     turn = s.turn(
-        "请依次调用 computer_screenshot 与 agent_browser_snapshot 工具检查桌面与浏览器状态。",
+        "请先调用 mock_write_note(key='k1', value='v1')，再调用 mock_echo(message='e2e-binary-host')。",
         timeout=cx.timeout(),
         respond=[lib.on_approval("approve", log=approvals)],
     )
-    cu_calls = lib.tool_calls_by_name(turn, "mcp__plugin:computer-use@inline:computer__computer_screenshot")
-    br_calls = lib.tool_calls_by_name(turn, "mcp__plugin:browser@inline:browser__agent_browser_snapshot")
+    write_calls = lib.tool_calls_by_name(
+        turn, "mcp__plugin:mock-binary-plugin@inline:mock__mock_write_note"
+    )
+    echo_calls = lib.tool_calls_by_name(
+        turn, "mcp__plugin:mock-binary-plugin@inline:mock__mock_echo"
+    )
 
-    if not cu_calls and not br_calls and not cx.gateway:
+    if not write_calls and not echo_calls and not cx.gateway:
         lib.skip_all(
             cx,
             [
-                "MCP Prompt 权限下限生效(双插件工具调用前均触发 approval_request)",
-                "computer_screenshot 真实返回或无授权优雅降级(不崩溃)",
-                "agent_browser_snapshot 真实快照或受控降级给出修复指引",
+                "外部 MCP 工具触发 Prompt 审批下限",
+                "mock_echo 收到合并后的 ZHUYE_PLUGIN_CONFIG_JSON 与 ZHUYE_HOME",
+                "Stop hook mock_plugin_hook 被触发且收到 Stop 与配置",
             ],
-            "真模型未调用 computer-use / browser 工具",
+            "真模型未调用 mock-binary-plugin MCP 工具",
         )
         return
 
     approved_tools = {(a.get("kind") or {}).get("tool_name") for a in approvals}
     cx.checks.add(
-        "MCP Prompt 权限下限生效(双插件工具调用前均触发 approval_request)",
-        any("computer_screenshot" in str(t) for t in approved_tools)
-        and any("agent_browser_snapshot" in str(t) for t in approved_tools),
+        "外部 MCP 工具触发 Prompt 审批下限",
+        any("mock_write_note" in str(t) for t in approved_tools),
         f"approved={approved_tools}",
     )
 
-    if cu_calls:
-        c0 = cu_calls[0]
-        cu_ok = (not c0["is_error"]) if real_gui else (not c0["is_error"] or bool(c0["text"]))
-        cx.checks.add(
-            "computer_screenshot 真实返回或无授权优雅降级(不崩溃)",
-            turn.completed and cu_ok,
-            f"real_gui={real_gui}, is_error={c0['is_error']}, text={c0['text'][:120]}",
-        )
-    if br_calls:
-        b0 = br_calls[0]
-        if real_browser:
-            br_ok = not b0["is_error"]
-        else:
-            br_ok = b0["is_error"] and (
-                "ZHUYE_BROWSER_EXECUTABLE" in b0["text"]
-                or "修复路径" in b0["text"]
-                or "agent-browser" in b0["text"]
+    echo_payload = lib.last_json(echo_calls[0]["text"]) if echo_calls else None
+    cx.checks.add(
+        "mock_echo 收到合并后的 ZHUYE_PLUGIN_CONFIG_JSON 与 ZHUYE_HOME",
+        bool(echo_calls)
+        and not echo_calls[0]["is_error"]
+        and isinstance(echo_payload, dict)
+        and echo_payload.get("echo") == "e2e-binary-host"
+        and echo_payload.get("config")
+        == {"greeting": "gateway-hi", "retry_limit": 5, "strict_mode": True}
+        and echo_payload.get("zhuye_home") == env.zhuye_home,
+        f"payload={echo_payload}, zhuye_home={env.zhuye_home}",
+    )
+
+    hook_ok = False
+    hook_detail = f"missing record file {record_path}"
+    if os.path.isfile(record_path):
+        with open(record_path, encoding="utf-8") as f:
+            lines = [json.loads(line) for line in f if line.strip()]
+        if lines:
+            last = lines[-1]
+            hook_ok = (
+                turn.completed
+                and last.get("event", {}).get("kind") == "stop"
+                and last.get("config_json")
+                == {"greeting": "gateway-hi", "retry_limit": 5, "strict_mode": True}
             )
-        cx.checks.add(
-            "agent_browser_snapshot 真实快照或受控降级给出修复指引",
-            turn.completed and br_ok,
-            f"real_browser={real_browser}, is_error={b0['is_error']}, text={b0['text'][:140]}",
-        )
+            hook_detail = f"completed={turn.completed}, last={last}"
+    cx.checks.add("Stop hook mock_plugin_hook 被触发且收到 Stop 与配置", hook_ok, hook_detail)
 
 
-def _gw_computer_and_browser(_params: dict) -> list[dict]:
+def _gw_binary_host(_params: dict) -> list[dict]:
+    ns = "mcp__plugin:mock-binary-plugin@inline:mock__"
     return [
-        _tool("mcp__plugin:computer-use@inline:computer__computer_screenshot", {}),
-        _tool("mcp__plugin:browser@inline:browser__agent_browser_snapshot", {}),
-        _text("桌面与浏览器插件校验完毕。"),
+        _tool(f"{ns}mock_write_note", {"key": "k1", "value": "v1"}),
+        _tool(f"{ns}mock_echo", {"message": "e2e-binary-host"}),
+        _text("外部二进制插件宿主协议验证完成。"),
     ]
 
 
-PLUGIN_COMPUTER_BROWSER = lib.Scenario(
-    "plugin_computer_use_and_browser",
-    "一等插件真二进制:computer-use 与 browser 握手/审批下限/优雅降级(支持真 GUI/浏览器开关)",
-    _run_plugin_computer_use_and_browser,
+PLUGIN_BINARY_HOST = lib.Scenario(
+    "plugin_binary_host",
+    "外部二进制插件宿主协议:mock_plugin_server 握手 / Prompt 审批 / CONFIG_JSON 透传 / Stop Hook",
+    _run_plugin_binary_host,
     effort="low",
-    gateway_script=_gw_computer_and_browser,
+    gateway_script=_gw_binary_host,
 )

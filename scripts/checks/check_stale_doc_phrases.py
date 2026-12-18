@@ -45,7 +45,10 @@ STALE_PHRASES: list[tuple[str, str]] = [
     (r"尚未接入\s*`?\s*begin_session_turn", "核心会话循环已通过 SessionTurnLifecycle(session 的 PluginTurnLifecycleHook)接入回合级代际钉版,旧表述作废"),
     (r"not yet wired into[^.\n]*begin_session_turn", "核心会话循环已通过 SessionTurnLifecycle(session 的 PluginTurnLifecycleHook)接入回合级代际钉版,旧表述作废"),
     # workspace crate 计数的旧快照
-    (r"(?:共|has)\s*\*{0,2}4[5-8]\s*(?:个 crate|crates)\*{0,2}", "workspace crate 计数已演进(49),旧计数 45-48 已作废"),
+    (
+        r"(?:(?:共|has)\s*\*{0,2}4[3-9]\s*(?:个\s*crate|crates)\*{0,2}|4[3-9]\s*crate\s*workspace)",
+        "workspace crate 计数已演进为 42（独立插件 crate 已迁至 ZhuYe-Plugins），旧计数 43-49 已作废",
+    ),
     # 已移除目录与旧文件路径
     (r"third_party/agent-browser", "third_party/agent-browser submodule 已移除，现状文档不得再引用"),
     (r"(?:^|\s|`)wit/(?:plugin\.wit|README(?:\.en)?\.md)", "wit/ 已归位至 crates/resources/wasm/wit/ 与 docs/plugins/dev-guide(.en).md"),

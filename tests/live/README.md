@@ -232,7 +232,7 @@ scripts/models/free_model_practice.sh --models cohere/north-mini-code:free --out
 
 ## `cli_e2e` —— 全量端到端场景套件(双轨架构:真模型 + 本地模型数据网关)
 
-与上面的 pytest 用例(16 条协议形状断言)**同层双车道**:pytest 用例打的是「模型 + 协议形状」,而 `cli_e2e` 覆盖**全部会话能力、内置与外部工具、多代理编排、插件生态、多方言路由治理与全部 21 个顶层 CLI 子命令**(共 **19 组、87 个场景**)。
+与上面的 pytest 用例(16 条协议形状断言)**同层双车道**:pytest 用例打的是「模型 + 协议形状」,而 `cli_e2e` 覆盖**全部会话能力、内置与外部工具、多代理编排、插件生态、多方言路由治理与全部 21 个顶层 CLI 子命令**(共 **19 组、85 个场景**)。
 
 套件已彻底移除进程内 `MockClient`(`ZHUYE_E2E_MOCK`),统一收敛为**双轨真实 Wire 架构**:
 
@@ -244,16 +244,12 @@ scripts/models/free_model_practice.sh --models cohere/north-mini-code:free --out
 ZHUYE_LIVE=1 bash tests/live/cli_e2e.sh
 
 # 轨道二 · 本地模型数据网关:真实 Rust Provider + reqwest HTTP/SSE wire + ScriptedGateway 预置响应数据
-# 零外网、零 token、100% 确定性,直接作为 CI 强制门禁运行全部 87 个场景
+# 零外网、零 token、100% 确定性,直接作为 CI 强制门禁运行全部 85 个场景
 ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
 
-# CI 完整网关门禁入口(三段:cli_e2e 87 场景 + 实模型层 pytest 16 条 + 评测流水线 18×2):
+# CI 完整网关门禁入口(三段:cli_e2e 85 场景 + 实模型层 pytest 16 条 + 评测流水线 18×2):
 ./tests/run_all.sh e2e-gateway
 ```
-
-可选宿主真环境增强开关(默认不启用,无 GUI / 浏览器环境下走真实插件二进制握手 + 审批门下限 + 优雅降级断言):
-- `ZHUYE_E2E_REAL_GUI=1`:在具备桌面截屏权限的宿主机上执行 `computer-use` 真实截屏;
-- `ZHUYE_E2E_REAL_BROWSER=1`:在已构建上游浏览器驱动的环境下执行真实页面导航与快照。
 
 ### 双轨模型来源的分工
 
@@ -269,10 +265,10 @@ ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
 | `cli_e2e.sh` | 套件入口:逐场景起独立进程,每个检查项折成一条 tcase |
 | `cli_e2e_run.py` | 单场景执行器(一场景一进程,崩溃/超时互不牵连;`gateway_only` 在真模型轨自动 SKIP) |
 | `cli_e2e_lib.py` | 共享库:配置解析、隔离环境、多方言/多凭据网关装配、`serve`/`run_cli` 驱动、隔离插件暂存(`stage_repo_plugin`) |
-| `cli_e2e_scenarios/` | 19 个按域拆分的场景模块(`sc_*.py`) + 注册表 `__init__.py`(共 87 个场景) |
-| `cli_e2e.example.toml` | 配置模板(全中文注释,收录全部 87 个场景配置段);真实 `cli_e2e.toml` 已 gitignore |
+| `cli_e2e_scenarios/` | 19 个按域拆分的场景模块(`sc_*.py`) + 注册表 `__init__.py`(共 85 个场景) |
+| `cli_e2e.example.toml` | 配置模板(全中文注释,收录全部 85 个场景配置段);真实 `cli_e2e.toml` 已 gitignore |
 
-### 场景分组(19 组 · 87 场景)
+### 场景分组(19 组 · 85 场景)
 
 | 组 | 模块 | 场景数 | 覆盖范围 |
 |---|---|---|---|
@@ -293,7 +289,7 @@ ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh
 | hooks | `sc_hooks.py` | 5 | `PreToolUse` deny、`Stop` 否决续作、`UserPromptSubmit` 门控、非零退出/超时 fail-closed、`PreToolUse(ask->HookApproval)` + `PostToolUse`/`PostToolUseFailure` 载荷 + `search_budget` |
 | skills | `sc_skills.py` | 2 | 技能索引渐进披露与激活、`read_skill_resource` 三态与逃逸拦截 |
 | mcp_lsp | `sc_mcp_lsp.py` | 4 | Stdio MCP(Tools/Resources/Prompts)、动态 `AddMcp`/`RemoveMcp`/`ReloadMcp` + Elicitation、Streamable HTTP + OAuth 2.0 PKCE、LSP 代码导航五操作与写门控 |
-| plugins | `sc_plugins.py` | 6 | 插件 agents+skills、`plugin-demo` 真 WASM 钩子 + 斜杠命令、门控插件开关、`kms` + `shell` 真二进制、`git-tools` 真二进制、`computer-use` + `browser` 真二进制握手与降级 |
+| plugins | `sc_plugins.py` | 4 | 插件 agents+skills、`plugin-demo` 真 WASM 钩子 + 斜杠命令、门控插件开关、`mock-binary-plugin` 外部二进制握手 / 审批下限 / 配置透传与 Stop Hook |
 | cli | `sc_cli.py` | 4 | `zhuye exec` 全模式(`--image`/`--full-auto`/`--auto-root`/`--plan-mode` 122&0/恢复三选一)与全部 21 个顶层 CLI 子命令 |
 
 ### 三条约束

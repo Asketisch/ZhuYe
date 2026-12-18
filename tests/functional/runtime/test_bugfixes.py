@@ -536,14 +536,22 @@ def test_PostToolUseFailure对Io错误正常派发且遵守matcher(serve_session
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="命令式 hook 使用 sh")
 def test_Stop自动快照使用当前工作区(serve_session, mock_script, sandbox) -> None:
-    """切换 worktree 后 Stop 快照只提交当前工作区，缺少工作区时安全跳过。"""
+    """切换 worktree 后 Stop hook 收到的 workspace 必须指向当前工作区，且无工作区时保持 fail-open。"""
     import shlex
     import subprocess
-    from wire import ZHUYE_BIN
+    from pathlib import Path
+    from wire import ROOT, ZHUYE_BIN
 
     require_binary()
-    cp_hook = ZHUYE_BIN.parent / "zhuye-cp-hook"
-    assert cp_hook.is_file(), cp_hook
+    exe_ext = ".exe" if __import__("sys").platform == "win32" else ""
+    hook_candidates = [
+        ZHUYE_BIN.parent / f"mock_plugin_hook{exe_ext}",
+        ROOT / "target" / "debug" / f"mock_plugin_hook{exe_ext}",
+        ROOT / "target" / "release" / f"mock_plugin_hook{exe_ext}",
+    ]
+    mock_hook = next((p for p in hook_candidates if p.is_file()), None)
+    assert mock_hook is not None, f"缺少 mock_plugin_hook: {[str(c) for c in hook_candidates]}"
+
     def git(root, *args):
         return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     git(sandbox.cwd, "init", "-q")
@@ -555,15 +563,17 @@ def test_Stop自动快照使用当前工作区(serve_session, mock_script, sandb
     root_head = git(sandbox.cwd, "rev-parse", "HEAD")
     (sandbox.cwd / "root-only.txt").write_text("leave uncommitted")
 
-    missing = subprocess.run([str(cp_hook)], cwd=sandbox.cwd, input='{"kind":"stop"}', text=True, capture_output=True, check=True)
-    assert "no workspace" in missing.stderr
+    # 无 workspace 字段输入时 fail-open 放行（stdout 为 allow 且退出码 0，不触碰仓库提交）。
+    missing = subprocess.run([str(mock_hook)], cwd=sandbox.cwd, input='{"kind":"stop"}', text=True, capture_output=True, check=True)
+    assert json.loads(missing.stdout)["decision"] == "allow"
     assert git(sandbox.cwd, "rev-parse", "HEAD") == root_head
 
+    record_file = sandbox.home / "stop-workspace-record.jsonl"
     plug = sandbox.home / "checkpoint-plugin"
     plug.mkdir()
     (plug / "plugin.toml").write_text('name = "cpcheck"\nversion = "0.1.0"\nhooks = "./hooks.json"\n')
     (plug / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
-        {"type": "command", "command": shlex.quote(str(cp_hook)), "timeout": 15}
+        {"type": "command", "command": shlex.quote(str(mock_hook)), "timeout": 15}
     ]}]}}))
     installed = run_cli(sandbox, "plugin", "install", str(plug))
     assert installed.returncode == 0, installed.stderr
@@ -573,14 +583,19 @@ def test_Stop自动快照使用当前工作区(serve_session, mock_script, sandb
         json.dumps({"type": "tool_call", "name": "write", "args": {"path": "only-worktree.txt", "content": "checkpoint me"}}),
         '{"type":"text","text":"done"}',
     ])
-    with serve_session(args=["--plugin", "cpcheck@inline"], env=sandbox.mock_env(script)) as session:
+    env = sandbox.mock_env(script, ZHUYE_MOCK_HOOK_RECORD=str(record_file))
+    with serve_session(args=["--plugin", "cpcheck@inline"], env=env) as session:
         session.wait_global(lambda e: e.get("msg", {}).get("type") == "plugin_loaded", timeout=10)
         events = session.submit({"type": "user_input", "items": [{"type": "text", "text": "创建工作树并写入"}]})
     ends = [e["msg"] for e in events if e["msg"].get("type") == "tool_call_end"]
     assert len(ends) == 2 and all(not e["is_error"] for e in ends), ends
     assert git(sandbox.cwd, "rev-parse", "HEAD") == root_head
     assert (sandbox.cwd / "root-only.txt").read_text() == "leave uncommitted"
-    assert git(worktree, "show", "HEAD:only-worktree.txt") == "checkpoint me"
+    assert (worktree / "only-worktree.txt").read_text() == "checkpoint me"
+    assert record_file.is_file(), f"Stop hook 未触发写记录: {record_file}"
+    records = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert records and records[-1]["event"]["kind"] == "stop", records
+    assert Path(records[-1]["event"]["workspace"]).resolve() == worktree.resolve(), records[-1]
 
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="命令式 hook 使用 sh")

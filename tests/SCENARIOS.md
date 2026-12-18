@@ -39,11 +39,11 @@
 | Autopilot 调度 | 配置 opt-in 后按 cron 到期注入真实回合,history 终态回填 success | `functional/persistence/test_persistence.py::test_P15_autopilot到期注入真实回合` |
 | 后台任务与结果回流 | `run_in_background` 立即回执任务 id;成功输出回合边界注入模型上下文并排空队列;失败任务经 background_status 查询可见,不被注入 | `functional/tools/test_tools.py::test_T29_后台bash任务与边界注入` |
 | 多代理和任务 | 子代理、讨论、任务、目标、侧通道查询/交互/取消 | `functional/orchestration/test_orchestration.py`;`functional/protocol/test_serve.py` A13–A24 |
-| 集成入口 | MCP、WASM、插件导入、Shell、Git Tools、KMS、Computer Use 降级 | `functional/runtime/test_v110.py` V12(原 I 组用例已随外部 harness 导入能力下线,见 COVERAGE.md §8) |
+| 集成入口 | MCP、WASM、外部二进制插件宿主（多架构解析 / 审批下限 / 配置透传） | `functional/runtime/test_v110.py` V12 · `functional/runtime/test_binary_plugins_packaging.py`（独立插件具体业务用例已随源码迁至 `Asketisch/ZhuYe-Plugins`） |
 | 集成链路参数面 | MCP 生命周期与调用、workspace skill 激活、session notes 落盘、bubble 自动放行、配置热重载、plugin marketplace 全链路 | `functional/orchestration/test_orchestration.py` O11–O16 |
 | 嵌入 Python / TS | 真二进制握手、注册工具、并发、审批、打断、进程崩溃;SDK 逻辑和类型 | `tests/sdk-python/`;`tests/sdk-ts/`;`sdks/*/tests/` |
 | 原生 Python 集成 | wheel 构建和导入、多轮及工具回合、用量、等待期间释放 GIL | `tests/native-python/` |
-| 双轨全量端到端场景演练 | 19 组 87 场景覆盖全部内置工具、五大编排原语+Side-Channel、MCP/LSP/OAuth、自带插件真二进制、多方言路由与流恢复、安全脱敏治理及 `zhuye exec` + 21 个顶层 CLI 子命令 | `tests/live/cli_e2e.sh`(`ZHUYE_E2E_GATEWAY=1` 进 CI `e2e-gateway`;`ZHUYE_LIVE=1` 真模型演练) |
+| 双轨全量端到端场景演练 | 19 组 85 场景覆盖全部内置工具、五大编排原语+Side-Channel、MCP/LSP/OAuth、外部二进制插件宿主协议、多方言路由与流恢复、安全脱敏治理及 `zhuye exec` + 21 个顶层 CLI 子命令 | `tests/live/cli_e2e.sh`(`ZHUYE_E2E_GATEWAY=1` 进 CI `e2e-gateway`;`ZHUYE_LIVE=1` 真模型演练) |
 
 ## 运行与边界
 

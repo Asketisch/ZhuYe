@@ -86,8 +86,8 @@ Publisher**,不能只登记主包。
   重跑的统一发布被首个同名文件拒绝)。npm 侧同理由 `publish --dry-run` +
   `npm view` 回退保证幂等。
 - 两条演练的 `cli` release 编译共用同一份 Actions 缓存(`shared-key:
-  release-cli`),`release-sdks` 因此排在 `release` 之后调度;插件腿不挂缓存,
-  把 10 GB 的仓库级缓存额度留给 CI。
+  release-cli`),`release-sdks` 因此排在 `release` 之后调度(UTC 19:20),
+  直接复用缓存并把 10 GB 的仓库级缓存额度留给 CI。
 
 **打 tag 前先手动触发这两条演练并确认全绿**(两条并行约 20–30 分钟)。隔夜的
 定时演练验证的是当时 main 上的提交,不是待发布的那个 —— v0.1.19 的 DMG 打包

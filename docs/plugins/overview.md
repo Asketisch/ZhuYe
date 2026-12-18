@@ -33,19 +33,19 @@
 ## 独立插件与仓库内源码划分
 
 <!-- BEGIN:DOCS_PLUGINS_ZH -->
-所有可分发独立插件已统一迁移至 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)，仅在插件自身新增或变更时按 `<plugin>-v<version>` 独立构建发版，并明确区分适用宿主（`hosts`）；核心引擎源码与桌面端/CLI 复用的底层 integration crate 仍保留在本仓 `crates/integrations/` 下：
+所有可分发独立插件（含 manifests 与对应 Rust crate 源码）已彻底迁移至 [**Asketisch/ZhuYe-Plugins**](https://github.com/Asketisch/ZhuYe-Plugins)，仅在插件自身新增或变更时按 `<plugin>-v<version>` 独立构建发版，并明确区分适用宿主（`hosts`）；本仓仅保留纯框架核心及进程内内置插件：
 
-| 插件 | id | 适用宿主（`hosts`） | 本仓源码 | 分发 / 获取 | 定位 |
+| 插件 | id | 适用宿主（`hosts`） | 源码位置 | 分发 / 获取 | 定位 |
 |---|---|---|---|---|---|
-| `kms` | `kms@inline` | `cli`, `desktop` | [`kms`](../../crates/integrations/kms) | `zhuye plugin install-release kms` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 6 平台插件包) |
-| `shell` | `shell@inline` | `cli`, `desktop` | [`shell`](../../crates/integrations/shell) | `zhuye plugin install-release shell` | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill |
-| `git-tools` | `git-tools@inline` | `cli`, `desktop` | [`git-tools`](../../crates/integrations/git-tools) | `zhuye plugin install-release git-tools` | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint |
-| `computer-use` | `computer-use@inline` | `cli`, `desktop` | [`computer-use`](../../crates/integrations/computer-use) | `zhuye plugin install-release computer-use` | 屏幕 / 鼠标 / 键盘操作(`xcap` + `enigo`;macOS 需授予屏幕录制与辅助功能权限) |
-| `memory-distill` | `memory-distill@inline` | `cli`, `desktop` | [`memory-distill`](../../crates/integrations/memory-distill) | `zhuye plugin install-release memory-distill` | 端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(推荐 `LFM2.5-350M-GGUF`) |
-| `code-search` | `code-search@inline` | `cli`, `desktop` | [`code-search`](../../crates/integrations/code-search) | `zhuye plugin install-release code-search` | 持久化代码索引检索增强（兼容 `coidx` Remote HTTP 与 Local stdio 双模式） |
-| `browser` | `browser@inline` | `cli`（CLI 专属） | [`browser`](../../crates/integrations/browser) | `zhuye plugin install-release browser` | 受控浏览器 MCP / `DevToolsActivePort` 发现 shim（桌面端自带内置 CEF 扩展，无需该插件） |
-| `demo` (`plugin-demo`) | `demo@inline` | `cli`, `desktop` | [`wasm`](../../crates/resources/wasm) | `zhuye plugin install-release plugin-demo` | 全能力示例:commands / 子代理 / 技能 / hook / MCP / WASM 六类样例（纯 WASM + 声明，归档目标 `any`） |
-| `remote-connect` | `remote-connect@inline` | `desktop`（Desktop 专属） | — | `ZhuYe-Desktop` / `ZhuYe-Plugins` | GUI 桌面端 SSH / 远程会话侧栏守护包；CLI `install-release` 会因 `hosts` 不含 `"cli"` 自动拒绝 |
+| `kms` | `kms@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/kms`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/kms) | `zhuye plugin install-release kms` | 本地 Markdown 知识库:多 wiki 分页 + grep 检索 + dream 固化(独立 6 平台插件包) |
+| `shell` | `shell@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/shell`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/shell) | `zhuye plugin install-release shell` | 常驻 shell 会话池:后台启动进程、增量读输出、写 stdin、kill |
+| `git-tools` | `git-tools@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/git-tools`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/git-tools) | `zhuye plugin install-release git-tools` | git 工作流:分支 / PR / diff 探测 + checkpoint 快照 + Stop 自动 checkpoint |
+| `computer-use` | `computer-use@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/computer-use`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/computer-use) | `zhuye plugin install-release computer-use` | 屏幕 / 鼠标 / 键盘操作(`xcap` + `enigo`;macOS 需授予屏幕录制与辅助功能权限) |
+| `memory-distill` | `memory-distill@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/memory-distill`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/memory-distill) | `zhuye plugin install-release memory-distill` | 端侧 GGUF 小模型写侧记忆沉淀与两阶段语义整理(推荐 `LFM2.5-350M-GGUF`) |
+| `code-search` | `code-search@inline` | `cli`, `desktop` | [`ZhuYe-Plugins/crates/code-search`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/code-search) | `zhuye plugin install-release code-search` | 持久化代码索引检索增强（兼容 `coidx` Remote HTTP 与 Local stdio 双模式） |
+| `browser` | `browser@inline` | `cli`（CLI 专属） | [`ZhuYe-Plugins/crates/browser`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/crates/browser) | `zhuye plugin install-release browser` | 受控浏览器 MCP / `DevToolsActivePort` 发现 shim（桌面端自带内置 CEF 扩展，无需该插件） |
+| `demo` (`plugin-demo`) | `demo@inline` | `cli`, `desktop` | [`wasm`](../../crates/resources/wasm) · [`plugin-demo`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/plugin-demo) | `zhuye plugin install-release plugin-demo` | 全能力示例:commands / 子代理 / 技能 / hook / MCP / WASM 六类样例（纯 WASM + 声明，归档目标 `any`） |
+| `remote-connect` | `remote-connect@inline` | `desktop`（Desktop 专属） | [`ZhuYe-Plugins/plugins/remote-connect`](https://github.com/Asketisch/ZhuYe-Plugins/tree/main/plugins/remote-connect) | `ZhuYe-Desktop` / `ZhuYe-Plugins` | GUI 桌面端 SSH / 远程会话侧栏守护包；CLI `install-release` 会因 `hosts` 不含 `"cli"` 自动拒绝 |
 | `web-search` | `web-search@builtin` | 内置门控（**默认开**） | [`web_search.rs`](../../crates/abilities/tools/src/builtins/web/web_search.rs) | 内置，无需 install | `web_search` 工具(Brave API)。disable 即工具不注册 |
 | `notebook` | `notebook@builtin` | 内置门控（**默认开**） | [`notebook_edit.rs`](../../crates/abilities/tools/src/builtins/fs/notebook_edit.rs) | 内置，无需 install | `notebook_edit` 工具(Jupyter cell 级编辑) |
 | `smart-switch` | `smart-switch@builtin` | 内置门控（**默认开**） | [`smart_switch.rs`](../../crates/abilities/llm/src/smart_switch.rs) | 内置，无需 install | 智能切换编排器:周期轮询 `check_via` 凭据余额/套餐，耗尽提前冷却、充值恢复解除 |

@@ -126,7 +126,7 @@ cat > "${PKG_DIR}/README.txt" <<README_EOF
 ZhuYe ${VERSION}  (${TARGET_TRIPLE})
 =========================================================
 
-烛夜是一个 Rust 编写的 agent 运行时(默认进入 TUI)。
+烛夜（ZhuYe）是一个 Rust 编写的 AI agent 运行时框架 CLI（headless / serve；不含 TUI）。
 
 【安装】解压后把 zhuye.exe 放到 PATH 目录(如 C:\Users\<你>\bin\):
     1. 右键 zip → 解压到当前位置
@@ -135,12 +135,17 @@ ZhuYe ${VERSION}  (${TARGET_TRIPLE})
 【验证】打开「命令提示符」或「PowerShell」:
     zhuye --version
     zhuye --help
-    zhuye              # 进入交互式 TUI
+    zhuye exec "hello"           # 无头运行一轮并输出 JSONL 事件流
+    zhuye serve                  # 启动常驻 stdio JSONL 会话服务
 
 【首次配置】登录 LLM provider:
     zhuye login --provider anthropic
     zhuye login --provider openai
     或直接编辑 %USERPROFILE%\.zhuye\config.toml
+
+【插件扩展】独立插件已迁至 https://github.com/Asketisch/ZhuYe-Plugins:
+    zhuye plugin install-release kms --scope user
+    zhuye plugin enable kms@inline
 
 【平台】本包仅适用于 ${TARGET_TRIPLE}。
 

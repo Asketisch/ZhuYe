@@ -51,4 +51,4 @@ crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate �
 | [tests/live/README.md](../../tests/live/README.md) | 免费模型配置、模型发现与实模型演练说明 |
 | [release.md](release.md) | SDK 发版流程（PyPI / npm） |
 | [eval-baseline.md](eval-baseline.md) | 评测基线、离线/网关测试与回归门禁 |
-| [scripts/](../../scripts/) | `bench.sh` / `package_plugin.sh` / `check_brand_names.py` / `release_sdk.sh` / `discussion_smoke.sh` / `e2e.sh` 等辅助脚本 |
+| [scripts/](../../scripts/) | `build.sh` / `bench.sh` / `check_brand_names.py` / `release_sdk.sh` / `discussion_smoke.sh` / `e2e.sh` 等辅助脚本 |

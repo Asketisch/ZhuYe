@@ -267,12 +267,7 @@ class CrossPlatformGuardsTest(unittest.TestCase):
         )
         self.assertIn("crate::shell::build_shell_command", verif)
 
-        # shell server 保留 build_shell_argv_for + ComSpec 回退
-        shell_srv = (
-            ROOT / "crates/integrations/shell/src/bin/zhuye-shell-server.rs"
-        ).read_text(encoding="utf-8")
-        self.assertIn("build_shell_argv_for", shell_srv)
-        self.assertIn("ComSpec", shell_srv)
+        # 注：zhuye-shell-server 的跨平台命令构造守卫已随 shell crate 迁至 ZhuYe-Plugins。
 
         # bash 测试保留 tmp_ws() 跨平台临时目录助手
         bash_rs = (

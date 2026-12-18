@@ -31,13 +31,13 @@ turns. Both the Python / TypeScript SDKs are built on this protocol (see
 [sdks/PROTOCOL.en.md](../../sdks/PROTOCOL.en.md)).
 - **PyO3 bindings (`py` crate)** — a separate crate, not part of the
 `zhuye` library facade, for Python hosts to link directly.
-- **WASM plugin host / extension plugin backends** — `wasm` lives in the `resources` layer to provide the in-process component host; extension cores (`git-tools`, `computer-use`, `shell`, `kms`, `memory-distill`, `browser`, `code-search`, `model-routing`) live in the `integrations` layer, do **not** enter the SDK facade, and are mounted as plugins.
+- **WASM plugin host / extension plugin backends** — `wasm` lives in the `resources` layer to provide the in-process component host; `model-routing` lives in `integrations` as a built-in `RuntimePlugin` (not exported via SDK facade); standalone binary plugins (`kms`, `shell`, `git-tools`, `computer-use`, `browser`, `memory-distill`, `code-search`) have moved to [Asketisch/ZhuYe-Plugins](https://github.com/Asketisch/ZhuYe-Plugins).
 
 In one sentence: the engine is a library; the binaries are just a thin shell around it.
 
 ## 2. The Six-Layer Workspace Structure
 
-The workspace has **49 crates**, grouped into 6 layers under `crates/<layer>/<crate>/`, with dependencies
+The workspace has **42 crates**, grouped into 6 layers under `crates/<layer>/<crate>/`, with dependencies
 flowing **top-down** (upper layers depend on lower ones; `protocol` is the common contract of all layers
 and is depended on by every layer). The complete member list in the root [Cargo.toml](../../Cargo.toml)
 `members` section is the single source of truth; the table below corresponds to it line by line.
@@ -48,7 +48,7 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 | `abilities/` | `llm`, `tools`, `bm25`, `hooks`, `skills`, `memory`, `agent-def`, `prompt`, `compact`, `recovery`, `notes`, `sanitize`, `eval` | Capability primitives: `ModelClient` trait + providers (with `ProviderCircuitRegistry`), `Tool` trait + built-in tools (including bounded script orchestration in `execution::code_mode` mounted by `CodeModePlugin`), BM25 relevance ranking, `HookEngine` (16 events / 13-variant decisions), skills catalog & candidate quarantine, cross-session memory, agent definitions, `PromptSectionContributor` & prompt library, compaction escalation, checkpoint recovery, session notes, one-way + `LlmTrafficTransform` bidirectional sanitization, evaluation system |
 | `resources/` | `config`, `permissions`, `plugin`, `rollout`, `telemetry`, `sandbox`, `audit`, `secrets`, `fs`, `git`, `ast`, `wasm` | Configuration hot-reload, permission rules, plugin lifecycle (`PluginUiHints` & generation-isolated reload), JSONL persistence, observability telemetry, OS sandbox (macOS Seatbelt / Linux Landlock + seccomp with outbound domain allowlist & strict network gating), audit logging, encrypted key storage, shared file primitives (atomic writes), git capability family (checkpoint/branch/instruction parsing), tree-sitter AST search, WASM component plugin host |
 | `orchestration/` | `subagent`, `discussion`, `task`, `pipeline`, `goal` | Multi-agent orchestration: sub-agent factory (concurrent in-flight ≤ 16), role discussions, task/team/squad delegation, DAG pipelines (with `flow_runner` conditional flows), goal mode |
-| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `computer-use`, `browser`, `shell`, `git-tools`, `kms`, `model-routing`, `memory-distill`, `code-search` | MCP client (stdio / streamable-http with PKCE OAuth), LSP, external integrations, streaming session backend (including cron / autopilot / queue), Computer Use (screenshot/keyboard-mouse, gated by the `real` feature), browser control interface & extension shim, resident shell session pool, git workflow MCP server, local knowledge-base wiki, model auto-routing plugin core, on-device GGUF memory distillation plugin core, code index search shim |
+| `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `model-routing` | MCP client (stdio / streamable-http with PKCE OAuth), LSP, external integrations (security scan / webhooks), streaming session backend (including cron / autopilot / queue), and built-in model auto-routing `RuntimePlugin` core |
 | `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), shared session assembly (`session` with `default_runtime_plugins` & audit helper), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
 
 Layering rule: dependencies may only flow from top to bottom. `protocol` sits at the bottom; any layer

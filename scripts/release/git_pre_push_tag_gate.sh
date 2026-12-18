@@ -6,7 +6,7 @@
 # - 仅当检测到推送发布 tag 时：
 #   1. 运行 ./scripts/release/release_preflight.sh --fast（秒级纯静态门禁，不重编译）；
 #   2. 解引用 tag 对应的底层 commit SHA，调用 scripts/release/check_release_ready.py
-#      校验版本一致且远端 CI / docs-gate / 对应 release 演练全绿；
+#      校验版本一致且远端 CI / docs-gate / 对应 release 演练全绿（并阻断向主仓误推 `plugin-*`）；
 #   3. 确认被标记的 commit 已合入 origin/main，防本地孤立分支发版。
 #
 # 紧急逃生：
@@ -61,14 +61,6 @@ fi
 echo
 echo "🔒 检测到发布 tag 推送，执行发版严谨门禁（平时分支推送不会触发）..."
 
-NEED_REQUIRE_LATEST=false
-for entry in "${RELEASE_TAGS[@]}"; do
-  tag_name="${entry%%:*}"
-  case "$tag_name" in
-    v*) NEED_REQUIRE_LATEST=true ;;
-  esac
-done
-
 # 先做秒级本地版本/tag 命名核对，命名或版本不一致时 0.1s 内直接阻断。
 for entry in "${RELEASE_TAGS[@]}"; do
   tag_name="${entry%%:*}"
@@ -80,11 +72,7 @@ for entry in "${RELEASE_TAGS[@]}"; do
     --skip-remote >/dev/null
 done
 
-if $NEED_REQUIRE_LATEST; then
-  "$ROOT/scripts/release/release_preflight.sh" --fast --require-latest
-else
-  "$ROOT/scripts/release/release_preflight.sh" --fast
-fi
+"$ROOT/scripts/release/release_preflight.sh" --fast
 
 # 检查 tagged commit 是否已进入 origin/main（若远端存在 origin/main 引用）。
 git -C "$ROOT" fetch origin main --quiet 2>/dev/null || true

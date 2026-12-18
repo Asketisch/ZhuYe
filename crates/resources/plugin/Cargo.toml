@@ -47,6 +47,17 @@ protocol = { workspace = true }
 [lints]
 workspace = true
 
+# 测辅二进制:供宿主插件多架构打包、MCP 透传与 Hook 工作区切换测试使用,生产构建不依赖。
+[[bin]]
+name = "mock_plugin_server"
+path = "src/bin/mock_plugin_server.rs"
+required-features = []
+
+[[bin]]
+name = "mock_plugin_hook"
+path = "src/bin/mock_plugin_hook.rs"
+required-features = []
+
 [features]
 wasm = ["dep:wasm"]
 default = ["wasm"]

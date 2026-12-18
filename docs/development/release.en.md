@@ -89,8 +89,8 @@ will not get stuck on building or packaging. Triggers (since 2026-12-14):
   pipeline treats that as a pass (idempotent re-run semantics).
 - The `cli` release build is shared between the two rehearsals through one
   Actions cache (`shared-key: release-cli`), which is why `release-sdks` is
-  scheduled after `release`. The plugin legs use no cache, leaving the
-  10 GB repository-wide cache budget to CI.
+  scheduled after `release` (19:20 UTC), leaving the 10 GB repository-wide
+  cache budget to CI.
 
 **Before pushing a tag, trigger both rehearsals manually and make sure they
 are green** (about 20–30 minutes when run in parallel). The overnight

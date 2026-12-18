@@ -94,7 +94,8 @@ def render_main_body(*, repo: str, tag: str, assets_dir: Path, sha256sums_path: 
             "### Standalone Plugins (`🔌 独立插件`)",
             "",
             f"独立可分发插件已统一迁至 [{PLUGINS_REPO_URL}]({PLUGINS_REPO_URL}) 并按插件独立发布；"
-            "运行 `zhuye plugin install-release <name>` 默认从该仓库自动拉取对应平台包与 `SHA256SUMS.txt`。",
+            "运行 `zhuye plugin install-release <name>`（如 `kms`、`shell`、`memory-distill`、`plugin-demo`）"
+            "默认从该仓库自动拉取对应平台包与 `SHA256SUMS.txt`。",
             "",
             f"Standalone plugins are maintained and independently released in [{PLUGINS_REPO_URL}]({PLUGINS_REPO_URL}). "
             "`zhuye plugin install-release <name>` resolves and verifies archives from that repository by default.",

@@ -25,9 +25,9 @@ echo "── 能力覆盖层:Python 驱动真二进制(原始 wire)──"
 if require_cmd python3 && python3 -m pytest --version >/dev/null 2>&1; then
     # 这些前置条件缺失时,用例自身允许按需跳过;全量门禁必须明确失败。
     BIN_DIR="$(dirname "$ZHUYE_BIN")"
-    for bin in zhuye-kms-server zhuye-computer-use-server zhuye-browser-server zhuye-shell-server zhuye-git-tools-server zhuye-cp-hook zhuye-memory-distill-server zhuye-memory-distill-hook; do
-        if [ ! -x "$BIN_DIR/$bin" ]; then
-            echo "  [FAIL] 缺少能力测试二进制:$BIN_DIR/$bin" >&2
+    for bin in mock_plugin_server mock_plugin_hook; do
+        if [ ! -x "$BIN_DIR/$bin" ] && [ ! -x "$ROOT/target/debug/$bin" ]; then
+            echo "  [FAIL] 缺少测辅插件二进制:$bin(先执行 cargo build -p plugin --bins)" >&2
             exit 1
         fi
     done
@@ -37,8 +37,7 @@ if require_cmd python3 && python3 -m pytest --version >/dev/null 2>&1; then
     fi
     for path in "$ROOT/tests/fixtures/plugins/plugin-demo/bin/zhuye-demo-tool.wasm" \
         "$ROOT/tests/fixtures/plugins/plugin-demo/bin/zhuye-demo-hook.wasm" \
-        "$ROOT/tests/fixtures/plugins/kms" \
-        "$ROOT/tests/fixtures/plugins/computer-use" "$ROOT/tests/fixtures/plugins/shell" "$ROOT/tests/fixtures/plugins/git-tools" "$ROOT/tests/fixtures/plugins/memory-distill"; do
+        "$ROOT/tests/fixtures/plugins/mock-binary-plugin/plugin.toml"; do
         if [ ! -e "$path" ]; then
             echo "  [FAIL] 缺少能力测试资源:$path" >&2
             exit 1

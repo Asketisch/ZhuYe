@@ -19,12 +19,12 @@ import sync_plugin_tables  # noqa: E402
 class ReleaseCatalogTest(unittest.TestCase):
     """覆盖插件迁移文档守卫与主 CLI Release 正文生成。"""
 
-    def test_当前仓库文档已迁移指向_ZhuYe_Plugins_且无旧插件目录(self) -> None:
+    def test_当前仓库文档已迁移指向_ZhuYe_Plugins_且无旧插件目录与crate(self) -> None:
         errors = sync_plugin_tables.check_repo_plugin_migration(ROOT)
         self.assertEqual(errors, [])
 
         proc = subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / "sync_plugin_tables.py"), "--check", "--require-latest"],
+            [sys.executable, str(SCRIPTS_DIR / "sync_plugin_tables.py"), "--check"],
             capture_output=True,
             text=True,
         )
@@ -43,6 +43,13 @@ class ReleaseCatalogTest(unittest.TestCase):
             errs = sync_plugin_tables.check_repo_plugin_migration(tmp_root)
             self.assertTrue(any("plugins/" in e for e in errs))
             (tmp_root / "plugins").rmdir()
+
+            # 已迁出的 7 个集成插件 crate 不得回流到主仓。
+            moved_crate = tmp_root / "crates" / "integrations" / "kms"
+            moved_crate.mkdir(parents=True)
+            errs_crate = sync_plugin_tables.check_repo_plugin_migration(tmp_root)
+            self.assertTrue(any("crates/integrations/kms/" in e for e in errs_crate))
+            moved_crate.rmdir()
 
             readme = tmp_root / "README.md"
             readme.write_text(

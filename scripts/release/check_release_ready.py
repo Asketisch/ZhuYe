@@ -11,8 +11,7 @@
 - 按 `(createdAt, databaseId)` 降序读取同一 commit SHA 的运行记录；
 - 忽略 `conclusion == "cancelled"` 的被取代记录；
 - 最新一条必须满足 `status == "completed"` 且 `conclusion == "success"`；
-- 对参数化单插件流水线（`Release Single Plugin`），额外核对 job 名称确实对应目标插件，
-  防止用 `kms` 的演练绿灯误放行 `shell` tag。
+- 主仓 `plugin-*` tag 一律拒绝（独立插件已迁至 `Asketisch/ZhuYe-Plugins`）。
 """
 
 from __future__ import annotations
@@ -39,7 +38,6 @@ class WorkflowSpec:
     workflow_name: str
     workflow_file: str
     dispatch_cmd: str
-    required_job_substring: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,10 +54,9 @@ class WorkflowStatus:
 class TagTarget:
     """解析后的发布 tag 元信息。"""
 
-    kind: str  # main / plugin
+    kind: str  # main
     tag_name: str
     version: str
-    plugin: str | None
     workflows: tuple[WorkflowSpec, ...]
 
 
@@ -70,7 +67,6 @@ def parse_tag_target(tag_name: str | None) -> TagTarget:
             kind="main",
             tag_name="",
             version="",
-            plugin=None,
             workflows=(
                 WorkflowSpec("CI", "ci.yml", "gh workflow run ci.yml --ref main"),
                 WorkflowSpec("docs-gate", "docs-gate.yml", "gh workflow run docs-gate.yml --ref main"),
@@ -91,7 +87,6 @@ def parse_tag_target(tag_name: str | None) -> TagTarget:
             kind="main",
             tag_name=tag_name,
             version=ver,
-            plugin=None,
             workflows=(
                 WorkflowSpec("CI", "ci.yml", "gh workflow run ci.yml --ref main"),
                 WorkflowSpec("docs-gate", "docs-gate.yml", "gh workflow run docs-gate.yml --ref main"),
@@ -216,26 +211,9 @@ def fetch_runs_for_commit(repo: str, commit_sha: str) -> list[dict]:
     return data
 
 
-def fetch_run_jobs(repo: str, run_id: int) -> list[str]:
-    """查询单次 workflow run 的实际 job 名称，用于区分参数化单插件演练对象。"""
-    proc = subprocess.run(
-        ["gh", "run", "view", str(run_id), "--repo", repo, "--json", "jobs"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return []
-    payload = json.loads(proc.stdout or "{}")
-    return [str(job.get("name", "")) for job in payload.get("jobs", []) if job.get("name")]
-
-
 def evaluate_workflow_runs(
     runs: Iterable[dict],
     workflows: Iterable[WorkflowSpec],
-    *,
-    job_fetcher=None,
 ) -> tuple[bool, list[WorkflowStatus]]:
     """纯函数判定各必绿 workflow 的最新状态（便于无网络单测）。"""
     all_runs = list(runs)
@@ -249,17 +227,6 @@ def evaluate_workflow_runs(
             if r.get("workflowName") == spec.workflow_name
             and r.get("conclusion") != "cancelled"
         ]
-        # 若指定了参数化单插件 job 子串，则先在已匹配记录中筛选出命中该插件的 run。
-        if spec.required_job_substring and job_fetcher is not None:
-            filtered: list[dict] = []
-            for r in matched:
-                run_id = r.get("databaseId")
-                if run_id is None:
-                    continue
-                job_names = job_fetcher(int(run_id))
-                if any(spec.required_job_substring in name for name in job_names):
-                    filtered.append(r)
-            matched = filtered
 
         if not matched:
             all_ok = False
@@ -359,7 +326,7 @@ def _print_report(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="", help="待校验的发布 tag 名（如 v0.1.27 / plugin-kms-v0.1.0）")
+    parser.add_argument("--tag", default="", help="待校验的发布 tag 名（如 v0.1.27）")
     parser.add_argument("--commit", default="HEAD", help="目标 commit/ref（默认 HEAD）")
     parser.add_argument("--repo", default="", help="GitHub owner/repo（默认读 origin）")
     parser.add_argument("--skip-local-version", action="store_true", help="跳过本地版本与 tag 一致性校验")
@@ -387,7 +354,6 @@ def main(argv: list[str] | None = None) -> int:
             remote_ok, statuses = evaluate_workflow_runs(
                 runs,
                 target.workflows,
-                job_fetcher=lambda run_id: fetch_run_jobs(repo, run_id),
             )
         except RuntimeError as exc:
             print(f"FAIL: {exc}", file=sys.stderr)

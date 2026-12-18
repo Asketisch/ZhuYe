@@ -21,7 +21,7 @@ name: release
 on:
   schedule:
     # UTC 19:00(北京 03:00):错开 CI nightly(18:23),并比 release-sdks 的演练
-    # (19:45)早 —— 后者的 binaries 与本 workflow 的 build 共用缓存,可直接复用。
+    # (19:20)早 —— 后者的 binaries 与本 workflow 的 build 共用缓存,可直接复用。
     - cron: '0 19 * * *'
   push:
     # 仅 v* tag 触发正式发版;分支推送不再触发(演练改走 schedule / dispatch)。
@@ -80,7 +80,7 @@ jobs:
             cross-target: x86_64-apple-darwin
           - os: linux
             runner: ubuntu-22.04
-          # 注:与 release-sdks.yml / 插件矩阵对齐,补齐 Linux ARM64 独立 CLI(.tar.gz,glibc >= 2.39);
+          # 注:与 release-sdks.yml 对齐,补齐 Linux ARM64 独立 CLI(.tar.gz,glibc >= 2.39);
           # x86_64 仍保留在 ubuntu-22.04 以维持 glibc >= 2.35 兼容性。
           - os: linux-arm64
             runner: ubuntu-24.04-arm
@@ -123,11 +123,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          # 把 dist/ 下所有主程序分发包复制到扁平 staging 目录
+          # 把 dist/ 下所有主程序分发包及对应 .sha256 侧车复制到扁平 staging 目录
           find dist -type f \( \
             -name 'zhuye-*.dmg' -o \
             -name 'zhuye-*.tar.gz' -o \
-            -name 'zhuye-*.zip' \) -print -exec cp {} artifacts/ \;
+            -name 'zhuye-*.zip' -o \
+            -name 'zhuye-*.sha256' \) -print -exec cp {} artifacts/ \;
           echo "staged artifacts:"
           ls -la artifacts/
 
@@ -163,13 +164,18 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify plugin checksums and consolidate SHA256SUMS.txt
+      - name: Verify CLI checksums and consolidate SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
           cd release-assets
-          for sumfile in *.sha256; do
+          sumfiles=( *.sha256 )
+          if [[ ${#sumfiles[@]} -eq 0 ]]; then
+            echo "✗ release-assets 缺少 *.sha256 侧车文件" >&2
+            exit 1
+          fi
+          for sumfile in "${sumfiles[@]}"; do
             sha256sum -c "$sumfile"
           done
           # 合并单文件 .sha256 为统一 SHA256SUMS.txt，保持 Release 附件列表整洁

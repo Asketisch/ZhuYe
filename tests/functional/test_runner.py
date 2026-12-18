@@ -68,8 +68,7 @@ def test_默认入口各层只运行一次且不跳过工作区(runner_tree) -> 
     ]
     builds = (root / "cargo.log").read_text().splitlines()
     assert any("-p cli" in line for line in builds)
-    assert any("-p kms" in line and "-p shell" in line and "-p browser" in line for line in builds)
-    assert any("-p mcp" in line for line in builds)
+    assert any("-p plugin" in line and "-p mcp" in line and "-p lsp" in line for line in builds)
 
 
 def test_功能门禁跳过标志不泄漏到后续rust套件(runner_tree) -> None:
@@ -156,8 +155,8 @@ def test_能力层缺少插件二进制时失败(runner_tree) -> None:
     result = subprocess.run(["bash", str(runner)], env=env, text=True,
                             capture_output=True, timeout=10)
     assert result.returncode != 0
-    assert "缺少能力测试二进制" in result.stderr
-    assert "zhuye-kms-server" in result.stderr
+    assert "缺少测辅插件二进制" in result.stderr
+    assert "mock_plugin_server" in result.stderr
 
 
 def test_examples隔离HOME时沿用已有工具链(runner_tree) -> None:

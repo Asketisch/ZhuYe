@@ -435,11 +435,12 @@ pub async fn install_from_release(
             "插件名必须是 kebab-case(收到 {plugin:?})"
         )));
     }
-    let release_url = resolve_release_url(locator, plugin).await?;
+    let target = resolve_release_target(locator, plugin).await?;
+    let canonical_plugin = target.canonical_plugin.as_str();
     let release: GithubRelease =
-        serde_json::from_slice(&http_get_bytes(&release_url, MAX_SMALL_RESPONSE_BYTES).await?)
+        serde_json::from_slice(&http_get_bytes(&target.url, MAX_SMALL_RESPONSE_BYTES).await?)
             .map_err(|e| PluginError::Validation(format!("Release 元数据不是合法 JSON:{e}")))?;
-    let asset = select_asset(&release.assets, plugin, triple)?.clone();
+    let asset = select_asset(&release.assets, canonical_plugin, triple)?.clone();
     // 远程插件是可执行代码:没有校验和清单就不装,不做「尽力而为」降级。
     let sums_asset = release
         .assets
@@ -447,7 +448,7 @@ pub async fn install_from_release(
         .find(|candidate| candidate.name == CHECKSUM_FILE)
         .ok_or_else(|| {
             PluginError::Validation(format!(
-                "Release 缺少 {CHECKSUM_FILE},拒绝安装未经校验的远程插件 {plugin}"
+                "Release 缺少 {CHECKSUM_FILE},拒绝安装未经校验的远程插件 {canonical_plugin}"
             ))
         })?
         .clone();
@@ -479,16 +480,15 @@ pub async fn install_from_release(
     let checksum_sha256 = verify_against_sums(&sums_text, &asset.name, archive.path())?;
 
     let (id, entry) = manager.install_local(archive.path(), &MarketplaceName::inline(), scope)?;
-    // 修复原因/依据:选包只按附件文件名匹配,此前不与归档内 plugin.toml 的 `name`
-    // 交叉校验 —— 名为 `zhuye-plugin-shell-*.tar.gz` 的(恶意/损坏)发布可装入任意
-    // name 的插件(id 随 manifest 变化),再经 enable 面伪装成正常插件。发现不一致
-    // 立即卸载回滚(此刻尚未 record_checksum、未触碰 enabled 列表),fail-closed。
-    if id.name() != plugin {
+    // 修复原因/依据:按 catalog 目录名 `dir`（如 `plugin-demo`）解析时 `canonical_plugin`
+    // 为 manifest `name`（`demo`），既允许用户按目录名直装，也继续按选包时的规范名做交叉校验，
+    // 防止同名资产伪装。发现不一致立即卸载回滚（此刻尚未 record_checksum、未触碰 enabled 列表）。
+    if id.name() != canonical_plugin {
         let mismatch = PluginError::Validation(format!(
             "附件 {} 内 manifest name 为 {:?},与请求安装的插件 {:?} 不一致,已回滚拒绝安装",
             asset.name,
             id.name(),
-            plugin
+            canonical_plugin
         ));
         if let Err(rollback_err) = manager.uninstall(&id, scope) {
             tracing::warn!(
@@ -510,26 +510,43 @@ pub async fn install_from_release(
     Ok(ReleaseInstall { id, entry, asset })
 }
 
+struct ResolvedReleaseTarget {
+    url: String,
+    canonical_plugin: String,
+}
+
 /// 当未显式传入 `tag` 时,优先查浮动 `catalog` Release 中的 `plugins-index.json`
-/// 解析 `<plugin>` 对应的独立 `release_tag` 并核对 `hosts` 包含 `"cli"`;
+/// 解析 `<plugin>` 对应的独立 `release_tag`、manifest `name` 并核对 `hosts` 包含 `"cli"`;
 /// 若远端仓库不存在 `catalog` tag(如单次测试桩或自定义单 Release 仓),平滑回退 `/releases/latest`。
 ///
 /// 修复原因/依据:回退分支此前全程无日志,排障时无法区分「仓库本无 catalog」与
 /// 「catalog 存在但查询失败」。`catalog` Release **存在**而 `plugins-index.json`
 /// 下载/解析失败仍保持硬失败不回退 —— 此时回退 latest 会选到任意插件的 Release,
 /// 静默装错比显式报错风险更大;但先 `warn` 留痕便于定位。
-async fn resolve_release_url(locator: &ReleaseLocator, plugin: &str) -> Result<String> {
+async fn resolve_release_target(
+    locator: &ReleaseLocator,
+    plugin: &str,
+) -> Result<ResolvedReleaseTarget> {
     if locator.tag.is_some() {
-        return Ok(locator.release_api_url());
+        return Ok(ResolvedReleaseTarget {
+            url: locator.release_api_url(),
+            canonical_plugin: plugin.to_string(),
+        });
     }
     let catalog_url = locator.release_tag_api_url(CATALOG_RELEASE_TAG);
     let Ok(bytes) = http_get_bytes(&catalog_url, MAX_SMALL_RESPONSE_BYTES).await else {
         tracing::warn!("catalog Release({catalog_url}) 查询失败,回退 /releases/latest");
-        return Ok(locator.release_api_url());
+        return Ok(ResolvedReleaseTarget {
+            url: locator.release_api_url(),
+            canonical_plugin: plugin.to_string(),
+        });
     };
     let Ok(catalog_rel) = serde_json::from_slice::<GithubRelease>(&bytes) else {
         tracing::warn!("catalog Release({catalog_url}) 元数据不是合法 JSON,回退 /releases/latest");
-        return Ok(locator.release_api_url());
+        return Ok(ResolvedReleaseTarget {
+            url: locator.release_api_url(),
+            canonical_plugin: plugin.to_string(),
+        });
     };
     let Some(index_asset) = catalog_rel
         .assets
@@ -539,7 +556,10 @@ async fn resolve_release_url(locator: &ReleaseLocator, plugin: &str) -> Result<S
         tracing::warn!(
             "catalog Release({catalog_url}) 缺少 {PLUGIN_INDEX_FILE} 附件,回退 /releases/latest"
         );
-        return Ok(locator.release_api_url());
+        return Ok(ResolvedReleaseTarget {
+            url: locator.release_api_url(),
+            canonical_plugin: plugin.to_string(),
+        });
     };
     let index_bytes = http_get_bytes(&index_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES)
         .await
@@ -553,17 +573,54 @@ async fn resolve_release_url(locator: &ReleaseLocator, plugin: &str) -> Result<S
         .iter()
         .find(|e| e.name == plugin || e.dir == plugin)
     {
+        let canonical_plugin = if entry.name.trim().is_empty() {
+            plugin.to_string()
+        } else {
+            entry.name.trim().to_string()
+        };
         if !entry.hosts.is_empty() && !entry.hosts.iter().any(|h| h == "cli") {
             return Err(PluginError::Validation(format!(
                 "插件 '{plugin}' 仅面向 {} 宿主(当前为 CLI);请安装适用 cli 或双端的插件",
                 entry.hosts.join(", ")
             )));
         }
-        if !entry.release_tag.is_empty() {
-            return Ok(locator.release_tag_api_url(&entry.release_tag));
+        // 修复原因/依据:builtin-metadata 条目仅用于桌面端展示,不产出独立 Release 资产,
+        // `release_tag` 为空;此前未拦截而落到 `/releases/latest` 报混淆 404,故明确拒绝并指引 enable。
+        if entry.release_tag.trim().is_empty() {
+            return Err(PluginError::Validation(format!(
+                "插件 '{plugin}' 为内置/门控插件,无需 install-release,请直接运行 `zhuye plugin enable {canonical_plugin}`"
+            )));
         }
+        return Ok(ResolvedReleaseTarget {
+            url: locator.release_tag_api_url(entry.release_tag.trim()),
+            canonical_plugin,
+        });
     }
-    Ok(locator.release_api_url())
+    // 修复原因/依据:catalog 索引本身已解析成功时,未收录插件继续盲目请求 `/releases/latest`
+    // 只会撞随机插件包或 404;fail-closed 并列出 catalog 内可用于 CLI 的候选插件名。
+    let mut available: Vec<&str> = index
+        .plugins
+        .iter()
+        .filter(|e| {
+            !e.release_tag.trim().is_empty()
+                && (e.hosts.is_empty() || e.hosts.iter().any(|h| h == "cli"))
+        })
+        .map(|e| {
+            let n = e.name.trim();
+            if n.is_empty() { e.dir.trim() } else { n }
+        })
+        .filter(|n| !n.is_empty())
+        .collect();
+    available.sort_unstable();
+    available.dedup();
+    let hint = if available.is_empty() {
+        "catalog 索引内暂无可下载的 CLI 插件".to_string()
+    } else {
+        format!("可用 CLI 插件:{}", available.join(", "))
+    };
+    Err(PluginError::Validation(format!(
+        "catalog 索引中未收录插件 '{plugin}'({hint})"
+    )))
 }
 
 /// GET 并限长读入内存(Release 元数据 / 校验和清单这类小响应)。
@@ -1221,6 +1278,119 @@ mod tests {
         .expect_err("desktop 专用插件在 CLI 侧应被清晰拒绝")
         .to_string();
         assert!(denied.contains("desktop"), "{denied}");
+    }
+
+    /// 修复回归测试:按 catalog 目录名(`plugin-demo`)直装 `demo` 须成功,且命中内置占位或未收录插件须显式拒绝。
+    #[tokio::test]
+    async fn catalog_index_dir_name_resolves_manifest_name_and_rejects_builtin_or_unknown() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let pkg_name = "zhuye-plugin-demo-0.2.0-any.tar.gz";
+        let pkg_bytes = build_plugin_tar_gz("demo", "0.2.0");
+        let sums = format!("{}  {pkg_name}\n", sha256_bytes(&pkg_bytes));
+        let index_json = serde_json::json!({
+            "schema_version": 1,
+            "repo": DEFAULT_PLUGIN_REPO,
+            "plugins": [
+                {
+                    "dir": "plugin-demo",
+                    "name": "demo",
+                    "hosts": ["cli", "desktop"],
+                    "release_tag": "plugin-demo-v0.2.0"
+                },
+                {
+                    "dir": "web-search",
+                    "name": "web-search",
+                    "hosts": ["cli"],
+                    "release_tag": ""
+                }
+            ]
+        })
+        .to_string();
+
+        Mock::given(method("GET"))
+            .and(path("/repos/Asketisch/ZhuYe-Plugins/releases/tags/catalog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "assets": [{
+                    "name": PLUGIN_INDEX_FILE,
+                    "browser_download_url": format!("{base}/dl/{PLUGIN_INDEX_FILE}")
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{PLUGIN_INDEX_FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(index_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/Asketisch/ZhuYe-Plugins/releases/tags/plugin-demo-v0.2.0",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "assets": [
+                    { "name": pkg_name, "browser_download_url": format!("{base}/dl/{pkg_name}") },
+                    { "name": CHECKSUM_FILE, "browser_download_url": format!("{base}/dl/{CHECKSUM_FILE}") }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{pkg_name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(pkg_bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{CHECKSUM_FILE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sums))
+            .mount(&server)
+            .await;
+
+        let root = tempfile::tempdir().expect("临时插件根");
+        let mut manager = PluginManager::load(root.path()).expect("加载管理器");
+        let locator = ReleaseLocator::parse(DEFAULT_PLUGIN_REPO, None)
+            .unwrap()
+            .with_api_base(&base);
+
+        // 传入目录名 `plugin-demo`:须自动规范化为 manifest name `"demo"` 来选资产并校验 id。
+        let installed = install_from_release(
+            &mut manager,
+            &locator,
+            "plugin-demo",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect("传入目录名 plugin-demo 应解析到 demo@inline 成功安装");
+        assert_eq!(installed.id.to_string(), "demo@inline");
+        assert_eq!(installed.entry.version, "0.2.0");
+
+        // 命中无 release_tag 的 builtin-metadata 条目:不得静默回退 /releases/latest，须提示使用 enable。
+        let builtin_err = install_from_release(
+            &mut manager,
+            &locator,
+            "web-search",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect_err("builtin-metadata 插件应提示直接使用 plugin enable")
+        .to_string();
+        assert!(builtin_err.contains("enable"), "{builtin_err}");
+
+        // catalog 索引已解析但未收录的插件名:应直接返回可用清单报错而非盲目请求 /releases/latest。
+        let missing_err = install_from_release(
+            &mut manager,
+            &locator,
+            "not-in-index",
+            TRIPLE,
+            PluginScope::User,
+        )
+        .await
+        .expect_err("未收录插件应提示 catalog 可用列表")
+        .to_string();
+        assert!(missing_err.contains("demo"), "{missing_err}");
+        assert!(!missing_err.contains("404"), "{missing_err}");
     }
 
     /// 修复回归测试:附件文件名与归档内 manifest `name` 不一致时必须回滚拒绝 ——

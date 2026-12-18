@@ -7,7 +7,7 @@
 #   ./scripts/release/docker_ci.sh down        [--arch amd64|arm64|all]
 #   ./scripts/release/docker_ci.sh shell       [--arch amd64|arm64]
 #   ./scripts/release/docker_ci.sh exec        [--arch amd64|arm64] -- <命令...>
-#   ./scripts/release/docker_ci.sh check       [--arch amd64|arm64] [--mode quick|full] [--targets linux,win-x64,win-arm64] [--with-pkg] [--require-latest] [--clean-after]
+#   ./scripts/release/docker_ci.sh check       [--arch amd64|arm64] [--mode quick|full] [--targets linux,win-x64,win-arm64] [--with-pkg] [--clean-after]
 #   ./scripts/release/docker_ci.sh pkg         [--arch amd64|arm64]
 #   ./scripts/release/docker_ci.sh gc          [--arch amd64|arm64|all] [--deep] [--host]
 
@@ -146,14 +146,13 @@ clean_docker_target() {
 }
 
 run_check() {
-    local arch="$1" mode="$2" targets="$3" with_pkg="$4" require_latest="$5"
+    local arch="$1" mode="$2" targets="$3" with_pkg="$4"
     echo "── ZhuYe Docker 跨平台检查: arch=${arch} | mode=${mode} | targets=${targets} | with_pkg=${with_pkg} ──"
 
     if has_target "$targets" "linux"; then
         exec_in_repo_stdin "$arch" \
             "ZHUYE_MODE=$mode" \
-            "ZHUYE_WITH_PKG=$with_pkg" \
-            "ZHUYE_REQUIRE_LATEST=$require_latest" <<'EOF'
+            "ZHUYE_WITH_PKG=$with_pkg" <<'EOF'
 set -euo pipefail
 echo "── [core/linux] fmt + sdk docs + clippy ──"
 cargo fmt --all -- --check
@@ -182,11 +181,7 @@ if [ "$ZHUYE_MODE" = "full" ]; then
     }
 
     run_docs_and_runner() {
-        if [ "$ZHUYE_REQUIRE_LATEST" = "true" ]; then
-            python3 scripts/release/sync_plugin_tables.py --check --require-latest
-        else
-            python3 scripts/release/sync_plugin_tables.py --check
-        fi
+        python3 scripts/release/sync_plugin_tables.py --check
         python3 -m unittest -v tests.test_release_catalog
         python3 tests/update_coverage_count.py --check
         python3 scripts/checks/check_protocol_counts.py
@@ -315,9 +310,9 @@ PYEOF
     run_linux_step "cargo-check" env RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked
     run_linux_step "nextest" env RUSTFLAGS="-D warnings" cargo nextest run --workspace --all-targets --no-fail-fast
     run_linux_step "doctest" env RUSTFLAGS="-D warnings" cargo test --workspace --doc
-    run_linux_step "cross-platform-lib" env ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" cargo test -p tools -p config -p core -p rollout -p shell --lib
+    run_linux_step "cross-platform-lib" env ZHUYE_MODEL=mock RUSTFLAGS="-D warnings" cargo test -p tools -p config -p core -p rollout --lib
     run_linux_step "env-lock-stress" bash tests/rust/env_lock_stress.sh
-    run_linux_step "aux-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --locked -p mcp -p lsp -p eval
+    run_linux_step "aux-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --locked -p plugin -p mcp -p lsp -p eval --bins
     run_linux_step "native-python" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" ./tests/run_all.sh native-python
 
     # 修复原因: 先完成复用 target/debug 缓存的 aux-bins 与 native-python 再清理 debug 中间目录，
@@ -325,7 +320,7 @@ PYEOF
     rm -rf /workspace/target/debug/build /workspace/target/debug/incremental /tmp/zhuye-* /tmp/pytest-of-* 2>/dev/null || true
 
     run_linux_step "ts-node-modules" sync_ts_node_modules
-    run_linux_step "release-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --release --locked -p cli -p kms -p computer-use -p browser -p shell -p git-tools -p memory-distill -p code-search --bins
+    run_linux_step "release-bins" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" cargo build --release --locked -p cli --bins
     run_linux_step "examples" env CARGO_BUILD_JOBS="$REL_JOBS" RUSTFLAGS="-D warnings" bash tests/rust/examples_e2e.sh
     rm -rf /workspace/target/release/examples 2>/dev/null || true
     run_linux_step "functional" env ZHUYE_FUNCTIONAL_DELEGATED="examples env-stress native-python" ./tests/run_all.sh functional
@@ -416,7 +411,6 @@ ARCH="amd64"
 MODE="quick"
 TARGETS="all"
 WITH_PKG=false
-REQUIRE_LATEST=false
 CLEAN_AFTER=false
 DEEP=false
 CLEAN_HOST=false
@@ -431,7 +425,6 @@ while [ $# -gt 0 ]; do
         --targets)        TARGETS="${2:?--targets 需要参数}"; shift 2 ;;
         --targets=*)      TARGETS="${1#--targets=}"; shift ;;
         --with-pkg)       WITH_PKG=true; shift ;;
-        --require-latest) REQUIRE_LATEST=true; shift ;;
         --clean-after)    CLEAN_AFTER=true; shift ;;
         --deep)           DEEP=true; shift ;;
         --host)           CLEAN_HOST=true; shift ;;
@@ -471,7 +464,7 @@ case "$SUBCMD" in
         ;;
     check)
         [ "$ARCH" != "all" ] || die "check 请指定 amd64 或 arm64"
-        run_check "$ARCH" "$MODE" "$TARGETS" "$WITH_PKG" "$REQUIRE_LATEST"
+        run_check "$ARCH" "$MODE" "$TARGETS" "$WITH_PKG"
         if $CLEAN_AFTER; then clean_docker_target "$ARCH" false; fi
         ;;
     pkg)

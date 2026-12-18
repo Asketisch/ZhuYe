@@ -53,4 +53,4 @@ Crate directory = Cargo package name = capability name, with no brand prefix. Ea
 | [tests/live/README.md](../../tests/live/README.md) | free-model configuration, model discovery, and live practice guide |
 | [release.en.md](release.en.md) | SDK release process (PyPI / npm) |
 | [eval-baseline.en.md](eval-baseline.en.md) | evaluation baseline, offline/gateway suites, and regression gate |
-| [scripts/](../../scripts/) | `bench.sh` / `package_plugin.sh` / `check_brand_names.py` / `release_sdk.sh` / `discussion_smoke.sh` / `e2e.sh` and other helper scripts |
+| [scripts/](../../scripts/) | `build.sh` / `bench.sh` / `check_brand_names.py` / `release_sdk.sh` / `discussion_smoke.sh` / `e2e.sh` and other helper scripts |

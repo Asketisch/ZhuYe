@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # ZhuYe-Family 统一跨平台 CI / 编译基础镜像（Ubuntu 24.04）
-# 覆盖：ZhuYe（核心 + 双 SDK + 插件）/ ZhuYe-CLI / ZhuYe-Desktop（GPUI + CEF + Xvfb + AppImage）
+# 覆盖：ZhuYe（核心 + CLI + 双 SDK）/ ZhuYe-CLI / ZhuYe-Desktop（GPUI + CEF + Xvfb + AppImage）
 #       以及 Windows MSVC 交叉检查（cargo-xwin: x86_64-pc-windows-msvc / aarch64-pc-windows-msvc）
 
 FROM ubuntu:24.04

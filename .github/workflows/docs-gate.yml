@@ -26,10 +26,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest
-      # 插件表 SSOT 门禁:README(.en)/plugins/README(.en)/docs/plugins/overview(.en)/
-      # 各插件 README 的锚点块必须与 catalog + plugin.toml 完全一致。
+      # 插件迁移文档守卫:README(.en) 与 docs/plugins/overview(.en) 必须指向
+      # Asketisch/ZhuYe-Plugins 且不含已移除的 plugins/ 目录及旧下载直链。
       - run: python3 scripts/release/sync_plugin_tables.py --check
-      # catalog 同步机制自测(临时仓做正反用例,含 --check / require-latest 行为)。
+      # 迁移文档守卫与 gen_release_notes.py 单测。
       - run: python -m unittest -v tests.test_release_catalog
       # COVERAGE.md 能力覆盖层用例计数与 pytest 实际收集数一致。
       - run: python tests/update_coverage_count.py --check

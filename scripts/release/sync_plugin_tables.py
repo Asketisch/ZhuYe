@@ -20,13 +20,28 @@ REQUIRED_PLUGIN_POINTER_DOCS = (
 )
 
 
+REMOVED_PLUGIN_CRATES = (
+    "kms",
+    "shell",
+    "git-tools",
+    "computer-use",
+    "browser",
+    "memory-distill",
+    "code-search",
+)
+
+
 def check_repo_plugin_migration(root_dir: Path) -> list[str]:
-    """核对独立插件目录已迁出主仓且文档均指向 Asketisch/ZhuYe-Plugins。"""
+    """核对独立插件目录与 crate 已迁出主仓且文档均指向 Asketisch/ZhuYe-Plugins。"""
     errors: list[str] = []
     if (root_dir / "plugins").exists():
         errors.append("根目录 `plugins/` 已迁移至 ZhuYe-Plugins，不应继续保留在主仓")
     if (root_dir / "scripts" / "plugins").exists():
         errors.append("`scripts/plugins/` 已迁移至 ZhuYe-Plugins，不应继续保留在主仓")
+    for crate_name in REMOVED_PLUGIN_CRATES:
+        rel_crate = Path("crates") / "integrations" / crate_name
+        if (root_dir / rel_crate).exists():
+            errors.append(f"`{rel_crate.as_posix()}/` 已迁移至 ZhuYe-Plugins，不应回流到主仓")
 
     for rel in REQUIRED_PLUGIN_POINTER_DOCS:
         p = root_dir / rel
@@ -45,11 +60,6 @@ def check_repo_plugin_migration(root_dir: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="只校验，不修改文件（CI 门禁）")
-    parser.add_argument(
-        "--require-latest",
-        action="store_true",
-        help="保留兼容参数（独立插件现由 ZhuYe-Plugins 按各自独立 tag 发布）",
-    )
     args = parser.parse_args()
 
     errors = check_repo_plugin_migration(ROOT)

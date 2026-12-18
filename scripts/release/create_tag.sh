@@ -17,7 +17,7 @@
 #   --one-shot            显式沿用旧版单步 bump+tag+push（必须配合 --skip-remote-check）
 #
 # ⚠️ 推送 v* tag 会同时触发两条正式发布流水线:
-#   - release.yml      → CLI 二进制与预编译插件发到 GitHub Release(公开)
+#   - release.yml      → CLI 二进制与 SHA256SUMS.txt 发到 GitHub Release(公开)
 #   - release-sdks.yml → Python SDK 发 PyPI、TS SDK 发 npm(公开且不可撤回)
 
 set -euo pipefail
@@ -95,10 +95,9 @@ require_versions_and_catalog() {
   Python __version__: $(py_init_version)
   TS SDK:         $(ts_version)"
 
-  # 主版本发版前确保 README / 插件目录表格已同步且不存在独立 tag 覆写，
-  # 避免新 Release 成为 latest 后文档里的插件下载链接仍指向旧 tag 或缺失版本。
-  python3 "$ROOT/scripts/release/sync_plugin_tables.py" --check --require-latest \
-    || die "插件目录表格未同步或存在非 latest 的 release_tag 覆写 —— 请修复并同步后再继续。"
+  # 主版本发版前确保 README / 插件文档已指向 Asketisch/ZhuYe-Plugins 且无旧插件残留。
+  python3 "$ROOT/scripts/release/sync_plugin_tables.py" --check \
+    || die "插件迁移文档守卫失败 —— 请修复文档引用后再继续。"
 }
 
 compute_next_version() {
@@ -325,9 +324,9 @@ if [ "$MODE" = "prepare" ]; then
     if $SKIP_PREFLIGHT; then
       echo "  1. (--skip-preflight) 跳过本地发布终检"
     elif $FULL_PREFLIGHT; then
-      echo "  1. 运行 ./scripts/release/release_preflight.sh --full --require-latest"
+      echo "  1. 运行 ./scripts/release/release_preflight.sh --full"
     else
-      echo "  1. 运行 ./scripts/release/release_preflight.sh --require-latest"
+      echo "  1. 运行 ./scripts/release/release_preflight.sh"
     fi
     echo "  2. bump 四处版本 ($CUR → $NEW) + cargo check --workspace 刷新 Cargo.lock"
     echo "  3. git commit -m 'build(release): 版本 bump $NEW'（不打 tag）"
@@ -339,9 +338,9 @@ if [ "$MODE" = "prepare" ]; then
 
   if ! $SKIP_PREFLIGHT; then
     if $FULL_PREFLIGHT; then
-      "$ROOT/scripts/release/release_preflight.sh" --full --require-latest
+      "$ROOT/scripts/release/release_preflight.sh" --full
     else
-      "$ROOT/scripts/release/release_preflight.sh" --require-latest
+      "$ROOT/scripts/release/release_preflight.sh"
     fi
   fi
 
@@ -398,7 +397,7 @@ if [ "$MODE" = "tag" ]; then
   echo "阶段二（原地打 Tag 发布）: v$TARGET @ $(git -C "$ROOT" rev-parse --short HEAD)"
 
   if ! $SKIP_PREFLIGHT; then
-    "$ROOT/scripts/release/release_preflight.sh" --fast --require-latest
+    "$ROOT/scripts/release/release_preflight.sh" --fast
   fi
 
   if ! $SKIP_REMOTE_CHECK; then
@@ -428,7 +427,7 @@ if [ "$MODE" = "tag" ]; then
 
   echo
   echo "⚠️  推送 v$TARGET 将触发正式发布:"
-  echo "   - release.yml      → CLI 二进制与插件发到 GitHub Release(公开)"
+  echo "   - release.yml      → CLI 二进制与 SHA256SUMS.txt 发到 GitHub Release(公开)"
   echo "   - release-sdks.yml → Python SDK 发 PyPI、TS SDK 发 npm(公开且不可撤回)"
   if ! $ASSUME_YES; then
     read -r -p "确认推送 v$TARGET? 输入 yes 继续: " ans
@@ -465,7 +464,7 @@ if [ "$MODE" = "one-shot" ]; then
   fi
 
   if ! $SKIP_PREFLIGHT; then
-    "$ROOT/scripts/release/release_preflight.sh" --require-latest
+    "$ROOT/scripts/release/release_preflight.sh"
   fi
   bump_versions_and_lock "$CUR" "$NEW"
   git -C "$ROOT" add "$CARGO_TOML" "$ROOT/Cargo.lock" "$PY_PROJECT" "$PY_INIT" "$TS_PACKAGE"
