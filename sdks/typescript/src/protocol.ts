@@ -98,7 +98,27 @@ export type Op =
   /** 客户端对 `hook_invocation_request` 的 JSON 裁决回执。 */
   | { type: 'hook_invocation_response'; invocation_id: string; decision: Record<string, unknown> }
   /** 开放定制控制面 Op（由插件认领或广播回 `custom` 事件）。 */
-  | { type: 'custom'; kind: string; payload?: unknown };
+  | { type: 'custom'; kind: string; payload?: unknown }
+  /** 动态启用或禁用指定插件并广播最新 `plugin_state`（serve-local）。 */
+  | { type: 'set_plugin_enabled'; plugin_id: string; enabled: boolean }
+  /** 动态更新或合并指定插件的配置对象并热重挂（serve-local）。 */
+  | { type: 'update_plugin_config'; plugin_name: string; config: Record<string, unknown>; replace?: boolean }
+  /** 主动触发一次插件运行时热重载（serve-local）。 */
+  | { type: 'reload_plugins'; immediate?: boolean }
+  /** 由客户端注入或更新受控提示词段落（serve-local）。 */
+  | { type: 'register_prompt_section'; section_id: string; placement?: 'frozen_header' | 'dynamic_reminder' | string; content: string }
+  /** 移除本会话客户端注入的远程提示词段落（serve-local）。 */
+  | { type: 'unregister_prompt_section'; section_id: string }
+  /** 由客户端注册纯内存 slash 命令模板（serve-local）。 */
+  | { type: 'register_commands'; commands: RemoteCommandSpec[] }
+  /** 移除本会话客户端注册的纯内存 slash 命令（serve-local）。 */
+  | { type: 'unregister_commands'; names: string[] };
+
+export interface RemoteCommandSpec {
+  name: string;
+  description?: string | null;
+  body: string;
+}
 
 export interface RemoteHookSpec {
   name: string;
@@ -771,7 +791,15 @@ export interface BundledPluginStatus {
 }
 
 /** 桌面端受控插件 UI 槽位类型。 */
-export type PluginUiSlot = 'extension_center' | 'composer_menu' | 'telemetry_tab';
+export type PluginUiSlot =
+  | 'extension_center'
+  | 'composer_menu'
+  | 'telemetry_tab'
+  | 'sidebar_panel'
+  | 'status_bar'
+  | 'command_palette'
+  | 'tool_result_card'
+  | 'settings_panel';
 
 /** 单个受控 UI 槽位条目声明。 */
 export interface PluginUiHintEntry {

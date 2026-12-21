@@ -88,6 +88,14 @@ pub struct RuntimePluginExtras {
     pub extra_prompt_dirs: Vec<PathBuf>,
     /// 初始显式提示词方案（透传给 `smart-prompt`）。
     pub initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+    /// WASM `@0.3.0` 宿主签名信任、HTTP 出站白名单与持久化 KV 策略。
+    pub wasm_policy: crate::loader::WasmHostPolicy,
+    /// 额外磁盘插件根目录（用于测试或嵌入方免污染 `$ZHUYE_HOME`）。
+    pub extra_plugin_dirs: Vec<PathBuf>,
+    /// 可选嵌套工具执行器（注入 `PluginMountContext`，供任意 `RuntimePlugin` 安全编排工具调用）。
+    pub nested_executor: Option<Arc<dyn zhuye_tools::NestedToolExecutor>>,
+    /// 可选线程隔离溢出工件注册表（注入 `PluginMountContext`）。
+    pub spill_registry: Option<Arc<zhuye_tools::SpillRegistry>>,
 }
 
 /// 热重载调度模式：默认对仍在执行回合的会话延后切换代际，防止中途工具/钩子突变。
@@ -210,6 +218,9 @@ struct MountedRuntimePlugin {
     hook_names: Vec<String>,
     tool_names: Vec<String>,
     always_on_tool_names: Vec<String>,
+    has_commands: bool,
+    has_skills: bool,
+    subagent_tool_names: Vec<String>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     ui_hints: Option<PluginUiHints>,
 }
@@ -232,7 +243,10 @@ pub struct PluginRuntime {
     model_registry: zhuye_llm::SharedModelRegistry,
     runtime_plugins: HashMap<String, Arc<dyn RuntimePlugin>>,
     mounted_runtime: HashMap<String, MountedRuntimePlugin>,
+    /// 插件运行期注册的提示词段（与 `disk_prompt_sections` / `serve` 远程段统一同步至 `prompt_sections_sink`）。
     prompt_sections: Arc<RwLock<Vec<MountedPromptSection>>>,
+    /// `serve` 协议客户端经 `Op::RegisterPromptSection` 注入的远程提示词段（热重载期间保留）。
+    external_prompt_sections: Arc<RwLock<HashMap<String, Arc<dyn PromptSectionContributor>>>>,
     traffic_transforms: Arc<RwLock<Vec<MountedTrafficTransform>>>,
     prompt_transforms: Arc<RwLock<Vec<MountedPromptTransform>>>,
     tool_spec_transforms: Arc<RwLock<Vec<MountedToolSpecTransform>>>,
@@ -251,6 +265,8 @@ pub struct PluginRuntime {
     extra_sinks: RuntimePluginSinks,
     extra_prompt_dirs: Vec<PathBuf>,
     initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+    nested_executor: Option<Arc<dyn zhuye_tools::NestedToolExecutor>>,
+    spill_registry: Option<Arc<zhuye_tools::SpillRegistry>>,
     /// 当前已激活的全局插件装配代际编号（从 1 起单调递增）。
     generation: u64,
     /// 会话级代际与在途 状态表（`SessionPluginGeneration`）。
@@ -330,6 +346,7 @@ impl PluginRuntime {
             runtime_plugins: HashMap::new(),
             mounted_runtime: HashMap::new(),
             prompt_sections: Arc::new(RwLock::new(Vec::new())),
+            external_prompt_sections: Arc::new(RwLock::new(HashMap::new())),
             traffic_transforms: Arc::new(RwLock::new(Vec::new())),
             prompt_transforms: Arc::new(RwLock::new(Vec::new())),
             tool_spec_transforms: Arc::new(RwLock::new(Vec::new())),
@@ -348,6 +365,8 @@ impl PluginRuntime {
             extra_sinks: RuntimePluginSinks::default(),
             extra_prompt_dirs: Vec::new(),
             initial_prompt_selection: None,
+            nested_executor: None,
+            spill_registry: None,
             generation: 1,
             session_generations,
             active_turn_counts: HashMap::new(),
@@ -376,6 +395,13 @@ impl PluginRuntime {
         self.extra_sinks = extras.sinks;
         self.extra_prompt_dirs = extras.extra_prompt_dirs;
         self.initial_prompt_selection = extras.initial_prompt_selection;
+        self.nested_executor = extras.nested_executor;
+        self.spill_registry = extras.spill_registry;
+        let mut policy = extras.wasm_policy;
+        if policy.kv_dir.is_none() {
+            policy.kv_dir = default_plugins_root().map(|p| p.join("kv"));
+        }
+        self.registries.set_wasm_policy(policy);
         self.sync_external_sinks();
     }
 
@@ -629,6 +655,9 @@ impl PluginRuntime {
         plugin_configs: &HashMap<String, serde_json::Value>,
     ) {
         let project_settings = load_project_plugin_settings(&self.workspace);
+        if let Some(proj_profile) = project_settings.profile {
+            self.profile = proj_profile;
+        }
         let mut merged_enabled = enabled_list.to_vec();
         for id in project_settings.enabled_plugins {
             if !merged_enabled.iter().any(|e| e == &id) {
@@ -664,11 +693,18 @@ impl PluginRuntime {
 
         for id in &to_remove {
             if let Ok(pid) = PluginId::parse_user_input(id) {
+                let had_prompt_sections = self
+                    .capabilities
+                    .get(&pid)
+                    .is_some_and(|c| !c.prompt_contributors.is_empty());
                 if let Err(e) = unregister(&self.registries, &pid).await {
                     tracing::warn!(plugin = %id, error = %e, "plugin unregister on reload failed");
                 }
                 self.capabilities.remove(&pid);
                 self.disk_ui_hints.remove(&pid);
+                if had_prompt_sections && let Some(host) = &self.host_bridge {
+                    host.invalidate_prompt_cache();
+                }
             }
         }
 
@@ -725,49 +761,88 @@ impl PluginRuntime {
         self.sync_external_sinks();
     }
 
+    /// 返回所有已注册进程内 `RuntimePlugin` 的只读元数据与挂载状态快照（按拓扑序稳定返回）。
+    pub fn runtime_plugin_metadata(&self) -> Vec<crate::native::RuntimePluginMetadata> {
+        sort_runtime_plugins_by_deps(&self.runtime_plugins)
+            .into_iter()
+            .filter_map(|name| {
+                let plugin = self.runtime_plugins.get(&name)?;
+                Some(crate::native::RuntimePluginMetadata {
+                    name: name.clone(),
+                    version: plugin.version().map(str::to_string),
+                    description: plugin.description().map(str::to_string),
+                    dependencies: plugin
+                        .dependencies()
+                        .iter()
+                        .map(|d| (*d).to_string())
+                        .collect(),
+                    default_enabled: plugin.default_enabled(),
+                    mounted: self.mounted_runtime.contains_key(&name),
+                })
+            })
+            .collect()
+    }
+
     async fn sync_runtime_plugins(&mut self, enabled_list: &[String], disabled_list: &[String]) {
-        let names: Vec<String> = self.runtime_plugins.keys().cloned().collect();
-        for name in names {
-            let Some(plugin) = self.runtime_plugins.get(&name).cloned() else {
+        // 按 `dependencies()` 拓扑序挂载、逆序卸载，彻底消除 HashMap 随机遍历顺序。
+        let ordered = sort_runtime_plugins_by_deps(&self.runtime_plugins);
+        let mut should_enable_map: HashMap<String, bool> = HashMap::with_capacity(ordered.len());
+        for name in &ordered {
+            let Some(plugin) = self.runtime_plugins.get(name) else {
                 continue;
             };
-            let should_enable = if is_entry_disabled(&name, disabled_list) {
+            let should_enable = if is_entry_disabled(name, disabled_list) {
                 false
-            } else if is_entry_matching(enabled_list, &name) {
+            } else if is_entry_matching(enabled_list, name) {
                 true
             } else {
                 match self.profile {
                     zhuye_protocol::PluginProfile::Standard => {
-                        plugin.default_enabled() || bundled_plugin_default_on(&name)
+                        plugin.default_enabled() || bundled_plugin_default_on(name)
                     }
                     zhuye_protocol::PluginProfile::Pure => false,
                 }
             };
+            should_enable_map.insert(name.clone(), should_enable);
+        }
 
+        // 先按逆拓扑序卸载需禁用或待重挂插件。
+        for name in ordered.iter().rev() {
+            let Some(plugin) = self.runtime_plugins.get(name).cloned() else {
+                continue;
+            };
+            let should_enable = should_enable_map.get(name).copied().unwrap_or(false);
             if !should_enable {
-                if self.mounted_runtime.contains_key(&name) {
-                    self.unmount_runtime_plugin(&name).await;
+                if self.mounted_runtime.contains_key(name) {
+                    self.unmount_runtime_plugin(name).await;
                     tracing::info!(plugin = %name, "runtime plugin unmounted (disabled)");
                 }
                 continue;
             }
-
-            let resolved_cfg = self.resolve_runtime_plugin_config(&name);
+            let resolved_cfg = self.resolve_runtime_plugin_config(name, plugin.as_ref());
             let fingerprint = plugin.config_fingerprint();
-            let needs_mount = match self.mounted_runtime.get(&name) {
-                None => true,
-                Some(mounted) => {
-                    mounted.config != resolved_cfg || mounted.config_fingerprint != fingerprint
-                }
-            };
-            if !needs_mount {
-                continue;
-            }
-            if self.mounted_runtime.contains_key(&name) {
-                self.unmount_runtime_plugin(&name).await;
+            let needs_reload = self.mounted_runtime.get(name).is_some_and(|mounted| {
+                mounted.config != resolved_cfg || mounted.config_fingerprint != fingerprint
+            });
+            if needs_reload {
+                self.unmount_runtime_plugin(name).await;
                 tracing::info!(plugin = %name, "runtime plugin reloading due to config change");
             }
-            self.mount_runtime_plugin(&name, plugin, resolved_cfg, fingerprint)
+        }
+
+        // 再按正拓扑序挂载新增或待重挂插件。
+        for name in &ordered {
+            if !should_enable_map.get(name).copied().unwrap_or(false)
+                || self.mounted_runtime.contains_key(name)
+            {
+                continue;
+            }
+            let Some(plugin) = self.runtime_plugins.get(name).cloned() else {
+                continue;
+            };
+            let resolved_cfg = self.resolve_runtime_plugin_config(name, plugin.as_ref());
+            let fingerprint = plugin.config_fingerprint();
+            self.mount_runtime_plugin(name, plugin, resolved_cfg, fingerprint)
                 .await;
         }
     }
@@ -780,6 +855,16 @@ impl PluginRuntime {
         config_fingerprint: u64,
     ) {
         let cancel = CancellationToken::new();
+        let data_slug = sanitize_plugin_data_slug(name);
+        let plugin_data_dir = zhuye_fs::data_dir()
+            .unwrap_or_else(|| self.workspace.join(".zhuye"))
+            .join("plugin-data")
+            .join(&data_slug);
+        let project_data_dir = self
+            .workspace
+            .join(".zhuye")
+            .join("plugin-data")
+            .join(&data_slug);
         let ctx = PluginMountContext {
             plugin_id: name.to_string(),
             config: config.clone(),
@@ -797,6 +882,12 @@ impl PluginRuntime {
             permission_mode: self.permission_mode.clone(),
             extra_prompt_dirs: self.extra_prompt_dirs.clone(),
             initial_prompt_selection: self.initial_prompt_selection.clone(),
+            plugin_data_dir,
+            project_data_dir,
+            mcp: Some(Arc::clone(&self.registries.mcp)),
+            commands: Some(Arc::clone(&self.registries.commands)),
+            nested_executor: self.nested_executor.clone(),
+            spill_registry: self.spill_registry.clone(),
         };
         match plugin.mount(ctx).await {
             Ok(contrib) => {
@@ -822,6 +913,34 @@ impl PluginRuntime {
                             self.registries.tools.register_plugin_tool(name, tool)
                         }
                     }
+                }
+                let has_commands = !contrib.commands.is_empty();
+                if has_commands {
+                    self.registries.commands.add_plugin(name, contrib.commands);
+                }
+                let has_skills = !contrib.skills.is_empty();
+                if has_skills {
+                    let tagged: Vec<zhuye_skills::SkillMeta> = contrib
+                        .skills
+                        .into_iter()
+                        .map(|mut s| {
+                            s.plugin_id = Some(name.to_string());
+                            s
+                        })
+                        .collect();
+                    self.registries.skills.add_plugin_skills(name, &tagged);
+                }
+                let mut subagent_tool_names = Vec::with_capacity(contrib.subagents.len());
+                for spec in contrib.subagents {
+                    self.registries
+                        .subagent_factory
+                        .register_plugin_spec(name, spec.clone());
+                    let tool = Arc::new(zhuye_subagent::CallSubAgentTool::new(
+                        Arc::clone(&self.registries.subagent_factory),
+                        spec,
+                    ));
+                    subagent_tool_names.push(zhuye_tools::Tool::name(tool.as_ref()).to_string());
+                    self.registries.tools.register_plugin_tool(name, tool);
                 }
                 if !always_on_tool_names.is_empty() {
                     self.registries
@@ -922,6 +1041,9 @@ impl PluginRuntime {
                         hook_names,
                         tool_names,
                         always_on_tool_names,
+                        has_commands,
+                        has_skills,
+                        subagent_tool_names,
                         tasks: contrib.tasks,
                         ui_hints,
                     },
@@ -952,6 +1074,18 @@ impl PluginRuntime {
         }
         for tool_name in &mounted.tool_names {
             self.registries.tools.unregister(tool_name);
+        }
+        for tool_name in &mounted.subagent_tool_names {
+            self.registries.tools.unregister(tool_name);
+        }
+        if !mounted.subagent_tool_names.is_empty() {
+            let _ = self.registries.subagent_factory.take_plugin_specs(name);
+        }
+        if mounted.has_commands {
+            let _ = self.registries.commands.remove_plugin(name);
+        }
+        if mounted.has_skills {
+            let _ = self.registries.skills.remove_plugin_skills(name);
         }
         if !mounted.always_on_tool_names.is_empty() {
             self.registries
@@ -1015,16 +1149,131 @@ impl PluginRuntime {
         self.mounted_runtime.contains_key(name)
     }
 
-    /// 获取当前已挂载插件贡献的全部系统提示词段贡献器（按 `section_id` 确定性排序）。
+    /// 获取当前已挂载插件（含磁盘 WASM `@0.3.0` 贡献器、远程 SDK 段落与进程内 `RuntimePlugin`）的全部系统提示词段贡献器（按 `section_id` 确定性排序）。
     pub fn prompt_sections(&self) -> Vec<Arc<dyn PromptSectionContributor>> {
-        let mut out: Vec<Arc<dyn PromptSectionContributor>> = self
-            .prompt_sections
-            .read()
-            .iter()
-            .map(|s| Arc::clone(&s.contributor))
-            .collect();
+        let mut out: Vec<Arc<dyn PromptSectionContributor>> =
+            self.registries.disk_prompt_sections();
+        out.extend(self.external_prompt_sections.read().values().cloned());
+        out.extend(
+            self.prompt_sections
+                .read()
+                .iter()
+                .map(|s| Arc::clone(&s.contributor)),
+        );
         out.sort_by(|a, b| a.section_id().cmp(b.section_id()));
         out
+    }
+
+    /// 供 `zhuye serve` 协议注入或更新一条受控远程提示词段（热重载期间保留），并立即同步到 `prompt_sections_sink`。
+    pub fn upsert_external_prompt_section(&self, contributor: Arc<dyn PromptSectionContributor>) {
+        self.external_prompt_sections
+            .write()
+            .insert(contributor.section_id().to_string(), contributor);
+        self.sync_external_sinks();
+        if let Some(host) = &self.host_bridge {
+            host.invalidate_prompt_cache();
+        }
+    }
+
+    /// 移除指定远程提示词段，若存在则返回 `true` 并失效前缀缓存。
+    pub fn remove_external_prompt_section(&self, section_id: &str) -> bool {
+        let removed = self
+            .external_prompt_sections
+            .write()
+            .remove(section_id)
+            .is_some();
+        if removed {
+            self.sync_external_sinks();
+            if let Some(host) = &self.host_bridge {
+                host.invalidate_prompt_cache();
+            }
+        }
+        removed
+    }
+
+    /// 在运行期动态启用或禁用指定插件（供 `Op::SetPluginEnabled` 调用），并立即触发重载与快照同步。
+    pub async fn set_plugin_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> PluginReloadOutcome {
+        let target = plugin_id.trim();
+        let short = target.split('@').next().unwrap_or(target);
+        let mut next_enabled = self.last_enabled_list.clone();
+        let mut next_disabled = self.disabled.clone();
+        if enabled {
+            next_disabled.retain(|e| e.split('@').next() != Some(short));
+            if !next_enabled.iter().any(|e| e == target) {
+                next_enabled.push(target.to_string());
+            }
+        } else {
+            next_enabled.retain(|e| e.split('@').next() != Some(short));
+            if !next_disabled
+                .iter()
+                .any(|e| e.split('@').next() == Some(short))
+            {
+                next_disabled.push(target.to_string());
+            }
+        }
+        let opts = PluginReloadOptions {
+            enabled_plugins: next_enabled,
+            disabled_plugins: next_disabled,
+            plugin_configs: self.plugin_configs.clone(),
+            profile: Some(self.profile),
+            updated_runtime_plugins: Vec::new(),
+            reload_mode: PluginReloadMode::Immediate,
+        };
+        self.reload_with_mode(opts).await
+    }
+
+    /// 在运行期更新或合并指定插件配置 JSON（供 `Op::UpdatePluginConfig` 调用），并触发热重载。
+    pub async fn update_plugin_config(
+        &mut self,
+        plugin_name: &str,
+        config: serde_json::Value,
+        replace: bool,
+    ) -> PluginReloadOutcome {
+        let mut next_configs = self.plugin_configs.clone();
+        if replace {
+            next_configs.insert(plugin_name.to_string(), config);
+        } else {
+            let entry = next_configs
+                .entry(plugin_name.to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let (Some(dst), Some(src)) = (entry.as_object_mut(), config.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            } else {
+                *entry = config;
+            }
+        }
+        let opts = PluginReloadOptions {
+            enabled_plugins: self.last_enabled_list.clone(),
+            disabled_plugins: self.disabled.clone(),
+            plugin_configs: next_configs,
+            profile: Some(self.profile),
+            updated_runtime_plugins: Vec::new(),
+            reload_mode: PluginReloadMode::Immediate,
+        };
+        self.reload_with_mode(opts).await
+    }
+
+    /// 按当前配置快照重新同步并递增代际（供 `Op::ReloadPlugins` 调用）。
+    pub async fn reload_current(&mut self, immediate: bool) -> PluginReloadOutcome {
+        let opts = PluginReloadOptions {
+            enabled_plugins: self.last_enabled_list.clone(),
+            disabled_plugins: self.disabled.clone(),
+            plugin_configs: self.plugin_configs.clone(),
+            profile: Some(self.profile),
+            updated_runtime_plugins: Vec::new(),
+            reload_mode: if immediate {
+                PluginReloadMode::Immediate
+            } else {
+                PluginReloadMode::DeferredForActiveSessions
+            },
+        };
+        self.reload_with_mode(opts).await
     }
 
     /// 获取当前已挂载插件注册的全部 LLM 双向流量变换器（按 `transform_id` 确定性排序）。
@@ -1100,8 +1349,26 @@ impl PluginRuntime {
         self.lookup_raw_config(&[&full, short])
     }
 
-    fn resolve_runtime_plugin_config(&self, name: &str) -> serde_json::Value {
+    fn resolve_runtime_plugin_config(
+        &self,
+        name: &str,
+        plugin: &dyn RuntimePlugin,
+    ) -> serde_json::Value {
         let raw = self.lookup_raw_config(&[name]);
+        // 优先使用进程内插件自身声明的 `config_schema()` 做默认值填充与边界校验。
+        if let Some(schema) = plugin.config_schema() {
+            let synthetic = PluginManifest {
+                name: name.to_string(),
+                user_config: schema,
+                ..Default::default()
+            };
+            match resolve_plugin_config(&synthetic, raw) {
+                Ok(v) => return v,
+                Err(e) => {
+                    tracing::warn!(plugin = %name, error = %e, "runtime plugin config_schema validation warning");
+                }
+            }
+        }
         // 若同名清单恰好已安装到磁盘,复用其 user_config 校验与默认值填充;否则直接透传配置对象。
         if let Some(id) = self
             .manager
@@ -1190,6 +1457,78 @@ impl PluginRuntime {
     }
 }
 
+fn sanitize_plugin_data_slug(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "plugin".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 按字典序打破平局、基于 `RuntimePlugin::dependencies()` 做 Kahn 拓扑排序。
+/// 发现依赖环时记录 warn 并按字典序附加剩余节点，确保运行时不 panic 且顺序确定。
+fn sort_runtime_plugins_by_deps(plugins: &HashMap<String, Arc<dyn RuntimePlugin>>) -> Vec<String> {
+    let mut all_names: Vec<String> = plugins.keys().cloned().collect();
+    all_names.sort();
+    let name_set: HashSet<&str> = all_names.iter().map(String::as_str).collect();
+    let mut indegree: HashMap<&str, usize> = all_names.iter().map(|n| (n.as_str(), 0)).collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for name in &all_names {
+        let Some(p) = plugins.get(name) else {
+            continue;
+        };
+        for &dep in p.dependencies() {
+            if dep != name && name_set.contains(dep) {
+                dependents.entry(dep).or_default().push(name.as_str());
+                if let Some(d) = indegree.get_mut(name.as_str()) {
+                    *d += 1;
+                }
+            }
+        }
+    }
+    let mut queue: std::collections::BTreeSet<&str> = indegree
+        .iter()
+        .filter_map(|(&k, &deg)| (deg == 0).then_some(k))
+        .collect();
+    let mut ordered = Vec::with_capacity(all_names.len());
+    while let Some(cur) = queue.pop_first() {
+        ordered.push(cur.to_string());
+        if let Some(children) = dependents.get(cur) {
+            for &child in children {
+                if let Some(deg) = indegree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.insert(child);
+                    }
+                }
+            }
+        }
+    }
+    if ordered.len() < all_names.len() {
+        let seen: HashSet<&str> = ordered.iter().map(String::as_str).collect();
+        let remaining: Vec<String> = all_names
+            .into_iter()
+            .filter(|n| !seen.contains(n.as_str()))
+            .collect();
+        tracing::warn!(
+            plugins = ?remaining,
+            "runtime plugins contain cyclic dependencies; falling back to alphabetical order"
+        );
+        ordered.extend(remaining);
+    }
+    ordered
+}
+
 fn is_entry_matching(list: &[String], name: &str) -> bool {
     let short = name.split('@').next().unwrap_or(name);
     list.iter().any(|entry| {
@@ -1257,7 +1596,7 @@ pub async fn bootstrap_plugins_v2(
 ) -> SharedPluginRuntime {
     let shared: SharedPluginRuntime = Arc::new(tokio::sync::Mutex::new(None));
     let registries = LoaderRegistries::new(tools, hooks, mcp, skills, factory);
-    let manager = default_plugins_root()
+    let mut manager = default_plugins_root()
         .and_then(|root| PluginManager::load_with_workspace(&root, Some(&opts.workspace)).ok())
         .or_else(|| {
             // 若用户级插件目录不存在，仍尝试仅加载项目级 `.zhuye/plugins` 安装列表。
@@ -1268,6 +1607,16 @@ pub async fn bootstrap_plugins_v2(
                 .flatten()
         })
         .unwrap_or_else(|| PluginManager::new(std::env::temp_dir().join("zhuye-plugins-empty")));
+    // 合并调用方指定的额外插件根目录（仅补充只读安装视图，不改写全局默认缓存）。
+    for extra_dir in &opts.extra.extra_plugin_dirs {
+        if let Ok(extra_mgr) = PluginManager::load(extra_dir) {
+            for (id, entry) in extra_mgr.list_installed() {
+                if manager.lookup_entry(&id).is_none() {
+                    manager.insert_external_entry(id, entry);
+                }
+            }
+        }
+    }
     let mut rt = PluginRuntime::new_with_manager(
         manager,
         registries,
@@ -1320,6 +1669,8 @@ pub async fn reload_plugins_v2(
 /// 读取可选的项目级 `<workspace>/.zhuye/settings.toml` `[plugins]` 段配置。
 #[derive(Debug, Default, serde::Deserialize)]
 struct ProjectSettingsPlugins {
+    #[serde(default)]
+    profile: Option<zhuye_protocol::PluginProfile>,
     #[serde(default)]
     enabled_plugins: Vec<String>,
     #[serde(default)]
@@ -1972,5 +2323,181 @@ default = "strict"
         assert!(transforms_sink.read().is_empty());
         let guard = shared.lock().await;
         assert!(guard.as_ref().unwrap().all_ui_hints().is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_plugins_sort_by_deps_validate_schema_and_manage_inline_commands_and_skills() {
+        let mount_order = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+        struct DepPlugin {
+            name: &'static str,
+            deps: &'static [&'static str],
+            order: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl RuntimePlugin for DepPlugin {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn version(&self) -> Option<&str> {
+                Some("1.0.0")
+            }
+            fn dependencies(&self) -> &[&str] {
+                self.deps
+            }
+            fn config_schema(
+                &self,
+            ) -> Option<std::collections::BTreeMap<String, crate::manifest::UserConfigOption>>
+            {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert(
+                    "greeting".into(),
+                    crate::manifest::UserConfigOption {
+                        r#type: crate::manifest::UserConfigType::String,
+                        title: "问候语".into(),
+                        description: "默认问候语".into(),
+                        required: false,
+                        default: Some(serde_json::json!("hello")),
+                        sensitive: false,
+                        min: None,
+                        max: None,
+                        multiple: false,
+                    },
+                );
+                Some(m)
+            }
+            fn default_enabled(&self) -> bool {
+                true
+            }
+            async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
+                self.order.lock().push(self.name.to_string());
+                let greeting = ctx.config["greeting"].as_str().unwrap_or("missing");
+                let mut contrib = PluginContributions::default();
+                if self.name == "app" {
+                    contrib
+                        .commands
+                        .push(crate::capabilities::commands::LoadedCommand::inline(
+                            "app:greet",
+                            Some("内联命令".into()),
+                            format!("{greeting} $ARGUMENTS"),
+                        ));
+                    contrib.skills.push(zhuye_skills::SkillMeta {
+                        name: "app-skill".into(),
+                        description: "hosted skill".into(),
+                        triggers: vec![],
+                        tools: vec![],
+                        mcp_collections: vec![],
+                        path: PathBuf::new(),
+                        body: "skill body".into(),
+                        plugin_id: None,
+                        when_paths: vec![],
+                        version: None,
+                    });
+                }
+                Ok(contrib)
+            }
+        }
+
+        let (regs, _hooks, reg) = test_registries_and_hooks();
+        let skills = Arc::clone(&regs.skills);
+        let tools = Arc::clone(&regs.tools);
+        let hooks = Arc::clone(&regs.hooks);
+        let mcp = Arc::clone(&regs.mcp);
+        let factory = Arc::clone(&regs.subagent_factory);
+        let ws = tempfile::tempdir().unwrap();
+        let sections_sink: SharedPromptSectionsSink = Arc::new(RwLock::new(Vec::new()));
+
+        let shared = bootstrap_plugins_v2(
+            tools,
+            hooks,
+            mcp,
+            skills.clone(),
+            factory,
+            PluginBootstrapOptions {
+                workspace: ws.path().to_path_buf(),
+                session_id: zhuye_protocol::ThreadId::new(),
+                model_registry: reg,
+                enabled_plugins: Vec::new(),
+                disabled_plugins: Vec::new(),
+                plugin_configs: HashMap::new(),
+                event_tx: None,
+                runtime_plugins: vec![
+                    Arc::new(DepPlugin {
+                        name: "app",
+                        deps: &["base"],
+                        order: Arc::clone(&mount_order),
+                    }),
+                    Arc::new(DepPlugin {
+                        name: "base",
+                        deps: &[],
+                        order: Arc::clone(&mount_order),
+                    }),
+                ],
+                prompt_sections_sink: Some(Arc::clone(&sections_sink)),
+                traffic_transforms_sink: None,
+                extra: Default::default(),
+            },
+        )
+        .await;
+
+        let commands = shared.lock().await.as_ref().unwrap().commands();
+        assert_eq!(*mount_order.lock(), vec!["base", "app"]);
+        let expanded = crate::commands_registry::expand_user_input("/app:greet 烛夜", &commands)
+            .expect("内联命令应命中")
+            .expect("展开应成功");
+        assert_eq!(expanded.body, "hello 烛夜");
+        assert!(skills.get("app-skill").is_some());
+
+        // 远程提示词段在热重载后保留，并可在禁用插件时清理托管命令与技能。
+        struct RemoteSec;
+        impl PromptSectionContributor for RemoteSec {
+            fn section_id(&self) -> &str {
+                "remote:sec"
+            }
+            fn render_section(&self, _: &std::path::Path, _: &str) -> Option<String> {
+                Some("remote content".into())
+            }
+        }
+        {
+            let mut guard = shared.lock().await;
+            let rt = guard.as_mut().unwrap();
+            assert_eq!(rt.runtime_plugin_metadata().len(), 2);
+            rt.upsert_external_prompt_section(Arc::new(RemoteSec));
+            let _ = rt.set_plugin_enabled("app", false).await;
+            assert!(commands.lookup("app:greet").is_none());
+            assert!(skills.get("app-skill").is_none());
+            assert!(
+                sections_sink
+                    .read()
+                    .iter()
+                    .any(|s| s.section_id() == "remote:sec"),
+                "远程提示词段在插件热重载后必须保留"
+            );
+            assert!(rt.remove_external_prompt_section("remote:sec"));
+            assert!(sections_sink.read().is_empty());
+        }
+    }
+
+    #[test]
+    fn sort_runtime_plugins_handles_cycle_without_panic() {
+        struct Stub(&'static str, &'static [&'static str]);
+        #[async_trait::async_trait]
+        impl RuntimePlugin for Stub {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn dependencies(&self) -> &[&str] {
+                self.1
+            }
+            async fn mount(&self, _: PluginMountContext) -> Result<PluginContributions, String> {
+                Ok(PluginContributions::default())
+            }
+        }
+        let mut map: HashMap<String, Arc<dyn RuntimePlugin>> = HashMap::new();
+        map.insert("a".into(), Arc::new(Stub("a", &["b"])));
+        map.insert("b".into(), Arc::new(Stub("b", &["a"])));
+        let ordered = sort_runtime_plugins_by_deps(&map);
+        assert_eq!(ordered, vec!["a", "b"]);
     }
 }

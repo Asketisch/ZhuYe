@@ -152,7 +152,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             prompt_chars,
             last_user_text,
             needs_tools,
-            recent_failures: 0,
+            recent_failures: state.consecutive_llm_failures,
             visible_tools,
             max_iterations: ctx.max_iterations,
             force_final_answer: state.force_final_answer,
@@ -209,6 +209,15 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             ctx.effort_explicit
                 .store(true, std::sync::atomic::Ordering::Release);
             current_effort = new_effort;
+        }
+    }
+    for text in state.pending_after_model_reminders.drain(..) {
+        if !text.trim().is_empty() {
+            messages.push(ChatMessage::User(zhuye_llm::UserContent {
+                blocks: vec![zhuye_llm::ContentBlock::Text {
+                    text: format!("<system-reminder>\n{text}\n</system-reminder>"),
+                }],
+            }));
         }
     }
     for msg in &before_decision.injected {
@@ -952,6 +961,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         u64::from(usage.total_tokens),
         std::sync::atomic::Ordering::AcqRel,
     );
+    // 单次模型调用成功，重置连续失败计数。
+    state.consecutive_llm_failures = 0;
     // Plugin v2:模型单次流式调用完成钩子(配额统计/耗尽冷却与观测插件均由钩子执行)。
     let after_decision = ctx
         .hook_engine
@@ -967,6 +978,23 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         })
         .await
         .resolve();
+    for msg in after_decision.injected {
+        if !msg.content.trim().is_empty() {
+            // 修复原因/依据：此处尚未 push Assistant 消息，且若有 tool_calls 下一步必须是 ToolResult；
+            // 暂存到 `pending_after_model_reminders` 于下一次 `model_call` 请求级尾部注入，保持消息配对与前缀缓存稳定。
+            state.pending_after_model_reminders.push(msg.content);
+        }
+    }
+    for payload in after_decision.emitted_events {
+        match serde_json::from_value::<EventMsg>(payload) {
+            Ok(msg) => {
+                let _ = ctx.event_tx.send(Event::new(ctx.sub_id.clone(), msg)).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "AfterModelCall 插件发出的 EventMsg 反序列化失败，已忽略");
+            }
+        }
+    }
     for cd in after_decision.cooldowns {
         let dur = Duration::from_millis(cd.duration_ms);
         let reason = match &cd.quota_notice {
@@ -2173,6 +2201,7 @@ async fn failed(
     state: &mut AgentState,
     call: &FailedCall<'_>,
 ) {
+    state.consecutive_llm_failures = state.consecutive_llm_failures.saturating_add(1);
     let FailedCall {
         code,
         model,

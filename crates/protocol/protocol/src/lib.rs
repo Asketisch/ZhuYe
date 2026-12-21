@@ -84,7 +84,7 @@ pub use item::{
     SessionConfiguredEvent, SteeringPriorityMirror, ThreadId, ThreadSettingsOverrides, ToolError,
     ToolOutput, TurnId, UserInputItem, is_edit_tool_name,
 };
-pub use op::{Op, RemoteHookSpec, RemoteToolSpec};
+pub use op::{Op, RemoteCommandSpec, RemoteHookSpec, RemoteToolSpec};
 pub use op_prompt::{PromptAction, PromptSelection};
 pub use question::{
     Answer, AskUserAnswer, AskUserQuestionEvent, MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS,

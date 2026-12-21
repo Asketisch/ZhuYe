@@ -207,6 +207,95 @@ impl Default for HostHttpConfig {
     }
 }
 
+impl HostHttpConfig {
+    /// 基于指定域名白名单构造受控出站配置（空列表等价 `DenyAll`）。
+    pub fn allowlist(domains: Vec<String>) -> Self {
+        let cleaned: Vec<String> = domains
+            .into_iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let policy = if cleaned.is_empty() {
+            EgressPolicy::DenyAll
+        } else {
+            EgressPolicy::Allowlist { domains: cleaned }
+        };
+        Self {
+            policy,
+            ..Default::default()
+        }
+    }
+
+    /// 覆盖请求超时时间（为 0 时回落默认 10s，避免无限挂起）。
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.timeout = timeout;
+        }
+        self
+    }
+
+    /// 覆盖响应体最大字节上限（为 0 时保留默认 512 KiB）。
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        if max_bytes > 0 {
+            self.max_response_bytes = max_bytes;
+        }
+        self
+    }
+
+    /// 计算宿主策略与插件 manifest 声明域名列表的**安全交集**（默认拒绝）。
+    ///
+    /// 修复原因/依据：插件清单本身不可信，绝不能自行扩大宿主的出站域名白名单；
+    /// 仅当宿主策略与插件声明同时允许某域名时，才向该插件实例放行 `host-http`。
+    pub fn intersect_allowlist(&self, plugin_requested: &[String]) -> Self {
+        let requested: Vec<String> = plugin_requested
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let policy = if requested.is_empty() {
+            EgressPolicy::DenyAll
+        } else {
+            match &self.policy {
+                EgressPolicy::DenyAll => EgressPolicy::DenyAll,
+                EgressPolicy::AllowAll => EgressPolicy::Allowlist { domains: requested },
+                EgressPolicy::Allowlist {
+                    domains: host_domains,
+                } => {
+                    let host_policy = EgressPolicy::Allowlist {
+                        domains: host_domains.clone(),
+                    };
+                    let req_policy = EgressPolicy::Allowlist {
+                        domains: requested.clone(),
+                    };
+                    let mut effective = Vec::new();
+                    for dom in &requested {
+                        let probe = dom.trim_start_matches("*.");
+                        if host_policy.check(probe).allowed && !effective.contains(dom) {
+                            effective.push(dom.clone());
+                        }
+                    }
+                    for dom in host_domains {
+                        let probe = dom.trim_start_matches("*.");
+                        if req_policy.check(probe).allowed && !effective.contains(dom) {
+                            effective.push(dom.clone());
+                        }
+                    }
+                    if effective.is_empty() {
+                        EgressPolicy::DenyAll
+                    } else {
+                        EgressPolicy::Allowlist { domains: effective }
+                    }
+                }
+            }
+        };
+        Self {
+            policy,
+            timeout: self.timeout,
+            max_response_bytes: self.max_response_bytes,
+        }
+    }
+}
+
 /// 在宿主侧执行经过域名白名单、方法规范与体积上限约束的同步 HTTP 请求。
 pub fn execute_host_http(
     cfg: &HostHttpConfig,

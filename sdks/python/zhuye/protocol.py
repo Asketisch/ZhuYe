@@ -505,6 +505,80 @@ class CustomOp(_CustomOpOptionalFields):
     kind: str
 
 
+class SetPluginEnabledOp(TypedDict):
+    """动态启用或禁用指定插件（serve-local 控制面）。"""
+
+    type: Literal["set_plugin_enabled"]
+    plugin_id: str
+    enabled: bool
+
+
+class _UpdatePluginConfigOpOptionalFields(TypedDict, total=False):
+    replace: bool
+
+
+class UpdatePluginConfigOp(_UpdatePluginConfigOpOptionalFields):
+    """动态更新或合并指定插件的配置对象（serve-local 控制面）。"""
+
+    type: Literal["update_plugin_config"]
+    plugin_name: str
+    config: dict[str, Any]
+
+
+class _ReloadPluginsOpOptionalFields(TypedDict, total=False):
+    immediate: bool
+
+
+class ReloadPluginsOp(_ReloadPluginsOpOptionalFields):
+    """触发一次插件运行时热重载（serve-local 控制面）。"""
+
+    type: Literal["reload_plugins"]
+
+
+class _RegisterPromptSectionOpOptionalFields(TypedDict, total=False):
+    placement: str
+
+
+class RegisterPromptSectionOp(_RegisterPromptSectionOpOptionalFields):
+    """注入或更新一条远程受控提示词段落（serve-local）。"""
+
+    type: Literal["register_prompt_section"]
+    section_id: str
+    content: str
+
+
+class UnregisterPromptSectionOp(TypedDict):
+    """移除本会话客户端注入的远程提示词段落（serve-local）。"""
+
+    type: Literal["unregister_prompt_section"]
+    section_id: str
+
+
+class _RemoteCommandSpecOptionalFields(TypedDict, total=False):
+    description: str
+
+
+class RemoteCommandSpec(_RemoteCommandSpecOptionalFields):
+    """SDK 客户端注册的纯内存 slash 命令声明。"""
+
+    name: str
+    body: str
+
+
+class RegisterCommandsOp(TypedDict):
+    """注册纯内存 slash 命令模板（serve-local）。"""
+
+    type: Literal["register_commands"]
+    commands: list[RemoteCommandSpec]
+
+
+class UnregisterCommandsOp(TypedDict):
+    """移除本会话客户端注册的纯内存 slash 命令（serve-local）。"""
+
+    type: Literal["unregister_commands"]
+    names: list[str]
+
+
 Op = Union[
     UserInputOp,
     CompactOp,
@@ -545,6 +619,13 @@ Op = Union[
     UnregisterHooksOp,
     HookInvocationResponseOp,
     CustomOp,
+    SetPluginEnabledOp,
+    UpdatePluginConfigOp,
+    ReloadPluginsOp,
+    RegisterPromptSectionOp,
+    UnregisterPromptSectionOp,
+    RegisterCommandsOp,
+    UnregisterCommandsOp,
 ]
 
 
@@ -1297,7 +1378,16 @@ class BundledPluginStatus(TypedDict):
     disabled_explicitly: bool
 
 
-PluginUiSlot = Literal["extension_center", "composer_menu", "telemetry_tab"]
+PluginUiSlot = Literal[
+    "extension_center",
+    "composer_menu",
+    "telemetry_tab",
+    "sidebar_panel",
+    "status_bar",
+    "command_palette",
+    "tool_result_card",
+    "settings_panel",
+]
 
 
 class _PluginUiHintEntryOptionalFields(TypedDict, total=False):

@@ -70,6 +70,16 @@ pub enum PluginUiSlot {
     ComposerMenu,
     /// 观测面板中的受控子页签或摘要卡片。
     TelemetryTab,
+    /// 侧边栏受控扩展面板（仅声明式元数据，禁止注入任意脚本组件）。
+    SidebarPanel,
+    /// 状态栏受控摘要入口。
+    StatusBar,
+    /// 命令面板受控快捷入口。
+    CommandPalette,
+    /// 工具结果卡片中的受控附加动作入口。
+    ToolResultCard,
+    /// 插件设置页中的受控配置表单入口。
+    SettingsPanel,
 }
 
 /// 单个受控 UI 插槽条目声明。

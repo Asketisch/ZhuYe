@@ -131,13 +131,13 @@ pub use schema::{
     HooksSection, LangfuseSection, LspFilePattern, LspServerEntry, LspServersSection,
     McpServerEntry, McpServersSection, McpTransport, ModelDiscoverySection, ModelGroupSection,
     ModelSection, NotificationChannel, NotificationsSection, PermissionsSection,
-    PlanCompletionSection, PostgresSessionSection, PromptGuardSection, ProvenanceSection,
-    QuotaConfig, QuotaSource, ReadBeforeEditSection, ResolvedAskUserQuestion, RolloutBackendKind,
-    RolloutSection, RoutingSection, SandboxSection, SanitizeSection, SearchBudgetSection,
-    SecretsBackendKind, SecretsSection, SpecSlotConfig, SseRedisSection, SubagentSpecConfig,
-    TaskBudgetSection, TelemetrySection, TestRunnerSection, TokenBudgetSection, ToolJournalSection,
-    TuiNotificationsSection, TurnSchedulingSection, VerificationSection, VoiceSection,
-    WebSearchSection, ZhuyeConfig, parse_permission_entry,
+    PlanCompletionSection, PluginWasmConfig, PostgresSessionSection, PromptGuardSection,
+    ProvenanceSection, QuotaConfig, QuotaSource, ReadBeforeEditSection, ResolvedAskUserQuestion,
+    RolloutBackendKind, RolloutSection, RoutingSection, SandboxSection, SanitizeSection,
+    SearchBudgetSection, SecretsBackendKind, SecretsSection, SpecSlotConfig, SseRedisSection,
+    SubagentSpecConfig, TaskBudgetSection, TelemetrySection, TestRunnerSection, TokenBudgetSection,
+    ToolJournalSection, TuiNotificationsSection, TurnSchedulingSection, VerificationSection,
+    VoiceSection, WasmTrustMode, WebSearchSection, ZhuyeConfig, parse_permission_entry,
 };
 pub use watch::{ConfigOverlay, ConfigWatcher, WatcherHandle};
 

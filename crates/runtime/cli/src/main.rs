@@ -724,6 +724,25 @@ enum PluginAction {
         /// `<name>@<marketplace>` 形式的 plugin id。
         id: String,
     },
+    /// 静态校验插件目录 manifest（未知字段、越界路径、重复 ID 与默认值约束）。
+    Validate {
+        /// 插件目录路径。
+        path: PathBuf,
+        /// 将警告也视为失败（非零退出）。
+        #[arg(long)]
+        strict: bool,
+    },
+    /// 创建插件开发脚手架目录（declarative / wasm-rust / mcp）。
+    New {
+        /// 插件名称（小写字母、数字、`-` 或 `_`）。
+        name: String,
+        /// 模板类型：declarative | wasm-rust | mcp。
+        #[arg(long, default_value = "declarative")]
+        template: String,
+        /// 父输出目录（默认当前目录）。
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
     /// 管理已知 marketplace(Phase D stub:暂不执行 fetch)。
     Marketplace {
         #[command(subcommand)]
@@ -1159,6 +1178,12 @@ fn main() -> anyhow::Result<()> {
             PluginAction::Disable { id } => plugin::disable(&id),
             PluginAction::Uninstall { id, scope, yes } => plugin::uninstall(&id, scope.into(), yes),
             PluginAction::Show { id } => plugin::show_manifest(&id),
+            PluginAction::Validate { path, strict } => plugin::validate(&path, strict),
+            PluginAction::New {
+                name,
+                template,
+                dir,
+            } => plugin::scaffold_new(&name, &template, &dir).map(|_| ()),
             PluginAction::Marketplace { action: ma } => match ma {
                 MarketplaceAction::Ls => plugin::marketplace_ls(),
                 MarketplaceAction::Add {

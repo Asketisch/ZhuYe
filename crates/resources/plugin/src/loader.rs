@@ -31,6 +31,140 @@ use crate::commands_registry::CommandRegistry;
 use crate::identifier::PluginId;
 use crate::manifest::PluginManifest;
 
+/// cfg 无关的 WASM 宿主签名策略快照（与 `config::WasmTrustMode` 同构，避免 `plugin` 反向依赖 `config`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PluginWasmTrustPolicy {
+    /// 关闭验签（默认，兼容本地开发调试）。
+    #[default]
+    Off,
+    /// 若存在 `.wasm.sig.json` 旁路清单则验签；缺失放行。
+    OptionalVerified {
+        trusted_public_keys_hex: Vec<String>,
+    },
+    /// 必须存在 `.wasm.sig.json` 且匹配至少一把可信公钥（fail-closed）。
+    RequireSignature {
+        trusted_public_keys_hex: Vec<String>,
+    },
+}
+
+/// 宿主侧注入 `LoaderRegistries` 的 WASM `@0.3.0` 安全与持久化策略。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmHostPolicy {
+    pub trust_policy: PluginWasmTrustPolicy,
+    /// 全局允许出站的域名白名单（空 = `DenyAll`；与插件声明取交集）。
+    pub http_allowlist: Vec<String>,
+    pub http_timeout_secs: u64,
+    pub http_max_response_bytes: usize,
+    /// 是否允许声明 `persist_kv = true` 的插件原子落盘 KV。
+    pub persist_kv: bool,
+    /// 持久化 KV 根目录（默认 `$ZHUYE_HOME/plugins/kv`）。
+    pub kv_dir: Option<std::path::PathBuf>,
+    pub max_kv_keys: usize,
+    pub max_kv_total_bytes: usize,
+}
+
+impl Default for WasmHostPolicy {
+    fn default() -> Self {
+        Self {
+            trust_policy: PluginWasmTrustPolicy::Off,
+            http_allowlist: Vec::new(),
+            http_timeout_secs: 10,
+            http_max_response_bytes: 512 * 1024,
+            persist_kv: false,
+            kv_dir: None,
+            max_kv_keys: 64,
+            max_kv_total_bytes: 64 * 1024,
+        }
+    }
+}
+
+#[cfg(feature = "wasm")]
+impl WasmHostPolicy {
+    fn to_wasm_trust(&self) -> zhuye_wasm::WasmTrustPolicy {
+        match &self.trust_policy {
+            PluginWasmTrustPolicy::Off => zhuye_wasm::WasmTrustPolicy::Off,
+            PluginWasmTrustPolicy::OptionalVerified {
+                trusted_public_keys_hex,
+            } => zhuye_wasm::WasmTrustPolicy::OptionalVerified {
+                trusted_public_keys_hex: trusted_public_keys_hex.clone(),
+            },
+            PluginWasmTrustPolicy::RequireSignature {
+                trusted_public_keys_hex,
+            } => zhuye_wasm::WasmTrustPolicy::RequireSignature {
+                trusted_public_keys_hex: trusted_public_keys_hex.clone(),
+            },
+        }
+    }
+
+    fn effective_http_config(&self, requested_domains: &[String]) -> zhuye_wasm::HostHttpConfig {
+        let host = zhuye_wasm::HostHttpConfig::allowlist(self.http_allowlist.clone())
+            .with_timeout(std::time::Duration::from_secs(self.http_timeout_secs))
+            .with_max_response_bytes(self.http_max_response_bytes);
+        host.intersect_allowlist(requested_domains)
+    }
+
+    fn kv_limits(&self) -> zhuye_wasm::KvLimits {
+        zhuye_wasm::KvLimits {
+            max_keys: self.max_kv_keys,
+            max_total_bytes: self.max_kv_total_bytes,
+        }
+    }
+}
+
+#[cfg(feature = "wasm")]
+struct WasmPromptSectionAdapter {
+    section_id: String,
+    placement: zhuye_prompt::SectionPlacement,
+    contributor: Arc<zhuye_wasm::WasmPromptContributor>,
+    rendered: parking_lot::RwLock<Option<String>>,
+}
+
+#[cfg(feature = "wasm")]
+impl WasmPromptSectionAdapter {
+    async fn refresh(&self, context_json: serde_json::Value) -> Result<(), zhuye_wasm::WasmError> {
+        let payload = context_json.to_string();
+        let text = self.contributor.contribute(payload).await?;
+        let trimmed = text.trim();
+        *self.rendered.write() = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        Ok(())
+    }
+}
+
+#[cfg(feature = "wasm")]
+impl zhuye_prompt::PromptSectionContributor for WasmPromptSectionAdapter {
+    fn section_id(&self) -> &str {
+        &self.section_id
+    }
+
+    fn placement(&self) -> zhuye_prompt::SectionPlacement {
+        self.placement
+    }
+
+    fn render_section(&self, _workspace: &Path, _model_spec: &str) -> Option<String> {
+        self.rendered.read().clone()
+    }
+}
+
+/// 将 `plugin_id` 规范化为安全的单文件名段（防 `..`、`/`、`\`、`@` 路径穿越或 Windows 非法字符）。
+#[cfg(feature = "wasm")]
+fn sanitize_kv_filename(plugin_id: &str) -> String {
+    let cleaned: String = plugin_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "plugin".to_string()
+    } else {
+        cleaned.replace("..", "__")
+    }
+}
+
 /// 一组共享 registry 引用 —— 由 `crate::runtime::PluginRuntime` 持有,
 /// `register` / `unregister` 通过它真接挂 / 反挂 plugin 能力。
 ///
@@ -44,6 +178,12 @@ pub struct LoaderRegistries {
     pub subagent_factory: Arc<SubAgentFactory>,
     /// 插件 slash 命令注册表 —— 本 crate 自建自管,不依赖外部传入。
     pub commands: Arc<CommandRegistry>,
+    /// WASM `@0.3.0` 宿主策略（签名信任、HTTP 出站白名单与持久化 KV）。
+    wasm_policy: parking_lot::RwLock<WasmHostPolicy>,
+    /// 磁盘声明式插件挂载的提示词段贡献器（按 `plugin_id` 索引，卸载时自动清理）。
+    disk_prompt_sections: parking_lot::RwLock<
+        std::collections::HashMap<String, Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>>>,
+    >,
     /// 跨插件热重载保留的 WASM 有界 KV 状态（按 `plugin_id` 索引）。
     #[cfg(feature = "wasm")]
     wasm_kv: std::sync::Mutex<std::collections::HashMap<String, zhuye_wasm::PluginKvStore>>,
@@ -64,19 +204,79 @@ impl LoaderRegistries {
             skills,
             subagent_factory,
             commands: Arc::new(CommandRegistry::new()),
+            wasm_policy: parking_lot::RwLock::new(WasmHostPolicy::default()),
+            disk_prompt_sections: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(feature = "wasm")]
             wasm_kv: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
+    /// 更新 WASM `@0.3.0` 宿主安全与持久化策略。
+    pub fn set_wasm_policy(&self, policy: WasmHostPolicy) {
+        *self.wasm_policy.write() = policy;
+    }
+
+    /// 读取当前 WASM `@0.3.0` 宿主策略快照。
+    pub fn wasm_policy(&self) -> WasmHostPolicy {
+        self.wasm_policy.read().clone()
+    }
+
+    /// 读取全部已挂载磁盘插件贡献的提示词段贡献器（按 `section_id` 稳定排序）。
+    pub fn disk_prompt_sections(&self) -> Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>> {
+        let mut out: Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>> = self
+            .disk_prompt_sections
+            .read()
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        out.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+        out
+    }
+
     /// 取回或创建指定插件共享的 `PluginKvStore`（在热重载期间跨挂载复用）。
     #[cfg(feature = "wasm")]
     pub fn kv_store_for(&self, plugin_id: &str) -> zhuye_wasm::PluginKvStore {
+        self.kv_store_for_plugin(plugin_id, false)
+    }
+
+    /// 取回或创建指定插件共享的 `PluginKvStore`；当宿主与插件双方均开启持久化时原子落盘。
+    #[cfg(feature = "wasm")]
+    pub fn kv_store_for_plugin(
+        &self,
+        plugin_id: &str,
+        plugin_requests_persist: bool,
+    ) -> zhuye_wasm::PluginKvStore {
+        let policy = self.wasm_policy();
+        let limits = policy.kv_limits();
         let mut guard = self
             .wasm_kv
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.entry(plugin_id.to_string()).or_default().clone()
+        if let Some(existing) = guard.get(plugin_id) {
+            return existing.clone();
+        }
+        let store = if policy.persist_kv
+            && plugin_requests_persist
+            && let Some(dir) = policy.kv_dir.as_ref()
+        {
+            let file_path = dir.join(format!("{}.json", sanitize_kv_filename(plugin_id)));
+            match zhuye_wasm::PluginKvStore::open_persisted_with_limits(&file_path, limits) {
+                Ok(persisted) => persisted,
+                Err(err) => {
+                    tracing::warn!(
+                        plugin = %plugin_id,
+                        path = %file_path.display(),
+                        error = %err,
+                        "打开 WASM 持久化 KV 失败，回落会话内存 KV"
+                    );
+                    zhuye_wasm::PluginKvStore::new_with_limits(limits)
+                }
+            }
+        } else {
+            zhuye_wasm::PluginKvStore::new_with_limits(limits)
+        };
+        guard.insert(plugin_id.to_string(), store.clone());
+        store
     }
 }
 
@@ -117,7 +317,14 @@ pub async fn register_with_config(
         .and_then(|v| serde_json::to_string(v).ok())
         .unwrap_or_else(|| "{}".to_string());
     #[cfg(feature = "wasm")]
-    let shared_kv = registries.kv_store_for(loaded.plugin_id.as_str());
+    let wasm_policy = registries.wasm_policy();
+    #[cfg(feature = "wasm")]
+    let trust_policy = wasm_policy.to_wasm_trust();
+    #[cfg(feature = "wasm")]
+    let effective_http = wasm_policy.effective_http_config(&loaded.permissions.network_allowlist);
+    #[cfg(feature = "wasm")]
+    let shared_kv =
+        registries.kv_store_for_plugin(loaded.plugin_id.as_str(), loaded.permissions.persist_kv);
 
     // 1. Skills —— 完整解析(B5):经 `parse_skill_file` 读 frontmatter
     // 全字段(triggers/tools/when_paths/body),不再一律手工降级 ——
@@ -259,16 +466,18 @@ pub async fn register_with_config(
                 continue;
             }
             #[cfg(feature = "wasm")]
-            match zhuye_wasm::WasmHook::from_file(
+            match zhuye_wasm::WasmHook::from_file_with_trust(
                 std::path::Path::new(&resolved),
                 name.clone(),
                 kind,
                 hook.matcher.clone(),
+                &trust_policy,
             ) {
                 Ok(mut wh) => {
                     wh = wh
                         .with_config_json(config_json.clone())
-                        .with_kv_store(shared_kv.clone());
+                        .with_kv_store(shared_kv.clone())
+                        .with_http_config(effective_http.clone());
                     if let Some(t) = hook.command.get("timeout").and_then(|v| v.as_u64()) {
                         wh = wh.with_deadline(std::time::Duration::from_secs(t));
                     }
@@ -370,6 +579,8 @@ pub async fn register_with_config(
             wt,
             &config_json,
             shared_kv.clone(),
+            effective_http.clone(),
+            trust_policy.clone(),
         )
         .await
         {
@@ -389,6 +600,70 @@ pub async fn register_with_config(
                 "zhuye-plugin 编译未启用 wasm feature;wasm 工具跳过"
             );
         }
+    }
+
+    // 6. WASM `@0.3.0` 提示词段落贡献器（`[[prompt_contributors]]`）。
+    let mut mounted_prompt_sections: Vec<Arc<dyn zhuye_prompt::PromptSectionContributor>> =
+        Vec::new();
+    for pc in &loaded.prompt_contributors {
+        if !pc.path.is_file() {
+            tracing::warn!(
+                plugin = %loaded.plugin_id,
+                section = %pc.section_id,
+                path = %pc.path.display(),
+                "plugin wasm prompt contributor: artifact missing, skipping"
+            );
+            continue;
+        }
+        #[cfg(feature = "wasm")]
+        {
+            match zhuye_wasm::WasmPromptContributor::from_file(&pc.path, &trust_policy) {
+                Ok(contributor) => {
+                    let contributor = contributor
+                        .with_config_json(config_json.clone())
+                        .with_kv_store(shared_kv.clone());
+                    let adapter = Arc::new(WasmPromptSectionAdapter {
+                        section_id: pc.section_id.clone(),
+                        placement: pc.placement,
+                        contributor: Arc::new(contributor),
+                        rendered: parking_lot::RwLock::new(None),
+                    });
+                    let init_ctx = serde_json::json!({
+                        "plugin_id": loaded.plugin_id.as_str(),
+                        "section_id": pc.section_id,
+                    });
+                    if let Err(err) = adapter.refresh(init_ctx).await {
+                        errors.push(RegisterError {
+                            capability: "prompt_contributors",
+                            name: pc.section_id.clone(),
+                            message: format!("WASM 提示词贡献器初始化失败: {err}"),
+                        });
+                    } else {
+                        mounted_prompt_sections.push(adapter);
+                    }
+                }
+                Err(e) => errors.push(RegisterError {
+                    capability: "prompt_contributors",
+                    name: pc.section_id.clone(),
+                    message: format!("WASM 提示词贡献器加载失败: {e}"),
+                }),
+            }
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = pc;
+            tracing::warn!(
+                plugin = %loaded.plugin_id,
+                section = %pc.section_id,
+                "zhuye-plugin 编译未启用 wasm feature;prompt_contributor 跳过"
+            );
+        }
+    }
+    if !mounted_prompt_sections.is_empty() {
+        registries
+            .disk_prompt_sections
+            .write()
+            .insert(loaded.plugin_id.to_string(), mounted_prompt_sections);
     }
 
     if errors.is_empty() {
@@ -413,6 +688,8 @@ async fn register_wasm_tool(
     wt: &crate::capabilities::WasmToolLoaded,
     config_json: &str,
     shared_kv: zhuye_wasm::PluginKvStore,
+    http_config: zhuye_wasm::HostHttpConfig,
+    trust_policy: zhuye_wasm::WasmTrustPolicy,
 ) -> Result<(), String> {
     // 产物缺失 → 仅 warn 后跳过,不影响其余能力(plugin.toml 声明的
     // 容错语义,与 wasm hook 同款);组件损坏 / 契约不符才报错。
@@ -425,9 +702,20 @@ async fn register_wasm_tool(
         );
         return Ok(());
     }
-    let mut tool = zhuye_wasm::WasmTool::from_file_with_context(&wt.path, config_json, shared_kv)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut tool = zhuye_wasm::WasmTool::from_file_with_options(
+        &wt.path,
+        config_json,
+        shared_kv,
+        http_config,
+        trust_policy,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(secs) = wt.timeout_secs
+        && secs > 0
+    {
+        tool = tool.with_deadline(std::time::Duration::from_secs(secs));
+    }
     // 同名占用检查(防覆盖内置 / 其他来源工具;同插件重复启用由
     // enable 幂等挡住)。
     let declared = zhuye_tools::Tool::name(&tool).to_string();
@@ -526,6 +814,12 @@ pub async fn unregister(registries: &LoaderRegistries, plugin_id: &PluginId) -> 
             "unregister: removed plugin ShellHooks"
         );
     }
+
+    // 6. 磁盘插件挂载的提示词段贡献器（WASM `@0.3.0`）。
+    registries
+        .disk_prompt_sections
+        .write()
+        .remove(plugin_id.as_str());
     Ok(())
 }
 
@@ -1087,5 +1381,51 @@ mod tests {
             .as_deref(),
             Some("/custom/zhuye")
         );
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn wasm_host_policy_intersects_domains_and_isolates_persisted_kv() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(sanitize_kv_filename("../evil@inline"), "___evil_inline");
+        let policy = WasmHostPolicy {
+            trust_policy: PluginWasmTrustPolicy::Off,
+            http_allowlist: vec!["*.trusted.example".into()],
+            persist_kv: true,
+            kv_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let eff = policy.effective_http_config(&["api.trusted.example".into(), "evil.org".into()]);
+        let raw_denied = zhuye_wasm::execute_host_http(&eff, "GET", "https://evil.org/x", "{}", "");
+        assert!(raw_denied.is_err(), "未命中宿主与插件交集的域名必须被拒绝");
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let reg = LoaderRegistries::new(
+            Arc::new(ToolRegistry::new()),
+            Arc::new(HookEngine::new()),
+            Arc::new(McpConnectionManager::new(tx)),
+            Arc::new(SkillsCatalog::new()),
+            Arc::new(SubAgentFactory::new(
+                zhuye_protocol::ThreadId::new(),
+                "mock/test",
+                Arc::new(zhuye_llm::ModelRegistry::new()),
+                None,
+                Arc::new(ToolRegistry::new()),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            )),
+        );
+        reg.set_wasm_policy(policy);
+        // 插件未申请 persist_kv 时仅使用内存 KV，不落盘文件。
+        let mem_kv = reg.kv_store_for_plugin("mem@inline", false);
+        mem_kv.set("k", "v").unwrap();
+        assert!(!dir.path().join("mem_inline.json").exists());
+
+        // 宿主与插件均开启 persist_kv 时落盘且可重新打开读取。
+        let disk_kv = reg.kv_store_for_plugin("disk@inline", true);
+        disk_kv.set("saved", "yes").unwrap();
+        let reopened =
+            zhuye_wasm::PluginKvStore::open_persisted(dir.path().join("disk_inline.json")).unwrap();
+        assert_eq!(reopened.get("saved").as_deref(), Some("yes"));
     }
 }

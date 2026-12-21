@@ -71,6 +71,18 @@ pub struct PluginMountContext {
     pub extra_prompt_dirs: Vec<PathBuf>,
     /// 宿主会话启动期指定的显式提示词方案（兼容 `--prompt-profile` / `with_prompt_selection`）。
     pub initial_prompt_selection: Option<zhuye_protocol::PromptSelection>,
+    /// 宿主为该插件分配的全局专属数据目录（`<data_dir>/plugin-data/<plugin_id>`）。
+    pub plugin_data_dir: PathBuf,
+    /// 宿主为该插件分配的项目级专属数据目录（`<workspace>/.zhuye/plugin-data/<plugin_id>`）。
+    pub project_data_dir: PathBuf,
+    /// 可选共享 MCP 连接管理器。
+    pub mcp: Option<Arc<zhuye_mcp::McpConnectionManager>>,
+    /// 可选共享 slash 命令注册表。
+    pub commands: Option<Arc<crate::commands_registry::CommandRegistry>>,
+    /// 可选嵌套工具执行器（走完整权限、审批与 Hook 管线）。
+    pub nested_executor: Option<Arc<dyn zhuye_tools::NestedToolExecutor>>,
+    /// 可选按线程隔离的溢出工件注册表。
+    pub spill_registry: Option<Arc<zhuye_tools::SpillRegistry>>,
 }
 
 /// 插件挂载后向宿主交回的实体集合(卸载时由 `PluginRuntime` 自动反注册并取消协程)。
@@ -78,6 +90,12 @@ pub struct PluginMountContext {
 pub struct PluginContributions {
     pub hooks: Vec<Arc<dyn zhuye_hooks::Hook>>,
     pub tools: Vec<(PluginToolTrust, Arc<dyn zhuye_tools::Tool>)>,
+    /// 托管的 slash 命令模板（卸载时自动从 `CommandRegistry` 移除）。
+    pub commands: Vec<crate::capabilities::commands::LoadedCommand>,
+    /// 托管的技能元数据（卸载时自动从 `SkillsCatalog` 移除）。
+    pub skills: Vec<zhuye_skills::SkillMeta>,
+    /// 托管的子代理规格（自动注册 spec 与 `call_<role>` 工具并在卸载时清理）。
+    pub subagents: Vec<zhuye_subagent::SubAgentSpec>,
     pub prompt_sections: Vec<Arc<dyn PromptSectionContributor>>,
     pub prompt_transforms: Vec<Arc<dyn PromptTransform>>,
     pub tool_spec_transforms: Vec<Arc<dyn ToolSpecTransform>>,
@@ -90,11 +108,44 @@ pub struct PluginContributions {
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// 进程内 `RuntimePlugin` 只读元信息快照（供宿主诊断、状态查询与依赖排序使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePluginMetadata {
+    pub name: String,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub dependencies: Vec<String>,
+    pub default_enabled: bool,
+    pub mounted: bool,
+}
+
 /// 进程内有状态插件统一接口。
 #[async_trait::async_trait]
 pub trait RuntimePlugin: Send + Sync {
     /// 插件唯一名称(例如 `"model-routing"`),需与 `BUNDLED_PLUGIN_DEFAULTS` 及 `plugins/<name>/plugin.toml` 对齐。
     fn name(&self) -> &str;
+
+    /// 可选语义化版本号。
+    fn version(&self) -> Option<&str> {
+        None
+    }
+
+    /// 可选单行人类可读描述。
+    fn description(&self) -> Option<&str> {
+        None
+    }
+
+    /// 声明前置依赖的 `RuntimePlugin` 名称（宿主按拓扑序挂载、逆序卸载）。
+    fn dependencies(&self) -> &[&str] {
+        &[]
+    }
+
+    /// 可选声明配置 schema（`[plugins.config.<name>]` 将据此填充默认值与校验，无需磁盘 `plugin.toml`）。
+    fn config_schema(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, crate::manifest::UserConfigOption>> {
+        None
+    }
 
     /// 默认开启状态(当 `enabled_plugins` 与 `disabled_plugins` 均未显式提及该插件时使用)。
     fn default_enabled(&self) -> bool {

@@ -102,12 +102,41 @@ mod wit_v3_prompt {
 pub const MAX_KV_KEYS: usize = 64;
 /// 单个 WASM 插件实例的会话期 KV 总字节上限(key + value <= 64 KiB)。
 pub const MAX_KV_TOTAL_BYTES: usize = 64 * 1024;
+/// WASM 工具 `describe.timeout_ms` 允许声明的最大超时上限（5 分钟），防止恶意组件设无穷等待。
+pub const MAX_WASM_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// WASM 插件 KV 配额上限（支持由宿主 `[plugins.wasm]` 配置按需调优）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvLimits {
+    pub max_keys: usize,
+    pub max_total_bytes: usize,
+}
+
+impl Default for KvLimits {
+    fn default() -> Self {
+        Self {
+            max_keys: MAX_KV_KEYS,
+            max_total_bytes: MAX_KV_TOTAL_BYTES,
+        }
+    }
+}
 
 /// WASM 插件跨调用有界 KV 存储（支持会话内存态或原子落盘持久化）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PluginKvStore {
     inner: Arc<Mutex<BTreeMap<String, String>>>,
     persist_path: Option<Arc<PathBuf>>,
+    limits: KvLimits,
+}
+
+impl Default for PluginKvStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            persist_path: None,
+            limits: KvLimits::default(),
+        }
+    }
 }
 
 impl PluginKvStore {
@@ -116,8 +145,25 @@ impl PluginKvStore {
         Self::default()
     }
 
+    /// 使用自定义配额创建有界内存 KV 存储实例。
+    pub fn new_with_limits(limits: KvLimits) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            persist_path: None,
+            limits,
+        }
+    }
+
     /// 打开带原子持久化文件的有界 KV 存储（重启恢复且不超过键数与字节上限）。
     pub fn open_persisted(path: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_persisted_with_limits(path, KvLimits::default())
+    }
+
+    /// 使用自定义配额打开带原子持久化文件的有界 KV 存储。
+    pub fn open_persisted_with_limits(
+        path: impl Into<PathBuf>,
+        limits: KvLimits,
+    ) -> Result<Self, String> {
         let path = path.into();
         let mut map = BTreeMap::new();
         if path.exists() {
@@ -125,13 +171,14 @@ impl PluginKvStore {
                 .map_err(|e| format!("读取持久化 KV {}: {e}", path.display()))?;
             let loaded: BTreeMap<String, String> = serde_json::from_str(&raw)
                 .map_err(|e| format!("解析持久化 KV {}: {e}", path.display()))?;
-            if loaded.len() > MAX_KV_KEYS {
-                return Err(format!("kv key limit exceeded (max {MAX_KV_KEYS})"));
+            if loaded.len() > limits.max_keys {
+                return Err(format!("kv key limit exceeded (max {})", limits.max_keys));
             }
             let total_bytes: usize = loaded.iter().map(|(k, v)| k.len() + v.len()).sum();
-            if total_bytes > MAX_KV_TOTAL_BYTES {
+            if total_bytes > limits.max_total_bytes {
                 return Err(format!(
-                    "kv byte limit exceeded (max {MAX_KV_TOTAL_BYTES} bytes)"
+                    "kv byte limit exceeded (max {} bytes)",
+                    limits.max_total_bytes
                 ));
             }
             map = loaded;
@@ -139,6 +186,7 @@ impl PluginKvStore {
         Ok(Self {
             inner: Arc::new(Mutex::new(map)),
             persist_path: Some(Arc::new(path)),
+            limits,
         })
     }
 
@@ -164,15 +212,18 @@ impl PluginKvStore {
         guard.get(key).cloned()
     }
 
-    /// 写入键值,超出 [`MAX_KV_KEYS`] 或 [`MAX_KV_TOTAL_BYTES`] 时返回错误而不破坏已有数据。
+    /// 写入键值,超出键数或总字节上限时返回错误而不破坏已有数据。
     pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| "kv store mutex poisoned".to_string())?;
         let new_keys = guard.len() + usize::from(!guard.contains_key(key));
-        if new_keys > MAX_KV_KEYS {
-            return Err(format!("kv key limit exceeded (max {MAX_KV_KEYS})"));
+        if new_keys > self.limits.max_keys {
+            return Err(format!(
+                "kv key limit exceeded (max {})",
+                self.limits.max_keys
+            ));
         }
         let prev_bytes = guard
             .get(key)
@@ -185,9 +236,10 @@ impl PluginKvStore {
             .saturating_sub(prev_bytes)
             .saturating_add(key.len())
             .saturating_add(value.len());
-        if next_bytes > MAX_KV_TOTAL_BYTES {
+        if next_bytes > self.limits.max_total_bytes {
             return Err(format!(
-                "kv byte limit exceeded (max {MAX_KV_TOTAL_BYTES} bytes)"
+                "kv byte limit exceeded (max {} bytes)",
+                self.limits.max_total_bytes
             ));
         }
         let prev_val = guard.insert(key.to_string(), value.to_string());
@@ -204,6 +256,36 @@ impl PluginKvStore {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// 枚举当前所有键名（按字典序稳定返回）。
+    pub fn list_keys(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.keys().cloned().collect())
+    }
+
+    /// 清空当前插件 KV 存储中的所有键值（持久化模式下同步原子落盘，失败则回滚）。
+    pub fn clear(&self) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "kv store mutex poisoned".to_string())?;
+        if guard.is_empty() {
+            return Ok(());
+        }
+        let backup = guard.clone();
+        guard.clear();
+        if let Err(err) = self.flush_if_persisted(&guard) {
+            *guard = backup;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 返回当前键数与字节上限配置。
+    pub fn limits(&self) -> KvLimits {
+        self.limits
     }
 
     /// 删除指定键,若原本存在则返回 `true`。
@@ -1019,6 +1101,98 @@ impl zhuye_hooks::Hook for WasmHook {
 
 // ── WasmTool:进程内工具(zhuye-tool 世界)────────────────────────────
 
+/// 从 WASM 工具 `describe()` JSON 解析出的声明与调度元数据。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WasmToolMetadata {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub is_read_only: bool,
+    pub is_concurrency_safe: bool,
+    pub is_deferred: bool,
+    pub always_visible: bool,
+    pub execution_timeout: Option<Duration>,
+    pub risk_level: zhuye_protocol::RiskLevel,
+}
+
+/// 解析并校验 WASM 工具 `describe()` 返回的 JSON（缺省字段保持旧 `@0.1.0`/`@0.2.0` 兼容）。
+pub fn parse_describe_json(desc: &str) -> Result<WasmToolMetadata, WasmError> {
+    if desc.len() > MAX_GUEST_STR_BYTES {
+        return Err(WasmError::Json(format!(
+            "describe 输出超过 {} 字节上限",
+            MAX_GUEST_STR_BYTES
+        )));
+    }
+    let v: serde_json::Value = serde_json::from_str(desc)
+        .map_err(|e| WasmError::Json(format!("describe 非法 JSON: {e}")))?;
+    let name = v
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if name.is_empty() {
+        return Err(WasmError::Json("describe 缺 name".into()));
+    }
+    let description = v
+        .get("description")
+        .and_then(|d| d.as_str())
+        .unwrap_or_default()
+        .to_string();
+    // parameters 缺省给空 object 而非 JSON null —— OpenAI / Anthropic
+    // 的工具 schema 字段要求 object,null 会被 provider 拒单。
+    let parameters = match v.get("parameters") {
+        Some(p) if p.is_object() => p.clone(),
+        Some(p) => {
+            return Err(WasmError::Json(format!(
+                "describe.parameters 必须是 JSON object:{p}"
+            )));
+        }
+        None => serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let is_read_only = v
+        .get("is_read_only")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_concurrency_safe = v
+        .get("is_concurrency_safe")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_deferred = v
+        .get("is_deferred")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let always_visible = v
+        .get("always_visible")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let execution_timeout = v
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|ms| *ms > 0)
+        .map(|ms| Duration::from_millis(ms).min(MAX_WASM_TOOL_TIMEOUT));
+    let risk_level = match v
+        .get("risk_level")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("low") => zhuye_protocol::RiskLevel::Low,
+        Some("high") => zhuye_protocol::RiskLevel::High,
+        _ => zhuye_protocol::RiskLevel::Medium,
+    };
+    Ok(WasmToolMetadata {
+        name,
+        description,
+        parameters,
+        is_read_only,
+        is_concurrency_safe,
+        is_deferred,
+        always_visible,
+        execution_timeout,
+        risk_level,
+    })
+}
+
 /// 进程内 WASM 工具:实现 [`zhuye_tools::Tool`]。声明来自组件的
 /// `describe()`;执行走 `invoke()`(超时 → `is_error`)。
 pub struct WasmTool {
@@ -1028,6 +1202,11 @@ pub struct WasmTool {
     /// 组件 describe() 的描述(manifest 覆盖可能改写;loader 读取)。
     pub description: String,
     parameters: serde_json::Value,
+    is_read_only: bool,
+    is_concurrency_safe: bool,
+    is_deferred: bool,
+    always_visible: bool,
+    risk_level: zhuye_protocol::RiskLevel,
     deadline: Duration,
     /// 合并默认值与 `[plugins.config.<name>]` 后的 JSON 配置字符串(透传给 `host-context::get-config`)。
     config_json: Arc<String>,
@@ -1127,45 +1306,23 @@ impl WasmTool {
         .await
         .map_err(|e| WasmError::Call(format!("describe blocking join: {e}")))??;
         // 返回构造继续下方的 JSON 解析，注意重新打包 Arc<String> 写入实例字段。
-        if desc.len() > MAX_GUEST_STR_BYTES {
-            return Err(WasmError::Json(format!(
-                "describe 输出超过 {} 字节上限",
-                MAX_GUEST_STR_BYTES
-            )));
-        }
-        let v: serde_json::Value = serde_json::from_str(&desc)
-            .map_err(|e| WasmError::Json(format!("describe 非法 JSON: {e}")))?;
-        let name = v
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if name.is_empty() {
-            return Err(WasmError::Json("describe 缺 name".into()));
-        }
-        let description = v
-            .get("description")
-            .and_then(|d| d.as_str())
-            .unwrap_or_default()
-            .to_string();
-        // parameters 缺省给空 object 而非 JSON null —— OpenAI / Anthropic
-        // 的工具 schema 字段要求 object,null 会被 provider 拒单。
-        let parameters = match v.get("parameters") {
-            Some(p) if p.is_object() => p.clone(),
-            Some(p) => {
-                return Err(WasmError::Json(format!(
-                    "describe.parameters 必须是 JSON object:{p}"
-                )));
-            }
-            None => serde_json::json!({"type": "object", "properties": {}}),
-        };
+        let meta = parse_describe_json(&desc)?;
+        let deadline = meta
+            .execution_timeout
+            .unwrap_or(DEFAULT_CALL_DEADLINE)
+            .min(MAX_WASM_TOOL_TIMEOUT);
         Ok(Self {
             component,
             pre: pre_cell,
-            name,
-            description,
-            parameters,
-            deadline: DEFAULT_CALL_DEADLINE,
+            name: meta.name,
+            description: meta.description,
+            parameters: meta.parameters,
+            is_read_only: meta.is_read_only,
+            is_concurrency_safe: meta.is_concurrency_safe,
+            is_deferred: meta.is_deferred,
+            always_visible: meta.always_visible,
+            risk_level: meta.risk_level,
+            deadline,
             config_json,
             kv_store,
             http_config,
@@ -1193,9 +1350,15 @@ impl WasmTool {
         self
     }
 
-    /// 自定义 deadline(测试用)。
+    /// 自定义 deadline（同时作为 `execution_timeout` 上限提示；测试与 manifest 覆盖用）。
     pub fn with_deadline(mut self, d: Duration) -> Self {
-        self.deadline = d;
+        self.deadline = d.min(MAX_WASM_TOOL_TIMEOUT);
+        self
+    }
+
+    /// 供 manifest 覆盖或测试显式设置只读/并发安全提示（仍受外部工具 `floor = Prompt` 夹紧）。
+    pub fn with_concurrency_safe(mut self, safe: bool) -> Self {
+        self.is_concurrency_safe = safe;
         self
     }
 
@@ -1273,8 +1436,28 @@ impl zhuye_tools::Tool for WasmTool {
         self.parameters.clone()
     }
 
+    fn always_visible(&self) -> bool {
+        self.always_visible
+    }
+
+    fn is_deferred(&self) -> bool {
+        self.is_deferred
+    }
+
     fn is_concurrency_safe(&self) -> bool {
-        false
+        self.is_concurrency_safe
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.is_read_only
+    }
+
+    fn risk_level(&self, _args: &serde_json::Value) -> zhuye_protocol::RiskLevel {
+        self.risk_level
+    }
+
+    fn execution_timeout(&self, _args: &serde_json::Value) -> Option<Duration> {
+        Some(self.deadline)
     }
 
     async fn execute(
@@ -1820,6 +2003,11 @@ mod contract_tests {
             name: "dummy".into(),
             description: "dummy".into(),
             parameters: serde_json::json!({"type": "object"}),
+            is_read_only: false,
+            is_concurrency_safe: false,
+            is_deferred: false,
+            always_visible: false,
+            risk_level: zhuye_protocol::RiskLevel::Medium,
             deadline: DEFAULT_CALL_DEADLINE,
             config_json: Arc::new("{}".into()),
             kv_store: PluginKvStore::new(),
@@ -2108,5 +2296,70 @@ mod v3_security_tests {
         assert_eq!(parsed["body"], "hello");
         assert_eq!(parsed["truncated"], false);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn host_http_intersect_allowlist_never_expands_host_policy() {
+        let deny_host = HostHttpConfig::default();
+        let eff = deny_host.intersect_allowlist(&["api.example.com".into()]);
+        assert_eq!(eff.policy, zhuye_sandbox::EgressPolicy::DenyAll);
+
+        let host = HostHttpConfig::allowlist(vec!["*.example.com".into(), "docs.rs".into()]);
+        let eff2 = host.intersect_allowlist(&["api.example.com".into(), "evil.org".into()]);
+        assert!(eff2.policy.check("api.example.com").allowed);
+        assert!(!eff2.policy.check("evil.org").allowed);
+        assert!(!eff2.policy.check("docs.rs").allowed);
+
+        // 插件未声明域名时恒 DenyAll。
+        let eff3 = host.intersect_allowlist(&[]);
+        assert_eq!(eff3.policy, zhuye_sandbox::EgressPolicy::DenyAll);
+    }
+
+    #[test]
+    fn describe_json_parses_optional_tool_metadata_and_clamps_timeout() {
+        let meta = parse_describe_json(
+            r#"{
+                "name": "kv_reader",
+                "description": "read kv",
+                "is_read_only": true,
+                "is_concurrency_safe": true,
+                "is_deferred": true,
+                "always_visible": false,
+                "timeout_ms": 999999999,
+                "risk_level": "high"
+            }"#,
+        )
+        .expect("应成功解析扩展 metadata");
+        assert!(meta.is_read_only);
+        assert!(meta.is_concurrency_safe);
+        assert!(meta.is_deferred);
+        assert!(!meta.always_visible);
+        assert_eq!(meta.risk_level, zhuye_protocol::RiskLevel::High);
+        assert_eq!(meta.execution_timeout, Some(MAX_WASM_TOOL_TIMEOUT));
+
+        // 缺省字段维持向后兼容默认值。
+        let minimal = parse_describe_json(r#"{"name": "basic"}"#).unwrap();
+        assert!(!minimal.is_read_only);
+        assert!(!minimal.is_concurrency_safe);
+        assert!(!minimal.is_deferred);
+        assert!(!minimal.always_visible);
+        assert_eq!(minimal.risk_level, zhuye_protocol::RiskLevel::Medium);
+        assert_eq!(minimal.execution_timeout, None);
+    }
+
+    #[test]
+    fn kv_store_supports_custom_limits_list_keys_and_clear() {
+        let kv = PluginKvStore::new_with_limits(KvLimits {
+            max_keys: 2,
+            max_total_bytes: 32,
+        });
+        kv.set("b", "2").unwrap();
+        kv.set("a", "1").unwrap();
+        assert_eq!(kv.list_keys(), vec!["a", "b"]);
+        assert!(kv.set("c", "3").is_err(), "超出自定义 max_keys=2 应拒写");
+        kv.clear().unwrap();
+        assert!(kv.is_empty());
+        kv.set("c", "3").unwrap();
+        assert_eq!(kv.list_keys(), vec!["c"]);
     }
 }

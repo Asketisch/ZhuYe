@@ -555,3 +555,156 @@ async fn serve_handshake_emits_plugins_configured_before_session_configured_and_
     let _ = expect_event(&mut rx, |m| matches!(m, EventMsg::ShutdownComplete)).await;
     serve_task.await.unwrap().unwrap();
 }
+
+/// 验证 Phase 3 新增的 serve-local 插件与提示词/命令控制面 Op。
+#[tokio::test]
+async fn serve_handles_plugin_control_plane_and_remote_sections_commands() {
+    let thread = minimal_thread(vec![]);
+    let tools = thread.tools().clone();
+    let (r, mut w) = tokio::io::duplex(64 * 1024);
+    let (tx, mut rx) = mpsc::channel::<Event>(64);
+    let skills = Arc::new(zhuye_skills::SkillsCatalog::new());
+    let factory = Arc::new(zhuye_subagent::SubAgentFactory::new(
+        zhuye_protocol::ThreadId::new(),
+        "mock/test",
+        Arc::clone(thread.registry()),
+        None,
+        Arc::clone(&tools),
+        thread.cancel_token().clone(),
+        None,
+    ));
+    let (mcp_tx, _mcp_rx) = mpsc::channel::<zhuye_mcp::McpLifecycleEvent>(16);
+    let mcp = Arc::new(zhuye_mcp::McpConnectionManager::new(mcp_tx));
+    let shared_rt = zhuye_plugin::bootstrap_plugins_v2(
+        Arc::clone(&tools),
+        thread.hook_engine(),
+        mcp,
+        skills,
+        factory,
+        zhuye_plugin::PluginBootstrapOptions {
+            workspace: std::env::temp_dir(),
+            session_id: zhuye_protocol::ThreadId::new(),
+            model_registry: Arc::clone(thread.registry()),
+            enabled_plugins: Vec::new(),
+            disabled_plugins: Vec::new(),
+            plugin_configs: std::collections::HashMap::new(),
+            event_tx: None,
+            runtime_plugins: Vec::new(),
+            prompt_sections_sink: Some(thread.plugin_prompt_sections_handle()),
+            traffic_transforms_sink: Some(thread.plugin_traffic_transforms_handle()),
+            extra: zhuye_plugin::RuntimePluginExtras {
+                sinks: zhuye_plugin::RuntimePluginSinks {
+                    capabilities: Some(thread.plugin_capabilities_handle()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+
+    let rt_probe = Arc::clone(&shared_rt);
+    let serve_task = tokio::spawn(serve_session(thread.clone(), tools, shared_rt, r, tx));
+    let _ = expect_event(&mut rx, |m| matches!(m, EventMsg::SessionConfigured(_))).await;
+
+    // 1. 注册远程提示词段并验证写入 sink，随后反注册。
+    send_sub(
+        &mut w,
+        &Submission::with_id(
+            "ps-1",
+            Op::RegisterPromptSection {
+                section_id: "sdk:policy".into(),
+                placement: "dynamic_reminder".into(),
+                content: "保持回复简洁".into(),
+            },
+        ),
+    )
+    .await;
+    // 2. 注册远程纯内存 slash 命令并验证可展开，随后反注册。
+    send_sub(
+        &mut w,
+        &Submission::with_id(
+            "cmd-1",
+            Op::RegisterCommands {
+                commands: vec![zhuye_protocol::RemoteCommandSpec {
+                    name: "sdk:hi".into(),
+                    description: Some("远程命令".into()),
+                    body: "你好 $ARGUMENTS".into(),
+                }],
+            },
+        ),
+    )
+    .await;
+    // 3. 触发一次 SetPluginEnabled 与 ReloadPlugins，验证回传最新 PluginState 且不丢远程段落。
+    send_sub(
+        &mut w,
+        &Submission::with_id(
+            "sp-1",
+            Op::SetPluginEnabled {
+                plugin_id: "goal-mode".into(),
+                enabled: false,
+            },
+        ),
+    )
+    .await;
+    let st = expect_event(&mut rx, |m| matches!(m, EventMsg::PluginState(_))).await;
+    let EventMsg::PluginState(ps) = st else {
+        unreachable!()
+    };
+    assert!(ps.disabled_plugins.iter().any(|d| d == "goal-mode"));
+    assert!(
+        thread
+            .plugin_prompt_sections_handle()
+            .read()
+            .iter()
+            .any(|s| s.section_id() == "sdk:policy")
+    );
+    {
+        let guard = rt_probe.lock().await;
+        let reg = guard.as_ref().unwrap().commands_registry();
+        let expanded = zhuye_plugin::expand_user_input("/sdk:hi 世界", &reg)
+            .expect("远程命令应可展开")
+            .expect("展开成功");
+        assert_eq!(expanded.body, "你好 世界");
+    }
+
+    send_sub(
+        &mut w,
+        &Submission::with_id("rp-1", Op::ReloadPlugins { immediate: true }),
+    )
+    .await;
+    let _ = expect_event(&mut rx, |m| matches!(m, EventMsg::PluginState(_))).await;
+    assert!(
+        thread
+            .plugin_prompt_sections_handle()
+            .read()
+            .iter()
+            .any(|s| s.section_id() == "sdk:policy"),
+        "ReloadPlugins 后远程提示词段必须保留"
+    );
+
+    send_sub(
+        &mut w,
+        &Submission::with_id(
+            "ps-2",
+            Op::UnregisterPromptSection {
+                section_id: "sdk:policy".into(),
+            },
+        ),
+    )
+    .await;
+    send_sub(
+        &mut w,
+        &Submission::with_id(
+            "cmd-2",
+            Op::UnregisterCommands {
+                names: vec!["sdk:hi".into()],
+            },
+        ),
+    )
+    .await;
+    send_sub(&mut w, &Submission::with_id("s-2", Op::Shutdown)).await;
+    let _ = expect_event(&mut rx, |m| matches!(m, EventMsg::ShutdownComplete)).await;
+    serve_task.await.unwrap().unwrap();
+    assert!(thread.plugin_prompt_sections_handle().read().is_empty());
+}

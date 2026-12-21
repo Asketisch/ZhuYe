@@ -576,6 +576,21 @@ fn mount_sync_runtime_plugins_inner(
             .get(name)
             .cloned()
             .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        let slug: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let plugin_data_dir = zhuye_config::data_dir()
+            .unwrap_or_else(|| workspace.join(".zhuye"))
+            .join("plugin-data")
+            .join(&slug);
+        let project_data_dir = workspace.join(".zhuye").join("plugin-data").join(&slug);
         let ctx = zhuye_plugin::PluginMountContext {
             plugin_id: name.to_string(),
             config,
@@ -593,6 +608,12 @@ fn mount_sync_runtime_plugins_inner(
             permission_mode: perm_mode.clone(),
             extra_prompt_dirs: extra_prompt_dirs.clone(),
             initial_prompt_selection: initial_prompt_selection.clone(),
+            plugin_data_dir,
+            project_data_dir,
+            mcp: None,
+            commands: None,
+            nested_executor: Some(thread.nested_tool_executor()),
+            spill_registry: Some(thread.spill_registry()),
         };
         let mut fut = std::pin::pin!(plugin.mount(ctx));
         let mut task_cx = std::task::Context::from_waker(waker);
@@ -623,6 +644,25 @@ fn mount_sync_runtime_plugins_inner(
                     if always_visible {
                         skills.add_always_on_tools([tool_name]);
                     }
+                }
+                if !contrib.skills.is_empty() {
+                    let tagged: Vec<zhuye_skills::SkillMeta> = contrib
+                        .skills
+                        .into_iter()
+                        .map(|mut s| {
+                            s.plugin_id = Some(name.to_string());
+                            s
+                        })
+                        .collect();
+                    skills.add_plugin_skills(name, &tagged);
+                }
+                for spec in contrib.subagents {
+                    factory.register_plugin_spec(name, spec.clone());
+                    let tool = Arc::new(zhuye_subagent::CallSubAgentTool::new(
+                        Arc::clone(&factory),
+                        spec,
+                    ));
+                    tools.register_plugin_tool(name, tool);
                 }
                 prompt_sections.extend(contrib.prompt_sections);
                 traffic_transforms.extend(contrib.traffic_transforms);

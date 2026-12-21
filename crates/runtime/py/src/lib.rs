@@ -166,6 +166,59 @@ impl PyZhuyeBuilder {
         })
     }
 
+    #[pyo3(signature = (name, config))]
+    /// 设置单个插件的配置 JSON（字符串或 Python dict，对应 `[plugins.config.<name>]`）。
+    fn plugin_config(
+        &self,
+        py: Python<'_>,
+        name: String,
+        config: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let cfg_json = if let Ok(s) = config.extract::<String>() {
+            s
+        } else {
+            PyModule::import(py, "json")?
+                .call_method1("dumps", (config,))?
+                .extract::<String>()?
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&cfg_json)
+            .map_err(|e| PyValueError::new_err(format!("无效 plugin_config JSON: {e}")))?;
+        Ok(Self {
+            inner: self.inner.clone().with_plugin_config(name, parsed),
+        })
+    }
+
+    #[pyo3(signature = (mode, trusted_public_keys=None, http_allowlist=None, persist_kv=false))]
+    /// 配置 WASM `@0.3.0` 签名信任策略、受控出站 HTTP 域名白名单与 KV 持久化。
+    fn wasm_config(
+        &self,
+        mode: &str,
+        trusted_public_keys: Option<Vec<String>>,
+        http_allowlist: Option<Vec<String>>,
+        persist_kv: bool,
+    ) -> PyResult<Self> {
+        let trust_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => zhuye::WasmTrustMode::Off,
+            "optional_verified" => zhuye::WasmTrustMode::OptionalVerified,
+            "require_signature" => zhuye::WasmTrustMode::RequireSignature,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "未知 wasm trust_mode: {other}（支持 off / optional_verified / require_signature）"
+                )));
+            }
+        };
+        let cfg = zhuye::PluginWasmConfig {
+            trust_mode,
+            trusted_public_keys: trusted_public_keys.unwrap_or_default(),
+            http_allowlist: http_allowlist.unwrap_or_default(),
+            persist_kv,
+            ..Default::default()
+        };
+        Ok(Self {
+            inner: self.inner.clone().with_wasm_config(cfg),
+        })
+    }
+
     #[pyo3(signature = (dir))]
     /// 追加额外技能扫描目录。
     fn skills_dir(&self, dir: String) -> Self {
@@ -265,6 +318,15 @@ impl PyZhuye {
     /// 是否启用 approvals。
     fn approvals_enabled(&self) -> bool {
         self.inner.thread().config().approvals
+    }
+
+    /// 返回当前生效插件清单与受控 UI 插槽提示快照（JSON 解码后的 Python `dict`）。
+    fn plugin_capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cap = self.inner.plugin_capabilities();
+        let json_str = serde_json::to_string(&cap).map_err(|e| {
+            PyRuntimeError::new_err(format!("序列化 plugin_capabilities 失败: {e}"))
+        })?;
+        PyModule::import(py, "json")?.call_method1("loads", (json_str,))
     }
 
     /// 同步运行一轮 turn。返回 `RunResult`(`text` / `status` / token 用量 /

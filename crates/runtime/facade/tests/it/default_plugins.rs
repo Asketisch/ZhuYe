@@ -151,3 +151,63 @@ async fn default_runtime_plugins_mount_all_capabilities_and_support_hot_disable(
     assert!(tools.get("arena_compare").is_none());
     assert!(transforms_sink.read().is_empty());
 }
+
+/// 门面完备性回归：外部 Rust 插件仅依赖 `zhuye::*`（不直接引 `zhuye_plugin`）即可完整实现
+/// `RuntimePlugin` 并访问 `PluginMountContext`、`PluginContributions`、`ExtensionHostBridge` 新方法。
+#[tokio::test]
+async fn facade_exports_complete_runtime_plugin_spi() {
+    use std::sync::Arc;
+    use zhuye::{
+        PluginContributions, PluginMountContext, PluginWasmConfig, RuntimePlugin, SectionPlacement,
+        WasmTrustMode, Zhuye,
+    };
+
+    struct FacadeOnlyPlugin;
+
+    #[async_trait::async_trait]
+    impl RuntimePlugin for FacadeOnlyPlugin {
+        fn name(&self) -> &str {
+            "facade-only-demo"
+        }
+        fn version(&self) -> Option<&str> {
+            Some("0.2.0")
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
+            assert_eq!(ctx.config["mode"], "strict");
+            if let Some(host) = &ctx.host_bridge {
+                let _ = host.session_usage();
+                let _ = host.token_budget();
+                let _ = host.current_effort();
+                let _ = host.list_tool_specs();
+            }
+            let _ = SectionPlacement::DynamicReminder;
+            Ok(PluginContributions::default())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Zhuye::builder("mock/test-model")
+        .workspace(tmp.path())
+        .without_rollout()
+        .with_plugin_config("facade-only-demo", serde_json::json!({ "mode": "strict" }))
+        .with_wasm_config(PluginWasmConfig {
+            trust_mode: WasmTrustMode::OptionalVerified,
+            ..Default::default()
+        })
+        .with_extra_plugin_dir(tmp.path())
+        .with_runtime_plugin(Arc::new(FacadeOnlyPlugin))
+        .build_async()
+        .await
+        .expect("build_async should mount facade-only plugin");
+
+    assert!(
+        agent
+            .plugin_capabilities()
+            .active_plugins
+            .iter()
+            .any(|p| p == "facade-only-demo")
+    );
+}

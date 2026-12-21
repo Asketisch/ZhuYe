@@ -122,6 +122,7 @@ fn scan_user_dir(current: &Path, out: &mut Vec<LoadedCommand>) {
                 name: stem.to_string(),
                 file_path: path,
                 description,
+                inline_body: None,
             });
         }
     }
@@ -171,8 +172,12 @@ pub fn expand_user_input(
     }))
 }
 
-/// 展开单个命令:读 md → 剥 frontmatter → 替换参数占位符。
+/// 展开单个命令:优先使用 `inline_body`，否则读 md → 剥 frontmatter → 替换参数占位符。
 pub fn expand_command(command: &LoadedCommand, args: &str) -> Result<String, ExpandError> {
+    if let Some(inline) = command.inline_body.as_deref() {
+        let body = strip_frontmatter(inline);
+        return Ok(substitute_args(body, args));
+    }
     let raw = std::fs::read_to_string(&command.file_path)?;
     let body = strip_frontmatter(&raw);
     Ok(substitute_args(body, args))
@@ -271,6 +276,7 @@ mod tests {
                 name: name.to_string(),
                 file_path: path,
                 description: None,
+                inline_body: None,
             },
         )
     }
@@ -398,6 +404,7 @@ mod tests {
                 name: "demo:hello".into(),
                 file_path: dir.path().join("hello.md"),
                 description: None,
+                inline_body: None,
             }],
         );
         assert!(r.lookup("demo:hello").is_some());

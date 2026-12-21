@@ -193,6 +193,34 @@ pub fn thread_runtime_plugin_extras(
     thread_runtime_plugin_extras_with_selection(thread, cfg, None)
 }
 
+/// 将 `config::PluginWasmConfig` 投影为 `plugin::WasmHostPolicy`（默认保守关闭，无反向依赖）。
+pub fn wasm_host_policy_from_config(cfg: &ZhuyeConfig) -> zhuye_plugin::WasmHostPolicy {
+    let w = &cfg.plugins.wasm;
+    let trust_policy = match w.trust_mode {
+        zhuye_config::WasmTrustMode::Off => zhuye_plugin::PluginWasmTrustPolicy::Off,
+        zhuye_config::WasmTrustMode::OptionalVerified => {
+            zhuye_plugin::PluginWasmTrustPolicy::OptionalVerified {
+                trusted_public_keys_hex: w.trusted_public_keys.clone(),
+            }
+        }
+        zhuye_config::WasmTrustMode::RequireSignature => {
+            zhuye_plugin::PluginWasmTrustPolicy::RequireSignature {
+                trusted_public_keys_hex: w.trusted_public_keys.clone(),
+            }
+        }
+    };
+    zhuye_plugin::WasmHostPolicy {
+        trust_policy,
+        http_allowlist: w.http_allowlist.clone(),
+        http_timeout_secs: w.http_timeout_secs,
+        http_max_response_bytes: w.http_max_response_bytes,
+        persist_kv: w.persist_kv,
+        kv_dir: zhuye_plugin::default_plugins_root().map(|p| p.join("kv")),
+        max_kv_keys: w.max_kv_keys,
+        max_kv_total_bytes: w.max_kv_total_bytes,
+    }
+}
+
 /// 在 [`thread_runtime_plugin_extras`] 基础上显式注入启动/恢复期提示词选择策略。
 pub fn thread_runtime_plugin_extras_with_selection(
     thread: &AgentThread,
@@ -217,6 +245,10 @@ pub fn thread_runtime_plugin_extras_with_selection(
         },
         extra_prompt_dirs: tcfg.m4.as_ref().map_or_default(|m| m.prompt_dirs.clone()),
         initial_prompt_selection,
+        wasm_policy: wasm_host_policy_from_config(cfg),
+        extra_plugin_dirs: Vec::new(),
+        nested_executor: Some(thread.nested_tool_executor()),
+        spill_registry: Some(thread.spill_registry()),
     }
 }
 

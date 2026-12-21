@@ -91,7 +91,7 @@ lib 门面 / SDK:
 - `tool_call_args_delta`(流式工具参数增量);
 - `submission_closed`(非 turn 操作确定性收尾)；
 - `workspace_changes`（`WorkspaceChangesEvent`，回合收敛交付物与工作区 git diff 汇总）；
-- `QueryPlugins` / `PluginsConfigured` / `PluginState`（39 个 `Op` / 76 个 `EventMsg` 变体；握手广播与实时查询当前生效插件与 `PluginProfile` 快照）；
+- `QueryPlugins` / `PluginsConfigured` / `PluginState`（46 个 `Op` / 76 个 `EventMsg` 变体；握手广播与实时查询当前生效插件与 `PluginProfile` 快照）；
 - `ReviewDecision::ApproveEdited`（工具审批前修改参数并重跑门禁检验）。
 
 完整 wire 语义、握手、并发顺序、远程工具执行流、退出与错误格式见

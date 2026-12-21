@@ -536,6 +536,127 @@ pub fn show_manifest(id_str: &str) -> anyhow::Result<()> {
     Err(anyhow!("plugin '{}' not installed", target.display))
 }
 
+/// `zhuye plugin validate <path> [--strict]` —— 校验插件目录的 manifest（未知字段、越界路径、重复 ID 与配置默认值约束）。
+pub fn validate(path: &Path, strict: bool) -> anyhow::Result<()> {
+    let issues = zhuye_plugin::PluginManifest::validate_dir(path)
+        .with_context(|| format!("failed to validate plugin at {}", path.display()))?;
+    let mut err_count = 0usize;
+    let mut warn_count = 0usize;
+    for issue in &issues {
+        let level = match issue.severity {
+            zhuye_plugin::ManifestIssueSeverity::Error => {
+                err_count += 1;
+                "ERROR"
+            }
+            zhuye_plugin::ManifestIssueSeverity::Warning => {
+                warn_count += 1;
+                "WARN"
+            }
+        };
+        println!("[{level}] {}: {}", issue.field, issue.message);
+    }
+    if err_count > 0 || (strict && warn_count > 0) {
+        return Err(anyhow!(
+            "plugin validation failed: {err_count} error(s), {warn_count} warning(s)"
+        ));
+    }
+    println!(
+        "ok: {} ({err_count} error(s), {warn_count} warning(s))",
+        path.display()
+    );
+    Ok(())
+}
+
+/// `zhuye plugin new <name> [--template declarative|wasm-rust|mcp] [--dir <parent>]` —— 生成插件脚手架。
+pub fn scaffold_new(name: &str, template: &str, parent_dir: &Path) -> anyhow::Result<PathBuf> {
+    let trimmed = name.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(anyhow!(
+            "invalid plugin name '{name}': use lowercase letters, digits, '-' or '_'"
+        ));
+    }
+    let root = parent_dir.join(&trimmed);
+    if root.exists() {
+        return Err(anyhow!(
+            "target directory already exists: {}",
+            root.display()
+        ));
+    }
+    let tmpl = template.trim().to_ascii_lowercase();
+    match tmpl.as_str() {
+        "declarative" => {
+            std::fs::create_dir_all(root.join("commands"))?;
+            std::fs::create_dir_all(root.join("skills").join(&trimmed))?;
+            std::fs::create_dir_all(root.join("hooks"))?;
+            std::fs::write(
+                root.join("plugin.toml"),
+                format!(
+                    "name = \"{trimmed}\"\nversion = \"0.1.0\"\ndescription = \"{trimmed} plugin\"\ncommands = \"./commands\"\nskills = \"./skills\"\nhooks = \"./hooks/hooks.json\"\n"
+                ),
+            )?;
+            std::fs::write(
+                root.join("commands/hello.md"),
+                "---\ndescription: 示例命令\n---\n你好，$ARGUMENTS！\n",
+            )?;
+            std::fs::write(
+                root.join("skills").join(&trimmed).join("SKILL.md"),
+                format!(
+                    "---\nname: {trimmed}\ndescription: {trimmed} 示例技能\n---\n\n在此编写按需加载的操作手册。\n"
+                ),
+            )?;
+            std::fs::write(root.join("hooks/hooks.json"), "{\n  \"hooks\": {}\n}\n")?;
+        }
+        "wasm-rust" => {
+            std::fs::create_dir_all(root.join("src"))?;
+            std::fs::create_dir_all(root.join("bin"))?;
+            let crate_name = trimmed.replace('-', "_");
+            std::fs::write(
+                root.join("plugin.toml"),
+                format!(
+                    "name = \"{trimmed}\"\nversion = \"0.1.0\"\ndescription = \"{trimmed} WASM plugin\"\n\n[[wasm_tools]]\npath = \"bin/{crate_name}.wasm\"\nname = \"{crate_name}_tool\"\ndescription = \"示例 WASM 工具\"\n\n[permissions]\nnetwork_allowlist = []\npersist_kv = false\n"
+                ),
+            )?;
+            std::fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{trimmed}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nwit-bindgen = \"0.40\"\n\n[workspace]\n"
+                ),
+            )?;
+            std::fs::write(
+                root.join("src/lib.rs"),
+                "// 使用 `zhuye:plugin/zhuye-tool@0.3.0` 世界实现并编译至 wasm32-wasip2\n// 参见 docs/plugins/dev-guide.md §4。\n",
+            )?;
+        }
+        "mcp" => {
+            std::fs::create_dir_all(root.join("bin"))?;
+            std::fs::write(
+                root.join("plugin.toml"),
+                format!(
+                    "name = \"{trimmed}\"\nversion = \"0.1.0\"\ndescription = \"{trimmed} MCP plugin\"\nmcp_servers = \"./.mcp.json\"\n"
+                ),
+            )?;
+            std::fs::write(
+                root.join(".mcp.json"),
+                format!(
+                    "{{\n  \"mcpServers\": {{\n    \"{trimmed}\": {{\n      \"command\": \"${{PLUGIN_ROOT}}/bin/{trimmed}-mcp\",\n      \"args\": [],\n      \"timeout_secs\": 30\n    }}\n  }}\n}}\n"
+                ),
+            )?;
+        }
+        other => {
+            return Err(anyhow!(
+                "unknown template '{other}': expected declarative, wasm-rust, or mcp"
+            ));
+        }
+    }
+    println!("created {tmpl} plugin scaffold at {}", root.display());
+    println!("Run `zhuye plugin validate {}` to verify.", root.display());
+    Ok(root)
+}
+
 // ── marketplace 子命令(Phase D)────────────────────────
 
 /// `zhuye plugin marketplace ls` —— 列已知 marketplace。

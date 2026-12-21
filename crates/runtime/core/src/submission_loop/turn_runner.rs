@@ -598,6 +598,16 @@ async fn resolve_user_prompt_hook(
         return None;
     }
     let resolved = decision.resolve();
+    for payload in resolved.emitted_events {
+        match serde_json::from_value::<EventMsg>(payload) {
+            Ok(msg) => {
+                let _ = turn_tx.send(Event::new(sub_id.to_string(), msg)).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "UserPromptSubmit 插件发出的 EventMsg 反序列化失败，已忽略");
+            }
+        }
+    }
     if let Some(reason) = resolved.deny_reason {
         tracing::info!(reason = %reason, "UserPromptSubmit denied; rejecting turn");
         shared.active_turns.lock().remove(&turn_id);
@@ -625,6 +635,13 @@ async fn resolve_user_prompt_hook(
             ))
             .await;
         return None;
+    }
+    if let Some(mode) = resolved.permission_override {
+        // 允许 UserPromptSubmit 钩子在放行回合前切换有效权限模式（持久化跟随会话状态）。
+        shared
+            .host_bridge()
+            .set_permission_mode(mode, Some(sub_id), false)
+            .await;
     }
     if !resolved.injected.is_empty() {
         let guidance = resolved

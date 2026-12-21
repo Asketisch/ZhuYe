@@ -880,3 +880,35 @@ fn show_manifest_handles_claude_plugin_json_and_builtin() {
     fs::write(&mgr_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
     show_manifest("ext-c@mkt").unwrap();
 }
+
+#[test]
+fn scaffold_new_and_validate_roundtrip_all_templates() {
+    let dir = TempDir::new().unwrap();
+    for tmpl in ["declarative", "mcp"] {
+        let root = scaffold_new(&format!("demo-{tmpl}"), tmpl, dir.path()).unwrap();
+        validate(&root, true).expect("脚手架产物必须通过严格校验");
+    }
+    let wasm_root = scaffold_new("demo-wasm-rust", "wasm-rust", dir.path()).unwrap();
+    assert!(
+        validate(&wasm_root, false).is_ok(),
+        "未编译 wasm 产物时非 strict 校验应放行（仅告警路径不存在）"
+    );
+    assert!(
+        validate(&wasm_root, true).is_err(),
+        "未编译 wasm 产物时 strict 校验应拒绝"
+    );
+    fs::write(wasm_root.join("bin/demo_wasm_rust.wasm"), b"stub").unwrap();
+    validate(&wasm_root, true).expect("补齐 wasm 产物后应通过严格校验");
+    let bad = dir.path().join("bad-plugin");
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(
+        bad.join("plugin.toml"),
+        "name = \"bad\"\nunknown_key = 123\n",
+    )
+    .unwrap();
+    assert!(validate(&bad, false).is_ok(), "仅警告时非 strict 放行");
+    assert!(
+        validate(&bad, true).is_err(),
+        "strict 模式遇到未知键必须报错"
+    );
+}

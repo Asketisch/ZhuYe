@@ -244,6 +244,8 @@ const event = await agent.nextGlobalEvent({ timeoutMs: 5_000 });  // 无事件�
 | 工具 | `register_tools` / `unregister_tools` / `tool_execution_output_delta` / `tool_execution_response` | 远程工具注册、动态卸除与执行中流式增量上报（通常经 `registerTool()` 封装） |
 | 钩子 | `register_hooks` / `unregister_hooks` / `hook_invocation_response` | **新增(additive)**:注册客户端托管远程钩子，并对 `hook_invocation_request` 回传 JSON 裁决 |
 | 定制 | `custom` | **新增(additive)**:开放定制 `Op::Custom`（由插件处理或回传 `custom` 事件） |
+| 插件管控 | `set_plugin_enabled` / `update_plugin_config` / `reload_plugins` | **新增(additive, serve-local)**:运行期启停插件、热更新配置与触发重载 |
+| 远程提示词与命令 | `register_prompt_section` / `unregister_prompt_section` / `register_commands` / `unregister_commands` | **新增(additive, serve-local)**:客户端动态注入提示词段落与纯内存 slash 命令 |
 | 扩展 | `rescan_extensions` | **v1.x 新增**:运行时重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;插件注入不受影响);回 `extensions_rescanned`(skills 计数,commands 恒 false) |
 | 安全 | `query_guard_stats` | **F01 新增**:查询 prompt_guard 裁决统计(定义侧/输出侧的 block 与 review 四计数);回 `guard_stats` |
 | 插件 | `query_plugins` | **新增(additive)**:查询当前会话生效 `profile`、`active_plugins` 与 `disabled_plugins`;回 `plugin_state` 并以 `submission_closed` 收尾 |

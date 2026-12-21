@@ -290,6 +290,7 @@ impl<'a> ToolAuthorizer<'a> {
         if let Some(reason) = resolved.ask_reason {
             hook_ask_reason = Some(reason);
         }
+        forward_emitted_hook_events(ctx.event_forwarder.as_deref(), resolved.emitted_events);
         if let Some(reason) = resolved.deny_reason {
             return block_result(
                 &call.id,
@@ -614,6 +615,22 @@ fn writable_target_for_preauth<'a>(
             }
         }
         _ => None,
+    }
+}
+
+/// 将钩子通过 `EmitEvent` 产出的载荷转为协议事件转发给宿主。
+pub(crate) fn forward_emitted_hook_events(
+    forwarder: Option<&crate::tool::ToolEventForwarder>,
+    events: Vec<serde_json::Value>,
+) {
+    let Some(fwd) = forwarder else {
+        return;
+    };
+    for raw in events {
+        match serde_json::from_value::<zhuye_protocol::EventMsg>(raw) {
+            Ok(msg) => fwd.forward(msg),
+            Err(e) => tracing::warn!(error = %e, "忽略格式无效的 Hook EmitEvent 载荷"),
+        }
     }
 }
 

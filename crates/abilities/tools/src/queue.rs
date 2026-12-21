@@ -1295,27 +1295,7 @@ impl ToolExecutionQueue {
                     .await;
                     injected_reminders.extend(post.injected_reminders);
                     forward_emitted_hook_events(forwarder.as_deref(), post.emitted_events);
-                    if let Some((rewritten_text, extra_meta)) = post.rewritten_output {
-                        if let Some(ContentBlock::Text { text }) = output
-                            .content
-                            .iter_mut()
-                            .find(|b| matches!(b, ContentBlock::Text { .. }))
-                        {
-                            *text = rewritten_text;
-                        } else {
-                            output.content.push(ContentBlock::Text {
-                                text: rewritten_text,
-                            });
-                        }
-                        if let Some(serde_json::Value::Object(extra_obj)) = extra_meta {
-                            match output.metadata.as_object_mut() {
-                                Some(obj) => obj.extend(extra_obj),
-                                None => {
-                                    output.metadata = serde_json::Value::Object(extra_obj);
-                                }
-                            }
-                        }
-                    }
+                    apply_rewritten_tool_output(&mut output, post.rewritten_output);
                     // 若循环守卫产出软提醒文本，则前置插入最终输出内容块（不阻断执行）。
                     let mut final_content = Vec::with_capacity(output.content.len() + 1);
                     if let Some(msg) = loop_advisory.take() {
@@ -1368,12 +1348,16 @@ impl ToolExecutionQueue {
                             tool: call.name.clone(),
                             error: tool_error,
                             elapsed_ms,
+                            args: Some(lg_args),
                         },
                         Some(&post_hook_ctx),
                     )
                     .await;
                     injected_reminders.extend(post.injected_reminders);
                     forward_emitted_hook_events(forwarder.as_deref(), post.emitted_events);
+                    // 修复原因/依据：此前 `PostToolUseFailure` 分支丢弃 `rewritten_tool_output`；
+                    // 现允许钩子补充/脱敏错误文本与 metadata，但保持 `is_error = true` 与来源标签不可篡改。
+                    apply_rewritten_tool_output(&mut output, post.rewritten_output);
                     ToolResult {
                         call_id: call.id,
                         content: output.content,
@@ -1388,7 +1372,7 @@ impl ToolExecutionQueue {
                     let tool_error = ToolError::Timeout { elapsed_ms };
                     let timeout_text =
                         format!("tool '{}' timed out after {elapsed_ms}ms", call.name);
-                    let output = ToolOutput {
+                    let mut output = ToolOutput {
                         content: vec![ContentBlock::text(timeout_text.clone())],
                         is_error: true,
                         metadata: serde_json::json!({"timeout_ms": elapsed_ms}),
@@ -1402,12 +1386,14 @@ impl ToolExecutionQueue {
                             tool: call.name.clone(),
                             error: tool_error,
                             elapsed_ms,
+                            args: Some(lg_args),
                         },
                         Some(&post_hook_ctx),
                     )
                     .await;
                     injected_reminders.extend(post.injected_reminders);
                     forward_emitted_hook_events(forwarder.as_deref(), post.emitted_events);
+                    apply_rewritten_tool_output(&mut output, post.rewritten_output);
                     ToolResult {
                         call_id: call.id,
                         content: output.content,
@@ -1444,18 +1430,33 @@ fn collect_output_guard_text(output: &ToolOutput) -> String {
     parts.join("\n")
 }
 
-/// 将 `PostToolUse` / `PostToolUseFailure` 钩子通过 `EmitEvent` 产出的载荷转为协议事件转发给宿主。
-fn forward_emitted_hook_events(
-    forwarder: Option<&crate::tool::ToolEventForwarder>,
-    events: Vec<serde_json::Value>,
+use crate::approval::forward_emitted_hook_events;
+
+/// 将 `PostToolUse` / `PostToolUseFailure` 返回的 `RewriteToolOutput` 应用到输出文本与 metadata。
+fn apply_rewritten_tool_output(
+    output: &mut ToolOutput,
+    rewritten: Option<(String, Option<serde_json::Value>)>,
 ) {
-    let Some(fwd) = forwarder else {
+    let Some((rewritten_text, extra_meta)) = rewritten else {
         return;
     };
-    for raw in events {
-        match serde_json::from_value::<zhuye_protocol::EventMsg>(raw) {
-            Ok(msg) => fwd.forward(msg),
-            Err(e) => warn!(error = %e, "忽略格式无效的 PostToolUse EmitEvent 载荷"),
+    if let Some(ContentBlock::Text { text }) = output
+        .content
+        .iter_mut()
+        .find(|b| matches!(b, ContentBlock::Text { .. }))
+    {
+        *text = rewritten_text;
+    } else {
+        output.content.push(ContentBlock::Text {
+            text: rewritten_text,
+        });
+    }
+    if let Some(serde_json::Value::Object(extra_obj)) = extra_meta {
+        match output.metadata.as_object_mut() {
+            Some(obj) => obj.extend(extra_obj),
+            None => {
+                output.metadata = serde_json::Value::Object(extra_obj);
+            }
         }
     }
 }

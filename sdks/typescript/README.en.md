@@ -303,6 +303,8 @@ set (30 kinds, one-to-one with the Rust protocol; types in the
 | tools | `register_tools` / `unregister_tools` / `tool_execution_output_delta` / `tool_execution_response` | remote tool registration, unregistration, and streaming output deltas (wrapped via `registerTool()`) |
 | hooks | `register_hooks` / `unregister_hooks` / `hook_invocation_response` | **new (additive)**: register client-hosted lifecycle hooks and reply to `hook_invocation_request` |
 | custom | `custom` | **new (additive)**: extensible custom control-plane Op routed to plugins or echoed as `custom` |
+| plugin control | `set_plugin_enabled` / `update_plugin_config` / `reload_plugins` | **new (additive, serve-local)**: toggle plugins, update config, and trigger hot reload at runtime |
+| remote prompt & commands | `register_prompt_section` / `unregister_prompt_section` / `register_commands` / `unregister_commands` | **new (additive, serve-local)**: inject controlled prompt sections and in-memory slash commands |
 | extensions | `rescan_extensions` | **new in v1.x**: runtime rescan of the skills directory (`.zhuye/skills`, workspace + user-level; plugin injection unaffected); returns `extensions_rescanned` (skills count, commands always false) |
 | security | `query_guard_stats` | **new in F01**: query the prompt_guard verdict statistics (four counters: definition-side / output-side block and review); returns `guard_stats` |
 | plugins | `query_plugins` | **new (additive)**: query active `profile`, `active_plugins`, and `disabled_plugins`; replies with `plugin_state` and closes with `submission_closed` |

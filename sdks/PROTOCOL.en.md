@@ -133,6 +133,11 @@ Common Ops (full definitions in
 | `unregister_tools` / `tool_execution_output_delta` | `names` / `call_id`, `stream?`, `chunk` | **new (additive)**: dynamically unregister client-owned remote tools and stream partial stdout/stderr chunks while a remote tool executes |
 | `register_hooks` / `unregister_hooks` / `hook_invocation_response` | `hooks[]` / `names` / `invocation_id`, `decision` | **new (additive)**: register/unregister client-hosted lifecycle hooks and reply to `hook_invocation_request` with JSON decision payloads (fail-closed on timeout/error) |
 | `custom` | `kind`, `payload?` | **new (additive)**: extensible custom control-plane channel routed to plugins or echoed as a `custom` event |
+| `set_plugin_enabled` | `plugin_id`, `enabled` | **new (additive, serve-local)**: toggle a plugin at runtime and emit refreshed `plugin_state` |
+| `update_plugin_config` | `plugin_name`, `config`, `replace?` | **new (additive, serve-local)**: merge or replace runtime plugin config and hot-reload |
+| `reload_plugins` | `immediate?` | **new (additive, serve-local)**: trigger a plugin runtime reload (deferred for active turns by default) |
+| `register_prompt_section` / `unregister_prompt_section` | `section_id`, `placement?`, `content` / `section_id` | **new (additive, serve-local)**: inject/remove controlled remote prompt sections |
+| `register_commands` / `unregister_commands` | `commands[]` / `names` | **new (additive, serve-local)**: register/unregister in-memory slash command templates |
 
 Fail-closed contract: when `plan-mode`, `goal-mode`, or `smart-prompt` is disabled via `--disable-plugin`, `[plugins].disabled_plugins`, or `--plugin-profile pure`, submitting its interactive Ops (`enter_plan_mode`, `plan_approval`, `enter_goal_mode`, `exit_goal_mode`, or `prompt_command`) fails closed with a single per-submission `error` (`code: "plugin_disabled"`) followed cleanly by `submission_closed`.
 

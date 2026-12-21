@@ -80,7 +80,9 @@ zhuye exec "/my-first:hello 烛夜"     # → 你好,烛夜!这是来自插件�
 | `commands` / `agents` / `skills` | path / list | markdown 能力目录相对路径 |
 | `hooks` | path / object / list | hook 声明路径（如 `"./hooks/hooks.json"`）或内联对象 |
 | `mcp_servers` | path / inline table | MCP server 配置路径（如 `"./.mcp.json"`）或内联表 |
-| `wasm_tools` | array of tables | `[[wasm_tools]]`：`path`、`name`、可选 `description` |
+| `wasm_tools` | array of tables | `[[wasm_tools]]`：`path`、`name`、可选 `description` / `timeout_secs` |
+| `prompt_contributors` | array of tables | `[[prompt_contributors]]`：`path`、可选 `section_id` / `placement`（`frozen_header` / `dynamic_reminder`） |
+| `permissions` | table | `[permissions]`：`network_allowlist`（与宿主 `[plugins.wasm].http_allowlist` 取交集）、`persist_kv`（默认 `false`） |
 | `dependencies` | string list | `"plugin"` 或 `"plugin@marketplace"`（`@版本约束` 后缀会被静默剥离） |
 | `ui_hints` | table | `[ui_hints]` 下声明 `entries = [{ id, slot, label, description?, command? }]` |
 | `user_config` | table of tables | `[user_config.<key>]` 配置项（`type`、`title`、`description`、`default`、`sensitive`、`min`、`max`、`multiple`） |
@@ -133,8 +135,7 @@ description: 按语言生成项目骨架
 **不想写插件?** 用户级命令目录更简单:把 `*.md` 放进
 `<workspace>/.zhuye/commands/` 或 `~/.zhuye/commands/`（递归扫描子目录，
 按**裸文件 stem** 注册，如 `/review args` 直达，避免不同子目录重名）。
-命令索引在启动时挂载（`Op::RescanExtensions { commands: true }` 索引
-重扫尚未接线，skill 目录可用 `skills: true` 热重扫）；命令 Markdown
+命令索引在启动时挂载（`Op::RescanExtensions { commands: true }` 已通过 `CommandsRescanner` 接线，可实时重扫目录索引；skill 目录亦可用 `skills: true` 热重扫）；命令 Markdown
 正文在每次展开时实时读盘，修改已有命令文件可立即生效。
 
 ### 3.2 agents —— 子代理
@@ -209,11 +210,15 @@ tools: [bash]
 | `deny`(别名 `block`) | 拒绝,`reason` 展示给用户 |
 | `ask` | 转人工确认,`reason` 作为提问 |
 | `inject`(别名 `message`) | 注入系统提醒(`reason` 即内容) |
-| `modify_args`（仅 WASM hook） | 改写工具入参（附 `args` JSON 对象；ShellHook 不解析此字段） |
+| `modify_args` | 改写工具入参（附 `args` JSON 对象；ShellHook / WASM / RemoteHook 均共用统一解析器） |
 | `switch_model` | 模型生命周期切模(`BeforeModelCall` / `OnModelPoolExhausted`),附 `model_spec` / 可选 `effort` / `reason` |
 | `cooldown_credential` | 将凭据置入冷却(`AfterModelCall`),附 `provider` / `label` / `duration_ms` / 可选 `quota_notice` |
+| `emit_event` | 附带下发协议 `EventMsg` JSON（`event` 或 `payload` 键；支持 `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `UserPromptSubmit` / `AfterModelCall` / `TurnSettled`） |
+| `filter_tools` | `BeforeModelCall` 中隐藏指定工具列表（`hide`），可选 `preserve_on_wrapup` |
+| `rewrite_tool_output` | `PostToolUse` / `PostToolUseFailure` 改写文本输出与附加 metadata（失败场景保持 `is_error = true`） |
+| `schedule_next_turn` | `TurnSettled` 结束后请求入队下一轮续跑（`input`、`reason`、`emit_wake`） |
 
-> 内部 Rust `RuntimePlugin` hook（如 `deliverables`）也可返回 `HookDecision::emit_event(...)`，但该变体不会从 shell 或 WASM 决策 JSON 解析。
+> 全部 13 类 `HookDecision` 变体（含 `combined`）均由 `crates/abilities/hooks/src/decision.rs::parse_decision_json_value` 统一解析。
 
 - **插件配置透传**:manifest 声明 `[user_config.<key>]` 且用户在 `[plugins.config.<name>]` 填值后,宿主自动填充 `default` 并做类型/边界校验,结果序列化注入环境变量 `ZHUYE_PLUGIN_CONFIG_JSON`（注意：标记 `sensitive = true` 的配置项会在该 JSON 中原文透传，供脚本读取凭据）。
 - **生命周期事件名**:`hooks.json` 同时接受驼峰名（`BeforeModelCall` / `OnModelPoolExhausted` / `AfterModelCall` / `TurnSettled`）与下划线小写名（`before_model_call`、`on_model_pool_exhausted`、`after_model_call`、`turn_settled`）。
@@ -251,11 +256,14 @@ WASM 是面向社区的**进程内插件形态**:任何语言按一份契约产�
 
 ### 4.1 两种世界与版本策略
 
-[`crates/resources/wasm/wit/plugin.wit`](../../crates/resources/wasm/wit/plugin.wit)（`package zhuye:plugin@0.1.0`）与 [`crates/resources/wasm/wit/v0.2.0/plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit)（`package zhuye:plugin@0.2.0`）共同定义以下两个世界，宿主自适应实例化（推荐新组件使用 `@0.2.0`）：
+[`crates/resources/wasm/wit/plugin.wit`](../../crates/resources/wasm/wit/plugin.wit)（`package zhuye:plugin@0.1.0`）、[`crates/resources/wasm/wit/v0.2.0/plugin.wit`](../../crates/resources/wasm/wit/v0.2.0/plugin.wit)（`@0.2.0`）与 [`crates/resources/wasm/wit/v0.3.0/plugin.wit`](../../crates/resources/wasm/wit/v0.3.0/plugin.wit)（`@0.3.0`）共同定义以下世界，宿主自适应实例化（推荐新组件使用 `@0.3.0`）：
 
-- **`zhuye-hook`**：`handle(event) -> result<string, string>` —— 事件 JSON 进，决策 JSON 出（支持 `action` 或 shell 兼容键 `decision`，以及 WASM 扩展 `modify_args`）；
-- **`zhuye-tool`**：`describe() -> string`（返回工具声明 JSON）+ `invoke(args) -> result<string, string>`（返回 `ToolOutput` JSON：`content` / `is_error` 必填，`metadata` 缺省补 `{}`、`elapsed_ms` 由宿主计时，二者可省略）；
-- **`@0.2.0` 有状态 `host-context`**：额外导入 `get-config()`（读取合并默认值与 `[plugins.config.<name>]` 后的校验 JSON，`sensitive` 字段不脱敏）与 `state-get` / `state-set` / `state-delete`（会话期有界内存 KV，单插件实例上限 64 键 / 64 KiB，同一插件下 Hook 与 Tool 共享）。
+- **`zhuye-hook`**：`handle(event) -> result<string, string>` —— 事件 JSON 进，决策 JSON 出（支持 `action` / `decision` / `type` 三键与全部 13 类决策变体）；
+- **`zhuye-tool`**：`describe() -> string`（返回工具声明 JSON，支持可选 `is_read_only` / `is_concurrency_safe` / `is_deferred` / `always_visible` / `timeout_ms` / `risk_level`）+ `invoke(args) -> result<string, string>`（返回 `ToolOutput` JSON：`content` / `is_error` 必填，`metadata` 缺省补 `{}`、`elapsed_ms` 由宿主计时，二者可省略）；
+- **`zhuye-prompt-contributor`（`@0.3.0`）**：`contribute(context-json) -> result<string, string>` —— 在 `plugin.toml` `[[prompt_contributors]]` 声明挂载，支持 `frozen_header` / `dynamic_reminder` 位置策略；
+- **`@0.2.0` / `@0.3.0` 有状态 `host-context`**：额外导入 `get-config()`（读取合并默认值与 `[plugins.config.<name>]` 后的校验 JSON，`sensitive` 字段不脱敏）与 `state-get` / `state-set` / `state-delete`（默认内存有界 KV，默认上限 64 键 / 64 KiB，可由 `[plugins.wasm]` 配置调优；仅当宿主 `persist_kv = true` 且插件 `[permissions].persist_kv = true` 时原子落盘）；
+- **`@0.3.0` 受控 `host-http`**：默认 `DenyAll`，仅当宿主 `[plugins.wasm].http_allowlist` 与插件 `[permissions].network_allowlist` **交集**命中时允许发起受限出站 HTTP 请求；
+- **Ed25519 签名校验**：可通过 `[plugins.wasm].trust_mode`（`off` / `optional_verified` / `require_signature`）与 `trusted_public_keys` 强制校验 `.wasm.sig.json` 旁路清单。
 
 **版本演进策略**：
 - `@0.x` 期间允许 additive 演进（新增 world 或可选导出）；破坏性变更升主版本并保持旧世界文件共存；
@@ -334,7 +342,7 @@ name = "my_tool"
 | Python | componentize-py | 接口兼容，未经本仓验证 |
 | Go | tinygo + wasm-tools | 接口兼容，未经本仓验证 |
 
-契约语言无关 —— 任何能产出**组件模型 `.wasm`** 的工具链均可实现；`zhuye plugin new` 脚手架尚未实现，按 §4.2 的 `wasm32-wasip2` 方式手工构建即可。
+契约语言无关 —— 任何能产出**组件模型 `.wasm`** 的工具链均可实现；可用 `zhuye plugin new <name> --template <declarative|wasm-rust|mcp>` 快速生成脚手架，并用 `zhuye plugin validate <path> [--strict]` 静态校验未知字段、越界路径与默认值约束。
 
 ### 4.4 安全、超时与工具链矩阵（务必理解）
 
@@ -459,7 +467,7 @@ zhuye plugin install-release shell --tag shell-v0.1.0 --triple x86_64-unknown-li
   (ShellHook 与插件 MCP server 走 `ZHUYE_PLUGIN_CONFIG_JSON` 环境变量,
   `@0.2.0` WASM 组件走 `get-config()`),字段类型 / 边界由宿主校验;未填值时
   回落 `default`（标有 `sensitive = true` 的字段会原文透传）。
-- **受控 UI 插槽（`[ui_hints]`）**：`plugin.toml`（或 `RuntimePlugin::ui_hints()`）可声明 `[[ui_hints.entries]]`，仅限挂载到宿主桌面端预定义槽位（`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"`），包含 `id` / `slot` / `label` 与可选 `description` / `command`，不允许注入任意 UI 组件。
+- **受控 UI 插槽（`[ui_hints]`）**：`plugin.toml`（或 `RuntimePlugin::ui_hints()`）可声明 `[[ui_hints.entries]]`，仅限挂载到宿主桌面端预定义槽位（`slot = "extension_center"` / `"composer_menu"` / `"telemetry_tab"` / `"sidebar_panel"` / `"status_bar"` / `"command_palette"` / `"tool_result_card"` / `"settings_panel"`），包含 `id` / `slot` / `label` 与可选 `description` / `command`，不允许注入任意 UI 组件。
 - **代际隔离热重载**：`reload_plugins_v2` 在 `plugin` 中默认实现 `PluginReloadMode::DeferredForActiveSessions` 与 `SessionGenerationState`；核心会话循环经 `SessionTurnLifecycle`（`session` 的 `PluginTurnLifecycleHook`）在回合开始 / 结束时调用 `begin_session_turn` / `finish_session_turn`：回合进行中的会话钉在旧代际，挂起的热重载只在该会话在途计数归零且全部会话空闲时应用。
 - **进程内 `RuntimePlugin` 扩展面**：除 tools / hooks / 后台任务外，`PluginContributions` 还支持声明 `PromptSectionContributor`（向冻结或动态系统提示词槽贡献段落）、`LlmTrafficTransform`（双向流量变换及 `StreamDeltaUnmasker` 跨 chunk 流式还原）、`InteractionSource`（挂起人机交互水合源，如 `PlanModePlugin`）、`GoalSnapshotSource`（只读目标状态快照，如 `GoalModePlugin`）、`OpHandler`（协议 `Op` 插件分派处理器）以及 `PromptCacheInvalidator` / `prompt_tool_descriptions` 提示词工具描述覆写接口；`bundled_plugin_enabled_with_profile` 统一判定 `[plugins].profile`（`standard` / `pure`）下的启用决策。
 

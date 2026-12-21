@@ -110,6 +110,11 @@ zhuye serve [--resume <uuid> | -c | -r <N>] [--agent <name>] [--plan-mode] [--pl
 | `unregister_tools` / `tool_execution_output_delta` | `names` / `call_id`, `stream?`, `chunk` | **新增(additive)**:动态卸载远程工具；以及在远程工具运行期向宿主实时流式转发 stdout/stderr 分片 |
 | `register_hooks` / `unregister_hooks` / `hook_invocation_response` | `hooks[]` / `names` / `invocation_id`, `decision` | **新增(additive)**:注册/卸载客户端远程钩子，并对 `hook_invocation_request` 回传决策 JSON（超时或异常一律 fail-closed 拒绝） |
 | `custom` | `kind`, `payload?` | **新增(additive)**:开放定制控制面通道，按 `custom:<kind>` / `custom` 交插件处理或广播回 `custom` 事件 |
+| `set_plugin_enabled` | `plugin_id`, `enabled` | **新增(additive, serve-local)**:动态启用/禁用插件并回发最新 `plugin_state` |
+| `update_plugin_config` | `plugin_name`, `config`, `replace?` | **新增(additive, serve-local)**:运行期合并或替换插件配置并热重挂 |
+| `reload_plugins` | `immediate?` | **新增(additive, serve-local)**:触发一次插件热重载（默认延后至在途回合收敛） |
+| `register_prompt_section` / `unregister_prompt_section` | `section_id`, `placement?`, `content` / `section_id` | **新增(additive, serve-local)**:动态注入/移除受控提示词段落 |
+| `register_commands` / `unregister_commands` | `commands[]` / `names` | **新增(additive, serve-local)**:动态注册/移除纯内存 slash 命令模板 |
 
 Fail-closed 契约：若宿主通过 `--disable-plugin`、`[plugins].disabled_plugins` 或 `--plugin-profile pure` 禁用了 `plan-mode`、`goal-mode` 或 `smart-prompt`，向对应通道提交交互 Op（`enter_plan_mode` / `plan_approval` / `enter_goal_mode` / `exit_goal_mode` / `prompt_command`）不会静默忽略，而是以该 submission `id` 返回 `error`（`code: "plugin_disabled"`）并以 `submission_closed` 收尾（不会触发重复 `error` 事件）。
 

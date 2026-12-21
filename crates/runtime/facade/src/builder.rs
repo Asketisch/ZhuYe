@@ -132,6 +132,12 @@ pub struct ZhuyeBuilder {
     custom_model_registry: Option<zhuye_llm::SharedModelRegistry>,
     /// 宿主额外挂载的运行时插件列表（在 `build` 与 `build_async` 均生效）。
     extra_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>>,
+    /// 宿主编程式注入的插件专属配置（覆盖 `[plugins.config.<name>]`）。
+    extra_plugin_configs: std::collections::HashMap<String, serde_json::Value>,
+    /// 额外磁盘插件根目录（用于嵌入方或测试隔离挂载，不修改 `$ZHUYE_HOME`）。
+    extra_plugin_dirs: Vec<PathBuf>,
+    /// 可选 WASM `@0.3.0` 策略覆盖（覆盖 `[plugins.wasm]`）。
+    wasm_config: Option<zhuye_config::PluginWasmConfig>,
     /// 恢复指定历史会话 ID（从 rollout 回放并水合账本状态）。
     resume_thread_id: Option<ThreadId>,
     /// 宿主覆写任务预算限制（覆盖 `[task_budget]` 配置）。
@@ -153,6 +159,8 @@ impl std::fmt::Debug for ZhuyeBuilder {
             .field("extra_tools", &self.extra_tools.len())
             .field("extra_hooks", &self.extra_hooks.len())
             .field("extra_runtime_plugins", &self.extra_runtime_plugins.len())
+            .field("extra_plugin_configs", &self.extra_plugin_configs.len())
+            .field("extra_plugin_dirs", &self.extra_plugin_dirs.len())
             .field("resume_thread_id", &self.resume_thread_id)
             .field("skills_dirs", &self.skills_dirs)
             .finish_non_exhaustive()
@@ -190,6 +198,9 @@ impl ZhuyeBuilder {
             custom_rollout_recorder: None,
             custom_model_registry: None,
             extra_runtime_plugins: Vec::new(),
+            extra_plugin_configs: std::collections::HashMap::new(),
+            extra_plugin_dirs: Vec::new(),
+            wasm_config: None,
             resume_thread_id: None,
             task_budget: None,
             custom_permission_resolver: None,
@@ -214,6 +225,37 @@ impl ZhuyeBuilder {
     /// 注入自定义 [`zhuye_plugin::RuntimePlugin`]（同步与异步构建均强制挂载）。
     pub fn with_runtime_plugin(mut self, plugin: Arc<dyn zhuye_plugin::RuntimePlugin>) -> Self {
         self.extra_runtime_plugins.push(plugin);
+        self
+    }
+
+    /// 编程式注入单个插件的配置 JSON（覆盖磁盘 `[plugins.config.<name>]`）。
+    pub fn with_plugin_config(
+        mut self,
+        plugin_name: impl Into<String>,
+        config: serde_json::Value,
+    ) -> Self {
+        self.extra_plugin_configs.insert(plugin_name.into(), config);
+        self
+    }
+
+    /// 批量编程式注入多个插件的配置 JSON（覆盖磁盘 `[plugins.config.<name>]`）。
+    pub fn with_plugin_configs(
+        mut self,
+        configs: std::collections::HashMap<String, serde_json::Value>,
+    ) -> Self {
+        self.extra_plugin_configs.extend(configs);
+        self
+    }
+
+    /// 追加额外磁盘插件根目录（仅在当前会话的 `PluginRuntime` 内存视图中可见）。
+    pub fn with_extra_plugin_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.extra_plugin_dirs.push(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// 覆盖 WASM `@0.3.0` 签名信任、出站 HTTP 白名单与 KV 持久化策略。
+    pub fn with_wasm_config(mut self, cfg: zhuye_config::PluginWasmConfig) -> Self {
+        self.wasm_config = Some(cfg);
         self
     }
 
@@ -467,6 +509,12 @@ impl ZhuyeBuilder {
         if let Some(profile) = self.plugin_profile {
             app_cfg.plugins.profile = profile;
         }
+        if let Some(ref wasm_cfg) = self.wasm_config {
+            app_cfg.plugins.wasm = wasm_cfg.clone();
+        }
+        for (name, val) in &self.extra_plugin_configs {
+            app_cfg.plugins.config.insert(name.clone(), val.clone());
+        }
         for id in &self.disabled_plugins {
             let trimmed = id.trim();
             if !trimmed.is_empty()
@@ -705,6 +753,7 @@ impl ZhuyeBuilder {
             factory,
             task_manager,
             extra_runtime_plugins: self.extra_runtime_plugins,
+            extra_plugin_dirs: self.extra_plugin_dirs,
         })
     }
 
@@ -865,11 +914,12 @@ impl ZhuyeBuilder {
         let policy_for_plugins = thread.background_watch_policy();
         let (prompt_sections_sink, traffic_transforms_sink) =
             zhuye_session::thread_plugin_sinks(&thread);
-        let plugin_extras = zhuye_session::thread_runtime_plugin_extras_with_selection(
+        let mut plugin_extras = zhuye_session::thread_runtime_plugin_extras_with_selection(
             &thread,
             &prep.app_cfg,
             initial_prompt_selection.clone(),
         );
+        plugin_extras.extra_plugin_dirs = prep.extra_plugin_dirs;
         let mut runtime_plugins =
             zhuye_session::default_runtime_plugins(zhuye_session::DefaultRuntimePluginContext {
                 cfg: &prep.app_cfg,
@@ -940,6 +990,7 @@ struct PreparedSyncSession {
     factory: Arc<zhuye_subagent::SubAgentFactory>,
     task_manager: Arc<zhuye_task::TaskManager>,
     extra_runtime_plugins: Vec<Arc<dyn zhuye_plugin::RuntimePlugin>>,
+    extra_plugin_dirs: Vec<PathBuf>,
 }
 
 /// 顶层库句柄。包装一个 `Arc<AgentThread>`,让使用者能在多个 task 间

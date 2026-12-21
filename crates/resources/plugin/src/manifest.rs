@@ -229,6 +229,40 @@ pub struct WasmToolSpec {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// 可选单次调用超时秒数覆盖（受宿主 `MAX_WASM_TOOL_TIMEOUT` 上限约束）。
+    #[serde(default, alias = "timeoutSecs")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// WASM `@0.3.0` 提示词段落贡献器声明（`[[prompt_contributors]]`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmPromptContributorSpec {
+    /// 相对插件根目录的 `.wasm` 组件路径。
+    #[serde(default)]
+    pub path: Option<String>,
+    /// 唯一提示词段落标识（缺省时由 `<plugin>:wasm_<idx>` 派生）。
+    #[serde(default, alias = "sectionId")]
+    pub section_id: Option<String>,
+    /// 注入位置：`frozen_header`（默认）或 `dynamic_reminder`。
+    #[serde(default)]
+    pub placement: Option<String>,
+}
+
+/// 插件主动申请的受控宿主权限声明（`[permissions]`；实际授权与宿主策略取交集）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermissionsSpec {
+    /// 申请通过 WASM `@0.3.0 host-http` 访问的出站域名白名单（默认空 = 不申请网络）。
+    #[serde(default, alias = "networkAllowlist")]
+    pub network_allowlist: Vec<String>,
+    /// 是否申请使用宿主原子落盘的持久化 KV（默认 `false` = 仅会话内存 KV）。
+    #[serde(default, alias = "persistKv")]
+    pub persist_kv: bool,
+}
+
+impl PluginPermissionsSpec {
+    pub fn is_empty(&self) -> bool {
+        self.network_allowlist.is_empty() && !self.persist_kv
+    }
 }
 
 // ── 用户配置 ──────────────────────────────────────────────────────
@@ -338,10 +372,22 @@ pub struct PluginManifest {
     pub mcp_servers: McpServerSpec,
 
     /// v1.x C3:WASM 组件工具(多语言插件生态)。组件按
-    /// `crates/resources/wasm/wit/plugin.wit` 的 `zhuye-tool` 世界实现;运行时经 wasm 进程内实例化。
+    /// `crates/resources/wasm/wit/` 的 `zhuye-tool` 世界实现;运行时经 wasm 进程内实例化。
     /// 旧 zhuye 对本字段静默忽略(向后兼容)。
     #[serde(default, alias = "wasmTools", skip_serializing_if = "Vec::is_empty")]
     pub wasm_tools: Vec<WasmToolSpec>,
+
+    /// WASM `@0.3.0` 提示词段落贡献器列表（`[[prompt_contributors]]`）。
+    #[serde(
+        default,
+        alias = "promptContributors",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prompt_contributors: Vec<WasmPromptContributorSpec>,
+
+    /// 插件声明申请的受控宿主权限（与宿主 `[plugins.wasm]` 配置取交集，默认拒绝）。
+    #[serde(default, skip_serializing_if = "PluginPermissionsSpec::is_empty")]
+    pub permissions: PluginPermissionsSpec,
 
     /// 启用时询问用户的配置项。**敏感字段不进 settings.json,进 OS keychain**(v1)。
     #[serde(default, alias = "userConfig")]
@@ -354,7 +400,262 @@ pub struct PluginManifest {
 
 pub use zhuye_protocol::{PluginUiHintEntry, PluginUiHints, PluginUiSlot};
 
+/// manifest 静态校验问题严重度（用于 `PluginManifest::validate_dir` 与 `zhuye plugin validate`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManifestIssueSeverity {
+    Warning,
+    Error,
+}
+
+/// manifest 静态校验发现的单个问题。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestIssue {
+    pub severity: ManifestIssueSeverity,
+    pub field: String,
+    pub message: String,
+}
+
 impl PluginManifest {
+    /// 静态严格校验插件目录的 manifest（兼容宽松反序列化，额外报告未知字段、越界路径、重复 ID 与配置默认值违规）。
+    pub fn validate_dir(root: &std::path::Path) -> crate::errors::Result<Vec<ManifestIssue>> {
+        let Some(manifest_path) = Self::find_in_dir(root) else {
+            return Err(crate::errors::PluginError::Validation(format!(
+                "未在 {} 下找到 plugin.toml 或 .claude-plugin/plugin.json",
+                root.display()
+            )));
+        };
+        let raw_text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            crate::errors::PluginError::ManifestIo {
+                path: manifest_path.clone(),
+                source: e,
+            }
+        })?;
+        let is_json = manifest_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let raw_val: serde_json::Value = if is_json {
+            serde_json::from_str(&raw_text).map_err(|e| {
+                crate::errors::PluginError::ManifestParse {
+                    path: manifest_path.clone(),
+                    message: e.to_string(),
+                }
+            })?
+        } else {
+            toml::from_str(&raw_text).map_err(|e| crate::errors::PluginError::ManifestParse {
+                path: manifest_path.clone(),
+                message: e.to_string(),
+            })?
+        };
+        let manifest: PluginManifest = if is_json {
+            serde_json::from_str(&raw_text).map_err(|e| {
+                crate::errors::PluginError::ManifestParse {
+                    path: manifest_path.clone(),
+                    message: e.to_string(),
+                }
+            })?
+        } else {
+            toml::from_str(&raw_text).map_err(|e| crate::errors::PluginError::ManifestParse {
+                path: manifest_path.clone(),
+                message: e.to_string(),
+            })?
+        };
+        let mut issues = manifest.validate_fields(&raw_val);
+        // 校验本地声明路径是否在插件根目录内且是否存在（缺失按 Warning 报告以兼容预留目录）。
+        for (field, paths) in collect_declared_paths(&manifest) {
+            for rel in paths {
+                match crate::capabilities::resolve_within_plugin_root(root, rel, field) {
+                    Ok(joined) => {
+                        if !joined.exists() {
+                            issues.push(ManifestIssue {
+                                severity: ManifestIssueSeverity::Warning,
+                                field: field.to_string(),
+                                message: format!("声明路径不存在: {rel}"),
+                            });
+                        }
+                    }
+                    Err(e) => issues.push(ManifestIssue {
+                        severity: ManifestIssueSeverity::Error,
+                        field: field.to_string(),
+                        message: e.to_string(),
+                    }),
+                }
+            }
+        }
+        Ok(issues)
+    }
+
+    /// 校验已解析的 manifest 字段与原始 JSON/TOML 键名（识别拼错的顶层键与嵌套键）。
+    pub fn validate_fields(&self, raw_val: &serde_json::Value) -> Vec<ManifestIssue> {
+        let mut issues = Vec::new();
+        if self.name.trim().is_empty() {
+            issues.push(ManifestIssue {
+                severity: ManifestIssueSeverity::Error,
+                field: "name".into(),
+                message: "插件 name 不能为空".into(),
+            });
+        }
+        const KNOWN_TOP_KEYS: &[&str] = &[
+            "name",
+            "version",
+            "description",
+            "author",
+            "license",
+            "homepage",
+            "repository",
+            "keywords",
+            "dependencies",
+            "hooks",
+            "commands",
+            "agents",
+            "skills",
+            "mcp_servers",
+            "mcpServers",
+            "wasm_tools",
+            "wasmTools",
+            "prompt_contributors",
+            "promptContributors",
+            "permissions",
+            "user_config",
+            "userConfig",
+            "ui_hints",
+            "uiHints",
+        ];
+        if let Some(obj) = raw_val.as_object() {
+            for k in obj.keys() {
+                if !KNOWN_TOP_KEYS.contains(&k.as_str()) {
+                    issues.push(ManifestIssue {
+                        severity: ManifestIssueSeverity::Warning,
+                        field: k.clone(),
+                        message: format!("未知顶层字段 '{k}'（运行期会被静默忽略，请核对拼写）"),
+                    });
+                }
+            }
+            if let Some(perms) = obj
+                .get("permissions")
+                .and_then(serde_json::Value::as_object)
+            {
+                for k in perms.keys() {
+                    if !matches!(
+                        k.as_str(),
+                        "network_allowlist" | "networkAllowlist" | "persist_kv" | "persistKv"
+                    ) {
+                        issues.push(ManifestIssue {
+                            severity: ManifestIssueSeverity::Warning,
+                            field: format!("permissions.{k}"),
+                            message: format!("未知 permissions 字段 '{k}'"),
+                        });
+                    }
+                }
+            }
+            if let Some(uc) = obj
+                .get("user_config")
+                .or_else(|| obj.get("userConfig"))
+                .and_then(serde_json::Value::as_object)
+            {
+                const KNOWN_UC_KEYS: &[&str] = &[
+                    "type",
+                    "title",
+                    "description",
+                    "required",
+                    "default",
+                    "sensitive",
+                    "min",
+                    "max",
+                    "multiple",
+                ];
+                for (cfg_key, cfg_val) in uc {
+                    if let Some(cfg_obj) = cfg_val.as_object() {
+                        for sub in cfg_obj.keys() {
+                            if !KNOWN_UC_KEYS.contains(&sub.as_str()) {
+                                issues.push(ManifestIssue {
+                                    severity: ManifestIssueSeverity::Warning,
+                                    field: format!("user_config.{cfg_key}.{sub}"),
+                                    message: format!("未知 user_config 子字段 '{sub}'"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 校验 `user_config` 默认值是否满足自身类型与数值上下限。
+        if let Err(err) = crate::config_resolver::resolve_plugin_config(self, None)
+            && !self.user_config.is_empty()
+            && !err.contains("缺少必填配置项")
+        {
+            issues.push(ManifestIssue {
+                severity: ManifestIssueSeverity::Error,
+                field: "user_config".into(),
+                message: err,
+            });
+        }
+        // 校验 `ui_hints.entries` 的 ID 唯一性。
+        if let Some(hints) = &self.ui_hints {
+            let mut seen = std::collections::HashSet::new();
+            for entry in &hints.entries {
+                if entry.id.trim().is_empty() {
+                    issues.push(ManifestIssue {
+                        severity: ManifestIssueSeverity::Error,
+                        field: "ui_hints.entries".into(),
+                        message: "ui_hints 条目 id 不能为空".into(),
+                    });
+                } else if !seen.insert(entry.id.as_str()) {
+                    issues.push(ManifestIssue {
+                        severity: ManifestIssueSeverity::Error,
+                        field: "ui_hints.entries".into(),
+                        message: format!("ui_hints 存在重复条目 id: '{}'", entry.id),
+                    });
+                }
+            }
+        }
+        // 校验 `prompt_contributors` 的 placement 与必填 path。
+        for (i, pc) in self.prompt_contributors.iter().enumerate() {
+            if pc.path.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                issues.push(ManifestIssue {
+                    severity: ManifestIssueSeverity::Error,
+                    field: format!("prompt_contributors[{i}].path"),
+                    message: "prompt_contributors 条目缺少 path".into(),
+                });
+            }
+            if let Some(placement) = pc.placement.as_deref() {
+                let norm = placement.trim().to_ascii_lowercase().replace('-', "_");
+                if !matches!(
+                    norm.as_str(),
+                    "" | "frozen_header" | "frozen" | "dynamic_reminder" | "dynamic"
+                ) {
+                    issues.push(ManifestIssue {
+                        severity: ManifestIssueSeverity::Warning,
+                        field: format!("prompt_contributors[{i}].placement"),
+                        message: format!(
+                            "未知 placement '{placement}'（支持 frozen_header / dynamic_reminder）"
+                        ),
+                    });
+                }
+            }
+        }
+        for (i, wt) in self.wasm_tools.iter().enumerate() {
+            if wt.path.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                issues.push(ManifestIssue {
+                    severity: ManifestIssueSeverity::Error,
+                    field: format!("wasm_tools[{i}].path"),
+                    message: "wasm_tools 条目缺少 path".into(),
+                });
+            }
+        }
+        for (i, dom) in self.permissions.network_allowlist.iter().enumerate() {
+            if dom.trim().is_empty() {
+                issues.push(ManifestIssue {
+                    severity: ManifestIssueSeverity::Warning,
+                    field: format!("permissions.network_allowlist[{i}]"),
+                    message: "network_allowlist 包含空域名条目".into(),
+                });
+            }
+        }
+        issues
+    }
+
     /// 从 TOML 文件读取并 parse。未做字段级校验(留 `validate_plugin.rs`,
     /// phase A 后续小步合入);只保证 manifest 是合法 TOML + 结构匹配。
     pub fn from_toml_str(s: &str) -> crate::errors::Result<Self> {
@@ -408,6 +709,62 @@ impl PluginManifest {
             return Some(candidate);
         }
         None
+    }
+}
+
+fn collect_declared_paths(manifest: &PluginManifest) -> Vec<(&'static str, Vec<&str>)> {
+    let mut out = Vec::new();
+    match &manifest.commands {
+        CommandSpec::None => {}
+        CommandSpec::Path(p) => out.push(("commands", vec![p.as_str()])),
+        CommandSpec::Paths(ps) => out.push(("commands", ps.iter().map(String::as_str).collect())),
+    }
+    match &manifest.agents {
+        AgentSpec::None => {}
+        AgentSpec::Path(p) => out.push(("agents", vec![p.as_str()])),
+        AgentSpec::Paths(ps) => out.push(("agents", ps.iter().map(String::as_str).collect())),
+    }
+    match &manifest.skills {
+        SkillSpec::None => {}
+        SkillSpec::Path(p) => out.push(("skills", vec![p.as_str()])),
+        SkillSpec::Paths(ps) => out.push(("skills", ps.iter().map(String::as_str).collect())),
+    }
+    if let McpServerSpec::Path(p) = &manifest.mcp_servers {
+        out.push(("mcp_servers", vec![p.as_str()]));
+    }
+    let mut hook_paths = Vec::new();
+    collect_hook_paths(&manifest.hooks, &mut hook_paths);
+    if !hook_paths.is_empty() {
+        out.push(("hooks", hook_paths));
+    }
+    let wt_paths: Vec<&str> = manifest
+        .wasm_tools
+        .iter()
+        .filter_map(|w| w.path.as_deref())
+        .collect();
+    if !wt_paths.is_empty() {
+        out.push(("wasm_tools", wt_paths));
+    }
+    let pc_paths: Vec<&str> = manifest
+        .prompt_contributors
+        .iter()
+        .filter_map(|w| w.path.as_deref())
+        .collect();
+    if !pc_paths.is_empty() {
+        out.push(("prompt_contributors", pc_paths));
+    }
+    out
+}
+
+fn collect_hook_paths<'a>(spec: &'a HookSpec, out: &mut Vec<&'a str>) {
+    match spec {
+        HookSpec::None | HookSpec::Inline(_) => {}
+        HookSpec::Path(p) => out.push(p.as_str()),
+        HookSpec::Many(items) => {
+            for item in items {
+                collect_hook_paths(item, out);
+            }
+        }
     }
 }
 
@@ -885,5 +1242,73 @@ plugins = []
             }
             other => panic!("expected Git, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manifest_v3_fields_and_validate_dir_catch_mistakes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_text = r#"
+name = "v3-demo"
+version = "0.1.0"
+unknown_typo = true
+commands = "../escape"
+
+[[wasm_tools]]
+name = "no_path_tool"
+
+[[prompt_contributors]]
+path = "bin/prompt.wasm"
+section_id = "demo-sec"
+placement = "dynamic_reminder"
+
+[permissions]
+network_allowlist = ["api.example.com", "  "]
+persist_kv = true
+extra_perm = 1
+
+[ui_hints]
+entries = [
+  { id = "dup", slot = "sidebar_panel", label = "A" },
+  { id = "dup", slot = "status_bar", label = "B" },
+]
+
+[user_config.retries]
+type = "number"
+title = "retries"
+description = "retry count"
+default = 99
+max = 5
+extra_cfg_key = true
+"#;
+        std::fs::write(tmp.path().join("plugin.toml"), toml_text).unwrap();
+        let parsed = PluginManifest::from_toml_str(toml_text).expect("宽容反序列化仍应兼容");
+        assert_eq!(parsed.prompt_contributors.len(), 1);
+        assert!(parsed.permissions.persist_kv);
+
+        let issues = PluginManifest::validate_dir(tmp.path()).expect("校验本身应正常返回问题清单");
+        let fields: Vec<&str> = issues.iter().map(|i| i.field.as_str()).collect();
+        assert!(fields.contains(&"unknown_typo"), "issues={issues:?}");
+        assert!(fields.contains(&"commands"), "越界路径应报错: {issues:?}");
+        assert!(fields.contains(&"wasm_tools[0].path"), "issues={issues:?}");
+        assert!(
+            fields.contains(&"permissions.extra_perm"),
+            "issues={issues:?}"
+        );
+        assert!(
+            fields.contains(&"user_config.retries.extra_cfg_key"),
+            "issues={issues:?}"
+        );
+        assert!(
+            fields.contains(&"user_config"),
+            "默认值越界应报错: {issues:?}"
+        );
+        assert!(
+            fields.contains(&"ui_hints.entries"),
+            "重复 ui_hints id 应报错: {issues:?}"
+        );
+        assert!(
+            fields.contains(&"permissions.network_allowlist[1]"),
+            "空域名应告警: {issues:?}"
+        );
     }
 }

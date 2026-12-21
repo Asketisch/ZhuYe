@@ -91,7 +91,7 @@ tool call arguments);
 - `submission_closed` (deterministic close-out for non-turn
 operations);
 - `workspace_changes` (`WorkspaceChangesEvent`; settled turn deliverables and git diff summary);
-- `QueryPlugins` / `PluginsConfigured` / `PluginState` (39 `Op` / 76 `EventMsg` variants total; handshake snapshot & live query of effective plugins and `PluginProfile`);
+- `QueryPlugins` / `PluginsConfigured` / `PluginState` (46 `Op` / 76 `EventMsg` variants total; handshake snapshot & live query of effective plugins and `PluginProfile`);
 - `ReviewDecision::ApproveEdited` (parameter modification before tool execution with gate re-evaluation).
 
 For the complete wire semantics, handshake, concurrency ordering, remote tool execution flow, exit and

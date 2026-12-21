@@ -209,9 +209,7 @@ pub enum Op {
         /// 是否重扫 skills 目录(`.zhuye/skills`,workspace + 用户级;
         /// 插件注入的 skills 不受影响)。
         skills: bool,
-        /// 是否重扫用户级 commands 目录。当前 commands 索引的运行时
-        /// 重扫尚未接线(命令正文实时读盘,增删文件走插件重挂路径),
-        /// 请求位照常应答,回执 `commands = false`。
+        /// 是否重扫用户级 commands 目录（已通过 `CommandsRescanner` 接线）。
         commands: bool,
     },
 
@@ -378,6 +376,73 @@ pub enum Op {
         #[serde(default)]
         payload: serde_json::Value,
     },
+
+    /// 动态启用或禁用指定插件并刷新 `EventMsg::PluginState`（serve-local 控制面）。
+    SetPluginEnabled {
+        /// 插件名称或 `<name>@<marketplace>`。
+        plugin_id: String,
+        /// `true` 启用，`false` 禁用。
+        enabled: bool,
+    },
+
+    /// 动态更新指定插件的运行期配置对象并热重挂（serve-local 控制面）。
+    UpdatePluginConfig {
+        /// 目标插件短名或完整 id。
+        plugin_name: String,
+        /// 配置 JSON 对象。
+        config: serde_json::Value,
+        /// `true` 整体替换，`false`（默认）按顶层键合并。
+        #[serde(default)]
+        replace: bool,
+    },
+
+    /// 主动触发一次插件运行时热重载（serve-local 控制面）。
+    ReloadPlugins {
+        /// `true` 立即切换代际，`false`（默认）等待在途回合完成后切换。
+        #[serde(default)]
+        immediate: bool,
+    },
+
+    /// 由 SDK 客户端动态注入或更新一条受控提示词段落（serve-local）。
+    RegisterPromptSection {
+        /// 唯一段落标识。
+        section_id: String,
+        /// 注入位置：`"frozen_header"`（默认）或 `"dynamic_reminder"`。
+        #[serde(default)]
+        placement: String,
+        /// 渲染正文。
+        content: String,
+    },
+
+    /// 移除此前由本会话客户端通过 `RegisterPromptSection` 注入的段落（serve-local）。
+    UnregisterPromptSection {
+        /// 目标段落标识。
+        section_id: String,
+    },
+
+    /// 由 SDK 客户端注册纯内存 slash 命令模板（serve-local）。
+    RegisterCommands {
+        /// 待注册命令声明列表。
+        commands: Vec<RemoteCommandSpec>,
+    },
+
+    /// 移除此前由本会话客户端通过 `RegisterCommands` 注册的命令（serve-local）。
+    UnregisterCommands {
+        /// 待移除命令名列表。
+        names: Vec<String>,
+    },
+}
+
+/// SDK 客户端注册的纯内存 slash 命令声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCommandSpec {
+    /// 命令名（建议 `<namespace>:<name>` 避免撞名）。
+    pub name: String,
+    /// 可选单行说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 命令模板正文（支持 `$ARGUMENTS` 与 `$1`..`$9`）。
+    pub body: String,
 }
 
 /// v1.3 SDK:客户端注册的自定义工具声明(spec 由客户端提供,
@@ -455,6 +520,13 @@ impl Op {
             Op::UnregisterHooks { .. } => "unregister_hooks",
             Op::HookInvocationResponse { .. } => "hook_invocation_response",
             Op::Custom { .. } => "custom",
+            Op::SetPluginEnabled { .. } => "set_plugin_enabled",
+            Op::UpdatePluginConfig { .. } => "update_plugin_config",
+            Op::ReloadPlugins { .. } => "reload_plugins",
+            Op::RegisterPromptSection { .. } => "register_prompt_section",
+            Op::UnregisterPromptSection { .. } => "unregister_prompt_section",
+            Op::RegisterCommands { .. } => "register_commands",
+            Op::UnregisterCommands { .. } => "unregister_commands",
         }
     }
 }

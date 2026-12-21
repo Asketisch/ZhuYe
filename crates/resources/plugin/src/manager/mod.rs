@@ -480,4 +480,9 @@ impl PluginManager {
     pub fn lookup_entry(&self, id: &PluginId) -> Option<&InstallationEntry> {
         self.state.entries_for(id).into_iter().next()
     }
+
+    /// 仅在内存安装视图中补充来自额外插件根目录的只读条目（不写盘、不改动全局默认缓存）。
+    pub fn insert_external_entry(&mut self, id: PluginId, entry: InstallationEntry) {
+        self.state.upsert(id, entry);
+    }
 }

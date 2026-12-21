@@ -47,7 +47,7 @@ pub use bundled::{
 };
 pub use capabilities::host_target_triple;
 pub use capabilities::{
-    CapabilityError, LoadedPlugin,
+    CapabilityError, LoadedPlugin, WasmPromptContributorLoaded, WasmToolLoaded,
     agents::LoadedAgent,
     commands::LoadedCommand,
     hooks::LoadedHook,
@@ -61,19 +61,23 @@ pub use dependency::{DepResolver, ResolvedDep};
 pub use errors::{PluginError, Result};
 pub use harness_profile::{HarnessProfile, HarnessProfilePlugin};
 pub use identifier::{MarketplaceName, PluginId, RESERVED_MARKETPLACE_NAMES};
+pub use loader::{PluginWasmTrustPolicy, WasmHostPolicy};
 pub use manager::{InstallReport, PluginInstallFailure, PluginManager};
 pub use manifest::{
-    HookSpec, MarketplaceManifest, MarketplaceSource, McpServerConfig, McpServerSpec, PluginAuthor,
-    PluginDependency, PluginManifest, PluginMarketplaceEntry, PluginRepository, PluginUiHintEntry,
-    PluginUiHints, PluginUiSlot, UserConfigOption, UserConfigType,
+    HookSpec, ManifestIssue, ManifestIssueSeverity, MarketplaceManifest, MarketplaceSource,
+    McpServerConfig, McpServerSpec, PluginAuthor, PluginDependency, PluginManifest,
+    PluginMarketplaceEntry, PluginPermissionsSpec, PluginRepository, PluginUiHintEntry,
+    PluginUiHints, PluginUiSlot, UserConfigOption, UserConfigType, WasmPromptContributorSpec,
+    WasmToolSpec,
 };
 pub use native::{
     ActivePromptPolicySnapshot, ExtensionHostBridge, ExtensionSnapshotProvider,
     LlmTrafficTransform, OutboundTextBatch, PermissionModeListener, PluginContributions,
     PluginMountContext, PluginOpContext, PluginOpHandler, PluginToolTrust, PostToolSettlement,
     PostToolSettlementContext, PromptSectionContext, PromptSectionContributor, PromptTransform,
-    PromptTransformContext, RuntimePlugin, SectionPlacement, StreamDeltaUnmasker,
-    ToolSpecTransform, TrafficTransformError, compute_sections_fingerprint,
+    PromptTransformContext, RuntimePlugin, RuntimePluginMetadata, SectionPlacement,
+    SessionInterruptListener, StreamDeltaUnmasker, ToolSpecTransform, TrafficTransformError,
+    compute_sections_fingerprint,
 };
 pub use privacy_masking::{PrivacyMaskingConfig, PrivacyMaskingPlugin, PrivacyVault};
 pub use release::{

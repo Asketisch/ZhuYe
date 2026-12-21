@@ -104,6 +104,57 @@ pub trait ExtensionHostBridge: Send + Sync {
     fn submission_sender(&self) -> Option<mpsc::Sender<zhuye_protocol::Submission>> {
         None
     }
+
+    /// 读取当前会话生效的推理强度（effort）档位。
+    fn current_effort(&self) -> zhuye_protocol::ReasoningEffortMirror {
+        zhuye_protocol::ReasoningEffortMirror::Medium
+    }
+
+    /// 读取当前会话生效的审批策略覆盖（若未设置则为 `None`）。
+    fn current_approval_policy(&self) -> Option<zhuye_protocol::ApprovalPolicy> {
+        None
+    }
+
+    /// 读取会话级累计 token 用量快照。
+    fn session_usage(&self) -> zhuye_protocol::TokenUsage {
+        zhuye_protocol::TokenUsage::default()
+    }
+
+    /// 读取会话 token 总预算硬上限（`None` 表示不限）。
+    fn token_budget(&self) -> Option<u64> {
+        None
+    }
+
+    /// 读取当前模型上下文窗口大小（token；未知时为 `None`）。
+    fn context_window_size(&self) -> Option<u32> {
+        None
+    }
+
+    /// 读取最近一次 LLM 请求的上下文 token 数（`input_tokens`）。
+    fn last_context_tokens(&self) -> Option<u32> {
+        None
+    }
+
+    /// 切换当前会话默认模型 spec 并主动失效提示词前缀缓存。
+    fn set_model(&self, _model_spec: &str) {}
+
+    /// 切换当前会话推理强度档位。
+    fn set_effort(&self, _effort: zhuye_protocol::ReasoningEffortMirror) {}
+
+    /// 枚举当前会话工具注册表中的所有工具声明（按名称稳定排序）。
+    fn list_tool_specs(&self) -> Vec<crate::spec::ToolSpec> {
+        Vec::new()
+    }
+
+    /// 通过完整工具执行队列（含审批、权限下限、沙箱与 Hook 管线）受控调用一个工具。
+    fn invoke_tool<'a>(
+        &'a self,
+        _name: &'a str,
+        _args: serde_json::Value,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ToolResult, String>> {
+        Box::pin(async { Err("host bridge does not support invoke_tool".to_string()) })
+    }
 }
 
 /// 插件处理控制面 `Op` 时收到的回合与会话上下文。

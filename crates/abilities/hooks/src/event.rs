@@ -150,6 +150,9 @@ pub enum HookEvent {
         tool: String,
         error: ToolError,
         elapsed_ms: u64,
+        /// 可选只读工具调用参数摘要（与 `PostToolUse` 对称，供失败审计/自愈钩子感知调用入参）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<serde_json::Value>,
     },
     /// agent 希望结束本 turn 时触发。hook 可返回 `Deny` 强制继续。
     Stop { reason: StopReason, attempt: u32 },

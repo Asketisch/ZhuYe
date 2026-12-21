@@ -78,9 +78,9 @@ pub use zhuye_protocol::{
     InteractionResolvedEvent, MessageRole, ModelUsage, NullRecorder, Op, PROTOCOL_VERSION,
     PendingInteraction, PendingInteractionsEvent, PluginProfile, PluginsConfiguredEvent,
     PromptAction, PromptListEvent, PromptSelection, PromptSwitchedEvent, ProtocolError,
-    RemoteHookSpec, ResponseFormat, ReviewDecision, RiskLevel, RolloutError, RolloutRecord,
-    RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionForkedEvent, SessionInfo,
-    SessionStats, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent,
+    RemoteCommandSpec, RemoteHookSpec, ResponseFormat, ReviewDecision, RiskLevel, RolloutError,
+    RolloutRecord, RolloutRecorder, SandboxPolicy, SessionConfiguredEvent, SessionForkedEvent,
+    SessionInfo, SessionStats, SessionTitleSource, SessionTitleUpdatedEvent, SteerDrainedEvent,
     SteerQueuedEvent, StreamErrorEvent, Submission, TaskBudgetSnapshotEvent, ThreadId,
     TokenCountEvent, TokenUsage, ToolCallBeginEvent, ToolCallEndEvent, ToolExecutionCancelEvent,
     ToolExecutionPhase, ToolExecutionUncertainEvent, ToolOutput, TurnAbortedEvent,
@@ -208,12 +208,22 @@ pub use zhuye_pipeline::{
 // ── 权限策略解析（PermissionResolver）──────────────────────────────────
 pub use zhuye_permissions::PermissionResolver;
 
-// ── 插件宿主体系(Plugin runtime & manifest)───────────────────────────────
+// ── 插件宿主体系(Plugin runtime, manifest & SPI)────────────────────────
+pub use zhuye_config::{PluginWasmConfig, WasmTrustMode};
 pub use zhuye_plugin::{
-    PluginBootstrapOptions, PluginError, PluginId, PluginManager, PluginManifest, PluginReloadMode,
-    PluginReloadOptions, PluginReloadOutcome, PluginRuntime, PluginScope, PluginStatus,
-    PluginUiHintEntry, PluginUiHints, PluginUiSlot, RuntimePlugin, SharedPluginRuntime,
-    bootstrap_plugins_v2, reload_plugins_v2,
+    ActivePromptPolicySnapshot, BUNDLED_PLUGIN_DEFAULTS, CommandRegistry, ExtensionHostBridge,
+    ExtensionSnapshotProvider, LlmTrafficTransform, LoadedCommand, OutboundTextBatch,
+    PermissionModeListener, PluginBootstrapOptions, PluginContributions, PluginError, PluginId,
+    PluginManager, PluginManifest, PluginMountContext, PluginOpContext, PluginOpHandler,
+    PluginPermissionsSpec, PluginReloadMode, PluginReloadOptions, PluginReloadOutcome,
+    PluginRuntime, PluginScope, PluginStatus, PluginToolTrust, PluginUiHintEntry, PluginUiHints,
+    PluginUiSlot, PluginWasmTrustPolicy, PostToolSettlement, PostToolSettlementContext,
+    PromptSectionContext, PromptSectionContributor, PromptTransform, PromptTransformContext,
+    RuntimePlugin, RuntimePluginMetadata, SectionPlacement, SessionInterruptListener,
+    SharedPluginRuntime, StreamDeltaUnmasker, ToolSpecTransform, TrafficTransformError,
+    UserConfigOption, UserConfigType, WasmHostPolicy, WasmPromptContributorSpec, WasmToolSpec,
+    bootstrap_plugins_v2, bundled_plugin_enabled_with_profile, compute_sections_fingerprint,
+    redact_sensitive_config, reload_plugins_v2, resolve_plugin_config,
 };
 
 // ── Builder 外观(Builder facade)──────────────────────────────────────

@@ -23,11 +23,29 @@ pub struct LoadedCommand {
     /// 例如 plugin `foo`, 文件 `commands/utils/lint.md` →
     /// `foo:utils:lint`。命令命名约定。
     pub name: String,
-    /// markdown 文件绝对路径(在 plugin install_path 下)。
+    /// markdown 文件绝对路径(在 plugin install_path 下;纯内存内联命令时为空路径)。
     pub file_path: PathBuf,
     /// 命令说明(从 markdown frontmatter 的 `description` 字段读,
     /// v0 阶段只解析最简形态)。
     pub description: Option<String>,
+    /// 可选内联命令正文（为 `Some` 时展开阶段直接使用此模板而不读磁盘，供 `RuntimePlugin` / `serve` 使用）。
+    pub inline_body: Option<String>,
+}
+
+impl LoadedCommand {
+    /// 构造无需磁盘文件的纯内存 slash 命令模板。
+    pub fn inline(
+        name: impl Into<String>,
+        description: Option<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            file_path: PathBuf::new(),
+            description,
+            inline_body: Some(body.into()),
+        }
+    }
 }
 
 /// 加载 commands。`spec` 描述来源,`plugin_root` 是 plugin 安装目录。
@@ -94,6 +112,7 @@ fn scan_dir_recursive(
                 name,
                 file_path: path,
                 description,
+                inline_body: None,
             });
         }
     }

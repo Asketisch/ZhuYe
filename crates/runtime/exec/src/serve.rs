@@ -33,6 +33,27 @@ use crate::headless::{
     resolve_resume_thread_id,
 };
 
+/// `serve` 协议客户端经 `Op::RegisterPromptSection` 注入的受控提示词段落。
+struct RemotePromptSection {
+    section_id: String,
+    placement: zhuye_plugin::SectionPlacement,
+    content: String,
+}
+
+impl zhuye_plugin::PromptSectionContributor for RemotePromptSection {
+    fn section_id(&self) -> &str {
+        &self.section_id
+    }
+
+    fn placement(&self) -> zhuye_plugin::SectionPlacement {
+        self.placement
+    }
+
+    fn render_section(&self, _workspace: &std::path::Path, _model_spec: &str) -> Option<String> {
+        (!self.content.trim().is_empty()).then(|| self.content.clone())
+    }
+}
+
 /// 单次远程工具执行等待回执的默认上限。
 const DEFAULT_REMOTE_TOOL_TIMEOUT_SECS: u64 = 120;
 /// serve 退出时等待 writer 排空的上限(在跑 turn 的迟到事件直接丢弃)。
@@ -202,6 +223,11 @@ where
     let (bridge, mut bridge_rx) = RemoteBridge::new(64);
     let (hook_bridge, mut hook_bridge_rx) = RemoteHookBridge::new(64);
     let mut registered_remote_hooks: HashSet<String> = HashSet::new();
+    let mut registered_remote_sections: HashSet<String> = HashSet::new();
+    let mut registered_remote_commands: std::collections::HashMap<
+        String,
+        zhuye_plugin::LoadedCommand,
+    > = std::collections::HashMap::new();
     let mut session_rx = thread.subscribe_session();
     let mut fwd_handles = Vec::new();
     {
@@ -418,6 +444,145 @@ where
                 decision,
             } => {
                 hook_bridge.complete(invocation_id, decision.clone());
+            }
+            Op::SetPluginEnabled { plugin_id, enabled } => {
+                if let Some(rt) = plugin_runtime.lock().await.as_mut() {
+                    let _ = rt.set_plugin_enabled(plugin_id, *enabled).await;
+                }
+                let cap = thread.plugin_capabilities();
+                let _ = sink
+                    .send(Event::new(sub.id.clone(), EventMsg::PluginState(cap)))
+                    .await;
+            }
+            Op::UpdatePluginConfig {
+                plugin_name,
+                config,
+                replace,
+            } => {
+                if let Some(rt) = plugin_runtime.lock().await.as_mut() {
+                    let _ = rt
+                        .update_plugin_config(plugin_name, config.clone(), *replace)
+                        .await;
+                }
+                let cap = thread.plugin_capabilities();
+                let _ = sink
+                    .send(Event::new(sub.id.clone(), EventMsg::PluginState(cap)))
+                    .await;
+            }
+            Op::ReloadPlugins { immediate } => {
+                if let Some(rt) = plugin_runtime.lock().await.as_mut() {
+                    let _ = rt.reload_current(*immediate).await;
+                }
+                let cap = thread.plugin_capabilities();
+                let _ = sink
+                    .send(Event::new(sub.id.clone(), EventMsg::PluginState(cap)))
+                    .await;
+            }
+            Op::RegisterPromptSection {
+                section_id,
+                placement,
+                content,
+            } => {
+                let id = section_id.trim();
+                if id.is_empty() {
+                    let _ = sink
+                        .send(Event::new(
+                            EVENT_ID_NONE,
+                            EventMsg::Error(ErrorEvent {
+                                code: "prompt_section_id_invalid".into(),
+                                message: "serve: register_prompt_section 收到空 section_id,已跳过"
+                                    .into(),
+                                details: None,
+                            }),
+                        ))
+                        .await;
+                } else {
+                    let place = match placement.trim().to_ascii_lowercase().as_str() {
+                        "dynamic_reminder" | "dynamic" => {
+                            zhuye_plugin::SectionPlacement::DynamicReminder
+                        }
+                        _ => zhuye_plugin::SectionPlacement::FrozenHeader,
+                    };
+                    let contributor = Arc::new(RemotePromptSection {
+                        section_id: id.to_string(),
+                        placement: place,
+                        content: content.clone(),
+                    });
+                    if let Some(rt) = plugin_runtime.lock().await.as_ref() {
+                        rt.upsert_external_prompt_section(contributor);
+                    } else {
+                        let handle = thread.plugin_prompt_sections_handle();
+                        let mut sink_guard = handle.write();
+                        sink_guard.retain(|s| s.section_id() != id);
+                        sink_guard.push(contributor);
+                        sink_guard.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+                        let _ = thread.config().invalidate_prompt_cache();
+                    }
+                    registered_remote_sections.insert(id.to_string());
+                }
+            }
+            Op::UnregisterPromptSection { section_id } => {
+                // 安全边界：仅允许移除本 serve 会话通过 `RegisterPromptSection` 注册的段落。
+                if registered_remote_sections.remove(section_id) {
+                    if let Some(rt) = plugin_runtime.lock().await.as_ref() {
+                        rt.remove_external_prompt_section(section_id);
+                    } else {
+                        let handle = thread.plugin_prompt_sections_handle();
+                        let mut sink_guard = handle.write();
+                        sink_guard.retain(|s| s.section_id() != section_id.as_str());
+                        let _ = thread.config().invalidate_prompt_cache();
+                    }
+                }
+            }
+            Op::RegisterCommands { commands } => {
+                let mut changed = false;
+                for spec in commands {
+                    let name = spec.name.trim();
+                    if name.is_empty() {
+                        let _ = sink
+                            .send(Event::new(
+                                EVENT_ID_NONE,
+                                EventMsg::Error(ErrorEvent {
+                                    code: "command_name_invalid".into(),
+                                    message: "serve: register_commands 收到空命令名,已跳过".into(),
+                                    details: None,
+                                }),
+                            ))
+                            .await;
+                        continue;
+                    }
+                    registered_remote_commands.insert(
+                        name.to_string(),
+                        zhuye_plugin::LoadedCommand::inline(
+                            name,
+                            spec.description.clone(),
+                            spec.body.clone(),
+                        ),
+                    );
+                    changed = true;
+                }
+                if changed && let Some(rt) = plugin_runtime.lock().await.as_ref() {
+                    let all: Vec<zhuye_plugin::LoadedCommand> =
+                        registered_remote_commands.values().cloned().collect();
+                    rt.commands_registry().add_plugin("__serve_remote__", all);
+                }
+            }
+            Op::UnregisterCommands { names } => {
+                let mut changed = false;
+                for name in names {
+                    if registered_remote_commands.remove(name).is_some() {
+                        changed = true;
+                    }
+                }
+                if changed && let Some(rt) = plugin_runtime.lock().await.as_ref() {
+                    if registered_remote_commands.is_empty() {
+                        rt.commands_registry().remove_plugin("__serve_remote__");
+                    } else {
+                        let all: Vec<zhuye_plugin::LoadedCommand> =
+                            registered_remote_commands.values().cloned().collect();
+                        rt.commands_registry().add_plugin("__serve_remote__", all);
+                    }
+                }
             }
             _ if matches!(sub.op, Op::Shutdown) => {
                 // 转发给 core:触发 cancel + emit ShutdownComplete(turn

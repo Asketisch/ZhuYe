@@ -44,7 +44,10 @@ pub use notifications::{
     TuiNotificationsSection,
 };
 pub use permission_syntax::parse_permission_entry;
-pub use plugins::{PluginMarketplaceConfig, PluginMarketplaceKind, PluginProfile, PluginsSection};
+pub use plugins::{
+    PluginMarketplaceConfig, PluginMarketplaceKind, PluginProfile, PluginWasmConfig,
+    PluginsSection, WasmTrustMode,
+};
 pub use provider::{CredentialConfig, QuotaConfig, QuotaSource};
 
 use std::collections::HashMap;

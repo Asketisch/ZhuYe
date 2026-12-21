@@ -133,30 +133,12 @@ impl ShellHook {
             .collect()
     }
 
-    /// 从 hooks.json 的事件名字符串解析事件种类(大小写不敏感)。
+    /// 从 hooks.json 的事件名字符串解析事件种类(大小写不敏感，统一委托 [`HookEventKind::from_name`])。
     /// 未知事件名返回 `None`(调用方 skip + warn)。
     pub fn parse_kind(event: &str) -> Option<HookEventKind> {
-        match event.to_ascii_lowercase().as_str() {
-            "pretooluse" => Some(HookEventKind::PreToolUse),
-            "posttooluse" => Some(HookEventKind::PostToolUse),
-            "posttoolusefailure" => Some(HookEventKind::PostToolUseFailure),
-            "stop" => Some(HookEventKind::Stop),
-            "sessionstart" => Some(HookEventKind::SessionStart),
-            "userpromptsubmit" => Some(HookEventKind::UserPromptSubmit),
-            "precompact" => Some(HookEventKind::PreCompact),
-            "postcompact" => Some(HookEventKind::PostCompact),
-            "sessionend" => Some(HookEventKind::SessionEnd),
-            "taskcreated" => Some(HookEventKind::TaskCreated),
-            "taskcompleted" => Some(HookEventKind::TaskCompleted),
-            "taskupdated" => Some(HookEventKind::TaskUpdated),
-            "beforemodelcall" | "before_model_call" => Some(HookEventKind::BeforeModelCall),
-            "onmodelpoolexhausted" | "on_model_pool_exhausted" => {
-                Some(HookEventKind::OnModelPoolExhausted)
-            }
-            "aftermodelcall" | "after_model_call" => Some(HookEventKind::AfterModelCall),
-            "turnsettled" | "turn_settled" => Some(HookEventKind::TurnSettled),
-            _ => None,
-        }
+        // 修复原因/依据:此前手写第二份事件名表，仅最后 4 个事件支持 snake_case，
+        // 其余 12 个事件写 `pre_tool_use` / `session_start` 会被静默跳过。
+        HookEventKind::from_name(event)
     }
 
     /// matcher 是否放行该工具名。`None` matcher = 全放行。
@@ -677,6 +659,19 @@ mod tests {
             ShellHook::parse_kind("SessionEnd"),
             Some(HookEventKind::SessionEnd)
         );
+        assert_eq!(
+            ShellHook::parse_kind("pre_tool_use"),
+            Some(HookEventKind::PreToolUse),
+            "所有事件名应统一支持 snake_case"
+        );
+        assert_eq!(
+            ShellHook::parse_kind("post_tool_use_failure"),
+            Some(HookEventKind::PostToolUseFailure)
+        );
+        assert_eq!(
+            ShellHook::parse_kind("session_start"),
+            Some(HookEventKind::SessionStart)
+        );
         assert_eq!(ShellHook::parse_kind("Nonsense"), None);
     }
     // ── 0.12 回归:环境变量卫生 ─────────────────────────────────────
@@ -814,6 +809,7 @@ mod tests {
             tool: "write".into(),
             error: zhuye_protocol::ToolError::Io("permission denied".into()),
             elapsed_ms: 3,
+            args: None,
         };
         let d1 = hook.handle(&unmatched).await.expect("unmatched allow");
         assert!(matches!(d1, HookDecision::Allow));
@@ -827,6 +823,7 @@ mod tests {
             tool: "read".into(),
             error: zhuye_protocol::ToolError::Io("no such file: missing.txt".into()),
             elapsed_ms: 7,
+            args: Some(serde_json::json!({"path": "missing.txt"})),
         };
         let d2 = hook.handle(&matched).await.expect("matched io serialize");
         assert!(matches!(d2, HookDecision::Allow));
@@ -836,6 +833,7 @@ mod tests {
         assert_eq!(parsed["tool"], "read");
         assert_eq!(parsed["error"]["type"], "io");
         assert_eq!(parsed["error"]["message"], "no such file: missing.txt");
+        assert_eq!(parsed["args"]["path"], "missing.txt");
     }
 
     /// 跨平台回归:`HookEvent::PostToolUseFailure` 携带 `ToolError::Io` / `Execution` 的
@@ -856,12 +854,14 @@ mod tests {
             tool: "read".into(),
             error: zhuye_protocol::ToolError::Execution("exit 2".into()),
             elapsed_ms: 5,
+            args: Some(serde_json::json!({"path": "a.rs"})),
         };
         let parsed = serde_json::to_value(&ev).expect("PostToolUseFailure(Execution) 应可序列化");
         assert_eq!(parsed["kind"], "post_tool_use_failure");
         assert_eq!(parsed["tool"], "read");
         assert_eq!(parsed["error"]["type"], "execution");
         assert_eq!(parsed["error"]["message"], "exit 2");
+        assert_eq!(parsed["args"]["path"], "a.rs");
     }
 
     /// Plugin v2:验证 ShellHook 解析模型三事件、注入 `ZHUYE_PLUGIN_CONFIG_JSON` 以及解析 `switch_model` / `cooldown_credential`。

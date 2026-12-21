@@ -37,6 +37,10 @@ pub struct LoadedPlugin {
     /// v1.x C3:WASM 组件工具(manifest `[[wasm_tools]]`)。组件实现
     /// `zhuye:plugin/zhuye-tool` 世界;loader 进程内实例化注册。
     pub wasm_tools: Vec<WasmToolLoaded>,
+    /// WASM `@0.3.0` 提示词段落贡献器（manifest `[[prompt_contributors]]`）。
+    pub prompt_contributors: Vec<WasmPromptContributorLoaded>,
+    /// 插件声明申请的受控宿主权限（与宿主策略取交集后生效）。
+    pub permissions: crate::manifest::PluginPermissionsSpec,
 }
 
 /// 单个 WASM 工具的已解析形态(路径已展开为绝对)。
@@ -49,6 +53,19 @@ pub struct WasmToolLoaded {
     pub name: String,
     /// manifest 覆盖描述(describe() 优先)。
     pub description: Option<String>,
+    /// 可选超时秒数覆盖。
+    pub timeout_secs: Option<u64>,
+}
+
+/// 单个 WASM `@0.3.0` 提示词段落贡献器的已解析形态。
+#[derive(Debug, Clone)]
+pub struct WasmPromptContributorLoaded {
+    /// 组件文件绝对路径（`.wasm`）。
+    pub path: PathBuf,
+    /// 稳定段落标识（用于确定性排序与热卸载清理）。
+    pub section_id: String,
+    /// 注入位置（冻结前缀或动态提醒尾注）。
+    pub placement: zhuye_prompt::SectionPlacement,
 }
 
 impl LoadedPlugin {
@@ -63,6 +80,8 @@ impl LoadedPlugin {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             wasm_tools: Vec::new(),
+            prompt_contributors: Vec::new(),
+            permissions: crate::manifest::PluginPermissionsSpec::default(),
         }
     }
 }
@@ -78,6 +97,7 @@ impl LoadedPlugin {
             // v1.x C3:wasm 工具也是真能力 —— 漏算会让「只带 wasm 工具的
             // 插件」被误判为纯元数据插件(整份能力面被忽略)。
             && self.wasm_tools.is_empty()
+            && self.prompt_contributors.is_empty()
     }
 }
 
@@ -153,8 +173,63 @@ pub fn scan_all(
                 .clone()
                 .unwrap_or_else(|| format!("wasm_tool_{i}")),
             description: spec.description.clone(),
+            timeout_secs: spec.timeout_secs,
         });
     }
+    // WASM @0.3.0 提示词段落贡献器（路径安全解析并标准化 placement）。
+    for (i, spec) in manifest.prompt_contributors.iter().enumerate() {
+        let Some(rel) = spec.path.as_deref() else {
+            errors.push(CapabilityError {
+                capability: "prompt_contributors",
+                message: format!("第 {i} 条缺 path"),
+            });
+            continue;
+        };
+        let path = match resolve_within_plugin_root(install_path, rel, "prompt_contributor") {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(CapabilityError {
+                    capability: "prompt_contributors",
+                    message: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let placement = match spec
+            .placement
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+            .as_deref()
+        {
+            Some("dynamic_reminder") | Some("dynamic") => {
+                zhuye_prompt::SectionPlacement::DynamicReminder
+            }
+            Some("frozen_header") | Some("frozen") | None | Some("") => {
+                zhuye_prompt::SectionPlacement::FrozenHeader
+            }
+            Some(other) => {
+                errors.push(CapabilityError {
+                    capability: "prompt_contributors",
+                    message: format!("未知 placement '{other}'，回退为 frozen_header"),
+                });
+                zhuye_prompt::SectionPlacement::FrozenHeader
+            }
+        };
+        let section_id = spec
+            .section_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("{plugin_name}:wasm_prompt_{i}"), str::to_string);
+        loaded
+            .prompt_contributors
+            .push(WasmPromptContributorLoaded {
+                path,
+                section_id,
+                placement,
+            });
+    }
+    loaded.permissions = manifest.permissions.clone();
     // MCP(服务器)
     match mcp::load(&manifest.mcp_servers, install_path, plugin_name) {
         Ok(mc) => loaded.mcp_servers = mc,

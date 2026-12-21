@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use zhuye_protocol::{EVENT_ID_NONE, Event, EventMsg, HookInvocationRequestEvent};
 
 use crate::decision::{DecisionParseOptions, HookDecision, parse_decision_json_value};
-use crate::event::{HookEvent, HookEventKind};
+use crate::event::{HookContext, HookEvent, HookEventKind};
 use crate::hook::{Hook, HookError};
 use crate::shell::wildcard_match;
 
@@ -65,6 +65,18 @@ impl RemoteHookBridge {
         event: &HookEvent,
         timeout: Duration,
     ) -> HookDecision {
+        self.invoke_with_context(hook_name, event, None, timeout)
+            .await
+    }
+
+    /// 携带可选 [`HookContext`] 发起远程钩子调用（在缺乏顶层 `workspace` 的事件上补齐当前会话工作区）。
+    pub async fn invoke_with_context(
+        &self,
+        hook_name: &str,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+        timeout: Duration,
+    ) -> HookDecision {
         let seq = NEXT_INVOCATION_SEQ.fetch_add(1, Ordering::Relaxed);
         let invocation_id = format!("rhook-{seq}");
         let (tx, rx) = oneshot::channel::<Value>();
@@ -74,7 +86,15 @@ impl RemoteHookBridge {
             invocation_id: invocation_id.clone(),
         };
 
-        let payload = serde_json::to_value(event).unwrap_or(Value::Null);
+        let mut payload = serde_json::to_value(event).unwrap_or(Value::Null);
+        if let Some(ctx) = context
+            && let Some(obj) = payload.as_object_mut()
+        {
+            // 修复原因/依据:此前 `RemoteHook` 未覆盖 `handle_with_context`，
+            // Stop / PostToolUse 等事件到达 SDK 客户端时缺失 `workspace` 字段。
+            obj.entry("workspace".to_string())
+                .or_insert_with(|| serde_json::json!(ctx.workspace));
+        }
         let ev = Event::new(
             EVENT_ID_NONE,
             EventMsg::HookInvocationRequest(HookInvocationRequestEvent {
@@ -183,6 +203,14 @@ impl Hook for RemoteHook {
     }
 
     async fn handle(&self, event: &HookEvent) -> Result<HookDecision, HookError> {
+        self.handle_with_context(event, None).await
+    }
+
+    async fn handle_with_context(
+        &self,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+    ) -> Result<HookDecision, HookError> {
         if let Some(pat) = &self.matcher {
             let tool_name = match event {
                 HookEvent::PreToolUse { tool, .. }
@@ -196,7 +224,10 @@ impl Hook for RemoteHook {
                 return Ok(HookDecision::Allow);
             }
         }
-        Ok(self.bridge.invoke(&self.name, event, self.timeout).await)
+        Ok(self
+            .bridge
+            .invoke_with_context(&self.name, event, context, self.timeout)
+            .await)
     }
 }
 
@@ -271,5 +302,42 @@ mod tests {
         };
         let deny = short_hook.handle(&stop_ev).await.unwrap();
         assert!(matches!(deny, HookDecision::Deny { .. }), "got {deny:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_hook_handle_with_context_injects_workspace() {
+        let (bridge, mut rx) = RemoteHookBridge::new(4);
+        let hook = RemoteHook::new(
+            "sdk.stop",
+            vec![HookEventKind::Stop],
+            None,
+            bridge.clone(),
+            Duration::from_secs(2),
+        );
+        let ev = HookEvent::Stop {
+            reason: StopReason::AgentDecision,
+            attempt: 0,
+        };
+        let ctx = HookContext {
+            session_id: ThreadId::new(),
+            turn_id: TurnId::new(),
+            workspace: PathBuf::from("/tmp/remote-ws"),
+            permission_mode: PermissionMode::Auto,
+            approval_policy: None,
+        };
+        let responder = tokio::spawn(async move {
+            let msg = rx.recv().await.unwrap();
+            if let EventMsg::HookInvocationRequest(req) = msg.msg {
+                assert_eq!(req.payload["workspace"], "/tmp/remote-ws");
+                assert!(
+                    bridge.complete(&req.invocation_id, serde_json::json!({"decision":"allow"}))
+                );
+            } else {
+                panic!("expected HookInvocationRequest");
+            }
+        });
+        let dec = hook.handle_with_context(&ev, Some(&ctx)).await.unwrap();
+        responder.await.unwrap();
+        assert_eq!(dec, HookDecision::Allow);
     }
 }

@@ -313,6 +313,10 @@ pub struct AgentState {
     pub turn_tool_errors: u32,
     /// v1.9 C3:本 turn 工具超时数(结果 metadata 带 `timeout_ms`)。
     pub turn_tool_timeouts: u32,
+    /// 当前回合内连续 LLM 调用失败计数（成功调用后归零，供 `BeforeModelCall.recent_failures` 路由/熔断插件读取）。
+    pub consecutive_llm_failures: u32,
+    /// `AfterModelCall` 钩子产出的待注入提醒（留待下一次 `model_call` 的请求级尾部追加，避免破坏 `Assistant(tool_use) -> ToolResult` 消息顺序与冻结前缀）。
+    pub pending_after_model_reminders: Vec<String>,
     /// 本回合已结算的工具名序列（供 `TurnSettled` 等插件判定进展）。
     pub executed_tools: Vec<String>,
     /// v1.x:记忆检索的 turn 级缓存(截断后的注入文本)。`AgentState` 每

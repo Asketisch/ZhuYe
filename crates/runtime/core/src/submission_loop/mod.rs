@@ -114,6 +114,8 @@ impl SessionShared {
             persisted_session: Arc::clone(&self.persisted_session),
             active_turns: Arc::clone(&self.active_turns),
             sub_tx: self.sub_tx.clone(),
+            tools: Arc::clone(&self.tools),
+            tools_queue: Arc::clone(&self.tools_queue),
         })
     }
 }
@@ -702,7 +704,14 @@ pub(crate) async fn submission_loop_with_handles(
             | zhuye_protocol::Op::ToolExecutionOutputDelta { .. }
             | zhuye_protocol::Op::RegisterHooks { .. }
             | zhuye_protocol::Op::UnregisterHooks { .. }
-            | zhuye_protocol::Op::HookInvocationResponse { .. } => {
+            | zhuye_protocol::Op::HookInvocationResponse { .. }
+            | zhuye_protocol::Op::SetPluginEnabled { .. }
+            | zhuye_protocol::Op::UpdatePluginConfig { .. }
+            | zhuye_protocol::Op::ReloadPlugins { .. }
+            | zhuye_protocol::Op::RegisterPromptSection { .. }
+            | zhuye_protocol::Op::UnregisterPromptSection { .. }
+            | zhuye_protocol::Op::RegisterCommands { .. }
+            | zhuye_protocol::Op::UnregisterCommands { .. } => {
                 tracing::debug!(
                     op = sub.op.discriminant(),
                     "serve-local op reached core loop; ignored"

@@ -319,6 +319,8 @@ impl AgentThread {
             persisted_session: Arc::clone(&self.persisted_session),
             active_turns: Arc::clone(&self.active_turns),
             sub_tx: Some(self.sub_tx.clone()),
+            tools: Arc::clone(&self.tools),
+            tools_queue: Arc::clone(&self.tools_queue),
         })
     }
 
@@ -557,6 +559,8 @@ pub(crate) struct CoreExtensionHostBridge {
     pub(crate) persisted_session: Arc<AtomicBool>,
     pub(crate) active_turns: Arc<Mutex<HashMap<zhuye_protocol::TurnId, CancellationToken>>>,
     pub(crate) sub_tx: Option<mpsc::Sender<Submission>>,
+    pub(crate) tools: Arc<ToolRegistry>,
+    pub(crate) tools_queue: Arc<ToolExecutionQueue>,
 }
 
 impl zhuye_tools::extension::ExtensionHostBridge for CoreExtensionHostBridge {
@@ -724,6 +728,71 @@ impl zhuye_tools::extension::ExtensionHostBridge for CoreExtensionHostBridge {
 
     fn submission_sender(&self) -> Option<mpsc::Sender<Submission>> {
         self.sub_tx.clone()
+    }
+
+    fn current_effort(&self) -> zhuye_protocol::ReasoningEffortMirror {
+        self.cfg.current_effort()
+    }
+
+    fn current_approval_policy(&self) -> Option<zhuye_protocol::ApprovalPolicy> {
+        self.cfg.current_approval_policy()
+    }
+
+    fn session_usage(&self) -> zhuye_protocol::TokenUsage {
+        self.cfg.session_usage.read().clone()
+    }
+
+    fn token_budget(&self) -> Option<u64> {
+        *self.cfg.token_budget.read()
+    }
+
+    fn context_window_size(&self) -> Option<u32> {
+        *self.cfg.context_window_size.read()
+    }
+
+    fn last_context_tokens(&self) -> Option<u32> {
+        *self.cfg.last_context_tokens.read()
+    }
+
+    fn set_model(&self, model_spec: &str) {
+        let trimmed = model_spec.trim();
+        if !trimmed.is_empty() {
+            self.cfg.set_model(trimmed);
+            let _ = self.cfg.invalidate_prompt_cache();
+        }
+    }
+
+    fn set_effort(&self, effort: zhuye_protocol::ReasoningEffortMirror) {
+        self.cfg.set_effort(effort);
+    }
+
+    fn list_tool_specs(&self) -> Vec<zhuye_tools::ToolSpec> {
+        self.tools.list_specs()
+    }
+
+    fn invoke_tool<'a>(
+        &'a self,
+        name: &'a str,
+        args: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> zhuye_tools::extension::BoxFuture<'a, Result<zhuye_tools::ToolResult, String>> {
+        let name = name.to_string();
+        Box::pin(async move {
+            let mut ctx = self.cfg.shared_tool_context();
+            ctx.cancel = cancel;
+            let req = zhuye_tools::ToolCallRequest {
+                id: format!("plugin-call-{}", uuid::Uuid::new_v4()),
+                name,
+                args,
+            };
+            let result = zhuye_tools::NestedToolExecutor::execute_nested(
+                self.tools_queue.as_ref(),
+                req,
+                &ctx,
+            )
+            .await;
+            Ok(result)
+        })
     }
 }
 
