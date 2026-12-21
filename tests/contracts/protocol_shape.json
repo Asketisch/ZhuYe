@@ -422,6 +422,96 @@
               "optional": true
             }
           }
+        },
+        "set_plugin_enabled": {
+          "rust": "SetPluginEnabled",
+          "shape": "struct",
+          "fields": {
+            "plugin_id": {
+              "type": "String",
+              "optional": false
+            },
+            "enabled": {
+              "type": "bool",
+              "optional": false
+            }
+          }
+        },
+        "update_plugin_config": {
+          "rust": "UpdatePluginConfig",
+          "shape": "struct",
+          "fields": {
+            "plugin_name": {
+              "type": "String",
+              "optional": false
+            },
+            "config": {
+              "type": "serde_json::Value",
+              "optional": false
+            },
+            "replace": {
+              "type": "bool",
+              "optional": true
+            }
+          }
+        },
+        "reload_plugins": {
+          "rust": "ReloadPlugins",
+          "shape": "struct",
+          "fields": {
+            "immediate": {
+              "type": "bool",
+              "optional": true
+            }
+          }
+        },
+        "register_prompt_section": {
+          "rust": "RegisterPromptSection",
+          "shape": "struct",
+          "fields": {
+            "section_id": {
+              "type": "String",
+              "optional": false
+            },
+            "placement": {
+              "type": "String",
+              "optional": true
+            },
+            "content": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "unregister_prompt_section": {
+          "rust": "UnregisterPromptSection",
+          "shape": "struct",
+          "fields": {
+            "section_id": {
+              "type": "String",
+              "optional": false
+            }
+          }
+        },
+        "register_commands": {
+          "rust": "RegisterCommands",
+          "shape": "struct",
+          "fields": {
+            "commands": {
+              "type": "Vec<RemoteCommandSpec>",
+              "optional": false
+            }
+          }
+        },
+        "unregister_commands": {
+          "rust": "UnregisterCommands",
+          "shape": "struct",
+          "fields": {
+            "names": {
+              "type": "Vec<String>",
+              "optional": false
+            }
+          }
         }
       }
     },
@@ -3019,6 +3109,26 @@
         "telemetry_tab": {
           "rust": "TelemetryTab",
           "shape": "unit"
+        },
+        "sidebar_panel": {
+          "rust": "SidebarPanel",
+          "shape": "unit"
+        },
+        "status_bar": {
+          "rust": "StatusBar",
+          "shape": "unit"
+        },
+        "command_palette": {
+          "rust": "CommandPalette",
+          "shape": "unit"
+        },
+        "tool_result_card": {
+          "rust": "ToolResultCard",
+          "shape": "unit"
+        },
+        "settings_panel": {
+          "rust": "SettingsPanel",
+          "shape": "unit"
         }
       },
       "kind": "enum"
@@ -3299,6 +3409,23 @@
         }
       },
       "kind": "enum"
+    },
+    "RemoteCommandSpec": {
+      "kind": "struct",
+      "fields": {
+        "name": {
+          "type": "String",
+          "optional": false
+        },
+        "description": {
+          "type": "Option<String>",
+          "optional": true
+        },
+        "body": {
+          "type": "String",
+          "optional": false
+        }
+      }
     },
     "RemoteHookSpec": {
       "kind": "struct",

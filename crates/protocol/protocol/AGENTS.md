@@ -10,7 +10,7 @@
 
 | 文件 | 一句话职责 |
 |------|-----------|
-| `src/op.rs` | `Op` 操作枚举（客户端 → 引擎，39 变体含 `QueryPlugins`），serde 以 `type` 标签（snake_case）编码 |
+| `src/op.rs` | `Op` 操作枚举（客户端 → 引擎，46 变体含 `QueryPlugins`），serde 以 `type` 标签（snake_case）编码 |
 | `src/op_prompt.rs` | `Op::PromptCommand`（`/prompt`）的 `PromptAction` 与 `PromptSelection` 三态选择策略（default / auto / manual） |
 | `src/event_msg/mod.rs` | `EventMsg` 事件枚举本体（76 变体含 `PluginsConfigured` / `PluginState`）；同目录按「一域一文件」（21 个域模块 + `mod.rs`）平铺拆载并在本模块统一 re-export |
 | `src/event_msg/plugins.rs` | `PluginProfile` / `BundledPluginStatus` / `PluginsConfiguredEvent`（插件预设与启停快照）；另在 `src/item.rs` 导出 `GoalState` / `GoalStatus` / `GoalTurnRecord` DTO |
@@ -31,7 +31,7 @@
 - **带 action 载荷的 `Op` 变体拆独立模块**：`PromptCommand` 的 `PromptAction` / `PromptSelection` 定义在 `src/op_prompt.rs`，应答事件体（`PromptList` / `PromptSwitched`）在 `event_msg` 域 —— 既守住「枚举体外定义」的禁止事项，也让 `check_docs` 不误判变体。新增同类变体照此办理。
 - **门禁命令**：`./scripts/release/release_sdk.sh check_docs`。协议文档落后于源码，会在 `check` / `tag` 发布前直接失败。
 - **线名清单是编译期产物，不是手抄表**：`build.rs` 按与 `check_docs` 相同的口径（枚举体内 4 空格缩进的大写标识符行 + serde snake_case）从 `op.rs` / `event_msg/mod.rs` / `recorder.rs` 生成 `zhuye_protocol::wire::*_WIRE_NAMES`，`zhuye capabilities --json` 原样输出。变体上出现 `rename` 属性或非预期行形态时 `build.rs` 直接 panic（清单失真比编译失败代价高）。健全性由 `tests/it/event_contract.rs` 把守：生成的每个名字必须是真实 serde tag，且与测试侧独立解析、`discriminant_covers_all_variants` 的手工穷举三者集合相等。
-- **形状冻结守卫（`scripts/checks/protocol_shape.py`，进 `docs-gate.yml`）**：`tests/contracts/protocol_shape.json` 记录三组枚举及其可达载荷（132 个类型）的逐字段形状。改动协议后跑 `python3 scripts/checks/protocol_shape.py --write` 刷新快照并随改动一并提交；`--check` 对删变体 / 删改字段 / 改类型 / 可选变必填 / 新增必填字段判「破坏」并必红，确属有意的须在快照的 `approved_breaking` 登记键与理由（刷新后审批即被消费）。下方禁止事项 1 / 4 由该守卫与 `every_generated_wire_name_is_a_real_serde_tag` 机器强制。
+- **形状冻结守卫（`scripts/checks/protocol_shape.py`，进 `docs-gate.yml`）**：`tests/contracts/protocol_shape.json` 记录三组枚举及其可达载荷（133 个类型）的逐字段形状。改动协议后跑 `python3 scripts/checks/protocol_shape.py --write` 刷新快照并随改动一并提交；`--check` 对删变体 / 删改字段 / 改类型 / 可选变必填 / 新增必填字段判「破坏」并必红，确属有意的须在快照的 `approved_breaking` 登记键与理由（刷新后审批即被消费）。下方禁止事项 1 / 4 由该守卫与 `every_generated_wire_name_is_a_real_serde_tag` 机器强制。
 - **跨版本接线差异**：下游升级 `zhuye-agent` 前跑 `python3 scripts/checks/protocol_shape.py diff <旧版本> <新版本>`，得到「需新接的变体 / 字段」与破坏性清单（`--json` 供脚本消费）。
 - **覆盖矩阵**：新增或移除协议能力时同步 `tests/COVERAGE.md` 的「能力 × 覆盖层」映射表。
 - `RolloutRecord::Compaction.context_snapshot` 为可选恢复快照，缺失时保留旧记录语义；快照分隔同一回合的 assistant 增量归并。
