@@ -1030,6 +1030,21 @@ impl PostToolSettlement for PlanToolSettlement {
     }
 }
 
+/// 根据持久化 `PendingInteraction.payload` 判定跨 `--resume` 复活的 Plan 审批方向。
+///
+/// 修复原因/依据(CI run 50721557838):`dispatch_ready_*` 写入 `{"markdown": ...}`、
+/// `dispatch_request_*` 写入 `{"task": ...}`；旧代码误查不存在的 `"plan"` 键，
+/// 会把 Exit 审批一律误判为 Enter 并把已切到 Auto 的会话拉回 Plan 模式。
+fn resurrected_plan_direction(payload: &serde_json::Value) -> Option<PlanDirection> {
+    if payload.get("markdown").is_some() {
+        Some(PlanDirection::Exit)
+    } else if payload.get("task").is_some() {
+        Some(PlanDirection::Enter)
+    } else {
+        None
+    }
+}
+
 struct PlanOpHandler {
     state: Arc<PlanPluginRuntimeState>,
 }
@@ -1079,12 +1094,28 @@ impl PluginOpHandler for PlanOpHandler {
                             resolved = ctx.host.resolve_side_channel_plan(id, *choice).await;
                         }
                         // 支持跨 `--resume` 复活的 Plan 审批：原进程 waiter 已销毁，若注册表/持久化仍存在则就地结算并切换模式。
+                        // 修复原因/依据(CI run 50721557838):本进程已结算/取消的 `plan_id` 不得进入复活分支，
+                        // 防止重复 `plan_approval` 在异步落盘滞后窗口内二次触发状态切换。
                         if !resolved
+                            && !self.state.gate.is_resolved(plan_id)
                             && let Some(rec) = ctx.host.recorder()
                             && let Ok(pending) =
                                 rec.load_pending_interactions(ctx.host.session_id()).await
                             && let Some(entry) = pending.into_iter().find(|p| p.request_id == *id)
                         {
+                            let Some(direction) = resurrected_plan_direction(&entry.payload) else {
+                                tracing::warn!(
+                                    plan_id = %plan_id,
+                                    payload = %entry.payload,
+                                    "resurrected plan interaction missing markdown/task marker; ignoring"
+                                );
+                                return Ok(());
+                            };
+                            // 先在内存原子认领，避免并发重复回执同时穿过 await；此处下方已直接 await 落盘，不再重复 spawn。
+                            if !self.state.gate.mark_resolved(plan_id) {
+                                tracing::debug!(plan_id = %plan_id, "plan approval resurrection already claimed; dropping");
+                                return Ok(());
+                            }
                             let _ = rec
                                 .mark_interaction_resolved(
                                     id,
@@ -1098,12 +1129,6 @@ impl PluginOpHandler for PlanOpHandler {
                                     at: chrono::Utc::now(),
                                 })
                                 .await;
-                            self.state.gate.resolve_resurrected(plan_id);
-                            let direction = if entry.payload.get("plan").is_some() {
-                                PlanDirection::Exit
-                            } else {
-                                PlanDirection::Enter
-                            };
                             self.state
                                 .apply_approval_choice(*choice, plan_id, direction, &ctx.sub_id)
                                 .await;
@@ -1518,5 +1543,22 @@ mod tests {
             )
             .await;
         assert_eq!(*mode.read(), PermissionMode::Prompt);
+    }
+
+    #[test]
+    fn resurrected_plan_direction_maps_markdown_and_task_payloads() {
+        assert_eq!(
+            resurrected_plan_direction(&serde_json::json!({ "markdown": "# p" })),
+            Some(PlanDirection::Exit)
+        );
+        assert_eq!(
+            resurrected_plan_direction(&serde_json::json!({ "task": "design" })),
+            Some(PlanDirection::Enter)
+        );
+        assert_eq!(resurrected_plan_direction(&serde_json::json!({})), None);
+        assert_eq!(
+            resurrected_plan_direction(&serde_json::json!({ "plan": "legacy" })),
+            None
+        );
     }
 }

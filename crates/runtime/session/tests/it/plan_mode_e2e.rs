@@ -786,3 +786,208 @@ async fn m4_plan_plugin_disabled_rejects_plan_ops_with_plugin_disabled() {
         );
     }
 }
+
+/// 测试替身：故意让 `load_pending_interactions` 持续返回已写入的条目，
+/// 模拟 CI run 50721557838 中 SQLite 异步落盘/清理滞后的竞态窗口。
+#[derive(Debug, Default)]
+struct StalePendingRecorder {
+    pending: Mutex<Vec<zhuye_protocol::PendingInteraction>>,
+    resolved: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl zhuye_protocol::RolloutRecorder for StalePendingRecorder {
+    async fn record(
+        &self,
+        _r: zhuye_protocol::RolloutRecord,
+    ) -> Result<(), zhuye_protocol::RolloutError> {
+        Ok(())
+    }
+
+    async fn replay(
+        &self,
+        _session_id: ThreadId,
+    ) -> Result<Vec<zhuye_protocol::RolloutRecord>, zhuye_protocol::RolloutError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_sessions(
+        &self,
+    ) -> Result<Vec<zhuye_protocol::SessionInfo>, zhuye_protocol::RolloutError> {
+        Ok(Vec::new())
+    }
+
+    async fn truncate_after(
+        &self,
+        _to_turn_id: Option<&zhuye_protocol::TurnId>,
+    ) -> Result<usize, zhuye_protocol::RolloutError> {
+        Ok(0)
+    }
+
+    async fn save_pending_interaction(
+        &self,
+        interaction: &zhuye_protocol::PendingInteraction,
+        _turn_id: Option<zhuye_protocol::TurnId>,
+    ) -> Result<(), zhuye_protocol::RolloutError> {
+        self.pending.lock().push(interaction.clone());
+        Ok(())
+    }
+
+    async fn mark_interaction_resolved(
+        &self,
+        request_id: &str,
+        _outcome: zhuye_protocol::InteractionOutcome,
+    ) -> Result<(), zhuye_protocol::RolloutError> {
+        self.resolved.lock().push(request_id.to_string());
+        Ok(())
+    }
+
+    async fn load_pending_interactions(
+        &self,
+        _session_id: ThreadId,
+    ) -> Result<Vec<zhuye_protocol::PendingInteraction>, zhuye_protocol::RolloutError> {
+        Ok(self.pending.lock().clone())
+    }
+}
+
+#[tokio::test]
+async fn duplicate_plan_approval_with_stale_pending_keeps_auto_mode() {
+    let stub = Arc::new(RecordingStub::new(vec![
+        exit_plan_mode_batch("m1", "tc1"),
+        vec![
+            ChatEvent::MessageStart {
+                id: "m2".into(),
+                model: "stub-1".into(),
+            },
+            ChatEvent::ContentDelta("done".into()),
+            ChatEvent::MessageStop,
+        ],
+    ]));
+    let registry = register_stub(stub);
+    let rec = Arc::new(StalePendingRecorder::default());
+    let mut m4 = make_m4_deps("tester", "You are a tester.");
+    m4.recorder = Some(Arc::clone(&rec) as Arc<dyn zhuye_protocol::RolloutRecorder>);
+    let skills = Arc::clone(&m4.skills);
+    let cfg = AgentConfig::new("stub/m1", Path::new("."))
+        .with_m4(m4)
+        .with_initial_permission_mode(PermissionMode::Plan)
+        .with_approvals(true);
+    let tools = Arc::new(ToolRegistry::default());
+    let thread = Arc::new(AgentThread::new(
+        cfg,
+        Arc::clone(&registry),
+        Arc::clone(&tools),
+        None,
+        None,
+    ));
+    let _rt = mount_plan_plugin(&thread, tools, skills, registry, false).await;
+
+    let mut handle = thread.submit(user_sub("sub-dup", "plan something")).await;
+    let mut plan_id = None;
+    while let Some(ev) = timeout(Duration::from_secs(5), handle.next())
+        .await
+        .expect("turn 不得悬挂")
+    {
+        match ev.msg {
+            EventMsg::PlanReady(ready) => {
+                let id = ready.plan_id.to_string();
+                plan_id = Some(id.clone());
+                let t = Arc::clone(&thread);
+                tokio::spawn(async move {
+                    let mut h1 = t
+                        .submit(op_sub(
+                            "sub-approve-1",
+                            Op::PlanApproval {
+                                id: id.clone(),
+                                choice: PlanApprovalChoice::AutoMode,
+                            },
+                        ))
+                        .await;
+                    let _ = timeout(Duration::from_secs(2), h1.next()).await;
+                });
+            }
+            EventMsg::TurnComplete(_) => break,
+            _ => {}
+        }
+    }
+    let id = plan_id.expect("必须收到 PlanReady");
+    assert_eq!(thread.config().permission_mode(), PermissionMode::Auto);
+    // 确保 recorder 已收到 save_pending_interaction 且仍会返回旧 pending 条目。
+    assert!(
+        !rec.pending.lock().is_empty(),
+        "前置条件：recorder 必须仍持有该 plan 的 stale pending 条目"
+    );
+
+    // 发送重复的 plan_approval（模拟 A8b 补发）：不得切回 Plan 模式。
+    let mut h2 = thread
+        .submit(op_sub(
+            "sub-approve-2",
+            Op::PlanApproval {
+                id,
+                choice: PlanApprovalChoice::AutoMode,
+            },
+        ))
+        .await;
+    let _ = timeout(Duration::from_secs(2), h2.next()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        thread.config().permission_mode(),
+        PermissionMode::Auto,
+        "重复 plan_approval 在 stale pending 下不得把 Auto 切回 Plan"
+    );
+}
+
+#[tokio::test]
+async fn resurrected_exit_plan_with_markdown_payload_switches_to_auto() {
+    let stub = Arc::new(RecordingStub::new(vec![]));
+    let registry = register_stub(stub);
+    let plan_id = zhuye_protocol::PlanId::new();
+    let rec = Arc::new(StalePendingRecorder::default());
+    rec.pending.lock().push(zhuye_protocol::PendingInteraction {
+        request_id: plan_id.to_string(),
+        kind: zhuye_protocol::InteractionKind::Plan {
+            plan_id: plan_id.to_string(),
+        },
+        summary: "resurrected exit".into(),
+        created_at_ms: 1,
+        expires_at_ms: None,
+        payload: serde_json::json!({ "markdown": "# resumed plan" }),
+    });
+    let mut m4 = make_m4_deps("tester", "You are a tester.");
+    m4.recorder = Some(Arc::clone(&rec) as Arc<dyn zhuye_protocol::RolloutRecorder>);
+    let skills = Arc::clone(&m4.skills);
+    let cfg = AgentConfig::new("stub/m1", Path::new("."))
+        .with_m4(m4)
+        .with_initial_permission_mode(PermissionMode::Plan)
+        .with_approvals(true);
+    let tools = Arc::new(ToolRegistry::default());
+    let thread = Arc::new(AgentThread::new(
+        cfg,
+        Arc::clone(&registry),
+        Arc::clone(&tools),
+        None,
+        None,
+    ));
+    let _rt = mount_plan_plugin(&thread, tools, skills, registry, false).await;
+
+    let mut h = thread
+        .submit(op_sub(
+            "sub-resurrect",
+            Op::PlanApproval {
+                id: plan_id.to_string(),
+                choice: PlanApprovalChoice::AutoMode,
+            },
+        ))
+        .await;
+    let _ = timeout(Duration::from_secs(2), h.next()).await;
+    assert_eq!(
+        thread.config().permission_mode(),
+        PermissionMode::Auto,
+        "跨 --resume 复活的 Exit plan（payload.markdown）批准后必须从 Plan 切到 Auto"
+    );
+    assert_eq!(
+        rec.resolved.lock().len(),
+        1,
+        "复活结算不得重复调用 mark_interaction_resolved"
+    );
+}
