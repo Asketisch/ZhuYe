@@ -1,0 +1,74 @@
+# 发版流水线基础设施失败腿的自动重跑兜底。
+#
+# 修复原因/依据:
+# - run 50402539189(2026-12-19 凌晨演练):build(macos-arm64) 已拿到 runner,
+#   「Build + package」一腿悬停 ~52 分钟(正常 ~12 分钟,同 run 的 macos-x86_64
+#   腿在同一镜像上 12 分钟完成),最终托管 runner 以「lost communication with
+#   the server」失联收场 —— 同一提交其余 5 平台全绿,与代码无关;日志随 runner
+#   失联一并丢失,无从定位卡点。平台对这类失联不会自动重试,job 直接判红。
+# - LESSONS.md「托管 macOS runner 排队」教训的既定处理动作就是「重跑」,但此前
+#   全靠人盯:夜间定时演练失败后无人重跑,红一整天还会掩盖次日的真实回归。
+#
+# 机制:workflow_run 监听 release / release-sdks 的 completed 事件,结论为
+# failure 且「失败面全部是打包矩阵腿」时,调 rerun-failed-jobs 只重跑失败腿
+# (依赖它们的下游校验 job 会在重跑成功后自动补跑);run_attempt ≥ 3 停手,
+# 连续 3 次失败按真实缺陷处理。守卫(dispatch-guard)与确定性校验(gate /
+# release 校验段)失败重跑无意义,不在重跑面内。
+#
+# workflow_run 只在默认分支上的本文件生效;文件名与 workflows 匹配的是各
+# workflow 的 name: 字段(release.yml → release,release-sdks.yml → release-sdks)。
+
+name: release-retry
+
+on:
+  workflow_run:
+    workflows:
+      - release
+      - release-sdks
+    types: [completed]
+
+permissions:
+  actions: write       # rerun-failed-jobs API 所需
+
+jobs:
+  rerun-failed-dist-legs:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 重跑失败的打包矩阵腿(每条 run 最多重跑 2 次)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          attempt="$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.run_attempt')"
+          echo "触发 run = $RUN_ID(第 ${attempt} 次尝试,结论 failure)"
+          if [[ "${attempt}" -ge 3 ]]; then
+            echo "已达重跑上限(3 次尝试),停手 —— 连续失败按真实缺陷排查"
+            exit 0
+          fi
+          failed="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure") | .name' || true)"
+          if [[ -z "${failed//[[:space:]]/}" ]]; then
+            echo "未发现失败 job,无需重跑"
+            exit 0
+          fi
+          echo "失败 job:"
+          echo "$failed" | sed 's/^/  - /'
+          # 只在「失败面全部是打包矩阵腿」时重跑:守卫与校验类 job 的失败是
+          # 确定性结果,重跑只会原样再红一次,白烧 runner 与排队时段。
+          # 两条流水线的矩阵腿名固定以 build / binaries 开头(release.yml 的
+          # `build (…)` 与 release-sdks.yml 的 `binaries(…)`),前缀匹配即可,
+          # 不写转义括号(grep 方言间 ERE 行为不一,本地 BSD/ugrep 有差异)。
+          if ! echo "$failed" | grep -Eq '^(build|binaries)'; then
+            echo "失败面不含打包矩阵腿,不自动重跑"
+            exit 0
+          fi
+          if echo "$failed" | grep -Evq '^(build|binaries)'; then
+            echo "失败面混入非打包 job,按真实缺陷处理,不自动重跑"
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+          echo "✓ 已触发 rerun-failed-jobs(只重跑失败腿;依赖它的下游校验 job 会在成功后补跑)"
