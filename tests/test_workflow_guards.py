@@ -1,6 +1,6 @@
 """GitHub Actions 工作流源码守卫（L2）。
 
-沉淀背景（LESSONS.md「构建、CI 与测试探针同步」，Seen 2×）：
+沉淀背景（docs/LESSONS.md「构建、CI 与测试探针同步」，Seen 2×）：
 - dc8c38b（2026-12-12）：nightly 下载发布基线的 glob 只按前缀匹配，误取独立插件包；
 - 2256a31（2026-12-14）：集成测试并入 `tests/it` 后，nightly 过滤器含空格未加引号，
   YAML 解析失败、workflow 零 job 启动（run 49227851185）。

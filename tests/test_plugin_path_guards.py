@@ -1,6 +1,6 @@
 """插件夹具路径守卫（L2）：防止目录迁移后测试探针残留旧路径。
 
-沉淀背景（LESSONS.md「构建、CI 与测试探针同步」与 docs/code-standards.md
+沉淀背景（docs/LESSONS.md「构建、CI 与测试探针同步」与 docs/code-standards.md
 「契约放宽后同轮排查旧契约探针」）：
 - c3972f9e（2026-12-18）：独立插件仓外迁，插件夹具从仓库根 `plugins/`
   移到 `tests/fixtures/plugins/`。`tests/functional/runtime/test_v110.py`

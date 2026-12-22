@@ -10,7 +10,7 @@
 ## 正式文档 vs Agent 治理参考
 
 - **五组两级用户面双语文档**（下表 5×3 主题 × 2 语言）：面向用户与贡献者，必须严格双语同步（`.md` + `.en.md`）。
-- **Agent 治理与横向子系统参考**（[code-standards.md](code-standards.md)、[subsystems/README.md](subsystems/README.md)）：面向开发与审查 Agent 的长期验收纪律及跨 crate 子系统契约，沿用项目 `AGENTS.md` 中文单语约定，**不列入**用户面 5×3 双语目录；仍受 [check_stale_doc_phrases.py](../scripts/checks/check_stale_doc_phrases.py) 扫描约束。
+- **Agent 治理与横向子系统参考**（[code-standards.md](code-standards.md)、[LESSONS.md](LESSONS.md)、[subsystems/README.md](subsystems/README.md)）：面向开发与审查 Agent 的长期验收纪律、活体错题本及跨 crate 子系统契约，沿用项目 `AGENTS.md` 中文单语约定，**不列入**用户面 5×3 双语目录；仍受 [check_stale_doc_phrases.py](../scripts/checks/check_stale_doc_phrases.py) 扫描约束。
 
 ## 主题 × 语言对照(15 主题 × 2 语言)
 

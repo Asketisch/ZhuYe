@@ -1,12 +1,12 @@
 # Plugin v2 双轨运行时、门控与热重载
 
-本参考描述磁盘/市场声明式插件、进程内 `RuntimePlugin`（16 项默认实例）、门控工具开关（24 项 `BUNDLED_PLUGIN_DEFAULTS`）在 `plugin`、`config`、`session`、`core`、`exec`、`facade` 之间的统一装配与热重载链路。
+本参考描述磁盘/市场声明式插件、进程内 `RuntimePlugin`（默认主路径 16 项实例：15 项基础 + 条件追加 `background-watch`）、门控工具开关（24 项 `BUNDLED_PLUGIN_DEFAULTS`）在 `plugin`、`config`、`session`、`core`、`exec`、`facade` 之间的统一装配与热重载链路。
 
 ## 职责与源码事实源
 
 | 环节 | 核心职责与不变式 | 源码 |
 |---|---|---|
-| Manifest 与能力模型 | `PluginManifest`、`PluginUiHints` 定义唯一权威；未知键静默忽略（无 `deny_unknown_fields`） | [`manifest.rs`](../../crates/resources/plugin/src/manifest.rs) |
+| Manifest 与能力模型 | `PluginManifest` 定义唯一权威；`PluginUiHints` 权威定义在协议层（此处 re-export）；未知键静默忽略（无 `deny_unknown_fields`） | [`manifest.rs`](../../crates/resources/plugin/src/manifest.rs)、[`plugins.rs`](../../crates/protocol/protocol/src/event_msg/plugins.rs) |
 | 门控插件唯一清单 | `BUNDLED_PLUGIN_DEFAULTS`（24 项）与 `bundled_tool_gates_with_profile` | [`bundled.rs`](../../crates/resources/plugin/src/bundled.rs) |
 | 轨道一进程内 SPI | `RuntimePlugin`、`PromptSectionContributor`、`LlmTrafficTransform`、`PluginOpHandler` 等契约 | [`native.rs`](../../crates/resources/plugin/src/native.rs) |
 | 双轨托管与代际隔离 | `bootstrap_plugins_v2` / `reload_plugins_v2` 与 `PluginReloadMode::DeferredForActiveSessions` | [`runtime.rs`](../../crates/resources/plugin/src/runtime.rs) |

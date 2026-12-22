@@ -25,11 +25,11 @@ Python `__version__` / TS package.json),用 `scripts/release/release_sdk.sh` 维
 | `dispatch-guard` | 触发面守卫(只有 main / tag 可触发) |
 | `gate` | 四处版本一致性校验 + 双 SDK 离线测试(mock,无网络);失败则后续 job 全不执行 |
 | `binaries` | 6 平台编译 `cli` release 二进制 |
-| `npm-platform` | 6 平台子包组装(binary + 动态生成 manifest) |
+| `npm-platform` | npm 平台子包组装(binary + 动态生成 manifest;当前 5 个,win32-arm64 申诉期间暂停) |
 | `pypi` | 6 平台 wheel(maturin 自动平台 tag,内嵌二进制) |
 | `pypi-sdist` | 纯源码 sdist + `twine check` |
 | `pypi-publish` | 统一上传所有 wheel / sdist 到 PyPI(先按 PyPI JSON API 剔除已发布产物,重跑幂等) |
-| `npm` | 主包 `zhuye` 发布(发布前动态注入 6 平台子包的 `optionalDependencies`，并在发布后执行 registry 真实安装验证) |
+| `npm` | 主包 `zhuye` 发布(发布前动态注入平台子包 `optionalDependencies`——当前 5 个,win32-arm64 申诉期间暂停,并在发布后执行 registry 真实安装验证) |
 
 平台矩阵是 6 个:`darwin-arm64` / `darwin-x64` / `linux-x64` /
 `linux-arm64` / `win32-x64` / `win32-arm64`。
@@ -43,25 +43,26 @@ Python `__version__` / TS package.json),用 `scripts/release/release_sdk.sh` 维
 | Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `ubuntu-22.04`（glibc ≥ 2.35） |
 | Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `ubuntu-24.04-arm`（glibc ≥ 2.39） |
 | Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `windows-latest` |
-| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `windows-11-arm` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64`（npm 子包申诉期间暂停） | `windows-11-arm` |
 
 产出 artifact 共 5 类:`binary-<slug>` / `npm-platform-<slug>` /
 `pypi-wheel-<slug>` / `pypi-sdist` / `npm-pack`。
 
-npm 侧一共发 **7 个包**:主包 `zhuye` + 6 个平台子包
+npm 侧当前发 **6 个包**:主包 `zhuye` + 5 个平台子包
 `zhuye-<os>-<arch>`(`zhuye-darwin-arm64` / `zhuye-darwin-x64` /
-`zhuye-linux-x64` / `zhuye-linux-arm64` / `zhuye-win32-x64` /
-`zhuye-win32-arm64`),主包通过
-`optionalDependencies` 按平台锁定。**每个子包都要单独登记 Trusted
-Publisher**,不能只登记主包。
+`zhuye-linux-x64` / `zhuye-linux-arm64` / `zhuye-win32-x64`),主包通过
+`optionalDependencies` 按平台锁定。`zhuye-win32-arm64` 的 npm 子包因新包名
+触发 npm 垃圾检测(2026-12-14 实测 403)在申诉期间暂停发布(PyPI wheel
+不受影响照常发布),申诉通过后恢复即回到 7 个包。**每个子包都要单独登记
+Trusted Publisher**,不能只登记主包。
 
 ## 发版演练(每晚定时 + 手动,不发布)
 
 两条发版流水线以演练模式完整跑一遍,用的是和 tag 发版同一个工作流文件,所以
 演练通过就等于打 tag 后不会卡在构建或打包上。触发方式(2026-12-14 起):
 
-- **每晚定时**:`release` 在 UTC 19:00(北京 03:00),`release-sdks` 在 UTC 19:45
-  (北京 03:45),都在 main 上运行;
+- **每晚定时**:`release` 在 UTC 19:00(北京 03:00),`release-sdks` 在 UTC 19:20
+  (北京 03:20),都在 main 上运行;
 - **手动 dispatch**(仅 main):Actions → 对应 workflow → Run workflow;
   `release-sdks` 保持 `dry_run = true`;
 - **分支推送(含 main)不再触发演练**:此前 main 每次非文档推送都全量演练,

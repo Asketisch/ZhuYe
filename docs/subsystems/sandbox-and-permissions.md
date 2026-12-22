@@ -8,9 +8,9 @@
 |---|---|---|
 | 命令语义单一事实源 | `CommandSemantics`、`classify_command` / `classify_shell_access`（`hooks` 与 `tools` 共用） | [`command_semantics.rs`](../../crates/resources/permissions/src/command_semantics.rs) |
 | 路径沙箱与写根审批 | `resolve_writable_path_with_approval`（允许根 + `.git`/`.agents`/`.aws` + `PROTECTED_ZHUYE_CHILDREN`） | [`sandbox.rs`](../../crates/abilities/tools/src/sandbox.rs) |
-| 授权与夹紧管线 | `ToolAuthorizer`、`FloorEnforcingTool` 与 `collect_post_hook_reminders` | [`authorizer.rs`](../../crates/abilities/tools/src/approval/authorizer.rs) |
+| 授权与夹紧管线 | `ToolAuthorizer`、`FloorEnforcingTool` 与 `dispatch_post_tool_hooks` / `forward_emitted_hook_events` | [`authorizer.rs`](../../crates/abilities/tools/src/approval/authorizer.rs) |
 | 审批门路由 | `ApprovalGate`、`ask_tool_forced`（never-auto）与 `ApproveEdited` 改参重验 | [`gate.rs`](../../crates/abilities/tools/src/approval/gate.rs) |
-| 询问档与外部 Hook | `classify_ask_mode_tool`（Prompt 档共享判定）与 `ShellHook` fail-closed | [`ask_mode.rs`](../../crates/abilities/hooks/src/builtins/ask_mode.rs) |
+| 询问档与外部 Hook | `classify_ask_mode_tool`（Prompt 档共享判定）与 `ShellHook` fail-closed | [`ask_mode.rs`](../../crates/abilities/hooks/src/builtins/ask_mode.rs)、[`shell.rs`](../../crates/abilities/hooks/src/shell.rs) |
 | 进程组回收 | `GroupedChild` 取消/超时/丢弃时先杀 Unix 独立进程组再回收子进程 | [`child_process.rs`](../../crates/abilities/tools/src/execution/child_process.rs) |
 | OS 沙箱（Unix） | Seatbelt / Landlock ABI v3 + seccomp；只要启用沙箱，安装失败严禁裸执行 | [`os_sandbox.rs`](../../crates/resources/sandbox/src/os_sandbox.rs) |
 | OS 沙箱（Linux 网络） | `network_filter` 与空目录跳过逻辑（强制检查 workspace 与 `/dev/null`） | [`network_filter.rs`](../../crates/resources/sandbox/src/network_filter.rs) |

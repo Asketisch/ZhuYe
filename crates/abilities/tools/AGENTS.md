@@ -37,7 +37,7 @@
 | `src/builtin_tools.rs` | 内置工具统一注册入口与计数常量 |
 | `src/queue.rs` | 工具执行队列（串并行分组、委托 `ToolAuthorizer` 与 `approval/gate.rs`，返回 `post_hook_reminders`） |
 | `src/sandbox.rs` | 路径沙箱（读全盘+凭证拒；写经 `resolve_writable_path_with_approval` 限允许根 + 保护 `.git`/`.agents`/`.aws` + `.zhuye` `PROTECTED_ZHUYE_CHILDREN`；越界改走 `ask_tool_forced`，但 `ToolContext.subagent_scope=true` 硬拒 `PathEscape`） |
-| `src/approval/` | `authorizer.rs`（`ToolAuthorizer` + `collect_post_hook_reminders`）、`gate.rs`（审批决策路由）与 `ApprovalContext` waiter 表族 |
+| `src/approval/` | `authorizer.rs`（`ToolAuthorizer` + `dispatch_post_tool_hooks` / `forward_emitted_hook_events`）、`gate.rs`（审批决策路由）与 `ApprovalContext` waiter 表族 |
 | `src/builtins/` | 六簇内置工具实现（fs/web/human/plan/exec/meta）；对外平铺路径契约见 [builtins/AGENTS.md](src/builtins/AGENTS.md) |
 | `src/guards/` | `arg_repair` / `loop_guard` / `result_budget`（`limit_model_content` + `SpillLocator` / `SpillRegistry`） / `web_guard` |
 | `src/checkpoint/` | `snapshot`（下沉 git） / `checkpoint_tool` / `worktree` |

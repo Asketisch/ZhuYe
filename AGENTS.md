@@ -8,11 +8,11 @@
 
 ## AGENTS.md 体系导航
 
-本体系按**渐进式披露**组织：根篇常驻上下文，层篇、crate 篇与横向子系统参考按需展开。**修改任何目录前，先读对应 `AGENTS.md`、命中的 [docs/subsystems/](docs/subsystems/README.md)、[LESSONS.md](LESSONS.md) 与 [docs/code-standards.md](docs/code-standards.md)。**
+本体系按**渐进式披露**组织：根篇常驻上下文，层篇、crate 篇与横向子系统参考按需展开。**修改任何目录前，先读对应 `AGENTS.md`、命中的 [docs/subsystems/](docs/subsystems/README.md)、[docs/LESSONS.md](docs/LESSONS.md) 与 [docs/code-standards.md](docs/code-standards.md)。**
 
 | 想了解什么 | 读哪个文档 |
 |---|---|
-| 错题本 / 永久验收规范 | [LESSONS.md](LESSONS.md) · [code-standards.md](docs/code-standards.md) |
+| 错题本 / 永久验收规范 | [docs/LESSONS.md](docs/LESSONS.md) · [code-standards.md](docs/code-standards.md) |
 | 横向子系统（缓存压缩 / 插件 / 沙箱 / 编排） | [docs/subsystems/README.md](docs/subsystems/README.md) |
 | 协议契约：`Op` / `EventMsg` / `Item` / `Submission` | [crates/protocol/](crates/protocol/AGENTS.md) · [protocol/](crates/protocol/protocol/AGENTS.md) |
 | 能力原语：模型 / 工具 / hook / 提示词 / 检索 | [crates/abilities/](crates/abilities/AGENTS.md) · [llm/](crates/abilities/llm/AGENTS.md) · [tools/](crates/abilities/tools/AGENTS.md) · [hooks/](crates/abilities/hooks/AGENTS.md) |
@@ -83,10 +83,10 @@ pytest tests/functional/<suite>.py  # 局部能力回归（全套功能/发布�
 
 ## 自主约束与进化协议
 
-1. **改前读图**：修改代码前先按导航表只读命中的目录 `AGENTS.md`、对应 [docs/subsystems/](docs/subsystems/README.md) 契约，以及 [LESSONS.md](LESSONS.md) 与 [docs/code-standards.md](docs/code-standards.md)。
+1. **改前读图**：修改代码前先按导航表只读命中的目录 `AGENTS.md`、对应 [docs/subsystems/](docs/subsystems/README.md) 契约，以及 [docs/LESSONS.md](docs/LESSONS.md) 与 [docs/code-standards.md](docs/code-standards.md)。
 2. **反假绿验收**：修复 Bug 必须用旧代码或破坏改动验证新测试真实 `FAIL` 再恢复跑绿；所属改动包与对应守卫测试必须跑通，汇报写明实际跑过的命令、结果与未跑项（无需每次代跑发布前全量套件）。
 3. **契约同步**：变更公开面、目录边界或子系统行为时，同轮更新对应 `AGENTS.md` / `docs/subsystems/` 最小差异并校验链接有效。
-4. **错题沉淀与下沉**：发生返工、revert 或纠错时，将「规则 + 真实 commit/现象证据 + `Seen N× (日期)`」记入 [LESSONS.md](LESSONS.md)；同类教训在 ≥3 个不同日期复现即晋升 [docs/code-standards.md](docs/code-standards.md)，能机器判定的优先下沉为自动化守卫测试（含 Twin Guard）。
+4. **错题沉淀与下沉**：发生返工、revert 或纠错时，将「规则 + 真实 commit/现象证据 + `Seen N× (日期)`」记入 [docs/LESSONS.md](docs/LESSONS.md)；同类教训在 ≥3 个不同日期复现即晋升 [docs/code-standards.md](docs/code-standards.md)，能机器判定的优先下沉为自动化守卫测试（含 Twin Guard）。
 
 ## 轻量验证矩阵（日常开发按改动范围选跑）
 

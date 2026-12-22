@@ -54,6 +54,12 @@ STALE_PHRASES: list[tuple[str, str]] = [
     (r"(?:^|\s|`)wit/(?:plugin\.wit|README(?:\.en)?\.md)", "wit/ 已归位至 crates/resources/wasm/wit/ 与 docs/plugins/dev-guide(.en).md"),
     # serve 握手旧语义
     (r"serve\s*进程一问一答", "serve 握手语义已演进(session_configured 主动下发),旧表述作废"),
+    # 后置钩子提醒收集旧符号:authorizer.rs 已重命名为 dispatch_post_tool_hooks /
+    # forward_emitted_hook_events(模块 doc-comment 以「后置钩子提醒收集器」描述该职责)
+    (r"collect_post_hook_reminders", "authorizer.rs 后置钩子旧符号 collect_post_hook_reminders 已更名,现状文档改用 dispatch_post_tool_hooks / forward_emitted_hook_events"),
+    # 不存在的二进制命名模式:workspace 实际只有 zhuye / zhuye-eval-score 与
+    # mock_*_server / mock_plugin_hook 测辅二进制,历史上不存在 zhuye-*-server
+    (r"zhuye-\*-server", "workspace 不存在 zhuye-*-server 二进制;实际为 zhuye、zhuye-eval-score 与 mock_*_server / mock_plugin_hook 测辅二进制"),
 ]
 
 # 豁免路径片段(归档 / 规划 / 历史轨迹文档允许冻结旧写法)。

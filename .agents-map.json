@@ -33,7 +33,7 @@
     "max_child_dirs": 15
   },
   "governance": {
-    "lessons_file": "LESSONS.md",
+    "lessons_file": "docs/LESSONS.md",
     "standards_file": "docs/code-standards.md",
     "subsystems_dir": "docs/subsystems",
     "contributors_file": "docs/contributors.md",

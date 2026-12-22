@@ -24,7 +24,7 @@ examples 和 e2e 都走 `ZHUYE_MODEL=mock` 离线模型，不需要 API key。
 
 ## crate 命名约定
 
-crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate 的 `[lib] name` 固定为 `zhuye_<功能>`（门面包 `facade` 的 lib 名为 `zhuye`），因此 Rust 源码里的 `use zhuye_core::…` / `use zhuye::…` 不受包名影响。新增 crate 必须显式写 `[lib] name`（裸包名如 `core` 与标准库同名，默认 lib 名会冲突）。二进制名（`zhuye`、`zhuye-*-server` 等）、Python 分发名 `zhuye-py` / 模块 `zhuye_py` 不变。
+crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate 的 `[lib] name` 固定为 `zhuye_<功能>`（门面包 `facade` 的 lib 名为 `zhuye`），因此 Rust 源码里的 `use zhuye_core::…` / `use zhuye::…` 不受包名影响。新增 crate 必须显式写 `[lib] name`（裸包名如 `core` 与标准库同名，默认 lib 名会冲突）。二进制名（`zhuye`、评测计分 `zhuye-eval-score` 与 `mock_*_server` / `mock_plugin_hook` 测辅二进制）、Python 分发名 `zhuye-py` / 模块 `zhuye_py` 不变。
 
 ## 支持的构建与测试平台
 
@@ -33,7 +33,7 @@ crate 目录名 = Cargo 包名 = 功能名，不带品牌前缀；每个 crate �
 | **核心工具链** | Rust stable **1.89+**（edition 2024） | workspace MSRV 要求；运行库与 CLI 全平台同源编译 |
 | **SDK 运行时与开发门槛** | Python **≥ 3.10** / Node.js **≥ 18** | 双 SDK 均为零第三方运行时依赖 |
 | **支持编译与打包的目标** | `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | macOS 可用 `./scripts/dist/build.sh --dist --target=x86_64-apple-darwin` 交叉编译；Windows 通过 Git Bash + MSVC 运行构建/打包脚本 |
-| **CI 跨平台回归矩阵** | [`ci.yml`](../../.github/workflows/ci.yml)（配置 `paths-ignore: ['**.md', 'docs/**']`：`ubuntu-latest` check / fmt / clippy / test / docs / SDK + `macos-latest`、`windows-latest`、`windows-11-arm` 跨平台测试）；[`docs-gate.yml`](../../.github/workflows/docs-gate.yml)（文档/插件表、发版目录、覆盖计数、SDK 文档同步与过期表述门禁常驻运行） | 见 `.github/workflows/` |
+| **CI 跨平台回归矩阵** | [`ci.yml`](../../.github/workflows/ci.yml)（配置 `paths-ignore: ['**.md', 'docs/**']`：`ubuntu-latest` check / fmt / clippy / test（含 `--doc`）/ SDK + `macos-latest`、`windows-latest`、`windows-11-arm` 跨平台测试）；[`docs-gate.yml`](../../.github/workflows/docs-gate.yml)（文档/插件表、发版目录、覆盖计数、SDK 文档同步与过期表述门禁常驻运行） | 见 `.github/workflows/` |
 
 ## 编译缓存与磁盘清理
 

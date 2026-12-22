@@ -26,11 +26,11 @@ package.json) via `scripts/release/release_sdk.sh`:
 | `dispatch-guard` | trigger guard (only main / tags may trigger) |
 | `gate` | four-place version consistency check + offline tests for both SDKs (mock, no network); on failure, all later jobs are skipped |
 | `binaries` | compile `cli` release binaries for 6 platforms |
-| `npm-platform` | assemble the 6 platform sub-packages (binary + generated manifest) |
+| `npm-platform` | assemble the npm platform sub-packages (binary + generated manifest; currently 5 — `win32-arm64` npm side paused pending appeal) |
 | `pypi` | 6 platform wheels (maturin auto platform tags, embedded binary) |
 | `pypi-sdist` | pure source sdist + `twine check` |
 | `pypi-publish` | upload all wheels / sdist to PyPI |
-| `npm` | publish the main `zhuye` package (dynamically injects pinned `optionalDependencies` for the 6 platform sub-packages before publish, then runs post-publish registry install check) |
+| `npm` | publish the main `zhuye` package (dynamically injects pinned `optionalDependencies` for the platform sub-packages — currently 5, `win32-arm64` paused pending appeal — before publish, then runs post-publish registry install check) |
 
 The platform matrix is 6: `darwin-arm64` / `darwin-x64` / `linux-x64` /
 `linux-arm64` / `win32-x64` / `win32-arm64`.
@@ -44,17 +44,21 @@ The platform matrix is 6: `darwin-arm64` / `darwin-x64` / `linux-x64` /
 | Linux `x86_64` | `x86_64-unknown-linux-gnu` / `linux-x64` | `.tar.gz` | wheel + `zhuye-linux-x64` | `ubuntu-22.04` (glibc ≥ 2.35) |
 | Linux `arm64` | `aarch64-unknown-linux-gnu` / `linux-arm64` | `.tar.gz` | wheel + `zhuye-linux-arm64` | `ubuntu-24.04-arm` (glibc ≥ 2.39) |
 | Windows `x86_64` | `x86_64-pc-windows-msvc` / `win32-x64` | `.zip` | `win_amd64` wheel + `zhuye-win32-x64` | `windows-latest` |
-| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` | `windows-11-arm` |
+| Windows `arm64` | `aarch64-pc-windows-msvc` / `win32-arm64` | `.zip` | `win_arm64` wheel + `zhuye-win32-arm64` (npm sub-package paused pending appeal) | `windows-11-arm` |
 
 Five artifact classes are produced: `binary-<slug>` /
 `npm-platform-<slug>` / `pypi-wheel-<slug>` / `pypi-sdist` / `npm-pack`.
 
-The npm side publishes **7 packages** in total: the main `zhuye` plus 6
+The npm side currently publishes **6 packages**: the main `zhuye` plus 5
 platform sub-packages `zhuye-<os>-<arch>`
 (`zhuye-darwin-arm64` / `zhuye-darwin-x64` / `zhuye-linux-x64` /
-`zhuye-linux-arm64` / `zhuye-win32-x64` / `zhuye-win32-arm64`); the main
+`zhuye-linux-arm64` / `zhuye-win32-x64`); the main
 package pins them per
-platform via `optionalDependencies`. **Every sub-package must be
+platform via `optionalDependencies`. The `zhuye-win32-arm64` npm
+sub-package is paused pending appeal because its new name triggered
+npm's spam detection (measured 403 on 2026-12-14; the PyPI wheel is
+unaffected and still published) — restoring it brings the total back to
+7 packages. **Every sub-package must be
 registered as a Trusted Publisher separately** — registering only the
 main package is not enough.
 
@@ -64,7 +68,7 @@ Both release pipelines also run in rehearsal mode, using the same workflow
 files as the real tag release — so a green rehearsal means the tag release
 will not get stuck on building or packaging. Triggers (since 2026-12-14):
 
-- **Nightly schedule**: `release` at 19:00 UTC, `release-sdks` at 19:45 UTC,
+- **Nightly schedule**: `release` at 19:00 UTC, `release-sdks` at 19:20 UTC,
   both on `main`;
 - **Manual dispatch** (main only): Actions → workflow → Run workflow; keep
   `dry_run = true` on `release-sdks`;
@@ -141,8 +145,8 @@ Then register on the npmjs.com package settings page → Trusted
 Publisher (after saving, **a successful publish must complete within
 2 days** or the registration expires and must be recreated): Owner
 `Asketisch` / Repository `ZhuYe` / Workflow `release-sdks.yml` /
-Environment `npm`. **Each of the 6 platform sub-packages
-`zhuye-<os>-<arch>` must be registered separately** (including `zhuye-win32-arm64`).
+Environment `npm`. **Each of the platform sub-packages
+`zhuye-<os>-<arch>` must be registered separately** (including `zhuye-win32-arm64`, whose npm publish is paused pending appeal).
 
 ### Step 3: Two-Stage Release (Recommended: Verify Same SHA Before Tagging)
 

@@ -12,9 +12,9 @@
 | 会话级可继承策略 | `AgentConfig` 与 `InheritablePolicy`（窗口覆盖 / 预算 / 路由 / 配额 / 压缩器） | [`agent.rs`](../../crates/runtime/core/src/config/agent.rs) |
 | 回合收尾与挂起等待 | `check_stop`：先 `wait_any_for` 异步子代理，再判 Plan 收尾守卫与 `Stop` hook | [`check_stop.rs`](../../crates/runtime/core/src/graph/nodes/check_stop.rs) |
 | 回合内结算与预算 | `finalize_turn` 于 `TurnComplete` 前经 `TurnSettled` 结算目标并回收 `abandon_turn` | [`turn_runner.rs`](../../crates/runtime/core/src/submission_loop/turn_runner.rs) |
-| 恢复账本与 Goal 控制器 | `SessionLedger` 水合与 rewind 同步；`GoalController` 自校验与续作 | [`controller.rs`](../../crates/orchestration/goal/src/controller.rs) |
-| Goal / Plan 插件适配器 | `GoalModePlugin`、`PlanModePlugin` 通过 SPI 注入 `OpHandler` 与快照 | [`goal_mode.rs`](../../crates/runtime/session/src/bundled_plugins/goal_mode.rs) |
-| Coordinator 与队列驱动 | `apply_coordinator_from_config` 与事件驱动 `start_queue_driver` | [`queue_driver.rs`](../../crates/runtime/session/src/queue_driver.rs) |
+| 恢复账本与 Goal 控制器 | `SessionLedger` 水合与 rewind 同步；`GoalController` 自校验与续作 | [`ledger.rs`](../../crates/runtime/core/src/ledger.rs)、[`controller.rs`](../../crates/orchestration/goal/src/controller.rs) |
+| Goal / Plan 插件适配器 | `GoalModePlugin`、`PlanModePlugin` 通过 SPI 注入 `OpHandler` 与快照 | [`goal_mode.rs`](../../crates/runtime/session/src/bundled_plugins/goal_mode.rs)、[`plan_mode.rs`](../../crates/runtime/session/src/bundled_plugins/plan_mode.rs) |
+| Coordinator 与队列驱动 | `apply_coordinator_from_config` 与事件驱动 `start_queue_driver` | [`coordinator.rs`](../../crates/runtime/session/src/coordinator.rs)、[`queue_driver.rs`](../../crates/runtime/session/src/queue_driver.rs) |
 | 持久 FIFO 队列存储 | `QueueScheduler` 纯持久化认领/结清与 `wake_handle`（无跨层轮询） | [`queue.rs`](../../crates/integrations/stream/src/queue.rs) |
 
 ## 主运行路径

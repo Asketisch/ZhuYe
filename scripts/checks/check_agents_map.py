@@ -4,7 +4,7 @@
 校验内容：
 1. 全部 AGENTS.md 的本地相对链接无死链，且均从根 AGENTS.md 可达；
 2. 根篇 <= root_max_lines（默认 200）、其余 AGENTS.md <= doc_max_lines（默认 130）；
-3. 治理文档（LESSONS.md / docs/code-standards.md / docs/subsystems/）互相索引且链接有效；
+3. 治理文档（docs/LESSONS.md / docs/code-standards.md / docs/subsystems/）互相索引且链接有效；
 4. 反引号路径断言可解析（忽略 .agents-map.json 中的 exclude_dirs 与 ignore_stale_paths）；
 5. 根篇「代码改动 → 同步更新」映射表中的路径/glob 至少匹配 1 个已跟踪文件（防映射腐烂）。
 """
@@ -46,7 +46,7 @@ def load_cfg() -> dict:
         "ignore_stale_paths": [],
         "thresholds": {"root_max_lines": 200, "doc_max_lines": 130},
         "governance": {
-            "lessons_file": "LESSONS.md",
+            "lessons_file": "docs/LESSONS.md",
             "standards_file": "docs/code-standards.md",
             "subsystems_dir": "docs/subsystems",
             "lessons_max_lines": 400,

@@ -1,7 +1,7 @@
 # 代码与验收规范（Code Standards）
 
 本规范沉淀烛夜（ZhuYe）仓库长期有效的工程、测试、审查与提交纪律。
-跨模块子系统的设计边界与运行路径见 [docs/subsystems/README.md](subsystems/README.md)；近期事故与教训见 [LESSONS.md](../LESSONS.md)。
+跨模块子系统的设计边界与运行路径见 [docs/subsystems/README.md](subsystems/README.md)；近期事故与教训见 [LESSONS.md](LESSONS.md)。
 
 ## 变更范围与契约纪律
 

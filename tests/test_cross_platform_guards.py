@@ -1,6 +1,6 @@
 """跨平台源码扫描 L2 守卫（防 Unix 专属假设泄漏到通用路径）。
 
-沉淀背景（来自 LESSONS.md / docs/code-standards.md 三振晋升）：
+沉淀背景（来自 docs/LESSONS.md / docs/code-standards.md 三振晋升）：
 - 9d7def3 / 95307a8 / f7b4861 / 3d52376 / 4994c67 / bb11837：
   未经 `#[cfg(unix)]` / `#[cfg(windows)]` 门控硬编码 `Command::new("sh")`、
   `current_dir("/tmp")` 或绕开共享跨平台封装，导致 Windows CI 连续报红。

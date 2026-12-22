@@ -26,7 +26,7 @@ API key needed.
 
 ## Crate naming convention
 
-Crate directory = Cargo package name = capability name, with no brand prefix. Each crate pins `[lib] name` to `zhuye_<capability>` (the facade package `facade` uses lib name `zhuye`), so Rust sources such as `use zhuye_core::…` / `use zhuye::…` are unaffected by package names. New crates must set `[lib] name` explicitly (bare package names like `core` collide with the standard library, so the default lib name would conflict). Binary names (`zhuye`, `zhuye-*-server`, …) and the Python distribution `zhuye-py` / module `zhuye_py` are unchanged.
+Crate directory = Cargo package name = capability name, with no brand prefix. Each crate pins `[lib] name` to `zhuye_<capability>` (the facade package `facade` uses lib name `zhuye`), so Rust sources such as `use zhuye_core::…` / `use zhuye::…` are unaffected by package names. New crates must set `[lib] name` explicitly (bare package names like `core` collide with the standard library, so the default lib name would conflict). Binary names (`zhuye`, the eval scorer `zhuye-eval-score`, and `mock_*_server` / `mock_plugin_hook` test-helper binaries) and the Python distribution `zhuye-py` / module `zhuye_py` are unchanged.
 
 ## Supported Build & Test Platforms
 
@@ -35,7 +35,7 @@ Crate directory = Cargo package name = capability name, with no brand prefix. Ea
 | **Core toolchain** | Rust stable **1.89+** (edition 2024) | Workspace MSRV; single codebase compiles across all targets |
 | **SDK dev/runtime floors** | Python **≥ 3.10** / Node.js **≥ 18** | Zero runtime third-party dependencies in either SDK |
 | **Release/build targets** | `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | On macOS cross-compile Intel via `./scripts/dist/build.sh --dist --target=x86_64-apple-darwin`; on Windows run build/packaging scripts under Git Bash + MSVC |
-| **CI regression matrix** | [`ci.yml`](../../.github/workflows/ci.yml) (`paths-ignore: ['**.md', 'docs/**']`: `ubuntu-latest` check / fmt / clippy / test / docs / SDKs + `cross-platform-tests` on `macos-latest`, `windows-latest`, `windows-11-arm`); [`docs-gate.yml`](../../.github/workflows/docs-gate.yml) (always runs for doc/plugin tables, release catalog, coverage count, SDK doc sync, and stale-phrase gates) | Configured under `.github/workflows/` |
+| **CI regression matrix** | [`ci.yml`](../../.github/workflows/ci.yml) (`paths-ignore: ['**.md', 'docs/**']`: `ubuntu-latest` check / fmt / clippy / test (incl. `--doc`) / SDKs + `cross-platform-tests` on `macos-latest`, `windows-latest`, `windows-11-arm`); [`docs-gate.yml`](../../.github/workflows/docs-gate.yml) (always runs for doc/plugin tables, release catalog, coverage count, SDK doc sync, and stale-phrase gates) | Configured under `.github/workflows/` |
 
 ## Build Caching & Disk Cleanup
 
