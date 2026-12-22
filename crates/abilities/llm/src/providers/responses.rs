@@ -589,6 +589,20 @@ fn parse_responses_event(event: &str, v: &Value) -> Vec<ChatEvent> {
                 }
             }
         }
+        // 修复原因/依据：Responses API 结构化输出拒答经 response.refusal.delta 下发，
+        // 此前被 `_ => {}` 忽略导致上层收到空文本。
+        "response.refusal.delta" => {
+            if let Some(delta) = v
+                .get("delta")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ChatEvent::Error(LlmError::Provider {
+                    status: 200,
+                    message: format!("model refused structured output: {delta}"),
+                }));
+            }
+        }
         "response.completed" => {
             // usage 在 `response.usage`:output_tokens / input_tokens /
             // input_tokens_details.cached_tokens。
@@ -735,13 +749,13 @@ impl From<ChatRequest> for ResponsesRequest {
                     schema,
                     strict,
                 } => {
-                    let (folded_schema, _) =
-                        crate::schema_fold::fold_schema_for_provider(schema, *strict);
+                    let folded = crate::schema_fold::fold_schema_with_strict(schema, *strict);
+                    let safe_name = crate::structured_json::sanitize_schema_name(name);
                     serde_json::json!({
                         "type": "json_schema",
-                        "name": name,
-                        "schema": folded_schema,
-                        "strict": strict,
+                        "name": safe_name,
+                        "schema": folded.schema,
+                        "strict": folded.effective_strict,
                     })
                 }
             };
@@ -1235,6 +1249,33 @@ mod tests {
         assert_eq!(wire["text"]["format"]["type"], "json_schema");
         assert_eq!(wire["text"]["format"]["name"], "answer");
         assert_eq!(wire["text"]["format"]["strict"], false);
+    }
+
+    #[test]
+    fn responses_json_schema_sanitizes_name_and_downgrades_unfoldable_strict() {
+        let req = ChatRequest {
+            model: "gpt-4o".into(),
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "bad.name 中文".into(),
+                schema: serde_json::json!({"type": "array", "items": {"type": "string"}}),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(ResponsesRequest::from(req)).unwrap();
+        assert_eq!(wire["text"]["format"]["name"], "bad_name");
+        assert_eq!(wire["text"]["format"]["strict"], false);
+    }
+
+    #[test]
+    fn responses_refusal_delta_emits_error() {
+        let evs =
+            parse_responses_event("response.refusal.delta", &json!({"delta": "policy block"}));
+        assert!(matches!(
+            &evs[..],
+            [ChatEvent::Error(LlmError::Provider { status: 200, message })]
+                if message.contains("policy block")
+        ));
     }
 
     #[test]

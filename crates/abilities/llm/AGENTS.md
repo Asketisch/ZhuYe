@@ -56,11 +56,11 @@
 |---|---|
 | `src/auth.rs` | `CredentialAuthResolver`、`AuthRequestProfile`、`send_with_auth_retry`（401 单次强刷）与 Direct Responses 规范化 |
 | `src/client.rs` / `src/request.rs` | `ModelClient` trait 定义与 `ChatRequest::fold_system_messages` |
-| `src/cache_warming.rs` / `src/task_budget.rs` / `src/schema_fold.rs` | 保温纯决策、`TaskBudget` 原子预留结算、strict schema 折叠 |
+| `src/cache_warming.rs` / `src/task_budget.rs` / `src/schema_fold.rs` / `src/structured_json.rs` | 保温纯决策、`TaskBudget` 原子预留结算、strict schema 折叠（`fold_schema_with_strict` 返回诚实 `effective_strict`、可选字段可空化）、结构化 JSON 统一原语（名称清洗 / 平衡括号提取 / 原始 Schema 校验 / 400 降级判定） |
 | `src/capabilities.rs` / `src/model_catalog.rs` / `src/models_dev.rs` | 能力标志与 `ProviderKind`、`ModelInfo`、models.dev 跨厂商目录与磁盘缓存 |
 | `src/output_budget.rs` / `src/reasoning_effort.rs` | 自适应输出预算与思考强度阶梯钳制（静态表 → models.dev） |
 | `src/registry.rs` / `src/policy.rs` / `src/routing.rs` | 多凭据池注册表、角色 → slot 路由策略、动态选模 |
-| `src/providers/` | 各 provider 实现（含 `cursor`/`cursor_pb`/`cursor_wire` Connect+Protobuf）与 `quota` helper |
+| `src/providers/` | 各 provider 实现（含 `cursor`/`cursor_pb`/`cursor_wire` Connect+Protobuf）与 `quota` helper；OpenAI/Responses 透传 `refusal` 为错误并清洗 `json_schema.name`，Google 保留原始 schema 约束，Anthropic 按 object 根避重名注入工具、隔离并行工具分片与散文、thinking 无调用方工具时改用 `auto` + 提醒，`ModelClient::complete()` 回传 `truncated` / `stop_reason` |
 | `src/billing/` / `src/smart_switch.rs` | 计费六模块（`accounts`/`quota`/`spend`/`cooldown`/`circuit_breaker`/`credential`/`exhaustion`）与智能切换本体 |
 
 - **模型元数据级联**：`provider 清单 live > 用户 override > 本 crate 静态表 > models.dev 目录`（`models_dev.rs` 只填 `None` 空缺）；目录取内嵌快照（`assets/api.json.gz`）与磁盘缓存（`$ZHUYE_HOME/cache/models-dev.json`）较新者，启动不联网。

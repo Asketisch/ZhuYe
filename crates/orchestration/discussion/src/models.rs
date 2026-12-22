@@ -205,19 +205,9 @@ impl JudgeVerdict {
     /// 从裁判 LLM 的自由文本产出解析裁决:容错提取首个 `{...}` 块
     /// (容忍 markdown fence / 前后噪声),解析失败返回 Err。
     pub fn parse(text: &str) -> Result<Self, String> {
-        let trimmed = text.trim();
-        let stripped = trimmed
-            .strip_prefix("```json")
-            .or_else(|| trimmed.strip_prefix("```"))
-            .unwrap_or(trimmed)
-            .trim()
-            .trim_end_matches("```")
-            .trim();
-        let json_str = match (stripped.find('{'), stripped.rfind('}')) {
-            (Some(s), Some(e)) if s <= e => &stripped[s..=e],
-            _ => stripped,
-        };
-        let v: serde_json::Value = serde_json::from_str(json_str)
+        let json_str = zhuye_llm::structured_json::extract_json_object(text)
+            .ok_or_else(|| format!("invalid JSON: no JSON object found; raw: {text}"))?;
+        let v: serde_json::Value = serde_json::from_str(&json_str)
             .map_err(|e| format!("invalid JSON: {e}; raw: {text}"))?;
         let agreed = v
             .get("agreed")
@@ -449,5 +439,14 @@ mod tests {
         assert_eq!(back1, r1);
         assert_eq!(back2, r2);
         assert_eq!(back3, r3);
+    }
+
+    #[test]
+    fn judge_verdict_parse_handles_think_upper_fence_and_prose_braces() {
+        let raw = "<think>先分析 {draft}</think>\n参考 {topic} 结论如下：\n```JSON\n{\"agreed\":true,\"summary\":\"已达成一致\",\"blockers\":[]}\n```\n备注：{end}";
+        let parsed = JudgeVerdict::parse(raw).expect("should parse valid verdict");
+        assert!(parsed.agreed);
+        assert_eq!(parsed.summary, "已达成一致");
+        assert!(parsed.blockers.is_empty());
     }
 }

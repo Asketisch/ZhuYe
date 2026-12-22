@@ -988,6 +988,12 @@ async fn thread_settings_response_format_and_default_flow_reach_model_call() {
         fn name(&self) -> &str {
             "capture"
         }
+        fn capabilities(&self) -> zhuye_llm::Capabilities {
+            zhuye_llm::Capabilities {
+                json_mode: true,
+                ..Default::default()
+            }
+        }
         async fn stream(
             &self,
             request: ChatRequest,

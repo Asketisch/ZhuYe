@@ -700,6 +700,18 @@ fn parse_chunk(v: &Value) -> Vec<ChatEvent> {
                         out.push(ChatEvent::ContentDelta(content.to_string()));
                     }
                 }
+                // 修复原因/依据：OpenAI Structured Outputs 拒答时改用 delta.refusal
+                // 返回原因而非 delta.content；此前忽略该字段会变成静默空回复。
+                if let Some(refusal) = delta
+                    .get("refusal")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(ChatEvent::Error(LlmError::Provider {
+                        status: 200,
+                        message: format!("model refused structured output: {refusal}"),
+                    }));
+                }
                 // reasoning_content:DeepSeek / Qwen / 部分 OpenAI o-series 兼容端点
                 // 用此字段流式输出思考过程(区别于正文 content)。此前被忽略,
                 // 导致这些模型的 reasoning 在 provider 层就已丢失。
@@ -805,10 +817,15 @@ pub(crate) fn openai_response_format(rf: &crate::request::ResponseFormat) -> Val
             schema,
             strict,
         } => {
-            let (folded_schema, _) = crate::schema_fold::fold_schema_for_provider(schema, *strict);
+            let folded = crate::schema_fold::fold_schema_with_strict(schema, *strict);
+            let safe_name = crate::structured_json::sanitize_schema_name(name);
             serde_json::json!({
                 "type": "json_schema",
-                "json_schema": {"name": name, "schema": folded_schema, "strict": strict}
+                "json_schema": {
+                    "name": safe_name,
+                    "schema": folded.schema,
+                    "strict": folded.effective_strict,
+                }
             })
         }
     }
@@ -1774,6 +1791,42 @@ mod tests {
         assert_eq!(fn_tool["strict"], true);
         assert_eq!(fn_tool["parameters"]["additionalProperties"], false);
         assert!(fn_tool["description"].as_str().unwrap().contains("minimum"));
+    }
+
+    #[test]
+    fn openai_response_format_sanitizes_name_and_downgrades_unfoldable_strict() {
+        let req = ChatRequest {
+            model: "gpt-4o".into(),
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "我的 schema.v1!".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "x": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+                    }
+                }),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(OpenAIRequest::from(req)).unwrap();
+        assert_eq!(wire["response_format"]["json_schema"]["name"], "schema_v1");
+        assert_eq!(wire["response_format"]["json_schema"]["strict"], false);
+    }
+
+    #[test]
+    fn openai_parse_chunk_reports_refusal_as_error() {
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-1",
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": {"refusal": "cannot comply"}}]
+        });
+        let events = parse_chunk(&chunk);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            ChatEvent::Error(LlmError::Provider { status: 200, message })
+                if message.contains("cannot comply")
+        )));
     }
 }
 

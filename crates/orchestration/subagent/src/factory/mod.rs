@@ -42,15 +42,20 @@ type Sessions = Arc<Mutex<HashMap<ThreadId, ContinuableSession>>>;
 /// 父回合向子代理线程透传的每回合运行时覆盖（`ThreadSettingsOverrides` 子集）。
 /// 由 [`SubAgentFactory::spawn_with_overrides`] 与 [`SubAgentFactory::follow_up_with_overrides`]
 /// 写入子会话首条 `Op::UserInput.thread_settings`。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpawnThreadOverrides {
     pub approval_policy: Option<zhuye_protocol::ApprovalPolicy>,
     pub sandbox_policy: Option<zhuye_protocol::SandboxPolicy>,
+    /// 本回合结构化输出格式约束（例如讨论裁判子代理下发 JSON Schema）。
+    pub response_format: Option<zhuye_protocol::ResponseFormat>,
 }
 
 fn make_user_input_submission(text: String, overrides: &SpawnThreadOverrides) -> Submission {
     let mut sub = Submission::user_input(text);
-    if overrides.approval_policy.is_some() || overrides.sandbox_policy.is_some() {
+    if overrides.approval_policy.is_some()
+        || overrides.sandbox_policy.is_some()
+        || overrides.response_format.is_some()
+    {
         if let zhuye_protocol::Op::UserInput {
             thread_settings, ..
         } = &mut sub.op
@@ -58,6 +63,7 @@ fn make_user_input_submission(text: String, overrides: &SpawnThreadOverrides) ->
             *thread_settings = zhuye_protocol::ThreadSettingsOverrides {
                 approval_policy: overrides.approval_policy,
                 sandbox_policy: overrides.sandbox_policy,
+                response_format: overrides.response_format.clone(),
                 ..Default::default()
             };
         }

@@ -492,6 +492,7 @@ impl Tool for CallSubAgentTool {
         let thread_overrides = SpawnThreadOverrides {
             approval_policy: ctx.approval_policy,
             sandbox_policy: ctx.sandbox_policy,
+            response_format: None,
         };
         let spawned = tokio::select! {
             biased;

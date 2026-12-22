@@ -21,6 +21,10 @@ pub type BoxedModelClient = std::sync::Arc<dyn ModelClient>;
 pub struct CompleteOutput {
     pub text: String,
     pub usage: Option<crate::event::UsageSnapshot>,
+    /// 流是否因输出上限等原因被截断（`ChatEvent::MessageStopTruncated`）。
+    pub truncated: bool,
+    /// 截断时的上游停止原因（如 `"length"` / `"max_tokens"` / `"MAX_TOKENS"`）。
+    pub stop_reason: Option<String>,
 }
 
 /// 以流式为优先的 LLM client。实现把 `ChatRequest` 映射成 provider 特定的
@@ -85,6 +89,12 @@ pub trait ModelClient: Send + Sync {
                 // 交付文本,且流中途 `ChatEvent::Error` 按契约必须转为 `Err` 中止;
                 // 原先 `_ => {}` 静默丢弃两类事件,导致消息丢失和错误返回空成功。
                 ChatEvent::AgentMessage { text } => out.text.push_str(&text),
+                // 修复原因/依据:此前截断事件落入 `_ => {}`,导致非流式调用方
+                // 拿到半截 JSON 却误判为正常结束。
+                ChatEvent::MessageStopTruncated { stop_reason } => {
+                    out.truncated = true;
+                    out.stop_reason = Some(stop_reason);
+                }
                 ChatEvent::Error(e) => return Err(e),
                 ChatEvent::Usage {
                     input_tokens,
@@ -179,5 +189,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("boom"), "{err}");
+
+        let trunc_client = StubStreamClient(Mutex::new(vec![
+            Ok(ChatEvent::ContentDelta(r#"{"verdict":"me"#.into())),
+            Ok(ChatEvent::MessageStopTruncated {
+                stop_reason: "max_tokens".into(),
+            }),
+        ]));
+        let trunc_out = trunc_client
+            .complete(ChatRequest::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(trunc_out.truncated);
+        assert_eq!(trunc_out.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(trunc_out.text, r#"{"verdict":"me"#);
     }
 }

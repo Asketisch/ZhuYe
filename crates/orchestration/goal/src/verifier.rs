@@ -163,23 +163,25 @@ pub async fn verify_with_model(
             ephemeral: false,
         }]),
         tools: vec![],
-        // v1.4 B1/B2:声明 JsonObject 结构化输出 + 走非流式便捷接口。
-        // provider 支持时由服务端约束 JSON(Anthropic 侧经内部强制工具
-        // 透明实现);不支持/解析失败的容错仍由 `parse_verdict` 的
-        // extract 逻辑兜底 —— 双保险,行为向后兼容。
-        response_format: Some(zhuye_llm::ResponseFormat::JsonObject),
+        // v1.4 B1/B2:升级为 JsonSchema 结构化输出 + 走非流式便捷接口。
+        // 不支持/降级时的容错仍由 `parse_verdict` 的平衡括号提取器兜底。
+        response_format: Some(goal_verdict_response_format()),
         ..Default::default()
     };
     // v1.2 P1:整体调用计时 + provider 名(供落库)。
     let call_started = std::time::Instant::now();
     let provider = client.name().to_string();
-    // v1.4 B2:非流式收集委托给 `ModelClient::complete`(默认实现内部
-    // 走 stream 拼接 delta 并捕获最后 Usage 快照)—— 校验器不再自带
-    // 一份流收集循环。中途流错误在 complete 内部即为 Err。
+    // v1.4 B2:非流式收集委托给 `ModelClient::complete`。
     let out = client
         .complete(request.clone(), cancel.clone())
         .await
         .map_err(|e| VerifyError::Llm(e.to_string()))?;
+    if out.truncated {
+        return Err(VerifyError::Parse(format!(
+            "goal verification output truncated ({:?}); raw: {}",
+            out.stop_reason, out.text
+        )));
+    }
     let text = out.text;
     // 记录实际传给 API 的 model_id（由 GoalController / submission_loop 解析后传入）。
     if let Some(sink) = telemetry
@@ -525,9 +527,40 @@ JSON only, no markdown fences, no explanation outside the object."
     )
 }
 
-/// 解析 LLM 返回的 JSON 为 GoalVerdict。容错:提取首个 {...} 块再解析。
+/// 构造 Goal 校验器的结构化输出 JSON Schema。
+fn goal_verdict_response_format() -> zhuye_llm::ResponseFormat {
+    zhuye_llm::ResponseFormat::JsonSchema {
+        name: "goal_verdict".into(),
+        schema: serde_json::json!({
+            "type": "object",
+            "required": ["verdict"],
+            "additionalProperties": false,
+            "properties": {
+                "verdict": {
+                    "type": "string",
+                    "enum": ["met", "unmet", "blocked"]
+                },
+                "evidence": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"}
+                },
+                "remaining": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"}
+                },
+                "reason": {
+                    "type": ["string", "null"]
+                }
+            }
+        }),
+        strict: true,
+    }
+}
+
+/// 解析 LLM 返回的 JSON 为 GoalVerdict。容错:经共享平衡括号提取器抽取首个 JSON 对象。
 fn parse_verdict(text: &str) -> Result<GoalVerdict, VerifyError> {
-    let json_str = extract_json_object(text);
+    let json_str = zhuye_llm::structured_json::extract_json_object(text)
+        .ok_or_else(|| VerifyError::Parse(format!("no JSON object found; raw: {text}")))?;
     let v: serde_json::Value = serde_json::from_str(&json_str)
         .map_err(|e| VerifyError::Parse(format!("invalid JSON: {e}; raw: {text}")))?;
     let verdict = v
@@ -569,25 +602,6 @@ fn parse_verdict(text: &str) -> Result<GoalVerdict, VerifyError> {
             "unknown verdict '{other}'; raw: {text}"
         ))),
     }
-}
-
-/// 从可能含 markdown fence / 前后噪声的文本里提取首个 {...} 块。
-fn extract_json_object(text: &str) -> String {
-    let trimmed = text.trim();
-    // 去掉 ```json ... ``` fence。
-    let stripped = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .unwrap_or(trimmed)
-        .trim()
-        .trim_end_matches("```")
-        .trim();
-    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}'))
-        && start <= end
-    {
-        return stripped[start..=end].to_string();
-    }
-    stripped.to_string()
 }
 
 /// 校验错误。
@@ -648,6 +662,61 @@ mod tests {
         let raw = "Here is my judgment:\n{\"verdict\":\"unmet\",\"remaining\":[\"x\"]}\nThanks!";
         let v = parse_verdict(raw).unwrap();
         assert!(matches!(v, GoalVerdict::Unmet { .. }));
+        // 散文含花括号时仍需精准提取合法 JSON 对象。
+        let noisy = "Evaluated {goal}:\n```JSON\n{\"verdict\":\"met\",\"evidence\":[\"ok\"]}\n```\nNote {x}";
+        let v2 = parse_verdict(noisy).unwrap();
+        assert!(v2.is_met());
+    }
+
+    #[tokio::test]
+    async fn verify_with_model_fails_explicitly_on_truncation() {
+        use async_trait::async_trait;
+        use futures::stream;
+        use std::pin::Pin;
+        use zhuye_llm::client::ModelClient;
+        use zhuye_llm::error::LlmError;
+        use zhuye_llm::{Capabilities, ChatEvent};
+
+        struct TruncatedClient;
+        #[async_trait]
+        impl ModelClient for TruncatedClient {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                _cancel: CancellationToken,
+            ) -> Result<
+                Pin<Box<dyn futures::Stream<Item = Result<ChatEvent, LlmError>> + Send>>,
+                LlmError,
+            > {
+                assert!(matches!(
+                    request.response_format,
+                    Some(zhuye_llm::ResponseFormat::JsonSchema { .. })
+                ));
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ChatEvent::ContentDelta(r#"{"verdict":"met""#.into())),
+                    Ok(ChatEvent::MessageStopTruncated {
+                        stop_reason: "max_tokens".into(),
+                    }),
+                ])))
+            }
+        }
+        let err = verify_with_model(
+            "goal",
+            "ctx",
+            &TruncatedClient,
+            Some("stub/m"),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
 
     #[test]

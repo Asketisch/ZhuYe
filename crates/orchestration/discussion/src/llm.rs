@@ -415,8 +415,30 @@ pub fn make_judge_closure_with_bus(
                 max_turns: Some(1),
                 allowed_skills: vec![],
             };
+            let judge_rf = zhuye_protocol::ResponseFormat::JsonSchema {
+                name: "discussion_judge_verdict".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["agreed", "summary"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "agreed": {"type": "boolean"},
+                        "summary": {"type": "string"},
+                        "blockers": {"type": "array", "items": {"type": "string"}}
+                    }
+                }),
+                strict: true,
+            };
             let spawned = factory
-                .spawn(spec, vec![], prompt)
+                .spawn_with_overrides(
+                    spec,
+                    vec![],
+                    prompt,
+                    zhuye_subagent::SpawnThreadOverrides {
+                        response_format: Some(judge_rf),
+                        ..Default::default()
+                    },
+                )
                 .await
                 .map_err(|e| format!("judge spawn failed: {e}"))?;
             let result = spawned
@@ -751,6 +773,82 @@ mod tests {
             rendered.contains("[r0/Consensus]"),
             "Debug 渲染应为 `Consensus`(大写首字母),实际: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn make_judge_closure_with_bus_passes_json_schema_response_format() {
+        struct CaptureJudgeClient {
+            seen: Arc<Mutex<Vec<ChatRequest>>>,
+        }
+        #[async_trait]
+        impl ModelClient for CaptureJudgeClient {
+            fn name(&self) -> &str {
+                "capture-judge"
+            }
+            fn capabilities(&self) -> zhuye_llm::Capabilities {
+                zhuye_llm::Capabilities {
+                    json_mode: true,
+                    ..Default::default()
+                }
+            }
+            async fn stream(
+                &self,
+                req: ChatRequest,
+                _cancel: CancellationToken,
+            ) -> Result<
+                Pin<Box<dyn futures::Stream<Item = Result<ChatEvent, ProviderLlmError>> + Send>>,
+                ProviderLlmError,
+            > {
+                self.seen.lock().push(req);
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ChatEvent::MessageStart {
+                        id: "j1".into(),
+                        model: "judge-1".into(),
+                    }),
+                    Ok(ChatEvent::ContentDelta(
+                        r#"{"agreed":true,"summary":"consensus reached","blockers":[]}"#.into(),
+                    )),
+                    Ok(ChatEvent::MessageStop),
+                ])))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let registry = Arc::new(ModelRegistry::new());
+        registry.register_pool(
+            "judge",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: Arc::new(CaptureJudgeClient { seen: seen.clone() }),
+                    label: "default".into(),
+                    weight: 1,
+                }],
+            },
+        );
+        let factory = Arc::new(SubAgentFactory::new(
+            ThreadId::new(),
+            "judge/judge-1",
+            registry,
+            None,
+            Arc::new(ToolRegistry::default()),
+            CancellationToken::new(),
+            None,
+        ));
+        let judge = make_judge_closure_with_bus(factory, None);
+        let verdict = judge(1, vec![]).await.expect("judge verdict should parse");
+        assert!(verdict.agreed);
+        assert_eq!(verdict.summary, "consensus reached");
+
+        let captured = seen.lock();
+        assert_eq!(captured.len(), 1);
+        assert!(matches!(
+            captured[0].response_format,
+            Some(zhuye_llm::ResponseFormat::JsonSchema {
+                ref name,
+                strict: true,
+                ..
+            }) if name == "discussion_judge_verdict"
+        ));
     }
 }
 

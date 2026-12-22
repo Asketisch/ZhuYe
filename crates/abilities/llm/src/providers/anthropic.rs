@@ -132,10 +132,12 @@ impl ModelClient for AnthropicClient {
         request: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError> {
-        // v1.4 B1:结构化输出经强制工具调用实现，仅在 JsonObject/JsonSchema 时对流做解包；
-        // 修复原因/依据：此前 `response_format.is_some()` 会把显式 `ResponseFormat::Text` 也包进
-        // `unwrap_structured_output`，应只对 JSON 结构化变体开启解包。
-        let structured = is_structured_response_format(request.response_format.as_ref());
+        // v1.4 B1:结构化输出经强制工具调用实现，仅在 JsonObject 或根为 object 的
+        // JsonSchema 时启用工具注入与流侧解包（非 object 根改为提示词兜底，防止 Anthropic 400）。
+        let structured_tool_name = resolve_anthropic_structured_tool_name(
+            request.response_format.as_ref(),
+            &request.tools,
+        );
         // provider 段配置的 temperature / max_tokens 作为默认值回填
         // (请求侧显式值优先)。
         let mut request = request;
@@ -195,10 +197,11 @@ impl ModelClient for AnthropicClient {
         // 非 SSE 响应显式报错(同 openai.rs,不再静默零内容收场)。
         let response = crate::providers::ensure_sse_response(response, "v1/messages").await?;
 
-        if structured {
-            Ok(Box::pin(unwrap_structured_output(stream_sse(
-                response, cancel,
-            ))))
+        if let Some(tool_name) = structured_tool_name {
+            Ok(Box::pin(unwrap_structured_output(
+                stream_sse(response, cancel),
+                tool_name,
+            )))
         } else {
             Ok(Box::pin(stream_sse(response, cancel)))
         }
@@ -274,41 +277,74 @@ impl ModelClient for AnthropicClient {
 }
 
 /// 仅对 `JsonObject` / `JsonSchema` 启用 `structured_output` 流解包（`Text` 显式纯文本不包装）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_structured_response_format(rf: Option<&crate::request::ResponseFormat>) -> bool {
-    matches!(
-        rf,
-        Some(
-            crate::request::ResponseFormat::JsonObject
-                | crate::request::ResponseFormat::JsonSchema { .. }
-        )
-    )
+    crate::structured_json::is_structured_format(rf)
 }
 
-/// v1.4 B1:结构化输出内部工具名(`AnthropicRequest::from` 注入,
+/// v1.4 B1:结构化输出内部工具默认名(`AnthropicRequest::from` 注入,
 /// 本函数的流适配层据此拦截解包)。
 pub(crate) const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
+/// 当调用方已占用 `structured_output` 时回退的内部工具名前缀。
+const STRUCTURED_OUTPUT_TOOL_FALLBACK: &str = "__zhuye_structured_output";
 
-/// v1.4 B1:流侧解包 —— 把强制 `structured_output` 工具调用的参数
-/// 还原为普通文本输出。
+/// 判断是否可将本次 `response_format` 映射为 Anthropic 工具注入并避开与业务工具重名。
 ///
-/// - `ToolUseStart { name: "structured_output" }`:进入捕获模式(吞掉,
-///   上层不应看到这个内部工具);
-/// - `ToolUseDelta`:累积参数 JSON 分片;
-/// - `MessageStop` / `MessageStopTruncated`:若有捕获内容,先产出一条
-///   `ContentDelta`(完整 JSON 文本)再透传终止事件 —— 上层与纯文本
-///   输出的处理路径完全一致;
-/// - 其余事件(MessageStart / Usage / ThinkingDelta)原样透传。
+/// 修复原因/依据：Anthropic 工具 `input_schema` 强制要求根为 `type: "object"`，
+/// 且工具名必须全局唯一；非 object 根或重名若直接注入将触发 HTTP 400。
+fn resolve_anthropic_structured_tool_name(
+    rf: Option<&crate::request::ResponseFormat>,
+    caller_tools: &[ToolSpec],
+) -> Option<String> {
+    let eligible = match rf {
+        Some(crate::request::ResponseFormat::JsonObject) => true,
+        Some(crate::request::ResponseFormat::JsonSchema { schema, .. }) => {
+            schema.get("type").and_then(Value::as_str) == Some("object")
+        }
+        Some(crate::request::ResponseFormat::Text) | None => false,
+    };
+    if !eligible {
+        return None;
+    }
+    let has_name = |candidate: &str| caller_tools.iter().any(|t| t.name() == candidate);
+    if !has_name(STRUCTURED_OUTPUT_TOOL) {
+        return Some(STRUCTURED_OUTPUT_TOOL.to_string());
+    }
+    let mut seq = 1u32;
+    loop {
+        let candidate = if seq == 1 {
+            STRUCTURED_OUTPUT_TOOL_FALLBACK.to_string()
+        } else {
+            format!("{STRUCTURED_OUTPUT_TOOL_FALLBACK}_{seq}")
+        };
+        if !has_name(&candidate) {
+            return Some(candidate);
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
+/// v1.4 B1:流侧解包 —— 把强制结构化输出工具调用的参数还原为普通文本输出。
 ///
-/// 模型未按约束调用工具时(异常路径)无捕获内容,终止事件照常透传,
-/// 上层看到空文本 —— 语义同「模型没回答」,不 panic。
-fn unwrap_structured_output<S>(inner: S) -> impl Stream<Item = Result<ChatEvent, LlmError>> + Send
+/// 修复原因/依据：
+/// 1. 收到其它工具的 `ToolUseStart` 时必须立刻重置 `capturing = false`，防止并行工具
+///    回放时（如 `state.tools.finish()`）把业务工具的参数分片吞进结构化 JSON；
+/// 2. 暂存普通 `ContentDelta`，当本步实际调用了结构化工具且产出了非空 JSON 时丢弃
+///    前置散文，避免 `"好的，如下：{...}"` 污染最终 JSON；
+/// 3. 读取 `ToolUseStart.input_json`，兼容首帧直接携带完整 `input` 且无 delta 的网关。
+fn unwrap_structured_output<S>(
+    inner: S,
+    tool_name: String,
+) -> impl Stream<Item = Result<ChatEvent, LlmError>> + Send
 where
     S: Stream<Item = Result<ChatEvent, LlmError>> + Send,
 {
     async_stream::stream! {
         let mut inner = Box::pin(inner);
         let mut capturing = false;
+        let mut saw_structured = false;
         let mut json = String::new();
+        let mut pending_text: Vec<String> = Vec::new();
         while let Some(item) = inner.next().await {
             let ev = match item {
                 Ok(e) => e,
@@ -318,25 +354,58 @@ where
                 }
             };
             match ev {
-                ChatEvent::ToolUseStart { name, .. } if name == STRUCTURED_OUTPUT_TOOL => {
+                ChatEvent::ToolUseStart {
+                    name, input_json, ..
+                } if name == tool_name => {
                     capturing = true;
+                    saw_structured = true;
                     json.clear();
+                    if !input_json.is_empty() {
+                        json.push_str(&input_json);
+                    }
+                }
+                ChatEvent::ToolUseStart {
+                    id,
+                    name,
+                    input_json,
+                } => {
+                    capturing = false;
+                    yield Ok(ChatEvent::ToolUseStart {
+                        id,
+                        name,
+                        input_json,
+                    });
                 }
                 ChatEvent::ToolUseDelta(d) if capturing => {
                     json.push_str(&d);
                 }
+                ChatEvent::ContentDelta(t) => {
+                    pending_text.push(t);
+                }
                 ChatEvent::MessageStop => {
-                    if capturing && !json.is_empty() {
+                    if saw_structured && !json.is_empty() {
+                        pending_text.clear();
                         yield Ok(ChatEvent::ContentDelta(std::mem::take(&mut json)));
+                    } else {
+                        for chunk in pending_text.drain(..) {
+                            yield Ok(ChatEvent::ContentDelta(chunk));
+                        }
                     }
                     capturing = false;
+                    saw_structured = false;
                     yield Ok(ChatEvent::MessageStop);
                 }
                 ChatEvent::MessageStopTruncated { stop_reason } => {
-                    if capturing && !json.is_empty() {
+                    if saw_structured && !json.is_empty() {
+                        pending_text.clear();
                         yield Ok(ChatEvent::ContentDelta(std::mem::take(&mut json)));
+                    } else {
+                        for chunk in pending_text.drain(..) {
+                            yield Ok(ChatEvent::ContentDelta(chunk));
+                        }
                     }
                     capturing = false;
+                    saw_structured = false;
                     yield Ok(ChatEvent::MessageStopTruncated { stop_reason });
                 }
                 other => yield Ok(other),
@@ -537,7 +606,19 @@ fn parse_sse_event(event: &str, data: &str, state: &mut StreamState) -> Vec<Chat
                     .unwrap_or("")
                     .to_string();
                 let index = v.get("index").and_then(Value::as_u64);
-                out.extend(state.tools.start(index, &id, &name));
+                // 修复原因/依据：部分 Anthropic 兼容网关会在 content_block_start 中直接携带
+                // 完整 `content_block.input` 对象而不发送 `input_json_delta`；仅在非空对象时
+                // 透传，兼容标准 Anthropic 空占位 `{}`。
+                let initial_input = v
+                    .pointer("/content_block/input")
+                    .filter(|val| val.as_object().is_some_and(|m| !m.is_empty()))
+                    .and_then(|val| serde_json::to_string(val).ok())
+                    .unwrap_or_default();
+                out.extend(
+                    state
+                        .tools
+                        .start_with_input(index, &id, &name, initial_input),
+                );
             }
         }
         "content_block_delta" => {
@@ -699,12 +780,19 @@ struct AnthropicTool {
     index: u64,
     id: String,
     name: String,
+    initial_input: String,
     chunks: Vec<String>,
     started: bool,
 }
 
 impl AnthropicTools {
-    fn start(&mut self, index: Option<u64>, id: &str, name: &str) -> Vec<ChatEvent> {
+    fn start_with_input(
+        &mut self,
+        index: Option<u64>,
+        id: &str,
+        name: &str,
+        initial_input: String,
+    ) -> Vec<ChatEvent> {
         let Some(index) = index else {
             return vec![anthropic_parse_error("工具 content_block_start 缺少 index")];
         };
@@ -728,13 +816,14 @@ impl AnthropicTools {
             events.push(ChatEvent::ToolUseStart {
                 id: id.to_owned(),
                 name: name.to_owned(),
-                input_json: String::new(),
+                input_json: initial_input.clone(),
             });
         }
         self.calls.push(AnthropicTool {
             index,
             id: id.to_owned(),
             name: name.to_owned(),
+            initial_input,
             chunks: Vec::new(),
             started,
         });
@@ -767,7 +856,7 @@ impl AnthropicTools {
             events.push(ChatEvent::ToolUseStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
-                input_json: String::new(),
+                input_json: call.initial_input.clone(),
             });
             events.extend(call.chunks.drain(..).map(ChatEvent::ToolUseDelta));
             call.started = true;
@@ -924,46 +1013,78 @@ impl From<ChatRequest> for AnthropicRequest {
         }
 
         // v1.4 B1:结构化输出 —— Anthropic 无原生 response_format,经强制
-        // 工具调用实现:注入 `structured_output` 工具(schema 来自请求的
-        // JsonSchema;JsonObject 用「任意对象」宽松 schema)+ `tool_choice`。
-        // 若调用方同时提供业务工具（如 read_file），保留 `auto` 允许模型先取证再调用
-        // `structured_output`；无业务工具时强制选择 `structured_output`。
+        // 工具调用实现:注入结构化工具(避开与业务工具重名)+ `tool_choice`。
+        // 修复原因/依据：
+        // 1. 启用 extended thinking 时 Anthropic API 拒绝 forced `tool_choice`
+        //    （HTTP 400），即使 `!had_caller_tools` 也必须降为 `auto` 并补提示；
+        // 2. 非 `object` 根 `JsonSchema` 无法作为 Anthropic 工具 `input_schema`，
+        //    改为在消息尾部注入纯 JSON schema 指令避免 400；
+        // 3. `fold_schema_with_strict_opts(..., false)` 不向 `input_schema.description`
+        //    重复写入说明，仅放在工具 `description` 一处。
         let had_caller_tools = !tools.is_empty();
         let thinking_enabled = matches!(req.thinking, Some(ThinkingConfig::Enabled { .. }));
-        let tool_choice = match &req.response_format {
-            Some(crate::request::ResponseFormat::JsonSchema {
-                name,
-                schema,
-                strict,
-            }) => {
-                let (input_schema, extra_desc) =
-                    crate::schema_fold::fold_schema_for_provider(schema, *strict);
+        let structured_tool_name =
+            resolve_anthropic_structured_tool_name(req.response_format.as_ref(), &req.tools);
+        let tool_choice = match (&req.response_format, structured_tool_name) {
+            (
+                Some(crate::request::ResponseFormat::JsonSchema {
+                    name,
+                    schema,
+                    strict,
+                }),
+                Some(tool_name),
+            ) => {
+                let folded =
+                    crate::schema_fold::fold_schema_with_strict_opts(schema, *strict, false);
+                let safe_name = crate::structured_json::sanitize_schema_name(name);
                 tools.push(serde_json::json!({
-                    "name": STRUCTURED_OUTPUT_TOOL,
-                    "description": format!("Output the final answer as a JSON value conforming to this schema ({name}).{extra_desc}"),
-                    "input_schema": input_schema,
+                    "name": tool_name,
+                    "description": format!("Output the final answer as a JSON value conforming to this schema ({safe_name}).{}", folded.notes),
+                    "input_schema": folded.schema,
                 }));
-                if !had_caller_tools {
-                    Some(serde_json::json!({"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}))
-                } else if !thinking_enabled {
+                if thinking_enabled {
+                    append_anthropic_user_reminder(
+                        &mut messages,
+                        format!(
+                            "<system-reminder>Submit your final JSON answer by calling the `{tool_name}` tool conforming to schema `{safe_name}`.</system-reminder>"
+                        ),
+                    );
                     Some(serde_json::json!({"type": "auto"}))
+                } else if !had_caller_tools {
+                    Some(serde_json::json!({"type": "tool", "name": tool_name}))
                 } else {
-                    None
+                    Some(serde_json::json!({"type": "auto"}))
                 }
             }
-            Some(crate::request::ResponseFormat::JsonObject) => {
+            (Some(crate::request::ResponseFormat::JsonObject), Some(tool_name)) => {
                 tools.push(serde_json::json!({
-                    "name": STRUCTURED_OUTPUT_TOOL,
+                    "name": tool_name,
                     "description": "Output the final answer as a single JSON object.",
                     "input_schema": serde_json::json!({"type": "object"}),
                 }));
-                if !had_caller_tools {
-                    Some(serde_json::json!({"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}))
-                } else if !thinking_enabled {
+                if thinking_enabled {
+                    append_anthropic_user_reminder(
+                        &mut messages,
+                        format!(
+                            "<system-reminder>Submit your final answer as a single JSON object by calling the `{tool_name}` tool.</system-reminder>"
+                        ),
+                    );
                     Some(serde_json::json!({"type": "auto"}))
+                } else if !had_caller_tools {
+                    Some(serde_json::json!({"type": "tool", "name": tool_name}))
                 } else {
-                    None
+                    Some(serde_json::json!({"type": "auto"}))
                 }
+            }
+            (Some(rf @ crate::request::ResponseFormat::JsonSchema { .. }), None) => {
+                let instr = crate::structured_json::format_schema_prompt_instruction(rf, "", true);
+                if !instr.is_empty() {
+                    append_anthropic_user_reminder(
+                        &mut messages,
+                        format!("<system-reminder>{instr}</system-reminder>"),
+                    );
+                }
+                None
             }
             // `Text` 与 `None`:纯文本,不注入内部工具。
             _ => None,
@@ -1009,6 +1130,21 @@ impl From<ChatRequest> for AnthropicRequest {
             tool_choice,
         }
     }
+}
+
+/// 将结构化输出提示优先合并进尾部 `user` 消息的 content 数组，避免产生连续 `user` 角色。
+fn append_anthropic_user_reminder(messages: &mut Vec<Value>, text: String) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        content.push(serde_json::json!({"type": "text", "text": text}));
+        return;
+    }
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": [{"type": "text", "text": text}],
+    }));
 }
 
 /// M8:为 Anthropic 消息的最后一块 content block 附加 `cache_control: ephemeral`。
@@ -1412,6 +1548,16 @@ mod tests {
         let data = r#"{"index":1,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}"#;
         let evs = parse_sse_event("content_block_delta", data, &mut state);
         assert!(matches!(&evs[0], ChatEvent::ToolUseDelta(s) if s.contains("cmd")));
+
+        // 兼容首帧直接携带非空 input 对象的网关。
+        let mut state2 = StreamState::default();
+        let data = r#"{"index":0,"content_block":{"type":"tool_use","id":"toolu_2","name":"structured_output","input":{"ok":true}}}"#;
+        let evs = parse_sse_event("content_block_start", data, &mut state2);
+        assert!(matches!(
+            &evs[0],
+            ChatEvent::ToolUseStart { id, name, input_json }
+                if id == "toolu_2" && name == "structured_output" && input_json.contains("\"ok\"")
+        ));
     }
 
     #[test]
@@ -1829,7 +1975,7 @@ mod tests {
             Ok(ChatEvent::MessageStop),
         ];
         let inner = futures::stream::iter(events);
-        let out: Vec<ChatEvent> = unwrap_structured_output(inner)
+        let out: Vec<ChatEvent> = unwrap_structured_output(inner, STRUCTURED_OUTPUT_TOOL.into())
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1849,6 +1995,178 @@ mod tests {
         }
         assert!(saw_json, "应产出包含 JSON 的 ContentDelta,实际: {out:?}");
         assert!(matches!(out.last(), Some(ChatEvent::MessageStop)));
+    }
+
+    #[tokio::test]
+    async fn unwrap_structured_output_isolates_parallel_tools_prose_and_start_input() {
+        use futures::StreamExt;
+        // 场景：前置说明散文 + structured_output 首帧整包 input + 后续并行业务工具 read_file。
+        let events = vec![
+            Ok(ChatEvent::ContentDelta("让我整理如下：".into())),
+            Ok(ChatEvent::ToolUseStart {
+                id: "s1".into(),
+                name: STRUCTURED_OUTPUT_TOOL.into(),
+                input_json: r#"{"ok":true}"#.into(),
+            }),
+            Ok(ChatEvent::ToolUseStart {
+                id: "t2".into(),
+                name: "read_file".into(),
+                input_json: String::new(),
+            }),
+            Ok(ChatEvent::ToolUseDelta(r#"{"path":"a.rs"}"#.into())),
+            Ok(ChatEvent::MessageStop),
+        ];
+        let out: Vec<ChatEvent> =
+            unwrap_structured_output(futures::stream::iter(events), STRUCTURED_OUTPUT_TOOL.into())
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+        let texts: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ContentDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![r#"{"ok":true}"#],
+            "前置散文不得拼接且并行工具参数不得污染 JSON"
+        );
+        let deltas: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ToolUseDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            vec![r#"{"path":"a.rs"}"#],
+            "业务工具参数必须原样透传"
+        );
+    }
+
+    #[tokio::test]
+    async fn unwrap_structured_output_flushes_text_when_tool_not_called() {
+        use futures::StreamExt;
+        let events = vec![
+            Ok(ChatEvent::ContentDelta(r#"{"fallback":1}"#.into())),
+            Ok(ChatEvent::MessageStop),
+        ];
+        let out: Vec<ChatEvent> =
+            unwrap_structured_output(futures::stream::iter(events), STRUCTURED_OUTPUT_TOOL.into())
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, ChatEvent::ContentDelta(t) if t == r#"{"fallback":1}"#))
+        );
+    }
+
+    #[test]
+    fn anthropic_thinking_without_caller_tools_uses_auto_tool_choice() {
+        let req = ChatRequest {
+            model: "claude-3-7-sonnet".into(),
+            thinking: Some(ThinkingConfig::Enabled {
+                budget_tokens: 2048,
+            }),
+            messages: vec![ChatMessage::User(UserContent {
+                blocks: vec![CB::text("return json")],
+            })],
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "verdict".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["ok"],
+                    "properties": {"ok": {"type": "boolean"}}
+                }),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        assert_eq!(
+            wire["tool_choice"]["type"], "auto",
+            "thinking 启用时禁止 forced tool_choice"
+        );
+        assert_eq!(wire["messages"].as_array().unwrap().len(), 1);
+        assert!(
+            wire["messages"][0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("structured_output")))
+        );
+    }
+
+    #[test]
+    fn anthropic_avoids_duplicate_tool_name_and_dedups_notes() {
+        let req = ChatRequest {
+            model: "claude-3-5-sonnet-latest".into(),
+            tools: vec![ToolSpec::Function {
+                name: "structured_output".into(),
+                description: "caller tool".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }],
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "profile".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["code"],
+                    "properties": {"code": {"type": "string", "pattern": "^[A-Z]+$"}}
+                }),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let tools = wire["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "structured_output");
+        assert_eq!(tools[1]["name"], "__zhuye_structured_output");
+        assert!(
+            tools[1]["description"]
+                .as_str()
+                .unwrap()
+                .contains("pattern")
+        );
+        assert!(
+            tools[1]["input_schema"].get("description").is_none(),
+            "notes 不应在工具描述和 input_schema.description 双写"
+        );
+    }
+
+    #[test]
+    fn anthropic_non_object_root_schema_falls_back_to_prompt() {
+        let req = ChatRequest {
+            model: "claude-3-5-sonnet-latest".into(),
+            messages: vec![ChatMessage::User(UserContent {
+                blocks: vec![CB::text("list items")],
+            })],
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "list".into(),
+                schema: serde_json::json!({"type": "array", "items": {"type": "string"}}),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        assert!(wire["tools"].as_array().is_none_or(|a| a.is_empty()));
+        assert!(wire.get("tool_choice").is_none());
+        let user_blocks = wire["messages"][0]["content"].as_array().unwrap();
+        assert!(user_blocks.iter().any(|b| {
+            b["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Required JSON Schema"))
+        }));
     }
 
     #[test]

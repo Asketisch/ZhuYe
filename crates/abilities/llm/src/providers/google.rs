@@ -724,16 +724,20 @@ fn generation_config(req: &ChatRequest) -> Option<Value> {
         cfg.insert("stopSequences".into(), serde_json::json!(req.stop));
     }
     match &req.response_format {
-        // `responseJsonSchema` 接受完整 JSON Schema(v1beta 新字段;
-        // 旧 `responseSchema` 只认 OpenAPI 子集)。strict 标志 Gemini
-        // 无对应语义,忽略。
-        Some(ResponseFormat::JsonSchema { schema, strict, .. }) => {
-            let (folded_schema, _) = crate::schema_fold::fold_schema_for_provider(schema, *strict);
+        // `responseJsonSchema` 接受完整 JSON Schema（v1beta 新字段，原生支持
+        // minimum/maximum/minLength/pattern/可选字段等约束）。
+        // 修复原因/依据：此前将默认 `strict: true` 直接传给 `fold_schema_for_provider`，
+        // 会把 Gemini 原生支持的约束提前剥离并强制全部可选字段为必填，反而削弱结构化稳定性。
+        Some(ResponseFormat::JsonSchema { schema, .. }) => {
+            let mut clean_schema = schema.clone();
+            if let Some(obj) = clean_schema.as_object_mut() {
+                obj.remove("$schema");
+            }
             cfg.insert(
                 "responseMimeType".into(),
                 serde_json::json!("application/json"),
             );
-            cfg.insert("responseJsonSchema".into(), folded_schema);
+            cfg.insert("responseJsonSchema".into(), clean_schema);
         }
         Some(ResponseFormat::JsonObject) => {
             cfg.insert(
@@ -1108,6 +1112,30 @@ mod tests {
             wire["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             4096
         );
+        // 含原生 JSON Schema 约束且 strict: true 时，Gemini 不应提前剥离约束或强制可选字段。
+        let constrained = ChatRequest {
+            model: "gemini-2.5-pro".into(),
+            response_format: Some(crate::ResponseFormat::JsonSchema {
+                name: "profile".into(),
+                schema: serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "required": ["code"],
+                    "properties": {
+                        "code": {"type": "string", "pattern": "^[A-Z]+$"},
+                        "note": {"type": "string", "minLength": 2}
+                    }
+                }),
+                strict: true,
+            }),
+            ..Default::default()
+        };
+        let wire_constrained = serde_json::to_value(GeminiRequest::from(constrained)).unwrap();
+        let rs = &wire_constrained["generationConfig"]["responseJsonSchema"];
+        assert!(rs.get("$schema").is_none(), "应移除顶层 $schema");
+        assert_eq!(rs["properties"]["code"]["pattern"], "^[A-Z]+$");
+        assert_eq!(rs["properties"]["note"]["minLength"], 2);
+        assert_eq!(rs["required"], serde_json::json!(["code"]));
         // Disabled → thinkingBudget: 0(关思考)。
         let off = ChatRequest {
             model: "gemini-2.5-flash".into(),

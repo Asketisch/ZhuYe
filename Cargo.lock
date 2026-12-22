@@ -2425,6 +2425,7 @@ dependencies = [
  "insta",
  "parking_lot",
  "protocol",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

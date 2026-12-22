@@ -5,7 +5,7 @@ use std::sync::Arc;
 use zhuye_llm::ChatMessage;
 use zhuye_protocol::{ContentBlock, Event, EventMsg, ToolCallEndEvent};
 
-use super::nudge::{WEB_HISTORY_CAP, maybe_inject_progress_nudge_with_set, url_host};
+use super::nudge::{WEB_HISTORY_CAP, maybe_inject_progress_nudge_with_mode, url_host};
 use crate::graph::GraphNode;
 use crate::graph::state::{AgentState, WebFetchEntry};
 use crate::submission_loop::NodeContext;
@@ -497,7 +497,13 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     // 收尾阶段迭代余量提醒已下沉到 `model_call` 的 `BeforeModelCall` 之后（便于 `plan-mode`/`goal-mode`
     // 插件接管措辞）；此处仅检测多源抓取循环 nudge，避免插件模式下冲突输出 `FINAL ANSWER:`。
     let prompt_set = zhuye_prompt::PromptSet::embedded_default();
-    maybe_inject_progress_nudge_with_set(state, ctx.max_iterations, &prompt_set, false);
+    maybe_inject_progress_nudge_with_mode(
+        state,
+        ctx.max_iterations,
+        &prompt_set,
+        false,
+        zhuye_llm::is_structured_format(ctx.response_format.as_ref()),
+    );
     // 工具执行完毕后回到 PreLoop → ModelCall,让模型基于工具结果继续推理。
     // 此前返回 CheckStop 会让默认 Stop hook(无拒绝)直接终止 turn,
     // 导致 agent 在首次工具调用后即停、无法多步工作(M2 多步回退 bug)。

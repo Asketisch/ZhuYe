@@ -41,6 +41,8 @@ use crate::graph::nodes::model_call::stream::{MidstreamFailure, process_stream_e
 /// 读超时/断流/5xx 重试能够完整走完，又防止配置了超大 timeout_secs 的
 /// 死端点无限空转。超过本预算后以 `RETRY_BUDGET_EXHAUSTED` 收场。
 const RETRY_TOTAL_BUDGET: Duration = Duration::from_secs(1200);
+/// 结构化 JSON 输出校验失败后允许的最大修复重试次数。
+const MAX_STRUCTURED_OUTPUT_REPAIRS: u32 = 2;
 
 /// 是否已超出重试总时长预算(抽成纯函数便于单测)。
 fn retry_budget_exhausted(elapsed: Duration) -> bool {
@@ -231,16 +233,26 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     }
     // 迭代预算与强制收尾提醒：若扩展钩子未接管收尾文案（如 `plan-mode` / `goal-mode`），
     // 核心路径再按默认模式注入收尾提醒，防止模型在插件模式下收到冲突的 `FINAL ANSWER:` 指令。
+    let structured_json_active = zhuye_llm::is_structured_format(ctx.response_format.as_ref());
     if !before_decision.preserve_tools_on_wrapup && before_decision.injected.is_empty() {
         if state.force_final_answer {
-            let default_wrapup = format!(
-                "You have reached the maximum number of \
-                   tool-use steps for this task. You can no longer use any tools. Based \
-                   ONLY on the information you have already gathered, give your final \
-                   answer right now using the template: {}. Do not say you cannot answer \
-                   — provide your best answer.",
-                zhuye_prompt::FINAL_ANSWER_TEMPLATE
-            );
+            let default_wrapup = if structured_json_active {
+                "You have reached the maximum number of tool-use steps for this task. \
+                 You can no longer use any tools. Based ONLY on the information you have \
+                 already gathered, respond right now with a single valid raw JSON value \
+                 matching the required schema. Do NOT wrap the output in markdown code \
+                 fences or add any prose outside the JSON."
+                    .to_string()
+            } else {
+                format!(
+                    "You have reached the maximum number of \
+                       tool-use steps for this task. You can no longer use any tools. Based \
+                       ONLY on the information you have already gathered, give your final \
+                       answer right now using the template: {}. Do not say you cannot answer \
+                       — provide your best answer.",
+                    zhuye_prompt::FINAL_ANSWER_TEMPLATE
+                )
+            };
             messages.push(crate::reminder::chat_message(&default_wrapup));
         } else if state.iteration > 1
             && state.turn_tool_calls > 0
@@ -251,20 +263,31 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 <= MAX_ITERATIONS_REMAINING_THRESHOLD
         {
             let prev_step = state.iteration.saturating_sub(1);
-            let vars = serde_json::json!({
-                "iteration": prev_step,
-                "max_iterations": ctx.max_iterations,
-                "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
-            });
-            let set = zhuye_prompt::PromptSet::embedded_default();
-            let tpl = set.get_or(
-                "runtime.nudge-final",
-                "You are on iteration {{ iteration }}/{{ max_iterations }} and are about to run out of turns. \
-                 Stop calling tools NOW. Give your final answer immediately using the \
-                 template: {{ final_answer_template }}. Base it on the information you \
-                 already have — do not attempt any further tool calls.",
-            );
-            let text = zhuye_prompt::render(tpl, &vars).unwrap_or_else(|_| tpl.to_string());
+            let text = if structured_json_active {
+                format!(
+                    "You are on iteration {prev_step}/{} and are about to run out of turns. \
+                     Stop calling tools NOW. Give your final answer immediately as a single \
+                     valid raw JSON value matching the required schema. Do NOT wrap in markdown \
+                     code fences or add any prose. Base it on the information you already have \
+                     — do not attempt any further tool calls.",
+                    ctx.max_iterations
+                )
+            } else {
+                let vars = serde_json::json!({
+                    "iteration": prev_step,
+                    "max_iterations": ctx.max_iterations,
+                    "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
+                });
+                let set = zhuye_prompt::PromptSet::embedded_default();
+                let tpl = set.get_or(
+                    "runtime.nudge-final",
+                    "You are on iteration {{ iteration }}/{{ max_iterations }} and are about to run out of turns. \
+                     Stop calling tools NOW. Give your final answer immediately using the \
+                     template: {{ final_answer_template }}. Base it on the information you \
+                     already have — do not attempt any further tool calls.",
+                );
+                zhuye_prompt::render(tpl, &vars).unwrap_or_else(|_| tpl.to_string())
+            };
             let msg = crate::reminder::chat_message(&text);
             state.messages.messages.push(msg.clone());
             messages.push(msg);
@@ -480,6 +503,15 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 必须在 `inject_cache_control` **之前**折叠:缓存断点按消息下标记录,
     // 先折叠才能保证下标与 provider 实际发出的数组一致。
     request.fold_system_messages();
+    let mut structured_tail_reminder_active = prepare_structured_request(
+        &mut request,
+        ctx.response_format.as_ref(),
+        state.structured_output_downgrade,
+        ctx.registry
+            .peek_client(&spec)
+            .is_none_or(|c| c.capabilities().json_mode),
+        false,
+    );
 
     if let Some(limit) = *ctx.env.per_turn_input_tokens.read() {
         let estimated_input = zhuye_llm::output_budget::estimate_input_tokens(&request);
@@ -704,6 +736,17 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         let cred_attempt = per_cred_attempts.entry(cred_ptr).or_insert(0);
         *cred_attempt += 1;
 
+        // 若经 pool fallback 切换到不支持 json_mode 的 client，立即在请求级改用纯提示词 schema 兜底。
+        if !client.capabilities().json_mode && request.response_format.is_some() {
+            structured_tail_reminder_active = prepare_structured_request(
+                &mut request,
+                ctx.response_format.as_ref(),
+                state.structured_output_downgrade,
+                false,
+                structured_tail_reminder_active,
+            );
+        }
+
         // provider 可能在收到响应头之前一直等待网络;取消必须覆盖建流阶段。
         let task_budget = zhuye_llm::task_budget::current_task_budget();
         let stream_result = tokio::select! {
@@ -769,6 +812,38 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 return None;
             }
             Err(zhuye_llm::task_budget::BudgetedCallError::Model(e)) => {
+                // 修复原因/依据：部分兼容网关（DeepSeek/Qwen/GLM/vLLM/OneAPI）拒绝
+                // `json_schema`、`strict: true` 或 `text.format` 返回 HTTP 400；精准识别后
+                // 按 `strict:false -> JsonObject -> 纯提示词` 逐档降级重试，不冷却凭据。
+                if let LlmError::InvalidRequest { ref message } = e
+                    && request.response_format.is_some()
+                    && zhuye_llm::is_response_format_unsupported_error(message)
+                    && let Some(next_level) = next_response_format_downgrade(
+                        request.response_format.as_ref(),
+                        state.structured_output_downgrade,
+                    )
+                {
+                    state.structured_output_downgrade = next_level;
+                    tracing::warn!(
+                        model = %spec,
+                        provider = %provider_name,
+                        downgrade_level = next_level,
+                        error = %message,
+                        "model_call: provider rejected response_format; downgrading and retrying"
+                    );
+                    tried.push(TriedCredential {
+                        label: label.clone(),
+                        outcome: format!("response_format_downgrade_l{next_level}"),
+                    });
+                    structured_tail_reminder_active = prepare_structured_request(
+                        &mut request,
+                        ctx.response_format.as_ref(),
+                        state.structured_output_downgrade,
+                        client.capabilities().json_mode,
+                        structured_tail_reminder_active,
+                    );
+                    continue;
+                }
                 let action = classify_action(&e, default_cooldown_rate_limited);
                 let mut loop_ctx = RetryLoopState {
                     spec: &mut spec,
@@ -931,13 +1006,23 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     // 每步调用已通过 `persist_assistant_step` 增量持久化，此处只需清空准备接纳本步输出。
     state.latest_content.clear();
-    // 完整 assistant 文本快照:此时 text_buf 尚未被 move 进 latest_content,
-    // 先 clone 一份供 telemetry 落库用(下方 push 会消费 text_buf 所有权)。
-    let text_for_telemetry = text_buf.clone();
-    if !text_buf.is_empty() {
-        state
-            .latest_content
-            .push(ContentBlock::Text { text: text_buf });
+    let continuation_prefix = if tool_calls.is_empty() {
+        state.structured_continuation_prefix.take()
+    } else {
+        state.structured_continuation_prefix.take();
+        None
+    };
+    let raw_step_text = text_buf.clone();
+    let assembled_text = match continuation_prefix {
+        Some(prefix) => format!("{prefix}{text_buf}"),
+        None => text_buf,
+    };
+    // 完整 assistant 文本快照:供 telemetry、截断续写与引擎侧 JSON Schema 校验使用。
+    let text_for_telemetry = assembled_text.clone();
+    if !assembled_text.is_empty() {
+        state.latest_content.push(ContentBlock::Text {
+            text: assembled_text,
+        });
     }
     for (id, name, args) in &tool_calls {
         state.latest_content.push(ContentBlock::ToolUse {
@@ -946,10 +1031,26 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             args: args.clone(),
         });
     }
-    // 增量落盘:本步(文本 + 工具调用)立刻进 rollout,不等回合结束。
-    // 回合未结束(plan 审批阻塞 / 中断)时,解析 session 文件也能复现
-    // 助手历史。同 turn 的后续步骤继续追加,消费端按 turn 归并。
-    persist_assistant_step(ctx, &state.latest_content).await;
+    // 增量落盘:续写步骤仅落盘本步增量 raw_step_text，使 `coalesce_turn_messages`
+    // 归并后恰好等于完整 JSON（避免前缀重复）。
+    if raw_step_text != text_for_telemetry {
+        let mut step_blocks = Vec::new();
+        if !raw_step_text.is_empty() {
+            step_blocks.push(ContentBlock::Text {
+                text: raw_step_text.clone(),
+            });
+        }
+        for (id, name, args) in &tool_calls {
+            step_blocks.push(ContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.clone(),
+                args: args.clone(),
+            });
+        }
+        persist_assistant_step(ctx, &step_blocks).await;
+    } else {
+        persist_assistant_step(ctx, &state.latest_content).await;
+    }
     // 原子更新回合累计用量与最近一次 LLM 输入水位（修复 cached_tokens 误累加 cache_write_tokens
     // 及 M8 误用累计值触发幽灵压缩的双重问题）。
     state.metrics.record_model_usage(&usage);
@@ -1150,6 +1251,12 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             req_record["tool_schemas"] =
                 serde_json::to_value(&request.tools).unwrap_or(serde_json::Value::Null);
         }
+        if ctx.response_format.is_some() {
+            req_record["response_format"] =
+                serde_json::to_value(&request.response_format).unwrap_or(serde_json::Value::Null);
+            req_record["response_format_downgrade"] =
+                serde_json::json!(state.structured_output_downgrade);
+        }
         let model_span_id = sink.record_model_call_with_span(
             ctx.telemetry_turn_span_id.as_deref(),
             Some(&ctx.turn_id.to_string()),
@@ -1178,14 +1285,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     // M2-fix: 把本轮 assistant 输出(text + tool_use)提交到会话历史
     {
-        let assistant_text: Option<String> = state
-            .latest_content
-            .iter()
-            .find_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.clone()),
-                _ => None,
-            })
-            .filter(|s| !s.is_empty());
+        let assistant_text: Option<String> = (!raw_step_text.is_empty()).then_some(raw_step_text);
         let assistant_tool_calls: Vec<zhuye_llm::ToolCallRequest> = state
             .latest_content
             .iter()
@@ -1306,9 +1406,25 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
     if state.force_final_answer {
         // 插件若通过 `FilterTools::preserve_on_wrapup` 声明受控收尾期保留工具，则路由至 `ToolExec` 真执行；
-        // 否则维持安全阀「不再执行新工具调用」并进入 `CheckStop`。
+        // 否则维持安全阀「不再执行新工具调用」并进入收口校验/CheckStop。
         if before_decision.preserve_tools_on_wrapup && !tool_calls.is_empty() {
             return Some(GraphNode::ToolExec);
+        }
+        if structured_json_active
+            && let Some(rf) = ctx.response_format.as_ref()
+            && let Err(reason) = zhuye_llm::validate_response_json(&text_for_telemetry, rf)
+        {
+            state.deferred_error = Some(ErrorEvent {
+                code: "STRUCTURED_OUTPUT_INVALID".into(),
+                message: format!("强制收尾后的结构化 JSON 输出校验失败：{reason}"),
+                details: Some(serde_json::json!({
+                    "reason": reason,
+                    "repairs": state.structured_output_repairs,
+                    "truncated": truncated,
+                    "response_format_downgrade": state.structured_output_downgrade,
+                })),
+            });
+            return None;
         }
         return Some(GraphNode::CheckStop);
     }
@@ -1319,20 +1435,87 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             tracing::info!(
                 iteration = state.iteration,
                 auto_continue = state.auto_continue_count,
+                structured_json = structured_json_active,
                 "output truncated by max_tokens; auto-continuing",
             );
-            state
-                .messages
-                .messages
-                .push(crate::reminder::chat_message(&format!(
+            let continuation_msg = if structured_json_active {
+                // 修复原因/依据：此前截断续写要求输出 `FINAL ANSWER:` 且下轮清空 latest_content，
+                // 直接破坏 JSON 语法并丢失前半段内容。
+                state.structured_continuation_prefix = Some(text_for_telemetry);
+                "Your previous JSON response was cut off because it reached the output length \
+                 limit. Continue outputting the remaining raw JSON verbatim, picking up at the \
+                 exact next character after your previous output. Do NOT repeat what you already \
+                 wrote, do NOT wrap in markdown code fences, and do NOT add any prose."
+                    .to_string()
+            } else {
+                format!(
                     "Your previous response was cut off \
                      because it reached the output length limit. Continue and complete \
                      your answer. Pick up exactly where your previous message left \
                      off — do not repeat what you already wrote. When you have enough \
                      to answer, finish with: {}.",
                     zhuye_prompt::FINAL_ANSWER_TEMPLATE
-                )));
+                )
+            };
+            state
+                .messages
+                .messages
+                .push(crate::reminder::chat_message(&continuation_msg));
             return Some(GraphNode::PreLoop);
+        }
+        if structured_json_active
+            && let Some(rf) = ctx.response_format.as_ref()
+            && let Err(reason) = zhuye_llm::validate_response_json(&text_for_telemetry, rf)
+        {
+            if state.structured_output_repairs < MAX_STRUCTURED_OUTPUT_REPAIRS {
+                state.structured_output_repairs = state.structured_output_repairs.saturating_add(1);
+                tracing::warn!(
+                    iteration = state.iteration,
+                    attempt = state.structured_output_repairs,
+                    %reason,
+                    "structured JSON validation failed; scheduling repair retry"
+                );
+                let _ = ctx
+                    .event_tx
+                    .send(Event::new(
+                        ctx.sub_id.clone(),
+                        EventMsg::AgentMessageReset(AgentMessageResetEvent {
+                            reason_code: "STRUCTURED_OUTPUT_REPAIR".into(),
+                            retry_in_ms: 0,
+                        }),
+                    ))
+                    .await;
+                state
+                    .messages
+                    .messages
+                    .push(crate::reminder::chat_message(&format!(
+                        "Your previous response failed structured JSON validation: {reason}. \
+                     Respond again with ONLY a single complete, valid raw JSON value matching \
+                     the required schema. Do NOT wrap the output in markdown code fences (```) \
+                     or add any prose outside the JSON."
+                    )));
+                return Some(GraphNode::PreLoop);
+            }
+            tracing::warn!(
+                iteration = state.iteration,
+                repairs = state.structured_output_repairs,
+                %reason,
+                "structured JSON validation exhausted repair retries"
+            );
+            state.deferred_error = Some(ErrorEvent {
+                code: "STRUCTURED_OUTPUT_INVALID".into(),
+                message: format!(
+                    "结构化 JSON 输出校验失败（已重试 {} 次）：{reason}",
+                    state.structured_output_repairs
+                ),
+                details: Some(serde_json::json!({
+                    "reason": reason,
+                    "repairs": state.structured_output_repairs,
+                    "truncated": truncated,
+                    "response_format_downgrade": state.structured_output_downgrade,
+                })),
+            });
+            return None;
         }
         Some(GraphNode::CheckStop)
     } else {
@@ -1356,6 +1539,123 @@ async fn retry_backoff_sleep(ctx: &NodeContext, delay_ms: u64) -> bool {
         None => delay_ms,
     };
     retry_cancelled(&ctx.cancel, effective_ms).await
+}
+
+/// 按降级阶梯计算当前请求应发往 wire 的有效 `ResponseFormat`。
+///
+/// - `0`：保持原始配置；
+/// - `1`：`JsonSchema { strict: true }` 降为 `strict: false`；
+/// - `2`：`JsonSchema` 降为 `JsonObject`；
+/// - `>= 3`：清空 wire `response_format`，完全依赖请求级提示词 + 引擎侧校验。
+fn apply_response_format_downgrade(
+    base: Option<&zhuye_llm::ResponseFormat>,
+    level: u8,
+) -> Option<zhuye_llm::ResponseFormat> {
+    use zhuye_llm::ResponseFormat;
+    let base = base?;
+    match (base, level) {
+        (ResponseFormat::Text, _) => Some(ResponseFormat::Text),
+        (_, 0) => Some(base.clone()),
+        (
+            ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict: true,
+            },
+            1,
+        ) => Some(ResponseFormat::JsonSchema {
+            name: name.clone(),
+            schema: schema.clone(),
+            strict: false,
+        }),
+        (ResponseFormat::JsonSchema { .. }, 1 | 2) | (ResponseFormat::JsonObject, 1 | 2) => {
+            Some(ResponseFormat::JsonObject)
+        }
+        _ => None,
+    }
+}
+
+/// 根据当前实际发送的 `ResponseFormat` 与已降级档位，计算下一档有效降级目标（不重复发送同一形态）。
+fn next_response_format_downgrade(
+    current: Option<&zhuye_llm::ResponseFormat>,
+    current_level: u8,
+) -> Option<u8> {
+    use zhuye_llm::ResponseFormat;
+    match current {
+        Some(ResponseFormat::JsonSchema { strict: true, .. }) if current_level < 1 => Some(1),
+        Some(ResponseFormat::JsonSchema { .. }) if current_level < 2 => Some(2),
+        Some(ResponseFormat::JsonObject) if current_level < 3 => Some(3),
+        _ => None,
+    }
+}
+
+/// 应用有效 `response_format` 并在请求尾部按需注入 `<system-reminder>` 结构化提示。
+///
+/// 纪律：绝不改写冻结的 `request.system` 前缀块或持久化 `state.messages` / rollout。
+/// 返回本次调用后请求尾部是否挂着由本函数写入的结构化提醒（便于降级重试时原位替换）。
+fn prepare_structured_request(
+    request: &mut ChatRequest,
+    base_rf: Option<&zhuye_llm::ResponseFormat>,
+    downgrade: u8,
+    json_mode_supported: bool,
+    had_tail_reminder: bool,
+) -> bool {
+    use zhuye_llm::ResponseFormat;
+    if had_tail_reminder {
+        request.messages.pop();
+    }
+    let Some(base) = base_rf else {
+        request.response_format = None;
+        return false;
+    };
+    if matches!(base, ResponseFormat::Text) {
+        request.response_format = Some(ResponseFormat::Text);
+        return false;
+    }
+
+    let effective = if json_mode_supported {
+        apply_response_format_downgrade(Some(base), downgrade)
+    } else {
+        None
+    };
+    let reminder_text = match effective.as_ref() {
+        None => zhuye_llm::format_schema_prompt_instruction(base, "", true),
+        Some(ResponseFormat::JsonObject) => {
+            if matches!(base, ResponseFormat::JsonSchema { .. }) {
+                // 网关不支持 json_schema 已降为 json_object，必须把完整 schema 补进尾部提示。
+                zhuye_llm::format_schema_prompt_instruction(base, "", true)
+            } else if !zhuye_llm::has_json_keyword(&request.system, &request.messages) {
+                zhuye_llm::format_schema_prompt_instruction(base, "", false)
+            } else {
+                String::new()
+            }
+        }
+        Some(ResponseFormat::JsonSchema { schema, strict, .. }) => {
+            if *strict {
+                let folded = zhuye_llm::fold_schema_with_strict(schema, true);
+                if !folded.notes.is_empty() {
+                    zhuye_llm::format_schema_prompt_instruction(base, &folded.notes, false)
+                } else {
+                    String::new()
+                }
+            } else if downgrade >= 1 {
+                zhuye_llm::format_schema_prompt_instruction(base, "", true)
+            } else {
+                String::new()
+            }
+        }
+        Some(ResponseFormat::Text) => String::new(),
+    };
+
+    request.response_format = effective;
+    if reminder_text.is_empty() {
+        false
+    } else {
+        request
+            .messages
+            .push(crate::reminder::chat_message(&reminder_text));
+        true
+    }
 }
 
 fn build_hook_ctx(ctx: &NodeContext) -> HookContext {
@@ -2496,5 +2796,113 @@ mod tests {
         assert_eq!(next, None, "出站变换失败必须立即拦截，不得继续执行模型调用");
         let err = state.deferred_error.expect("必须写入 fail-closed 错误");
         assert_eq!(err.code, "TRAFFIC_TRANSFORM_BLOCKED");
+    }
+
+    #[test]
+    fn structured_output_downgrade_ladder_and_tail_reminder_preserve_prefix() {
+        use zhuye_llm::{ResponseFormat, SystemBlock, SystemBlocks, UserContent};
+
+        let schema_rf = ResponseFormat::JsonSchema {
+            name: "cfg".into(),
+            schema: serde_json::json!({
+                "type": "object",
+                "required": ["port"],
+                "properties": {
+                    "port": {"type": "integer", "minimum": 1},
+                    "note": {"type": "string"}
+                }
+            }),
+            strict: true,
+        };
+
+        assert_eq!(next_response_format_downgrade(Some(&schema_rf), 0), Some(1));
+        let l1 = apply_response_format_downgrade(Some(&schema_rf), 1).expect("l1");
+        assert!(matches!(
+            l1,
+            ResponseFormat::JsonSchema { strict: false, .. }
+        ));
+        assert_eq!(next_response_format_downgrade(Some(&l1), 1), Some(2));
+        let l2 = apply_response_format_downgrade(Some(&schema_rf), 2).expect("l2");
+        assert_eq!(l2, ResponseFormat::JsonObject);
+        assert_eq!(next_response_format_downgrade(Some(&l2), 2), Some(3));
+        assert_eq!(apply_response_format_downgrade(Some(&schema_rf), 3), None);
+        assert_eq!(next_response_format_downgrade(None, 3), None);
+
+        let frozen_system = SystemBlocks(vec![SystemBlock {
+            text: "FROZEN_SYSTEM_PREFIX".into(),
+            cache_control: None,
+            ephemeral: false,
+        }]);
+        let mut req = ChatRequest {
+            system: frozen_system.clone(),
+            messages: vec![ChatMessage::User(UserContent {
+                blocks: vec![zhuye_llm::ContentBlock::text("请输出配置")],
+            })],
+            ..Default::default()
+        };
+
+        let assert_system_unchanged = |sys: &SystemBlocks| {
+            assert_eq!(sys.0.len(), 1);
+            assert_eq!(sys.0[0].text, "FROZEN_SYSTEM_PREFIX");
+        };
+
+        // 档位 0 + json_mode=true：strict 折叠出 minimum 与可选字段说明，写入尾部提醒但不改 system。
+        let had_tail = prepare_structured_request(&mut req, Some(&schema_rf), 0, true, false);
+        assert!(had_tail);
+        assert_system_unchanged(&req.system);
+        assert_eq!(req.messages.len(), 2);
+        let tail_0 = format!("{:?}", req.messages[1]);
+        assert!(
+            tail_0.contains("minimum") && tail_0.contains("null"),
+            "{tail_0}"
+        );
+
+        // 降级到档位 2（JsonObject）并原位替换提醒：消息数不增长，且注入完整 schema。
+        let had_tail = prepare_structured_request(&mut req, Some(&schema_rf), 2, true, had_tail);
+        assert!(had_tail);
+        assert_eq!(req.response_format, Some(ResponseFormat::JsonObject));
+        assert_eq!(req.messages.len(), 2);
+        let tail_2 = format!("{:?}", req.messages[1]);
+        assert!(tail_2.contains("Required JSON Schema"), "{tail_2}");
+
+        // 不支持 json_mode 时清空 wire response_format 并注入完整 schema。
+        let had_tail = prepare_structured_request(&mut req, Some(&schema_rf), 0, false, had_tail);
+        assert!(had_tail);
+        assert_eq!(req.response_format, None);
+        assert_system_unchanged(&req.system);
+        assert_eq!(req.messages.len(), 2);
+        let tail_no_json = format!("{:?}", req.messages[1]);
+        assert!(
+            tail_no_json.contains("Required JSON Schema"),
+            "{tail_no_json}"
+        );
+
+        // JsonObject 若上下文无 json 关键字则注入提醒，已有则不注入。
+        let mut req_obj = ChatRequest {
+            system: frozen_system,
+            messages: vec![ChatMessage::User(UserContent {
+                blocks: vec![zhuye_llm::ContentBlock::text("你好")],
+            })],
+            ..Default::default()
+        };
+        assert!(prepare_structured_request(
+            &mut req_obj,
+            Some(&ResponseFormat::JsonObject),
+            0,
+            true,
+            false
+        ));
+        assert_system_unchanged(&req_obj.system);
+        req_obj.messages.truncate(1);
+        req_obj.messages[0] = ChatMessage::User(UserContent {
+            blocks: vec![zhuye_llm::ContentBlock::text("请返回 JSON")],
+        });
+        assert!(!prepare_structured_request(
+            &mut req_obj,
+            Some(&ResponseFormat::JsonObject),
+            0,
+            true,
+            false
+        ));
     }
 }

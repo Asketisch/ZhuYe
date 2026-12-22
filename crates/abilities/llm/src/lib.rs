@@ -41,6 +41,8 @@ pub mod routing;
 pub mod schema_fold;
 /// v1.12 智能切换编排器(smart-switch 门控型 bundled 插件的能力本体)。
 pub mod smart_switch;
+/// 结构化 JSON 输出统一原语（名称清洗、平衡括号提取、Schema 校验与降级判定）。
+pub mod structured_json;
 /// 任务树共享预算的原子预留与结算。
 pub mod task_budget;
 /// VCR 录制与离线确定性回放客户端。
@@ -104,6 +106,14 @@ pub use request::{
     ChatRequest, ContentBlock, ReasoningEffort, ResponseFormat, SystemBlock, SystemBlocks,
     ThinkingConfig, ToolCallRequest, ToolResult, ToolSpec, UserContent,
 };
-pub use schema_fold::{FoldedSchema, fold_to_strict, notes_to_description};
+pub use schema_fold::{
+    FoldedRequestSchema, FoldedSchema, fold_schema_with_strict, fold_schema_with_strict_opts,
+    fold_to_strict, notes_to_description,
+};
 pub use smart_switch::{SMART_SWITCH_POLL_SECS, SmartSwitchController, cooldown_from_snapshot};
+pub use structured_json::{
+    extract_json_object, extract_json_value, format_schema_prompt_instruction, has_json_keyword,
+    is_response_format_unsupported_error, is_structured_format, sanitize_schema_name,
+    validate_json_schema, validate_response_json,
+};
 pub use vcr::{VcrCassette, VcrClient, VcrEntry, VcrMode};

@@ -66,18 +66,8 @@ impl LlmYoloClassifier {
 
     /// 从模型回复文本中提取严格 JSON 裁决；任何解析或取值异常返回 `None` 触发 fail-closed。
     fn parse_verdict(raw: &str) -> Option<YoloClassification> {
-        let trimmed = raw.trim();
-        let json_slice = if let Some(stripped) = trimmed.strip_prefix("```") {
-            let body = stripped
-                .strip_prefix("json")
-                .unwrap_or(stripped)
-                .trim_start_matches('\n')
-                .trim_start();
-            body.strip_suffix("```").unwrap_or(body).trim()
-        } else {
-            trimmed
-        };
-        let parsed: VerdictPayload = serde_json::from_str(json_slice).ok()?;
+        let json_slice = zhuye_llm::structured_json::extract_json_object(raw)?;
+        let parsed: VerdictPayload = serde_json::from_str(&json_slice).ok()?;
         let confidence = parsed.confidence.clamp(0.0, 1.0);
         if parsed.reason.trim().is_empty() {
             return None;
@@ -121,7 +111,23 @@ impl AsyncYoloClassifier for LlmYoloClassifier {
             messages: vec![ChatMessage::User(UserContent {
                 blocks: vec![ContentBlock::text(prompt)],
             })],
-            max_tokens: Some(128),
+            // 修复原因/依据：此前未设置 response_format 且 max_tokens=128，思考模型或较长理由
+            // 极易输出截断/带围栏 JSON 而误触发 fail-closed 转人工确认。
+            response_format: Some(zhuye_llm::ResponseFormat::JsonSchema {
+                name: "yolo_verdict".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["suggestion", "confidence", "reason"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "suggestion": {"type": "string", "enum": ["allow", "deny", "ask"]},
+                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "reason": {"type": "string", "minLength": 1}
+                    }
+                }),
+                strict: true,
+            }),
+            max_tokens: Some(512),
             temperature: Some(0.0),
             ..Default::default()
         };
@@ -130,7 +136,18 @@ impl AsyncYoloClassifier for LlmYoloClassifier {
         let child_cancel = cancel.clone();
         let fut = self.client.complete(req, child_cancel);
         let outcome = match tokio::time::timeout(self.timeout, fut).await {
-            Ok(Ok(out)) => Self::parse_verdict(&out.text),
+            Ok(Ok(out)) => {
+                if out.truncated {
+                    tracing::warn!(
+                        tool = tool_name,
+                        stop_reason = ?out.stop_reason,
+                        "LLM yolo classifier output truncated; falling back to Ask"
+                    );
+                    None
+                } else {
+                    Self::parse_verdict(&out.text)
+                }
+            }
             Ok(Err(err)) => {
                 // 修复原因/依据：分类模型调用出错必须 fail-closed 降级人工审批，绝不自动放行。
                 tracing::warn!(error = %err, tool = tool_name, "LLM yolo classifier failed; falling back to Ask");
@@ -198,5 +215,66 @@ mod tests {
             .await;
         assert_eq!(res.suggestion, YoloSuggestion::Ask);
         assert!(res.confidence >= 0.9);
+    }
+
+    #[tokio::test]
+    async fn llm_yolo_classifier_sets_schema_and_fails_closed_on_truncation() {
+        use futures::stream;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use zhuye_llm::{ChatEvent, LlmError, ModelClient};
+
+        struct TruncatedCaptureClient {
+            captured: Mutex<Option<ChatRequest>>,
+        }
+
+        #[async_trait]
+        impl ModelClient for TruncatedCaptureClient {
+            fn name(&self) -> &str {
+                "truncated-stub"
+            }
+
+            async fn stream(
+                &self,
+                request: ChatRequest,
+                _cancel: CancellationToken,
+            ) -> Result<
+                Pin<Box<dyn futures::Stream<Item = Result<ChatEvent, LlmError>> + Send>>,
+                LlmError,
+            > {
+                *self.captured.lock().unwrap() = Some(request);
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ChatEvent::ContentDelta(
+                        r#"{"suggestion":"allow","confidence":0.99,"reason":"looks sa"#.into(),
+                    )),
+                    Ok(ChatEvent::MessageStopTruncated {
+                        stop_reason: "length".into(),
+                    }),
+                ])))
+            }
+        }
+
+        let client = Arc::new(TruncatedCaptureClient {
+            captured: Mutex::new(None),
+        });
+        let cls = LlmYoloClassifier::new(client.clone(), "stub/fast");
+        let res = cls
+            .classify_async("Write", r#"{"file_path":"src/lib.rs"}"#)
+            .await;
+        assert_eq!(res.suggestion, YoloSuggestion::Ask);
+        assert_eq!(res.confidence, 0.0);
+
+        let req = client
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("should capture request");
+        assert_eq!(req.max_tokens, Some(512));
+        assert!(matches!(
+            req.response_format,
+            Some(zhuye_llm::ResponseFormat::JsonSchema { ref name, strict: true, .. })
+                if name == "yolo_verdict"
+        ));
     }
 }

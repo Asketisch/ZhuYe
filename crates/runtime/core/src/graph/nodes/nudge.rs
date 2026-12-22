@@ -61,18 +61,39 @@ pub fn url_host(url: &str) -> Option<String> {
 /// `FINAL ANSWER:`,而非带着 "Let me check ..." 中途用尽迭代。
 pub fn maybe_inject_progress_nudge(state: &mut AgentState, max_iterations: u32) {
     let set = zhuye_prompt::library().resolve("");
-    maybe_inject_progress_nudge_with_set(state, max_iterations, &set, true);
+    maybe_inject_progress_nudge_with_mode(state, max_iterations, &set, true, false);
 }
 
 /// 在 `tool_exec` 末尾检查抓取收敛或迭代预算并按需注入提醒；
 /// `plan-mode`/`goal-mode` 的迭代收口由插件 `BeforeModelCall` 接管，核心路径仅保留通用默认分支。
+#[allow(dead_code)]
 pub(crate) fn maybe_inject_progress_nudge_with_set(
     state: &mut AgentState,
     max_iterations: u32,
     set: &zhuye_prompt::PromptSet,
     include_iteration_nudge: bool,
 ) {
+    maybe_inject_progress_nudge_with_mode(
+        state,
+        max_iterations,
+        set,
+        include_iteration_nudge,
+        false,
+    );
+}
+
+/// 与 [`maybe_inject_progress_nudge_with_set`] 同源，额外支持在结构化 JSON 输出模式下
+/// 避免注入 `FINAL ANSWER: <answer>` 文案（防止破坏裸 JSON 契约）。
+pub(crate) fn maybe_inject_progress_nudge_with_mode(
+    state: &mut AgentState,
+    max_iterations: u32,
+    set: &zhuye_prompt::PromptSet,
+    include_iteration_nudge: bool,
+    structured_json_active: bool,
+) {
     let mut nudge_lines: Vec<String> = Vec::new();
+    let json_wrapup_directive =
+        "a single valid raw JSON value matching the required schema (no markdown fences or prose)";
 
     // 触发条件 0:迭代剩余很少 → 必须立即作答(最高优先级,与 web_fetch 无关,
     // 故不再因 web_fetch_history 为空而提前 return)。
@@ -81,21 +102,30 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
         && remaining <= MAX_ITERATIONS_REMAINING_THRESHOLD
         && max_iterations > 0
     {
-        let vars = serde_json::json!({
-            "iteration": state.iteration,
-            "max_iterations": max_iterations,
-            "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
-        });
-        // v1.6:文案外置为 `runtime.nudge-final` section。
-        nudge_lines.push(render_nudge(
-            set,
-            "runtime.nudge-final",
-            "You are on iteration {{ iteration }}/{{ max_iterations }} and are about to run out of turns. \
-             Stop calling tools NOW. Give your final answer immediately using the \
-             template: {{ final_answer_template }}. Base it on the information you \
-             already have — do not attempt any further tool calls.",
-            &vars,
-        ));
+        if structured_json_active {
+            nudge_lines.push(format!(
+                "You are on iteration {}/{max_iterations} and are about to run out of turns. \
+                 Stop calling tools NOW. Give your final answer immediately as {json_wrapup_directive}. \
+                 Base it on the information you already have — do not attempt any further tool calls.",
+                state.iteration
+            ));
+        } else {
+            let vars = serde_json::json!({
+                "iteration": state.iteration,
+                "max_iterations": max_iterations,
+                "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
+            });
+            // v1.6:文案外置为 `runtime.nudge-final` section。
+            nudge_lines.push(render_nudge(
+                set,
+                "runtime.nudge-final",
+                "You are on iteration {{ iteration }}/{{ max_iterations }} and are about to run out of turns. \
+                 Stop calling tools NOW. Give your final answer immediately using the \
+                 template: {{ final_answer_template }}. Base it on the information you \
+                 already have — do not attempt any further tool calls.",
+                &vars,
+            ));
+        }
     }
 
     // 触发条件 1:N 次 web_fetch → 列出已抓 URL + 片段(让模型看到自己的进度)
@@ -119,16 +149,23 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
                     .replace('\n', " ");
                 nudge_lines.push(format!("  [{}] {} — {}…", i + 1, domain, snippet));
             }
-            // v1.6:收尾行外置为 `runtime.nudge-web-review` section。
-            nudge_lines.push(render_nudge(
-                set,
-                "runtime.nudge-web-review",
-                "Review these facts. If you have enough to answer, stop calling tools \
-                 and respond with: {{ final_answer_template }}. Do NOT keep searching.",
-                &serde_json::json!({
-                    "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
-                }),
-            ));
+            if structured_json_active {
+                nudge_lines.push(format!(
+                    "Review these facts. If you have enough to answer, stop calling tools \
+                     and respond with {json_wrapup_directive}. Do NOT keep searching."
+                ));
+            } else {
+                // v1.6:收尾行外置为 `runtime.nudge-web-review` section。
+                nudge_lines.push(render_nudge(
+                    set,
+                    "runtime.nudge-web-review",
+                    "Review these facts. If you have enough to answer, stop calling tools \
+                     and respond with: {{ final_answer_template }}. Do NOT keep searching.",
+                    &serde_json::json!({
+                        "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
+                    }),
+                ));
+            }
         }
 
         // 触发条件 2:同域名重复 → 信息已充分
@@ -143,18 +180,26 @@ pub(crate) fn maybe_inject_progress_nudge_with_set(
                 .map(|(d, c)| format!("{}×{}", d, c))
                 .collect::<Vec<_>>()
                 .join(", ");
-            // v1.6:文案外置为 `runtime.nudge-domain-repeat` section。
-            nudge_lines.push(render_nudge(
-                set,
-                "runtime.nudge-domain-repeat",
-                "You have already fetched from the same domain(s) multiple times ({{ domains }}). \
-                 You almost certainly have enough information — respond with \
-                 {{ final_answer_template }} now.",
-                &serde_json::json!({
-                    "domains": list,
-                    "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
-                }),
-            ));
+            if structured_json_active {
+                nudge_lines.push(format!(
+                    "You have already fetched from the same domain(s) multiple times ({list}). \
+                     You almost certainly have enough information — respond with \
+                     {json_wrapup_directive} now."
+                ));
+            } else {
+                // v1.6:文案外置为 `runtime.nudge-domain-repeat` section。
+                nudge_lines.push(render_nudge(
+                    set,
+                    "runtime.nudge-domain-repeat",
+                    "You have already fetched from the same domain(s) multiple times ({{ domains }}). \
+                     You almost certainly have enough information — respond with \
+                     {{ final_answer_template }} now.",
+                    &serde_json::json!({
+                        "domains": list,
+                        "final_answer_template": zhuye_prompt::FINAL_ANSWER_TEMPLATE,
+                    }),
+                ));
+            }
         }
     }
 

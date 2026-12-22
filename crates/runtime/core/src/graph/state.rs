@@ -334,6 +334,13 @@ pub struct AgentState {
     /// 口径);跨 turn 每次重读 —— 偏好状态跨进程维护(工具 observe 写盘、
     /// `zhuye preference accept` 在另一进程改状态),进程内养副本会陈旧。
     pub persona_section_cache: Option<String>,
+    /// 本 turn 结构化 JSON 校验失败后的修复重试次数（每 turn 重置）。
+    pub structured_output_repairs: u32,
+    /// 本 turn 针对网关 HTTP 400 的 `response_format` 降级阶梯：
+    /// `0`=原始，`1`=`strict: false`，`2`=`JsonObject`，`3`=纯提示词兜底（每 turn 重置）。
+    pub structured_output_downgrade: u8,
+    /// 结构化 JSON 输出因 `max_tokens` 截断自动续写时暂存的已生成前缀（每 turn 重置）。
+    pub structured_continuation_prefix: Option<String>,
 }
 
 /// 核心提示词中与模型选择无关的会话上下文。
