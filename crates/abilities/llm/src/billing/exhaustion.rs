@@ -70,7 +70,9 @@ const STRONG_CODES: &[(&str, ExhaustionKind)] = &[
 
 /// 模糊词 → 种类:仅对 4xx(非 429)生效,被限流负向词一票否决。
 const FUZZY_WORDS: &[(&str, ExhaustionKind)] = &[
-    ("insufficient", ExhaustionKind::Wallet), // insufficient funds/credits 变体
+    ("insufficient funds", ExhaustionKind::Wallet),
+    ("insufficient credit", ExhaustionKind::Wallet),
+    ("insufficient credits", ExhaustionKind::Wallet),
     ("余额", ExhaustionKind::Wallet),
     ("充值", ExhaustionKind::Wallet),
     ("额度", ExhaustionKind::PlanWindow),
@@ -197,5 +199,27 @@ mod tests {
         );
         // 无任何词 → None。
         assert_eq!(classify_exhaustion(400, "invalid max_tokens value"), None);
+    }
+
+    /// 权限/上下文/作用域类 insufficient 不得误判为钱包耗尽长冷却。
+    #[test]
+    fn non_billing_insufficient_does_not_trigger_exhaustion() {
+        assert_eq!(
+            classify_exhaustion(403, "insufficient permissions for this resource"),
+            None
+        );
+        assert_eq!(classify_exhaustion(403, "insufficient scope"), None);
+        assert_eq!(
+            classify_exhaustion(400, "insufficient context window for request"),
+            None
+        );
+        assert_eq!(
+            classify_exhaustion(400, "insufficient funds in account"),
+            Some(ExhaustionKind::Wallet)
+        );
+        assert_eq!(
+            classify_exhaustion(402, "insufficient credit"),
+            Some(ExhaustionKind::Wallet)
+        );
     }
 }

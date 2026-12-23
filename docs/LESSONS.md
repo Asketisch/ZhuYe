@@ -40,6 +40,14 @@
 - 检查动作:改动 seatbelt/bwrap profile 的路径 deny/allow 时,先确认本机解释器安装布局(uv/venv/pyenv 均可能落 HOME 内);放行规则置于 HOME deny 之后(Seatbelt 后匹配优先),沿 `sys.executable` 符号链接逐跳收集前缀,并保留「模型代码不能读宿主 HOME」探针(读仓库内非解释器文件)验证 deny 语义未放宽。
 - Seen 1× (2026-12-19).
 
+## 模型路由、配额耗尽与冷却粒度
+
+**配额耗尽启发式判定、冷却粒度与路由插件策略须避免误判、漏冷与覆写用户显式选择。**
+- 证据：`6fa825c6`（2026-12-23，桌面端排查自动切模乱切问题）定位到四类上游缺陷：`billing/exhaustion.rs` `FUZZY_WORDS` 含裸词 `"insufficient"`，把 403 `insufficient permissions`/`scope` 与 400 `insufficient context` 误判为 1h 钱包耗尽；`model_call/mod.rs` 对钱包级耗尽仅冷却 `(provider, label, model_id)`，导致同钱包其余模型漏冷且 `drained_groups()` 失真；`model-routing/hook.rs` 在 `[active].credential` 显式钉住时仍覆写/清空 `preferred`，且 `complexity` 路由未校验目标池可用性；`model-routing/lib.rs` 随会话重绑重复启动 `smart_switch_polling` 并用 `interval()` 在 `t=0` 立即广播首帧 `GroupDrained`，且 `config.rs` 未走 `bundled_plugin_enabled_with_profile`。
+- 检查动作：修改 `exhaustion.rs` 模糊词表时限定为明确计费短语（如 `"insufficient funds"` / `"insufficient credit"` / `"insufficient credits"`）并验证权限/上下文报错不误触发；修改 `CooldownMark` 冷却逻辑时区分 `ExhaustionKind::Wallet`（整凭据冷却）与 5xx/Overloaded/单模型错误（单模型冷却）；修改 `model-routing` 钩子与轮询时确认保留显式钉住凭据、`complexity` 目标经 `reg.next_for(routed, &[])` 校验，并用 `interval_at(Instant::now() + period, period)` 配合 `MissedTickBehavior::Skip` 避免 `t=0` 重复广播；判定内置插件开关统一使用 `bundled_plugin_enabled_with_profile`。
+- 守卫测试：`zhuye_llm::billing::exhaustion::tests::non_billing_insufficient_does_not_trigger_exhaustion`、`zhuye_model_routing::hook::tests::pinned_credential_is_not_overwritten_and_complexity_skips_unhealthy_target`。
+- Seen 1× (2026-12-23).
+
 ## 已晋升至永久规范
 
 - **放宽或重定义生产契约/触发条件时，同轮排查以旧行为为断言的测试探针**（2026-12-13, 2026-12-14, 2026-12-18）：`109d5fa`（`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红）；`cac2495` 后 run `49257199016`（check_stop 收割转向并续跑多耗一轮模型请求，使 D2 反序 steer 用例的固定脚本步数错位）；`ef496a76`（2026-12-17）把 `plugin install-release --repo` 改为可选（默认 `Asketisch/ZhuYe-Plugins`）后，`tests/rust/cli_core.sh` 仍保留「缺 --repo 报参数错误 exit 2」的旧契约断言——该探针不再可能命中且会**真连 api.github.com**（CI 不隔离网络），2026-12-18 改为 `--api-base` 指向不可达地址的离线探针；`c3972f9e`（2026-12-18）把独立插件夹具从仓库根 `plugins/` 迁到 `tests/fixtures/plugins/`，`test_v110.py` 的同名助手改了、`test_goal_queue.py` 的**孪生副本漏改**，仍指向已不存在的 `plugins/goal-queue` → `plugin install` 因目录缺失失败，3 个用例在 run `50280235554` 连红（与平台无关，Linux 必红）。已下沉 L2 守卫 `tests/test_plugin_path_guards.py`（仓库根 `plugins/` 死路径拦截 + 被引用夹具目录存在性，守卫自身以历史坏样例自证检出能力）。晋升至 [code-standards.md](code-standards.md#测试纪律)。
