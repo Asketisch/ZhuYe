@@ -83,6 +83,9 @@ pub struct ModelRoutingConfig {
     /// 是否启用轻量用户意图分类辅助选模（默认 `false`）。
     #[serde(default)]
     pub intent_routing: bool,
+    /// 用户通过 `[active].credential` 显式钉住凭据的模型组 ID（该组不接受策略覆盖 preferred）。
+    #[serde(default)]
+    pub pinned_credential_provider: Option<String>,
 }
 
 impl Default for ModelRoutingConfig {
@@ -99,6 +102,7 @@ impl Default for ModelRoutingConfig {
             default_model: None,
             strategy: zhuye_llm::RoutingStrategy::Sticky,
             intent_routing: false,
+            pinned_credential_provider: None,
         }
     }
 }
@@ -108,6 +112,9 @@ impl ModelRoutingConfig {
     /// 自动桥接存量 `[routing.main]` (`fallbacks` / `complexity`) 并叠加显式
     /// `[plugins.config.model-routing]`(显式新段覆盖旧段)。
     pub fn from_zhuye_config(cfg: &ZhuyeConfig, cli_model: Option<&str>) -> Self {
+        let pinned_credential_provider = cfg
+            .active_credential()
+            .and_then(|_| cfg.active_group());
         let mut out = Self {
             fallbacks: cfg
                 .routing
@@ -120,13 +127,15 @@ impl ModelRoutingConfig {
                 .map(str::to_string)
                 .or_else(|| cfg.routing.as_ref().and_then(|r| r.main.primary.clone()))
                 .or_else(|| cfg.resolved_model_spec()),
-            smart_switch_polling: zhuye_plugin::bundled_plugin_enabled(
+            smart_switch_polling: zhuye_plugin::bundled_plugin_enabled_with_profile(
                 "smart-switch",
+                cfg.plugins.profile,
                 &cfg.plugins.enabled_plugins,
                 &cfg.plugins.disabled_plugins,
             ),
             strategy: cfg.routing.as_ref().map_or_default(|r| r.strategy),
             intent_routing: cfg.routing.as_ref().is_some_and(|r| r.intent_routing),
+            pinned_credential_provider,
             ..Default::default()
         };
 
@@ -234,6 +243,7 @@ impl ModelRoutingConfig {
         self.default_model.hash(&mut h);
         self.strategy.hash(&mut h);
         self.intent_routing.hash(&mut h);
+        self.pinned_credential_provider.hash(&mut h);
         h.finish()
     }
 }
