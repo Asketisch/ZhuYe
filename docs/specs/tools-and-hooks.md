@@ -204,8 +204,8 @@ bash」)。
 - §5.1 `SearchBudgetHook`:单 turn 内 `["grep", "glob", "read"]` 累计预算(默认 `max_calls = 20`，按 `turn_id` 隔离),超限返回 **`Deny`**。
 - §5.2 `TestRunnerHook`:`PostToolUse` 钩子,扫描 `bash` 输出中的失败特征(`FAILED` / `panicked at` / `error[E` / `error: ` / `AssertionError` / `Traceback` 等)并注入 `InjectMessage`(`<system-reminder>`),不主动重跑测试命令。
 - §5.3 `PlanCompletionHook`:Stop hook,在允许 turn 以 `AgentDecision`
-  原因结束前要求显式验证;`strict` 时注入提醒并 Deny,最多 3 次。
-  **不是** plan 步骤完成度跟踪器。
+  原因结束前要求显式验证;`strict` 时注入提醒并 Deny(最多 3 次,拒绝原因标识 `plan_completion`)。
+  **不是** plan 步骤完成度跟踪器;在 `exec` 未显式设置 `[hooks].enabled` 时默认启用且 `strict = true`,关闭需配置 `disabled = ["plan_completion"]`(禁用 `verification` 不会关闭它)。
 - §5.4 `VerificationHook`:Stop 时跑验证命令,失败 Deny 强制续跑修复。
 - `PlanModeGate`:plan 模式下 blanket-deny 写工具(见 [plan-mode.md](../architecture/plan-mode.md))。
 - `ReadBeforeEditHook`:先读后写强制(§4.4;默认 mtime 漂移容差 500ms)。

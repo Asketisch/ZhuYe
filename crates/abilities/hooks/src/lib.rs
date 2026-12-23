@@ -29,7 +29,7 @@ pub use decision::{
     QuotaExhaustedNotice, ResolvedDecision, ScheduledTurnDirective, SystemMessage,
     parse_decision_json_value,
 };
-pub use engine::{HookEngine, HookLifecycleObserver};
+pub use engine::{HookDispatchOutcome, HookEngine, HookLifecycleObserver, HookSummary};
 pub use event::{HookContext, HookEvent, HookEventKind, StopReason};
 #[cfg(feature = "experimental")]
 pub use extended::{

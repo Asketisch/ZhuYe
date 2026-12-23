@@ -33,6 +33,10 @@ impl Hook for PlanCompletionHook {
         "plan_completion"
     }
 
+    fn description(&self) -> &str {
+        "Stop 钩子：回合结束前最多 3 次要求显式确认需求已完成（非仅 plan 模式）"
+    }
+
     fn events(&self) -> &[HookEventKind] {
         &[HookEventKind::Stop]
     }
@@ -48,7 +52,10 @@ impl Hook for PlanCompletionHook {
                              explicit confirmation.",
                         )),
                         HookDecision::Deny {
-                            reason: "Verification required".into(),
+                            // 修复原因/依据：原字面量 "Verification required" 与内置 verification
+                            // 钩子撞词，禁用 verification 后仍会误导排查以为禁用未生效。
+                            reason: "Explicit completion confirmation required (plan_completion)"
+                                .into(),
                         },
                     ]));
                 }
@@ -104,5 +111,24 @@ mod tests {
             attempt: 0,
         };
         assert_eq!(h.handle(&e).await.unwrap(), HookDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn description_and_deny_reason_identify_plan_completion() {
+        let h = PlanCompletionHook::new(true);
+        let desc = h.description();
+        assert!(!desc.is_empty(), "plan_completion 必须提供可读描述");
+        let desc_lower = desc.to_ascii_lowercase();
+        assert!(
+            !desc_lower.contains("verification") && !desc_lower.contains("disabled"),
+            "描述不应与 verification 撞词或含 disabled: {desc}"
+        );
+        let d = h.handle(&stop_event(0)).await.unwrap();
+        let reason = d.resolve().deny_reason.expect("strict 首次 Stop 必须否决");
+        assert!(
+            reason.contains("plan_completion")
+                && !reason.to_ascii_lowercase().contains("verification"),
+            "拒绝原因应显式标识 plan_completion 且避免与 verification 撞词: {reason}"
+        );
     }
 }

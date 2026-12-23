@@ -53,6 +53,28 @@ fn summarize_hook_decision(d: &HookDecision) -> (&'static str, Option<String>) {
     ("allow", None)
 }
 
+/// 钩子派发详情：保留合并决策与首个产生 `Deny` 的 hook 名，便于运行时诊断日志归属。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookDispatchOutcome {
+    /// 合并后的最终决策。
+    pub decision: HookDecision,
+    /// 首个产生 `Deny`（含 `Combined` 嵌套及 fail-closed 错误）的 hook 名；未拒绝时为 `None`。
+    pub deny_hook: Option<String>,
+}
+
+/// 已注册 hook 的完整元数据快照（供 `zhuye hooks ls` 等诊断输出使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookSummary {
+    /// hook 注册名。
+    pub name: String,
+    /// hook 订阅的事件种类列表。
+    pub events: Vec<HookEventKind>,
+    /// 单行人类可读描述（未覆写时为空串）。
+    pub description: String,
+    /// 当前是否处于禁用态。
+    pub disabled: bool,
+}
+
 /// 线程安全的 `Hook` 注册表 + 分发器。
 pub struct HookEngine {
     hooks: RwLock<Vec<Arc<dyn Hook>>>,
@@ -190,6 +212,26 @@ impl HookEngine {
             .collect()
     }
 
+    /// 列出已注册 hook 的完整摘要（名称、订阅事件、描述与禁用态），按注册序返回。
+    /// 在同一读锁内同时读取 hooks 与 disabled，避免与启停操作竞态。
+    pub fn hook_details(&self) -> Vec<HookSummary> {
+        let hooks = self.hooks.read();
+        let disabled = self.disabled.read();
+        hooks
+            .iter()
+            .map(|h| {
+                let name = h.name().to_string();
+                let is_disabled = disabled.contains(&name);
+                HookSummary {
+                    name,
+                    events: h.events().to_vec(),
+                    description: h.description().to_string(),
+                    disabled: is_disabled,
+                }
+            })
+            .collect()
+    }
+
     /// 已注册 hook 数(仅测试用)。
     #[cfg(test)]
     #[allow(clippy::len_without_is_empty)] // pre-M5: test-only helper
@@ -210,6 +252,17 @@ impl HookEngine {
         event: &HookEvent,
         context: Option<&HookContext>,
     ) -> HookDecision {
+        self.dispatch_with_context_detailed(event, context)
+            .await
+            .decision
+    }
+
+    /// 派发事件并返回合并决策及首个产生 `Deny` 的 hook 名，用于诊断日志与归属定位。
+    pub async fn dispatch_with_context_detailed(
+        &self,
+        event: &HookEvent,
+        context: Option<&HookContext>,
+    ) -> HookDispatchOutcome {
         let kind = event.kind();
         // 锁内做快照,await 之前先释放 guard。
         // disabled set 也在同一 read guard 内读,避免 TOCTOU。
@@ -226,6 +279,7 @@ impl HookEngine {
         };
         let observer = self.observer.read().clone();
         let mut decisions: Vec<HookDecision> = Vec::new();
+        let mut deny_hook: Option<String> = None;
         for hook in &snapshot {
             let call_id = format!("hook-{}", HOOK_CALL_SEQ.fetch_add(1, Ordering::Relaxed));
             let started = Instant::now();
@@ -246,6 +300,11 @@ impl HookEngine {
                             reason.as_deref(),
                         );
                     }
+                    // 修复原因/依据：merge 仅保留首个 Deny，同步记录首个含 Deny 叶子
+                    // 的来源 hook 名（含 Combined 嵌套），避免诊断日志只打 reason 而漏掉归属。
+                    if deny_hook.is_none() && d.resolve().deny_reason.is_some() {
+                        deny_hook = Some(hook.name().to_string());
+                    }
                     decisions.push(d);
                 }
                 Err(e) => {
@@ -262,6 +321,9 @@ impl HookEngine {
                             Some(&reason),
                         );
                     }
+                    if deny_hook.is_none() {
+                        deny_hook = Some(hook.name().to_string());
+                    }
                     decisions.push(HookDecision::Deny { reason });
                 }
             }
@@ -277,7 +339,10 @@ impl HookEngine {
                 hook.rollback_prompt_submit(ctx);
             }
         }
-        decision
+        HookDispatchOutcome {
+            decision,
+            deny_hook,
+        }
     }
 
     /// 显式回滚尚未进入模型的 `UserPromptSubmit`(例如调度阶段在派发 hook 时被中断)。
@@ -920,5 +985,119 @@ mod tests {
                 .map(|s| s.model_spec.as_str()),
             Some("stub/b")
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_detailed_reports_first_deny_hook_across_shapes() {
+        struct NamedCombinedDeny(&'static str, &'static str);
+        #[async_trait]
+        impl Hook for NamedCombinedDeny {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn events(&self) -> &[HookEventKind] {
+                &[HookEventKind::Stop]
+            }
+            async fn handle(&self, _: &HookEvent) -> Result<HookDecision, HookError> {
+                Ok(HookDecision::Combined(vec![
+                    HookDecision::InjectMessage(SystemMessage::new("note")),
+                    HookDecision::Combined(vec![HookDecision::Deny {
+                        reason: self.1.into(),
+                    }]),
+                ]))
+            }
+        }
+        struct NamedErrHook(&'static str);
+        #[async_trait]
+        impl Hook for NamedErrHook {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn events(&self) -> &[HookEventKind] {
+                &[HookEventKind::Stop]
+            }
+            async fn handle(&self, _: &HookEvent) -> Result<HookDecision, HookError> {
+                Err(HookError::Other("boom".into()))
+            }
+        }
+        let stop = HookEvent::Stop {
+            reason: StopReason::AgentDecision,
+            attempt: 0,
+        };
+
+        // 无拒绝时 deny_hook 为 None。
+        let empty = HookEngine::new();
+        let outcome = empty.dispatch_with_context_detailed(&stop, None).await;
+        assert_eq!(outcome.decision, HookDecision::Allow);
+        assert_eq!(outcome.deny_hook, None);
+
+        // 多个 hook 同时拒绝时（含嵌套 Combined），记录首个否决 hook 名。
+        let engine = HookEngine::new();
+        engine.register(NamedCombinedDeny("first-veto", "r1"));
+        engine.register(NamedCombinedDeny("second-veto", "r2"));
+        let outcome = engine.dispatch_with_context_detailed(&stop, None).await;
+        assert_eq!(outcome.deny_hook.as_deref(), Some("first-veto"));
+        assert_eq!(
+            outcome.decision.resolve().deny_reason.as_deref(),
+            Some("r1")
+        );
+
+        // 禁用首个后，第二个成为 deny_hook。
+        assert!(engine.disable("first-veto"));
+        let outcome = engine.dispatch_with_context_detailed(&stop, None).await;
+        assert_eq!(outcome.deny_hook.as_deref(), Some("second-veto"));
+        assert_eq!(
+            outcome.decision.resolve().deny_reason.as_deref(),
+            Some("r2")
+        );
+
+        // fail-closed 错误转 Deny 时同样记录来源 hook 名。
+        let err_engine = HookEngine::new();
+        err_engine.register(NamedErrHook("broken-stop"));
+        let outcome = err_engine.dispatch_with_context_detailed(&stop, None).await;
+        assert_eq!(outcome.deny_hook.as_deref(), Some("broken-stop"));
+        assert!(
+            outcome
+                .decision
+                .resolve()
+                .deny_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("broken-stop"))
+        );
+    }
+
+    #[test]
+    fn hook_details_reports_events_description_and_disabled_state() {
+        struct DescribedStopHook;
+        #[async_trait]
+        impl Hook for DescribedStopHook {
+            fn name(&self) -> &str {
+                "stop-guard"
+            }
+            fn description(&self) -> &str {
+                "Stop 守卫"
+            }
+            fn events(&self) -> &[HookEventKind] {
+                &[HookEventKind::Stop, HookEventKind::SessionStart]
+            }
+        }
+        let engine = HookEngine::new();
+        engine.register(AllowHook);
+        engine.register(DescribedStopHook);
+        assert!(engine.disable("stop-guard"));
+
+        let details = engine.hook_details();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0].name, "allow");
+        assert_eq!(details[0].events, vec![HookEventKind::PreToolUse]);
+        assert_eq!(details[0].description, "");
+        assert!(!details[0].disabled);
+        assert_eq!(details[1].name, "stop-guard");
+        assert_eq!(
+            details[1].events,
+            vec![HookEventKind::Stop, HookEventKind::SessionStart]
+        );
+        assert_eq!(details[1].description, "Stop 守卫");
+        assert!(details[1].disabled);
     }
 }

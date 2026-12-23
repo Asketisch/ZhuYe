@@ -253,8 +253,12 @@ Built-in hooks (`hooks/src/builtins/`):
   `InjectMessage` (`<system-reminder>`), rather than re-running tests itself.
 - §5.3 `PlanCompletionHook`: a Stop hook; before allowing a turn to end
   for an `AgentDecision` reason, it requires explicit verification; in
-  `strict` mode it injects a reminder and Denies, at most 3 times.
-  It is **not** a plan-step completion tracker.
+  `strict` mode it injects a reminder and Denies (at most 3 times, with
+  a deny reason naming `plan_completion`). It is **not** a plan-step
+  completion tracker; under `exec` when `[hooks].enabled` is omitted it
+  is enabled by default with `strict = true` and must be disabled via
+  `disabled = ["plan_completion"]` (disabling `verification` does not
+  turn it off).
 - §5.4 `VerificationHook`: runs a verification command at Stop; failure
   Denies and forces continued repair.
 - `PlanModeGate`: blanket-denies write tools in plan mode (see

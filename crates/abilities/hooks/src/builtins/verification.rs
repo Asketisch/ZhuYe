@@ -48,6 +48,10 @@ impl Hook for VerificationHook {
         "verification"
     }
 
+    fn description(&self) -> &str {
+        "Stop 钩子：回合结束前执行测试命令，失败则最多否决 2 次"
+    }
+
     fn events(&self) -> &[HookEventKind] {
         &[HookEventKind::Stop]
     }

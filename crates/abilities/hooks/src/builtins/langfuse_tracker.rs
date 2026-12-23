@@ -222,6 +222,10 @@ impl Hook for LangfuseTracker {
         "langfuse_tracker"
     }
 
+    fn description(&self) -> &str {
+        "SessionStart/Stop 钩子：导出会话追踪遥测数据"
+    }
+
     fn events(&self) -> &[HookEventKind] {
         &[HookEventKind::SessionStart, HookEventKind::Stop]
     }

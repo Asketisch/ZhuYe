@@ -19,27 +19,68 @@ use anyhow::{Context, Result};
 use zhuye_config::default_config_path;
 use zhuye_hooks::config::HooksConfig;
 
-/// `zhuye hooks ls` —— 列全部已注册 hook 与启停状态。
+/// `zhuye hooks ls` —— 列全部已注册 hook 的启停状态、订阅事件与描述。
 pub fn ls() -> Result<()> {
     let path = default_config_path().context("cannot locate config.toml")?;
     let (_, cfg) = read_config(&path)?;
     let engine = HooksConfig::from_zhuye_section(&cfg.hooks).build_engine();
-    let names = engine.hook_names();
-    if names.is_empty() {
+    let details = engine.hook_details();
+    if details.is_empty() {
         println!("(no hooks registered; check [hooks].enabled in config.toml)");
         return Ok(());
     }
-    let (col, state) = ("hook", "state");
-    println!("{col:<48}  {state}");
-    for name in &names {
-        let state = if engine.is_disabled(name) {
+    print!("{}", format_hook_list(&details));
+    Ok(())
+}
+
+/// 格式化 `zhuye hooks ls` 输出表格（抽取为纯函数便于单测）。
+fn format_hook_list(details: &[zhuye_hooks::HookSummary]) -> String {
+    let name_w = details
+        .iter()
+        .map(|d| d.name.len())
+        .max()
+        .unwrap_or(0)
+        .max("hook".len());
+    let state_w = "disabled".len();
+    let events_strs: Vec<String> = details
+        .iter()
+        .map(|d| {
+            d.events
+                .iter()
+                .map(|e| e.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    let events_w = events_strs
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("events".len());
+    let mut out = format!(
+        "{:<name_w$}  {:<state_w$}  {:<events_w$}  {}\n",
+        "hook", "state", "events", "description"
+    );
+    for (detail, events) in details.iter().zip(events_strs.iter()) {
+        let state = if detail.disabled {
             "disabled"
         } else {
             "enabled"
         };
-        println!("{name:<48}  {state}");
+        if detail.description.is_empty() {
+            out.push_str(&format!(
+                "{:<name_w$}  {:<state_w$}  {events}\n",
+                detail.name, state
+            ));
+        } else {
+            out.push_str(&format!(
+                "{:<name_w$}  {:<state_w$}  {:<events_w$}  {}\n",
+                detail.name, state, events, detail.description
+            ));
+        }
     }
-    Ok(())
+    out
 }
 
 /// `zhuye hooks disable <name>` —— 把 hook 名加入 `[hooks].disabled`。
@@ -122,4 +163,80 @@ fn change_disabled(name: &str, disabled: bool) -> Result<bool> {
     zhuye_fs::write_atomic(&path, document.to_string().as_bytes())
         .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zhuye_hooks::{HookEventKind, HookSummary};
+
+    #[test]
+    fn format_hook_list_renders_four_columns_and_trims_empty_description() {
+        let rows = vec![
+            HookSummary {
+                name: "plan_completion".into(),
+                events: vec![HookEventKind::Stop],
+                description: "Stop 钩子".into(),
+                disabled: false,
+            },
+            HookSummary {
+                name: "plugin:demo:Stop#0".into(),
+                events: vec![HookEventKind::Stop, HookEventKind::SessionStart],
+                description: String::new(),
+                disabled: true,
+            },
+        ];
+        let text = format_hook_list(&rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("hook") && lines[0].contains("state"));
+        assert!(lines[0].contains("events") && lines[0].contains("description"));
+        assert!(
+            lines[1].contains("plan_completion")
+                && lines[1].contains("enabled")
+                && lines[1].contains("Stop")
+                && lines[1].contains("Stop 钩子")
+        );
+        assert!(
+            lines[2].contains("plugin:demo:Stop#0")
+                && lines[2].contains("disabled")
+                && lines[2].contains("Stop,SessionStart")
+                && !lines[2].ends_with(' '),
+            "空描述行不应保留尾随空格: {:?}",
+            lines[2]
+        );
+    }
+
+    #[test]
+    fn default_builtin_hooks_list_exposes_stop_and_safe_descriptions() {
+        let cfg = HooksConfig {
+            disabled: Some(vec!["verification".into()]),
+            ..Default::default()
+        };
+        let engine = cfg.build_engine();
+        let text = format_hook_list(&engine.hook_details());
+        let verification_lines: Vec<&str> = text
+            .lines()
+            .filter(|ln| ln.contains("verification"))
+            .collect();
+        assert_eq!(
+            verification_lines.len(),
+            1,
+            "仅 verification 行应包含该词:\n{text}"
+        );
+        assert!(verification_lines[0].contains("disabled"));
+        let plan_line = text
+            .lines()
+            .find(|ln| ln.starts_with("plan_completion "))
+            .expect("应列出 plan_completion");
+        assert!(plan_line.contains("enabled") && plan_line.contains("Stop"));
+        for line in text.lines().skip(1) {
+            if !line.starts_with("verification ") {
+                assert!(
+                    !line.to_ascii_lowercase().contains("disabled"),
+                    "非禁用行不应含 disabled: {line}"
+                );
+            }
+        }
+    }
 }

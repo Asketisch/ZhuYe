@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 576 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 577 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -485,6 +485,7 @@ O11–O16 组集成链路(原 `tests/rust/integrations.sh` 44 断言迁入):
 `session search` 跨会话全文搜索(命中 / 未命中 / `--json` 字段)/
 `exec` 退出码映射(成功 0 / turn 失败 1 / plan mode 未产出计划 122)。
 C7b 覆盖 hook 启停对损坏配置的保护、未知字段与注释保留,以及并发更新；
+C7c 覆盖仅禁用 `verification` 时 `zhuye hooks ls` 事件与描述展示、`plan_completion` 否决归属日志及双禁用零否决收尾；
 C9 覆盖插件安装、列表与运行时按 `ZHUYE_HOME` 隔离。
 
 ### C10–C19 组 CLI 深度参数面(`test_cli.py`,原 `tests/rust/cli_deep.sh` 194 断言迁入 + secrets 接线)
@@ -866,7 +867,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/runtime/test_bundled_runtime_plugins.py` | 4 条(默认 `RuntimePlugin` 与 `ui_hints` 握手上报 / 禁用 `btw`/`arena`/`workflow-dag` 隐藏工具 / `[token_budget].per_turn_input_tokens` 预检拦截 / CLI help·`mcp auth`·`update` 路径与 `compact.trigger_ratio` 保留) |
 | `functional/cli/test_cli.py`（含 `test_C20`） | 新增 `eval score/vcr-check`、`skill lock/verify-lock`、`security audit-verify`、`zhuye mcp-serve` 字段级与防篡改校验 |
 | `functional/protocol/test_serve.py`（含 `test_A31`） | 新增 `custom`、`register_hooks`/`hook_invocation_response`/`unregister_hooks`、`unregister_tools`、`fork_at_turn` 扩展 wire 闭环 |
-| **能力覆盖层合计** | **576 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **577 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |

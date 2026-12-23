@@ -383,6 +383,87 @@ def test_C7b_hooks配置损坏保护与并发更新(sandbox) -> None:
     assert inline == {"enabled": ["verification"], "custom": 7, "disabled": ["verification"]}
 
 
+def test_C7c_禁用verification仍可见plan_completion为Stop钩子(sandbox, mock_script) -> None:
+    """仅写 `[hooks] disabled = ["verification"]` 时：
+    1. `zhuye hooks ls` 显示 `verification` 为 `disabled`、`plan_completion` 为 `enabled` 且订阅 `Stop`；
+    2. `zhuye exec --full-auto` 不会执行 `verification` 的命令，3 次否决日志均归属 `hook=plan_completion`；
+    3. 同时禁用 `plan_completion` 后收尾零否决。
+    """
+    require_binary()
+    marker = sandbox.cwd / "verification-ran"
+    cmd = f"printf ran > {shlex.quote(str(marker))}"
+    cfg_path = sandbox.home / ".zhuye/config.toml"
+    cfg_path.write_text(
+        '[hooks]\n'
+        'disabled = ["verification"]\n\n'
+        '[hooks.verification]\n'
+        'run_on_stop = true\n'
+        f'test_command = {json.dumps(cmd)}\n'
+    )
+
+    listed = run_cli(sandbox, "hooks", "ls", timeout=30)
+    assert listed.returncode == 0, listed.stderr + listed.stdout
+    lines = listed.stdout.splitlines()
+    assert lines and all(col in lines[0] for col in ("hook", "state", "events", "description")), (
+        f"hooks ls 表头缺列:\n{listed.stdout!r}"
+    )
+    verification_lines = [ln for ln in lines if "verification" in ln]
+    assert len(verification_lines) == 1 and "disabled" in verification_lines[0] and "Stop" in verification_lines[0], (
+        f"verification 行异常:\n{listed.stdout!r}"
+    )
+    plan_lines = [ln for ln in lines if ln.startswith("plan_completion ")]
+    assert len(plan_lines) == 1 and "enabled" in plan_lines[0] and "Stop" in plan_lines[0], (
+        f"plan_completion 行异常:\n{listed.stdout!r}"
+    )
+
+    script = mock_script([
+        '{"type":"text","text":"draft-1"}',
+        '{"type":"text","text":"draft-2"}',
+        '{"type":"text","text":"draft-3"}',
+        '{"type":"text","text":"final"}',
+    ])
+    proc = run_cli(
+        sandbox,
+        "exec",
+        "--full-auto",
+        "hi",
+        env=sandbox.mock_env(script),
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"exec 退出码={proc.returncode}:{proc.stderr[:500]}"
+    assert not marker.exists(), "已禁用的 verification 命令不应被执行"
+    veto_lines = [ln for ln in proc.stderr.splitlines() if "Stop hook vetoed completion" in ln]
+    assert len(veto_lines) == 3, f"plan_completion 应正好否决 3 次:\n{proc.stderr}"
+    for ln in veto_lines:
+        assert "hook=plan_completion" in ln, f"否决日志缺 hook=plan_completion:\n{ln}"
+        assert "Explicit completion confirmation required (plan_completion)" in ln, (
+            f"拒绝原因应标识 plan_completion:\n{ln}"
+        )
+        assert "hook=verification" not in ln and "tests failing" not in ln
+
+    cfg_path.write_text(
+        '[hooks]\n'
+        'disabled = ["verification", "plan_completion"]\n\n'
+        '[hooks.verification]\n'
+        'run_on_stop = true\n'
+        f'test_command = {json.dumps(cmd)}\n'
+    )
+    script_clean = mock_script(['{"type":"text","text":"done"}'])
+    proc_clean = run_cli(
+        sandbox,
+        "exec",
+        "--full-auto",
+        "hi",
+        env=sandbox.mock_env(script_clean),
+        timeout=60,
+    )
+    assert proc_clean.returncode == 0, f"exec 退出码={proc_clean.returncode}:{proc_clean.stderr[:500]}"
+    assert not marker.exists(), "双禁用后 verification 仍不应执行"
+    assert "Stop hook vetoed completion" not in proc_clean.stderr, (
+        f"双禁用后不应再有 Stop 否决:\n{proc_clean.stderr}"
+    )
+
+
 def test_C9_插件随数据目录隔离(sandbox, serve_session, mock_script) -> None:
     """插件安装记录、缓存和运行时加载均遵循 ZHUYE_HOME。"""
     require_binary()

@@ -60,6 +60,10 @@ impl Hook for SearchBudgetHook {
         "search_budget"
     }
 
+    fn description(&self) -> &str {
+        "PreToolUse 钩子：限制单回合检索类工具累计调用次数"
+    }
+
     fn events(&self) -> &[HookEventKind] {
         &[HookEventKind::PreToolUse]
     }

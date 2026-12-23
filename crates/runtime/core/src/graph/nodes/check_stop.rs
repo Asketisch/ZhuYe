@@ -78,10 +78,10 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         return Some(GraphNode::PreLoop);
     }
 
-    // Stop hook 可通过 `Stop` 事件否决纯文本完成（例如 `plan-mode` 或 `verification` 守卫）。
-    let decision = ctx
+    // Stop hook 可通过 `Stop` 事件否决纯文本完成（例如 `plan-mode`、`plan_completion` 或 `verification` 守卫）。
+    let outcome = ctx
         .hook_engine
-        .dispatch_with_context(
+        .dispatch_with_context_detailed(
             &HookEvent::Stop {
                 reason: StopReason::AgentDecision,
                 attempt: state.stop_hook_attempts,
@@ -95,11 +95,14 @@ pub async fn check_stop(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             }),
         )
         .await;
-    let resolved = decision.resolve();
+    let resolved = outcome.decision.resolve();
     match resolved.deny_reason {
         Some(reason) => {
             state.stop_hook_attempts = state.stop_hook_attempts.saturating_add(1);
-            tracing::warn!(%reason, attempt = state.stop_hook_attempts, "Stop hook vetoed completion");
+            // 修复原因/依据：此前只打印 reason 而不打印触发 hook 名，禁用 verification 后
+            // 若 plan_completion 仍否决完成，无法从日志直接区分归属。
+            let hook = outcome.deny_hook.as_deref().unwrap_or("unknown");
+            tracing::warn!(%hook, %reason, attempt = state.stop_hook_attempts, "Stop hook vetoed completion");
             // 投递 hook 注入的提醒(否决时才有下一轮 model_call 可注入)。
             for m in &resolved.injected {
                 state
@@ -674,6 +677,61 @@ mod tests {
             check_stop(&mut state, &ctx).await,
             None,
             "收割后队列为空时应正常收尾"
+        );
+    }
+
+    /// 回归：仅配置 `disabled = ["verification"]` 时，`verification` 已被禁用，
+    /// 但默认启用的 `plan_completion` 仍会在 Stop 阶段否决 3 次且归属明确为 `plan_completion`。
+    #[tokio::test]
+    async fn disabled_verification_still_vetoed_by_plan_completion_with_attribution() {
+        let cfg = zhuye_hooks::config::HooksConfig {
+            disabled: Some(vec!["verification".into()]),
+            verification: Some(zhuye_hooks::config::VerificationConfig {
+                run_on_stop: Some(true),
+                // 若 verification 被错误触发，会返回 "tests failing" 并导致 deny_hook 变为 verification。
+                test_command: Some("echo SHOULD_NOT_RUN && exit 1".into()),
+            }),
+            ..Default::default()
+        };
+        let engine = Arc::new(cfg.build_engine());
+        assert!(engine.is_disabled("verification"));
+        assert!(!engine.is_disabled("plan_completion"));
+
+        let outcome = engine
+            .dispatch_with_context_detailed(
+                &HookEvent::Stop {
+                    reason: StopReason::AgentDecision,
+                    attempt: 0,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(outcome.deny_hook.as_deref(), Some("plan_completion"));
+        assert!(
+            outcome
+                .decision
+                .resolve()
+                .deny_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("plan_completion")),
+            "拒绝原因应明确标识 plan_completion: {:?}",
+            outcome.decision
+        );
+
+        let ctx = minimal_ctx(engine);
+        let mut state = AgentState::default();
+        for expected_attempt in 1..=3 {
+            assert_eq!(
+                check_stop(&mut state, &ctx).await,
+                Some(GraphNode::PreLoop),
+                "plan_completion 应在 attempt={expected_attempt} 时否决收尾"
+            );
+            assert_eq!(state.stop_hook_attempts, expected_attempt);
+        }
+        assert_eq!(
+            check_stop(&mut state, &ctx).await,
+            None,
+            "超过 3 次后 plan_completion 放行收尾"
         );
     }
 }

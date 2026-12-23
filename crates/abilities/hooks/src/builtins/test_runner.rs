@@ -57,6 +57,10 @@ impl Hook for TestRunnerHook {
         "test_runner"
     }
 
+    fn description(&self) -> &str {
+        "PostToolUse 钩子：扫描 bash 输出中的测试失败特征并注入提醒"
+    }
+
     fn events(&self) -> &[HookEventKind] {
         &[HookEventKind::PostToolUse]
     }
