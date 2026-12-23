@@ -112,9 +112,7 @@ impl ModelRoutingConfig {
     /// 自动桥接存量 `[routing.main]` (`fallbacks` / `complexity`) 并叠加显式
     /// `[plugins.config.model-routing]`(显式新段覆盖旧段)。
     pub fn from_zhuye_config(cfg: &ZhuyeConfig, cli_model: Option<&str>) -> Self {
-        let pinned_credential_provider = cfg
-            .active_credential()
-            .and_then(|_| cfg.active_group());
+        let pinned_credential_provider = cfg.active_credential().and_then(|_| cfg.active_group());
         let mut out = Self {
             fallbacks: cfg
                 .routing
