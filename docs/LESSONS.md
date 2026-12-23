@@ -41,6 +41,11 @@
 - 检查动作:改动 seatbelt/bwrap profile 的路径 deny/allow 时,先确认本机解释器安装布局(uv/venv/pyenv 均可能落 HOME 内);放行规则置于 HOME deny 之后(Seatbelt 后匹配优先),沿 `sys.executable` 符号链接逐跳收集前缀,并保留「模型代码不能读宿主 HOME」探针(读仓库内非解释器文件)验证 deny 语义未放宽。
 - Seen 1× (2026-12-19).
 
+**沙箱越权探针不得落在后端有意放行的临时区；"禁区"选点前逐后端核对 allow 面，spawn 成功时须断言任务 Failed。**
+- 证据：`b2d28a51` 后 run `51396543449`（2026-12-24）`cargo test (macos-latest)` 连红：`background_bash_enforces_untrusted_gate_when_os_sandbox_disabled` 把「工作区外」探针放在 `tempfile::tempdir()`，而 macOS 系统临时目录位于 `/var/folders`（vnode 解析 `/private/var/folders`），Seatbelt profile 有意放行该临时区（沙箱进程依赖临时文件工作）→ 探针被合法写穿、断言失败；Linux Landlock 全拒、Windows gate 直接 Reject 才侥幸双绿。本机 sandbox-exec 最小探针实证：同 profile 形态下临时区 `TEMP-WRITE-OK`、`$HOME` 写 `Operation not permitted`。
+- 检查动作：写沙箱越权探针时，「禁区」选点必须逐后端核对放行面（Seatbelt：workspace + writable_dirs + `/private/var/folders`、`/private/tmp`、`/private/var/tmp` + `.zhuye` 树 + `/dev/null`；Landlock：workspace + writable_dirs；Windows 无已接入后端 gate Reject），统一选 `$HOME` 下唯一路径；gate ForceSandbox 生效（spawn 成功）时必须补一条「任务状态 == Failed」断言，防止「命令根本没启动也算通过」的假绿（破坏验证实证：origin 误标 UserAuthored 裸跑时该断言以 `Completed vs Failed` 精准转红）。
+- Seen 1× (2026-12-24).
+
 ## 模型路由、配额耗尽与冷却粒度
 
 **配额耗尽启发式判定、冷却粒度与路由插件策略须避免误判、漏冷与覆写用户显式选择。**

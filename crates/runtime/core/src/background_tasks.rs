@@ -1712,8 +1712,25 @@ mod spawn_command_tests {
         }
 
         let workspace = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let marker = outside.path().join("escaped.txt");
+        // 修复原因：此前越权探针放在 `tempfile::tempdir()`，而 macOS 的系统临时
+        // 目录位于 /var/folders（Seatbelt 按 vnode 解析为 /private/var/folders），
+        // Seatbelt profile 会**有意放行**该临时区写入（沙箱进程依赖临时文件才能
+        // 工作）——探针恰好落进放行区被合法写穿，macOS CI 连红
+        // （run 51396543449；Linux Landlock 全拒、Windows gate 直接 Reject 才
+        // 侥幸通过）。改为 $HOME 下的唯一探针路径：处于全部放行区
+        // （workspace / writable_dirs / 临时区 / .zhuye 树 / /dev/null）之外，
+        // 三平台语义一致 —— Seatbelt / Landlock 拒绝越权写出（gate
+        // ForceSandbox 生效），Windows 无已接入后端时 gate 直接 Reject。
+        let mut marker =
+            std::path::PathBuf::from(std::env::var_os("HOME").expect("unix 测试环境必须提供 HOME"));
+        marker.push(format!(
+            "zhuye-untrusted-gate-escaped-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时钟早于 UNIX_EPOCH")
+                .as_nanos()
+        ));
         let queue = Arc::new(BackgroundTaskQueue::new());
         let spawner = CoreTaskSpawner::new(
             queue.clone(),
@@ -1728,7 +1745,10 @@ mod spawn_command_tests {
         let cmd = format!("touch '{}'", marker.display());
         let res = spawner.spawn_bash(&cmd, workspace.path(), &policy);
         if let Ok(id) = res {
-            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            // 反假绿强化：spawn 成功说明命令真的被调度（gate ForceSandbox →
+            // Seatbelt / Landlock 包裹执行），越权 touch 必须以非零退出收场
+            // （Failed）；若观察到 Completed 说明沙箱放行了越权写入，守卫必须红。
+            let task = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let item = queue.snapshot().into_iter().find(|t| t.id == id).unwrap();
                     if matches!(
@@ -1740,7 +1760,14 @@ mod spawn_command_tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
-            .await;
+            .await
+            .expect("等待后台任务进入终态超时(10s)");
+            assert_eq!(
+                task.status,
+                BackgroundTaskStatus::Failed,
+                "沙箱内越权写入应导致任务失败: {:?}",
+                task.result
+            );
         }
 
         unsafe {
