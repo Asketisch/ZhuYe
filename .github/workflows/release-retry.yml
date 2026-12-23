@@ -49,10 +49,17 @@ jobs:
             echo "已达重跑上限(3 次尝试),停手 —— 连续失败按真实缺陷排查"
             exit 0
           fi
+          # 修复原因/依据:run 51202380512(2026-12-22 release-sdks 演练)的
+          # binaries(darwin-x64) 排队满 15 分钟被平台取消(conclusion=cancelled、
+          # runner_id=0、steps=[]),而整条 run 结论为 failure;此前仅筛
+          # conclusion=="failure",导致 release-retry(run 51206785387)误判为
+          # 「未发现失败 job,无需重跑」并静默放过。此处补纳「未分配到 runner 即被
+          # 取消」的 job(人工取消整条 run 时 workflow_run.conclusion 为 cancelled,
+          # 已被上方 job `if` 排除)。
           failed="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate \
-            --jq '.jobs[] | select(.conclusion == "failure") | .name' || true)"
+            --jq '.jobs[] | select(.conclusion == "failure" or (.conclusion == "cancelled" and ((.runner_id // 0) == 0) and ((.steps // []) | length == 0))) | .name' || true)"
           if [[ -z "${failed//[[:space:]]/}" ]]; then
-            echo "未发现失败 job,无需重跑"
+            echo "未发现失败或未获配 runner 的取消 job,无需重跑"
             exit 0
           fi
           echo "失败 job:"
