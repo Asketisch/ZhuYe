@@ -1897,6 +1897,7 @@ where
                             cooldown,
                             reason: build_cooldown_reason(&e),
                             is_quota: false,
+                            whole_credential: false,
                             outcome: &outcome,
                         },
                     )
@@ -1989,6 +1990,7 @@ where
             } else {
                 build_cooldown_reason(&e)
             };
+            let whole_credential = is_quota && is_wallet_exhaustion(&e);
             let model_id = zhuye_llm::ModelRegistry::model_name(loop_state.spec);
             mark_cooldown_and_emit(
                 ctx,
@@ -1999,6 +2001,7 @@ where
                     cooldown,
                     reason,
                     is_quota,
+                    whole_credential,
                     outcome: &outcome,
                 },
             )
@@ -2028,6 +2031,20 @@ where
     }
 }
 
+/// 判定是否为账户/钱包级耗尽（余额为 0 / 欠费等），此类耗尽应冷却整张凭据而非单一模型。
+fn is_wallet_exhaustion(e: &LlmError) -> bool {
+    match e {
+        LlmError::Provider { status, message } => {
+            zhuye_llm::classify_exhaustion(*status, message)
+                == Some(zhuye_llm::ExhaustionKind::Wallet)
+        }
+        LlmError::InvalidRequest { message } => {
+            zhuye_llm::classify_exhaustion(400, message) == Some(zhuye_llm::ExhaustionKind::Wallet)
+        }
+        _ => false,
+    }
+}
+
 struct CooldownMark<'a> {
     pool_name: &'a str,
     label: &'a str,
@@ -2035,6 +2052,7 @@ struct CooldownMark<'a> {
     cooldown: Duration,
     reason: CooldownReason,
     is_quota: bool,
+    whole_credential: bool,
     outcome: &'a str,
 }
 
@@ -2046,10 +2064,11 @@ async fn mark_cooldown_and_emit(ctx: &NodeContext, mark: CooldownMark<'_>) {
         cooldown,
         reason,
         is_quota,
+        whole_credential,
         outcome,
     } = mark;
-    // 鉴权失败（401）与无模型 ID 时冷却整个凭据；限流/过载/单模型故障隔离为三元组冷却。
-    if matches!(reason, CooldownReason::Auth) || model_id.is_empty() {
+    // 鉴权失败（401）、钱包级余额耗尽与无模型 ID 时冷却整个凭据；限流/过载/单模型故障隔离为三元组冷却。
+    if matches!(reason, CooldownReason::Auth) || whole_credential || model_id.is_empty() {
         ctx.registry
             .mark_cooldown(pool_name, label, cooldown, reason);
     } else {
