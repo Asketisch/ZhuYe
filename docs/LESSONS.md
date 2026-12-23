@@ -1,4 +1,4 @@
-<!-- reviewed-through: 5f3fd0b4 (2026-12-17 17:46 +0800) -->
+<!-- reviewed-through: 4cd4572 (2026-12-23 15:01 +0800) -->
 # 工程错题本（Lessons Learned）
 
 修改代码前先核对本文件与 [code-standards.md](code-standards.md)：记录已发生过的真实回归、返工簇与 CI 红灯根因。

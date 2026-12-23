@@ -48,6 +48,7 @@ pub use queue_driver::start_queue_driver;
 pub use security::{
     build_secret_chain, default_secrets_dir, in_memory_audit_log, open_session_audit_log,
     record_security_event, resolve_secret_reference, resolve_secret_reference_with_config,
+    try_open_session_audit_log,
 };
 pub use side_channel::{
     SideChannelPostM4Hook, SideChannelSecurity, build_side_channel_driver,

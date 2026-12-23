@@ -18,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use zhuye_config::ConfigWatcher;
 use zhuye_core::{AgentConfig, AgentThread};
 use zhuye_llm::ModelRegistry;
-use zhuye_plugin::runtime::{PluginBootstrapOptions, SharedPluginRuntime, bootstrap_plugins_v2};
+use zhuye_plugin::runtime::{
+    PluginBootstrapOptions, SharedPluginRuntime, try_bootstrap_plugins_v2,
+};
 use zhuye_protocol::{Event, EventMsg, Submission, ThreadId};
 use zhuye_task::coordinator::CoordinatorConfig;
 use zhuye_tools::{Sanitizer, ToolRegistry};
@@ -688,7 +690,12 @@ async fn bootstrap_session(
     let enabled_plugins = resolve_enabled_plugins(args, &initial_cfg);
 
     let audit_dir = zhuye_config::data_path_or_relative(&[]);
-    let audit_log = zhuye_session::open_session_audit_log(Some(&audit_dir));
+    let audit_log = zhuye_session::try_open_session_audit_log(Some(&audit_dir)).map_err(|e| {
+        anyhow::anyhow!(
+            "无法打开持久化审计日志目录 {}（fail-closed，拒绝启动会话）: {e}",
+            audit_dir.display()
+        )
+    })?;
     let cancel_for_session = cancel.clone();
     let mut cfg = zhuye_session::apply_zhuye_config(
         AgentConfig::new(model.clone(), workspace.clone()),
@@ -857,7 +864,7 @@ async fn bootstrap_session(
             memory_editor: None,
             initial_prompt_selection: resumed_prompt_selection,
         });
-    let plugin_runtime = bootstrap_plugins_v2(
+    let plugin_runtime = try_bootstrap_plugins_v2(
         tools.clone(),
         thread.hook_engine(),
         mcp_manager.clone(),
@@ -877,7 +884,8 @@ async fn bootstrap_session(
             extra: plugin_extras,
         },
     )
-    .await;
+    .await
+    .map_err(|e| anyhow::anyhow!("插件运行时启动失败（fail-closed）: {e}"))?;
 
     let user_cmds = zhuye_session::wire_plugin_runtime_session(&thread, &plugin_runtime).await;
     if user_cmds > 0 {

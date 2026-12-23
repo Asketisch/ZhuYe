@@ -578,7 +578,7 @@ impl OsSandbox {
         if self.allow_network && !self.network_allowlist.is_empty() {
             return NetworkEnforcementVerdict::UnsupportedInSubprocess {
                 backend: self.status(),
-                reason: "当前子进程 OS 沙箱不支持域名级出站白名单的内核强制；进程内 web 工具已执行白名单拦截".to_string(),
+                reason: "当前子进程 OS 沙箱不支持域名级出站白名单的内核强制；进程内 web 工具强实施，前后台 bash 经协作式本机回环 HTTP/CONNECT 代理（EgressProxyHandle）拦截（子进程绕过代理环境变量或直连 socket 仍不受限）".to_string(),
             };
         }
         if !self.allow_network
@@ -626,7 +626,7 @@ impl OsSandbox {
             OsSandboxStatus::Seatbelt => {
                 if self.allow_network && !self.network_allowlist.is_empty() {
                     format!(
-                        "网络:允许+白名单({}项，进程内工具强制；子进程降级放行)",
+                        "网络:允许+白名单({}项，web工具强实施；bash经协作式本地代理拦截，内核不按域名强制)",
                         self.network_allowlist.len()
                     )
                 } else if self.allow_network {
@@ -638,7 +638,7 @@ impl OsSandbox {
             OsSandboxStatus::Landlock => {
                 if self.allow_network && !self.network_allowlist.is_empty() {
                     format!(
-                        "网络:允许+白名单({}项，进程内工具强制；子进程降级不受约束)",
+                        "网络:允许+白名单({}项，web工具强实施；bash经协作式本地代理拦截，内核不按域名强制)",
                         self.network_allowlist.len()
                     )
                 } else if self.allow_network {

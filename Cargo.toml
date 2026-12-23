@@ -57,8 +57,8 @@ members = [
     "crates/integrations/model-routing",
 
     # ── runtime ── 运行时与入口
-    # 注:zhuye-tui 已拆分至独立仓库 Zhuye-TUI(https://cnb.cool/Demon1019/Zhuye-CLI),
-    # 核心仓库的 `zhuye` 二进制不再含 TUI 子命令。TUI 二进制由 Zhuye-TUI 仓库提供。
+    # 注:交互式 TUI / CLI 已拆分至独立仓库 ZhuYe-CLI(https://github.com/Asketisch/ZhuYe-CLI),
+    # 核心仓库的 `zhuye` 二进制不含 TUI 子命令。
     "crates/runtime/core",
     "crates/runtime/session",
     "crates/runtime/exec",

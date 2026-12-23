@@ -19,7 +19,21 @@ pub fn in_memory_audit_log() -> Arc<AuditLog> {
     Arc::new(AuditLog::new(Arc::new(VecSink::default())))
 }
 
+/// 打开会话级持久化审计日志（fail-closed 版本）。
+///
+/// `audit_dir` 为 `None` 时返回内存日志（供显式 ephemeral / 无持久化测试使用）；
+/// 为 `Some(dir)` 时若 `<dir>/audit.jsonl` 打开失败直接返回 `Err`，禁止静默回退内存丢失审计链。
+pub fn try_open_session_audit_log(audit_dir: Option<&Path>) -> std::io::Result<Arc<AuditLog>> {
+    let Some(dir) = audit_dir else {
+        return Ok(in_memory_audit_log());
+    };
+    AuditLog::open(dir).map(Arc::new)
+}
+
 /// 打开会话级审计日志：当提供 `audit_dir` 时打开 `<audit_dir>/audit.jsonl`，否则或打开失败时显式告警并回退内存日志。
+///
+/// 持久化会话入口（`exec` / `serve` / `rollout_enabled=true` 的 `Builder`）应优先使用
+/// [`try_open_session_audit_log`] 做到 fail-closed。
 pub fn open_session_audit_log(audit_dir: Option<&Path>) -> Arc<AuditLog> {
     let Some(dir) = audit_dir else {
         return in_memory_audit_log();

@@ -411,13 +411,20 @@ fn parse_decision_json_inner(
             }
         },
         other => {
+            // 修复原因/依据：插件将 `deny`/`block` 拼错时若按 Allow 放行会静默绕过安全钩子，
+            // 与超时/非零退出 fail-closed 语义冲突；缺省动作字段仍保留 Allow 兼容性。
             tracing::warn!(
                 hook = opts.hook_name,
                 source = opts.source_label,
                 action = other,
-                "hook returned unknown decision action; treating as allow"
+                "hook returned unknown decision action; deny (fail-closed)"
             );
-            HookDecision::Allow
+            HookDecision::Deny {
+                reason: format!(
+                    "{} '{}' returned unknown decision action '{other}' (fail-closed)",
+                    opts.source_label, opts.hook_name
+                ),
+            }
         }
     }
 }
@@ -787,6 +794,30 @@ mod tests {
         assert_eq!(r.scheduled_next_turns.len(), 1);
         assert!(r.scheduled_next_turns[0].emit_wake);
         assert_eq!(r.scheduled_next_turns[0].input, "continue next step");
+    }
+
+    #[test]
+    fn 未知决策动作_fail_closed_拒绝_缺省动作仍放行() {
+        let opts = DecisionParseOptions {
+            hook_name: "guard",
+            source_label: "hook",
+            strict_modify_args: false,
+            raw_fallback: None,
+        };
+        assert_eq!(
+            parse_decision_json_value(&serde_json::json!({}), opts),
+            HookDecision::Allow
+        );
+        match parse_decision_json_value(&serde_json::json!({"decision": "dney"}), opts) {
+            HookDecision::Deny { reason } => {
+                assert!(reason.contains("dney"), "拒因应带未知动作名: {reason}");
+            }
+            other => panic!("拼错 decision 应 fail-closed 返回 Deny，得到: {other:?}"),
+        }
+        assert!(matches!(
+            parse_decision_json_value(&serde_json::json!({"action": "typo"}), opts),
+            HookDecision::Deny { .. }
+        ));
     }
 
     #[test]

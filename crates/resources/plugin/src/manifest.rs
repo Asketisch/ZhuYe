@@ -486,6 +486,38 @@ impl PluginManifest {
         Ok(issues)
     }
 
+    /// 读取原始 manifest 文件并调用 [`Self::validate_fields`] 输出非阻断告警（安装/加载期使用，
+    /// 保持向后兼容同时暴露拼错的顶层键、嵌套键与默认值越界）。
+    pub fn warn_issues_from_path(&self, manifest_path: &std::path::Path) {
+        let Ok(raw_text) = std::fs::read_to_string(manifest_path) else {
+            return;
+        };
+        let is_json = manifest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let raw_val: serde_json::Value = if is_json {
+            let Ok(v) = serde_json::from_str(&raw_text) else {
+                return;
+            };
+            v
+        } else {
+            let Ok(v) = toml::from_str(&raw_text) else {
+                return;
+            };
+            v
+        };
+        for issue in self.validate_fields(&raw_val) {
+            tracing::warn!(
+                path = %manifest_path.display(),
+                field = %issue.field,
+                severity = ?issue.severity,
+                "plugin manifest 静态校验提示: {}（可运行 `zhuye plugin validate` 查看详情）",
+                issue.message
+            );
+        }
+    }
+
     /// 校验已解析的 manifest 字段与原始 JSON/TOML 键名（识别拼错的顶层键与嵌套键）。
     pub fn validate_fields(&self, raw_val: &serde_json::Value) -> Vec<ManifestIssue> {
         let mut issues = Vec::new();

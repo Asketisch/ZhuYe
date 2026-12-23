@@ -57,7 +57,7 @@ pub enum PluginScope {
     Managed,
     /// 用户级(`~/.zhuye/config.toml`)。
     User,
-    /// 项目级(`./.zhuye/settings.toml`,v0 不支持)。
+    /// 项目级(`./.zhuye/settings.toml`)。
     Project,
     /// 会话级(临时,`-`flag 注入,关闭即失)。
     Local,
@@ -85,9 +85,13 @@ pub struct InstallationEntry {
     pub last_updated: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit_sha: Option<String>,
-    /// manifest + payload 的 sha256,load 时校验不一致 → warn(不阻断)。
+    /// Release 下载归档（`.tar.gz`）的 SHA-256 provenance 摘要；本地安装保持 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_sha256: Option<String>,
+    /// 安装后缓存目录的确定性 SHA-256（排序相对路径 + 可执行位 + 文件长度 + 内容）。
+    /// 存在时 `enable_one` 必须重算核对，不一致即 fail-closed 拒绝加载。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_checksum_sha256: Option<String>,
 }
 
 /// `installed_plugins.json` V2 顶层 —— 同 plugin id 数组允许多 scope 多 version。
@@ -193,6 +197,7 @@ mod tests {
             last_updated: Utc::now(),
             git_commit_sha: None,
             checksum_sha256: None,
+            dir_checksum_sha256: None,
         }
     }
 

@@ -199,10 +199,19 @@ static INTERPRETER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SENSITIVE_PATH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys|~/?\.ssh|\$home/?\.ssh)(/|[[:space:]'"]|$)"#,
-    )
-    .expect("sensitive path pattern")
+    // 修复原因/依据：此前只匹配 `.ssh`，遗漏 `.aws` / `.gnupg` / `.kube` / `.zhuye/secrets`
+    // 等其余 14 项凭证路径。此处复用 `zhuye_sandbox::SENSITIVE_READ_SUFFIXES` 单一事实源
+    // 提升启发式风险等级至 Risky 以触发审批；注：命令行字符串匹配可被引号拆分/解释器绕过，
+    // 仅作审批风险提示，绝不替代 macOS Seatbelt 等 OS 级只读隔离。
+    let cred_suffixes = zhuye_sandbox::SENSITIVE_READ_SUFFIXES
+        .iter()
+        .map(|s| regex::escape(&s.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let pattern = format!(
+        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys)(/|[[:space:]'"]|$)|(^|[[:space:]'"=])(~|\$home|\$\{{home\}}|/home/[^/[:space:]'"]+|/users/[^/[:space:]'"]+)/({cred_suffixes})(/|[[:space:]'"]|$)"#
+    );
+    Regex::new(&pattern).expect("sensitive path pattern")
 });
 
 /// 对 shell 命令做启发式分级。管道/链式命令取各段中最严等级。
@@ -896,6 +905,21 @@ mod tests {
             classify_command("sips -z 100 100 img.png"),
             BashCommandClass::Risky
         );
+        for suffix in zhuye_sandbox::SENSITIVE_READ_SUFFIXES {
+            let cmd = format!("cat ~/{suffix}");
+            assert_eq!(
+                classify_command(&cmd),
+                BashCommandClass::Risky,
+                "敏感路径 {cmd} 应升级为 Risky"
+            );
+            let cmd_home = format!("cat $HOME/{suffix}");
+            assert_eq!(
+                classify_command(&cmd_home),
+                BashCommandClass::Risky,
+                "敏感路径 {cmd_home} 应升级为 Risky"
+            );
+        }
+        assert_eq!(classify_command("cat src/main.rs"), BashCommandClass::Safe);
     }
 
     #[test]

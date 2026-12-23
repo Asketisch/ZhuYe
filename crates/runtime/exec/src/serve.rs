@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 
 use zhuye_core::AgentThread;
@@ -297,11 +297,32 @@ where
     }
 
     let remote_timeout = remote_tool_timeout_from_env();
-    let mut lines = BufReader::new(reader).lines();
+    let max_line_bytes = max_submission_line_bytes_from_env();
+    let mut reader = BufReader::new(reader);
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(l)) => l,
-            Ok(None) => {
+        let line = match read_line_bounded(&mut reader, max_line_bytes).await {
+            Ok(BoundedLine::Line(l)) => l,
+            Ok(BoundedLine::TooLong { dropped_bytes }) => {
+                // 修复原因/依据：此前 `BufReader::lines()` 会先把整行无上限读入内存再解析，
+                // 单条恶意或异常超长行即可 OOM；超限时停止缓冲并丢弃至行尾后继续服务后续请求。
+                let _ = sink
+                    .send(Event::new(
+                        EVENT_ID_NONE,
+                        EventMsg::Error(ErrorEvent {
+                            code: "invalid_submission".into(),
+                            message: format!(
+                                "serve: submission 单行超过上限 {max_line_bytes} 字节（实际丢弃约 {dropped_bytes} 字节），已跳过"
+                            ),
+                            details: Some(serde_json::json!({
+                                "max_bytes": max_line_bytes,
+                                "dropped_bytes": dropped_bytes,
+                            })),
+                        }),
+                    ))
+                    .await;
+                continue;
+            }
+            Ok(BoundedLine::Eof) => {
                 tracing::info!("serve: stdin EOF,shutting down");
                 break;
             }
@@ -446,9 +467,13 @@ where
                 hook_bridge.complete(invocation_id, decision.clone());
             }
             Op::SetPluginEnabled { plugin_id, enabled } => {
-                if let Some(rt) = plugin_runtime.lock().await.as_mut() {
+                let errors = if let Some(rt) = plugin_runtime.lock().await.as_mut() {
                     let _ = rt.set_plugin_enabled(plugin_id, *enabled).await;
-                }
+                    rt.take_last_reload_errors()
+                } else {
+                    vec!["plugin runtime unavailable".to_string()]
+                };
+                emit_plugin_control_errors(&sink, &sub.id, &errors).await;
                 let cap = thread.plugin_capabilities();
                 let _ = sink
                     .send(Event::new(sub.id.clone(), EventMsg::PluginState(cap)))
@@ -459,20 +484,28 @@ where
                 config,
                 replace,
             } => {
-                if let Some(rt) = plugin_runtime.lock().await.as_mut() {
+                let errors = if let Some(rt) = plugin_runtime.lock().await.as_mut() {
                     let _ = rt
                         .update_plugin_config(plugin_name, config.clone(), *replace)
                         .await;
-                }
+                    rt.take_last_reload_errors()
+                } else {
+                    vec!["plugin runtime unavailable".to_string()]
+                };
+                emit_plugin_control_errors(&sink, &sub.id, &errors).await;
                 let cap = thread.plugin_capabilities();
                 let _ = sink
                     .send(Event::new(sub.id.clone(), EventMsg::PluginState(cap)))
                     .await;
             }
             Op::ReloadPlugins { immediate } => {
-                if let Some(rt) = plugin_runtime.lock().await.as_mut() {
+                let errors = if let Some(rt) = plugin_runtime.lock().await.as_mut() {
                     let _ = rt.reload_current(*immediate).await;
-                }
+                    rt.take_last_reload_errors()
+                } else {
+                    vec!["plugin runtime unavailable".to_string()]
+                };
+                emit_plugin_control_errors(&sink, &sub.id, &errors).await;
                 let cap = thread.plugin_capabilities();
                 let _ = sink
                     .send(Event::new(sub.id.clone(), EventMsg::PluginState(cap)))
@@ -778,6 +811,102 @@ async fn register_remote_tool(
     tracing::info!(tool = %spec.name, "serve: 远程工具已注册");
 }
 
+/// 默认单条 JSONL submission 最大字节数（16 MiB，兼容多模态/大工具输出回执）。
+const DEFAULT_MAX_SUBMISSION_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SUBMISSION_LINE_BYTES_ENV: &str = "ZHUYE_SERVE_MAX_LINE_BYTES";
+
+enum BoundedLine {
+    Line(String),
+    TooLong { dropped_bytes: usize },
+    Eof,
+}
+
+fn max_submission_line_bytes_from_env() -> usize {
+    std::env::var(MAX_SUBMISSION_LINE_BYTES_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_SUBMISSION_LINE_BYTES)
+}
+
+/// 流式按上限读取一行：超过 `max_bytes` 后不再向缓冲追加，并继续丢弃至 `\n` 或 EOF，
+/// 防止单条超长输入 OOM 并避免半截行污染下一条 JSONL Submission。
+async fn read_line_bounded<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    let mut dropped_bytes = 0usize;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong { dropped_bytes });
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            let s = String::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(BoundedLine::Line(s));
+        }
+        if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+            let segment = &chunk[..pos];
+            if !too_long && buf.len().saturating_add(segment.len()) <= max_bytes {
+                buf.extend_from_slice(segment);
+                reader.consume(pos + 1);
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+                let s = String::from_utf8(buf)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                return Ok(BoundedLine::Line(s));
+            }
+            dropped_bytes = dropped_bytes.saturating_add(buf.len() + segment.len());
+            buf.clear();
+            reader.consume(pos + 1);
+            return Ok(BoundedLine::TooLong { dropped_bytes });
+        }
+        let len = chunk.len();
+        if !too_long && buf.len().saturating_add(len) <= max_bytes {
+            buf.extend_from_slice(chunk);
+        } else {
+            if !too_long {
+                dropped_bytes = dropped_bytes.saturating_add(buf.len());
+                buf.clear();
+                too_long = true;
+            }
+            dropped_bytes = dropped_bytes.saturating_add(len);
+        }
+        reader.consume(len);
+    }
+}
+
+async fn emit_plugin_control_errors(sink: &mpsc::Sender<Event>, sub_id: &str, errors: &[String]) {
+    if errors.is_empty() {
+        return;
+    }
+    let code = if errors.len() == 1 && errors[0] == "plugin runtime unavailable" {
+        "plugin_runtime_unavailable"
+    } else {
+        "plugin_control_failed"
+    };
+    let _ = sink
+        .send(Event::new(
+            sub_id.to_string(),
+            EventMsg::Error(ErrorEvent {
+                code: code.into(),
+                message: format!("serve: 插件控制面操作部分或全部失败: {}", errors.join("; ")),
+                details: Some(serde_json::json!({ "errors": errors })),
+            }),
+        ))
+        .await;
+}
+
 /// env `ZHUYE_REMOTE_TOOL_TIMEOUT_SECS` → 单次远程工具等待上限。
 /// 非法值回退默认(120s)。
 fn remote_tool_timeout_from_env() -> Duration {
@@ -808,6 +937,24 @@ fn proactive_session_configured(thread: &Arc<AgentThread>) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 有界读行器拒绝超长行并保持后续行完整() {
+        let input = b"0123456789abcdef\n{\"ok\":true}\r\n";
+        let mut reader = BufReader::new(&input[..]);
+        match read_line_bounded(&mut reader, 8).await.unwrap() {
+            BoundedLine::TooLong { dropped_bytes } => assert_eq!(dropped_bytes, 16),
+            _ => panic!("expected TooLong"),
+        }
+        match read_line_bounded(&mut reader, 64).await.unwrap() {
+            BoundedLine::Line(line) => assert_eq!(line, "{\"ok\":true}"),
+            _ => panic!("expected valid second line"),
+        }
+        assert!(matches!(
+            read_line_bounded(&mut reader, 64).await.unwrap(),
+            BoundedLine::Eof
+        ));
+    }
 
     #[test]
     fn 远程工具超时_env_解析与回退() {

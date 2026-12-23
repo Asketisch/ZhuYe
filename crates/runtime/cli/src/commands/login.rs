@@ -7,7 +7,7 @@
 //!   id 的模型组(不存在则新建)。
 //! - 交互模式(`--api-key` 缺失):从 stdin 读一行,trim。
 //! - 长度 < 8 且无 `--force` 时 warn 但接受;`""` 一律拒绝。
-//! - 写完打印保存路径,提示用户跑 `zhuye exec` 或独立 Zhuye-TUI 启动。
+//! - 写完打印保存路径,提示用户跑 `zhuye exec` 或独立 ZhuYe-CLI 启动。
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ pub fn run(provider: &str, api_key: Option<String>, force: bool) -> anyhow::Resu
 
     println!(
         "Config saved to {}. Run `zhuye exec \"<prompt>\"` to start a headless turn, \
-         or use the standalone Zhuye-TUI binary for interactive mode.",
+         or use the standalone ZhuYe-CLI binary for interactive mode.",
         path.display()
     );
     Ok(())

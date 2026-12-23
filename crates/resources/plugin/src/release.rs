@@ -501,6 +501,8 @@ pub async fn install_from_release(
         return Err(mismatch);
     }
     manager.record_checksum(&id, scope, &checksum_sha256)?;
+    let dir_checksum_sha256 = crate::integrity::compute_plugin_dir_sha256(&entry.install_path)?;
+    manager.record_dir_checksum(&id, scope, &dir_checksum_sha256)?;
     let entry = manager
         .entries_for(&id)
         .into_iter()

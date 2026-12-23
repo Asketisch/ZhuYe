@@ -3,7 +3,7 @@
 //! v0.4 范围:写 `~/.zhuye/config.toml` 后**不触发跨进程热重载** ——
 //! ConfigWatcher 只 watch 当前进程持有的 fd,跨进程 IPC 改 MCP 配置属 v0.5+。
 //! `zhuye mcp add` / `remove` 末尾会提示用户重启 `zhuye exec`(交互式
-//! TUI 见独立仓库 Zhuye-TUI)。
+//! TUI 见独立仓库 ZhuYe-CLI)。
 
 use std::collections::HashMap;
 

@@ -15,7 +15,7 @@
 //! - [`tests`] — 单测
 //!
 //! 与 `zhuye mcp ...` 的设计对称;不触发跨进程热重载,末尾会提示用户
-//! 重启 `zhuye exec`(交互式 TUI 见独立仓库 Zhuye-TUI)。
+//! 重启 `zhuye exec`(交互式 TUI 见独立仓库 ZhuYe-CLI)。
 
 pub mod marketplace;
 #[cfg(test)]

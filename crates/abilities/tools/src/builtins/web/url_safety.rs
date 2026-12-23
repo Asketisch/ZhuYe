@@ -136,6 +136,37 @@ pub fn is_blocked_v6(v6: &Ipv6Addr) -> bool {
         || (v6.segments()[0] & 0xff00) == 0xff00 // ff00::/8 multicast
 }
 
+/// 将 host 字符串解析为 IP 地址（剥离 IPv6 方括号/zone-id 并识别八进制/十六进制/整数 IPv4 变形）。
+pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let lower = host.trim().to_ascii_lowercase();
+    let normalized = lower.trim_end_matches('.');
+    let without_brackets = normalized
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(normalized);
+    let host_no_zone = without_brackets
+        .split('%')
+        .next()
+        .unwrap_or(without_brackets);
+    if let Ok(ip) = host_no_zone.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    parse_nonstandard_ipv4(host_no_zone).map(IpAddr::V4)
+}
+
+/// 判定 IP 是否属于云元数据 / 链路本地 / 未指定地址（含 IPv4 映射 IPv6）。
+pub fn is_metadata_or_link_local_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast();
+            }
+            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// CGNAT / 共享地址空间(RFC 6598):100.64.0.0/10。
 fn is_cgnat_v4(v4: &Ipv4Addr) -> bool {
     let o = v4.octets();

@@ -1,8 +1,8 @@
 //! zhuye —— 顶层 CLI 路由器。分发 `exec` / `discussion` /
 //! `login` / `version` 等子命令。
 //!
-//! 注:交互式 TUI 已拆分至独立仓库 Zhuye-TUI
-//! (https://cnb.cool/Demon1019/Zhuye-CLI),核心仓库的 `zhuye` 二进制
+//! 注:交互式 TUI / CLI 已拆分至独立仓库 ZhuYe-CLI
+//! (https://github.com/Asketisch/ZhuYe-CLI),核心仓库的 `zhuye` 二进制
 //! 不再含 `tui` 子命令。headless / CLI 工具类子命令仍在此提供。
 
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ mod test_home;
 #[command(
     name = "zhuye",
     version,
-    about = "ZhuYe — Rust agent runtime CLI (subcommands: exec, serve, eval, discussion, login, init, mcp, config, session, traces, secrets, doctor, models, plugin, lsp, hooks, preference, skill, task, pipeline, security, workspace, update, version). 交互式 TUI 见独立仓库 Zhuye-TUI.",
+    about = "ZhuYe — Rust agent runtime CLI (subcommands: exec, serve, eval, discussion, login, init, mcp, config, session, traces, secrets, doctor, models, plugin, lsp, hooks, preference, skill, task, pipeline, security, workspace, update, version). 交互式 TUI 见独立仓库 ZhuYe-CLI.",
     propagate_version = true
 )]
 struct Cli {
@@ -924,13 +924,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(p) = &cli.cwd {
         std::env::set_current_dir(p).map_err(|e| anyhow::anyhow!("--cwd {}: {e}", p.display()))?;
     }
-    // 无子命令时提示用法 —— 交互式 TUI 已拆分至独立仓库 Zhuye-TUI。
+    // 无子命令时提示用法 —— 交互式 TUI / CLI 已拆分至独立仓库 ZhuYe-CLI。
     let command = match cli.command {
         Some(c) => c,
         None => {
             println!("ZhuYe agent runtime CLI。可用子命令见 `zhuye --help`。");
             println!();
-            println!("交互式 TUI 已独立:见 https://cnb.cool/Demon1019/Zhuye-CLI");
+            println!("交互式 TUI 已独立:见 https://github.com/Asketisch/ZhuYe-CLI");
             println!("headless 单轮对话:`zhuye exec \"你的问题\"`");
             return Ok(());
         }

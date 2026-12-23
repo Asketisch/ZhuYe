@@ -736,6 +736,37 @@ pub fn spawn_command(
                 command.env(key, v);
             }
         }
+        // 修复原因/依据：此前后台 bash 未透传 `network_allowlist` / `strict_network` 且未启动
+        // `EgressProxyHandle`，与前台 `BashTool` 存在逃逸差异；此处保持前后台同源并由 task 持有句柄。
+        let _egress_proxy = if sandbox.allow_network && !sandbox.network_allowlist.is_empty() {
+            match zhuye_sandbox::EgressProxyHandle::start(zhuye_sandbox::EgressProxyConfig {
+                policy: sandbox.egress_policy(),
+                credentials: Vec::new(),
+                ..Default::default()
+            })
+            .await
+            {
+                Ok(proxy) => {
+                    for (k, v) in proxy.env_pairs() {
+                        command.env(k, v);
+                    }
+                    Some(proxy)
+                }
+                Err(e) if sandbox.strict_network => {
+                    q.fail(&id, format!("无法启动本地出站白名单代理: {e}"));
+                    if let Some(p) = seatbelt_profile {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "background egress proxy bind failed; proceeding without proxy env");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // 与前台一致，Linux 沙箱安装失败时不能重试裸命令。
         let child = match zhuye_tools::child_process::GroupedChild::spawn(&mut command) {
             Ok(c) => c,
@@ -954,6 +985,8 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
         if let Some(net) = sandbox_ctx.network {
             sandbox.allow_network = net;
         }
+        sandbox.network_allowlist = sandbox_ctx.network_allowlist.clone();
+        sandbox.strict_network = sandbox_ctx.strict_network;
         // 会话级 `.git` 归属快照与 `.git` 写放行标记 —— 与前台 bash 同源。
         sandbox.git_snapshot = sandbox_ctx.git_protection.clone();
         sandbox.allow_git_write = sandbox_ctx.allow_git_write.unwrap_or(false);
@@ -1108,6 +1141,8 @@ mod spawn_command_tests {
                 os_sandbox: Some(true),
                 writable_dirs: Vec::new(),
                 network: Some(allow),
+                network_allowlist: Vec::new(),
+                strict_network: false,
                 // 本用例只测网络开关,`.git` 归属与沙箱网络无关。修复原因:
                 // 字段新增(a6bd50c1)时漏了这条 Linux-only 用例 —— macOS 上
                 // 它被 cfg 排除,编译不到,Linux CI 直接 E0063。
@@ -1627,6 +1662,56 @@ mod spawn_command_tests {
                 .is_some_and(|s| s.contains("BG_SSH=missing")),
             "allow_git_write=false 时后台 bash 不得透传 SSH_AUTH_SOCK: {:?}",
             protected_task.result
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_bash_injects_egress_proxy_for_allowlist() {
+        use zhuye_tools::TaskSpawner;
+        let workspace = tempfile::tempdir().unwrap();
+        let queue = Arc::new(BackgroundTaskQueue::new());
+        let spawner = CoreTaskSpawner::new(
+            queue.clone(),
+            Arc::new(parking_lot::RwLock::new(workspace.path().to_owned())),
+            CancellationToken::new(),
+        );
+        let policy = zhuye_tools::BackgroundBashSandbox {
+            os_sandbox: Some(false),
+            writable_dirs: Vec::new(),
+            network: Some(true),
+            network_allowlist: vec!["example.com".into()],
+            strict_network: false,
+            git_protection: None,
+            allow_git_write: None,
+            full_access_bare: false,
+        };
+        let id = spawner
+            .spawn_bash(
+                "echo \"PROXY=${HTTP_PROXY:-missing}|HTTPS=${HTTPS_PROXY:-missing}\"",
+                workspace.path(),
+                &policy,
+            )
+            .unwrap();
+        let task = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let item = queue.snapshot().into_iter().find(|t| t.id == id).unwrap();
+                if matches!(
+                    item.status,
+                    BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                ) {
+                    break item;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(task.status, BackgroundTaskStatus::Completed);
+        let out = task.result.as_deref().unwrap_or_default();
+        assert!(
+            out.contains("PROXY=http://127.0.0.1:") && out.contains("HTTPS=http://127.0.0.1:"),
+            "后台 bash 开启 allow_network + allowlist 时必须注入本机回环代理: {out}"
         );
     }
 }

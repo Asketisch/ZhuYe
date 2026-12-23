@@ -616,6 +616,94 @@ pub async fn build_http(
     .await
 }
 
+/// 校验 MCP HTTP/SSE URL 字面量：仅放行 `http`/`https`，无条件拒绝云元数据、链路本地与未指定地址，
+/// 保留用户显式配置的 `localhost` / RFC1918 内网 MCP server 兼容性。
+pub fn validate_mcp_http_url(url_str: &str) -> Result<reqwest::Url, McpError> {
+    let parsed = reqwest::Url::parse(url_str)
+        .map_err(|e| McpError::ConfigInvalid(format!("invalid mcp http url {url_str:?}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(McpError::ConfigInvalid(format!(
+            "mcp http url scheme {:?} not allowed (only http/https)",
+            parsed.scheme()
+        )));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        McpError::ConfigInvalid(format!("mcp http url missing host: {url_str:?}"))
+    })?;
+    let lower = host.trim().to_ascii_lowercase();
+    let normalized = lower.trim_end_matches('.');
+    if normalized.is_empty()
+        || normalized.contains('\\')
+        || matches!(
+            normalized,
+            "metadata.google.internal" | "metadata.goog" | "0.0.0.0" | "::"
+        )
+    {
+        return Err(McpError::ConfigInvalid(format!(
+            "mcp http url host {host:?} is blocked (metadata/unspecified/invalid)"
+        )));
+    }
+    if let Some(ip) = zhuye_tools::builtins::web::url_safety::parse_ip_literal(normalized)
+        && zhuye_tools::builtins::web::url_safety::is_metadata_or_link_local_ip(&ip)
+    {
+        return Err(McpError::ConfigInvalid(format!(
+            "mcp http url resolves to blocked link-local/metadata/unspecified address: {ip}"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// 在字面量校验后进一步解析 DNS（非 IP 字面量），防止域名指向云元数据或链路本地网段。
+async fn validate_mcp_http_url_resolved(url_str: &str) -> Result<reqwest::Url, McpError> {
+    let parsed = validate_mcp_http_url(url_str)?;
+    let Some(host) = parsed.host_str() else {
+        return Ok(parsed);
+    };
+    if zhuye_tools::builtins::web::url_safety::parse_ip_literal(host).is_none()
+        && let Some(port) = parsed.port_or_known_default()
+        && let Ok(addrs) = tokio::net::lookup_host((host, port)).await
+    {
+        for addr in addrs {
+            let ip = addr.ip();
+            if zhuye_tools::builtins::web::url_safety::is_metadata_or_link_local_ip(&ip) {
+                return Err(McpError::ConfigInvalid(format!(
+                    "mcp http url host {host:?} resolved to blocked metadata/link-local address {ip}"
+                )));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// 判断 MCP HTTP 重定向目标是否安全：无条件拒绝受禁元数据/链路本地/非法 scheme，
+/// 且若起点为公网地址则禁止跳转到 `localhost` / RFC1918 私网地址。
+fn is_allowed_mcp_redirect(initial_host_is_private: bool, next: &reqwest::Url) -> bool {
+    let Ok(validated) = validate_mcp_http_url(next.as_str()) else {
+        return false;
+    };
+    initial_host_is_private
+        || !validated
+            .host_str()
+            .is_some_and(zhuye_tools::builtins::web::url_safety::is_blocked_host)
+}
+
+fn build_mcp_http_client(initial_host_is_private: bool) -> Result<reqwest::Client, McpError> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url().clone();
+        if !is_allowed_mcp_redirect(initial_host_is_private, &target) {
+            return attempt.error(format!("blocked unsafe mcp redirect target: {target}"));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .build()
+        .map_err(|e| McpError::ConfigInvalid(format!("failed to build mcp http client: {e}")))
+}
+
 /// 构造 streamable-http transport（带共享 [`McpClientRuntimeState`]）。
 ///
 /// `headers["Authorization"]` 自动剥离到 `auth_header`,其余 header
@@ -631,6 +719,10 @@ pub async fn build_http_with_runtime(
     runtime_state: Arc<McpClientRuntimeState>,
 ) -> Result<McpTransportHandle, McpError> {
     let url_str = url.ok_or_else(|| McpError::ConfigInvalid("http requires `url`".to_string()))?;
+    // 修复原因/依据：用户或被修改的项目配置若指向云元数据/链路本地地址，或公网 MCP 服务端
+    // 返回 302 跳转至内网/回环地址，可触发 SSRF；此处保留显式 localhost/私网 MCP 兼容性，
+    // 同时无条件封禁元数据/链路本地/非法 scheme/跨公网→私网重定向。
+    let parsed_url = validate_mcp_http_url_resolved(url_str).await?;
     let mut cfg = StreamableHttpClientTransportConfig::with_uri(url_str);
     let mut custom_headers: std::collections::HashMap<
         reqwest::header::HeaderName,
@@ -650,7 +742,10 @@ pub async fn build_http_with_runtime(
         }
     }
     cfg = cfg.custom_headers(custom_headers);
-    let reqwest_client = reqwest::Client::new();
+    let initial_host_is_private = parsed_url
+        .host_str()
+        .is_some_and(zhuye_tools::builtins::web::url_safety::is_blocked_host);
+    let reqwest_client = build_mcp_http_client(initial_host_is_private)?;
     // OAuth:静态 token / 环境变量 / 客户端凭据换 token。
     // 拿不到 token 不直接失败 —— 先按匿名握手,服务端 401 时再按
     // 「需要授权」上报(见下方握手错误分支),避免无谓的预取请求。
@@ -1382,5 +1477,43 @@ mod tests {
             drop(client);
             let _ = srv_running.cancel().await;
         }
+    }
+
+    #[test]
+    fn mcp_http_url_validation_and_redirect_policy() {
+        // 允许本地回环与内网显式配置。
+        assert!(validate_mcp_http_url("http://127.0.0.1:3000/mcp").is_ok());
+        assert!(validate_mcp_http_url("http://localhost:8080/mcp").is_ok());
+        assert!(validate_mcp_http_url("http://10.0.0.5:8080/mcp").is_ok());
+        assert!(validate_mcp_http_url("https://mcp.example.com/v1").is_ok());
+
+        // 无条件拦截云元数据、链路本地、未指定地址与非法 scheme。
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[fe80::1]/mcp",
+            "http://[::ffff:169.254.169.254]/mcp",
+            "http://0.0.0.0:8080/mcp",
+            "http://[::]:8080/mcp",
+            "file:///etc/passwd",
+            "ftp://example.com/mcp",
+        ] {
+            assert!(
+                validate_mcp_http_url(bad).is_err(),
+                "应当拒绝不安全 MCP URL: {bad}"
+            );
+        }
+
+        // 重定向策略：公网起点不得跳入回环/私网，本地起点允许同域回环跳转。
+        let loopback = reqwest::Url::parse("http://127.0.0.1:9222/json").unwrap();
+        let lan = reqwest::Url::parse("http://192.168.1.10/admin").unwrap();
+        let meta = reqwest::Url::parse("http://169.254.169.254/latest").unwrap();
+        let public = reqwest::Url::parse("https://api.example.com/mcp").unwrap();
+        assert!(!is_allowed_mcp_redirect(false, &loopback));
+        assert!(!is_allowed_mcp_redirect(false, &lan));
+        assert!(!is_allowed_mcp_redirect(false, &meta));
+        assert!(is_allowed_mcp_redirect(false, &public));
+        assert!(is_allowed_mcp_redirect(true, &loopback));
+        assert!(!is_allowed_mcp_redirect(true, &meta));
     }
 }

@@ -22,6 +22,7 @@ memory     = { workspace = true }
 discussion = { workspace = true }
 rollout    = { workspace = true }
 config     = { workspace = true }
+sandbox    = { workspace = true }
 # v1.11 桌面#1:skill install 子命令(GitHub 仓库一键装技能)。
 skills     = { workspace = true }
 secrets    = { workspace = true }

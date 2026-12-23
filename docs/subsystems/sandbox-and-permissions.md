@@ -20,15 +20,15 @@
 ## 主运行路径
 
 - **工具授权与执行**：`ToolExecutionQueue` 按输入顺序切分连续并发安全区间，对非安全工具加串行屏障；先经 `ToolAuthorizer` 合并声明式 `risk_level` / `action_permission_in_mode`、权限规则与 `PreToolUse` hook，命中 `ApproveEdited` 时重写参数并**重跑**沙箱/安全校验。
-- **前后台 Bash 同源**：前台 `bash` 与 [`background_tasks.rs`](../../crates/runtime/core/src/background_tasks.rs) 后台 bash 复用同一份 OS 沙箱策略与 `GroupedChild` 进程组管理。
-- **跨进程壳钩子隔离**：[`shell.rs`](../../crates/abilities/hooks/src/shell.rs) 剥离敏感环境变量，路径式可执行直接拉起，命令串在 Unix 走 `sh -c`、Windows 按 `PATH` 存在 `sh` 时沿用否则回退 `%ComSpec% /D /S /C`。
+- **前后台 Bash 同源**：前台 `bash` 与 [`background_tasks.rs`](../../crates/runtime/core/src/background_tasks.rs) 后台 bash 复用同一份 OS 沙箱策略、`network_allowlist` / `strict_network` / `EgressProxyHandle` 协作式本机回环代理与 `GroupedChild` 进程组管理。
+- **跨进程壳钩子隔离**：[`shell.rs`](../../crates/abilities/hooks/src/shell.rs) 剥离敏感环境变量，路径式可执行直接拉起，命令串在 Unix 走 `sh -c`、Windows 按 `PATH` 存在 `sh` 时沿用否则回退 `%ComSpec% /D /S /C`；外部 hook JSON 返回未知 `action`/`decision`/`type` 时统一 fail-closed 拒绝（`Deny`），空输出与 shell 非 JSON 信息性输出保持 `Allow`。
 
 ## 硬约束与故障语义
 
 - **失败即未知（fail-closed）**：权限/沙箱配置读取失败不得退回「允许」；OS 沙箱启用后若初始化失败，绝不回退裸执行（`unopenable_workspace` 等真失败场景必拒）。
 - **子代理沙箱不随父权限扩大**：`ToolContext.subagent_scope == true` 时越界写一律 `PathEscape` 硬拒，不进入 `ask_tool_forced` 询问门。
 - **完全访问（FullAccess）不绕过显式 `.git` 保护与子代理隔离**：仅当 `!subagent_scope`、`allow_git_write != Some(false)`（未开启 `[sandbox].protect_git = true`）且同时下发 `ApprovalPolicy::FullAccess` + `SandboxPolicy::FullAccess`（`os_sandbox = Some(false)`）时，前后台 bash 方可跳过 `UntrustedGate` 并透传 `zhuye_sandbox::collect_full_access_env` 环境变量。
-- **密钥访问必留脱敏审计**：[`security.rs`](../../crates/runtime/session/src/security.rs) 解析 `secret://` 引用经 `AuditLog` 记录指纹，严禁将明文写进日志或诊断错误。
+- **密钥访问必留脱敏审计**：[`security.rs`](../../crates/runtime/session/src/security.rs) 的 `try_open_session_audit_log` 在持久化会话（`exec`/`serve` 与 `rollout_enabled=true` 的 `Builder`）打开审计目录失败时直接 fail-closed 拒启；解析 `secret://` 引用经 `AuditLog` 记录指纹，严禁将明文写进日志或诊断错误。
 
 ## 验证命令
 

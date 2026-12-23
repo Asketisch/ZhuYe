@@ -39,6 +39,7 @@ fn render_install_report_success_only_prints_installed_block() {
         last_updated: zhuye_plugin::state_now(),
         git_commit_sha: None,
         checksum_sha256: None,
+        dir_checksum_sha256: None,
     };
     report.installed.push((id, entry));
     // 抓 stdout → 用 `print!` 重新写,验证块存在。
@@ -62,6 +63,7 @@ fn render_install_report_mixed_prints_both_blocks() {
         last_updated: zhuye_plugin::state_now(),
         git_commit_sha: None,
         checksum_sha256: None,
+        dir_checksum_sha256: None,
     };
     report.installed.push((id, entry));
     report.failed.push(zhuye_plugin::PluginInstallFailure {
@@ -210,6 +212,7 @@ fn show_missing_manifest_errors() {
         last_updated: zhuye_plugin::state_now(),
         git_commit_sha: None,
         checksum_sha256: None,
+        dir_checksum_sha256: None,
     };
     let mut f = InstalledPluginsFile::new();
     f.upsert(id, entry);
@@ -875,6 +878,7 @@ fn show_manifest_handles_claude_plugin_json_and_builtin() {
             last_updated: zhuye_plugin::state_now(),
             git_commit_sha: None,
             checksum_sha256: None,
+            dir_checksum_sha256: None,
         },
     );
     fs::write(&mgr_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();

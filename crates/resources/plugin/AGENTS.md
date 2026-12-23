@@ -45,7 +45,7 @@
 ### 5. 远程插件安装必须经过校验和
 
 - `release::install_from_release` 是 Release 直装的唯一入口（默认指向 `Asketisch/ZhuYe-Plugins`）。未显式传 `--tag` 时优先查询 `catalog` Release 中的 `plugins-index.json`，校对 `hosts` 含 `"cli"`、将目录名（如 `plugin-demo`）规范化为 manifest `name`（`demo`）并拒绝 `release_tag` 为空的内置占位（提示改用 `zhuye plugin enable`）或未收录条目，仅在远端无 `catalog` 时回退 `/releases/latest`。资产名按 `zhuye-plugin-<name>-<ver>-<triple>.tar.gz` 解析(`parse_plugin_asset` 以已知架构段或 `"any"` 定位 triple 起点,版本段可含 `-beta.1`),有正式版时只在正式版里择优;附件流式落临时文件(`MAX_ASSET_BYTES` 限长),**必须**对照同一 Release 的 `SHA256SUMS.txt` 校验,缺清单 / 缺条目 / 摘要不一致一律拒绝,且不触碰插件缓存与 `installed_plugins.json`。摘要不一致返回结构化 `PluginError::ChecksumMismatch`,CLI 据此补可行动指引。
-- 校验通过的摘要经 `PluginManager::record_checksum` 写入 `InstallationEntry.checksum_sha256`;本地安装不经校验,保持 `None`。
+- 校验通过的归档摘要经 `PluginManager::record_checksum` 写入 `InstallationEntry.checksum_sha256`（provenance），同时经 `integrity::compute_plugin_dir_sha256` + `record_dir_checksum` 写入解包目录确定性摘要 `dir_checksum_sha256`；`enable_one` 对含 `dir_checksum_sha256` 的条目在加载期重算比对，不一致或含符号链接即 fail-closed 拒绝启用；本地安装不经校验，两者均保持 `None`。安装与加载期额外调用 `PluginManifest::warn_issues_from_path` 输出未知键/静态问题告警（非阻断）。
 
 ## 核心文件导航
 

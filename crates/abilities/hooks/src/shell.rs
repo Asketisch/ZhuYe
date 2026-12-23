@@ -7,7 +7,8 @@
 //! - `{"decision":"deny","reason":"..."}` / `"block"` → [`HookDecision::Deny`]
 //! - `{"decision":"ask","reason":"..."}` → [`HookDecision::Ask`]
 //! - `{"decision":"allow"}` 或空输出 / 非 JSON 输出 → [`HookDecision::Allow`]
-//!   (exit 0 的普通文本输出视为信息性,不阻断)
+//!   (exit 0 的普通文本输出视为信息性,不阻断;但 JSON 含未知 `action`/`decision`/`type`
+//!   值时 fail-closed 返回 [`HookDecision::Deny`],避免拼写错误静默放行)
 //!
 //! 失败语义(fail-closed):命令超时或非零退出 → [`HookDecision::Deny`]
 //! (原因取 stderr/stdout 摘要)—— 外部守卫不可用时宁可拒绝执行。

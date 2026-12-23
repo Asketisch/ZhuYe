@@ -217,6 +217,7 @@ fn uninstall_managed_rejected() {
             last_updated: Utc::now(),
             git_commit_sha: None,
             checksum_sha256: None,
+            dir_checksum_sha256: None,
         }],
     );
     let err = mgr.uninstall(&id, PluginScope::Managed).unwrap_err();
@@ -248,6 +249,7 @@ fn list_installed_returns_in_id_order() {
         last_updated: Utc::now(),
         git_commit_sha: None,
         checksum_sha256: None,
+        dir_checksum_sha256: None,
     };
     let entry_b = InstallationEntry {
         scope: PluginScope::User,
@@ -257,6 +259,7 @@ fn list_installed_returns_in_id_order() {
         last_updated: Utc::now(),
         git_commit_sha: None,
         checksum_sha256: None,
+        dir_checksum_sha256: None,
     };
     mgr.state.plugins.insert(b.clone(), vec![entry_b]);
     mgr.state.plugins.insert(a.clone(), vec![entry_a]);
@@ -334,6 +337,7 @@ fn save_then_load_round_trips_complex_state() {
                 last_updated: Utc::now(),
                 git_commit_sha: None,
                 checksum_sha256: None,
+                dir_checksum_sha256: None,
             },
             InstallationEntry {
                 scope: PluginScope::Local,
@@ -343,6 +347,7 @@ fn save_then_load_round_trips_complex_state() {
                 last_updated: Utc::now(),
                 git_commit_sha: None,
                 checksum_sha256: None,
+                dir_checksum_sha256: None,
             },
         ],
     );
@@ -446,6 +451,7 @@ fn list_with_enabled_marks_correctly() {
         last_updated: Utc::now(),
         git_commit_sha: None,
         checksum_sha256: None,
+        dir_checksum_sha256: None,
     };
     mgr.state
         .plugins
@@ -492,6 +498,7 @@ fn lookup_entry_returns_highest_precedence_scope() {
                 last_updated: Utc::now(),
                 git_commit_sha: None,
                 checksum_sha256: None,
+                dir_checksum_sha256: None,
             },
             InstallationEntry {
                 scope: PluginScope::Local,
@@ -501,6 +508,7 @@ fn lookup_entry_returns_highest_precedence_scope() {
                 last_updated: Utc::now(),
                 git_commit_sha: None,
                 checksum_sha256: None,
+                dir_checksum_sha256: None,
             },
         ],
     );

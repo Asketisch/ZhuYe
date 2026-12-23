@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 577 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 579 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -35,7 +35,7 @@ CI 功能门禁只构建轻量的核心测辅二进制（`plugin` 的 `mock_plug
 | 能力域 | 能力覆盖层 | CLI 参数面 | SDK 绑定层 | crate 单测 | 实模型层 |
 |---|---|---|---|---|---|
 | 基础通信(握手/单轮/多轮/事件流/终态/工具参数增量/整段消息) | D1–D5、D9–D10、D13 | cli_core | K1–K2、K5 | ✅(build/build_async 对齐断言) | L1–L4 |
-| EventMsg 全变体线格式 | —(逐场景事件断言见能力层) | — | 双 SDK 共用最小及可选字段样本,验证透传和未知字段 | ✅(`tests/contracts/events.json` 62 变体 + 完整字段样本 + serde roundtrip) | — |
+| EventMsg 全变体线格式 | —(逐场景事件断言见能力层) | — | 双 SDK 共用最小及可选字段样本,验证透传和未知字段 | ✅(`tests/contracts/events.json` 76 变体 + 完整字段样本 + serde roundtrip) | — |
 | 同回合缓存前缀与兼容缓存用量 | `test_fake_llm_gateway.py`:多次工具调用的 system/tools 和消息前缀稳定,兼容缓存读取/写入字段进入 token_count | — | — | ✅(工具注册顺序及同回合请求快照) | — |
 | Prompt cache 保温(排程/重放/观测门控/零污染/脚本行不消耗) | `tests/functional/runtime/test_cache_warming.py`(默认关闭零行为、scheduled/executed 字段级、`no_cache_hits` 决策跳过、rollout 零新增、第二轮脚本行不被偷) | — | 双 SDK `CacheWarming` 类型 + README 事件表 | ✅(llm `evaluate` 表驱动 + mock `warm_replay` 旁路;core 调度器 8 条:重放形状/取消/代际 stale/关闭 no-op/scheduled 事件/不可重放/事件字段/父令牌级联) | — |
 | 流锚点恢复(可重试流错误 + 可见增量 → 丢弃留痕 + 4 恢复事件 + 瞬态分类) | mock 流错误场景隐含覆盖(v1.10 重试);wire 层 `tests/sse_timeline.rs`(时间线吐帧 / 中途断流 TCP) | — | `StreamRecovery` 类型 + README 事件表 | ✅(`stream.rs` recovery_tests:事件序 / discarded 字符数 / 瞬态分类;协议 serde roundtrip) | — |
@@ -144,7 +144,7 @@ CI 功能门禁只构建轻量的核心测辅二进制（`plugin` 的 `mock_plug
 | 插件显式加载(`serve --plugin` 覆盖 config) | I7 | — | K9(Python)/ K10(TS,plugins) | — | — |
 | 门控型 bundled 插件(默认态零变化金测试 / disabled_plugins 注册门控 / disallowed_tools 分层叠加 / verify-hooks 双路径 Stop 否决续作 / notes-recall 禁用即卸除跨会话召回注入) | G1–G5(`test_gated_plugins.py`) | — | — | ✅(plugin bundled 3 例 + tools builtin 门控 2 例 + hooks enable_hook_names 1 例 + headless goal_queue 判定 2 例) | — |
 | Plugin v2 底座与 `model-routing` 插件(`RuntimePlugin` 热插拔 / `[plugins.config.model-routing]` `TierRouter` + 迟滞 / `disabled_plugins` 关闭降级与刷新 / 外部 `before_model_call` `ShellHook` 切模 / WIT `@0.2.0` 有界 KV / `user_config` 校验) | `test_complexity_routing.py` + `test_model_routing_plugin.py` | — | — | ✅(`hooks` + `wasm` KV + `plugin` runtime + `model-routing` 7 例 + `core` unhooked + `exec` `routing_e2e`) | — |
-| 默认内置插件化与 `PluginProfile`(`standard` / `pure` 预设、`plan-mode`/`goal-mode`/`smart-prompt` 可配置关闭、握手 `plugins_configured`、`query_plugins`、禁用态 `plugin_disabled` fail-closed 与 `--plan-mode` 冲突拒启) | P1–P6(`test_plugin_profiles.py`) | P6(`zhuye plugin list/info/enable/disable`) | K13(Python + TS + mock 层) | ✅(`plugin` bundled_with_profile / `session` bundled_plugins + `smart_prompt_e2e` / `zhuye` builder / `exec` `serve_stdio` / `cli` `plugin::tests`) | — |
+| 默认内置插件化与 `PluginProfile`(`standard` / `pure` 预设、`plan-mode`/`goal-mode`/`smart-prompt` 可配置关闭、握手 `plugins_configured`、`query_plugins`、禁用态 `plugin_disabled` fail-closed、`--plan-mode` 冲突拒启、serve 控制面 `set_plugin_enabled`/`update_plugin_config`/`reload_plugins` 错误上报与 stdin 单行长度上限) | P1–P8(`test_plugin_profiles.py`) | P6(`zhuye plugin list/info/enable/disable`) | K13(Python + TS + mock 层) | ✅(`plugin` bundled_with_profile + dir_checksum + corrupted_settings / `session` bundled_plugins + `smart_prompt_e2e` / `zhuye` builder / `exec` `serve_stdio` + `read_line_bounded` / `cli` `plugin::tests`) | — |
 | Python SDK 选项位置参数兼容性 | — | — | ✅(原参数顺序及新增插件选项的 SDK 单测) | — | — |
 | TS prompt 本地超时 | —(仅客户端行为) | — | ✅(慢握手、慢写入、并发及迟到事件、非法超时值) | — | — |
 | Rust Builder 旧版 `with_defaults` 构造链、取消和会话订阅 | —(库接口无 serve 入口) | — | — | ✅(公开接口集成测试;mock 离线运行构造、线程 ID、取消与订阅用例) | — |
@@ -863,11 +863,11 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/cli/test_dump_config.py` | 2 条(v1.11 F6:结构与脱敏 / 生效配置反映;env 隔离见用例内注释) |
 | `functional/tools/test_spill_readback.py` | 2 条(v1.11 F5:大输出溢出落盘 workspace / read 工具读回) |
 | `functional/runtime/test_smart_switch.py` | 1 条(v1.12 智能切换:402 余额耗尽分类 + 跨组 spec_fallback 成功收尾) |
-| `functional/runtime/test_plugin_profiles.py` | 6 条(P1–P6:握手顺序与 `query_plugins` / 禁用隐藏工具与 `plugin_disabled` / `pure` 基座剥离 / `--plan-mode` 冲突保护 / `exec` 退出码 122 / CLI bundled 插件启停) |
+| `functional/runtime/test_plugin_profiles.py` | 8 条(P1–P8:握手顺序与 `query_plugins` / 禁用隐藏工具与 `plugin_disabled` / `pure` 基座剥离 / `--plan-mode` 冲突保护 / `exec` 退出码 122 / CLI bundled 插件启停 / serve 插件控制面启停与错误上报 / stdin 单行长度上限) |
 | `functional/runtime/test_bundled_runtime_plugins.py` | 4 条(默认 `RuntimePlugin` 与 `ui_hints` 握手上报 / 禁用 `btw`/`arena`/`workflow-dag` 隐藏工具 / `[token_budget].per_turn_input_tokens` 预检拦截 / CLI help·`mcp auth`·`update` 路径与 `compact.trigger_ratio` 保留) |
 | `functional/cli/test_cli.py`（含 `test_C20`） | 新增 `eval score/vcr-check`、`skill lock/verify-lock`、`security audit-verify`、`zhuye mcp-serve` 字段级与防篡改校验 |
 | `functional/protocol/test_serve.py`（含 `test_A31`） | 新增 `custom`、`register_hooks`/`hook_invocation_response`/`unregister_hooks`、`unregister_tools`、`fork_at_turn` 扩展 wire 闭环 |
-| **能力覆盖层合计** | **577 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **579 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |

@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use zhuye_core::{AgentConfig, AgentThread};
 use zhuye_hooks::Hook;
 use zhuye_plugin::runtime::{
-    PluginBootstrapOptions, SharedPluginRuntime, bootstrap_plugins_v2, empty_plugin_runtime,
+    PluginBootstrapOptions, SharedPluginRuntime, empty_plugin_runtime, try_bootstrap_plugins_v2,
 };
 use zhuye_protocol::{Event, Submission, ThreadId};
 use zhuye_telemetry::TelemetrySink;
@@ -655,7 +655,8 @@ impl ZhuyeBuilder {
         let policy = Arc::new(app_cfg.routing_policy_with(&self.model));
         let audit_log = if self.rollout_enabled {
             let dir = zhuye_config::data_path_or_relative(&[]);
-            zhuye_session::open_session_audit_log(Some(&dir))
+            zhuye_session::try_open_session_audit_log(Some(&dir))
+                .map_err(|source| BuilderError::AuditLog { path: dir, source })?
         } else {
             zhuye_session::in_memory_audit_log()
         };
@@ -941,7 +942,7 @@ impl ZhuyeBuilder {
             }
             runtime_plugins.push(extra);
         }
-        let plugin_runtime = bootstrap_plugins_v2(
+        let plugin_runtime = try_bootstrap_plugins_v2(
             prep.tools,
             prep.hook_engine,
             mcp,
@@ -961,7 +962,8 @@ impl ZhuyeBuilder {
                 extra: plugin_extras,
             },
         )
-        .await;
+        .await
+        .map_err(BuilderError::PluginBootstrap)?;
         let _ = zhuye_session::wire_plugin_runtime_session(&thread, &plugin_runtime).await;
 
         Ok(Zhuye {
@@ -1314,6 +1316,18 @@ pub enum BuilderError {
     /// `.full_auto(true)` 与 `.plan_mode(true)` 语义冲突，不能同时开启。
     #[error("--full-auto 与 --plan-mode 互斥，不可同时启用")]
     ConflictingModes,
+    /// 持久化会话打开审计日志失败（fail-closed，拒绝无审计运行）。
+    #[error("failed to open persistent audit log at {path}: {source}")]
+    AuditLog {
+        /// 审计日志目录路径。
+        path: PathBuf,
+        /// 底层 IO 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 插件装配失败（例如项目级 `.zhuye/settings.toml` 存在但损坏或不可读）。
+    #[error("plugin bootstrap failed: {0}")]
+    PluginBootstrap(String),
 }
 
 #[cfg(test)]
@@ -1955,7 +1969,7 @@ mod tests {
     /// **0.5 补强**:permission mode 单独存在时**没有任何强制力** ——
     /// `PermissionMode::Plan` 只是让审批层知道当前是 Plan 模式,写工具照样
     /// 放行。真正的执行机制是 `PlanModeGate` 这个 PreToolUse hook。此前
-    /// builder 只设前者不注册后者,库门面(Zhuye-TUI / ZhuYe-Desktop)与
+    /// builder 只设前者不注册后者,库门面(ZhuYe-CLI / ZhuYe-Desktop)与
     /// zhuye-py 的 `plan_mode(true)` 拿到的是零强制的 Plan mode。
     /// 下面两条断言分别守住这两个必要条件。
     #[test]

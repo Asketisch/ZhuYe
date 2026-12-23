@@ -36,6 +36,7 @@ STALE_PHRASES: list[tuple[str, str]] = [
     # 协议变体计数的旧快照(演进后漂移)
     (r"EventMsg[^\n]{0,12}49\s*种", "EventMsg 变体数已演进,旧计数 49 已作废"),
     (r"events\.json`\s*50\s*变体", "events.json 变体数已演进,旧计数 50 已作废"),
+    (r"events\.json`\s*62\s*变体", "events.json 变体数已演进至 76,旧计数 62 已作废"),
     # Op 变体计数:精确值已由 scripts/checks/check_protocol_counts.py 按源码逐文档核对
     # (Protocol v0 只追加变体,计数只增不减);这里只拦已知的历史计数 20-30。
     # 旧规则「放行 30、拦 31-39」在变体数演进到 39 后会把正确计数判成作废说法

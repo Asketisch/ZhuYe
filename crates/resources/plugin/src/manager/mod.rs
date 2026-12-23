@@ -232,6 +232,7 @@ impl PluginManager {
                 ),
             })?;
         let manifest = PluginManifest::from_path(&manifest_path)?;
+        manifest.warn_issues_from_path(&manifest_path);
         // ID 构造:Phase D 起,mkt 段由参数决定。
         // 注意:`inline` 是保留 marketplace 名(`PluginId::new` 拒绝),
         // 但 `MarketplaceName::inline()` 是合法来源 —— 此时用 `PluginId::inline`
@@ -275,6 +276,7 @@ impl PluginManager {
             last_updated: now,
             git_commit_sha: None,
             checksum_sha256: None,
+            dir_checksum_sha256: None,
         };
         self.state.upsert(id.clone(), entry.clone());
         self.save()?;
@@ -379,6 +381,25 @@ impl PluginManager {
             .cloned()
             .ok_or_else(|| PluginError::NotInstalled(id.to_string()))?;
         entry.checksum_sha256 = Some(checksum_sha256.to_ascii_lowercase());
+        self.state.upsert(id.clone(), entry);
+        self.save()
+    }
+
+    /// 记录已装条目解包目录的确定性 SHA-256 摘要，供加载期 fail-closed 完整性核对。
+    pub fn record_dir_checksum(
+        &mut self,
+        id: &PluginId,
+        scope: PluginScope,
+        dir_checksum_sha256: &str,
+    ) -> Result<()> {
+        let mut entry = self
+            .state
+            .entries_for(id)
+            .into_iter()
+            .find(|entry| entry.scope == scope)
+            .cloned()
+            .ok_or_else(|| PluginError::NotInstalled(id.to_string()))?;
+        entry.dir_checksum_sha256 = Some(dir_checksum_sha256.to_ascii_lowercase());
         self.state.upsert(id.clone(), entry);
         self.save()
     }

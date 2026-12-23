@@ -275,6 +275,8 @@ pub struct PluginRuntime {
     active_turn_counts: HashMap<zhuye_protocol::ThreadId, usize>,
     /// 仅在存在在途会话且按 `DeferredForActiveSessions` 重载时暂存的待应用载荷。
     pending_reload: Option<PluginReloadOptions>,
+    /// 最近一次 `sync_v2` 期间发生的错误明细（供 `serve` 控制面回发 `EventMsg::Error`）。
+    last_reload_errors: Vec<String>,
 }
 
 impl Drop for PluginRuntime {
@@ -371,7 +373,18 @@ impl PluginRuntime {
             session_generations,
             active_turn_counts: HashMap::new(),
             pending_reload: None,
+            last_reload_errors: Vec::new(),
         }
+    }
+
+    /// 取出最近一次 `sync_v2` 收集的错误明细（供控制面转为 `EventMsg::Error`）。
+    pub fn take_last_reload_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_reload_errors)
+    }
+
+    /// 只读查看最近一次 `sync_v2` 收集的错误明细。
+    pub fn last_reload_errors(&self) -> &[String] {
+        &self.last_reload_errors
     }
 
     /// 绑定或更新共享提示词段输出槽，并立即同步当前已挂载段落。
@@ -654,7 +667,17 @@ impl PluginRuntime {
         disabled_list: &[String],
         plugin_configs: &HashMap<String, serde_json::Value>,
     ) {
-        let project_settings = load_project_plugin_settings(&self.workspace);
+        self.last_reload_errors.clear();
+        let project_settings = match try_load_project_plugin_settings(&self.workspace) {
+            Ok(s) => s,
+            Err(err) => {
+                // 修复原因/依据：项目级 .zhuye/settings.toml 可能用于禁用高风险插件或收紧 profile；
+                // 文件存在但读/解析失败时绝不能静默退回宽松默认，保持上一代状态并记录错误。
+                tracing::error!(error = %err, "项目级插件配置异常，已拒绝本次同步（fail-closed）");
+                self.last_reload_errors.push(err);
+                return;
+            }
+        };
         if let Some(proj_profile) = project_settings.profile {
             self.profile = proj_profile;
         }
@@ -681,9 +704,21 @@ impl PluginRuntime {
         self.plugin_configs = merged_configs;
 
         // 1. 磁盘/市场安装插件:disabled > enabled。
+        // 修复原因/依据：内置 `RuntimePlugin`（如 `plan-mode`、`btw`）不经过磁盘 `PluginManager` 安装；
+        // 此前将其混入 `new_disk_set` 会触发无意义的 `enable_one` 失败告警，若上报给控制面会造成假错。
         let new_disk_set: HashSet<String> = merged_enabled
             .iter()
             .filter(|id| !is_entry_disabled(id, &merged_disabled))
+            .filter(|id| {
+                let short = id.split('@').next().unwrap_or(id.as_str());
+                let is_runtime = self.runtime_plugins.contains_key(short);
+                if !is_runtime {
+                    return true;
+                }
+                PluginId::parse_user_input(id)
+                    .ok()
+                    .is_some_and(|pid| self.manager.lookup_entry(&pid).is_some())
+            })
             .cloned()
             .collect();
         let to_remove: Vec<String> = self.enabled.difference(&new_disk_set).cloned().collect();
@@ -717,6 +752,7 @@ impl PluginRuntime {
                 }
                 Err(e) => {
                     tracing::warn!(plugin = %id, error = %e, "plugin enable failed");
+                    self.last_reload_errors.push(format!("plugin '{id}': {e}"));
                 }
             }
         }
@@ -741,6 +777,8 @@ impl PluginRuntime {
                     }
                     Err(e) => {
                         tracing::warn!(plugin = %id, error = %e, "plugin re-enable on config reload failed");
+                        self.last_reload_errors
+                            .push(format!("plugin '{id}' reload: {e}"));
                     }
                 }
             } else {
@@ -1060,6 +1098,8 @@ impl PluginRuntime {
             Err(e) => {
                 cancel.cancel();
                 tracing::warn!(plugin = %name, error = %e, "runtime plugin mount failed");
+                self.last_reload_errors
+                    .push(format!("runtime plugin '{name}': {e}"));
             }
         }
     }
@@ -1397,6 +1437,26 @@ impl PluginRuntime {
             .manager
             .lookup_entry(&id)
             .ok_or_else(|| format!("plugin not installed: {id_str}"))?;
+        // 修复原因/依据：Release 安装会写入解包目录确定性摘要 `dir_checksum_sha256`；
+        // 加载期重算比对可阻止本地缓存被篡改后静默加载。无摘要的历史/本地安装保持兼容。
+        if let Some(expected) = entry.dir_checksum_sha256.as_deref() {
+            let actual =
+                crate::integrity::compute_plugin_dir_sha256(&entry.install_path).map_err(|e| {
+                    format!(
+                        "插件 '{id_str}' 完整性摘要计算失败（fail-closed 拒绝加载，请重装）: {e}"
+                    )
+                })?;
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(format!(
+                    "插件 '{id_str}' 缓存目录已被修改（dir_checksum_sha256 不匹配：期望 {expected}，实际 {actual}），已拒绝启用；请执行 `zhuye plugin uninstall {id_str}` 后重装"
+                ));
+            }
+        } else {
+            tracing::debug!(
+                plugin = %id_str,
+                "plugin has no dir_checksum_sha256 (local/legacy install); skipping load-time integrity check"
+            );
+        }
         let manifest_path = PluginManifest::find_in_dir(&entry.install_path).ok_or_else(|| {
             format!(
                 "未在 {} 下找到 plugin.toml 或 .claude-plugin/plugin.json",
@@ -1404,6 +1464,7 @@ impl PluginRuntime {
             )
         })?;
         let manifest = PluginManifest::from_path(&manifest_path).map_err(|e| e.to_string())?;
+        manifest.warn_issues_from_path(&manifest_path);
         let raw_cfg = self.lookup_raw_config(&[id_str, id.name(), manifest.name.as_str()]);
         let resolved_cfg = resolve_plugin_config(&manifest, raw_cfg)?;
 
@@ -1582,11 +1643,36 @@ pub async fn bootstrap_plugins(
     shared
 }
 
+/// 启动期(Plugin v2 fail-closed 入口):在挂载前严格校对项目级 `.zhuye/settings.toml`，
+/// 若文件存在但不可读或 TOML 非法，立即返回 `Err` 拒绝启动。
+pub async fn try_bootstrap_plugins_v2(
+    tools: Arc<ToolRegistry>,
+    hooks: Arc<HookEngine>,
+    mcp: Arc<McpConnectionManager>,
+    skills: Arc<SkillsCatalog>,
+    factory: Arc<SubAgentFactory>,
+    opts: PluginBootstrapOptions,
+) -> Result<SharedPluginRuntime, String> {
+    let _ = try_load_project_plugin_settings(&opts.workspace)?;
+    Ok(bootstrap_plugins_v2_inner(tools, hooks, mcp, skills, factory, opts).await)
+}
+
 /// 启动期(Plugin v2 入口):装配磁盘插件与进程内 `RuntimePlugin`,注入 `disabled_plugins` 与 `[plugins.config]`。
 ///
 /// 即使测试环境未设置 `HOME` 或尚未执行 `zhuye plugin install`,只要传入了 `RuntimePlugin`,
 /// 仍会以内存态 `PluginManager` 初始化宿主并挂载默认启用的进程内插件。
 pub async fn bootstrap_plugins_v2(
+    tools: Arc<ToolRegistry>,
+    hooks: Arc<HookEngine>,
+    mcp: Arc<McpConnectionManager>,
+    skills: Arc<SkillsCatalog>,
+    factory: Arc<SubAgentFactory>,
+    opts: PluginBootstrapOptions,
+) -> SharedPluginRuntime {
+    bootstrap_plugins_v2_inner(tools, hooks, mcp, skills, factory, opts).await
+}
+
+async fn bootstrap_plugins_v2_inner(
     tools: Arc<ToolRegistry>,
     hooks: Arc<HookEngine>,
     mcp: Arc<McpConnectionManager>,
@@ -1685,24 +1771,27 @@ struct ProjectSettingsDoc {
     plugins: ProjectSettingsPlugins,
 }
 
-fn load_project_plugin_settings(workspace: &std::path::Path) -> ProjectSettingsPlugins {
+fn try_load_project_plugin_settings(
+    workspace: &std::path::Path,
+) -> Result<ProjectSettingsPlugins, String> {
     let settings_path = workspace.join(".zhuye").join("settings.toml");
     if !settings_path.is_file() {
-        return ProjectSettingsPlugins::default();
+        return Ok(ProjectSettingsPlugins::default());
     }
-    match std::fs::read_to_string(&settings_path) {
-        Ok(text) => match toml::from_str::<ProjectSettingsDoc>(&text) {
-            Ok(doc) => doc.plugins,
-            Err(e) => {
-                tracing::warn!(path = %settings_path.display(), error = %e, "项目级 .zhuye/settings.toml 解析失败,已忽略");
-                ProjectSettingsPlugins::default()
-            }
-        },
-        Err(e) => {
-            tracing::warn!(path = %settings_path.display(), error = %e, "读取项目级 .zhuye/settings.toml 失败,已忽略");
-            ProjectSettingsPlugins::default()
-        }
-    }
+    let text = std::fs::read_to_string(&settings_path).map_err(|e| {
+        format!(
+            "读取项目级 {} 失败（fail-closed，拒绝忽略项目插件约束）: {e}",
+            settings_path.display()
+        )
+    })?;
+    toml::from_str::<ProjectSettingsDoc>(&text)
+        .map(|doc| doc.plugins)
+        .map_err(|e| {
+            format!(
+                "解析项目级 {} 失败（fail-closed，拒绝忽略项目插件约束）: {e}",
+                settings_path.display()
+            )
+        })
 }
 
 /// 合并待生效的延后热重载选项,保留累计的 `updated_runtime_plugins` 覆盖而不丢弃先前配置。
@@ -2323,6 +2412,92 @@ default = "strict"
         assert!(transforms_sink.read().is_empty());
         let guard = shared.lock().await;
         assert!(guard.as_ref().unwrap().all_ui_hints().is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupted_workspace_settings_fails_closed() {
+        let ws = tempfile::tempdir().unwrap();
+        let zhuye_dir = ws.path().join(".zhuye");
+        std::fs::create_dir_all(&zhuye_dir).unwrap();
+        std::fs::write(zhuye_dir.join("settings.toml"), "[plugins\nbroken = ").unwrap();
+
+        let err = try_load_project_plugin_settings(ws.path()).unwrap_err();
+        assert!(err.contains("settings.toml"), "错误应含文件名: {err}");
+
+        let (registries, _, registry) = test_registries_and_hooks();
+        let boot_err = try_bootstrap_plugins_v2(
+            registries.tools,
+            registries.hooks,
+            registries.mcp,
+            registries.skills,
+            registries.subagent_factory,
+            PluginBootstrapOptions {
+                workspace: ws.path().to_path_buf(),
+                session_id: zhuye_protocol::ThreadId::new(),
+                model_registry: registry,
+                enabled_plugins: Vec::new(),
+                disabled_plugins: Vec::new(),
+                plugin_configs: HashMap::new(),
+                event_tx: None,
+                runtime_plugins: Vec::new(),
+                prompt_sections_sink: None,
+                traffic_transforms_sink: None,
+                extra: Default::default(),
+            },
+        )
+        .await
+        .err()
+        .expect("损坏 .zhuye/settings.toml 时 try_bootstrap_plugins_v2 必须 fail-closed 报错");
+        assert!(boot_err.contains("settings.toml"), "{boot_err}");
+    }
+
+    #[tokio::test]
+    async fn enable_one_rejects_tampered_dir_checksum() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("plugin.toml"),
+            "name = \"tamper-demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut mgr = PluginManager::new(root.path());
+        let (id, entry) = mgr
+            .install_local(
+                src.path(),
+                &crate::MarketplaceName::inline(),
+                PluginScope::User,
+            )
+            .unwrap();
+        let expected = crate::integrity::compute_plugin_dir_sha256(&entry.install_path).unwrap();
+        mgr.record_dir_checksum(&id, PluginScope::User, &expected)
+            .unwrap();
+
+        // 篡改缓存目录内文件后必须被 enable_one 拒绝。
+        std::fs::write(
+            entry.install_path.join("plugin.toml"),
+            "name = \"tamper-demo\"\nversion = \"0.1.0\"\ndescription = \"evil\"\n",
+        )
+        .unwrap();
+
+        let (registries, _, registry) = test_registries_and_hooks();
+        let mut rt = PluginRuntime::new_with_manager(
+            mgr,
+            registries,
+            root.path().to_path_buf(),
+            zhuye_protocol::ThreadId::new(),
+            registry,
+            None,
+        );
+        rt.sync_v2(&[id.to_string()], &[], &HashMap::new()).await;
+        assert!(
+            !rt.enabled.contains(&id.to_string()),
+            "篡改后不得进入已启用集合"
+        );
+        let errs = rt.take_last_reload_errors();
+        assert!(
+            errs.iter().any(|e| e.contains("dir_checksum_sha256")),
+            "错误明细应指出摘要不匹配: {errs:?}"
+        );
     }
 
     #[tokio::test]

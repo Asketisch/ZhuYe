@@ -497,6 +497,10 @@ pub struct BackgroundBashSandbox {
     pub writable_dirs: Vec<PathBuf>,
     /// 出站网络开关(`[sandbox].allow_network`);`None` = 跟随 env。
     pub network: Option<bool>,
+    /// 出站域名白名单(`[sandbox].network_allowlist`),与前台 bash 同源。
+    pub network_allowlist: Vec<String>,
+    /// 是否在子进程沙箱无法内核级强制域名白名单时 fail-closed,与前台 bash 同源。
+    pub strict_network: bool,
     /// 会话级 `.git` 归属快照(`ToolContext.git_protection`),与前台
     /// bash 同源 —— 后台任务同样要能 commit agent 自建的仓库。
     pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
@@ -514,6 +518,8 @@ impl BackgroundBashSandbox {
             os_sandbox: ctx.os_sandbox,
             writable_dirs: ctx.os_sandbox_writable.clone(),
             network: ctx.os_sandbox_network,
+            network_allowlist: ctx.os_sandbox_network_allowlist.clone(),
+            strict_network: ctx.os_sandbox_strict_network,
             git_protection: ctx.git_protection.clone(),
             allow_git_write: ctx.allow_git_write,
             full_access_bare: ctx.is_explicit_full_access_bare(),

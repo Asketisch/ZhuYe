@@ -924,10 +924,10 @@ impl std::fmt::Debug for WasmHook {
 /// 协议兼容两套字段(wit 注释与 docs/plugins/overview.md 承诺「与 shell hook 的
 /// stdout 协议逐字段一致」,宿主必须兑现):
 /// - 决策键:`action`(wasm 原生)或 `decision`(shell 协议);
-/// - 取值:`allow` / `ok` / 缺省 / 未知 → Allow(hook 未表达拒绝,与
-///   shell 同保守口径;未知值记 warn 便于观测);
+/// - 取值:`allow` / `ok` / 缺省 → Allow(hook 未表达拒绝,保留空对象兼容性);
 ///   `deny` / `block` → Deny;`ask` → Ask;
 ///   `inject` / `message` → InjectMessage(内容键 `content` 回落 `reason`);
+///   未知值 → Deny(fail-closed,避免拼写错误静默放行);
 /// - wasm 扩展:`modify_args`(带 `args` 对象改写工具入参)。
 ///
 /// 非法 JSON → Deny(fail-closed,与 shell 的「非 JSON 当信息性输出放行」
@@ -1581,10 +1581,10 @@ mod decision_tests {
             HookDecision::InjectMessage(m) => assert_eq!(m.content, "c1"),
             other => panic!("{other:?}"),
         }
-        // action: deny(未知 action 值记 warn 后 allow,与 shell 同保守口径)。
+        // 未知 action 值 → Deny(fail-closed,避免拼写错误静默放行)。
         assert!(matches!(
             decision_from_json(r#"{"action":"weird"}"#, "h"),
-            HookDecision::Allow
+            HookDecision::Deny { .. }
         ));
         // modify_args:wasm 扩展。
         assert!(matches!(

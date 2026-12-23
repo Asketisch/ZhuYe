@@ -24,6 +24,7 @@ pub mod dependency;
 pub mod errors;
 pub mod harness_profile;
 pub mod identifier;
+pub mod integrity;
 pub mod loader;
 pub mod manager;
 pub mod manifest;
@@ -94,6 +95,7 @@ pub use runtime::{
     SharedPromptSectionsSink, SharedPromptTransformsSink, SharedSnapshotProvidersSink,
     SharedToolSpecTransformsSink, SharedTrafficTransformsSink, bootstrap_plugins,
     bootstrap_plugins_v2, empty_plugin_runtime, reload_plugins, reload_plugins_v2,
+    try_bootstrap_plugins_v2,
 };
 pub use skill_curator::SkillCuratorPlugin;
 pub use spill_locator::{FetchArtifactTool, SpillLocatorPlugin};

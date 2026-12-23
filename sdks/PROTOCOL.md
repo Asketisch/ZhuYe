@@ -323,6 +323,9 @@ hook 会在宿主 cwd 执行 `cargo test` 并否决 turn 完成,对嵌入方既�
 {"id": "", "msg": {"type": "error", "code": "invalid_submission", "message": "...", "details": {"line": "<截断预览>"}}}
 ```
 
-`code` 现有值:`invalid_submission` / `tool_name_invalid` / `tool_name_conflict`;
+`code` 现有值:`invalid_submission` / `tool_name_invalid` / `tool_name_conflict` / `plugin_disabled` / `plugin_control_failed` / `plugin_runtime_unavailable`;
 其余为 core 既有错误码(见 `ErrorEvent`)。错误事件不终止会话,客户端决定
 是否重试或关闭。
+
+- **stdin 单行长度上限**：`zhuye serve` 默认限制单条 JSONL 输入行为 `16 MiB`（可通过环境变量 `ZHUYE_SERVE_MAX_LINE_BYTES` 调整）。超限时停止累积缓冲并丢弃该行剩余字节直到 `\n`/EOF，发射 `code: "invalid_submission"` 错误事件后继续处理后续请求，避免单行撑爆内存。
+- **嵌套枚举兼容性**：Protocol v0 仅保证顶层 `Op` / `EventMsg` 变体非破坏追加；若事件载荷内的**嵌套枚举**（例如 `PluginUiSlot`）新增变体，仍钉扎旧版强类型定义的客户端在解码整帧时会失败（`WireEventMsg` 会将其降级为 `Unknown`）。因此下游客户端应与引擎同步升级或对嵌套字段采用容错解码。

@@ -237,3 +237,63 @@ def test_P6_cli_plugin_commands_support_bundled_plugins(sandbox) -> None:
     assert en.returncode == 0, en.stderr
     cfg2 = tomllib.loads((sandbox.home / ".zhuye" / "config.toml").read_text())
     assert "plan-mode" not in cfg2["plugins"].get("disabled_plugins", [])
+
+
+def test_P7_serve_plugin_control_plane_and_error_reporting(serve_session) -> None:
+    """P7: `set_plugin_enabled` / `update_plugin_config` / `reload_plugins` 返回真实快照并在失败时上报 error。"""
+    require_binary()
+    with serve_session(env={"ZHUYE_MODEL": "mock"}) as s:
+        s.wait_global(lambda e: e.get("msg", {}).get("type") == "session_configured")
+
+        # 1) 禁用内置插件并验证回发的 plugin_state。
+        dis_id = s.send({"type": "set_plugin_enabled", "plugin_id": "goal-mode", "enabled": False})
+        ev_dis = s.wait_event(dis_id, "plugin_state")
+        assert "goal-mode" in ev_dis["msg"]["disabled_plugins"], ev_dis
+        assert "goal-mode" not in ev_dis["msg"]["active_plugins"], ev_dis
+
+        # 2) 重新启用内置插件不应产生假错误。
+        en_id = s.send({"type": "set_plugin_enabled", "plugin_id": "goal-mode", "enabled": True})
+        ev_en = s.wait_event(en_id, "plugin_state")
+        assert "goal-mode" in ev_en["msg"]["active_plugins"], ev_en
+        en_errs = [e for e in s.all_events() if e.get("id") == en_id and e.get("msg", {}).get("type") == "error"]
+        assert not en_errs, f"重新启用内置插件不应产生假错误: {en_errs}"
+
+        # 3) 更新配置与立即重载均应回发 plugin_state。
+        cfg_id = s.send({"type": "update_plugin_config", "plugin_name": "turn-meter", "config": {"enabled": True}, "replace": False})
+        ev_cfg = s.wait_event(cfg_id, "plugin_state")
+        assert ev_cfg["msg"]["profile"] == "standard", ev_cfg
+
+        rl_id = s.send({"type": "reload_plugins", "immediate": True})
+        ev_rl = s.wait_event(rl_id, "plugin_state")
+        assert "goal-mode" in ev_rl["msg"]["active_plugins"], ev_rl
+
+        # 4) 启用不存在的插件：必须先发 plugin_control_failed error 再回真实 plugin_state。
+        bad_id = s.send({"type": "set_plugin_enabled", "plugin_id": "no-such-plugin@inline", "enabled": True})
+        bad_state = s.wait_event(bad_id, "plugin_state")
+        bad_events = [e for e in s.all_events() if e.get("id") == bad_id]
+        bad_types = [e["msg"]["type"] for e in bad_events]
+        assert "error" in bad_types, f"启用不存在的插件必须发射 error: {bad_events}"
+        assert bad_types.index("error") < bad_types.index("plugin_state"), bad_types
+        err_ev = next(e for e in bad_events if e["msg"]["type"] == "error")
+        assert err_ev["msg"]["code"] == "plugin_control_failed", err_ev
+        assert "no-such-plugin@inline" in err_ev["msg"]["message"], err_ev
+        assert "no-such-plugin@inline" not in bad_state["msg"]["active_plugins"], bad_state
+
+
+def test_P8_serve_rejects_oversized_stdin_line_and_keeps_serving(serve_session) -> None:
+    """P8: `zhuye serve` 超限 JSONL 行回报 invalid_submission，且后续请求仍可正常应答。"""
+    require_binary()
+    with serve_session(env={"ZHUYE_MODEL": "mock", "ZHUYE_SERVE_MAX_LINE_BYTES": "256"}) as s:
+        s.wait_global(lambda e: e.get("msg", {}).get("type") == "session_configured")
+        oversized = '{"id":"big","op":{"type":"user_input","items":[{"type":"text","text":"' + ("x" * 512) + '"}]}}'
+        assert s._proc.stdin is not None
+        s._proc.stdin.write(oversized + "\n")
+        s._proc.stdin.flush()
+        err = s.wait_global(lambda e: e.get("msg", {}).get("type") == "error")
+        assert err["msg"]["code"] == "invalid_submission", err
+        assert err["msg"]["details"]["max_bytes"] == 256, err
+
+        # 超限行跳过后，会话应仍可处理正常请求。
+        ps = first_event(s.submit({"type": "query_plugins"}), "plugin_state")
+        assert ps is not None and ps["msg"]["profile"] == "standard"
+

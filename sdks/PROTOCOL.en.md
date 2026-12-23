@@ -405,6 +405,10 @@ running at shutdown, that turn ends with `turn_aborted`.
 ```
 
 Current values of `code`: `invalid_submission` /
-`tool_name_invalid` / `tool_name_conflict` / `plugin_disabled`; the rest are the core's
+`tool_name_invalid` / `tool_name_conflict` / `plugin_disabled` /
+`plugin_control_failed` / `plugin_runtime_unavailable`; the rest are the core's
 existing error codes (see `ErrorEvent`). Error events do not
 terminate the session; the client decides whether to retry or close.
+
+- **stdin line length limit**: `zhuye serve` caps each incoming JSONL line at `16 MiB` by default (configurable via `ZHUYE_SERVE_MAX_LINE_BYTES`). Oversized lines stop buffering, discard bytes through the next `\n`/EOF, emit `code: "invalid_submission"`, and keep serving subsequent requests.
+- **Nested enum compatibility**: Protocol v0 guarantees non-breaking appends for top-level `Op` / `EventMsg` variants only. Adding variants to **nested enums** inside event payloads (such as `PluginUiSlot`) is not wire-transparent to older strictly typed clients (`WireEventMsg` downgrades the entire frame to `Unknown`). Downstream clients should upgrade in lockstep with the engine or decode nested fields leniently.

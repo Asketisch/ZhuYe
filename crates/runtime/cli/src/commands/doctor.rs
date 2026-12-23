@@ -154,7 +154,10 @@ pub async fn run(check_network: bool, dump_config: bool) -> anyhow::Result<()> {
         Err(e) => println!("{WARN} sessions  list_sessions failed: {e}"),
     }
 
-    // ── 10. 集成桩(integration stubs,P2/P3)──
+    // ── 10. OS 沙箱状态(OS sandbox)──
+    check_sandbox(&cfg);
+
+    // ── 11. 集成桩(integration stubs,P2/P3)──
     check_integration_stubs(&cfg);
 
     println!();
@@ -360,6 +363,41 @@ fn check_integration_stubs(cfg: &zhuye_config::ZhuyeConfig) {
     println!("[stub]   security  {}", audit.summary);
 }
 
+/// 根据配置与环境变量构造诊断用 `OsSandbox`（与运行时 `apply_sandbox_config` / `bash` 同源口径）。
+fn build_doctor_sandbox(cfg: &zhuye_config::ZhuyeConfig) -> zhuye_sandbox::OsSandbox {
+    let mut sb = zhuye_sandbox::OsSandbox::from_env();
+    if let Some(on) = cfg.sandbox.os_level {
+        sb.enabled = on;
+    }
+    sb.writable_dirs = cfg.sandbox.writable_dirs.clone();
+    sb.allow_network = cfg.sandbox.allow_network;
+    sb = sb.with_network_allowlist(
+        cfg.sandbox.network_allowlist.clone(),
+        cfg.sandbox.strict_network,
+    );
+    sb.allow_git_write = cfg.sandbox.protect_git.is_some_and(|protect| !protect);
+    sb
+}
+
+/// 打印当前平台 OS 沙箱后端能力与风险提示（Windows 下显式提醒 fail-closed 现状）。
+fn check_sandbox(cfg: &zhuye_config::ZhuyeConfig) {
+    let sb = build_doctor_sandbox(cfg);
+    let status = sb.status();
+    let line = sb.status_line();
+    let icon = match status {
+        zhuye_sandbox::OsSandboxStatus::Seatbelt | zhuye_sandbox::OsSandboxStatus::Landlock => OK,
+        zhuye_sandbox::OsSandboxStatus::Disabled
+        | zhuye_sandbox::OsSandboxStatus::NoBackend
+        | zhuye_sandbox::OsSandboxStatus::WindowsJobObject => WARN,
+    };
+    println!("{icon} sandbox   {line}");
+    if matches!(status, zhuye_sandbox::OsSandboxStatus::WindowsJobObject) && sb.strict {
+        println!(
+            "         Windows strict 模式下 bash 将 fail-closed 拒绝执行；如需显式无隔离临时运行，请设 ZHUYE_SANDBOX_OS_LEVEL=0 或 ZHUYE_SANDBOX_STRICT=0。"
+        );
+    }
+}
+
 /// 已安装 / 已启用 plugin 摘要。
 fn check_plugins(cfg: &zhuye_config::ZhuyeConfig) {
     let enabled = cfg.plugins.enabled_plugins.len();
@@ -501,6 +539,7 @@ fn dump_effective_config(cfg: &zhuye_config::ZhuyeConfig) -> serde_json::Value {
         Err(_) => Vec::new(),
     };
 
+    let sandbox_status = build_doctor_sandbox(cfg).status_line();
     json!({
         "schema": "zhuye-dump-config/1",
         "version": env!("CARGO_PKG_VERSION"),
@@ -543,11 +582,15 @@ fn dump_effective_config(cfg: &zhuye_config::ZhuyeConfig) -> serde_json::Value {
             "disabled_plugins": cfg.plugins.disabled_plugins,
             "marketplaces": cfg.plugins.marketplaces.keys().cloned().collect::<Vec<_>>(),
         },
-        "sandbox": json!({
+        "sandbox": {
             "os_level": cfg.sandbox.os_level,
+            "status": sandbox_status,
             "allow_network": cfg.sandbox.allow_network,
+            "network_allowlist_count": cfg.sandbox.network_allowlist.len(),
+            "strict_network": cfg.sandbox.strict_network,
+            "protect_git": cfg.sandbox.protect_git,
             "writable_dirs_count": cfg.sandbox.writable_dirs.len(),
-        }),
+        },
         "token_budget": cfg.token_budget.as_ref().and_then(|t| t.session_total_tokens),
         "effort": cfg.resolve_reasoning_effort().map(|e| e.as_str()),
         "subagent_specs": cfg.subagents.len(),

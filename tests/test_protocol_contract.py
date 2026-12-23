@@ -267,6 +267,20 @@ class RepositoryGuards(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "快照 EventMsg 存在重复 wire 名")
         self.assertEqual(set(names), set(samples), "快照 EventMsg 与 events.json 样本表的变体集合不一致")
 
+    def test_coverage_md_events_json_count_matches_samples(self) -> None:
+        import re
+
+        samples = json.loads((ROOT / "tests/contracts/events.json").read_text(encoding="utf-8"))["events"]
+        coverage = (ROOT / "tests/COVERAGE.md").read_text(encoding="utf-8")
+        matches = re.findall(r"`tests/contracts/events\.json`\s+(\d+)\s*变体", coverage)
+        self.assertTrue(matches, "tests/COVERAGE.md 未找到 `tests/contracts/events.json` N 变体 表述")
+        for count in matches:
+            self.assertEqual(
+                int(count),
+                len(samples),
+                f"tests/COVERAGE.md 写作 events.json {count} 变体，实际样本表为 {len(samples)}",
+            )
+
     def test_snapshot_invariants(self) -> None:
         enums = self.snapshot["enums"]
         self.assertEqual(list(enums), list(shape.WIRE_ENUMS))
