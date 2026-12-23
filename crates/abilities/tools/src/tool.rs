@@ -509,6 +509,8 @@ pub struct BackgroundBashSandbox {
     /// 显式完全访问放行（`ApprovalPolicy::FullAccess` + `SandboxPolicy::FullAccess`），
     /// 允许保留 SSH/凭据环境用于 `git push` 等需本机认证的命令。
     pub full_access_bare: bool,
+    /// 命令来源（`ToolContext.command_origin`），用于 `UntrustedGate` 不可信来源强制沙箱闸门。
+    pub command_origin: Option<zhuye_sandbox::CommandOrigin>,
 }
 
 impl BackgroundBashSandbox {
@@ -523,7 +525,91 @@ impl BackgroundBashSandbox {
             git_protection: ctx.git_protection.clone(),
             allow_git_write: ctx.allow_git_write,
             full_access_bare: ctx.is_explicit_full_access_bare(),
+            command_origin: ctx.command_origin,
         }
+    }
+
+    /// 统一装配并校验前后台 bash 的 OS 沙箱策略（单一事实源）：
+    /// 1. 应用上下文覆盖与 env 基线；
+    /// 2. 非显式 `FullAccess` 时经过 `UntrustedGate`（防全局关闭绕过沙箱）；
+    /// 3. 执行 `enforce_or_fail` 与 `enforce_protected_paths` fail-closed 检查。
+    pub fn prepare_os_sandbox(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Result<zhuye_sandbox::OsSandbox, ToolError> {
+        let mut sandbox = match self.os_sandbox {
+            Some(on) => zhuye_sandbox::OsSandbox::with_enabled(on),
+            None => zhuye_sandbox::OsSandbox::from_env(),
+        };
+        if !self.writable_dirs.is_empty() {
+            sandbox.writable_dirs = self.writable_dirs.clone();
+        }
+        if let Some(net) = self.network {
+            sandbox.allow_network = net;
+        }
+        sandbox.network_allowlist = self.network_allowlist.clone();
+        sandbox.strict_network = self.strict_network;
+        sandbox.git_snapshot = self.git_protection.clone();
+        sandbox.allow_git_write = self.allow_git_write.unwrap_or(false);
+
+        if self.full_access_bare {
+            tracing::debug!(
+                "explicit FullAccess + SandboxPolicy::FullAccess: running without OS sandbox"
+            );
+            sandbox.enabled = false;
+            sandbox.strict = false;
+            sandbox.strict_paths = false;
+        } else {
+            // 修复原因/依据：此前后台 bash 未经过 UntrustedGate 与 enforce_protected_paths，
+            // 全局关闭沙箱或开启 strict_paths 时可借 run_in_background 走更弱隔离路径。
+            let origin = self
+                .command_origin
+                .unwrap_or(zhuye_sandbox::CommandOrigin::ModelAuthored);
+            let gate = zhuye_sandbox::UntrustedGate::from_env();
+            match gate.decide(origin) {
+                zhuye_sandbox::GateDecision::ForceSandbox => {
+                    if !sandbox.is_active() {
+                        tracing::warn!(
+                            origin = ?origin,
+                            "untrusted gate: forcing sandbox despite global off-switch"
+                        );
+                        let mut forced = zhuye_sandbox::OsSandbox::enabled(std::mem::take(
+                            &mut sandbox.writable_dirs,
+                        ));
+                        forced.allow_network = sandbox.allow_network;
+                        forced.network_allowlist = std::mem::take(&mut sandbox.network_allowlist);
+                        forced.strict_network = sandbox.strict_network;
+                        forced.protected_paths = std::mem::take(&mut sandbox.protected_paths);
+                        forced.strict_paths = sandbox.strict_paths;
+                        forced.git_snapshot = sandbox.git_snapshot.clone();
+                        forced.allow_git_write = sandbox.allow_git_write;
+                        sandbox = forced;
+                    }
+                    // 即使沙箱原本已启用，初始化失败也不能降级为裸执行。
+                    sandbox.strict = true;
+                }
+                zhuye_sandbox::GateDecision::Reject { reason } => {
+                    tracing::warn!(origin = ?origin, "untrusted gate: rejecting bare exec");
+                    return Err(ToolError::SandboxUnavailable { reason });
+                }
+                zhuye_sandbox::GateDecision::BareByOverride => {
+                    tracing::warn!(
+                        origin = ?origin,
+                        "untrusted gate: ZHUYE_UNTRUSTED_ALLOW_BARE=1 explicit override, running bare"
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Err(reason) = sandbox.enforce_or_fail() {
+            tracing::warn!(error = %reason, "sandbox fail-closed; refusing bare exec");
+            return Err(ToolError::SandboxUnavailable { reason });
+        }
+        if let Err(reason) = sandbox.enforce_protected_paths(workspace) {
+            tracing::warn!(error = %reason, "sandbox protected-path fail-closed; refusing bare exec");
+            return Err(ToolError::SandboxUnavailable { reason });
+        }
+        Ok(sandbox)
     }
 }
 

@@ -4,8 +4,8 @@
 
 > `zhuye` 二进制的子命令全量一览与用法。单一 `zhuye` 二进制由
 > `cli` crate 产出,共 26 个顶层子命令,**不含 `tui` 子命令**
-> (TUI 已拆至独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) /
-> [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)),
+> (TUI 已拆至独立仓库 [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) /
+> [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop)),
 > **也没有 `import` 子命令**。
 > 每个命令的完整参数以 `zhuye <命令> --help` 为准。
 
@@ -173,7 +173,7 @@ stdin 逐行读 `Submission`,stdout 逐行写 `Event`,stderr 是日志;
 
 ## 独立二进制与退出码
 
-- **ZhuYe-CLI / ZhuYe-Desktop**:交互界面位于独立仓库 [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) 与 [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop),核心仓库的 `zhuye`
+- **ZhuYe-CLI / ZhuYe-Desktop**:交互界面位于独立仓库 [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) 与 [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop),核心仓库的 `zhuye`
   不含 `tui` 子命令。
 - **`exec` 退出码**:`0` = 成功(headless Plan Mode 下完成 `ExitPlanMode` 且 `ManualApprove`,或 `Op::Interrupt` 退出亦为 `0`);`1` = 运行出错;`122` = headless Plan Mode 阻塞(未调 `ExitPlanMode` 直接文本结束或 `Revise` 拒审;见 [plan-mode.md](../architecture/plan-mode.md))。
 

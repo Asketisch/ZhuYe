@@ -266,6 +266,9 @@ impl PluginManager {
             path: install_path.clone(),
             source: e,
         })?;
+        // 修复原因/依据：本地安装（含 .tar.gz 解包）此前将 dir_checksum_sha256 写为 None，
+        // 导致加载期跳过完整性核对；copy_dir_all/unpack 已跳过符号链接，此处写入确定性基线摘要。
+        let dir_checksum_sha256 = crate::integrity::compute_plugin_dir_sha256(&install_path)?;
 
         let now = Utc::now();
         let entry = InstallationEntry {
@@ -276,7 +279,7 @@ impl PluginManager {
             last_updated: now,
             git_commit_sha: None,
             checksum_sha256: None,
-            dir_checksum_sha256: None,
+            dir_checksum_sha256: Some(dir_checksum_sha256),
         };
         self.state.upsert(id.clone(), entry.clone());
         self.save()?;

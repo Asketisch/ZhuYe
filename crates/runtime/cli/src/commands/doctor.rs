@@ -396,6 +396,11 @@ fn check_sandbox(cfg: &zhuye_config::ZhuyeConfig) {
             "         Windows strict 模式下 bash 将 fail-closed 拒绝执行；如需显式无隔离临时运行，请设 ZHUYE_SANDBOX_OS_LEVEL=0 或 ZHUYE_SANDBOX_STRICT=0。"
         );
     }
+    if sb.enabled && sb.allow_network && !sb.network_allowlist.is_empty() && !sb.strict_network {
+        println!(
+            "         提示: 已配置域名白名单但 strict_network=false，前后台 bash 仅经协作式本机代理拦截（直连 socket 或清空代理变量不受限）；如需 fail-closed 请设 sandbox.strict_network = true。"
+        );
+    }
 }
 
 /// 已安装 / 已启用 plugin 摘要。

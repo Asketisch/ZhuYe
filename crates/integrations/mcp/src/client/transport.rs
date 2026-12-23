@@ -653,23 +653,46 @@ pub fn validate_mcp_http_url(url_str: &str) -> Result<reqwest::Url, McpError> {
     Ok(parsed)
 }
 
-/// 在字面量校验后进一步解析 DNS（非 IP 字面量），防止域名指向云元数据或链路本地网段。
+/// 判断主机名是否为显式本地主机名（`localhost` 或 `*.localhost`）。
+fn is_explicit_localhost_host(host: &str) -> bool {
+    let normalized = host.trim().to_ascii_lowercase();
+    let normalized = normalized.trim_end_matches('.');
+    normalized == "localhost" || normalized.ends_with(".localhost")
+}
+
+/// 在字面量校验后进一步解析 DNS（非 IP 字面量）：
+/// - 显式 IP 字面量与 `localhost` / `*.localhost` 仅拒绝元数据/链路本地/未指定地址，保留显式本地/内网 MCP 兼容；
+/// - 其余域名若 DNS 解析失败直接 fail-closed 拒绝，且解析出的全部 A/AAAA 地址均须通过 `is_blocked_ip`（防 DNS rebinding 绕过到回环/RFC1918）。
 async fn validate_mcp_http_url_resolved(url_str: &str) -> Result<reqwest::Url, McpError> {
     let parsed = validate_mcp_http_url(url_str)?;
     let Some(host) = parsed.host_str() else {
         return Ok(parsed);
     };
-    if zhuye_tools::builtins::web::url_safety::parse_ip_literal(host).is_none()
-        && let Some(port) = parsed.port_or_known_default()
-        && let Ok(addrs) = tokio::net::lookup_host((host, port)).await
-    {
-        for addr in addrs {
-            let ip = addr.ip();
-            if zhuye_tools::builtins::web::url_safety::is_metadata_or_link_local_ip(&ip) {
-                return Err(McpError::ConfigInvalid(format!(
-                    "mcp http url host {host:?} resolved to blocked metadata/link-local address {ip}"
-                )));
-            }
+    if zhuye_tools::builtins::web::url_safety::parse_ip_literal(host).is_some() {
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        McpError::ConfigInvalid(format!("mcp http url missing port for host {host:?}"))
+    })?;
+    let explicit_local = is_explicit_localhost_host(host);
+    // 修复原因/依据：此前 `if let Ok(addrs)` 在 DNS 解析失败时静默放行，且解析结果仅拦
+    // 元数据/链路本地，公网 hostname 可解析至 127.0.0.1 / 10.x 实现 SSRF。
+    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+        McpError::ConfigInvalid(format!(
+            "mcp http url host {host:?} DNS resolution failed (fail-closed): {e}"
+        ))
+    })?;
+    for addr in addrs {
+        let ip = addr.ip();
+        let blocked = if explicit_local {
+            zhuye_tools::builtins::web::url_safety::is_metadata_or_link_local_ip(&ip)
+        } else {
+            zhuye_tools::builtins::web::url_safety::is_blocked_ip(&ip)
+        };
+        if blocked {
+            return Err(McpError::ConfigInvalid(format!(
+                "mcp http url host {host:?} resolved to blocked address {ip}"
+            )));
         }
     }
     Ok(parsed)
@@ -1515,5 +1538,28 @@ mod tests {
         assert!(is_allowed_mcp_redirect(false, &public));
         assert!(is_allowed_mcp_redirect(true, &loopback));
         assert!(!is_allowed_mcp_redirect(true, &meta));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_url_resolved_fails_closed_on_dns_error_and_checks_resolved_ips() {
+        // 显式 IP 字面量与 localhost 仍保留兼容性。
+        assert!(
+            validate_mcp_http_url_resolved("http://127.0.0.1:3000/mcp")
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_mcp_http_url_resolved("http://10.0.0.5:8080/mcp")
+                .await
+                .is_ok()
+        );
+        // 不可解析的非本地 hostname 必须 fail-closed 拒绝，不能静默跳过解析检查。
+        let err = validate_mcp_http_url_resolved("https://nonexistent.invalid/mcp")
+            .await
+            .expect_err("DNS 解析失败应 fail-closed 拒绝");
+        assert!(
+            matches!(err, McpError::ConfigInvalid(_)),
+            "预期 ConfigInvalid，实际: {err:?}"
+        );
     }
 }

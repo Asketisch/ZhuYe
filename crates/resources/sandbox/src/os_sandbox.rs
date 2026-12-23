@@ -1347,7 +1347,7 @@ mod landlock {
     );
     const _: () = assert!(
         ACCESS_FS_ENFORCED == ACCESS_FS_WRITE_ONLY | ACCESS_FS_TRUNCATE,
-        "必须覆盖读、写与直接截断"
+        "必须覆盖写与直接截断（不含读/执行）"
     );
 
     #[repr(C)]

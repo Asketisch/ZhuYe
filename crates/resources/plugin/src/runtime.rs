@@ -1436,9 +1436,10 @@ impl PluginRuntime {
         let entry = self
             .manager
             .lookup_entry(&id)
+            .cloned()
             .ok_or_else(|| format!("plugin not installed: {id_str}"))?;
-        // 修复原因/依据：Release 安装会写入解包目录确定性摘要 `dir_checksum_sha256`；
-        // 加载期重算比对可阻止本地缓存被篡改后静默加载。无摘要的历史/本地安装保持兼容。
+        // 修复原因/依据：加载期重算比对可阻止本地缓存被篡改后静默加载。
+        // 历史遗留无摘要条目采用首次加载 TOFU 回填基线摘要并显式告警，此后漂移即 fail-closed 拒载。
         if let Some(expected) = entry.dir_checksum_sha256.as_deref() {
             let actual =
                 crate::integrity::compute_plugin_dir_sha256(&entry.install_path).map_err(|e| {
@@ -1452,9 +1453,21 @@ impl PluginRuntime {
                 ));
             }
         } else {
-            tracing::debug!(
+            let baseline =
+                crate::integrity::compute_plugin_dir_sha256(&entry.install_path).map_err(|e| {
+                    format!(
+                        "插件 '{id_str}' 历史条目完整性基线计算失败（fail-closed 拒绝加载，请重装）: {e}"
+                    )
+                })?;
+            self.manager
+                .record_dir_checksum(&id, entry.scope, &baseline)
+                .map_err(|e| {
+                    format!("插件 '{id_str}' 历史条目基线摘要落盘失败（fail-closed 拒绝加载）: {e}")
+                })?;
+            tracing::warn!(
                 plugin = %id_str,
-                "plugin has no dir_checksum_sha256 (local/legacy install); skipping load-time integrity check"
+                dir_checksum_sha256 = %baseline,
+                "legacy/local plugin entry lacked dir_checksum_sha256; recorded baseline snapshot for future integrity checks"
             );
         }
         let manifest_path = PluginManifest::find_in_dir(&entry.install_path).ok_or_else(|| {
@@ -1657,10 +1670,13 @@ pub async fn try_bootstrap_plugins_v2(
     Ok(bootstrap_plugins_v2_inner(tools, hooks, mcp, skills, factory, opts).await)
 }
 
-/// 启动期(Plugin v2 入口):装配磁盘插件与进程内 `RuntimePlugin`,注入 `disabled_plugins` 与 `[plugins.config]`。
+/// 启动期(Plugin v2 兼容/测试入口):装配磁盘插件与进程内 `RuntimePlugin`,注入 `disabled_plugins` 与 `[plugins.config]`。
 ///
 /// 即使测试环境未设置 `HOME` 或尚未执行 `zhuye plugin install`,只要传入了 `RuntimePlugin`,
 /// 仍会以内存态 `PluginManager` 初始化宿主并挂载默认启用的进程内插件。
+///
+/// **注意**：此入口不会将损坏的项目级 `.zhuye/settings.toml` 转换为错误（仅限测试或兼容调用）；
+/// 生产入口（`exec` / `serve` / `ZhuyeBuilder`）**必须**使用 [`try_bootstrap_plugins_v2`] 做到 fail-closed。
 pub async fn bootstrap_plugins_v2(
     tools: Arc<ToolRegistry>,
     hooks: Arc<HookEngine>,
@@ -2494,6 +2510,83 @@ default = "strict"
             "篡改后不得进入已启用集合"
         );
         let errs = rt.take_last_reload_errors();
+        assert!(
+            errs.iter().any(|e| e.contains("dir_checksum_sha256")),
+            "错误明细应指出摘要不匹配: {errs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_one_backfills_missing_dir_checksum_and_rejects_subsequent_tamper() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("plugin.toml"),
+            "name = \"legacy-demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut mgr = PluginManager::new(root.path());
+        let (id, entry) = mgr
+            .install_local(
+                src.path(),
+                &crate::MarketplaceName::inline(),
+                PluginScope::User,
+            )
+            .unwrap();
+        // 模拟历史版本遗留：改写 installed_plugins.json 清空 dir_checksum_sha256 并重新加载。
+        let state_path = root.path().join("installed_plugins.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        let entries = json["plugins"][id.as_str()].as_array_mut().unwrap();
+        entries[0]["dir_checksum_sha256"] = serde_json::Value::Null;
+        std::fs::write(&state_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let mgr = PluginManager::load(root.path()).unwrap();
+        assert!(mgr.lookup_entry(&id).unwrap().dir_checksum_sha256.is_none());
+
+        let (registries, _, registry) = test_registries_and_hooks();
+        let mut rt = PluginRuntime::new_with_manager(
+            mgr,
+            registries,
+            root.path().to_path_buf(),
+            zhuye_protocol::ThreadId::new(),
+            registry,
+            None,
+        );
+        rt.sync_v2(&[id.to_string()], &[], &HashMap::new()).await;
+        assert!(
+            rt.enabled.contains(&id.to_string()),
+            "历史无摘要条目首次加载应回填基线并成功启用"
+        );
+        let reloaded = PluginManager::load(root.path()).unwrap();
+        let stored = reloaded.lookup_entry(&id).unwrap();
+        let expected = crate::integrity::compute_plugin_dir_sha256(&entry.install_path).unwrap();
+        assert_eq!(
+            stored.dir_checksum_sha256.as_deref(),
+            Some(expected.as_str()),
+            "首次加载应将基线 dir_checksum_sha256 持久化落盘"
+        );
+
+        // 二次篡改缓存目录后必须被 fail-closed 拒载。
+        std::fs::write(
+            entry.install_path.join("plugin.toml"),
+            "name = \"legacy-demo\"\nversion = \"0.1.0\"\ndescription = \"tampered\"\n",
+        )
+        .unwrap();
+        let (registries2, _, registry2) = test_registries_and_hooks();
+        let mut rt2 = PluginRuntime::new_with_manager(
+            reloaded,
+            registries2,
+            root.path().to_path_buf(),
+            zhuye_protocol::ThreadId::new(),
+            registry2,
+            None,
+        );
+        rt2.sync_v2(&[id.to_string()], &[], &HashMap::new()).await;
+        assert!(
+            !rt2.enabled.contains(&id.to_string()),
+            "回填基线后再篡改缓存目录必须拒载"
+        );
+        let errs = rt2.take_last_reload_errors();
         assert!(
             errs.iter().any(|e| e.contains("dir_checksum_sha256")),
             "错误明细应指出摘要不匹配: {errs:?}"

@@ -969,30 +969,9 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
         // 绝不回退裸 `sh -c`。此前后台路径完全绕过沙箱,模型可借
         // run_in_background 逃逸 OS 层限制。
         // workspace-write:可写目录与网络开关与前台同源 —— 此前只传
-        // 布尔,后台 bash 恒为「env 目录 + 禁网」,与前台不一致。
-        let mut sandbox = match sandbox_ctx.os_sandbox {
-            Some(on) => zhuye_sandbox::OsSandbox::with_enabled(on),
-            None => zhuye_sandbox::OsSandbox::from_env(),
-        };
-        if sandbox_ctx.full_access_bare {
-            sandbox.enabled = false;
-            sandbox.strict = false;
-            sandbox.strict_paths = false;
-        }
-        if !sandbox_ctx.writable_dirs.is_empty() {
-            sandbox.writable_dirs = sandbox_ctx.writable_dirs.clone();
-        }
-        if let Some(net) = sandbox_ctx.network {
-            sandbox.allow_network = net;
-        }
-        sandbox.network_allowlist = sandbox_ctx.network_allowlist.clone();
-        sandbox.strict_network = sandbox_ctx.strict_network;
-        // 会话级 `.git` 归属快照与 `.git` 写放行标记 —— 与前台 bash 同源。
-        sandbox.git_snapshot = sandbox_ctx.git_protection.clone();
-        sandbox.allow_git_write = sandbox_ctx.allow_git_write.unwrap_or(false);
-        sandbox
-            .enforce_or_fail()
-            .map_err(|reason| zhuye_protocol::ToolError::SandboxUnavailable { reason })?;
+        // v1.5 R2+M5:与前台 BashTool 共用 `prepare_os_sandbox` 单一事实源，
+        // 统一执行 `UntrustedGate`、`enforce_or_fail` 与 `enforce_protected_paths`。
+        let sandbox = sandbox_ctx.prepare_os_sandbox(&cwd)?;
         // 决定 (program, argv):Seatbelt → sandbox-exec 包裹(临时
         // profile 文件由任务进程结束后删除);Landlock → sh -c + pre_exec;
         // 非 strict 降级 → 裸 sh -c。
@@ -1149,6 +1128,7 @@ mod spawn_command_tests {
                 git_protection: None,
                 allow_git_write: None,
                 full_access_bare: false,
+                command_origin: None,
             };
             let id = spawner.spawn_bash(&cmd, workspace.path(), &policy).unwrap();
             let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1607,6 +1587,9 @@ mod spawn_command_tests {
 
         let mut protected_ctx = bare_ctx.clone();
         protected_ctx.allow_git_write = Some(false);
+        // 显式标为 UserAuthored，以免在无 Landlock 的 Linux VM 上提前被 UntrustedGate 拒绝，
+        // 从而单独验证 allow_git_write=false 时不进入 full_access_bare 且不透传 SSH_AUTH_SOCK。
+        protected_ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::UserAuthored);
         let protected_policy = zhuye_tools::BackgroundBashSandbox::from_context(&protected_ctx);
         assert!(
             !protected_policy.full_access_bare,
@@ -1685,6 +1668,8 @@ mod spawn_command_tests {
             git_protection: None,
             allow_git_write: None,
             full_access_bare: false,
+            // 显式标为 UserAuthored 仅测协作式代理 env 注入（ModelAuthored 拒绝裸跑见下方用例）。
+            command_origin: Some(zhuye_sandbox::CommandOrigin::UserAuthored),
         };
         let id = spawner
             .spawn_bash(
@@ -1712,6 +1697,61 @@ mod spawn_command_tests {
         assert!(
             out.contains("PROXY=http://127.0.0.1:") && out.contains("HTTPS=http://127.0.0.1:"),
             "后台 bash 开启 allow_network + allowlist 时必须注入本机回环代理: {out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_bash_enforces_untrusted_gate_when_os_sandbox_disabled() {
+        use zhuye_tools::TaskSpawner;
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _g = ENV_LOCK.lock().await;
+        let prior = std::env::var("ZHUYE_UNTRUSTED_ALLOW_BARE").ok();
+        unsafe {
+            std::env::set_var("ZHUYE_UNTRUSTED_ALLOW_BARE", "0");
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("escaped.txt");
+        let queue = Arc::new(BackgroundTaskQueue::new());
+        let spawner = CoreTaskSpawner::new(
+            queue.clone(),
+            Arc::new(parking_lot::RwLock::new(workspace.path().to_owned())),
+            CancellationToken::new(),
+        );
+        let policy = zhuye_tools::BackgroundBashSandbox {
+            os_sandbox: Some(false),
+            full_access_bare: false,
+            ..Default::default()
+        };
+        let cmd = format!("touch '{}'", marker.display());
+        let res = spawner.spawn_bash(&cmd, workspace.path(), &policy);
+        if let Ok(id) = res {
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let item = queue.snapshot().into_iter().find(|t| t.id == id).unwrap();
+                    if matches!(
+                        item.status,
+                        BackgroundTaskStatus::Completed | BackgroundTaskStatus::Failed
+                    ) {
+                        break item;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
+
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var("ZHUYE_UNTRUSTED_ALLOW_BARE", v),
+                None => std::env::remove_var("ZHUYE_UNTRUSTED_ALLOW_BARE"),
+            }
+        }
+        assert!(
+            !marker.exists(),
+            "全局 os_sandbox=false 且非 FullAccess 时后台 bash 不得绕过 UntrustedGate 写出工作区"
         );
     }
 }

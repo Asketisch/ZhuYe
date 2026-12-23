@@ -156,21 +156,35 @@ fn parse_decision_json_inner(
     // 此前各自手写扁平 match，既漏掉了多个 HookDecision 变体，也未约束递归深度。
     const MAX_COMBINED_DEPTH: usize = 8;
     if depth > MAX_COMBINED_DEPTH {
+        // 修复原因/依据：恶意或损坏的 hook 可能构造超深 `combined` 决策绕过内层 Deny；
+        // fail-closed 返回 Deny，避免退回 Allow 放行危险调用。
         tracing::warn!(
             hook = opts.hook_name,
             source = opts.source_label,
             depth,
-            "hook returned deeply nested combined decisions; treating as allow"
+            "hook returned deeply nested combined decisions; failing closed (deny)"
         );
-        return HookDecision::Allow;
+        return HookDecision::Deny {
+            reason: format!(
+                "{} '{}' exceeded max combined decision nesting depth ({MAX_COMBINED_DEPTH})",
+                opts.source_label, opts.hook_name
+            ),
+        };
     }
     if !v.is_object() {
+        // 修复原因/依据：决策已成功解析为 JSON 但非对象，属于畸形决策载荷，
+        // 按 fail-closed 原则返回 Deny（shell 空输出与非 JSON 文本信息性输出仍保持 Allow）。
         tracing::warn!(
             hook = opts.hook_name,
             source = opts.source_label,
-            "hook decision JSON value is not an object; treating as allow"
+            "hook decision JSON value is not an object; failing closed (deny)"
         );
-        return HookDecision::Allow;
+        return HookDecision::Deny {
+            reason: format!(
+                "{} '{}' returned non-object JSON decision",
+                opts.source_label, opts.hook_name
+            ),
+        };
     }
 
     // 动作字段优先级: action(wasm) -> decision(shell) -> type(HookDecision serde 标签)。
@@ -920,12 +934,29 @@ mod tests {
             ])
         );
 
-        // 超过最大嵌套深度的 combined 应安全收敛为 Allow，不发生栈溢出。
+        // 超过最大嵌套深度的 combined 应 fail-closed 收敛为 Deny，且不发生栈溢出。
         let mut deep = serde_json::json!({"action": "deny", "reason": "deep"});
         for _ in 0..10 {
             deep = serde_json::json!({"action": "combined", "decisions": [deep]});
         }
         let parsed_deep = parse_decision_json_value(&deep, opts);
-        assert!(!parsed_deep.resolve().denied());
+        assert!(
+            parsed_deep.resolve().denied(),
+            "超深 combined 应 fail-closed 返回 Deny: {parsed_deep:?}"
+        );
+
+        // 非对象顶层 JSON 决策同样应 fail-closed 返回 Deny。
+        for malformed in [
+            serde_json::json!(["deny"]),
+            serde_json::json!("deny"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+        ] {
+            let parsed = parse_decision_json_value(&malformed, opts);
+            assert!(
+                parsed.resolve().denied(),
+                "非对象 JSON {malformed} 应 fail-closed 返回 Deny: {parsed:?}"
+            );
+        }
     }
 }

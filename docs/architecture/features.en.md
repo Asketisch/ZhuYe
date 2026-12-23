@@ -355,7 +355,7 @@ Design in [docs/architecture/plan-mode.en.md](plan-mode.en.md).
 ### Known Boundaries
 
 - This repository's binary has no TUI subcommand. The interactive
-interface lives in the [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) / [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop) repository.
+interface lives in the [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) / [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop) repository.
 - Linux Landlock does not protect sensitive reads, and it cannot force nested
   sensitive paths inside a writable root to be read-only — Landlock merges
   rules bitwise, so write rights granted on a parent propagate to the nested

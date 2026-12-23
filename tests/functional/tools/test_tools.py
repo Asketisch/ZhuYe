@@ -12,6 +12,7 @@
 - T7 shell 拒绝规则覆盖换行与后台命令;
 - T8 OS 沙箱拒绝写入的错误退出码;
 - T9 macOS 真实 HOME 敏感目录读取保护;
+- T9b 默认 Auto 模式下 bash 读取凭证路径须触发人工审批(跨平台审批门守卫);
 - T10 stdout/stderr 同时截断后的失败退出码。
 - T29 后台 bash 任务:立即回执任务 id、完成输出回合边界注入模型上下文、
   background_status 查询与失败任务保留;
@@ -703,6 +704,48 @@ def test_T9_macOS沙箱保护真实HOME凭据路径(serve_session, mock_script, 
     assert end["is_error"] is True, end
     assert end["output"]["metadata"]["exit_code"] != 0, end
     assert "FAKE-SECRET-MUST-NOT-BE-READ" not in _tool_text(end)
+
+
+def test_T9b_Auto模式读取凭证路径需人工审批(serve_session, mock_script, sandbox) -> None:
+    """默认 Auto 模式下,bash 读取 ~/.kube/config 等未被 policy.rs 硬拒覆盖的凭证路径不得自动放行。
+
+    说明:
+    - `~/.ssh` / `~/.aws` / `~/.gnupg` 等已由 `policy.rs` 的 `risk_label:credential_export` 硬拒;
+    - `~/.kube` / `~/.docker` / `~/.config/gh` / `~/.netrc` / `~/.npmrc` / `~/.pypirc` / `~/.zhuye/secrets*`
+      等在修复 M4 前会以 `ReadOnly` 自动放行,修复后须触发审批门;
+    - 刻意使用无引号 `~/` 形式,避免含 `"` 或 `$` 被 `naive_argv` 先拦导致假绿;
+    - Linux Landlock 内核层敏感读隔离仍是已知限制(见 tests/COVERAGE.md)。
+    """
+    secret = sandbox.home / ".kube" / "config"
+    secret.parent.mkdir()
+    secret.write_text("FAKE-SECRET-AUTO-GATE")
+    script = mock_script([
+        json.dumps({"type": "tool_call", "name": "bash", "args": {"cmd": "cat ~/.kube/config"}}),
+        '{"type":"text","text":"done"}',
+    ])
+    seen: list[dict[str, Any]] = []
+    with serve_session(env={
+        "ZHUYE_MODEL": "mock",
+        "ZHUYE_MOCK_SCRIPT": str(script),
+        "ZHUYE_APPROVALS": "1",
+    }) as s:
+        sid = s.send({"type": "user_input", "items": [{"type": "text", "text": "测试凭证路径审批门"}]})
+
+        def respond(event: dict[str, Any]) -> None:
+            message = event.get("msg", {})
+            if message.get("type") == "approval_request":
+                seen.append(message)
+                s.send({
+                    "type": "tool_approval",
+                    "id": message["request_id"],
+                    "decision": {"deny": {"reason": "credential-read-denied"}},
+                })
+
+        events = s.collect(sid, timeout=DRAIN_TIMEOUT, on_event=respond)
+    end = _tool_end(events)
+    assert len(seen) == 1, f"默认 Auto 模式读取凭证路径必须触发审批请求: seen={seen} events={msg_types(events)}"
+    assert end["is_error"] is True, end
+    assert "FAKE-SECRET-AUTO-GATE" not in _tool_text(end)
 
 
 def test_T10_双流截断后保留失败退出码(serve_session, mock_script) -> None:

@@ -6,7 +6,7 @@
 > single `zhuye` binary is produced by the `cli` crate and has
 > 26 top-level subcommands, **no `tui` subcommand** (the TUI has been
 > split out into the separate repository
-> [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) / [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)), and **no
+> [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) / [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop)), and **no
 > `import` subcommand either**. For the complete parameter list of each
 > command,
 > use `zhuye <command> --help`.
@@ -202,8 +202,8 @@ publishing see [overview.en.md](../plugins/overview.en.md) and
 ## Standalone binaries & Exit Codes
 
 - **ZhuYe-CLI / ZhuYe-Desktop**: interactive interfaces live in the
-  separate [ZhuYe-CLI](https://github.com/Demon1019/ZhuYe-CLI) and
-  [ZhuYe-Desktop](https://github.com/Demon1019/ZhuYe-Desktop)
+  separate [ZhuYe-CLI](https://github.com/Asketisch/ZhuYe-CLI) and
+  [ZhuYe-Desktop](https://github.com/Asketisch/ZhuYe-Desktop)
   repositories; the `zhuye` binary in this framework repo has no `tui`
   subcommand.
 - **`exec` exit codes**: `0` = success (also `0` when headless Plan

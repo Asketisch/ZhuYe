@@ -19,7 +19,7 @@
 | `src/m4.rs` | `bootstrap_m4`：装配 `AgentDefinition`、`PromptBuilder`、skills、memory/notes、compactor 与 rollout |
 | `src/queue_driver.rs` | `start_queue_driver`：事件驱动多轮 FIFO + Goal 推进（经 `goal-mode:driver` 快照 SPI，无轮询） |
 | `src/coordinator.rs` | `apply_coordinator_from_config`、`bootstrap_m5` 与 `configure_plugin_subagents`（worktree 隔离校验） |
-| `src/security.rs` | `open_session_audit_log`、`resolve_secret_reference`（`secret://` 解析并强制写入脱敏 `AuditKind::SecretAccess` 记录） |
+| `src/security.rs` | `try_open_session_audit_log`（持久化会话 fail-closed）、遗留 `open_session_audit_log`（仅测试/兼容）与 `resolve_secret_reference`（`secret://` 解析并强制写入脱敏 `AuditKind::SecretAccess` 记录） |
 | `src/observability.rs` | `build_sanitizer`、`build_telemetry_sink` 与 `maybe_spawn_activity_logger` |
 | `src/side_channel.rs` | `build_side_channel_driver` 与 `SideChannelSecurity` |
 | `src/tools/` | 会话扩展工具实现：`CronTool` / `GoalTool` / `MemoryTool` / `PreferenceTool` / `QueueTool` |
@@ -29,7 +29,7 @@
 - **单源装配消除 `build` / `build_async` / `exec` 漂移**：所有入口均须通过 `extensions` 与 `default_runtime_plugins` 挂载工具与内置插件（包括 `mount_sync_bundled_plugins_with_selection` 同步分支）；新增默认插件必须同时在此登记，并在 `facade` 的 `default_plugins` 集成测试断言覆盖。
 - **仅承载交集，不引入单侧依赖**：本 crate 依赖 `core` 及其下层，绝不反向引用 `exec` / `facade` / `cli` / `py`，也不引入仅属于某单一入口的存储或 UI 依赖。
 - **Coordinator 隔离失败即拒派发**：`apply_coordinator_from_config` 探测 `git_root` 失败时登记 `set_worktree_isolation_error`，禁止静默回退共享工作区。
-- **密钥与审计同源**：`resolve_secret_reference` 绝不输出密钥明文；持久化审计目录打开失败时显式告警并回退 `in_memory_audit_log()`。
+- **密钥与审计同源**：`resolve_secret_reference` 绝不输出密钥明文；持久化会话入口（`exec`/`serve` 与 `rollout_enabled=true` 的 `Builder`）必须使用 `try_open_session_audit_log`，打开审计目录失败时 fail-closed 拒启（遗留 `open_session_audit_log` 仅保留测试/兼容）。
 - **挂载不无条件清空恢复前缀**：`SmartPromptPlugin::mount` 依赖 `model_call` 的 `capture_if_stale` 按键校验，不得在挂载期无条件 `invalidate_prompt_cache()`。
 
 ## 禁止事项

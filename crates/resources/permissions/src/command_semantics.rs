@@ -147,6 +147,13 @@ pub fn classify_shell_access(cmd: &str) -> AccessKind {
         }
     }
     if saw_non_empty {
+        // 修复原因/依据：此前 `classify_command` 将 15 项凭证后缀升级为 Risky（Medium），
+        // 但 `authorizer.rs` 在默认 `PermissionMode::Auto` 下不强制审批 Medium，导致
+        // `cat ~/.ssh/id_rsa` 等只读凭证命令无审批放行。此处仅针对凭证后缀禁止 auto-allow
+        // （不拦截 `/etc`、`/usr` 等系统目录，避免误伤 `cat /etc/os-release` 等排查命令）。
+        if SENSITIVE_CREDENTIAL_PATH_PATTERN.is_match(&cmd.to_ascii_lowercase()) {
+            return AccessKind::Unknown;
+        }
         AccessKind::ReadOnly
     } else {
         AccessKind::Unknown
@@ -198,20 +205,26 @@ static INTERPRETER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("interpreter pattern")
 });
 
-static SENSITIVE_PATH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    // 修复原因/依据：此前只匹配 `.ssh`，遗漏 `.aws` / `.gnupg` / `.kube` / `.zhuye/secrets`
-    // 等其余 14 项凭证路径。此处复用 `zhuye_sandbox::SENSITIVE_READ_SUFFIXES` 单一事实源
-    // 提升启发式风险等级至 Risky 以触发审批；注：命令行字符串匹配可被引号拆分/解释器绕过，
-    // 仅作审批风险提示，绝不替代 macOS Seatbelt 等 OS 级只读隔离。
+static SENSITIVE_CREDENTIAL_PATH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    // 复用 `zhuye_sandbox::SENSITIVE_READ_SUFFIXES` 单一事实源匹配 15 项家目录凭证路径。
+    // 注：命令行字符串匹配可被引号拆分/解释器绕过，仅作审批门控提示，绝不替代 macOS Seatbelt
+    // 等 OS 级只读隔离。
     let cred_suffixes = zhuye_sandbox::SENSITIVE_READ_SUFFIXES
         .iter()
         .map(|s| regex::escape(&s.to_ascii_lowercase()))
         .collect::<Vec<_>>()
         .join("|");
     let pattern = format!(
-        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys)(/|[[:space:]'"]|$)|(^|[[:space:]'"=])(~|\$home|\$\{{home\}}|/home/[^/[:space:]'"]+|/users/[^/[:space:]'"]+)/({cred_suffixes})(/|[[:space:]'"]|$)"#
+        r#"(^|[[:space:]'"=])(~|\$home|\$\{{home\}}|/home/[^/[:space:]'"]+|/users/[^/[:space:]'"]+)/({cred_suffixes})(/|[[:space:]'"]|$)"#
     );
-    Regex::new(&pattern).expect("sensitive path pattern")
+    Regex::new(&pattern).expect("sensitive credential path pattern")
+});
+
+static SENSITIVE_SYSTEM_PATH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(^|[[:space:]'"])(/etc|/var|/usr|/bin|/sbin|/boot|/dev|/proc|/sys)(/|[[:space:]'"]|$)"#,
+    )
+    .expect("sensitive system path pattern")
 });
 
 /// 对 shell 命令做启发式分级。管道/链式命令取各段中最严等级。
@@ -229,7 +242,8 @@ pub fn classify_command(cmd: &str) -> BashCommandClass {
         || trimmed.contains(">(")
         || trimmed.contains('\n');
     let invokes_interpreter = INTERPRETER_PATTERN.is_match(&lower);
-    let touches_sensitive_path = SENSITIVE_PATH_PATTERN.is_match(&lower);
+    let touches_sensitive_path = SENSITIVE_SYSTEM_PATH_PATTERN.is_match(&lower)
+        || SENSITIVE_CREDENTIAL_PATH_PATTERN.is_match(&lower);
 
     // 危险模式可能在管道分隔符两侧，先对整条命令扫一遍再判定复杂度短路。
     if DANGEROUS_PATTERNS.is_match(&lower) {
@@ -936,5 +950,25 @@ mod tests {
         assert_eq!(kind("some-custom-binary --flag"), AccessKind::Unknown);
         assert_eq!(classify_access(&[]), AccessKind::Unknown);
         assert_eq!(kind("/usr/bin/git status"), AccessKind::ReadOnly);
+    }
+
+    #[test]
+    fn credential_paths_are_not_auto_allowed_while_system_reads_stay_readonly() {
+        for suffix in zhuye_sandbox::SENSITIVE_READ_SUFFIXES {
+            for cmd in [
+                format!("cat ~/{suffix}"),
+                format!("cat /home/alice/{suffix}"),
+                format!("head /Users/bob/{suffix}"),
+            ] {
+                assert!(
+                    !classify_shell_access(&cmd).is_auto_allow(),
+                    "凭证路径命令 {cmd} 在 Auto 模式下不得自动放行"
+                );
+            }
+        }
+        // 系统只读排查命令不应被凭证路径守卫误伤。
+        assert_eq!(kind("cat /etc/os-release"), AccessKind::ReadOnly);
+        assert_eq!(kind("ls /usr/bin"), AccessKind::ReadOnly);
+        assert_eq!(kind("cat src/main.rs"), AccessKind::ReadOnly);
     }
 }

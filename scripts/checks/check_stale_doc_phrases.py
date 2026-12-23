@@ -61,6 +61,8 @@ STALE_PHRASES: list[tuple[str, str]] = [
     # 不存在的二进制命名模式:workspace 实际只有 zhuye / zhuye-eval-score 与
     # mock_*_server / mock_plugin_hook 测辅二进制,历史上不存在 zhuye-*-server
     (r"zhuye-\*-server", "workspace 不存在 zhuye-*-server 二进制;实际为 zhuye、zhuye-eval-score 与 mock_*_server / mock_plugin_hook 测辅二进制"),
+    # 已失效的旧 GitHub 组织名链接（404）
+    (r"github\.com/Demon1019/ZhuYe-", "旧组织名 Demon1019 已失效（HTTP 404），应改为 github.com/Asketisch/ZhuYe-"),
 ]
 
 # 豁免路径片段(归档 / 规划 / 历史轨迹文档允许冻结旧写法)。

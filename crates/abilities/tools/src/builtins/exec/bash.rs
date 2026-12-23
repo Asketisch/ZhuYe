@@ -448,85 +448,11 @@ impl Tool for BashTool {
         // 每 turn 下发)> env(`OsSandbox::from_env`)。
         // v1.x:`[sandbox].writable_dirs` / `allow_network` 经 ToolContext
         // 透传(此前框架内无消费方);空列表 / None 时维持 OsSandbox 自带的
-        // env 派生口径。
-        let mut sandbox = match ctx.os_sandbox {
-            Some(on) => zhuye_sandbox::OsSandbox::with_enabled(on),
-            None => zhuye_sandbox::OsSandbox::from_env(),
-        };
-        if !ctx.os_sandbox_writable.is_empty() {
-            sandbox.writable_dirs = ctx.os_sandbox_writable.clone();
-        }
-        if let Some(net) = ctx.os_sandbox_network {
-            sandbox.allow_network = net;
-        }
-        sandbox.network_allowlist = ctx.os_sandbox_network_allowlist.clone();
-        sandbox.strict_network = ctx.os_sandbox_strict_network;
-        // 会话级 `.git` 归属快照:agent 自建的空仓库全程可写(见
-        // zhuye_sandbox::GitProtectionSnapshot)。ForceSandbox 重建分支
-        // 随后照搬,保证强制沙箱不丢会话口径。
-        sandbox.git_snapshot = ctx.git_protection.clone();
-        sandbox.allow_git_write = ctx.allow_git_write.unwrap_or(false);
-        // v1.9 S2:不可信来源强制隔离闸门。模型/流程写的命令不受全局
-        // 沙箱开关约束 —— 后端可用时强制沙箱,后端不可用时拒绝执行。
-        // 例外：仅当用户明确确认 `ApprovalPolicy::FullAccess` 且协议层下发
-        // `SandboxPolicy::FullAccess`（`os_sandbox = Some(false)`），且未受
-        // `protect_git = true` / `subagent_scope` 限制时，尊重完全访问授权以支持 SSH/Keychain 认证与 `git push`。
-        let full_access_bare = ctx.is_explicit_full_access_bare();
-        if full_access_bare {
-            tracing::debug!(
-                "explicit FullAccess + SandboxPolicy::FullAccess: running without OS sandbox"
-            );
-            sandbox.enabled = false;
-            sandbox.strict = false;
-            sandbox.strict_paths = false;
-        } else {
-            let origin = ctx
-                .command_origin
-                .unwrap_or(zhuye_sandbox::CommandOrigin::ModelAuthored);
-            let gate = zhuye_sandbox::UntrustedGate::from_env();
-            match gate.decide(origin) {
-                zhuye_sandbox::GateDecision::ForceSandbox => {
-                    if !sandbox.is_active() {
-                        // 全局关闭时重建沙箱,保留可写目录与网络配置。
-                        warn!(origin = ?origin, "untrusted gate: forcing sandbox despite global off-switch");
-                        let mut forced = zhuye_sandbox::OsSandbox::enabled(std::mem::take(
-                            &mut sandbox.writable_dirs,
-                        ));
-                        forced.allow_network = sandbox.allow_network;
-                        forced.network_allowlist = std::mem::take(&mut sandbox.network_allowlist);
-                        forced.strict_network = sandbox.strict_network;
-                        forced.protected_paths = std::mem::take(&mut sandbox.protected_paths);
-                        forced.strict_paths = sandbox.strict_paths;
-                        forced.git_snapshot = sandbox.git_snapshot.clone();
-                        forced.allow_git_write = sandbox.allow_git_write;
-                        sandbox = forced;
-                    }
-                    // 即使沙箱原本已启用,初始化失败也不能降级为裸执行。
-                    sandbox.strict = true;
-                }
-                zhuye_sandbox::GateDecision::Reject { reason } => {
-                    warn!(origin = ?origin, "untrusted gate: rejecting bare exec");
-                    return Err(ToolError::SandboxUnavailable { reason });
-                }
-                zhuye_sandbox::GateDecision::BareByOverride => {
-                    warn!(origin = ?origin,
-                          "untrusted gate: ZHUYE_UNTRUSTED_ALLOW_BARE=1 explicit override, running bare");
-                }
-                _ => {}
-            }
-        }
-        // 严格模式 fail-closed:后端 / 初始化失败 → 直接报错,不裸执行。
-        if let Err(reason) = sandbox.enforce_or_fail() {
-            warn!(error = %reason, "sandbox fail-closed; refusing bare exec");
-            return Err(ToolError::SandboxUnavailable { reason });
-        }
-        // 敏感路径保护 fail-closed:宿主明确要求「某路径必须只读」,而当前
-        // 平台无法强制(Landlock 规则按位合并,可写根内的嵌套路径撤不掉
-        // 写权)→ 拒绝执行,不在无保护的情况下跑命令。
-        if let Err(reason) = sandbox.enforce_protected_paths(&workspace) {
-            warn!(error = %reason, "sandbox protected-path fail-closed; refusing bare exec");
-            return Err(ToolError::SandboxUnavailable { reason });
-        }
+        // 统一经 `BackgroundBashSandbox::prepare_os_sandbox` 装配 OS 沙箱并执行
+        // `UntrustedGate`、`enforce_or_fail` 与 `enforce_protected_paths`（与后台 bash 同源）。
+        let sandbox_cfg = crate::tool::BackgroundBashSandbox::from_context(&ctx);
+        let full_access_bare = sandbox_cfg.full_access_bare;
+        let mut sandbox = sandbox_cfg.prepare_os_sandbox(&workspace)?;
         // 决定 (program, argv):沙箱激活且为 Seatbelt → sandbox-exec 包裹;
         // 否则 → sh -c(Linux Landlock 在下方 pre_exec 应用)。
         // 注意:strict 模式下 `enforce_or_fail` 已确保 status 不会是

@@ -58,6 +58,13 @@ fn install_local_copies_plugin_into_cache() {
     );
     // JSON 落盘。
     assert!(plugins_root.join(INSTALLED_FILE).exists());
+    // 本地安装同样必须记录解包目录确定性摘要，防止加载期跳过完整性核对。
+    let expected = crate::integrity::compute_plugin_dir_sha256(&entry.install_path).unwrap();
+    assert_eq!(
+        entry.dir_checksum_sha256.as_deref(),
+        Some(expected.as_str()),
+        "install_local 应写入 dir_checksum_sha256"
+    );
 }
 
 #[test]

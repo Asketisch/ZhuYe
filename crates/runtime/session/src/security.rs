@@ -30,10 +30,10 @@ pub fn try_open_session_audit_log(audit_dir: Option<&Path>) -> std::io::Result<A
     AuditLog::open(dir).map(Arc::new)
 }
 
-/// 打开会话级审计日志：当提供 `audit_dir` 时打开 `<audit_dir>/audit.jsonl`，否则或打开失败时显式告警并回退内存日志。
+/// 遗留/测试兼容入口：打开会话级审计日志，打开失败时显式告警并回退内存日志。
 ///
-/// 持久化会话入口（`exec` / `serve` / `rollout_enabled=true` 的 `Builder`）应优先使用
-/// [`try_open_session_audit_log`] 做到 fail-closed。
+/// 生产持久化会话入口（`exec` / `serve` / `rollout_enabled=true` 的 `Builder`）**必须**使用
+/// [`try_open_session_audit_log`] 做到 fail-closed，禁止静默降级丢失审计链。
 pub fn open_session_audit_log(audit_dir: Option<&Path>) -> Arc<AuditLog> {
     let Some(dir) = audit_dir else {
         return in_memory_audit_log();
