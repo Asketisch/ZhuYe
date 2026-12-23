@@ -58,6 +58,11 @@ impl ModelRoutingHook {
             return;
         };
         let provider = target_spec.split_once('/').map_or(target_spec, |(p, _)| p);
+        // 尊重用户通过 `[active].credential` 显式钉住的凭据：不覆写或清除 global preferred，
+        // 冷却期自动临时回落与恢复回归交由 `ModelRegistry::next_for` 处理。
+        if self.config.pinned_credential_provider.as_deref() == Some(provider) {
+            return;
+        }
         let clients = reg.all_clients(provider);
         if clients.len() <= 1 {
             return;
@@ -186,15 +191,21 @@ impl ModelRoutingHook {
         if let Some(routed) = self.config.complexity.get(&effort) {
             let routed = routed.trim();
             if !routed.is_empty() && routed != model_spec {
-                self.apply_credential_strategy(routed);
-                return HookDecision::SwitchModel {
-                    model_spec: routed.to_string(),
-                    effort: None,
-                    reason: format!("complexity_route:{effort:?}"),
-                };
+                let target_ok = self
+                    .registry
+                    .as_ref()
+                    .is_none_or(|reg| reg.next_for(routed, &[]).is_some());
+                if target_ok {
+                    self.apply_credential_strategy(routed);
+                    return HookDecision::SwitchModel {
+                        model_spec: routed.to_string(),
+                        effort: None,
+                        reason: format!("complexity_route:{effort:?}"),
+                    };
+                }
             }
             if !routed.is_empty() {
-                // 已命中显式 effort 映射且等于当前模型 → 保持不变,不再被启发式改走。
+                // 已命中显式 effort 映射（等于当前模型，或目标不可用时保底留在当前模型）→ 不再被启发式改走。
                 self.apply_credential_strategy(model_spec);
                 return HookDecision::Allow;
             }
@@ -852,5 +863,65 @@ mod tests {
             }
             other => panic!("熔断 Open 后期望 SwitchModel，实际 {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn pinned_credential_is_not_overwritten_and_complexity_skips_unhealthy_target() {
+        use zhuye_llm::{CredentialPool, ModelRegistry, PoolEntry, providers::MockClient};
+
+        let reg = Arc::new(ModelRegistry::new());
+        reg.register_pool(
+            "provider-p",
+            CredentialPool {
+                entries: vec![
+                    PoolEntry {
+                        client: Arc::new(MockClient::new()),
+                        label: "pinned".into(),
+                        weight: 1,
+                    },
+                    PoolEntry {
+                        client: Arc::new(MockClient::new()),
+                        label: "other".into(),
+                        weight: 1,
+                    },
+                ],
+            },
+        );
+        reg.set_preferred("provider-p", "pinned");
+
+        let mut cfg = ModelRoutingConfig {
+            strategy: RoutingStrategy::Rotate,
+            pinned_credential_provider: Some("provider-p".into()),
+            ..Default::default()
+        };
+        cfg.complexity
+            .insert(ReasoningEffortMirror::High, "missing/model".into());
+
+        let hook = ModelRoutingHook::new(cfg, Some(Arc::clone(&reg)), None);
+        let dec = hook
+            .handle(&HookEvent::BeforeModelCall {
+                model_spec: "provider-p/m1".into(),
+                effort: ReasoningEffortMirror::High,
+                iteration: 0,
+                prompt_chars: 10,
+                last_user_text: "hi".into(),
+                needs_tools: false,
+                recent_failures: 0,
+                visible_tools: Vec::new(),
+                max_iterations: 0,
+                force_final_answer: false,
+                ctx: test_ctx(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(dec, HookDecision::Allow),
+            "complexity 目标池不可用时必须保留当前模型"
+        );
+        assert_eq!(
+            reg.preferred_label("provider-p").as_deref(),
+            Some("pinned"),
+            "Rotate 策略不得清除用户显式钉住的凭据"
+        );
     }
 }

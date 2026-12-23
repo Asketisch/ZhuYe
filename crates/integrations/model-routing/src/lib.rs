@@ -144,8 +144,10 @@ impl RuntimePlugin for ModelRoutingPlugin {
             let cancel = ctx.cancel.clone();
             let mut event_tx = ctx.event_tx.clone();
             tasks.push(tokio::spawn(async move {
+                let period = Duration::from_secs(SMART_SWITCH_POLL_SECS);
                 let mut interval =
-                    tokio::time::interval(Duration::from_secs(SMART_SWITCH_POLL_SECS));
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut known_drained: HashSet<String> = HashSet::new();
                 loop {
                     tokio::select! {
