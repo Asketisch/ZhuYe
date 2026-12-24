@@ -279,6 +279,13 @@ impl AgentThread {
         Arc::clone(&self.cfg.plugin_interrupt_listeners)
     }
 
+    /// 获取供 `PluginRuntime` 写入回合起止监听器的共享句柄。
+    pub fn plugin_turn_listeners_handle(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Vec<Arc<dyn zhuye_tools::extension::SessionTurnListener>>>> {
+        Arc::clone(&self.cfg.plugin_turn_listeners)
+    }
+
     /// 获取供 `PluginRuntime` 同步写入生效插件能力快照的共享句柄。
     pub fn plugin_capabilities_handle(
         &self,

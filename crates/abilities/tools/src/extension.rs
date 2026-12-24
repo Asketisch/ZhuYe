@@ -254,3 +254,16 @@ pub trait SessionInterruptListener: Send + Sync {
     /// 当用户发起中断时通知扩展；`child_id` 为 `None` 表示整会话级中断。
     fn on_interrupt(&self, child_id: Option<&str>);
 }
+
+/// 会话回合起止监听器（供插件在回合开始前采集工作区基线、结束后回收临时状态）。
+#[async_trait]
+pub trait SessionTurnListener: Send + Sync {
+    /// 唯一监听器标识。
+    fn listener_id(&self) -> &str;
+
+    /// 回合开始前触发（携带本回合 `turn_id` 与当前有效工作区根目录）。
+    async fn on_turn_start(&self, _turn_id: TurnId, _workspace: &Path) {}
+
+    /// 回合结束（含正常完成、取消、错误或早退）后触发。
+    async fn on_turn_finish(&self, _turn_id: TurnId) {}
+}

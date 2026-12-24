@@ -14,7 +14,7 @@
 | `src/config_map.rs` | `apply_zhuye_config` / `apply_permission_layers` / `apply_sandbox_config`、`default_tool_registry*` 与 `resolve_prompt_guard` |
 | `src/plugins.rs` | `default_runtime_plugins`（16 项默认插件唯一清单）、`goal_mode_plugin_from_config`、`reload_runtime_plugins` 与 `thread_runtime_plugin_extras*` |
 | `src/extensions.rs` | `register_session_m4_tools`、`wire_cron_scheduler`、`wire_goal_queue_plugin*`、`mount_sync_bundled_plugins*` |
-| `src/bundled_plugins/` | 8 个默认内建有状态插件实现：`plan_mode` / `goal_mode` / `smart_prompt` / `deliverables` / `btw` / `arena` / `memory_curator` / `workflow_dag` |
+| `src/bundled_plugins/` | 8 个默认内建有状态插件实现：`plan_mode` / `goal_mode` / `smart_prompt` / `deliverables`（经 `SessionTurnListener` 记录回合起始 git 基线并在 `TurnSettled` 做差异对比）/ `btw` / `arena` / `memory_curator` / `workflow_dag` |
 | `src/hooks.rs` | `build_hook_engine`、`AgentsMdHook`（首轮注入用户级 + 项目级 `AGENTS.md`，单文件上限 32 KiB）与 `CrossSessionRecallHook` |
 | `src/m4.rs` | `bootstrap_m4`：装配 `AgentDefinition`、`PromptBuilder`、skills、memory/notes、compactor 与 rollout |
 | `src/queue_driver.rs` | `start_queue_driver`：事件驱动多轮 FIFO + Goal 推进（经 `goal-mode:driver` 快照 SPI，无轮询） |

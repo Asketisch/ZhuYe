@@ -531,6 +531,7 @@ fn mount_sync_runtime_plugins_inner(
     let mut state_snapshots = std::collections::HashMap::new();
     let mut mode_listeners = Vec::new();
     let mut interrupt_listeners = Vec::new();
+    let mut turn_listeners = Vec::new();
     let host_bridge = Some(thread.host_bridge());
     let approval_ctx = Some(Arc::new(thread_cfg.approval_context.clone()));
     let perm_mode = Some(Arc::clone(&thread_cfg.permission_mode));
@@ -679,6 +680,7 @@ fn mount_sync_runtime_plugins_inner(
                 }
                 mode_listeners.extend(contrib.mode_listeners);
                 interrupt_listeners.extend(contrib.interrupt_listeners);
+                turn_listeners.extend(contrib.turn_listeners);
                 if let Some(hints) = plugin.ui_hints()
                     && !hints.entries.is_empty()
                 {
@@ -701,6 +703,7 @@ fn mount_sync_runtime_plugins_inner(
     post_tool_settlements.sort_by(|a, b| a.settlement_id().cmp(b.settlement_id()));
     mode_listeners.sort_by(|a, b| a.listener_id().cmp(b.listener_id()));
     interrupt_listeners.sort_by(|a, b| a.listener_id().cmp(b.listener_id()));
+    turn_listeners.sort_by(|a, b| a.listener_id().cmp(b.listener_id()));
 
     let (sections_sink, transforms_sink) = crate::plugins::thread_plugin_sinks(thread);
     *sections_sink.write() = prompt_sections;
@@ -712,6 +715,7 @@ fn mount_sync_runtime_plugins_inner(
     *thread.plugin_state_snapshots_handle().write() = state_snapshots;
     *thread.plugin_mode_listeners_handle().write() = mode_listeners;
     *thread.plugin_interrupt_listeners_handle().write() = interrupt_listeners;
+    *thread.plugin_turn_listeners_handle().write() = turn_listeners;
     ui_hints_list.sort_by(|a, b| a.plugin.cmp(&b.plugin));
     let mut cap_snapshot = zhuye_plugin::compute_plugin_capabilities_snapshot(
         cfg.plugins.profile,

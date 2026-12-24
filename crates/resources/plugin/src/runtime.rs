@@ -31,7 +31,7 @@ use crate::native::{
     ExtensionHostBridge, ExtensionSnapshotProvider, LlmTrafficTransform, PermissionModeListener,
     PluginMountContext, PluginOpHandler, PluginToolTrust, PostToolSettlement,
     PromptSectionContributor, PromptTransform, RuntimePlugin, SessionInterruptListener,
-    ToolSpecTransform,
+    SessionTurnListener, ToolSpecTransform,
 };
 use crate::state::PluginScope;
 use crate::{PluginManager, default_plugins_root};
@@ -55,6 +55,8 @@ pub type SharedSnapshotProvidersSink =
 pub type SharedModeListenersSink = Arc<RwLock<Vec<Arc<dyn PermissionModeListener>>>>;
 /// 会话中断监听器共享写入槽。
 pub type SharedInterruptListenersSink = Arc<RwLock<Vec<Arc<dyn SessionInterruptListener>>>>;
+/// 会话回合起止监听器共享写入槽。
+pub type SharedTurnListenersSink = Arc<RwLock<Vec<Arc<dyn SessionTurnListener>>>>;
 /// 当前生效插件能力快照共享写入槽（供 `SessionConfigured` 握手前置广播与 `Op::QueryPlugins` 读取）。
 pub type SharedPluginCapabilitiesSink = Arc<RwLock<zhuye_protocol::PluginsConfiguredEvent>>;
 
@@ -68,6 +70,7 @@ pub struct RuntimePluginSinks {
     pub state_snapshots: Option<SharedSnapshotProvidersSink>,
     pub mode_listeners: Option<SharedModeListenersSink>,
     pub interrupt_listeners: Option<SharedInterruptListenersSink>,
+    pub turn_listeners: Option<SharedTurnListenersSink>,
     pub capabilities: Option<SharedPluginCapabilitiesSink>,
 }
 
@@ -211,6 +214,11 @@ struct MountedInterruptListener {
     listener: Arc<dyn SessionInterruptListener>,
 }
 
+struct MountedTurnListener {
+    plugin_name: String,
+    listener: Arc<dyn SessionTurnListener>,
+}
+
 struct MountedRuntimePlugin {
     config: serde_json::Value,
     config_fingerprint: u64,
@@ -255,6 +263,7 @@ pub struct PluginRuntime {
     state_snapshots: Arc<RwLock<Vec<MountedStateSnapshot>>>,
     mode_listeners: Arc<RwLock<Vec<MountedModeListener>>>,
     interrupt_listeners: Arc<RwLock<Vec<MountedInterruptListener>>>,
+    turn_listeners: Arc<RwLock<Vec<MountedTurnListener>>>,
     prompt_sections_sink: Option<SharedPromptSectionsSink>,
     traffic_transforms_sink: Option<SharedTrafficTransformsSink>,
     profile: zhuye_protocol::PluginProfile,
@@ -357,6 +366,7 @@ impl PluginRuntime {
             state_snapshots: Arc::new(RwLock::new(Vec::new())),
             mode_listeners: Arc::new(RwLock::new(Vec::new())),
             interrupt_listeners: Arc::new(RwLock::new(Vec::new())),
+            turn_listeners: Arc::new(RwLock::new(Vec::new())),
             prompt_sections_sink: None,
             traffic_transforms_sink: None,
             profile: zhuye_protocol::PluginProfile::Standard,
@@ -487,6 +497,16 @@ impl PluginRuntime {
         if let Some(ref sink) = self.extra_sinks.interrupt_listeners {
             let mut list: Vec<Arc<dyn SessionInterruptListener>> = self
                 .interrupt_listeners
+                .read()
+                .iter()
+                .map(|m| Arc::clone(&m.listener))
+                .collect();
+            list.sort_by(|a, b| a.listener_id().cmp(b.listener_id()));
+            *sink.write() = list;
+        }
+        if let Some(ref sink) = self.extra_sinks.turn_listeners {
+            let mut list: Vec<Arc<dyn SessionTurnListener>> = self
+                .turn_listeners
                 .read()
                 .iter()
                 .map(|m| Arc::clone(&m.listener))
@@ -1057,6 +1077,15 @@ impl PluginRuntime {
                         });
                     }
                 }
+                if !contrib.turn_listeners.is_empty() {
+                    let mut listeners = self.turn_listeners.write();
+                    for listener in contrib.turn_listeners {
+                        listeners.push(MountedTurnListener {
+                            plugin_name: name.to_string(),
+                            listener,
+                        });
+                    }
+                }
                 if !contrib.traffic_transforms.is_empty() {
                     let mut transforms = self.traffic_transforms.write();
                     for transform in contrib.traffic_transforms {
@@ -1162,6 +1191,10 @@ impl PluginRuntime {
         }
         {
             let mut listeners = self.interrupt_listeners.write();
+            listeners.retain(|l| l.plugin_name != name);
+        }
+        {
+            let mut listeners = self.turn_listeners.write();
             listeners.retain(|l| l.plugin_name != name);
         }
         {

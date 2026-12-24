@@ -77,8 +77,8 @@ pub use native::{
     PluginMountContext, PluginOpContext, PluginOpHandler, PluginToolTrust, PostToolSettlement,
     PostToolSettlementContext, PromptSectionContext, PromptSectionContributor, PromptTransform,
     PromptTransformContext, RuntimePlugin, RuntimePluginMetadata, SectionPlacement,
-    SessionInterruptListener, StreamDeltaUnmasker, ToolSpecTransform, TrafficTransformError,
-    compute_sections_fingerprint,
+    SessionInterruptListener, SessionTurnListener, StreamDeltaUnmasker, ToolSpecTransform,
+    TrafficTransformError, compute_sections_fingerprint,
 };
 pub use privacy_masking::{PrivacyMaskingConfig, PrivacyMaskingPlugin, PrivacyVault};
 pub use release::{
@@ -93,9 +93,9 @@ pub use runtime::{
     SharedInterruptListenersSink, SharedModeListenersSink, SharedOpHandlersSink,
     SharedPluginCapabilitiesSink, SharedPluginRuntime, SharedPostToolSettlementsSink,
     SharedPromptSectionsSink, SharedPromptTransformsSink, SharedSnapshotProvidersSink,
-    SharedToolSpecTransformsSink, SharedTrafficTransformsSink, bootstrap_plugins,
-    bootstrap_plugins_v2, empty_plugin_runtime, reload_plugins, reload_plugins_v2,
-    try_bootstrap_plugins_v2,
+    SharedToolSpecTransformsSink, SharedTrafficTransformsSink, SharedTurnListenersSink,
+    bootstrap_plugins, bootstrap_plugins_v2, empty_plugin_runtime, reload_plugins,
+    reload_plugins_v2, try_bootstrap_plugins_v2,
 };
 pub use skill_curator::SkillCuratorPlugin;
 pub use spill_locator::{FetchArtifactTool, SpillLocatorPlugin};

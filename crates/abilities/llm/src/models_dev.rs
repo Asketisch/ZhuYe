@@ -177,11 +177,22 @@ fn parse_api_cost(c: Option<&ApiCost>) -> Option<ModelCost> {
         return None;
     }
     let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0);
+    let cache_read = clean_opt(c.cache_read);
+    let cache_write = clean_opt(c.cache_write);
+    // 修复原因/依据:远端 models.dev 中全 0 费率常为占位/捆绑未公开定价，若返回 Some(0.0)
+    // 会导致计费与界面误展示为 $0.0000；本地免费模型（如 Ollama）由 pricing.rs 静态表显式兜底。
+    if input == 0.0
+        && output == 0.0
+        && cache_read.unwrap_or(0.0) == 0.0
+        && cache_write.unwrap_or(0.0) == 0.0
+    {
+        return None;
+    }
     Some(ModelCost {
         input,
         output,
-        cache_read: clean_opt(c.cache_read),
-        cache_write: clean_opt(c.cache_write),
+        cache_read,
+        cache_write,
     })
 }
 
@@ -808,5 +819,30 @@ mod tests {
         let (at, catalog) = read_cache(&path).expect("cache must round-trip");
         assert_eq!(at, 1_700_000_000);
         assert_eq!(catalog.get("m").context_window, Some(64_000));
+    }
+
+    #[test]
+    fn all_zero_remote_cost_is_treated_as_unpriced() {
+        let catalog = api(r#"{
+              "p1": { "models": {
+                "free-placeholder": { "cost": { "input": 0, "output": 0 } },
+                "free-with-cache-zero": { "cost": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 } },
+                "paid-model": { "cost": { "input": 1.0, "output": 4.0 } },
+                "mixed-model": { "cost": { "input": 0, "output": 0 } }
+              } },
+              "p2": { "models": {
+                "mixed-model": { "cost": { "input": 0.5, "output": 2.0 } }
+              } }
+            }"#);
+        assert_eq!(catalog.cost_for("p1/free-placeholder"), None);
+        assert_eq!(catalog.cost_for("p1/free-with-cache-zero"), None);
+        assert_eq!(
+            catalog.cost_for("p1/paid-model").map(|c| c.input),
+            Some(1.0)
+        );
+        assert_eq!(
+            catalog.cost_for("p2/mixed-model").map(|c| c.input),
+            Some(0.5)
+        );
     }
 }

@@ -43,6 +43,7 @@
 | `src/checkpoint/` | `snapshot`（下沉 git） / `checkpoint_tool` / `worktree` |
 | `src/interaction/` | `human_input` / `plan_approval` / `pending_subagent`（在飞异步子代理登记表） |
 | `src/execution/` | `code_mode`（`experimental` 门控）/ `child_process`（进程组隔离）/ `remote` / `office` |
+| `src/extension.rs` | 运行时插件扩展 trait（含回合起始/结束监听 `SessionTurnListener`） |
 
 ## 在飞异步子代理登记表（`src/interaction/pending_subagent.rs`）
 

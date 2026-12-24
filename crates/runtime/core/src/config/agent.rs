@@ -379,6 +379,9 @@ pub struct AgentConfig {
     /// Plugin v2 挂载的会话中断监听器集合（由 `Op::Interrupt` 触发）。
     pub plugin_interrupt_listeners:
         Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::SessionInterruptListener>>>>,
+    /// Plugin v2 挂载的回合起止监听器集合（供交付物插件在回合开始前采集工作区基线）。
+    pub plugin_turn_listeners:
+        Arc<RwLock<Vec<Arc<dyn zhuye_tools::extension::SessionTurnListener>>>>,
     /// 当前会话生效的插件能力快照（由 `PluginRuntime` 写入，供握手广播与 `Op::QueryPlugins` 返回）。
     pub plugin_capabilities: Arc<RwLock<zhuye_protocol::PluginsConfiguredEvent>>,
     /// 回合生命周期监听器集合（用于同步插件宿主在途回合状态）。
@@ -585,6 +588,7 @@ impl AgentConfig {
             plugin_state_snapshots: Arc::new(RwLock::new(HashMap::new())),
             plugin_mode_listeners: Arc::new(RwLock::new(Vec::new())),
             plugin_interrupt_listeners: Arc::new(RwLock::new(Vec::new())),
+            plugin_turn_listeners: Arc::new(RwLock::new(Vec::new())),
             plugin_capabilities: Arc::new(RwLock::new(
                 zhuye_protocol::PluginsConfiguredEvent::default(),
             )),

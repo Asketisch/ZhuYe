@@ -356,8 +356,13 @@ pub(super) async fn handle_user_input(
             async move {
                 let _serial_guard = serial_guard;
                 let lifecycle_hooks = shared_turn.cfg.turn_lifecycle_hooks.read().clone();
+                let turn_listeners = shared_turn.cfg.plugin_turn_listeners.read().clone();
+                let turn_workspace = shared_turn.cfg.current_workspace();
                 for hook in &lifecycle_hooks {
                     hook.on_turn_start(shared_turn.session_id).await;
+                }
+                for listener in &turn_listeners {
+                    listener.on_turn_start(turn_id, &turn_workspace).await;
                 }
 
                 run_spawned_turn_body(
@@ -377,6 +382,9 @@ pub(super) async fn handle_user_input(
                 )
                 .await;
 
+                for listener in &turn_listeners {
+                    listener.on_turn_finish(turn_id).await;
+                }
                 for hook in &lifecycle_hooks {
                     hook.on_turn_finish(shared_turn.session_id).await;
                 }

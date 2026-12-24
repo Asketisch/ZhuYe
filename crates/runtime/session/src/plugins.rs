@@ -241,6 +241,7 @@ pub fn thread_runtime_plugin_extras_with_selection(
             state_snapshots: Some(thread.plugin_state_snapshots_handle()),
             mode_listeners: Some(thread.plugin_mode_listeners_handle()),
             interrupt_listeners: Some(thread.plugin_interrupt_listeners_handle()),
+            turn_listeners: Some(thread.plugin_turn_listeners_handle()),
             capabilities: Some(thread.plugin_capabilities_handle()),
         },
         extra_prompt_dirs: tcfg.m4.as_ref().map_or_default(|m| m.prompt_dirs.clone()),

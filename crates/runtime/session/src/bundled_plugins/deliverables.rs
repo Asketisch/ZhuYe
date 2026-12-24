@@ -5,20 +5,20 @@
 //!    `git diff --numstat`，仅当存在真实工作区变更或显式交付路径时，通过
 //!    [`HookDecision::EmitEvent`] 发送 [`EventMsg::WorkspaceChanges`]。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use zhuye_hooks::{Hook, HookDecision, HookError, HookEvent, HookEventKind};
 use zhuye_plugin::{
     PluginContributions, PluginMountContext, PluginToolTrust, PluginUiHintEntry, PluginUiHints,
-    PluginUiSlot, RuntimePlugin,
+    PluginUiSlot, RuntimePlugin, SessionTurnListener,
 };
 use zhuye_protocol::{
-    ContentBlock, EventMsg, PermissionMode, ToolError, ToolOutput, WorkspaceChangeFile,
+    ContentBlock, EventMsg, PermissionMode, ToolError, ToolOutput, TurnId, WorkspaceChangeFile,
     WorkspaceChangeKind, WorkspaceChangesEvent,
 };
 use zhuye_tools::{Tool, ToolContext};
@@ -193,7 +193,7 @@ async fn run_git_bounded(workspace: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn parse_porcelain_z(raw: &str) -> Vec<(String, WorkspaceChangeKind)> {
+fn parse_porcelain_z_with_status(raw: &str) -> Vec<(String, String, WorkspaceChangeKind)> {
     let mut out = Vec::new();
     let mut entries = raw.split('\0').filter(|s| !s.is_empty());
     while let Some(entry) = entries.next() {
@@ -216,9 +216,155 @@ fn parse_porcelain_z(raw: &str) -> Vec<(String, WorkspaceChangeKind)> {
         } else {
             WorkspaceChangeKind::Modified
         };
-        out.push((path.replace('\\', "/"), kind));
+        out.push((path.replace('\\', "/"), status.to_string(), kind));
     }
     out
+}
+
+/// 确定性 64 位 FNV-1a 摘要，用于进程内回合起始/结算基线指纹对比。
+fn fnv1a_hash(chunks: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for chunk in chunks {
+        for &b in *chunk {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn fingerprint_worktree_entry(path: &Path) -> u64 {
+    use std::io::Read;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return fnv1a_hash(&[b"missing"]);
+    };
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path).map_or_default(|p| p.to_string_lossy().into_owned());
+        return fnv1a_hash(&[b"symlink:", target.as_bytes()]);
+    }
+    if !meta.file_type().is_file() {
+        return fnv1a_hash(&[b"other"]);
+    }
+    const MAX_HASH_BYTES: u64 = 512 * 1024;
+    if meta.len() > MAX_HASH_BYTES {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0u128, |d| d.as_nanos());
+        return fnv1a_hash(&[b"large:", &meta.len().to_le_bytes(), &mtime.to_le_bytes()]);
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return fnv1a_hash(&[b"unreadable"]);
+    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if std::io::Read::take(file, MAX_HASH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return fnv1a_hash(&[b"read_err"]);
+    }
+    fnv1a_hash(&[b"file:", &bytes])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaselineEntry {
+    status: String,
+    fingerprint: u64,
+}
+
+type GitBaseline = HashMap<String, BaselineEntry>;
+
+const MAX_TRACKED_BASELINES: usize = 32;
+
+#[derive(Default)]
+struct BaselineStore {
+    order: VecDeque<TurnId>,
+    entries: HashMap<TurnId, Option<GitBaseline>>,
+}
+
+impl BaselineStore {
+    fn insert(&mut self, turn_id: TurnId, snapshot: Option<GitBaseline>) {
+        if !self.entries.contains_key(&turn_id) {
+            self.order.push_back(turn_id);
+        }
+        self.entries.insert(turn_id, snapshot);
+        while self.order.len() > MAX_TRACKED_BASELINES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn take(&mut self, turn_id: &TurnId) -> Option<Option<GitBaseline>> {
+        self.order.retain(|id| id != turn_id);
+        self.entries.remove(turn_id)
+    }
+
+    fn remove(&mut self, turn_id: &TurnId) {
+        self.take(turn_id);
+    }
+}
+
+async fn capture_git_snapshot(
+    workspace: &Path,
+) -> Option<(Vec<(String, WorkspaceChangeKind)>, GitBaseline)> {
+    let raw = run_git_bounded(workspace, &["status", "--porcelain=v1", "-z"]).await?;
+    let parsed = parse_porcelain_z_with_status(&raw);
+    let staged_paths: Vec<&str> = parsed
+        .iter()
+        .filter(|(_, st, _)| {
+            let mut chars = st.chars();
+            matches!(chars.next(), Some(c) if c != ' ' && c != '?')
+        })
+        .map(|(rel, _, _)| rel.as_str())
+        .collect();
+    let staged_diffs = if staged_paths.is_empty() {
+        HashMap::new()
+    } else {
+        let mut args = vec!["diff", "--cached", "--no-color", "--"];
+        args.extend(staged_paths);
+        run_git_bounded(workspace, &args)
+            .await
+            .map_or_default(|d| split_batched_git_diff(&d, 64 * 1024))
+    };
+    let mut map = HashMap::with_capacity(parsed.len());
+    let mut entries = Vec::with_capacity(parsed.len());
+    for (rel, status, kind) in parsed {
+        let wt_hash = fingerprint_worktree_entry(&workspace.join(&rel));
+        let fingerprint = match staged_diffs.get(&rel) {
+            Some(diff) => fnv1a_hash(&[&wt_hash.to_le_bytes(), b"|idx:", diff.as_bytes()]),
+            None => wt_hash,
+        };
+        map.insert(
+            rel.clone(),
+            BaselineEntry {
+                status,
+                fingerprint,
+            },
+        );
+        entries.push((rel, kind));
+    }
+    Some((entries, map))
+}
+
+fn diff_entries_against_baseline(
+    current_entries: Vec<(String, WorkspaceChangeKind)>,
+    current_map: &GitBaseline,
+    baseline: Option<&GitBaseline>,
+) -> Vec<(String, WorkspaceChangeKind)> {
+    // 修复原因/依据:缺失基线或回合起始采集超时时，不能把工作区既有脏文件误归因给本轮。
+    let Some(base) = baseline else {
+        return Vec::new();
+    };
+    current_entries
+        .into_iter()
+        .filter(|(rel, _)| match (base.get(rel), current_map.get(rel)) {
+            (Some(b), Some(c)) => b != c,
+            (None, Some(_)) => true,
+            _ => false,
+        })
+        .collect()
 }
 
 fn parse_numstat(raw: &str) -> HashMap<String, (u32, u32)> {
@@ -290,9 +436,30 @@ fn count_file_lines_bounded(path: &Path) -> u32 {
     bytes.iter().filter(|b| **b == b'\n').count() as u32
 }
 
+struct DeliverablesTurnListener {
+    baselines: Arc<Mutex<BaselineStore>>,
+}
+
+#[async_trait]
+impl SessionTurnListener for DeliverablesTurnListener {
+    fn listener_id(&self) -> &str {
+        "deliverables:baseline"
+    }
+
+    async fn on_turn_start(&self, turn_id: TurnId, workspace: &Path) {
+        let snapshot = capture_git_snapshot(workspace).await.map(|(_, map)| map);
+        self.baselines.lock().insert(turn_id, snapshot);
+    }
+
+    async fn on_turn_finish(&self, turn_id: TurnId) {
+        self.baselines.lock().remove(&turn_id);
+    }
+}
+
 struct DeliverablesTurnHook {
     cfg: DeliverablesConfig,
     presented: Arc<RwLock<HashSet<String>>>,
+    baselines: Arc<Mutex<BaselineStore>>,
 }
 
 #[async_trait]
@@ -302,7 +469,7 @@ impl Hook for DeliverablesTurnHook {
     }
 
     fn description(&self) -> &str {
-        "TurnSettled 时收集工作区 git 变更与 present 清单并发送 WorkspaceChanges 事件"
+        "TurnSettled 时对照回合起始基线收集本轮新增/变更文件与 present 清单并发送 WorkspaceChanges 事件"
     }
 
     fn events(&self) -> &[HookEventKind] {
@@ -324,11 +491,13 @@ impl Hook for DeliverablesTurnHook {
         };
         presented_set.sort();
 
-        let status_entries =
-            match run_git_bounded(workspace, &["status", "--porcelain=v1", "-z"]).await {
-                Some(raw) => parse_porcelain_z(&raw),
-                None => Vec::new(),
-            };
+        let baseline = self.baselines.lock().take(turn_id).flatten();
+        let status_entries = match capture_git_snapshot(workspace).await {
+            Some((entries, current_map)) => {
+                diff_entries_against_baseline(entries, &current_map, baseline.as_ref())
+            }
+            None => Vec::new(),
+        };
 
         if status_entries.is_empty() && presented_set.is_empty() {
             return Ok(HookDecision::Allow);
@@ -423,6 +592,7 @@ impl Hook for DeliverablesTurnHook {
 #[derive(Default)]
 pub struct DeliverablesPlugin {
     presented: Arc<RwLock<HashSet<String>>>,
+    baselines: Arc<Mutex<BaselineStore>>,
 }
 
 impl DeliverablesPlugin {
@@ -460,6 +630,7 @@ impl RuntimePlugin for DeliverablesPlugin {
             hooks: vec![Arc::new(DeliverablesTurnHook {
                 cfg,
                 presented: Arc::clone(&self.presented),
+                baselines: Arc::clone(&self.baselines),
             })],
             tools: vec![(
                 PluginToolTrust::Builtin,
@@ -467,6 +638,9 @@ impl RuntimePlugin for DeliverablesPlugin {
                     presented: Arc::clone(&self.presented),
                 }),
             )],
+            turn_listeners: vec![Arc::new(DeliverablesTurnListener {
+                baselines: Arc::clone(&self.baselines),
+            })],
             ..Default::default()
         })
     }
@@ -481,6 +655,51 @@ pub fn is_valid_git_repo(workspace: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn init_repo_with_commit(dir: &Path) {
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?} failed");
+        }
+        std::fs::write(dir.join("readme.txt"), "alpha\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?} failed");
+        }
+    }
+
+    fn make_settled_event(tid: zhuye_protocol::TurnId, dir: &Path) -> HookEvent {
+        HookEvent::TurnSettled {
+            turn_id: tid,
+            workspace: dir.to_path_buf(),
+            summary: "done".into(),
+            tool_calls: 1,
+            termination_reason: String::new(),
+            total_tokens: 0,
+            had_error: false,
+            final_assistant_text: String::new(),
+            executed_tools: Vec::new(),
+            ctx: zhuye_hooks::HookContext {
+                session_id: zhuye_protocol::ThreadId::new(),
+                turn_id: tid,
+                workspace: dir.to_path_buf(),
+                permission_mode: PermissionMode::Auto,
+                approval_policy: None,
+            },
+        }
+    }
+
     #[tokio::test]
     async fn turn_settled_emits_workspace_changes_with_presented_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -493,6 +712,7 @@ mod tests {
         std::fs::write(dir.path().join("hello.txt"), "line1\nline2\n").unwrap();
 
         let presented = Arc::new(RwLock::new(HashSet::new()));
+        let baselines = Arc::new(Mutex::new(BaselineStore::default()));
         let present_tool = PresentDeliverablesTool {
             presented: Arc::clone(&presented),
         };
@@ -507,27 +727,11 @@ mod tests {
         let hook = DeliverablesTurnHook {
             cfg: DeliverablesConfig::default(),
             presented,
+            baselines,
         };
         let tid = zhuye_protocol::TurnId::new();
         let decision = hook
-            .handle(&HookEvent::TurnSettled {
-                turn_id: tid,
-                workspace: dir.path().to_path_buf(),
-                summary: "done".into(),
-                tool_calls: 1,
-                termination_reason: String::new(),
-                total_tokens: 0,
-                had_error: false,
-                final_assistant_text: String::new(),
-                executed_tools: Vec::new(),
-                ctx: zhuye_hooks::HookContext {
-                    session_id: zhuye_protocol::ThreadId::new(),
-                    turn_id: tid,
-                    workspace: dir.path().to_path_buf(),
-                    permission_mode: PermissionMode::Auto,
-                    approval_policy: None,
-                },
-            })
+            .handle(&make_settled_event(tid, dir.path()))
             .await
             .unwrap();
 
@@ -548,5 +752,84 @@ mod tests {
             }
             other => panic!("期望 EmitEvent(WorkspaceChanges)，实际 {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_turn_ignores_preexisting_dirty_files_and_detects_real_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo_with_commit(dir.path());
+        // 预存未跟踪文件与已修改跟踪文件。
+        std::fs::write(dir.path().join("cap-live.txt"), "old\n").unwrap();
+        std::fs::write(dir.path().join("readme.txt"), "alpha\nbeta\n").unwrap();
+
+        let presented = Arc::new(RwLock::new(HashSet::new()));
+        let baselines = Arc::new(Mutex::new(BaselineStore::default()));
+        let listener = DeliverablesTurnListener {
+            baselines: Arc::clone(&baselines),
+        };
+        let hook = DeliverablesTurnHook {
+            cfg: DeliverablesConfig::default(),
+            presented,
+            baselines: Arc::clone(&baselines),
+        };
+
+        // 1. 只读回合：无新增变更，不应发射 WorkspaceChanges。
+        let t_read = TurnId::new();
+        listener.on_turn_start(t_read, dir.path()).await;
+        let dec = hook
+            .handle(&make_settled_event(t_read, dir.path()))
+            .await
+            .unwrap();
+        assert!(matches!(dec, HookDecision::Allow), "只读回合不应误报改动");
+        listener.on_turn_finish(t_read).await;
+
+        // 2. 本轮新增一个文件并进一步编辑原本已脏的 readme.txt：两者都应上报，未变的 cap-live.txt 不应上报。
+        let t_edit = TurnId::new();
+        listener.on_turn_start(t_edit, dir.path()).await;
+        std::fs::write(dir.path().join("new-turn.txt"), "created\n").unwrap();
+        std::fs::write(dir.path().join("readme.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let dec_edit = hook
+            .handle(&make_settled_event(t_edit, dir.path()))
+            .await
+            .unwrap();
+        match dec_edit {
+            HookDecision::EmitEvent(val) => {
+                let EventMsg::WorkspaceChanges(ev) = serde_json::from_value(val).unwrap() else {
+                    panic!("expected WorkspaceChanges");
+                };
+                let paths: Vec<&str> = ev.files.iter().map(|f| f.path.as_str()).collect();
+                assert!(paths.contains(&"new-turn.txt"), "应包含新建文件: {paths:?}");
+                assert!(
+                    paths.contains(&"readme.txt"),
+                    "应包含二次修改文件: {paths:?}"
+                );
+                assert!(
+                    !paths.contains(&"cap-live.txt"),
+                    "不应包含预存未动文件: {paths:?}"
+                );
+            }
+            other => panic!("期望 EmitEvent，实际 {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_baseline_does_not_attribute_dirty_tree_to_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo_with_commit(dir.path());
+        std::fs::write(dir.path().join("dirty.txt"), "preexisting\n").unwrap();
+
+        let hook = DeliverablesTurnHook {
+            cfg: DeliverablesConfig::default(),
+            presented: Arc::new(RwLock::new(HashSet::new())),
+            baselines: Arc::new(Mutex::new(BaselineStore::default())),
+        };
+        let dec = hook
+            .handle(&make_settled_event(TurnId::new(), dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(dec, HookDecision::Allow),
+            "无基线时不得把预存脏文件归因给本轮"
+        );
     }
 }

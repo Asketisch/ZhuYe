@@ -24,6 +24,7 @@ pub use zhuye_sanitize::traffic::{
 pub use zhuye_tools::extension::{
     ExtensionHostBridge, ExtensionSnapshotProvider, PermissionModeListener, PluginOpContext,
     PluginOpHandler, PostToolSettlement, PostToolSettlementContext, SessionInterruptListener,
+    SessionTurnListener,
 };
 
 /// 工具注册信任级别:决定挂入 `ToolRegistry` 时采用哪条 `ToolSource` 安全基线。
@@ -104,6 +105,7 @@ pub struct PluginContributions {
     pub state_snapshots: Vec<Arc<dyn ExtensionSnapshotProvider>>,
     pub mode_listeners: Vec<Arc<dyn PermissionModeListener>>,
     pub interrupt_listeners: Vec<Arc<dyn SessionInterruptListener>>,
+    pub turn_listeners: Vec<Arc<dyn SessionTurnListener>>,
     pub traffic_transforms: Vec<Arc<dyn LlmTrafficTransform>>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
