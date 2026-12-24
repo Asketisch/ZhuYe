@@ -51,7 +51,10 @@ pub fn resolve_path(
     resolve_path_with_data_dir(scope, workspace, &home.join(".zhuye"), agent_type)
 }
 
-pub(crate) fn resolve_path_with_data_dir(
+/// 按显式 `user_data_dir`（即 `$ZHUYE_HOME` 或 `$HOME/.zhuye`）计算 `(scope, agent_type)` 对应的磁盘路径。
+///
+/// 与 [`resolve_path`] 的区别在于不再额外拼接 `.zhuye`，供遵循 `zhuye_config::paths::data_dir` 单源口径的宿主复用。
+pub fn resolve_path_with_data_dir(
     scope: MemoryScope,
     workspace: &Path,
     user_data_dir: &Path,
@@ -152,6 +155,21 @@ mod tests {
         assert_eq!(
             p,
             PathBuf::from("/work/.zhuye/agent-memory/evil-agent-name/MEMORY.md")
+        );
+    }
+
+    #[test]
+    fn resolve_path_with_data_dir_uses_exact_dir() {
+        let p = resolve_path_with_data_dir(
+            MemoryScope::User,
+            Path::new("/work"),
+            Path::new("/custom-zhuye-home"),
+            "default",
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from("/custom-zhuye-home/agent-memory/default/MEMORY.md")
         );
     }
 }

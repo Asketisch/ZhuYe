@@ -1025,10 +1025,11 @@ impl ApprovalGate {
                 created_at_ms,
                 expires_at_ms,
                 // v1.12:原始 kind 载荷 —— reload 后客户端据此完整重建
-                // 审批弹窗(含「始终允许这条命令」所需的原始 args)。
+                // 审批弹窗(含「始终允许这条命令」所需的原始 args 与风险等级)。
                 payload: serde_json::json!({
                     "tool_name": tool_name,
                     "args": args,
+                    "risk": risk,
                 }),
             })
             .await;
@@ -1141,6 +1142,7 @@ impl ApprovalGate {
                 payload: serde_json::json!({
                     "hook_name": hook_name,
                     "decision_preview": decision_preview,
+                    "risk": risk,
                 }),
             })
             .await;

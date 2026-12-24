@@ -39,6 +39,11 @@ pub enum InteractionKind {
         /// 与 `PlanRequest` / `PlanReady` 配对的 plan id。
         plan_id: String,
     },
+    /// MCP server 发起的用户交互请求(`Op::McpElicitationResponse` 回执)。
+    McpElicitation {
+        /// 发起交互的 MCP 服务名。
+        server: String,
+    },
 }
 
 /// 交互的了结路径。`Answered` 表示收到了匹配回执;其余为引擎侧 fail-closed

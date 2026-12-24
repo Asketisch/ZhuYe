@@ -13,7 +13,7 @@ use zhuye_protocol::{
 
 use super::turn_runner::abort_queued_turns;
 use super::{LoopState, SessionShared};
-use crate::session_io::{apply_permission_mode_change, fan_out_session};
+use crate::session_io::{apply_permission_mode_change, fan_out_session_reliable};
 
 /// `/compact` 请求排队到下一回合 `pre_loop` 执行，并发出即时确认事件。
 pub(super) async fn handle_compact(
@@ -264,7 +264,7 @@ pub(super) async fn handle_set_permission_mode(
                 to: target,
             }),
         );
-        fan_out_session(&shared.session_subs, &shared.session_seq, &ev);
+        fan_out_session_reliable(&shared.session_subs, &shared.session_seq, &ev).await;
         tracing::warn!(
             requested = ?mode,
             effective = ?target,
@@ -272,21 +272,21 @@ pub(super) async fn handle_set_permission_mode(
         );
     }
     // v1.x 修复:用户显式接管模式 = 所有在途 plan 审批作废。
-    apply_mode_and_cancel_plans(shared, state, target);
+    apply_mode_and_cancel_plans(shared, state, target).await;
 }
 
 /// 循环切换下一个 UI 权限模式；当 `plan_mode_gate` 未启用时跳过 `Plan` 挡位。
-pub(super) fn handle_cycle_permission_mode(shared: &SessionShared, state: &LoopState) {
+pub(super) async fn handle_cycle_permission_mode(shared: &SessionShared, state: &LoopState) {
     let mut next = shared.cfg.permission_mode().next_in_ui_cycle();
     if matches!(next, zhuye_protocol::PermissionMode::Plan)
         && !shared.hook_engine.has_active_hook("plan_mode_gate")
     {
         next = next.next_in_ui_cycle();
     }
-    apply_mode_and_cancel_plans(shared, state, next);
+    apply_mode_and_cancel_plans(shared, state, next).await;
 }
 
-fn apply_mode_and_cancel_plans(
+async fn apply_mode_and_cancel_plans(
     shared: &SessionShared,
     state: &LoopState,
     target: zhuye_protocol::PermissionMode,
@@ -308,7 +308,8 @@ fn apply_mode_and_cancel_plans(
         Arc::clone(&shared.session_seq),
         &shared.turn_subs,
         shared.has_persisted_session(state),
-    );
+    )
+    .await;
 }
 
 /// 显式重命名会话标题：确保 `SessionMeta` 先于标题记录落盘，写入 `RolloutRecord::SessionTitle` 并广播更新事件。
@@ -563,7 +564,7 @@ async fn finalize_resurrected_interaction(
             outcome,
         }),
     );
-    fan_out_session(&shared.session_subs, &shared.session_seq, &resolved_ev);
+    fan_out_session_reliable(&shared.session_subs, &shared.session_seq, &resolved_ev).await;
 }
 
 /// 跨 `--resume` 启动时复活未了结的挂起交互，注册可用 waiter 并自动清理已过期的历史条目。
@@ -745,8 +746,8 @@ pub(super) async fn arm_resurrected_interactions(
                     }
                 });
             }
-            InteractionKind::Plan { .. } => {
-                // Plan 交互由 PlanModePlugin 的 Op::PlanApproval 直接按 recorder 中的未决行结算。
+            InteractionKind::Plan { .. } | InteractionKind::McpElicitation { .. } => {
+                // Plan 由 Op::PlanApproval 按 recorder 未决行结算；MCP Elicitation 绑定实时进程通道，不跨重启复活。
             }
         }
     }
@@ -842,7 +843,7 @@ pub(super) async fn emit_resurrected_prompts_once(
                     EventMsg::AskUserInput(ev),
                 ))
             }
-            InteractionKind::Plan { .. } => None,
+            InteractionKind::Plan { .. } | InteractionKind::McpElicitation { .. } => None,
         };
         if let Some(ev) = maybe_ev {
             shared.emit_both(turn_tx, ev).await;
@@ -1022,7 +1023,7 @@ mod tests {
         ));
 
         shared.cfg.set_permission_mode(PermissionMode::Prompt);
-        handle_cycle_permission_mode(&shared, &state);
+        handle_cycle_permission_mode(&shared, &state).await;
         assert_ne!(
             shared.cfg.permission_mode(),
             PermissionMode::Plan,

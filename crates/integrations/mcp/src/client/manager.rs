@@ -23,9 +23,11 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zhuye_protocol::{
-    CustomEvent, EVENT_ID_NONE, Event, EventMsg, McpElicitationEvent, McpElicitationResponse,
-    McpServerFailedEvent, McpServerStartedEvent, McpTransportMirror,
+    CustomEvent, EVENT_ID_NONE, Event, EventMsg, InteractionKind, InteractionOutcome,
+    InteractionResolvedEvent, McpElicitationEvent, McpElicitationResponse, McpServerFailedEvent,
+    McpServerStartedEvent, McpTransportMirror, PendingInteraction,
 };
+use zhuye_tools::approval::{PendingRegistry, pending_register, pending_resolve};
 use zhuye_tools::{McpElicitationWaiters, ToolRegistry, ToolSource};
 
 use crate::McpError;
@@ -43,6 +45,8 @@ pub struct McpRuntimeSyncOptions {
     pub tools: Arc<ToolRegistry>,
     /// 宿主 Elicitation 等待表（父子代理共享，由 `Op::McpElicitationResponse` 解锁）。
     pub elicitation_waiters: Option<McpElicitationWaiters>,
+    /// 可选会话级挂起交互注册表（供重连快照重建 MCP Elicitation 卡片）。
+    pub pending_interactions: Option<PendingRegistry>,
     /// 宿主协议事件发送通道（投递 `McpServerStarted` / `Failed` / `McpElicitation` / `McpToolInvoked`）。
     pub host_event_tx: Option<mpsc::Sender<Event>>,
     /// 工具清单实际增删变更后的通知回调。
@@ -243,6 +247,7 @@ impl McpConnectionManager {
         // 避免与 `self.event_tx` 形成 Arc 循环引用导致关闭阶段无法销毁内部通道。
         let weak_manager = Arc::downgrade(&manager);
         let elicitation_waiters = opts.elicitation_waiters;
+        let pending_interactions = opts.pending_interactions;
         let host_event_tx = opts.host_event_tx;
         tokio::spawn(async move {
             while let Some(evt) = internal_rx.recv().await {
@@ -316,6 +321,7 @@ impl McpConnectionManager {
                             event,
                             respond,
                             elicitation_waiters.as_ref(),
+                            pending_interactions.as_ref(),
                             host_event_tx.as_ref(),
                         )
                         .await;
@@ -941,6 +947,7 @@ async fn handle_elicitation_event(
     event: McpElicitationEvent,
     respond: tokio::sync::oneshot::Sender<McpElicitationResponse>,
     elicitation_waiters: Option<&McpElicitationWaiters>,
+    pending_interactions: Option<&PendingRegistry>,
     host_event_tx: Option<&mpsc::Sender<Event>>,
 ) {
     let request_id = event.request_id.clone();
@@ -954,10 +961,37 @@ async fn handle_elicitation_event(
         });
         return;
     };
-    // 顺序关键：必须先把 waiter 登记进等待表再发事件，避免宿主秒回时找不到 waiter。
+    let ttl = mcp_elicitation_ttl();
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let expires_at_ms = created_at_ms.saturating_add(ttl.as_millis() as u64);
+    // 顺序关键：必须先把 waiter 与 pending 快照登记进等待表再发事件，避免宿主秒回或重连快照漏项。
     waiters.lock().insert(request_id.clone(), respond);
+    if let Some(pending) = pending_interactions {
+        pending_register(
+            pending,
+            PendingInteraction {
+                request_id: request_id.clone(),
+                kind: InteractionKind::McpElicitation {
+                    server: server.clone(),
+                },
+                summary: event.message.chars().take(200).collect(),
+                created_at_ms,
+                expires_at_ms: Some(expires_at_ms),
+                payload: serde_json::json!({
+                    "server": event.server,
+                    "message": event.message,
+                    "kind": event.kind,
+                }),
+            },
+        );
+    }
     let ev = Event::new(EVENT_ID_NONE, EventMsg::McpElicitation(event));
     if host_tx.send(ev).await.is_err() {
+        if let Some(pending) = pending_interactions {
+            let _ = pending_resolve(pending, &request_id);
+        }
         if let Some(tx) = waiters.lock().remove(&request_id) {
             let _ = tx.send(McpElicitationResponse {
                 id: request_id,
@@ -968,10 +1002,26 @@ async fn handle_elicitation_event(
         return;
     }
     let waiters_for_ttl = Arc::clone(waiters);
-    let ttl = mcp_elicitation_ttl();
+    let pending_for_ttl = pending_interactions.cloned();
+    let host_tx_for_ttl = host_tx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(ttl).await;
-        if let Some(tx) = waiters_for_ttl.lock().remove(&request_id) {
+        let removed = waiters_for_ttl.lock().remove(&request_id);
+        if let Some(tx) = removed {
+            if let Some(pending) = pending_for_ttl.as_ref()
+                && let Some(entry) = pending_resolve(pending, &request_id)
+            {
+                let _ = host_tx_for_ttl
+                    .send(Event::new(
+                        EVENT_ID_NONE,
+                        EventMsg::InteractionResolved(InteractionResolvedEvent {
+                            request_id: request_id.clone(),
+                            kind: entry.kind,
+                            outcome: InteractionOutcome::Expired,
+                        }),
+                    ))
+                    .await;
+            }
             tracing::warn!(
                 server = %server,
                 request_id = %request_id,
@@ -1144,6 +1194,7 @@ mod tests {
         let mgr = McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions {
             tools: Arc::clone(&tools),
             elicitation_waiters: None,
+            pending_interactions: None,
             host_event_tx: None,
             on_tools_synced: Some(Arc::new(move || {
                 cb_hits_clone.fetch_add(1, Ordering::Relaxed);
@@ -1218,6 +1269,7 @@ mod tests {
         let mgr = McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions {
             tools: Arc::clone(&tools),
             elicitation_waiters: None,
+            pending_interactions: None,
             host_event_tx: Some(host_tx),
             on_tools_synced: None,
         });
@@ -1252,5 +1304,59 @@ mod tests {
             tools.get("mcp__drop__echo").is_none(),
             "意外断开后必须反注册遗留的 MCP 工具"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_elicitation_registers_and_cleans_pending_interaction() {
+        let waiters = McpElicitationWaiters::default();
+        let pending = zhuye_tools::approval::new_pending_registry();
+        let (host_tx, mut host_rx) = mpsc::channel(4);
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        let ev = McpElicitationEvent {
+            request_id: "elicit-snap-1".into(),
+            server: "demo".into(),
+            message: "请确认操作".into(),
+            kind: zhuye_protocol::McpElicitationKind::Link {
+                url: "https://example.com".into(),
+            },
+        };
+        handle_elicitation_event(ev, resp_tx, Some(&waiters), Some(&pending), Some(&host_tx)).await;
+        let snap = zhuye_tools::approval::pending_snapshot(&pending);
+        assert_eq!(snap.len(), 1);
+        assert!(matches!(
+            &snap[0].kind,
+            InteractionKind::McpElicitation { server } if server == "demo"
+        ));
+        assert!(matches!(
+            host_rx.try_recv().unwrap().msg,
+            EventMsg::McpElicitation(_)
+        ));
+        // 清理 waiter 避免测试悬挂。
+        let _ = waiters.lock().remove("elicit-snap-1");
+        let _ = pending_resolve(&pending, "elicit-snap-1");
+        assert!(zhuye_tools::approval::pending_snapshot(&pending).is_empty());
+        drop(resp_rx);
+
+        // 发送通道关闭时必须 fail-closed 清理 pending 快照并返 cancel。
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        handle_elicitation_event(
+            McpElicitationEvent {
+                request_id: "elicit-closed-1".into(),
+                server: "demo".into(),
+                message: "通道已关闭".into(),
+                kind: zhuye_protocol::McpElicitationKind::Link {
+                    url: "https://example.com".into(),
+                },
+            },
+            cancel_tx,
+            Some(&waiters),
+            Some(&pending),
+            Some(&closed_tx),
+        )
+        .await;
+        assert!(zhuye_tools::approval::pending_snapshot(&pending).is_empty());
+        assert_eq!(cancel_rx.await.unwrap().action, "cancel");
     }
 }

@@ -2453,6 +2453,16 @@
               "optional": false
             }
           }
+        },
+        "mcp_elicitation": {
+          "rust": "McpElicitation",
+          "shape": "struct",
+          "fields": {
+            "server": {
+              "type": "String",
+              "optional": false
+            }
+          }
         }
       },
       "kind": "enum"

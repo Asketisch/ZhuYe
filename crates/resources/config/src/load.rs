@@ -80,8 +80,31 @@ pub fn load_default() -> ZhuyeConfig {
 }
 
 /// 为会话启动读取默认配置,显式指定的未知来源治理模式视为错误。
+///
+/// 注：若同时需要拒绝 TOML 语法错误 / 字段类型错误 / 非 `NotFound` 读取失败，请使用 [`load_default_strict`]。
 pub fn load_default_for_runtime() -> Result<ZhuyeConfig, ConfigError> {
     load_default_impl(true)
+}
+
+/// 为桌面与运行时启动严格读取默认配置。
+///
+/// 仅当 `HOME`/`ZHUYE_HOME` 未配置或 `config.toml` 不存在（`NotFound`）时回退 `ZhuyeConfig::default()`；
+/// 配置文件存在但读取失败、TOML 语法非法、字段类型错误或 `provenance.mode` 非法时一律返回 `Err`，
+/// 避免治理与安全配置被静默丢弃。
+pub fn load_default_strict() -> Result<ZhuyeConfig, ConfigError> {
+    let Some(path) = default_config_path() else {
+        tracing::debug!("HOME unset; using ZhuyeConfig::default()");
+        return Ok(ZhuyeConfig::default());
+    };
+    let s = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "config file absent; using default");
+            return Ok(ZhuyeConfig::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    load_from_str(&s)
 }
 
 fn load_default_impl(validate_provenance: bool) -> Result<ZhuyeConfig, ConfigError> {
@@ -89,12 +112,23 @@ fn load_default_impl(validate_provenance: bool) -> Result<ZhuyeConfig, ConfigErr
         tracing::debug!("HOME unset; using ZhuyeConfig::default()");
         return Ok(ZhuyeConfig::default());
     };
-    match load_from_file(&path) {
+    let s = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "config file absent; using default");
+            return Ok(ZhuyeConfig::default());
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "config read failed; using default");
+            return Ok(ZhuyeConfig::default());
+        }
+    };
+    match load_from_str(&s) {
         Ok(c) => Ok(c),
         // 修复原因:把拼错的 enforce 当作默认 observe 会静默降级治理。
         Err(e @ ConfigError::InvalidProvenanceMode(_)) if validate_provenance => Err(e),
         Err(e) => {
-            tracing::debug!(path = %path.display(), error = %e, "config load failed; using default");
+            tracing::warn!(path = %path.display(), error = %e, "config load failed; using default");
             Ok(ZhuyeConfig::default())
         }
     }

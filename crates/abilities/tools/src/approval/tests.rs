@@ -1686,6 +1686,14 @@ async fn pending_registry_snapshot_and_answered_resolution() {
         snap[0].summary
     );
     assert!(snap[0].expires_at_ms.is_some());
+    let risk_val = snap[0]
+        .payload
+        .get("risk")
+        .expect("工具审批快照 payload 必须包含 risk 字段");
+    assert!(
+        serde_json::from_value::<zhuye_protocol::RiskLevel>(risk_val.clone()).is_ok(),
+        "risk 字段须为合法 RiskLevel: {risk_val}"
+    );
 
     // 注册审计已落盘。
     timeout(Duration::from_secs(2), async {

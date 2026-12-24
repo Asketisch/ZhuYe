@@ -487,3 +487,41 @@ fn config_error_migration_variant_works() {
     let e = ConfigError::Migration("test".into());
     assert_eq!(format!("{e}"), "migration: test");
 }
+
+/// `load_default_strict`：文件缺失返回默认配置；TOML 语法错与非法 provenance.mode 必须返回 Err。
+#[test]
+fn load_default_strict_rejects_corrupt_toml_and_invalid_provenance() {
+    let _guard = crate::paths::ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let prev = std::env::var_os("ZHUYE_HOME");
+    unsafe {
+        std::env::set_var("ZHUYE_HOME", dir.path());
+    }
+
+    // 1. 缺失配置文件 -> Ok(default)
+    let absent = load_default_strict().expect("absent config should default");
+    assert_eq!(absent.config_version, CURRENT_CONFIG_VERSION);
+
+    // 2. 非法 TOML 语法 -> Err
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "[active\nbroken =").unwrap();
+    assert!(
+        load_default_strict().is_err(),
+        "corrupt TOML must not silently fall back to default"
+    );
+
+    // 3. 非法 provenance.mode -> Err(InvalidProvenanceMode)
+    std::fs::write(&cfg_path, "[provenance]\nmode = \"enfroce\"\n").unwrap();
+    assert!(matches!(
+        load_default_strict(),
+        Err(ConfigError::InvalidProvenanceMode(ref mode)) if mode == "enfroce"
+    ));
+
+    // 清理环境变量
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("ZHUYE_HOME", v),
+            None => std::env::remove_var("ZHUYE_HOME"),
+        }
+    }
+}

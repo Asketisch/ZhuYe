@@ -66,5 +66,5 @@ pub use retrieval::sections::{
 };
 pub use sqlite::{ChangeAction, ChangeReport, EntryKind, MemoryChange, SqliteMemoryStore};
 pub use storage::editor::{MemoryEditor, MemoryEntryStats};
-pub use storage::scope::{MAX_MEMORY_INJECT_CHARS, resolve_path};
+pub use storage::scope::{MAX_MEMORY_INJECT_CHARS, resolve_path, resolve_path_with_data_dir};
 pub use store::{FileMemoryStore, InMemoryStore, MemoryStore, truncate_for_injection};

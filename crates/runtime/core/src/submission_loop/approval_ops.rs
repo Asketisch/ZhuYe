@@ -66,19 +66,39 @@ pub(super) async fn handle_ask_user_input_response(
 }
 
 /// 处理 MCP Elicitation 回复（`Op::McpElicitationResponse`）。
-pub(super) fn handle_mcp_elicitation_response(
+pub(super) async fn handle_mcp_elicitation_response(
     shared: &SessionShared,
     response: zhuye_protocol::McpElicitationResponse,
 ) {
     let id = response.id.clone();
-    if let Some(tx) = shared
+    let pending_entry =
+        zhuye_tools::approval::pending_resolve(&shared.cfg.approval_context.pending, &id);
+    let waiter = shared
         .cfg
         .approval_context
         .mcp_elicitations
         .lock()
-        .remove(&id)
-    {
+        .remove(&id);
+    if let Some(tx) = waiter {
         let _ = tx.send(response);
+        if let Some(entry) = pending_entry {
+            let ev = zhuye_protocol::Event::new(
+                zhuye_protocol::EVENT_ID_NONE,
+                zhuye_protocol::EventMsg::InteractionResolved(
+                    zhuye_protocol::InteractionResolvedEvent {
+                        request_id: id,
+                        kind: entry.kind,
+                        outcome: zhuye_protocol::InteractionOutcome::Answered,
+                    },
+                ),
+            );
+            crate::session_io::fan_out_session_reliable(
+                &shared.session_subs,
+                &shared.session_seq,
+                &ev,
+            )
+            .await;
+        }
     } else {
         tracing::debug!(request_id = %id, "mcp elicitation reply arrived but no waiter; dropping");
     }

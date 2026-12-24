@@ -814,6 +814,7 @@ async fn bootstrap_session(
         reload_tx.clone(),
         tools.clone(),
         factory.approval_context().mcp_elicitations.clone(),
+        factory.approval_context().pending.clone(),
         Some(Arc::new(move || {
             let _ = mcp_cache_cfg.bump_cache_generation();
         })),

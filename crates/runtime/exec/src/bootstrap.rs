@@ -112,13 +112,15 @@ pub(crate) async fn bootstrap_m6(
     event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
     tools: Arc<ToolRegistry>,
     elicitation_waiters: zhuye_tools::McpElicitationWaiters,
+    pending_interactions: zhuye_tools::PendingRegistry,
     on_tools_synced: Option<OnToolsSyncedCallback>,
 ) -> Arc<McpConnectionManager> {
-    zhuye_session::bootstrap_mcp(
+    zhuye_session::bootstrap_mcp_with_pending(
         initial_cfg,
         event_tx,
         tools,
         elicitation_waiters,
+        Some(pending_interactions),
         on_tools_synced,
     )
     .await

@@ -24,11 +24,11 @@ pub use config_map::{
 };
 pub use coordinator::{apply_coordinator_from_config, bootstrap_m5, configure_plugin_subagents};
 pub use extensions::{
-    bootstrap_lsp, bootstrap_mcp, ensure_coordinator_task_tools, mount_sync_bundled_plugins,
-    mount_sync_bundled_plugins_with_extras, mount_sync_bundled_plugins_with_selection,
-    register_mcp_resource_prompt_tools, register_session_m4_tools,
-    session_side_channel_post_m4_hook, wire_cron_scheduler, wire_goal_queue_plugin,
-    wire_goal_queue_plugin_with_profile, wire_plugin_runtime_session,
+    bootstrap_lsp, bootstrap_mcp, bootstrap_mcp_with_pending, ensure_coordinator_task_tools,
+    mount_sync_bundled_plugins, mount_sync_bundled_plugins_with_extras,
+    mount_sync_bundled_plugins_with_selection, register_mcp_resource_prompt_tools,
+    register_session_m4_tools, session_side_channel_post_m4_hook, wire_cron_scheduler,
+    wire_goal_queue_plugin, wire_goal_queue_plugin_with_profile, wire_plugin_runtime_session,
 };
 pub use hooks::{
     AgentsMdHook, CrossSessionRecallHook, EnvContextHook, build_hook_engine,

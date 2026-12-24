@@ -1093,3 +1093,61 @@ async fn resumes_and_resurrects_pending_interactions_and_saves_graph_checkpoints
         "StateGraph 停步边界必须持久化 graph_checkpoint"
     );
 }
+
+#[tokio::test]
+async fn permission_mode_changed_is_delivered_reliably_when_subscriber_full() {
+    let thread = build_thread(Arc::new(ModelRegistry::new()));
+    let mut bounded = thread.subscribe_session_managed(1);
+
+    // 占满订阅者容量（1 条），制造慢消费背压。
+    thread
+        .session_event_sender()
+        .send(zhuye_protocol::Event::new(
+            "filler",
+            EventMsg::ShutdownComplete,
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 提交权限模式变更（默认 Auto → Prompt）；引擎必须走可靠广播等待容量，而不是直接 try_send 丢弃。
+    let mut sub = thread
+        .submit(zhuye_protocol::Submission {
+            id: "mode-1".into(),
+            op: zhuye_protocol::Op::SetPermissionMode {
+                mode: zhuye_protocol::PermissionMode::Prompt,
+            },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+    let _ = &mut sub;
+
+    // 稍后开始消费：先读走占槽事件，紧接着必须能收到 PermissionModeChanged。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut saw_mode_changed = false;
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(2), bounded.recv()).await {
+            Ok(Some(zhuye_core::SessionSubscriptionEvent::Event(ev))) => {
+                if matches!(
+                    ev.msg,
+                    EventMsg::PermissionModeChanged(ref p)
+                        if p.from == zhuye_protocol::PermissionMode::Auto
+                            && p.to == zhuye_protocol::PermissionMode::Prompt
+                ) {
+                    saw_mode_changed = true;
+                    break;
+                }
+            }
+            Ok(Some(zhuye_core::SessionSubscriptionEvent::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_mode_changed,
+        "订阅通道满时 PermissionModeChanged 必须通过可靠广播投递，不得静默丢弃"
+    );
+    assert!(thread.shutdown_and_wait(Duration::from_secs(2)).await);
+}

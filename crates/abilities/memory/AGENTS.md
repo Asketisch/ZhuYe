@@ -27,7 +27,7 @@ user scope,session 仅内存;检索走分节 BM25 与混合召回,写侧有确�
 | `src/insight/longtail.rs` | (`experimental`) F59 记忆长尾:时态边 / 证据接地 / 命名槽 / MemFS 导出 |
 | `src/insight/topics.rs` | 多文件记忆目录:`topics/<name>.md` 承载长主题,MEMORY.md 保持精炼索引 |
 | `src/storage/editor.rs` | `MemoryEditor` 写侧端口:所有写入消费方经此 trait,支持 `(session_id, turn_id)` 来源写入(`write_entry_with_provenance`)与 `entry_stats` 遥测查询,不感知底层是文件还是 SQLite |
-| `src/storage/scope.rs` | 三 scope 路径解析(project 落 workspace、user 落 home、session 无文件) |
+| `src/storage/scope.rs` | 三 scope 路径解析(project 落 workspace、user 落 home / 公开 `resolve_path_with_data_dir` 供 `$ZHUYE_HOME` 宿主单源复用、session 无文件) |
 
 ## 本地契约与同步点
 

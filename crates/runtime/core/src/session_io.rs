@@ -232,7 +232,7 @@ where
 /// 将权限模式切换写入共享锁、原子失效前缀缓存、扇出会话与各在飞 turn 订阅者，并在首行
 /// `SessionMeta` 已落盘的前提下异步追加 `RolloutRecord::PermissionModeChanged`。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_permission_mode_change(
+pub(crate) async fn apply_permission_mode_change(
     permission_mode: &Arc<parking_lot::RwLock<PermissionMode>>,
     recorder: Option<&Arc<dyn RolloutRecorder>>,
     prefix_cache: Option<&crate::prompt_cache::PromptPrefixCache>,
@@ -256,7 +256,8 @@ pub(crate) fn apply_permission_mode_change(
         zhuye_protocol::EVENT_ID_NONE,
         EventMsg::PermissionModeChanged(PermissionModeChangedEvent { from, to }),
     );
-    fan_out_session(session_subs, &session_seq, &ev);
+    // 修复原因/依据：慢消费背压下 try_send 会静默丢弃权限变更导致界面与真实模式漂移，改走可靠广播。
+    fan_out_session_reliable(session_subs, &session_seq, &ev).await;
     let guard = turn_subs.lock();
     for tx in guard.values() {
         let _ = tx.try_send(ev.clone());

@@ -562,14 +562,14 @@ pub(crate) async fn submission_loop_with_handles(
                 approval_ops::handle_ask_user_input_response(&shared, id, text).await;
             }
             zhuye_protocol::Op::McpElicitationResponse(response) => {
-                approval_ops::handle_mcp_elicitation_response(&shared, response);
+                approval_ops::handle_mcp_elicitation_response(&shared, response).await;
             }
             zhuye_protocol::Op::SetPermissionMode { mode } => {
                 session_ops::handle_set_permission_mode(&shared, &state, &sub.id, &turn_tx, mode)
                     .await;
             }
             zhuye_protocol::Op::CyclePermissionMode => {
-                session_ops::handle_cycle_permission_mode(&shared, &state);
+                session_ops::handle_cycle_permission_mode(&shared, &state).await;
             }
             ref op @ (zhuye_protocol::Op::EnterGoalMode { .. }
             | zhuye_protocol::Op::ExitGoalMode) => {

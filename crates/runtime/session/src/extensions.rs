@@ -786,10 +786,31 @@ pub async fn bootstrap_mcp(
     elicitation_waiters: zhuye_tools::McpElicitationWaiters,
     on_tools_synced: Option<zhuye_mcp::OnToolsSyncedCallback>,
 ) -> Arc<zhuye_mcp::McpConnectionManager> {
+    bootstrap_mcp_with_pending(
+        initial_cfg,
+        event_tx,
+        tools,
+        elicitation_waiters,
+        None,
+        on_tools_synced,
+    )
+    .await
+}
+
+/// 同 [`bootstrap_mcp`]，额外挂载会话级 [`zhuye_tools::PendingRegistry`] 以便重连快照恢复 MCP Elicitation 卡片。
+pub async fn bootstrap_mcp_with_pending(
+    initial_cfg: &ZhuyeConfig,
+    event_tx: tokio::sync::mpsc::Sender<zhuye_protocol::Event>,
+    tools: Arc<ToolRegistry>,
+    elicitation_waiters: zhuye_tools::McpElicitationWaiters,
+    pending_interactions: Option<zhuye_tools::PendingRegistry>,
+    on_tools_synced: Option<zhuye_mcp::OnToolsSyncedCallback>,
+) -> Arc<zhuye_mcp::McpConnectionManager> {
     let manager =
         zhuye_mcp::McpConnectionManager::with_runtime_sync(zhuye_mcp::McpRuntimeSyncOptions {
             tools: Arc::clone(&tools),
             elicitation_waiters: Some(elicitation_waiters),
+            pending_interactions,
             host_event_tx: Some(event_tx),
             on_tools_synced,
         });

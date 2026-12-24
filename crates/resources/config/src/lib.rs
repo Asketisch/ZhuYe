@@ -108,8 +108,8 @@ pub use builder::{
 };
 pub use error::ConfigError;
 pub use load::{
-    default_config_path, load_default, load_default_for_runtime, load_from_file,
-    load_from_file_with_migration, load_from_str, load_from_str_with_migration,
+    default_config_path, load_default, load_default_for_runtime, load_default_strict,
+    load_from_file, load_from_file_with_migration, load_from_str, load_from_str_with_migration,
 };
 pub use model_discovery::{
     DEFAULT_CATALOG_CACHE_TTL_SECS, DEFAULT_DISCOVERY_TIMEOUT_SECS, DiscoveredCatalog,

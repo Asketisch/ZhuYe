@@ -885,13 +885,14 @@ impl ZhuyeBuilder {
             tracing::warn!(error = %e, "coordinator: sync_team_specs failed");
         }
 
-        // 统一委托 `zhuye_session::bootstrap_mcp` 与 `zhuye_session::bootstrap_lsp` 单源装配。
+        // 统一委托 `zhuye_session::bootstrap_mcp_with_pending` 与 `zhuye_session::bootstrap_lsp` 单源装配。
         let mcp_cache_cfg = thread.config().clone();
-        let mcp = zhuye_session::bootstrap_mcp(
+        let mcp = zhuye_session::bootstrap_mcp_with_pending(
             &prep.app_cfg,
             thread.session_event_sender(),
             Arc::clone(&prep.tools),
             factory.approval_context().mcp_elicitations,
+            Some(factory.approval_context().pending),
             Some(Arc::new(move || {
                 let _ = mcp_cache_cfg.bump_cache_generation();
             })),
