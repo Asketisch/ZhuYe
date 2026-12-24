@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -165,18 +165,47 @@ impl SubprocessJsonlTransport {
         remaining_bytes: &mut usize,
         max_bytes: usize,
     ) -> Result<Option<serde_json::Value>, ExternalTransportError> {
-        let mut line = String::new();
-        let read_res = tokio::time::timeout(timeout, reader.read_line(&mut line))
+        use tokio::io::AsyncBufReadExt;
+        // 修复原因/依据：原 read_line 会无限缓冲直到遇到 `\n` 导致恶意子进程 OOM；
+        // 改为分块 fill_buf 并在累计超过 remaining_bytes 时立即中止。
+        let read_fut = async {
+            let mut raw = Vec::new();
+            loop {
+                let buf = reader.fill_buf().await?;
+                if buf.is_empty() {
+                    return Ok::<Option<Vec<u8>>, ExternalTransportError>(if raw.is_empty() {
+                        None
+                    } else {
+                        Some(raw)
+                    });
+                }
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if take > *remaining_bytes {
+                        return Err(ExternalTransportError::OutputLimitExceeded(max_bytes));
+                    }
+                    raw.extend_from_slice(&buf[..take]);
+                    *remaining_bytes -= take;
+                    reader.consume(take);
+                    return Ok(Some(raw));
+                }
+                let take = buf.len();
+                if take > *remaining_bytes {
+                    return Err(ExternalTransportError::OutputLimitExceeded(max_bytes));
+                }
+                raw.extend_from_slice(buf);
+                *remaining_bytes -= take;
+                reader.consume(take);
+            }
+        };
+        let Some(raw) = tokio::time::timeout(timeout, read_fut)
             .await
-            .map_err(|_| ExternalTransportError::Timeout(timeout))?;
-        let n = read_res?;
-        if n == 0 {
+            .map_err(|_| ExternalTransportError::Timeout(timeout))??
+        else {
             return Ok(None);
-        }
-        if n > *remaining_bytes {
-            return Err(ExternalTransportError::OutputLimitExceeded(max_bytes));
-        }
-        *remaining_bytes -= n;
+        };
+        let line = std::str::from_utf8(&raw)
+            .map_err(|e| ExternalTransportError::Protocol(format!("invalid UTF-8 JSONL: {e}")))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Ok(Some(serde_json::Value::Null));
@@ -248,6 +277,12 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
             }));
         }
         let mut inner = self.io.lock().await;
+        if self.state() != SessionState::Created {
+            return Err(ExternalTransportError::InvalidTransition(TransitionError {
+                from: self.state(),
+                to: SessionState::Active,
+            }));
+        }
         let mut cmd = build_isolated_command(&self.config);
         let mut child = cmd
             .spawn()
@@ -260,6 +295,18 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
             .stdout
             .take()
             .ok_or_else(|| ExternalTransportError::SpawnFailed("missing stdout pipe".into()))?;
+        // 修复原因/依据：此前 stderr 设为 piped 却无人读取，子进程输出超 64KB 会永久写阻塞死锁。
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut discard = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut discard).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
         let mut reader = BufReader::new(stdout);
         let mut budget = self.config.max_output_bytes;
 
@@ -450,15 +497,18 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
 
     async fn suspend(&self) -> Result<(), ExternalTransportError> {
         let mut inner = self.io.lock().await;
+        // 修复原因/依据：先校验状态转移合法性再发控制帧，防非法状态下误向子进程发 suspend。
+        self.machine.lock().transition(SessionState::Suspended)?;
         if let Some(stdin) = inner.stdin.as_mut() {
             let _ = Self::write_frame(stdin, &serde_json::json!({"type": "suspend"})).await;
         }
-        self.machine.lock().transition(SessionState::Suspended)?;
         Ok(())
     }
 
     async fn resume(&self, session_id: Option<&str>) -> Result<(), ExternalTransportError> {
         let mut inner = self.io.lock().await;
+        // 修复原因/依据：先校验状态转移合法性再改写 session_id 与发送 resume 控制帧。
+        self.machine.lock().transition(SessionState::Resumed)?;
         if let Some(id) = session_id {
             inner.session_id = Some(id.to_string());
         }
@@ -470,7 +520,6 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
             )
             .await;
         }
-        self.machine.lock().transition(SessionState::Resumed)?;
         Ok(())
     }
 

@@ -255,13 +255,16 @@ pub(crate) fn resolve_within_plugin_root(
     rel: &str,
     kind: &str,
 ) -> std::result::Result<PathBuf, crate::PluginError> {
-    let p = std::path::Path::new(rel);
+    let normalized = rel.replace('\\', "/");
+    let p = std::path::Path::new(&normalized);
     if p.is_absolute()
         || rel.contains('\0')
         || p.components().any(|c| {
             matches!(
                 c,
-                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
             )
         })
     {
@@ -270,12 +273,29 @@ pub(crate) fn resolve_within_plugin_root(
         )));
     }
     let joined = plugin_root.join(p);
-    if let (Ok(canon_root), Ok(canon_path)) = (plugin_root.canonicalize(), joined.canonicalize())
-        && !canon_path.starts_with(&canon_root)
-    {
-        return Err(crate::PluginError::Validation(format!(
-            "{kind} 路径逃出 plugin 目录: {rel}"
-        )));
+    // 修复原因/依据：目标路径尚不存在（如悬空符号链接或父目录为外部软链）时直接 canonicalize
+    // 会失败并被跳过；改为沿祖先向上回溯至最近现存目录再核对 starts_with。
+    if let Ok(canon_root) = plugin_root.canonicalize() {
+        let mut cur = joined.as_path();
+        loop {
+            if let Ok(canon_cur) = cur.canonicalize() {
+                if !canon_cur.starts_with(&canon_root) {
+                    return Err(crate::PluginError::Validation(format!(
+                        "{kind} 路径逃出 plugin 目录: {rel}"
+                    )));
+                }
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                return Err(crate::PluginError::Validation(format!(
+                    "{kind} 路径无法解析且可能逃出 plugin 目录: {rel}"
+                )));
+            };
+            if parent.as_os_str().is_empty() || parent == cur {
+                break;
+            }
+            cur = parent;
+        }
     }
     Ok(joined)
 }

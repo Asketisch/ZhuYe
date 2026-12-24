@@ -150,22 +150,16 @@ impl PluginManager {
         &self.state
     }
 
-    /// 持久化 state 到 `installed_plugins.json`。原子写:写到
-    /// `installed_plugins.json.tmp` 再 rename,避免半截文件污染。
+    /// 持久化 state 到 `installed_plugins.json`。复用 `zhuye_fs::write_atomic`（随机临时文件 + fsync + 原子替换）。
     pub fn save(&self) -> Result<()> {
         fs::create_dir_all(&self.plugins_root).map_err(|e| PluginError::StateIo {
             path: self.plugins_root.clone(),
             source: e,
         })?;
         let target = self.plugins_root.join(INSTALLED_FILE);
-        let tmp = self.plugins_root.join(format!("{INSTALLED_FILE}.tmp"));
         let json = serde_json::to_string_pretty(&self.state)
             .map_err(|e| PluginError::StateParse(e.to_string()))?;
-        fs::write(&tmp, json).map_err(|e| PluginError::StateIo {
-            path: tmp.clone(),
-            source: e,
-        })?;
-        fs::rename(&tmp, &target).map_err(|e| PluginError::StateIo {
+        zhuye_fs::write_atomic(&target, json.as_bytes()).map_err(|e| PluginError::StateIo {
             path: target,
             source: e,
         })?;

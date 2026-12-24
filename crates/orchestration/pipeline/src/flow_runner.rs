@@ -245,21 +245,30 @@ fn now_epoch_secs() -> u64 {
 
 /// 写回并 `sync_all()` fsync 工作流断点 JSON 文件（`StepStarted` 先写后做 + 波次落盘通用）。
 pub fn save_checkpoint_file(path: &Path, state: &FlowCheckpointState) -> Result<(), PipelineError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| PipelineError::Config(e.to_string()))?;
     }
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| PipelineError::Config(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| PipelineError::Config(e.to_string()))?;
-        f.write_all(&bytes)
-            .map_err(|e| PipelineError::Config(e.to_string()))?;
-        f.sync_all()
-            .map_err(|e| PipelineError::Config(e.to_string()))?;
+    // 修复原因/依据：固定 `.json.tmp` 在并发写同一断点文件时会互相截断覆盖；改为 pid+序号唯一临时文件。
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PipelineError::Config(e.to_string()));
     }
-    std::fs::rename(&tmp, path).map_err(|e| PipelineError::Config(e.to_string()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PipelineError::Config(e.to_string()));
+    }
     Ok(())
 }
 
@@ -652,8 +661,16 @@ where
                     if won {
                         race_won_groups.insert(group_idx);
                         drop(futs);
+                        let settle_ts = now_epoch_secs();
                         for remaining in &group_members {
                             if !finished_names.contains(remaining) {
+                                // 修复原因/依据：竞速胜出后未完成分支在进入前已写 StepStarted，
+                                // 必须落盘终态避免断点恢复时误判为崩溃中断步骤并重复执行。
+                                state.journal.append(JournalRecord::StepFailed {
+                                    step: remaining.clone(),
+                                    at: settle_ts,
+                                    error: "race_lost_cancelled".into(),
+                                });
                                 skipped.push(remaining.clone());
                             }
                         }

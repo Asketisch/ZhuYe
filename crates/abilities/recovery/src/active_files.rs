@@ -116,12 +116,24 @@ impl ActiveFileRecovery {
     }
 
     fn collect_recent_paths(&self, msgs: &[ChatMessage]) -> Vec<String> {
+        // 修复原因/依据：仅收集真正执行成功（存在对应 ToolResult 且 !is_error）的写入调用；
+        // 被权限门禁/沙箱拒绝的 `write({"path":"~/.ssh/id_rsa"})` 绝不得在压缩恢复期被宿主直接代读注入上下文。
+        let succeeded_ids: HashSet<&str> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::Tool(tr) if !tr.is_error => Some(tr.call_id.as_str()),
+                _ => None,
+            })
+            .collect();
         let mut ordered: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for msg in msgs.iter().rev() {
             if let ChatMessage::Assistant(a) = msg {
                 for tc in &a.tool_calls {
                     if !self.tool_names.contains(&tc.name) {
+                        continue;
+                    }
+                    if !succeeded_ids.contains(tc.id.as_str()) {
                         continue;
                     }
                     if let Some(p) = extract_path_from_args(&tc.arguments)
@@ -139,39 +151,61 @@ impl ActiveFileRecovery {
         ordered
     }
 
-    /// 解析待恢复路径:绝对路径直接使用;相对路径按 `self.workspace` 解析并阻断
-    /// 越出工作区边界的 `..` 或符号链接逃逸。
+    /// 解析待恢复路径:无论绝对还是相对路径，一律强制校验规范化后仍位于 `self.workspace` 内，
+    /// canonicalize 失败时 fail-closed 拒绝（阻断 `..` 与符号链接逃逸）。
     fn resolve_candidate_path(&self, raw: &str) -> Result<PathBuf, &'static str> {
         let p = Path::new(raw);
-        if p.is_absolute() {
-            return Ok(p.to_path_buf());
-        }
-        let mut normalized = PathBuf::new();
-        for comp in p.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(part) => normalized.push(part),
-                Component::ParentDir => {
-                    if !normalized.pop() {
-                        return Err("outside workspace");
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let mut normalized = PathBuf::new();
+            for comp in p.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(part) => normalized.push(part),
+                    Component::ParentDir => {
+                        if !normalized.pop() {
+                            return Err("outside workspace");
+                        }
                     }
+                    Component::RootDir | Component::Prefix(_) => return Err("outside workspace"),
                 }
-                Component::RootDir | Component::Prefix(_) => return Err("outside workspace"),
             }
-        }
-        if normalized.as_os_str().is_empty() {
-            return Err("not a file");
-        }
-        let joined = self.workspace.join(&normalized);
-        // 修复原因/依据:此前无条件拒绝相对路径,但 `write`/`edit` 工具合法接收
-        // 工作区相对路径;按 `self.workspace` 解析同时防符号链接逃逸工作区外。
-        if let (Ok(ws_canon), Ok(target_canon)) =
-            (self.workspace.canonicalize(), joined.canonicalize())
-            && !target_canon.starts_with(&ws_canon)
-        {
+            if normalized.as_os_str().is_empty() {
+                return Err("not a file");
+            }
+            self.workspace.join(&normalized)
+        };
+        let ws_canon = self
+            .workspace
+            .canonicalize()
+            .map_err(|_| "outside workspace")?;
+        let target_canon = joined.canonicalize().map_err(|_| "not found")?;
+        if !target_canon.starts_with(&ws_canon) {
             return Err("outside workspace");
         }
-        Ok(joined)
+        Ok(target_canon)
+    }
+
+    /// 以打开的文件句柄完成元数据检查与有界 UTF-8 读取（消除 stat -> read TOCTOU 与 FIFO/超大文件风险）。
+    fn read_bounded_utf8(path: &Path) -> Result<String, &'static str> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).map_err(|_| "not found")?;
+        let metadata = file.metadata().map_err(|_| "not found")?;
+        if !metadata.is_file() {
+            return Err("not a file");
+        }
+        if metadata.len() > ACTIVE_FILES_MAX_BYTES {
+            return Err("too large");
+        }
+        let mut buf = Vec::new();
+        file.take(ACTIVE_FILES_MAX_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "not utf-8")?;
+        if buf.len() as u64 > ACTIVE_FILES_MAX_BYTES {
+            return Err("too large");
+        }
+        String::from_utf8(buf).map_err(|_| "not utf-8")
     }
 
     /// 扫描 `messages`,提取最近 write / edit 的文件路径,读出内容,
@@ -182,9 +216,9 @@ impl ActiveFileRecovery {
     pub fn recover(&self, msgs: &[ChatMessage]) -> Vec<(String, String)> {
         let ordered = self.collect_recent_paths(msgs);
 
-        // 2. 读 + 截断每个文件,累计总预算。
-        let per_file_chars = (self.max_tokens_per_file * 7 / 2) as usize;
-        let total_chars_budget = (self.max_tokens_total * 7 / 2) as usize;
+        // 2. 读 + 截断每个文件,累计总预算（saturating_mul 防止大预算配置溢出）。
+        let per_file_chars = (self.max_tokens_per_file.saturating_mul(7) / 2) as usize;
+        let total_chars_budget = (self.max_tokens_total.saturating_mul(7) / 2) as usize;
         let mut total_consumed: usize = 0;
         let mut out: Vec<(String, String)> = Vec::new();
         for path in ordered {
@@ -195,29 +229,10 @@ impl ActiveFileRecovery {
                     continue;
                 }
             };
-            let metadata = match std::fs::metadata(&resolved) {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::debug!(path = %path, error = %e, "active file skip: metadata 失败");
-                    continue;
-                }
-            };
-            if !metadata.is_file() {
-                tracing::debug!(path = %path, "active file skip: 非文件");
-                continue;
-            }
-            if metadata.len() > ACTIVE_FILES_MAX_BYTES {
-                tracing::debug!(
-                    path = %path,
-                    bytes = metadata.len(),
-                    "active file skip: 超过 20KB 上限"
-                );
-                continue;
-            }
-            let raw = match std::fs::read_to_string(&resolved) {
+            let raw = match Self::read_bounded_utf8(&resolved) {
                 Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!(path = %path, error = %e, "active file skip: 读取失败(可能非 UTF-8)");
+                Err(reason) => {
+                    tracing::debug!(path = %path, reason, "active file skip");
                     continue;
                 }
             };
@@ -242,7 +257,7 @@ impl ActiveFileRecovery {
                 ));
                 break;
             }
-            total_consumed += chars_in_truncated;
+            total_consumed = total_consumed.saturating_add(chars_in_truncated);
             out.push((path, truncated));
         }
         out
@@ -297,8 +312,8 @@ impl ActiveFileRecovery {
         let ordered = self.collect_recent_paths(msgs);
 
         // 2. 读 + 截断每个文件 —— 不再静默 skip,失败原因进入 `deleted`。
-        let per_file_chars = (self.max_tokens_per_file * 7 / 2) as usize;
-        let total_chars_budget = (self.max_tokens_total * 7 / 2) as usize;
+        let per_file_chars = (self.max_tokens_per_file.saturating_mul(7) / 2) as usize;
+        let total_chars_budget = (self.max_tokens_total.saturating_mul(7) / 2) as usize;
         let mut total_consumed: usize = 0;
         let mut recovered: Vec<(String, String)> = Vec::new();
         let mut deleted: Vec<(String, &'static str)> = Vec::new();
@@ -310,25 +325,10 @@ impl ActiveFileRecovery {
                     continue;
                 }
             };
-            let metadata = match std::fs::metadata(&resolved) {
-                Ok(m) => m,
-                Err(_) => {
-                    deleted.push((path, "not found"));
-                    continue;
-                }
-            };
-            if !metadata.is_file() {
-                deleted.push((path, "not a file"));
-                continue;
-            }
-            if metadata.len() > ACTIVE_FILES_MAX_BYTES {
-                deleted.push((path, "too large"));
-                continue;
-            }
-            let raw = match std::fs::read_to_string(&resolved) {
+            let raw = match Self::read_bounded_utf8(&resolved) {
                 Ok(s) => s,
-                Err(_) => {
-                    deleted.push((path, "not utf-8"));
+                Err(reason) => {
+                    deleted.push((path, reason));
                     continue;
                 }
             };
@@ -441,6 +441,31 @@ mod tests {
         })
     }
 
+    fn make_write_pair(
+        call_id: &str,
+        name: &str,
+        args: serde_json::Value,
+        is_error: bool,
+    ) -> [ChatMessage; 2] {
+        [
+            ChatMessage::Assistant(AssistantContent {
+                text: None,
+                tool_calls: vec![ToolCallRequest {
+                    id: call_id.into(),
+                    name: name.into(),
+                    arguments: args,
+                }],
+                thinking: None,
+                ..Default::default()
+            }),
+            ChatMessage::Tool(zhuye_llm::ToolResult {
+                call_id: call_id.into(),
+                content: vec![],
+                is_error,
+            }),
+        ]
+    }
+
     #[test]
     fn extract_path_from_args_prefers_path_key() {
         let v = serde_json::json!({"path": "/a/b/c", "file_path": "/wrong"});
@@ -478,12 +503,26 @@ mod tests {
         std::fs::write(&b, "B").unwrap();
         let a_str = a.to_str().unwrap().to_string();
         let b_str = b.to_str().unwrap().to_string();
-        let rec = ActiveFileRecovery::default();
-        let msgs = vec![
-            make_assistant_msg("write", serde_json::json!({"path": &a_str})),
-            make_assistant_msg("write", serde_json::json!({"path": &b_str})),
-            make_assistant_msg("write", serde_json::json!({"path": &a_str})),
-        ];
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path()));
+        let mut msgs = Vec::new();
+        msgs.extend(make_write_pair(
+            "c1",
+            "write",
+            serde_json::json!({"path": &a_str}),
+            false,
+        ));
+        msgs.extend(make_write_pair(
+            "c2",
+            "write",
+            serde_json::json!({"path": &b_str}),
+            false,
+        ));
+        msgs.extend(make_write_pair(
+            "c3",
+            "write",
+            serde_json::json!({"path": &a_str}),
+            false,
+        ));
         // 反向扫:先 a(去重),再 b,再 a(去重)。最终顺序 [a, b]。
         let paths: Vec<String> = rec.recover(&msgs).into_iter().map(|(p, _)| p).collect();
         assert_eq!(paths, vec![a_str, b_str]);
@@ -492,27 +531,38 @@ mod tests {
     #[test]
     fn recover_caps_at_max_files() {
         let dir = TempDir::new().unwrap();
-        let mut paths = Vec::new();
+        let mut msgs = Vec::new();
         for i in 0..10 {
             let p = dir.path().join(format!("file_{i}.txt"));
             std::fs::write(&p, format!("{i}")).unwrap();
-            paths.push(p.to_str().unwrap().to_string());
+            let ps = p.to_str().unwrap().to_string();
+            msgs.extend(make_write_pair(
+                &format!("c{i}"),
+                "write",
+                serde_json::json!({"path": ps}),
+                false,
+            ));
         }
-        let msgs: Vec<ChatMessage> = paths
-            .iter()
-            .map(|p| make_assistant_msg("write", serde_json::json!({"path": p})))
-            .collect();
-        let rec = ActiveFileRecovery::default().with_limits(3, 50_000, 5_000);
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path())).with_limits(3, 50_000, 5_000);
         assert_eq!(rec.recover(&msgs).len(), 3);
     }
 
     #[test]
     fn recover_skips_relative_and_nonexistent() {
         let rec = ActiveFileRecovery::default();
-        let msgs = vec![
-            make_assistant_msg("write", serde_json::json!({"path": "relative/x"})),
-            make_assistant_msg("write", serde_json::json!({"path": "/nonexistent_99999"})),
-        ];
+        let mut msgs = Vec::new();
+        msgs.extend(make_write_pair(
+            "c1",
+            "write",
+            serde_json::json!({"path": "relative/x"}),
+            false,
+        ));
+        msgs.extend(make_write_pair(
+            "c2",
+            "write",
+            serde_json::json!({"path": "/nonexistent_99999"}),
+            false,
+        ));
         assert!(rec.recover(&msgs).is_empty());
     }
 
@@ -521,12 +571,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let p = dir.path().join("hello.txt");
         std::fs::write(&p, "hello world").unwrap();
-        let rec = ActiveFileRecovery::default();
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path()));
         let abs = p.to_str().unwrap();
-        let msgs = vec![make_assistant_msg(
-            "write",
-            serde_json::json!({"path": abs}),
-        )];
+        let msgs = make_write_pair("c1", "write", serde_json::json!({"path": abs}), false).to_vec();
         let result = rec.recover(&msgs);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, abs);
@@ -540,12 +587,9 @@ mod tests {
         // 21KB > 20KB 限制
         let big = "x".repeat(21_000);
         std::fs::write(&p, &big).unwrap();
-        let rec = ActiveFileRecovery::default();
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path()));
         let abs = p.to_str().unwrap();
-        let msgs = vec![make_assistant_msg(
-            "write",
-            serde_json::json!({"path": abs}),
-        )];
+        let msgs = make_write_pair("c1", "write", serde_json::json!({"path": abs}), false).to_vec();
         assert!(rec.recover(&msgs).is_empty());
     }
 
@@ -556,12 +600,9 @@ mod tests {
         // 20KB 字符(正好在 20KB byte 限制下,但超过 5k tokens)
         let content = "y".repeat(20_000);
         std::fs::write(&p, &content).unwrap();
-        let rec = ActiveFileRecovery::default().with_limits(10, 50_000, 1_000);
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path())).with_limits(10, 50_000, 1_000);
         let abs = p.to_str().unwrap();
-        let msgs = vec![make_assistant_msg(
-            "write",
-            serde_json::json!({"path": abs}),
-        )];
+        let msgs = make_write_pair("c1", "write", serde_json::json!({"path": abs}), false).to_vec();
         let result = rec.recover(&msgs);
         assert_eq!(result.len(), 1);
         // 5_000 token * 7/2 = 17_500,1_000 token * 7/2 = 3_500
@@ -583,13 +624,15 @@ mod tests {
             let p = dir.path().join(format!("f{i}.txt"));
             std::fs::write(&p, "z".repeat(5_000)).unwrap();
             let abs = p.to_str().unwrap().to_string();
-            msgs.push(make_assistant_msg(
+            msgs.extend(make_write_pair(
+                &format!("c{i}"),
                 "write",
                 serde_json::json!({"path": abs}),
+                false,
             ));
         }
         // 总预算 3_000 tokens(10_500 chars),单文件 1_000 tokens(3_500 chars)
-        let rec = ActiveFileRecovery::default().with_limits(10, 3_000, 1_000);
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path())).with_limits(10, 3_000, 1_000);
         let result = rec.recover(&msgs);
         // 3 个文件 × 3_500 chars = 10_500,正好打满预算;4 个会超
         // 实际因为总预算 10_500 / 3_500 = 3,只 3 个能完整装下
@@ -611,12 +654,14 @@ mod tests {
             // 但总预算 1_000 token (3_500 chars) 装不下 2 个完整文件。
             std::fs::write(&p, "z".repeat(3_000)).unwrap();
             let abs = p.to_str().unwrap().to_string();
-            msgs.push(make_assistant_msg(
+            msgs.extend(make_write_pair(
+                &format!("c{i}"),
                 "write",
                 serde_json::json!({"path": abs}),
+                false,
             ));
         }
-        let rec = ActiveFileRecovery::default().with_limits(10, 1_000, 1_000);
+        let rec = ActiveFileRecovery::new(Arc::from(dir.path())).with_limits(10, 1_000, 1_000);
         let result = rec.recover(&msgs);
         // 第 1 个文件(最新)装下,第 2 个预算耗尽被截断,第 3 个不装。
         assert_eq!(result.len(), 2, "第 1 个完整 + 第 2 个截断");
@@ -678,12 +723,26 @@ mod tests {
         // 门控打在**元素**上而非整条语句上 —— 若改成 `#[cfg(unix)] msgs.push(...)`,
         // Windows 侧 `msgs` 不再被修改,`mut` 就成了未使用变量,
         // CI 的 `-D warnings` 会把 unused_mut 升级成硬错误(2026-12 CI 门禁事故)。
-        let msgs = vec![
-            make_assistant_msg("write", serde_json::json!({"path": "src/main.rs"})),
-            make_assistant_msg("write", serde_json::json!({"path": "../secret.txt"})),
-            #[cfg(unix)]
-            make_assistant_msg("write", serde_json::json!({"path": "escape_link.txt"})),
-        ];
+        let mut msgs = Vec::new();
+        msgs.extend(make_write_pair(
+            "c1",
+            "write",
+            serde_json::json!({"path": "src/main.rs"}),
+            false,
+        ));
+        msgs.extend(make_write_pair(
+            "c2",
+            "write",
+            serde_json::json!({"path": "../secret.txt"}),
+            false,
+        ));
+        #[cfg(unix)]
+        msgs.extend(make_write_pair(
+            "c3",
+            "write",
+            serde_json::json!({"path": "escape_link.txt"}),
+            false,
+        ));
 
         let rec = ActiveFileRecovery::new(Arc::from(ws.path()));
         let recovered = rec.recover(&msgs);
@@ -704,6 +763,57 @@ mod tests {
             deleted
                 .iter()
                 .any(|(p, r)| p == "escape_link.txt" && *r == "outside workspace")
+        );
+    }
+
+    #[test]
+    fn recover_skips_failed_write_and_outside_absolute_path() {
+        let ws = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let inside_ok = ws.path().join("ok.txt");
+        let inside_denied = ws.path().join("denied.txt");
+        let outside_file = outside.path().join("id_rsa");
+        std::fs::write(&inside_ok, "allowed").unwrap();
+        std::fs::write(&inside_denied, "secret-denied").unwrap();
+        std::fs::write(&outside_file, "private-key").unwrap();
+
+        let mut msgs = Vec::new();
+        // 成功写入的工作区内文件 → 允许恢复
+        msgs.extend(make_write_pair(
+            "c1",
+            "write",
+            serde_json::json!({"path": "ok.txt"}),
+            false,
+        ));
+        // 写入失败/被拒 → 不得恢复
+        msgs.extend(make_write_pair(
+            "c2",
+            "write",
+            serde_json::json!({"path": "denied.txt"}),
+            true,
+        ));
+        // 未收到回执的写入调用 → 不得恢复
+        msgs.push(make_assistant_msg(
+            "write",
+            serde_json::json!({"path": inside_denied.to_str().unwrap()}),
+        ));
+        // 即使回执成功，工作区外绝对路径也不得越界读取
+        msgs.extend(make_write_pair(
+            "c3",
+            "write",
+            serde_json::json!({"path": outside_file.to_str().unwrap()}),
+            false,
+        ));
+
+        let rec = ActiveFileRecovery::new(Arc::from(ws.path()));
+        let recovered = rec.recover(&msgs);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, "ok.txt");
+        let (_, deleted) = rec.recover_with_deleted(&msgs);
+        assert!(
+            deleted
+                .iter()
+                .any(|(p, r)| p == outside_file.to_str().unwrap() && *r == "outside workspace")
         );
     }
 }

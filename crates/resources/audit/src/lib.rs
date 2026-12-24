@@ -380,16 +380,20 @@ impl AuditSink for FailingSink {
 
 /// 敏感键名(小写匹配,包含即整值替换)。与 sanitize 的
 /// 密钥 pattern 互补:pattern 抓值形态,键名抓"位置"。
-const SENSITIVE_KEY_SUBSTRINGS: [&str; 9] = [
+const SENSITIVE_KEY_SUBSTRINGS: [&str; 13] = [
     "token",
     "secret",
     "password",
     "passwd",
+    "passphrase",
     "credential",
     "api_key",
     "apikey",
+    "access_key",
+    "secret_key",
     "authorization",
     "private_key",
+    "cookie",
 ];
 
 /// 递归脱敏一个 JSON 值:
@@ -402,10 +406,10 @@ pub fn redact_value(v: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
-                let key_lower = k.to_lowercase();
+                let key_norm = k.to_lowercase().replace('-', "_");
                 if SENSITIVE_KEY_SUBSTRINGS
                     .iter()
-                    .any(|s| key_lower.contains(s))
+                    .any(|s| key_norm.contains(s))
                 {
                     out.insert(
                         k.clone(),

@@ -428,10 +428,10 @@ impl Tool for BashTool {
             // denied" 并**中止整条命令** —— cd 根本没执行,目录明明还在
             // 却被误判成"已不存在"(CI 实测:持久 cwd 跨调用失效)。
             // 改用 `test -d` 判定:目录没了才提示回落,目录在就直接 cd。
+            // 修复原因/依据：此前将 `c.display()` 直接插入双引号字符串中，目录名含 `$(...)` 或双引号会触发命令注入。
             script.push_str(&format!(
-                "if [ -d {q} ]; then cd -- {q}; else printf '%s\\n' \"zhuye: 持久工作目录 {d} 已不存在,回落到 workspace 根\" >&2; fi\n",
+                "if [ -d {q} ]; then cd -- {q}; else printf 'zhuye: 持久工作目录 %s 已不存在,回落到 workspace 根\\n' {q} >&2; fi\n",
                 q = shell_quote(c),
-                d = c.display()
             ));
         }
         script.push_str(&format!(
@@ -589,7 +589,12 @@ impl Tool for BashTool {
                 }
                 return Err(ToolError::SandboxUnavailable { reason });
             }
-            Err(e) => return Err(ToolError::from(e)),
+            Err(e) => {
+                if let Some(p) = &seatbelt_profile_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(ToolError::from(e));
+            }
         };
         let mut stdout = child.take_stdout();
         let mut stderr = child.take_stderr();

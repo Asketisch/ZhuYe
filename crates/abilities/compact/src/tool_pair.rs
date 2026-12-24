@@ -63,28 +63,32 @@ pub fn expand_keep_window_to_preserve_pairs(msgs: &[ChatMessage], keep_start: us
     let tool_result_idx = find_tool_result_indices(msgs);
     let mut new_keep_start = keep_start;
 
-    // 遍历保留窗口。对每个 Tool 结果,确保其 Assistant 也位于窗口内
-    // (否则扩展);对每个含 tool_use 的 Assistant,确保其 Tool 也位于
-    // 窗口内。
-    for (_i, m) in msgs.iter().enumerate().skip(keep_start) {
-        match m {
-            ChatMessage::Tool(t) => {
-                if let Some(&use_idx) = tool_use_idx.get(&t.call_id)
-                    && use_idx < new_keep_start
-                {
-                    new_keep_start = use_idx;
-                }
-            }
-            ChatMessage::Assistant(a) => {
-                for tc in &a.tool_calls {
-                    if let Some(&res_idx) = tool_result_idx.get(&tc.id)
-                        && res_idx < new_keep_start
+    // 修复原因/依据：单遍扫描在向前扩窗后可能漏掉新纳入的 Assistant/Tool 的更早伙伴，改用不动点循环直到收敛。
+    loop {
+        let prev = new_keep_start;
+        for (_i, m) in msgs.iter().enumerate().skip(prev) {
+            match m {
+                ChatMessage::Tool(t) => {
+                    if let Some(&use_idx) = tool_use_idx.get(&t.call_id)
+                        && use_idx < new_keep_start
                     {
-                        new_keep_start = res_idx;
+                        new_keep_start = use_idx;
                     }
                 }
+                ChatMessage::Assistant(a) => {
+                    for tc in &a.tool_calls {
+                        if let Some(&res_idx) = tool_result_idx.get(&tc.id)
+                            && res_idx < new_keep_start
+                        {
+                            new_keep_start = res_idx;
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if new_keep_start == prev {
+            break;
         }
     }
     new_keep_start

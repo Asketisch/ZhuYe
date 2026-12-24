@@ -176,7 +176,8 @@ impl SpendLedger {
             };
             let used = self.used(scope);
             let projected = used + estimate_usd;
-            if projected > *limit {
+            // 修复原因/依据：若 estimate_usd/used/limit 出现 NaN 或 Inf，`projected > *limit` 为 false 会静默放行。
+            if !projected.is_finite() || !limit.is_finite() || projected > *limit {
                 if self.action == OverBudgetAction::Warn {
                     check.warn = true;
                     check.reason = format!(

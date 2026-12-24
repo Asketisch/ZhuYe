@@ -113,27 +113,50 @@ pub fn is_blocked_ip(ip: &IpAddr) -> bool {
 }
 
 pub fn is_blocked_v4(v4: &Ipv4Addr) -> bool {
+    let o = v4.octets();
     v4.is_loopback()                // 127.0.0.0/8
         || v4.is_private()          // 10/8, 172.16/12, 192.168/16
         || v4.is_link_local()       // 169.254/16(涵盖 AWS/GCP/Azure metadata)
-        || v4.is_unspecified()      // 0.0.0.0
+        || o[0] == 0                // 0.0.0.0/8（Linux 上可路由至本机回环）
         || v4.is_broadcast()        // 255.255.255.255
         || v4.is_documentation()    // 192.0.2/24, 198.51.100/24, 203.0.113/24
-        || is_cgnat_v4(v4)          // 100.64.0.0/10(RFC 6598,共享地址空间)
+        || is_cgnat_v4(v4)          // 100.64.0.0/10(RFC 6598,共享地址空间，含阿里云 100.100.100.200)
         || is_multicast_v4(v4)      // 224.0.0.0/4
         || is_reserved_v4(v4) // 240.0.0.0/4
 }
 
 pub fn is_blocked_v6(v6: &Ipv6Addr) -> bool {
-    // 修复原因：IPv4 映射地址可连接 IPv4 内网，必须复用 IPv4 的过滤规则。
+    let seg = v6.segments();
+    // 修复原因：IPv4 映射地址与过渡协议地址可连接 IPv4 内网，必须拆解或整段阻断。
     if let Some(v4) = v6.to_ipv4_mapped() {
         return is_blocked_v4(&v4);
     }
+    if let Some(v4) = v6.to_ipv4() {
+        return is_blocked_v4(&v4);
+    }
+    // NAT64 well-known 64:ff9b::/96 -> 末尾 32 位为 IPv4
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        return true;
+    }
+    // NAT64 local-use 64:ff9b:1::/48、6to4 2002::/16、Teredo 2001::/32
+    if (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        || seg[0] == 0x2002
+        || (seg[0] == 0x2001 && seg[1] == 0x0000)
+    {
+        return true;
+    }
     v6.is_loopback()
         || v6.is_unspecified()
-        || (v6.segments()[0] & 0xfe00) == 0xfc00  // fc00::/7 ULA
-        || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        || (v6.segments()[0] & 0xff00) == 0xff00 // ff00::/8 multicast
+        || (seg[0] & 0xfe00) == 0xfc00  // fc00::/7 ULA（含 AWS EC2 IPv6 IMDS fd00:ec2::254）
+        || (seg[0] & 0xffc0) == 0xfe80  // fe80::/10 link-local
+        || (seg[0] & 0xffc0) == 0xfec0  // fec0::/10 deprecated site-local
+        || (seg[0] & 0xff00) == 0xff00 // ff00::/8 multicast
 }
 
 /// 将 host 字符串解析为 IP 地址（剥离 IPv6 方括号/zone-id 并识别八进制/十六进制/整数 IPv4 变形）。
@@ -154,15 +177,27 @@ pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     parse_nonstandard_ipv4(host_no_zone).map(IpAddr::V4)
 }
 
-/// 判定 IP 是否属于云元数据 / 链路本地 / 未指定地址（含 IPv4 映射 IPv6）。
+/// 判定 IP 是否属于云元数据 / 链路本地 / 未指定地址（含阿里云/AWS IPv6 IMDS 与 IPv4 映射 IPv6）。
 pub fn is_metadata_or_link_local_ip(ip: &IpAddr) -> bool {
+    let is_meta_v4 = |v4: &Ipv4Addr| {
+        v4.is_link_local()
+            || v4.octets()[0] == 0
+            || v4.is_broadcast()
+            || v4.octets() == [100, 100, 100, 200] // 阿里云 IMDS
+    };
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast(),
+        IpAddr::V4(v4) => is_meta_v4(v4),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast();
+                return is_meta_v4(&v4);
             }
-            v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            if let Some(v4) = v6.to_ipv4() {
+                return is_meta_v4(&v4);
+            }
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] // AWS EC2 IPv6 IMDS
         }
     }
 }

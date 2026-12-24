@@ -74,16 +74,8 @@ impl PluginId {
             .split_once('@')
             .ok_or_else(|| PluginError::InvalidPluginId(s.to_string()))?;
         validate_segment(name, "plugin name")?;
-        if marketplace.is_empty() {
-            return Err(PluginError::InvalidPluginId(s.to_string()));
-        }
-        if !marketplace.chars().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '.'
-        }) {
-            return Err(PluginError::Validation(format!(
-                "marketplace '{marketplace}' must be lowercase kebab-case"
-            )));
-        }
+        // 修复原因/依据：此前未调用 validate_segment，允许 "evil@.." 或 "evil@." 等非法市场名绕过校验。
+        validate_segment(marketplace, "marketplace")?;
         Ok(Self(format!(
             "{}@{}",
             name.to_ascii_lowercase(),

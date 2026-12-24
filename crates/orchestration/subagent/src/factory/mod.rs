@@ -744,14 +744,24 @@ impl SubAgentFactory {
             .transpose()
             .map_err(|error| SubAgentError::SpawnFailed(error.to_string()))?;
 
-        // 原子地预留一个并发槽位;若已到上限则拒绝。
-        let prev = self.in_flight.fetch_add(1, Ordering::SeqCst);
-        if prev >= crate::MAX_DEPTH {
-            // 回滚计数,避免卡在上限处无法恢复。
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            return Err(SubAgentError::MaxDepthExceeded {
-                max: crate::MAX_DEPTH,
-            });
+        // 修复原因/依据：原 fetch_add(1) 在并发尖峰下可能使 AtomicU8 回绕到 0 绕过上限；
+        // 用 compare_exchange_weak 循环替代 fetch_update（兼顾 MSRV 1.89 与新版 rustc 弃用检查），达到 MAX_DEPTH 即拒绝写入。
+        let mut cur = self.in_flight.load(Ordering::SeqCst);
+        loop {
+            if cur >= crate::MAX_DEPTH {
+                return Err(SubAgentError::MaxDepthExceeded {
+                    max: crate::MAX_DEPTH,
+                });
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
         // 从占位起就由 guard 管理,spawn 在任何 await 处被取消都释放槽位。
         let mut reservation = CleanupGuard {

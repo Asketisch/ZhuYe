@@ -246,23 +246,31 @@ impl Tool for FinishDiscussionTool {
         _ctx: ToolContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        if *self.finished.lock() {
-            return Ok(ToolOutput {
-                content: vec![ContentBlock::Text {
-                    text: "already finished".into(),
-                }],
-                is_error: false,
-                metadata: serde_json::json!({}),
-                elapsed_ms: 0,
-            });
+        {
+            // 修复原因/依据：此前先异步 route 后置位 finished，并发调用可多次发出 Finish 消息；
+            // 改为持锁先占位，发送失败时回滚。
+            let mut g = self.finished.lock();
+            if *g {
+                return Ok(ToolOutput {
+                    content: vec![ContentBlock::Text {
+                        text: "already finished".into(),
+                    }],
+                    is_error: false,
+                    metadata: serde_json::json!({}),
+                    elapsed_ms: 0,
+                });
+            }
+            *g = true;
         }
-        let summary = args
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArgs {
-                message: "missing 'summary'".into(),
-            })?
-            .to_string();
+        let summary = match args.get("summary").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => {
+                *self.finished.lock() = false;
+                return Err(ToolError::InvalidArgs {
+                    message: "missing 'summary'".into(),
+                });
+            }
+        };
         let discussion_id = self.bus.discussion_id();
         let msg = DiscussionMessage {
             id: MessageId(0),
@@ -275,11 +283,10 @@ impl Tool for FinishDiscussionTool {
             round: self.round.load(Ordering::SeqCst),
             token_usage: Default::default(),
         };
-        self.bus
-            .route(msg)
-            .await
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
-        *self.finished.lock() = true;
+        if let Err(e) = self.bus.route(msg).await {
+            *self.finished.lock() = false;
+            return Err(ToolError::Execution(e.to_string()));
+        }
         Ok(ToolOutput {
             content: vec![ContentBlock::Text {
                 text: format!("finished: {}", summary),

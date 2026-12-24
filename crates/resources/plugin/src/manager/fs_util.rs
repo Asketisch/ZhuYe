@@ -25,8 +25,11 @@ pub(super) fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
         } else if ty.is_symlink() {
             // 跳过 symlink,避免越界与循环;plugin 通常不需要。
             tracing::debug!(path = %from.display(), "copy_dir_all: skipping symlink");
-        } else {
+        } else if ty.is_file() {
             fs::copy(&from, &to)?;
+        } else {
+            // 修复原因/依据：FIFO / socket / 设备节点走 fs::copy 会永久阻塞或复制异常数据，仅复制普通文件。
+            tracing::warn!(path = %from.display(), "copy_dir_all: skipping non-regular file");
         }
     }
     Ok(())

@@ -96,16 +96,38 @@ struct ProxyCounters {
 
 /// 判断环境变量名是否属于潜在敏感凭据（供沙箱进程剥离复用）。
 pub fn is_sensitive_env_key(name: &str) -> bool {
-    let upper = name.trim().to_ascii_uppercase();
+    let upper = name.trim().to_ascii_uppercase().replace('-', "_");
+    // 修复原因/依据：此前清单遗漏 ACCESS_KEY / PASSWD / PASSPHRASE / COOKIE / APIKEY 等常见凭据键。
     upper.ends_with("_API_KEY")
+        || upper.ends_with("_APIKEY")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_TOKEN")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_PWD")
+        || upper.ends_with("_PASSPHRASE")
         || upper.ends_with("_PRIVATE_KEY")
         || upper.ends_with("_CREDENTIAL")
+        || upper.ends_with("_CREDENTIALS")
+        || upper.ends_with("_COOKIE")
         || matches!(
             upper.as_str(),
-            "API_KEY" | "AUTH_TOKEN" | "AUTHORIZATION" | "BEARER_TOKEN" | "AWS_SESSION_TOKEN"
+            "API_KEY"
+                | "APIKEY"
+                | "ACCESS_KEY"
+                | "SECRET"
+                | "TOKEN"
+                | "AUTH_TOKEN"
+                | "AUTHORIZATION"
+                | "BEARER_TOKEN"
+                | "AWS_SESSION_TOKEN"
+                | "PASSWORD"
+                | "PASSWD"
+                | "PASSPHRASE"
+                | "CREDENTIALS"
+                | "COOKIE"
         )
 }
 
@@ -125,6 +147,9 @@ impl fmt::Debug for EgressProxyHandle {
     }
 }
 
+const MAX_PROXY_CONCURRENT_CONNS: usize = 128;
+const PROXY_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl EgressProxyHandle {
     /// 在 `127.0.0.1:0` 上启动本机回环 HTTP / `CONNECT` 出站代理。
     pub async fn start(config: EgressProxyConfig) -> io::Result<Self> {
@@ -133,6 +158,7 @@ impl EgressProxyHandle {
         let counters = Arc::new(ProxyCounters::default());
         let counters_bg = Arc::clone(&counters);
         let cfg = Arc::new(config);
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONCURRENT_CONNS));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         tokio::spawn(async move {
@@ -142,13 +168,22 @@ impl EgressProxyHandle {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _)) => {
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    // 修复原因/依据：连接数达上限时直接丢弃新连接，防本机慢连接耗尽宿主任务与 fd。
+                                    drop(stream);
+                                    continue;
+                                };
                                 let cfg = Arc::clone(&cfg);
                                 let counters = Arc::clone(&counters_bg);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _ = handle_client(stream, cfg, counters).await;
                                 });
                             }
-                            Err(_) => break,
+                            // 修复原因/依据：瞬态 accept 错误（如 EMFILE / ECONNABORTED）不得永久终止代理循环。
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
                         }
                     }
                 }
@@ -213,10 +248,21 @@ async fn handle_client(
     cfg: Arc<EgressProxyConfig>,
     counters: Arc<ProxyCounters>,
 ) -> io::Result<()> {
-    let (raw_head, leftover) = match read_http_head(&mut client, cfg.max_header_bytes).await {
-        Ok(pair) => pair,
-        Err(err) => {
+    let (raw_head, leftover) = match tokio::time::timeout(
+        PROXY_HEAD_TIMEOUT,
+        read_http_head(&mut client, cfg.max_header_bytes),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             let _ = write_error_response(&mut client, 400, "Bad Request", &err.to_string()).await;
+            return Ok(());
+        }
+        Err(_) => {
+            let _ =
+                write_error_response(&mut client, 408, "Request Timeout", "header read timeout")
+                    .await;
             return Ok(());
         }
     };
@@ -234,7 +280,16 @@ async fn handle_client(
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     let version = parts.next().unwrap_or("HTTP/1.1");
-    if method.is_empty() || target.is_empty() {
+    // 修复原因/依据：拒绝多余 token 或控制字符，防止 CRLF / 请求行注入走私。
+    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if method.is_empty()
+        || target.is_empty()
+        || parts.next().is_some()
+        || has_ctl(method)
+        || has_ctl(target)
+        || has_ctl(version)
+        || !version.starts_with("HTTP/1.")
+    {
         let _ =
             write_error_response(&mut client, 400, "Bad Request", "malformed request line").await;
         return Ok(());
@@ -279,6 +334,20 @@ async fn handle_client(
             upstream.write_all(&leftover).await?;
         }
         let _ = copy_bidirectional(&mut client, &mut upstream).await;
+        return Ok(());
+    }
+
+    // 修复原因/依据：拒绝同时出现 Transfer-Encoding 与 Content-Length，防 HTTP 请求走私。
+    if find_header(&raw_headers, "Transfer-Encoding").is_some()
+        && find_header(&raw_headers, "Content-Length").is_some()
+    {
+        let _ = write_error_response(
+            &mut client,
+            400,
+            "Bad Request",
+            "conflicting Transfer-Encoding and Content-Length",
+        )
+        .await;
         return Ok(());
     }
 
@@ -393,17 +462,14 @@ fn parse_connect_target(target: &str) -> Option<(String, String)> {
 }
 
 fn parse_http_target(target: &str, host_header: Option<&str>) -> Option<ParsedHttpTarget> {
-    if let Some(after_scheme) = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-    {
-        let default_port = if target.starts_with("https://") {
-            443
-        } else {
-            80
-        };
+    // 修复原因/依据：非 CONNECT 分支仅建立裸 TCP 连接；若接受 https:// 会把注入的凭据以明文发往 443 端口。
+    if let Some((scheme, after_scheme)) = target.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let default_port = 80;
         let split_at = after_scheme
-            .find(['/', '?', '#'])
+            .find(['/', '?', '#', '\\'])
             .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..split_at];
         let tail = &after_scheme[split_at..];
@@ -426,6 +492,9 @@ fn parse_http_target(target: &str, host_header: Option<&str>) -> Option<ParsedHt
     let hdr = host_header?.trim();
     let host = host_of(hdr)?;
     let dial_addr = format_dial_addr(hdr, 80)?;
+    if !target.starts_with('/') {
+        return None;
+    }
     Some(ParsedHttpTarget {
         host,
         host_header: strip_userinfo(hdr).to_string(),

@@ -151,14 +151,16 @@ pub async fn fetch_index(cache_path: &Path, force: bool) -> Result<Vec<SkillDirE
 /// 解析为 [`SkillDirEntry`]。
 async fn fetch_sitemap() -> Result<Vec<SkillDirEntry>, SkillError> {
     let index_xml = http_get_bounded(&format!("{SKILLS_SH_BASE}/sitemap.xml")).await?;
+    let allowed_prefix = format!("{SKILLS_SH_BASE}/");
     let shards = extract_locs(&index_xml)
         .into_iter()
         .filter(|loc| {
-            // 只要 skills 分片(owners/misc 与本模块无关);分片文件名
-            // 形如 sitemap-skills-1.xml —— 未来分片数变化天然兼容。
-            loc.rsplit('/')
-                .next()
-                .is_some_and(|f| f.starts_with("sitemap-skills"))
+            // 修复原因/依据：sitemap.xml 为外部响应，仅允许同源 `https://www.skills.sh/` 分片，防 SSRF。
+            loc.starts_with(&allowed_prefix)
+                && loc
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.starts_with("sitemap-skills"))
         })
         .collect::<Vec<_>>();
     if shards.is_empty() {

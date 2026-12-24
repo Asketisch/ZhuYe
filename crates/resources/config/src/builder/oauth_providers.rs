@@ -341,10 +341,20 @@ impl MimoOAuthResolver {
                     status: 502,
                     message: format!("MiMo 跳转地址无效: {e}"),
                 })?;
-                if next.scheme() == "http"
-                    && next.host_str().map(str::to_ascii_lowercase).as_deref() == Some(&base_host)
-                {
+                let next_host = next.host_str().unwrap_or("").to_ascii_lowercase();
+                if next.scheme() == "http" && next_host == base_host {
                     let _ = next.set_scheme("https");
+                }
+                // 修复原因/依据：防止异常响应将携带 Xiaomi 登录 Cookie 的续签请求重定向至不可信第三方或明文 HTTP 主机。
+                let trusted_host = (!base_host.is_empty() && next_host == base_host)
+                    || next_host == "account.xiaomi.com"
+                    || next_host.ends_with(".xiaomi.com")
+                    || next_host.ends_with(".mi.com");
+                if next.scheme() != "https" || !trusted_host {
+                    return Err(LlmError::Provider {
+                        status: 502,
+                        message: format!("MiMo 续签拒绝跳转到非可信地址: {next}"),
+                    });
                 }
                 url = next.into();
                 continue;
@@ -398,10 +408,29 @@ impl CredentialAuthResolver for MimoOAuthResolver {
             self.secret_key
         ));
         let _guard = mutex.lock().await;
+        let lock_path = self.secrets_dir.join(format!(
+            ".oauth_refresh_{}.lock",
+            self.secret_key
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        ));
+        let _flock = acquire_exclusive_file_lock(lock_path).await;
         let reloaded = store
             .get_oauth(&self.secret_key)
             .map_err(|e| LlmError::Internal(format!("重载 MiMo 会话失败: {e}")))?
             .ok_or(LlmError::Auth)?;
+        let now_after_lock = chrono::Utc::now().timestamp();
+        if !force_refresh
+            && !reloaded.access_token.trim().is_empty()
+            && !reloaded.is_expiring_within(MIMO_REFRESH_MARGIN_SECS, now_after_lock)
+        {
+            return Ok(self.build_auth(&reloaded));
+        }
         let raw_creds = reloaded.refresh_token.as_deref().ok_or(LlmError::Auth)?;
         let creds: MimoRefreshCreds =
             serde_json::from_str(raw_creds).map_err(|_| LlmError::Auth)?;

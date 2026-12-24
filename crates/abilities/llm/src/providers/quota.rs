@@ -238,19 +238,24 @@ pub struct ZhipuQuotaProvider;
 impl ZhipuQuotaProvider {
     /// 按 base_url 选 quota endpoint host(bigmodel.cn vs z.ai，本地 HTTP 回环测试保留原地址)。
     fn quota_base(base_url: &str) -> &str {
-        if base_url.starts_with("http://")
-            && let Some(rest) = base_url.strip_prefix("http://")
-            && (rest.starts_with("127.0.0.1") || rest.starts_with("localhost"))
-        {
-            return rest
-                .find('/')
-                .map_or(base_url, |idx| &base_url[.."http://".len() + idx]);
+        // 修复原因/依据：原 starts_with("127.0.0.1") 会放行 http://127.0.0.1.evil.com，
+        // 原 contains("bigmodel.cn") 也会被查询串或伪造域名误命中；改用 Url 精确 host 校验。
+        if let Ok(parsed) = reqwest::Url::parse(base_url) {
+            if parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                && let Some(rest) = base_url.strip_prefix("http://")
+            {
+                return rest
+                    .find('/')
+                    .map_or(base_url, |idx| &base_url[.."http://".len() + idx]);
+            }
+            if let Some(host) = parsed.host_str().map(str::to_ascii_lowercase)
+                && (host == "bigmodel.cn" || host.ends_with(".bigmodel.cn"))
+            {
+                return "https://open.bigmodel.cn";
+            }
         }
-        if base_url.to_lowercase().contains("bigmodel.cn") {
-            "https://open.bigmodel.cn"
-        } else {
-            "https://api.z.ai"
-        }
+        "https://api.z.ai"
     }
 
     async fn query_internal(

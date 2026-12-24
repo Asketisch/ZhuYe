@@ -60,9 +60,13 @@ pub fn write_atomic_with(
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(error),
     };
-    let parent = target
-        .parent()
-        .ok_or_else(|| io::Error::other("state file has no parent directory"))?;
+    // 修复原因/依据：裸相对文件名（如 `state.json`）的 `.parent()` 返回空路径 `""`，
+    // 直接传给 `NamedTempFile::new_in("")` 会报 ENOENT；空父目录规范化为当前目录 `.`。
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return Err(io::Error::other("state file has no parent directory")),
+    };
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     match std::fs::metadata(&target) {
         Ok(metadata) => {

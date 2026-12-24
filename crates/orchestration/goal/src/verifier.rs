@@ -171,11 +171,22 @@ pub async fn verify_with_model(
     // v1.2 P1:整体调用计时 + provider 名(供落库)。
     let call_started = std::time::Instant::now();
     let provider = client.name().to_string();
-    // v1.4 B2:非流式收集委托给 `ModelClient::complete`。
-    let out = client
-        .complete(request.clone(), cancel.clone())
-        .await
-        .map_err(|e| VerifyError::Llm(e.to_string()))?;
+    // 修复原因/依据：此前无超时保护且将 LlmError::Cancelled 吞为 Llm(String)，导致取消/挂起无法准确收口。
+    let out = match tokio::time::timeout(
+        VERIFY_CMD_TIMEOUT,
+        client.complete(request.clone(), cancel.clone()),
+    )
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(zhuye_llm::LlmError::Cancelled)) => return Err(VerifyError::Cancelled),
+        Ok(Err(e)) => return Err(VerifyError::Llm(e.to_string())),
+        Err(_) => {
+            return Err(VerifyError::Llm(
+                "goal verification LLM call timed out".into(),
+            ));
+        }
+    };
     if out.truncated {
         return Err(VerifyError::Parse(format!(
             "goal verification output truncated ({:?}); raw: {}",
@@ -183,6 +194,7 @@ pub async fn verify_with_model(
         )));
     }
     let text = out.text;
+    let finish_reason = format!("{:?}", out.stop_reason).to_lowercase();
     // 记录实际传给 API 的 model_id（由 GoalController / submission_loop 解析后传入）。
     if let Some(sink) = telemetry
         && sink.enabled()
@@ -198,7 +210,7 @@ pub async fn verify_with_model(
             "system": serde_json::to_value(&request.system).unwrap_or(serde_json::Value::Null),
         });
         let resp_record = serde_json::json!({
-            "finish_reason": "stop",
+            "finish_reason": finish_reason,
             "text": text,
         });
         let usage = out.usage.unwrap_or_default();

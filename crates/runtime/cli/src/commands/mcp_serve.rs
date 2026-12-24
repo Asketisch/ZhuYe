@@ -58,7 +58,23 @@ fn resolve_scoped_path(workspace: &Path, rel: Option<&str>) -> Result<PathBuf, T
         Some(p) => ws.join(p),
         None => return Ok(ws),
     };
-    let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    // 修复原因/依据：目标不存在时 canonicalize 失败并原样保留 `..`，直接 starts_with(&ws) 会放行逃逸路径。
+    let resolved = match std::fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(_) => {
+            let mut norm = PathBuf::new();
+            for comp in candidate.components() {
+                match comp {
+                    std::path::Component::ParentDir => {
+                        norm.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => norm.push(other.as_os_str()),
+                }
+            }
+            norm
+        }
+    };
     if !resolved.starts_with(&ws) {
         return Err(ToolError::PermissionDenied {
             reason: format!("path '{}' escapes workspace boundary", resolved.display()),
@@ -230,7 +246,14 @@ fn index_workspace_bounded(
             if name_s == ".git" || name_s == "target" || name_s == "node_modules" {
                 continue;
             }
-            if path.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // 修复原因/依据：path.is_dir() 会跟随符号链接导致索引越出工作区或陷入目录环。
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 stack.push(path);
                 continue;
             }

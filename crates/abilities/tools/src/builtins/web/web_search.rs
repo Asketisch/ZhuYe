@@ -191,14 +191,14 @@ impl WebSearchTool {
         proxy_cfg: &ProxyConfig,
         endpoint: &str,
         timeout: Duration,
-    ) -> reqwest::Client {
+    ) -> Result<reqwest::Client, ToolError> {
         let parsed = Url::parse(endpoint).ok();
         let host = parsed
             .as_ref()
             .and_then(|u| u.host_str())
             .unwrap_or_default();
         if host.is_empty() || !proxy_cfg.should_proxy(host) {
-            return self.client.clone();
+            return Ok(self.client.clone());
         }
         let scheme = parsed.as_ref().map_or("https", |u| u.scheme());
         let proxy_url = if scheme == "http" {
@@ -213,17 +213,18 @@ impl WebSearchTool {
                 .or(proxy_cfg.http_proxy.as_ref())
         };
         let Some(proxy_url) = proxy_url else {
-            return self.client.clone();
+            return Ok(self.client.clone());
         };
-        let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
-            return self.client.clone();
-        };
+        // 修复原因/依据：代理配置无效或客户端构建失败时不得静默回退直连 self.client（防绕过代理/出站限制）。
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| ToolError::InvalidArgs {
+            message: format!("invalid proxy url: {e}"),
+        })?;
         reqwest::Client::builder()
             .user_agent("ZhuYe/1.0 (web_search)")
             .timeout(timeout)
             .proxy(proxy)
             .build()
-            .unwrap_or_else(|_| self.client.clone())
+            .map_err(|e| ToolError::Execution(format!("failed to build proxied client: {e}")))
     }
 }
 
@@ -325,6 +326,13 @@ impl Tool for WebSearchTool {
         );
         let _enter = span.enter();
 
+        // 修复原因/依据：此前当 os_sandbox_network == Some(false) 且 allowlist 为空时，
+        // 进程内 web_search 仍会放行外网搜索请求。
+        if ctx.os_sandbox_network == Some(false) && ctx.os_sandbox_network_allowlist.is_empty() {
+            return Err(ToolError::PermissionDenied {
+                reason: "network access is disabled by sandbox policy".into(),
+            });
+        }
         let mut errors = Vec::new();
         let mut attempts = 0usize;
         for cfg in &chain {
@@ -340,7 +348,7 @@ impl Tool for WebSearchTool {
                     return Err(ToolError::PermissionDenied { reason: dec.reason });
                 }
             }
-            let http = self.client_for_endpoint(&proxy_cfg, endpoint, timeout);
+            let http = self.client_for_endpoint(&proxy_cfg, endpoint, timeout)?;
             match execute_backend(&http, cfg, endpoint, query, count, timeout).await {
                 Ok((hits, truncated_body, status_code)) => {
                     tracing::Span::current().record("status", status_code);

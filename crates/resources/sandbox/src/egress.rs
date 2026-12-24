@@ -152,15 +152,21 @@ fn domain_matches(entry: &str, host: &str) -> bool {
 /// 解析失败返回 `None` —— 调用方应视为**拒绝**(无法判定即不放行)。
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.trim();
-    // 去掉 scheme
+    // 修复原因/依据：仅当 `://` 出现在首个 `/` / `?` / `#` / `\` 之前时才视作 scheme，
+    // 防止 `evil.com/https://allowed.com` 被误抽为 `allowed.com`；同时将 `\` 纳入分隔符
+    // 防止 `https://evil.com\@allowed.com/` 绕过白名单。
     let rest = match rest.find("://") {
-        Some(idx) => &rest[idx + 3..],
-        None => rest,
+        Some(idx) if idx > 0 && !rest[..idx].contains(['/', '?', '#', '\\']) => &rest[idx + 3..],
+        _ => rest,
     };
-    // 到第一个 `/` / `?` / `#` 为止
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // 到第一个 `/` / `?` / `#` / `\` 为止
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     // 去掉 userinfo(`user:pass@host`)
@@ -314,6 +320,15 @@ mod tests {
     fn host_of_invalid() {
         assert_eq!(host_of(""), None);
         assert_eq!(host_of("https://"), None);
+        assert_eq!(
+            host_of("evil.com/https://allowed.com"),
+            Some("evil.com".into())
+        );
+        assert_eq!(
+            host_of(r"https://evil.com\@allowed.com/"),
+            Some("evil.com".into())
+        );
+        assert_eq!(host_of("https://evil.com\r\n@allowed.com/"), None);
     }
 
     #[test]

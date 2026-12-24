@@ -169,13 +169,8 @@ pub fn show_in(cfg: &ZhuyeConfig, name: &str) -> anyhow::Result<()> {
         servers: HashMap::from([(name.to_string(), entry.clone())]),
     })
     .context("serialize entry")?;
-    println!("[mcp_servers.{name}]");
-    for line in s.lines() {
-        if line.starts_with('[') {
-            continue;
-        }
-        println!("{line}");
-    }
+    let redacted = crate::commands::config::redact_toml(&s);
+    println!("{redacted}");
     Ok(())
 }
 
@@ -321,13 +316,31 @@ where
 }
 
 fn open_browser_best_effort(url: &str) {
+    // 修复原因/依据：PKCE authorization_url 含 `&` 且可能来自外部 RFC 8414 元数据；
+    // 此前未校验 scheme 且 Windows 经 `cmd /C start` 转发可触发命令注入。
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return;
+    }
+    let lower = url.to_ascii_lowercase();
+    let Some(after_scheme) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return;
+    };
+    let host_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if host_end == 0 {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
         .spawn();
 }
 

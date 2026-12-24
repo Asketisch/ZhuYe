@@ -1613,6 +1613,7 @@ mod tests {
                 yolo_threshold: expected.yolo_threshold,
                 parent_mode: expected.permission_mode.clone(),
                 approvals: false,
+                ..Default::default()
             },
             None,
         );
@@ -1868,6 +1869,7 @@ mod tests {
                 yolo_threshold: parent.yolo_threshold,
                 parent_mode: parent.permission_mode.clone(),
                 approvals: false,
+                ..Default::default()
             },
             None,
         );

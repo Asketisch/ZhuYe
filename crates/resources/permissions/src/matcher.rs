@@ -100,10 +100,12 @@ fn match_rule_full(
     let tool_matches = if rule.shell_pattern.is_some() {
         tool_names_equal(&rule.tool, tool_name)
     } else if let Some(pattern) = rule.tool_glob.as_deref() {
-        Glob::new(pattern)
-            .ok()?
-            .compile_matcher()
-            .is_match(tool_name)
+        match Glob::new(pattern) {
+            Ok(glob) => glob.compile_matcher().is_match(tool_name),
+            // 修复原因/依据：与 resource_glob 保持一致，Deny 规则的 tool_glob 编译失败须 fail-closed 拦截。
+            Err(_) if rule.action == PermissionAction::Deny => return Some(RuleMatch::Deny),
+            Err(_) => return None,
+        }
     } else {
         tool_names_equal(&rule.tool, tool_name)
     };
@@ -175,7 +177,8 @@ fn shell_requires_review(command: &str) -> bool {
 /// 靠分段而不是靠 `*` 的宽度来保证安全。
 fn shell_pattern_matches(pat: &str, cmd: &str, action: PermissionAction) -> bool {
     let Ok(glob) = Glob::new(pat) else {
-        return false;
+        // 修复原因/依据：Deny 规则的 shell_pattern 非法时必须 fail-closed 视作命中拒绝，避免安全规则静默失效。
+        return action == PermissionAction::Deny;
     };
     let matcher = glob.compile_matcher();
     let segments: Vec<&str> = zhuye_protocol::split_shell_segments(cmd)

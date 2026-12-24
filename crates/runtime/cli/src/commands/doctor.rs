@@ -234,10 +234,28 @@ fn parse_host_port(url: &str) -> anyhow::Result<(String, u16)> {
     // 取 authority 段(第一个 '/' 之前),丢掉 path / query。
     let authority = scheme_stripped.split('/').next().unwrap_or(scheme_stripped);
     let authority = authority.split('?').next().unwrap_or(authority);
-    let (host, port) = match authority.rsplit_once(':') {
-        // 形如 host:port;IPv6 [::1]:port 的兜底由 to_socket_addrs 处理。
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
-        None => (authority.to_string(), default_port),
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            anyhow::bail!("unclosed IPv6 literal in '{authority}'");
+        };
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| anyhow::anyhow!("invalid port '{p}' in '{authority}'"))?
+        } else {
+            anyhow::bail!("invalid IPv6 authority '{authority}'");
+        };
+        (v6.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("invalid port '{p}' in '{authority}'"))?,
+            ),
+            None => (authority.to_string(), default_port),
+        }
     };
     if host.is_empty() {
         anyhow::bail!("empty host");
@@ -406,10 +424,7 @@ fn check_sandbox(cfg: &zhuye_config::ZhuyeConfig) {
 /// 已安装 / 已启用 plugin 摘要。
 fn check_plugins(cfg: &zhuye_config::ZhuyeConfig) {
     let enabled = cfg.plugins.enabled_plugins.len();
-    let root = std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join(".zhuye").join("plugins"));
-    let installed = root
-        .as_ref()
+    let installed = zhuye_plugin::default_plugins_root()
         .and_then(|p| zhuye_plugin::PluginManager::load(p).ok())
         .map_or(0, |m| m.list_installed().len());
     if installed == 0 && enabled == 0 {

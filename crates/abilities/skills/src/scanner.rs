@@ -25,17 +25,37 @@ pub fn scan_skills_dirs(dirs: &[&Path]) -> Vec<SkillMeta> {
                 continue;
             }
         };
-        let mut stack: Vec<std::path::PathBuf> = walker.flatten().map(|e| e.path()).collect();
-        while let Some(path) = stack.pop() {
-            if path.is_dir() {
+        let mut stack: Vec<(std::path::PathBuf, usize)> =
+            walker.flatten().map(|e| (e.path(), 0usize)).collect();
+        let mut visited = 0usize;
+        while let Some((path, depth)) = stack.pop() {
+            visited += 1;
+            if depth > 16 || visited > 10_000 {
+                tracing::warn!(
+                    ?dir,
+                    ?path,
+                    depth,
+                    visited,
+                    "skills scan limit reached; stopping"
+                );
+                break;
+            }
+            // 修复原因/依据：path.is_dir() 会跟随符号链接，自指软链可触发无限循环或越出技能目录。
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 if let Ok(entries) = fs::read_dir(&path) {
                     for entry in entries.flatten() {
-                        stack.push(entry.path());
+                        stack.push((entry.path(), depth + 1));
                     }
                 }
                 continue;
             }
-            if !path.is_file() {
+            if !meta.is_file() {
                 continue;
             }
             if path.file_name().and_then(|s| s.to_str()) != Some("SKILL.md") {

@@ -677,6 +677,8 @@ pub async fn discover_protected_resource(
             format!("{origin}/.well-known/oauth-protected-resource{path}")
         }
     };
+    // 修复原因/依据：发现阶段 URL 来自外部 WWW-Authenticate 头或远端 JSON，必须经 validate_mcp_http_url 阻断元数据/非法 scheme。
+    let _ = crate::client::transport::validate_mcp_http_url(&metadata_url)?;
     let response = http.get(&metadata_url).send().await.map_err(|error| {
         McpError::Initialize(format!("取受保护资源元数据失败({metadata_url}): {error}"))
     })?;
@@ -715,6 +717,7 @@ pub async fn discover_authorization_server(
     issuer: &str,
 ) -> Result<OAuthEndpoints, McpError> {
     let base = issuer.trim_end_matches('/');
+    let _ = crate::client::transport::validate_mcp_http_url(base)?;
     let (origin, path) = split_origin_path(base);
     let candidates = [
         format!("{origin}/.well-known/oauth-authorization-server{path}"),
@@ -723,6 +726,10 @@ pub async fn discover_authorization_server(
     ];
     let mut last_error = String::new();
     for candidate in candidates {
+        if let Err(e) = crate::client::transport::validate_mcp_http_url(&candidate) {
+            last_error = e.to_string();
+            continue;
+        }
         let response = match http.get(&candidate).send().await {
             Ok(response) => response,
             Err(error) => {
@@ -741,6 +748,15 @@ pub async fn discover_authorization_server(
                 continue;
             }
         };
+        if let Some(ref u) = metadata.authorization_endpoint {
+            crate::client::transport::validate_mcp_http_url(u)?;
+        }
+        if let Some(ref u) = metadata.token_endpoint {
+            crate::client::transport::validate_mcp_http_url(u)?;
+        }
+        if let Some(ref u) = metadata.registration_endpoint {
+            crate::client::transport::validate_mcp_http_url(u)?;
+        }
         return Ok(OAuthEndpoints {
             resource_metadata_url: None,
             authorization_url: metadata.authorization_endpoint,
@@ -1005,17 +1021,31 @@ impl LoopbackAuthServer {
                 .map_err(|_| McpError::Initialize("MCP OAuth 浏览器授权超时".into()))?
                 .map_err(McpError::Spawn)?;
             let (mut stream, _) = accepted;
-            let mut buf = vec![0u8; 4096];
-            let read_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let n = match tokio::time::timeout(read_rem, stream.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                Ok(Err(_)) | Err(_) => continue,
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 2048];
+            let read_ok = loop {
+                let read_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if read_rem.is_zero() || buf.len() >= 8192 {
+                    break !buf.is_empty();
+                }
+                match tokio::time::timeout(read_rem, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break !buf.is_empty(),
+                    Ok(Ok(n)) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                            || buf.windows(2).any(|w| w == b"\n\n")
+                        {
+                            break true;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => break false,
+                }
             };
-            if n == 0 {
+            if !read_ok {
                 // 忽略空连接或浏览器预连接探测，继续等待真实回调。
                 continue;
             }
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let req = String::from_utf8_lossy(&buf);
             let first_line = req.lines().next().unwrap_or("");
             let path_part = first_line.split_whitespace().nth(1).unwrap_or("/");
             if path_part.starts_with("/favicon.ico") {
@@ -1032,10 +1062,12 @@ impl LoopbackAuthServer {
                 }
             }
             if params.get("state").map(String::as_str) != Some(self.expected_state.as_str()) {
+                // 修复原因/依据：本机其他进程或浏览器预取误打回调端口时应返回 400 并继续等待正确回调，
+                // 防止单次杂散请求直接 DoS 中断整个 OAuth 授权流程。
                 let _ = stream
                     .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nOAuth state mismatch")
                     .await;
-                return Err(McpError::AuthRequired("OAuth 回调 state 校验失败".into()));
+                continue;
             }
             if let Some(err) = params.get("error") {
                 let _ = stream
@@ -1051,7 +1083,7 @@ impl LoopbackAuthServer {
                         b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nMissing code",
                     )
                     .await;
-                return Err(McpError::AuthRequired("OAuth 回调缺少授权码 code".into()));
+                continue;
             };
             let html = "<html><body><h3>Authorization completed.</h3><p>You may close this window and return to ZhuYe.</p></body></html>";
             let resp = format!(
@@ -1270,7 +1302,13 @@ pub async fn run_pkce_auth_flow<F>(
 where
     F: FnOnce(&str),
 {
-    let http = reqwest::Client::new();
+    // 修复原因/依据：替换裸 reqwest::Client::new()，增加超时与禁用重定向策略防挂起和 302 SSRF。
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| McpError::Initialize(format!("构建 OAuth HTTP 客户端失败: {e}")))?;
     let mut authorization_url = req
         .authorization_url
         .as_deref()
@@ -1420,17 +1458,24 @@ pub async fn resolve_token_with_secrets(
                     .and_then(|e| e.token_url),
             };
             if let Some(t_url) = token_url {
-                let refreshed = request_token_with_client_secret(
+                let mut refreshed = request_token_with_client_secret(
                     http,
                     &t_url,
                     &TokenGrant::RefreshToken {
                         client_id: oauth.client_id.clone(),
-                        refresh_token: refresh,
+                        refresh_token: refresh.clone(),
                         scope: oauth.scope.clone(),
                     },
                     oauth.client_secret.as_deref(),
                 )
                 .await?;
+                // 修复原因/依据：RFC 6749 允许刷新响应省略未轮换的 refresh_token，且须保留 binding_hash 防下次缓存失配。
+                if refreshed.refresh_token.is_none() {
+                    refreshed.refresh_token = Some(refresh);
+                }
+                if refreshed.binding_hash.is_none() {
+                    refreshed.binding_hash = saved.binding_hash.clone().or(Some(current_binding));
+                }
                 let _ = save_oauth_token(dir, server_name, &refreshed);
                 return Ok(Some(refreshed.access_token));
             }

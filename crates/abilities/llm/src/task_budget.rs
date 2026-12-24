@@ -207,11 +207,9 @@ impl TaskBudget {
         if self.expired() {
             return Err(TaskBudgetError::Deadline);
         }
-        if let Some(max_usd) = self.limits.max_cost_usd
-            && max_usd.is_finite()
-        {
+        if let Some(max_usd) = self.limits.max_cost_usd {
             let spent_usd = (state.actual_cost_micro_usd as f64) / 1_000_000.0;
-            if max_usd <= 0.0 || spent_usd >= max_usd {
+            if !max_usd.is_finite() || max_usd <= 0.0 || spent_usd >= max_usd {
                 return Err(TaskBudgetError::CostBudget);
             }
         }
@@ -241,11 +239,9 @@ impl TaskBudget {
         let micros = (usd * 1_000_000.0).round() as u64;
         let mut state = self.state.lock();
         state.actual_cost_micro_usd = state.actual_cost_micro_usd.saturating_add(micros);
-        if let Some(max_usd) = self.limits.max_cost_usd
-            && max_usd.is_finite()
-        {
+        if let Some(max_usd) = self.limits.max_cost_usd {
             let spent_usd = (state.actual_cost_micro_usd as f64) / 1_000_000.0;
-            if spent_usd >= max_usd {
+            if !max_usd.is_finite() || spent_usd >= max_usd {
                 return Err(TaskBudgetError::CostBudget);
             }
         }

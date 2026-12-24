@@ -60,8 +60,16 @@ pub fn normalize_repo(repo: &str) -> Result<String, SkillError> {
     let stripped = stripped.trim_end_matches('/');
     let stripped = stripped.strip_suffix(".git").unwrap_or(stripped);
     let parts: Vec<&str> = stripped.split('/').collect();
+    // 修复原因/依据：此前未校验字符集，允许 `..` / `?` / `#` / `%2f` 拼入 GitHub API URL 并携带 ZHUYE_GITHUB_TOKEN。
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
     // 允许 `owner/repo` 与 `owner/repo/<subpath>`;至少两段。
-    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+    if parts.len() < 2 || !valid_seg(parts[0]) || !valid_seg(parts[1]) {
         return Err(SkillError::Invalid(
             "github repo",
             format!("expected `owner/repo`, got `{repo}`"),
@@ -182,6 +190,8 @@ pub fn normalize_market_source(source: &str) -> Result<MarketSource, SkillError>
     }
     for (i, p) in parts.iter().enumerate() {
         let ok = !p.is_empty()
+            && *p != "."
+            && *p != ".."
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
         if !ok {
@@ -283,10 +293,9 @@ fn enforce_skill_files_scan(source: &str, files: &SkillFiles) -> Result<(), Skil
         if rel == "SKILL.md" {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            continue;
-        };
-        let report = crate::market::supply_chain::scan_skill_script(rel, text);
+        // 修复原因/依据：此前非 UTF-8 文件直接跳过，脚本内夹杂单字节 `\xff` 注释即可绕过供应链扫描。
+        let text = String::from_utf8_lossy(bytes);
+        let report = crate::market::supply_chain::scan_skill_script(rel, &text);
         for finding in &report.findings {
             tracing::warn!(
                 source = %source,
@@ -325,8 +334,19 @@ pub(crate) fn persist_skill_files(
     let _ = std::fs::remove_dir_all(&old);
     std::fs::create_dir_all(&staging)?;
     for (rel, bytes) in files {
-        // 相对路径已在提取器里归一(仅 Normal 段),这里只负责落盘。
-        let dest = staging.join(rel);
+        // 修复原因/依据：二道防线重验相对路径（含反斜杠归一），彻底阻断 Zip-Slip 写穿 staging 目录。
+        let norm_rel = rel.replace('\\', "/");
+        let Some(clean_rel) = sanitize_rel_path(Path::new(&norm_rel)) else {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(SkillError::Invalid(
+                "skill asset path",
+                format!("拒绝非法相对路径 `{rel}`"),
+            ));
+        };
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = staging.join(clean_rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -450,8 +470,14 @@ fn extract_skill_dir_from_tarball(
             .path()
             .map_err(|e| SkillError::Fetch(format!("tarball 条目路径非法: {e}")))?;
         let raw_str = raw_path.to_string_lossy().into_owned();
-        // 组件级归一:拒绝 `..` / 绝对路径 / 盘符,只留 Normal 段。
-        let Some(norm) = sanitize_rel_path(&raw_path) else {
+        // 修复原因/依据：Linux/macOS 上 `\` 不是路径分隔符，`a\..\..\..\evil` 会作为 Normal 段
+        // 绕过 sanitize_rel_path，随后再 replace('\\', "/") 即构成 Zip-Slip；必须先归一再校验。
+        let normalized_raw = raw_str.replace('\\', "/");
+        if raw_str.contains('\0') {
+            tracing::warn!(path = %raw_str, "tarball 条目含 NUL 字节,已跳过");
+            continue;
+        }
+        let Some(norm) = sanitize_rel_path(Path::new(&normalized_raw)) else {
             tracing::warn!(path = %raw_str, "tarball 条目含非常规路径段,已跳过");
             continue;
         };
@@ -459,9 +485,7 @@ fn extract_skill_dir_from_tarball(
             tracing::warn!(path = %raw_str, "tarball 条目路径非 UTF-8,已跳过");
             continue;
         };
-        // Windows 上 PathBuf 的字符串形态是反斜杠分隔;下方布局探测与
-        // SKILL.md 定位全部按 tar 条目语义的 `/` 比较(`strip_suffix` /
-        // `rsplit_once` 等),这里统一归一,避免 Windows 下整目录识别失效。
+        // Windows 上 PathBuf 的字符串形态是反斜杠分隔;统一归一 `/` 供布局探测使用。
         let rel = rel.replace('\\', "/");
         // 修复原因/依据:此前 `read_to_end` 先无上限读完解压条目再判 `MAX_FILE_BYTES`,
         // 高压缩比单文件炸弹可触发大内存分配;先查 tar 头声明长度并用 `take(limit + 1)` 截流。

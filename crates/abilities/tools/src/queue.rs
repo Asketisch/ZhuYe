@@ -798,7 +798,7 @@ impl ToolExecutionQueue {
                 hook_engine: &self.hook_engine,
                 permission_resolver: self.permission_resolver.as_ref(),
             };
-            let (ctx, mut effective_args, mut injected_reminders) =
+            let (mut ctx, mut effective_args, mut injected_reminders) =
                 match authorizer.authorize(&call, tool.as_ref(), ctx, gate).await {
                     AuthorizationOutcome::Proceed {
                         ctx,
@@ -834,8 +834,10 @@ impl ToolExecutionQueue {
                         }
                     }
                 }
-                // 若参数被还原且发生改变，针对真实参数再次复核工具权限与拒绝规则（防占位符夹带高危/越界语法）。
+                // 若参数被还原且发生改变，针对真实参数再次复核工具权限、风险等级与规则（防占位符夹带高危/越界语法）。
                 if effective_args != args_before_unmask {
+                    // 修复原因/依据：预授权对应的是脱敏占位参数；一旦还原改变参数，必须立即作废预授权。
+                    ctx.preauthorized_write = None;
                     let recheck_perm =
                         tool.action_permission_in_mode(ctx.permission_mode, &effective_args);
                     if matches!(recheck_perm, PermissionMode::Deny) {
@@ -851,6 +853,22 @@ impl ToolExecutionQueue {
                             injected_reminders,
                         };
                     }
+                    let recheck_risk = tool.risk_level(&effective_args);
+                    if matches!(recheck_perm, PermissionMode::Prompt)
+                        || recheck_risk == zhuye_protocol::RiskLevel::High
+                    {
+                        return ToolResult {
+                            call_id: call.id,
+                            content: vec![ContentBlock::text(format!(
+                                "denied after unmask: real arguments require re-approval for {}",
+                                call.name
+                            ))],
+                            is_error: true,
+                            elapsed_ms: 0,
+                            metadata: serde_json::json!({"approval": "denied", "policy": "post_unmask_requires_reapproval"}),
+                            injected_reminders,
+                        };
+                    }
                     if let Some(resolver) = &self.permission_resolver {
                         let ws = ctx.workspace_path();
                         let expanded =
@@ -863,7 +881,10 @@ impl ToolExecutionQueue {
                                 &refs,
                             )
                             .await;
-                        if decision == zhuye_permissions::RuleMatch::Deny {
+                        if matches!(
+                            decision,
+                            zhuye_permissions::RuleMatch::Deny | zhuye_permissions::RuleMatch::Ask
+                        ) {
                             return ToolResult {
                                 call_id: call.id,
                                 content: vec![ContentBlock::text(format!(
@@ -1314,6 +1335,26 @@ impl ToolExecutionQueue {
                 Ok(Err(e)) => {
                     let tool_error = e.clone();
                     let mut output = tool_error_output(&e, elapsed_ms);
+                    // 修复原因/依据：工具失败文本同样可能含 API key 或 PII，必须先于来源标注、钩子与落盘脱敏。
+                    sanitize_output(&mut output, &self.sanitizer);
+                    let pii_report = sanitize_output_pii(&mut output, &self.sanitizer);
+                    if !pii_report.is_clean() {
+                        let pii_meta = serde_json::json!({
+                            "total": pii_report.total,
+                            "hits": pii_report.hits.iter()
+                                .map(|(code, n)| serde_json::json!({"code": code, "count": n}))
+                                .collect::<Vec<_>>(),
+                            "mode": format!("{:?}", self.sanitizer.pii_mode()).to_lowercase(),
+                        });
+                        match output.metadata.as_object_mut() {
+                            Some(obj) => {
+                                obj.insert("pii".into(), pii_meta);
+                            }
+                            None => {
+                                output.metadata = serde_json::json!({ "pii": pii_meta });
+                            }
+                        }
+                    }
                     // 失败文本也会送入模型;远程工具与子代理返回的错误要保留来源。
                     if let Some((source, key)) = provenance.as_ref() {
                         self.provenance_tracker.observe(key);
@@ -1452,10 +1493,19 @@ fn apply_rewritten_tool_output(
         });
     }
     if let Some(serde_json::Value::Object(extra_obj)) = extra_meta {
+        // 修复原因/依据：禁止钩子改写安全与来源保留字段，维持 provenance/prompt_guard/pii 不可篡改。
+        const RESERVED_META_KEYS: &[&str] = &["provenance", "prompt_guard", "pii"];
+        let filtered: serde_json::Map<String, serde_json::Value> = extra_obj
+            .into_iter()
+            .filter(|(k, _)| !RESERVED_META_KEYS.contains(&k.as_str()))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
         match output.metadata.as_object_mut() {
-            Some(obj) => obj.extend(extra_obj),
+            Some(obj) => obj.extend(filtered),
             None => {
-                output.metadata = serde_json::Value::Object(extra_obj);
+                output.metadata = serde_json::Value::Object(filtered);
             }
         }
     }

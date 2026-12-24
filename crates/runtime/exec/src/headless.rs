@@ -502,7 +502,8 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
     let watcher_manager = manager;
     let watcher_in_flight = in_flight;
     tokio::spawn(async move {
-        let mut failure: Option<String> = None;
+        let mut failure_by_id: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         while let Some(ev) = session_rx.recv().await {
             match &ev.msg {
                 EventMsg::TurnComplete(_) => {
@@ -511,6 +512,7 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
                         .expect("in_flight lock poisoned")
                         .turn_runs
                         .pop_front();
+                    let failure = failure_by_id.remove(&ev.id);
                     let Some(run_id) = run_id else {
                         continue;
                     };
@@ -521,9 +523,8 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
                         } else {
                             zhuye_stream::autopilot::AutopilotRunStatus::Failed
                         },
-                        failure.take(),
+                        failure,
                     );
-                    failure = None;
                 }
                 EventMsg::TurnAborted(_) => {
                     let run_id = watcher_in_flight
@@ -531,6 +532,7 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
                         .expect("in_flight lock poisoned")
                         .turn_runs
                         .pop_front();
+                    failure_by_id.remove(&ev.id);
                     let Some(run_id) = run_id else {
                         continue;
                     };
@@ -539,10 +541,20 @@ fn spawn_autopilot_driver(thread: &Arc<AgentThread>) {
                         zhuye_stream::autopilot::AutopilotRunStatus::Failed,
                         Some("autopilot turn aborted".into()),
                     );
-                    failure = None;
                 }
                 EventMsg::Error(e) => {
-                    failure = Some(e.message.clone());
+                    // 修复原因/依据：主会话与并发侧通道共享事件流，按 ev.id 关联错误并在无匹配时跳过，防止侧通道或系统通知错误污染 autopilot 主回合。
+                    let mut guard = watcher_in_flight.lock().expect("in_flight lock poisoned");
+                    if let Some(run_id) = guard.pending_side_subs.remove(&ev.id) {
+                        drop(guard);
+                        let _ = watcher_manager.finalize_run(
+                            &run_id,
+                            zhuye_stream::autopilot::AutopilotRunStatus::Failed,
+                            Some(e.message.clone()),
+                        );
+                    } else if !guard.turn_runs.is_empty() && !ev.id.starts_with("side-") {
+                        failure_by_id.insert(ev.id.clone(), e.message.clone());
+                    }
                 }
                 EventMsg::SideChannelStarted(zhuye_protocol::SideChannelEvent::Started {
                     id: side_id,
@@ -1146,6 +1158,7 @@ mod side_channel_security_tests {
                     zhuye_protocol::PermissionMode::Auto,
                 )),
                 approvals: true,
+                ..Default::default()
             },
             Some(exec_side_channel_post_m4_hook()),
         );

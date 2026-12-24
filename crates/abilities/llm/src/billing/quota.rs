@@ -702,7 +702,10 @@ impl QuotaTracker {
             windows.insert(
                 key,
                 QuotaWindow {
-                    window_start: Instant::now() - Duration::from_millis(elapsed_ms as u64),
+                    // 修复原因/依据：容器/刚启动机器的 monotonic clock 可能小于 elapsed_ms，裸减法会 panic。
+                    window_start: Instant::now()
+                        .checked_sub(Duration::from_millis(elapsed_ms as u64))
+                        .unwrap_or_else(Instant::now),
                     used_tokens: r.used_tokens,
                 },
             );

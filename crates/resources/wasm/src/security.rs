@@ -7,7 +7,7 @@ use std::time::Duration;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zhuye_sandbox::{EgressPolicy, host_of};
+use zhuye_sandbox::EgressPolicy;
 
 use crate::WasmError;
 
@@ -109,8 +109,20 @@ pub fn verify_wasm_file_signature(
     wasm_path: &Path,
     policy: &WasmTrustPolicy,
 ) -> Result<(), WasmError> {
+    verify_wasm_file_signature_bytes(wasm_path, policy).map(|_| ())
+}
+
+/// 校验并返回已验签的 WASM 字节（供加载编译直接复用，消除验签→加载之间的 TOCTOU 双读窗口）。
+pub fn verify_wasm_file_signature_bytes(
+    wasm_path: &Path,
+    policy: &WasmTrustPolicy,
+) -> Result<Vec<u8>, WasmError> {
     let trusted_keys = match policy {
-        WasmTrustPolicy::Off => return Ok(()),
+        WasmTrustPolicy::Off => {
+            return std::fs::read(wasm_path).map_err(|e| {
+                WasmError::Call(format!("读取 WASM 组件 {}: {e}", wasm_path.display()))
+            });
+        }
         WasmTrustPolicy::OptionalVerified {
             trusted_public_keys_hex,
         }
@@ -120,14 +132,32 @@ pub fn verify_wasm_file_signature(
     };
 
     let sidecar_path = sidecar_path_for(wasm_path);
-    if !sidecar_path.exists() {
-        return match policy {
-            WasmTrustPolicy::RequireSignature { .. } => Err(WasmError::Call(format!(
-                "WASM 严格签名校验失败：缺少旁路签名清单 {}",
+    match std::fs::symlink_metadata(&sidecar_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(WasmError::Call(format!(
+                    "WASM 签名清单非法（符号链接或非普通文件）: {}",
+                    sidecar_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match policy {
+                WasmTrustPolicy::RequireSignature { .. } => Err(WasmError::Call(format!(
+                    "WASM 严格签名校验失败：缺少旁路签名清单 {}",
+                    sidecar_path.display()
+                ))),
+                _ => std::fs::read(wasm_path).map_err(|e| {
+                    WasmError::Call(format!("读取 WASM 组件 {}: {e}", wasm_path.display()))
+                }),
+            };
+        }
+        Err(e) => {
+            return Err(WasmError::Call(format!(
+                "读取 WASM 签名清单元数据失败 {}: {e}",
                 sidecar_path.display()
-            ))),
-            _ => Ok(()),
-        };
+            )));
+        }
     }
 
     if trusted_keys.is_empty() {
@@ -169,7 +199,7 @@ pub fn verify_wasm_file_signature(
             .verify(&wasm_bytes, &sig_bytes)
             .is_ok()
         {
-            return Ok(());
+            return Ok(wasm_bytes);
         }
     }
 
@@ -304,16 +334,22 @@ pub fn execute_host_http(
     headers_json: &str,
     body: &str,
 ) -> Result<String, String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err(format!("仅允许 http/https URL，收到: {url}"));
-    }
-    let Some(host) = host_of(url) else {
-        return Err(format!("无法解析 URL 主机名: {url}"));
+    let check_url = |target: &str| -> Result<reqwest::Url, String> {
+        let parsed = reqwest::Url::parse(target)
+            .map_err(|e| format!("host-http URL 解析失败 {target}: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("仅允许 http/https URL，收到: {target}"));
+        }
+        let Some(host) = parsed.host_str() else {
+            return Err(format!("无法解析 URL 主机名: {target}"));
+        };
+        let decision = cfg.policy.check(host);
+        if !decision.allowed {
+            return Err(format!("host-http 出站拦截: {}", decision.reason));
+        }
+        Ok(parsed)
     };
-    let decision = cfg.policy.check(&host);
-    if !decision.allowed {
-        return Err(format!("host-http 出站拦截: {}", decision.reason));
-    }
+    let initial_url = check_url(url)?;
 
     let req_method = match method.trim().to_ascii_uppercase().as_str() {
         "GET" => reqwest::Method::GET,
@@ -331,11 +367,29 @@ pub fn execute_host_http(
         serde_json::from_str(headers_json)
             .map_err(|e| format!("host-http headers-json 解析失败: {e}"))?
     };
+    for (k, v) in &extra_headers {
+        let kl = k.trim().to_ascii_lowercase();
+        if matches!(
+            kl.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "upgrade"
+        ) || k.contains(['\r', '\n'])
+            || v.contains(['\r', '\n'])
+        {
+            return Err(format!("host-http 拒绝受禁请求头: {k}"));
+        }
+    }
 
     let timeout = cfg.timeout;
     let max_bytes = cfg.max_response_bytes;
-    let url_owned = url.to_string();
     let body_owned = body.to_string();
+    let policy = cfg.policy.clone();
 
     // 在独立单线程 tokio runtime 执行短 HTTP，避免阻塞调用方现有 worker 线程或死锁 current_thread 测试。
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -344,21 +398,64 @@ pub fn execute_host_http(
         .map_err(|e| format!("初始化 HTTP runtime 失败: {e}"))?;
 
     rt.block_on(async move {
+        // 修复原因/依据：禁用自动重定向并逐跳校验白名单（防 302 跳转至内网/未授权域名），
+        // 同时改用 chunk 流式读取并在 max_bytes+1 处立即中止（防 OOM）。
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("构造 HTTP client 失败: {e}"))?;
-        let mut builder = client.request(req_method, &url_owned);
-        for (k, v) in extra_headers {
-            builder = builder.header(&k, &v);
-        }
-        if !body_owned.is_empty() {
-            builder = builder.body(body_owned);
-        }
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| format!("host-http 请求失败: {e}"))?;
+        let mut current_url = initial_url;
+        let mut current_method = req_method;
+        let mut current_body = body_owned;
+        let resp = {
+            let mut final_resp = None;
+            for _hop in 0..=5 {
+                let mut builder = client.request(current_method.clone(), current_url.clone());
+                for (k, v) in &extra_headers {
+                    builder = builder.header(k, v);
+                }
+                if !current_body.is_empty() {
+                    builder = builder.body(current_body.clone());
+                }
+                let r = builder
+                    .send()
+                    .await
+                    .map_err(|e| format!("host-http 请求失败: {e}"))?;
+                if r.status().is_redirection()
+                    && let Some(loc) = r
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    let next = current_url
+                        .join(loc)
+                        .map_err(|e| format!("host-http 重定向 URL 无效: {e}"))?;
+                    if !matches!(next.scheme(), "http" | "https") {
+                        return Err(format!("host-http 拒绝非 http/https 重定向: {next}"));
+                    }
+                    let Some(host) = next.host_str() else {
+                        return Err(format!("host-http 重定向缺少 host: {next}"));
+                    };
+                    let dec = policy.check(host);
+                    if !dec.allowed {
+                        return Err(format!("host-http 重定向被拦截: {}", dec.reason));
+                    }
+                    if matches!(r.status().as_u16(), 303)
+                        || (matches!(r.status().as_u16(), 301 | 302)
+                            && current_method == reqwest::Method::POST)
+                    {
+                        current_method = reqwest::Method::GET;
+                        current_body.clear();
+                    }
+                    current_url = next;
+                    continue;
+                }
+                final_resp = Some(r);
+                break;
+            }
+            final_resp.ok_or_else(|| "host-http 重定向次数超过上限".to_string())?
+        };
         let status = resp.status().as_u16();
         let mut resp_headers = serde_json::Map::new();
         for (k, v) in resp.headers() {
@@ -369,17 +466,23 @@ pub fn execute_host_http(
                 );
             }
         }
-        let raw_bytes = resp
-            .bytes()
+        let mut raw_bytes = Vec::new();
+        let mut truncated = false;
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("读取 host-http 响应体失败: {e}"))?;
-        let truncated = raw_bytes.len() > max_bytes;
-        let slice = if truncated {
-            &raw_bytes[..max_bytes]
-        } else {
-            &raw_bytes[..]
-        };
-        let body_text = String::from_utf8_lossy(slice).into_owned();
+            .map_err(|e| format!("读取 host-http 响应体失败: {e}"))?
+        {
+            let remaining = max_bytes.saturating_sub(raw_bytes.len());
+            if chunk.len() > remaining {
+                raw_bytes.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let body_text = String::from_utf8_lossy(&raw_bytes).into_owned();
         serde_json::to_string(&serde_json::json!({
             "status": status,
             "headers": resp_headers,

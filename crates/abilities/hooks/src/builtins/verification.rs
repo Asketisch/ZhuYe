@@ -145,16 +145,35 @@ async fn run_command(cmd: &str, workspace: Option<&Path>) -> CommandResult {
     // 误判"测试失败"否决 turn。改为 tokio::join! 并发排空两个管道。
     let mut child = child;
     let collect = async {
-        let out_fut = async {
-            if let Some(s) = stdout.as_mut() {
-                let _ = s.take(OUTPUT_LIMIT as u64).read_to_end(&mut out_buf).await;
+        async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(
+            pipe: Option<&mut R>,
+            buf: &mut Vec<u8>,
+            limit: usize,
+        ) {
+            let Some(s) = pipe else {
+                return;
+            };
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if n >= limit {
+                    buf.clear();
+                    buf.extend_from_slice(&chunk[n - limit..n]);
+                } else {
+                    if buf.len() + n > limit {
+                        let drop_n = buf.len() + n - limit;
+                        buf.drain(..drop_n);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
             }
-        };
-        let err_fut = async {
-            if let Some(s) = stderr.as_mut() {
-                let _ = s.take(OUTPUT_LIMIT as u64).read_to_end(&mut err_buf).await;
-            }
-        };
+        }
+        // 修复原因/依据：原 `s.take(OUTPUT_LIMIT).read_to_end` 在输出超过上限后停止读取管道，
+        // 会导致子进程写满 64KB 管道缓冲永久阻塞超时；改为滚动保留尾部并排空至 EOF。
+        let out_fut = drain_tail(stdout.as_mut(), &mut out_buf, OUTPUT_LIMIT);
+        let err_fut = drain_tail(stderr.as_mut(), &mut err_buf, OUTPUT_LIMIT);
         let ((), (), wait) = tokio::join!(out_fut, err_fut, child.wait());
         wait
     };

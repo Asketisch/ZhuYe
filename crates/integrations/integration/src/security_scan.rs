@@ -113,7 +113,11 @@ fn run_audit_cmd(cmd: &mut Command, timeout: Duration) -> SecurityScanReport {
         text.push_str(&stderr);
     }
     if text.len() > MAX_OUTPUT {
-        text.truncate(MAX_OUTPUT);
+        let mut cut = MAX_OUTPUT;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
         text.push_str("\n…(输出已截断)");
     }
     let code = status.code();
@@ -132,13 +136,26 @@ fn run_audit_cmd(cmd: &mut Command, timeout: Duration) -> SecurityScanReport {
     }
 }
 
-/// 起一个 reader 线程把管道读尽(防子进程写满管道阻塞)。
+/// 起一个 reader 线程把管道读尽(防子进程写满管道阻塞)，并限制内存捕获上限为 `MAX_OUTPUT`。
 fn spawn_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
-        let mut buf = String::new();
-        // 忽略读错误:超时 kill 后管道关闭,读到多少算多少。
-        let _ = r.read_to_string(&mut buf);
-        buf
+        // 修复原因/依据：原 read_to_string 会无界吞噬内存且在非 UTF-8 输出时丢内容，
+        // 截断时按字节 truncate 还会 panic；改为有界收集字节并排空剩余管道至 EOF。
+        let mut captured = Vec::with_capacity(MAX_OUTPUT.min(8192));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = MAX_OUTPUT.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        captured.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
     })
 }
 

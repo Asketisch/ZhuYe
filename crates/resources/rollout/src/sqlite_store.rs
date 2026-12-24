@@ -314,9 +314,10 @@ fn apply_record_to_session_summary(
             ..
         } => {
             let status = format!("{outcome:?}").to_lowercase();
+            // 修复原因/依据：按 session_id 约束更新作用域，避免不同会话偶发碰撞 request_id 互相篡改状态。
             conn.execute(
-                "UPDATE pending_interactions SET status = ?1 WHERE request_id = ?2",
-                params![status, request_id],
+                "UPDATE pending_interactions SET status = ?1 WHERE session_id = ?2 AND request_id = ?3",
+                params![status, sid, request_id],
             )
             .map_err(sql_err)?;
         }
@@ -616,8 +617,9 @@ impl SqliteRolloutStore {
 
     /// 清理 SQLite 库中已没有任何记录引用的孤儿 Blob 文件。
     pub fn gc_blobs_sync(&self) -> Result<usize, RolloutError> {
+        // 修复原因/依据：此前先释放 conn 锁再执行 gc_unreferenced，期间并发写入的新 blob 尚未入库会被误删。
+        let conn = self.conn.lock();
         let referenced: HashSet<String> = {
-            let conn = self.conn.lock();
             let mut stmt = conn
                 .prepare("SELECT payload FROM records WHERE is_blob = 1")
                 .map_err(sql_err)?;
@@ -827,6 +829,14 @@ impl SqliteRolloutRecorder {
                 hit_target = true;
             }
         }
+        // 修复原因/依据：此前未命中目标回合仍静默复制整个父会话，会误导调用方以为已按目标回合截断分叉。
+        if let Some(target) = up_to_turn_id
+            && !hit_target
+        {
+            return Err(RolloutError::Storage(format!(
+                "fork_session: 未在源会话 {source_session_id} 中找到目标回合 {target}"
+            )));
+        }
 
         let fork_marker = RolloutRecord::SessionForked {
             parent_session_id: source_session_id,
@@ -1023,7 +1033,8 @@ impl RolloutRecorder for SqliteRolloutRecorder {
                     turn_id = COALESCE(excluded.turn_id, pending_interactions.turn_id),
                     payload_json = excluded.payload_json,
                     status = 'pending',
-                    expires_at_ms = excluded.expires_at_ms",
+                    expires_at_ms = excluded.expires_at_ms
+                 WHERE pending_interactions.session_id = excluded.session_id",
                 params![req_id, sid, turn_str, payload_json, created_at_ms, expires_at_ms],
             )
             .map_err(sql_err)?;
@@ -1039,13 +1050,14 @@ impl RolloutRecorder for SqliteRolloutRecorder {
         outcome: InteractionOutcome,
     ) -> Result<(), RolloutError> {
         let store = Arc::clone(&self.store);
+        let sid = self.session_id.to_string();
         let req_id = request_id.to_string();
         let status = format!("{outcome:?}").to_lowercase();
         tokio::task::spawn_blocking(move || {
             let conn = store.conn.lock();
             conn.execute(
-                "UPDATE pending_interactions SET status = ?1 WHERE request_id = ?2",
-                params![status, req_id],
+                "UPDATE pending_interactions SET status = ?1 WHERE session_id = ?2 AND request_id = ?3",
+                params![status, sid, req_id],
             )
             .map_err(sql_err)?;
             Ok(())

@@ -259,9 +259,28 @@ impl Summarizer for LlmSummarizer {
         let recent_template = resolve_prompt_section("compact.recent", SUMMARIZE_PROMPT_RECENT);
         let full_template = resolve_prompt_section("compact.full", SUMMARIZE_PROMPT_FULL);
         let mut prompt = match previous_summary {
-            Some(prev) if !prev.is_empty() => recent_template
-                .replace("{{ previous_summary }}", prev)
-                .replace("{{ recent_conversation }}", &recent),
+            Some(prev) if !prev.is_empty() => {
+                // 修复原因/依据：链式 replace 会把 prev 中恰巧出现的 `{{ recent_conversation }}` 二次替换展开。
+                let mut out =
+                    String::with_capacity(recent_template.len() + prev.len() + recent.len());
+                let mut rest = recent_template.as_str();
+                while let Some(pos) = rest.find("{{ ") {
+                    out.push_str(&rest[..pos]);
+                    let after = &rest[pos..];
+                    if let Some(tail) = after.strip_prefix("{{ previous_summary }}") {
+                        out.push_str(prev);
+                        rest = tail;
+                    } else if let Some(tail) = after.strip_prefix("{{ recent_conversation }}") {
+                        out.push_str(&recent);
+                        rest = tail;
+                    } else {
+                        out.push_str("{{ ");
+                        rest = &after[3..];
+                    }
+                }
+                out.push_str(rest);
+                out
+            }
             _ => {
                 // 无先前摘要 → 行为等同 full。
                 full_template.replace("{{ conversation }}", &recent)
@@ -462,6 +481,7 @@ async fn call_summarizer_raw(
         }
     };
     let mut s_pin = std::pin::pin!(stream);
+    let stream_deadline = tokio::time::Instant::now() + s.timeout;
     let mut buf = String::new();
     let mut cancelled = false;
     let mut stopped = false;
@@ -479,7 +499,11 @@ async fn call_summarizer_raw(
                 .ok()
                 .flatten()
         } else {
-            s_pin.next().await
+            // 修复原因/依据：建流超时仅覆盖握手阶段，若流式响应中途挂死会永久阻塞；补齐整体 deadline。
+            match tokio::time::timeout_at(stream_deadline, s_pin.next()).await {
+                Ok(ev) => ev,
+                Err(_) => return Err(SummarizerError::Llm("summarizer stream timed out".into())),
+            }
         };
         let evt = match next {
             Some(Ok(e)) => e,
@@ -498,7 +522,7 @@ async fn call_summarizer_raw(
         match evt {
             ChatEvent::ContentDelta(d) if !stopped => buf.push_str(&d),
             ChatEvent::AgentMessage { text } if !stopped => buf.push_str(&text),
-            ChatEvent::ThinkingDelta(d) if !stopped => buf.push_str(&d),
+            // 修复原因/依据：推理过程（ThinkingDelta）并非最终摘要正文，混入会导致 `<summary>` 提取错误或污染记忆。
             ChatEvent::MessageStop | ChatEvent::MessageStopTruncated { .. } => stopped = true,
             ChatEvent::Error(e) => return Err(SummarizerError::Llm(e.to_string())),
             ChatEvent::Usage {

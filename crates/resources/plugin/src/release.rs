@@ -437,9 +437,10 @@ pub async fn install_from_release(
     }
     let target = resolve_release_target(locator, plugin).await?;
     let canonical_plugin = target.canonical_plugin.as_str();
-    let release: GithubRelease =
-        serde_json::from_slice(&http_get_bytes(&target.url, MAX_SMALL_RESPONSE_BYTES).await?)
-            .map_err(|e| PluginError::Validation(format!("Release 元数据不是合法 JSON:{e}")))?;
+    let release: GithubRelease = serde_json::from_slice(
+        &http_get_bytes(&target.url, MAX_SMALL_RESPONSE_BYTES, &locator.api_base).await?,
+    )
+    .map_err(|e| PluginError::Validation(format!("Release 元数据不是合法 JSON:{e}")))?;
     let asset = select_asset(&release.assets, canonical_plugin, triple)?.clone();
     // 远程插件是可执行代码:没有校验和清单就不装,不做「尽力而为」降级。
     let sums_asset = release
@@ -466,7 +467,13 @@ pub async fn install_from_release(
             path: std::env::temp_dir(),
             source: e,
         })?;
-    let bytes = http_download(&asset.browser_download_url, MAX_ASSET_BYTES, archive.path()).await?;
+    let bytes = http_download(
+        &asset.browser_download_url,
+        MAX_ASSET_BYTES,
+        archive.path(),
+        &locator.api_base,
+    )
+    .await?;
     if bytes == 0 {
         return Err(PluginError::Validation(format!(
             "附件 {} 下载为空,已拒绝安装",
@@ -474,7 +481,12 @@ pub async fn install_from_release(
         )));
     }
     let sums_text = String::from_utf8(
-        http_get_bytes(&sums_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES).await?,
+        http_get_bytes(
+            &sums_asset.browser_download_url,
+            MAX_SMALL_RESPONSE_BYTES,
+            &locator.api_base,
+        )
+        .await?,
     )
     .map_err(|_| PluginError::Validation(format!("{CHECKSUM_FILE} 不是 UTF-8 文本")))?;
     let checksum_sha256 = verify_against_sums(&sums_text, &asset.name, archive.path())?;
@@ -519,12 +531,10 @@ struct ResolvedReleaseTarget {
 
 /// 当未显式传入 `tag` 时,优先查浮动 `catalog` Release 中的 `plugins-index.json`
 /// 解析 `<plugin>` 对应的独立 `release_tag`、manifest `name` 并核对 `hosts` 包含 `"cli"`;
-/// 若远端仓库不存在 `catalog` tag(如单次测试桩或自定义单 Release 仓),平滑回退 `/releases/latest`。
+/// 若远端仓库不存在 `catalog` tag(HTTP 404),平滑回退 `/releases/latest`。
 ///
-/// 修复原因/依据:回退分支此前全程无日志,排障时无法区分「仓库本无 catalog」与
-/// 「catalog 存在但查询失败」。`catalog` Release **存在**而 `plugins-index.json`
-/// 下载/解析失败仍保持硬失败不回退 —— 此时回退 latest 会选到任意插件的 Release,
-/// 静默装错比显式报错风险更大;但先 `warn` 留痕便于定位。
+/// 修复原因/依据:此前将 403/500/超时/损坏 JSON 一并当成「无 catalog」回退 latest，
+/// 掩盖限流与服务端异常并可能装错 Release；改为仅 HTTP 404 回退。
 async fn resolve_release_target(
     locator: &ReleaseLocator,
     plugin: &str,
@@ -536,20 +546,17 @@ async fn resolve_release_target(
         });
     }
     let catalog_url = locator.release_tag_api_url(CATALOG_RELEASE_TAG);
-    let Ok(bytes) = http_get_bytes(&catalog_url, MAX_SMALL_RESPONSE_BYTES).await else {
-        tracing::warn!("catalog Release({catalog_url}) 查询失败,回退 /releases/latest");
+    let Some(bytes) =
+        http_get_bytes_allow_404(&catalog_url, MAX_SMALL_RESPONSE_BYTES, &locator.api_base).await?
+    else {
+        tracing::warn!("catalog Release({catalog_url}) 返回 404,回退 /releases/latest");
         return Ok(ResolvedReleaseTarget {
             url: locator.release_api_url(),
             canonical_plugin: plugin.to_string(),
         });
     };
-    let Ok(catalog_rel) = serde_json::from_slice::<GithubRelease>(&bytes) else {
-        tracing::warn!("catalog Release({catalog_url}) 元数据不是合法 JSON,回退 /releases/latest");
-        return Ok(ResolvedReleaseTarget {
-            url: locator.release_api_url(),
-            canonical_plugin: plugin.to_string(),
-        });
-    };
+    let catalog_rel: GithubRelease = serde_json::from_slice(&bytes)
+        .map_err(|e| PluginError::Validation(format!("catalog Release 元数据不是合法 JSON:{e}")))?;
     let Some(index_asset) = catalog_rel
         .assets
         .iter()
@@ -563,11 +570,15 @@ async fn resolve_release_target(
             canonical_plugin: plugin.to_string(),
         });
     };
-    let index_bytes = http_get_bytes(&index_asset.browser_download_url, MAX_SMALL_RESPONSE_BYTES)
-        .await
-        .inspect_err(|_| {
-            tracing::warn!("catalog 索引存在但下载失败,不再回退 latest 以免装错 Release");
-        })?;
+    let index_bytes = http_get_bytes(
+        &index_asset.browser_download_url,
+        MAX_SMALL_RESPONSE_BYTES,
+        &locator.api_base,
+    )
+    .await
+    .inspect_err(|_| {
+        tracing::warn!("catalog 索引存在但下载失败,不再回退 latest 以免装错 Release");
+    })?;
     let index: PluginsIndexFile = serde_json::from_slice(&index_bytes)
         .map_err(|e| PluginError::Validation(format!("{PLUGIN_INDEX_FILE} 解析失败:{e}")))?;
     if let Some(entry) = index
@@ -625,10 +636,56 @@ async fn resolve_release_target(
     )))
 }
 
+/// 校验下载 URL scheme 并判断是否允许附带 `ZHUYE_GITHUB_TOKEN`。
+///
+/// 修复原因/依据：Release JSON 中的 `browser_download_url` 属于外部响应字段；
+/// 拒绝非 HTTPS（仅当 `api_base` 本身是本机测试桩 HTTP 时允许同源回环 HTTP），
+/// 且仅在 HTTPS 且宿主匹配 `api_base` 或官方 GitHub 域名时才附带 Bearer token。
+fn validate_download_url_and_auth(url: &str, api_base: &str) -> Result<bool> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| PluginError::Validation(format!("非法下载 URL {url:?}: {e}")))?;
+    let base_parsed = reqwest::Url::parse(api_base).ok();
+    let target_host = parsed
+        .host_str()
+        .ok_or_else(|| PluginError::Validation(format!("下载 URL 缺少 host: {url:?}")))?
+        .to_ascii_lowercase();
+    let base_host = base_parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(str::to_ascii_lowercase);
+    let base_port = base_parsed.as_ref().and_then(|u| u.port_or_known_default());
+    let target_port = parsed.port_or_known_default();
+    let is_loopback_http = |u: &reqwest::Url| {
+        u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    };
+    let same_origin_loopback = base_parsed.as_ref().is_some_and(is_loopback_http)
+        && is_loopback_http(&parsed)
+        && base_host.as_deref() == Some(target_host.as_str())
+        && base_port == target_port;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if same_origin_loopback => {}
+        other => {
+            return Err(PluginError::Validation(format!(
+                "拒绝不安全的下载 URL scheme ({other}): {url:?}"
+            )));
+        }
+    }
+    let same_https_base = parsed.scheme() == "https"
+        && base_parsed.as_ref().is_some_and(|u| u.scheme() == "https")
+        && base_host.as_deref() == Some(target_host.as_str())
+        && base_port == target_port;
+    let attach_token = same_origin_loopback
+        || same_https_base
+        || (parsed.scheme() == "https"
+            && matches!(target_host.as_str(), "api.github.com" | "github.com"));
+    Ok(attach_token)
+}
+
 /// GET 并限长读入内存(Release 元数据 / 校验和清单这类小响应)。
-async fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+async fn http_get_bytes(url: &str, max_bytes: u64, api_base: &str) -> Result<Vec<u8>> {
     let mut collected = Vec::new();
-    http_stream(url, max_bytes, &mut |chunk| {
+    http_stream(url, max_bytes, api_base, false, &mut |chunk| {
         collected.extend_from_slice(chunk);
         Ok(())
     })
@@ -636,19 +693,35 @@ async fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     Ok(collected)
 }
 
+/// 同 [`http_get_bytes`]，但 HTTP 404 返回 `Ok(None)`（仅用于 catalog 探测）。
+async fn http_get_bytes_allow_404(
+    url: &str,
+    max_bytes: u64,
+    api_base: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut collected = Vec::new();
+    let res = http_stream(url, max_bytes, api_base, true, &mut |chunk| {
+        collected.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
+    Ok(res.map(|_| collected))
+}
+
 /// GET 并限长流式落盘,返回写入字节数(插件附件可达数百 MiB,不进内存)。
-async fn http_download(url: &str, max_bytes: u64, path: &Path) -> Result<u64> {
+async fn http_download(url: &str, max_bytes: u64, path: &Path, api_base: &str) -> Result<u64> {
     let mut file = std::fs::File::create(path).map_err(|e| PluginError::StateIo {
         path: path.to_path_buf(),
         source: e,
     })?;
-    http_stream(url, max_bytes, &mut |chunk| {
+    let bytes = http_stream(url, max_bytes, api_base, false, &mut |chunk| {
         std::io::Write::write_all(&mut file, chunk).map_err(|e| PluginError::StateIo {
             path: path.to_path_buf(),
             source: e,
         })
     })
-    .await
+    .await?;
+    Ok(bytes.unwrap_or(0))
 }
 
 /// 共享 HTTP 客户端:大附件下载耗时,整体超时放宽到 15 分钟、连接超时 30 秒。
@@ -667,18 +740,22 @@ fn http_client() -> &'static reqwest::Client {
 }
 
 /// GET 限长读取的共同实现:每个分片交给 `sink`,累计超过上限即中止。
+/// `allow_404 = true` 时遇到 404 返回 `Ok(None)`。
 async fn http_stream(
     url: &str,
     max_bytes: u64,
+    api_base: &str,
+    allow_404: bool,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
+    let attach_token = validate_download_url_and_auth(url, api_base)?;
     let mut request = http_client()
         .get(url)
         .header(reqwest::header::ACCEPT, "application/octet-stream");
-    // 修复原因/依据:与 marketplace::discover 对齐 —— 单次直装最多 5 个 API 请求
-    // (catalog 元数据 + index + Release 元数据 + 附件 + 校验和清单),匿名 60 req/h
-    // 配额极易耗尽,`ZHUYE_GITHUB_TOKEN` 非空时附加 Bearer 鉴权。
-    if let Ok(token) = std::env::var("ZHUYE_GITHUB_TOKEN")
+    // 修复原因/依据:与 marketplace::discover 对齐 —— 单次直装最多 5 个 API 请求，
+    // 仅在 HTTPS 且命中可信 api_base / GitHub 域名时附加 `ZHUYE_GITHUB_TOKEN`。
+    if attach_token
+        && let Ok(token) = std::env::var("ZHUYE_GITHUB_TOKEN")
         && !token.trim().is_empty()
     {
         request = request.bearer_auth(token.trim());
@@ -688,6 +765,9 @@ async fn http_stream(
         .await
         .map_err(|e| PluginError::Http(format!("GET {url} 失败:{e}")))?;
     let status = response.status();
+    if allow_404 && status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !status.is_success() {
         return Err(PluginError::Http(format!(
             "GET {url} 返回 {}:可能是不存在的 Release / 仓库,或触发 API 限流",
@@ -710,12 +790,12 @@ async fn http_stream(
         total += chunk.len() as u64;
         if total > max_bytes {
             return Err(PluginError::Validation(format!(
-                "{url} 超过上限 {max_bytes} 字节,已中止下载"
+                "{url} 实际读取超过上限 {max_bytes} 字节,已中止"
             )));
         }
         sink(&chunk)?;
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 #[cfg(test)]

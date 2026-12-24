@@ -889,9 +889,8 @@ impl ApprovalGate {
                     };
                 }
             }
-            if self.is_session_allowed(tool_name) {
-                return ReviewDecision::Approve;
-            }
+            // 修复原因/依据：forced 代表越界写等高风险强制询问，普通工作区内 session_allow
+            // 不得将其自动放行（尤其是 RiskLevel::High），必须显式弹窗裁决。
         }
 
         if !forced && self.turn_policy == Some(zhuye_protocol::ApprovalPolicy::FullAccess) {

@@ -193,9 +193,27 @@ pub async fn stop(list: &str, task_id: u32) -> anyhow::Result<()> {
 /// `--team`(CLI 上是同一个语义);不传则删除整个 `<home>/tasks/`。
 pub fn purge(team: Option<&str>, list: Option<&str>, yes: bool) -> anyhow::Result<()> {
     let home = zhuye_home()?;
+    let tasks_root = home.join("tasks");
     let target = match team.or(list) {
-        Some(name) => home.join("tasks").join(name),
-        None => home.join("tasks"),
+        Some(name) => {
+            // 修复原因/依据：此前直接 join(name)，`--team .. --yes` 会删除整个 ~/.zhuye，
+            // `--list /some/dir --yes` 会删除任意绝对路径。
+            let name_path = std::path::Path::new(name);
+            let mut comps = name_path.components();
+            let valid = !name.is_empty()
+                && !name.contains(['/', '\\', '\0'])
+                && matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                && comps.next().is_none();
+            if !valid {
+                anyhow::bail!("非法 task/team 名称 '{name}'：仅允许单一安全目录名");
+            }
+            let t = tasks_root.join(name);
+            if t.parent() != Some(tasks_root.as_path()) {
+                anyhow::bail!("拒绝越界清理路径 {}", t.display());
+            }
+            t
+        }
+        None => tasks_root,
     };
     if !target.exists() {
         println!("(nothing to purge: {} does not exist)", target.display());

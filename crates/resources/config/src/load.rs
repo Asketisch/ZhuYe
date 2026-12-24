@@ -89,12 +89,23 @@ fn load_default_impl(validate_provenance: bool) -> Result<ZhuyeConfig, ConfigErr
         tracing::debug!("HOME unset; using ZhuyeConfig::default()");
         return Ok(ZhuyeConfig::default());
     };
+    match std::fs::symlink_metadata(&path) {
+        Err(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "config file not found; using default");
+            return Ok(ZhuyeConfig::default());
+        }
+        Err(io) => {
+            tracing::warn!(path = %path.display(), error = %io, "config metadata check failed; using default");
+            return Ok(ZhuyeConfig::default());
+        }
+        Ok(_) => {}
+    }
     match load_from_file(&path) {
         Ok(c) => Ok(c),
         // 修复原因:把拼错的 enforce 当作默认 observe 会静默降级治理。
         Err(e @ ConfigError::InvalidProvenanceMode(_)) if validate_provenance => Err(e),
         Err(e) => {
-            tracing::debug!(path = %path.display(), error = %e, "config load failed; using default");
+            tracing::warn!(path = %path.display(), error = %e, "config load failed; using default");
             Ok(ZhuyeConfig::default())
         }
     }

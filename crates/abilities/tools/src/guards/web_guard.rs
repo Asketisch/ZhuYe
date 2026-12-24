@@ -203,7 +203,7 @@ pub fn is_ssrf_risk(ip: IpAddr) -> bool {
                 || v4.is_private()      // 10/8, 172.16/12, 192.168/16
                 || v4.is_link_local()   // 169.254.0.0/16(含云元数据)
                 || v4.is_broadcast()    // 255.255.255.255
-                || v4.is_unspecified()  // 0.0.0.0
+                || octets[0] == 0       // 0.0.0.0/8
                 || v4.is_documentation()
                 // 198.18.0.0/15 基准测试段(常被用作"内网别名")
                 || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
@@ -216,23 +216,29 @@ pub fn is_ssrf_risk(ip: IpAddr) -> bool {
                 || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
-                // IPv4-mapped(::ffff:a.b.c.d)—— 拆出 IPv4 再判
+                // IPv4-mapped(::ffff:a.b.c.d) 与 IPv4-compatible(::/96) —— 拆出 IPv4 再判
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_ssrf_risk(IpAddr::V4(v4)))
+                || v6.to_ipv4().is_some_and(|v4| is_ssrf_risk(IpAddr::V4(v4)))
                 // 链路本地 fe80::/10
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfe80
                 // 唯一本地 fc00::/7
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                // NAT64 64:ff9b::/96 —— 可映射到任意 IPv4
-                || (v6.segments()[0] == 0x0064
-                    && v6.segments()[1] == 0xff9b
-                    && v6.segments()[2] == 0
-                    && v6.segments()[3] == 0
-                    && v6.segments()[4] == 0
-                    && v6.segments()[5] == 0)
+                || (seg[0] & 0xfe00) == 0xfc00
+                // NAT64 64:ff9b::/96 与 64:ff9b:1::/48
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                // 6to4 2002::/16 与 Teredo 2001::/32
+                || seg[0] == 0x2002
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)
                 // 站点本地 fec0::/10(deprecated 但仍可能路由)
-                || (v6.segments()[0] & 0xffc0) == 0xfec0
+                || (seg[0] & 0xffc0) == 0xfec0
         }
     }
 }
@@ -253,29 +259,52 @@ pub fn check_resolved(resolved: &[IpAddr]) -> Result<(), String> {
     Ok(())
 }
 
-/// URL 参数脱敏:把 query 里的敏感参数值抹掉(日志 / 审计用)。
+/// URL 参数脱敏:把 userinfo、query 敏感参数与 `#fragment` 抹掉(日志 / 审计用)。
 ///
 /// 命中参数名:`token` / `key` / `secret` / `password` / `sig` / `auth`。
 pub fn redact_url_params(url: &str) -> String {
     const SENSITIVE: [&str; 6] = ["token", "key", "secret", "password", "sig", "auth"];
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
+    // 先遮蔽 authority 中的 userinfo（如 https://user:pass@host/...）。
+    let masked_auth = if let Some((scheme, rest)) = url.split_once("://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (auth, tail) = rest.split_at(auth_end);
+        if let Some((_, host)) = auth.rsplit_once('@') {
+            format!("{scheme}://[REDACTED]@{host}{tail}")
+        } else {
+            url.to_string()
+        }
+    } else {
+        url.to_string()
     };
-    let redacted: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            let Some((name, _value)) = pair.split_once('=') else {
-                return pair.to_string();
-            };
-            let lower = name.to_ascii_lowercase();
-            if SENSITIVE.iter().any(|s| lower.contains(s)) {
-                format!("{name}=[REDACTED]")
-            } else {
-                pair.to_string()
-            }
-        })
-        .collect();
-    format!("{base}?{}", redacted.join("&"))
+    let (without_frag, has_frag) = match masked_auth.split_once('#') {
+        Some((before, _)) => (before, true),
+        None => (masked_auth.as_str(), false),
+    };
+    let body = match without_frag.split_once('?') {
+        None => without_frag.to_string(),
+        Some((base, query)) => {
+            let redacted: Vec<String> = query
+                .split('&')
+                .map(|pair| {
+                    let Some((name, _value)) = pair.split_once('=') else {
+                        return pair.to_string();
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    if SENSITIVE.iter().any(|s| lower.contains(s)) {
+                        format!("{name}=[REDACTED]")
+                    } else {
+                        pair.to_string()
+                    }
+                })
+                .collect();
+            format!("{base}?{}", redacted.join("&"))
+        }
+    };
+    if has_frag {
+        format!("{body}#[REDACTED]")
+    } else {
+        body
+    }
 }
 
 #[cfg(test)]

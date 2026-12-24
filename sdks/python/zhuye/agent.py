@@ -107,6 +107,9 @@ class _GlobalEventQueue:
     def put(self, event: Optional[dict[str, Any]]) -> None:
         with self._condition:
             if self._eof and self._file.closed:
+                # 修复原因/依据：close() 后后台 reader 线程在 stdout EOF 会再调 put(None)，静默返回防未捕获异常。
+                if event is None:
+                    return
                 raise OSError("全局事件缓冲已关闭")
             if self._eof:
                 return
@@ -1058,6 +1061,8 @@ class _SubmissionIterator(Iterator[dict[str, Any]]):
         self._done = True
         with self._agent._sub_lock:
             self._agent._sub_listeners.pop(self._sub_id, None)
+        # 修复原因/依据：若另一线程正在 asyncio.to_thread(next(it)) 上阻塞等待，不投递 None 哨兵会永久挂起。
+        self._q.put(None)
 
     def __enter__(self) -> "_SubmissionIterator":
         return self
@@ -1112,17 +1117,22 @@ def _forward_stream(
         target = sys.stdout if dst_fd == 1 else sys.stderr if dst_fd == 2 else None
     # read1 只存在于缓冲流(BufferedReader);裸 FileIO 回退 read()。
     read_chunk = getattr(src, "read1", None) or src.read
+    active_callback = callback
     try:
         for chunk in iter(read_chunk, b""):
             tail.append(chunk)
-            if callback is not None:
+            if active_callback is not None:
                 try:
-                    callback(chunk)
+                    active_callback(chunk)
                 except Exception:
-                    return
+                    # 修复原因/依据：回调抛错时仅禁用回调并继续排空管道至 EOF，防子进程写满 stderr 管道死锁。
+                    active_callback = None
             elif target is not None:
-                target.buffer.write(chunk)
-                target.flush()
+                try:
+                    target.buffer.write(chunk)
+                    target.flush()
+                except Exception:
+                    target = None
     except Exception:
         return
     finally:

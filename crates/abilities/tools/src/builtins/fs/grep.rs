@@ -208,7 +208,12 @@ fn build_walker(root: &Path) -> ignore::Walk {
         .standard_filters(true)
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            !IGNORE_DIRS.iter().any(|d| name == *d)
+            if IGNORE_DIRS.iter().any(|d| name == *d) {
+                return false;
+            }
+            // 修复原因/依据：搜索父目录（如 `~` / `/home`）时根目录本身可通过 resolve_readable_dir，
+            // 必须在遍历每项时剔除 `~/.ssh` 等敏感凭证路径。
+            crate::sandbox::sensitive_read_match(e.path()).is_none()
         })
         .build()
 }

@@ -909,20 +909,21 @@ impl MarketplaceManifest {
     }
 
     /// 从磁盘读 marketplace manifest JSON 文件。
-    pub fn from_json_path(path: &std::path::Path) -> crate::errors::Result<Self> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| crate::errors::PluginError::ManifestIo {
-                path: path.to_path_buf(),
+    pub fn from_json_path(manifest_path: &std::path::Path) -> crate::errors::Result<Self> {
+        let text = std::fs::read_to_string(manifest_path).map_err(|e| {
+            crate::errors::PluginError::ManifestIo {
+                path: manifest_path.to_path_buf(),
                 source: e,
-            })?;
+            }
+        })?;
         Self::from_json_str(&text).map_err(|mut e| {
-            // ManifestParse.path 替换为实际路径(便于上层诊断)。
+            // 修复原因/依据：原模式绑定 `ref mut path` 遮蔽了同名参数，导致 `*path = path.to_path_buf()` 变成空操作。
             if let crate::errors::PluginError::ManifestParse {
                 ref mut path,
                 ref message,
             } = e
             {
-                *path = path.to_path_buf();
+                *path = manifest_path.to_path_buf();
                 tracing::debug!(path = %path.display(), message = %message, "marketplace manifest parse");
             }
             e
@@ -945,18 +946,27 @@ impl PluginMarketplaceEntry {
     /// 根目录之下,返回可直接给 `PluginManager::install_local` 用的绝对路径。
     ///
     /// `Git` / `Github` / `Url` 不动 —— 它们自带完整 URL,无需相对路径。
+    /// 修复原因/依据：拒绝绝对路径与 `..` 回溯（以及存在时的符号链接越界），防恶意 marketplace.json 越界指向任意本地路径。
     pub fn resolve_plugin_source(
         &self,
         marketplace_cache_root: &std::path::Path,
-    ) -> MarketplaceSource {
+    ) -> crate::errors::Result<MarketplaceSource> {
+        let resolve_rel = |rel: &std::path::Path| -> crate::errors::Result<PathBuf> {
+            let rel_str = rel.to_string_lossy();
+            crate::capabilities::resolve_within_plugin_root(
+                marketplace_cache_root,
+                &rel_str,
+                "marketplace plugin source",
+            )
+        };
         match &self.source {
-            MarketplaceSource::File { path } => MarketplaceSource::File {
-                path: marketplace_cache_root.join(path),
-            },
-            MarketplaceSource::Directory { path } => MarketplaceSource::Directory {
-                path: marketplace_cache_root.join(path),
-            },
-            other => other.clone(),
+            MarketplaceSource::File { path } => Ok(MarketplaceSource::File {
+                path: resolve_rel(path)?,
+            }),
+            MarketplaceSource::Directory { path } => Ok(MarketplaceSource::Directory {
+                path: resolve_rel(path)?,
+            }),
+            other => Ok(other.clone()),
         }
     }
 }
@@ -1215,7 +1225,7 @@ plugins = []
             strict: true,
         };
         let root = PathBuf::from("/cache/official");
-        let resolved = entry.resolve_plugin_source(&root);
+        let resolved = entry.resolve_plugin_source(&root).unwrap();
         match resolved {
             MarketplaceSource::Directory { path } => {
                 assert_eq!(path, PathBuf::from("/cache/official/plugins/demo"));
@@ -1236,7 +1246,7 @@ plugins = []
             strict: true,
         };
         let root = PathBuf::from("/cache/x");
-        match entry.resolve_plugin_source(&root) {
+        match entry.resolve_plugin_source(&root).unwrap() {
             MarketplaceSource::File { path } => {
                 assert_eq!(path, PathBuf::from("/cache/x/m.json"));
             }
@@ -1260,7 +1270,7 @@ plugins = []
             strict: true,
         };
         let root = PathBuf::from("/cache/whatever");
-        match entry.resolve_plugin_source(&root) {
+        match entry.resolve_plugin_source(&root).unwrap() {
             MarketplaceSource::Git {
                 url,
                 r#ref,

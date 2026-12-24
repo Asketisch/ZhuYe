@@ -36,7 +36,12 @@ impl TurnMeterConfig {
         let Some(obj) = val.as_object() else {
             return;
         };
-        if let Some(r) = obj.get("warn_ratio").and_then(serde_json::Value::as_f64) {
+        // 修复原因/依据：f64::NAN.clamp(0.1, 0.99) 仍为 NaN，转 u32 后退化为 0 导致 ctx=0% 也触发告警。
+        if let Some(r) = obj
+            .get("warn_ratio")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
             self.warn_ratio = r.clamp(0.1, 0.99);
         }
         if let Some(b) = obj.get("show_always").and_then(serde_json::Value::as_bool) {

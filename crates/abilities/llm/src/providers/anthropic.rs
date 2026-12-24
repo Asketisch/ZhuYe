@@ -166,7 +166,12 @@ impl ModelClient for AnthropicClient {
                     .base_url_override
                     .as_deref()
                     .or(self.config.base_url.as_deref());
-                let is_official = effective_base.is_none_or(|u| u.contains("api.anthropic.com"));
+                let is_official = effective_base.is_none_or(|u| {
+                    reqwest::Url::parse(u)
+                        .ok()
+                        .and_then(|p| p.host_str().map(str::to_ascii_lowercase))
+                        .is_some_and(|h| h == "api.anthropic.com")
+                });
                 let base = effective_base.unwrap_or(DEFAULT_BASE_URL);
                 let url = resolve_endpoint_url(base, "/messages", auth.request_profile);
                 let kind = if is_official {
@@ -234,7 +239,12 @@ impl ModelClient for AnthropicClient {
                     .base_url_override
                     .as_deref()
                     .or(self.config.base_url.as_deref());
-                let is_official = effective_base.is_none_or(|u| u.contains("api.anthropic.com"));
+                let is_official = effective_base.is_none_or(|u| {
+                    reqwest::Url::parse(u)
+                        .ok()
+                        .and_then(|p| p.host_str().map(str::to_ascii_lowercase))
+                        .is_some_and(|h| h == "api.anthropic.com")
+                });
                 let url = models_endpoint(effective_base.unwrap_or(DEFAULT_BASE_URL));
                 let kind = if is_official {
                     HeaderAuthKind::XApiKey
@@ -939,14 +949,20 @@ impl From<ChatRequest> for AnthropicRequest {
                 v
             })
             .collect();
+        let mut bp_count = system_blocks
+            .iter()
+            .filter(|v| v.get("cache_control").is_some())
+            .count();
         if !system_blocks.is_empty()
-            && !system_blocks
+            && bp_count < 4
+            && system_blocks
                 .last()
                 .and_then(|v| v.get("cache_control"))
-                .is_some()
+                .is_none()
         {
             let cc = serde_json::json!({"type": "ephemeral", "ttl": ttl_str});
             system_blocks.last_mut().unwrap()["cache_control"] = cc;
+            bp_count += 1;
         }
 
         // 构造 messages
@@ -967,16 +983,27 @@ impl From<ChatRequest> for AnthropicRequest {
         // (前缀与主循环一致,天然命中)。
         let skip_cache_write =
             req.metadata.get("cache_skip_write").map(String::as_str) == Some("true");
-        let message_break_indices: std::collections::HashSet<usize> = req
+        let mut message_break_indices: Vec<usize> = req
             .cache_control
             .iter()
             .map(|b| b.after_message_index)
             .filter(|&i| i < messages.len())
             .collect();
+        message_break_indices.sort_unstable();
+        message_break_indices.dedup();
+        // 修复原因/依据：Anthropic API 硬限制单请求最多 4 个 cache_control 断点，
+        // 若 system + message + tail tools 超过 4 个会直接返回 HTTP 400。
+        let reserve_tool_bp = usize::from(
+            !req.tools.is_empty()
+                && !skip_cache_write
+                && req.metadata.get("cache_break_tool").map(String::as_str) == Some("true"),
+        );
         if !message_break_indices.is_empty() && !skip_cache_write {
-            for idx in &message_break_indices {
-                if let Some(msg) = messages.get_mut(*idx) {
+            let msg_budget = 4usize.saturating_sub(bp_count + reserve_tool_bp);
+            for idx in message_break_indices.into_iter().rev().take(msg_budget) {
+                if let Some(msg) = messages.get_mut(idx) {
                     attach_cache_break_to_message(msg, req.thinking.is_some(), ttl_str);
+                    bp_count += 1;
                 }
             }
         }
@@ -998,15 +1025,16 @@ impl From<ChatRequest> for AnthropicRequest {
             })
             .collect();
 
-        // M8:尾部 N 个工具附加 `cache_control: ephemeral`(由 `caching.rs`
-        // 通过 `req.metadata["cache_break_tool"]` 标记启用)。
-        // 这是在 system prompt 之后收益最高的 cache breakpoint —— 工具定义
-        // 体积大,且回合间几乎不变。TTL 沿用请求层配置(见 configured_ttl)。
+        // M8:尾部工具附加 `cache_control: ephemeral`(由 `caching.rs`
+        // 通过 `req.metadata["cache_break_tool"]` 标记启用)，受总断点上限 4 约束。
         if !tools.is_empty()
             && !skip_cache_write
+            && bp_count < 4
             && req.metadata.get("cache_break_tool").map(String::as_str) == Some("true")
         {
-            let start = tools.len().saturating_sub(CACHE_TAIL_TOOLS);
+            let remaining = 4usize.saturating_sub(bp_count);
+            let take_n = CACHE_TAIL_TOOLS.min(remaining).min(tools.len());
+            let start = tools.len().saturating_sub(take_n);
             for t in &mut tools[start..] {
                 t["cache_control"] = serde_json::json!({"type": "ephemeral", "ttl": ttl_str});
             }
@@ -1123,7 +1151,8 @@ impl From<ChatRequest> for AnthropicRequest {
             tools,
             max_tokens,
             temperature,
-            top_p: req.top_p,
+            // 修复原因/依据：Anthropic API 在启用 extended thinking 时拒绝同时携带 top_p。
+            top_p: if thinking.is_some() { None } else { req.top_p },
             stop_sequences: req.stop,
             stream: true,
             thinking,

@@ -34,27 +34,27 @@ pub fn splice_replacements(source: &str, ranges: &[ByteRange], replacement: &str
         return source.to_string();
     }
     let mut sorted: Vec<ByteRange> = ranges.to_vec();
-    sorted.sort_by_key(|r| std::cmp::Reverse(r.start));
+    sorted.sort_by_key(|r| (r.start, r.end));
     let mut out = String::with_capacity(source.len());
-    let mut cursor = source.len();
+    // 修复原因/依据：原倒序 insert_str(0, ...) 为 O(N*M) 搬移开销；改为升序单遍 push_str 降为 O(N)。
+    let mut pos = 0usize;
     for r in sorted {
-        // sanity:range 必须合法
         debug_assert!(r.start <= r.end, "invalid range {:?}", r);
         debug_assert!(
-            r.end <= cursor,
-            "non-monotonic replacement: {:?} cursor={}",
+            r.start >= pos && r.end <= source.len(),
+            "non-monotonic replacement: {:?} pos={}",
             r,
-            cursor
+            pos
         );
-        if r.end > cursor || r.start > r.end {
+        if r.start < pos || r.start > r.end || r.end > source.len() {
             // 防御性 fallback:出错时直接返回原 source,让调用方看到 0 diff。
             return source.to_string();
         }
-        out.insert_str(0, &source[r.end..cursor]);
-        out.insert_str(0, replacement);
-        cursor = r.start;
+        out.push_str(&source[pos..r.start]);
+        out.push_str(replacement);
+        pos = r.end;
     }
-    out.insert_str(0, &source[..cursor]);
+    out.push_str(&source[pos..]);
     out
 }
 
@@ -271,7 +271,8 @@ pub fn apply_rename(
     let pattern = format!(r"\b{re}\b", re = regex::escape(from));
     let re =
         Regex::new(&pattern).map_err(|e| AstError::BadPattern(format!("rename regex: {e}")))?;
-    let new_source = re.replace_all(source, to).into_owned();
+    // 修复原因/依据：直接传 `to` 会被 regex 当作替换模板解析 `$1` / `$name` 等捕获引用。
+    let new_source = re.replace_all(source, regex::NoExpand(to)).into_owned();
     let count = re.find_iter(source).count();
     let diff = TextDiff::from_lines(source, &new_source);
     let unified = format!("{}", diff.unified_diff());

@@ -500,9 +500,13 @@ impl CronScheduler {
         };
         let mut job = jobs[idx].clone();
         if let Some(s) = schedule {
-            let Ok(parsed) = CronSchedule::parse(s) else {
-                return Ok(None);
-            };
+            // 修复原因/依据：非法 cron 表达式应明确报错，而非与“job 不存在”混淆返回 Ok(None)。
+            let parsed = CronSchedule::parse(s).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid cron schedule {s:?}: {e}"),
+                )
+            })?;
             job.next_fire = if enabled.unwrap_or(job.enabled) {
                 parsed.next_after(Utc::now())
             } else {
@@ -583,7 +587,9 @@ impl CronScheduler {
         let store_lock = self.store_lock.clone();
         let store_error = self.store_error;
         let join = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
+            // 修复原因/依据：tokio::time::interval(Duration::ZERO) 会直接 panic，钳制为至少 1 秒。
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(tick_secs.max(1)));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;

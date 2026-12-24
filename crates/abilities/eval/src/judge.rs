@@ -59,10 +59,15 @@ impl JudgeVerdict {
             "pass" | "ok" | "yes" | "通过" => JudgeVerdict::Pass,
             "fail" | "no" | "不通过" => JudgeVerdict::Fail,
             _ => {
-                // 回退:全文包含判定词。
-                if lower.contains("fail") || lower.contains("不通过") {
+                // 修复原因/依据：子串 contains("pass") 会把 "bypass" 误判为通过，改用词边界匹配。
+                let has_word = |haystack: &str, word: &str| {
+                    haystack
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|tok| tok == word)
+                };
+                if has_word(&lower, "fail") || lower.contains("不通过") {
                     JudgeVerdict::Fail
-                } else if lower.contains("pass") || lower.contains("通过") {
+                } else if has_word(&lower, "pass") || lower.contains("通过") {
                     JudgeVerdict::Pass
                 } else {
                     JudgeVerdict::Uncertain

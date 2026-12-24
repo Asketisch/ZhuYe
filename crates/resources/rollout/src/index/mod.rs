@@ -172,10 +172,17 @@ pub fn find_file_by_session_id(
         fn scan(dir: &Path, target: &ThreadId, found: &mut Option<PathBuf>) -> std::io::Result<()> {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
+                if ty.is_symlink() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() {
+                if ty.is_dir() {
                     scan(&path, target, found)?;
-                } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                } else if ty.is_file()
+                    && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
                     && first_line_session_id(&path).as_ref() == Some(target)
                 {
                     // 活跃文件(stem 无 `.N` 轮转后缀)直接替换,副本仅兜底。
@@ -208,10 +215,17 @@ pub fn find_files_by_name_prefix(base: &Path, prefix: &str) -> std::io::Result<V
     fn scan(dir: &Path, prefix: &str, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if ty.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            if ty.is_dir() {
                 scan(&path, prefix, out)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+            } else if ty.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && let Some(stem) = name.strip_suffix(".jsonl")
                 && stem.starts_with(prefix)
@@ -259,10 +273,17 @@ pub fn list_sessions_with_discussion(
 fn walk(dir: &Path, out: &mut Vec<(SessionInfo, std::path::PathBuf)>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ty.is_dir() {
             walk(&path, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+        } else if ty.is_file()
+            && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
             && let Some(info) = parse_first_session_meta(&path)
         {
             out.push((info, path));
@@ -278,10 +299,17 @@ fn walk_with_discussion(
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ty.is_dir() {
             walk_with_discussion(&path, target, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+        } else if ty.is_file()
+            && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
             && session_contains_discussion(&path, target)
             && let Some(info) = parse_first_session_meta(&path)
         {
@@ -295,15 +323,25 @@ fn walk_with_discussion(
 /// 避免模型或前端从合成包裹块中误提取会话标题。
 pub fn strip_synthetic_prompt_wrappers(raw: &str) -> String {
     let mut text = raw.to_string();
-    for (open_tag, close_tag) in [
-        ("<system-reminder>", "</system-reminder>"),
-        ("<environment_context>", "</environment_context>"),
-        ("<dynamic-context", "</dynamic-context>"),
+    for (open_tag, close_tag, require_boundary) in [
+        ("<system-reminder>", "</system-reminder>", false),
+        ("<environment_context>", "</environment_context>", false),
+        ("<dynamic-context", "</dynamic-context>", true),
     ] {
-        while let Some(start) = text.find(open_tag) {
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find(open_tag) {
+            let start = cursor + rel;
+            if require_boundary {
+                let next_ch = text[start + open_tag.len()..].chars().next();
+                if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+                    cursor = start + open_tag.len();
+                    continue;
+                }
+            }
             if let Some(rel_end) = text[start..].find(close_tag) {
                 let end = start + rel_end + close_tag.len();
                 text.replace_range(start..end, " ");
+                cursor = start + 1;
             } else {
                 text.truncate(start);
                 break;

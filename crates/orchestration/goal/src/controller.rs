@@ -64,6 +64,8 @@ pub struct GoalController {
     externally_driven: bool,
     /// 可选校验命令超时覆盖（`[goal].verify_timeout_seconds`）；`None` 走 verifier 默认 300s。
     verify_timeout: Option<std::time::Duration>,
+    /// 状态代际计数：每次 clear/enter/终态写入递增，防止并发 `verify_turn().await` 写回陈旧快照或复活已清除目标。
+    generation: std::sync::atomic::AtomicU64,
     cancel: CancellationToken,
 }
 
@@ -122,6 +124,7 @@ impl GoalController {
             model: None,
             externally_driven: false,
             verify_timeout: None,
+            generation: std::sync::atomic::AtomicU64::new(0),
             cancel,
         }
     }
@@ -204,6 +207,8 @@ impl GoalController {
     }
 
     pub fn clear(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self.state.write() = None;
         // 连带清空终态记忆与校验错误:clear 之后 outcome() 也归 None,
         // 「已退出目标模式」与「从未进入」对外不可区分(既有语义)。
@@ -241,11 +246,14 @@ impl GoalController {
         tokens_this_turn: u64,
         tool_calls_this_turn: Option<u32>,
     ) -> Result<TurnResult, VerifyError> {
-        // 取出 state 副本(持锁时间短),若已被 clear 返回无续作。
-        let mut state = {
+        // 取出 state 副本与代际(持锁时间短),若已被 clear 返回无续作。
+        let (mut state, start_gen) = {
             let g = self.state.read();
             match g.as_ref() {
-                Some(s) => s.clone(),
+                Some(s) => (
+                    s.clone(),
+                    self.generation.load(std::sync::atomic::Ordering::Acquire),
+                ),
                 None => {
                     return Ok(TurnResult {
                         continuation_prompt: None,
@@ -281,17 +289,31 @@ impl GoalController {
         };
         let (verdict, command_outcome) = match self.verifier.verify_turn(&req, &self.cancel).await {
             Ok(out) => {
-                *self.last_verify_error.write() = None;
-                *self.last_command_outcome.write() = out.command_outcome.clone();
+                if self.generation.load(std::sync::atomic::Ordering::Acquire) == start_gen {
+                    *self.last_verify_error.write() = None;
+                    *self.last_command_outcome.write() = out.command_outcome.clone();
+                }
                 (out.verdict, out.command_outcome)
             }
             Err(error) => {
-                *self.last_verify_error.write() = Some(error.to_string());
-                {
-                    let mut g = self.state.write();
-                    if let Some(s) = g.as_mut() {
-                        s.turn_count += 1;
-                        s.tokens_used = s.tokens_used.saturating_add(tokens_this_turn);
+                if self.generation.load(std::sync::atomic::Ordering::Acquire) == start_gen {
+                    *self.last_verify_error.write() = Some(error.to_string());
+                    let mut budget_hit = false;
+                    {
+                        let mut g = self.state.write();
+                        if let Some(s) = g.as_mut() {
+                            s.turn_count += 1;
+                            s.tokens_used = s.tokens_used.saturating_add(tokens_this_turn);
+                            if s.token_budget.is_some_and(|b| s.tokens_used >= b) {
+                                budget_hit = true;
+                            }
+                        }
+                    }
+                    if budget_hit {
+                        self.generation
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        *self.last_outcome.write() = Some(GoalStatus::BudgetLimited);
+                        *self.state.write() = None;
                     }
                 }
                 return Err(error);
@@ -377,15 +399,17 @@ impl GoalController {
             stop_reason,
         };
 
-        // 终止态(Complete/Blocked/BudgetLimited)→ clear state(退出目标模式),
-        // 但先把终态记入 last_outcome(队列 goal 探针等外部观察者用);
-        // 否则写回 state。
-        if new_status.is_terminal() {
-            *self.last_outcome.write() = Some(new_status);
-            *self.state.write() = None;
-        } else {
-            state.status = new_status;
-            *self.state.write() = Some(state);
+        // 修复原因/依据：await verify_turn 期间若已 clear/退出，代际已递增，禁止将陈旧副本写回复活目标。
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) == start_gen {
+            if new_status.is_terminal() {
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                *self.last_outcome.write() = Some(new_status);
+                *self.state.write() = None;
+            } else {
+                state.status = new_status;
+                *self.state.write() = Some(state);
+            }
         }
 
         Ok(result)

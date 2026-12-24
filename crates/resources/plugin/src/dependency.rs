@@ -236,7 +236,7 @@ fn resolve_local_path(
     cache_root: &Path,
     entry: &PluginMarketplaceEntry,
 ) -> Result<std::path::PathBuf> {
-    let resolved = entry.resolve_plugin_source(cache_root);
+    let resolved = entry.resolve_plugin_source(cache_root)?;
     match &resolved {
         crate::manifest::MarketplaceSource::File { path }
         | crate::manifest::MarketplaceSource::Directory { path } => {

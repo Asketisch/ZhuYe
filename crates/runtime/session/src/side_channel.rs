@@ -30,6 +30,37 @@ pub struct SideChannelSecurity {
     pub yolo_threshold: f32,
     pub parent_mode: Arc<RwLock<PermissionMode>>,
     pub approvals: bool,
+    pub prompt_guard: Option<Arc<zhuye_sanitize::prompt_guard::PromptGuard>>,
+    pub guard_stats: Option<Arc<zhuye_sanitize::guard_stats::GuardStats>>,
+    pub audit_log: Option<Arc<zhuye_audit::AuditLog>>,
+    pub provenance_tracker: Option<Arc<zhuye_tools::sanitize::provenance::TaintTracker>>,
+    pub provenance_mode: zhuye_tools::sanitize::provenance::ProvenanceMode,
+    pub git_protection: Option<zhuye_sandbox::GitProtectionSnapshot>,
+    pub sandbox_protect_git: Option<bool>,
+    pub spend_ledger: Option<Arc<parking_lot::Mutex<zhuye_llm::SpendLedger>>>,
+    pub max_cost_usd: Option<Arc<RwLock<Option<f64>>>>,
+}
+
+impl Default for SideChannelSecurity {
+    fn default() -> Self {
+        Self {
+            permission_resolver: None,
+            yolo_classifier: None,
+            async_yolo_classifier: None,
+            yolo_threshold: 0.8,
+            parent_mode: Arc::new(RwLock::new(PermissionMode::Auto)),
+            approvals: false,
+            prompt_guard: None,
+            guard_stats: None,
+            audit_log: None,
+            provenance_tracker: None,
+            provenance_mode: zhuye_tools::sanitize::provenance::ProvenanceMode::default(),
+            git_protection: None,
+            sandbox_protect_git: None,
+            spend_ledger: None,
+            max_cost_usd: None,
+        }
+    }
 }
 
 /// 可选的侧通道 M4 后置工具注入回调（例如 exec 层按需注册 `MemoryTool`/`PreferenceTool`）。
@@ -45,6 +76,8 @@ pub fn build_side_channel_driver(
     telemetry: Option<Arc<TelemetrySink>>,
     post_m4_hook: Option<SideChannelPostM4Hook>,
 ) -> SideChannelDriver {
+    // 修复原因/依据：侧通道必须继承主会话的提示注入守卫、审计日志、污点追踪、Git 写保护与费用账本，
+    // 防止通过具名侧通道绕过安全治理与预算控制。
     let security = SideChannelSecurity {
         permission_resolver: parent_cfg.permission_resolver.clone(),
         yolo_classifier: parent_cfg.yolo_classifier.clone(),
@@ -52,6 +85,15 @@ pub fn build_side_channel_driver(
         yolo_threshold: parent_cfg.yolo_threshold,
         parent_mode: parent_cfg.permission_mode.clone(),
         approvals: parent_cfg.approvals,
+        prompt_guard: parent_cfg.prompt_guard.clone(),
+        guard_stats: parent_cfg.guard_stats.clone(),
+        audit_log: parent_cfg.audit_log.clone(),
+        provenance_tracker: Some(parent_cfg.provenance_tracker.clone()),
+        provenance_mode: parent_cfg.provenance_mode,
+        git_protection: parent_cfg.git_protection.clone(),
+        sandbox_protect_git: parent_cfg.sandbox_protect_git,
+        spend_ledger: Some(parent_cfg.spend_ledger.clone()),
+        max_cost_usd: Some(parent_cfg.max_cost_usd.clone()),
     };
     let factory =
         build_side_channel_factory(registry, tools, cfg, telemetry, security, post_m4_hook);
@@ -68,7 +110,7 @@ pub fn build_side_channel_driver(
 /// 不变量：
 /// - 独立复制主会话工具注册表，防止侧通道修改污染主工具集；
 /// - `recorder = None`（事件不进入主会话 rollout 历史）；
-/// - 继承父会话 `InheritedPlanGate`、sandbox、sanitizer、permission_resolver 与 YOLO 策略。
+/// - 继承父会话 `InheritedPlanGate`、sandbox、sanitizer、permission_resolver、守卫/审计/污点/预算与 YOLO 策略。
 pub fn build_side_channel_factory(
     registry: SharedModelRegistry,
     tools: Arc<ToolRegistry>,
@@ -127,6 +169,25 @@ pub fn build_side_channel_factory(
             thread_cfg.yolo_classifier = security.yolo_classifier.clone();
             thread_cfg.async_yolo_classifier = security.async_yolo_classifier.clone();
             thread_cfg.yolo_threshold = security.yolo_threshold;
+            thread_cfg.prompt_guard = security.prompt_guard.clone();
+            thread_cfg.guard_stats = security.guard_stats.clone();
+            thread_cfg.audit_log = security.audit_log.clone();
+            if let Some(tracker) = &security.provenance_tracker {
+                thread_cfg.provenance_tracker = tracker.clone();
+            }
+            thread_cfg.provenance_mode = security.provenance_mode;
+            if security.git_protection.is_some() {
+                thread_cfg.git_protection = security.git_protection.clone();
+            }
+            if security.sandbox_protect_git.is_some() {
+                thread_cfg.sandbox_protect_git = security.sandbox_protect_git;
+            }
+            if let Some(ledger) = &security.spend_ledger {
+                thread_cfg.spend_ledger = ledger.clone();
+            }
+            if let Some(max_cost) = &security.max_cost_usd {
+                thread_cfg.max_cost_usd = max_cost.clone();
+            }
             if let Some(resolver) = &security.permission_resolver {
                 thread_cfg = thread_cfg.with_permission_resolver(resolver.clone());
             }

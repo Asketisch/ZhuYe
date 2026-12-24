@@ -53,7 +53,7 @@ pub fn write_spill_text(_: &Path, _: &str) -> std::io::Result<std::path::PathBuf
 }
 
 /// `abs` 落在某个用户主目录的凭证后缀下 → Some(该后缀)。
-fn sensitive_read_match(abs: &Path) -> Option<String> {
+pub(crate) fn sensitive_read_match(abs: &Path) -> Option<String> {
     for home in candidate_homes() {
         if abs.starts_with(&home) {
             for suffix in SENSITIVE_READ_SUFFIXES {

@@ -554,6 +554,7 @@ impl PlanPluginRuntimeState {
             .is_err()
         {
             tracing::warn!(plan_id = %plan_id, "turn_tx dropped before PlanRequest delivered");
+            let _ = self.gate.cancel(plan_id);
             return;
         }
         tracing::info!(plan_id = %plan_id, %task, "plan request emitted");
@@ -616,6 +617,7 @@ impl PlanPluginRuntimeState {
             .is_err()
         {
             tracing::warn!(plan_id = %plan_id, "turn_tx dropped before PlanReady delivered");
+            let _ = self.gate.cancel(plan_id);
             return;
         }
         self.emit_initial_plan_steps(&turn_tx, &sub_id, plan_id, &markdown)

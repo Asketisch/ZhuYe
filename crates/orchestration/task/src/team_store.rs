@@ -159,6 +159,7 @@ impl TeamStore for FileTeamStore {
     }
 
     async fn load(&self, name: &TeamName) -> Result<TeamFile, TaskError> {
+        crate::team::validate_team_name(name)?;
         // load 不强求独占锁 —— 读取期间的并发 save 写到 tmp + rename 是
         // 原子操作,读到的要么是旧版要么是新版,不会读到中间态。
         // 取 lock 仅用于与同名 delete 互斥(避免读到被删除的文件)。
@@ -173,17 +174,48 @@ impl TeamStore for FileTeamStore {
     }
 
     async fn save(&self, team: &TeamFile) -> Result<(), TaskError> {
+        use fs2::FileExt;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        // 修复原因/依据：防止 team 名包含路径分隔符/穿越符写到 teams 目录外，同时用唯一临时文件+sync_all+跨进程锁防并发覆盖。
+        crate::team::validate_team_name(&team.name)?;
         let lock = self.lock_for(&team.name).await;
         let _guard = lock.lock().await;
         let dir = self.dir();
         let team = team.clone();
         let result: Result<(), TaskError> = tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(dir.join(format!(".{}.lock", team.name)))?;
+            lock_file.lock_exclusive()?;
             let json = serde_json::to_string_pretty(&team)?;
-            let tmp = dir.join(format!("{}.json.tmp", team.name));
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(
+                "{}.json.tmp.{}.{}",
+                team.name,
+                std::process::id(),
+                seq
+            ));
             let final_p = dir.join(format!("{}.json", team.name));
-            std::fs::write(&tmp, json)?;
-            std::fs::rename(&tmp, final_p)?;
+            let write_res = (|| -> std::io::Result<()> {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(TaskError::Io(e));
+            }
+            if let Err(e) = std::fs::rename(&tmp, final_p) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(TaskError::Io(e));
+            }
             Ok(())
         })
         .await
@@ -192,6 +224,7 @@ impl TeamStore for FileTeamStore {
     }
 
     async fn delete(&self, name: &TeamName) -> Result<(), TaskError> {
+        crate::team::validate_team_name(name)?;
         let lock = self.lock_for(name).await;
         let _guard = lock.lock().await;
         let p = self.path_for(name);

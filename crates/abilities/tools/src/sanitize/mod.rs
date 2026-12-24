@@ -361,8 +361,11 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
         },
         CompiledPattern {
             id: "GITHUB_TOKEN",
-            regex: Regex::new(r"\b(ghp|gho|ghs|ghr|ghu)_[A-Za-z0-9]{30,}\b")
-                .expect("GITHUB_TOKEN regex must compile"),
+            // 修复原因/依据：与 zhuye_sanitize::default_patterns 保持完全一致，覆盖 GitHub fine-grained PAT。
+            regex: Regex::new(
+                r"\b((?:ghp|gho|ghs|ghr|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b",
+            )
+            .expect("GITHUB_TOKEN regex must compile"),
             replace: replace_github,
         },
         CompiledPattern {
@@ -408,8 +411,10 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
         // 又能排除 `mykey=...` / `dontkey=...` 这类非密钥字段。
         CompiledPattern {
             id: "KEY_ASSIGN",
+            // 修复原因/依据：与 zhuye_sanitize::default_patterns 保持一致，覆盖 JSON `"token": "secret"` 形态，
+            // 且不排除 `}` 以免截断 privacy_masking 占位符 `{{PRIV_...}}`。
             regex: Regex::new(
-                r#"(?i)(^|[\s_\-])(key|token|secret|password|credential|passwd|pwd)\s*([=:])\s*["']?([^ \t\r\n"',;)\[\]]+)"#,
+                r#"(?i)(^|[\s_\-"'])(key|token|secret|password|credential|passwd|pwd)["']?\s*([=:])\s*["']?([^ \t\r\n"',;)\[\]]+)"#,
             )
             .expect("KEY_ASSIGN regex must compile"),
             replace: |caps, marker| {

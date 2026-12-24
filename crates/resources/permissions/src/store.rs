@@ -17,14 +17,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-/// 临时权限文件序号:同进程内并发写时保证临时文件名唯一。
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::rules::PermissionRule;
 
@@ -262,18 +258,8 @@ impl FilePermissionStore {
             std::fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(file)?;
-        // 临时文件名带 pid + 原子自增序号:并发写(多 AgentThread / 多进程)
-        // 不会互相踩踏,也不会与残留的旧 .tmp 混淆。
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("toml.tmp.{}.{}", std::process::id(), seq));
-        std::fs::write(&tmp, body.as_bytes())?;
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            // rename 失败时清掉临时文件,别在配置目录留垃圾。
-            let _ = std::fs::remove_file(&tmp);
-            return Err(PermissionsError::Io(e));
-        }
+        // 修复原因/依据：复用统一原子写原语（唯一临时文件 + sync_all + rename），避免掉电留下空/半截规则文件。
+        zhuye_fs::write_atomic(&self.path, body.as_bytes())?;
         Ok(())
     }
 }
