@@ -135,10 +135,18 @@ pub(super) fn format_background_task_items(tasks: Vec<BackgroundTask>) -> Vec<Us
             let exit_note = task
                 .exit_code
                 .map_or_default(|code| format!(" exit_code={code}"));
+            // 修复原因/依据：后台任务命令与输出属于外部不可信文本，须中和闭合/开启标签以防提前跳出 <system-reminder> 信封注入伪指令。
+            let safe_payload = task
+                .payload
+                .replace("</system-reminder>", "<\\/system-reminder>")
+                .replace("<system-reminder>", "<\\system-reminder>");
+            let safe_body = body
+                .replace("</system-reminder>", "<\\/system-reminder>")
+                .replace("<system-reminder>", "<\\system-reminder>");
             Some(UserInputItem::Text {
                 text: format!(
                     "<system-reminder>[background task {} ({}) {}{}]\ncmd: {}\n{}</system-reminder>",
-                    task.id, task.kind, status_word, exit_note, task.payload, body
+                    task.id, task.kind, status_word, exit_note, safe_payload, safe_body
                 ),
             })
         })

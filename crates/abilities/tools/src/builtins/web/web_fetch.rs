@@ -214,9 +214,10 @@ impl Tool for WebFetchTool {
             })?
             .to_string();
 
+        let safe_url = crate::guards::web_guard::redact_url_params(&raw_url);
         let span = tracing::info_span!(
             "web_fetch.execute",
-            url = %raw_url,
+            url = %safe_url,
             host = tracing::field::Empty,
             status = tracing::field::Empty,
         );
@@ -235,6 +236,14 @@ impl Tool for WebFetchTool {
         if !ALLOWED_SCHEMES.contains(&scheme) {
             return Err(ToolError::InvalidArgs {
                 message: format!("scheme '{scheme}' not allowed (use http/https)"),
+            });
+        }
+
+        // 修复原因/依据：此前当 os_sandbox_network == Some(false) 且 allowlist 为空时，
+        // 进程内 web_fetch 仍会放行外网请求。
+        if ctx.os_sandbox_network == Some(false) && ctx.os_sandbox_network_allowlist.is_empty() {
+            return Err(ToolError::PermissionDenied {
+                reason: "network access is disabled by sandbox policy".into(),
             });
         }
 

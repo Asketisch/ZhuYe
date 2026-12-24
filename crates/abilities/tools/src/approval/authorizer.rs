@@ -358,6 +358,7 @@ impl<'a> ToolAuthorizer<'a> {
                         injected_reminders: Vec::new(),
                     }));
                 }
+                let came_from_hook_only = hook_ask_reason.is_some() && !forced_outside;
                 let decision = if let Some(reason) = hook_ask_reason {
                     let hook_dec = gate_ref
                         .ask_hook("pre_tool_use", reason, eval.risk, &ctx.cancel)
@@ -398,7 +399,10 @@ impl<'a> ToolAuthorizer<'a> {
                 match decision {
                     ReviewDecision::Approve => {}
                     ReviewDecision::ApproveForSession => {
-                        gate_ref.allow_for_session(&call.name);
+                        // 修复原因/依据：hook_ask 弹窗或越界写强制询问不应把该工具永久加入普通 session_allow。
+                        if !came_from_hook_only && !forced_outside && eval.risk != RiskLevel::High {
+                            gate_ref.allow_for_session(&call.name);
+                        }
                     }
                     ReviewDecision::ApproveEdited { edited_args } => {
                         if effective_args.is_object() && !edited_args.is_object() {

@@ -169,6 +169,7 @@ impl SpanLogWriter {
                 g.current_size = 0;
             }
             Err(e) => {
+                g.current_path = None;
                 tracing::warn!(error = %e, "telemetry: reopen span log failed");
             }
         }
@@ -206,9 +207,26 @@ impl ModelIoWriter {
     }
 
     fn session_path(&self) -> PathBuf {
+        // 修复原因/依据：session_id 若含路径分隔符或 `..`，会逃逸到 model-io 目录外写入任意文件。
+        let safe_id: String = self
+            .session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe_id = if safe_id.is_empty() {
+            "unknown"
+        } else {
+            &safe_id
+        };
         self.base_dir
             .join(MODEL_IO_SUBDIR)
-            .join(format!("model-io-sess_{}.jsonl", self.session_id))
+            .join(format!("model-io-sess_{safe_id}.jsonl"))
     }
 
     fn ensure_open(&self, g: &mut Inner) -> std::io::Result<()> {
@@ -278,6 +296,7 @@ impl ModelIoWriter {
                 g.current_size = 0;
             }
             Err(e) => {
+                g.current_path = None;
                 tracing::warn!(error = %e, "telemetry: reopen model-io failed");
             }
         }

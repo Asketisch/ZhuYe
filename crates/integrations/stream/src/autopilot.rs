@@ -298,8 +298,23 @@ impl AutopilotManager {
             error: None,
         };
         history.insert(0, run.clone());
-        history.truncate(HISTORY_CAP);
-        self.write_history(&history)?;
+        // 修复原因/依据：直接 truncate 会把仍在运行的旧 InProgress 条目淘汰，导致 max_concurrent 并发限制失效。
+        let mut retained = Vec::with_capacity(history.len().min(HISTORY_CAP));
+        let mut terminal_kept = 0usize;
+        let active_count = history
+            .iter()
+            .filter(|r| r.status == AutopilotRunStatus::InProgress)
+            .count();
+        let terminal_budget = HISTORY_CAP.saturating_sub(active_count);
+        for item in history {
+            if item.status == AutopilotRunStatus::InProgress {
+                retained.push(item);
+            } else if terminal_kept < terminal_budget {
+                retained.push(item);
+                terminal_kept += 1;
+            }
+        }
+        self.write_history(&retained)?;
         Ok(Some((config, run)))
     }
 

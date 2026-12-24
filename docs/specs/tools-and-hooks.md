@@ -322,7 +322,7 @@ OS 沙箱与权限模式正交(见 §6)。Linux 子进程默认使用 seccomp �
 
 `read` 与 LSP 工具同步文档时通过固定文件句柄读取，并拒绝路径替换造成的符号链接越界；`read` 在读取时也执行字节上限。LSP server 子进程自行访问文件不受此限制，其运行环境和权限应按来源配置。
 
-敏感路径(受 `[sandbox].protect_git` 控制的 `.git`、`None` 时 `FullAccess` 可放开而 `Some(true)` 强制只读，以及 `.agents` / `.aws`、`.zhuye/` 下 10 项 `PROTECTED_ZHUYE_CHILDREN` 和宿主显式要求的路径)
+敏感路径(受 `[sandbox].protect_git` 控制的 `.git`、`None` 时 `FullAccess` 可放开而 `Some(true)` 强制只读，以及 `.agents` / `.aws`、`.zhuye/` 下 20 项 `PROTECTED_ZHUYE_CHILDREN` 和宿主显式要求的路径)
 在 macOS Seatbelt 下真正只读(deny 规则,后匹配优先);Linux Landlock 无
 法在可写根内撤销嵌套路径的写权(规则按位合并,内核拒绝空掩码规则),故
 以「报告 + 按需失败关闭」处理:`metadata.path_protection` 列出每条路径

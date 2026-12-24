@@ -550,12 +550,10 @@ fn classify_git(args: &[String]) -> AccessKind {
                 AccessKind::ReadOnly
             }
         }
-        // 纯读子命令
+        // 纯读子命令（修复原因/依据：ls-remote 可触发远端网络请求及 SSH/credential helper，不归入本地只读。）
         "status" | "log" | "diff" | "show" | "blame" | "annotate" | "describe" | "rev-parse"
-        | "rev-list" | "ls-files" | "ls-tree" | "ls-remote" | "cat-file" | "for-each-ref"
-        | "shortlog" | "whatchanged" | "version" | "help" | "count-objects" | "fsck" => {
-            AccessKind::ReadOnly
-        }
+        | "rev-list" | "ls-files" | "ls-tree" | "cat-file" | "for-each-ref" | "shortlog"
+        | "whatchanged" | "version" | "help" | "count-objects" | "fsck" => AccessKind::ReadOnly,
 
         // 修复原因：reflog 的 expire / delete 会修改仓库，不能整个子命令放行。
         "reflog" => match rest.first().map(String::as_str) {
@@ -563,12 +561,26 @@ fn classify_git(args: &[String]) -> AccessKind {
             _ => AccessKind::Writes,
         },
 
-        // `git config`:读 `--get` / `--list` / `-l`,写 `name value`。
+        // `git config`:仅纯读查询且不含写/编辑选项时判定为 ReadOnly。
         "config" => {
-            if has_any_flag(
+            let mutates = has_any_flag(
                 rest,
-                &["--get", "--get-all", "--get-regexp", "--list", "-l"],
-            ) || rest.is_empty()
+                &[
+                    "--add",
+                    "--replace-all",
+                    "--unset",
+                    "--unset-all",
+                    "--rename-section",
+                    "--remove-section",
+                    "--edit",
+                    "-e",
+                ],
+            );
+            if !mutates
+                && (has_any_flag(
+                    rest,
+                    &["--get", "--get-all", "--get-regexp", "--list", "-l"],
+                ) || rest.is_empty())
             {
                 AccessKind::ReadOnly
             } else {
@@ -593,9 +605,32 @@ fn classify_git(args: &[String]) -> AccessKind {
             }
         }
 
-        // `git tag` / `git remote` 同构。
+        // `git tag`:带 `-l` / `--list` 且不含创建/删除/签名/编辑选项时才是读。
         "tag" => {
-            if rest.is_empty() || has_any_flag(rest, &["-l", "--list"]) {
+            let mutates = has_any_flag(
+                rest,
+                &[
+                    "-d",
+                    "--delete",
+                    "-a",
+                    "--annotate",
+                    "-s",
+                    "--sign",
+                    "-u",
+                    "--local-user",
+                    "-m",
+                    "--message",
+                    "-F",
+                    "--file",
+                    "-f",
+                    "--force",
+                    "-e",
+                    "--edit",
+                    "-v",
+                    "--verify",
+                ],
+            );
+            if rest.is_empty() || (has_any_flag(rest, &["-l", "--list"]) && !mutates) {
                 AccessKind::ReadOnly
             } else {
                 AccessKind::Writes
@@ -784,16 +819,17 @@ static SAFE_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^(echo|printf)\b",
         r"^(ls|cat|head|tail|wc|pwd|which|type|date|uname|file|stat|du|df|sort|uniq)\b",
         r"^(grep|rg|find|tree|jq|fd)\b",
-        r"^sed\s+-n\s+'?[0-9]+(?:,[0-9]+)?p'?\s+[^\s;&|<>]+(?:\s+[^\s;&|<>]+)*\s*$",
+        r"^sed\s+-n\s+'?[0-9]+(?:,[0-9]+)?p'?\s+[^\s;&|<>$`()\-][^\s;&|<>$`()]*(?:\s+[^\s;&|<>$`()\-][^\s;&|<>$`()]*)*\s*$",
         r"^(basename|dirname|realpath|readlink|diff|cmp|shasum|md5sum|md5)\b",
         r"^(mdls|sw_vers|identify)\b",
         r"^sips\s+(-g\b|--getProperty\b)",
-        r"^xargs(?:\s+(?:-0|-r|--null|--no-run-if-empty))*\s+(grep|rg|tree|jq|head|tail|cat|ls|wc|uniq|file|stat|identify|mdls|basename|dirname)(?:\s|$)",
+        r"^xargs(?:\s+(?:-0|-r|--null|--no-run-if-empty))*\s+(grep|tree|jq|head|tail|cat|ls|wc|uniq|file|stat|identify|mdls|basename|dirname)(?:\s|$)",
         r"^git\s+(status|log|diff|show|rev-parse|describe|stash\s+list)\b",
-        r"^git\s+config\s+(--get\b|--get-all\b|--get-regexp\b|--list\b|-l\b)",
+        r"^git\s+config(?:\s+(?:--local|--global|--system|--worktree|--show-origin|--show-scope|--name-only|--includes|--no-includes|-z|--null))*\s+(?:--list|-l|(?:--get|--get-all|--get-regexp)\s+[^\s;&|<>$`()\-][^\s;&|<>$`()]*)(?:\s+(?:--local|--global|--system|--worktree|--show-origin|--show-scope|--name-only|--includes|--no-includes|-z|--null))*\s*$",
         r"^git\s+branch(?:\s+(?:--list|--all|--remotes|--verbose|--show-current|-a|-r|-v|-vv))*\s*$",
         r"^git\s+remote(?:\s+(?:-v|--verbose))*\s*$",
-        r"^cargo\s+(check|test|clippy|fmt|tree|metadata)\b",
+        r"^cargo\s+(check|test|clippy|tree|metadata)\b",
+        r"^cargo\s+fmt(?:\s+(?:--all|-p\s+[^\s]+|--manifest-path\s+[^\s]+))*\s+--\s+--check\s*$",
         r"^npm\s+(test|ls|view)\b",
         r"^(node|python3?|ruby)\s+-[ce]\b",
         r"^env\s*$",

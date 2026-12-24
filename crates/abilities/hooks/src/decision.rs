@@ -188,13 +188,24 @@ fn parse_decision_json_inner(
     }
 
     // 动作字段优先级: action(wasm) -> decision(shell) -> type(HookDecision serde 标签)。
-    let action = v
-        .get("action")
-        .or_else(|| v.get("decision"))
-        .or_else(|| v.get("type"))
-        .and_then(|a| a.as_str())
-        .unwrap_or("allow")
-        .to_ascii_lowercase();
+    // 修复原因/依据：跳过 null 字段以继续回退；若存在非 null 但非字符串的值属于畸形载荷，须 fail-closed 拒绝。
+    let action_val = ["action", "decision", "type"]
+        .into_iter()
+        .find_map(|k| v.get(k).filter(|val| !val.is_null()));
+    let action = match action_val {
+        None => "allow".to_string(),
+        Some(val) => match val.as_str() {
+            Some(s) => s.to_ascii_lowercase(),
+            None => {
+                return HookDecision::Deny {
+                    reason: format!(
+                        "{} '{}' returned non-string decision action",
+                        opts.source_label, opts.hook_name
+                    ),
+                };
+            }
+        },
+    };
     let reason = v
         .get("reason")
         .and_then(|r| r.as_str())

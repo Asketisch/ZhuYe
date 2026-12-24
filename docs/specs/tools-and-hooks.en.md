@@ -448,7 +448,7 @@ enforces the byte ceiling on read. An LSP server subprocess accessing
 files on its own is not subject to this limit; its runtime environment
 and permissions should be configured per source.
 
-Sensitive paths (`.git` controlled by `[sandbox].protect_git` — `None` unlocks under `FullAccess` while `Some(true)` enforces read-only, plus `.agents` / `.aws`, 10 `PROTECTED_ZHUYE_CHILDREN` under `.zhuye/`, and any path the host requires) are genuinely read-only under macOS Seatbelt
+Sensitive paths (`.git` controlled by `[sandbox].protect_git` — `None` unlocks under `FullAccess` while `Some(true)` enforces read-only, plus `.agents` / `.aws`, 20 `PROTECTED_ZHUYE_CHILDREN` under `.zhuye/`, and any path the host requires) are genuinely read-only under macOS Seatbelt
 (deny rules, last match wins). Linux Landlock cannot revoke write rights for
 nested paths inside a writable root (rules merge bitwise; the kernel rejects
 an empty access mask), so those paths are handled as "report + fail closed on

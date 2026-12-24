@@ -323,9 +323,14 @@ pub fn render_judge_prompt(criteria: &str, subject: &str) -> String {
 pub fn parse_judge_output(output: &str) -> HookVerdict {
     let trimmed = output.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("allow") {
+    let has_boundary = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    };
+    if lower.strip_prefix("allow").is_some_and(has_boundary) {
         HookVerdict::Allow
-    } else if let Some(rest) = lower.strip_prefix("deny") {
+    } else if let Some(rest) = lower.strip_prefix("deny").filter(|r| has_boundary(r)) {
         // 取原始大小写版本的理由。
         let original_reason = trimmed
             .get(4..)

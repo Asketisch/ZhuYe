@@ -147,6 +147,11 @@ impl HookEngine {
         before != hooks.len()
     }
 
+    /// 判断是否已存在同名钩子（用于拦截远程钩子冒名覆盖/注销内置安全钩子）。
+    pub fn contains(&self, name: &str) -> bool {
+        self.hooks.read().iter().any(|h| h.name() == name)
+    }
+
     /// v1.5 R3:按名字前缀批量注销(插件作用域清理)。返回移除数量。
     /// 与 `unregister` 相同的 `disabled` set 语义:悬挂条目无害。
     pub fn unregister_by_prefix(&self, prefix: &str) -> usize {

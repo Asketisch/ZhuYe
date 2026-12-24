@@ -167,7 +167,8 @@ pub fn resolve_secret_reference_with_config(
             None => (AuditOutcome::Failed, false),
         };
         if let Some(log) = audit {
-            let _ = log.record(AuditEntry {
+            // 修复原因/依据：秘钥读取属于高敏访问，审计落盘失败必须 fail-closed 拒绝返回明文密钥。
+            log.record(AuditEntry {
                 kind: AuditKind::SecretAccess,
                 subject: format!("secret://{entry_key}"),
                 outcome,
@@ -177,7 +178,8 @@ pub fn resolve_secret_reference_with_config(
                     "backend": "file",
                     "store_dir": dir.display().to_string(),
                 }),
-            });
+            })
+            .map_err(|e| SecretError::Corrupt(format!("secret audit log failed: {e}")))?;
         }
         return value
             .ok_or_else(|| SecretError::Corrupt(format!("secret entry '{entry_key}' not found")));
@@ -196,7 +198,8 @@ pub fn resolve_secret_reference_with_config(
         None => (AuditOutcome::Failed, false, format!("{mode:?}"), None),
     };
     if let Some(log) = audit {
-        let _ = log.record(AuditEntry {
+        // 修复原因/依据：同文件后端路径，审计失败时拒绝放行密钥值。
+        log.record(AuditEntry {
             kind: AuditKind::SecretAccess,
             subject: format!("secret://{entry_key}"),
             outcome,
@@ -206,7 +209,8 @@ pub fn resolve_secret_reference_with_config(
                 "backend": backend_name,
                 "store_dir": dir.display().to_string(),
             }),
-        });
+        })
+        .map_err(|e| SecretError::Corrupt(format!("secret audit log failed: {e}")))?;
     }
     value.ok_or_else(|| SecretError::Corrupt(format!("secret entry '{entry_key}' not found")))
 }

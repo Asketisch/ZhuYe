@@ -111,10 +111,16 @@ export class EventSpool {
   clear(): void {
     activeSpools.delete(this);
     if (activeSpools.size === 0) process.removeListener('exit', cleanupSpools);
-    if (this.fd !== undefined) closeSync(this.fd);
-    if (this.dir !== undefined) rmSync(this.dir, { recursive: true, force: true });
+    const fd = this.fd;
+    const dir = this.dir;
     this.fd = undefined;
     this.dir = undefined;
     this.readOffset = this.writeOffset = 0;
+    // 修复原因/依据：closeSync 若抛异常会跳过 rmSync 导致临时 spool 目录泄漏。
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } finally {
+      if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    }
   }
 }

@@ -56,22 +56,22 @@ impl Drop for UnlockOnDrop {
 pub(super) async fn acquire_exclusive_file_lock(lock_path: PathBuf) -> Option<UnlockOnDrop> {
     tokio::task::spawn_blocking(move || {
         if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).ok()?;
         }
+        // 修复原因/依据：此前 open/lock 失败仍返回 UnlockOnDrop(None)，导致调用方误以为已持有跨进程互斥锁而并发刷新 OAuth token。
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)
-            .ok();
-        if let Some(ref f) = file {
-            let _ = f.lock_exclusive();
-        }
-        UnlockOnDrop(file)
+            .ok()?;
+        file.lock_exclusive().ok()?;
+        Some(UnlockOnDrop(Some(file)))
     })
     .await
     .ok()
+    .flatten()
 }
 
 pub(super) fn refresh_mutex_for(cache_key: &str) -> Arc<AsyncMutex<()>> {

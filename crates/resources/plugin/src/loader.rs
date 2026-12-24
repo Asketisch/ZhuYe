@@ -148,6 +148,7 @@ impl zhuye_prompt::PromptSectionContributor for WasmPromptSectionAdapter {
 /// 将 `plugin_id` 规范化为安全的单文件名段（防 `..`、`/`、`\`、`@` 路径穿越或 Windows 非法字符）。
 #[cfg(feature = "wasm")]
 fn sanitize_kv_filename(plugin_id: &str) -> String {
+    use sha2::{Digest, Sha256};
     let cleaned: String = plugin_id
         .chars()
         .map(|c| {
@@ -158,11 +159,16 @@ fn sanitize_kv_filename(plugin_id: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    let prefix = if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "plugin".to_string()
     } else {
         cleaned.replace("..", "__")
-    }
+    };
+    // 修复原因/依据：仅替换特殊字符会导致 `foo@bar` 与 `foo_bar` 映射到同一 KV 文件并静默互覆；
+    // 追加原始 id 的短 SHA-256 摘要保证不同插件隔离。
+    let digest = Sha256::digest(plugin_id.as_bytes());
+    let short_hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}_{short_hash}")
 }
 
 /// 一组共享 registry 引用 —— 由 `crate::runtime::PluginRuntime` 持有,
@@ -447,27 +453,47 @@ pub async fn register_with_config(
         // —— 进程内实例化,决策 JSON 协议与 shell hook 一致,超时 /
         // Err / 非法 JSON fail-closed Deny。
         if let Some(wasm_rel) = hook.command.get("wasm").and_then(|v| v.as_str()) {
-            let resolved = crate::capabilities::expand_plugin_root(wasm_rel, &loaded.install_path);
             let name = format!("plugin:{}:{}#{}", loaded.plugin_id, hook.event, i);
             let Some(kind) = zhuye_hooks::shell::ShellHook::parse_kind(&hook.event) else {
                 tracing::warn!(plugin = %loaded.plugin_id, event = %hook.event, "plugin wasm hook: unknown event name, skipping");
                 continue;
             };
+            // 修复原因/依据：此前直接 expand_plugin_root 未校验目录边界，hooks.json 可指定
+            // 绝对路径或 `${PLUGIN_ROOT}/../../evil.wasm` 逃逸插件根目录并绕过目录完整性校验。
+            let stripped_rel = wasm_rel
+                .strip_prefix("${PLUGIN_ROOT}/")
+                .or_else(|| wasm_rel.strip_prefix("${CLAUDE_PLUGIN_ROOT}/"))
+                .unwrap_or(wasm_rel);
+            let resolved_path = match crate::capabilities::resolve_within_plugin_root(
+                &loaded.install_path,
+                stripped_rel,
+                "hook wasm",
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(RegisterError {
+                        capability: "hooks",
+                        name: hook.event.clone(),
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
             // 产物缺失(如 wasm 构建产物不入库 / 按需构建的插件)→ warn 后
             // 跳过该条,不阻断整个插件启用 —— 与 shell hook 缺 command 的
             // 处置对称;组件损坏 / 契约不符才算真错误。
-            if !std::path::Path::new(&resolved).is_file() {
+            if !resolved_path.is_file() {
                 tracing::warn!(
                     plugin = %loaded.plugin_id,
                     event = %hook.event,
-                    path = %resolved,
+                    path = %resolved_path.display(),
                     "plugin wasm hook: artifact missing, skipping (run scripts/plugins/build_plugin_demo_wasm.sh or build the component)"
                 );
                 continue;
             }
             #[cfg(feature = "wasm")]
             match zhuye_wasm::WasmHook::from_file_with_trust(
-                std::path::Path::new(&resolved),
+                &resolved_path,
                 name.clone(),
                 kind,
                 hook.matcher.clone(),
@@ -479,7 +505,10 @@ pub async fn register_with_config(
                         .with_kv_store(shared_kv.clone())
                         .with_http_config(effective_http.clone());
                     if let Some(t) = hook.command.get("timeout").and_then(|v| v.as_u64()) {
-                        wh = wh.with_deadline(std::time::Duration::from_secs(t));
+                        wh = wh.with_deadline(
+                            std::time::Duration::from_secs(t.max(1))
+                                .min(zhuye_wasm::MAX_WASM_TOOL_TIMEOUT),
+                        );
                     }
                     registries.hooks.register_dyn(std::sync::Arc::new(wh));
                     registered_hooks += 1;
@@ -497,7 +526,7 @@ pub async fn register_with_config(
             }
             #[cfg(not(feature = "wasm"))]
             {
-                let _ = (name, resolved, kind);
+                let _ = (name, resolved_path, kind);
                 tracing::warn!(
                     plugin = %loaded.plugin_id,
                     event = %hook.event,
@@ -527,10 +556,14 @@ pub async fn register_with_config(
             );
             continue;
         };
-        let timeout = hook.command.get("timeout").and_then(|v| v.as_u64()).map_or(
-            zhuye_hooks::DEFAULT_SHELL_HOOK_TIMEOUT,
-            std::time::Duration::from_secs,
-        );
+        // 修复原因/依据：限制 hooks.json 声明的 timeout，防超大秒数造成悬挂或后续转换溢出。
+        let timeout = hook
+            .command
+            .get("timeout")
+            .and_then(|v| v.as_u64())
+            .map_or(zhuye_hooks::DEFAULT_SHELL_HOOK_TIMEOUT, |secs| {
+                std::time::Duration::from_secs(secs.clamp(1, 300))
+            });
         // 0.12:hooks.json 可用 `env: ["NAME", ...]` 显式放行本应被剔除的
         // 敏感环境变量(白名单优先于 secret 剔除)。未声明时 hook 拿不到
         // ANTHROPIC_API_KEY 等 —— 装插件已等同授权任意代码执行,但没必要
@@ -1387,7 +1420,12 @@ mod tests {
     #[test]
     fn wasm_host_policy_intersects_domains_and_isolates_persisted_kv() {
         let dir = TempDir::new().unwrap();
-        assert_eq!(sanitize_kv_filename("../evil@inline"), "___evil_inline");
+        let sanitized = sanitize_kv_filename("../evil@inline");
+        assert!(sanitized.starts_with("___evil_inline_"), "got {sanitized}");
+        assert_ne!(
+            sanitize_kv_filename("foo@bar"),
+            sanitize_kv_filename("foo_bar")
+        );
         let policy = WasmHostPolicy {
             trust_policy: PluginWasmTrustPolicy::Off,
             http_allowlist: vec!["*.trusted.example".into()],
@@ -1419,13 +1457,20 @@ mod tests {
         // 插件未申请 persist_kv 时仅使用内存 KV，不落盘文件。
         let mem_kv = reg.kv_store_for_plugin("mem@inline", false);
         mem_kv.set("k", "v").unwrap();
-        assert!(!dir.path().join("mem_inline.json").exists());
+        assert!(
+            !dir.path()
+                .join(format!("{}.json", sanitize_kv_filename("mem@inline")))
+                .exists()
+        );
 
         // 宿主与插件均开启 persist_kv 时落盘且可重新打开读取。
         let disk_kv = reg.kv_store_for_plugin("disk@inline", true);
         disk_kv.set("saved", "yes").unwrap();
-        let reopened =
-            zhuye_wasm::PluginKvStore::open_persisted(dir.path().join("disk_inline.json")).unwrap();
+        let reopened = zhuye_wasm::PluginKvStore::open_persisted(
+            dir.path()
+                .join(format!("{}.json", sanitize_kv_filename("disk@inline"))),
+        )
+        .unwrap();
         assert_eq!(reopened.get("saved").as_deref(), Some("yes"));
     }
 }

@@ -137,8 +137,10 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
         },
         CompiledPattern {
             id: "GITHUB_TOKEN",
-            regex: Regex::new(r"\b(ghp|gho|ghs|ghr|ghu)_[A-Za-z0-9]{30,}\b")
-                .expect("GITHUB_TOKEN regex must compile"),
+            regex: Regex::new(
+                r"\b((?:ghp|gho|ghs|ghr|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b",
+            )
+            .expect("GITHUB_TOKEN regex must compile"),
             replace: replace_github,
         },
         CompiledPattern {
@@ -177,8 +179,10 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
         },
         CompiledPattern {
             id: "KEY_ASSIGN",
+            // 修复原因/依据：支持 JSON 形态 `"token": "secret"`（键名外侧带引号），防止结构化日志漏脱敏；
+            // 值字符类不排除 `}`，否则会截断 privacy_masking 的 `{{PRIV_...}}` 占位符导致 is_vault_placeholder 失配并误拦。
             regex: Regex::new(
-                r#"(?i)(^|[\s_\-])(key|token|secret|password|credential|passwd|pwd)\s*([=:])\s*["']?([^ \t\r\n"',;)\[\]]+)"#,
+                r#"(?i)(^|[\s_\-"'])(key|token|secret|password|credential|passwd|pwd)["']?\s*([=:])\s*["']?([^ \t\r\n"',;)\[\]]+)"#,
             )
             .expect("KEY_ASSIGN regex must compile"),
             replace: |caps, marker| {
@@ -332,5 +336,15 @@ mod tests {
     #[test]
     fn default_patterns_count_is_ten() {
         assert_eq!(default_patterns().len(), 10);
+    }
+
+    #[test]
+    fn github_pat_and_json_key_assign_redacted() {
+        let pat = "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuv";
+        assert_eq!(redact_string(pat), "[REDACTED:github_token]");
+        let json_out = redact_string(r#"{"token": "super_secret_value"}"#);
+        assert!(!json_out.contains("super_secret_value"), "{json_out}");
+        assert!(json_out.contains("[REDACTED]"), "{json_out}");
+        assert_eq!(redact_string("TOKEN: abcdefg"), "TOKEN:[REDACTED]");
     }
 }

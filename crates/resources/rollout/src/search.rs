@@ -126,7 +126,10 @@ fn scan_line(
     opts: &SearchOptions,
 ) -> Option<SearchHit> {
     let record: zhuye_protocol::RolloutRecord = serde_json::from_str(line).ok()?;
-    let (role, text) = searchable_text(&record)?;
+    let (role, raw_text) = searchable_text(&record)?;
+    // 修复原因/依据：先对完整记录脱敏再执行搜索与摘要截取，既避免截断破坏正则导致漏脱敏，
+    // 又避免 Unicode 小写展开（如土耳其语 `İ`）二次映射错位，同时防止用搜索探测明文密钥。
+    let text = zhuye_sanitize::redact_string(&raw_text);
     let lower = text.to_lowercase();
     let pos = lower.find(needle)?;
     // 修复原因:小写转换可能扩展字节数,直接用转换后的偏移切原文会错位或 panic。
@@ -172,8 +175,6 @@ fn scan_line(
     if to < text.len() {
         snippet.push('…');
     }
-    // 密钥脱敏:与 rollout 落盘同一套 pattern,搜索输出不成为新的泄漏面。
-    let snippet = zhuye_sanitize::redact_string(&snippet);
     Some(SearchHit {
         session_id,
         file: path.to_path_buf(),
@@ -237,10 +238,16 @@ fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ty.is_dir() {
             collect_jsonl(&path, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        } else if ty.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             out.push(path);
         }
     }

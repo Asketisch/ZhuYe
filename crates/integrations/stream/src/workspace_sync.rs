@@ -46,6 +46,17 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
             "url 不能以 '-' 开头或包含 NUL".into(),
         ));
     }
+    // 修复原因/依据：限制 Git 协议白名单并显式关闭 ext/file 协议，防 ext:: 任意命令执行与本地文件越权克隆。
+    let allowed_scheme = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("ssh://")
+        || url.starts_with("git://")
+        || (url.contains('@') && url.contains(':') && !url.contains("://") && !url.contains("::"));
+    if !allowed_scheme {
+        return Err(WorkspaceSyncError::InvalidArg(format!(
+            "不支持的 Git URL 协议: {url}"
+        )));
+    }
     if let Some(ref b) = opts.branch {
         let bt = b.trim();
         if bt.is_empty() || bt.starts_with('-') || bt.contains('\0') {
@@ -56,7 +67,13 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
         std::fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new("git");
-    cmd.arg("clone");
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "clone",
+    ]);
     if opts.depth > 0 {
         cmd.arg("--depth").arg(opts.depth.to_string());
     }

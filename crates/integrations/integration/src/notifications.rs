@@ -64,12 +64,24 @@ impl WebhookNotifier {
         );
         #[cfg(feature = "webhook")]
         if let Some(u) = url {
+            if !u.starts_with("http://") && !u.starts_with("https://") {
+                return Err(NotifyError::Status(400));
+            }
             let body = serde_json::json!({
                 "title": payload.title,
                 "body": payload.body,
                 "source": "zhuye",
             });
-            let client = reqwest::Client::new();
+            // 修复原因/依据：复用带超时且禁自动重定向的客户端，防连接池泄漏、无限挂起与 302 SSRF。
+            static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+            let client = CLIENT.get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(5))
+                    .timeout(std::time::Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            });
             let resp = client.post(&u).json(&body).send().await?;
             if !resp.status().is_success() {
                 return Err(NotifyError::Status(resp.status().as_u16()));

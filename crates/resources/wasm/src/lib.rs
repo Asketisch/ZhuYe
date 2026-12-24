@@ -21,7 +21,7 @@ pub mod security;
 pub use security::{
     HostHttpConfig, WasmSignatureSidecar, WasmTrustPolicy, decode_hex, encode_hex,
     execute_host_http, sha256_hex, sidecar_path_for, sign_wasm_bytes_ed25519,
-    verify_wasm_file_signature,
+    verify_wasm_file_signature, verify_wasm_file_signature_bytes,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -648,7 +648,9 @@ fn deadline_ticks_from(d: Duration) -> u64 {
     if d.is_zero() {
         0
     } else {
-        (d.as_millis() as u64 / EPOCH_TICK_MS).max(1)
+        // 修复原因/依据：避免超大 Duration 的 u128 毫秒值直接 `as u64` 截断为小值甚至 0 触发立即超时。
+        let millis = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        (millis / EPOCH_TICK_MS).max(1)
     }
 }
 
@@ -784,9 +786,9 @@ pub fn load_component_verified(
     path: &Path,
     policy: &WasmTrustPolicy,
 ) -> Result<Component, WasmError> {
-    // 修复原因/依据: 先执行签名/摘要 fail-closed 校验再查缓存或触发 Cranelift 编译，
-    // 确保策略变更或磁盘替换后绝不会直接放行未验签组件。
-    verify_wasm_file_signature(path, policy)?;
+    // 修复原因/依据: 先执行签名/摘要 fail-closed 校验并直接复用已验签字节编译，
+    // 消除验签与 Component::from_file 双读之间的 TOCTOU 文件替换窗口。
+    let verified_bytes = verify_wasm_file_signature_bytes(path, policy)?;
     let cache = COMPONENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = component_cache_key(path);
     if let Some(ref k) = key
@@ -798,7 +800,8 @@ pub fn load_component_verified(
     }
     CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
 
-    let component = Component::from_file(shared_engine(), path).map_err(WasmError::Component)?;
+    let component =
+        Component::new(shared_engine(), &verified_bytes).map_err(WasmError::Component)?;
     if let Some(k) = key
         && let Ok(mut guard) = cache.lock()
     {

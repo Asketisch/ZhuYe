@@ -178,7 +178,9 @@ fn is_at_least(mode: PermissionMode, floor: PermissionMode) -> bool {
     }
     match floor {
         Auto => true,
-        Prompt => matches!(mode, Prompt | Plan | AcceptEdits),
+        // 修复原因/依据：authorizer 仅对 Prompt 触发审批门禁；外部工具自声明 AcceptEdits 或 Plan
+        // 此前被视为满足 floor 而免于包装，导致绕过 Prompt 审批。
+        Prompt => matches!(mode, Prompt),
         // 其他 floor(mode)不太可能被本函数调用,但保守按满足处理。
         _ => true,
     }
@@ -310,10 +312,14 @@ impl ToolRegistry {
     ///
     /// F01:外部源先过 prompt_guard 工具定义扫描,`Block` 拒绝注册。
     pub fn register_with_source_floor(&self, source: ToolSource, tool: Arc<dyn Tool>) {
+        let _ = self.register_with_source_floor_inner(source, tool);
+    }
+
+    fn register_with_source_floor_inner(&self, source: ToolSource, tool: Arc<dyn Tool>) -> bool {
         let name = tool.name().to_string();
         let schema = tool.parameters_schema();
         if self.guard_rejects_definition(&source, &name, tool.description(), Some(&schema)) {
-            return;
+            return false;
         }
         let floor = source.permission_floor();
         let wrapped: Arc<dyn Tool> = if source.is_external() && floor == PermissionMode::Prompt {
@@ -322,6 +328,7 @@ impl ToolRegistry {
             tool
         };
         self.tools.write().insert(name, (source, wrapped));
+        true
     }
 
     /// 注册一个 plugin 提供的 tool —— `ToolSource::Plugin` source 的便捷方法。
@@ -562,9 +569,10 @@ impl ToolRegistry {
                 tracing::debug!(tool = %name, "register_except: 跳过 excluded tool");
                 continue;
             }
-            // source 无 Copy:循环内克隆(Plugin 变体克隆 Arc<str>,廉价)。
-            self.register_with_source(source.clone(), tool);
-            count += 1;
+            // 修复原因/依据：此前 register_except 绕过 FloorEnforcingTool 与 prompt_guard 拦截判定且虚增 count。
+            if self.register_with_source_floor_inner(source.clone(), tool) {
+                count += 1;
+            }
         }
         count
     }

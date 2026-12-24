@@ -229,12 +229,13 @@ impl SubagentRuntimeRegistry {
     /// 中断即终态,但保留在表里供事后查询)。
     /// 返回 `false` 表示没有该 id 的在飞条目(未知 / 已注销)。
     pub fn cancel_child(&self, child_id: &str) -> bool {
-        match self.unregister(child_id) {
+        // 修复原因/依据：此前 remove 后再 insert 存在短暂空窗（并发查询误判不存在），且可能覆写同 id 新注册条目；
+        // 改为持锁查找并原地标记终态，锁外触发 cancel 避免重入死锁。
+        let slot = self.inner.write().get(child_id).cloned();
+        match slot {
             Some(slot) => {
                 slot.finish(SubagentRunStateMirror::Cancelled);
                 slot.cancel.cancel();
-                // 重新放回终态保留区(短窗口内 QuerySubagents 仍可查到)。
-                self.inner.write().insert(child_id.to_string(), slot);
                 true
             }
             None => false,

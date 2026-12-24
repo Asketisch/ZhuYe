@@ -76,6 +76,14 @@ impl Tool for LoadSkillTool {
                 .ok_or_else(|| ToolError::InvalidArgs {
                     message: "missing required `name` argument".into(),
                 })?;
+        // 修复原因/依据：受限子代理通过 `allowed_skills` 限制可用技能，此前 LoadSkillTool 跳过检查可越权激活。
+        if let Some(allow) = self.catalog.current_allowed_skill_names()
+            && !allow.contains(name)
+        {
+            return Err(ToolError::PermissionDenied {
+                reason: format!("skill '{name}' is not in allowed_skills"),
+            });
+        }
         let skill = self
             .catalog
             .get(name)
@@ -174,6 +182,14 @@ impl Tool for ReadSkillResourceTool {
                 .ok_or_else(|| ToolError::InvalidArgs {
                     message: "missing required `skill` argument".into(),
                 })?;
+        // 修复原因/依据：与 LoadSkillTool 同步强制校验 `allowed_skills` 白名单。
+        if let Some(allow) = self.catalog.current_allowed_skill_names()
+            && !allow.contains(name)
+        {
+            return Err(ToolError::PermissionDenied {
+                reason: format!("skill '{name}' is not in allowed_skills"),
+            });
+        }
         let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let skill = self
             .catalog
@@ -193,7 +209,7 @@ impl Tool for ReadSkillResourceTool {
             })?;
 
         if rel.is_empty() || rel == "." {
-            // 列目录。
+            // 列目录（限制条目上限）。
             let mut entries: Vec<String> = Vec::new();
             let mut rd = std::fs::read_dir(skill_dir)
                 .map_err(|e| ToolError::Execution(format!("read_dir failed: {e}")))?;
@@ -202,7 +218,14 @@ impl Tool for ReadSkillResourceTool {
                 .transpose()
                 .map_err(|e| ToolError::Execution(format!("readdir failed: {e}")))?
             {
-                let kind = if ent.path().is_dir() { "dir" } else { "file" };
+                if entries.len() >= 1024 {
+                    break;
+                }
+                let kind = if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                    "dir"
+                } else {
+                    "file"
+                };
                 entries.push(format!("{} ({})", ent.file_name().to_string_lossy(), kind));
             }
             entries.sort();
@@ -243,23 +266,27 @@ impl Tool for ReadSkillResourceTool {
             .map_err(|e| ToolError::InvalidArgs {
                 message: format!("resource not found: {rel} ({e})"),
             })?;
+        // 修复原因/依据：skill_dir.canonicalize() 失败时必须 fail-closed 拒绝，不得回退原路径。
         let canon_dir = skill_dir
             .canonicalize()
-            .unwrap_or_else(|_| skill_dir.to_path_buf());
+            .map_err(|e| ToolError::Execution(format!("skill dir canonicalize failed: {e}")))?;
         if !canonical.starts_with(&canon_dir) {
             return Err(ToolError::InvalidArgs {
                 message: "path escapes the skill directory".into(),
             });
         }
-        if canonical.is_dir() {
+        // 使用已打开句柄做 metadata 与有界读取，避免 stat -> read TOCTOU。
+        use std::io::Read as _;
+        let file = std::fs::File::open(&canonical)
+            .map_err(|e| ToolError::Execution(format!("open failed: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| ToolError::Execution(format!("stat failed: {e}")))?;
+        if !meta.is_file() {
             return Err(ToolError::InvalidArgs {
-                message: format!("`{rel}` is a directory; pass a file path or use `.` to list"),
+                message: format!("`{rel}` is not a regular file"),
             });
         }
-
-        // 大小上限 + 读取。
-        let meta = std::fs::metadata(&canonical)
-            .map_err(|e| ToolError::Execution(format!("stat failed: {e}")))?;
         if meta.len() > RESOURCE_MAX_BYTES {
             return Err(ToolError::InvalidArgs {
                 message: format!(
@@ -268,8 +295,15 @@ impl Tool for ReadSkillResourceTool {
                 ),
             });
         }
-        let bytes = std::fs::read(&canonical)
+        let mut bytes = Vec::new();
+        file.take(RESOURCE_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| ToolError::Execution(format!("read failed: {e}")))?;
+        if bytes.len() as u64 > RESOURCE_MAX_BYTES {
+            return Err(ToolError::InvalidArgs {
+                message: format!("resource too large (limit {RESOURCE_MAX_BYTES} bytes)"),
+            });
+        }
         let text = String::from_utf8_lossy(&bytes);
         Ok(ToolOutput {
             content: vec![zhuye_protocol::ContentBlock::Text {

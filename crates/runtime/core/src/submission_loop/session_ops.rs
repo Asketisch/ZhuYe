@@ -450,34 +450,19 @@ pub(super) async fn handle_fork_at_turn(
         }
     }
 
-    let mut restored_files = 0usize;
-    if restore_files {
-        let Some(ref sha) = matched_sha else {
-            let ev = Event::new(
-                sub_id,
-                EventMsg::Error(zhuye_protocol::ErrorEvent {
-                    code: "checkpoint_not_found".into(),
-                    message: "所选分叉点缺少可恢复的 Git Checkpoint SHA".into(),
-                    details: None,
-                }),
-            );
-            shared.emit_both(turn_tx, ev).await;
-            return;
-        };
-        let ws = shared.cfg.current_workspace();
-        if let Err(err) = zhuye_recovery::restore_git_checkpoint(&ws, sha) {
-            let ev = Event::new(
-                sub_id,
-                EventMsg::Error(zhuye_protocol::ErrorEvent {
-                    code: "restore_git_checkpoint_failed".into(),
-                    message: format!("恢复工作区快照失败: {err}"),
-                    details: None,
-                }),
-            );
-            shared.emit_both(turn_tx, ev).await;
-            return;
-        }
-        restored_files = 1;
+    // 修复原因/依据：先校验 checkpoint SHA 存在并完成数据库/rollout 分叉，再执行破坏性工作区恢复，
+    // 防止 fork_session 失败时工作区已被回滚但分叉会话并未创建。
+    if restore_files && matched_sha.is_none() {
+        let ev = Event::new(
+            sub_id,
+            EventMsg::Error(zhuye_protocol::ErrorEvent {
+                code: "checkpoint_not_found".into(),
+                message: "所选分叉点缺少可恢复的 Git Checkpoint SHA".into(),
+                details: None,
+            }),
+        );
+        shared.emit_both(turn_tx, ev).await;
+        return;
     }
 
     let child_id = zhuye_protocol::ThreadId::new();
@@ -506,6 +491,24 @@ pub(super) async fn handle_fork_at_turn(
         );
         shared.emit_both(turn_tx, ev).await;
         return;
+    }
+
+    let mut restored_files = 0usize;
+    if restore_files && let Some(ref sha) = matched_sha {
+        let ws = shared.cfg.current_workspace();
+        if let Err(err) = zhuye_recovery::restore_git_checkpoint(&ws, sha) {
+            let ev = Event::new(
+                sub_id,
+                EventMsg::Error(zhuye_protocol::ErrorEvent {
+                    code: "restore_git_checkpoint_failed".into(),
+                    message: format!("恢复工作区快照失败: {err}"),
+                    details: None,
+                }),
+            );
+            shared.emit_both(turn_tx, ev).await;
+            return;
+        }
+        restored_files = 1;
     }
 
     let ev = Event::new(

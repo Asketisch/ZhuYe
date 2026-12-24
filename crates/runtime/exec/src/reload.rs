@@ -106,10 +106,12 @@ pub fn spawn_reload_task_with_lsp(
             )
             .await
             {
-                Ok(()) => tracing::debug!("config reload handled; event pushed"),
+                Ok(()) => {
+                    tracing::debug!("config reload handled; event pushed");
+                    prev = new_cfg;
+                }
                 Err(e) => tracing::warn!(error = %e, "config reload emit failed"),
             }
-            prev = new_cfg;
         }
         tracing::debug!("config reload task exiting");
     });
@@ -190,6 +192,11 @@ pub async fn handle_reload_with_lsp(
     // 并在 mock 模式下用 `MockClient::from_env()` 顶掉在飞会话的脚本游标。
     // 词表与差异判定统一由 `ZhuyeConfig::diff` 提供（强类型穷尽解构）。
     let diff = old_cfg.diff(new_cfg);
+    // 修复原因/依据：须在改写 ModelRegistry 之前解析 old_spec；否则 old_spec 失败返回 Err 时 registry 已被新配置改写，
+    // 导致调用方保留 prev 却出现配置与运行时池状态不一致。
+    let old_spec = zhuye_config::resolve_model_spec(old_cfg, registry)
+        .await
+        .map_err(|e| format!("resolve old model failed: {e}"))?;
     if diff.affects_model_registry()
         && let Err(e) = new_cfg.apply_to_registry(registry)
     {
@@ -199,9 +206,6 @@ pub async fn handle_reload_with_lsp(
     // `model = "free"` 这类运行时才知道的值要在**这里**重新解析 —— 配置
     // 改的可能是 `[model_discovery]` 规则,或 provider 换了(清单跟着变)。
     // 解析失败 → 本轮 reload 报错(保留旧 model),不静默沿用旧值。
-    let old_spec = zhuye_config::resolve_model_spec(old_cfg, registry)
-        .await
-        .map_err(|e| format!("resolve old model failed: {e}"))?;
     let new_spec = zhuye_config::resolve_model_spec(new_cfg, registry)
         .await
         .map_err(|e| format!("resolve new model failed: {e}"))?;

@@ -512,7 +512,9 @@ fn suffix_window(model_spec: &str) -> Option<u32> {
 
 /// 解析 `128k` / `1m` / `1.5m` 形态的窗口标注(k/m 均按二进制 1024 进位)。
 fn parse_size_token(token: &str) -> Option<u32> {
-    let (num, unit) = token.split_at(token.len().checked_sub(1)?);
+    // 修复原因/依据：按字节 `len - 1` 切分在末尾为多字节 UTF-8 字符时会触发 panic。
+    let (idx, _) = token.char_indices().next_back()?;
+    let (num, unit) = token.split_at(idx);
     match unit {
         "k" | "K" => num
             .parse::<u32>()

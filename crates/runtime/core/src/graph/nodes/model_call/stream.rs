@@ -323,7 +323,7 @@ pub(crate) async fn process_stream_events(
                         output_tokens,
                         cached_tokens,
                         cache_write_tokens,
-                        total_tokens: input_tokens + output_tokens,
+                        total_tokens: input_tokens.saturating_add(output_tokens),
                     };
                     break;
                 }
@@ -488,7 +488,7 @@ pub(crate) async fn process_stream_events(
                             output_tokens,
                             cached_tokens,
                             cache_write_tokens,
-                            total_tokens: input_tokens + output_tokens,
+                            total_tokens: input_tokens.saturating_add(output_tokens),
                         };
                     }
                     Some(Ok(ChatEvent::Error(e))) => { error = Some(e); stop = true; }

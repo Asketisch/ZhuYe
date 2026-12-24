@@ -174,7 +174,11 @@ async fn serve_main(args: ServeArgs) -> anyhow::Result<()> {
     )
     .await;
 
-    // 先触发取消令牌促使后台转发表与在飞 turn 尽快收尾，再有界等待写总线排空全部已提交终态事件。
+    // 先触发优雅关机（使 SessionEnd 钩子与最终 rollout 落盘有机会收尾），再取消并排空事件总线。
+    let _ = session
+        .thread
+        .shutdown_and_wait(std::time::Duration::from_secs(3))
+        .await;
     session.thread.cancel_token().cancel();
     bus.finish(WRITER_DRAIN_TIMEOUT).await;
     res?;
@@ -322,6 +326,20 @@ where
                     .await;
                 continue;
             }
+            Ok(BoundedLine::InvalidUtf8 { message }) => {
+                // 修复原因/依据：非 UTF-8 坏行应与非法 JSON 一样仅回报 invalid_submission 并继续服务后续请求，而非断开会话。
+                let _ = sink
+                    .send(Event::new(
+                        EVENT_ID_NONE,
+                        EventMsg::Error(ErrorEvent {
+                            code: "invalid_submission".into(),
+                            message: format!("serve: submission 行非有效 UTF-8: {message}"),
+                            details: None,
+                        }),
+                    ))
+                    .await;
+                continue;
+            }
             Ok(BoundedLine::Eof) => {
                 tracing::info!("serve: stdin EOF,shutting down");
                 break;
@@ -438,6 +456,25 @@ where
                             .await;
                         continue;
                     }
+                    // 安全边界：禁止远程钩子冒名覆盖或随后经 UnregisterHooks 删除已挂载的非远程/内置安全钩子。
+                    if !registered_remote_hooks.contains(&spec.name)
+                        && thread.hook_engine().contains(&spec.name)
+                    {
+                        let _ = sink
+                            .send(Event::new(
+                                EVENT_ID_NONE,
+                                EventMsg::Error(ErrorEvent {
+                                    code: "hook_name_conflict".into(),
+                                    message: format!(
+                                        "serve: 钩子 '{}' 与现有非远程/内置钩子重名，已拒绝注册",
+                                        spec.name
+                                    ),
+                                    details: None,
+                                }),
+                            ))
+                            .await;
+                        continue;
+                    }
                     if registered_remote_hooks.contains(&spec.name) {
                         thread.hook_engine().unregister(&spec.name);
                     }
@@ -545,24 +582,51 @@ where
                         rt.upsert_external_prompt_section(contributor);
                     } else {
                         let handle = thread.plugin_prompt_sections_handle();
-                        let mut sink_guard = handle.write();
-                        sink_guard.retain(|s| s.section_id() != id);
-                        sink_guard.push(contributor);
-                        sink_guard.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+                        let conflict = {
+                            let mut sink_guard = handle.write();
+                            // 修复原因/依据：无 plugin_runtime 的回退分支不得覆盖/随后注销非远程段落；
+                            // 将写锁限定在同步代码块内，避免跨越 await 发送错误事件触发 await_holding_lock。
+                            if !registered_remote_sections.contains(id)
+                                && sink_guard.iter().any(|s| s.section_id() == id)
+                            {
+                                true
+                            } else {
+                                sink_guard.retain(|s| s.section_id() != id);
+                                sink_guard.push(contributor);
+                                sink_guard.sort_by(|a, b| a.section_id().cmp(b.section_id()));
+                                false
+                            }
+                        };
+                        if conflict {
+                            let _ = sink
+                                .send(Event::new(
+                                    EVENT_ID_NONE,
+                                    EventMsg::Error(ErrorEvent {
+                                        code: "prompt_section_id_conflict".into(),
+                                        message: format!(
+                                            "serve: section_id '{id}' 与现有非远程段落重名，已拒绝注册"
+                                        ),
+                                        details: None,
+                                    }),
+                                ))
+                                .await;
+                            continue;
+                        }
                         let _ = thread.config().invalidate_prompt_cache();
                     }
                     registered_remote_sections.insert(id.to_string());
                 }
             }
             Op::UnregisterPromptSection { section_id } => {
+                let id = section_id.trim();
                 // 安全边界：仅允许移除本 serve 会话通过 `RegisterPromptSection` 注册的段落。
-                if registered_remote_sections.remove(section_id) {
+                if registered_remote_sections.remove(id) {
                     if let Some(rt) = plugin_runtime.lock().await.as_ref() {
-                        rt.remove_external_prompt_section(section_id);
+                        rt.remove_external_prompt_section(id);
                     } else {
                         let handle = thread.plugin_prompt_sections_handle();
                         let mut sink_guard = handle.write();
-                        sink_guard.retain(|s| s.section_id() != section_id.as_str());
+                        sink_guard.retain(|s| s.section_id() != id);
                         let _ = thread.config().invalidate_prompt_cache();
                     }
                 }
@@ -603,7 +667,7 @@ where
             Op::UnregisterCommands { names } => {
                 let mut changed = false;
                 for name in names {
-                    if registered_remote_commands.remove(name).is_some() {
+                    if registered_remote_commands.remove(name.trim()).is_some() {
                         changed = true;
                     }
                 }
@@ -818,6 +882,7 @@ const MAX_SUBMISSION_LINE_BYTES_ENV: &str = "ZHUYE_SERVE_MAX_LINE_BYTES";
 enum BoundedLine {
     Line(String),
     TooLong { dropped_bytes: usize },
+    InvalidUtf8 { message: String },
     Eof,
 }
 
@@ -850,9 +915,12 @@ where
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-            let s = String::from_utf8(buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            return Ok(BoundedLine::Line(s));
+            return Ok(match String::from_utf8(buf) {
+                Ok(s) => BoundedLine::Line(s),
+                Err(e) => BoundedLine::InvalidUtf8 {
+                    message: e.to_string(),
+                },
+            });
         }
         if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
             let segment = &chunk[..pos];
@@ -862,9 +930,12 @@ where
                 if buf.ends_with(b"\r") {
                     buf.pop();
                 }
-                let s = String::from_utf8(buf)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                return Ok(BoundedLine::Line(s));
+                return Ok(match String::from_utf8(buf) {
+                    Ok(s) => BoundedLine::Line(s),
+                    Err(e) => BoundedLine::InvalidUtf8 {
+                        message: e.to_string(),
+                    },
+                });
             }
             dropped_bytes = dropped_bytes.saturating_add(buf.len() + segment.len());
             buf.clear();

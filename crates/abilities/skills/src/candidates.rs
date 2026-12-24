@@ -149,8 +149,17 @@ pub fn stage_candidate(
         vec![("SKILL.md".to_string(), skill_md.as_bytes().to_vec())];
     for (rel, bytes) in extra_files {
         let clean_rel = validate_relative_asset_path(rel)?;
-        if let Ok(as_utf8) = std::str::from_utf8(bytes) {
-            ensure_no_plaintext_secrets(&clean_rel, as_utf8)?;
+        let as_text = String::from_utf8_lossy(bytes);
+        ensure_no_plaintext_secrets(&clean_rel, &as_text)?;
+        let script_report = crate::market::supply_chain::scan_skill_script(&clean_rel, &as_text);
+        if script_report.is_blocked() {
+            return Err(SkillError::Invalid(
+                "candidate security",
+                format!(
+                    "附属脚本扫描拦截候选技能 `{name}` ({clean_rel}): {}",
+                    script_report.summary()
+                ),
+            ));
         }
         files.push((clean_rel, (*bytes).to_vec()));
     }
@@ -237,10 +246,12 @@ pub fn reject_candidate(
     validate_skill_dir_name(name)?;
     let dir = candidates_dir.join(name);
     let skill_path = dir.join("SKILL.md");
-    if !skill_path.is_file() {
+    let skill_meta = std::fs::symlink_metadata(&skill_path)
+        .map_err(|_| SkillError::Invalid("candidate name", format!("未找到候选技能 `{name}`")))?;
+    if skill_meta.file_type().is_symlink() || !skill_meta.is_file() {
         return Err(SkillError::Invalid(
-            "candidate name",
-            format!("未找到候选技能 `{name}`"),
+            "candidate security",
+            format!("候选技能 `{name}` 的 SKILL.md 非普通文件或为符号链接"),
         ));
     }
     let raw_skill = std::fs::read_to_string(&skill_path)?;
@@ -302,8 +313,16 @@ fn collect_candidate_files(
                 validate_relative_asset_path(&rel)?;
             }
             let bytes = std::fs::read(&path)?;
-            if let Ok(as_utf8) = std::str::from_utf8(&bytes) {
-                ensure_no_plaintext_secrets(&rel, as_utf8)?;
+            let as_text = String::from_utf8_lossy(&bytes);
+            ensure_no_plaintext_secrets(&rel, &as_text)?;
+            if rel != "SKILL.md" {
+                let script_report = crate::market::supply_chain::scan_skill_script(&rel, &as_text);
+                if script_report.is_blocked() {
+                    return Err(SkillError::Invalid(
+                        "candidate security",
+                        format!("附属脚本扫描拦截晋升 ({rel}): {}", script_report.summary()),
+                    ));
+                }
             }
             out.push((rel, bytes));
         }
@@ -346,7 +365,17 @@ pub fn promote_candidate(
         ));
     }
 
-    let skill_raw = std::fs::read_to_string(cand_dir.join("SKILL.md"))?;
+    let skill_path = cand_dir.join("SKILL.md");
+    let skill_meta = std::fs::symlink_metadata(&skill_path).map_err(|_| {
+        SkillError::Invalid("candidate name", format!("候选技能 `{name}` 缺少 SKILL.md"))
+    })?;
+    if skill_meta.file_type().is_symlink() || !skill_meta.is_file() {
+        return Err(SkillError::Invalid(
+            "candidate security",
+            format!("候选技能 `{name}` 的 SKILL.md 非普通文件或为符号链接"),
+        ));
+    }
+    let skill_raw = std::fs::read_to_string(&skill_path)?;
     let parsed = parse_skill_str(&skill_raw)?;
     if parsed.name != name {
         return Err(SkillError::Invalid(
@@ -367,17 +396,24 @@ pub fn promote_candidate(
     let promoted_dir = persist_skill_files(active_skills_dir, name, &files)?;
 
     if let Some(lp) = lock_path {
-        let mut lock = std::fs::read_to_string(lp)
-            .ok()
-            .and_then(|s| SkillsLock::from_json(&s).ok())
-            .unwrap_or_default();
+        // 修复原因/依据：此前损坏的 skills.lock 会被 unwrap_or_default 静默清空；改为仅 NotFound 初始化。
+        let mut lock = match std::fs::read_to_string(lp) {
+            Ok(s) => SkillsLock::from_json(&s).map_err(|e| {
+                SkillError::Invalid("skills lock", format!("解析现有 skills.lock 失败: {e}"))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SkillsLock::default(),
+            Err(e) => return Err(SkillError::Io(e)),
+        };
+        // 修复原因/依据：verify_directory 使用目录摘要（含路径与字节），此前仅存 SKILL.md 摘要必导致验签失败。
+        let dir_sha = crate::market::supply_chain::hash_skill_directory(&promoted_dir)
+            .map_err(|e| SkillError::Invalid("skill directory hash", e))?;
         lock.record(LockedSkill {
             name: name.to_string(),
             source: saved_review
                 .as_ref()
                 .map_or_else(|| "candidate-promoted".to_string(), |m| m.source.clone()),
             pinned: None,
-            sha256: sha256_hex(skill_raw.as_bytes()),
+            sha256: dir_sha,
         });
         if let Some(parent) = lp.parent() {
             std::fs::create_dir_all(parent)?;

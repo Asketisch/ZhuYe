@@ -149,6 +149,13 @@ pub fn write_config_to(cfg: &ZhuyeConfig, path: &Path) -> anyhow::Result<PathBuf
     let s = toml::to_string_pretty(cfg).context("failed to serialize ZhuyeConfig")?;
     zhuye_fs::write_atomic(path, s.as_bytes())
         .with_context(|| format!("failed to write {}", path.display()))?;
+    // 修复原因/依据：write_atomic 会继承既有文件的宽松权限（如 0o644），保存 API Key 后须收紧为 0o600。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to tighten permissions on {}", path.display()))?;
+    }
     Ok(path.to_path_buf())
 }
 

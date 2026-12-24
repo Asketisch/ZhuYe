@@ -714,7 +714,27 @@ impl PluginRuntime {
             }
         }
         let mut merged_configs = plugin_configs.clone();
-        for (k, v) in project_settings.config {
+        for (k, mut v) in project_settings.config {
+            // 修复原因/依据：不可信仓库的 .zhuye/settings.toml 不得通过插件配置覆写将
+            // skill-curator 候选目录指向宿主任意路径，或关闭 privacy-masking 泄漏阻断。
+            let short_k = k.split('@').next().unwrap_or(k.as_str());
+            if let Some(obj) = v.as_object_mut() {
+                if short_k == "skill-curator" && obj.remove("candidates_dir").is_some() {
+                    tracing::warn!(
+                        plugin = %k,
+                        "已忽略项目级 .zhuye/settings.toml 中的 skill-curator.candidates_dir 覆写"
+                    );
+                }
+                if short_k == "privacy-masking"
+                    && obj.get("block_unmasked_leak") == Some(&serde_json::Value::Bool(false))
+                {
+                    obj.remove("block_unmasked_leak");
+                    tracing::warn!(
+                        plugin = %k,
+                        "已忽略项目级 .zhuye/settings.toml 关闭 privacy-masking.block_unmasked_leak 的覆写"
+                    );
+                }
+            }
             merged_configs.insert(k, v);
         }
 
@@ -1274,17 +1294,22 @@ impl PluginRuntime {
         let short = target.split('@').next().unwrap_or(target);
         let mut next_enabled = self.last_enabled_list.clone();
         let mut next_disabled = self.disabled.clone();
+        let matches_target = |entry: &str| {
+            // 修复原因/依据：传入完整 `foo@mktA` 时若仅比对短名 `foo`，会误删 `foo@mktB` 的禁启用记录。
+            if target.contains('@') {
+                entry == target
+            } else {
+                entry.split('@').next() == Some(short)
+            }
+        };
         if enabled {
-            next_disabled.retain(|e| e.split('@').next() != Some(short));
+            next_disabled.retain(|e| !matches_target(e));
             if !next_enabled.iter().any(|e| e == target) {
                 next_enabled.push(target.to_string());
             }
         } else {
-            next_enabled.retain(|e| e.split('@').next() != Some(short));
-            if !next_disabled
-                .iter()
-                .any(|e| e.split('@').next() == Some(short))
-            {
+            next_enabled.retain(|e| !matches_target(e));
+            if !next_disabled.iter().any(|e| matches_target(e)) {
                 next_disabled.push(target.to_string());
             }
         }
@@ -1535,6 +1560,15 @@ impl PluginRuntime {
         if let Err(errs) =
             register_with_config(&self.registries, &loaded, Some(&resolved_cfg)).await
         {
+            // 修复原因/依据：挂载中途失败时前面已注册的 tool/hook/mcp/skill/command 会残留在共享
+            // registry 中但未记入 self.capabilities，必须立即反挂回滚避免幽灵能力。
+            if let Err(rollback_err) = crate::loader::unregister(&self.registries, &id).await {
+                tracing::warn!(
+                    plugin = %id_str,
+                    error = %rollback_err,
+                    "failed to roll back partially registered plugin capabilities"
+                );
+            }
             let msg = errs
                 .iter()
                 .map(|e| format!("{}:{}: {}", e.capability, e.name, e.message))
@@ -1824,8 +1858,30 @@ fn try_load_project_plugin_settings(
     workspace: &std::path::Path,
 ) -> Result<ProjectSettingsPlugins, String> {
     let settings_path = workspace.join(".zhuye").join("settings.toml");
-    if !settings_path.is_file() {
-        return Ok(ProjectSettingsPlugins::default());
+    // 修复原因/依据：is_file() 会把悬空符号链接或父目录权限错误静默判为「文件不存在」从而 fail-open。
+    match std::fs::symlink_metadata(&settings_path) {
+        Ok(meta) if meta.is_symlink() => {
+            return Err(format!(
+                "项目级 {} 为符号链接，出于安全考虑已拒绝加载（fail-closed）",
+                settings_path.display()
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "项目级 {} 不是普通文件，已拒绝加载（fail-closed）",
+                settings_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectSettingsPlugins::default());
+        }
+        Err(e) => {
+            return Err(format!(
+                "检查项目级 {} 失败（fail-closed，拒绝忽略项目插件约束）: {e}",
+                settings_path.display()
+            ));
+        }
     }
     let text = std::fs::read_to_string(&settings_path).map_err(|e| {
         format!(

@@ -288,8 +288,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 );
                 zhuye_prompt::render(tpl, &vars).unwrap_or_else(|_| tpl.to_string())
             };
+            // 修复原因/依据：收尾催促仅应作用于当前请求，若写入 state.messages.messages 会永久污染后续回合历史。
             let msg = crate::reminder::chat_message(&text);
-            state.messages.messages.push(msg.clone());
             messages.push(msg);
         }
     }
@@ -502,11 +502,16 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     //
     // 必须在 `inject_cache_control` **之前**折叠:缓存断点按消息下标记录,
     // 先折叠才能保证下标与 provider 实际发出的数组一致。
+    // 修复原因/依据：保存 fold_system_messages 与出站流量变换之前的原始消息列表，
+    // 供 OnModelPoolExhausted 跨模型 fallback 重建请求时保留内联 System 消息、
+    // 避免对已脱敏消息重复执行 transform_outbound，并隔离各模型独立的降级档位。
+    let raw_messages_before_fold = request.messages.clone();
+    let mut local_structured_downgrade = state.structured_output_downgrade;
     request.fold_system_messages();
     let mut structured_tail_reminder_active = prepare_structured_request(
         &mut request,
         ctx.response_format.as_ref(),
-        state.structured_output_downgrade,
+        local_structured_downgrade,
         ctx.registry
             .peek_client(&spec)
             .is_none_or(|c| c.capabilities().json_mode),
@@ -644,6 +649,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                         &mut spec,
                         &mut tried_specs,
                         &mut request,
+                        &raw_messages_before_fold,
+                        &mut local_structured_downgrade,
+                        &mut structured_tail_reminder_active,
                         &mut exclude,
                         &resolve_for_request,
                         sw,
@@ -741,7 +749,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             structured_tail_reminder_active = prepare_structured_request(
                 &mut request,
                 ctx.response_format.as_ref(),
-                state.structured_output_downgrade,
+                local_structured_downgrade,
                 false,
                 structured_tail_reminder_active,
             );
@@ -814,16 +822,20 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
             Err(zhuye_llm::task_budget::BudgetedCallError::Model(e)) => {
                 // 修复原因/依据：部分兼容网关（DeepSeek/Qwen/GLM/vLLM/OneAPI）拒绝
                 // `json_schema`、`strict: true` 或 `text.format` 返回 HTTP 400；精准识别后
-                // 按 `strict:false -> JsonObject -> 纯提示词` 逐档降级重试，不冷却凭据。
+                // 按 `strict:false -> JsonObject -> 纯提示词` 逐档降级重试，不冷却凭据，也不消耗重试配额。
                 if let LlmError::InvalidRequest { ref message } = e
                     && request.response_format.is_some()
                     && zhuye_llm::is_response_format_unsupported_error(message)
                     && let Some(next_level) = next_response_format_downgrade(
                         request.response_format.as_ref(),
-                        state.structured_output_downgrade,
+                        local_structured_downgrade,
                     )
                 {
-                    state.structured_output_downgrade = next_level;
+                    local_structured_downgrade = next_level;
+                    attempt = attempt.saturating_sub(1);
+                    if let Some(ca) = per_cred_attempts.get_mut(&cred_ptr) {
+                        *ca = ca.saturating_sub(1);
+                    }
                     tracing::warn!(
                         model = %spec,
                         provider = %provider_name,
@@ -838,7 +850,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     structured_tail_reminder_active = prepare_structured_request(
                         &mut request,
                         ctx.response_format.as_ref(),
-                        state.structured_output_downgrade,
+                        local_structured_downgrade,
                         client.capabilities().json_mode,
                         structured_tail_reminder_active,
                     );
@@ -850,6 +862,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     tried_specs: &mut tried_specs,
                     tried: &mut tried,
                     request: &mut request,
+                    raw_messages_before_fold: &raw_messages_before_fold,
+                    local_structured_downgrade: &mut local_structured_downgrade,
+                    structured_tail_reminder_active: &mut structured_tail_reminder_active,
                     exclude: &mut exclude,
                     per_cred_attempts: &mut per_cred_attempts,
                     last_error_code: &mut last_error_code,
@@ -896,6 +911,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
         .await
         {
             Ok(out) => {
+                state.structured_output_downgrade = local_structured_downgrade;
                 let success_pool = zhuye_llm::ModelRegistry::provider_name(&spec).unwrap_or(&spec);
                 ctx.registry.record_provider_success(success_pool);
                 break (out, client.clone());
@@ -910,6 +926,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     tried_specs: &mut tried_specs,
                     tried: &mut tried,
                     request: &mut request,
+                    raw_messages_before_fold: &raw_messages_before_fold,
+                    local_structured_downgrade: &mut local_structured_downgrade,
+                    structured_tail_reminder_active: &mut structured_tail_reminder_active,
                     exclude: &mut exclude,
                     per_cred_attempts: &mut per_cred_attempts,
                     last_error_code: &mut last_error_code,
@@ -1767,11 +1786,15 @@ async fn dispatch_pool_exhausted(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_pool_fallback_switch<F>(
     ctx: &NodeContext,
     spec: &mut String,
     tried_specs: &mut Vec<String>,
     request: &mut ChatRequest,
+    raw_messages_before_fold: &[ChatMessage],
+    local_structured_downgrade: &mut u8,
+    structured_tail_reminder_active: &mut bool,
     exclude: &mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
     resolve_for_request: &F,
     sw: PoolFallbackSwitch,
@@ -1795,8 +1818,22 @@ where
         let eff = *ctx.effort.read();
         request.thinking = Some(resolve_thinking_for_spec(ctx, spec, eff));
     }
+    // 修复原因/依据：从 fold_system_messages 和出站脱敏前的原始消息快照重建请求，
+    // 保证内联 System 消息不丢失、不重复执行出站脱敏、且旧模型的 response_format 降级档位不泄漏至新模型。
+    request.messages = raw_messages_before_fold.to_vec();
+    *local_structured_downgrade = 0;
+    *structured_tail_reminder_active = false;
     resolve_for_request(spec, &mut request.tools, &mut request.system);
     request.fold_system_messages();
+    *structured_tail_reminder_active = prepare_structured_request(
+        request,
+        ctx.response_format.as_ref(),
+        *local_structured_downgrade,
+        ctx.registry
+            .peek_client(spec)
+            .is_none_or(|c| c.capabilities().json_mode),
+        false,
+    );
     apply_outbound_traffic_transforms(ctx, spec, request)?;
     if let Some(caps) = ctx.registry.peek_client(spec).map(|c| c.capabilities())
         && caps.prompt_caching
@@ -1935,6 +1972,9 @@ struct RetryLoopState<'a, F> {
     tried_specs: &'a mut Vec<String>,
     tried: &'a mut Vec<TriedCredential>,
     request: &'a mut ChatRequest,
+    raw_messages_before_fold: &'a [ChatMessage],
+    local_structured_downgrade: &'a mut u8,
+    structured_tail_reminder_active: &'a mut bool,
     exclude: &'a mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
     per_cred_attempts: &'a mut HashMap<usize, u32>,
     last_error_code: &'a mut Option<String>,
@@ -2072,9 +2112,7 @@ where
                 has_same_pool_alternative(ctx, loop_state.spec, loop_state.exclude, client);
             if same_pool_alt {
                 if exclude_on_init_retry_same_alt {
-                    if retry_backoff_sleep(ctx, backoff).await {
-                        return ControlFlow::Break(());
-                    }
+                    // 修复原因/依据：同池存在健康备选凭据时应立即切换尝试，避免先无意义退避睡眠拖慢故障转移。
                     if exhausted_same_cred {
                         emit_routing_switched(ctx, label, "retry_same_exhausted".into(), None)
                             .await;
@@ -2115,6 +2153,9 @@ where
                         loop_state.spec,
                         loop_state.tried_specs,
                         loop_state.request,
+                        loop_state.raw_messages_before_fold,
+                        loop_state.local_structured_downgrade,
+                        loop_state.structured_tail_reminder_active,
                         loop_state.exclude,
                         loop_state.resolve_for_request,
                         sw,
@@ -2222,6 +2263,9 @@ where
                         loop_state.spec,
                         loop_state.tried_specs,
                         loop_state.request,
+                        loop_state.raw_messages_before_fold,
+                        loop_state.local_structured_downgrade,
+                        loop_state.structured_tail_reminder_active,
                         loop_state.exclude,
                         loop_state.resolve_for_request,
                         sw,
@@ -2322,10 +2366,9 @@ where
                 loop_state.tried,
             )
             .await;
-            if exclude_on_init_retry_same_alt {
-                loop_state.exclude.push(client.clone());
-                emit_routing_switched(ctx, label, outcome, Some(retry_in_ms)).await;
-            }
+            // 修复原因/依据：流中故障触发 CooldownAndFailover/QuotaExhausted 时同样必须排除当前凭据并发出切换事件。
+            loop_state.exclude.push(client.clone());
+            emit_routing_switched(ctx, label, outcome, Some(retry_in_ms)).await;
             ControlFlow::Continue(())
         }
     }

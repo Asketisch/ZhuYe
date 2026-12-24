@@ -298,7 +298,8 @@ pub fn info(id_str: &str) -> anyhow::Result<()> {
     let target = parse_id_or_bundled(id_str)?;
     if let Some(entry) = target.full_id.as_ref().and_then(|id| mgr.lookup_entry(id)) {
         let id = target.full_id.as_ref().expect("checked");
-        let enabled = cfg.plugins.is_enabled(id.as_str());
+        let disabled = cfg.plugins.is_disabled(id.as_str());
+        let enabled = !disabled && cfg.plugins.is_enabled(id.as_str());
         let enabled_at = cfg
             .plugins
             .enabled_plugins
@@ -311,7 +312,13 @@ pub fn info(id_str: &str) -> anyhow::Result<()> {
         println!("version       : {}", entry.version);
         println!(
             "status        : {}",
-            if enabled { "enabled" } else { "installed" }
+            if disabled {
+                "disabled"
+            } else if enabled {
+                "enabled"
+            } else {
+                "installed"
+            }
         );
         println!("install_path  : {}", entry.install_path.display());
         println!(

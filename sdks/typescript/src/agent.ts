@@ -1015,6 +1015,8 @@ export class ZhuyeAgent {
       for (const waiter of this.globalWaiters.splice(0)) waiter(null);
       return;
     }
+    // 修复原因/依据：close() 清空 spool 后若 stdout 仍有尾随事件到达，直接丢弃防重新创建临时目录泄漏。
+    if (this.closed || this.globalEof) return;
     const waiter = this.globalWaiters.shift();
     if (waiter) {
       waiter(ev);
@@ -1139,6 +1141,7 @@ function lineStream(stream: Readable): AsyncIterable<string> {
   const decoder = new StringDecoder('utf8');
   let buffer = '';
   let ended = false;
+  let discarding = false;
   const MAX_LINE = READLINE_LIMIT;
   return {
     [Symbol.asyncIterator](): AsyncIterator<string> {
@@ -1149,11 +1152,20 @@ function lineStream(stream: Readable): AsyncIterable<string> {
             if (nl >= 0) {
               const line = buffer.slice(0, nl);
               buffer = buffer.slice(nl + 1);
+              if (discarding) {
+                // 修复原因/依据：超长行前半段已丢弃，遇到其换行符时必须一并丢弃剩余尾部残片。
+                discarding = false;
+                continue;
+              }
               return { value: line, done: false };
             }
-            if (buffer.length > MAX_LINE) {
+            if (discarding) {
+              buffer = '';
+              if (ended) return { value: undefined, done: true };
+            } else if (buffer.length > MAX_LINE) {
               const over = buffer.slice(0, 256);
               buffer = '';
+              discarding = true;
               process.stderr.write(`[zhuye-sdk] line > ${MAX_LINE} bytes, dropping: ${over}\n`);
               continue;
             }

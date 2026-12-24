@@ -279,11 +279,15 @@ impl HostClientHandler {
             // 桥接任务已退出(会话收尾):按 fail-closed 拒绝,不等回执。
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         }
-        let response = rx.await.unwrap_or_else(|_| McpElicitationResponse {
-            id: request_id.clone(),
-            action: "cancel".into(),
-            content: None,
-        });
+        let response = tokio::time::timeout(std::time::Duration::from_secs(300), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| McpElicitationResponse {
+                id: request_id.clone(),
+                action: "cancel".into(),
+                content: None,
+            });
         match response.action.as_str() {
             "accept" => Ok(match response.content {
                 Some(content) => ElicitResult::new(ElicitationAction::Accept).with_content(content),
@@ -663,13 +667,15 @@ fn is_explicit_localhost_host(host: &str) -> bool {
 /// 在字面量校验后进一步解析 DNS（非 IP 字面量）：
 /// - 显式 IP 字面量与 `localhost` / `*.localhost` 仅拒绝元数据/链路本地/未指定地址，保留显式本地/内网 MCP 兼容；
 /// - 其余域名若 DNS 解析失败直接 fail-closed 拒绝，且解析出的全部 A/AAAA 地址均须通过 `is_blocked_ip`（防 DNS rebinding 绕过到回环/RFC1918）。
-async fn validate_mcp_http_url_resolved(url_str: &str) -> Result<reqwest::Url, McpError> {
+async fn validate_mcp_http_url_resolved(
+    url_str: &str,
+) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>), McpError> {
     let parsed = validate_mcp_http_url(url_str)?;
     let Some(host) = parsed.host_str() else {
-        return Ok(parsed);
+        return Ok((parsed, Vec::new()));
     };
     if zhuye_tools::builtins::web::url_safety::parse_ip_literal(host).is_some() {
-        return Ok(parsed);
+        return Ok((parsed, Vec::new()));
     }
     let port = parsed.port_or_known_default().ok_or_else(|| {
         McpError::ConfigInvalid(format!("mcp http url missing port for host {host:?}"))
@@ -677,12 +683,15 @@ async fn validate_mcp_http_url_resolved(url_str: &str) -> Result<reqwest::Url, M
     let explicit_local = is_explicit_localhost_host(host);
     // 修复原因/依据：此前 `if let Ok(addrs)` 在 DNS 解析失败时静默放行，且解析结果仅拦
     // 元数据/链路本地，公网 hostname 可解析至 127.0.0.1 / 10.x 实现 SSRF。
-    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-        McpError::ConfigInvalid(format!(
-            "mcp http url host {host:?} DNS resolution failed (fail-closed): {e}"
-        ))
-    })?;
-    for addr in addrs {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| {
+            McpError::ConfigInvalid(format!(
+                "mcp http url host {host:?} DNS resolution failed (fail-closed): {e}"
+            ))
+        })?
+        .collect();
+    for addr in &addrs {
         let ip = addr.ip();
         let blocked = if explicit_local {
             zhuye_tools::builtins::web::url_safety::is_metadata_or_link_local_ip(&ip)
@@ -695,7 +704,7 @@ async fn validate_mcp_http_url_resolved(url_str: &str) -> Result<reqwest::Url, M
             )));
         }
     }
-    Ok(parsed)
+    Ok((parsed, addrs))
 }
 
 /// 判断 MCP HTTP 重定向目标是否安全：无条件拒绝受禁元数据/链路本地/非法 scheme，
@@ -710,7 +719,11 @@ fn is_allowed_mcp_redirect(initial_host_is_private: bool, next: &reqwest::Url) -
             .is_some_and(zhuye_tools::builtins::web::url_safety::is_blocked_host)
 }
 
-fn build_mcp_http_client(initial_host_is_private: bool) -> Result<reqwest::Client, McpError> {
+fn build_mcp_http_client(
+    initial_host_is_private: bool,
+    pin_host: Option<&str>,
+    pin_addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, McpError> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects");
@@ -721,8 +734,17 @@ fn build_mcp_http_client(initial_host_is_private: bool) -> Result<reqwest::Clien
         }
         attempt.follow()
     });
-    reqwest::Client::builder()
-        .redirect(policy)
+    // 修复原因/依据：通过 resolve_to_addrs 固定首跳已验证的 DNS 地址（防 DNS rebinding），
+    // 并补充建连超时（不设总超时以兼容长连接 SSE）。
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(policy);
+    if let Some(host) = pin_host
+        && !pin_addrs.is_empty()
+    {
+        builder = builder.resolve_to_addrs(host, pin_addrs);
+    }
+    builder
         .build()
         .map_err(|e| McpError::ConfigInvalid(format!("failed to build mcp http client: {e}")))
 }
@@ -745,7 +767,7 @@ pub async fn build_http_with_runtime(
     // 修复原因/依据：用户或被修改的项目配置若指向云元数据/链路本地地址，或公网 MCP 服务端
     // 返回 302 跳转至内网/回环地址，可触发 SSRF；此处保留显式 localhost/私网 MCP 兼容性，
     // 同时无条件封禁元数据/链路本地/非法 scheme/跨公网→私网重定向。
-    let parsed_url = validate_mcp_http_url_resolved(url_str).await?;
+    let (parsed_url, resolved_addrs) = validate_mcp_http_url_resolved(url_str).await?;
     let mut cfg = StreamableHttpClientTransportConfig::with_uri(url_str);
     let mut custom_headers: std::collections::HashMap<
         reqwest::header::HeaderName,
@@ -753,8 +775,12 @@ pub async fn build_http_with_runtime(
     > = std::collections::HashMap::new();
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("authorization") {
-            // 去掉 "Bearer " 前缀,rmcp 内部会自己加回去。
-            let token = v.strip_prefix("Bearer ").unwrap_or(v.as_str()).to_string();
+            // 去掉大小写不敏感的 "Bearer " 前缀,rmcp 内部会自己加回去。
+            let token = if v.len() >= 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+                v[7..].to_string()
+            } else {
+                v.clone()
+            };
             cfg = cfg.auth_header(token);
         } else {
             let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
@@ -768,7 +794,11 @@ pub async fn build_http_with_runtime(
     let initial_host_is_private = parsed_url
         .host_str()
         .is_some_and(zhuye_tools::builtins::web::url_safety::is_blocked_host);
-    let reqwest_client = build_mcp_http_client(initial_host_is_private)?;
+    let reqwest_client = build_mcp_http_client(
+        initial_host_is_private,
+        parsed_url.host_str(),
+        &resolved_addrs,
+    )?;
     // OAuth:静态 token / 环境变量 / 客户端凭据换 token。
     // 拿不到 token 不直接失败 —— 先按匿名握手,服务端 401 时再按
     // 「需要授权」上报(见下方握手错误分支),避免无谓的预取请求。

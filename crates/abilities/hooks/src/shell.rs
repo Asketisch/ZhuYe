@@ -222,20 +222,40 @@ impl ShellHook {
                 }
             };
             let out_fut = async {
-                let mut buf = String::new();
+                let mut captured = Vec::new();
                 if let Some(mut s) = stdout {
                     use tokio::io::AsyncReadExt;
-                    let _ = s.read_to_string(&mut buf).await;
+                    let mut chunk = [0u8; 8192];
+                    const MAX_HOOK_OUT: usize = 256 * 1024;
+                    while let Ok(n) = s.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let rem = MAX_HOOK_OUT.saturating_sub(captured.len());
+                        if rem > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                    }
                 }
-                buf
+                String::from_utf8_lossy(&captured).into_owned()
             };
             let err_fut = async {
-                let mut buf = String::new();
+                let mut captured = Vec::new();
                 if let Some(mut s) = stderr {
                     use tokio::io::AsyncReadExt;
-                    let _ = s.read_to_string(&mut buf).await;
+                    let mut chunk = [0u8; 8192];
+                    const MAX_HOOK_ERR: usize = 64 * 1024;
+                    while let Ok(n) = s.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let rem = MAX_HOOK_ERR.saturating_sub(captured.len());
+                        if rem > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                    }
                 }
-                buf
+                String::from_utf8_lossy(&captured).into_owned()
             };
             let ((), out, err) = tokio::join!(in_fut, out_fut, err_fut);
             let status = child.wait().await;
@@ -245,7 +265,8 @@ impl ShellHook {
         let (out, err, status) = match tokio::time::timeout(self.timeout, collect).await {
             Ok(r) => r,
             Err(_) => {
-                let _ = child.start_kill();
+                // 修复原因/依据：超时仅 start_kill 不会回收子进程，改为 kill().await 避免僵尸进程积累。
+                let _ = child.kill().await;
                 tracing::warn!(
                     hook = %self.name,
                     timeout_ms = self.timeout.as_millis() as u64,
@@ -430,21 +451,32 @@ impl Hook for ShellHook {
 /// 极简通配匹配:`*` 任意序列、`?` 单字符,其余按字面(大小写不敏感)。
 /// 供 matcher 用;避免为一个小特性引入 globset 依赖。
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    fn inner(p: &[char], t: &[char]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some('*'), _) => {
-                // `*` 匹配空或吞一个字符(回溯)。
-                inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..]))
-            }
-            (Some('?'), Some(_)) => inner(&p[1..], &t[1..]),
-            (Some(a), Some(b)) => a.to_lowercase().eq(b.to_lowercase()) && inner(&p[1..], &t[1..]),
-            _ => false,
+    // 修复原因/依据：递归回溯在 `"a*a*a*...b"` 对长文本时呈指数级耗时，改为迭代双指针。
+    let p: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
         }
     }
-    let pc: Vec<char> = pattern.chars().collect();
-    let tc: Vec<char> = text.chars().collect();
-    inner(&pc, &tc)
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]

@@ -221,8 +221,13 @@ impl BackgroundTaskQueue {
         let updated = {
             let mut g = self.tasks.lock();
             if let Some(t) = g.iter_mut().find(|t| t.id == id) {
-                t.status = BackgroundTaskStatus::Running;
-                Some(t.clone())
+                // 修复原因/依据：任务可能在 spawn 调度窗口内已被 kill，若无守卫会被晚到的 mark_running 覆盖回 Running。
+                if t.status.is_terminal() {
+                    None
+                } else {
+                    t.status = BackgroundTaskStatus::Running;
+                    Some(t.clone())
+                }
             } else {
                 None
             }
@@ -452,8 +457,13 @@ impl BackgroundTaskQueue {
         let mut g = self.tasks.lock();
         if let Some(want) = task_id {
             let Some(pos) = g.iter().position(|t| t.id == want) else {
-                // 未找到目标 id 时直接结束等待，避免阻塞到超时。
-                let still_running = Self::collect_snapshot_infos(&g);
+                // 未找到目标 id 时直接结束等待，避免阻塞到超时；仅回报未终态任务。
+                let active: Vec<BackgroundTask> = g
+                    .iter()
+                    .filter(|t| !t.status.is_terminal())
+                    .cloned()
+                    .collect();
+                let still_running = Self::collect_snapshot_infos(&active);
                 return Some(zhuye_tools::BackgroundWaitReport {
                     timed_out: false,
                     cancelled: false,

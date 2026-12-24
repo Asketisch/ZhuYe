@@ -97,7 +97,7 @@ pub const SENSITIVE_READ_SUFFIXES: [&str; 15] = [
 /// `.zhuye` 之下的写保护子项(denylist):会话历史 / 配置 / 权限规则 /
 /// 计划任务等「改了就能借宿主身份提权或污染未来上下文」的位置。
 /// 反例(放行):`spill`、`plan`、`worktrees`、`uploads` 等引擎托管的工作数据。
-pub const PROTECTED_ZHUYE_CHILDREN: [&str; 13] = [
+pub const PROTECTED_ZHUYE_CHILDREN: [&str; 20] = [
     "config.toml",
     "permissions.toml",
     "remote-hosts.json",
@@ -111,6 +111,15 @@ pub const PROTECTED_ZHUYE_CHILDREN: [&str; 13] = [
     "secrets",
     "secrets.json",
     ".machine.key",
+    // 修复原因/依据：Seatbelt .zhuye 三明治仅拒此列表，若放行 settings.toml / plugins / skills /
+    // commands / agents 等宿主求值路径，沙箱子进程可持久化篡改并在重载或下轮会话提权执行。
+    "settings.toml",
+    "plugins",
+    "skills",
+    "commands",
+    "agents",
+    "skills.lock",
+    "plugin-data",
 ];
 
 /// 显式 `FullAccess` 无约束模式额外透传的 SSH/Git 认证环境键（不含密钥原文）。
@@ -177,14 +186,27 @@ fn git_dir_is_user_owned(git_dir: &Path) -> bool {
         return true; // detached HEAD(指向具体 commit)→ 必有历史
     };
     let ref_name = ref_name.trim();
-    if git_dir.join(ref_name).symlink_metadata().is_ok() {
+    // 修复原因/依据：拒绝绝对路径或含 `..` / `\` 的异常 HEAD 引用，防止探测越出 `.git` 目录。
+    let ref_path = Path::new(ref_name);
+    if ref_name.is_empty()
+        || ref_name.contains('\\')
+        || ref_path.is_absolute()
+        || ref_path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return true;
+    }
+    if git_dir.join(ref_path).symlink_metadata().is_ok() {
         return true; // refs/heads/<branch> 存在 → 有提交
     }
     match std::fs::read_to_string(git_dir.join("packed-refs")) {
         Ok(packed) => packed
             .lines()
             .any(|line| line.split_whitespace().nth(1) == Some(ref_name)),
-        Err(_) => false, // 松散与打包引用都没有 → unborn HEAD → 空仓库
+        // 修复原因/依据：仅 `NotFound` 视为无打包引用（空仓库），权限拒绝或 I/O 错误须 fail-closed。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 

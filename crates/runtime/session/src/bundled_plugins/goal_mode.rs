@@ -435,18 +435,13 @@ impl Hook for GoalLifecycleHook {
                 {
                     Ok(tr) => {
                         if let Some(prompt) = tr.continuation_prompt.as_ref() {
-                            if let Some(host) = &self.state.host {
-                                host.push_steering_text(
-                                    format!("[goal continuation] {prompt}"),
-                                    None,
-                                );
-                            }
                             let cancel_requested = self
                                 .state
                                 .host
                                 .as_ref()
                                 .is_some_and(|h| h.cancel_token().is_cancelled());
-                            let standalone_still_armed = !goal.is_externally_driven()
+                            let externally_driven = goal.is_externally_driven();
+                            let standalone_still_armed = !externally_driven
                                 && !budget_exceeded
                                 && !cancel_requested
                                 && self.state.controller.read().is_some();
@@ -477,11 +472,25 @@ impl Hook for GoalLifecycleHook {
                                         decisions.push(HookDecision::EmitEvent(payload));
                                     }
                                 } else {
+                                    // 修复原因/依据：仅在真正调度续跑时注入 steering 文本，避免达到轮次上限或取消后残留幽灵续跑提示污染下次用户输入。
+                                    if let Some(host) = &self.state.host {
+                                        host.push_steering_text(
+                                            format!("[goal continuation] {prompt}"),
+                                            None,
+                                        );
+                                    }
                                     decisions.push(HookDecision::ScheduleNextTurn {
                                         input: String::new(),
                                         reason: "goal-cont".to_string(),
                                         emit_wake: true,
                                     });
+                                }
+                            } else if externally_driven && !cancel_requested && !budget_exceeded {
+                                if let Some(host) = &self.state.host {
+                                    host.push_steering_text(
+                                        format!("[goal continuation] {prompt}"),
+                                        None,
+                                    );
                                 }
                             }
                         } else if !goal.is_externally_driven() {

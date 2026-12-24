@@ -355,7 +355,8 @@ fn acquire_flock(dir: &Path, exclusive: bool) -> Result<std::fs::File, SecretErr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     let file = opts.open(&lock_path)?;
     if exclusive {
@@ -373,7 +374,15 @@ fn read_machine_key_checked(path: &Path) -> Result<[u8; KEY_LEN], SecretError> {
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(SecretError::InsecureKeyPermissions(path.to_path_buf()));
     }
-    let file = std::fs::File::open(path)?;
+    // 修复原因/依据：先 lstat 再 open 存在 symlink 替换 TOCTOU 窗口，Unix 上额外加 O_NOFOLLOW 原子拒绝符号链接。
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

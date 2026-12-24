@@ -394,6 +394,8 @@ impl PyZhuye {
         let mut status = "success".to_string();
         let mut input_tokens: u32 = 0;
         let mut output_tokens: u32 = 0;
+        let mut last_error: Option<String> = None;
+        let mut stream_ended_with_terminal = false;
         while let Some(ev_py) = iter.__next__(py)? {
             if let Some(ref cb) = on_event {
                 cb.call1(py, (ev_py.clone_ref(py),))?;
@@ -420,7 +422,27 @@ impl PyZhuye {
                             text = s;
                         }
                     }
+                    "error" => {
+                        let code = msg
+                            .get_item("code")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract::<String>().ok())
+                            .unwrap_or_default();
+                        let message = msg
+                            .get_item("message")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract::<String>().ok())
+                            .unwrap_or_else(|| "unknown error".to_string());
+                        last_error = Some(if code.is_empty() {
+                            message
+                        } else {
+                            format!("{code}: {message}")
+                        });
+                    }
                     "turn_complete" => {
+                        stream_ended_with_terminal = true;
                         if let Ok(Some(s_any)) = msg.get_item("status")
                             && let Ok(s) = s_any.extract::<String>()
                         {
@@ -445,12 +467,39 @@ impl PyZhuye {
                         break;
                     }
                     "turn_aborted" => {
-                        status = "aborted".to_string();
+                        stream_ended_with_terminal = true;
+                        let reason = msg
+                            .get_item("reason")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract::<String>().ok())
+                            .unwrap_or_default();
+                        if !reason.is_empty() {
+                            status = format!("aborted:{reason}");
+                            if last_error.is_none() {
+                                last_error = Some(reason);
+                            }
+                        } else {
+                            status = "aborted".to_string();
+                        }
                         break;
                     }
                     _ => {}
                 }
             }
+        }
+        // 修复原因/依据：与 run() 保持一致，若仅收到 error/非成功终态而未正常收尾，不得伪装为 status="success"。
+        if !stream_ended_with_terminal && last_error.is_some() {
+            status = "error".to_string();
+        }
+        if status == "error"
+            || (status != "success"
+                && status != "cancelled"
+                && !status.starts_with("aborted")
+                && last_error.is_some())
+        {
+            let err_msg = last_error.unwrap_or_else(|| format!("turn ended with status={status}"));
+            return Err(PyRuntimeError::new_err(err_msg));
         }
         Ok(PyRunResult {
             text,
@@ -550,11 +599,24 @@ impl PyZhuye {
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) {
-        // PyZhuye 持有内部资源由 Drop 收尾，支持标准 with 上下文语法。
+        // 修复原因/依据：退出 with 块时主动取消并有界等待线程收尾，避免后台循环继续持有资源。
+        let thread = self.inner.thread().clone();
+        let runtime = Arc::clone(&self.runtime);
+        py.detach(move || {
+            let _ = runtime.block_on(thread.shutdown_and_wait(std::time::Duration::from_secs(2)));
+            thread.cancel_token().cancel();
+        });
+    }
+}
+
+impl Drop for PyZhuye {
+    fn drop(&mut self) {
+        self.inner.thread().cancel_token().cancel();
     }
 }
 

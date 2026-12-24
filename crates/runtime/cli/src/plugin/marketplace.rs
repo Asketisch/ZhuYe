@@ -342,10 +342,7 @@ pub(crate) fn write_known_marketplaces(
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(f)?;
-    // 原子写:.tmp → rename。
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, path)?;
+    zhuye_fs::write_atomic(path, json.as_bytes())?;
     Ok(())
 }
 

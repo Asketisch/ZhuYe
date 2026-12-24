@@ -179,30 +179,45 @@ pub fn smart_prune(
         // 退出会留下半截配对,OpenAI / Anthropic 直接 400。现在:
         // 目标的配对对端若受保护(pinned / keep 窗口)则跳过目标;
         // 否则整对原子删除。
-        let partner_positions: Vec<usize> = match &keep[drop_idx] {
-            ChatMessage::Tool(t) => use_idx.get(&t.call_id).copied().into_iter().collect(),
-            ChatMessage::Assistant(a) => a
-                .tool_calls
-                .iter()
-                .filter_map(|tc| result_idx.get(&tc.id))
-                .copied()
-                .collect(),
-            _ => Vec::new(),
-        };
-        if partner_positions
-            .iter()
-            .any(|q| pinned.contains(q) || *q >= keep_start)
-        {
-            // 配对对端受保护:跳过此条,保住整对。
+        // 修复原因/依据：原单层收集伙伴在跨消息传递关联（如同一 Assistant 的多个 tool_result）时可能漏检受保护对端或留下孤立节点；
+        // 改用 BFS 传递闭包收集全部关联消息。
+        let mut victims_set = std::collections::BTreeSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        victims_set.insert(drop_idx);
+        queue.push_back(drop_idx);
+        let mut touches_protected = false;
+        while let Some(cur) = queue.pop_front() {
+            let neighbors: Vec<usize> = match &keep[cur] {
+                ChatMessage::Tool(t) => use_idx.get(&t.call_id).copied().into_iter().collect(),
+                ChatMessage::Assistant(a) => a
+                    .tool_calls
+                    .iter()
+                    .filter_map(|tc| result_idx.get(&tc.id))
+                    .copied()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for q in neighbors {
+                if pinned.contains(&q) || q >= keep_start {
+                    touches_protected = true;
+                    break;
+                }
+                if victims_set.insert(q) {
+                    queue.push_back(q);
+                }
+            }
+            if touches_protected {
+                break;
+            }
+        }
+        if touches_protected {
+            // 传递配对对端受保护:跳过此条,保住整组。
             drop_idx += 1;
             continue;
         }
-        // 原子删除目标 + 配对对端(去重升序后从高位往低位删;
+        // 原子删除目标 + 配对对端(升序 BTreeSet 反向从高位往低位删;
         // pinned 按区间位移:大于 v 的下标整体前移一位)。
-        let mut victims = partner_positions;
-        victims.push(drop_idx);
-        victims.sort_unstable();
-        victims.dedup();
+        let victims: Vec<usize> = victims_set.into_iter().collect();
         for &v in victims.iter().rev() {
             keep.remove(v);
             // 先摘除 v 的旧 pin 再做 >v 区间下移:若顺序颠倒,v+1 位移
@@ -411,16 +426,29 @@ fn keep_head_tail_lines(s: &str, n: usize, max_chars: usize) -> String {
     }
     let head: Vec<&str> = lines[..half].to_vec();
     let tail: Vec<&str> = lines[lines.len() - half..].to_vec();
-    let mut out = String::new();
-    for line in head {
-        out.push_str(line);
-        out.push('\n');
+    // 修复原因/依据：多行分支若含超长行仍可能远超 max_chars；分别截断头尾两侧以兼顾预算与保留首尾+MIDDLE_MARKER。
+    let mut head_text: String = head.join("\n");
+    let mut tail_text: String = tail.join("\n");
+    if head_text.chars().count() + tail_text.chars().count() > max_chars {
+        let half_budget = max_chars / 2;
+        if head_text.chars().count() > half_budget {
+            head_text = head_text.chars().take(half_budget).collect();
+        }
+        let tail_budget = max_chars.saturating_sub(head_text.chars().count());
+        let tail_chars: Vec<char> = tail_text.chars().collect();
+        if tail_chars.len() > tail_budget {
+            tail_text = tail_chars[tail_chars.len() - tail_budget..]
+                .iter()
+                .collect();
+        }
     }
+    let mut out =
+        String::with_capacity(head_text.len() + MIDDLE_MARKER.len() + tail_text.len() + 2);
+    out.push_str(&head_text);
+    out.push('\n');
     out.push_str(MIDDLE_MARKER);
-    for line in tail {
-        out.push_str(line);
-        out.push('\n');
-    }
+    out.push_str(&tail_text);
+    out.push('\n');
     out
 }
 
