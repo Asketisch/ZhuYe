@@ -269,7 +269,8 @@ proptest = "1"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# 改用 16 codegen units 保留跨 crate thin LTO 优化，显著加速 6 平台发布编译并降低峰值内存
+codegen-units = 16
 strip = "symbols"
 
 # 快速开发 profile:无 LTO,高并行度。

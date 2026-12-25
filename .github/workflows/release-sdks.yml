@@ -164,6 +164,9 @@ jobs:
     name: binaries(${{ matrix.slug }})
     needs: gate
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -195,6 +198,7 @@ jobs:
             runner: windows-11-arm
             exe: '.exe'
             target: ''
+            py_arch: 'arm64'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -212,6 +216,31 @@ jobs:
         with:
           workspaces: '. -> target'
           shared-key: release-cli
+          cache-all-crates: false
+
+      - name: Prune stale release-cli caches
+        if: ${{ github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            macOS-ARM64) plat="Darwin-arm64" ;;
+            Linux-X64) plat="Linux-x64" ;;
+            Linux-ARM64) plat="Linux-arm64" ;;
+            Windows-X64) plat="Windows_NT-x64" ;;
+            Windows-ARM64) plat="Windows_NT-arm64" ;;
+            *) exit 0 ;;
+          esac
+          CACHE_PREFIX="v0-rust-release-cli-${plat}-"
+          export CACHE_PREFIX
+          ids="$(gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$CACHE_PREFIX" --limit 50 \
+            --json id,key,createdAt --jq '[.[] | select(.key | startswith(env.CACHE_PREFIX))] | sort_by(.createdAt) | reverse | .[1:] | .[].id')"
+          for id in $ids; do
+            gh cache delete -R "$GITHUB_REPOSITORY" "$id" || true
+          done
 
       - name: 编译 cli(release)
         run: cargo build --release -p ${{ env.ZHUYE_CLI_PACKAGE }} ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
@@ -221,6 +250,61 @@ jobs:
         with:
           name: binary-${{ matrix.slug }}
           path: target/${{ matrix.target }}${{ matrix.target != '' && '/' || '' }}release/zhuye${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      # 修复原因：原独立 pypi job 二次申请 6 台 runner（run 51764682749 中 darwin-x64 仅打包 38s 却排队 1h08m）。
+      # 同机直接内嵌刚刚编好的二进制产出 PyPI wheel 并冒烟，彻底消除二次排队。
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          # 修复原因:Windows ARM64 runner 若未显式指定架构,部分镜像可能解析到 x64 模拟 Python
+          # 导致 maturin 产出 win_amd64 而非 win_arm64 wheel;空字符串保持其余平台默认行为。
+          architecture: ${{ matrix.py_arch || '' }}
+
+      - name: 安装 wheel 构建工具
+        run: pip install --quiet maturin twine
+
+      - name: 内嵌二进制到 Python 包目录
+        shell: bash   # windows runner 默认 pwsh,跑不了 bash 语法
+        run: |
+          set -euo pipefail
+          mkdir -p sdks/python/zhuye/bin
+          cp "target/${{ matrix.target }}${{ matrix.target != '' && '/' || '' }}release/zhuye${{ matrix.exe }}" "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
+          chmod +x "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
+          cp LICENSE sdks/python/LICENSE
+
+      - name: 构建平台 wheel(maturin)
+        run: (cd sdks/python && maturin build ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }} -o dist)
+
+      - name: 元数据检查(twine check)
+        run: twine check sdks/python/dist/*
+
+      - name: 安装冒烟(wheel 内嵌二进制)
+        shell: bash   # windows runner 默认 pwsh
+        run: |
+          set -euo pipefail
+          WHEEL=$(ls sdks/python/dist/*.whl)
+          if [ -n "${{ matrix.target }}" ]; then
+            python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert 'zhuye/bin/zhuye' in z.namelist(), '内嵌二进制缺失'; info=z.getinfo('zhuye/bin/zhuye'); mode=(info.external_attr>>16)&0o777; assert mode&0o111, '可执行位缺失:'+oct(mode); magic=z.read('zhuye/bin/zhuye')[:8]; assert magic==b'\xcf\xfa\xed\xfe\x07\x00\x00\x01', 'Mach-O 魔数异常:'+repr(magic); print('cross wheel 结构冒烟 OK')" "$WHEEL"
+          else
+            SMOKE="$(mktemp -d)"
+            python3 -m venv "$SMOKE/venv"
+            if [ -f "$SMOKE/venv/Scripts/python.exe" ]; then   # Windows
+              VPY="$SMOKE/venv/Scripts/python.exe"
+            else
+              VPY="$SMOKE/venv/bin/python"
+            fi
+            "$VPY" -m pip install --quiet --disable-pip-version-check sdks/python/dist/*.whl
+            "$VPY" -c "import subprocess, zhuye; from zhuye.agent import _bundled_binary; p = _bundled_binary(); assert p, '内嵌二进制解析失败'; r = subprocess.run([p, '--version'], capture_output=True, text=True); assert r.returncode == 0, r.stderr; print('wheel smoke ok:', r.stdout.strip())"
+          fi
+
+      - name: 上传 wheel 产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-wheel-${{ matrix.slug }}
+          path: sdks/python/dist/*
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
@@ -361,128 +445,6 @@ jobs:
           fi
 
   # ─────────────────────────────────────────────────────────────────────
-  # PyPI 平台 wheel:把对应二进制拷入 zhuye/bin/(python-source 内,自动
-  # 成为包数据),maturin 构建 —— 平台 tag 按宿主自动生成。maturin 编译
-  # 的只是 sdks/python/bindings-stub 形式占位,秒级。
-  # 各 matrix job 各自发布不同 wheel,同 workflow 多 job 上传受 PyPI 支持。
-  # ─────────────────────────────────────────────────────────────────────
-  pypi:
-    name: PyPI(${{ matrix.slug }})
-    needs: binaries
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - slug: darwin-arm64
-            runner: macos-15
-            exe: ''
-            target: ''
-          # 与 binaries 矩阵同理:macos-13 已淘汰,x64 交叉编译;
-          # maturin 按 --target 自动给出 macosx_10_12_x86_64 平台 tag。
-          - slug: darwin-x64
-            runner: macos-15
-            exe: ''
-            target: 'x86_64-apple-darwin'
-          - slug: linux-x64
-            runner: ubuntu-22.04
-            exe: ''
-            target: ''
-          - slug: linux-arm64
-            runner: ubuntu-24.04-arm
-            exe: ''
-            target: ''
-          - slug: win32-x64
-            runner: windows-latest
-            exe: '.exe'
-            target: ''
-          - slug: win32-arm64
-            runner: windows-11-arm
-            exe: '.exe'
-            target: ''
-            py_arch: 'arm64'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          # 修复原因:Windows ARM64 runner 若未显式指定架构,部分镜像可能解析到 x64 模拟 Python
-          # 导致 maturin 产出 win_amd64 而非 win_arm64 wheel;空字符串保持其余平台默认行为。
-          architecture: ${{ matrix.py_arch || '' }}
-
-      # maturin 编译 bindings-stub 需要本机 cargo
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: 安装构建工具
-        run: pip install --quiet maturin twine
-
-      - name: 下载平台二进制
-        uses: actions/download-artifact@v8
-        with:
-          name: binary-${{ matrix.slug }}
-          path: binary
-
-      - name: 内嵌二进制到包目录
-        shell: bash   # windows runner 默认 pwsh,跑不了 bash 语法
-        run: |
-          set -euo pipefail
-          mkdir -p sdks/python/zhuye/bin
-          cp "binary/zhuye${{ matrix.exe }}" "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
-          # artifact 往返不保留可执行位,补齐(POSIX 内嵌二进制必须可执行)
-          chmod +x "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
-          # Apache-2.0 分发合规:随 wheel 一并携带根 LICENSE
-          cp LICENSE sdks/python/LICENSE
-
-      - name: 构建平台 wheel(maturin)
-        run: (cd sdks/python && maturin build ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }} -o dist)
-
-      - name: 元数据检查(twine check)
-        run: twine check sdks/python/dist/*
-
-      # 安装冒烟:干净 venv 装本平台 wheel,断言内嵌二进制可解析且可执行。
-      # venv 可执行文件布局跨平台:POSIX bin/、Windows Scripts/。
-      # 安装冒烟:干净 venv 装本平台 wheel,断言内嵌二进制可解析且可执行。
-      # 交叉编译(darwin-x64)宿主 pip 拒装异构 wheel → 改结构断言:
-      # 二进制存在、zip 内可执行位、Mach-O 魔数 + x86_64 cputype;
-      # 执行层由原生平台冒烟与真实用户覆盖。
-      - name: 安装冒烟(wheel 内嵌二进制)
-        shell: bash   # windows runner 默认 pwsh
-        run: |
-          set -euo pipefail
-          WHEEL=$(ls sdks/python/dist/*.whl)
-          if [ -n "${{ matrix.target }}" ]; then
-            # 交叉编译:宿主 pip 拒装异构 wheel → 结构断言(二进制存在、
-            # zip 内可执行位、Mach-O x86_64 魔数);执行层由原生平台
-            # 冒烟与真实用户覆盖。
-            WHEEL=$(ls sdks/python/dist/*.whl)
-            python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert 'zhuye/bin/zhuye' in z.namelist(), '内嵌二进制缺失'; info=z.getinfo('zhuye/bin/zhuye'); mode=(info.external_attr>>16)&0o777; assert mode&0o111, '可执行位缺失:'+oct(mode); magic=z.read('zhuye/bin/zhuye')[:8]; assert magic==b'\xcf\xfa\xed\xfe\x07\x00\x00\x01', 'Mach-O 魔数异常:'+repr(magic); print('cross wheel 结构冒烟 OK')" "$WHEEL"
-          else
-            SMOKE="$(mktemp -d)"
-            python3 -m venv "$SMOKE/venv"
-            if [ -f "$SMOKE/venv/Scripts/python.exe" ]; then   # Windows
-              VPY="$SMOKE/venv/Scripts/python.exe"
-            else
-              VPY="$SMOKE/venv/bin/python"
-            fi
-            "$VPY" -m pip install --quiet --disable-pip-version-check sdks/python/dist/*.whl
-            "$VPY" -c "import subprocess, zhuye; from zhuye.agent import _bundled_binary; p = _bundled_binary(); assert p, '内嵌二进制解析失败'; r = subprocess.run([p, '--version'], capture_output=True, text=True); assert r.returncode == 0, r.stderr; print('wheel smoke ok:', r.stdout.strip())"
-          fi
-
-      - name: 上传 wheel 产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: pypi-wheel-${{ matrix.slug }}
-          path: sdks/python/dist/*
-          if-no-files-found: error
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
-
-  # ─────────────────────────────────────────────────────────────────────
   # sdist(源码分发,平台无关):保留 PyPI 元数据连续性;不含二进制,
   # 不可独立编译(Rust workspace 依赖),预编译平台请用 wheel —— 见
   # docs/development/release.md。
@@ -529,7 +491,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   pypi-publish:
     name: PyPI(统一发布)
-    needs: [pypi, pypi-sdist]
+    needs: [binaries, pypi-sdist]
     runs-on: ubuntu-latest
     environment: pypi    # 须与 PyPI 侧 Trusted Publisher 登记的 environment 一致
     steps:

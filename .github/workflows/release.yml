@@ -81,6 +81,9 @@ jobs:
     name: build (${{ matrix.os }})
     needs: [dispatch-guard]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: write
     # 修复原因/依据:run 50402539189(2026-12-19)的 macos-arm64 腿已拿到 runner,
     # 「Build + package」一腿悬停 ~52 分钟(各腿历史 4~14 分钟)后托管 runner 以
     # 「lost communication」失联收场。平台默认 job 超时 360 分钟,悬停腿会白烧
@@ -127,6 +130,31 @@ jobs:
         with:
           workspaces: '. -> target'
           shared-key: release-cli
+          cache-all-crates: false
+
+      - name: Prune stale release-cli caches
+        if: ${{ github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            macOS-ARM64) plat="Darwin-arm64" ;;
+            Linux-X64) plat="Linux-x64" ;;
+            Linux-ARM64) plat="Linux-arm64" ;;
+            Windows-X64) plat="Windows_NT-x64" ;;
+            Windows-ARM64) plat="Windows_NT-arm64" ;;
+            *) exit 0 ;;
+          esac
+          CACHE_PREFIX="v0-rust-release-cli-${plat}-"
+          export CACHE_PREFIX
+          ids="$(gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$CACHE_PREFIX" --limit 50 \
+            --json id,key,createdAt --jq '[.[] | select(.key | startswith(env.CACHE_PREFIX))] | sort_by(.createdAt) | reverse | .[1:] | .[].id')"
+          for id in $ids; do
+            gh cache delete -R "$GITHUB_REPOSITORY" "$id" || true
+          done
 
       - name: Build + package (unix)
         if: runner.os != 'Windows'
