@@ -273,4 +273,6 @@ def test_外部二进制MCP工具强制Prompt审批下限(
     assert ends[0]["is_error"] is True, f"第一次审批拒绝后工具应报错阻断: {ends[0]}"
     assert ends[1]["is_error"] is False, f"第二次审批批准后工具应成功执行: {ends[1]}"
     allowed = json.loads(_tool_output_text(ends[1]))
-    assert allowed["ok"] is True and allowed["key"] == "k2" and allowed["value"] == "should-allow"
+    # 工具输出脱敏器按 KEY_ASSIGN 覆盖 JSON 键名（59f7bcd 起），`"key"` 字段会被脱敏，
+    # 但仍必须是合法 JSON 且其余透传参数（ok / value）保持原值。
+    assert allowed["ok"] is True and allowed["key"] == "[REDACTED]" and allowed["value"] == "should-allow"

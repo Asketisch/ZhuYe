@@ -227,8 +227,6 @@ class CrossPlatformGuardsTest(unittest.TestCase):
                 )
                 lines = stripped.splitlines()
                 for idx, line in enumerate(lines):
-                    if not _cfg_scope_is_windows(lines, idx):
-                        continue
                     # 只看裸 crate 根引用(x::),跳过限定路径(std::/tokio:: 的
                     # 后续段、a::b::c 的中间段):行首或非标识符字符后的首段才算根。
                     # 跳过属性行(#[allow(clippy::...)])与限定路径续段:
@@ -244,6 +242,10 @@ class CrossPlatformGuardsTest(unittest.TestCase):
                         if re.search(r"[A-Za-z0-9_]+::$", prefix):
                             continue
                         if prefix.rstrip().endswith("."):
+                            continue
+                        # 修复原因：作用域判断会向上回溯整份文件；已声明依赖
+                        # 与其他非候选引用先排除，避免对全仓每一行重复回溯。
+                        if not _cfg_scope_is_windows(lines, idx):
                             continue
                         violations.append(
                             f"{rel}:{idx + 1}: cfg(windows) 块内引用 crate "

@@ -6,6 +6,11 @@
 
 ## 构建、CI 与测试探针同步
 
+**修改共享正则捕获组时，同步检查所有按编号读取捕获值的消费者，并验证完整所属包。**
+- 证据：2026-12-25 修复 `59f7bcdd` 的 JSON 脱敏引号丢失时，新增捕获组使 `privacy_masking::extract_secret_target_span` 仍读取旧编号，实际取到分隔符，插件单元测试出现 3 项失败。
+- 检查动作：检索共享正则的所有 `captures` 消费者，验证 JSON 字符串与原始值、已有标记和伪造占位符；运行 `cargo test -p plugin --lib` 与两处脱敏器测试。
+- Seen 1× (2026-12-25).
+
 **重构测试布局或 release 归档命名时，同步更新 `.github/workflows/` 过滤器与匹配模式。**
 - 证据：`dc8c38b`（2026-12-12，nightly 下载发布基线仅按前缀匹配误取独立插件包）、`2256a31`（2026-12-14，集成测试并入 `tests/it` 后 `ci.yml` nightly 过滤参数含空格未加引号触发 YAML 解析错误致零 job 启动）。
 - 检查动作：改动 `tests/`、`plugins/` 打包命名或 `scripts/` 后，执行 YAML 校验并核对 `.github/workflows/ci.yml` 与 `release*.yml` 中的 `--exact`/模块过滤与包名通配符。
@@ -22,14 +27,6 @@
 - 证据：`49243085923`（2026-12-14）e2e-gateway 的 steer 两项在 CI FAIL——转向消息在 `tool_call_begin` 后入队错过 step 注入点，`check_stop` 直接收尾丢消息；本地快机 step 回环赶上注入恒绿。
 - 检查动作:同类场景的修复须以队列预置的确定性单测锁定(pending_steering_at_stop_is_harvested_and_turn_continues),并做禁用修复必红的反向验证;不得以加 sleep 或放宽断言代替。
 - Seen 1× (2026-12-14).
-
-**托管 macOS runner 排队满 15 分钟会被平台直接取消,已拿到 runner 的腿也可能中途失联;两类平台事件都不会自动重试。**
-- 证据：run `50179777848`（2026-12-17）`release-sdks` 演练的 `binaries(darwin-arm64)` 排队 900s 后以 `cancelled` 收场 —— 无 step、无 `runner_id`(压根没拿到 runner),不是编译或测试失败。同夜 `release` 演练的 `build(macos-arm64)` 排队 910s 险过,另一次演练 `binaries(darwin-x64)` 排队 619s。根因是平台 macOS 池供给紧张,而两条演练的 cron(19:00 / 19:20 UTC)被平台一起延后到同一时段(22:37 / 23:06),macOS 腿同时抢 runner。
-- 新变体：run `50402539189`（2026-12-19）`release` 演练的 `build(macos-arm64)` **已拿到 runner**(`runner_name` 在册),「Build + package」一腿悬停 ~52 分钟(各腿历史 4~14 分钟;同 run 的 `macos-x86_64` 腿在同一 macos-15 镜像上 12 分钟完成)后,平台以「hosted runner lost communication with the server」收场且日志随 runner 一并丢失无从定位卡点 —— 同一提交其余 5 平台全绿,与代码无关。
-- 新变体（自动重跑漏筛）：run `51202380512`（2026-12-22 `release-sdks` 定时演练）的 `binaries(darwin-x64)` 排队满 15 分钟以 `cancelled` 收场（`runner_id: 0`、`steps: []`），整条 run 结论为 `failure`，但 `release-retry.yml`（run `51206785387`）仅筛 `.conclusion == "failure"`，误报「未发现失败 job,无需重跑」并静默放过；同夜 `CI`（run `51239660554`）的 `cargo test (macos-latest)` 亦因同样容量告警（`runner_id: 0`、`steps: []`）被平台取消。
-- 检查动作:改动发版 workflow 的矩阵 / 调度时,先核对同一时段还有哪些 workflow 也要 macOS runner,并让演练类 workflow **共用同一个仓库级 concurrency group**(跨 workflow 同名即互斥,GitHub 的并发队列按仓库级 group 生效);遇到 `cancelled` 且无 `runner_id` 的 job,或 `failure` 且注解为 runner 失联/容量告警的 job,按平台事件处理(重跑 + 查并发争抢),不要当代码缺陷排查;job 需显式 `timeout-minutes` 截断悬停腿(平台默认 360 分钟)。
-- 已落地:`release.yml` 与 `release-sdks.yml` 的演练共用 group `dryrun-release-slot`(tag 发版各自独立),串行后 release-sdks 还能命中 release.yml 落下的 `release-cli` 共享缓存;`release.yml` build/release job 加 `timeout-minutes`;`release-retry.yml`(workflow_run 监听两条发版流水线,失败面——含 `runner_id` 为 0/null 且无 step 的 `cancelled` 排队超时腿——全部是打包矩阵腿且 run_attempt < 3 时自动 `rerun-failed-jobs`,守卫与确定性校验失败不重跑)。
-- Seen 3× (2026-12-17, 2026-12-19, 2026-12-22).
 
 **新增 runner-tests 模块必须同轮同步三处清单：ci.yml、release_preflight.sh、docker_ci.sh（Twin Guard 只在本地门禁跑，CI 不覆盖）。**
 - 证据：`9f3409f0`（2026-12-18）下沉插件路径守卫时把 `tests.test_plugin_path_guards` 加进了 ci.yml 的 `python -m unittest` runner 行,但 `release_preflight.sh` 与 `docker_ci.sh` 两份本地门禁清单均漏加。ci.yml 的 runner-tests **不含** Twin Guard(`tests.test_verify_scripts`)自身,远端 CI 全绿掩盖了漂移;2026-12-19 发版跑 preflight 第 2/4 步时守卫才以「release_preflight.sh 缺少 runner-tests 模块: tests.test_plugin_path_guards」连红拦下。
@@ -55,6 +52,8 @@
 - Seen 1× (2026-12-23).
 
 ## 已晋升至永久规范
+
+- **托管 runner 排队取消与失联按平台故障处理**（2026-12-17, 2026-12-19, 2026-12-22）：run `50179777848`、`50402539189`、`51202380512`；演练共用 `dryrun-release-slot`，`release-retry.yml` 覆盖无 runner 的取消。已晋升至 [code-standards.md](code-standards.md#跨平台与编译门禁)。
 
 - **放宽或重定义生产契约/触发条件时，同轮排查以旧行为为断言的测试探针**（2026-12-13, 2026-12-14, 2026-12-18）：`109d5fa`（`41fb600` 使 `prepare_paths` 按设计跳过不存在的额外可写目录后，3 处仍以「缺失可写根」作为沙箱无法建立探针的测试在 Linux CI 连续报红）；`cac2495` 后 run `49257199016`（check_stop 收割转向并续跑多耗一轮模型请求，使 D2 反序 steer 用例的固定脚本步数错位）；`ef496a76`（2026-12-17）把 `plugin install-release --repo` 改为可选（默认 `Asketisch/ZhuYe-Plugins`）后，`tests/rust/cli_core.sh` 仍保留「缺 --repo 报参数错误 exit 2」的旧契约断言——该探针不再可能命中且会**真连 api.github.com**（CI 不隔离网络），2026-12-18 改为 `--api-base` 指向不可达地址的离线探针；`c3972f9e`（2026-12-18）把独立插件夹具从仓库根 `plugins/` 迁到 `tests/fixtures/plugins/`，`test_v110.py` 的同名助手改了、`test_goal_queue.py` 的**孪生副本漏改**，仍指向已不存在的 `plugins/goal-queue` → `plugin install` 因目录缺失失败，3 个用例在 run `50280235554` 连红（与平台无关，Linux 必红）。已下沉 L2 守卫 `tests/test_plugin_path_guards.py`（仓库根 `plugins/` 死路径拦截 + 被引用夹具目录存在性，守卫自身以历史坏样例自证检出能力）。晋升至 [code-standards.md](code-standards.md#测试纪律)。
 - **跨平台假设不得泄漏进生产代码与测试**（2026-11-30, 2026-12-03, 2026-12-10, 2026-12-11, 2026-12-13, 2026-12-15）：`9d7def3`、`95307a8`、`f7b4861`、`3d52376`、`4994c67`、`bb11837`、`4145a38`（run 49583123712，Windows/Linux CI 双绿假象的新变体：`#[cfg]` 编译期引用边已有 L2 守卫拦截，但 `cfg!(target_os)` **运行时策略分叉**泄漏进跨平台测试断言拦不到 —— `4145a38` 的 `windows_backend_strict_mode_fails_closed_until_spawn_path_wired` 无条件断言「非 strict 降级放行」，与 `enforce_or_fail` 的 Linux 平台策略（非 strict 也要求沙箱可用）冲突，macOS/Windows 腿全绿而 Linux 腿连红两轮）。对生产平台策略差异的断言必须写成 `assert_eq!(结论, cfg!(target_os = …))` 同口径分叉（参照 `enforce_or_fail_non_strict_respects_platform_policy`）。已晋升至 [code-standards.md](code-standards.md#跨平台与编译门禁)。

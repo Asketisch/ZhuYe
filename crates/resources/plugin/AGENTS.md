@@ -33,7 +33,7 @@
 
 - `capabilities::scan_all` 是纯函数:只扫不挂,返回 `LoadedPlugin`(按类别分组)与一组 `CapabilityError`;其中 `agents` 会保留 frontmatter 后的 Markdown 正文供 `parse_agent_frontmatter` 优先作为 `system_prompt`(正文为空时才回退 `description`)。
 - `runtime::sync_v2` 合并工作区 `.zhuye/settings.toml` `[plugins]` 后统一驱动磁盘插件与进程内 `RuntimePlugin`，且只把真正 `enable_one` 成功的插件登记进 `enabled`,失败项不写入集合以免同配置重载无法重试;`DepResolver::resolve_node` 在任意前置依赖缺失、循环或安装失败时拒绝继续安装父插件。
-- `loader::register` / `loader::unregister` 负责真接到各 registry(工具 / hook / MCP / 技能 / 子代理 / 命令表)。
+- `loader::register` / `loader::unregister` 负责真接到各 registry(工具 / hook / MCP / 技能 / 子代理 / 命令表)。WASM hook 路径允许加载时展开的插件根内绝对路径与相对路径，挂载前仍校验根目录边界并拒绝回溯与软链越界。
 - 能力类别共六类:五个 loader 文件(`capabilities/agents.rs`、`commands.rs`、`hooks.rs`、`mcp.rs`、`skills.rs`)+ WASM 组件工具(manifest `[[wasm_tools]]`,扫描在 `capabilities/mod.rs`,进程内实例化在 `loader.rs`;未启用 `wasm` feature 时跳过并告警)。
 
 ### 4. 门控型与内置默认 bundled 插件的判定单一事实源在 `src/bundled.rs`

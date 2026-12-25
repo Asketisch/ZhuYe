@@ -413,15 +413,30 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
             id: "KEY_ASSIGN",
             // 修复原因/依据：与 zhuye_sanitize::default_patterns 保持一致，覆盖 JSON `"token": "secret"` 形态，
             // 且不排除 `}` 以免截断 privacy_masking 占位符 `{{PRIV_...}}`。
+            // 键名/分隔符两侧的引号单独捕获并在替换时保留，避免 JSON `"key":"value"`
+            // 被改写成缺失引号的非法 JSON（值字符类已排除引号，尾部引号原样保留）。
             regex: Regex::new(
-                r#"(?i)(^|[\s_\-"'])(key|token|secret|password|credential|passwd|pwd)["']?\s*([=:])\s*["']?([^ \t\r\n"',;)\[\]]+)"#,
+                r#"(?i)(^|[\s_\-"'])(key|token|secret|password|credential|passwd|pwd)(["']?)\s*([=:])\s*(["']?)([^ \t\r\n"',;)\[\]]+)"#,
             )
             .expect("KEY_ASSIGN regex must compile"),
             replace: |caps, marker| {
                 let prefix = caps.get(1).map_or("", |m| m.as_str());
                 let key = caps.get(2).map_or("", |m| m.as_str());
-                let sep = caps.get(3).map_or("=", |m| m.as_str());
-                format!("{prefix}{key}{sep}{marker}")
+                let key_quote = caps.get(3).map_or("", |m| m.as_str());
+                let sep = caps.get(4).map_or("=", |m| m.as_str());
+                let value_quote = caps.get(5).map_or("", |m| m.as_str());
+                let value = caps.get(6).map_or("", |m| m.as_str());
+                let primitive = value.trim_end_matches('}');
+                // 修复原因：JSON 数值、布尔值与 null 没有值引号，替换为字符串标记时
+                // 必须补引号，并保留末尾对象定界符；普通赋值与占位符仍沿用原规则。
+                if key_quote == "\"" && sep == ":" && value_quote.is_empty()
+                    && (matches!(primitive, "true" | "false" | "null") || primitive.parse::<f64>().is_ok())
+                {
+                    let suffix = &value[primitive.len()..];
+                    format!("{prefix}{key}{key_quote}{sep}\"{marker}\"{suffix}")
+                } else {
+                    format!("{prefix}{key}{key_quote}{sep}{value_quote}{marker}")
+                }
             },
         },
     ]

@@ -8,7 +8,7 @@
 
 ## 本地契约
 
-- IPv4 映射 IPv6 的 web 地址复用 IPv4 内网过滤；切换 PII 档位不改变密钥脱敏规则；Notebook 编辑保留未修改单元格字段与根级扩展数据。
+- IPv4 映射 IPv6 的 web 地址复用 IPv4 内网过滤；切换 PII 档位不改变密钥脱敏规则；密钥赋值脱敏保留 JSON 引号与基本类型的合法结构，并与 `zhuye_sanitize` 及隐私掩码捕获组保持一致；Notebook 编辑保留未修改单元格字段与根级扩展数据。
 - **执行队列与记录**：同批按输入顺序切分连续安全区间并发，非安全工具作串行屏障；严格工具记录在审批/hook 放行后、执行前写开始项，只读能力缺省 `false`（并发安全 ≠ 无副作用），终态写失败向宿主报告并保留开始项对账。
 - **文件与进程安全**：`grep` BM25 按每文件语料评分且两模式逐行扫描（单行 >32 MiB 显式报错），`grep`/`glob` 在线程池执行并响应取消；`sandbox::open_readonly` / `open_append` 固定句柄防符号链接；`read` 分页返回 mtime（`byte_offset`/`byte_limit` 最大 4096 字节不与行分页混用）；`bash` 丢弃分别标注 stdout/stderr，含未解析语法退回审批，Unix 共用 `child_process::GroupedChild` 先杀独立进程组再回收。
 - **`ToolRegistry::list_specs`** 按工具名稳定排序，避免注册顺序差异破坏模型前缀缓存。

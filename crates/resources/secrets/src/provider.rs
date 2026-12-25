@@ -755,7 +755,7 @@ impl CommandProvider {
             key: key.into(),
             detail: redact_value(&detail, value),
         };
-        let existing = self.vault_item(key).map_err(&failure)?;
+        let existing = self.vault_item(key).map_err(failure)?;
         let (args, mut template) = if let Some(id) = existing {
             let get_args = [
                 "item", "get", &id, "--vault", "zhuye", "--format", "json", "--reveal",

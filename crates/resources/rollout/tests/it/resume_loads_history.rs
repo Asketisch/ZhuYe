@@ -172,15 +172,18 @@ async fn record_fails_on_read_only_directory_without_corrupting_existing_file() 
 }
 
 /// 磁盘满(真实 ENOSPC)写入必须返回错误,不能 panic 或伪装成功。
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn record_fails_on_disk_full_device_without_panicking() {
     use std::path::Path;
     let dir = tempdir().unwrap();
     let sid = ThreadId::new();
-    let legacy_day = dir.path().join("2020/01/01");
-    std::fs::create_dir_all(&legacy_day).unwrap();
-    let target = legacy_day.join(format!("{sid}.jsonl"));
+    // 索引扫描会跳过符号链接（安全加固），故障注入必须放在 writer 默认选中的
+    // 当日路径上，才能覆盖「打开既有目标并写入 /dev/full」的真实 ENOSPC 路径。
+    let target = zhuye_rollout::path::session_path_at(dir.path(), sid, chrono::Utc::now());
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     std::os::unix::fs::symlink("/dev/full", &target).unwrap();
 
     let writer = JsonlRolloutWriter::new(dir.path(), sid);
@@ -188,7 +191,7 @@ async fn record_fails_on_disk_full_device_without_panicking() {
         .record(RolloutRecord::session_meta(sid, "mock"))
         .await;
     assert!(
-        result.is_err(),
+        matches!(&result, Err(zhuye_protocol::RolloutError::Io(err)) if err.raw_os_error() == Some(28)),
         "写入 /dev/full 应返回 ENOSPC,实际:{result:?}"
     );
     assert!(

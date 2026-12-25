@@ -273,10 +273,21 @@ pub(crate) fn resolve_within_plugin_root(
         )));
     }
     let joined = plugin_root.join(p);
+    ensure_within_plugin_root(plugin_root, &joined, rel, kind)?;
+    Ok(joined)
+}
+
+/// 核对候选路径（含尚不存在的目标与悬空符号链接）规范化后仍位于插件根目录内。
+fn ensure_within_plugin_root(
+    plugin_root: &std::path::Path,
+    candidate: &std::path::Path,
+    rel: &str,
+    kind: &str,
+) -> std::result::Result<(), crate::PluginError> {
     // 修复原因/依据：目标路径尚不存在（如悬空符号链接或父目录为外部软链）时直接 canonicalize
     // 会失败并被跳过；改为沿祖先向上回溯至最近现存目录再核对 starts_with。
     if let Ok(canon_root) = plugin_root.canonicalize() {
-        let mut cur = joined.as_path();
+        let mut cur = candidate;
         loop {
             if let Ok(canon_cur) = cur.canonicalize() {
                 if !canon_cur.starts_with(&canon_root) {
@@ -297,7 +308,44 @@ pub(crate) fn resolve_within_plugin_root(
             cur = parent;
         }
     }
-    Ok(joined)
+    Ok(())
+}
+
+/// 解析 hook 声明的 wasm 路径。
+///
+/// `capabilities::hooks` 在加载期已把 `${PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_ROOT}`
+/// 展开为插件根目录下的绝对路径；loader 消费时既要接受这种已展开路径，也要接受
+/// 原始相对/占位符写法，同时继续拒绝绝对越界、`..` 回溯与软链逃逸。
+pub(crate) fn resolve_hook_wasm_path(
+    plugin_root: &std::path::Path,
+    raw: &str,
+    kind: &str,
+) -> std::result::Result<PathBuf, crate::PluginError> {
+    if raw.contains('\0') {
+        return Err(crate::PluginError::Validation(format!(
+            "{kind} 路径非法或企图逃出 plugin 目录: {raw}"
+        )));
+    }
+    if let Some(rel) = raw
+        .strip_prefix("${PLUGIN_ROOT}/")
+        .or_else(|| raw.strip_prefix("${CLAUDE_PLUGIN_ROOT}/"))
+    {
+        return resolve_within_plugin_root(plugin_root, rel, kind);
+    }
+    let normalized = raw.replace('\\', "/");
+    let p = std::path::Path::new(&normalized);
+    if p.is_absolute() {
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(crate::PluginError::Validation(format!(
+                "{kind} 路径非法或企图逃出 plugin 目录: {raw}"
+            )));
+        }
+        ensure_within_plugin_root(plugin_root, p, raw, kind)?;
+        return Ok(p.to_path_buf());
+    }
+    resolve_within_plugin_root(plugin_root, raw, kind)
 }
 
 /// 展开能力声明里的 `${PLUGIN_ROOT}` 等占位符为插件安装目录与宿主环境值。
@@ -408,6 +456,38 @@ pub(crate) fn resolve_plugin_bin_command(raw: &str, plugin_root: &std::path::Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_wasm_path_accepts_expanded_inside_root_and_rejects_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plugin");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wasm = bin.join("hook.wasm");
+        std::fs::write(&wasm, b"\0").unwrap();
+
+        // 加载期已展开的插件根内绝对路径（hooks.rs expand_plugin_root 的产物）。
+        let expanded = wasm.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_hook_wasm_path(&root, &expanded, "hook wasm").unwrap(),
+            wasm
+        );
+        // 原始占位符与相对路径形式仍可解析。
+        assert_eq!(
+            resolve_hook_wasm_path(&root, "${PLUGIN_ROOT}/bin/hook.wasm", "hook wasm").unwrap(),
+            root.join("bin/hook.wasm")
+        );
+        assert_eq!(
+            resolve_hook_wasm_path(&root, "bin/hook.wasm", "hook wasm").unwrap(),
+            root.join("bin/hook.wasm")
+        );
+
+        // 回溯、绝对越界（已展开）与任意宿主绝对路径必须拒绝。
+        assert!(resolve_hook_wasm_path(&root, "${PLUGIN_ROOT}/../evil.wasm", "hook wasm").is_err());
+        let escape = root.parent().unwrap().join("evil.wasm");
+        assert!(resolve_hook_wasm_path(&root, &escape.to_string_lossy(), "hook wasm").is_err());
+        assert!(resolve_hook_wasm_path(&root, "/etc/passwd", "hook wasm").is_err());
+    }
 
     #[test]
     fn resolve_plugin_bin_command_prefers_triple_then_slug_then_flat() {

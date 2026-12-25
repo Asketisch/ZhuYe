@@ -10,6 +10,26 @@ fn key_assign_redacts_key_equals_value() {
     assert_eq!(sanitize_text("API_KEY=secret123", &s), "API_KEY=[REDACTED]");
     assert_eq!(sanitize_text("password=hunter2", &s), "password=[REDACTED]");
     assert_eq!(sanitize_text("TOKEN: abcdefg", &s), "TOKEN:[REDACTED]");
+    // JSON 形态 `"key":"value"`：替换时保留键名与分隔符两侧引号，输出仍为合法 JSON。
+    let json_key = sanitize_text(r#"{"ok":true,"key":"k2","value":"v"}"#, &s);
+    assert_eq!(
+        json_key.as_ref(),
+        r#"{"ok":true,"key":"[REDACTED]","value":"v"}"#
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_key).unwrap();
+    assert_eq!(parsed["key"], "[REDACTED]");
+    for raw in [
+        r#"{"key":123}"#,
+        r#"{"key":true,"value":"v"}"#,
+        r#"{"key":null}"#,
+    ] {
+        let redacted = sanitize_text(raw, &s);
+        let parsed: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(parsed["key"], "[REDACTED]");
+    }
+    let prefixed = sanitize_text(r#"{"api_key":123}"#, &s);
+    let parsed: serde_json::Value = serde_json::from_str(&prefixed).unwrap();
+    assert_eq!(parsed["api_key"], "[REDACTED]");
     // 大小写不敏感
     assert_eq!(
         sanitize_text("Password=topsecret", &s),

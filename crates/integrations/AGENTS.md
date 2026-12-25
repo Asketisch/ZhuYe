@@ -34,7 +34,7 @@
 ### 外部集成（`integration`）与流式后端（`stream`）
 
 - `integration` 含 `notifications`（Webhook）与 `security_scan`（cargo audit 包装），不依赖任何 `zhuye-*` 内部 crate；已移除历史 stub 模块，不回填 stub。
-- `stream` 含 `cron`、`autopilot`、`queue`、`workspace_sync`（及 `experimental` 门控的 `postgres_session`/`sse_redis`）；`QueueScheduler` 纯持久化 FIFO 存储先落盘再更新内存，`enqueue`/`enqueue_goal`/`clear`/`set_running`/结清均返回 `Result`，由 `zhuye_session::start_queue_driver` 承担事件驱动多轮推进；核心类型经 `crates/runtime/facade/src/lib.rs` 再导出。
+- `stream` 含 `cron`、`autopilot`、`queue`、`workspace_sync`（及 `experimental` 门控的 `postgres_session`/`sse_redis`）；`QueueScheduler` 纯持久化 FIFO 存储先落盘再更新内存，`enqueue`/`enqueue_goal`/`clear`/`set_running`/结清均返回 `Result`，由 `zhuye_session::start_queue_driver` 承担事件驱动多轮推进；核心类型经 `crates/runtime/facade/src/lib.rs` 再导出。`workspace_sync` 接受本地路径、`file://` 与常见远程 Git 协议，并拒绝选项注入和远程助手语法，克隆时显式禁用 `ext` 协议。
 
 ## 层内与跨层边界
 

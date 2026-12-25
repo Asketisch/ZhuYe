@@ -429,7 +429,6 @@ def test_K9_plugins选项_显式加载并上报PluginLoaded(env_home: Path) -> N
                 break
         assert loaded is not None, (
             f"未收到 plugin_loaded 全局事件:"
-            f"qsize={agent._global_queue.qsize()} "
             f"reader_alive={agent._reader_thread.is_alive()} "
             f"proc={agent._proc.poll()}"
         )

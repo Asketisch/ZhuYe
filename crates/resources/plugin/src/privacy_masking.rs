@@ -399,8 +399,9 @@ fn mask_json_value(
 
 fn extract_secret_target_span(id: &str, caps: &regex::Captures<'_>) -> Option<(usize, usize)> {
     let m = match id {
-        // KEY_ASSIGN / BEARER_TOKEN 只替换敏感值载荷，保留键名/Bearer 语法便于模型理解上下文。
-        "KEY_ASSIGN" => caps.get(4),
+        // 修复原因：KEY_ASSIGN 捕获组包含键名和值的引号，敏感值位于第 6 组；
+        // 误取分隔符会破坏赋值语法，并使安全标记与泄露复检失效。
+        "KEY_ASSIGN" => caps.get(6),
         "BEARER_TOKEN" => caps.get(1),
         _ => caps.get(0),
     }?;

@@ -181,15 +181,30 @@ pub fn default_patterns() -> Vec<CompiledPattern> {
             id: "KEY_ASSIGN",
             // 修复原因/依据：支持 JSON 形态 `"token": "secret"`（键名外侧带引号），防止结构化日志漏脱敏；
             // 值字符类不排除 `}`，否则会截断 privacy_masking 的 `{{PRIV_...}}` 占位符导致 is_vault_placeholder 失配并误拦。
+            // 键名/分隔符两侧的引号单独捕获并在替换时保留，避免 JSON `"key":"value"`
+            // 被改写成缺失引号的非法 JSON（值字符类已排除引号，尾部引号原样保留）。
             regex: Regex::new(
-                r#"(?i)(^|[\s_\-"'])(key|token|secret|password|credential|passwd|pwd)["']?\s*([=:])\s*["']?([^ \t\r\n"',;)\[\]]+)"#,
+                r#"(?i)(^|[\s_\-"'])(key|token|secret|password|credential|passwd|pwd)(["']?)\s*([=:])\s*(["']?)([^ \t\r\n"',;)\[\]]+)"#,
             )
             .expect("KEY_ASSIGN regex must compile"),
             replace: |caps, marker| {
                 let prefix = caps.get(1).map_or("", |m| m.as_str());
                 let key = caps.get(2).map_or("", |m| m.as_str());
-                let sep = caps.get(3).map_or("=", |m| m.as_str());
-                format!("{prefix}{key}{sep}{marker}")
+                let key_quote = caps.get(3).map_or("", |m| m.as_str());
+                let sep = caps.get(4).map_or("=", |m| m.as_str());
+                let value_quote = caps.get(5).map_or("", |m| m.as_str());
+                let value = caps.get(6).map_or("", |m| m.as_str());
+                let primitive = value.trim_end_matches('}');
+                // 修复原因：JSON 数值、布尔值与 null 没有值引号，替换为字符串标记时
+                // 必须补引号，并保留末尾对象定界符；普通赋值与占位符仍沿用原规则。
+                if key_quote == "\"" && sep == ":" && value_quote.is_empty()
+                    && (matches!(primitive, "true" | "false" | "null") || primitive.parse::<f64>().is_ok())
+                {
+                    let suffix = &value[primitive.len()..];
+                    format!("{prefix}{key}{key_quote}{sep}\"{marker}\"{suffix}")
+                } else {
+                    format!("{prefix}{key}{key_quote}{sep}{value_quote}{marker}")
+                }
             },
         },
     ]
@@ -345,6 +360,23 @@ mod tests {
         let json_out = redact_string(r#"{"token": "super_secret_value"}"#);
         assert!(!json_out.contains("super_secret_value"), "{json_out}");
         assert!(json_out.contains("[REDACTED]"), "{json_out}");
+        // 引号结构必须保留：脱敏后的 JSON 仍需可解析（此前会丢掉键名/值的引号）。
+        let json_key = redact_string(r#"{"ok":true,"key":"k2","value":"v"}"#);
+        assert_eq!(json_key, r#"{"ok":true,"key":"[REDACTED]","value":"v"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&json_key).unwrap();
+        assert_eq!(parsed["key"], "[REDACTED]");
+        for raw in [
+            r#"{"key":123}"#,
+            r#"{"key":true,"value":"v"}"#,
+            r#"{"key":null}"#,
+        ] {
+            let redacted = redact_string(raw);
+            let parsed: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+            assert_eq!(parsed["key"], "[REDACTED]");
+        }
+        let prefixed = redact_string(r#"{"api_key":123}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&prefixed).unwrap();
+        assert_eq!(parsed["api_key"], "[REDACTED]");
         assert_eq!(redact_string("TOKEN: abcdefg"), "TOKEN:[REDACTED]");
     }
 }

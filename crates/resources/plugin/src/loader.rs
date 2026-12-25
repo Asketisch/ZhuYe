@@ -460,13 +460,10 @@ pub async fn register_with_config(
             };
             // 修复原因/依据：此前直接 expand_plugin_root 未校验目录边界，hooks.json 可指定
             // 绝对路径或 `${PLUGIN_ROOT}/../../evil.wasm` 逃逸插件根目录并绕过目录完整性校验。
-            let stripped_rel = wasm_rel
-                .strip_prefix("${PLUGIN_ROOT}/")
-                .or_else(|| wasm_rel.strip_prefix("${CLAUDE_PLUGIN_ROOT}/"))
-                .unwrap_or(wasm_rel);
-            let resolved_path = match crate::capabilities::resolve_within_plugin_root(
+            // 解析阶段已展开 `${PLUGIN_ROOT}`，这里统一校验已展开绝对路径或原始声明路径。
+            let resolved_path = match crate::capabilities::resolve_hook_wasm_path(
                 &loaded.install_path,
-                stripped_rel,
+                wasm_rel,
                 "hook wasm",
             ) {
                 Ok(p) => p,

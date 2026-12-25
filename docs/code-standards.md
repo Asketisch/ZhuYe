@@ -19,6 +19,7 @@
 |---|---|
 | 禁止平台专属假设泄漏 | 生产与测试禁止硬编码 `/tmp`、裸调 `sh -c` 或假设 Unix 专属能力（如 spill 落盘）全平台成立；`#[cfg(unix)]`/`#[cfg(windows)]` 优先门控在元素/模块边界而非留空 `mut` 变量（`9d7def3`、`95307a8`、`f7b4861`、`3d52376`、`4994c67`、`bb11837`；L2 守卫：`tests/test_cross_platform_guards.py`） |
 | 平台门控代码的依赖边须同查 | 依赖裁剪/rename 后须以 cargo check --target <windows> 或 L2 守卫(test_windows_gated_crate_refs_have_dep_edges)核对 #[cfg(windows)]/#[cfg(unix)] 块内引用边,防 Unix 绿、Windows 红(0b4f36d、run 49243086420) |
+| 托管 runner 事件按平台故障处理 | 发布演练遇到无 runner 且无 step 的排队取消，或 runner 失联时，检查工作流并发与重跑失败任务；演练共用仓库级并发组，发布构建配置超时。证据：run `50179777848`、`50402539189`、`51202380512`。 |
 | 严格遵循工作区 Clippy 与 fmt | 根 `Cargo.toml` `[workspace.lints.clippy]` 显式 `deny` `all`、`redundant_clone`、`needless_collect`、`map_unwrap_or`；大错误变体（如 `AuthorizationOutcome::Blocked`）按需 `Box` 避免 `result_large_err`；提交前必跑 `cargo fmt --all` 与 `cargo clippy --workspace --all-targets -- -D warnings`（`dd46857`、`1c4a4a7`、`a8c10f3`、`4994c67`） |
 
 ## 测试纪律

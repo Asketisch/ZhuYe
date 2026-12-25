@@ -160,18 +160,34 @@ pub fn show(name: &str) -> anyhow::Result<()> {
 
 /// `show_in` 是 `show` 的纯函数版本(接受 cfg 作为参数),便于测试。
 pub fn show_in(cfg: &ZhuyeConfig, name: &str) -> anyhow::Result<()> {
+    let rendered = render_server_entry(cfg, name)?;
+    println!("{rendered}");
+    Ok(())
+}
+
+/// 渲染单个 server 的脱敏 TOML，保留 `[mcp_servers.<name>]` 表头契约。
+fn render_server_entry(cfg: &ZhuyeConfig, name: &str) -> anyhow::Result<String> {
     let entry = cfg
         .mcp_servers
         .servers
         .get(name)
         .ok_or_else(|| anyhow!("server '{name}' not in config"))?;
-    let s = toml::to_string_pretty(&McpServersSection {
+    let section = toml::Value::try_from(&McpServersSection {
         servers: HashMap::from([(name.to_string(), entry.clone())]),
     })
     .context("serialize entry")?;
-    let redacted = crate::commands::config::redact_toml(&s);
-    println!("{redacted}");
-    Ok(())
+    // `McpServersSection` 内部 `flatten` 使直接序列化缺少 `mcp_servers` 外层；
+    // 这里包回 `[mcp_servers.<name>]` 表头，保持 CLI 既有输出契约再做脱敏。
+    let entry_value = section
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+    let mut servers = toml::map::Map::new();
+    servers.insert(name.to_string(), entry_value);
+    let mut root = toml::map::Map::new();
+    root.insert("mcp_servers".to_string(), toml::Value::Table(servers));
+    let wrapped = toml::to_string_pretty(&toml::Value::Table(root)).context("serialize entry")?;
+    Ok(crate::commands::config::redact_toml(&wrapped))
 }
 
 /// `zhuye mcp test <name>` —— 实际启动 server(走 `McpConnectionManager`),
@@ -599,5 +615,34 @@ mod tests {
             .unwrap()
             .expect("secret saved");
         assert_eq!(stored.access_token, "pkce-access-99");
+    }
+
+    #[test]
+    fn render_server_entry_keeps_table_header_and_redacts_sensitive_values() {
+        let mut cfg = ZhuyeConfig::default();
+        cfg.mcp_servers.servers.insert(
+            "climock".into(),
+            McpServerEntry {
+                oauth: None,
+                transport: McpTransport::Http,
+                command: None,
+                args: None,
+                env: None,
+                url: Some("https://mcp.example.com/github".into()),
+                headers: Some(HashMap::from([(
+                    "Authorization".into(),
+                    "Bearer secret-token".into(),
+                )])),
+                timeout_ms: Some(30_000),
+                always_load: None,
+            },
+        );
+        let rendered = render_server_entry(&cfg, "climock").unwrap();
+        assert!(rendered.contains("[mcp_servers.climock]"), "{rendered}");
+        assert!(
+            rendered.contains("https://mcp.example.com/github"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("secret-token"), "{rendered}");
     }
 }

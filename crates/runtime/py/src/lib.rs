@@ -605,9 +605,12 @@ impl PyZhuye {
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) {
         // 修复原因/依据：退出 with 块时主动取消并有界等待线程收尾，避免后台循环继续持有资源。
-        let thread = self.inner.thread().clone();
+        // Zhuye 句柄内部持有 Arc<AgentThread>（自身实现 Clone），借出引用无法跨
+        // py.detach 的 'static 闭包边界，这里克隆句柄后再在阻塞段收尾。
+        let inner = self.inner.clone();
         let runtime = Arc::clone(&self.runtime);
         py.detach(move || {
+            let thread = inner.thread();
             let _ = runtime.block_on(thread.shutdown_and_wait(std::time::Duration::from_secs(2)));
             thread.cancel_token().cancel();
         });

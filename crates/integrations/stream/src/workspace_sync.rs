@@ -41,22 +41,7 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
     if url.is_empty() {
         return Err(WorkspaceSyncError::EmptyUrl);
     }
-    if url.starts_with('-') || url.contains('\0') {
-        return Err(WorkspaceSyncError::InvalidArg(
-            "url 不能以 '-' 开头或包含 NUL".into(),
-        ));
-    }
-    // 修复原因/依据：限制 Git 协议白名单并显式关闭 ext/file 协议，防 ext:: 任意命令执行与本地文件越权克隆。
-    let allowed_scheme = url.starts_with("https://")
-        || url.starts_with("http://")
-        || url.starts_with("ssh://")
-        || url.starts_with("git://")
-        || (url.contains('@') && url.contains(':') && !url.contains("://") && !url.contains("::"));
-    if !allowed_scheme {
-        return Err(WorkspaceSyncError::InvalidArg(format!(
-            "不支持的 Git URL 协议: {url}"
-        )));
-    }
+    validate_url(url)?;
     if let Some(ref b) = opts.branch {
         let bt = b.trim();
         if bt.is_empty() || bt.starts_with('-') || bt.contains('\0') {
@@ -67,13 +52,9 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
         std::fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new("git");
-    cmd.args([
-        "-c",
-        "protocol.ext.allow=never",
-        "-c",
-        "protocol.file.allow=never",
-        "clone",
-    ]);
+    // 仅关闭 ext 协议（防 `ext::` 任意命令执行）；保留本地路径与 file:// 克隆能力
+    // （`zhuye workspace clone` 的既有契约支持本地 git 仓库克隆）。
+    cmd.args(["-c", "protocol.ext.allow=never", "clone"]);
     if opts.depth > 0 {
         cmd.arg("--depth").arg(opts.depth.to_string());
     }
@@ -87,6 +68,33 @@ pub fn clone_repo(opts: &WorkspaceSyncOptions) -> Result<PathBuf, WorkspaceSyncE
         return Err(WorkspaceSyncError::GitFailed(err.into_owned()));
     }
     Ok(opts.dest.clone())
+}
+
+/// 校验 clone URL：拒绝选项注入与 `<transport>::<address>`（ext:: 任意命令执行），
+/// 远程协议仅允许 https/http/ssh/git/file，同时保留本地路径与 scp 风格地址。
+fn validate_url(url: &str) -> Result<(), WorkspaceSyncError> {
+    if url.starts_with('-') || url.contains('\0') {
+        return Err(WorkspaceSyncError::InvalidArg(
+            "url 不能以 '-' 开头或包含 NUL".into(),
+        ));
+    }
+    if let Some((scheme, _)) = url.split_once("://") {
+        let allowed = ["https", "http", "ssh", "git", "file"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s));
+        if !allowed {
+            return Err(WorkspaceSyncError::InvalidArg(format!(
+                "不支持的 Git URL 协议: {url}"
+            )));
+        }
+    } else if url.contains("::") {
+        // Git 的 `<transport>::<address>` 远程助手语法（如 `ext::sh -c ...`）
+        // 不带 `://`，在 scheme 白名单之外单独拒绝。
+        return Err(WorkspaceSyncError::InvalidArg(format!(
+            "不支持的 Git URL 协议: {url}"
+        )));
+    }
+    Ok(())
 }
 
 /// 检查路径是否为 git 仓库。
@@ -116,5 +124,30 @@ mod tests {
     #[test]
     fn is_git_repo_false_for_tmp() {
         assert!(!is_git_repo(Path::new("/tmp/nonexistent-repo-xyz")));
+    }
+
+    #[test]
+    fn url_validation_allows_local_and_known_schemes_but_blocks_ext() {
+        for ok in [
+            "https://example.com/repo.git",
+            "http://example.com/repo.git",
+            "ssh://git@example.com/repo.git",
+            "ssh://git@[::1]/repo.git",
+            "git://example.com/repo.git",
+            "file:///tmp/repo",
+            "/tmp/repo",
+            "./repo",
+            "git@github.com:org/repo.git",
+        ] {
+            assert!(validate_url(ok).is_ok(), "{ok} 应被接受");
+        }
+        for bad in [
+            "ext::sh -c id",
+            "ftp://example.com/repo.git",
+            "-uFoo",
+            "bad\0url",
+        ] {
+            assert!(validate_url(bad).is_err(), "{bad} 应被拒绝");
+        }
     }
 }
