@@ -343,13 +343,8 @@ async fn queue_disabled_sanitizer_is_noop() {
 }
 
 #[tokio::test]
-async fn queue_error_path_text_payload_is_not_re_scanned() {
-    // 工具返回 `is_error: true` 但仍带 text payload 含假 key。
-    // queue 的 Ok(Err(_)) 与 timeout 分支用合成的 `ContentBlock::text(e.to_string())`
-    // 替换 output.content —— 这里测试的是:is_error 但仍走 Ok(Ok(_)) 分支
-    // (因为 Result 是 Ok,只是 output.is_error == true)。
-    // 我们的代码对 Ok(Ok(_)) 一律 sanitize(无论 is_error),因此这个测试
-    // 文档化「is_error: true 也走脱敏」,与错误分支不同(后者合成不同文本)。
+async fn queue_error_output_payload_is_redacted() {
+    // 工具返回 Ok，但输出标记 is_error；文本中的敏感字段仍应脱敏。
     let leaky: Arc<dyn Tool> = Arc::new(ErrorLeakyTool {
         name: "error_leak".into(),
         payload: "API_KEY=secret",
@@ -425,15 +420,9 @@ async fn post_tool_use_hook_sees_redacted_version() {
     );
 }
 
-// ── Review 2026-06-30 P2-1 / P2-2:Timeout + PostToolUseFailure 分支测试 ──
+// ── Timeout 与 PostToolUseFailure 分支测试 ──
 
-/// `Ok(Err(ToolError::Execution))` 分支:工具返回 `Err` —— queue 不调
-/// `sanitize_output`,而是合成 `ContentBlock::text(e.to_string())` 后
-/// 直接 dispatch `PostToolUseFailure`。
-///
-/// Review 2026-06-30 P2-2 回归测试:确认该分支的合成错误文本不被二次
-/// 扫描(虽然 `ToolError::Execution("AKIA...")` 含假密钥,也不应触发
-/// sanitize —— 那会让"错误模板"误匹配,引入 false positive 与 CPU 浪费)。
+/// 返回含敏感字段的工具错误，验证失败文本在传播前也会脱敏。
 struct ErrLeakyTool {
     name: String,
     err: ToolError,
@@ -493,12 +482,8 @@ impl Tool for SleepTool {
 }
 
 #[tokio::test]
-async fn queue_ok_err_branch_synthesizes_error_text_not_rescanned() {
-    // P2-2:`Ok(Err(ToolError::Execution("AKIA...EXAMPLE")))` →
-    // queue.rs:434-457 合成 `ContentBlock::text(e.to_string())`,**不调** sanitize。
-    // 错误文本里碰巧含假 key 字面量(用户编的错误消息可能塞了上下文),但
-    // 不应触发脱敏 —— 否则会产生"`ToolError::Display` 里有 AKIA 字面量
-    // 也被脱敏"的反直觉行为。
+async fn queue_tool_error_text_is_redacted() {
+    // 修复原因：工具失败信息也可能包含凭据，必须在事件和后置钩子接收前脱敏。
     let leaky: Arc<dyn Tool> = Arc::new(ErrLeakyTool {
         name: "err_leak".into(),
         err: ToolError::Execution("simulated failure with API_KEY=hunter2 context".into()),
@@ -514,15 +499,11 @@ async fn queue_ok_err_branch_synthesizes_error_text_not_rescanned() {
     assert!(out[0].is_error);
     match &out[0].content[0] {
         ContentBlock::Text { text } => {
-            // 合成文本里含原始 "API_KEY=hunter2"(不应被脱敏)
             assert!(
-                text.contains("API_KEY=hunter2"),
-                "synthesized error text must NOT be re-scanned; got: {text}"
+                text.contains("API_KEY=[REDACTED]"),
+                "错误文本应脱敏: {text}"
             );
-            assert!(
-                !text.contains("[REDACTED]"),
-                "synthesized error text must NOT contain REDACTED marker; got: {text}"
-            );
+            assert!(!text.contains("hunter2"), "错误文本不得泄露凭据: {text}");
         }
         _ => panic!("expected Text"),
     }
@@ -530,8 +511,7 @@ async fn queue_ok_err_branch_synthesizes_error_text_not_rescanned() {
 
 #[tokio::test]
 async fn queue_timeout_branch_synthesizes_error_text_not_rescanned() {
-    // P2-1:timeout 分支合成的 `ContentBlock::text("tool 'sleep_forever' timed out...")`
-    // **不调** sanitize,与 queue.rs:458-485 一致。
+    // 超时分支合成固定错误文本，验证超时状态与工具名。
     let leaky: Arc<dyn Tool> = Arc::new(SleepTool {
         name: "sleep_forever".into(),
     });

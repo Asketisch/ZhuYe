@@ -430,7 +430,7 @@ fn rollout_ctx(ctx: &ToolContext) -> Option<(std::path::PathBuf, zhuye_protocol:
     let sid = std::env::var("ZHUYE_SESSION_ID")
         .ok()
         .and_then(|s| uuid::Uuid::parse_str(&s).ok())
-        .map_or_else(|| ctx.session_id, zhuye_protocol::ThreadId);
+        .map_or(ctx.session_id, zhuye_protocol::ThreadId);
     Some((base, sid))
 }
 
