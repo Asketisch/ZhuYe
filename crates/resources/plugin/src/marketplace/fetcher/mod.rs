@@ -65,6 +65,8 @@ pub struct MarketplaceFetchRouter {
     directory: DirectoryFetcher,
     url: UrlFetcher,
     github: GithubFetcher,
+    #[cfg(test)]
+    allow_loopback: bool,
 }
 
 impl MarketplaceFetchRouter {
@@ -75,6 +77,16 @@ impl MarketplaceFetchRouter {
             directory: DirectoryFetcher,
             url: UrlFetcher,
             github: GithubFetcher,
+            #[cfg(test)]
+            allow_loopback: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_local_test() -> Self {
+        Self {
+            allow_loopback: true,
+            ..Self::new()
         }
     }
 
@@ -86,7 +98,15 @@ impl MarketplaceFetchRouter {
             MarketplaceSource::Git { .. } => self.git.fetch(source, dest).await,
             MarketplaceSource::File { .. } => self.file.fetch(source, dest).await,
             MarketplaceSource::Directory { .. } => self.directory.fetch(source, dest).await,
-            MarketplaceSource::Url { .. } => self.url.fetch(source, dest).await,
+            MarketplaceSource::Url { url, headers } => {
+                #[cfg(test)]
+                if self.allow_loopback {
+                    UrlFetcher::download_and_write(url, headers, dest, source, true).await?;
+                    return Ok(dest.to_path_buf());
+                }
+                let _ = (url, headers);
+                self.url.fetch(source, dest).await
+            }
             MarketplaceSource::Github { .. } => self.github.fetch(source, dest).await,
         }
     }
@@ -97,7 +117,15 @@ impl MarketplaceFetchRouter {
             MarketplaceSource::Git { .. } => self.git.update(source, dest).await,
             MarketplaceSource::File { .. } => self.file.update(source, dest).await,
             MarketplaceSource::Directory { .. } => self.directory.update(source, dest).await,
-            MarketplaceSource::Url { .. } => self.url.update(source, dest).await,
+            MarketplaceSource::Url { url, headers } => {
+                #[cfg(test)]
+                if self.allow_loopback {
+                    UrlFetcher::download_and_write(url, headers, dest, source, true).await?;
+                    return Ok(());
+                }
+                let _ = (url, headers);
+                self.url.update(source, dest).await
+            }
             MarketplaceSource::Github { .. } => self.github.update(source, dest).await,
         }
     }

@@ -744,25 +744,7 @@ impl SubAgentFactory {
             .transpose()
             .map_err(|error| SubAgentError::SpawnFailed(error.to_string()))?;
 
-        // 修复原因/依据：原 fetch_add(1) 在并发尖峰下可能使 AtomicU8 回绕到 0 绕过上限；
-        // 用 compare_exchange_weak 循环替代 fetch_update（兼顾 MSRV 1.89 与新版 rustc 弃用检查），达到 MAX_DEPTH 即拒绝写入。
-        let mut cur = self.in_flight.load(Ordering::SeqCst);
-        loop {
-            if cur >= crate::MAX_DEPTH {
-                return Err(SubAgentError::MaxDepthExceeded {
-                    max: crate::MAX_DEPTH,
-                });
-            }
-            match self.in_flight.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        try_acquire_in_flight(&self.in_flight)?;
         // 从占位起就由 guard 管理,spawn 在任何 await 处被取消都释放槽位。
         let mut reservation = CleanupGuard {
             in_flight: Some(Arc::clone(&self.in_flight)),
@@ -1075,13 +1057,7 @@ impl SubAgentFactory {
             .map(|b| b.reserve_subagent())
             .transpose()
             .map_err(|e| SubAgentError::SpawnFailed(e.to_string()))?;
-        let prev = self.in_flight.fetch_add(1, Ordering::SeqCst);
-        if prev >= crate::MAX_DEPTH {
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            return Err(SubAgentError::MaxDepthExceeded {
-                max: crate::MAX_DEPTH,
-            });
-        }
+        try_acquire_in_flight(&self.in_flight)?;
         let mut reservation = CleanupGuard {
             in_flight: Some(self.in_flight.clone()),
             status_slot: None,
@@ -1232,6 +1208,24 @@ impl std::fmt::Debug for SpawnedChild {
         f.debug_struct("SpawnedChild")
             .field("session_id", &self.session_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// 修复原因/依据：原 fetch_add(1) 在并发尖峰下可能使 AtomicU8 回绕到 0 绕过上限；
+/// 用 compare_exchange_weak 循环替代 fetch_update（兼顾 MSRV 1.89 与新版 rustc 弃用检查），
+/// 达到 `MAX_DEPTH` 即拒绝写入。
+fn try_acquire_in_flight(in_flight: &AtomicU8) -> Result<(), SubAgentError> {
+    let mut cur = in_flight.load(Ordering::SeqCst);
+    loop {
+        if cur >= crate::MAX_DEPTH {
+            return Err(SubAgentError::MaxDepthExceeded {
+                max: crate::MAX_DEPTH,
+            });
+        }
+        match in_flight.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(()),
+            Err(actual) => cur = actual,
+        }
     }
 }
 

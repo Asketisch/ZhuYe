@@ -326,7 +326,101 @@ impl HostHttpConfig {
     }
 }
 
-/// 在宿主侧执行经过域名白名单、方法规范与体积上限约束的同步 HTTP 请求。
+/// 计算 URL 的规范源（协议、小写主机、默认或显式端口），用于判断重定向是否跨域。
+fn url_origin(url: &reqwest::Url) -> (String, String, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
+/// 判断请求头在跨域重定向后是否允许继续透传。
+///
+/// 修复原因/依据：跨域跳转若继续携带 `Authorization` / `Cookie` / `x-api-key`
+/// 或其他自定义敏感头，会导致凭据泄漏给第三方域名；仅保留无凭据语义的基础协商头。
+fn is_cross_origin_safe_header(lower_name: &str, keep_body: bool) -> bool {
+    matches!(
+        lower_name,
+        "accept" | "accept-language" | "accept-encoding" | "user-agent"
+    ) || (keep_body && matches!(lower_name, "content-type" | "content-language"))
+}
+
+/// 判断策略是否通过显式 IP 字面量精确放行目标地址（不支持通配/AllowAll 隐式放行内网）。
+fn is_explicit_ip_allowlisted(policy: &EgressPolicy, ip: &std::net::IpAddr) -> bool {
+    match policy {
+        EgressPolicy::Allowlist { domains } => domains.iter().any(|entry| {
+            zhuye_tools::builtins::web::url_safety::parse_ip_literal(entry)
+                .is_some_and(|allowed| allowed == *ip)
+        }),
+        EgressPolicy::DenyAll | EgressPolicy::AllowAll => false,
+    }
+}
+
+/// 校验目标 URL 语法、协议与域名白名单，再执行 IP/DNS SSRF 防护并返回需钉定的解析地址。
+async fn validate_and_resolve_url(
+    url: &reqwest::Url,
+    policy: &EgressPolicy,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+    use zhuye_tools::builtins::web::url_safety::{
+        is_blocked_host, is_blocked_ip, is_metadata_or_link_local_ip, parse_ip_literal,
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("仅允许 http/https URL，收到: {url}"));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(format!("无法解析 URL 主机名: {url}"));
+    };
+    let decision = policy.check(host);
+    if !decision.allowed {
+        return Err(format!("host-http 出站拦截: {}", decision.reason));
+    }
+    if let Some(ip) = parse_ip_literal(host) {
+        // 云元数据与链路本地地址即使出现在显式白名单中也必须无条件阻断。
+        if is_metadata_or_link_local_ip(&ip) {
+            return Err(format!("host-http 拒绝云元数据/链路本地地址: {ip}"));
+        }
+        if is_blocked_ip(&ip) && !is_explicit_ip_allowlisted(policy, &ip) {
+            return Err(format!("host-http 拒绝内网/保留地址: {ip}"));
+        }
+        return Ok(None);
+    }
+    if is_blocked_host(host) {
+        return Err(format!("host-http 拒绝受禁主机名: {host}"));
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("host-http DNS 解析失败 {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("host-http DNS 解析结果为空: {host}"));
+    }
+    for addr in &addrs {
+        // 域名解析结果一律禁止落入内网/保留/元数据段，防止 DNS rebinding 绕过白名单。
+        if is_blocked_ip(&addr.ip()) {
+            return Err(format!(
+                "host-http 拒绝解析到内网/保留地址: {host} -> {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(Some((host.to_string(), addrs)))
+}
+
+/// 在临时单线程 tokio runtime 中执行异步 HTTP 任务。
+fn run_in_temp_rt<F>(fut: F) -> Result<String, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化 HTTP runtime 失败: {e}"))?;
+    rt.block_on(fut)
+}
+
+/// 在宿主侧执行经过域名白名单、SSRF 防护、方法规范与体积上限约束的同步 HTTP 请求。
 pub fn execute_host_http(
     cfg: &HostHttpConfig,
     method: &str,
@@ -334,22 +428,18 @@ pub fn execute_host_http(
     headers_json: &str,
     body: &str,
 ) -> Result<String, String> {
-    let check_url = |target: &str| -> Result<reqwest::Url, String> {
-        let parsed = reqwest::Url::parse(target)
-            .map_err(|e| format!("host-http URL 解析失败 {target}: {e}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(format!("仅允许 http/https URL，收到: {target}"));
-        }
-        let Some(host) = parsed.host_str() else {
-            return Err(format!("无法解析 URL 主机名: {target}"));
-        };
-        let decision = cfg.policy.check(host);
-        if !decision.allowed {
-            return Err(format!("host-http 出站拦截: {}", decision.reason));
-        }
-        Ok(parsed)
+    let initial_url =
+        reqwest::Url::parse(url).map_err(|e| format!("host-http URL 解析失败 {url}: {e}"))?;
+    if !matches!(initial_url.scheme(), "http" | "https") {
+        return Err(format!("仅允许 http/https URL，收到: {url}"));
+    }
+    let Some(initial_host) = initial_url.host_str() else {
+        return Err(format!("无法解析 URL 主机名: {url}"));
     };
-    let initial_url = check_url(url)?;
+    let decision = cfg.policy.check(initial_host);
+    if !decision.allowed {
+        return Err(format!("host-http 出站拦截: {}", decision.reason));
+    }
 
     let req_method = match method.trim().to_ascii_uppercase().as_str() {
         "GET" => reqwest::Method::GET,
@@ -391,104 +481,257 @@ pub fn execute_host_http(
     let body_owned = body.to_string();
     let policy = cfg.policy.clone();
 
-    // 在独立单线程 tokio runtime 执行短 HTTP，避免阻塞调用方现有 worker 线程或死锁 current_thread 测试。
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("初始化 HTTP runtime 失败: {e}"))?;
+    let fut = execute_host_http_async(
+        initial_url,
+        req_method,
+        extra_headers,
+        body_owned,
+        policy,
+        timeout,
+        max_bytes,
+    );
 
-    rt.block_on(async move {
-        // 修复原因/依据：禁用自动重定向并逐跳校验白名单（防 302 跳转至内网/未授权域名），
-        // 同时改用 chunk 流式读取并在 max_bytes+1 处立即中止（防 OOM）。
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("构造 HTTP client 失败: {e}"))?;
-        let mut current_url = initial_url;
-        let mut current_method = req_method;
-        let mut current_body = body_owned;
-        let resp = {
-            let mut final_resp = None;
-            for _hop in 0..=5 {
-                let mut builder = client.request(current_method.clone(), current_url.clone());
-                for (k, v) in &extra_headers {
-                    builder = builder.header(k, v);
+    // 修复原因/依据：WASM 宿主函数常运行在 `spawn_blocking` 或测试 `current_thread` 运行时内；
+    // 直接嵌套 `block_on` 会触发 tokio panic。无运行时上下文时直接在本线程运行，
+    // 处于任意运行时上下文内时通过 `std::thread::scope` 隔离到独立线程执行临时 runtime。
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(move || run_in_temp_rt(fut))
+                .join()
+                .unwrap_or_else(|_| Err("host-http 异步执行线程 panic".to_string()))
+        })
+    } else {
+        run_in_temp_rt(fut)
+    }
+}
+
+async fn execute_host_http_async(
+    initial_url: reqwest::Url,
+    req_method: reqwest::Method,
+    mut active_headers: BTreeMap<String, String>,
+    mut current_body: String,
+    policy: EgressPolicy,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String, String> {
+    // 修复原因/依据：禁用自动重定向并逐跳执行 SSRF/白名单/DNS 钉定校验，
+    // 同时仅在同一请求周期内复用 base_client（避免跨已销毁测试 runtime 复用连接池）。
+    let base_client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("构造 HTTP client 失败: {e}"))?;
+    let mut current_url = initial_url;
+    let mut current_method = req_method;
+    let resp = {
+        let mut final_resp = None;
+        for _hop in 0..=5 {
+            let pin = validate_and_resolve_url(&current_url, &policy).await?;
+            let req_client = match pin {
+                Some((domain, addrs)) => reqwest::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(&domain, &addrs)
+                    .build()
+                    .map_err(|e| format!("构造钉定 HTTP client 失败: {e}"))?,
+                None => base_client.clone(),
+            };
+            let mut builder = req_client
+                .request(current_method.clone(), current_url.clone())
+                .timeout(timeout);
+            for (k, v) in &active_headers {
+                builder = builder.header(k, v);
+            }
+            if !current_body.is_empty() {
+                builder = builder.body(current_body.clone());
+            }
+            let r = builder
+                .send()
+                .await
+                .map_err(|e| format!("host-http 请求失败: {e}"))?;
+            if r.status().is_redirection()
+                && let Some(loc) = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                let next = current_url
+                    .join(loc)
+                    .map_err(|e| format!("host-http 重定向 URL 无效: {e}"))?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(format!("host-http 拒绝非 http/https 重定向: {next}"));
                 }
-                if !current_body.is_empty() {
-                    builder = builder.body(current_body.clone());
+                if current_url.scheme() == "https" && next.scheme() == "http" {
+                    return Err("host-http 拒绝 https 降级重定向至 http".to_string());
                 }
-                let r = builder
-                    .send()
-                    .await
-                    .map_err(|e| format!("host-http 请求失败: {e}"))?;
-                if r.status().is_redirection()
-                    && let Some(loc) = r
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                {
-                    let next = current_url
-                        .join(loc)
-                        .map_err(|e| format!("host-http 重定向 URL 无效: {e}"))?;
-                    if !matches!(next.scheme(), "http" | "https") {
-                        return Err(format!("host-http 拒绝非 http/https 重定向: {next}"));
-                    }
-                    let Some(host) = next.host_str() else {
-                        return Err(format!("host-http 重定向缺少 host: {next}"));
-                    };
-                    let dec = policy.check(host);
-                    if !dec.allowed {
-                        return Err(format!("host-http 重定向被拦截: {}", dec.reason));
-                    }
-                    if matches!(r.status().as_u16(), 303)
-                        || (matches!(r.status().as_u16(), 301 | 302)
-                            && current_method == reqwest::Method::POST)
-                    {
+                let Some(host) = next.host_str() else {
+                    return Err(format!("host-http 重定向缺少 host: {next}"));
+                };
+                let dec = policy.check(host);
+                if !dec.allowed {
+                    return Err(format!("host-http 重定向被拦截: {}", dec.reason));
+                }
+                let status_code = r.status().as_u16();
+                // 303 按 RFC 9110 规范保留 HEAD 方法，其余方法转为 GET 并清空请求体。
+                if status_code == 303 {
+                    if current_method != reqwest::Method::HEAD {
                         current_method = reqwest::Method::GET;
-                        current_body.clear();
                     }
-                    current_url = next;
-                    continue;
+                    current_body.clear();
+                } else if matches!(status_code, 301 | 302)
+                    && current_method == reqwest::Method::POST
+                {
+                    current_method = reqwest::Method::GET;
+                    current_body.clear();
                 }
-                final_resp = Some(r);
-                break;
+                if url_origin(&current_url) != url_origin(&next) {
+                    let keep_body = !current_body.is_empty();
+                    active_headers.retain(|k, _| {
+                        is_cross_origin_safe_header(&k.trim().to_ascii_lowercase(), keep_body)
+                    });
+                } else if current_body.is_empty() {
+                    active_headers.retain(|k, _| {
+                        !matches!(
+                            k.trim().to_ascii_lowercase().as_str(),
+                            "content-type" | "content-language"
+                        )
+                    });
+                }
+                current_url = next;
+                continue;
             }
-            final_resp.ok_or_else(|| "host-http 重定向次数超过上限".to_string())?
+            final_resp = Some(r);
+            break;
+        }
+        final_resp.ok_or_else(|| "host-http 重定向次数超过上限".to_string())?
+    };
+    let status = resp.status().as_u16();
+    let mut resp_headers = serde_json::Map::new();
+    for (k, v) in resp.headers() {
+        if let Ok(s) = v.to_str() {
+            resp_headers.insert(
+                k.as_str().to_string(),
+                serde_json::Value::String(s.to_string()),
+            );
+        }
+    }
+    let mut raw_bytes = Vec::new();
+    let mut truncated = false;
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取 host-http 响应体失败: {e}"))?
+    {
+        let remaining = max_bytes.saturating_sub(raw_bytes.len());
+        if chunk.len() > remaining {
+            raw_bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let body_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    serde_json::to_string(&serde_json::json!({
+        "status": status,
+        "headers": resp_headers,
+        "body": body_text,
+        "truncated": truncated,
+    }))
+    .map_err(|e| format!("序列化 host-http 响应失败: {e}"))
+}
+
+#[cfg(test)]
+mod host_http_security_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn host_http_blocks_metadata_even_if_allowlisted_and_blocks_private_on_allow_all() {
+        let meta_cfg = HostHttpConfig::allowlist(vec!["169.254.169.254".into()]);
+        assert!(
+            execute_host_http(&meta_cfg, "GET", "http://169.254.169.254/latest", "{}", "").is_err()
+        );
+        let open_cfg = HostHttpConfig {
+            policy: EgressPolicy::AllowAll,
+            ..Default::default()
         };
-        let status = resp.status().as_u16();
-        let mut resp_headers = serde_json::Map::new();
-        for (k, v) in resp.headers() {
-            if let Ok(s) = v.to_str() {
-                resp_headers.insert(
-                    k.as_str().to_string(),
-                    serde_json::Value::String(s.to_string()),
-                );
-            }
-        }
-        let mut raw_bytes = Vec::new();
-        let mut truncated = false;
-        let mut resp = resp;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("读取 host-http 响应体失败: {e}"))?
-        {
-            let remaining = max_bytes.saturating_sub(raw_bytes.len());
-            if chunk.len() > remaining {
-                raw_bytes.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
-                break;
-            }
-            raw_bytes.extend_from_slice(&chunk);
-        }
-        let body_text = String::from_utf8_lossy(&raw_bytes).into_owned();
-        serde_json::to_string(&serde_json::json!({
-            "status": status,
-            "headers": resp_headers,
-            "body": body_text,
-            "truncated": truncated,
-        }))
-        .map_err(|e| format!("序列化 host-http 响应失败: {e}"))
-    })
+        assert!(execute_host_http(&open_cfg, "GET", "http://127.0.0.1:9/", "{}", "").is_err());
+        assert!(execute_host_http(&open_cfg, "GET", "http://10.0.0.1/", "{}", "").is_err());
+    }
+
+    #[test]
+    fn host_http_cross_origin_redirect_strips_sensitive_headers_and_303_preserves_head() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let captured_target = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_bg = captured_target.clone();
+        let target_thread = std::thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            *captured_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_thread = std::thread::spawn(move || {
+            let (mut s, _) = origin.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 303 See Other\r\nLocation: http://{target_addr}/done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        // 两个回环地址端口不同，属于跨域重定向（origin 含端口）。
+        let cfg = HostHttpConfig::allowlist(vec!["127.0.0.1".into()]);
+        let headers = serde_json::json!({
+            "Authorization": "Bearer top-secret",
+            "Cookie": "sid=abc",
+            "X-Api-Key": "secret-key",
+            "X-Custom": "drop-me",
+            "Accept": "text/plain"
+        })
+        .to_string();
+        let raw = execute_host_http(
+            &cfg,
+            "HEAD",
+            &format!("http://{origin_addr}/start"),
+            &headers,
+            "",
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["status"], 200);
+
+        origin_thread.join().unwrap();
+        target_thread.join().unwrap();
+        let seen = captured_target.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            seen.starts_with("head /done http/1.1\r\n"),
+            "应保留 HEAD: {seen}"
+        );
+        assert!(
+            !seen.contains("top-secret"),
+            "跨域不得转发 Authorization: {seen}"
+        );
+        assert!(!seen.contains("sid=abc"), "跨域不得转发 Cookie: {seen}");
+        assert!(
+            !seen.contains("secret-key"),
+            "跨域不得转发 X-Api-Key: {seen}"
+        );
+        assert!(
+            !seen.contains("drop-me"),
+            "跨域不得转发非安全自定义头: {seen}"
+        );
+        assert!(
+            seen.contains("accept: text/plain"),
+            "应保留安全协商头: {seen}"
+        );
+    }
 }

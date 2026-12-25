@@ -468,19 +468,70 @@ impl PyZhuye {
                     }
                     "turn_aborted" => {
                         stream_ended_with_terminal = true;
-                        let reason = msg
-                            .get_item("reason")
-                            .ok()
-                            .flatten()
-                            .and_then(|v| v.extract::<String>().ok())
-                            .unwrap_or_default();
-                        if !reason.is_empty() {
-                            status = format!("aborted:{reason}");
-                            if last_error.is_none() {
-                                last_error = Some(reason);
+                        let reason_obj = msg.get_item("reason").ok().flatten();
+                        // 修复原因/依据：TurnAborted.reason 序列化为 serde-tagged 对象
+                        //（{"type":"user_interrupt"|"shutdown"|"error", "code":..., "message":...}），
+                        // 原 extract::<String>() 恒失败导致 AbortReason::Error 被静默降级为 "aborted"。
+                        let parsed_reason = if let Some(ref v) = reason_obj {
+                            if let Ok(d) = v.cast::<PyDict>() {
+                                let kind = d
+                                    .get_item("type")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|t| t.extract::<String>().ok())
+                                    .unwrap_or_default();
+                                if kind == "error" {
+                                    let code = d
+                                        .get_item("code")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|c| c.extract::<String>().ok())
+                                        .unwrap_or_default();
+                                    let message = d
+                                        .get_item("message")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|m| m.extract::<String>().ok())
+                                        .unwrap_or_default();
+                                    let detail = if !code.is_empty() && !message.is_empty() {
+                                        format!("{code}: {message}")
+                                    } else if !message.is_empty() {
+                                        message
+                                    } else if !code.is_empty() {
+                                        code
+                                    } else {
+                                        "turn aborted with error".to_string()
+                                    };
+                                    Some(("error".to_string(), Some(detail)))
+                                } else if !kind.is_empty() {
+                                    Some((format!("aborted:{kind}"), None))
+                                } else {
+                                    None
+                                }
+                            } else if let Ok(s) = v.extract::<String>() {
+                                if !s.is_empty() {
+                                    Some((format!("aborted:{s}"), None))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
                         } else {
-                            status = "aborted".to_string();
+                            None
+                        };
+                        match parsed_reason {
+                            Some((st, err_opt)) => {
+                                status = st;
+                                if let Some(detail) = err_opt
+                                    && last_error.is_none()
+                                {
+                                    last_error = Some(detail);
+                                }
+                            }
+                            None => {
+                                status = "aborted".to_string();
+                            }
                         }
                         break;
                     }
@@ -488,9 +539,13 @@ impl PyZhuye {
                 }
             }
         }
-        // 修复原因/依据：与 run() 保持一致，若仅收到 error/非成功终态而未正常收尾，不得伪装为 status="success"。
-        if !stream_ended_with_terminal && last_error.is_some() {
+        // 修复原因/依据：与 run()/drain_to_completion 保持一致，若流在无终态事件下静默结束
+        // 或仅收到 error 事件，不得伪装为 status="success"。
+        if !stream_ended_with_terminal {
             status = "error".to_string();
+            if last_error.is_none() {
+                last_error = Some("event stream closed without terminal event".to_string());
+            }
         }
         if status == "error"
             || (status != "success"

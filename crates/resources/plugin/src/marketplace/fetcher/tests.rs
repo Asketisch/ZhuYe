@@ -326,13 +326,14 @@ async fn url_fetcher_writes_manifest_from_endpoint() {
 
     let dest_dir = TempDir::new().unwrap();
     let dest = dest_dir.path().join("mkt");
-    let fetcher = UrlFetcher;
+    let url = format!("{}/marketplace.json", server.uri());
     let source = MarketplaceSource::Url {
-        url: format!("{}/marketplace.json", server.uri()),
+        url: url.clone(),
         headers: Default::default(),
     };
-    let got = fetcher.fetch(&source, &dest).await.unwrap();
-    assert_eq!(got, dest);
+    UrlFetcher::download_and_write(&url, &Default::default(), &dest, &source, true)
+        .await
+        .unwrap();
     let body = fs::read_to_string(dest.join(".claude-plugin").join("marketplace.json")).unwrap();
     assert!(body.contains("http-mkt"));
 }
@@ -353,14 +354,16 @@ async fn url_fetcher_sends_headers() {
 
     let dest_dir = TempDir::new().unwrap();
     let dest = dest_dir.path().join("mkt");
-    let fetcher = UrlFetcher;
     let mut headers = std::collections::BTreeMap::new();
     headers.insert("X-ZhuYe".into(), "test-value".into());
+    let url = format!("{}/m.json", server.uri());
     let source = MarketplaceSource::Url {
-        url: format!("{}/m.json", server.uri()),
-        headers,
+        url: url.clone(),
+        headers: headers.clone(),
     };
-    fetcher.fetch(&source, &dest).await.unwrap();
+    UrlFetcher::download_and_write(&url, &headers, &dest, &source, true)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -373,12 +376,14 @@ async fn url_fetcher_propagates_4xx() {
 
     let dest_dir = TempDir::new().unwrap();
     let dest = dest_dir.path().join("mkt");
-    let fetcher = UrlFetcher;
+    let url = format!("{}/missing.json", server.uri());
     let source = MarketplaceSource::Url {
-        url: format!("{}/missing.json", server.uri()),
+        url: url.clone(),
         headers: Default::default(),
     };
-    let err = fetcher.fetch(&source, &dest).await.unwrap_err();
+    let err = UrlFetcher::download_and_write(&url, &Default::default(), &dest, &source, true)
+        .await
+        .unwrap_err();
     match err {
         PluginError::Http(msg) => assert!(msg.contains("404"), "got: {msg}"),
         other => panic!("expected Http, got {other:?}"),
@@ -395,16 +400,76 @@ async fn url_fetcher_propagates_5xx() {
 
     let dest_dir = TempDir::new().unwrap();
     let dest = dest_dir.path().join("mkt");
-    let fetcher = UrlFetcher;
+    let url = format!("{}/server-error", server.uri());
     let source = MarketplaceSource::Url {
-        url: format!("{}/server-error", server.uri()),
+        url: url.clone(),
         headers: Default::default(),
     };
-    let err = fetcher.fetch(&source, &dest).await.unwrap_err();
+    let err = UrlFetcher::download_and_write(&url, &Default::default(), &dest, &source, true)
+        .await
+        .unwrap_err();
     match err {
         PluginError::Http(msg) => assert!(msg.contains("500"), "got: {msg}"),
         other => panic!("expected Http, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn url_fetcher_blocks_loopback_and_non_http_by_default() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+
+    let dest_dir = TempDir::new().unwrap();
+    let dest = dest_dir.path().join("mkt");
+    let fetcher = UrlFetcher;
+    let loopback_src = MarketplaceSource::Url {
+        url: format!("{}/m.json", server.uri()),
+        headers: Default::default(),
+    };
+    assert!(matches!(
+        fetcher.fetch(&loopback_src, &dest).await.unwrap_err(),
+        PluginError::Http(_)
+    ));
+    let file_src = MarketplaceSource::Url {
+        url: "file:///etc/passwd".into(),
+        headers: Default::default(),
+    };
+    assert!(matches!(
+        fetcher.fetch(&file_src, &dest).await.unwrap_err(),
+        PluginError::Http(_)
+    ));
+}
+
+#[tokio::test]
+async fn url_fetcher_invalid_json_preserves_existing_dest() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not-valid-json{"))
+        .mount(&server)
+        .await;
+
+    let dest_dir = TempDir::new().unwrap();
+    let dest = dest_dir.path().join("mkt");
+    let old_file = dest.join(".claude-plugin").join("marketplace.json");
+    fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    fs::write(&old_file, r#"{"name":"keep-me"}"#).unwrap();
+
+    let url = format!("{}/bad.json", server.uri());
+    let source = MarketplaceSource::Url {
+        url: url.clone(),
+        headers: Default::default(),
+    };
+    let err = UrlFetcher::download_and_write(&url, &Default::default(), &dest, &source, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PluginError::Validation(_)), "got: {err:?}");
+    assert_eq!(
+        fs::read_to_string(&old_file).unwrap(),
+        r#"{"name":"keep-me"}"#
+    );
 }
 
 #[test]
@@ -478,7 +543,7 @@ async fn router_dispatches_url_to_url_fetcher() {
 
     let dest_dir = TempDir::new().unwrap();
     let dest = dest_dir.path().join("mkt");
-    let router = MarketplaceFetchRouter::new();
+    let router = MarketplaceFetchRouter::new_for_local_test();
     let source = MarketplaceSource::Url {
         url: format!("{}/anything", server.uri()),
         headers: Default::default(),

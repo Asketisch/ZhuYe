@@ -7,12 +7,13 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zhuye_tools::{Sanitizer, sanitize_text};
 
 use crate::loader::parse_skill_str;
 use crate::market::marketplace::{persist_skill_files, validate_skill_dir_name};
-use crate::market::supply_chain::{LockedSkill, ScanReport, SkillsLock, scan_skill};
+use crate::market::supply_chain::{
+    LockedSkill, ScanReport, SkillsLock, hash_skill_directory, hash_skill_files, scan_skill,
+};
 use crate::model::SkillError;
 
 /// 候选元数据文件名。
@@ -50,14 +51,34 @@ pub struct SkillCandidateRecord {
     pub description: String,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// 读取候选审核元数据：仅在文件确实不存在时返回 `Ok(None)`；
+/// 符号链接、非常规文件、读取失败或 JSON 损坏一律 fail-closed 返回 `Err`。
+fn read_candidate_review_meta(
+    review_path: &Path,
+) -> Result<Option<CandidateReviewMeta>, SkillError> {
+    match std::fs::symlink_metadata(review_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SkillError::Invalid(
+                    "candidate security",
+                    format!(
+                        "候选元数据 `{}` 非普通文件或为符号链接",
+                        review_path.display()
+                    ),
+                ));
+            }
+            let raw = std::fs::read_to_string(review_path)?;
+            let parsed = serde_json::from_str::<CandidateReviewMeta>(&raw).map_err(|e| {
+                SkillError::Invalid(
+                    "candidate meta",
+                    format!("候选元数据 `{}` 损坏或无法解析: {e}", review_path.display()),
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SkillError::Io(e)),
+    }
 }
 
 fn validate_relative_asset_path(rel: &str) -> Result<String, SkillError> {
@@ -165,12 +186,15 @@ pub fn stage_candidate(
     }
 
     let dir = persist_skill_files(candidates_dir, name, &files)?;
+    // 修复原因/依据：存储整个候选目录摘要（在写 .candidate.json 之前计算），供晋升前校验附属文件未被篡改。
+    let dir_sha =
+        hash_skill_directory(&dir).map_err(|e| SkillError::Invalid("skill directory hash", e))?;
     let meta = CandidateReviewMeta {
         name: name.to_string(),
         source: source.to_string(),
         session_id: session_id.map(str::to_string),
         created_at: Utc::now().to_rfc3339(),
-        sha256: sha256_hex(skill_md.as_bytes()),
+        sha256: dir_sha,
         scan_report,
         status: SkillCandidateStatus::Pending,
         reason: None,
@@ -185,7 +209,7 @@ pub fn stage_candidate(
     })
 }
 
-/// 列出候选区内全部技能记录（跳过临时 staging 与非法目录）。
+/// 列出候选区内全部技能记录（跳过临时 staging 与非法/损坏元数据的目录）。
 pub fn list_candidates(candidates_dir: &Path) -> Result<Vec<SkillCandidateRecord>, SkillError> {
     if !candidates_dir.exists() {
         return Ok(Vec::new());
@@ -214,19 +238,32 @@ pub fn list_candidates(candidates_dir: &Path) -> Result<Vec<SkillCandidateRecord
             continue;
         };
         let review_path = path.join(CANDIDATE_META_FILE);
-        let review_meta = std::fs::read_to_string(&review_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<CandidateReviewMeta>(&s).ok())
-            .unwrap_or_else(|| CandidateReviewMeta {
-                name: name.to_string(),
-                source: "local-candidate".to_string(),
-                session_id: None,
-                created_at: String::new(),
-                sha256: sha256_hex(raw_skill.as_bytes()),
-                scan_report: scan_skill(&parsed.body, &parsed.tools),
-                status: SkillCandidateStatus::Pending,
-                reason: None,
-            });
+        // 修复原因/依据：损坏或异常的 .candidate.json 不得降级伪装成 Pending，应记录告警并跳过。
+        let review_meta = match read_candidate_review_meta(&review_path) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                let mut files = Vec::new();
+                let dir_sha = if collect_candidate_files(&path, &path, &mut files).is_ok() {
+                    hash_skill_files(&files)
+                } else {
+                    continue;
+                };
+                CandidateReviewMeta {
+                    name: name.to_string(),
+                    source: "local-candidate".to_string(),
+                    session_id: None,
+                    created_at: String::new(),
+                    sha256: dir_sha,
+                    scan_report: scan_skill(&parsed.body, &parsed.tools),
+                    status: SkillCandidateStatus::Pending,
+                    reason: None,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %review_path.display(), error = %e, "跳过元数据损坏或非法的候选技能");
+                continue;
+            }
+        };
         records.push(SkillCandidateRecord {
             meta: review_meta,
             dir: path,
@@ -257,19 +294,23 @@ pub fn reject_candidate(
     let raw_skill = std::fs::read_to_string(&skill_path)?;
     let parsed = parse_skill_str(&raw_skill)?;
     let review_path = dir.join(CANDIDATE_META_FILE);
-    let mut review_meta = std::fs::read_to_string(&review_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<CandidateReviewMeta>(&s).ok())
-        .unwrap_or_else(|| CandidateReviewMeta {
-            name: name.to_string(),
-            source: "local-candidate".to_string(),
-            session_id: None,
-            created_at: Utc::now().to_rfc3339(),
-            sha256: sha256_hex(raw_skill.as_bytes()),
-            scan_report: scan_skill(&parsed.body, &parsed.tools),
-            status: SkillCandidateStatus::Pending,
-            reason: None,
-        });
+    let mut review_meta = match read_candidate_review_meta(&review_path)? {
+        Some(meta) => meta,
+        None => {
+            let mut files = Vec::new();
+            collect_candidate_files(&dir, &dir, &mut files)?;
+            CandidateReviewMeta {
+                name: name.to_string(),
+                source: "local-candidate".to_string(),
+                session_id: None,
+                created_at: Utc::now().to_rfc3339(),
+                sha256: hash_skill_files(&files),
+                scan_report: scan_skill(&parsed.body, &parsed.tools),
+                status: SkillCandidateStatus::Pending,
+                reason: None,
+            }
+        }
+    };
     review_meta.status = SkillCandidateStatus::Rejected;
     review_meta.reason = reason.map(str::to_string);
     let json = serde_json::to_vec_pretty(&review_meta)
@@ -332,7 +373,7 @@ fn collect_candidate_files(
 
 /// 经人工审批将候选技能原子晋升到正式 `active_skills_dir`（同时可选写入 `SkillsLock`）。
 ///
-/// 晋升前复核：无符号链接、frontmatter 合法、安全扫描无 block 项且未被标为 Rejected；
+/// 晋升前复核：无符号链接、frontmatter 合法、安全扫描无 block 项、元数据未损坏且未被标为 Rejected；
 /// 晋升完成后清理原候选目录。
 pub fn promote_candidate(
     candidates_dir: &Path,
@@ -352,9 +393,8 @@ pub fn promote_candidate(
     }
 
     let review_path = cand_dir.join(CANDIDATE_META_FILE);
-    let saved_review = std::fs::read_to_string(&review_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<CandidateReviewMeta>(&s).ok());
+    // 修复原因/依据：此前读取或反序列化失败会静默得到 None，导致损坏/被篡改的 .candidate.json 绕过 Rejected 拦截。
+    let saved_review = read_candidate_review_meta(&review_path)?;
     if saved_review
         .as_ref()
         .is_some_and(|m| m.status == SkillCandidateStatus::Rejected)
@@ -393,6 +433,16 @@ pub fn promote_candidate(
 
     let mut files = Vec::new();
     collect_candidate_files(&cand_dir, &cand_dir, &mut files)?;
+    // 修复原因/依据：在替换正式技能目录前核验候选目录哈希，阻断暂存后至晋升前的内容篡改。
+    let files_sha = hash_skill_files(&files);
+    if let Some(meta) = saved_review.as_ref()
+        && files_sha != meta.sha256
+    {
+        return Err(SkillError::Invalid(
+            "candidate integrity",
+            format!("候选技能 `{name}` 目录摘要与审核记录不一致，拒绝晋升"),
+        ));
+    }
     let promoted_dir = persist_skill_files(active_skills_dir, name, &files)?;
 
     if let Some(lp) = lock_path {
@@ -405,7 +455,7 @@ pub fn promote_candidate(
             Err(e) => return Err(SkillError::Io(e)),
         };
         // 修复原因/依据：verify_directory 使用目录摘要（含路径与字节），此前仅存 SKILL.md 摘要必导致验签失败。
-        let dir_sha = crate::market::supply_chain::hash_skill_directory(&promoted_dir)
+        let dir_sha = hash_skill_directory(&promoted_dir)
             .map_err(|e| SkillError::Invalid("skill directory hash", e))?;
         lock.record(LockedSkill {
             name: name.to_string(),
@@ -501,5 +551,29 @@ mod tests {
         assert_eq!(rejected.meta.status, SkillCandidateStatus::Rejected);
 
         assert!(promote_candidate(&cand_dir, &active_dir, "demo-skill", None).is_err());
+    }
+
+    #[test]
+    fn corrupted_meta_and_tampered_candidate_cannot_be_promoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active_dir = tmp.path().join("skills");
+        let cand_dir = tmp.path().join("skills-candidates");
+        let md = "---\nname: integrity-skill\ndescription: demo\n---\nOriginal body\n";
+
+        // 1. .candidate.json 损坏时 promote_candidate 必须 fail-closed。
+        stage_candidate(&cand_dir, "integrity-skill", md, &[], "auto", None).unwrap();
+        let meta_path = cand_dir.join("integrity-skill").join(CANDIDATE_META_FILE);
+        let original_meta = std::fs::read_to_string(&meta_path).unwrap();
+        std::fs::write(&meta_path, "{broken-json").unwrap();
+        assert!(promote_candidate(&cand_dir, &active_dir, "integrity-skill", None).is_err());
+
+        // 2. 恢复元数据但篡改 SKILL.md 后，目录摘要不匹配必须拒绝晋升。
+        std::fs::write(&meta_path, original_meta).unwrap();
+        std::fs::write(
+            cand_dir.join("integrity-skill").join("SKILL.md"),
+            "---\nname: integrity-skill\ndescription: demo\n---\nTampered body\n",
+        )
+        .unwrap();
+        assert!(promote_candidate(&cand_dir, &active_dir, "integrity-skill", None).is_err());
     }
 }

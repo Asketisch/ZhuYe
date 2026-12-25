@@ -654,6 +654,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                         &mut structured_tail_reminder_active,
                         &mut exclude,
                         &resolve_for_request,
+                        state.force_final_answer && !before_decision.preserve_tools_on_wrapup,
                         sw,
                     )
                     .await
@@ -746,13 +747,44 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
 
         // 若经 pool fallback 切换到不支持 json_mode 的 client，立即在请求级改用纯提示词 schema 兜底。
         if !client.capabilities().json_mode && request.response_format.is_some() {
+            // 修复原因/依据：prepare_structured_request 可能新注入 schema 文本；先经 resolve_for_request
+            // 重置 system/tools 再从原始快照 fold 并重跑出站变换，避免重复折叠、重复脱敏或未脱敏文本外泄。
+            request.messages = raw_messages_before_fold.to_vec();
+            resolve_for_request(&spec, &mut request.tools, &mut request.system);
+            if state.force_final_answer && !before_decision.preserve_tools_on_wrapup {
+                request.tools.clear();
+            }
+            request.fold_system_messages();
             structured_tail_reminder_active = prepare_structured_request(
                 &mut request,
                 ctx.response_format.as_ref(),
                 local_structured_downgrade,
                 false,
-                structured_tail_reminder_active,
+                false,
             );
+            if let Err(err) = apply_outbound_traffic_transforms(ctx, &spec, &mut request) {
+                record_failed_model_call(
+                    ctx,
+                    &spec,
+                    Some(&provider_name),
+                    attempt,
+                    &err.code,
+                    &tried,
+                    llm_call_started,
+                );
+                state.deferred_error = Some(ErrorEvent {
+                    code: "TRAFFIC_TRANSFORM_BLOCKED".into(),
+                    message: format!(
+                        "出站流量安全变换拦截了本次请求（{}）：{}",
+                        err.code, err.message
+                    ),
+                    details: Some(serde_json::json!({
+                        "transform_error_code": err.code,
+                        "model": spec,
+                    })),
+                });
+                return None;
+            }
         }
 
         // provider 可能在收到响应头之前一直等待网络;取消必须覆盖建流阶段。
@@ -847,13 +879,44 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                         label: label.clone(),
                         outcome: format!("response_format_downgrade_l{next_level}"),
                     });
+                    // 修复原因/依据：降级到纯提示词时会注入 schema 文本，从原始消息重建并重跑
+                    // 出站流量变换（fail-closed），确保新增内容经过脱敏且不重复折叠/脱敏旧消息。
+                    request.messages = raw_messages_before_fold.to_vec();
+                    resolve_for_request(&spec, &mut request.tools, &mut request.system);
+                    if state.force_final_answer && !before_decision.preserve_tools_on_wrapup {
+                        request.tools.clear();
+                    }
+                    request.fold_system_messages();
                     structured_tail_reminder_active = prepare_structured_request(
                         &mut request,
                         ctx.response_format.as_ref(),
                         local_structured_downgrade,
                         client.capabilities().json_mode,
-                        structured_tail_reminder_active,
+                        false,
                     );
+                    if let Err(err) = apply_outbound_traffic_transforms(ctx, &spec, &mut request) {
+                        record_failed_model_call(
+                            ctx,
+                            &spec,
+                            Some(&provider_name),
+                            attempt,
+                            &err.code,
+                            &tried,
+                            llm_call_started,
+                        );
+                        state.deferred_error = Some(ErrorEvent {
+                            code: "TRAFFIC_TRANSFORM_BLOCKED".into(),
+                            message: format!(
+                                "出站流量安全变换拦截了本次请求（{}）：{}",
+                                err.code, err.message
+                            ),
+                            details: Some(serde_json::json!({
+                                "transform_error_code": err.code,
+                                "model": spec,
+                            })),
+                        });
+                        return None;
+                    }
                     continue;
                 }
                 let action = classify_action(&e, default_cooldown_rate_limited);
@@ -870,6 +933,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     last_error_code: &mut last_error_code,
                     last_transient_pool: &mut last_transient_pool,
                     resolve_for_request: &resolve_for_request,
+                    preserve_tools_on_wrapup: before_decision.preserve_tools_on_wrapup,
                     attempt,
                     llm_call_started,
                 };
@@ -921,6 +985,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 error,
                 had_visible_output,
             }) => {
+                // 修复原因/依据：流中途失败（含 AgentMessageReset / 故障切换）会丢弃本轮半成品工具调用，
+                // 必须清空 parse_tool_args 写入的 invalid_tool_args，防止污染重试或后续回合的 tool_exec。
+                state.invalid_tool_args.clear();
                 let mut loop_ctx = RetryLoopState {
                     spec: &mut spec,
                     tried_specs: &mut tried_specs,
@@ -934,6 +1001,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                     last_error_code: &mut last_error_code,
                     last_transient_pool: &mut last_transient_pool,
                     resolve_for_request: &resolve_for_request,
+                    preserve_tools_on_wrapup: before_decision.preserve_tools_on_wrapup,
                     attempt,
                     llm_call_started,
                 };
@@ -1797,6 +1865,7 @@ async fn apply_pool_fallback_switch<F>(
     structured_tail_reminder_active: &mut bool,
     exclude: &mut Vec<Arc<dyn zhuye_llm::ModelClient>>,
     resolve_for_request: &F,
+    strip_tools: bool,
     sw: PoolFallbackSwitch,
 ) -> Result<(), zhuye_sanitize::traffic::TrafficTransformError>
 where
@@ -1824,6 +1893,11 @@ where
     *local_structured_downgrade = 0;
     *structured_tail_reminder_active = false;
     resolve_for_request(spec, &mut request.tools, &mut request.system);
+    // 修复原因/依据：task budget 收口分支可能在 resolve_for_request 构造后将 state.force_final_answer 置真；
+    // 跨池 fallback 重建工具列表时仍须保持清空（除非策略允许保留收尾工具）。
+    if strip_tools {
+        request.tools.clear();
+    }
     request.fold_system_messages();
     *structured_tail_reminder_active = prepare_structured_request(
         request,
@@ -1980,6 +2054,7 @@ struct RetryLoopState<'a, F> {
     last_error_code: &'a mut Option<String>,
     last_transient_pool: &'a mut Option<String>,
     resolve_for_request: &'a F,
+    preserve_tools_on_wrapup: bool,
     attempt: u32,
     llm_call_started: std::time::Instant,
 }
@@ -2158,6 +2233,7 @@ where
                         loop_state.structured_tail_reminder_active,
                         loop_state.exclude,
                         loop_state.resolve_for_request,
+                        state.force_final_answer && !loop_state.preserve_tools_on_wrapup,
                         sw,
                     )
                     .await
@@ -2268,6 +2344,7 @@ where
                         loop_state.structured_tail_reminder_active,
                         loop_state.exclude,
                         loop_state.resolve_for_request,
+                        state.force_final_answer && !loop_state.preserve_tools_on_wrapup,
                         sw,
                     )
                     .await

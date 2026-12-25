@@ -65,8 +65,10 @@ pub fn status(name: &str) -> anyhow::Result<()> {
     }
     if !entry.env.is_empty() {
         println!("env     :");
-        for (k, v) in &entry.env {
-            println!("    {k}={v}");
+        // 修复原因/依据：与 config show 脱敏口径（redact_toml_value 对 env 全表隐藏）一致，
+        // 避免 LSP 配置中的 API key / token / 密码等环境变量明文输出到终端或日志。
+        for k in entry.env.keys() {
+            println!("    {k}=[redacted]");
         }
     }
     println!("timeout : {}ms", entry.timeout_ms.unwrap_or(30_000));

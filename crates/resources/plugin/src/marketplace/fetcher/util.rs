@@ -2,15 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
-/// 生成 dest 旁边的临时目录路径 —— 用 `.tmp-<rand>` 后缀避免与 dest 同级冲突。
+/// 生成 dest 旁边的临时目录路径 —— 用 `.tmp-<nanos>-<seq>` 后缀避免同级并发或同刻调用冲突。
 pub(super) fn tmp_sibling(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let stem = dest.file_name().and_then(|s| s.to_str()).unwrap_or("dest");
-    // 用 nanosecond 时间戳做后缀;dest 同级冲突概率极低。
+    // 修复原因/依据：纳秒时间戳在低分辨率时钟下连续调用两次（如 tmp 与 bak）可能撞名，叠加原子序号消除碰撞。
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    parent.join(format!("{stem}.tmp-{nanos}"))
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!("{stem}.tmp-{nanos}-{seq}"))
 }
 
 /// 截断 stderr 到 `max_bytes`,避免超长输出爆栈。

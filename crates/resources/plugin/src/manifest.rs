@@ -1224,11 +1224,12 @@ plugins = []
             tags: Vec::new(),
             strict: true,
         };
-        let root = PathBuf::from("/cache/official");
-        let resolved = entry.resolve_plugin_source(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let resolved = entry.resolve_plugin_source(root).unwrap();
         match resolved {
             MarketplaceSource::Directory { path } => {
-                assert_eq!(path, PathBuf::from("/cache/official/plugins/demo"));
+                assert_eq!(path, root.join("plugins/demo"));
             }
             other => panic!("expected Directory, got {other:?}"),
         }
@@ -1245,10 +1246,11 @@ plugins = []
             tags: Vec::new(),
             strict: true,
         };
-        let root = PathBuf::from("/cache/x");
-        match entry.resolve_plugin_source(&root).unwrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        match entry.resolve_plugin_source(root).unwrap() {
             MarketplaceSource::File { path } => {
-                assert_eq!(path, PathBuf::from("/cache/x/m.json"));
+                assert_eq!(path, root.join("m.json"));
             }
             other => panic!("expected File, got {other:?}"),
         }

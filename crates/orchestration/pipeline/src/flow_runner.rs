@@ -139,6 +139,7 @@ async fn execute_flow_node<F, Fut>(
     node_name: &str,
     node: Option<&FlowNode>,
     upstream: serde_json::Value,
+    in_cycle: bool,
     runner: &F,
 ) -> FlowStepOutcome
 where
@@ -149,6 +150,11 @@ where
     let Some(loop_spec) = node.and_then(|n| n.loop_spec.as_ref()) else {
         return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
     };
+    // 修复原因/依据：位于反向反馈边周期内的节点已由 execute_flow_with_options 的外层 'dag_pass
+    // 按 max_iterations 控制循环次数；若在此再次执行 Times/While 局部循环会导致 N×N 次重复执行。
+    if in_cycle && matches!(loop_spec, LoopSpec::Times { .. } | LoopSpec::While { .. }) {
+        return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
+    }
 
     match loop_spec {
         LoopSpec::Times { count } => {
@@ -464,6 +470,11 @@ where
     validate_flow(&state.spec).map_err(|e| PipelineError::Config(e.to_string()))?;
 
     let (forward_edges, back_edges) = decompose_forward_and_back_edges(&state.spec);
+    // 修复原因/依据：收集参与任意反向反馈边周期的节点集合，避免节点内 Times/While 与外层周期叠加。
+    let mut cycle_nodes: HashSet<String> = HashSet::new();
+    for (from, to) in &back_edges {
+        cycle_nodes.extend(cycle_body_between(to, from, &forward_edges));
+    }
     let mut graph = DiGraph::new();
     for node in &state.spec.nodes {
         graph.add_node(&node.name)?;
@@ -633,9 +644,12 @@ where
                     let node_ref = node_map.get(name).copied();
                     let snap = upstream_snapshot.clone();
                     let name_owned = name.clone();
+                    let in_cycle = cycle_nodes.contains(&name_owned);
                     let runner_ref = &runner;
                     futs.push(async move {
-                        let out = execute_flow_node(&name_owned, node_ref, snap, runner_ref).await;
+                        let out =
+                            execute_flow_node(&name_owned, node_ref, snap, in_cycle, runner_ref)
+                                .await;
                         (name_owned, out)
                     });
                 }
@@ -685,9 +699,12 @@ where
                     let node_ref = node_map.get(name).copied();
                     let snap = upstream_snapshot.clone();
                     let name_owned = name.clone();
+                    let in_cycle = cycle_nodes.contains(&name_owned);
                     let runner_ref = &runner;
                     futs.push(async move {
-                        let out = execute_flow_node(&name_owned, node_ref, snap, runner_ref).await;
+                        let out =
+                            execute_flow_node(&name_owned, node_ref, snap, in_cycle, runner_ref)
+                                .await;
                         (name_owned, out)
                     });
                 }
@@ -1169,5 +1186,51 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(cancel_err, PipelineError::Cancelled));
+    }
+
+    /// 反向反馈边周期内的节点带 `Times { count: 3 }` 时，总执行次数应为 3 而非 3×3=9。
+    #[tokio::test]
+    async fn cycle_times_does_not_multiply_iterations() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let spec = FlowSpec::new()
+            .add_node(FlowNode::new("a", "echo"))
+            .add_node(FlowNode::new("b", "echo").with_loop(LoopSpec::Times { count: 3 }))
+            .add_edge(FlowEdge::new("a", "b"))
+            .add_edge(FlowEdge::new("b", "a").when(EdgeCondition::OnFailure));
+        let mut state = FlowCheckpointState {
+            run_id: "cycle-times-1".into(),
+            spec,
+            ..Default::default()
+        };
+        let calls_ref = Arc::clone(&calls);
+        let report = execute_flow_with_options(
+            &mut state,
+            None,
+            &FlowRunOptions::default(),
+            move |name, _| {
+                let c = Arc::clone(&calls_ref);
+                async move {
+                    if name == "b" {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        return FlowStepOutcome {
+                            success: false,
+                            output_text: "retry".into(),
+                            ..Default::default()
+                        };
+                    }
+                    FlowStepOutcome {
+                        success: true,
+                        output_text: "ok".into(),
+                        ..Default::default()
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.status, "partial");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

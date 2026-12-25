@@ -296,6 +296,7 @@ public static class ZhuyeCredMan {
 "#;
         let get_script = format!(
             "{PS_COMMON_PINVOKE}\n\
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n\
              $ptr = [IntPtr]::Zero;\n\
              if (-not [ZhuyeCredMan]::CredRead($env:ZHUYE_CRED_TARGET, 1, 0, [ref]$ptr)) {{\n\
                  $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error();\n\
@@ -311,6 +312,8 @@ public static class ZhuyeCredMan {
         );
         let set_script = format!(
             "{PS_COMMON_PINVOKE}\n\
+             [Console]::InputEncoding = [System.Text.Encoding]::UTF8;\n\
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n\
              $val = [Console]::In.ReadToEnd();\n\
              $bytes = [System.Text.Encoding]::UTF8.GetBytes($val);\n\
              $blob = [Runtime.InteropServices.Marshal]::AllocHGlobal([Math]::Max(1, $bytes.Length));\n\

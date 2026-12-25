@@ -396,13 +396,24 @@ const SENSITIVE_KEY_SUBSTRINGS: [&str; 13] = [
     "cookie",
 ];
 
+/// 审计 detail 递归脱敏最大深度（超深嵌套 fail-closed 替换为标记，防栈溢出）。
+const MAX_REDACT_DEPTH: usize = 64;
+
 /// 递归脱敏一个 JSON 值:
 /// - 对象:键名含敏感子串 → 值整段替换为 `[REDACTED:key]`;否则递归;
 /// - 数组:逐元素递归;
 /// - 字符串叶子:过 `sanitize::redact_string`(10 类密钥 pattern);
 /// - 其余原样。
 pub fn redact_value(v: &serde_json::Value) -> serde_json::Value {
+    redact_value_depth(v, 0)
+}
+
+fn redact_value_depth(v: &serde_json::Value, depth: usize) -> serde_json::Value {
     match v {
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) if depth >= MAX_REDACT_DEPTH => {
+            // 修复原因/依据：超深 JSON 可能导致栈溢出或跳过脱敏，达到深度上限时整体替换为脱敏标记。
+            serde_json::Value::String("[REDACTED:depth]".into())
+        }
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
@@ -416,14 +427,17 @@ pub fn redact_value(v: &serde_json::Value) -> serde_json::Value {
                         serde_json::Value::String("[REDACTED:key]".into()),
                     );
                 } else {
-                    out.insert(k.clone(), redact_value(val));
+                    out.insert(k.clone(), redact_value_depth(val, depth + 1));
                 }
             }
             serde_json::Value::Object(out)
         }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(redact_value).collect())
-        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| redact_value_depth(item, depth + 1))
+                .collect(),
+        ),
         serde_json::Value::String(s) => serde_json::Value::String(zhuye_sanitize::redact_string(s)),
         other => other.clone(),
     }
@@ -1132,5 +1146,19 @@ mod tests {
         let spliced = AuditLog::verify_chain(&path).unwrap();
         assert!(!spliced.verified);
         assert_eq!(spliced.first_broken_line, Some(3));
+    }
+
+    #[test]
+    fn redact_value_limits_recursion_depth() {
+        let mut v = json!("leaf");
+        for _ in 0..=MAX_REDACT_DEPTH + 2 {
+            v = json!({ "nested": v });
+        }
+        let redacted = redact_value(&v);
+        let mut cur = &redacted;
+        for _ in 0..MAX_REDACT_DEPTH {
+            cur = &cur["nested"];
+        }
+        assert_eq!(cur, &json!("[REDACTED:depth]"));
     }
 }

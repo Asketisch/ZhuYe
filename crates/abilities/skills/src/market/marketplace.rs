@@ -103,10 +103,10 @@ pub async fn install_from_github(repo: &str, out_dir: &Path) -> Result<PathBuf, 
         meta.name.trim().to_string()
     };
     validate_skill_dir_name(&name)?;
-    let dir = out_dir.join(&name);
-    std::fs::create_dir_all(&dir)?;
+    // 修复原因/依据：统一经 persist_skill_files 执行 staging + 原子替换，防止软链覆盖或半写入状态。
+    let files = vec![("SKILL.md".to_string(), raw.into_bytes())];
+    let dir = persist_skill_files(out_dir, &name, &files)?;
     let path = dir.join("SKILL.md");
-    std::fs::write(&path, raw.as_bytes())?;
     tracing::info!(repo = %repo, name = %name, path = %path.display(), "skill installed from github");
     Ok(dir)
 }
@@ -327,12 +327,11 @@ pub(crate) fn persist_skill_files(
 ) -> Result<PathBuf, SkillError> {
     std::fs::create_dir_all(out_dir)?;
     let target = out_dir.join(name);
-    let staging = out_dir.join(format!(".installing-{name}"));
-    let old = out_dir.join(format!(".old-{name}"));
-    // 清掉上次失败可能残留的 staging / old。
-    let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_dir_all(&old);
-    std::fs::create_dir_all(&staging)?;
+    // 修复原因/依据：固定 staging/old 目录名在并发安装或预置符号链接场景下会互相覆盖或写穿目标。
+    let nonce = uuid::Uuid::new_v4().simple();
+    let staging = out_dir.join(format!(".installing-{name}-{nonce}"));
+    let old = out_dir.join(format!(".old-{name}-{nonce}"));
+    std::fs::create_dir(&staging)?;
     for (rel, bytes) in files {
         // 修复原因/依据：二道防线重验相对路径（含反斜杠归一），彻底阻断 Zip-Slip 写穿 staging 目录。
         let norm_rel = rel.replace('\\', "/");

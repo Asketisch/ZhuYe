@@ -32,7 +32,7 @@ pub(crate) fn build_mcp_server(
     registry.register(Arc::new(ExposedCodeGraphTool));
     registry.register(Arc::new(ExposedMemorySearchTool));
     registry.register(Arc::new(ExposedTaskListTool));
-    registry.register(Arc::new(ExposedLspQueryTool));
+    registry.register(Arc::new(ExposedLspQueryTool::new()));
     zhuye_mcp::ZhuyeMcpServer::new(config, workspace.to_path_buf(), registry)
         .map_err(|e| anyhow::anyhow!("MCP server config invalid: {e}"))
 }
@@ -395,7 +395,17 @@ impl Tool for ExposedTaskListTool {
     }
 }
 
-struct ExposedLspQueryTool;
+struct ExposedLspQueryTool {
+    manager: tokio::sync::OnceCell<Arc<zhuye_lsp::LspConnectionManager>>,
+}
+
+impl ExposedLspQueryTool {
+    fn new() -> Self {
+        Self {
+            manager: tokio::sync::OnceCell::new(),
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for ExposedLspQueryTool {
@@ -441,16 +451,24 @@ impl Tool for ExposedLspQueryTool {
         }
         let ws = ctx.workspace.read().clone();
         let target = resolve_scoped_path(&ws, Some(file))?;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mgr = Arc::new(zhuye_lsp::LspConnectionManager::new(tx));
-        if let Ok(shapes) = cfg.lsp_server_configs() {
-            for shape in shapes {
-                if let Ok(server_cfg) = zhuye_lsp::LspServerConfig::try_from(shape) {
-                    let _ = mgr.start_server(server_cfg).await;
+        // 修复原因/依据：此前每次 lsp_query 都新建并 shutdown 全部 LSP 进程，延迟极高且丢失索引缓存；
+        // 改为 OnceCell 惰性初始化并在 mcp-serve 生命周期内复用连接管理器。
+        let mgr = self
+            .manager
+            .get_or_init(|| async {
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let mgr = Arc::new(zhuye_lsp::LspConnectionManager::new(tx));
+                if let Ok(shapes) = cfg.lsp_server_configs() {
+                    for shape in shapes {
+                        if let Ok(server_cfg) = zhuye_lsp::LspServerConfig::try_from(shape) {
+                            let _ = mgr.start_server(server_cfg).await;
+                        }
+                    }
                 }
-            }
-        }
-        let tool = zhuye_lsp::LspTool::new(Arc::clone(&mgr));
+                mgr
+            })
+            .await;
+        let tool = zhuye_lsp::LspTool::new(Arc::clone(mgr));
         let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1);
         let col = args.get("col").and_then(|v| v.as_u64()).unwrap_or(1);
         let delegated_args = serde_json::json!({
@@ -459,9 +477,7 @@ impl Tool for ExposedLspQueryTool {
             "line": line,
             "character": col,
         });
-        let res = tool.execute(ctx, delegated_args).await;
-        mgr.shutdown().await;
-        res
+        tool.execute(ctx, delegated_args).await
     }
 }
 

@@ -44,10 +44,13 @@ const OUTPUT_LIMIT: usize = 100 * 1024;
 
 const ENV_WHITELIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"];
 
-/// v1.7 持久 cwd:sentinel 行前缀。命令组结束后由 `printf` 打到 stdout
-/// 的一行,格式 `__ZHUYE_STATE__ rc=<n> cwd=<path>`(cwd 可含空格,
-/// 取行内 `cwd=` 之后的全部内容)。刻意冷门化,避免与真实输出撞行。
-const SENTINEL_PREFIX: &str = "__ZHUYE_STATE__ ";
+/// v1.7 持久 cwd:sentinel 行前缀基座。每次执行拼接随机 nonce（防止命令输出伪造状态行）。
+const SENTINEL_BASE: &str = "__ZHUYE_STATE_";
+
+/// 生成单次 bash 调用专用的随机 sentinel 前缀。
+fn new_sentinel_prefix() -> String {
+    format!("{SENTINEL_BASE}{}__ ", uuid::Uuid::new_v4().simple())
+}
 
 /// 持久 shell 状态的工作目录。`BashTool` 实例按注册周期存活
 /// (builder / headless 每个 session 构造一个 registry),实例字段即
@@ -72,14 +75,14 @@ fn shell_quote(path: &Path) -> String {
 /// v1.7:从 stdout 字节中定位并解析 sentinel 行。
 ///
 /// 返回 `(解析结果, 剥除 sentinel 后的输出)`。解析结果:
-/// `Some((rc, cwd))` 当最后一行形如 `__ZHUYE_STATE__ rc=<n> cwd=<path>`;
+/// `Some((rc, cwd))` 当最后一行形如 `<sentinel_prefix>rc=<n> cwd=<path>`;
 /// 找不到 / 格式不符时 `None`(输出原样返回)。
 ///
-/// 剥除规则:sentinel 由 `printf '\n__ZHUYE_STATE__ ...'` 追加,永远
+/// 剥除规则:sentinel 由 `printf '\n<sentinel_prefix>...'` 追加,永远
 /// 独占一行且前面多一个 `\n`;剥除该行后把输出尾部多出的一个 `\n`
 /// 去掉,字节语义与未包裹版本对齐。
-fn extract_shell_state(out: &[u8]) -> (Option<(i32, String)>, Vec<u8>) {
-    let prefix = SENTINEL_PREFIX.as_bytes();
+fn extract_shell_state(out: &[u8], sentinel_prefix: &str) -> (Option<(i32, String)>, Vec<u8>) {
+    let prefix = sentinel_prefix.as_bytes();
     // 从后往前找「行首 + 前缀」的最后一次出现(用户输出也可能包含该
     // 字面串,取最后一行保证命中的是我们追加的那个)。
     let mut start = None;
@@ -97,7 +100,7 @@ fn extract_shell_state(out: &[u8]) -> (Option<(i32, String)>, Vec<u8>) {
         .position(|&b| b == b'\n')
         .map_or(out.len(), |p| start + p);
     let line = String::from_utf8_lossy(&out[start..line_end]);
-    let rest = &line[SENTINEL_PREFIX.len()..];
+    let rest = &line[sentinel_prefix.len()..];
     let parsed = parse_state_fields(rest);
     // 剥除 sentinel 行(含行尾换行),再补回被 printf 前置 `\n` 多出的
     // 一个换行,恢复原始输出形态。
@@ -139,6 +142,7 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
     pipe: Option<R>,
     progress: Option<&crate::tool::ProgressSink>,
     is_stderr: bool,
+    sentinel_prefix: &str,
 ) -> (Vec<u8>, bool) {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(8192);
@@ -155,7 +159,7 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
             use tokio::io::AsyncBufReadExt;
             let mut reader = tokio::io::BufReader::new(limited);
             let mut line: Vec<u8> = Vec::new();
-            // v1.7:sentinel 行不进增量流。sentinel 由 `printf '\n__ZHUYE_STATE__…'`
+            // v1.7:sentinel 行不进增量流。sentinel 由 `printf '\n<sentinel_prefix>…'`
             // 追加,前面恒有一个空 "\n" 行 —— 用「延迟一行」缓冲:当前行
             // 先扣住,看到下一行再发;若下一行是 sentinel,则把扣住的空行
             // 一并吞掉,保证增量视图与最终剥除后的输出完全一致(否则 TUI
@@ -168,7 +172,7 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
                     Ok(_) => {
                         // sentinel 只从增量事件过滤;完整捕获必须保留,供解析退出码。
                         buf.extend_from_slice(&line);
-                        if line.starts_with(SENTINEL_PREFIX.as_bytes()) {
+                        if line.starts_with(sentinel_prefix.as_bytes()) {
                             if pending.as_deref() == Some(b"\n".as_slice()) {
                                 pending = None;
                             }
@@ -194,7 +198,7 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
         Vec::new()
     };
     suffix.extend_from_slice(&tail);
-    let (state, cleaned) = extract_shell_state(&suffix);
+    let (state, cleaned) = extract_shell_state(&suffix, sentinel_prefix);
     let state_bytes = if state.is_some() {
         suffix.len().saturating_sub(cleaned.len())
     } else {
@@ -208,7 +212,7 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
     if state.is_some() && discarded > 0 {
         buf.truncate(output_bytes.min(buf.len()));
         if let Some((rc, cwd)) = state {
-            buf.extend_from_slice(format!("\n{SENTINEL_PREFIX}rc={rc} cwd={cwd}").as_bytes());
+            buf.extend_from_slice(format!("\n{sentinel_prefix}rc={rc} cwd={cwd}").as_bytes());
         }
     }
     (buf, truncated)
@@ -434,8 +438,9 @@ impl Tool for BashTool {
                 q = shell_quote(c),
             ));
         }
+        let sentinel_prefix = new_sentinel_prefix();
         script.push_str(&format!(
-            "{{ {cmd}\n}} ; __zhuye_rc=$? ; printf '\\n{SENTINEL_PREFIX}rc=%s cwd=%s' \"$__zhuye_rc\" \"$PWD\" ; printf '\\n{SENTINEL_PREFIX}rc=%s cwd=%s' \"$__zhuye_rc\" \"$PWD\" >&2 ; exit \"$__zhuye_rc\"\n"
+            "{{ {cmd}\n}} ; __zhuye_rc=$? ; printf '\\n{sentinel_prefix}rc=%s cwd=%s' \"$__zhuye_rc\" \"$PWD\" ; printf '\\n{sentinel_prefix}rc=%s cwd=%s' \"$__zhuye_rc\" \"$PWD\" >&2 ; exit \"$__zhuye_rc\"\n"
         ));
 
         // v1.3:OS 沙箱。`OsSandbox::default()` v1.3 起 enabled + strict,
@@ -481,14 +486,21 @@ impl Tool for BashTool {
         } else {
             ("sh".to_string(), vec!["-c".to_string(), script.clone()])
         };
-        // Seatbelt 模式下 argv[1] 是临时 .sb profile 路径;文件名按调用唯一
-        // (见 seatbelt_argv),命令结束后由本工具负责删除,避免临时目录泄漏。
-        let seatbelt_profile_path: Option<std::path::PathBuf> =
-            if program == "/usr/bin/sandbox-exec" {
-                argv.get(1).map(std::path::PathBuf::from)
-            } else {
-                None
-            };
+        // Seatbelt 模式下 argv[1] 是临时 .sb profile 路径；用 RAII Drop 守卫确保
+        // 正常结束、错误返回与 future 取消均会删除，避免临时目录泄漏。
+        struct TempProfileGuard(Option<std::path::PathBuf>);
+        impl Drop for TempProfileGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _seatbelt_profile_guard = TempProfileGuard(if program == "/usr/bin/sandbox-exec" {
+            argv.get(1).map(std::path::PathBuf::from)
+        } else {
+            None
+        });
         let mut command = Command::new(&program);
         command.args(&argv);
         // Linux Landlock:在 fork 后、exec 前应用规则，安装失败时拒绝启动。
@@ -556,9 +568,6 @@ impl Tool for BashTool {
                     Some(proxy)
                 }
                 Err(e) if sandbox.strict_network => {
-                    if let Some(p) = &seatbelt_profile_path {
-                        let _ = std::fs::remove_file(p);
-                    }
                     return Err(ToolError::SandboxUnavailable {
                         reason: format!("无法启动本地出站白名单代理: {e}"),
                     });
@@ -584,15 +593,9 @@ impl Tool for BashTool {
                     error = %e,
                     "sandbox fail-closed; refusing to retry without sandbox"
                 );
-                if let Some(p) = &seatbelt_profile_path {
-                    let _ = std::fs::remove_file(p);
-                }
                 return Err(ToolError::SandboxUnavailable { reason });
             }
             Err(e) => {
-                if let Some(p) = &seatbelt_profile_path {
-                    let _ = std::fs::remove_file(p);
-                }
                 return Err(ToolError::from(e));
             }
         };
@@ -607,8 +610,8 @@ impl Tool for BashTool {
             biased;
             _ = kill_on_cancel.cancelled() => None,
             result = tokio::time::timeout(timeout, async {
-                let stdout_fut = drain_pipe(stdout.as_mut(), progress.as_ref(), false);
-                let stderr_fut = drain_pipe(stderr.as_mut(), progress.as_ref(), true);
+                let stdout_fut = drain_pipe(stdout.as_mut(), progress.as_ref(), false, &sentinel_prefix);
+                let stderr_fut = drain_pipe(stderr.as_mut(), progress.as_ref(), true, &sentinel_prefix);
                 let (out_bytes, err_bytes) = tokio::join!(stdout_fut, stderr_fut);
                 let status = child.wait().await;
                 (out_bytes, err_bytes, status)
@@ -632,26 +635,21 @@ impl Tool for BashTool {
                 warn!(cmd, "bash tool timed out");
                 child.terminate();
                 let _ = child.wait().await;
-                if let Some(p) = &seatbelt_profile_path {
-                    let _ = std::fs::remove_file(p);
-                }
                 return Err(ToolError::Timeout {
                     elapsed_ms: timeout_ms,
                 });
             }
         };
-        // 命令已结束(正常或被 reap),临时 .sb profile 不再需要,删除。
-        if let Some(p) = &seatbelt_profile_path {
-            let _ = std::fs::remove_file(p);
-        }
+        // 显式释放 Seatbelt 临时 .sb profile 守卫。
+        drop(_seatbelt_profile_guard);
 
         // v1.7:解析 sentinel(退出码 + 最终 `$PWD`),并把该行从两条流的
         // 输出中剥除(sentinel 同时打到 stdout 与 stderr —— 单一流被
         // OUTPUT_LIMIT 截断时另一条仍存活)。两处都缺失(shell 被 exit/
         // 杀死 / 解析错误提前终止)→ 沿用进程退出码,持久状态不动。
         // 包装脚本也以原命令退出码结束,两条流都截断而丢失状态行时仍能正确回退。
-        let (state_out, cleaned_out) = extract_shell_state(&out_bytes);
-        let (state_err, cleaned_err) = extract_shell_state(&err_bytes);
+        let (state_out, cleaned_out) = extract_shell_state(&out_bytes, &sentinel_prefix);
+        let (state_err, cleaned_err) = extract_shell_state(&err_bytes, &sentinel_prefix);
         let shell_state = state_out.or(state_err);
         let exit_code = shell_state.as_ref().map_or(exit_code, |(rc, _)| *rc);
 
@@ -692,7 +690,9 @@ impl Tool for BashTool {
                 spill_text.push_str("\n\n--- stderr ---\n");
                 spill_text.push_str(&String::from_utf8_lossy(&cleaned_err));
             }
-            let spill_res = crate::sandbox::write_spill_text(&workspace, &spill_text);
+            // 修复原因/依据：spill 文件落盘绕过执行队列的 ToolOutput 脱敏，写盘前先用 zhuye_sanitize 脱敏密钥。
+            let redacted_spill = zhuye_sanitize::redact_string(&spill_text);
+            let spill_res = crate::sandbox::write_spill_text(&workspace, &redacted_spill);
             // 0.8:`String::truncate` 在非 char 边界会 panic。改用协议层提供的安全截断。
             zhuye_protocol::truncate_string_in_place(&mut text, OUTPUT_LIMIT);
             text.push_str("\n... [truncated]");
@@ -1079,7 +1079,7 @@ mod tests {
         assert_eq!(output.metadata["exit_code"], 1);
         let deltas = deltas.lock().unwrap();
         assert!(deltas.contains("failed"));
-        assert!(!deltas.contains(SENTINEL_PREFIX));
+        assert!(!deltas.contains(SENTINEL_BASE));
     }
 
     /// 两条流都超过捕获上限时,状态行可能丢失,进程退出码仍须保留失败。
@@ -1514,7 +1514,7 @@ mod tests {
     #[test]
     fn extract_state_parses_rc_and_cwd_with_spaces() {
         let out = b"abc\n\n__ZHUYE_STATE__ rc=2 cwd=/tmp/a b/c\n";
-        let (state, cleaned) = extract_shell_state(out);
+        let (state, cleaned) = extract_shell_state(out, "__ZHUYE_STATE__ ");
         let (rc, cwd) = state.expect("sentinel 应可解析");
         assert_eq!(rc, 2);
         assert_eq!(cwd, "/tmp/a b/c");
@@ -1524,7 +1524,7 @@ mod tests {
     /// 无 sentinel(进程被杀 / `exit` 提前退出)→ 输出原样返回。
     #[test]
     fn extract_state_absent_leaves_output_untouched() {
-        let (state, cleaned) = extract_shell_state(b"plain output");
+        let (state, cleaned) = extract_shell_state(b"plain output", "__ZHUYE_STATE__ ");
         assert!(state.is_none());
         assert_eq!(cleaned, b"plain output");
     }
@@ -1534,7 +1534,7 @@ mod tests {
     #[test]
     fn extract_state_takes_last_sentinel_line() {
         let out = b"echo __ZHUYE_STATE__ rc=99 cwd=/fake\n__ZHUYE_STATE__ rc=0 cwd=/real\n";
-        let (state, cleaned) = extract_shell_state(out);
+        let (state, cleaned) = extract_shell_state(out, "__ZHUYE_STATE__ ");
         let (rc, cwd) = state.expect("应解析到真实 sentinel");
         assert_eq!(rc, 0);
         assert_eq!(cwd, "/real");
@@ -1618,7 +1618,7 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(
-            !text.contains("__ZHUYE_STATE__"),
+            !text.contains(SENTINEL_BASE),
             "sentinel 不应出现在输出中: {text:?}"
         );
         assert_eq!(text, "hello", "无尾部换行的输出应原样保留");
@@ -1758,7 +1758,7 @@ mod tests {
                 bytes.len()
             );
             assert!(
-                !String::from_utf8_lossy(&bytes).contains("__ZHUYE_STATE__"),
+                !String::from_utf8_lossy(&bytes).contains(SENTINEL_BASE),
                 "落盘内容不应包含 sentinel 行"
             );
             // v1.11 F5:落盘必须在 **workspace 内**(`.zhuye/spill/`)—— read

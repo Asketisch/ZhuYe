@@ -122,25 +122,53 @@ pub fn resolve_readable_dir(workspace: &Path, path: &Path) -> Result<PathBuf, To
 
 /// 逐组件解析成绝对路径,允许末尾若干组件不存在(新建文件场景)。
 ///
-/// 已存在的组件随时 canonicalize:符号链接一旦指向允许根之外,后续
-/// `starts_with` 判定立即失败,防止「先建链接再写」逃逸。绝对路径的
-/// `RootDir` 分量会重置累积路径,与相对路径同一套循环处理。
-fn resolve_components(base: &Path, path: &Path) -> PathBuf {
+/// 已存在的组件或符号链接随时 canonicalize:符号链接一旦指向允许根之外,
+/// 后续 `starts_with` 判定立即失败,防止「先建链接再写」逃逸;悬空符号链接
+/// 或规范化失败一律 fail-closed 返回错误。绝对路径的 `RootDir` 分量会重置
+/// 累积路径,与相对路径同一套循环处理。
+fn resolve_components(base: &Path, path: &Path) -> Result<PathBuf, ToolError> {
     let mut final_path = base.to_path_buf();
     for component in path.components() {
-        if component == Component::ParentDir {
-            final_path.pop();
-            continue;
-        }
-        final_path.push(component);
-        if final_path.exists() {
-            if let Ok(c) = final_path.canonicalize() {
-                final_path = c;
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                final_path.pop();
+                continue;
+            }
+            Component::Prefix(_) => {
+                // Windows 盘符前缀单独出现时暂不访问磁盘，等待后续 RootDir 拼齐再规范化。
+                final_path.push(component);
+                continue;
+            }
+            Component::RootDir | Component::Normal(_) => {
+                final_path.push(component);
             }
         }
-        // 否则保持原样,调用方后续会创建它(或它的父目录)。
+        // 修复原因/依据：exists() 会跟随符号链接并把悬空软链误判为不存在，
+        // 改用 symlink_metadata() 以检出悬空/循环软链并在 canonicalize 失败时 fail-closed 拒绝。
+        match std::fs::symlink_metadata(&final_path) {
+            Ok(_) => {
+                final_path =
+                    final_path
+                        .canonicalize()
+                        .map_err(|e| ToolError::PermissionDenied {
+                            reason: format!(
+                                "拒绝写入无法解析的路径或悬空符号链接 {}: {e}",
+                                final_path.display()
+                            ),
+                        })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 组件尚不存在（新建文件场景），保持原样供后续写根前缀检查。
+            }
+            Err(e) => {
+                return Err(ToolError::PermissionDenied {
+                    reason: format!("拒绝写入无法检查元数据的路径 {}: {e}", final_path.display()),
+                });
+            }
+        }
     }
-    final_path
+    Ok(final_path)
 }
 
 /// 写允许根(全部规范化):workspace ∪ 额外可写目录 ∪ `/tmp` ∪ `/var/tmp`
@@ -185,7 +213,7 @@ pub(crate) fn classify_writable_path_with_git(
     let canonical_workspace = workspace
         .canonicalize()
         .map_err(|e| ToolError::Io(e.to_string()))?;
-    let final_path = resolve_components(&canonical_workspace, path);
+    let final_path = resolve_components(&canonical_workspace, path)?;
     if let Some(component) = find_protected_component_with_git(&final_path, allow_git_write) {
         warn!(
             path = %final_path.display(),
@@ -678,6 +706,21 @@ mod tests {
             Err(ToolError::PathEscape { .. })
         ));
         let _ = fs::remove_dir_all(&probe);
+        teardown(&inner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_fails_closed() {
+        let inner = setup();
+        let missing_target = inner.parent().unwrap().join("missing-target.txt");
+        let link = inner.join("dangling.txt");
+        std::os::unix::fs::symlink(&missing_target, &link).unwrap();
+        let err = resolve_writable_path(&inner, &[], Path::new("dangling.txt")).unwrap_err();
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "悬空符号链接 canonicalize 失败应 fail-closed，实际: {err:?}"
+        );
         teardown(&inner);
     }
 }

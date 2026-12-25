@@ -76,7 +76,6 @@ impl WebFetchTool {
         // 由 `execute` 逐跳校验后再跟。
         let client = reqwest::Client::builder()
             .user_agent(BROWSER_UA)
-            .timeout(DEFAULT_TIMEOUT)
             .redirect(Policy::none())
             .build()
             .expect("reqwest client build");
@@ -84,17 +83,23 @@ impl WebFetchTool {
     }
 
     /// 为 hostname 请求构造钉定客户端:域名解析固定为已过黑名单的地址
-    /// 列表,连接不可能落到未校验 IP。`addrs` 为 `None`(IP 字面量)时
-    /// 不需要钉定。
-    fn pinned_client(&self, domain: &str, addrs: &[SocketAddr]) -> reqwest::Client {
+    /// 列表,连接不可能落到未校验 IP。`addrs` 为空时不钉定。
+    fn pinned_client(
+        &self,
+        domain: &str,
+        addrs: &[SocketAddr],
+        timeout: Duration,
+    ) -> Result<reqwest::Client, ToolError> {
         let mut builder = reqwest::Client::builder()
             .user_agent(BROWSER_UA)
-            .timeout(DEFAULT_TIMEOUT)
+            .timeout(timeout)
             .redirect(Policy::none());
         if !addrs.is_empty() {
             builder = builder.resolve_to_addrs(domain, addrs);
         }
-        builder.build().expect("reqwest pinned client build")
+        builder
+            .build()
+            .map_err(|e| ToolError::Io(format!("构造 HTTP 客户端失败: {e}")))
     }
 }
 
@@ -284,15 +289,16 @@ impl Tool for WebFetchTool {
                         Some(Host::Domain(d)) => d.to_string(),
                         _ => unreachable!("ResolvedHost::Domain 必然对应 Domain host"),
                     };
-                    self.pinned_client(&domain, addrs)
+                    self.pinned_client(&domain, addrs, timeout)?
                 }
             };
-            let send = tokio::time::timeout(timeout, client.get(current.clone()).send())
-                .await
-                .map_err(|_| ToolError::Timeout {
-                    elapsed_ms: timeout.as_millis() as u64,
-                })?
-                .map_err(|e| ToolError::Io(format!("request failed: {e}")))?;
+            let send =
+                tokio::time::timeout(timeout, client.get(current.clone()).timeout(timeout).send())
+                    .await
+                    .map_err(|_| ToolError::Timeout {
+                        elapsed_ms: timeout.as_millis() as u64,
+                    })?
+                    .map_err(|e| ToolError::Io(format!("request failed: {e}")))?;
 
             if send.status().is_redirection() {
                 let loc = send

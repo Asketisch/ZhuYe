@@ -68,19 +68,26 @@ impl MarketplaceFetcher for GitFetcher {
             }
         }
 
-        // 1. 清空 dest(若存在),保证 clone 是从空目录起步。
-        if dest.exists() {
-            std::fs::remove_dir_all(dest).map_err(|e| PluginError::StateIo {
-                path: dest.to_path_buf(),
-                source: e,
-            })?;
+        // 1. 先克隆到同级临时目录，成功后再替换 dest，避免拉取失败时破坏现有缓存。
+        struct TmpDirGuard(Option<PathBuf>);
+        impl Drop for TmpDirGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
         }
         let tmp = tmp_sibling(dest);
+        let mut tmp_guard = TmpDirGuard(Some(tmp.clone()));
 
         // 2. git clone(走 shell `git`,所以 bin 必须在 PATH)。
         // 不加 `--single-branch`:remote HEAD 在 fresh push 时未设,会失败。
+        // 修复原因/依据：禁用交互式凭据提示与危险 `ext::` 远程协议，防止无头挂起或命令执行。
         let mut cmd = Command::new("git");
-        cmd.arg("clone")
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-c")
+            .arg("protocol.ext.allow=never")
+            .arg("clone")
             .arg("--depth")
             .arg("1")
             .arg("--filter=blob:none");
@@ -94,8 +101,6 @@ impl MarketplaceFetcher for GitFetcher {
             .await
             .map_err(|e| PluginError::Git(format!("spawn `git clone` 失败: {e}")))?;
         if !output.status.success() {
-            // best-effort 清理 tmp(可能部分写入)。
-            let _ = std::fs::remove_dir_all(&tmp);
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             return Err(PluginError::Git(format!(
                 "`git clone {url}` exit {:?}: {}",
@@ -109,14 +114,19 @@ impl MarketplaceFetcher for GitFetcher {
             && let Some(sha) = &sha
         {
             let mut cmd = Command::new("git");
-            cmd.current_dir(&tmp).arg("checkout").arg(sha).arg("--");
+            cmd.current_dir(&tmp)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .arg("-c")
+                .arg("protocol.ext.allow=never")
+                .arg("checkout")
+                .arg(sha)
+                .arg("--");
             cmd.stdout(Stdio::null()).stderr(Stdio::piped());
             let output = cmd
                 .output()
                 .await
                 .map_err(|e| PluginError::Git(format!("spawn `git checkout` 失败: {e}")))?;
             if !output.status.success() {
-                let _ = std::fs::remove_dir_all(&tmp);
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 return Err(PluginError::Git(format!(
                     "`git checkout {sha}` exit {:?}: {}",
@@ -126,11 +136,30 @@ impl MarketplaceFetcher for GitFetcher {
             }
         }
 
-        // 4. 原子 rename 到 dest。
-        std::fs::rename(&tmp, dest).map_err(|e| PluginError::StateIo {
-            path: dest.to_path_buf(),
-            source: e,
-        })?;
+        // 4. 仅在克隆与检出均成功后原子替换 dest（失败时回滚备份）。
+        let backup = if dest.symlink_metadata().is_ok() {
+            let bak = tmp_sibling(dest);
+            std::fs::rename(dest, &bak).map_err(|e| PluginError::StateIo {
+                path: dest.to_path_buf(),
+                source: e,
+            })?;
+            Some(bak)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            if let Some(bak) = backup {
+                let _ = std::fs::rename(bak, dest);
+            }
+            return Err(PluginError::StateIo {
+                path: dest.to_path_buf(),
+                source: e,
+            });
+        }
+        tmp_guard.0 = None;
+        if let Some(bak) = backup {
+            let _ = std::fs::remove_dir_all(bak);
+        }
         Ok(dest.to_path_buf())
     }
 
@@ -145,7 +174,12 @@ impl MarketplaceFetcher for GitFetcher {
             });
         }
         let mut cmd = Command::new("git");
-        cmd.current_dir(dest).arg("pull").arg("--ff-only");
+        cmd.current_dir(dest)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-c")
+            .arg("protocol.ext.allow=never")
+            .arg("pull")
+            .arg("--ff-only");
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let output = cmd
             .output()

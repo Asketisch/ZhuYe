@@ -298,7 +298,9 @@ pub fn info(id_str: &str) -> anyhow::Result<()> {
     let target = parse_id_or_bundled(id_str)?;
     if let Some(entry) = target.full_id.as_ref().and_then(|id| mgr.lookup_entry(id)) {
         let id = target.full_id.as_ref().expect("checked");
-        let disabled = cfg.plugins.is_disabled(id.as_str());
+        // 修复原因/依据：PluginsSection::is_disabled 按 `@` 前的插件短名比对（与 list() 口径一致），
+        // 传入带 `@marketplace` 的完整 id 会导致 info() 误判禁用状态。
+        let disabled = cfg.plugins.is_disabled(id.name());
         let enabled = !disabled && cfg.plugins.is_enabled(id.as_str());
         let enabled_at = cfg
             .plugins

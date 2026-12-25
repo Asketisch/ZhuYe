@@ -218,12 +218,19 @@ impl SubprocessJsonlTransport {
     async fn write_frame(
         stdin: &mut ChildStdin,
         frame: &serde_json::Value,
+        timeout: Duration,
     ) -> Result<(), ExternalTransportError> {
         let mut raw = serde_json::to_string(frame)
             .map_err(|e| ExternalTransportError::Protocol(e.to_string()))?;
         raw.push('\n');
-        stdin.write_all(raw.as_bytes()).await?;
-        stdin.flush().await?;
+        // 修复原因/依据：子进程卡死或管道缓冲区写满时 stdin.write_all/flush 会永久阻塞，
+        // 统一套用超时并在超时后由调用方终止/清理子进程句柄。
+        tokio::time::timeout(timeout, async {
+            stdin.write_all(raw.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await
+        .map_err(|_| ExternalTransportError::Timeout(timeout))??;
         Ok(())
     }
 }
@@ -366,21 +373,106 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
             )));
         }
         let mut inner = self.io.lock().await;
+        let res = self.run_turn_inner(&mut inner, prompt, approver).await;
+        if res.is_err() {
+            // 修复原因/依据：turn 期间超时/EOF/写失败会导致子进程协议帧失步或僵死，
+            // 出错后必须立即杀掉并清空句柄，严禁后续复用已损坏的子进程。
+            inner.stdin = None;
+            inner.stdout = None;
+            if let Some(mut child) = inner.child.take() {
+                let _ = child.kill().await;
+            }
+            let mut m = self.machine.lock();
+            if !m.is_terminated() {
+                let _ = m.transition(SessionState::Terminated);
+            }
+        }
+        res
+    }
+
+    async fn suspend(&self) -> Result<(), ExternalTransportError> {
+        let mut inner = self.io.lock().await;
+        // 修复原因/依据：先校验状态转移合法性再发控制帧，防非法状态下误向子进程发 suspend。
+        self.machine.lock().transition(SessionState::Suspended)?;
+        if let Some(stdin) = inner.stdin.as_mut() {
+            let _ = Self::write_frame(
+                stdin,
+                &serde_json::json!({"type": "suspend"}),
+                self.config.turn_timeout,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn resume(&self, session_id: Option<&str>) -> Result<(), ExternalTransportError> {
+        let mut inner = self.io.lock().await;
+        // 修复原因/依据：先校验状态转移合法性再改写 session_id 与发送 resume 控制帧。
+        self.machine.lock().transition(SessionState::Resumed)?;
+        if let Some(id) = session_id {
+            inner.session_id = Some(id.to_string());
+        }
+        let sid = inner.session_id.clone();
+        if let Some(stdin) = inner.stdin.as_mut() {
+            let _ = Self::write_frame(
+                stdin,
+                &serde_json::json!({"type": "resume", "session_id": sid}),
+                self.config.turn_timeout,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn terminate(&self) -> Result<(), ExternalTransportError> {
+        let mut inner = self.io.lock().await;
+        if let Some(mut stdin) = inner.stdin.take() {
+            let shutdown_timeout = self.config.turn_timeout.min(Duration::from_secs(5));
+            let _ = Self::write_frame(
+                &mut stdin,
+                &serde_json::json!({"type": "shutdown"}),
+                shutdown_timeout,
+            )
+            .await;
+            drop(stdin);
+        }
+        if let Some(mut child) = inner.child.take() {
+            let _ = child.kill().await;
+        }
+        inner.stdout = None;
+        if !self.machine.lock().is_terminated() {
+            self.machine.lock().transition(SessionState::Terminated)?;
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> SessionState {
+        self.machine.lock().state
+    }
+}
+
+impl SubprocessJsonlTransport {
+    async fn run_turn_inner(
+        &self,
+        inner: &mut SubprocessInner,
+        prompt: &str,
+        approver: Option<&dyn ExternalApprovalHandler>,
+    ) -> Result<ExternalTurnResult, ExternalTransportError> {
         let negotiated = inner.negotiated.clone();
         let req_frame = serde_json::json!({
             "type": "user_input",
             "prompt": prompt,
         });
+        let deadline = tokio::time::Instant::now() + self.config.turn_timeout;
         let stdin = inner
             .stdin
             .as_mut()
             .ok_or_else(|| ExternalTransportError::Protocol("stdin closed".into()))?;
-        Self::write_frame(stdin, &req_frame).await?;
+        Self::write_frame(stdin, &req_frame, self.config.turn_timeout).await?;
 
         let mut remaining_bytes = self.config.max_output_bytes;
         let mut text = String::new();
         let mut raw_events = Vec::new();
-        let deadline = tokio::time::Instant::now() + self.config.turn_timeout;
 
         loop {
             let now = tokio::time::Instant::now();
@@ -464,8 +556,11 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
                         "reason": decision.reason,
                         "timed_out": decision.timed_out,
                     });
+                    let write_left = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .max(Duration::from_millis(1));
                     if let Some(stdin) = inner.stdin.as_mut() {
-                        Self::write_frame(stdin, &reply).await?;
+                        Self::write_frame(stdin, &reply, write_left).await?;
                     }
                 }
                 "turn_complete" | "result" => {
@@ -493,54 +588,6 @@ impl ExternalAgentTransport for SubprocessJsonlTransport {
             negotiated_capabilities: negotiated,
             raw_events,
         })
-    }
-
-    async fn suspend(&self) -> Result<(), ExternalTransportError> {
-        let mut inner = self.io.lock().await;
-        // 修复原因/依据：先校验状态转移合法性再发控制帧，防非法状态下误向子进程发 suspend。
-        self.machine.lock().transition(SessionState::Suspended)?;
-        if let Some(stdin) = inner.stdin.as_mut() {
-            let _ = Self::write_frame(stdin, &serde_json::json!({"type": "suspend"})).await;
-        }
-        Ok(())
-    }
-
-    async fn resume(&self, session_id: Option<&str>) -> Result<(), ExternalTransportError> {
-        let mut inner = self.io.lock().await;
-        // 修复原因/依据：先校验状态转移合法性再改写 session_id 与发送 resume 控制帧。
-        self.machine.lock().transition(SessionState::Resumed)?;
-        if let Some(id) = session_id {
-            inner.session_id = Some(id.to_string());
-        }
-        let sid = inner.session_id.clone();
-        if let Some(stdin) = inner.stdin.as_mut() {
-            let _ = Self::write_frame(
-                stdin,
-                &serde_json::json!({"type": "resume", "session_id": sid}),
-            )
-            .await;
-        }
-        Ok(())
-    }
-
-    async fn terminate(&self) -> Result<(), ExternalTransportError> {
-        let mut inner = self.io.lock().await;
-        if let Some(mut stdin) = inner.stdin.take() {
-            let _ = Self::write_frame(&mut stdin, &serde_json::json!({"type": "shutdown"})).await;
-            drop(stdin);
-        }
-        if let Some(mut child) = inner.child.take() {
-            let _ = child.kill().await;
-        }
-        inner.stdout = None;
-        if !self.machine.lock().is_terminated() {
-            self.machine.lock().transition(SessionState::Terminated)?;
-        }
-        Ok(())
-    }
-
-    fn state(&self) -> SessionState {
-        self.machine.lock().state
     }
 }
 

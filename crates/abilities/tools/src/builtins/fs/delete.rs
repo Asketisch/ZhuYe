@@ -97,18 +97,24 @@ impl Tool for DeleteTool {
         span.record("path_str", path_str);
 
         let raw_path = std::path::Path::new(path_str);
-        let in_workspace = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
-        } else {
-            ctx.workspace_path().join(raw_path)
-        };
+
+        // ── 沙箱校验:写允许根 + 元数据保护 ──────────────────────────
+        // 修复原因/依据：必须在 metadata 预检之前完成写允许根与越界审批校验，
+        // 避免在未获批准前借错误差异探测工作区外路径是否存在或是否为目录。
+        // 此处失败为 `Io`(workspace 不可达)、`PathEscape`(无审批通道时
+        // 越界)或 `PermissionDenied`(.git 等元数据 / 用户拒绝越界写)。
+        // 越界写经审批门强制询问(与 write / edit 同款)。
+        let final_path = crate::sandbox::resolve_writable_path_with_approval(
+            &ctx,
+            "delete_file",
+            &args,
+            raw_path,
+        )
+        .await?;
+        span.record("path", final_path.to_string_lossy().as_ref());
 
         // ── 预检:目录 / 不存在 / 权限 ─────────────────────────────────
-        // 用未 canonicalize 的路径做 `metadata` —— `metadata` 跟随 symlink
-        // 并解析 `..`,足以区分"目录 vs 文件 vs 不存在"。这里没有沙箱
-        // 风险(我们只读 metadata,不暴露内容),真正的 in-workspace 校验
-        // 由下面的写路径解析兜底。
-        match fs::metadata(&in_workspace) {
+        match fs::metadata(&final_path) {
             Ok(m) if m.is_dir() => {
                 return Err(ToolError::InvalidArgs {
                     message: format!(
@@ -128,19 +134,6 @@ impl Tool for DeleteTool {
             }
             _ => {} // 文件存在且非目录 / 其他 IO 错误留给后面 `remove_file` 兜底
         }
-
-        // ── 沙箱校验:写允许根 + 元数据保护 ──────────────────────────
-        // 此处失败为 `Io`(workspace 不可达)、`PathEscape`(无审批通道时
-        // 越界)或 `PermissionDenied`(.git 等元数据 / 用户拒绝越界写)。
-        // 越界写经审批门强制询问(与 write / edit 同款)。
-        let final_path = crate::sandbox::resolve_writable_path_with_approval(
-            &ctx,
-            "delete_file",
-            &args,
-            raw_path,
-        )
-        .await?;
-        span.record("path", final_path.to_string_lossy().as_ref());
 
         // ── 删除 ──────────────────────────────────────────────────────
         // SECURITY:canonicalize(沙箱)与 remove_file 之间存在 TOCTOU 窗口
@@ -263,5 +256,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs { .. }));
+    }
+
+    /// 工作区外不存在的路径必须先被写边界校验拦截（PathEscape），不得泄露存在性（InvalidArgs）。
+    #[tokio::test]
+    async fn out_of_workspace_missing_path_returns_path_escape_before_metadata() {
+        let dir = TempDir::new().unwrap();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .expect("测试需要 HOME 或 USERPROFILE");
+        let outside_missing = std::path::Path::new(&home).join(format!(
+            ".zhuye_delete_nonexistent_probe_{}",
+            std::process::id()
+        ));
+        let tool = DeleteTool;
+        let ctx = ToolContext::for_workspace(dir.path());
+        let err = tool
+            .execute(
+                ctx,
+                serde_json::json!({"path": outside_missing.to_string_lossy()}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::PathEscape { .. }),
+            "越界路径应在 metadata 前被拦截，实际: {err:?}"
+        );
     }
 }

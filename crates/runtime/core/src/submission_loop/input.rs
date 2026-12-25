@@ -401,7 +401,23 @@ fn read_safe_local_image(resolved: &std::path::Path) -> std::io::Result<Vec<u8>>
             }
         }
     }
-    let file = std::fs::File::open(&canon)?;
+    // 修复原因/依据：FIFO/设备节点在普通 File::open 时可能阻塞线程，
+    // 先校验 symlink_metadata 再在 Unix 以 O_NONBLOCK 打开，随后对已打开句柄核验 is_file()。
+    let sym_meta = std::fs::symlink_metadata(&canon)?;
+    if !sym_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local_image path is not a regular file",
+        ));
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = open_opts.open(&canon)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(

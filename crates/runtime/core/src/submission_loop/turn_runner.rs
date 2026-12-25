@@ -309,10 +309,18 @@ pub(super) async fn handle_user_input(
         let cancel = shared.cfg.cancel.child_token();
         let turn_id = TurnId::new();
         let turn_cancel = cancel.child_token();
+        let prev_max_concurrency = thread_settings
+            .max_tool_concurrency
+            .map(|_| shared.tools_queue.max_concurrency());
         shared
             .active_turns
             .lock()
             .insert(turn_id, turn_cancel.clone());
+        let active_turn_guard = ActiveTurnGuard {
+            shared: Arc::clone(shared),
+            turn_id,
+            prev_max_concurrency,
+        };
 
         let _ = turn_tx
             .send(Event::new(
@@ -355,6 +363,7 @@ pub(super) async fn handle_user_input(
         tokio::spawn(
             async move {
                 let _serial_guard = serial_guard;
+                let _active_turn_guard = active_turn_guard;
                 let lifecycle_hooks = shared_turn.cfg.turn_lifecycle_hooks.read().clone();
                 let turn_listeners = shared_turn.cfg.plugin_turn_listeners.read().clone();
                 let turn_workspace = shared_turn.cfg.current_workspace();
@@ -394,6 +403,29 @@ pub(super) async fn handle_user_input(
     }
     .instrument(turn_span)
     .await;
+}
+
+/// 回合级 RAII 守卫：无论正常结束、早退、取消还是 panic，都保证注销 `active_turns`、
+/// 唤醒排队中的定时回合与后台任务监听，并还原单回合覆盖的 `tools_queue.max_concurrency`。
+struct ActiveTurnGuard {
+    shared: Arc<SessionShared>,
+    turn_id: TurnId,
+    prev_max_concurrency: Option<usize>,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev_max_concurrency {
+            self.shared.tools_queue.set_max_concurrency(prev);
+        }
+        self.shared.active_turns.lock().remove(&self.turn_id);
+        if !self.shared.pending_scheduled_turns.lock().is_empty() {
+            self.shared
+                .turn_wake_tx
+                .send_modify(|v| *v = v.wrapping_add(1));
+        }
+        self.shared.background_tasks.notify_signal();
+    }
 }
 
 /// 将 `UserPromptSubmit`、历史装载、状态图运行与 `finalize_turn` 收拢在单入口内，
@@ -618,8 +650,7 @@ async fn resolve_user_prompt_hook(
     }
     if let Some(reason) = resolved.deny_reason {
         tracing::info!(reason = %reason, "UserPromptSubmit denied; rejecting turn");
-        shared.active_turns.lock().remove(&turn_id);
-        shared.background_tasks.notify_signal();
+        // active_turns 移除、turn_wake_tx 与 background_tasks 唤醒统一由 ActiveTurnGuard::drop 执行。
         let _ = turn_tx
             .send(Event::new(
                 sub_id.to_string(),
@@ -673,11 +704,7 @@ async fn cancel_before_turn_start(
     hook_ctx: &HookContext,
 ) {
     shared.hook_engine.rollback_prompt_submit(hook_ctx);
-    shared.active_turns.lock().remove(&turn_id);
-    if !shared.pending_scheduled_turns.lock().is_empty() {
-        shared.turn_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-    }
-    shared.background_tasks.notify_signal();
+    // active_turns 移除、turn_wake_tx 与 background_tasks 唤醒统一由 ActiveTurnGuard::drop 执行。
     let reason = if shared.cfg.cancel.is_cancelled() {
         AbortReason::Shutdown
     } else {
@@ -1256,7 +1283,11 @@ async fn finalize_turn(
         (None, false)
     };
 
+    // 修复原因/依据：task budget 截止时间超时时 run_graph_with_budget 同时置 turn_cancel.cancel() 与
+    // budget_exceeded = true，上方分支已发送 TurnComplete(TokenBudgetExceeded)，此处必须排除
+    // budget_exceeded 以避免再发一次 TurnAborted 造成双终态。
     if !final_state.completed_normally
+        && !final_state.budget_exceeded
         && (turn_cancel.is_cancelled() || final_state.deferred_error.is_some())
     {
         // v1.10:取消**优先于**并发错误 —— 被取消的回合终态也必须是 Cancelled。
@@ -1293,11 +1324,7 @@ async fn finalize_turn(
         *shared.suppress_auto_bg_wake.lock() = true;
     }
 
-    shared.active_turns.lock().remove(&turn_id);
-    if !shared.pending_scheduled_turns.lock().is_empty() {
-        shared.turn_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-    }
-    shared.background_tasks.notify_signal();
+    // active_turns 移除、turn_wake_tx 与 background_tasks 唤醒统一由 ActiveTurnGuard::drop 执行。
     // v1.x:输入守恒 ledger —— turn 终态处置显式落盘。
     {
         let (disposition, reason): (String, String) = if final_state.completed_normally {

@@ -81,9 +81,12 @@ done
 
 # ── 辅助:打印 + 执行(尊重 DRY_RUN)──────────────────────────────────
 run() {
-    echo "+ $*"
+    # 修复原因/依据：移除 eval "$@" 防止路径含空格/元字符时被 shell 二次展开或注入。
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
     if ! $DRY_RUN; then
-        eval "$@"
+        "$@"
     fi
 }
 
@@ -104,15 +107,15 @@ esac
 # --dist 强制用 release(分发要小体积);否则用 release-fast(开发快)
 if $DO_DIST; then
     PROFILE="release"
-    CARGO_PROFILE_FLAG="--release"
+    CARGO_PROFILE_ARGS=(--release)
     BIN_SUBDIR="release"
 elif $USE_FULL_RELEASE; then
     PROFILE="release"
-    CARGO_PROFILE_FLAG="--release"
+    CARGO_PROFILE_ARGS=(--release)
     BIN_SUBDIR="release"
 else
     PROFILE="release-fast"
-    CARGO_PROFILE_FLAG="--profile release-fast"
+    CARGO_PROFILE_ARGS=(--profile release-fast)
     BIN_SUBDIR="release-fast"
 fi
 
@@ -148,19 +151,24 @@ need_cmd rustc
 
 # ── 编译 ──────────────────────────────────────────────────────────────
 echo "→ 编译 ${BINARY_NAME} (${PROFILE}) ..."
-run "cargo build ${CARGO_PROFILE_FLAG} ${TARGET_ARGS[*]:-} -p ${PACKAGE}"
+CARGO_CMD=(cargo build "${CARGO_PROFILE_ARGS[@]}")
+if [[ ${#TARGET_ARGS[@]} -gt 0 ]]; then
+    CARGO_CMD+=("${TARGET_ARGS[@]}")
+fi
+CARGO_CMD+=(-p "${PACKAGE}")
+run "${CARGO_CMD[@]}"
 
 # ── 安装分支 ──────────────────────────────────────────────────────────
 if $DO_INSTALL; then
-    if [[ ! -e "${BIN_PATH}" ]]; then
+    if ! $DRY_RUN && [[ ! -e "${BIN_PATH}" ]]; then
         echo "✗ 编译产物不存在: ${BIN_PATH}" >&2
         exit 1
     fi
     echo "→ 安装到 ${INSTALL_DIR}/${BINARY_NAME} ..."
     if [[ ! -w "${INSTALL_DIR}" ]]; then
-        run "sudo install -m 0755 '${BIN_PATH}' '${INSTALL_DIR}/${BINARY_NAME}'"
+        run sudo install -m 0755 "${BIN_PATH}" "${INSTALL_DIR}/${BINARY_NAME}"
     else
-        run "install -m 0755 '${BIN_PATH}' '${INSTALL_DIR}/${BINARY_NAME}'"
+        run install -m 0755 "${BIN_PATH}" "${INSTALL_DIR}/${BINARY_NAME}"
     fi
     if ! $DRY_RUN; then
         echo ""
@@ -171,7 +179,7 @@ fi
 
 # ── 打包分支(--dist)─────────────────────────────────────────────────
 if $DO_DIST; then
-    if [[ ! -e "${BIN_PATH}" ]]; then
+    if ! $DRY_RUN && [[ ! -e "${BIN_PATH}" ]]; then
         echo "✗ 编译产物不存在: ${BIN_PATH}" >&2
         exit 1
     fi
@@ -185,18 +193,18 @@ if $DO_DIST; then
     case "$PLATFORM" in
         macos)
             echo "→ 打包 DMG(macOS)..."
-            DMG_ARGS=(--binary "'${BIN_PATH}'")
+            DMG_ARGS=(--binary "${BIN_PATH}")
             # 交叉编译时同步 DMG 命名(否则包名仍是宿主架构)。
             [[ -n "${TARGET_OVERRIDE}" ]] && DMG_ARGS+=(--triple "${TARGET_OVERRIDE}")
-            run "${REPO_ROOT}/scripts/dist/build-dmg.sh ${DMG_ARGS[*]}"
+            run "${REPO_ROOT}/scripts/dist/build-dmg.sh" "${DMG_ARGS[@]}"
             ;;
         linux)
             echo "→ 打包 tar.gz(Linux)..."
-            run "${REPO_ROOT}/scripts/dist/build-targz.sh ${DIST_SCRIPT_ARGS[*]}"
+            run "${REPO_ROOT}/scripts/dist/build-targz.sh" "${DIST_SCRIPT_ARGS[@]}"
             ;;
         windows)
             echo "→ 打包 zip(Windows)..."
-            run "${REPO_ROOT}/scripts/dist/build-zip.sh ${DIST_SCRIPT_ARGS[*]}"
+            run "${REPO_ROOT}/scripts/dist/build-zip.sh" "${DIST_SCRIPT_ARGS[@]}"
             ;;
     esac
 

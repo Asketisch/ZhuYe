@@ -620,6 +620,15 @@ impl Pipeline {
                     }
                 }
                 drop(it_guard);
+                // 修复原因/依据：回退重跑时必须清除目标层至当前层内节点的历史 failed 标记，
+                // 否则后续迭代会被 blocked_from_failed 误判为上游失败而永久跳过。
+                let mut failed_guard = failed.lock().unwrap();
+                for lvl in &levels[target_level..=li] {
+                    for l in lvl {
+                        failed_guard.remove(l);
+                    }
+                }
+                drop(failed_guard);
                 li = target_level;
                 continue;
             }

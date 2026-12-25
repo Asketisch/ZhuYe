@@ -284,31 +284,36 @@ fn ensure_within_plugin_root(
     rel: &str,
     kind: &str,
 ) -> std::result::Result<(), crate::PluginError> {
-    // 修复原因/依据：目标路径尚不存在（如悬空符号链接或父目录为外部软链）时直接 canonicalize
-    // 会失败并被跳过；改为沿祖先向上回溯至最近现存目录再核对 starts_with。
-    if let Ok(canon_root) = plugin_root.canonicalize() {
-        let mut cur = candidate;
-        loop {
-            if let Ok(canon_cur) = cur.canonicalize() {
-                if !canon_cur.starts_with(&canon_root) {
-                    return Err(crate::PluginError::Validation(format!(
-                        "{kind} 路径逃出 plugin 目录: {rel}"
-                    )));
-                }
-                break;
-            }
-            let Some(parent) = cur.parent() else {
+    // 修复原因/依据：此前 plugin_root.canonicalize() 失败或祖先回溯到达根仍未匹配时会静默返回 Ok(())，
+    // 导致目录不存在、权限受限或跨根路径绕过包含检查；现一律 fail-closed 返回 Validation 错误。
+    let canon_root = plugin_root.canonicalize().map_err(|e| {
+        crate::PluginError::Validation(format!(
+            "{kind} 插件根目录无法规范化: {} ({e})",
+            plugin_root.display()
+        ))
+    })?;
+    let mut cur = candidate;
+    loop {
+        if let Ok(canon_cur) = cur.canonicalize() {
+            if !canon_cur.starts_with(&canon_root) {
                 return Err(crate::PluginError::Validation(format!(
-                    "{kind} 路径无法解析且可能逃出 plugin 目录: {rel}"
+                    "{kind} 路径逃出 plugin 目录: {rel}"
                 )));
-            };
-            if parent.as_os_str().is_empty() || parent == cur {
-                break;
             }
-            cur = parent;
+            return Ok(());
         }
+        let Some(parent) = cur.parent() else {
+            return Err(crate::PluginError::Validation(format!(
+                "{kind} 路径无法解析且可能逃出 plugin 目录: {rel}"
+            )));
+        };
+        if parent.as_os_str().is_empty() || parent == cur {
+            return Err(crate::PluginError::Validation(format!(
+                "{kind} 路径无法验证是否位于 plugin 目录内: {rel}"
+            )));
+        }
+        cur = parent;
     }
-    Ok(())
 }
 
 /// 解析 hook 声明的 wasm 路径。
@@ -546,6 +551,17 @@ mod tests {
                 host_target_triple(),
                 std::env::consts::EXE_SUFFIX
             )
+        );
+    }
+
+    #[test]
+    fn ensure_within_plugin_root_fails_closed_when_root_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_root = tmp.path().join("does-not-exist");
+        let candidate = missing_root.join("sub").join("tool.wasm");
+        assert!(
+            ensure_within_plugin_root(&missing_root, &candidate, "sub/tool.wasm", "wasm_tool")
+                .is_err()
         );
     }
 }

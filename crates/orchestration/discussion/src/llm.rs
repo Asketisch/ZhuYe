@@ -394,9 +394,22 @@ pub fn make_judge_closure_with_bus(
                     MK::Consensus => "self-reported-consensus",
                     MK::Finish => "finish",
                 };
+                // 修复原因/依据：讨论参与者发言或标识可能夹带 `</transcript>` 闭合标签，
+                // 转义 XML 特殊字符避免突破裁判提示词的数据边界。
+                let safe_from = m
+                    .from
+                    .0
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                let safe_content = m
+                    .content
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
                 body.push_str(&format!(
                     "[round {}] {} ({}): {}\n",
-                    m.round, m.from.0, kind, m.content
+                    m.round, safe_from, kind, safe_content
                 ));
             }
             let prompt = format!(

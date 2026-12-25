@@ -197,18 +197,26 @@ pub async fn handle_reload_with_lsp(
     let old_spec = zhuye_config::resolve_model_spec(old_cfg, registry)
         .await
         .map_err(|e| format!("resolve old model failed: {e}"))?;
-    if diff.affects_model_registry()
-        && let Err(e) = new_cfg.apply_to_registry(registry)
-    {
-        return Err(format!("apply_to_registry failed: {e}"));
+    let mut applied_new_registry = false;
+    if diff.affects_model_registry() {
+        if let Err(e) = new_cfg.apply_to_registry(registry) {
+            return Err(format!("apply_to_registry failed: {e}"));
+        }
+        applied_new_registry = true;
     }
     let sections_changed = diff.section_names();
     // `model = "free"` 这类运行时才知道的值要在**这里**重新解析 —— 配置
     // 改的可能是 `[model_discovery]` 规则,或 provider 换了(清单跟着变)。
-    // 解析失败 → 本轮 reload 报错(保留旧 model),不静默沿用旧值。
-    let new_spec = zhuye_config::resolve_model_spec(new_cfg, registry)
-        .await
-        .map_err(|e| format!("resolve new model failed: {e}"))?;
+    // 解析失败 → 本轮 reload 报错(保留旧 model)并回滚 registry,不静默沿用半更新状态。
+    let new_spec = match zhuye_config::resolve_model_spec(new_cfg, registry).await {
+        Ok(spec) => spec,
+        Err(e) => {
+            if applied_new_registry && let Err(rb_err) = old_cfg.apply_to_registry(registry) {
+                tracing::warn!(error = %rb_err, "reload rollback apply_to_registry failed");
+            }
+            return Err(format!("resolve new model failed: {e}"));
+        }
+    };
     if let Some(m4) = agent_cfg.m4.as_ref() {
         m4.compactor
             .set_trigger_policy(zhuye_core::config::compact_trigger_policy(

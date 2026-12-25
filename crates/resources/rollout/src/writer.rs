@@ -435,10 +435,7 @@ impl RolloutRecorder for JsonlRolloutWriter {
         let paths = crate::reader::session_files(&self.base_dir, session_id)?;
         let mut replay_paths = paths.clone();
         if let Some(path) = paths.last()
-            && let Some(stem) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.split('.').next())
+            && let Some(stem) = session_stem_from_path(path)
         {
             let journal = path.with_file_name(format!("{stem}.tool-journal"));
             // 修复原因:账本可能在会话中途创建;只有实际存在时才纳入缓存路径,
@@ -754,15 +751,25 @@ fn collect_all_turn_ids(content: &str) -> HashSet<TurnId> {
         .collect()
 }
 
+/// 从 `<stem>[.<N>].jsonl` 文件名中提取完整会话 stem（保留 stem 内部点号）。
+fn session_stem_from_path(path: &Path) -> Option<&str> {
+    let file_name = path.file_name()?.to_str()?;
+    let without_jsonl = file_name.strip_suffix(".jsonl")?;
+    if let Some((base, suffix)) = without_jsonl.rsplit_once('.')
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(base);
+    }
+    Some(without_jsonl)
+}
+
 fn truncate_tool_journal_if_present(
     active_path: &Path,
     dropped_turn_ids: &HashSet<TurnId>,
 ) -> Result<(), RolloutError> {
-    let Some(stem) = active_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.split('.').next())
-    else {
+    // 修复原因/依据：此前使用 split('.').next() 会截断包含点号的会话文件名 stem，导致账本定位错误。
+    let Some(stem) = session_stem_from_path(active_path) else {
         return Ok(());
     };
     let journal_path = active_path.with_file_name(format!("{stem}.tool-journal"));

@@ -115,21 +115,37 @@ fi
 # 路径 ────────────────────────────────────────────────────────────────
 FINAL_VOL_NAME="ZhuYe ${VERSION}"
 STAGING_DIR="$(mktemp -d -t zhuye-dmg-staging)"
-RW_DMG="$(mktemp -t zhuye-rw -u).dmg"
+# 修复原因/依据：mktemp -u 存在并发竞态且已被弃用；改用 mktemp -d 创建私有临时目录存放 rw.dmg。
+RW_DIR="$(mktemp -d -t zhuye-rw)"
+RW_DMG="${RW_DIR}/rw.dmg"
 DIST_DIR="${REPO_ROOT}/dist"
 DMG_NAME="${APP_NAME}-${VERSION}-${TARGET_TRIPLE}.dmg"
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
 VOL_MOUNT="/Volumes/${FINAL_VOL_NAME}"
 
-# 清理逻辑:无论成功失败,把临时目录 / RW dmg / 挂载点都拆掉。
+# 拆掉由本脚本 RW 镜像挂出来的卷。只按 hdiutil info 的 image-path /
+# image-alias 认本脚本自己的临时镜像,不碰用户自己挂载的同名 DMG。
+# /var 是 /private/var 的软链,hdiutil 回显的可能是解析后的路径,比较前
+# 统一去掉 /private 前缀。
+detach_rw_image() {
+    local dev
+    while read -r dev; do
+        hdiutil detach "${dev}" -force -quiet || true
+    done < <(hdiutil info | awk -v target="${RW_DMG}" '
+        function norm(p) { sub(/^\/private/, "", p); return p }
+        /^=+$/ { by_path = 0; by_alias = 0; next }
+        /^image-path[ \t]+:/ { val = $0; sub(/^[^:]*:[ \t]*/, "", val); by_path = (norm(val) == norm(target)); next }
+        /^image-alias[ \t]+:/ { val = $0; sub(/^[^:]*:[ \t]*/, "", val); by_alias = (norm(val) == norm(target)); next }
+        /^\/dev\// { if (by_path || by_alias) { print $1; by_path = 0; by_alias = 0 } }
+    ')
+}
+
+# 清理逻辑:无论成功失败,仅卸载本脚本创建的 RW 镜像并删除临时目录。
 cleanup() {
     set +e
-    if mount | grep -q "on ${VOL_MOUNT} "; then
-        hdiutil detach "${VOL_MOUNT}" -force -quiet
-    elif [[ -d "${VOL_MOUNT}" ]]; then
-        hdiutil detach "${VOL_MOUNT}" -force -quiet
-    fi
-    [[ -f "${RW_DMG}" ]] && rm -f "${RW_DMG}"
+    # 修复原因/依据：避免强制卸载固定的 /Volumes/ZhuYe <VERSION> 误伤用户已挂载的同名卷。
+    detach_rw_image
+    rm -rf "${RW_DIR}"
     rm -rf "${STAGING_DIR}"
 }
 trap cleanup EXIT
@@ -314,23 +330,6 @@ fi
 
 # ── 2. 创建可读写 DMG ───────────────────────────────────────────────
 mkdir -p "${DIST_DIR}"
-
-# 拆掉由本脚本 RW 镜像挂出来的卷。只按 hdiutil info 的 image-path /
-# image-alias 认本脚本自己的临时镜像,不碰用户自己挂载的同名 DMG。
-# /var 是 /private/var 的软链,hdiutil 回显的可能是解析后的路径,比较前
-# 统一去掉 /private 前缀。
-detach_rw_image() {
-    local dev
-    while read -r dev; do
-        hdiutil detach "${dev}" -force -quiet || true
-    done < <(hdiutil info | awk -v target="${RW_DMG}" '
-        function norm(p) { sub(/^\/private/, "", p); return p }
-        /^=+$/ { by_path = 0; by_alias = 0; next }
-        /^image-path[ \t]+:/ { val = $0; sub(/^[^:]*:[ \t]*/, "", val); by_path = (norm(val) == norm(target)); next }
-        /^image-alias[ \t]+:/ { val = $0; sub(/^[^:]*:[ \t]*/, "", val); by_alias = (norm(val) == norm(target)); next }
-        /^\/dev\// { if (by_path || by_alias) { print $1; by_path = 0; by_alias = 0 } }
-    ')
-}
 
 # 瞬时失败重试壳:retry_transient <标签> <命令...>。修复原因:macOS 后台
 # 服务(XProtect 等)会短暂锁住刚生成的镜像文件,hdiutil 报 "Resource

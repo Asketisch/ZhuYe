@@ -87,8 +87,10 @@ def iter_doc_files() -> list[Path]:
                 files.add(path)
     out = []
     for path in sorted(files):
-        rel = path.relative_to(ROOT).as_posix()
-        if any(part in rel for part in EXEMPT_DIR_PARTS):
+        # 修复原因/依据：原 `part in rel` 子串匹配会误豁免 docs/target-foo.md 或 plans-overview.md 等文件；
+        # 改为仅按父目录路径段精确比对。
+        rel_dir_parts = path.relative_to(ROOT).parts[:-1]
+        if any(part in EXEMPT_DIR_PARTS for part in rel_dir_parts):
             continue
         out.append(path)
     return out

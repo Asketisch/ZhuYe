@@ -50,26 +50,31 @@ impl Tool for ListMcpResourcesTool {
         ctx: ToolContext,
         _args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        let peers = self.manager.server_peers().await;
+        let peers = self.manager.server_peers_with_timeout().await;
         let server_count = peers.len();
         let mut lines: Vec<String> = Vec::new();
         let mut total = 0usize;
         let mut errors: Vec<String> = Vec::new();
 
-        for (server, peer) in peers {
+        for (server, peer, timeout) in peers {
+            // 修复原因/依据：补充 per-server 超时，避免远端 MCP server 无响应时无限挂起。
             let result = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-                result = peer.list_all_resources() => result,
+                res = tokio::time::timeout(timeout, peer.list_all_resources()) => res,
             };
             match result {
-                Ok(resources) => {
+                Ok(Ok(resources)) => {
                     for r in resources {
                         total += 1;
                         lines.push(format!("{}: {} <{}>", server, r.name, r.uri));
                     }
                 }
-                Err(e) => errors.push(format!("{server}: {e}")),
+                Ok(Err(e)) => errors.push(format!("{server}: {e}")),
+                Err(_) => errors.push(format!(
+                    "{server}: resources/list timed out after {}s",
+                    timeout.as_secs()
+                )),
             }
         }
 
@@ -167,17 +172,17 @@ impl Tool for ReadMcpResourceTool {
                     message: "ReadMcpResource: missing 'uri'".into(),
                 })?;
 
-        let peers = self.manager.server_peers().await;
-        let peer = peers
+        let peers = self.manager.server_peers_with_timeout().await;
+        let (peer, timeout) = peers
             .iter()
-            .find(|(name, _)| name == server)
-            .map(|(_, p)| Arc::clone(p))
+            .find(|(name, _, _)| name == server)
+            .map(|(_, p, t)| (Arc::clone(p), *t))
             .ok_or_else(|| {
                 ToolError::Execution(format!(
                     "ReadMcpResource: server '{server}' not connected (have: {})",
                     peers
                         .iter()
-                        .map(|(n, _)| n.as_str())
+                        .map(|(n, _, _)| n.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ))
@@ -199,11 +204,18 @@ impl Tool for ReadMcpResourceTool {
         }
 
         let params = rmcp::model::ReadResourceRequestParams::new(uri);
+        // 修复原因/依据：与 ListMcpResources 一致，按 server 超时终止挂起的 read_resource。
         let result = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = peer.read_resource(params) => result,
+            res = tokio::time::timeout(timeout, peer.read_resource(params)) => res,
         }
+        .map_err(|_| {
+            ToolError::Execution(format!(
+                "ReadMcpResource: server '{server}' timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
         .map_err(|e| ToolError::Execution(format!("ReadMcpResource: rmcp error: {e}")))?;
 
         if subscribe {

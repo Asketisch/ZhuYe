@@ -28,6 +28,7 @@ reqwest            = { workspace = true }
 # skills.sh 生态安装:GitHub tarball 流式解包(多文件 skill 目录提取)。
 tar                = { workspace = true }
 flate2             = { workspace = true }
+uuid               = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

@@ -168,15 +168,28 @@ impl Tool for BtwTool {
 
         if explicit_model.is_none()
             && let Some(driver) = &self.side_channel_driver
-            && let Ok(answer) =
-                Self::run_via_side_channel(driver, question, ctx.cancel.clone()).await
         {
-            return Ok(ToolOutput {
-                content: vec![ContentBlock::text(answer)],
-                is_error: false,
-                metadata: serde_json::json!({"mode": "side_channel", "ephemeral": true}),
-                elapsed_ms: 0,
-            });
+            match Self::run_via_side_channel(driver, question, ctx.cancel.clone()).await {
+                Ok(answer) => {
+                    return Ok(ToolOutput {
+                        content: vec![ContentBlock::text(answer)],
+                        is_error: false,
+                        metadata: serde_json::json!({"mode": "side_channel", "ephemeral": true}),
+                        elapsed_ms: 0,
+                    });
+                }
+                Err(err) => {
+                    // 修复原因/依据：原 `if let Ok(...)` 会把取消和超时一并吞掉，继而发起第二次
+                    // LLM 请求浪费额度并违背取消语义；取消/超时必须立即终止并返回错误。
+                    if ctx.cancel.is_cancelled() || err.contains("已取消") {
+                        return Err(ToolError::Cancelled);
+                    }
+                    if err.contains("超时") {
+                        return Err(ToolError::Execution(err));
+                    }
+                    tracing::warn!(error = %err, "btw 旁白侧通道失败，回退一次性补全");
+                }
+            }
         }
 
         let target_model = explicit_model

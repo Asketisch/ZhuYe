@@ -705,3 +705,116 @@ fn loop_max_3_executes_all_three_rounds() {
     assert_eq!(calls.load(Ordering::SeqCst), 3, "loop_max=3 应跑满 3 轮");
     assert_eq!(report.status, "failed");
 }
+
+/// 回退重跑时必须清除目标层至当前层内节点的历史 failed 标记，否则次轮会被跳过。
+#[test]
+fn loop_back_to_clears_failed_labels_in_loop_body() {
+    use crate::nodes::loop_control::{LoopControlRunner, LoopParams};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct FailOnceWork {
+        calls: Arc<AtomicU32>,
+    }
+    #[async_trait::async_trait]
+    impl crate::runner::NodeRunner for FailOnceWork {
+        fn name(&self) -> &str {
+            "work"
+        }
+        async fn run(
+            &self,
+            _ctx: &crate::runner::NodeContext,
+        ) -> Result<NodeOutcome, crate::error::PipelineError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(NodeOutcome::failure("transient failure"))
+            } else {
+                Ok(NodeOutcome::success(serde_json::json!({"passed": true})))
+            }
+        }
+    }
+
+    struct PassCheck {
+        calls: Arc<AtomicU32>,
+    }
+    #[async_trait::async_trait]
+    impl crate::runner::NodeRunner for PassCheck {
+        fn name(&self) -> &str {
+            "check"
+        }
+        async fn run(
+            &self,
+            ctx: &crate::runner::NodeContext,
+        ) -> Result<NodeOutcome, crate::error::PipelineError> {
+            let _ = self.calls.fetch_add(1, Ordering::SeqCst);
+            let inner = LoopControlRunner::new(
+                "check",
+                &LoopParams {
+                    loop_to: Some("work".into()),
+                    loop_max: 3,
+                },
+                1,
+            );
+            inner.run(ctx).await
+        }
+    }
+
+    let work_calls = Arc::new(AtomicU32::new(0));
+    let check_calls = Arc::new(AtomicU32::new(0));
+    let mut p = Pipeline::empty().with_failure_policy(FailurePolicy::ContinueCollect);
+    p.add_node(
+        "work",
+        Arc::new(FailOnceWork {
+            calls: work_calls.clone(),
+        }),
+    )
+    .unwrap();
+    p.add_node(
+        "check",
+        Arc::new(PassCheck {
+            calls: check_calls.clone(),
+        }),
+    )
+    .unwrap();
+    // 使用独立的同层节点触发回退，确保 work 在首轮失败后仍进入回退重跑。
+    struct AlwaysRetry;
+    #[async_trait::async_trait]
+    impl crate::runner::NodeRunner for AlwaysRetry {
+        fn name(&self) -> &str {
+            "trigger"
+        }
+        async fn run(
+            &self,
+            ctx: &crate::runner::NodeContext,
+        ) -> Result<NodeOutcome, crate::error::PipelineError> {
+            if ctx.iteration == 1 {
+                Ok(NodeOutcome::success(
+                    serde_json::json!({"passed": false, "should_loop": true, "loop_to": "work"}),
+                ))
+            } else {
+                Ok(NodeOutcome::success(serde_json::json!({"passed": true})))
+            }
+        }
+    }
+    p.add_node("trigger", Arc::new(AlwaysRetry)).unwrap();
+    p.add_edge("work", "check").unwrap();
+
+    let ctx = crate::pipeline::PipelineContext {
+        topic: "loop-clear-failed".into(),
+        inputs: Default::default(),
+        factory: Arc::new(dummy_factory()),
+        manager: Arc::new(dummy_manager()),
+        cancel: CancellationToken::new(),
+        human_gate: None,
+    };
+    let report = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(p.run(ctx))
+        .unwrap();
+    assert_eq!(work_calls.load(Ordering::SeqCst), 2, "work 应在回退后重跑");
+    assert_eq!(
+        check_calls.load(Ordering::SeqCst),
+        1,
+        "清除 failed 后下游 check 应在第二轮正常执行"
+    );
+    assert_eq!(report.status, "success");
+}

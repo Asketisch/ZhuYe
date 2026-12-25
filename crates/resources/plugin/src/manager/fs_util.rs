@@ -80,6 +80,14 @@ pub(super) fn unpack_tar_gz_plugin(
                 MAX_ARCHIVE_FILE_BYTES
             ));
         }
+        let remaining = MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(total_bytes);
+        if declared_size > remaining {
+            return Err(format!(
+                "归档条目 {} 将导致总解压体积超过上限 {} 字节",
+                rel.display(),
+                MAX_ARCHIVE_TOTAL_BYTES
+            ));
+        }
         let out_path = staging_dir.join(&rel);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建解包目录失败: {e}"))?;
@@ -87,16 +95,20 @@ pub(super) fn unpack_tar_gz_plugin(
 
         let mut out_file =
             fs::File::create(&out_path).map_err(|e| format!("创建解包文件失败: {e}"))?;
-        let mut limited = (&mut entry).take(MAX_ARCHIVE_FILE_BYTES + 1);
+        // 修复原因/依据：此前单条目均按 MAX_ARCHIVE_FILE_BYTES 读取，多条目逼近总上限时可一次超额落盘。
+        let entry_cap = MAX_ARCHIVE_FILE_BYTES.min(remaining);
+        let mut limited = (&mut entry).take(entry_cap.saturating_add(1));
         let written = io::copy(&mut limited, &mut out_file)
             .map_err(|e| format!("写出解包文件 {} 失败: {e}", rel.display()))?;
         if written > MAX_ARCHIVE_FILE_BYTES {
+            let _ = fs::remove_file(&out_path);
             return Err(format!("归档条目 {} 实际大小超过单文件上限", rel.display()));
         }
         total_bytes = total_bytes
             .checked_add(written)
             .ok_or_else(|| "归档总字节数溢出".to_string())?;
         if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            let _ = fs::remove_file(&out_path);
             return Err(format!(
                 "归档总解压体积超过上限 {} 字节",
                 MAX_ARCHIVE_TOTAL_BYTES

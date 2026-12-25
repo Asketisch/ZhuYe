@@ -140,7 +140,7 @@ pub async fn run(config_path: &Path, output: Option<&Path>) -> Result<(), CliErr
     );
 
     let result = match try_build_llm_orchestrator(&config, &bus).await {
-        Some((orch, factory, toolset_usage)) => {
+        Some((orch, factory, toolset_usage, drainer_handle)) => {
             tracing::info!(
                 model = %factory.default_model(),
                 participants = config.participants.len(),
@@ -156,13 +156,15 @@ pub async fn run(config_path: &Path, output: Option<&Path>) -> Result<(), CliErr
                 toolset_usage,
             )
             .map_err(|e| CliError::Orchestrator(OrchestratorError::InvalidConfig(e.to_string())))?;
-            // v0.2.4:try_build_llm_orchestrator 已内部启动 OS-thread drainer
-            // (StdoutLock `!Send`,必须 OS thread 持有);sync mpsc bridge 与
-            // orchestrator 的 event_sink(`Arc<dyn Fn(EventMsg) + Send + Sync>`)
-            // 双向不耦合。channel 在 orchestrator.run() 期间持续读,run()
-            // 退出后 drainer 自然收到 RecvError 退出。
-            orch.run(prompt_for_closure(ctx, bus.clone()), |_| {})
-                .await?
+            // 修复原因/依据：保持 stdout 上的 Collab JSONL 契约（E2E/功能测试依赖 stdout 含 collab_started/collab_message），
+            // 但显式等待 orch drop（释放 event_sink 的 sender）并 join drainer 线程后再输出人类汇总，
+            // 避免两路 stdout 写竞争及进程提前退出丢失尾部事件。
+            let run_res = orch.run(prompt_for_closure(ctx, bus.clone()), |_| {}).await;
+            drop(orch);
+            if let Some(handle) = drainer_handle {
+                let _ = handle.join();
+            }
+            run_res?
         }
         None => {
             warn!(
@@ -265,6 +267,7 @@ async fn try_build_llm_orchestrator(
     DiscussionOrchestrator,
     Arc<SubAgentFactory>,
     ToolsetUsageMap,
+    Option<std::thread::JoinHandle<()>>,
 )> {
     // 1. provider + model spec(`model = "free"` 在此解析成具体 id)
     let zhuye_cfg = zhuye_config::load_default();
@@ -356,9 +359,7 @@ async fn try_build_llm_orchestrator(
         Some(event_sink),
     )
     .ok()?;
-    // 启 OS 线程 drainer:持有 StdoutLock、循环 recv、写 JSONL。channel 在
-    // orchestrator 退出时 drop 最后一个 sender,drainer 收到 RecvError 退出。
-    let _ = std::thread::Builder::new()
+    let drainer_handle = std::thread::Builder::new()
         .name("zhuye-discussion-collab-stdout".into())
         .spawn(move || {
             let stdout = std::io::stdout();
@@ -369,11 +370,12 @@ async fn try_build_llm_orchestrator(
                     let _ = lock.flush();
                 }
             }
-        });
+        })
+        .ok();
     // tx 在 orchestrator 持有;run() 退出后 orchestrator drop,sink drop,
-    // tx drop,drainer 自然退出。
+    // tx drop,drainer 自然退出,并由调用方 join 保证全部事件落盘 stdout。
     drop(tx);
-    Some((orch, factory, toolset_usage))
+    Some((orch, factory, toolset_usage, drainer_handle))
 }
 
 /// v0.2.4:为每个 participant 构造一个空 `Arc<Mutex<Option<TokenUsage>>>` 槽,

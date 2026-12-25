@@ -329,9 +329,13 @@ impl CacheWarmingScheduler {
                 return;
             }
             let age_secs = cand.created_at.elapsed().as_secs();
-            // 缓存条目已死(age ≥ TTL):保温等于全价 prefill 现在付一次、
+            // 修复原因/依据：保温重放会刷新 provider 侧缓存 TTL，但 cand.created_at 保持不变；
+            // 若继续按 created_at 判定过期，会在第一次成功保活后错误触发 cache_expired 提前停摆。
+            // 若睡眠期间候选被替换为更新请求，则取较新时间戳作为保活基准。
+            let since_last_refresh_secs = last_refresh.max(cand.created_at).elapsed().as_secs();
+            // 缓存条目已死(距上次刷新 ≥ TTL):保温等于全价 prefill 现在付一次、
             // 下次再付一次,纯浪费 —— 停到下一次真实请求。
-            if age_secs >= ttl {
+            if since_last_refresh_secs >= ttl {
                 self.stats.skipped.fetch_add(1, Ordering::Relaxed);
                 self.emit(
                     CacheWarmingAction::Skipped,

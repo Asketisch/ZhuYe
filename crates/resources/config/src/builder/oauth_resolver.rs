@@ -298,7 +298,12 @@ impl CredentialAuthResolver for OpenAIOAuthResolver {
         let _async_guard = async_mutex.lock().await;
 
         let lock_path = lock_file_path(&self.secrets_dir, &self.secret_key);
-        let _file_guard = acquire_exclusive_file_lock(lock_path).await;
+        // 修复原因/依据：获取跨进程文件锁失败时不得继续刷新，防止双进程并发轮转导致 refresh_token 失效。
+        let _file_guard = acquire_exclusive_file_lock(lock_path)
+            .await
+            .ok_or_else(|| {
+                LlmError::Internal("获取 OAuth 刷新文件锁失败，已拒绝并发刷新".into())
+            })?;
 
         let reloaded = store
             .get_oauth(&self.secret_key)
@@ -384,8 +389,10 @@ impl CredentialAuthResolver for OpenAIOAuthResolver {
         if let Some(id_tok) = tok.id_token.filter(|s| !s.is_empty()) {
             updated.id_token = Some(id_tok);
         }
-        if tok.expires_in > 0.0 {
-            updated.expires_at_unix = Some(chrono::Utc::now().timestamp() + tok.expires_in as i64);
+        // 修复原因/依据：防止异常响应中的 NaN/Inf/超大 expires_in 转换或相加溢出。
+        if tok.expires_in.is_finite() && tok.expires_in > 0.0 {
+            let secs = tok.expires_in.min(i64::MAX as f64) as i64;
+            updated.expires_at_unix = Some(chrono::Utc::now().timestamp().saturating_add(secs));
         }
         store
             .set_oauth(&self.secret_key, &updated)

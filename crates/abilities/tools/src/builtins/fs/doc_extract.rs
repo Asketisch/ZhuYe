@@ -79,9 +79,7 @@ fn read_compressed_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u
             break;
         }
         if out.len().saturating_add(n) > limit {
-            return Err(format!(
-                "文档解压后超过单条目上限（>{MAX_ENTRY_UNCOMPRESSED_BYTES} 字节），已拒绝"
-            ));
+            return Err(format!("文档解压后超过上限（>{limit} 字节），已拒绝"));
         }
         out.extend_from_slice(&chunk[..n]);
     }
@@ -118,7 +116,7 @@ fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut count = 0usize;
     let mut total_uncompressed = 0usize;
 
-    while pos + 46 <= cd_end {
+    while pos.checked_add(46).is_some_and(|end| end <= cd_end) {
         if bytes[pos..pos + 4] != CD_SIG {
             break;
         }
@@ -135,9 +133,17 @@ fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
         let comment_len = le_u16(&bytes[pos + 32..pos + 34]) as usize;
         let lfh_offset = le_u32(&bytes[pos + 42..pos + 46]) as usize;
 
-        let name_start = pos + 46;
-        let name_end = name_start + name_len;
-        let next_pos = name_end + extra_len + comment_len;
+        // 修复原因/依据：所有 ZIP 偏移与长度累加改用 checked_add，避免畸形头在 32 位平台或边界处溢出。
+        let name_start = pos
+            .checked_add(46)
+            .ok_or_else(|| "ZIP 条目元信息偏移溢出".to_string())?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "ZIP 条目名偏移溢出".to_string())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "ZIP 条目元信息偏移溢出".to_string())?;
         if next_pos > cd_end {
             return Err("ZIP 条目元信息越界".into());
         }
@@ -161,30 +167,37 @@ fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
             return Err(format!("条目 {raw_name} 压缩比异常，疑似 ZIP 炸弹"));
         }
 
-        if lfh_offset + 30 > bytes.len() || bytes[lfh_offset..lfh_offset + 4] != LFH_SIG {
+        let lfh_end = lfh_offset
+            .checked_add(30)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| format!("条目 {raw_name} 的 Local File Header 无效"))?;
+        if bytes[lfh_offset..lfh_offset + 4] != LFH_SIG {
             return Err(format!("条目 {raw_name} 的 Local File Header 无效"));
         }
         let lfh_name_len = le_u16(&bytes[lfh_offset + 26..lfh_offset + 28]) as usize;
         let lfh_extra_len = le_u16(&bytes[lfh_offset + 28..lfh_offset + 30]) as usize;
-        let data_start = lfh_offset + 30 + lfh_name_len + lfh_extra_len;
+        let data_start = lfh_end
+            .checked_add(lfh_name_len)
+            .and_then(|v| v.checked_add(lfh_extra_len))
+            .ok_or_else(|| format!("条目 {raw_name} 数据偏移溢出"))?;
         let data_end = data_start
             .checked_add(comp_size)
             .filter(|&end| end <= bytes.len())
             .ok_or_else(|| format!("条目 {raw_name} 数据区越界"))?;
 
+        let remaining = MAX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        let entry_limit = MAX_ENTRY_UNCOMPRESSED_BYTES.min(remaining);
         let compressed_slice = &bytes[data_start..data_end];
         let payload = match method {
             0 => {
-                if compressed_slice.len() > MAX_ENTRY_UNCOMPRESSED_BYTES {
+                if compressed_slice.len() > entry_limit {
                     return Err(format!("条目 {raw_name} 体积超限"));
                 }
                 compressed_slice.to_vec()
             }
             8 => {
-                let raw = read_compressed_bounded(
-                    DeflateDecoder::new(compressed_slice),
-                    MAX_ENTRY_UNCOMPRESSED_BYTES,
-                )?;
+                let raw =
+                    read_compressed_bounded(DeflateDecoder::new(compressed_slice), entry_limit)?;
                 if !compressed_slice.is_empty()
                     && raw.len() / compressed_slice.len() > MAX_COMPRESSION_RATIO
                 {
@@ -197,7 +210,9 @@ fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
             }
         };
 
-        total_uncompressed = total_uncompressed.saturating_add(payload.len());
+        total_uncompressed = total_uncompressed
+            .checked_add(payload.len())
+            .ok_or_else(|| "文档总解压体积溢出".to_string())?;
         if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
             return Err("文档总解压体积超过安全上限".into());
         }
@@ -697,6 +712,7 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
     let has_encrypt = find_subslice(bytes, b"/Encrypt", 0).is_some();
     let mut out = String::new();
     let mut search_from = 0usize;
+    let mut total_decompressed = 0usize;
 
     while let Some(pos) = find_subslice(bytes, b"stream", search_from) {
         // 确保 `stream` 是独立关键字（前面是字典闭合/空白，紧接 `\r\n` 或 `\n`）。
@@ -733,11 +749,27 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
 
         if !is_image {
             if is_flate {
-                if let Ok(decompressed) = read_compressed_bounded(
-                    ZlibDecoder::new(raw_slice),
-                    MAX_ENTRY_UNCOMPRESSED_BYTES,
-                ) {
-                    extract_text_operators(&decompressed, &mut out);
+                // 修复原因/依据：多个高压缩比 PDF 流叠加可绕过单流上限耗尽内存，
+                // 必须在循环内累计 total_decompressed 并按剩余预算截流中止。
+                let remaining = MAX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_decompressed);
+                if remaining == 0 {
+                    return Err("PDF 累计解压体积超过安全上限".into());
+                }
+                let stream_limit = MAX_ENTRY_UNCOMPRESSED_BYTES.min(remaining);
+                match read_compressed_bounded(ZlibDecoder::new(raw_slice), stream_limit) {
+                    Ok(decompressed) => {
+                        total_decompressed = total_decompressed
+                            .checked_add(decompressed.len())
+                            .ok_or_else(|| "PDF 累计解压体积溢出".to_string())?;
+                        if total_decompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+                            return Err("PDF 累计解压体积超过安全上限".into());
+                        }
+                        extract_text_operators(&decompressed, &mut out);
+                    }
+                    Err(e) if e.contains("上限") => {
+                        return Err("PDF 累计解压体积超过安全上限".into());
+                    }
+                    Err(_) => {}
                 }
             } else {
                 extract_text_operators(raw_slice, &mut out);

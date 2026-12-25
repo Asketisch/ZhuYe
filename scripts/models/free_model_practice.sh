@@ -90,7 +90,8 @@ echo
 if [ -n "$MODELS" ]; then
     MODEL_LIST="$MODELS"
 else
-    MODEL_LIST="$(HOME="$ISO_HOME" "$BIN" models list --free-only --json 2>/dev/null \
+    # 修复原因/依据：若宿主环境已设置 ZHUYE_HOME，仅覆盖 HOME 无法隔离配置目录。
+    MODEL_LIST="$(HOME="$ISO_HOME" ZHUYE_HOME="$ISO_HOME/.zhuye" "$BIN" models list --free-only --json 2>/dev/null \
         | python3 -c "
 import json, sys
 try:
@@ -135,7 +136,8 @@ for model in ${MODEL_LIST//,/ }; do
         : > "$EVENTS"
 
         START=$(python3 -c 'import time;print(int(time.time()*1000))')
-        ( cd "$ISO_CWD" && HOME="$ISO_HOME" "$BIN" exec "$instruction" 2>/dev/null > "$EVENTS" )
+        # 修复原因/依据：显式传入 ZHUYE_HOME 与 --model "$model"，确保隔离配置且按遍历模型实际评测。
+        ( cd "$ISO_CWD" && HOME="$ISO_HOME" ZHUYE_HOME="$ISO_HOME/.zhuye" "$BIN" exec --model "$model" "$instruction" 2>/dev/null > "$EVENTS" )
         END=$(python3 -c 'import time;print(int(time.time()*1000))')
 
         python3 - "$EVENTS" "$model" "$scene" "$START" "$END" >> "$REPORT_FILE" <<'PYEOF'

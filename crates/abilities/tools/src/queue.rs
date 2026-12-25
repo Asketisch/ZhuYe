@@ -744,20 +744,24 @@ impl ToolExecutionQueue {
                 let mut per_tool = (**fwd).clone();
                 per_tool.parent_tail_json = Arc::clone(&history);
                 ctx.event_forwarder = Some(Arc::new(per_tool));
-                ctx.os_sandbox = fwd.os_sandbox;
-                if fwd.allow_git_write.is_some() {
-                    ctx.allow_git_write = fwd.allow_git_write;
-                }
-                ctx.approval_policy = fwd.approval_policy;
-                ctx.sandbox_policy = fwd.sandbox_policy;
-                if let Some(cancel) = &fwd.turn_cancel {
-                    ctx.cancel = cancel.clone();
-                }
-                if let Some(turn_id) = fwd.turn_id {
-                    ctx.turn_id = turn_id;
-                }
-                if let Some(session_id) = fwd.session_id {
-                    ctx.session_id = session_id;
+                // 修复原因/依据：嵌套调用（caller_ctx.is_some()）的权限与沙箱边界必须由父上下文决定，
+                // 避免 forwarder 携带的全局默认字段覆盖或降级子调用收紧后的限制。
+                if caller_ctx.is_none() {
+                    ctx.os_sandbox = fwd.os_sandbox;
+                    if fwd.allow_git_write.is_some() {
+                        ctx.allow_git_write = fwd.allow_git_write;
+                    }
+                    ctx.approval_policy = fwd.approval_policy;
+                    ctx.sandbox_policy = fwd.sandbox_policy;
+                    if let Some(cancel) = &fwd.turn_cancel {
+                        ctx.cancel = cancel.clone();
+                    }
+                    if let Some(turn_id) = fwd.turn_id {
+                        ctx.turn_id = turn_id;
+                    }
+                    if let Some(session_id) = fwd.session_id {
+                        ctx.session_id = session_id;
+                    }
                 }
                 ctx.parent_tail_json = history;
             }

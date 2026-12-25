@@ -733,6 +733,23 @@ fn http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(900))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("重定向次数超过上限 (10)");
+                }
+                let next_scheme = attempt.url().scheme().to_owned();
+                if !matches!(next_scheme.as_str(), "http" | "https") {
+                    return attempt.error(format!("拒绝非 http/https 重定向: {next_scheme}"));
+                }
+                if let Some(prev) = attempt.previous().last()
+                    && prev.scheme() == "https"
+                    && next_scheme == "http"
+                {
+                    // 修复原因/依据：拒绝 HTTPS 到 HTTP 协议降级重定向，防止插件包或凭据遭中间人篡改窃取。
+                    return attempt.error("拒绝 HTTPS 到 HTTP 的降级重定向");
+                }
+                attempt.follow()
+            }))
             .user_agent(concat!("zhuye/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())

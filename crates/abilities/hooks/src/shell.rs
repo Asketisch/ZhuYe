@@ -56,7 +56,11 @@ pub const SECRET_ENV_PATTERNS: &[&str] = &[
     "SECRET",
     "PASSWORD",
     "PASSWD",
+    "PASSPHRASE",
+    "_PWD",
     "CREDENTIAL",
+    "CREDENTIALS",
+    "COOKIE",
     "PRIVATE_KEY",
     "ACCESS_KEY",
     "SESSION_KEY",
@@ -190,6 +194,8 @@ impl ShellHook {
             command.env("ZHUYE_PLUGIN_CONFIG_JSON", cfg_json);
         }
 
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -198,6 +204,48 @@ impl ShellHook {
                     reason: format!("hook '{}' spawn failed: {e}", self.name),
                 };
             }
+        };
+        #[cfg(unix)]
+        let pgid = match child.id().and_then(|id| i32::try_from(id).ok()) {
+            Some(id) if id > 1 => std::sync::Arc::new(std::sync::atomic::AtomicI32::new(id)),
+            _ => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return HookDecision::Deny {
+                    reason: format!(
+                        "hook '{}' spawn failed: invalid process group id",
+                        self.name
+                    ),
+                };
+            }
+        };
+        #[cfg(unix)]
+        struct HookProcessGroupGuard {
+            pgid: std::sync::Arc<std::sync::atomic::AtomicI32>,
+        }
+        #[cfg(unix)]
+        impl HookProcessGroupGuard {
+            fn terminate(&self) {
+                let raw = self.pgid.swap(0, std::sync::atomic::Ordering::AcqRel);
+                if let Some(pid) = (raw > 1)
+                    .then(|| rustix::process::Pid::from_raw(raw))
+                    .flatten()
+                {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
+            }
+        }
+        #[cfg(unix)]
+        impl Drop for HookProcessGroupGuard {
+            fn drop(&mut self) {
+                // 修复原因/依据：超时或 future 被取消时终止整个子进程组，防止孙进程残留；
+                // 正常 wait() 回收后会立刻清零 pgid 以避免误杀复用后的 PGID。
+                self.terminate();
+            }
+        }
+        #[cfg(unix)]
+        let pg_guard = HookProcessGroupGuard {
+            pgid: std::sync::Arc::clone(&pgid),
         };
         let stdin_handle = child.stdin.take();
         let stdout = child.stdout.take();
@@ -223,6 +271,7 @@ impl ShellHook {
             };
             let out_fut = async {
                 let mut captured = Vec::new();
+                let mut truncated = false;
                 if let Some(mut s) = stdout {
                     use tokio::io::AsyncReadExt;
                     let mut chunk = [0u8; 8192];
@@ -233,11 +282,17 @@ impl ShellHook {
                         }
                         let rem = MAX_HOOK_OUT.saturating_sub(captured.len());
                         if rem > 0 {
-                            captured.extend_from_slice(&chunk[..n.min(rem)]);
+                            let take = n.min(rem);
+                            captured.extend_from_slice(&chunk[..take]);
+                            if n > rem {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
                         }
                     }
                 }
-                String::from_utf8_lossy(&captured).into_owned()
+                (String::from_utf8_lossy(&captured).into_owned(), truncated)
             };
             let err_fut = async {
                 let mut captured = Vec::new();
@@ -257,30 +312,35 @@ impl ShellHook {
                 }
                 String::from_utf8_lossy(&captured).into_owned()
             };
-            let ((), out, err) = tokio::join!(in_fut, out_fut, err_fut);
+            let ((), (out, stdout_truncated), err) = tokio::join!(in_fut, out_fut, err_fut);
             let status = child.wait().await;
-            (out, err, status)
+            #[cfg(unix)]
+            pgid.store(0, std::sync::atomic::Ordering::Release);
+            (out, stdout_truncated, err, status)
         };
 
-        let (out, err, status) = match tokio::time::timeout(self.timeout, collect).await {
-            Ok(r) => r,
-            Err(_) => {
-                // 修复原因/依据：超时仅 start_kill 不会回收子进程，改为 kill().await 避免僵尸进程积累。
-                let _ = child.kill().await;
-                tracing::warn!(
-                    hook = %self.name,
-                    timeout_ms = self.timeout.as_millis() as u64,
-                    "shell hook timed out; deny (fail-closed)"
-                );
-                return HookDecision::Deny {
-                    reason: format!(
-                        "hook '{}' timed out after {}ms",
-                        self.name,
-                        self.timeout.as_millis()
-                    ),
-                };
-            }
-        };
+        let (out, stdout_truncated, err, status) =
+            match tokio::time::timeout(self.timeout, collect).await {
+                Ok(r) => r,
+                Err(_) => {
+                    // 修复原因/依据：超时先终止整个 Unix 进程组再 kill().await 回收直接子进程，避免僵尸/孤儿进程积累。
+                    #[cfg(unix)]
+                    pg_guard.terminate();
+                    let _ = child.kill().await;
+                    tracing::warn!(
+                        hook = %self.name,
+                        timeout_ms = self.timeout.as_millis() as u64,
+                        "shell hook timed out; deny (fail-closed)"
+                    );
+                    return HookDecision::Deny {
+                        reason: format!(
+                            "hook '{}' timed out after {}ms",
+                            self.name,
+                            self.timeout.as_millis()
+                        ),
+                    };
+                }
+            };
 
         let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
         if exit_code != 0 {
@@ -304,7 +364,21 @@ impl ShellHook {
             };
         }
 
-        // exit 0:解析 stdout JSON 决策;空 / 非 JSON → Allow(信息性输出)。
+        // 修复原因/依据：stdout 超过采集上限被截断时可能丢失关键 deny 决策，必须 fail-closed 拒绝。
+        if stdout_truncated {
+            tracing::warn!(
+                hook = %self.name,
+                "shell hook stdout truncated; deny (fail-closed)"
+            );
+            return HookDecision::Deny {
+                reason: format!(
+                    "hook '{}' stdout exceeded capture limit and was truncated",
+                    self.name
+                ),
+            };
+        }
+
+        // exit 0:解析 stdout JSON 决策;空 / 普通非 JSON 文本 → Allow(信息性输出)。
         let trimmed = out.trim();
         if trimmed.is_empty() {
             return HookDecision::Allow;
@@ -319,6 +393,17 @@ impl ShellHook {
                     raw_fallback: Some(trimmed),
                 },
             ),
+            Err(e) if trimmed.starts_with('{') => {
+                // 修复原因/依据：以 `{` 开头的输出表明钩子试图返回 JSON 决策，解析失败必须 fail-closed 拒绝。
+                tracing::warn!(
+                    hook = %self.name,
+                    error = %e,
+                    "shell hook stdout looks like JSON but failed to parse; deny (fail-closed)"
+                );
+                HookDecision::Deny {
+                    reason: format!("hook '{}' returned malformed JSON decision: {e}", self.name),
+                }
+            }
             Err(_) => {
                 tracing::debug!(
                     hook = %self.name,
@@ -1112,5 +1197,46 @@ mod tests {
         assert_eq!(resolved.scheduled_next_turns.len(), 1);
         assert_eq!(resolved.scheduled_next_turns[0].input, "resume");
         assert!(resolved.scheduled_next_turns[0].emit_wake);
+    }
+
+    #[test]
+    fn secret_env_patterns_cover_added_names() {
+        for name in [
+            "SESSION_COOKIE",
+            "SSH_PASSPHRASE",
+            "DB_PWD",
+            "DB_CREDENTIALS",
+        ] {
+            assert!(is_secret_env_name(name), "{name} 应被判为敏感");
+        }
+        // 修复原因：裸子串 "PWD" 会误删 POSIX 工作目录变量，收窄为 "_PWD" 后仅过滤带前缀凭据名。
+        assert!(!is_secret_env_name("PWD"));
+    }
+
+    #[tokio::test]
+    async fn shell_hook_denies_malformed_json_and_truncated_stdout() {
+        let bad_json = ShellHook::new(
+            "bad-json",
+            HookEventKind::PreToolUse,
+            None,
+            r#"cat >/dev/null; printf '{not-valid-json'"#,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(
+            bad_json.handle(&pre_tool_event("read")).await.unwrap(),
+            HookDecision::Deny { .. }
+        ));
+
+        let truncated = ShellHook::new(
+            "truncated",
+            HookEventKind::PreToolUse,
+            None,
+            r#"cat >/dev/null; printf '%0270000d' 0"#,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(
+            truncated.handle(&pre_tool_event("read")).await.unwrap(),
+            HookDecision::Deny { .. }
+        ));
     }
 }

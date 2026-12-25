@@ -50,18 +50,24 @@ impl Tool for ListMcpPromptsTool {
 
     async fn execute(
         &self,
-        _ctx: ToolContext,
+        ctx: ToolContext,
         _args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        let peers = self.manager.server_peers().await;
+        let peers = self.manager.server_peers_with_timeout().await;
         let server_count = peers.len();
         let mut lines: Vec<String> = Vec::new();
         let mut total = 0usize;
         let mut errors: Vec<String> = Vec::new();
 
-        for (server, peer) in peers {
-            match peer.list_all_prompts().await {
-                Ok(prompts) => {
+        for (server, peer, timeout) in peers {
+            // 修复原因/依据：未监听取消信号且无超时会让远端挂死的 MCP server 永久阻塞工具调用。
+            let result = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                res = tokio::time::timeout(timeout, peer.list_all_prompts()) => res,
+            };
+            match result {
+                Ok(Ok(prompts)) => {
                     for p in prompts {
                         total += 1;
                         let mut line = format!("{}: {}", server, p.name);
@@ -87,7 +93,11 @@ impl Tool for ListMcpPromptsTool {
                         lines.push(line);
                     }
                 }
-                Err(e) => errors.push(format!("{server}: {e}")),
+                Ok(Err(e)) => errors.push(format!("{server}: {e}")),
+                Err(_) => errors.push(format!(
+                    "{server}: prompts/list timed out after {}s",
+                    timeout.as_secs()
+                )),
             }
         }
 
@@ -171,7 +181,7 @@ impl Tool for GetMcpPromptTool {
 
     async fn execute(
         &self,
-        _ctx: ToolContext,
+        ctx: ToolContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
         let server =
@@ -203,17 +213,17 @@ impl Tool for GetMcpPromptTool {
                 map
             });
 
-        let peers = self.manager.server_peers().await;
-        let peer = peers
+        let peers = self.manager.server_peers_with_timeout().await;
+        let (peer, timeout) = peers
             .iter()
-            .find(|(n, _)| n == server)
-            .map(|(_, p)| Arc::clone(p))
+            .find(|(n, _, _)| n == server)
+            .map(|(_, p, t)| (Arc::clone(p), *t))
             .ok_or_else(|| {
                 ToolError::Execution(format!(
                     "GetMcpPrompt: server '{server}' not connected (have: {})",
                     peers
                         .iter()
-                        .map(|(n, _)| n.as_str())
+                        .map(|(n, _, _)| n.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 ))
@@ -223,10 +233,19 @@ impl Tool for GetMcpPromptTool {
         // (rmcp 的构造器不带 args 参数版本)。
         let mut params = GetPromptRequestParams::new(name.to_string());
         params.arguments = arguments;
-        let result = peer
-            .get_prompt(params)
-            .await
-            .map_err(|e| ToolError::Execution(format!("GetMcpPrompt: rmcp error: {e}")))?;
+        // 修复原因/依据：与 ListMcpPrompts 一致，受取消信号和 server 配置超时约束，防远端挂死。
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+            res = tokio::time::timeout(timeout, peer.get_prompt(params)) => res,
+        }
+        .map_err(|_| {
+            ToolError::Execution(format!(
+                "GetMcpPrompt: server '{server}' timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| ToolError::Execution(format!("GetMcpPrompt: rmcp error: {e}")))?;
 
         // 渲染消息序列:image / 嵌入资源以占位标注(与 Resources 的
         // blob 处理一致),文本内容原样返回。

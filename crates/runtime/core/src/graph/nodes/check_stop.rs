@@ -177,14 +177,12 @@ async fn inject_subagent_results(
         } else {
             None
         };
-        if provenance.is_some() {
-            // 修复原因:子代理正文可以包含提醒闭合标签;将标记字符转义,
-            // 避免结果正文伪造引擎的数据边界。
-            body = body
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-        }
+        // 修复原因/依据：无论是否开启 provenance 标注，子代理输出正文都会包裹进 <system-reminder>；
+        // 无条件转义标记字符，避免正文伪造提醒闭合标签突破引擎数据边界。
+        body = body
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
         let mut body_blocks = vec![zhuye_protocol::ContentBlock::Text { text: body }];
         if let Some(label) = provenance {
             body_blocks.insert(0, zhuye_protocol::ContentBlock::Text { text: label });

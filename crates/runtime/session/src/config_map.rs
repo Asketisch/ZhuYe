@@ -282,12 +282,21 @@ pub fn apply_zhuye_config(
         .dynamic_context
         .as_ref()
         .is_some_and(|s| s.enabled);
-    cfg.provenance_mode = zhuye_cfg
+    cfg.provenance_mode = match zhuye_cfg
         .provenance
         .as_ref()
         .and_then(|s| s.mode.as_deref())
-        .and_then(zhuye_tools::sanitize::provenance::ProvenanceMode::parse)
-        .unwrap_or_default();
+    {
+        Some(raw) => match zhuye_tools::sanitize::provenance::ProvenanceMode::parse(raw) {
+            Some(mode) => mode,
+            None => {
+                // 修复原因/依据：未知 provenance.mode 若静默回退，用户会误以为已开启严格溯源策略。
+                tracing::warn!(mode = %raw, "未识别的 provenance.mode 配置，回退默认值");
+                Default::default()
+            }
+        },
+        None => Default::default(),
+    };
     cfg.tool_defer_enabled = opts.tool_defer_enabled;
 
     let warming_settings = opts

@@ -104,13 +104,43 @@ impl PromptTransform for SmartPromptTransform {
             current
         };
 
-        // 若模型层覆写了 `runtime.active-mode-ask`，同步更新 Ask 模式指引后缀。
+        // 若模型层覆写了 `runtime.active-mode-ask`，先剔除旧的 `## Active Mode` 段再写入，避免重复段落。
         if ctx.permission_mode == PermissionMode::Prompt
             && resolved.set.contains("runtime.active-mode-ask")
         {
+            out = strip_active_mode_section(&out);
             append_active_mode_section_with_set(&mut out, PermissionMode::Prompt, &resolved.set);
         }
         out
+    }
+}
+
+/// 移除已有 `## Active Mode` 段落（截至下一个二级标题、插件注释锚点或文本末尾）。
+fn strip_active_mode_section(text: &str) -> String {
+    let marker = "## Active Mode\n";
+    let start = if text.starts_with(marker) {
+        Some(0)
+    } else {
+        text.find("\n\n## Active Mode\n").map(|i| i + 2)
+    };
+    let Some(start) = start else {
+        return text.to_string();
+    };
+    let body_start = start + marker.len();
+    let rest = &text[body_start..];
+    let end = rest
+        .find("\n\n## ")
+        .into_iter()
+        .chain(rest.find("\n\n<!-- plugin-section:"))
+        .min()
+        .map_or(text.len(), |rel| body_start + rel + 2);
+    let prefix = text[..start].trim_end_matches('\n');
+    let suffix = text[end..].trim_start_matches('\n');
+    match (prefix.is_empty(), suffix.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => suffix.to_string(),
+        (false, true) => prefix.to_string(),
+        (false, false) => format!("{prefix}\n\n{suffix}"),
     }
 }
 

@@ -62,12 +62,18 @@ impl NodeRunner for LoopControlRunner {
             self.iteration
         };
 
-        let passed = ctx.inputs.values().any(|v| {
-            v.get("passed")
-                .or_else(|| v.get("ok"))
-                .and_then(|x| x.as_bool())
-                .unwrap_or(true)
-        });
+        // 修复原因/依据：原 `.any(...unwrap_or(true))` 会把任意缺少 `passed`/`ok` 字段的输入
+        // 当成通过并掩盖其他校验节点的失败；改为仅采集显式布尔判定并要求全部通过，缺失时 fail-closed。
+        let verdicts: Vec<bool> = ctx
+            .inputs
+            .values()
+            .filter_map(|v| {
+                v.get("passed")
+                    .or_else(|| v.get("ok"))
+                    .and_then(|x| x.as_bool())
+            })
+            .collect();
+        let passed = !verdicts.is_empty() && verdicts.into_iter().all(|b| b);
 
         if passed {
             return Ok(NodeOutcome::success(json!({
@@ -165,5 +171,29 @@ mod tests {
         assert!(out.status.is_success());
         assert_eq!(out.outputs["should_loop"], true);
         assert_eq!(out.outputs["loop_to"], "plan");
+    }
+
+    #[tokio::test]
+    async fn loop_fails_closed_on_missing_or_mixed_verdicts() {
+        let params = LoopParams {
+            loop_to: Some("plan".into()),
+            loop_max: 3,
+        };
+        let runner = LoopControlRunner::new("loop", &params, 1);
+
+        // 一个输入无 passed/ok 字段，另一个校验失败 —— 不得被无字段输入掩盖。
+        let mut mixed = HashMap::new();
+        mixed.insert("note".into(), json!({"text": "summary"}));
+        mixed.insert("verify".into(), json!({"passed": false}));
+        let out_mixed = runner.run(&ctx(mixed)).await.unwrap();
+        assert_eq!(out_mixed.outputs["passed"], false);
+        assert_eq!(out_mixed.outputs["should_loop"], true);
+
+        // 所有输入均缺失 passed/ok 字段 —— fail-closed 视为未通过。
+        let mut absent = HashMap::new();
+        absent.insert("note".into(), json!({"text": "no verdict"}));
+        let out_absent = runner.run(&ctx(absent)).await.unwrap();
+        assert_eq!(out_absent.outputs["passed"], false);
+        assert_eq!(out_absent.outputs["should_loop"], true);
     }
 }

@@ -10,11 +10,11 @@
 
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -149,6 +149,8 @@ impl fmt::Debug for EgressProxyHandle {
 
 const MAX_PROXY_CONCURRENT_CONNS: usize = 128;
 const PROXY_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const PROXY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl EgressProxyHandle {
     /// 在 `127.0.0.1:0` 上启动本机回环 HTTP / `CONNECT` 出站代理。
@@ -296,6 +298,12 @@ async fn handle_client(
     }
 
     let raw_headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+    // 修复原因/依据：多个 Host 头会导致代理与上游对目标主机解析不一致（Host 混淆/走私）。
+    if count_header(&raw_headers, "Host") > 1 {
+        let _ =
+            write_error_response(&mut client, 400, "Bad Request", "duplicate Host header").await;
+        return Ok(());
+    }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, dial_addr) = match parse_connect_target(target) {
@@ -313,16 +321,14 @@ async fn handle_client(
             let _ = write_error_response(&mut client, 403, "Forbidden", &decision.reason).await;
             return Ok(());
         }
-        let mut upstream = match TcpStream::connect(&dial_addr).await {
+        let mut upstream = match resolve_and_connect_upstream(&host, &dial_addr, &cfg.policy).await
+        {
             Ok(s) => s,
-            Err(err) => {
-                let _ = write_error_response(
-                    &mut client,
-                    502,
-                    "Bad Gateway",
-                    &format!("upstream connect failed: {err}"),
-                )
-                .await;
+            Err((code, reason, msg)) => {
+                if code == 403 {
+                    counters.blocked.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = write_error_response(&mut client, code, reason, &msg).await;
                 return Ok(());
             }
         };
@@ -331,9 +337,11 @@ async fn handle_client(
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         if !leftover.is_empty() {
-            upstream.write_all(&leftover).await?;
+            tokio::time::timeout(PROXY_IDLE_TIMEOUT, upstream.write_all(&leftover))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy write timeout"))??;
         }
-        let _ = copy_bidirectional(&mut client, &mut upstream).await;
+        let _ = relay_with_idle_timeout(&mut client, &mut upstream, PROXY_IDLE_TIMEOUT).await;
         return Ok(());
     }
 
@@ -370,29 +378,26 @@ async fn handle_client(
         return Ok(());
     }
 
-    let mut upstream = match TcpStream::connect(&parsed.dial_addr).await {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = write_error_response(
-                &mut client,
-                502,
-                "Bad Gateway",
-                &format!("upstream connect failed: {err}"),
-            )
-            .await;
-            return Ok(());
-        }
-    };
+    let mut upstream =
+        match resolve_and_connect_upstream(&parsed.host, &parsed.dial_addr, &cfg.policy).await {
+            Ok(s) => s,
+            Err((code, reason, msg)) => {
+                if code == 403 {
+                    counters.blocked.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = write_error_response(&mut client, code, reason, &msg).await;
+                return Ok(());
+            }
+        };
     counters.allowed.fetch_add(1, Ordering::Relaxed);
 
-    // 确定待注入凭据规则，并提前剥除代理头及待替换认证头防止子进程伪造。
+    // 确定待注入凭据规则，并提前剥除代理头、客户端 Host 及待替换认证头防止伪造或混淆。
     let matching_creds: Vec<&CredentialBrokerRule> = cfg
         .credentials
         .iter()
         .filter(|rule| rule.matches_host(&parsed.host))
         .collect();
     let mut outbound = format!("{method} {} {version}\r\n", parsed.origin_path);
-    let mut has_host_header = false;
     for line in &raw_headers {
         let Some((name, _value)) = line.split_once(':') else {
             continue;
@@ -401,6 +406,7 @@ async fn handle_client(
         if trimmed.eq_ignore_ascii_case("Proxy-Connection")
             || trimmed.eq_ignore_ascii_case("Proxy-Authorization")
             || trimmed.eq_ignore_ascii_case("Connection")
+            || trimmed.eq_ignore_ascii_case("Host")
         {
             continue;
         }
@@ -411,27 +417,330 @@ async fn handle_client(
         {
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("Host") {
-            has_host_header = true;
-        }
         outbound.push_str(line);
         outbound.push_str("\r\n");
     }
-    if !has_host_header {
-        outbound.push_str(&format!("Host: {}\r\n", parsed.host_header));
-    }
+    // 统一用解析后的目标权威覆盖出站 Host，杜绝 absolute-form URI 与 Host 头不一致。
+    outbound.push_str(&format!("Host: {}\r\n", parsed.host_header));
     for rule in matching_creds {
         outbound.push_str(&format!("{}: {}\r\n", rule.header_name, rule.header_value));
         counters.injected.fetch_add(1, Ordering::Relaxed);
     }
     outbound.push_str("Connection: close\r\n\r\n");
 
-    upstream.write_all(outbound.as_bytes()).await?;
+    tokio::time::timeout(PROXY_IDLE_TIMEOUT, upstream.write_all(outbound.as_bytes()))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy write timeout"))??;
     if !leftover.is_empty() {
-        upstream.write_all(&leftover).await?;
+        tokio::time::timeout(PROXY_IDLE_TIMEOUT, upstream.write_all(&leftover))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy write timeout"))??;
     }
-    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = relay_with_idle_timeout(&mut client, &mut upstream, PROXY_IDLE_TIMEOUT).await;
     Ok(())
+}
+
+async fn resolve_and_connect_upstream(
+    host: &str,
+    dial_addr: &str,
+    policy: &EgressPolicy,
+) -> Result<TcpStream, (u16, &'static str, String)> {
+    let port: u16 = dial_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .ok_or_else(|| (400, "Bad Request", format!("invalid port in {dial_addr}")))?;
+    let deadline = tokio::time::Instant::now() + PROXY_CONNECT_TIMEOUT;
+
+    let validated_addrs: Vec<SocketAddr> = if let Some(ip) = parse_ip_literal(host) {
+        // 云元数据与链路本地地址即使出现在显式白名单中也必须阻断。
+        if is_metadata_or_link_local_ip(&ip) {
+            return Err((
+                403,
+                "Forbidden",
+                format!("egress blocked metadata/link-local ip: {ip}"),
+            ));
+        }
+        if is_blocked_ip(&ip) && !is_explicit_ip_allowlisted(policy, &ip) {
+            return Err((
+                403,
+                "Forbidden",
+                format!("egress blocked internal/reserved ip: {ip}"),
+            ));
+        }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        if is_blocked_hostname(host) {
+            return Err((403, "Forbidden", format!("egress blocked host: {host}")));
+        }
+        let addrs: Vec<SocketAddr> =
+            tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| {
+                    (
+                        504,
+                        "Gateway Timeout",
+                        "upstream dns resolve timeout".to_string(),
+                    )
+                })?
+                .map_err(|e| {
+                    (
+                        502,
+                        "Bad Gateway",
+                        format!("upstream dns resolve failed: {e}"),
+                    )
+                })?
+                .collect();
+        if addrs.is_empty() {
+            return Err((
+                502,
+                "Bad Gateway",
+                "upstream dns resolved empty".to_string(),
+            ));
+        }
+        for addr in &addrs {
+            // 修复原因/依据：域名解析结果一律禁止落入内网/保留/元数据段，防止 DNS rebinding 绕过白名单。
+            if is_blocked_ip(&addr.ip()) {
+                return Err((
+                    403,
+                    "Forbidden",
+                    format!("egress blocked resolved ip: {}", addr.ip()),
+                ));
+            }
+        }
+        addrs
+    };
+
+    let mut last_err = String::from("no validated address");
+    for addr in validated_addrs {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_err = err.to_string(),
+            Err(_) => {
+                return Err((
+                    504,
+                    "Gateway Timeout",
+                    "upstream connect timeout".to_string(),
+                ));
+            }
+        }
+    }
+    Err((
+        502,
+        "Bad Gateway",
+        format!("upstream connect failed: {last_err}"),
+    ))
+}
+
+async fn relay_with_idle_timeout(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    idle_timeout: std::time::Duration,
+) -> io::Result<()> {
+    let mut c_buf = vec![0u8; 8192];
+    let mut u_buf = vec![0u8; 8192];
+    let mut c_eof = false;
+    let mut u_eof = false;
+    let mut deadline = tokio::time::Instant::now() + idle_timeout;
+
+    loop {
+        if c_eof && u_eof {
+            return Ok(());
+        }
+        tokio::select! {
+            res = client.read(&mut c_buf), if !c_eof => {
+                match res {
+                    Ok(0) => {
+                        c_eof = true;
+                        let _ = upstream.shutdown().await;
+                    }
+                    Ok(n) => {
+                        tokio::time::timeout(idle_timeout, upstream.write_all(&c_buf[..n]))
+                            .await
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy write timeout"))??;
+                        deadline = tokio::time::Instant::now() + idle_timeout;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            res = upstream.read(&mut u_buf), if !u_eof => {
+                match res {
+                    Ok(0) => {
+                        u_eof = true;
+                        let _ = client.shutdown().await;
+                    }
+                    Ok(n) => {
+                        tokio::time::timeout(idle_timeout, client.write_all(&u_buf[..n]))
+                            .await
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy write timeout"))??;
+                        deadline = tokio::time::Instant::now() + idle_timeout;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "proxy idle timeout"));
+            }
+        }
+    }
+}
+
+fn count_header(headers: &[&str], target: &str) -> usize {
+    headers
+        .iter()
+        .filter(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(target))
+        })
+        .count()
+}
+
+fn is_explicit_ip_allowlisted(policy: &EgressPolicy, ip: &IpAddr) -> bool {
+    match policy {
+        EgressPolicy::Allowlist { domains } => domains
+            .iter()
+            .any(|entry| parse_ip_literal(entry).is_some_and(|allowed| allowed == *ip)),
+        EgressPolicy::DenyAll | EgressPolicy::AllowAll => false,
+    }
+}
+
+// 下方 SSRF 判定与 `crates/abilities/tools/src/builtins/web/url_safety.rs` 保持一致
+// （`sandbox` 零内部 crate 依赖，避免引入 `tools -> sandbox` 循环依赖）。
+fn is_blocked_hostname(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains('\\') {
+        return true;
+    }
+    let normalized = lower.trim_end_matches('.');
+    matches!(
+        normalized,
+        "localhost" | "ip6-localhost" | "ip6-loopback" | "0.0.0.0" | "::"
+    ) || normalized.ends_with(".localhost")
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let lower = host.trim().to_ascii_lowercase();
+    let normalized = lower.trim_end_matches('.');
+    let without_brackets = normalized
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(normalized);
+    let host_no_zone = without_brackets
+        .split('%')
+        .next()
+        .unwrap_or(without_brackets);
+    if let Ok(ip) = host_no_zone.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    parse_nonstandard_ipv4(host_no_zone).map(IpAddr::V4)
+}
+
+fn parse_nonstandard_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    fn parse_part(part: &str) -> Option<u32> {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (!hex.is_empty()).then(|| u32::from_str_radix(hex, 16).ok())?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u32::from_str_radix(&part[1..], 8).ok()
+        } else {
+            part.parse::<u32>().ok()
+        }
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    match parts.as_slice() {
+        [a] => parse_part(a).map(Ipv4Addr::from),
+        [a, b] => {
+            let va = parse_part(a)?;
+            let vb = parse_part(b)?;
+            (va <= 0xff && vb <= 0x00ff_ffff).then(|| Ipv4Addr::from((va << 24) | vb))
+        }
+        [a, b, c] => {
+            let va = parse_part(a)?;
+            let vb = parse_part(b)?;
+            let vc = parse_part(c)?;
+            (va <= 0xff && vb <= 0xff && vc <= 0xffff)
+                .then(|| Ipv4Addr::from((va << 24) | (vb << 16) | vc))
+        }
+        [a, b, c, d] => {
+            let va = parse_part(a)?;
+            let vb = parse_part(b)?;
+            let vc = parse_part(c)?;
+            let vd = parse_part(d)?;
+            (va <= 0xff && vb <= 0xff && vc <= 0xff && vd <= 0xff)
+                .then(|| Ipv4Addr::new(va as u8, vb as u8, vc as u8, vd as u8))
+        }
+        _ => None,
+    }
+}
+
+fn is_blocked_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => is_blocked_v6(v6),
+    }
+}
+
+fn is_blocked_v4(v4: &Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || o[0] == 0
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (224..=239).contains(&o[0])
+        || o[0] >= 240
+}
+
+fn is_blocked_v6(v6: &Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_blocked_v4(&v4);
+    }
+    if let Some(v4) = v6.to_ipv4() {
+        return is_blocked_v4(&v4);
+    }
+    if (seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        || seg[0] == 0x2002
+        || (seg[0] == 0x2001 && seg[1] == 0x0000)
+    {
+        return true;
+    }
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] & 0xff00) == 0xff00
+}
+
+fn is_metadata_or_link_local_ip(ip: &IpAddr) -> bool {
+    let is_meta_v4 = |v4: &Ipv4Addr| {
+        v4.is_link_local()
+            || v4.octets()[0] == 0
+            || v4.is_broadcast()
+            || v4.octets() == [100, 100, 100, 200]
+    };
+    match ip {
+        IpAddr::V4(v4) => is_meta_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_meta_v4(&v4);
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return is_meta_v4(&v4);
+            }
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
 }
 
 struct ParsedHttpTarget {
@@ -730,5 +1039,108 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(rule.matches_host("api.github.com"));
         assert!(!rule.matches_host("evil-github.com"));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_duplicate_host_and_overwrites_mismatched_host() {
+        let captured = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                let captured_bg = Arc::clone(&captured_bg);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut s).await;
+                    captured_bg.lock().await.push(req);
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let proxy = EgressProxyHandle::start(EgressProxyConfig {
+            policy: EgressPolicy::Allowlist {
+                domains: vec!["127.0.0.1".into()],
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // 1. 重复 Host 头必须返回 400 Bad Request。
+        let mut c1 = TcpStream::connect(proxy.addr()).await.unwrap();
+        c1.write_all(
+            format!(
+                "GET http://{upstream_addr}/dup HTTP/1.1\r\nHost: {upstream_addr}\r\nHost: evil.example.com\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 400 Bad Request"), "{resp1}");
+
+        // 2. 单个伪造 Host 头必须被覆盖为请求行目标权威。
+        let mut c2 = TcpStream::connect(proxy.addr()).await.unwrap();
+        c2.write_all(
+            format!("GET http://{upstream_addr}/ok HTTP/1.1\r\nHost: spoofed.example.com\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "{resp2}");
+
+        let seen = captured.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains(&format!("Host: {upstream_addr}\r\n")),
+            "出站 Host 应被覆盖为目标权威: {}",
+            seen[0]
+        );
+        assert!(!seen[0].contains("spoofed.example.com"), "{}", seen[0]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_ssrf_loopback_on_allow_all_and_metadata_on_allowlist() {
+        let open_proxy = EgressProxyHandle::start(EgressProxyConfig {
+            policy: EgressPolicy::AllowAll,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut c1 = TcpStream::connect(open_proxy.addr()).await.unwrap();
+        c1.write_all(b"GET http://127.0.0.1:9/x HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).await.unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 403 Forbidden"), "{resp1}");
+
+        let meta_proxy = EgressProxyHandle::start(EgressProxyConfig {
+            policy: EgressPolicy::Allowlist {
+                domains: vec!["169.254.169.254".into()],
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut c2 = TcpStream::connect(meta_proxy.addr()).await.unwrap();
+        c2.write_all(
+            b"GET http://169.254.169.254/latest HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"), "{resp2}");
     }
 }

@@ -103,12 +103,15 @@ pub(crate) fn decode_fields(b: &[u8]) -> Vec<PbField<'_>> {
                 });
             }
             1 => {
-                if i + 8 > b.len() {
+                let Some(end) = i.checked_add(8) else {
+                    break;
+                };
+                if end > b.len() {
                     break;
                 }
-                let slice = &b[i..i + 8];
+                let slice = &b[i..end];
                 let num_val = u64::from_le_bytes(slice.try_into().unwrap_or([0; 8]));
-                i += 8;
+                i = end;
                 out.push(PbField {
                     num,
                     num_val,
@@ -119,12 +122,18 @@ pub(crate) fn decode_fields(b: &[u8]) -> Vec<PbField<'_>> {
                 let Some(len) = read_uv(&mut i) else {
                     break;
                 };
-                let len = len as usize;
-                if i + len > b.len() {
+                // 修复原因/依据：恶意超大 varint 长度在 32 位平台截断或相加时可能溢出绕过边界检查。
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                let Some(end) = i.checked_add(len) else {
+                    break;
+                };
+                if end > b.len() {
                     break;
                 }
-                let slice = &b[i..i + len];
-                i += len;
+                let slice = &b[i..end];
+                i = end;
                 out.push(PbField {
                     num,
                     num_val: 0,
@@ -132,12 +141,15 @@ pub(crate) fn decode_fields(b: &[u8]) -> Vec<PbField<'_>> {
                 });
             }
             5 => {
-                if i + 4 > b.len() {
+                let Some(end) = i.checked_add(4) else {
+                    break;
+                };
+                if end > b.len() {
                     break;
                 }
-                let slice = &b[i..i + 4];
+                let slice = &b[i..end];
                 let num_val = u64::from(u32::from_le_bytes(slice.try_into().unwrap_or([0; 4])));
-                i += 4;
+                i = end;
                 out.push(PbField {
                     num,
                     num_val,
@@ -202,8 +214,19 @@ pub(crate) fn encode_pb_value(v: &Value) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// 动态 protobuf 值解码最大递归深度（防止深层嵌套消息触发栈溢出）。
+const MAX_PB_DEPTH: usize = 64;
+
 /// 将 `google.protobuf.Value` 解码为 `serde_json::Value`。
 pub(crate) fn decode_pb_value(bytes: &[u8]) -> Value {
+    decode_pb_value_depth(bytes, 0)
+}
+
+fn decode_pb_value_depth(bytes: &[u8], depth: usize) -> Value {
+    // 修复原因/依据：限制嵌套 List/Struct 解码深度，避免恶意响应导致栈溢出崩溃。
+    if depth >= MAX_PB_DEPTH {
+        return Value::Null;
+    }
     for f in decode_fields(bytes) {
         match f.num {
             1 => return Value::Null,
@@ -224,7 +247,8 @@ pub(crate) fn decode_pb_value(bytes: &[u8]) -> Value {
                     }
                     let kv = decode_fields(e.data);
                     let key = pb_str(&kv, 1);
-                    let val = pb_field(&kv, 2).map_or(Value::Null, |vf| decode_pb_value(vf.data));
+                    let val = pb_field(&kv, 2)
+                        .map_or(Value::Null, |vf| decode_pb_value_depth(vf.data, depth + 1));
                     map.insert(key, val);
                 }
                 return Value::Object(map);
@@ -233,7 +257,7 @@ pub(crate) fn decode_pb_value(bytes: &[u8]) -> Value {
                 let list = decode_fields(f.data)
                     .into_iter()
                     .filter(|e| e.num == 1)
-                    .map(|e| decode_pb_value(e.data))
+                    .map(|e| decode_pb_value_depth(e.data, depth + 1))
                     .collect();
                 return Value::Array(list);
             }
@@ -328,5 +352,31 @@ mod tests {
         assert!(!end);
         assert_eq!(payload, encoded);
         assert!(!dec.has_trailing_bytes());
+    }
+
+    #[test]
+    fn decode_fields_handles_overflow_len_and_depth_limit() {
+        // 构造 wire type 2 + 超大 varint 长度（u64::MAX），不得 panic 或溢出。
+        let mut w = PbWriter::new();
+        w.tag(1, 2).write_uv(u64::MAX);
+        assert!(decode_fields(&w.into_bytes()).is_empty());
+
+        // 构造超过 MAX_PB_DEPTH 的嵌套 ListValue，达到上限后应折叠为 Null。
+        let mut nested = encode_pb_value(&Value::String("leaf".into()));
+        for _ in 0..=MAX_PB_DEPTH + 4 {
+            let mut list = PbWriter::new();
+            list.bytes(1, &nested);
+            let mut outer = PbWriter::new();
+            outer.bytes(6, &list.into_bytes());
+            nested = outer.into_bytes();
+        }
+        let mut cur = &decode_pb_value(&nested);
+        let mut depth = 0usize;
+        while let Value::Array(items) = cur {
+            depth += 1;
+            cur = &items[0];
+        }
+        assert_eq!(depth, MAX_PB_DEPTH);
+        assert_eq!(*cur, Value::Null);
     }
 }

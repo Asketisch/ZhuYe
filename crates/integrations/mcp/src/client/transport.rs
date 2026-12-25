@@ -709,6 +709,7 @@ async fn validate_mcp_http_url_resolved(
 
 /// 判断 MCP HTTP 重定向目标是否安全：无条件拒绝受禁元数据/链路本地/非法 scheme，
 /// 且若起点为公网地址则禁止跳转到 `localhost` / RFC1918 私网地址。
+#[cfg(test)]
 fn is_allowed_mcp_redirect(initial_host_is_private: bool, next: &reqwest::Url) -> bool {
     let Ok(validated) = validate_mcp_http_url(next.as_str()) else {
         return false;
@@ -720,25 +721,15 @@ fn is_allowed_mcp_redirect(initial_host_is_private: bool, next: &reqwest::Url) -
 }
 
 fn build_mcp_http_client(
-    initial_host_is_private: bool,
     pin_host: Option<&str>,
     pin_addrs: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client, McpError> {
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        let target = attempt.url().clone();
-        if !is_allowed_mcp_redirect(initial_host_is_private, &target) {
-            return attempt.error(format!("blocked unsafe mcp redirect target: {target}"));
-        }
-        attempt.follow()
-    });
-    // 修复原因/依据：通过 resolve_to_addrs 固定首跳已验证的 DNS 地址（防 DNS rebinding），
-    // 并补充建连超时（不设总超时以兼容长连接 SSE）。
+    // 修复原因/依据：reqwest 自动跟随重定向仅检查目标字面量 URL 时会绕过首跳 DNS 解析校验与
+    // resolve_to_addrs 地址固定（DNS rebinding / SSRF），且可能把自定义凭据头带到非预期跳转目标。
+    // 与 OAuth PKCE 客户端（oauth.rs）保持一致，一律禁用自动重定向。
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .redirect(policy);
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(host) = pin_host
         && !pin_addrs.is_empty()
     {
@@ -791,14 +782,7 @@ pub async fn build_http_with_runtime(
         }
     }
     cfg = cfg.custom_headers(custom_headers);
-    let initial_host_is_private = parsed_url
-        .host_str()
-        .is_some_and(zhuye_tools::builtins::web::url_safety::is_blocked_host);
-    let reqwest_client = build_mcp_http_client(
-        initial_host_is_private,
-        parsed_url.host_str(),
-        &resolved_addrs,
-    )?;
+    let reqwest_client = build_mcp_http_client(parsed_url.host_str(), &resolved_addrs)?;
     // OAuth:静态 token / 环境变量 / 客户端凭据换 token。
     // 拿不到 token 不直接失败 —— 先按匿名握手,服务端 401 时再按
     // 「需要授权」上报(见下方握手错误分支),避免无谓的预取请求。

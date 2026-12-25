@@ -266,6 +266,13 @@ verify_dist_checksums() {
         echo "FAIL: dist/ 中存在分发包但缺少 *.sha256 侧车文件（请用 scripts/dist/build.sh --dist 生成）" >&2
         return 1
     fi
+    # 修复原因/依据：仅检查 sums > 0 会漏掉部分归档缺少同名侧车文件的情况；逐个校验防止发布漏签。
+    for f in "${archives[@]}"; do
+        if [ ! -f "${f}.sha256" ]; then
+            echo "FAIL: 分发包缺少匹配侧车文件: $(basename "$f").sha256" >&2
+            return 1
+        fi
+    done
     (
         cd "$dist_dir"
         for f in *.sha256; do

@@ -181,7 +181,9 @@ impl Tool for PresentDeliverablesTool {
 
 async fn run_git_bounded(workspace: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args).current_dir(workspace);
+    // 修复原因/依据：外层 timeout 丢弃 output() future 时若不设 kill_on_drop，
+    // 卡住的 git 子进程会在后台继续运行并泄漏。
+    cmd.args(args).current_dir(workspace).kill_on_drop(true);
     let fut = cmd.output();
     let out = tokio::time::timeout(Duration::from_secs(2), fut)
         .await

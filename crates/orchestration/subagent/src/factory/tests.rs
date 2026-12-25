@@ -1820,3 +1820,20 @@ async fn subagent_factory_cleanup_idle_worktrees_preserves_dirty() {
     assert!(!clean_wt.exists(), "显式清理应移除干净的 idle worktree");
     assert!(dirty_wt.exists(), "dirty worktree 有未提交改动必须保留");
 }
+
+#[test]
+fn try_acquire_in_flight_saturates_without_wrap() {
+    let counter = AtomicU8::new(crate::MAX_DEPTH);
+    let err = try_acquire_in_flight(&counter).unwrap_err();
+    assert!(matches!(err, SubAgentError::MaxDepthExceeded { .. }));
+    assert_eq!(counter.load(Ordering::SeqCst), crate::MAX_DEPTH);
+
+    let full = AtomicU8::new(u8::MAX);
+    let err_full = try_acquire_in_flight(&full).unwrap_err();
+    assert!(matches!(err_full, SubAgentError::MaxDepthExceeded { .. }));
+    assert_eq!(full.load(Ordering::SeqCst), u8::MAX);
+
+    let ok_counter = AtomicU8::new(0);
+    try_acquire_in_flight(&ok_counter).expect("0 < MAX_DEPTH should succeed");
+    assert_eq!(ok_counter.load(Ordering::SeqCst), 1);
+}

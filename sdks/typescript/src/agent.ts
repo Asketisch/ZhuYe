@@ -185,7 +185,6 @@ export class ZhuyeAgent {
   private readonly hooks = new Map<string, RegisteredHook>();
   private readonly pending = new Map<string, (output: ToolOutput) => void>();
   private readonly ready: Promise<void>;
-  private readonly _closeListeners: Array<(err?: Error) => void> = [];
   private _onApproval?: ApprovalCallback;
   private _onAskQuestion?: AskQuestionCallback;
   private _onAskInput?: AskInputCallback;
@@ -206,7 +205,15 @@ export class ZhuyeAgent {
     // 后台消费 stdout:按 type 分发到等待中的本地 handler(若已注册)
     // 或作为 turn 事件交给 submit() 的消费者。
     this.consumeStdout().catch((err) => {
-      if (!this.closed) throw err;
+      // 修复原因/依据：此处直接 rethrow 会触发 Node unhandledRejection；
+      // 改为记录 globalError、唤醒所有挂起等待者并通知退出处理。
+      if (this.closed) return;
+      const failure = err instanceof Error ? err : new Error(String(err));
+      this.globalError = this.globalError ?? failure;
+      for (const cb of [...this.eventListeners.values()]) cb(null);
+      this.eventListeners.clear();
+      this.pushGlobalEvent(null);
+      this.handleServeExit(failure);
     });
   }
 
@@ -330,14 +337,16 @@ export class ZhuyeAgent {
     const timer = setTimeout(() => {
       if (handshakeSettled) return;
       handshakeSettled = true;
-      readyReject(
-        new Error(
-          `zhuye serve handshake timed out after ${handshakeMs}ms` +
-            (stderrTail.length
-              ? ` stderr tail: ${stderrTailText(stderrTail)}`
-              : ''),
-        ),
+      const timeoutErr = new Error(
+        `zhuye serve handshake timed out after ${handshakeMs}ms` +
+          (stderrTail.length
+            ? ` stderr tail: ${stderrTailText(stderrTail)}`
+            : ''),
       );
+      readyReject(timeoutErr);
+      // 修复原因/依据：握手超时后若不关闭子进程，zhuye serve 会作为孤儿进程持续残留。
+      agent.handleServeExit(timeoutErr);
+      void agent.close();
     }, handshakeMs);
     timer.unref?.();
     // 在握手阶段消费 stdout,直到见到 session_configured 后再切给
@@ -373,11 +382,17 @@ export class ZhuyeAgent {
     // 不让 unhandled rejection 打爆宿主;后续 await 仍能拿到该错误。
     ready.catch(() => {});
     const agent = new ZhuyeAgent(proc, ready);
+    let handshakeSettled = false;
     const timer = setTimeout(() => {
-      readyReject(new Error(`fromStdio handshake timed out after ${handshakeTimeoutMs}ms`));
+      if (handshakeSettled) return;
+      handshakeSettled = true;
+      const timeoutErr = new Error(`fromStdio handshake timed out after ${handshakeTimeoutMs}ms`);
+      readyReject(timeoutErr);
+      agent.handleServeExit(timeoutErr);
     }, handshakeTimeoutMs);
     timer.unref?.();
     agent.onceSessionConfigured = () => {
+      handshakeSettled = true;
       clearTimeout(timer);
       readyResolve();
     };
@@ -726,7 +741,11 @@ export class ZhuyeAgent {
       let timer: NodeJS.Timeout | undefined;
       const waiter = (ev: Event | null) => {
         if (timer !== undefined) clearTimeout(timer);
-        resolve(ev);
+        if (ev === null && this.globalError) {
+          reject(this.globalError);
+        } else {
+          resolve(ev);
+        }
       };
       this.globalWaiters.push(waiter);
       if (opts.timeoutMs !== undefined) {
@@ -781,10 +800,14 @@ export class ZhuyeAgent {
     return this.proc.child;
   }
 
-  /** 子进程意外退出时通知所有 close 监听者。 */
+  /** 子进程意外退出时标记已处理并记录错误（不再依赖无调用方的 _closeListeners）。 */
   private handleServeExit(err: Error): void {
     if (this.closesHandled) return;
-    for (const cb of this._closeListeners) cb(err);
+    this.closesHandled = true;
+    this.globalError = this.globalError ?? err;
+    for (const cb of [...this.eventListeners.values()]) cb(null);
+    this.eventListeners.clear();
+    this.pushGlobalEvent(null);
   }
 
   // ── 内部:握手 / 事件分发 / 写 Submission ─────────────────────────

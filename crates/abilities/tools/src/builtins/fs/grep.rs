@@ -19,10 +19,23 @@ use crate::bm25::{CorpusStats, tokenize};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 const DEFAULT_MAX_RESULTS: usize = 100;
+const MAX_RESULTS_CAP: usize = 1000;
+const MAX_GREP_LINE_BYTES: usize = 4096;
+const MAX_GREP_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_SEARCH_LINE_BYTES: u64 = 32 * 1024 * 1024;
 const IGNORE_DIRS: &[&str] = &["target", "node_modules", ".git"];
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
+
+/// 限制单条 grep 输出行字节长度（按 UTF-8 字符边界截断），避免 minified 单行撑爆内存与上下文。
+fn cap_grep_line(line: String) -> String {
+    if line.len() <= MAX_GREP_LINE_BYTES {
+        return line;
+    }
+    let mut s = zhuye_protocol::truncate_str(&line, MAX_GREP_LINE_BYTES).to_string();
+    s.push_str(" ...[line truncated]");
+    s
+}
 
 pub struct GrepTool;
 
@@ -85,10 +98,14 @@ fn execute_search(
         .get("include")
         .and_then(|v| v.as_str())
         .map(String::from);
+    // 修复原因/依据：clamp max_results 并按 try_from 防 32 位截断，防止超大值诱发内存耗尽。
     let max_results = args
         .get("max_results")
         .and_then(|v| v.as_u64())
-        .map_or(DEFAULT_MAX_RESULTS, |n| n as usize);
+        .map_or(DEFAULT_MAX_RESULTS, |n| {
+            usize::try_from(n).unwrap_or(MAX_RESULTS_CAP)
+        })
+        .min(MAX_RESULTS_CAP);
     // 0.6:`path` 此前未做任何 workspace 包含校验,直接喂给
     // `WalkBuilder::new(root)` —— `{"pattern": "x", "path": "/"}`
     // 会遍历整个文件系统并把匹配行内容(含绝对路径)吐给模型。
@@ -120,6 +137,7 @@ fn execute_search(
     })?;
 
     let mut out_lines: Vec<String> = Vec::new();
+    let mut retained_bytes: usize = 0;
     let mut total_matches: usize = 0;
     let mut truncated = false;
     let workspace = ctx.workspace_path();
@@ -138,9 +156,16 @@ fn execute_search(
         scan_lines(path, &cancel, |line_no, line| {
             if re.is_match(line) {
                 total_matches += 1;
-                if out_lines.len() < max_results {
+                if out_lines.len() < max_results && retained_bytes < MAX_GREP_TOTAL_BYTES {
                     let display = crate::sandbox::display_path_relative(path, &workspace);
-                    out_lines.push(format!("{display}:{line_no}:{line}"));
+                    let formatted = cap_grep_line(format!("{display}:{line_no}:{line}"));
+                    let next_bytes = retained_bytes.saturating_add(formatted.len());
+                    if out_lines.is_empty() || next_bytes <= MAX_GREP_TOTAL_BYTES {
+                        retained_bytes = next_bytes;
+                        out_lines.push(formatted);
+                    } else {
+                        truncated = true;
+                    }
                 } else {
                     truncated = true;
                 }
@@ -151,7 +176,6 @@ fn execute_search(
     Ok(format_grep_output(
         out_lines,
         total_matches,
-        max_results,
         truncated,
         "regex",
     ))
@@ -315,7 +339,7 @@ fn execute_bm25(
             let score = stats.score(&tokens, BM25_K1, BM25_B);
             if score > 0.0 {
                 total_matches += 1;
-                let formatted = format!("{score:.3} {display}:{line_no}: {line}");
+                let formatted = cap_grep_line(format!("{score:.3} {display}:{line_no}: {line}"));
                 retain_top_hit(&mut hits, (score, formatted), max_results);
                 truncated = total_matches > max_results;
             }
@@ -325,16 +349,26 @@ fn execute_bm25(
     // 跨文件全局按 BM25 分数降序。`partial_cmp` 对 NaN 返回 None
     // (分数不可能是 NaN,但 rank_lines 是外部输入)→ Equal 兜底。
     hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut out_lines: Vec<String> = hits.into_iter().map(|(_, line)| line).collect();
-    if out_lines.len() > max_results {
-        out_lines.truncate(max_results);
-        truncated = true;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut retained_bytes: usize = 0;
+    for (_, line) in hits {
+        if out_lines.len() >= max_results {
+            truncated = true;
+            break;
+        }
+        let next_bytes = retained_bytes.saturating_add(line.len());
+        if out_lines.is_empty() || next_bytes <= MAX_GREP_TOTAL_BYTES {
+            retained_bytes = next_bytes;
+            out_lines.push(line);
+        } else {
+            truncated = true;
+            break;
+        }
     }
 
     Ok(format_grep_output(
         out_lines,
         total_matches,
-        max_results,
         truncated,
         "bm25",
     ))
@@ -360,7 +394,6 @@ fn retain_top_hit(hits: &mut Vec<(f64, String)>, hit: (f64, String), limit: usiz
 fn format_grep_output(
     out_lines: Vec<String>,
     total_matches: usize,
-    max_results: usize,
     truncated: bool,
     rank_mode: &str,
 ) -> ToolOutput {
@@ -368,7 +401,7 @@ fn format_grep_output(
     if truncated {
         body.push_str(&format!(
             "\n[... {} matches omitted ...]",
-            total_matches.saturating_sub(max_results)
+            total_matches.saturating_sub(out_lines.len())
         ));
     }
 

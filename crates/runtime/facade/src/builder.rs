@@ -503,8 +503,10 @@ impl ZhuyeBuilder {
         self.plan_mode
     }
 
-    /// 同步构造公共前置材料（`build()` 与 `build_async()` 共用唯一路径，消除双侧漂移）。
-    fn prepare_sync_session(self) -> Result<PreparedSyncSession, BuilderError> {
+    /// 加载并应用 builder 覆写后的配置与模型注册表（供 `build()` 与 `build_async()` 共用）。
+    fn load_config_and_registry(
+        &self,
+    ) -> Result<(zhuye_config::ZhuyeConfig, zhuye_llm::SharedModelRegistry), BuilderError> {
         let mut app_cfg = zhuye_config::load_default_for_runtime()?;
         if let Some(profile) = self.plugin_profile {
             app_cfg.plugins.profile = profile;
@@ -527,6 +529,19 @@ impl ZhuyeBuilder {
                 app_cfg.plugins.disabled_plugins.push(trimmed.to_string());
             }
         }
+        let registry = match self.custom_model_registry {
+            Some(ref r) => Arc::clone(r),
+            None => build_registry_from_config_and_env(&app_cfg, &self.model)?,
+        };
+        Ok((app_cfg, registry))
+    }
+
+    /// 同步构造公共前置材料（`build()` 与 `build_async()` 共用唯一路径，消除双侧漂移）。
+    fn prepare_sync_session_with(
+        self,
+        app_cfg: zhuye_config::ZhuyeConfig,
+        registry: zhuye_llm::SharedModelRegistry,
+    ) -> Result<PreparedSyncSession, BuilderError> {
         let enabled_plugins = self
             .plugins
             .clone()
@@ -547,10 +562,6 @@ impl ZhuyeBuilder {
         {
             return Err(BuilderError::PlanModePluginDisabled);
         }
-        let registry = match self.custom_model_registry {
-            Some(ref r) => Arc::clone(r),
-            None => build_registry_from_config_and_env(&app_cfg, &self.model)?,
-        };
         let gates = bundled_gates_for(&app_cfg, self.plugins.as_deref());
         let ask_uq_resolved = app_cfg
             .ask_user_question
@@ -761,7 +772,8 @@ impl ZhuyeBuilder {
     /// 消费 builder 构造一个 [`Zhuye`]。
     pub fn build(self) -> Result<Zhuye, BuilderError> {
         let initial_prompt_selection = self.prompt_selection.clone();
-        let prep = self.prepare_sync_session()?;
+        let (app_cfg, registry) = self.load_config_and_registry()?;
+        let prep = self.prepare_sync_session_with(app_cfg, registry)?;
         let thread = Arc::new(AgentThread::new(
             prep.cfg,
             prep.registry.clone(),
@@ -820,23 +832,18 @@ impl ZhuyeBuilder {
 
     /// [`ZhuyeBuilder::build`] 的异步完整版:在共享同步前置之上额外挂载
     /// 动态模型解析、`[mcp_servers]` / `[lsp_servers]`、`SubAgentFactory` 与已启用插件。
-    pub async fn build_async(self) -> Result<Zhuye, BuilderError> {
+    pub async fn build_async(mut self) -> Result<Zhuye, BuilderError> {
         let initial_prompt_selection = self.prompt_selection.clone();
-        let mut prep = self.prepare_sync_session()?;
-        let factory = Arc::clone(&prep.factory);
-
+        // 修复原因/依据：先解析动态模型（如 "free" / "<group>/free"）再执行 bootstrap_m4/m5、
+        // routing_policy_with 与 context_window_overrides 计算，避免子模块仍停留在占位模型名上。
+        let (app_cfg, registry) = self.load_config_and_registry()?;
         if let Some(resolved_model) =
-            resolve_builder_dynamic_model(&prep.model, &prep.app_cfg, &prep.registry).await?
+            resolve_builder_dynamic_model(&self.model, &app_cfg, &registry).await?
         {
-            prep.model = resolved_model.clone();
-            prep.cfg.set_model(&resolved_model);
-            factory.set_default_model(&resolved_model);
-            zhuye_llm::set_context_window_overrides(
-                &prep
-                    .app_cfg
-                    .effective_context_window_overrides(&resolved_model),
-            );
+            self.model = resolved_model;
         }
+        let prep = self.prepare_sync_session_with(app_cfg, registry)?;
+        let factory = Arc::clone(&prep.factory);
 
         let model_registry_for_plugins = Arc::clone(&prep.registry);
         let thread = Arc::new(AgentThread::new(

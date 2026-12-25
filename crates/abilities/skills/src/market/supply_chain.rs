@@ -181,6 +181,30 @@ pub fn hash_skill_directory(skill_dir: &std::path::Path) -> Result<String, Strin
     Ok(hex)
 }
 
+/// 按与 [`hash_skill_directory`] 完全一致的算法计算内存文件集合的规范 SHA-256。
+pub(crate) fn hash_skill_files(files: &[(String, Vec<u8>)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()))
+        .collect();
+    sorted.sort_by_key(|(rel, _)| *rel);
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in sorted {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 fn collect_files_rel(
     root: &std::path::Path,
     cur: &std::path::Path,

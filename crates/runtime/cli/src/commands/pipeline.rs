@@ -262,7 +262,11 @@ fn print_report_human(report: &PipelineReport) {
             "success" => "[success]",
             "failed" => "[failed ]",
             "skipped" => "[skipped]",
-            other => return println!("  - {:<8} [unknown({})]", n.name, other),
+            other => {
+                // 修复原因/依据：单个未知节点状态不应中断后续节点报告的打印。
+                println!("  - {:<8} [unknown({})]", n.name, other);
+                continue;
+            }
         };
         println!("  - {:<8} {} {:>6}ms", n.name, badge, n.elapsed_ms);
         if let Some(err) = &n.error {

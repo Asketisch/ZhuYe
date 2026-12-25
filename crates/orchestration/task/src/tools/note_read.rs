@@ -129,7 +129,7 @@ impl Tool for ReadNotesTool {
                     }
                 }
                 None => {
-                    let mut entries: Vec<(String, String, String)> = Vec::new();
+                    let mut entries: Vec<(String, String, String, bool)> = Vec::new();
                     for entry in std::fs::read_dir(&root)? {
                         let entry = entry?;
                         let path = entry.path();
@@ -141,11 +141,12 @@ impl Tool for ReadNotesTool {
                         }
                         let stem = fname.trim_end_matches(".md").to_string();
                         // 列表也不能跟随指向暂存区外的符号链接。
-                        let Ok((body, _)) = read_note(&path) else {
+                        let Ok((body, file_truncated)) = read_note(&path) else {
                             continue;
                         };
+                        let truncated = file_truncated || body.chars().count() > SUMMARY_CHARS;
                         let summary: String = body.chars().take(SUMMARY_CHARS).collect();
-                        entries.push((stem, path.display().to_string(), summary));
+                        entries.push((stem, path.display().to_string(), summary, truncated));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     Ok(ReadOutcome::List(entries))
@@ -193,10 +194,12 @@ impl Tool for ReadNotesTool {
                     "No notes found in scratchpad".to_string()
                 } else {
                     let mut s = String::new();
-                    for (name, _path, sum) in &entries {
+                    for (name, _path, sum, truncated) in &entries {
                         s.push_str(&format!("## {name}\n"));
                         s.push_str(sum);
-                        if sum.len() < sum.chars().take(SUMMARY_CHARS).collect::<String>().len() {
+                        // 修复原因/依据：原 `sum.len() < sum.chars().take(SUMMARY_CHARS).collect::<String>().len()`
+                        // 恒为 false，导致截断摘要从不显示省略号；改为使用读取原文时计算的真实截断标志。
+                        if *truncated {
                             s.push_str("…\n");
                         } else {
                             s.push('\n');
@@ -205,6 +208,11 @@ impl Tool for ReadNotesTool {
                     }
                     s
                 };
+                // 保持 metadata["notes"] 既有三元组结构 [stem, path, summary] 不变，避免破坏调用方契约。
+                let notes_meta: Vec<(&str, &str, &str)> = entries
+                    .iter()
+                    .map(|(stem, path, sum, _)| (stem.as_str(), path.as_str(), sum.as_str()))
+                    .collect();
                 Ok(ToolOutput {
                     content: vec![zhuye_protocol::ContentBlock::text(summary)],
                     is_error: false,
@@ -212,7 +220,7 @@ impl Tool for ReadNotesTool {
                         "found": true,
                         "mode": "list",
                         "count": count,
-                        "notes": entries,
+                        "notes": notes_meta,
                     }),
                     elapsed_ms: 0,
                 })
@@ -255,7 +263,7 @@ enum ReadOutcome {
         body: String,
         truncated: bool,
     },
-    List(Vec<(String, String, String)>),
+    List(Vec<(String, String, String, bool)>),
     NotFound {
         reason: String,
     },
@@ -421,5 +429,29 @@ mod tests {
         assert!(
             schema.get("required").is_none() || schema["required"].as_array().unwrap().is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn read_list_marks_truncated_summary_with_ellipsis() {
+        let dir = TempDir::new().unwrap();
+        let long_body = "z".repeat(SUMMARY_CHARS + 10);
+        std::fs::write(dir.path().join("long.md"), &long_body).unwrap();
+        std::fs::write(dir.path().join("short.md"), "tiny").unwrap();
+        let tool = ReadNotesTool::new(Arc::new(dir.path().to_path_buf()));
+        let out = tool
+            .execute(ToolContext::default(), serde_json::json!({}))
+            .await
+            .unwrap();
+        let zhuye_protocol::ContentBlock::Text { text } = &out.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            text.contains(&format!("{}…\n", "z".repeat(SUMMARY_CHARS))),
+            "long summary should end with ellipsis, got: {text}"
+        );
+        assert!(text.contains("tiny\n\n"));
+        // 既有 metadata["notes"] 三元组契约保持不变。
+        let notes = out.metadata["notes"].as_array().unwrap();
+        assert_eq!(notes[0].as_array().unwrap().len(), 3);
     }
 }

@@ -106,8 +106,13 @@ impl CredentialAuthResolver for MiniMaxOAuthResolver {
         ));
         let _async_guard = mutex.lock().await;
 
+        // 修复原因/依据：获取跨进程文件锁失败时不得继续刷新，避免并发轮转失效。
         let _flock =
-            acquire_exclusive_file_lock(lock_file_path(&self.secrets_dir, &self.secret_key)).await;
+            acquire_exclusive_file_lock(lock_file_path(&self.secrets_dir, &self.secret_key))
+                .await
+                .ok_or_else(|| {
+                    LlmError::Internal("获取 MiniMax OAuth 刷新文件锁失败，已拒绝并发刷新".into())
+                })?;
 
         let reloaded = store
             .get_oauth(&self.secret_key)
@@ -195,9 +200,10 @@ impl CredentialAuthResolver for MiniMaxOAuthResolver {
         if let Some(rt) = parsed.refresh_token.filter(|s| !s.is_empty()) {
             updated.refresh_token = Some(rt);
         }
-        if parsed.expires_in > 0.0 {
-            updated.expires_at_unix =
-                Some(chrono::Utc::now().timestamp() + parsed.expires_in as i64);
+        // 修复原因/依据：防止异常响应中的 NaN/Inf/超大 expires_in 转换或相加溢出。
+        if parsed.expires_in.is_finite() && parsed.expires_in > 0.0 {
+            let secs = parsed.expires_in.min(i64::MAX as f64) as i64;
+            updated.expires_at_unix = Some(chrono::Utc::now().timestamp().saturating_add(secs));
         }
         store
             .set_oauth(&self.secret_key, &updated)
@@ -408,18 +414,13 @@ impl CredentialAuthResolver for MimoOAuthResolver {
             self.secret_key
         ));
         let _guard = mutex.lock().await;
-        let lock_path = self.secrets_dir.join(format!(
-            ".oauth_refresh_{}.lock",
-            self.secret_key
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                })
-                .collect::<String>()
-        ));
-        let _flock = acquire_exclusive_file_lock(lock_path).await;
+        // 修复原因/依据：复用 zhuye_secrets::lock_filename_for 避免锁文件名冲突或穿越，且锁获取失败时拒绝并发续签。
+        let lock_path = lock_file_path(&self.secrets_dir, &self.secret_key);
+        let _flock = acquire_exclusive_file_lock(lock_path)
+            .await
+            .ok_or_else(|| {
+                LlmError::Internal("获取 MiMo 会话刷新文件锁失败，已拒绝并发刷新".into())
+            })?;
         let reloaded = store
             .get_oauth(&self.secret_key)
             .map_err(|e| LlmError::Internal(format!("重载 MiMo 会话失败: {e}")))?
@@ -438,7 +439,11 @@ impl CredentialAuthResolver for MimoOAuthResolver {
 
         let mut updated = reloaded;
         updated.access_token = fresh_cookies;
-        updated.expires_at_unix = Some(chrono::Utc::now().timestamp() + MIMO_SESSION_TTL_SECS);
+        updated.expires_at_unix = Some(
+            chrono::Utc::now()
+                .timestamp()
+                .saturating_add(MIMO_SESSION_TTL_SECS),
+        );
         store
             .set_oauth(&self.secret_key, &updated)
             .map_err(|e| LlmError::Internal(format!("保存 MiMo 续签会话失败: {e}")))?;

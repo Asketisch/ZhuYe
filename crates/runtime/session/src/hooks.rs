@@ -19,13 +19,36 @@ pub const AGENTS_MD_MAX_CHARS: usize = 32 * 1024;
 /// 读取单个 `AGENTS.md` 文件并加来源标注；超长截断。
 #[doc(hidden)]
 pub fn read_capped(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let raw = raw.trim();
+    use std::io::Read;
+    // 修复原因/依据：原 read_to_string 无上限读取可能被超大 AGENTS.md 耗尽内存；
+    // 按最大字符数的 UTF-8 最坏 4 字节/字符 + 1 字节哨兵做有界读取，并在截断时回退到合法 UTF-8 边界。
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let byte_cap = AGENTS_MD_MAX_CHARS.saturating_mul(4).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(byte_cap as u64).read_to_end(&mut buf).ok()?;
+    let byte_truncated = buf.len() >= byte_cap;
+    if byte_truncated {
+        buf.truncate(byte_cap - 1);
+    }
+    let raw_owned = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) if byte_truncated && err.utf8_error().error_len().is_none() => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).ok()?
+        }
+        Err(_) => return None,
+    };
+    let raw = raw_owned.trim();
     if raw.is_empty() {
         return None;
     }
     let mut out = format!("Source: {}\n\n", path.display());
-    if raw.chars().count() > AGENTS_MD_MAX_CHARS {
+    if byte_truncated || raw.chars().count() > AGENTS_MD_MAX_CHARS {
         out.push_str(&raw.chars().take(AGENTS_MD_MAX_CHARS).collect::<String>());
         out.push_str("\n\n[AGENTS.md 超长已截断,完整内容请用 read 工具查看该文件]");
     } else {
@@ -172,13 +195,22 @@ impl Hook for CrossSessionRecallHook {
         else {
             return Ok(HookDecision::Allow);
         };
-        let hits = zhuye_notes::recall_cross_session_scoped(
-            &home,
-            &self.current_thread,
-            query,
-            zhuye_notes::RECALL_LIMIT,
-            self.workspace_filter.as_deref(),
-        );
+        let current_thread = self.current_thread.clone();
+        let query_owned = query.to_string();
+        let workspace_filter = self.workspace_filter.clone();
+        // 修复原因/依据：recall_cross_session_scoped 执行同步磁盘扫描与 BM25 检索，
+        // 移入 spawn_blocking 避免阻塞 tokio 异步工作线程。
+        let hits = tokio::task::spawn_blocking(move || {
+            zhuye_notes::recall_cross_session_scoped(
+                &home,
+                &current_thread,
+                &query_owned,
+                zhuye_notes::RECALL_LIMIT,
+                workspace_filter.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_default();
         if hits.is_empty() {
             return Ok(HookDecision::Allow);
         }

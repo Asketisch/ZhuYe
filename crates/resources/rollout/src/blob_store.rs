@@ -156,10 +156,23 @@ impl BlobStore {
                 let Some(name) = ipath.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if name.starts_with(".tmp-") || !referenced_sha256s.contains(name) {
-                    if fs::remove_file(&ipath).is_ok() {
+                if name.starts_with(".tmp-") {
+                    // 修复原因/依据：并发 put_bytes 写入中的临时文件尚未 rename，
+                    // 仅回收超过宽限期的陈旧残片，防止 GC 误删在途写入。
+                    const TMP_GC_GRACE_PERIOD: std::time::Duration =
+                        std::time::Duration::from_secs(3600);
+                    let is_stale = fs::metadata(&ipath)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                        .is_some_and(|age| age >= TMP_GC_GRACE_PERIOD);
+                    if is_stale && fs::remove_file(&ipath).is_ok() {
                         removed += 1;
                     }
+                    continue;
+                }
+                if !referenced_sha256s.contains(name) && fs::remove_file(&ipath).is_ok() {
+                    removed += 1;
                 }
             }
         }
@@ -214,5 +227,22 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(store.exists(&keep.sha256));
         assert!(!store.exists(&drop_me.sha256));
+    }
+
+    #[test]
+    fn blob_store_gc_preserves_recent_tmp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("blobs");
+        let store = BlobStore::new(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fresh_tmp = root.join(".tmp-inflight-123");
+        std::fs::write(&fresh_tmp, b"partial").unwrap();
+
+        let removed = store.gc_unreferenced(&HashSet::new()).unwrap();
+        assert_eq!(removed, 0);
+        assert!(
+            fresh_tmp.exists(),
+            "刚创建的临时文件处于宽限期内，不得被 GC 误删"
+        );
     }
 }

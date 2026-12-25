@@ -342,16 +342,25 @@ impl Tool for WorkflowRunDagTool {
             false,
         )
         .await?;
-        if let Some(parent) = bundle_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = bundle_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(path = %parent.display(), error = %err, "workflow_dag 创建持久化目录失败");
         }
         let persisted = PersistedDagRun {
             state,
             actions,
             inputs,
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&persisted) {
-            let _ = std::fs::write(&bundle_path, bytes);
+        match serde_json::to_vec_pretty(&persisted) {
+            Ok(bytes) => {
+                if let Err(err) = std::fs::write(&bundle_path, bytes) {
+                    tracing::warn!(path = %bundle_path.display(), error = %err, "workflow_dag 写入持久化快照失败");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(path = %bundle_path.display(), error = %err, "workflow_dag 序列化持久化快照失败");
+            }
         }
 
         let meta = serde_json::to_value(&report).unwrap_or_default();
@@ -482,8 +491,15 @@ impl Tool for WorkflowResumeDagTool {
             confirm_uncertain,
         )
         .await?;
-        if let Ok(bytes) = serde_json::to_vec_pretty(&persisted) {
-            let _ = std::fs::write(&bundle_path, bytes);
+        match serde_json::to_vec_pretty(&persisted) {
+            Ok(bytes) => {
+                if let Err(err) = std::fs::write(&bundle_path, bytes) {
+                    tracing::warn!(path = %bundle_path.display(), error = %err, "workflow_dag 续跑后写回持久化快照失败");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(path = %bundle_path.display(), error = %err, "workflow_dag 续跑后序列化快照失败");
+            }
         }
 
         let meta = serde_json::to_value(&report).unwrap_or_default();

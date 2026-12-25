@@ -109,8 +109,8 @@ impl SqliteMemoryStore {
         resolve_path_with_data_dir(scope, &self.workspace, &self.user_data_dir, agent)
     }
 
-    /// 拿到(或懒打开 + 首次对账导入)某 namespace 的连接。
-    fn namespace(
+    /// 拿到(或懒打开并首次导入对账)某 namespace 的连接，但不额外执行二次对账。
+    fn namespace_unreconciled(
         &self,
         scope: MemoryScope,
         agent: &str,
@@ -118,27 +118,16 @@ impl SqliteMemoryStore {
         if matches!(scope, MemoryScope::Session) {
             return Err(MemoryError::SessionNotPersisted);
         }
-        let existing = self
+        if let Some(ns) = self
             .namespaces
             .read()
             .get(&(scope, agent.to_string()))
-            .cloned();
-        if let Some(ns) = existing {
-            let memory_md = self.memory_md_path(scope, agent)?;
-            {
-                let mut conn = ns.lock();
-                let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
-            }
+            .cloned()
+        {
             return Ok(ns);
         }
         let mut guard = self.namespaces.write();
         if let Some(ns) = guard.get(&(scope, agent.to_string())).cloned() {
-            drop(guard);
-            let memory_md = self.memory_md_path(scope, agent)?;
-            {
-                let mut conn = ns.lock();
-                let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
-            }
             return Ok(ns);
         }
         let memory_md = self.memory_md_path(scope, agent)?;
@@ -167,6 +156,21 @@ impl SqliteMemoryStore {
         Ok(ns)
     }
 
+    /// 拿到(或懒打开 + 对账导入)某 namespace 的连接。
+    fn namespace(
+        &self,
+        scope: MemoryScope,
+        agent: &str,
+    ) -> Result<Arc<Mutex<Connection>>, MemoryError> {
+        let ns = self.namespace_unreconciled(scope, agent)?;
+        let memory_md = self.memory_md_path(scope, agent)?;
+        {
+            let mut conn = ns.lock();
+            let _projection_lock = lock_and_reconcile(&mut conn, &memory_md, scope, agent)?;
+        }
+        Ok(ns)
+    }
+
     /// 结构化变更入口(唯一权威写入链):单事务提交条目版本 + FTS +
     /// revision;提交成功后导出 MEMORY.md 投影(失败置 dirty,检索
     /// 仍以 DB 为准,不回滚已提交数据)。
@@ -177,7 +181,9 @@ impl SqliteMemoryStore {
         changes: &[MemoryChange],
         expected_revision: Option<u64>,
     ) -> Result<ChangeReport, MemoryError> {
-        let ns = self.namespace(scope, agent)?;
+        // 修复原因/依据：此前调用 self.namespace() 会先加锁并对账一次，随后此处再次加锁对账；
+        // 改为直接取连接后仅执行一次 lock_and_reconcile。
+        let ns = self.namespace_unreconciled(scope, agent)?;
         let mut conn = ns.lock();
         let memory_md = self.memory_md_path(scope, agent)?;
         // 前次打开后可能有人编辑了投影，修改 DB 前必须重新对账。

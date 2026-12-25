@@ -495,6 +495,27 @@ impl McpConnectionManager {
             .collect()
     }
 
+    /// 当前在跑的 server 快照:`(server_name, peer, timeout)` 三元组。
+    ///
+    /// 修复原因/依据：prompts/resources 读取若不带 per-server 超时与取消信号，
+    /// 单台卡死的远端 MCP server 会永久挂起工具调用。
+    pub async fn server_peers_with_timeout(
+        &self,
+    ) -> Vec<(String, Arc<Peer<RoleClient>>, std::time::Duration)> {
+        self.handles
+            .read()
+            .await
+            .values()
+            .map(|h| {
+                (
+                    h.server_name.clone(),
+                    Arc::clone(&h.inner.peer),
+                    h.startup_config.timeout,
+                )
+            })
+            .collect()
+    }
+
     /// 取某 server 的运行时内部句柄 + 单次调用超时。
     ///
     /// 供工具列表刷新(`notifications/tools/list_changed`)重建 adapter:

@@ -369,9 +369,9 @@ pub fn truncate_tool_result(
         return content.to_string();
     }
     if GREP_LIKE_TOOLS.contains(&name) {
-        keep_head_lines(content, max_lines)
+        keep_head_lines(content, max_lines, max_chars)
     } else if BASH_LIKE_TOOLS.contains(&name) {
-        keep_tail_lines(content, max_lines.max(30))
+        keep_tail_lines(content, max_lines.max(30), max_chars)
     } else if READ_LIKE_TOOLS.contains(&name) {
         keep_head_tail_lines(content, max_lines.max(20) / 2, max_chars)
     } else if name.starts_with("call_") {
@@ -382,30 +382,66 @@ pub fn truncate_tool_result(
     }
 }
 
-fn keep_head_lines(s: &str, n: usize) -> String {
+/// 从开头按字符数截取子串（保持 UTF-8 字符边界）。
+fn head_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// 从末尾按字符数截取子串（避免分配 `Vec<char>` 并保持 UTF-8 字符边界）。
+fn tail_chars(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
+}
+
+fn keep_head_lines(s: &str, n: usize, max_chars: usize) -> String {
     let mut out = String::new();
+    let mut truncated = false;
     for (i, line) in s.lines().enumerate() {
         if i >= n {
-            out.push_str("\n[... truncated ...]\n");
+            truncated = true;
             break;
         }
         out.push_str(line);
         out.push('\n');
     }
+    // 修复原因/依据：少数超长行（如 minified JSON/JS）会绕过行数限制，需同步按 max_chars 截断。
+    if out.chars().count() > max_chars {
+        out = head_chars(&out, max_chars).to_string();
+        truncated = true;
+    }
+    if truncated {
+        out.push_str("\n[... truncated ...]\n");
+    }
     out
 }
 
-fn keep_tail_lines(s: &str, n: usize) -> String {
+fn keep_tail_lines(s: &str, n: usize, max_chars: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let start = lines.len().saturating_sub(n);
+    let mut truncated = start > 0;
+    let mut body = String::new();
+    for line in &lines[start..] {
+        body.push_str(line);
+        body.push('\n');
+    }
+    // 修复原因/依据：少数超长行会绕过尾部行数限制，需按 max_chars 保留末尾字符。
+    if body.chars().count() > max_chars {
+        body = tail_chars(&body, max_chars).to_string();
+        truncated = true;
+    }
     let mut out = String::new();
-    if start > 0 {
+    if truncated {
         out.push_str("[... earlier output truncated ...]\n");
     }
-    for line in &lines[start..] {
-        out.push_str(line);
-        out.push('\n');
-    }
+    out.push_str(&body);
     out
 }
 
@@ -429,17 +465,17 @@ fn keep_head_tail_lines(s: &str, n: usize, max_chars: usize) -> String {
     // 修复原因/依据：多行分支若含超长行仍可能远超 max_chars；分别截断头尾两侧以兼顾预算与保留首尾+MIDDLE_MARKER。
     let mut head_text: String = head.join("\n");
     let mut tail_text: String = tail.join("\n");
-    if head_text.chars().count() + tail_text.chars().count() > max_chars {
+    let head_len = head_text.chars().count();
+    let tail_len = tail_text.chars().count();
+    if head_len + tail_len > max_chars {
         let half_budget = max_chars / 2;
-        if head_text.chars().count() > half_budget {
-            head_text = head_text.chars().take(half_budget).collect();
+        if head_len > half_budget {
+            head_text = head_chars(&head_text, half_budget).to_string();
         }
-        let tail_budget = max_chars.saturating_sub(head_text.chars().count());
-        let tail_chars: Vec<char> = tail_text.chars().collect();
-        if tail_chars.len() > tail_budget {
-            tail_text = tail_chars[tail_chars.len() - tail_budget..]
-                .iter()
-                .collect();
+        let actual_head_len = head_len.min(half_budget);
+        let tail_budget = max_chars.saturating_sub(actual_head_len);
+        if tail_len > tail_budget {
+            tail_text = tail_chars(&tail_text, tail_budget).to_string();
         }
     }
     let mut out =
@@ -506,7 +542,7 @@ mod tests {
         let out = truncate_tool_result(
             "tool:grep:0",
             &content,
-            100,
+            500,
             50,
             &std::collections::HashMap::new(),
         );
@@ -514,6 +550,32 @@ mod tests {
         assert!(out.contains("line 0"));
         assert!(out.contains("line 49"));
         assert!(!out.contains("line 100"));
+    }
+
+    #[test]
+    fn grep_and_bash_enforce_max_chars_on_long_lines() {
+        let long_grep = format!("{}\n{}\n", "中".repeat(200), "文".repeat(200));
+        let grep_out = truncate_tool_result(
+            "tool:grep:0",
+            &long_grep,
+            100,
+            50,
+            &std::collections::HashMap::new(),
+        );
+        assert!(grep_out.contains("truncated"));
+        assert!(grep_out.chars().count() < 160, "{grep_out:?}");
+
+        let long_bash = format!("head\n{}\ntail-marker\n", "x".repeat(500));
+        let bash_out = truncate_tool_result(
+            "tool:bash:0",
+            &long_bash,
+            100,
+            50,
+            &std::collections::HashMap::new(),
+        );
+        assert!(bash_out.contains("tail-marker"));
+        assert!(bash_out.contains("truncated"));
+        assert!(bash_out.chars().count() < 160, "{bash_out:?}");
     }
 
     #[test]
