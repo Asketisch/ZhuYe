@@ -61,3 +61,6 @@ required-features = []
 [features]
 wasm = ["dep:wasm"]
 default = ["wasm"]
+# 修复原因/依据：仅供跨 crate 单测（如 cli）连接本地 wiremock 回环地址，
+# 生产构建不得启用，确保默认 SSRF 回环防护不可绕过。
+test-loopback = []

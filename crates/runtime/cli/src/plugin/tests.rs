@@ -402,7 +402,10 @@ async fn marketplace_add_url_works_against_local_mock() {
         .mount(&server)
         .await;
 
-    marketplace_add(
+    // 修复原因/依据：生产 marketplace_add 默认启用 SSRF 防护拒绝回环地址，
+    // 本测试显式注入仅在 test-loopback 特性下可用的本地路由器验证 mock 拉取链路。
+    let router = zhuye_plugin::marketplace::MarketplaceFetchRouter::new_for_local_test();
+    crate::plugin::marketplace::marketplace_add_with_router(
         "http-mkt",
         crate::MarketplaceSourceKind::Url,
         None,
@@ -410,6 +413,7 @@ async fn marketplace_add_url_works_against_local_mock() {
         None,
         None,
         None,
+        &router,
     )
     .await
     .unwrap();
@@ -426,6 +430,43 @@ async fn marketplace_add_url_works_against_local_mock() {
             .join(".claude-plugin")
             .join("marketplace.json")
             .exists()
+    );
+}
+
+/// 生产入口 `marketplace_add` 必须默认拒绝 127.0.0.1 回环地址，防 SSRF。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn marketplace_add_url_blocks_loopback_by_default() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let home = TempDir::new().unwrap();
+    let _guard = lock_home(home.path());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/m.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"name":"http-mkt","owner":{"name":"X"},"plugins":[]}"#),
+        )
+        .mount(&server)
+        .await;
+
+    let err = marketplace_add(
+        "http-mkt",
+        crate::MarketplaceSourceKind::Url,
+        None,
+        Some(&format!("{}/m.json", server.uri())),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("拒绝访问内网/保留地址"),
+        "unexpected err: {err:#}"
     );
 }
 

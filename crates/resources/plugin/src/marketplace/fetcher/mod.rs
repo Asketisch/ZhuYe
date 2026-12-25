@@ -65,7 +65,7 @@ pub struct MarketplaceFetchRouter {
     directory: DirectoryFetcher,
     url: UrlFetcher,
     github: GithubFetcher,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-loopback"))]
     allow_loopback: bool,
 }
 
@@ -77,13 +77,14 @@ impl MarketplaceFetchRouter {
             directory: DirectoryFetcher,
             url: UrlFetcher,
             github: GithubFetcher,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-loopback"))]
             allow_loopback: false,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn new_for_local_test() -> Self {
+    /// 构造允许同源 HTTP loopback 的路由器，仅用于 `#[cfg(test)]` 或 `test-loopback` 特性下的本地 mock 测试。
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn new_for_local_test() -> Self {
         Self {
             allow_loopback: true,
             ..Self::new()
@@ -99,7 +100,7 @@ impl MarketplaceFetchRouter {
             MarketplaceSource::File { .. } => self.file.fetch(source, dest).await,
             MarketplaceSource::Directory { .. } => self.directory.fetch(source, dest).await,
             MarketplaceSource::Url { url, headers } => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-loopback"))]
                 if self.allow_loopback {
                     UrlFetcher::download_and_write(url, headers, dest, source, true).await?;
                     return Ok(dest.to_path_buf());
@@ -118,7 +119,7 @@ impl MarketplaceFetchRouter {
             MarketplaceSource::File { .. } => self.file.update(source, dest).await,
             MarketplaceSource::Directory { .. } => self.directory.update(source, dest).await,
             MarketplaceSource::Url { url, headers } => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-loopback"))]
                 if self.allow_loopback {
                     UrlFetcher::download_and_write(url, headers, dest, source, true).await?;
                     return Ok(());

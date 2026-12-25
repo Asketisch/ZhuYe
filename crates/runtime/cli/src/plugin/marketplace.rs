@@ -54,6 +54,21 @@ pub async fn marketplace_add(
     sha: Option<&str>,
     path: Option<&str>,
 ) -> anyhow::Result<()> {
+    let router = MarketplaceFetchRouter::new();
+    marketplace_add_with_router(name, kind, repo, url, git_ref, sha, path, &router).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn marketplace_add_with_router(
+    name: &str,
+    kind: crate::MarketplaceSourceKind,
+    repo: Option<&str>,
+    url: Option<&str>,
+    git_ref: Option<&str>,
+    sha: Option<&str>,
+    path: Option<&str>,
+    router: &MarketplaceFetchRouter,
+) -> anyhow::Result<()> {
     use crate::MarketplaceSourceKind as Kind;
     let Some(mp_path) = default_marketplaces_path() else {
         return Err(anyhow!("HOME unset; cannot resolve marketplaces.json path"));
@@ -111,7 +126,6 @@ pub async fn marketplace_add(
 
     // 3. 真 fetch(异步)。Phase E 起所有 5 种 source 都真接通,无 stub。
     let default_install_location = plugins_root.join("marketplaces").join(name);
-    let router = MarketplaceFetchRouter::new();
     let mkt_root = router
         .fetch(&source, &default_install_location)
         .await

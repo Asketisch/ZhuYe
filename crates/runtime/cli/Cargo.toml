@@ -57,6 +57,7 @@ uuid           = { workspace = true }
 tracing        = { workspace = true }
 
 [dev-dependencies]
+plugin = { workspace = true, features = ["test-loopback"] }
 tempfile = "3"
 wiremock = { workspace = true }
 rmcp = { workspace = true }
