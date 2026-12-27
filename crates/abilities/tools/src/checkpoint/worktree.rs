@@ -296,53 +296,66 @@ impl WorktreeCoordinator {
         }
     }
 
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, CoordinatorEntry>> {
+        // 修复原因/依据：锁毒化不应导致后续任务协调调用级联 panic；释放后仅读/写内存映射表，
+        // 不变量不受其他线程在外部 git 步骤中的 panic 破坏。
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 为 worker task 确保 worktree;`create_git=false` 时仅返回规划路径。
     pub fn ensure_for_task(
         &self,
         task_id: &str,
         create_git: bool,
     ) -> Result<SessionWorktreeState, ToolError> {
-        let mut g = self.entries.lock().unwrap();
+        // 修复原因/依据：避免持 std::sync::Mutex 执行外部 git 子进程 I/O 阻塞其他任务的查询与操作。
+        let pending_state = {
+            let g = self.lock_entries();
+            if let Some(existing) = g.get(task_id) {
+                if !create_git || (existing.materialized && existing.state.worktree_path.exists()) {
+                    return Ok(existing.state.clone());
+                }
+                // 修复原因/依据:此前 `create_git=false` 的规划条目会缓存并在后续
+                // `create_git=true` 时直接命中返回,跳过真实 git worktree 创建。
+                existing.state.clone()
+            } else {
+                let branch = format!("zhuye/task-{task_id}");
+                let worktree_path = default_worktree_path(&self.git_root, &branch);
+                SessionWorktreeState {
+                    original_workspace: self.git_root.clone(),
+                    worktree_path,
+                    branch,
+                }
+            }
+        };
+        if create_git && !pending_state.worktree_path.exists() {
+            create_worktree(
+                &self.git_root,
+                &pending_state.branch,
+                &pending_state.worktree_path,
+                None,
+            )?;
+        }
+        let mut g = self.lock_entries();
         if let Some(existing) = g.get_mut(task_id) {
-            if !create_git || (existing.materialized && existing.state.worktree_path.exists()) {
-                return Ok(existing.state.clone());
+            if create_git {
+                existing.materialized = true;
             }
-            // 修复原因/依据:此前 `create_git=false` 的规划条目会缓存并在后续
-            // `create_git=true` 时直接命中返回,跳过真实 git worktree 创建。
-            if !existing.state.worktree_path.exists() {
-                create_worktree(
-                    &self.git_root,
-                    &existing.state.branch,
-                    &existing.state.worktree_path,
-                    None,
-                )?;
-            }
-            existing.materialized = true;
             return Ok(existing.state.clone());
         }
-        let branch = format!("zhuye/task-{task_id}");
-        let worktree_path = default_worktree_path(&self.git_root, &branch);
-        if create_git {
-            create_worktree(&self.git_root, &branch, &worktree_path, None)?;
-        }
-        let state = SessionWorktreeState {
-            original_workspace: self.git_root.clone(),
-            worktree_path,
-            branch,
-        };
         g.insert(
             task_id.to_string(),
             CoordinatorEntry {
-                state: state.clone(),
+                state: pending_state.clone(),
                 materialized: create_git,
             },
         );
-        Ok(state)
+        Ok(pending_state)
     }
 
     pub fn remove_task(&self, task_id: &str, keep: bool) -> Result<bool, ToolError> {
-        let mut g = self.entries.lock().unwrap();
-        if let Some(entry) = g.remove(task_id) {
+        let entry = self.lock_entries().remove(task_id);
+        if let Some(entry) = entry {
             if entry.state.worktree_path.exists() {
                 detach_worktree(&self.git_root, &entry.state, keep)?;
             }
@@ -353,11 +366,7 @@ impl WorktreeCoordinator {
 
     /// 查询指定任务的 worktree 状态快照（不触发创建）。
     pub fn get_task(&self, task_id: &str) -> Option<SessionWorktreeState> {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(task_id)
-            .map(|e| e.state.clone())
+        self.lock_entries().get(task_id).map(|e| e.state.clone())
     }
 
     /// 采集指定任务对应工作树的 diff 报告。
@@ -380,7 +389,7 @@ impl WorktreeCoordinator {
         })?;
         let out = worktree_merge(&self.git_root, &state, strategy, cleanup_after)?;
         if cleanup_after {
-            self.entries.lock().unwrap().remove(task_id);
+            self.lock_entries().remove(task_id);
         }
         Ok(out)
     }
@@ -388,9 +397,7 @@ impl WorktreeCoordinator {
     /// 仅当工作树干净无未提交变更时清理并移除任务条目的工作树；脏工作树保留现场返回 `false`。
     pub fn cleanup_task_if_clean(&self, task_id: &str) -> Result<bool, ToolError> {
         let Some(entry_state) = self
-            .entries
-            .lock()
-            .unwrap()
+            .lock_entries()
             .get(task_id)
             .map(|e| (e.state.clone(), e.materialized))
         else {
@@ -400,7 +407,7 @@ impl WorktreeCoordinator {
         if materialized && state.worktree_path.exists() && worktree_dirty(&state.worktree_path)? {
             return Ok(false);
         }
-        self.entries.lock().unwrap().remove(task_id);
+        self.lock_entries().remove(task_id);
         if materialized && state.worktree_path.exists() {
             detach_worktree(&self.git_root, &state, false)?;
         }
@@ -409,7 +416,7 @@ impl WorktreeCoordinator {
 
     /// 批量清理当前规划表中所有干净且无未提交修改的 worktree，返回实际回收数量。
     pub fn cleanup_clean_tasks(&self) -> usize {
-        let ids: Vec<String> = self.entries.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self.lock_entries().keys().cloned().collect();
         let mut cleaned = 0usize;
         for id in ids {
             if matches!(self.cleanup_task_if_clean(&id), Ok(true)) {
@@ -421,9 +428,7 @@ impl WorktreeCoordinator {
 
     pub fn list(&self) -> Vec<SessionWorktreeState> {
         let mut v: Vec<_> = self
-            .entries
-            .lock()
-            .unwrap()
+            .lock_entries()
             .values()
             .map(|e| e.state.clone())
             .collect();

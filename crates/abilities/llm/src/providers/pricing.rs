@@ -135,7 +135,8 @@ where
         );
         map.insert(trimmed, resolved);
     }
-    *override_table().write().unwrap() = map;
+    // 修复原因/依据：与读侧一致恢复被毒化锁，避免一次测试/线程 panic 导致定价覆盖写入永久不可用。
+    *override_table().write().unwrap_or_else(|e| e.into_inner()) = map;
 }
 
 /// 每 1M token 的 USD 费率，按四个计费分段拆分。

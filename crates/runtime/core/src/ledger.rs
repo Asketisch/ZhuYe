@@ -226,16 +226,13 @@ impl SessionLedger {
             && *snap_model == model
             && cfg.prompt_snapshot.read().is_none()
         {
-            cfg.prompt_snapshot.write().replace(PromptSnapshotSlot {
-                model: snap_model.clone(),
-                system_json: snap_system.clone(),
-                generation: cfg.current_cache_generation(),
-                mutable_memory: hydrated.mutable_memory.clone(),
-                mutable_persona: hydrated.mutable_persona.clone(),
-                permission_mode: None,
-                tools_fingerprint: None,
-                frozen_sections_fingerprint: None,
-            });
+            restore_prompt_snapshot_slot(
+                &cfg,
+                snap_model,
+                snap_system,
+                hydrated.mutable_memory.clone(),
+                hydrated.mutable_persona.clone(),
+            );
             tracing::info!(model = %snap_model, "SessionLedger: prompt snapshot 已从恢复快照激活");
         }
         if !hydrated.unsettled_tools.is_empty() && cfg.recovered_tool_executions.lock().is_empty() {
@@ -419,6 +416,26 @@ impl SessionLedger {
         }
         dropped
     }
+}
+
+/// 将恢复会话的 `PromptSnapshot` 写入 `cfg.prompt_snapshot` 槽位（供 `ledger` 与 `headless` 复用）。
+pub fn restore_prompt_snapshot_slot(
+    cfg: &AgentConfig,
+    snap_model: &str,
+    snap_system: &serde_json::Value,
+    mutable_memory: String,
+    mutable_persona: String,
+) {
+    cfg.prompt_snapshot.write().replace(PromptSnapshotSlot {
+        model: snap_model.to_string(),
+        system_json: snap_system.clone(),
+        generation: cfg.current_cache_generation(),
+        mutable_memory,
+        mutable_persona,
+        permission_mode: None,
+        tools_fingerprint: None,
+        frozen_sections_fingerprint: None,
+    });
 }
 
 /// 从 `RolloutRecord::PromptSnapshot.system_json` 还原渲染时的 `mutable_memory` 与 `mutable_persona`。

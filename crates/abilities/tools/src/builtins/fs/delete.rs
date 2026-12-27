@@ -4,8 +4,8 @@
 //!
 //! - **权限模型**:`required_permission = PermissionMode::Prompt` —— 删除
 //!   不可逆,由 `ToolExecutionQueue` 触发 `ApprovalGate` 模态框让用户确认。
-//! - **沙箱**:`resolve_writable_path` 校验写允许根并保护元数据,
-//!   转义路径返回 `ToolError::PathEscape`,与 read/write/edit 共用同一基线。
+//! - **沙箱**:`resolve_writable_path_with_approval` 校验写允许根并保护元数据,
+//!   无审批通道越界返回 `ToolError::PathEscape`,子代理硬拒越界,与 write/edit 共用同一基线。
 //! - **不加入 `WRITE_TOOLS` 白名单**:`ReadBeforeEditHook` 不拦截
 //!   `delete_file` —— 删除不可逆,**不依赖文件内容知识**(`Prompt` 权限门
 //!   兜底),后续 forget 不必显式通知 hook(文件消失后
@@ -68,108 +68,114 @@ impl Tool for DeleteTool {
         // 字段 path/path_str/outcome 在关键节点 record,便于事后追查
         // "agent 究竟删了哪个文件"。与 web_fetch / web_search / ask_user
         // 的 span 模式一致。
+        use tracing::Instrument as _;
         let span = tracing::info_span!(
             "delete_file.execute",
             path = field::Empty,
             path_str = field::Empty,
             outcome = field::Empty,
         );
-        let _enter = span.enter();
-
-        // ── 参数解析 + 基础校验 ────────────────────────────────────────
-        let raw_path_str =
-            args.get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ToolError::InvalidArgs {
+        // 修复原因/依据：async 函数跨 .await 不得持有 span::Entered 护卫，改用 instrument 并直接通过句柄 record。
+        let span_rec = span.clone();
+        async move {
+            // ── 参数解析 + 基础校验 ────────────────────────────────────────
+            let raw_path_str = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                ToolError::InvalidArgs {
                     message: "missing 'path'".into(),
-                })?;
-        let path_str = raw_path_str.trim();
-        if path_str.is_empty() {
-            return Err(ToolError::InvalidArgs {
-                message: "path must not be empty".into(),
-            });
-        }
-        if args.as_object().map_or(0, |o| o.len()) != 1 {
-            return Err(ToolError::InvalidArgs {
-                message: "delete_file only accepts the 'path' field".into(),
-            });
-        }
-        span.record("path_str", path_str);
-
-        let raw_path = std::path::Path::new(path_str);
-
-        // ── 沙箱校验:写允许根 + 元数据保护 ──────────────────────────
-        // 修复原因/依据：必须在 metadata 预检之前完成写允许根与越界审批校验，
-        // 避免在未获批准前借错误差异探测工作区外路径是否存在或是否为目录。
-        // 此处失败为 `Io`(workspace 不可达)、`PathEscape`(无审批通道时
-        // 越界)或 `PermissionDenied`(.git 等元数据 / 用户拒绝越界写)。
-        // 越界写经审批门强制询问(与 write / edit 同款)。
-        let final_path = crate::sandbox::resolve_writable_path_with_approval(
-            &ctx,
-            "delete_file",
-            &args,
-            raw_path,
-        )
-        .await?;
-        span.record("path", final_path.to_string_lossy().as_ref());
-
-        // ── 预检:目录 / 不存在 / 权限 ─────────────────────────────────
-        match fs::metadata(&final_path) {
-            Ok(m) if m.is_dir() => {
-                return Err(ToolError::InvalidArgs {
-                    message: format!(
-                        "delete_file only supports files, not directories: {path_str}"
-                    ),
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(ToolError::InvalidArgs {
-                    message: format!("file not found: {path_str}"),
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(ToolError::Io(format!(
-                    "permission denied inspecting {path_str}: {e}"
-                )));
-            }
-            _ => {} // 文件存在且非目录 / 其他 IO 错误留给后面 `remove_file` 兜底
-        }
-
-        // ── 删除 ──────────────────────────────────────────────────────
-        // SECURITY:canonicalize(沙箱)与 remove_file 之间存在 TOCTOU 窗口
-        // —— 单用户 workspace 可接受,见模块头注释。
-        fs::remove_file(&final_path).map_err(|e| {
-            let hint = match e.kind() {
-                io::ErrorKind::PermissionDenied => " (permission denied — check file mode/owner)",
-                io::ErrorKind::NotFound => {
-                    " (file disappeared between check and delete — concurrent mutation)"
                 }
-                io::ErrorKind::TooManyLinks => " (too many hard links)",
-                io::ErrorKind::CrossesDevices => " (cross-device link)",
-                _ => "",
-            };
-            ToolError::Io(format!("delete {path_str}: {e}{hint}"))
-        })?;
+            })?;
+            let path_str = raw_path_str.trim();
+            if path_str.is_empty() {
+                return Err(ToolError::InvalidArgs {
+                    message: "path must not be empty".into(),
+                });
+            }
+            if args.as_object().map_or(0, |o| o.len()) != 1 {
+                return Err(ToolError::InvalidArgs {
+                    message: "delete_file only accepts the 'path' field".into(),
+                });
+            }
+            span_rec.record("path_str", path_str);
 
-        span.record("outcome", "deleted");
+            let raw_path = std::path::Path::new(path_str);
 
-        Ok(ToolOutput {
-            content: vec![zhuye_protocol::ContentBlock::text(format!(
-                "deleted {path_str}"
-            ))],
-            is_error: false,
-            metadata: serde_json::json!({
-                // canonical 绝对路径 —— 与 read.rs 对齐,便于 hook / trace
-                // 端按 path 关联。
-                // 注意:delete 不写 `mtime_ms`,因为 (1) 删除不读文件内容,
-                // (2) FileReadStateTracker 中的 stale entry 在文件消失后
-                // 自然失效,无需显式 forget(详见模块头"不加入 WRITE_TOOLS
-                // 白名单"段)。
-                "path": final_path.to_string_lossy(),
-                "path_str": path_str,
-            }),
-            elapsed_ms: 0,
-        })
+            // ── 沙箱校验:写允许根 + 元数据保护 ──────────────────────────
+            // 修复原因/依据：必须在 metadata 预检之前完成写允许根与越界审批校验，
+            // 避免在未获批准前借错误差异探测工作区外路径是否存在或是否为目录。
+            // 此处失败为 `Io`(workspace 不可达)、`PathEscape`(无审批通道时
+            // 越界)或 `PermissionDenied`(.git 等元数据 / 用户拒绝越界写)。
+            // 越界写经审批门强制询问(与 write / edit 同款)。
+            let final_path = crate::sandbox::resolve_writable_path_with_approval(
+                &ctx,
+                "delete_file",
+                &args,
+                raw_path,
+            )
+            .await?;
+            span_rec.record("path", final_path.to_string_lossy().as_ref());
+
+            // ── 预检:目录 / 不存在 / 权限 ─────────────────────────────────
+            match fs::metadata(&final_path) {
+                Ok(m) if m.is_dir() => {
+                    return Err(ToolError::InvalidArgs {
+                        message: format!(
+                            "delete_file only supports files, not directories: {path_str}"
+                        ),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(ToolError::InvalidArgs {
+                        message: format!("file not found: {path_str}"),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(ToolError::Io(format!(
+                        "permission denied inspecting {path_str}: {e}"
+                    )));
+                }
+                _ => {} // 文件存在且非目录 / 其他 IO 错误留给后面 `remove_file` 兜底
+            }
+
+            // ── 删除 ──────────────────────────────────────────────────────
+            // SECURITY:canonicalize(沙箱)与 remove_file 之间存在 TOCTOU 窗口
+            // —— 单用户 workspace 可接受,见模块头注释。
+            fs::remove_file(&final_path).map_err(|e| {
+                let hint = match e.kind() {
+                    io::ErrorKind::PermissionDenied => {
+                        " (permission denied — check file mode/owner)"
+                    }
+                    io::ErrorKind::NotFound => {
+                        " (file disappeared between check and delete — concurrent mutation)"
+                    }
+                    io::ErrorKind::TooManyLinks => " (too many hard links)",
+                    io::ErrorKind::CrossesDevices => " (cross-device link)",
+                    _ => "",
+                };
+                ToolError::Io(format!("delete {path_str}: {e}{hint}"))
+            })?;
+
+            span_rec.record("outcome", "deleted");
+
+            Ok(ToolOutput {
+                content: vec![zhuye_protocol::ContentBlock::text(format!(
+                    "deleted {path_str}"
+                ))],
+                is_error: false,
+                metadata: serde_json::json!({
+                    // canonical 绝对路径 —— 与 read.rs 对齐,便于 hook / trace
+                    // 端按 path 关联。
+                    // 注意:delete 不写 `mtime_ms`,因为 (1) 删除不读文件内容,
+                    // (2) FileReadStateTracker 中的 stale entry 在文件消失后
+                    // 自然失效,无需显式 forget(详见模块头"不加入 WRITE_TOOLS
+                    // 白名单"段)。
+                    "path": final_path.to_string_lossy(),
+                    "path_str": path_str,
+                }),
+                elapsed_ms: 0,
+            })
+        }
+        .instrument(span)
+        .await
     }
 }
 

@@ -190,9 +190,12 @@ impl ModelClient for ScriptedClient {
         request: ChatRequest,
         _cancel: CancellationToken,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent, LlmError>> + Send>>, LlmError> {
-        self.requests.lock().unwrap().push(request);
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(request);
         let steps = {
-            let mut q = self.scripts.lock().unwrap();
+            let mut q = self.scripts.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
                 Vec::new() // 脚本耗尽兜底:仅首尾事件,保证收敛。
             } else {
@@ -320,7 +323,11 @@ pub async fn run_scenario(scenario: &EvalScenario, workspace: &Path) -> EvalRepo
         collect_until_terminal(handle, &mut all_events, deadline, &mut failures).await;
     }
 
-    let requests = client.requests.lock().unwrap().clone();
+    let requests = client
+        .requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let model_calls = requests.len();
 
     // ── 断言 ──

@@ -148,10 +148,34 @@ impl UrlFetcher {
         let base_client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            // 修复原因/依据：禁用环境代理，防止 reqwest 走 HTTP(S)_PROXY 绕过本地 DNS 校验与地址钉定。
+            .no_proxy()
             .build()
             .map_err(|e| PluginError::Http(format!("构造 HTTP client 失败: {e}")))?;
 
         let mut active_headers = headers.clone();
+        // 修复原因/依据：禁止 marketplace 配置覆盖 Host / Content-Length / Transfer-Encoding 等敏感或逐跳头，
+        // 或注入 CRLF / NUL 控制字符引发请求走私。
+        for (k, v) in &active_headers {
+            let kl = k.trim().to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+            ) || k.contains(['\r', '\n', '\0'])
+                || v.contains(['\r', '\n', '\0'])
+            {
+                return Err(PluginError::Http(format!("拒绝受禁请求头: {k}")));
+            }
+        }
         let mut current_url = initial_url;
         let response = {
             let mut final_resp = None;
@@ -162,6 +186,7 @@ impl UrlFetcher {
                     Some((domain, addrs)) => reqwest::Client::builder()
                         .timeout(FETCH_TIMEOUT)
                         .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
                         .resolve_to_addrs(&domain, &addrs)
                         .build()
                         .map_err(|e| {
@@ -272,9 +297,56 @@ impl UrlFetcher {
         }
         tmp_guard.0 = None;
         if let Some(bak) = backup {
-            let _ = std::fs::remove_dir_all(bak);
+            super::util::remove_path_any(&bak);
         }
         let _ = source; // 留作未来 metrics
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_forbidden_request_headers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = MarketplaceSource::Url {
+            url: "https://example.com/marketplace.json".into(),
+            headers: BTreeMap::new(),
+        };
+        for (k, v) in [
+            ("Host", "evil.example"),
+            ("Content-Length", "10"),
+            ("Transfer-Encoding", "chunked"),
+            ("X-Test", "bad\r\nInjected: 1"),
+        ] {
+            let mut headers = BTreeMap::new();
+            headers.insert(k.to_string(), v.to_string());
+            let err = UrlFetcher::download_and_write(
+                "https://example.com/marketplace.json",
+                &headers,
+                &dir.path().join("dest"),
+                &src,
+                false,
+            )
+            .await
+            .expect_err("敏感或含控制字符的请求头必须被拒");
+            assert!(matches!(err, PluginError::Http(_)), "{k}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn remove_path_any_handles_file_and_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("plain.json");
+        std::fs::write(&file, b"{}").unwrap();
+        super::super::util::remove_path_any(&file);
+        assert!(!file.exists());
+
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir_all(subdir.join("nested")).unwrap();
+        super::super::util::remove_path_any(&subdir);
+        assert!(!subdir.exists());
     }
 }

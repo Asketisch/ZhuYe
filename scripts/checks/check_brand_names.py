@@ -56,7 +56,7 @@ SELF_REL = "scripts/checks/check_brand_names.py"
 # 品牌归属表述,登记到 EXEMPT_PATTERNS 并写明依据 —— 豁免必须窄到具体
 # 字面量,不得放宽成整类。
 BRAND_PATTERNS: list[tuple[str, str]] = [
-    (r"(?i)zcode", "ZCode —— 其他产品品牌名"),
+    (r"(?i)\bzcode\b", "ZCode —— 其他产品品牌名（加词边界防误报 rustc -Zcodegen-backend）"),
     (r"(?i)claude[-_ ]code", "Claude Code —— 其他产品品牌名"),
     (r"(?i)\bcodex\b", "Codex —— 其他产品品牌名"),
     (r"\bCursor\b", "Cursor —— 其他产品品牌名(小写 cursor 是 tree-sitter 游标术语,不受影响)"),
@@ -106,6 +106,14 @@ EXEMPT_PATTERNS: list[tuple[str, str]] = [
         r"io::Cursor",
         "Rust 标准库的 io::Cursor —— 标准库类型名,与 Cursor 产品无关",
     ),
+    (
+        r"Copilot-Integration-Id|GitHub Copilot|Copilot [Ss]ession|Copilot (?:会话|授权|凭据|服务)|读取 Copilot 凭据",
+        "GitHub Copilot API 互操作请求头 / 认证画像 / 面向用户错误文案 —— 厂商 API 接入必需,非归属表述",
+    ),
+    (
+        r"OAuthSecretKind::Cursor|CursorClient|Cursor (?:Connect|Agent API|AgentRunRequest|OAuth|HTTP|登录令牌)|读取 Cursor 凭据|Hello Cursor",
+        "Cursor Connect+Protobuf 客户端 / OAuth 枚举变体 / 错误文案 / 测试夹具 —— 厂商 API 接入必需,非归属表述",
+    ),
 ]
 
 # 路径限定的豁免(路径前缀, pattern, 依据)。仅当被扫文件落在该前缀下
@@ -136,6 +144,11 @@ EXEMPT_SCOPED_PATTERNS: list[tuple[str, str, str]] = [
         "docs/specs/prompts.en.md",
         r"(?i)claude[-_ ]code|\bcodex\b",
         "提示词目录英文文档里的工具 id / 展示名(与目录登记同源)",
+    ),
+    (
+        "crates/resources/secrets/src/oauth.rs",
+        r"^\s*Cursor,\s*$",
+        "OAuthSecretKind::Cursor 枚举变体定义 —— 持久化枚举标签，与序列化值 cursor 绑定",
     ),
 ]
 

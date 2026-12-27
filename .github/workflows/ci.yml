@@ -6,7 +6,7 @@ on:
   push:
     # docs-only 变更(仅 **.md 与 docs/**)不触发本 workflow:文档门禁已拆分到
     # docs-gate.yml 常驻运行,这里的重型编译矩阵不为文档改动空转。
-    # tag 推送实际必含版本 bump 等非文档文件,全量终检不受过滤影响。
+    # GitHub Actions 对 tag push 不评估 paths-ignore，故 tag 全量终检不受过滤影响。
     branches: [main, develop]
     tags: ['v*']
     paths-ignore:
@@ -105,7 +105,7 @@ jobs:
       # Windows 上文件锁(code 5)对并发 cargo 进程敏感 —— 单线程测试进程。
       # 核心跨平台 crate 在三平台持续编译并单测，防止 #[cfg(windows)] 漏依赖边（独立插件
       # crate 已迁至 Asketisch/ZhuYe-Plugins，由其 CI 各自覆盖跨平台）。
-      - run: cargo test -p tools -p config -p core -p rollout --lib
+      - run: cargo test -p tools -p sandbox -p config -p core -p rollout --lib
 
   check:
     name: cargo check

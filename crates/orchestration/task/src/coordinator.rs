@@ -274,9 +274,9 @@ pub fn ensure_scratchpad(cfg: &CoordinatorConfig, cwd: &Path, session_id: &str) 
     sweep_stale_scratchpad_roots_once();
 }
 
-/// scratchpad 根目录所在的临时目录(路径格式 `/tmp/zhuye-<pid>/...` 的前缀)。
+/// scratchpad 根目录所在的临时目录（使用系统临时目录以兼容 Windows / 自定义 TMPDIR）。
 fn scratchpad_base() -> PathBuf {
-    PathBuf::from("/tmp")
+    std::env::temp_dir()
 }
 
 /// 每进程只清扫一次:首个 coordinator 会话建目录时触发。

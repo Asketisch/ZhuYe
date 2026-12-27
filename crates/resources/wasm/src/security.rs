@@ -297,16 +297,30 @@ impl HostHttpConfig {
                     let req_policy = EgressPolicy::Allowlist {
                         domains: requested.clone(),
                     };
+                    let normalize_probe = |dom: &str| -> Option<String> {
+                        // 修复原因/依据：此前使用 trim_start_matches("*.") 会按字符集反复剥离任意数量的 '*' 与 '.'，
+                        // 使 "*.*.example.com" / "..example.com" / "**example.com" 等畸形项被误当成合法域名放行。
+                        let trimmed = dom.trim().trim_end_matches('.');
+                        let probe = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+                        if probe.is_empty() || probe.contains('*') || probe.starts_with('.') {
+                            return None;
+                        }
+                        Some(probe.to_string())
+                    };
                     let mut effective = Vec::new();
                     for dom in &requested {
-                        let probe = dom.trim_start_matches("*.");
-                        if host_policy.check(probe).allowed && !effective.contains(dom) {
+                        if let Some(probe) = normalize_probe(dom)
+                            && host_policy.check(&probe).allowed
+                            && !effective.contains(dom)
+                        {
                             effective.push(dom.clone());
                         }
                     }
                     for dom in host_domains {
-                        let probe = dom.trim_start_matches("*.");
-                        if req_policy.check(probe).allowed && !effective.contains(dom) {
+                        if let Some(probe) = normalize_probe(dom)
+                            && req_policy.check(&probe).allowed
+                            && !effective.contains(dom)
+                        {
                             effective.push(dom.clone());
                         }
                     }
@@ -519,6 +533,8 @@ async fn execute_host_http_async(
     let base_client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        // 修复原因/依据：禁用环境代理，避免 reqwest 走 HTTP(S)_PROXY 绕过本地 DNS 校验与地址钉定。
+        .no_proxy()
         .build()
         .map_err(|e| format!("构造 HTTP client 失败: {e}"))?;
     let mut current_url = initial_url;
@@ -531,6 +547,7 @@ async fn execute_host_http_async(
                 Some((domain, addrs)) => reqwest::Client::builder()
                     .timeout(timeout)
                     .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
                     .resolve_to_addrs(&domain, &addrs)
                     .build()
                     .map_err(|e| format!("构造钉定 HTTP client 失败: {e}"))?,
@@ -733,5 +750,20 @@ mod host_http_security_tests {
             seen.contains("accept: text/plain"),
             "应保留安全协商头: {seen}"
         );
+    }
+
+    #[test]
+    fn intersect_allowlist_rejects_malformed_wildcards() {
+        let host = HostHttpConfig::allowlist(vec!["*.example.com".into()]);
+        let merged = host.intersect_allowlist(&[
+            "*.*.example.com".into(),
+            "..example.com".into(),
+            "**example.com".into(),
+            "*.".into(),
+            "api.example.com".into(),
+        ]);
+        assert!(merged.policy.check("api.example.com").allowed);
+        assert!(!merged.policy.check("other.example.com").allowed);
+        assert!(!merged.policy.check("example.com").allowed);
     }
 }

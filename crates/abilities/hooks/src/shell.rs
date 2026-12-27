@@ -19,12 +19,11 @@
 //!
 //! ## 0.12 环境变量卫生
 //!
-//! 插件 hooks.json 的每条命令都变成 `sh -c <command>` 并在**每次工具调用
-//! 时**执行,而 `plugin` 的 `install_local` 没有签名 / hash 固定
-//! —— 装插件等同于授权任意本地代码执行。原实现把**完整父环境**透传给
-//! hook 子进程,于是 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / 各类
-//! `*_TOKEN` 对插件代码完全可见(对比 `BashTool` 是 `env_clear()` + 7 项
-//! 白名单)。
+//! 插件 hooks.json 的每条命令都会在**每次工具调用时**执行（直指可执行文件则直接拉起，
+//! 其余经 `sh -c` 或 Windows `%ComSpec%` 执行），而 `plugin` 的 `install_local` 没有签名
+//! —— 装插件等同于授权任意本地代码执行（目录摘要校验仅防安装后被篡改）。原实现把
+//! **完整父环境**透传给 hook 子进程,于是 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / 各类
+//! `*_TOKEN` 对插件代码完全可见(对比 `BashTool` 是 `env_clear()` + 7 项白名单)。
 //!
 //! 现在默认剔除名称命中 secret 模式的环境变量(见 [`SECRET_ENV_PATTERNS`]);
 //! 确有需要的 hook 可在 `hooks.json` 里用 `env` 显式列名放行(白名单优先
@@ -71,6 +70,15 @@ pub const SECRET_ENV_PATTERNS: &[&str] = &[
 pub fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SECRET_ENV_PATTERNS.iter().any(|p| upper.contains(p))
+}
+
+/// 判断环境变量名是否命中显式放行列表（Windows 下环境变量名大小写无关）。
+fn env_key_in_allowlist(allowlist: &[String], key: &str) -> bool {
+    if cfg!(windows) {
+        allowlist.iter().any(|a| a.eq_ignore_ascii_case(key))
+    } else {
+        allowlist.iter().any(|a| a == key)
+    }
 }
 
 /// 外部命令式 hook。
@@ -128,13 +136,13 @@ impl ShellHook {
     /// 0.12:为子进程挑选要继承的环境变量。
     ///
     /// 默认剔除名称命中 [`SECRET_ENV_PATTERNS`] 的变量;`env_allowlist`
-    /// 里的名字豁免。其余( PATH / HOME / LANG / TMPDIR 等 hook 正常干活
-    /// 需要的)全部保留 —— 这里不做 `BashTool` 式的正向白名单,因为 hook
-    /// 的用途太杂(git / node / python 工具链都可能被调),全砍会让合法
-    /// hook 大面积失效。
+    /// 里的名字豁免（Windows 下环境变量名不区分大小写）。其余( PATH / HOME /
+    /// LANG / TMPDIR 等 hook 正常干活需要的)全部保留 —— 这里不做 `BashTool`
+    /// 式的正向白名单,因为 hook 的用途太杂(git / node / python 工具链都可能
+    /// 被调),全砍会让合法 hook 大面积失效。
     fn sanitized_env(&self) -> Vec<(String, String)> {
         std::env::vars()
-            .filter(|(k, _)| self.env_allowlist.iter().any(|a| a == k) || !is_secret_env_name(k))
+            .filter(|(k, _)| env_key_in_allowlist(&self.env_allowlist, k) || !is_secret_env_name(k))
             .collect()
     }
 

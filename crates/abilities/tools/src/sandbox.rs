@@ -177,8 +177,11 @@ fn resolve_components(base: &Path, path: &Path) -> Result<PathBuf, ToolError> {
 fn writable_roots(workspace: &Path, extra_writable: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = vec![workspace.to_path_buf()];
     roots.extend(extra_writable.iter().cloned());
-    roots.push(PathBuf::from("/tmp"));
-    roots.push(PathBuf::from("/var/tmp"));
+    #[cfg(unix)]
+    {
+        roots.push(PathBuf::from("/tmp"));
+        roots.push(PathBuf::from("/var/tmp"));
+    }
     roots.push(std::env::temp_dir());
     let mut roots: Vec<PathBuf> = roots
         .into_iter()

@@ -61,6 +61,7 @@ impl Tool for AskUserTool {
         // `prompt_len` 入参常量直接 record,`response_len` / `elapsed_ms`
         // / `outcome` 在结束时回填,便于事后追查 agent 究竟问什么、
         // 用户答什么、最终状态(成功 / 取消 / 超时 / 拒答)。
+        use tracing::Instrument as _;
         let span = tracing::info_span!(
             "ask_user.execute",
             prompt_len = tracing::field::Empty,
@@ -68,84 +69,88 @@ impl Tool for AskUserTool {
             elapsed_ms = tracing::field::Empty,
             outcome = tracing::field::Empty,
         );
-        let _enter = span.enter();
+        // 修复原因/依据：async 函数跨 .await 不得持有 span::Entered 护卫，改用 instrument 并直接通过句柄 record。
+        let span_rec = span.clone();
+        async move {
+            // v1.2 review P2:bug-5:运行时强制 `additionalProperties: false`。
+            // v1.2 P0:放宽为允许 prompt + 可选 secret + 可选 placeholder。
+            let obj = args.as_object().ok_or_else(|| ToolError::InvalidArgs {
+                message: "ask_user: args must be a JSON object".into(),
+            })?;
+            // 校验只允许这三个键。
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "prompt" | "secret" | "placeholder") {
+                    return Err(ToolError::InvalidArgs {
+                        message: format!(
+                            "ask_user: unexpected key '{key}' (allowed: prompt, secret, placeholder)"
+                        ),
+                    });
+                }
+            }
 
-        // v1.2 review P2:bug-5:运行时强制 `additionalProperties: false`。
-        // v1.2 P0:放宽为允许 prompt + 可选 secret + 可选 placeholder。
-        let obj = args.as_object().ok_or_else(|| ToolError::InvalidArgs {
-            message: "ask_user: args must be a JSON object".into(),
-        })?;
-        // 校验只允许这三个键。
-        for key in obj.keys() {
-            if !matches!(key.as_str(), "prompt" | "secret" | "placeholder") {
+            // v1.2 review P1:bug-3:在 tool 层加 trim 校验,gate 层 `is_empty`
+            // 检查保留作为最后兜底。LLM 发 `prompt: "   "` 在工具入口就被拒。
+            let prompt = obj
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidArgs {
+                    message: "ask_user: missing or non-string 'prompt'".into(),
+                })?
+                .trim();
+            if prompt.is_empty() {
                 return Err(ToolError::InvalidArgs {
-                    message: format!(
-                        "ask_user: unexpected key '{key}' (allowed: prompt, secret, placeholder)"
-                    ),
+                    message: "ask_user: 'prompt' must not be empty or whitespace".into(),
                 });
             }
+            span_rec.record("prompt_len", prompt.chars().count());
+
+            // v1.2 P0:解析可选的 secret / placeholder。
+            let secret = obj.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
+            let placeholder = obj
+                .get("placeholder")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let gate = ctx.approval.as_ref().ok_or_else(|| {
+                ToolError::Execution(
+                    "ask_user: no ApprovalGate available (headless mode not supported)".into(),
+                )
+            })?;
+
+            let start = std::time::Instant::now();
+            // v1.2 review P1:bug-1:与 `AskUserSection::default_timeout_secs` 默认
+            // 900 秒对齐(15 分钟),0 表示永不超时。`request_human_input` 路径
+            // 显式传 0 保留持久化语义。
+            // v1.2 review P1:bug-2:工具名传给 gate 用于 resolver 查询("ask_user")。
+            // v1.2 P0:透传 secret / placeholder。
+            let text = gate
+                .ask_user_opts(
+                    "ask_user",
+                    prompt,
+                    &ctx.cancel,
+                    900,
+                    secret,
+                    placeholder.as_deref(),
+                )
+                .await?;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            span_rec.record("response_len", text.chars().count());
+            span_rec.record("elapsed_ms", elapsed_ms);
+            span_rec.record("outcome", "ok");
+
+            Ok(ToolOutput {
+                content: vec![ContentBlock::text(text.clone())],
+                is_error: false,
+                metadata: serde_json::json!({
+                    "prompt": prompt,
+                    "response": text,
+                    "elapsed_ms": elapsed_ms,
+                }),
+                elapsed_ms,
+            })
         }
-
-        // v1.2 review P1:bug-3:在 tool 层加 trim 校验,gate 层 `is_empty`
-        // 检查保留作为最后兜底。LLM 发 `prompt: "   "` 在工具入口就被拒。
-        let prompt = obj
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArgs {
-                message: "ask_user: missing or non-string 'prompt'".into(),
-            })?
-            .trim();
-        if prompt.is_empty() {
-            return Err(ToolError::InvalidArgs {
-                message: "ask_user: 'prompt' must not be empty or whitespace".into(),
-            });
-        }
-        span.record("prompt_len", prompt.chars().count());
-
-        // v1.2 P0:解析可选的 secret / placeholder。
-        let secret = obj.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
-        let placeholder = obj
-            .get("placeholder")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let gate = ctx.approval.as_ref().ok_or_else(|| {
-            ToolError::Execution(
-                "ask_user: no ApprovalGate available (headless mode not supported)".into(),
-            )
-        })?;
-
-        let start = std::time::Instant::now();
-        // v1.2 review P1:bug-1:与 `AskUserSection::default_timeout_secs` 默认
-        // 900 秒对齐(15 分钟),0 表示永不超时。`request_human_input` 路径
-        // 显式传 0 保留持久化语义。
-        // v1.2 review P1:bug-2:工具名传给 gate 用于 resolver 查询("ask_user")。
-        // v1.2 P0:透传 secret / placeholder。
-        let text = gate
-            .ask_user_opts(
-                "ask_user",
-                prompt,
-                &ctx.cancel,
-                900,
-                secret,
-                placeholder.as_deref(),
-            )
-            .await?;
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        span.record("response_len", text.chars().count());
-        span.record("elapsed_ms", elapsed_ms);
-        span.record("outcome", "ok");
-
-        Ok(ToolOutput {
-            content: vec![ContentBlock::text(text.clone())],
-            is_error: false,
-            metadata: serde_json::json!({
-                "prompt": prompt,
-                "response": text,
-                "elapsed_ms": elapsed_ms,
-            }),
-            elapsed_ms,
-        })
+        .instrument(span)
+        .await
     }
 }
 

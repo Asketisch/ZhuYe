@@ -158,7 +158,7 @@ impl MarketplaceFetcher for GitFetcher {
         }
         tmp_guard.0 = None;
         if let Some(bak) = backup {
-            let _ = std::fs::remove_dir_all(bak);
+            super::util::remove_path_any(&bak);
         }
         Ok(dest.to_path_buf())
     }

@@ -270,8 +270,9 @@ mod imp {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
+        SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -717,6 +718,13 @@ mod imp {
                 &mut pi,
             )
         };
+        // 修复原因/依据：必须在 drop(attr_guard) / drop(pipes) 调用 CloseHandle/HeapFree 前捕获，
+        // 避免后续 Win32 释放调用覆盖线程上次错误码。
+        let create_last_err = if create_ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
         // attribute list / sec_caps 仅在 CreateProcessW 调用期需要。
         drop(attr_guard);
         let _ = sec_caps;
@@ -746,7 +754,7 @@ mod imp {
         if create_ok == 0 {
             return Err(SpawnError::Ffi {
                 api: "CreateProcessW".into(),
-                detail: "CreateProcessW returned 0 (GetLastError 需 Windows CI 取证)".into(),
+                detail: format!("CreateProcessW returned 0 (GetLastError={create_last_err})"),
             });
         }
 

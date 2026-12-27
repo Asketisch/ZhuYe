@@ -29,3 +29,18 @@ pub(super) fn truncate_stderr(s: &str, max_bytes: usize) -> String {
         format!("{}…(truncated)", &s[..cut])
     }
 }
+
+/// 删除文件 / 符号链接或目录（原子替换清理旧备份时复用）。
+///
+/// 修复原因/依据：此前备份路径无条件调用 `remove_dir_all`，当既有 `dest` 是普通文件或符号链接时
+/// 会静默失败并遗留 `.tmp-*` 备份文件。
+pub(super) fn remove_path_any(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}

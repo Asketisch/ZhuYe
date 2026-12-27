@@ -563,8 +563,14 @@ impl Tool for BashTool {
             {
                 Ok(proxy) => {
                     for (k, v) in proxy.env_pairs() {
-                        command.env(k, v);
+                        if v.is_empty() {
+                            command.env_remove(k);
+                        } else {
+                            command.env(k, v);
+                        }
                     }
+                    // 修复原因/依据：确保无论上游环境或 full_access_env 是否带 NO_PROXY，都不会绕过本地代理。
+                    command.env_remove("NO_PROXY").env_remove("no_proxy");
                     Some(proxy)
                 }
                 Err(e) if sandbox.strict_network => {

@@ -23,9 +23,10 @@
 #
 # 流水线结构:
 #   gate        版本一致性 + 双 SDK 离线单测
-#   binaries    6 平台编译 cli,产物 artifact 共享给两条生态线
-#   npm-platform 6 平台子包(zhuye-<os>-<arch>,二进制 + 动态生成清单)
-#   pypi        6 平台 wheel(内嵌二进制,maturin 自动平台 tag)+ sdist
+#   binaries    6 平台编译 cli 并同机产出 wheel，artifact 共享给 npm 子包与统一发布
+#   npm-platform 5 平台子包(zhuye-<os>-<arch>,二进制 + 动态生成清单；win32-arm64 暂挂)
+#   pypi-sdist  源码分发包(仅依赖 gate)
+#   pypi-publish 集中校验并上传 6 平台 wheel + sdist
 #   npm         主包 zhuye(发布前动态注入 optionalDependencies)
 
 name: release-sdks
@@ -37,13 +38,9 @@ on:
     - cron: '20 19 * * *'
   push:
     # 仅 v* tag 触发正式发布;分支推送不再触发(演练改走 schedule / dispatch)。
+    # 注：GitHub Actions 对 tag push 不评估 paths-ignore，故此处不再保留该字段。
     tags:
       - 'v*'
-    # docs-only 变更不可能影响 SDK 产物与发布链;
-    # tag 推送实际必含版本 bump 等非文档文件,发布路径不受过滤影响。
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:    # Actions 标签页手动触发(input dry_run 默认 true)
     inputs:
       dry_run:
@@ -155,9 +152,8 @@ jobs:
   # [win32-arm64 仅 npm 侧暂停] zhuye-win32-arm64 子包新名被 npm 垃圾
   # 检测拦截(2026-12-14 实测:真实包与空探针包、win32-x64 新名探针均
   # 403,名称模式触发,非内容问题;申诉见 https://npmjs.com/support)。
-  # binaries 与 pypi 两条线照常构建 win32-arm64(PyPI 已实证不受影响;
-  # binaries 产物同时是 pypi wheel 的下载源,摘掉会断链——run
-  # 49258380409 的 PyPI(win32-arm64) 即因此 "Artifact not found")。
+  # binaries 照常构建 win32-arm64 并同机产出 PyPI wheel(PyPI 已实证不受影响);
+  # 产物同时供 pypi-publish 统一上传。
   # 恢复办法:仅恢复 npm-platform 矩阵的 win32-arm64 项(已标注)
   # 并还原主包 optionalDependencies 中的同一项(见 npm job 步骤)。
   binaries:
@@ -176,8 +172,7 @@ jobs:
             exe: ''
             target: ''
           # macos-13(Intel)已淘汰、macos-14 镜像 2026-11-02 淘汰(改用
-          # macos-15)—— x64 交叉编译
-          # runner 上交叉编译(macOS 双架构交叉是一等公民)。
+          # macos-15)—— x64 在 macos-15 arm64 runner 上交叉编译(macOS 双架构交叉是一等公民)。
           - slug: darwin-x64
             runner: macos-15
             exe: ''
@@ -219,7 +214,9 @@ jobs:
           cache-all-crates: false
 
       - name: Prune stale release-cli caches
-        if: ${{ github.ref == 'refs/heads/main' }}
+        # 修复原因/依据：darwin-arm64 与 darwin-x64 同跑在 macos-15 (Darwin-arm64) 镜像上，
+        # 仅由原生 darwin-arm64 腿清理缓存，避免双腿并发互删。
+        if: ${{ github.ref == 'refs/heads/main' && matrix.slug != 'darwin-x64' }}
         continue-on-error: true
         shell: bash
         env:
@@ -428,6 +425,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # 修复原因/依据：npm publish 读取 NODE_AUTH_TOKEN 而非 NPM_TOKEN，缺此映射会导致首发引导分支无凭据失败。
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           cd "sdks/npm-platform/zhuye-${{ matrix.slug }}"
           VERSION=$(node -p "require('./package.json').version")
@@ -451,7 +450,8 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   pypi-sdist:
     name: PyPI(sdist)
-    needs: binaries
+    # 修复原因/依据：sdist 不依赖任何编译产物，无需阻塞等待 binaries 六平台编译完成。
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -626,9 +626,11 @@ jobs:
               const { execFileSync } = await import('node:child_process');
               const out = execFileSync(bundled, ['--version']).toString().trim();
               console.log('tgz smoke ok: 内嵌二进制 --version =', out);
+            } else if (strict) {
+              throw new Error('tgz smoke failed: 严格模式下未解析到内嵌二进制');
             } else {
-              // 平台子包可能尚未在 registry 传播 —— 由本 job 的
-              // 「发布后验证」步骤(10×20s 重试窗口)把关,此处不阻断。
+              // 非严格模式（dry-run）下平台子包尚未发布至 registry —— 正式发布后由
+              // 「发布后验证」步骤（30×20s 重试窗口）把关，此处不阻断。
               console.log('tgz smoke: 平台子包未传播,仅 import(发布后验证会把关)');
             }
           "

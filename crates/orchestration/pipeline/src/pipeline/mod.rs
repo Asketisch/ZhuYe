@@ -390,7 +390,8 @@ impl Pipeline {
             // 构造上游 outputs:直接上游(predecessors)的 outputs。
             let preds = pipeline_ref.graph.predecessors(&label);
             let inputs_map = {
-                let store = node_outputs.lock().unwrap();
+                // 修复原因/依据：防锁毒化导致并发节点执行期间级联 panic。
+                let store = node_outputs.lock().unwrap_or_else(|e| e.into_inner());
                 preds
                     .iter()
                     .map(|p| {
@@ -484,7 +485,10 @@ impl Pipeline {
 
             let error_msg = match &outcome.status {
                 crate::runner::NodeStatus::Failed(msg) => {
-                    failed.lock().unwrap().insert(label.clone());
+                    failed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(label.clone());
                     Some(msg.clone())
                 }
                 _ => None,
@@ -492,10 +496,10 @@ impl Pipeline {
             if outcome.status.is_success() {
                 node_outputs
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(label.clone(), outcome.outputs.clone());
             }
-            reports.lock().unwrap().insert(
+            reports.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 label.clone(),
                 NodeReport {
                     name: label.clone(),
@@ -532,12 +536,12 @@ impl Pipeline {
             // 失败上游输入是 Null,产出误导性结果。文档语义即"上游全 Success
             // 的可执行节点继续跑";策略差异只体现在最终整体状态
             // (abort+failed → failed,continue_collect+failed → partial)。
-            let failed_snapshot = failed.lock().unwrap().clone();
+            let failed_snapshot = failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut runnables: Vec<String> = Vec::new();
             for label in &layer {
                 let blocked = blocked_from_failed(&failed_snapshot, label);
                 if blocked {
-                    reports.lock().unwrap().insert(
+                    reports.lock().unwrap_or_else(|e| e.into_inner()).insert(
                         label.clone(),
                         NodeReport {
                             name: label.clone(),
@@ -558,7 +562,12 @@ impl Pipeline {
 
             // 同层并行 fan-out。
             let futs = runnables.iter().map(|label| {
-                let it = iterations.lock().unwrap().get(label).copied().unwrap_or(1);
+                let it = iterations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(label)
+                    .copied()
+                    .unwrap_or(1);
                 exec_node(
                     label.clone(),
                     it,
@@ -608,7 +617,7 @@ impl Pipeline {
                 // 又给包含该节点的所有层节点 +1,导致同一节点每次回退 iteration +2,loop_max=3
                 // 实际仅执行 2 次;现统一按唯一节点名只递增 1 次。
                 let mut bumped = std::collections::HashSet::new();
-                let mut it_guard = iterations.lock().unwrap();
+                let mut it_guard = iterations.lock().unwrap_or_else(|e| e.into_inner());
                 for lvl in &levels[target_level..=li] {
                     for l in lvl {
                         if bumped.insert(l.as_str()) {
@@ -622,7 +631,7 @@ impl Pipeline {
                 drop(it_guard);
                 // 修复原因/依据：回退重跑时必须清除目标层至当前层内节点的历史 failed 标记，
                 // 否则后续迭代会被 blocked_from_failed 误判为上游失败而永久跳过。
-                let mut failed_guard = failed.lock().unwrap();
+                let mut failed_guard = failed.lock().unwrap_or_else(|e| e.into_inner());
                 for lvl in &levels[target_level..=li] {
                     for l in lvl {
                         failed_guard.remove(l);
@@ -638,7 +647,7 @@ impl Pipeline {
 
         // 收尾:取消的未跑节点补 skipped 报告(保留全部拓扑序)。
         {
-            let mut store = reports.lock().unwrap();
+            let mut store = reports.lock().unwrap_or_else(|e| e.into_inner());
             for label in &order {
                 if ctx.cancel.is_cancelled() && !store.contains_key(label) {
                     store.insert(
@@ -658,7 +667,7 @@ impl Pipeline {
 
         // 拍平报告(按拓扑序)。
         let final_reports: Vec<NodeReport> = {
-            let store = reports.lock().unwrap();
+            let store = reports.lock().unwrap_or_else(|e| e.into_inner());
             order.iter().filter_map(|l| store.get(l).cloned()).collect()
         };
 

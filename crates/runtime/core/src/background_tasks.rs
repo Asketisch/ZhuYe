@@ -758,8 +758,14 @@ pub fn spawn_command(
             {
                 Ok(proxy) => {
                     for (k, v) in proxy.env_pairs() {
-                        command.env(k, v);
+                        if v.is_empty() {
+                            command.env_remove(k);
+                        } else {
+                            command.env(k, v);
+                        }
                     }
+                    // 修复原因/依据：确保后台 bash 同样彻底清除 NO_PROXY/no_proxy，与前台 BashTool 对齐。
+                    command.env_remove("NO_PROXY").env_remove("no_proxy");
                     Some(proxy)
                 }
                 Err(e) if sandbox.strict_network => {

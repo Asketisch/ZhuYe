@@ -729,7 +729,9 @@ fn build_mcp_http_client(
     // 与 OAuth PKCE 客户端（oauth.rs）保持一致，一律禁用自动重定向。
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        // 修复原因/依据：禁用环境代理，避免 reqwest 走 HTTP(S)_PROXY 绕过本地 DNS 校验与地址钉定。
+        .no_proxy();
     if let Some(host) = pin_host
         && !pin_addrs.is_empty()
     {

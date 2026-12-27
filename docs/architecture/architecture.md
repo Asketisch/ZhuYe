@@ -53,9 +53,13 @@ workspace 共 **42 个 crate**,按 6 层分组于 `crates/<layer>/<crate>/`,
 | `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `model-routing` | MCP 客户端(stdio / streamable-http 含 PKCE OAuth)、LSP、外部集成(安全扫描 / Webhook)、流式会话后端(含 cron / autopilot / 队列)、自动切换模型内置 `RuntimePlugin` 本体 |
 | `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph`(core)、共享会话装配(session 托管 `default_runtime_plugins` 与会话审计)、headless + serve(exec)、CLI 入口(cli)、库门面 + Builder(zhuye)、PyO3 绑定(py) |
 
-分层规则:依赖只允许从上往下流动。`protocol` 在最底,任何层都可以依赖它;
+分层规则:理想依赖只允许从上往下流动。`protocol` 在最底,任何层都可以依赖它;
 `runtime` 在最顶,聚合所有层对外暴露入口。`orchestration` 与 `integrations`
-同处中上层,彼此不依赖,只共同依赖 `abilities` / `resources` / `protocol`。
+同处中上层,通常互不依赖,只共同依赖 `abilities` / `resources` / `protocol`。
+当前仓库按 crate 维度存在以下**已知且无环的跨层依赖例外**（以各 `Cargo.toml` 为准）：
+- `abilities` → `resources`:能力原语复用配置、文件、权限、沙箱、git、审计、持久化与遥测底座（`compact`→`telemetry`、`hooks`→`{config,permissions}`、`llm`/`memory`/`skills`→`fs`、`notes`/`prompt`→`config`、`recovery`→`git`、`tools`→`{fs,permissions,sandbox,audit,git,rollout}`）；
+- `resources` → `abilities` / `orchestration` / `integrations`:`ast`→`tools`、`audit`/`rollout`/`telemetry`→`sanitize`、`config`→`llm`、`wasm`→`{hooks,tools}`，`plugin` 为插件加载聚合点依赖 `{tools,hooks,skills,llm,prompt,sanitize,mcp,subagent}`（因此 `tools`/`hooks` 不得反向依赖 `ast`/`wasm`/`plugin`）；
+- `orchestration` → `runtime`:`subagent` 与 `discussion` 依赖 `core` 以复用 `AgentThread` 执行引擎。
 
 ## 3. 协议与会话生命周期
 

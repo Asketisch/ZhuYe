@@ -63,6 +63,7 @@ impl Tool for RequestHumanInputTool {
         // v1.2 review P2:bug-1:`tracing::info_span!` 包裹单次执行,与
         // `ask_user.execute` 同结构,多 `context_id` 字段方便把同一
         // 持久化任务的多次调用串起来。
+        use tracing::Instrument as _;
         let span = tracing::info_span!(
             "request_human_input.execute",
             context_id = tracing::field::Empty,
@@ -71,111 +72,115 @@ impl Tool for RequestHumanInputTool {
             elapsed_ms = tracing::field::Empty,
             outcome = tracing::field::Empty,
         );
-        let _enter = span.enter();
-
-        // v1.2 review P2:bug-5:运行时强制 `additionalProperties: false`。
-        let obj = args.as_object().ok_or_else(|| ToolError::InvalidArgs {
-            message: "request_human_input: args must be a JSON object".into(),
-        })?;
-        if obj.len() > 2 || obj.is_empty() {
-            return Err(ToolError::InvalidArgs {
-                message: format!(
-                    "request_human_input: unexpected keys (only 'prompt' + optional 'context_id'), got {}",
-                    obj.len()
-                ),
-            });
-        }
-
-        // v1.2 review P1:bug-3:tool 层 trim 校验。
-        let prompt = obj
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArgs {
-                message: "request_human_input: missing or non-string 'prompt'".into(),
-            })?
-            .trim();
-        if prompt.is_empty() {
-            return Err(ToolError::InvalidArgs {
-                message: "request_human_input: 'prompt' must not be empty or whitespace".into(),
-            });
-        }
-        // context_id 可选:未提供时每次生成独立 UUID,避免并发无参请求覆盖同一文件并串用应答。
-        let context_id = match obj.get("context_id") {
-            None => format!("req-{}", uuid::Uuid::new_v4()),
-            Some(v) => {
-                let s = v.as_str().ok_or_else(|| ToolError::InvalidArgs {
-                    message: "request_human_input: 'context_id' must be a string".into(),
-                })?;
-                if s.trim().is_empty() {
-                    format!("req-{}", uuid::Uuid::new_v4())
-                } else {
-                    s.to_string()
-                }
+        // 修复原因/依据：async 函数跨 .await 不得持有 span::Entered 护卫，改用 instrument 并直接通过句柄 record。
+        let span_rec = span.clone();
+        async move {
+            // v1.2 review P2:bug-5:运行时强制 `additionalProperties: false`。
+            let obj = args.as_object().ok_or_else(|| ToolError::InvalidArgs {
+                message: "request_human_input: args must be a JSON object".into(),
+            })?;
+            if obj.len() > 2 || obj.is_empty() {
+                return Err(ToolError::InvalidArgs {
+                    message: format!(
+                        "request_human_input: unexpected keys (only 'prompt' + optional 'context_id'), got {}",
+                        obj.len()
+                    ),
+                });
             }
-        };
-        span.record("context_id", context_id.as_str());
-        span.record("prompt_len", prompt.chars().count());
 
-        let gate = ctx.approval.as_ref().ok_or_else(|| {
-            ToolError::Execution("request_human_input: requires ApprovalGate (TUI mode)".into())
-        })?;
-
-        let start = std::time::Instant::now();
-        // v1.5 E2:持久化闭环。store 在位 → 写挂起文件;等待 = TUI gate
-        // 回执 与 外部应答文件轮询 双通道竞争。store 缺席 → 原 TUI-only 行为。
-        let store = ctx.human_input.clone();
-        if let Some(st) = &store {
-            st.write_pending(&context_id, prompt);
-            // 快路径:外部已预写答案(跨重启恢复)→ 无需 gate。
-            if let Some(answer) = st.poll_answer(&context_id) {
-                span.record("response_len", answer.chars().count());
-                span.record("elapsed_ms", start.elapsed().as_millis() as u64);
-                span.record("outcome", "ok");
-                return Ok(Self::output(prompt, &context_id, answer, start));
+            // v1.2 review P1:bug-3:tool 层 trim 校验。
+            let prompt = obj
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidArgs {
+                    message: "request_human_input: missing or non-string 'prompt'".into(),
+                })?
+                .trim();
+            if prompt.is_empty() {
+                return Err(ToolError::InvalidArgs {
+                    message: "request_human_input: 'prompt' must not be empty or whitespace".into(),
+                });
             }
-        }
-
-        let gate_required = gate;
-        let wait_tui = async {
-            // v1.2 review P1:bug-1:`request_human_input` 语义是持久化等待
-            // (DB 释放 / 长任务),不允许 15 min 超时切断;传 0 走永不超时分支。
-            // v1.2 review P1:bug-2:工具名传给 gate 用于 resolver 查询。
-            gate_required
-                .ask_user("request_human_input", prompt, &ctx.cancel, 0)
-                .await
-        };
-        let wait_file = async {
-            // 500ms 轮询外部应答文件;取消令牌贯通(会话关闭即退出)。
-            loop {
-                if ctx.cancel.is_cancelled() {
-                    return Err(ToolError::Cancelled);
-                }
-                if let Some(st) = &store {
-                    if let Some(answer) = st.poll_answer(&context_id) {
-                        return Ok(answer);
+            // context_id 可选:未提供时每次生成独立 UUID,避免并发无参请求覆盖同一文件并串用应答。
+            let context_id = match obj.get("context_id") {
+                None => format!("req-{}", uuid::Uuid::new_v4()),
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| ToolError::InvalidArgs {
+                        message: "request_human_input: 'context_id' must be a string".into(),
+                    })?;
+                    if s.trim().is_empty() {
+                        format!("req-{}", uuid::Uuid::new_v4())
+                    } else {
+                        s.to_string()
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-        };
-        // review 修复:先取结果、清理挂起文件、再传播错误 —— 此前
-        // `?` 提前返回会跳过 clear,用户取消 / 拒绝路径遗留
-        // `<context_id>.json`,违背「完成(或取消)后文件一并清除」
-        // 的契约(TUI 重启回放会看到已失效的挂起请求)。
-        let result = tokio::select! {
-            r = wait_tui => r,
-            r = wait_file => r,
-        };
-        if let Some(st) = &store {
-            st.clear(&context_id);
-        }
-        let text = result?;
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        span.record("response_len", text.chars().count());
-        span.record("elapsed_ms", elapsed_ms);
-        span.record("outcome", "ok");
+            };
+            span_rec.record("context_id", context_id.as_str());
+            span_rec.record("prompt_len", prompt.chars().count());
 
-        Ok(Self::output(prompt, &context_id, text, start))
+            let gate = ctx.approval.as_ref().ok_or_else(|| {
+                ToolError::Execution("request_human_input: requires ApprovalGate (TUI mode)".into())
+            })?;
+
+            let start = std::time::Instant::now();
+            // v1.5 E2:持久化闭环。store 在位 → 写挂起文件;等待 = TUI gate
+            // 回执 与 外部应答文件轮询 双通道竞争。store 缺席 → 原 TUI-only 行为。
+            let store = ctx.human_input.clone();
+            if let Some(st) = &store {
+                st.write_pending(&context_id, prompt);
+                // 快路径:外部已预写答案(跨重启恢复)→ 无需 gate。
+                if let Some(answer) = st.poll_answer(&context_id) {
+                    span_rec.record("response_len", answer.chars().count());
+                    span_rec.record("elapsed_ms", start.elapsed().as_millis() as u64);
+                    span_rec.record("outcome", "ok");
+                    return Ok(Self::output(prompt, &context_id, answer, start));
+                }
+            }
+
+            let gate_required = gate;
+            let wait_tui = async {
+                // v1.2 review P1:bug-1:`request_human_input` 语义是持久化等待
+                // (DB 释放 / 长任务),不允许 15 min 超时切断;传 0 走永不超时分支。
+                // v1.2 review P1:bug-2:工具名传给 gate 用于 resolver 查询。
+                gate_required
+                    .ask_user("request_human_input", prompt, &ctx.cancel, 0)
+                    .await
+            };
+            let wait_file = async {
+                // 500ms 轮询外部应答文件;取消令牌贯通(会话关闭即退出)。
+                loop {
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
+                    if let Some(st) = &store {
+                        if let Some(answer) = st.poll_answer(&context_id) {
+                            return Ok(answer);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            };
+            // review 修复:先取结果、清理挂起文件、再传播错误 —— 此前
+            // `?` 提前返回会跳过 clear,用户取消 / 拒绝路径遗留
+            // `<context_id>.json`,违背「完成(或取消)后文件一并清除」
+            // 的契约(TUI 重启回放会看到已失效的挂起请求)。
+            let result = tokio::select! {
+                r = wait_tui => r,
+                r = wait_file => r,
+            };
+            if let Some(st) = &store {
+                st.clear(&context_id);
+            }
+            let text = result?;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            span_rec.record("response_len", text.chars().count());
+            span_rec.record("elapsed_ms", elapsed_ms);
+            span_rec.record("outcome", "ok");
+
+            Ok(Self::output(prompt, &context_id, text, start))
+        }
+        .instrument(span)
+        .await
     }
 }
 

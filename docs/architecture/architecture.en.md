@@ -51,10 +51,14 @@ and is depended on by every layer). The complete member list in the root [Cargo.
 | `integrations/` | `mcp`, `lsp`, `integration`, `stream`, `model-routing` | MCP client (stdio / streamable-http with PKCE OAuth), LSP, external integrations (security scan / webhooks), streaming session backend (including cron / autopilot / queue), and built-in model auto-routing `RuntimePlugin` core |
 | `runtime/` | `core`, `session`, `exec`, `cli`, `zhuye`, `py` | `AgentThread` + `StateGraph` (core), shared session assembly (`session` with `default_runtime_plugins` & audit helper), headless + serve (exec), CLI entry (cli), library facade + Builder (zhuye), PyO3 bindings (py) |
 
-Layering rule: dependencies may only flow from top to bottom. `protocol` sits at the bottom; any layer
+Layering rule: ideally dependencies flow only from top to bottom. `protocol` sits at the bottom; any layer
 may depend on it. `runtime` sits at the top, aggregating all layers and exposing the entry points.
-`orchestration` and `integrations` are both in the upper-middle; they do not depend on each other, only
+`orchestration` and `integrations` are both in the upper-middle; normally they do not depend on each other,
 sharing dependencies on `abilities` / `resources` / `protocol`.
+At the crate level, the repository currently has these **known, acyclic cross-layer exceptions** (each `Cargo.toml` is the source of truth):
+- `abilities` → `resources`: capability primitives reuse config, fs, permissions, sandbox, git, audit, rollout, and telemetry (`compact`→`telemetry`, `hooks`→`{config,permissions}`, `llm`/`memory`/`skills`→`fs`, `notes`/`prompt`→`config`, `recovery`→`git`, `tools`→`{fs,permissions,sandbox,audit,git,rollout}`);
+- `resources` → `abilities` / `orchestration` / `integrations`: `ast`→`tools`, `audit`/`rollout`/`telemetry`→`sanitize`, `config`→`llm`, `wasm`→`{hooks,tools}`, and `plugin` aggregates plugin loading over `{tools,hooks,skills,llm,prompt,sanitize,mcp,subagent}` (so `tools`/`hooks` must never depend back on `ast`/`wasm`/`plugin`);
+- `orchestration` → `runtime`: `subagent` and `discussion` depend on `core` to reuse the `AgentThread` execution engine.
 
 ## 3. Protocol and Session Lifecycle
 

@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +19,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::egress::{EgressPolicy, host_of};
+use crate::ip_safety::{
+    is_blocked_hostname, is_blocked_ip, is_metadata_or_link_local_ip, parse_ip_literal,
+};
 
 /// Credential Broker 注入规则：仅对指定授权域名注入目标认证头。
 #[derive(Clone, PartialEq, Eq)]
@@ -209,8 +212,8 @@ impl EgressProxyHandle {
         format!("http://{}", self.addr)
     }
 
-    /// 供沙箱子进程注入的标准大小写代理环境变量列表。
-    pub fn env_pairs(&self) -> [(&'static str, String); 6] {
+    /// 供沙箱子进程注入的标准大小写代理环境变量列表（显式清空 `NO_PROXY`/`no_proxy` 防绕过）。
+    pub fn env_pairs(&self) -> [(&'static str, String); 8] {
         let url = self.proxy_url();
         [
             ("HTTP_PROXY", url.clone()),
@@ -219,6 +222,8 @@ impl EgressProxyHandle {
             ("http_proxy", url.clone()),
             ("https_proxy", url.clone()),
             ("all_proxy", url),
+            ("NO_PROXY", String::new()),
+            ("no_proxy", String::new()),
         ]
     }
 
@@ -298,6 +303,53 @@ async fn handle_client(
     }
 
     let raw_headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+    // 修复原因/依据：所有转发头行一律校验控制字符（禁裸 \r/\n/\0 等 CTL，保留 HTAB 0x09）与合法头名，
+    // 防止代理将畸形头行透传给上游造成 HTTP 头部走私。
+    let has_header_ctl = |s: &str| s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f);
+    let mut connection_hop_headers: Vec<String> = Vec::new();
+    for line in &raw_headers {
+        if has_header_ctl(line) {
+            let _ = write_error_response(
+                &mut client,
+                400,
+                "Bad Request",
+                "control character in header line",
+            )
+            .await;
+            return Ok(());
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            let _ = write_error_response(&mut client, 400, "Bad Request", "malformed header line")
+                .await;
+            return Ok(());
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            let _ =
+                write_error_response(&mut client, 400, "Bad Request", "invalid header name").await;
+            return Ok(());
+        }
+        if trimmed_name.eq_ignore_ascii_case("Connection") {
+            for token in value.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    if matches!(t.as_str(), "content-length" | "transfer-encoding") {
+                        let _ = write_error_response(
+                            &mut client,
+                            400,
+                            "Bad Request",
+                            "forbidden framing header in Connection",
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    if !connection_hop_headers.contains(&t) {
+                        connection_hop_headers.push(t);
+                    }
+                }
+            }
+        }
+    }
     // 修复原因/依据：多个 Host 头会导致代理与上游对目标主机解析不一致（Host 混淆/走私）。
     if count_header(&raw_headers, "Host") > 1 {
         let _ =
@@ -345,10 +397,19 @@ async fn handle_client(
         return Ok(());
     }
 
-    // 修复原因/依据：拒绝同时出现 Transfer-Encoding 与 Content-Length，防 HTTP 请求走私。
-    if find_header(&raw_headers, "Transfer-Encoding").is_some()
-        && find_header(&raw_headers, "Content-Length").is_some()
-    {
+    // 修复原因/依据：拒绝重复 Content-Length 或同时出现 Transfer-Encoding 与 Content-Length，防 HTTP 请求走私。
+    let cl_count = count_header(&raw_headers, "Content-Length");
+    if cl_count > 1 {
+        let _ = write_error_response(
+            &mut client,
+            400,
+            "Bad Request",
+            "duplicate Content-Length header",
+        )
+        .await;
+        return Ok(());
+    }
+    if find_header(&raw_headers, "Transfer-Encoding").is_some() && cl_count > 0 {
         let _ = write_error_response(
             &mut client,
             400,
@@ -391,7 +452,7 @@ async fn handle_client(
         };
     counters.allowed.fetch_add(1, Ordering::Relaxed);
 
-    // 确定待注入凭据规则，并提前剥除代理头、客户端 Host 及待替换认证头防止伪造或混淆。
+    // 确定待注入凭据规则，并提前剥除代理头、客户端 Host、RFC 9110 hop-by-hop 头及待替换认证头防止伪造或混淆。
     let matching_creds: Vec<&CredentialBrokerRule> = cfg
         .credentials
         .iter()
@@ -403,10 +464,11 @@ async fn handle_client(
             continue;
         };
         let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("Proxy-Connection")
-            || trimmed.eq_ignore_ascii_case("Proxy-Authorization")
-            || trimmed.eq_ignore_ascii_case("Connection")
-            || trimmed.eq_ignore_ascii_case("Host")
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "proxy-connection" | "proxy-authorization" | "connection" | "host"
+        ) || connection_hop_headers.iter().any(|h| h == &lower)
         {
             continue;
         }
@@ -603,146 +665,6 @@ fn is_explicit_ip_allowlisted(policy: &EgressPolicy, ip: &IpAddr) -> bool {
     }
 }
 
-// 下方 SSRF 判定与 `crates/abilities/tools/src/builtins/web/url_safety.rs` 保持一致
-// （`sandbox` 零内部 crate 依赖，避免引入 `tools -> sandbox` 循环依赖）。
-fn is_blocked_hostname(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains('\\') {
-        return true;
-    }
-    let normalized = lower.trim_end_matches('.');
-    matches!(
-        normalized,
-        "localhost" | "ip6-localhost" | "ip6-loopback" | "0.0.0.0" | "::"
-    ) || normalized.ends_with(".localhost")
-}
-
-fn parse_ip_literal(host: &str) -> Option<IpAddr> {
-    let lower = host.trim().to_ascii_lowercase();
-    let normalized = lower.trim_end_matches('.');
-    let without_brackets = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    let host_no_zone = without_brackets
-        .split('%')
-        .next()
-        .unwrap_or(without_brackets);
-    if let Ok(ip) = host_no_zone.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    parse_nonstandard_ipv4(host_no_zone).map(IpAddr::V4)
-}
-
-fn parse_nonstandard_ipv4(raw: &str) -> Option<Ipv4Addr> {
-    fn parse_part(part: &str) -> Option<u32> {
-        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-            (!hex.is_empty()).then(|| u32::from_str_radix(hex, 16).ok())?
-        } else if part.len() > 1 && part.starts_with('0') {
-            u32::from_str_radix(&part[1..], 8).ok()
-        } else {
-            part.parse::<u32>().ok()
-        }
-    }
-    let parts: Vec<&str> = raw.split('.').collect();
-    match parts.as_slice() {
-        [a] => parse_part(a).map(Ipv4Addr::from),
-        [a, b] => {
-            let va = parse_part(a)?;
-            let vb = parse_part(b)?;
-            (va <= 0xff && vb <= 0x00ff_ffff).then(|| Ipv4Addr::from((va << 24) | vb))
-        }
-        [a, b, c] => {
-            let va = parse_part(a)?;
-            let vb = parse_part(b)?;
-            let vc = parse_part(c)?;
-            (va <= 0xff && vb <= 0xff && vc <= 0xffff)
-                .then(|| Ipv4Addr::from((va << 24) | (vb << 16) | vc))
-        }
-        [a, b, c, d] => {
-            let va = parse_part(a)?;
-            let vb = parse_part(b)?;
-            let vc = parse_part(c)?;
-            let vd = parse_part(d)?;
-            (va <= 0xff && vb <= 0xff && vc <= 0xff && vd <= 0xff)
-                .then(|| Ipv4Addr::new(va as u8, vb as u8, vc as u8, vd as u8))
-        }
-        _ => None,
-    }
-}
-
-fn is_blocked_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => is_blocked_v6(v6),
-    }
-}
-
-fn is_blocked_v4(v4: &Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || o[0] == 0
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-        || (224..=239).contains(&o[0])
-        || o[0] >= 240
-}
-
-fn is_blocked_v6(v6: &Ipv6Addr) -> bool {
-    let seg = v6.segments();
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_blocked_v4(&v4);
-    }
-    if let Some(v4) = v6.to_ipv4() {
-        return is_blocked_v4(&v4);
-    }
-    if (seg[0] == 0x0064
-        && seg[1] == 0xff9b
-        && seg[2] == 0
-        && seg[3] == 0
-        && seg[4] == 0
-        && seg[5] == 0)
-        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
-        || seg[0] == 0x2002
-        || (seg[0] == 0x2001 && seg[1] == 0x0000)
-    {
-        return true;
-    }
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] & 0xffc0) == 0xfec0
-        || (seg[0] & 0xff00) == 0xff00
-}
-
-fn is_metadata_or_link_local_ip(ip: &IpAddr) -> bool {
-    let is_meta_v4 = |v4: &Ipv4Addr| {
-        v4.is_link_local()
-            || v4.octets()[0] == 0
-            || v4.is_broadcast()
-            || v4.octets() == [100, 100, 100, 200]
-    };
-    match ip {
-        IpAddr::V4(v4) => is_meta_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_meta_v4(&v4);
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                return is_meta_v4(&v4);
-            }
-            let seg = v6.segments();
-            v6.is_unspecified()
-                || (seg[0] & 0xffc0) == 0xfe80
-                || seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-        }
-    }
-}
-
 struct ParsedHttpTarget {
     host: String,
     host_header: String,
@@ -863,7 +785,9 @@ async fn read_http_head(
                 "request headers exceed cap",
             ));
         }
-        let n = stream.read(&mut tmp).await?;
+        let remaining = max_bytes.saturating_sub(buf.len());
+        let to_read = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1142,5 +1066,121 @@ mod tests {
         let mut resp2 = String::new();
         c2.read_to_string(&mut resp2).await.unwrap();
         assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"), "{resp2}");
+    }
+
+    #[tokio::test]
+    async fn env_pairs_clears_no_proxy_and_head_read_respects_cap() {
+        let proxy = EgressProxyHandle::start(EgressProxyConfig::default())
+            .await
+            .unwrap();
+        let pairs = proxy.env_pairs();
+        assert!(pairs.iter().any(|(k, v)| *k == "NO_PROXY" && v.is_empty()));
+        assert!(pairs.iter().any(|(k, v)| *k == "no_proxy" && v.is_empty()));
+
+        // 验证 read_http_head 不会读超 max_bytes。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let err = read_http_head(&mut s, 16).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET http://example.com/very-long-path HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_ctl_duplicate_cl_and_strips_connection_hop_headers() {
+        let captured = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                let captured_bg = Arc::clone(&captured_bg);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut s).await;
+                    captured_bg.lock().await.push(req);
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let proxy = EgressProxyHandle::start(EgressProxyConfig {
+            policy: EgressPolicy::Allowlist {
+                domains: vec!["127.0.0.1".into()],
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // 1. 请求头含裸 \0 控制字符 → 400。
+        let mut c1 = TcpStream::connect(proxy.addr()).await.unwrap();
+        c1.write_all(
+            format!("GET http://{upstream_addr}/a HTTP/1.1\r\nHost: {upstream_addr}\r\nX-Bad: a\0b\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r1 = String::new();
+        c1.read_to_string(&mut r1).await.unwrap();
+        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"), "{r1}");
+
+        // 2. 重复 Content-Length → 400。
+        let mut c2 = TcpStream::connect(proxy.addr()).await.unwrap();
+        c2.write_all(
+            format!("POST http://{upstream_addr}/b HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r2 = String::new();
+        c2.read_to_string(&mut r2).await.unwrap();
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request"), "{r2}");
+
+        // 3. Connection 点名 framing 头 Content-Length → 400。
+        let mut c3 = TcpStream::connect(proxy.addr()).await.unwrap();
+        c3.write_all(
+            format!("POST http://{upstream_addr}/c HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: Content-Length\r\nContent-Length: 0\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r3 = String::new();
+        c3.read_to_string(&mut r3).await.unwrap();
+        assert!(r3.starts_with("HTTP/1.1 400 Bad Request"), "{r3}");
+
+        // 4. Connection 点名自定义逐跳头 → 上游不得收到该头。
+        let mut c4 = TcpStream::connect(proxy.addr()).await.unwrap();
+        c4.write_all(
+            format!(
+                "GET http://{upstream_addr}/d HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: X-Secret-Hop, keep-alive\r\nX-Secret-Hop: drop\r\nX-Keep: yes\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r4 = String::new();
+        c4.read_to_string(&mut r4).await.unwrap();
+        assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
+
+        let seen = captured.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].contains("X-Secret-Hop"), "{}", seen[0]);
+        assert!(!seen[0].contains("drop"), "{}", seen[0]);
+        assert!(seen[0].contains("X-Keep: yes"), "{}", seen[0]);
+
+        server.abort();
     }
 }

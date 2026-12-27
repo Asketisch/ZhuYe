@@ -747,18 +747,13 @@ async fn bootstrap_session(
             {
                 let (mutable_memory, mutable_persona) =
                     zhuye_core::ledger::extract_mutable_sections_from_system_json(snap_system);
-                cfg.prompt_snapshot
-                    .write()
-                    .replace(zhuye_core::config::PromptSnapshotSlot {
-                        model: snap_model.clone(),
-                        system_json: snap_system.clone(),
-                        generation: cfg.current_cache_generation(),
-                        mutable_memory,
-                        mutable_persona,
-                        permission_mode: None,
-                        tools_fingerprint: None,
-                        frozen_sections_fingerprint: None,
-                    });
+                zhuye_core::ledger::restore_prompt_snapshot_slot(
+                    &cfg,
+                    snap_model,
+                    snap_system,
+                    mutable_memory,
+                    mutable_persona,
+                );
                 tracing::info!(model = %snap_model, "prompt snapshot 已从会话记录恢复激活");
             }
             *cfg.recovered_tool_executions.lock() = bundle.unsettled_tools.clone();

@@ -45,12 +45,12 @@ impl SearchBudgetHook {
 
     /// 重置计数器(测试辅助 / turn 结束钩子用)。
     pub fn reset(&self) {
-        *self.state.lock().unwrap() = (None, 0);
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = (None, 0);
     }
 
     /// Current count (test helper).
     pub fn count(&self) -> u32 {
-        self.state.lock().unwrap().1
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 }
 
@@ -75,7 +75,8 @@ impl Hook for SearchBudgetHook {
             // 修复原因/依据:搜索预算是每 turn 上限,但此前单个原子计数器跨 turn
             // 累计且从未按 turn_id 重置,导致第 1 个 turn 耗尽额度后第 2 个 turn 被误拒。
             let n = {
-                let mut g = self.state.lock().unwrap();
+                // 修复原因/依据：防锁毒化导致 PreToolUse 钩子级联 panic。
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if g.0 != Some(ctx.turn_id) {
                     g.0 = Some(ctx.turn_id);
                     g.1 = 0;

@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use serde_json::Value;
+use tracing::Instrument as _;
 use url::{Host, Url};
 
 use crate::builtins::web::url_safety::*;
@@ -77,6 +78,8 @@ impl WebFetchTool {
         let client = reqwest::Client::builder()
             .user_agent(BROWSER_UA)
             .redirect(Policy::none())
+            // 修复原因/依据：禁用环境代理，防止 reqwest 走 HTTP(S)_PROXY 绕过本地 SSRF 黑名单与 DNS 校验。
+            .no_proxy()
             .build()
             .expect("reqwest client build");
         Self { client }
@@ -93,7 +96,9 @@ impl WebFetchTool {
         let mut builder = reqwest::Client::builder()
             .user_agent(BROWSER_UA)
             .timeout(timeout)
-            .redirect(Policy::none());
+            .redirect(Policy::none())
+            // 修复原因/依据：禁用环境代理，防止 reqwest 绕过 resolve_to_addrs 钉定地址（防 DNS rebinding / SSRF）。
+            .no_proxy();
         if !addrs.is_empty() {
             builder = builder.resolve_to_addrs(domain, addrs);
         }
@@ -107,6 +112,25 @@ impl Default for WebFetchTool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 校验重定向目标协议：仅允许 `http` / `https`，且禁止从 `https` 降级重定向到 `http`。
+fn validate_redirect_scheme(current: &Url, next: &Url) -> Result<(), ToolError> {
+    if !ALLOWED_SCHEMES.contains(&next.scheme()) {
+        return Err(ToolError::InvalidArgs {
+            message: format!(
+                "redirect scheme '{}' not allowed (use http/https)",
+                next.scheme()
+            ),
+        });
+    }
+    // 修复原因/依据：禁止 HTTPS → HTTP 降级重定向，避免传输明文暴露或遭中间人篡改。
+    if current.scheme() == "https" && next.scheme() == "http" {
+        return Err(ToolError::InvalidArgs {
+            message: "redirect downgrade from https to http is not allowed".into(),
+        });
+    }
+    Ok(())
 }
 
 /// DNS 解析 + 全量黑名单校验的中间结果。
@@ -226,179 +250,179 @@ impl Tool for WebFetchTool {
             host = tracing::field::Empty,
             status = tracing::field::Empty,
         );
-        let _enter = span.enter();
-
-        if raw_url.contains(['\\', '\r', '\n', '\0']) {
-            return Err(ToolError::InvalidArgs {
-                message: "url contains disallowed control or backslash characters".into(),
-            });
-        }
-        let url = Url::parse(&raw_url).map_err(|e| ToolError::InvalidArgs {
-            message: format!("invalid url: {e}"),
-        })?;
-
-        let scheme = url.scheme();
-        if !ALLOWED_SCHEMES.contains(&scheme) {
-            return Err(ToolError::InvalidArgs {
-                message: format!("scheme '{scheme}' not allowed (use http/https)"),
-            });
-        }
-
-        // 修复原因/依据：此前当 os_sandbox_network == Some(false) 且 allowlist 为空时，
-        // 进程内 web_fetch 仍会放行外网请求。
-        if ctx.os_sandbox_network == Some(false) && ctx.os_sandbox_network_allowlist.is_empty() {
-            return Err(ToolError::PermissionDenied {
-                reason: "network access is disabled by sandbox policy".into(),
-            });
-        }
-
-        // 用户可在 args 里覆盖 timeout,但不能超过 120 秒,也不能超过 ctx.timeout。
-        let timeout = args
-            .get("timeout")
-            .and_then(|v| v.as_u64())
-            .map_or(DEFAULT_TIMEOUT, Duration::from_secs)
-            .min(Duration::from_secs(120))
-            .min(if ctx.timeout.is_zero() {
-                DEFAULT_TIMEOUT
-            } else {
-                ctx.timeout
-            });
-
-        // v1.7:手动重定向循环 —— 每一跳都重新做「出站白名单 + 字面量黑名单 + DNS 解析
-        // 全量校验 + 地址钉定」,重定向目标同样受 DNS rebinding 与域名白名单防护约束。
-        let egress_policy = (!ctx.os_sandbox_network_allowlist.is_empty()).then(|| {
-            zhuye_sandbox::EgressPolicy::Allowlist {
-                domains: ctx.os_sandbox_network_allowlist.clone(),
+        // 修复原因/依据：async 函数跨 .await 不得持有 span::Entered 护卫（多线程调度切换会错乱或 panic），
+        // 统一改用 Instrument::instrument 并在 future 内直接对 span 句柄调用 record。
+        let span_rec = span.clone();
+        async move {
+            if raw_url.contains(['\\', '\r', '\n', '\0']) {
+                return Err(ToolError::InvalidArgs {
+                    message: "url contains disallowed control or backslash characters".into(),
+                });
             }
-        });
-        let mut current = url.clone();
-        let mut resp = None;
-        for _hop in 0..=MAX_REDIRECTS {
-            if let Some(policy) = egress_policy.as_ref() {
-                let host = current.host_str().unwrap_or("");
-                let dec = policy.check(host);
-                if !dec.allowed {
-                    return Err(ToolError::PermissionDenied { reason: dec.reason });
-                }
+            let url = Url::parse(&raw_url).map_err(|e| ToolError::InvalidArgs {
+                message: format!("invalid url: {e}"),
+            })?;
+
+            let scheme = url.scheme();
+            if !ALLOWED_SCHEMES.contains(&scheme) {
+                return Err(ToolError::InvalidArgs {
+                    message: format!("scheme '{scheme}' not allowed (use http/https)"),
+                });
             }
-            let resolved = resolve_and_validate_host(&current).await?;
-            let client = match &resolved {
-                ResolvedHost::Ip => self.client.clone(),
-                ResolvedHost::Domain(addrs) => {
-                    let domain = match current.host() {
-                        Some(Host::Domain(d)) => d.to_string(),
-                        _ => unreachable!("ResolvedHost::Domain 必然对应 Domain host"),
-                    };
-                    self.pinned_client(&domain, addrs, timeout)?
-                }
-            };
-            let send =
-                tokio::time::timeout(timeout, client.get(current.clone()).timeout(timeout).send())
-                    .await
-                    .map_err(|_| ToolError::Timeout {
-                        elapsed_ms: timeout.as_millis() as u64,
-                    })?
-                    .map_err(|e| ToolError::Io(format!("request failed: {e}")))?;
 
-            if send.status().is_redirection() {
-                let loc = send
-                    .headers()
-                    .get(LOCATION)
-                    .ok_or_else(|| ToolError::Io("redirect without Location header".into()))?
-                    .to_str()
-                    .map_err(|_| ToolError::Io("Location header 非 ASCII".into()))?
-                    .to_string();
-                let next = current
-                    .join(&loc)
-                    .map_err(|e| ToolError::Io(format!("redirect Location 解析失败: {e}")))?;
-                if !ALLOWED_SCHEMES.contains(&next.scheme()) {
-                    return Err(ToolError::InvalidArgs {
-                        message: format!(
-                            "redirect scheme '{}' not allowed (use http/https)",
-                            next.scheme()
-                        ),
-                    });
-                }
-                current = next;
-                continue;
+            // 修复原因/依据：对齐 EgressPolicy::from_config 语义 —— 只要 os_sandbox_network == Some(false)
+            // 即全禁，非空 allowlist 也不得放行请求。
+            if ctx.os_sandbox_network == Some(false) {
+                return Err(ToolError::PermissionDenied {
+                    reason: "network access is disabled by sandbox policy".into(),
+                });
             }
-            resp = Some(send);
-            break;
-        }
-        let mut resp =
-            resp.ok_or_else(|| ToolError::Io(format!("too many redirects (> {MAX_REDIRECTS})")))?;
 
-        // 记录最终 host / status 到 span 字段,便于事后安全取证。
-        let final_url = resp.url().clone();
-        if let Some(host) = final_url.host_str() {
-            tracing::Span::current().record("host", host);
-        }
-        tracing::Span::current().record("status", resp.status().as_u16());
+            // 用户可在 args 里覆盖 timeout,但不能超过 120 秒,也不能超过 ctx.timeout。
+            let timeout = args
+                .get("timeout")
+                .and_then(|v| v.as_u64())
+                .map_or(DEFAULT_TIMEOUT, Duration::from_secs)
+                .min(Duration::from_secs(120))
+                .min(if ctx.timeout.is_zero() {
+                    DEFAULT_TIMEOUT
+                } else {
+                    ctx.timeout
+                });
 
-        let status = resp.status();
-        if !status.is_success() {
-            // 不回显完整 URL 到 ToolError 消息(避免 query string 里的 secret
-            // 落进 LLM transcript / PostToolUse hook 日志)。
-            return Err(ToolError::Io(format!(
-                "HTTP {status} from {host}",
-                host = final_url.host_str().unwrap_or("remote"),
-            )));
-        }
+            // v1.7:手动重定向循环 —— 每一跳都重新做「出站白名单 + 协议降级检查 + 字面量黑名单 +
+            // DNS 解析全量校验 + 地址钉定」,重定向目标同样受 DNS rebinding 与域名白名单防护约束。
+            let egress_policy = (!ctx.os_sandbox_network_allowlist.is_empty()).then(|| {
+                zhuye_sandbox::EgressPolicy::Allowlist {
+                    domains: ctx.os_sandbox_network_allowlist.clone(),
+                }
+            });
+            let mut current = url.clone();
+            let mut resp = None;
+            for _hop in 0..=MAX_REDIRECTS {
+                if let Some(policy) = egress_policy.as_ref() {
+                    let host = current.host_str().unwrap_or("");
+                    let dec = policy.check(host);
+                    if !dec.allowed {
+                        return Err(ToolError::PermissionDenied { reason: dec.reason });
+                    }
+                }
+                let resolved = resolve_and_validate_host(&current).await?;
+                let client = match &resolved {
+                    ResolvedHost::Ip => self.client.clone(),
+                    ResolvedHost::Domain(addrs) => {
+                        let domain = match current.host() {
+                            Some(Host::Domain(d)) => d.to_string(),
+                            _ => unreachable!("ResolvedHost::Domain 必然对应 Domain host"),
+                        };
+                        self.pinned_client(&domain, addrs, timeout)?
+                    }
+                };
+                let send = tokio::time::timeout(
+                    timeout,
+                    client.get(current.clone()).timeout(timeout).send(),
+                )
+                .await
+                .map_err(|_| ToolError::Timeout {
+                    elapsed_ms: timeout.as_millis() as u64,
+                })?
+                .map_err(|e| ToolError::Io(format!("request failed: {e}")))?;
 
-        // 累积 body 直到 MAX_BODY_BYTES 上限(reqwest 0.12 不直接提供
-        // bytes_with_limit,故手动用 chunk() 累加)。
-        let mut bytes = Vec::new();
-        let mut truncated_body = false;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| ToolError::Io(format!("body read: {e}")))?
-        {
-            if bytes.len() + chunk.len() > MAX_BODY_BYTES {
-                let remaining = MAX_BODY_BYTES.saturating_sub(bytes.len());
-                bytes.extend_from_slice(&chunk[..remaining]);
-                truncated_body = true;
+                if send.status().is_redirection() {
+                    let loc = send
+                        .headers()
+                        .get(LOCATION)
+                        .ok_or_else(|| ToolError::Io("redirect without Location header".into()))?
+                        .to_str()
+                        .map_err(|_| ToolError::Io("Location header 非 ASCII".into()))?
+                        .to_string();
+                    let next = current
+                        .join(&loc)
+                        .map_err(|e| ToolError::Io(format!("redirect Location 解析失败: {e}")))?;
+                    validate_redirect_scheme(&current, &next)?;
+                    current = next;
+                    continue;
+                }
+                resp = Some(send);
                 break;
             }
-            bytes.extend_from_slice(&chunk);
+            let mut resp = resp
+                .ok_or_else(|| ToolError::Io(format!("too many redirects (> {MAX_REDIRECTS})")))?;
+
+            // 记录最终 host / status 到 span 字段,便于事后安全取证。
+            let final_url = resp.url().clone();
+            if let Some(host) = final_url.host_str() {
+                span_rec.record("host", host);
+            }
+            span_rec.record("status", resp.status().as_u16());
+
+            let status = resp.status();
+            if !status.is_success() {
+                // 不回显完整 URL 到 ToolError 消息(避免 query string 里的 secret
+                // 落进 LLM transcript / PostToolUse hook 日志)。
+                return Err(ToolError::Io(format!(
+                    "HTTP {status} from {host}",
+                    host = final_url.host_str().unwrap_or("remote"),
+                )));
+            }
+
+            // 累积 body 直到 MAX_BODY_BYTES 上限(reqwest 0.12 不直接提供
+            // bytes_with_limit,故手动用 chunk() 累加)。
+            let mut bytes = Vec::new();
+            let mut truncated_body = false;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| ToolError::Io(format!("body read: {e}")))?
+            {
+                if bytes.len() + chunk.len() > MAX_BODY_BYTES {
+                    let remaining = MAX_BODY_BYTES.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    truncated_body = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+
+            let html = String::from_utf8_lossy(&bytes);
+            let markdown = htmd::convert(&html).unwrap_or_else(|_| html.into_owned());
+
+            let (body_md, truncated_md) = if markdown.len() > MAX_OUTPUT_CHARS {
+                // 0.8:`&markdown[..N]` 在 N 不是 char 边界时 panic。中文页面
+                // (常见场景)一个汉字 3 字节,固定 50_000 的字节偏移极易切在
+                // 汉字中间。改用协议层的安全截断。
+                let mut s = zhuye_protocol::truncate_str(&markdown, MAX_OUTPUT_CHARS).to_string();
+                s.push_str(&format!(
+                    "\n\n[... truncated to {MAX_OUTPUT_CHARS} chars ...]"
+                ));
+                (s, true)
+            } else {
+                (markdown, false)
+            };
+
+            let truncated = truncated_body || truncated_md;
+
+            // metadata.url 必须脱敏:query string / fragment 可能携带 secret(如
+            // `?token=...`、`#access_token=...`),直接写入 metadata 会经
+            // PostToolUse hooks / TUI transcript / LLM context 漏出。
+            let safe_url = sanitize_url_for_metadata(&final_url);
+
+            Ok(ToolOutput {
+                content: vec![zhuye_protocol::ContentBlock::text(body_md)],
+                is_error: false,
+                metadata: serde_json::json!({
+                    "url": safe_url,
+                    "status": status.as_u16(),
+                    "bytes_read": bytes.len(),
+                    "truncated": truncated,
+                    "body_truncated": truncated_body,
+                    "markdown_truncated": truncated_md,
+                }),
+                elapsed_ms: 0,
+            })
         }
-
-        let html = String::from_utf8_lossy(&bytes);
-        let markdown = htmd::convert(&html).unwrap_or_else(|_| html.into_owned());
-
-        let (body_md, truncated_md) = if markdown.len() > MAX_OUTPUT_CHARS {
-            // 0.8:`&markdown[..N]` 在 N 不是 char 边界时 panic。中文页面
-            // (常见场景)一个汉字 3 字节,固定 50_000 的字节偏移极易切在
-            // 汉字中间。改用协议层的安全截断。
-            let mut s = zhuye_protocol::truncate_str(&markdown, MAX_OUTPUT_CHARS).to_string();
-            s.push_str(&format!(
-                "\n\n[... truncated to {MAX_OUTPUT_CHARS} chars ...]"
-            ));
-            (s, true)
-        } else {
-            (markdown, false)
-        };
-
-        let truncated = truncated_body || truncated_md;
-
-        // metadata.url 必须脱敏:query string / fragment 可能携带 secret(如
-        // `?token=...`、`#access_token=...`),直接写入 metadata 会经
-        // PostToolUse hooks / TUI transcript / LLM context 漏出。
-        let safe_url = sanitize_url_for_metadata(&final_url);
-
-        Ok(ToolOutput {
-            content: vec![zhuye_protocol::ContentBlock::text(body_md)],
-            is_error: false,
-            metadata: serde_json::json!({
-                "url": safe_url,
-                "status": status.as_u16(),
-                "bytes_read": bytes.len(),
-                "truncated": truncated,
-                "body_truncated": truncated_body,
-                "markdown_truncated": truncated_md,
-            }),
-            elapsed_ms: 0,
-        })
+        .instrument(span)
+        .await
     }
 }
 
@@ -721,5 +745,36 @@ mod tests {
         let out = zhuye_protocol::truncate_str(&markdown, super::MAX_OUTPUT_CHARS);
         assert!(out.len() <= super::MAX_OUTPUT_CHARS);
         assert!(out.contains('\u{1F600}'));
+    }
+
+    #[tokio::test]
+    async fn disabled_network_with_nonempty_allowlist_is_denied() {
+        let t = WebFetchTool::new();
+        let mut ctx = make_ctx();
+        ctx.os_sandbox_network = Some(false);
+        ctx.os_sandbox_network_allowlist = vec!["example.com".into()];
+        let err = t
+            .execute(ctx, serde_json::json!({"url": "https://example.com/"}))
+            .await
+            .expect_err("禁网时即使 allowlist 非空也必须拒绝");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn redirect_downgrade_from_https_to_http_is_rejected() {
+        let https = Url::parse("https://example.com/start").unwrap();
+        let http = Url::parse("http://example.com/downgrade").unwrap();
+        let https_next = Url::parse("https://cdn.example.com/ok").unwrap();
+        let ftp = Url::parse("ftp://example.com/file").unwrap();
+        assert!(matches!(
+            validate_redirect_scheme(&https, &http),
+            Err(ToolError::InvalidArgs { .. })
+        ));
+        assert!(validate_redirect_scheme(&https, &https_next).is_ok());
+        assert!(validate_redirect_scheme(&http, &https).is_ok());
+        assert!(validate_redirect_scheme(&http, &ftp).is_err());
     }
 }

@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use tracing::Instrument as _;
 use url::Url;
 
 use crate::builtins::web::url_safety::sanitize_url_for_metadata;
@@ -66,6 +67,9 @@ impl WebSearchTool {
         let client = reqwest::Client::builder()
             .user_agent("ZhuYe/1.0 (web_search)")
             .timeout(DEFAULT_TIMEOUT)
+            // 修复原因/依据：直连客户端（含 !should_proxy 命中 NO_PROXY 或无显式代理分支）
+            // 必须显式禁用环境代理，防止 reqwest 隐式读取 HTTP(S)_PROXY 违背 NO_PROXY 语义。
+            .no_proxy()
             .build()
             .expect("reqwest client build");
         Self { client }
@@ -324,90 +328,96 @@ impl Tool for WebSearchTool {
             status = tracing::field::Empty,
             truncated = tracing::field::Empty,
         );
-        let _enter = span.enter();
-
-        // 修复原因/依据：此前当 os_sandbox_network == Some(false) 且 allowlist 为空时，
-        // 进程内 web_search 仍会放行外网搜索请求。
-        if ctx.os_sandbox_network == Some(false) && ctx.os_sandbox_network_allowlist.is_empty() {
-            return Err(ToolError::PermissionDenied {
-                reason: "network access is disabled by sandbox policy".into(),
-            });
-        }
-        let mut errors = Vec::new();
-        let mut attempts = 0usize;
-        for cfg in &chain {
-            attempts += 1;
-            let endpoint = Self::backend_endpoint(cfg);
-            if !ctx.os_sandbox_network_allowlist.is_empty() {
-                let policy = zhuye_sandbox::EgressPolicy::Allowlist {
-                    domains: ctx.os_sandbox_network_allowlist.clone(),
-                };
-                let host = zhuye_sandbox::host_of(endpoint).unwrap_or_default();
-                let dec = policy.check(&host);
-                if !dec.allowed {
-                    return Err(ToolError::PermissionDenied { reason: dec.reason });
-                }
+        // 修复原因/依据：async 函数跨 .await 不得持有 span::Entered 护卫，改用 instrument 并直接通过句柄 record。
+        let span_rec = span.clone();
+        async move {
+            // 修复原因/依据：对齐 EgressPolicy::from_config 语义 —— 只要 os_sandbox_network == Some(false)
+            // 即全禁，非空 allowlist 也不得放行搜索请求。
+            if ctx.os_sandbox_network == Some(false) {
+                return Err(ToolError::PermissionDenied {
+                    reason: "network access is disabled by sandbox policy".into(),
+                });
             }
-            let http = self.client_for_endpoint(&proxy_cfg, endpoint, timeout)?;
-            match execute_backend(&http, cfg, endpoint, query, count, timeout).await {
-                Ok((hits, truncated_body, status_code)) => {
-                    tracing::Span::current().record("status", status_code);
-                    tracing::Span::current().record("truncated", truncated_body);
+            let mut errors = Vec::new();
+            let mut attempts = 0usize;
+            for cfg in &chain {
+                attempts += 1;
+                let endpoint = Self::backend_endpoint(cfg);
+                if !ctx.os_sandbox_network_allowlist.is_empty() {
+                    let policy = zhuye_sandbox::EgressPolicy::Allowlist {
+                        domains: ctx.os_sandbox_network_allowlist.clone(),
+                    };
+                    let host = zhuye_sandbox::host_of(endpoint).unwrap_or_default();
+                    let dec = policy.check(&host);
+                    if !dec.allowed {
+                        return Err(ToolError::PermissionDenied { reason: dec.reason });
+                    }
+                }
+                let http = self.client_for_endpoint(&proxy_cfg, endpoint, timeout)?;
+                match execute_backend(&http, cfg, endpoint, query, count, timeout).await {
+                    Ok((hits, truncated_body, status_code)) => {
+                        span_rec.record("status", status_code);
+                        span_rec.record("truncated", truncated_body);
 
-                    let mut text = String::new();
-                    let mut emitted = 0usize;
-                    for h in hits.iter().take(count) {
-                        let safe_url = match Url::parse(&h.url) {
-                            Ok(parsed) => redact_url_params(&sanitize_url_for_metadata(&parsed)),
-                            Err(_) => String::new(),
-                        };
-                        text.push_str(&format!(
-                            "{}. {}\n   {safe_url}\n   {}\n\n",
-                            emitted + 1,
-                            h.title,
-                            h.snippet
-                        ));
-                        emitted += 1;
-                        if text.len() >= MAX_OUTPUT_CHARS {
-                            text.push_str("[... truncated ...]");
-                            break;
+                        let mut text = String::new();
+                        let mut emitted = 0usize;
+                        for h in hits.iter().take(count) {
+                            let safe_url = match Url::parse(&h.url) {
+                                Ok(parsed) => {
+                                    redact_url_params(&sanitize_url_for_metadata(&parsed))
+                                }
+                                Err(_) => String::new(),
+                            };
+                            text.push_str(&format!(
+                                "{}. {}\n   {safe_url}\n   {}\n\n",
+                                emitted + 1,
+                                h.title,
+                                h.snippet
+                            ));
+                            emitted += 1;
+                            if text.len() >= MAX_OUTPUT_CHARS {
+                                text.push_str("[... truncated ...]");
+                                break;
+                            }
                         }
-                    }
-                    if text.is_empty() {
-                        text = "(no results)".into();
-                    }
-                    tracing::Span::current().record("returned", emitted as u64);
+                        if text.is_empty() {
+                            text = "(no results)".into();
+                        }
+                        span_rec.record("returned", emitted as u64);
 
-                    return Ok(ToolOutput {
-                        content: vec![zhuye_protocol::ContentBlock::text(text)],
-                        is_error: false,
-                        metadata: serde_json::json!({
-                            "query": query,
-                            "requested": count,
-                            "returned": emitted,
-                            "provider": cfg.backend.as_str(),
-                            "attempts": attempts,
-                            "truncated": truncated_body,
-                        }),
-                        elapsed_ms: 0,
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        backend = cfg.backend.as_str(),
-                        error = %e,
-                        "web_search backend failed, trying next in failover chain"
-                    );
-                    errors.push(format!("{}: {e}", cfg.backend.as_str()));
+                        return Ok(ToolOutput {
+                            content: vec![zhuye_protocol::ContentBlock::text(text)],
+                            is_error: false,
+                            metadata: serde_json::json!({
+                                "query": query,
+                                "requested": count,
+                                "returned": emitted,
+                                "provider": cfg.backend.as_str(),
+                                "attempts": attempts,
+                                "truncated": truncated_body,
+                            }),
+                            elapsed_ms: 0,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            backend = cfg.backend.as_str(),
+                            error = %e,
+                            "web_search backend failed, trying next in failover chain"
+                        );
+                        errors.push(format!("{}: {e}", cfg.backend.as_str()));
+                    }
                 }
             }
-        }
 
-        Err(ToolError::Io(format!(
-            "all web_search backends failed ({}): {}",
-            chain.len(),
-            errors.join("; ")
-        )))
+            Err(ToolError::Io(format!(
+                "all web_search backends failed ({}): {}",
+                chain.len(),
+                errors.join("; ")
+            )))
+        }
+        .instrument(span)
+        .await
     }
 }
 
@@ -903,5 +913,63 @@ mod tests {
         };
         assert!(text.contains("Tavily Hit"));
         assert!(!text.contains("token=secret"));
+    }
+
+    #[tokio::test]
+    async fn disabled_network_with_nonempty_allowlist_is_denied() {
+        let t = WebSearchTool::new();
+        let mut env = HashMap::new();
+        env.insert("BRAVE_API_KEY".into(), "test-key".into());
+        let mut ctx = make_ctx_with_env(env);
+        ctx.os_sandbox_network = Some(false);
+        ctx.os_sandbox_network_allowlist = vec!["api.search.brave.com".into()];
+        let err = t
+            .execute(ctx, serde_json::json!({"query": "rust"}))
+            .await
+            .expect_err("禁网时即使 allowlist 非空也必须拒绝");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_proxy_bypass_uses_direct_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "results": [{"title": "Direct", "url": "https://example.com/", "content": "ok"}]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let chain = FailoverChain::new(vec![BackendConfig {
+            backend: SearchBackend::Tavily,
+            endpoint: Some(format!("http://{addr}/search")),
+            api_key: Some("k".into()),
+        }]);
+        let mut env = HashMap::new();
+        env.insert(
+            "WEB_SEARCH_BACKENDS".into(),
+            serde_json::to_string(&chain).unwrap(),
+        );
+        env.insert("HTTP_PROXY".into(), "http://127.0.0.1:1".into());
+        env.insert("NO_PROXY".into(), "127.0.0.1".into());
+        let out = WebSearchTool::new()
+            .execute(make_ctx_with_env(env), serde_json::json!({"query": "ok"}))
+            .await
+            .expect("命中 NO_PROXY 时应绕过无效代理并直连成功");
+        assert_eq!(out.metadata["returned"], 1);
     }
 }

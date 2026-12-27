@@ -25,13 +25,9 @@ on:
     - cron: '0 19 * * *'
   push:
     # 仅 v* tag 触发正式发版;分支推送不再触发(演练改走 schedule / dispatch)。
+    # 注：GitHub Actions 对 tag push 不评估 paths-ignore，故此处不再保留该字段。
     tags:
       - 'v*'
-    # docs-only 变更不可能引入打包回归;
-    # tag 推送实际必含版本 bump 等非文档文件(Cargo.toml/package.json),发布路径不受过滤影响。
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:    # Actions 标签页手动触发
 
 permissions:
@@ -97,8 +93,7 @@ jobs:
           - os: macos-arm64
             runner: macos-15
           # macos-13(Intel)已淘汰、macos-14 镜像 2026-11-02 淘汰(改用
-          # macos-15)—— x64 交叉编译
-          # runner 上交叉编译(build.sh --target,DMG 命名同步)。
+          # macos-15)—— x64 在 macos-15 arm64 runner 上交叉编译(build.sh --target,DMG 命名同步)。
           - os: macos-x86_64
             runner: macos-15
             cross-target: x86_64-apple-darwin
@@ -133,7 +128,9 @@ jobs:
           cache-all-crates: false
 
       - name: Prune stale release-cli caches
-        if: ${{ github.ref == 'refs/heads/main' }}
+        # 修复原因/依据：macos-arm64 与 macos-x86_64 同跑在 macos-15 (Darwin-arm64) 镜像上，
+        # 仅由原生 macos-arm64 腿清理缓存，避免双腿并发互删。
+        if: ${{ github.ref == 'refs/heads/main' && matrix.os != 'macos-x86_64' }}
         continue-on-error: true
         shell: bash
         env:
