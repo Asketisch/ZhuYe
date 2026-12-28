@@ -103,14 +103,12 @@ impl UntrustedGate {
     }
 
     /// 按给定后端状态判断 OS 沙箱是否真正可用（已接入命令执行路径）。
-    ///
-    /// 修复原因/依据：`WindowsJobObject` 尚未接入 `bash` / `background_tasks` /
-    /// `goal/verifier` 执行链路，若在此返回 `true` 会让不可信命令放行后裸跑，
-    /// 必须排除，直到 spawn 路径接入并通过 Windows 真机测试。
     pub fn backend_available_for(status: OsSandboxStatus) -> bool {
         matches!(
             status,
-            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
+            OsSandboxStatus::Seatbelt
+                | OsSandboxStatus::Landlock
+                | OsSandboxStatus::WindowsJobObject
         )
     }
 
@@ -134,7 +132,7 @@ impl UntrustedGate {
             GateDecision::Reject {
                 reason: format!(
                     "不可信来源命令( origin={origin:?} )在当前平台无可用沙箱后端(status={status:?}; \
-                     macOS 需 /usr/bin/sandbox-exec;Linux 需 Landlock 内核支持;Windows 后端尚未接入执行路径),\
+                     macOS 需 /usr/bin/sandbox-exec;Linux 需 Landlock 内核支持;Windows 需 Job Object/AppContainer),\
                      按不可信来源强制隔离规则拒绝裸执行。\
                      这是 fail-closed 设计:即便运维关闭了全局沙箱开关,模型/流程\
                      写的命令也不允许裸跑。如确需豁免,设置 ZHUYE_UNTRUSTED_ALLOW_BARE=1。"
@@ -182,8 +180,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_job_object_not_treated_as_active_backend() {
-        assert!(!UntrustedGate::backend_available_for(
+    fn windows_job_object_treated_as_active_backend() {
+        assert!(UntrustedGate::backend_available_for(
             OsSandboxStatus::WindowsJobObject
         ));
         assert!(!UntrustedGate::backend_available_for(
@@ -200,13 +198,13 @@ mod tests {
         ));
 
         let gate = UntrustedGate::with_allow_bare(false);
-        assert!(matches!(
+        assert_eq!(
             gate.decide_for(
                 CommandOrigin::ModelAuthored,
                 OsSandboxStatus::WindowsJobObject
             ),
-            GateDecision::Reject { .. }
-        ));
+            GateDecision::ForceSandbox
+        );
         assert_eq!(
             gate.decide_for(
                 CommandOrigin::UserAuthored,

@@ -687,8 +687,6 @@ pub fn spawn_command(
     } = spec;
     let id = format!("bg-{}", uuid_stub_like());
     let task_cancel = session_cancel.child_token();
-    #[cfg(windows)]
-    let display_for_win = display.clone();
     queue.register_with_cancel(id.clone(), "bash", display, task_cancel.clone());
     let id_for_task = id.clone();
     let q = queue;
@@ -824,11 +822,17 @@ pub fn spawn_command(
             let mut win_plan = sandbox.windows_plan(&cwd);
             win_plan.env = collected_env;
             let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+            // 修复原因/依据：display 仅用于队列/LLM 展示，严禁作为实际命令交给 cmd.exe 执行。
+            let win_cmd = if args.len() >= 2 && args[args.len() - 2].eq_ignore_ascii_case("/c") {
+                args.last().cloned().unwrap_or_default()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
             let cancel_clone = task_cancel.clone();
             match zhuye_sandbox::windows_ffi::run_windows_cmd_captured(
                 &win_plan,
                 &shell,
-                &display_for_win,
+                &win_cmd,
                 &cwd,
                 std::time::Duration::from_secs(3600),
                 BG_OUTPUT_LIMIT,
@@ -1095,6 +1099,15 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
                         ("sh".into(), vec!["-c".into(), cmd.to_string()])
                     }
                 }
+            } else if matches!(
+                sandbox.status(),
+                zhuye_sandbox::OsSandboxStatus::WindowsJobObject
+            ) {
+                let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+                (
+                    shell,
+                    vec!["/D".into(), "/S".into(), "/C".into(), cmd.to_string()],
+                )
             } else {
                 ("sh".into(), vec!["-c".into(), cmd.to_string()])
             };

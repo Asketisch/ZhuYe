@@ -492,26 +492,40 @@ impl RegressionGate {
             .map(|c| c.name.clone())
             .collect();
 
-        // 修复/防指标刷分依据：被冻结的锚点用例在候选集中失败即视为硬回归，禁止通过容差掩盖。
+        // 修复/防指标刷分依据：被冻结的锚点用例在候选集中失败或缺失即视为硬回归，禁止通过容差或抽样绕过。
         let anchor_set: std::collections::BTreeSet<&str> =
             self.anchor_tags.iter().map(String::as_str).collect();
-        let broken_anchors: Vec<String> = if anchor_set.is_empty() {
-            Vec::new()
-        } else {
-            candidate
-                .cases
-                .iter()
-                .filter(|c| !c.passed && c.tags.iter().any(|t| anchor_set.contains(t.as_str())))
-                .map(|c| c.name.clone())
-                .collect()
-        };
+        let mut broken_anchors: Vec<String> = Vec::new();
+        if !anchor_set.is_empty() {
+            let mut cand_by_name = std::collections::BTreeMap::new();
+            for c in &candidate.cases {
+                cand_by_name.insert(c.name.as_str(), c);
+                if !c.passed && c.tags.iter().any(|t| anchor_set.contains(t.as_str())) {
+                    broken_anchors.push(c.name.clone());
+                }
+            }
+            for base_case in &baseline.cases {
+                if base_case
+                    .tags
+                    .iter()
+                    .any(|t| anchor_set.contains(t.as_str()))
+                    && !cand_by_name.contains_key(base_case.name.as_str())
+                {
+                    broken_anchors.push(base_case.name.clone());
+                }
+            }
+        }
 
         let mut regressed_tags = Vec::new();
         for tag in baseline.by_tag.keys() {
-            if let (Some(b), Some(c)) = (baseline.tag_pass_rate(tag), candidate.tag_pass_rate(tag))
-                && (b - c) > self.max_pass_rate_drop + 1e-12
-            {
-                regressed_tags.push(tag.clone());
+            match (baseline.tag_pass_rate(tag), candidate.tag_pass_rate(tag)) {
+                (Some(b), Some(c)) if (b - c) > self.max_pass_rate_drop + 1e-12 => {
+                    regressed_tags.push(tag.clone());
+                }
+                (Some(_), None) => {
+                    regressed_tags.push(tag.clone());
+                }
+                _ => {}
             }
         }
 

@@ -46,7 +46,7 @@ impl Tool for SendMessageTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to another agent in the discussion. Omit 'to' to broadcast to all other agents; pass a single agent role to unicast. 'kind' is one of utterance|consensus|finish (default utterance)."
+        "Send a message to another agent in the discussion. Omit 'to' to broadcast to all other agents; pass a single agent role to unicast. 'kind' is one of utterance|consensus|finish|handoff (default utterance)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -63,7 +63,7 @@ impl Tool for SendMessageTool {
                 },
                 "kind": {
                     "type": "string",
-                    "enum": ["utterance", "consensus", "finish"],
+                    "enum": ["utterance", "consensus", "finish", "handoff"],
                     "default": "utterance",
                     "description": "Message kind (default utterance)"
                 }

@@ -310,27 +310,20 @@ pub async fn run_verify_command_detailed(
             Ok(res) if res.cancelled => CommandVerifyOutcome::default(),
             Ok(res) if res.timed_out => CommandVerifyOutcome {
                 passed: false,
+                timed_out: true,
                 output_excerpt: format!(
                     "verify_command timed out after {}s",
                     cmd_timeout.as_secs()
                 ),
                 ..Default::default()
             },
-            Ok(res) => {
-                let mut combined = String::from_utf8_lossy(&res.stdout).to_string();
-                if !res.stderr.is_empty() {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&String::from_utf8_lossy(&res.stderr));
-                }
-                CommandVerifyOutcome {
-                    passed: res.exit_code == 0,
-                    exit_code: Some(res.exit_code),
-                    output_excerpt: combined,
-                    ..Default::default()
-                }
-            }
+            Ok(res) => CommandVerifyOutcome {
+                passed: res.exit_code == 0,
+                exit_code: Some(res.exit_code),
+                // 修复原因/依据：对齐 Unix 分支截断上限，防止 128 KiB 原始输出灌入续跑提示词。
+                output_excerpt: format_verify_excerpt(&res.stdout, &res.stderr),
+                ..Default::default()
+            },
             Err(e) => CommandVerifyOutcome {
                 passed: false,
                 output_excerpt: format!("verify_command windows sandbox spawn failed: {e}"),

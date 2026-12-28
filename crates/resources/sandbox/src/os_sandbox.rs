@@ -316,8 +316,8 @@ fn unsupported_path_protection_reason(status: OsSandboxStatus) -> String {
             "沙箱未启用(命令透传执行,未受任何文件/网络约束),无法强制敏感路径只读".to_string()
         }
         OsSandboxStatus::WindowsJobObject => {
-            "Windows Job Object 后端已实现但未接入 bash spawn 路径(命令实际未受文件/网络约束),\
-             无法强制敏感路径只读"
+            "Windows Job Object + AppContainer 后端已接入执行路径，\
+             若严格路径保护失败请检查目标目录 ACL 与重解析点状态"
                 .to_string()
         }
         _ => format!("当前平台无可用沙箱后端(status={status:?}),无法强制敏感路径只读"),
@@ -596,17 +596,22 @@ impl OsSandbox {
             } else {
                 workspace.join(requested)
             };
-            deny_write_paths.push(abs);
+            let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+            deny_write_paths.push(canon);
         }
 
         let mut deny_read_paths: Vec<PathBuf> = Vec::new();
-        for root in &write_grants {
+        // 修复原因/依据：SENSITIVE_READ_SUFFIXES 定义为相对用户 HOME 的凭据路径，此前误拼在 write_grants 下。
+        for home in candidate_homes() {
             for suffix in SENSITIVE_READ_SUFFIXES {
                 let name = suffix.trim_start_matches('/').trim_start_matches('\\');
                 if !name.is_empty() {
-                    let cand = root.join(name);
+                    let cand = home.join(name);
                     if cand.exists() {
-                        deny_read_paths.push(cand);
+                        let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+                        if !deny_read_paths.contains(&canon) {
+                            deny_read_paths.push(canon);
+                        }
                     }
                 }
             }
@@ -731,7 +736,11 @@ impl OsSandbox {
             }
             OsSandboxStatus::NoBackend => "网络:不受沙箱约束".to_string(),
             OsSandboxStatus::WindowsJobObject => {
-                "网络:未实施(Windows 后端未接入 bash spawn 路径)".to_string()
+                if self.allow_network {
+                    "网络:允许(Windows AppContainer InternetClient)".to_string()
+                } else {
+                    "网络:受限(Windows AppContainer 无 InternetClient 能力)".to_string()
+                }
             }
         };
         let sensitive = match self.status() {
@@ -739,9 +748,7 @@ impl OsSandbox {
             OsSandboxStatus::NoBackend if self.strict || cfg!(target_os = "linux") => {
                 "敏感读:不适用(无法执行)"
             }
-            OsSandboxStatus::WindowsJobObject => {
-                "敏感读:未实施(Windows 后端未接入 bash spawn 路径)"
-            }
+            OsSandboxStatus::WindowsJobObject => "敏感读:默认拒绝(AppContainer ACL)",
             _ => "敏感读:不受沙箱约束",
         };
         match self.status() {
@@ -769,11 +776,8 @@ impl OsSandbox {
                 )
             }
             OsSandboxStatus::WindowsJobObject => {
-                // 诚实口径:Windows 后端(Job Object + AppContainer)已实现,
-                // 但**尚未接入 bash 的 spawn 路径** —— 命令实际未受文件/网络
-                // 约束,且未在 Windows 真机验证过行为。宿主据此判断能力边界。
                 format!(
-                    "os-sandbox: Windows Job Object 后端已实现但未接入 bash spawn 路径(命令未受文件/网络约束,未在真机验证);{net};{sensitive};strict={}",
+                    "os-sandbox: 已请求 Windows Job Object + AppContainer(bash 启动成功后生效);{net};{sensitive};strict={}",
                     self.strict
                 )
             }

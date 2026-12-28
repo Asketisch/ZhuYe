@@ -134,9 +134,11 @@ pub fn deterministic_retry_backoff_ms(node_name: &str, attempt: u32, policy: &No
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     let jitter_pct = hash % 201; // 0..=200 -> 0.0%..=20.0%
-    let floor_part = (base / 10).saturating_mul(8);
-    let jitter_part = (base / 1000).saturating_mul(jitter_pct);
-    floor_part.saturating_add(jitter_part).min(max_ms)
+    // 修复原因/依据：此前先除后乘（base / 10 * 8）在 base < 10 时会截断为 0ms，改为先饱和乘后除。
+    let floor_part = base.saturating_mul(8) / 10;
+    let jitter_part = base.saturating_mul(jitter_pct) / 1000;
+    let delay = floor_part.saturating_add(jitter_part).min(max_ms);
+    delay.max(1)
 }
 
 async fn execute_attempt_with_policy<F, Fut>(
@@ -194,15 +196,37 @@ where
     let Some(loop_spec) = node.and_then(|n| n.loop_spec.as_ref()) else {
         return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
     };
-    // 修复原因/依据：位于反向反馈边周期内的节点已由 execute_flow_with_options 的外层 'dag_pass
-    // 按 max_iterations 控制循环次数；若在此再次执行 Times/While/ForEach 局部循环会导致 N×N 次重复执行。
-    if in_cycle
-        && matches!(
-            loop_spec,
-            LoopSpec::Times { .. } | LoopSpec::While { .. } | LoopSpec::ForEach { .. }
-        )
-    {
-        return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
+    // 修复原因/依据：位于反向反馈边周期内的 Times/While 已由外层 'dag_pass 按 max_iterations
+    // 控制次数，跳过局部循环避免 N×N 放大；但 0 迭代守卫与 ForEach 的 _loop.{item,index,total} 注入不得绕过。
+    match loop_spec {
+        LoopSpec::Times { count: 0 } => {
+            return FlowStepOutcome {
+                success: true,
+                output_text: String::new(),
+                output_json: serde_json::json!({ "iterations": 0 }),
+                error: None,
+            };
+        }
+        LoopSpec::While { max: 0 } => {
+            return FlowStepOutcome {
+                success: false,
+                output_text: String::new(),
+                output_json: serde_json::Value::Null,
+                error: Some(format!("node '{node_name}': While loop max must be > 0")),
+            };
+        }
+        LoopSpec::ForEach { items } if items.is_empty() => {
+            return FlowStepOutcome {
+                success: true,
+                output_text: String::new(),
+                output_json: serde_json::json!({ "items": [], "iterations": 0 }),
+                error: None,
+            };
+        }
+        LoopSpec::Times { .. } | LoopSpec::While { .. } if in_cycle => {
+            return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
+        }
+        _ => {}
     }
 
     match loop_spec {

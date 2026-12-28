@@ -150,10 +150,15 @@ pub fn is_dangerous_spawn_env_key(name: &str) -> bool {
                 | "ENV"
                 | "PYTHONSTARTUP"
                 | "PYTHONPATH"
+                | "PYTHONHOME"
                 | "RUBYOPT"
+                | "RUBYLIB"
                 | "PERL5OPT"
+                | "PERL5LIB"
                 | "NODE_OPTIONS"
+                | "NODE_PATH"
                 | "JAVA_TOOL_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
                 | "_JAVA_OPTIONS"
         )
 }

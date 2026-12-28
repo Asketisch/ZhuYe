@@ -428,6 +428,10 @@ impl Tool for BashTool {
             let bg_cmd = match &saved_cwd {
                 // 同样不依赖 `2>/dev/null`(见下方 script 处的注释):
                 // Landlock 下写 /dev/null 被拒会让重定向失败并中止命令。
+                Some(c) if cfg!(windows) => {
+                    let escaped = c.to_string_lossy().replace('"', "");
+                    format!("if exist \"{escaped}\" cd /d \"{escaped}\" && {cmd}")
+                }
                 Some(c) => format!(
                     "if [ -d {q} ]; then cd -- {q}; fi; {cmd}",
                     q = shell_quote(c)
@@ -855,7 +859,14 @@ impl Tool for BashTool {
         // 子进程成功创建后才能确认 pre_exec 限制已安装；禁网路径不会裸跑重试。
         let network_restriction = if landlock_applied && !sandbox.allow_network {
             "blocked_sockets"
-        } else if program == "/usr/bin/sandbox-exec" && !sandbox.allow_network {
+        } else if (program == "/usr/bin/sandbox-exec"
+            || (cfg!(windows)
+                && matches!(
+                    sandbox.status(),
+                    zhuye_sandbox::OsSandboxStatus::WindowsJobObject
+                )))
+            && !sandbox.allow_network
+        {
             "local_only"
         } else {
             "unrestricted"
@@ -2032,7 +2043,7 @@ mod tests {
                             _ => panic!("expected text"),
                         };
                         assert!(
-                            !text.contains("secret-sock"),
+                            !text.contains("zhuye-test-agent-blocked.sock"),
                             "{label} 在 Windows 沙箱执行时不得泄露 SSH_AUTH_SOCK: {text}"
                         );
                     }

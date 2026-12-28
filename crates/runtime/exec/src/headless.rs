@@ -350,25 +350,33 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
             #[cfg(unix)]
             {
                 use tokio::signal::unix::{SignalKind, signal};
+                // 修复原因/依据：Tokio 安装的进程级信号处理器不会在 drop 后恢复 SIG_DFL；
+                // 首次取消后若仍退出受阻，必须持续监听 SIGINT/SIGTERM，否则后续终止信号会被静默吞掉。
                 let mut sigterm = signal(SignalKind::terminate()).ok();
-                tokio::select! {
-                    res = tokio::signal::ctrl_c() => {
-                        if res.is_ok() {
-                            cancel.cancel();
-                            // 若首轮取消被阻塞 I/O 或慢清理拖住，允许用户双击 Ctrl-C 立即强制退出。
-                            if tokio::signal::ctrl_c().await.is_ok() {
-                                std::process::exit(130);
+                let mut sigint = signal(SignalKind::interrupt()).ok();
+                let mut cancelled_once = false;
+                loop {
+                    let is_term = tokio::select! {
+                        _ = async {
+                            if let Some(s) = sigint.as_mut() {
+                                s.recv().await;
+                            } else {
+                                let _ = tokio::signal::ctrl_c().await;
                             }
-                        }
-                    }
-                    _ = async {
-                        if let Some(s) = sigterm.as_mut() {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
+                        } => false,
+                        _ = async {
+                            if let Some(s) = sigterm.as_mut() {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => true,
+                    };
+                    if !cancelled_once {
+                        cancelled_once = true;
                         cancel.cancel();
+                    } else {
+                        std::process::exit(if is_term { 143 } else { 130 });
                     }
                 }
             }

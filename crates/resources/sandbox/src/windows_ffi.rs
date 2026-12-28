@@ -433,9 +433,12 @@ mod imp {
                     "ConvertStringSidToSidW({sid_str})"
                 )));
             }
+            // 修复原因/依据：Win32 要求 AppContainer capability 的 SID_AND_ATTRIBUTES.Attributes
+            // 置为 SE_GROUP_ENABLED (0x4)，传 0 会导致参数校验失败或能力未启用。
+            const SE_GROUP_ENABLED: u32 = 0x0000_0004;
             sids.push(SID_AND_ATTRIBUTES {
                 Sid: psid,
-                Attributes: 0,
+                Attributes: SE_GROUP_ENABLED,
             });
         }
         Ok(SidListGuard(sids))
@@ -643,11 +646,18 @@ mod imp {
         let ws_key = plan.workspace.as_deref().or(cwd);
         let mut appcontainer = false;
         let mut container_sid: Vec<u8> = Vec::new();
+        let mut container_sid_aligned: Vec<u32> = Vec::new();
         match create_appcontainer_profile_for(ws_key, &plan.capabilities) {
-            Ok(sid) => {
-                appcontainer = true;
-                container_sid = sid;
-            }
+            Ok(sid) => match super::super::windows_acl::copy_sid_aligned(&sid) {
+                Ok(aligned) => {
+                    appcontainer = true;
+                    container_sid = sid;
+                    container_sid_aligned = aligned;
+                }
+                Err(e) => {
+                    fail_or_warn(plan.strict, "copy_sid_aligned", e)?;
+                }
+            },
             Err(e) => {
                 fail_or_warn(plan.strict, "CreateAppContainerProfile", e)?;
             }
@@ -742,7 +752,7 @@ mod imp {
                 cap_sids_guard.0.as_mut_ptr()
             };
             Some(SECURITY_CAPABILITIES {
-                AppContainerSid: container_sid.as_ptr() as *mut core::ffi::c_void,
+                AppContainerSid: container_sid_aligned.as_ptr() as *mut core::ffi::c_void,
                 Capabilities: caps_ptr,
                 CapabilityCount: cap_sids_guard.0.len() as u32,
                 Reserved: 0,

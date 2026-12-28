@@ -32,12 +32,47 @@ pub fn is_windows_filesystem_root(path: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
+    // 归一化分隔符并折叠重复斜杠，避免 `C:\\\\`、`///`、`\\\\.\\C:\\`、`\\\\server\\share` 绕过检查。
+    let unified: String = trimmed.replace('\\', "/");
+    if let Some(rest) = unified.strip_prefix("//") {
+        // UNC 共享根（`//server/share`）或设备/卷根（`//./C:/`、`//?/Volume{...}/`）
+        let trimmed_rest = rest.trim_matches('/');
+        if trimmed_rest.is_empty() {
+            return true;
+        }
+        let parts: Vec<&str> = trimmed_rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 2 && !matches!(parts.first(), Some(&"." | &"?")) {
+            return true;
+        }
+        if matches!(parts.first(), Some(&"." | &"?")) && parts.len() <= 2 {
+            return true;
+        }
+    }
     let normalized = crate::windows::canonical_windows_path_key(Path::new(trimmed));
-    if normalized == "/" || normalized == "\\" {
+    let collapsed = collapse_slashes(&normalized.replace('\\', "/"));
+    let trimmed_end = collapsed.trim_end_matches('/');
+    if trimmed_end.is_empty() {
         return true;
     }
-    let bytes = normalized.as_bytes();
-    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+    let bytes = trimmed_end.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn collapse_slashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push(ch);
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
 }
 
 /// 校验原始 SID 字节缓冲的基本结构合法性（revision == 1、子授权计数与总长度精确匹配）。
@@ -109,9 +144,10 @@ mod imp {
         INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo,
-        NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
-        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+        SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
@@ -120,14 +156,23 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-        LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, OPEN_ALWAYS, OPEN_EXISTING, UnlockFileEx,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
+        LockFileEx, OPEN_ALWAYS, OPEN_EXISTING, UnlockFileEx,
     };
 
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const FILE_WRITE_EA: u32 = 0x0000_0010;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const DELETE_BIT: u32 = 0x0001_0000;
     const FILE_DELETE_CHILD_BIT: u32 = 0x0000_0040;
+    /// 修复原因/依据：`FILE_GENERIC_WRITE` 包含 `READ_CONTROL | SYNCHRONIZE`，而 `GENERIC_READ`
+    /// 打开同样需要这两位；拒绝写入时仅拒绝真实写/追加/属性/删除位，避免破坏受保护路径只读访问。
+    const DENY_WRITE_ACCESS_MASK: u32 =
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE_BIT;
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -204,10 +249,11 @@ mod imp {
 
     fn open_no_reparse(path: &str) -> Result<HandleGuard, String> {
         let wide = to_wide(path);
+        // 修复原因/依据：GetFileInformationByHandle 需要 FILE_READ_ATTRIBUTES，否则无 SeBackupPrivilege 时报 ERROR_ACCESS_DENIED。
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                READ_CONTROL | WRITE_DAC,
+                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -229,12 +275,10 @@ mod imp {
         Ok(guard)
     }
 
-    fn apply_handle_acl(
+    fn apply_handle_acls(
         path: &str,
         sid_bytes: &[u8],
-        access_mode: ACCESS_MODE,
-        access_permissions: u32,
-        inheritance: u32,
+        specs: &[(ACCESS_MODE, u32, u32)],
     ) -> Result<(), String> {
         let sid_aligned = copy_sid_aligned(sid_bytes)?;
         let psid = sid_aligned.as_ptr() as PSID;
@@ -267,20 +311,25 @@ mod imp {
                 }
                 return Err(format!("refusing to overwrite NULL DACL on: {path}"));
             }
-            let ea = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: access_permissions,
-                grfAccessMode: access_mode,
-                grfInheritance: inheritance,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: std::ptr::null_mut(),
-                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_UNKNOWN,
-                    ptstrName: sid_aligned.as_ptr() as *mut u16,
-                },
-            };
+            let eas: Vec<EXPLICIT_ACCESS_W> = specs
+                .iter()
+                .map(
+                    |&(access_mode, access_permissions, inheritance)| EXPLICIT_ACCESS_W {
+                        grfAccessPermissions: access_permissions,
+                        grfAccessMode: access_mode,
+                        grfInheritance: inheritance,
+                        Trustee: TRUSTEE_W {
+                            pMultipleTrustee: std::ptr::null_mut(),
+                            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                            TrusteeForm: TRUSTEE_IS_SID,
+                            TrusteeType: TRUSTEE_IS_UNKNOWN,
+                            ptstrName: sid_aligned.as_ptr() as *mut u16,
+                        },
+                    },
+                )
+                .collect();
             let mut new_dacl: *mut ACL = std::ptr::null_mut();
-            let hr = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+            let hr = SetEntriesInAclW(eas.len() as u32, eas.as_ptr(), old_dacl, &mut new_dacl);
             if !sd.is_null() {
                 LocalFree(sd);
             }
@@ -307,60 +356,66 @@ mod imp {
     }
 
     pub fn grant_read_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        apply_handle_acl(
+        apply_handle_acls(
             path,
             sid_bytes,
-            GRANT_ACCESS,
-            GENERIC_READ | GENERIC_EXECUTE,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            &[(
+                GRANT_ACCESS,
+                GENERIC_READ | GENERIC_EXECUTE,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            )],
         )
     }
 
     pub fn grant_write_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        apply_handle_acl(
+        apply_handle_acls(
             path,
             sid_bytes,
-            GRANT_ACCESS,
-            WIN_WRITE_ACCESS_MASK,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            &[(
+                GRANT_ACCESS,
+                WIN_WRITE_ACCESS_MASK,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            )],
         )
     }
 
     pub fn add_deny_write_ace(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        // 拒绝写与删除（含子对象继承）；同时对容器级别拒绝 FILE_DELETE_CHILD（严禁继承到文件）。
-        apply_handle_acl(
+        // 拒绝写与删除（含子对象继承）及仅容器级 FILE_DELETE_CHILD，在单次持锁打开句柄内原子更新。
+        apply_handle_acls(
             path,
             sid_bytes,
-            DENY_ACCESS,
-            FILE_GENERIC_WRITE | DELETE_BIT,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        )?;
-        apply_handle_acl(
-            path,
-            sid_bytes,
-            DENY_ACCESS,
-            FILE_DELETE_CHILD_BIT,
-            deny_delete_child_inheritance_flags(),
+            &[
+                (
+                    DENY_ACCESS,
+                    DENY_WRITE_ACCESS_MASK,
+                    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                ),
+                (
+                    DENY_ACCESS,
+                    FILE_DELETE_CHILD_BIT,
+                    deny_delete_child_inheritance_flags(),
+                ),
+            ],
         )
     }
 
     pub fn add_deny_read_ace(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        apply_handle_acl(
+        apply_handle_acls(
             path,
             sid_bytes,
-            DENY_ACCESS,
-            FILE_GENERIC_READ,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            &[(
+                DENY_ACCESS,
+                FILE_GENERIC_READ,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            )],
         )
     }
 
     pub fn revoke_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        apply_handle_acl(
+        apply_handle_acls(
             path,
             sid_bytes,
-            REVOKE_ACCESS,
-            0,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            &[(REVOKE_ACCESS, 0, SUB_CONTAINERS_AND_OBJECTS_INHERIT)],
         )
     }
 
@@ -371,7 +426,31 @@ mod imp {
             return Err("IsValidSid returned false".into());
         }
         let nul_w = to_wide(r"\\.\NUL");
+        let _lock = AclPathLock::acquire(r"\\.\NUL")?;
         unsafe {
+            // 修复原因/依据：此前直接向 SetEntriesInAclW 传 OldAcl=NULL 会用单条 ACE 覆盖系统 \Device\Null DACL，
+            // 锁死 SYSTEM 与其他进程。必须先读取现有 DACL 并合并，读取失败或为 NULL DACL 时 fail-closed 拒绝修改。
+            let mut old_dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let hr = GetNamedSecurityInfoW(
+                nul_w.as_ptr(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if hr != 0 {
+                return Err(format!("GetNamedSecurityInfoW(NUL) hr=0x{hr:x}"));
+            }
+            if old_dacl.is_null() {
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+                return Err("refusing to overwrite NULL DACL on \\\\.\\NUL".into());
+            }
             let ea = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
                 grfAccessMode: GRANT_ACCESS,
@@ -385,7 +464,10 @@ mod imp {
                 },
             };
             let mut new_dacl: *mut ACL = std::ptr::null_mut();
-            let hr = SetEntriesInAclW(1, &ea, std::ptr::null_mut(), &mut new_dacl);
+            let hr = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
             if hr != 0 {
                 return Err(format!("SetEntriesInAclW(NUL) hr=0x{hr:x}"));
             }

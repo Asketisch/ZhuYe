@@ -94,19 +94,22 @@ impl FileMemoryStore {
         opts: &EntryWriteOptions,
     ) -> Result<(), MemoryError> {
         validate_key(key)?;
-        // 修复原因/依据：记忆内容会跨会话持久化并重新注入系统提示上下文，若写入高危提示注入指令
-        // 会造成持久性投毒；在此复用全局 PromptGuard 规则集拦截 Block 级载荷。
-        let guard_report = zhuye_sanitize::prompt_guard::PromptGuard::new().scan(value);
-        if guard_report.verdict == zhuye_sanitize::prompt_guard::Verdict::Block {
-            let codes: Vec<&str> = guard_report
-                .findings
-                .iter()
-                .map(|f| f.code.as_str())
-                .collect();
-            return Err(MemoryError::Invalid(format!(
-                "memory entry rejected by prompt guard: {}",
-                codes.join(",")
-            )));
+        // 修复原因/依据：记忆的 key 与 value 均会以 `## {key}\n{value}` 原样持久化并重新注入系统提示；
+        // 仅扫描 value 会让攻击者借 key 绕过 PromptGuard 造成持久性提示投毒。
+        let guard = zhuye_sanitize::prompt_guard::PromptGuard::new();
+        for (field, content) in [("key", key), ("value", value)] {
+            let guard_report = guard.scan(content);
+            if guard_report.verdict == zhuye_sanitize::prompt_guard::Verdict::Block {
+                let codes: Vec<&str> = guard_report
+                    .findings
+                    .iter()
+                    .map(|f| f.code.as_str())
+                    .collect();
+                return Err(MemoryError::Invalid(format!(
+                    "memory entry {field} rejected by prompt guard: {}",
+                    codes.join(",")
+                )));
+            }
         }
         if opts.replace_document && opts.create_only {
             return Err(MemoryError::Invalid(

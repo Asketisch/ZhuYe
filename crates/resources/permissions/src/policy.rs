@@ -260,7 +260,7 @@ impl PolicyEngine {
             };
         }
 
-        // 5b. 显式高危动作禁止被通配 `*` Allow 放行（参考 `opencode explicitActions`）。
+        // 5b. 显式高危动作禁止被通配 `*` Allow 或无关条件规则放行（参考 `opencode explicitActions`）。
         if action == RuleMatch::Allow
             && self
                 .config
@@ -271,6 +271,8 @@ impl PolicyEngine {
                 r.action == crate::rules::PermissionAction::Allow
                     && r.tool_glob.is_none()
                     && r.tool.eq_ignore_ascii_case(tool_name)
+                    && matcher::match_rule_for_engine(r, tool_name, bash_command, resources)
+                        == Some(RuleMatch::Allow)
             })
         {
             return if self.config.unattended {
@@ -315,13 +317,6 @@ impl PolicyEngine {
         }
         let fb = self.evaluate(fallback_rules, tool_name, bash_command, resource);
         if matches!(fb.action, RuleMatch::Allow | RuleMatch::Deny) {
-            // 若主层无人值守且 fallback 降级为 Ask，保持主层 Deny 语义。
-            if self.config.unattended && fb.action == RuleMatch::Ask {
-                return Decision {
-                    action: RuleMatch::Deny,
-                    reason: DecisionReason::UnattendedAskDenied,
-                };
-            }
             return fb;
         }
         primary
@@ -344,7 +339,19 @@ impl PolicyEngine {
         match self.config.precedence {
             Precedence::DenyWins => true,
             Precedence::FirstMatch | Precedence::LastMatch => {
-                self.evaluate(rules, tool_name, None, None).action == RuleMatch::Deny
+                // 修复原因/依据：若存在带条件的 Allow/Ask 规则，传 None 评估会漏判条件命中，保守返回 false。
+                let has_conditional_allow_or_ask = rules.iter().any(|r| {
+                    matches!(
+                        r.action,
+                        crate::rules::PermissionAction::Allow | crate::rules::PermissionAction::Ask
+                    ) && (r.shell_pattern.is_some() || r.resource_glob.is_some())
+                        && match r.tool_glob.as_deref() {
+                            Some(glob) => glob == "*" || glob.eq_ignore_ascii_case(tool_name),
+                            None => r.tool.eq_ignore_ascii_case(tool_name),
+                        }
+                });
+                !has_conditional_allow_or_ask
+                    && self.evaluate(rules, tool_name, None, None).action == RuleMatch::Deny
             }
         }
     }

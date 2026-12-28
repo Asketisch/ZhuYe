@@ -1018,10 +1018,15 @@ fn inject_safe_env(cmd: &mut Command, user_env: &HashMap<String, String>) {
                     | "ENV"
                     | "PYTHONSTARTUP"
                     | "PYTHONPATH"
+                    | "PYTHONHOME"
                     | "RUBYOPT"
+                    | "RUBYLIB"
                     | "PERL5OPT"
+                    | "PERL5LIB"
                     | "NODE_OPTIONS"
+                    | "NODE_PATH"
                     | "JAVA_TOOL_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
                     | "_JAVA_OPTIONS"
             )
         {
