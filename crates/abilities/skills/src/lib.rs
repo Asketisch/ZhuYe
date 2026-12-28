@@ -38,6 +38,8 @@ pub mod longtail;
 pub mod market;
 pub mod model;
 pub mod scanner;
+/// 技能与记忆策展的文字体系幻觉门禁及容量前置校验。
+pub mod script_guard;
 pub mod tool;
 
 pub use bundled::{bundled_skills, merge_bundled};
@@ -63,4 +65,8 @@ pub use market::supply_chain::{
 };
 pub use model::{SkillError, SkillMeta};
 pub use scanner::scan_skills_dirs;
+pub use script_guard::{
+    DEFAULT_MAX_ACTIVE_SKILLS, ScriptFamily, check_skill_capacity_for_stage,
+    detect_unexpected_script_drift,
+};
 pub use tool::{LoadSkillTool, ReadSkillResourceTool};

@@ -95,7 +95,8 @@ impl Tool for SkillCandidateStageTool {
             "properties": {
                 "name": { "type": "string", "description": "候选技能目录名（与 SKILL.md frontmatter name 一致）。" },
                 "skill_md": { "type": "string", "description": "完整的 SKILL.md 内容（含 YAML frontmatter）。" },
-                "source": { "type": "string", "description": "可选来源标签，默认 curator-agent。" }
+                "source": { "type": "string", "description": "可选来源标签，默认 curator-agent。" },
+                "source_context": { "type": "string", "description": "可选来源对话摘要，用于拦截文字体系异常漂移幻觉。" }
             },
             "required": ["name", "skill_md"],
             "additionalProperties": false
@@ -131,7 +132,32 @@ impl Tool for SkillCandidateStageTool {
             .get("source")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("curator-agent");
-        let (cand_dir, _) = resolve_dirs(&ctx, self.override_candidates.as_ref());
+        let (cand_dir, active_dir) = resolve_dirs(&ctx, self.override_candidates.as_ref());
+        // 容量前置检查：已激活技能达到上限时提前阻止新增（仅允许更新既有同名技能）。
+        let active_entries: Vec<String> = std::fs::read_dir(&active_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let is_update = active_entries.iter().any(|n| n == name);
+        zhuye_skills::check_skill_capacity_for_stage(
+            active_entries.len(),
+            zhuye_skills::DEFAULT_MAX_ACTIVE_SKILLS,
+            is_update,
+        )
+        .map_err(|e| ToolError::Execution(e.to_string()))?;
+        if let Some(src_ctx) = args
+            .get("source_context")
+            .and_then(serde_json::Value::as_str)
+            && let Some(fam) = zhuye_skills::detect_unexpected_script_drift(skill_md, src_ctx)
+        {
+            return Err(ToolError::Execution(format!(
+                "检测到文字体系异常漂移（{}），拒绝写入技能候选区",
+                fam.as_str()
+            )));
+        }
         let sid = ctx.session_id.to_string();
         let rec = stage_candidate(&cand_dir, name, skill_md, &[], source, Some(&sid))
             .map_err(|e| ToolError::Execution(e.to_string()))?;

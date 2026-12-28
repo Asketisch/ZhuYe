@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod hook;
+pub mod recovery;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +26,9 @@ use zhuye_protocol::{EVENT_ID_NONE, Event, EventMsg, RoutingEvent, RoutingEventK
 
 pub use config::{ModelRoutingConfig, TierBindingsConfig};
 pub use hook::ModelRoutingHook;
+pub use recovery::{
+    FailureScope, PositiveRecoveryTracker, RecoveryProof, RoutingFailureCause, UsageReadOutcome,
+};
 
 /// 自动切换模型插件(`name = "model-routing"`),默认启用并支持运行期禁启用与配置热重载。
 pub struct ModelRoutingPlugin {
