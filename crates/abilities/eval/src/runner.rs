@@ -661,12 +661,40 @@ mod tests {
         let gate = RegressionGate {
             max_pass_rate_drop: 0.1,
             fail_on_new_failure: true,
+            anchor_tags: Vec::new(),
         };
         let cmp = gate.compare(&baseline, &candidate);
         assert!(cmp.regressed);
         assert_eq!(cmp.newly_failed, vec!["c2"]);
         assert!((cmp.pass_rate_delta + 0.5).abs() < 1e-9);
         assert_eq!(cmp.regressed_tags, vec!["core"]);
+        assert!(cmp.broken_anchors.is_empty());
+    }
+
+    #[test]
+    fn regression_gate_blocks_broken_anchor_tags_regardless_of_tolerance() {
+        let cases = vec![
+            EvalCase::new("anchor_1", "a")
+                .with_tags(vec!["anchor".into()])
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+            EvalCase::new("other_1", "o")
+                .with_tags(vec!["general".into()])
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+        ];
+        let base_out = map(&[("anchor_1", "ok", &[]), ("other_1", "ok", &[])]);
+        let cand_out = map(&[("anchor_1", "bad", &[]), ("other_1", "ok", &[])]);
+        let runner = EvalRunner::deterministic_only();
+        let baseline = runner.run_set(&cases, &base_out).unwrap();
+        let candidate = runner.run_set(&cases, &cand_out).unwrap();
+
+        let gate = RegressionGate {
+            max_pass_rate_drop: 1.0,
+            fail_on_new_failure: false,
+            anchor_tags: vec!["anchor".into()],
+        };
+        let cmp = gate.compare(&baseline, &candidate);
+        assert!(cmp.regressed, "命中冻结锚点失败时应无视容差判定回退");
+        assert_eq!(cmp.broken_anchors, vec!["anchor_1"]);
     }
 }
 
@@ -709,6 +737,8 @@ impl EarlyStopper {
 pub struct RegressionGate {
     pub max_pass_rate_drop: f64,
     pub fail_on_new_failure: bool,
+    /// 冻结锚点标签：命中任一标签的用例若在候选集中失败，无视通过率容差直接判定回退。
+    pub anchor_tags: Vec<String>,
 }
 
 impl Default for RegressionGate {
@@ -716,6 +746,7 @@ impl Default for RegressionGate {
         Self {
             max_pass_rate_drop: 0.0,
             fail_on_new_failure: true,
+            anchor_tags: Vec::new(),
         }
     }
 }
@@ -729,10 +760,12 @@ pub struct RegressionReport {
     pub pass_rate_delta: f64,
     pub newly_failed: Vec<String>,
     pub regressed_tags: Vec<String>,
+    #[serde(default)]
+    pub broken_anchors: Vec<String>,
 }
 
 impl RegressionGate {
-    /// 对比基线与候选评测报告，检测总通过率回退、新增失败用例与按 tag 退化。
+    /// 对比基线与候选评测报告，检测总通过率回退、新增失败用例、按 tag 退化与冻结锚点破损。
     pub fn compare(&self, baseline: &EvalReport, candidate: &EvalReport) -> RegressionReport {
         let base_rate = baseline.pass_rate();
         let cand_rate = candidate.pass_rate();
@@ -751,6 +784,20 @@ impl RegressionGate {
             .map(|c| c.name.clone())
             .collect();
 
+        // 修复/防指标刷分依据：被冻结的锚点用例在候选集中失败即视为硬回归，禁止通过容差掩盖。
+        let anchor_set: std::collections::BTreeSet<&str> =
+            self.anchor_tags.iter().map(String::as_str).collect();
+        let broken_anchors: Vec<String> = if anchor_set.is_empty() {
+            Vec::new()
+        } else {
+            candidate
+                .cases
+                .iter()
+                .filter(|c| !c.passed && c.tags.iter().any(|t| anchor_set.contains(t.as_str())))
+                .map(|c| c.name.clone())
+                .collect()
+        };
+
         let mut regressed_tags = Vec::new();
         for tag in baseline.by_tag.keys() {
             if let (Some(b), Some(c)) = (baseline.tag_pass_rate(tag), candidate.tag_pass_rate(tag))
@@ -762,13 +809,18 @@ impl RegressionGate {
 
         let rate_regressed = (base_rate - cand_rate) > self.max_pass_rate_drop + 1e-12;
         let case_regressed = self.fail_on_new_failure && !newly_failed.is_empty();
+        let anchor_regressed = !broken_anchors.is_empty();
         RegressionReport {
-            regressed: rate_regressed || case_regressed || !regressed_tags.is_empty(),
+            regressed: rate_regressed
+                || case_regressed
+                || anchor_regressed
+                || !regressed_tags.is_empty(),
             baseline_pass_rate: base_rate,
             candidate_pass_rate: cand_rate,
             pass_rate_delta: delta,
             newly_failed,
             regressed_tags,
+            broken_anchors,
         }
     }
 }

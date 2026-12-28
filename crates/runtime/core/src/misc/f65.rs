@@ -80,6 +80,12 @@ pub struct UserFacingError {
     /// 建议动作。
     #[serde(default)]
     pub next_steps: Vec<String>,
+    /// 可选稳定错误码(便于宿主/UI 映射精确修复引导)。
+    #[serde(default)]
+    pub error_code: Option<String>,
+    /// 可选修复跳转分类(如 `auth` / `sandbox` / `permission` / `network` / `config`)。
+    #[serde(default)]
+    pub remediation_kind: Option<String>,
 }
 
 impl UserFacingError {
@@ -88,6 +94,8 @@ impl UserFacingError {
             message: message.into(),
             technical: None,
             next_steps: Vec::new(),
+            error_code: None,
+            remediation_kind: None,
         }
     }
 
@@ -101,9 +109,22 @@ impl UserFacingError {
         self
     }
 
+    pub fn with_error_code(mut self, code: impl Into<String>) -> UserFacingError {
+        self.error_code = Some(code.into());
+        self
+    }
+
+    pub fn with_remediation_kind(mut self, kind: impl Into<String>) -> UserFacingError {
+        self.remediation_kind = Some(kind.into());
+        self
+    }
+
     /// 渲染(CLI 用)。
     pub fn render(&self) -> String {
-        let mut out = format!("错误:{}\n", self.message);
+        let mut out = match &self.error_code {
+            Some(code) => format!("错误[{code}]:{}\n", self.message),
+            None => format!("错误:{}\n", self.message),
+        };
         if let Some(t) = &self.technical {
             out.push_str(&format!("详情:{t}\n"));
         }
@@ -211,6 +232,24 @@ mod tests {
         let err = UserFacingError::new("出错了");
         assert!(!err.has_technical());
         assert!(err.render().contains("出错了"));
+    }
+
+    #[test]
+    fn user_facing_error_remediation_metadata() {
+        let err = UserFacingError::new("沙箱不可用")
+            .with_error_code("sandbox_unavailable")
+            .with_remediation_kind("sandbox");
+        assert_eq!(err.error_code.as_deref(), Some("sandbox_unavailable"));
+        assert_eq!(err.remediation_kind.as_deref(), Some("sandbox"));
+        assert!(
+            err.render()
+                .contains("错误[sandbox_unavailable]:沙箱不可用")
+        );
+        // 兼容无新字段的历史 JSON
+        let legacy: UserFacingError =
+            serde_json::from_str(r#"{"message":"旧错误"}"#).expect("应兼容历史格式");
+        assert_eq!(legacy.error_code, None);
+        assert_eq!(legacy.remediation_kind, None);
     }
 
     #[test]
