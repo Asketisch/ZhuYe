@@ -545,7 +545,9 @@ mod tests {
             "remote".into(),
             McpServerEntry {
                 oauth: Some(zhuye_config::schema::McpOAuthEntry {
-                    authorization_url: Some("https://auth.example.com/authorize".into()),
+                    // 修复原因/依据：oauth.rs 会对 authorization_url 执行 fail-closed DNS 校验，
+                    // 单测改用本地回环地址（与 token_url 一致）避免依赖公网 DNS 解析占位域名 auth.example.com。
+                    authorization_url: Some(format!("http://{token_addr}/authorize")),
                     token_url: Some(format!("http://{token_addr}/token")),
                     client_id: Some("cli-id".into()),
                     scope: Some("read write".into()),

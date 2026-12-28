@@ -825,7 +825,7 @@ impl OsSandbox {
     pub fn path_protection_report(&self, workspace: &Path) -> Vec<PathProtection> {
         let roots: Vec<PathBuf> = std::iter::once(workspace.to_path_buf())
             .chain(self.writable_dirs.iter().cloned())
-            .map(|root| root.canonicalize().unwrap_or(root))
+            .map(|root| resolve_path_preserving_missing_tail(&root))
             .collect();
         let mut report: Vec<PathProtection> = Vec::new();
 
@@ -848,7 +848,10 @@ impl OsSandbox {
             } else {
                 workspace.join(requested)
             };
-            let resolved = absolute.canonicalize().unwrap_or_else(|_| absolute.clone());
+            // 修复原因/依据：目标尚不存在时直接 canonicalize() 会整体失败并回退原始路径，
+            // 在 Windows 8.3 短路径（RUNNER~1 vs runneradmin）、macOS /var -> /private/var 及软链工作区下
+            // 会与已规范化的 roots 失配，把可写根内缺失路径误判为 EnforcedByDefault。
+            let resolved = resolve_path_preserving_missing_tail(&absolute);
             report.push(self.classify(requested.clone(), resolved, true, &roots));
         }
         report
@@ -1045,7 +1048,11 @@ impl OsSandbox {
         }
         // 额外可写目录(先解析符号链接，确保 /tmp -> /private/tmp 等路径与 Seatbelt vnode 规则一致)。
         for d in &self.writable_dirs {
-            allow_write.push(resolve_seatbelt_path(d).to_string_lossy().into_owned());
+            allow_write.push(
+                resolve_path_preserving_missing_tail(d)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         // 元数据保护根(workspace + 额外目录的顶层 .git / .zhuye)。
         let meta_roots: Vec<String> = allow_write.clone();
@@ -1151,7 +1158,7 @@ impl OsSandbox {
                 } else {
                     workspace.join(requested)
                 };
-                let resolved = resolve_seatbelt_path(&absolute)
+                let resolved = resolve_path_preserving_missing_tail(&absolute)
                     .to_string_lossy()
                     .into_owned();
                 format!(
@@ -1325,9 +1332,8 @@ impl OsSandbox {
     }
 }
 
-/// 将 Seatbelt 规则路径尽量解析为真实规范路径，对尚未创建的尾部组件保留相对段（如 `/tmp/x` -> `/private/tmp/x`）。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn resolve_seatbelt_path(path: &Path) -> PathBuf {
+/// 将路径尽量解析为真实规范路径，对尚未创建的尾部组件保留相对段（兼容 macOS `/tmp -> /private/tmp`、Windows `\\?\` / 8.3 短路径及软链工作区）。
+fn resolve_path_preserving_missing_tail(path: &Path) -> PathBuf {
     if let Ok(canon) = path.canonicalize() {
         return canon;
     }
@@ -1938,6 +1944,43 @@ mod tests {
             sandbox_existing_only
                 .enforce_protected_paths(&workspace)
                 .is_ok()
+        );
+    }
+
+    /// 跨平台同源回归：当工作区路径经过符号链接（等价于 macOS `/var -> /private/var`
+    /// 或 Windows 8.3 短路径 `RUNNER~1 -> runneradmin`）且受保护文件尚不存在时，
+    /// 必须沿已存在祖先目录规范化后再与 `roots` 比较，不得误报为 `EnforcedByDefault`。
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_workspace_missing_protected_path_is_not_enforced_by_default() {
+        let dir = tempfile::tempdir().expect("创建临时测试目录");
+        let real_ws = dir.path().join("real-ws");
+        std::fs::create_dir_all(&real_ws).expect("创建真实 workspace");
+        let link_ws = dir.path().join("link-ws");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).expect("创建软链 workspace");
+        let missing = link_ws.join("missing.key");
+        let sandbox = OsSandbox {
+            enabled: true,
+            writable_dirs: Vec::new(),
+            allow_network: false,
+            strict: true,
+            protected_paths: Vec::new(),
+            strict_paths: false,
+            git_snapshot: None,
+            allow_git_write: false,
+            backend: OsSandboxStatus::WindowsJobObject,
+            ..Default::default()
+        }
+        .with_protected_paths([missing.clone()], true);
+
+        let report = sandbox.path_protection_report(&link_ws);
+        let item = report
+            .iter()
+            .find(|entry| entry.requested == missing)
+            .expect("缺失受保护路径必须在报告里");
+        assert!(
+            matches!(item.verdict, PathProtectionVerdict::Unsupported { .. }),
+            "软链工作区内缺失路径不得误报 EnforcedByDefault:{item:?}"
         );
     }
 
