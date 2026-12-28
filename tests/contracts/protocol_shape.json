@@ -4487,6 +4487,10 @@
         "status": {
           "type": "TurnStatus",
           "optional": false
+        },
+        "has_pending_continuation": {
+          "type": "bool",
+          "optional": true
         }
       }
     },
