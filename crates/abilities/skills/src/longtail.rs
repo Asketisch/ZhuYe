@@ -320,6 +320,8 @@ mod tests {
             sha256: "h".into(),
             source: "o/r".into(),
             pinned: None,
+            signature: None,
+            signer_id: None,
         });
         assert_eq!(lock.len(), 1);
         assert!(lock.get("s").is_some());
@@ -335,12 +337,16 @@ mod tests {
             sha256: "aaa".into(),
             source: "o".into(),
             pinned: None,
+            signature: None,
+            signer_id: None,
         });
         lock.record(SkillLockEntry {
             name: "b".into(),
             sha256: "bbb".into(),
             source: "o".into(),
             pinned: None,
+            signature: None,
+            signer_id: None,
         });
         let mut installed = BTreeMap::new();
         installed.insert("a".to_string(), "aaa".to_string());
@@ -358,6 +364,8 @@ mod tests {
             sha256: "h".into(),
             source: "o".into(),
             pinned: Some("v1".into()),
+            signature: None,
+            signer_id: None,
         });
         let json = lock.to_json();
         let back = SkillLockfile::from_json(&json).expect("parse");
@@ -513,6 +521,8 @@ mod tests {
             sha256: "h".into(),
             source: "o".into(),
             pinned: Some("v".into()),
+            signature: None,
+            signer_id: None,
         };
         let json = serde_json::to_string(&e).expect("serialize");
         let back: SkillLockEntry = serde_json::from_str(&json).expect("deserialize");

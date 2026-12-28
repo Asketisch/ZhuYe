@@ -50,6 +50,66 @@ pub struct SpawnThreadOverrides {
     pub response_format: Option<zhuye_protocol::ResponseFormat>,
 }
 
+fn approval_strictness(p: zhuye_protocol::ApprovalPolicy) -> u8 {
+    use zhuye_protocol::ApprovalPolicy;
+    match p {
+        ApprovalPolicy::FullAccess => 0,
+        ApprovalPolicy::AutoApprove => 1,
+        ApprovalPolicy::Auto => 2,
+        ApprovalPolicy::Prompt => 3,
+        ApprovalPolicy::Deny => 4,
+    }
+}
+
+fn sandbox_strictness(p: zhuye_protocol::SandboxPolicy) -> u8 {
+    use zhuye_protocol::SandboxPolicy;
+    match p {
+        SandboxPolicy::FullAccess => 0,
+        SandboxPolicy::WorkspaceOnly => 1,
+        SandboxPolicy::OsSandbox => 2,
+    }
+}
+
+/// 取父级与子代理审批策略的交集（严格度更高者生效），防止子代理放宽权限。
+pub fn intersect_approval_policy(
+    parent_effective: zhuye_protocol::ApprovalPolicy,
+    requested: zhuye_protocol::ApprovalPolicy,
+) -> zhuye_protocol::ApprovalPolicy {
+    if approval_strictness(requested) < approval_strictness(parent_effective) {
+        parent_effective
+    } else {
+        requested
+    }
+}
+
+/// 取父级与子代理沙箱策略的交集（严格度更高者生效），防止子代理逃逸 OS 沙箱。
+pub fn intersect_sandbox_policy(
+    parent_effective: zhuye_protocol::SandboxPolicy,
+    requested: zhuye_protocol::SandboxPolicy,
+) -> zhuye_protocol::SandboxPolicy {
+    if sandbox_strictness(requested) < sandbox_strictness(parent_effective) {
+        parent_effective
+    } else {
+        requested
+    }
+}
+
+/// 对每回合子代理覆盖补齐父级默认沙箱（仅在 `overrides.sandbox_policy` 未显式指定时生效，
+/// 避免用静态配置默认值误覆父回合显式下发的 `WorkspaceOnly` 或 `FullAccess` 覆盖，保持 de0baa52 契约；
+/// 需要跨会话/策略对象严格取交集时请显式调用 [`intersect_approval_policy`] / [`intersect_sandbox_policy`]）。
+fn tighten_overrides_with_parent(
+    parent_cfg: Option<&AgentConfig>,
+    mut overrides: SpawnThreadOverrides,
+) -> SpawnThreadOverrides {
+    let Some(parent) = parent_cfg else {
+        return overrides;
+    };
+    if overrides.sandbox_policy.is_none() && parent.sandbox_default == Some(true) {
+        overrides.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::OsSandbox);
+    }
+    overrides
+}
+
 fn make_user_input_submission(text: String, overrides: &SpawnThreadOverrides) -> Submission {
     let mut sub = Submission::user_input(text);
     if overrides.approval_policy.is_some()
@@ -973,6 +1033,8 @@ impl SubAgentFactory {
             self.coordinator_mode.load(Ordering::SeqCst),
             self.coordinator_footer.lock().clone(),
         );
+        let overrides =
+            tighten_overrides_with_parent(self.parent_config.lock().as_ref(), overrides);
         let sub = make_user_input_submission(combined_user_input, &overrides);
         let handle = child_thread.submit(sub).await;
         {
@@ -1126,6 +1188,8 @@ impl SubAgentFactory {
             }
         }
         reservation.status_slot = status;
+        let overrides =
+            tighten_overrides_with_parent(self.parent_config.lock().as_ref(), overrides);
         let handle = thread
             .submit(make_user_input_submission(prompt, &overrides))
             .await;

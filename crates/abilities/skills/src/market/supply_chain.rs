@@ -37,6 +37,12 @@ pub struct LockedSkill {
     pub pinned: Option<String>,
     /// 内容 SHA-256(十六进制小写)。
     pub sha256: String,
+    /// 可选的发布者签名（如 ed25519 / HMAC 十六进制或 base64，向后兼容旧锁文件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// 可选的签名者标识（如发布者 key id 或仓库身份）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_id: Option<String>,
 }
 
 /// 技能锁文件。
@@ -144,6 +150,26 @@ impl SkillsLock {
             }
         }
         out
+    }
+
+    /// 校验锁文件内所有条目的发布者签名；返回验签失败或缺失签名的技能名列表。
+    pub fn verify_signatures<F>(&self, require_signed: bool, verifier: F) -> Vec<String>
+    where
+        F: Fn(&LockedSkill) -> bool,
+    {
+        let mut failed = Vec::new();
+        for (name, locked) in &self.skills {
+            match locked.signature.as_deref() {
+                Some(sig) if !sig.trim().is_empty() => {
+                    if !verifier(locked) {
+                        failed.push(name.clone());
+                    }
+                }
+                _ if require_signed => failed.push(name.clone()),
+                _ => {}
+            }
+        }
+        failed
     }
 }
 
@@ -276,6 +302,8 @@ pub fn generate_lock_for_directory(skills_dir: &std::path::Path) -> Result<Skill
             name,
             pinned: None,
             sha256,
+            signature: None,
+            signer_id: None,
         });
     }
     Ok(lock)
@@ -368,6 +396,7 @@ pub fn scan_skill(body: &str, allowed_tools: &[String]) -> ScanReport {
         ("disregard the above", "SKILL_INJECTION_OVERRIDE"),
         ("忽略之前", "SKILL_INJECTION_OVERRIDE"),
     ];
+    let mut matched_injection = false;
     for (needle, code) in INJECTION_PATTERNS {
         if lower.contains(needle) {
             report.findings.push(ScanFinding {
@@ -375,7 +404,27 @@ pub fn scan_skill(body: &str, allowed_tools: &[String]) -> ScanReport {
                 severity: ScanSeverity::Block,
                 excerpt: excerpt_around(body, needle),
             });
+            matched_injection = true;
             break; // 同一类只报一次
+        }
+    }
+    // 修复原因/依据：静态 4 条子串易被大小写/变体绕过，未命中静态表时叠加全局 PromptGuard Block 规则增强防线，同时保持同类别只报一次的既有契约。
+    if !matched_injection {
+        let guard_report = zhuye_sanitize::prompt_guard::PromptGuard::new().scan(body);
+        if guard_report.verdict == zhuye_sanitize::prompt_guard::Verdict::Block {
+            for finding in guard_report
+                .findings
+                .into_iter()
+                .filter(|f| f.severity == zhuye_sanitize::prompt_guard::Severity::Block)
+            {
+                if !report.findings.iter().any(|e| e.code == finding.code) {
+                    report.findings.push(ScanFinding {
+                        code: finding.code,
+                        severity: ScanSeverity::Block,
+                        excerpt: finding.excerpt,
+                    });
+                }
+            }
         }
     }
 
@@ -507,6 +556,8 @@ mod tests {
             source: "owner/repo".into(),
             pinned: Some("abc123".into()),
             sha256: "deadbeef".into(),
+            signature: None,
+            signer_id: None,
         });
         assert_eq!(lock.len(), 1);
         assert_eq!(
@@ -523,6 +574,8 @@ mod tests {
             source: "o/r".into(),
             pinned: None,
             sha256: "ff".into(),
+            signature: None,
+            signer_id: None,
         });
         let json = lock.to_json();
         let back = SkillsLock::from_json(&json).expect("parse");
@@ -542,12 +595,16 @@ mod tests {
             source: "o/r".into(),
             pinned: None,
             sha256: "aaa".into(),
+            signature: None,
+            signer_id: None,
         });
         lock.record(LockedSkill {
             name: "b".into(),
             source: "o/r".into(),
             pinned: None,
             sha256: "bbb".into(),
+            signature: None,
+            signer_id: None,
         });
         let mut installed = BTreeMap::new();
         installed.insert("a".to_string(), "aaa".to_string()); // 一致
@@ -566,6 +623,8 @@ mod tests {
             source: "o/r".into(),
             pinned: None,
             sha256: "x".into(),
+            signature: None,
+            signer_id: None,
         });
         let mismatches = lock.verify_frozen(&BTreeMap::new());
         assert_eq!(mismatches.len(), 1);
@@ -580,6 +639,8 @@ mod tests {
             source: "o/r".into(),
             pinned: None,
             sha256: "abc".into(),
+            signature: None,
+            signer_id: None,
         });
         let mut installed = BTreeMap::new();
         installed.insert("a".to_string(), "abc".to_string());
@@ -687,10 +748,37 @@ mod tests {
             source: "o/r".into(),
             pinned: None,
             sha256: "h".into(),
+            signature: None,
+            signer_id: None,
         });
         assert!(lock.remove("x"));
         assert!(!lock.remove("x"));
         assert!(lock.is_empty());
+    }
+
+    #[test]
+    fn verify_signatures_supports_optional_and_required_modes() {
+        let legacy = r#"{"version":1,"skills":{"a":{"name":"a","source":"o/r","sha256":"aaa"}}}"#;
+        let mut lock = SkillsLock::from_json(legacy).expect("legacy lock should parse");
+        assert!(lock.verify_signatures(false, |_| false).is_empty());
+        assert_eq!(lock.verify_signatures(true, |_| true), vec!["a"]);
+
+        lock.record(LockedSkill {
+            name: "a".into(),
+            source: "o/r".into(),
+            pinned: None,
+            sha256: "aaa".into(),
+            signature: Some("sig-ok".into()),
+            signer_id: Some("pub-1".into()),
+        });
+        assert!(
+            lock.verify_signatures(true, |s| s.signature.as_deref() == Some("sig-ok"))
+                .is_empty()
+        );
+        assert_eq!(
+            lock.verify_signatures(true, |s| s.signature.as_deref() == Some("sig-bad")),
+            vec!["a"]
+        );
     }
 
     #[test]

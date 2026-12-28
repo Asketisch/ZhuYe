@@ -349,6 +349,7 @@ impl DiscussionOrchestrator {
                 crate::models::MessageKind::Utterance => "utterance",
                 crate::models::MessageKind::Consensus => "consensus",
                 crate::models::MessageKind::Finish => "finish",
+                crate::models::MessageKind::Handoff => "handoff",
             }
             .into(),
             content: msg.content.clone(),

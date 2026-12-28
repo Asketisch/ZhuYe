@@ -464,6 +464,8 @@ pub fn promote_candidate(
                 .map_or_else(|| "candidate-promoted".to_string(), |m| m.source.clone()),
             pinned: None,
             sha256: dir_sha,
+            signature: None,
+            signer_id: None,
         });
         if let Some(parent) = lp.parent() {
             std::fs::create_dir_all(parent)?;

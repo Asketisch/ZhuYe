@@ -1837,3 +1837,41 @@ fn try_acquire_in_flight_saturates_without_wrap() {
     try_acquire_in_flight(&ok_counter).expect("0 < MAX_DEPTH should succeed");
     assert_eq!(ok_counter.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn intersect_policies_and_hard_sandbox_floor_tighten_child() {
+    use zhuye_protocol::{ApprovalPolicy, SandboxPolicy};
+
+    assert_eq!(
+        intersect_approval_policy(ApprovalPolicy::Prompt, ApprovalPolicy::FullAccess),
+        ApprovalPolicy::Prompt
+    );
+    assert_eq!(
+        intersect_approval_policy(ApprovalPolicy::AutoApprove, ApprovalPolicy::Deny),
+        ApprovalPolicy::Deny
+    );
+    assert_eq!(
+        intersect_sandbox_policy(SandboxPolicy::OsSandbox, SandboxPolicy::FullAccess),
+        SandboxPolicy::OsSandbox
+    );
+    assert_eq!(
+        intersect_sandbox_policy(SandboxPolicy::WorkspaceOnly, SandboxPolicy::OsSandbox),
+        SandboxPolicy::OsSandbox
+    );
+
+    let mut parent_os = AgentConfig::new("mock/m", std::env::temp_dir());
+    parent_os.sandbox_default = Some(true);
+    let filled = tighten_overrides_with_parent(Some(&parent_os), SpawnThreadOverrides::default());
+    assert_eq!(filled.sandbox_policy, Some(SandboxPolicy::OsSandbox));
+    let kept = tighten_overrides_with_parent(
+        Some(&parent_os),
+        SpawnThreadOverrides {
+            approval_policy: Some(ApprovalPolicy::FullAccess),
+            sandbox_policy: Some(SandboxPolicy::WorkspaceOnly),
+            response_format: None,
+        },
+    );
+    // 保持 de0baa52 契约：不拿静态配置默认值误拦父回合显式传入的覆盖。
+    assert_eq!(kept.sandbox_policy, Some(SandboxPolicy::WorkspaceOnly));
+    assert_eq!(kept.approval_policy, Some(ApprovalPolicy::FullAccess));
+}

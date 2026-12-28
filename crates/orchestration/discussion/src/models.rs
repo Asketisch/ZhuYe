@@ -94,6 +94,8 @@ pub enum MessageKind {
     Consensus,
     /// Agent 主动结束讨论。
     Finish,
+    /// 显式将控制权与摘要上下文移交至目标 Agent。
+    Handoff,
 }
 
 /// 一条讨论消息。
@@ -448,5 +450,76 @@ mod tests {
         assert!(parsed.agreed);
         assert_eq!(parsed.summary, "已达成一致");
         assert!(parsed.blockers.is_empty());
+    }
+
+    #[test]
+    fn termination_policy_composes_all_and_any_with_keyword() {
+        let msg = DiscussionMessage {
+            id: MessageId(1),
+            discussion_id: DiscussionId::new(),
+            from: AgentId("reviewer".into()),
+            kind: MessageKind::Handoff,
+            content: "APPROVE: ready to ship".into(),
+            recipients: vec![],
+            round: 1,
+            token_usage: BTreeMap::new(),
+        };
+        let ctx = TerminationContext {
+            round: 1,
+            consensus_reached: false,
+            cancelled: false,
+            transcript: std::slice::from_ref(&msg),
+        };
+        let p = TerminationPolicy::All(vec![
+            TerminationPolicy::MaxRounds(1),
+            TerminationPolicy::Keyword("APPROVE".into()),
+        ]);
+        assert!(p.should_stop(&ctx));
+        let p2 = TerminationPolicy::Any(vec![
+            TerminationPolicy::Consensus,
+            TerminationPolicy::Keyword("STOP".into()),
+        ]);
+        assert!(!p2.should_stop(&ctx));
+        assert_eq!(
+            serde_json::to_string(&MessageKind::Handoff).unwrap(),
+            "\"handoff\""
+        );
+    }
+}
+
+/// 讨论终止策略评估上下文（供 [`TerminationPolicy::should_stop`] 无副作用判定）。
+#[derive(Debug, Clone)]
+pub struct TerminationContext<'a> {
+    pub round: u32,
+    pub consensus_reached: bool,
+    pub cancelled: bool,
+    pub transcript: &'a [DiscussionMessage],
+}
+
+/// 可组合讨论终止策略（借鉴 AutoGen `TerminationCondition` 组合代数）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TerminationPolicy {
+    MaxRounds(u32),
+    Consensus,
+    Cancel,
+    Keyword(String),
+    Any(Vec<TerminationPolicy>),
+    All(Vec<TerminationPolicy>),
+}
+
+impl TerminationPolicy {
+    /// 依据当前轮次上下文判定是否满足终止条件。
+    pub fn should_stop(&self, ctx: &TerminationContext<'_>) -> bool {
+        match self {
+            Self::MaxRounds(limit) => ctx.round >= *limit,
+            Self::Consensus => ctx.consensus_reached,
+            Self::Cancel => ctx.cancelled,
+            Self::Keyword(kw) => {
+                !kw.is_empty() && ctx.transcript.iter().any(|m| m.content.contains(kw))
+            }
+            Self::Any(rules) => rules.iter().any(|r| r.should_stop(ctx)),
+            Self::All(rules) => !rules.is_empty() && rules.iter().all(|r| r.should_stop(ctx)),
+        }
     }
 }

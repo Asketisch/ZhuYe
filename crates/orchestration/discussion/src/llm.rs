@@ -393,6 +393,7 @@ pub fn make_judge_closure_with_bus(
                     MK::Utterance => "utterance",
                     MK::Consensus => "self-reported-consensus",
                     MK::Finish => "finish",
+                    MK::Handoff => "handoff",
                 };
                 // 修复原因/依据：讨论参与者发言或标识可能夹带 `</transcript>` 闭合标签，
                 // 转义 XML 特殊字符避免突破裁判提示词的数据边界。

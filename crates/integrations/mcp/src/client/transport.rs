@@ -565,6 +565,34 @@ pub async fn build_stdio_with_runtime(
     Ok(McpTransportHandle { peer, cancel })
 }
 
+/// 基于进程内双向流（`tokio::io::DuplexStream`）建立 MCP 客户端会话，供内置 MCP 服务端与零子进程测试复用。
+pub async fn build_duplex_with_runtime(
+    server_name: &str,
+    client_stream: tokio::io::DuplexStream,
+    lifecycle_tx: mpsc::Sender<McpLifecycleEvent>,
+    tool_snapshots: Arc<tokio::sync::RwLock<HashMap<String, crate::client::manager::ToolSnapshot>>>,
+    runtime_state: Arc<McpClientRuntimeState>,
+) -> Result<McpTransportHandle, McpError> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handler = HostClientHandler {
+        server_name: server_name.to_string(),
+        lifecycle_tx: lifecycle_tx.clone(),
+        tool_snapshots,
+        runtime_state,
+    };
+    let running = rmcp::service::ServiceExt::serve(handler, client_stream)
+        .await
+        .map_err(|e| McpError::Initialize(format!("duplex serve: {e}")))?;
+    let peer = Arc::new(running.peer().clone());
+    spawn_disconnect_watcher(
+        running,
+        cancel.clone(),
+        lifecycle_tx,
+        server_name.to_string(),
+    );
+    Ok(McpTransportHandle { peer, cancel })
+}
+
 /// 监听底层 MCP 会话退出：主动取消直接退出，对端意外断开时发 `McpLifecycleEvent::Disconnected` 通知宿主清理。
 fn spawn_disconnect_watcher(
     running: rmcp::service::RunningService<RoleClient, HostClientHandler>,

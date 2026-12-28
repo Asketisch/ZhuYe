@@ -13,6 +13,7 @@ name = "zhuye_skills"
 protocol = { workspace = true }
 tools    = { workspace = true }
 fs       = { workspace = true }
+sanitize = { workspace = true }
 sha2               = { workspace = true }
 chrono             = { workspace = true }
 serde              = { workspace = true }

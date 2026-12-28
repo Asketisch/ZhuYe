@@ -33,8 +33,8 @@ pub mod runner;
 pub use assertion::{Assertion, AssertionResult};
 pub use judge::{JudgeFn, JudgeOutcome, JudgeVerdict, LlmJudge};
 pub use runner::{
-    CaseOutcome, EvalCase, EvalReport, EvalRunner, PassAtKReport, TrialCaseStats, pass_at_k,
-    pass_power_k,
+    CaseOutcome, EarlyStopper, EvalCase, EvalReport, EvalRunner, PassAtKReport, RegressionGate,
+    RegressionReport, TrialCaseStats, pass_at_k, pass_power_k,
 };
 
 use thiserror::Error;

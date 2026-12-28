@@ -101,6 +101,7 @@ impl Tool for SendMessageTool {
         {
             "consensus" => MessageKind::Consensus,
             "finish" => MessageKind::Finish,
+            "handoff" => MessageKind::Handoff,
             _ => MessageKind::Utterance,
         };
         let discussion_id = self.bus.discussion_id();

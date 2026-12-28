@@ -342,13 +342,44 @@ pub async fn bootstrap_common(args: &HeadlessArgs) -> anyhow::Result<HeadlessCom
         }
     }
 
-    // 3. Ctrl-C 取消令牌 + workspace 解析。
+    // 3. Ctrl-C / SIGTERM 取消令牌 + 二次 Ctrl-C 强制退出 + workspace 解析。
     let cancel = CancellationToken::new();
     {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel.cancel();
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            cancel.cancel();
+                            // 若首轮取消被阻塞 I/O 或慢清理拖住，允许用户双击 Ctrl-C 立即强制退出。
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                std::process::exit(130);
+                            }
+                        }
+                    }
+                    _ = async {
+                        if let Some(s) = sigterm.as_mut() {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        cancel.cancel();
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel.cancel();
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        std::process::exit(130);
+                    }
+                }
             }
         });
     }

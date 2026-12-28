@@ -315,6 +315,45 @@ impl EvalRunner {
         Ok(report)
     }
 
+    /// 带提前止损策略的批量评测：连续失败或累计失败率超阈值时立即停跑后续用例并标注 `stopped_early`。
+    pub fn run_set_with_early_stop(
+        &self,
+        cases: &[EvalCase],
+        outputs: &BTreeMap<String, (String, Vec<String>)>,
+        stopper: &EarlyStopper,
+    ) -> Result<(EvalReport, bool), EvalError> {
+        let mut report = EvalReport::default();
+        let mut consecutive_failures = 0usize;
+        for case in cases {
+            let single = self.run_set(std::slice::from_ref(case), outputs)?;
+            let outcome = single
+                .cases
+                .into_iter()
+                .next()
+                .expect("single case outcome");
+            report.total += single.total;
+            report.passed += single.passed;
+            report.failed += single.failed;
+            report.judge_calls += single.judge_calls;
+            report.judge_skipped += single.judge_skipped;
+            for (tag, (p, t)) in single.by_tag {
+                let e = report.by_tag.entry(tag).or_insert((0, 0));
+                e.0 += p;
+                e.1 += t;
+            }
+            if outcome.passed {
+                consecutive_failures = 0;
+            } else {
+                consecutive_failures += 1;
+            }
+            report.cases.push(outcome);
+            if stopper.should_stop(report.total, report.failed, consecutive_failures) {
+                return Ok((report, true));
+            }
+        }
+        Ok((report, false))
+    }
+
     /// 运行多样本试验评测并计算各用例与均值 `pass@k` / `pass^k` 指标。
     pub fn run_trials(
         &self,
@@ -570,5 +609,166 @@ mod tests {
         assert_eq!(report.total_cases, 1);
         assert!((report.mean_pass_at_k - (1.0 - 1.0 / 6.0)).abs() < 1e-9);
         assert!((report.mean_pass_power_k - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn early_stopper_halts_on_consecutive_or_rate() {
+        let cases = vec![
+            EvalCase::new("c1", "t")
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+            EvalCase::new("c2", "t")
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+            EvalCase::new("c3", "t")
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+        ];
+        let outputs = map(&[("c1", "bad", &[]), ("c2", "bad", &[]), ("c3", "ok", &[])]);
+        let stopper = EarlyStopper::new(Some(2), None);
+        let (report, stopped) = EvalRunner::deterministic_only()
+            .run_set_with_early_stop(&cases, &outputs, &stopper)
+            .unwrap();
+        assert!(stopped);
+        assert_eq!(report.total, 2);
+        assert_eq!(report.failed, 2);
+
+        let rate_stopper = EarlyStopper {
+            max_consecutive_failures: None,
+            max_failure_rate: Some(0.4),
+            min_samples_for_rate: 2,
+        };
+        let (report2, stopped2) = EvalRunner::deterministic_only()
+            .run_set_with_early_stop(&cases, &outputs, &rate_stopper)
+            .unwrap();
+        assert!(stopped2);
+        assert_eq!(report2.total, 2);
+    }
+
+    #[test]
+    fn regression_gate_detects_pass_rate_and_case_regressions() {
+        let cases = vec![
+            EvalCase::new("c1", "t")
+                .with_tags(vec!["core".into()])
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+            EvalCase::new("c2", "t")
+                .with_tags(vec!["core".into()])
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+        ];
+        let base_out = map(&[("c1", "ok", &[]), ("c2", "ok", &[])]);
+        let cand_out = map(&[("c1", "ok", &[]), ("c2", "bad", &[])]);
+        let runner = EvalRunner::deterministic_only();
+        let baseline = runner.run_set(&cases, &base_out).unwrap();
+        let candidate = runner.run_set(&cases, &cand_out).unwrap();
+
+        let gate = RegressionGate {
+            max_pass_rate_drop: 0.1,
+            fail_on_new_failure: true,
+        };
+        let cmp = gate.compare(&baseline, &candidate);
+        assert!(cmp.regressed);
+        assert_eq!(cmp.newly_failed, vec!["c2"]);
+        assert!((cmp.pass_rate_delta + 0.5).abs() < 1e-9);
+        assert_eq!(cmp.regressed_tags, vec!["core"]);
+    }
+}
+
+/// 批量评测提前止损策略（连续失败或累计失败率超阈值即刻终止）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EarlyStopper {
+    pub max_consecutive_failures: Option<usize>,
+    pub max_failure_rate: Option<f64>,
+    pub min_samples_for_rate: usize,
+}
+
+impl EarlyStopper {
+    pub fn new(max_consecutive_failures: Option<usize>, max_failure_rate: Option<f64>) -> Self {
+        Self {
+            max_consecutive_failures,
+            max_failure_rate,
+            min_samples_for_rate: 1,
+        }
+    }
+
+    pub fn should_stop(&self, total: usize, failed: usize, consecutive_failures: usize) -> bool {
+        if let Some(limit) = self.max_consecutive_failures
+            && limit > 0
+            && consecutive_failures >= limit
+        {
+            return true;
+        }
+        if let Some(rate_cap) = self.max_failure_rate
+            && total >= self.min_samples_for_rate.max(1)
+            && (failed as f64 / total as f64) > rate_cap
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// 评测基线回归门禁配置。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegressionGate {
+    pub max_pass_rate_drop: f64,
+    pub fail_on_new_failure: bool,
+}
+
+impl Default for RegressionGate {
+    fn default() -> Self {
+        Self {
+            max_pass_rate_drop: 0.0,
+            fail_on_new_failure: true,
+        }
+    }
+}
+
+/// 基线 vs 候选评测对比结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegressionReport {
+    pub regressed: bool,
+    pub baseline_pass_rate: f64,
+    pub candidate_pass_rate: f64,
+    pub pass_rate_delta: f64,
+    pub newly_failed: Vec<String>,
+    pub regressed_tags: Vec<String>,
+}
+
+impl RegressionGate {
+    /// 对比基线与候选评测报告，检测总通过率回退、新增失败用例与按 tag 退化。
+    pub fn compare(&self, baseline: &EvalReport, candidate: &EvalReport) -> RegressionReport {
+        let base_rate = baseline.pass_rate();
+        let cand_rate = candidate.pass_rate();
+        let delta = cand_rate - base_rate;
+
+        let base_pass: std::collections::BTreeSet<&str> = baseline
+            .cases
+            .iter()
+            .filter(|c| c.passed)
+            .map(|c| c.name.as_str())
+            .collect();
+        let newly_failed: Vec<String> = candidate
+            .cases
+            .iter()
+            .filter(|c| !c.passed && base_pass.contains(c.name.as_str()))
+            .map(|c| c.name.clone())
+            .collect();
+
+        let mut regressed_tags = Vec::new();
+        for tag in baseline.by_tag.keys() {
+            if let (Some(b), Some(c)) = (baseline.tag_pass_rate(tag), candidate.tag_pass_rate(tag))
+                && (b - c) > self.max_pass_rate_drop + 1e-12
+            {
+                regressed_tags.push(tag.clone());
+            }
+        }
+
+        let rate_regressed = (base_rate - cand_rate) > self.max_pass_rate_drop + 1e-12;
+        let case_regressed = self.fail_on_new_failure && !newly_failed.is_empty();
+        RegressionReport {
+            regressed: rate_regressed || case_regressed || !regressed_tags.is_empty(),
+            baseline_pass_rate: base_rate,
+            candidate_pass_rate: cand_rate,
+            pass_rate_delta: delta,
+            newly_failed,
+            regressed_tags,
+        }
     }
 }
