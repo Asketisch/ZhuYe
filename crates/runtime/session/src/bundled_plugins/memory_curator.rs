@@ -316,6 +316,25 @@ impl RuntimePlugin for MemoryCuratorPlugin {
     }
 }
 
+/// 校验证明一次后台记忆复盘批次未发生文字体系幻觉。
+///
+/// 修复原因/依据：若某条新增/修改记忆混入来源对话从未出现过的大段陌生文字体系，
+/// 必须整体拒收本批次并同步跳过 `forget` / `archive`，避免丢失真实替代内容却误删旧记忆。
+pub fn guard_memory_review_batch(
+    candidate_texts: &[&str],
+    source_context: &str,
+) -> Result<(), String> {
+    for text in candidate_texts {
+        if let Some(fam) = zhuye_skills::detect_unexpected_script_drift(text, source_context) {
+            return Err(format!(
+                "检测到记忆复盘文字体系异常漂移（{}），已跳过本批写入及删除/归档操作",
+                fam.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +400,18 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_review_guard_blocks_batch_on_script_drift() {
+        assert!(guard_memory_review_batch(&["更新 Cargo 依赖"], "修复 Rust 工作区构建").is_ok());
+        assert!(
+            guard_memory_review_batch(
+                &["Приветмиртестированиезависимостей"],
+                "修复 Rust 工作区构建"
+            )
+            .is_err()
         );
     }
 }
