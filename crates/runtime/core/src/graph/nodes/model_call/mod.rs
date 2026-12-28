@@ -2661,7 +2661,23 @@ async fn failed(
                     "模型调用重试总时长已超限(共尝试 {attempt} 次,耗时 {elapsed_secs}s);\
                      端点可能不可达或长时间无响应"
                 ),
-                _ => format!("all credentials exhausted ({} tried)", tried.len()),
+                _ => {
+                    // 修复原因/依据：此前消息仅输出数量，丢弃了 tried[].outcome（如 auth/quota_exhausted），
+                    // 导致嵌入宿主（如 ZhuYe-Flow）无法区分不可重试错误而空转重试，并遮蔽真实根因。
+                    if tried.is_empty() {
+                        "all credentials exhausted (0 tried)".to_string()
+                    } else {
+                        let summary = tried
+                            .iter()
+                            .map(|t| format!("{}={}", t.label, t.outcome))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "all credentials exhausted ({} tried: {summary})",
+                            tried.len()
+                        )
+                    }
+                }
             },
             details: Some(serde_json::json!({ "tried": tried, "attempts": attempt })),
         });

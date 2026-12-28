@@ -450,6 +450,29 @@ impl AgentThread {
             }
         }
         self.session_subs.clear();
+        // 修复原因/依据：插件/工具/钩子通过 `CoreExtensionHostBridge` 强持有 `AgentConfig` 与 `ToolRegistry`，
+        // 而 `AgentConfig` 又反向持有上述处理器句柄，形成永久 Arc 引用环（ZhuYe-Flow E2E 在
+        // `ulimit -n 1024` 下约 100 次会话即触发 `EMFILE`：audit.jsonl、rollout.db*、traces/* 全部滞留）。
+        // 关机收敛后统一清空槽位并注销工具/钩子，确保所有底层资源立即释放。
+        self.cfg.plugin_prompt_sections.write().clear();
+        self.cfg.plugin_traffic_transforms.write().clear();
+        self.cfg.plugin_prompt_transforms.write().clear();
+        self.cfg.plugin_tool_spec_transforms.write().clear();
+        self.cfg.plugin_post_tool_settlements.write().clear();
+        self.cfg.plugin_op_handlers.write().clear();
+        self.cfg.plugin_state_snapshots.write().clear();
+        self.cfg.plugin_mode_listeners.write().clear();
+        self.cfg.plugin_interrupt_listeners.write().clear();
+        self.cfg.plugin_turn_listeners.write().clear();
+        self.cfg.turn_lifecycle_hooks.write().clear();
+        *self.cfg.commands_rescanner.write() = None;
+        for name in self.tools.list() {
+            self.tools.unregister(&name);
+        }
+        let hooks = self.hook_engine();
+        for name in hooks.hook_names() {
+            hooks.unregister(&name);
+        }
         converged
     }
 
