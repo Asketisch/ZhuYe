@@ -31,7 +31,9 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::process::Command;
-use tracing::{error, warn};
+#[cfg(not(windows))]
+use tracing::error;
+use tracing::warn;
 
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 pub use zhuye_hooks::{BashCommandClass, classify_command};
@@ -582,7 +584,7 @@ impl Tool for BashTool {
         if full_access_bare {
             for (key, v) in zhuye_sandbox::collect_full_access_env() {
                 #[cfg(windows)]
-                collected_env.insert(key.clone(), v.clone());
+                collected_env.insert(key.to_string(), v.clone());
                 command.env(key, v);
             }
         }
@@ -601,11 +603,11 @@ impl Tool for BashTool {
                     for (k, v) in proxy.env_pairs() {
                         if v.is_empty() {
                             #[cfg(windows)]
-                            collected_env.remove(&k);
+                            collected_env.remove(k);
                             command.env_remove(k);
                         } else {
                             #[cfg(windows)]
-                            collected_env.insert(k.clone(), v.clone());
+                            collected_env.insert(k.to_string(), v.clone());
                             command.env(k, v);
                         }
                     }
