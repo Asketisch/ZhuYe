@@ -138,7 +138,8 @@ describe('TS SDK 绑定层 × 真二进制', () => {
       });
       const result = agent.prompt('调用工具');
       await withTimeout(handlerStarted, 10000, '工具没有启动');
-      agent.childProcess.kill();
+      // 用 SIGKILL 模拟进程骤死崩溃；默认 SIGTERM 会触发 serve 的优雅退出并上报 shutdown
+      agent.childProcess.kill('SIGKILL');
       await assert.rejects(withTimeout(result, 10000, '断线后 prompt 未结束'), /before turn_complete/);
     } finally {
       release();
