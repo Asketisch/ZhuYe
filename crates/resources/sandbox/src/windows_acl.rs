@@ -135,6 +135,43 @@ pub fn grant_nul_device_acl(sid_bytes: &[u8]) -> Result<(), String> {
     imp::grant_nul_device_acl(sid_bytes)
 }
 
+/// 只读检查目录是否对 AppContainer（`ALL APPLICATION PACKAGES` 或指定容器 SID）授予列目录/遍历权限。
+/// 返回 `None` 表示当前平台不支持或无法读取 DACL（不做任何权限变更）。
+pub fn path_has_appcontainer_read_access(path: &str, container_sid: &[u8]) -> Option<bool> {
+    imp::path_has_appcontainer_read_access(path, container_sid)
+}
+
+/// 只读诊断 `PATH` 中已存在但缺少 AppContainer 列目录/遍历 ACE 的目录列表（不修改任何 ACL）。
+pub fn diagnose_inaccessible_path_dirs(path_env: &str, container_sid: &[u8]) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut missing = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in std::env::split_paths(path_env) {
+            let s = entry.to_string_lossy().trim().to_string();
+            if s.is_empty() {
+                continue;
+            }
+            let key = crate::windows::canonical_windows_path_key(&entry);
+            if !seen.insert(key) {
+                continue;
+            }
+            if !entry.is_dir() {
+                continue;
+            }
+            if path_has_appcontainer_read_access(&s, container_sid) == Some(false) {
+                missing.push(s);
+            }
+        }
+        missing
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path_env, container_sid);
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{WIN_WRITE_ACCESS_MASK, copy_sid_aligned, deny_delete_child_inheritance_flags};
@@ -489,6 +526,131 @@ mod imp {
         }
         Ok(())
     }
+
+    pub fn path_has_appcontainer_read_access(path: &str, container_sid: &[u8]) -> Option<bool> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION,
+            AclSizeInformation, EqualSid, GetAce, GetAclInformation,
+        };
+
+        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+        const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+        const INHERIT_ONLY_ACE: u8 = 0x08;
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
+        const FILE_TRAVERSE: u32 = 0x0020;
+        const READ_TRAVERSE_BITS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+
+        let container_aligned = copy_sid_aligned(container_sid).ok()?;
+        let container_psid = container_aligned.as_ptr() as PSID;
+        if unsafe { IsValidSid(container_psid) } == 0 {
+            return None;
+        }
+        let wide = to_wide(path);
+        // 仅请求 READ_CONTROL | FILE_READ_ATTRIBUTES，严禁申请 WRITE_DAC。
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let guard = HandleGuard(h);
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let hr = GetSecurityInfo(
+                guard.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if hr != 0 {
+                return None;
+            }
+            if dacl.is_null() {
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+                return Some(true);
+            }
+            let aap_w = to_wide("S-1-15-2-1");
+            let mut aap_sid: PSID = std::ptr::null_mut();
+            let has_aap =
+                ConvertStringSidToSidW(aap_w.as_ptr(), &mut aap_sid) != 0 && !aap_sid.is_null();
+
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            let ok = GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                core::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            );
+            let mut allowed_mask: u32 = 0;
+            let mut denied_mask: u32 = 0;
+            if ok != 0 {
+                for i in 0..info.AceCount {
+                    let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if GetAce(dacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                        continue;
+                    }
+                    let header = &*(ace_ptr as *const ACE_HEADER);
+                    if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                        continue;
+                    }
+                    match header.AceType {
+                        ACCESS_ALLOWED_ACE_TYPE => {
+                            let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                            let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+                            let matched = EqualSid(sid_ptr, container_psid) != 0
+                                || (has_aap && EqualSid(sid_ptr, aap_sid) != 0);
+                            if matched {
+                                allowed_mask |= ace.Mask;
+                            }
+                        }
+                        ACCESS_DENIED_ACE_TYPE => {
+                            let ace = &*(ace_ptr as *const ACCESS_DENIED_ACE);
+                            let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+                            let matched = EqualSid(sid_ptr, container_psid) != 0
+                                || (has_aap && EqualSid(sid_ptr, aap_sid) != 0);
+                            if matched {
+                                denied_mask |= ace.Mask;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if has_aap {
+                LocalFree(aap_sid);
+            }
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+            if ok == 0 {
+                return None;
+            }
+            let allowed_read = (allowed_mask & READ_TRAVERSE_BITS) == READ_TRAVERSE_BITS
+                || (allowed_mask & GENERIC_ALL_BIT) != 0
+                || ((allowed_mask & GENERIC_READ) != 0 && (allowed_mask & GENERIC_EXECUTE) != 0);
+            let denied_read = (denied_mask & READ_TRAVERSE_BITS) != 0
+                || (denied_mask & (GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL_BIT)) != 0;
+            Some(allowed_read && !denied_read)
+        }
+    }
+
+    const GENERIC_ALL_BIT: u32 = 0x1000_0000;
 }
 
 #[cfg(not(windows))]
@@ -515,6 +677,10 @@ mod imp {
 
     pub fn grant_nul_device_acl(_sid_bytes: &[u8]) -> Result<(), String> {
         Err("unsupported".into())
+    }
+
+    pub fn path_has_appcontainer_read_access(_path: &str, _container_sid: &[u8]) -> Option<bool> {
+        None
     }
 }
 

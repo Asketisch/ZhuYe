@@ -735,6 +735,10 @@ mod imp {
             if let Err(e) = super::super::windows_acl::grant_nul_device_acl(&container_sid) {
                 tracing::debug!(error = %e, "授权 \\\\.\\NUL 失败（部分受限宿主不允许修改内核对象 DACL）");
             }
+            // 只读诊断 PATH 中缺少 AppContainer 读/列目录权限的目录，每个 (SID, PATH) 仅告警一次。
+            if let Some(path_env) = plan.env.get("PATH") {
+                super::warn_inaccessible_path_dirs_once(&container_sid, path_env);
+            }
         }
 
         // ③ 准备可选 stdio 管道与 attribute list：HANDLE_LIST + SECURITY_CAPABILITIES + JOB_LIST。
@@ -840,7 +844,7 @@ mod imp {
         let cmdline = if is_cmd_script {
             super::build_cmd_script_command_line(
                 command,
-                args.first().map(String::as_str).unwrap_or(""),
+                args.first().map_or("", String::as_str),
             )
         } else {
             super::build_command_line(command, args)
@@ -1433,6 +1437,112 @@ fn read_capped_sync(mut reader: std::fs::File, limit: usize) -> (Vec<u8>, bool) 
     (kept, truncated)
 }
 
+/// 按 `(容器 SID, PATH)` 去重，只读诊断并记录缺少 AppContainer 列目录/遍历 ACE 的目录。
+#[cfg(windows)]
+fn warn_inaccessible_path_dirs_once(container_sid: &[u8], path_env: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    type WarnedKeys = HashSet<(Vec<u8>, String)>;
+    static WARNED: OnceLock<Mutex<WarnedKeys>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_check = set
+        .lock()
+        .is_ok_and(|mut g| g.insert((container_sid.to_vec(), path_env.to_string())));
+    if !should_check {
+        return;
+    }
+    let missing = super::windows_acl::diagnose_inaccessible_path_dirs(path_env, container_sid);
+    if !missing.is_empty() {
+        tracing::warn!(
+            dirs = ?missing,
+            "Windows AppContainer 沙箱内以下 PATH 目录缺少 ALL APPLICATION PACKAGES (S-1-15-2-1) 或容器 SID 的列目录/遍历权限，where/外部命令可能无法定位（保持 strict 安全边界，不自动修改目录 ACL）"
+        );
+    }
+}
+
+/// 解码子进程输出字节流：逐行优先按 UTF-8 解析；仅在某行非合法 UTF-8 时，
+/// Windows 上回退到系统 OEM 代码页（`GetOEMCP`，中文环境通常为 CP936/GBK）及 ANSI 代码页（`GetACP`），
+/// 避免 `cmd.exe` 等原生控制台命令输出中文报错时产生 U+FFFD 乱码。
+pub fn decode_output_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        decode_windows_bytes_linewise(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+#[cfg(windows)]
+fn decode_windows_bytes_linewise(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            out.push_str(s);
+        } else if let Some(s) = decode_with_windows_codepage(chunk) {
+            out.push_str(&s);
+        } else {
+            out.push_str(&String::from_utf8_lossy(chunk));
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn decode_with_windows_codepage(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{
+        GetACP, GetOEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
+    };
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len_i32 = i32::try_from(bytes.len()).ok()?;
+    let oem_cp = unsafe { GetOEMCP() };
+    let acp = unsafe { GetACP() };
+    let candidates = if acp == oem_cp {
+        vec![oem_cp]
+    } else {
+        vec![oem_cp, acp]
+    };
+    for cp in candidates {
+        if cp == 0 {
+            continue;
+        }
+        let needed = unsafe {
+            MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                len_i32,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed <= 0 {
+            continue;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                len_i32,
+                wide.as_mut_ptr(),
+                needed,
+            )
+        };
+        if written > 0 {
+            return Some(String::from_utf16_lossy(&wide[..written as usize]));
+        }
+    }
+    None
+}
+
 /// 以 Windows Job Object + AppContainer 执行 `cmd.exe /D /S /C "<script>"` 并并发排空管道。
 ///
 /// 采用 `wait_timeout(0)` 异步轮询与 `spawn_blocking` 排空，避免阻塞 Tokio worker 线程，
@@ -1714,6 +1824,41 @@ mod tests {
         assert_eq!(
             imp::static_capability_sid(&AppContainerCapability::WorkspaceReadWrite),
             None
+        );
+    }
+
+    #[test]
+    fn decode_output_bytes_preserves_utf8() {
+        let input = "hello 你好世界\r\n";
+        assert_eq!(decode_output_bytes(input.as_bytes()), input);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_output_bytes_handles_gbk_and_mixed_utf8_lines_on_cp936() {
+        let cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        if cp != 936 {
+            return;
+        }
+        // "'pwd' 不是内部或外部命令" 中的 GBK 字节序列 + 一行合法 UTF-8 中文。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice("utf8-你好\r\n".as_bytes());
+        bytes.extend_from_slice(&[
+            b'\'', b'p', b'w', b'd', b'\'', b' ', 0xb2, 0xbb, 0xca, 0xc7, 0xc4, 0xda, 0xb2, 0xbf,
+            0xbb, 0xf2, 0xcd, 0xe2, 0xb2, 0xbf, 0xc3, 0xfc, 0xc1, 0xee, b'\r', b'\n',
+        ]);
+        let decoded = decode_output_bytes(&bytes);
+        assert!(
+            decoded.contains("utf8-你好"),
+            "UTF-8 行应保持无损: {decoded}"
+        );
+        assert!(
+            decoded.contains("'pwd' 不是内部或外部命令"),
+            "CP936 行应正确解码为中文: {decoded}"
+        );
+        assert!(
+            !decoded.contains('\u{FFFD}'),
+            "不应出现 U+FFFD 乱码: {decoded}"
         );
     }
 

@@ -211,14 +211,14 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
                             continue;
                         }
                         if let Some(p) = pending.take() {
-                            sink.emit(is_stderr, &String::from_utf8_lossy(&p));
+                            sink.emit(is_stderr, &zhuye_sandbox::decode_output_bytes(&p));
                         }
                         pending = Some(line.clone());
                     }
                 }
             }
             if let Some(p) = pending.take() {
-                sink.emit(is_stderr, &String::from_utf8_lossy(&p));
+                sink.emit(is_stderr, &zhuye_sandbox::decode_output_bytes(&p));
             }
             drain_after_cap(reader.get_mut()).await
         }
@@ -493,11 +493,18 @@ impl Tool for BashTool {
         // `UntrustedGate`、`enforce_or_fail` 与 `enforce_protected_paths`（与后台 bash 同源）。
         let sandbox_cfg = crate::tool::BackgroundBashSandbox::from_context(&ctx);
         let full_access_bare = sandbox_cfg.full_access_bare;
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut sandbox = sandbox_cfg.prepare_os_sandbox(&workspace)?;
         // 决定 (program, argv):沙箱激活且为 Seatbelt → sandbox-exec 包裹;
         // 否则 → sh -c(Linux Landlock 在下方 pre_exec 应用)。
         // 注意:strict 模式下 `enforce_or_fail` 已确保 status 不会是
         // NoBackend / Disabled,所以这里只有"成功"和"非 strict 透传"两种分支。
+        #[cfg(windows)]
+        let (program, argv): (String, Vec<String>) = {
+            let _ = &script;
+            zhuye_sandbox::default_shell_command(&cmd)
+        };
+        #[cfg(not(windows))]
         let (program, argv): (String, Vec<String>) = if matches!(
             sandbox.status(),
             zhuye_sandbox::OsSandboxStatus::Seatbelt
@@ -538,6 +545,23 @@ impl Tool for BashTool {
             None
         });
         let mut command = Command::new(&program);
+        #[cfg(windows)]
+        {
+            if argv.len() == 4
+                && argv[0].eq_ignore_ascii_case("/D")
+                && argv[1].eq_ignore_ascii_case("/S")
+                && argv[2].eq_ignore_ascii_case("/C")
+            {
+                use std::os::windows::process::CommandExt;
+                // 避免 Rust CRT 参数转义破坏 cmd.exe /D /S /C "<script>" 内的双引号。
+                command
+                    .as_std_mut()
+                    .raw_arg(format!("/D /S /C \"{}\"", argv[3]));
+            } else {
+                command.args(&argv);
+            }
+        }
+        #[cfg(not(windows))]
         command.args(&argv);
         // Linux Landlock:在 fork 后、exec 前应用规则，安装失败时拒绝启动。
         // 注意:`pre_exec` 来自 tokio::process::Command 的固有方法,
@@ -805,8 +829,8 @@ impl Tool for BashTool {
                 .insert(workspace.clone(), PathBuf::from(cwd));
         }
 
-        let stdout_str = String::from_utf8_lossy(&cleaned_out).to_string();
-        let stderr_str = String::from_utf8_lossy(&cleaned_err).to_string();
+        let stdout_str = zhuye_sandbox::decode_output_bytes(&cleaned_out);
+        let stderr_str = zhuye_sandbox::decode_output_bytes(&cleaned_err);
 
         let mut text = stdout_str;
         if !stderr_str.is_empty() {
@@ -825,10 +849,10 @@ impl Tool for BashTool {
         }
         if text.len() > OUTPUT_LIMIT {
             // v1.7 截断落盘:通过 PinnedWrite 安全写入 `<workspace>/.zhuye/spill/`(0o600, 防符号链接跟随)。
-            let mut spill_text = String::from_utf8_lossy(&cleaned_out).into_owned();
+            let mut spill_text = zhuye_sandbox::decode_output_bytes(&cleaned_out);
             if !cleaned_err.is_empty() {
                 spill_text.push_str("\n\n--- stderr ---\n");
-                spill_text.push_str(&String::from_utf8_lossy(&cleaned_err));
+                spill_text.push_str(&zhuye_sandbox::decode_output_bytes(&cleaned_err));
             }
             // 修复原因/依据：spill 文件落盘绕过执行队列的 ToolOutput 脱敏，写盘前先用 zhuye_sanitize 脱敏密钥。
             let redacted_spill = zhuye_sanitize::redact_string(&spill_text);
@@ -2068,5 +2092,45 @@ mod tests {
 
         assert_blocked_or_sandboxed(res_git, "protect_git=true");
         assert_blocked_or_sandboxed(res_sub, "subagent_scope=true");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn full_access_bare_runs_cmd_exe_without_program_not_found() {
+        let ws = tmp_ws();
+        let mut ctx = unsandboxed_ctx(ws);
+        ctx.command_origin = Some(zhuye_sandbox::CommandOrigin::ModelAuthored);
+        ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::FullAccess);
+        ctx.approval_policy = Some(zhuye_protocol::ApprovalPolicy::FullAccess);
+        assert!(ctx.is_explicit_full_access_bare());
+
+        let out = BashTool::default()
+            .execute(ctx.clone(), serde_json::json!({"cmd": "echo hello"}))
+            .await
+            .expect("Windows FullAccess 无沙箱执行应走 cmd.exe 而非 sh");
+        assert!(!out.is_error, "echo hello 不应失败: {out:?}");
+        let text = match &out.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(text.contains("hello"), "输出应包含 hello: {text}");
+
+        // 含内层双引号的命令经 raw_arg 原样透传，不应被 CRT 转义破坏。
+        let quoted = BashTool::default()
+            .execute(
+                ctx,
+                serde_json::json!({"cmd": r#"cmd /c "echo quoted_ok""#}),
+            )
+            .await
+            .expect("含内层引号的命令应执行成功");
+        assert!(!quoted.is_error, "带引号命令不应失败: {quoted:?}");
+        let quoted_text = match &quoted.content[0] {
+            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            quoted_text.contains("quoted_ok"),
+            "输出应包含 quoted_ok: {quoted_text}"
+        );
     }
 }

@@ -702,8 +702,25 @@ pub fn spawn_command(
         }
         q.mark_running(&id);
         let mut command = tokio::process::Command::new(&program);
+        #[cfg(windows)]
+        {
+            if args.len() == 4
+                && args[0].eq_ignore_ascii_case("/D")
+                && args[1].eq_ignore_ascii_case("/S")
+                && args[2].eq_ignore_ascii_case("/C")
+            {
+                use std::os::windows::process::CommandExt;
+                // 避免 Rust CRT 参数转义破坏 cmd.exe /D /S /C "<script>" 内的双引号。
+                command
+                    .as_std_mut()
+                    .raw_arg(format!("/D /S /C \"{}\"", args[3]));
+            } else {
+                command.args(&args);
+            }
+        }
+        #[cfg(not(windows))]
+        command.args(&args);
         command
-            .args(&args)
             .current_dir(&cwd)
             .env_clear()
             .stdout(Stdio::piped())
@@ -849,14 +866,14 @@ pub fn spawn_command(
                     }
                 }
                 Ok(res) => {
-                    let mut text = String::from_utf8_lossy(&res.stdout).to_string();
+                    let mut text = zhuye_sandbox::decode_output_bytes(&res.stdout);
                     if !res.stderr.is_empty() {
                         if !text.is_empty() {
                             text.push('\n');
                         }
                         text.push_str(&format!(
                             "stderr:\n{}",
-                            String::from_utf8_lossy(&res.stderr)
+                            zhuye_sandbox::decode_output_bytes(&res.stderr)
                         ));
                     }
                     if text.len() > BG_OUTPUT_LIMIT {
@@ -933,12 +950,12 @@ pub fn spawn_command(
             r = collect => {
                 let (out, err, status) = r;
                 let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-                let mut text = String::from_utf8_lossy(&out).to_string();
+                let mut text = zhuye_sandbox::decode_output_bytes(&out);
                 if !err.is_empty() {
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(&format!("stderr:\n{}", String::from_utf8_lossy(&err)));
+                    text.push_str(&format!("stderr:\n{}", zhuye_sandbox::decode_output_bytes(&err)));
                 }
                 if text.len() > BG_OUTPUT_LIMIT {
                     zhuye_protocol::truncate_string_in_place(&mut text, BG_OUTPUT_LIMIT);
@@ -1110,7 +1127,7 @@ impl zhuye_tools::TaskSpawner for CoreTaskSpawner {
                     vec!["/D".into(), "/S".into(), "/C".into(), cmd.to_string()],
                 )
             } else {
-                ("sh".into(), vec!["-c".into(), cmd.to_string()])
+                zhuye_sandbox::default_shell_command(cmd)
             };
         let seatbelt_profile = if program == "/usr/bin/sandbox-exec" {
             args.get(1).map(std::path::PathBuf::from)
@@ -1942,5 +1959,46 @@ mod spawn_command_tests {
             }
             other => panic!("意外事件: {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_bash_full_access_bare_uses_cmd_exe_on_windows() {
+        use zhuye_tools::TaskSpawner;
+        let q = Arc::new(BackgroundTaskQueue::new());
+        let cancel = CancellationToken::new();
+        let ws = Arc::new(parking_lot::RwLock::new(std::env::temp_dir()));
+        let spawner = CoreTaskSpawner::new(q.clone(), ws, cancel);
+        let sbx = zhuye_tools::BackgroundBashSandbox {
+            os_sandbox: Some(false),
+            full_access_bare: true,
+            ..Default::default()
+        };
+        let id = spawner
+            .spawn_bash(r#"cmd /c "echo bg_win_ok""#, &std::env::temp_dir(), &sbx)
+            .expect("Windows FullAccess 后台 bash 应成功启动");
+        let task = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(t) = q.snapshot().into_iter().find(|t| t.id == id)
+                    && t.status.is_terminal()
+                {
+                    return t;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("后台任务应在 10s 内完成");
+        assert_eq!(
+            task.status,
+            BackgroundTaskStatus::Completed,
+            "后台任务不应失败: {:?}",
+            task.result
+        );
+        assert!(
+            task.result.as_deref().unwrap_or("").contains("bg_win_ok"),
+            "输出应包含 bg_win_ok: {:?}",
+            task.result
+        );
     }
 }

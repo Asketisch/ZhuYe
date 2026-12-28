@@ -1215,7 +1215,8 @@ const SUBAGENT_PROMPT_FALLBACK: &str =
     "You are a subagent. Complete the delegated task and return a concise summary.";
 
 /// 构造 spawn 时发给子 agent 的合并 user input。
-/// coordinator 启用且 footer 非空时附加 `[Coordinator Principle]` 段。
+/// coordinator 启用且 footer 非空时附加 `[Coordinator Principle]` 段；
+/// Windows 宿主上附带 `[Runtime Environment]` 提示子代理当前 `bash` 工具实际通过 `cmd.exe` 执行。
 pub(crate) fn build_spawn_user_input(
     system_prompt: &str,
     role_name: &str,
@@ -1223,10 +1224,44 @@ pub(crate) fn build_spawn_user_input(
     coordinator_enabled: bool,
     footer: Option<String>,
 ) -> String {
+    build_spawn_user_input_for_platform(
+        system_prompt,
+        role_name,
+        user_prompt,
+        coordinator_enabled,
+        footer,
+        runtime_windows_shell().as_deref(),
+    )
+}
+
+fn runtime_windows_shell() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub(crate) fn build_spawn_user_input_for_platform(
+    system_prompt: &str,
+    role_name: &str,
+    user_prompt: &str,
+    coordinator_enabled: bool,
+    footer: Option<String>,
+    windows_shell: Option<&str>,
+) -> String {
     let mut combined = format!(
         "{}\n\n[Subagent role: {}]\n\n{}",
         system_prompt, role_name, user_prompt
     );
+    if let Some(shell) = windows_shell {
+        combined.push_str(&format!(
+            "\n\n[Runtime Environment]\n- Platform: windows\n- Shell: {shell} (despite the tool name `bash`, commands execute via Windows cmd.exe; prefer `cd`, `where`, `dir` instead of POSIX-only `pwd` or `command -v`)\n"
+        ));
+    }
     if coordinator_enabled {
         if let Some(footer) = footer {
             if !footer.trim().is_empty() {

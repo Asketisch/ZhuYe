@@ -220,6 +220,14 @@ impl MidstreamFailure {
             had_visible_output: false,
         }
     }
+
+    fn cancelled() -> Self {
+        Self {
+            action: RetryAction::GiveUp,
+            error: Some(LlmError::Cancelled),
+            had_visible_output: false,
+        }
+    }
 }
 
 /// 从 `client.stream()` 消费事件直到流结束。
@@ -307,7 +315,7 @@ pub(crate) async fn process_stream_events(
                         crate::graph::nodes::persist_assistant_step(ctx, std::slice::from_ref(&block))
                             .await;
                     }
-                    return Err(MidstreamFailure::give_up());
+                    return Err(MidstreamFailure::cancelled());
                 },
                 next = tokio::time::timeout_at(deadline, s.next()) => next,
             };
@@ -343,7 +351,7 @@ pub(crate) async fn process_stream_events(
                     crate::graph::nodes::persist_assistant_step(ctx, std::slice::from_ref(&block))
                         .await;
                 }
-                return Err(MidstreamFailure::give_up());
+                return Err(MidstreamFailure::cancelled());
             }
             evt = s.next() => {
                 match evt {
@@ -822,7 +830,11 @@ async fn process_midstream_error(
                     })),
                 });
             }
-            MidstreamFailure::give_up()
+            if matches!(e, LlmError::Cancelled) {
+                MidstreamFailure::cancelled()
+            } else {
+                MidstreamFailure::give_up()
+            }
         }
     }
 }

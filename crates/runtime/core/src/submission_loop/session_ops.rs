@@ -77,6 +77,9 @@ pub(super) async fn handle_interrupt(
 
     abort_queued_turns(&mut state.pending, AbortReason::UserInterrupt).await;
     // 用户主动中断时清空待触发的扩展自动续跑队列，并通知中断监听器清理状态（如直连 goal-mode）。
+    // 同时须在 drain active_turns 之前同步置位 suppress_auto_bg_wake，封死 submission_loop
+    // 下一轮迭代抢在被取消回合收尾前立刻触发 bg-wake-* 的竞态窗口。
+    *shared.suppress_auto_bg_wake.lock() = true;
     shared.pending_scheduled_turns.lock().clear();
     let listeners = shared.cfg.plugin_interrupt_listeners.read().clone();
     for listener in listeners {

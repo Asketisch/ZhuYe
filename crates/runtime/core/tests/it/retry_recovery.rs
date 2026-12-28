@@ -36,7 +36,12 @@ use zhuye_tools::ToolRegistry;
 /// 每次 `stream()` 返回一段脚本：同步错误、流中途错误或完整事件序列，并记录收到的请求。
 enum CallOutcome {
     SyncErr(LlmError),
-    MidStreamErr { head: Vec<ChatEvent>, err: LlmError },
+    MidStreamErr {
+        head: Vec<ChatEvent>,
+        err: LlmError,
+    },
+    /// 流在建流成功后挂起直到取消。
+    PendingUntilCancel,
     OkEvents(Vec<ChatEvent>),
 }
 
@@ -95,6 +100,7 @@ impl ModelClient for ScriptedRetryClient {
                 let s = stream::iter(head.into_iter().map(Ok)).chain(stream::iter([Err(err)]));
                 Ok(Box::pin(s))
             }
+            CallOutcome::PendingUntilCancel => Ok(Box::pin(futures::stream::pending())),
             CallOutcome::OkEvents(evs) => Ok(Box::pin(stream::iter(evs.into_iter().map(Ok)))),
         }
     }
@@ -563,4 +569,117 @@ async fn failed_turn_suppresses_auto_bg_wake_until_next_user_input() {
         second_req_text.contains("bg-payload-ok"),
         "用户主动续行 Turn 2 应携带此前被抑制的后台任务输出: {second_req_text}"
     );
+}
+
+/// 回归：用户中断（`Op::Interrupt`）后，已失败/完成的后台任务不得在毫秒后立即自动唤醒新回合，
+/// 且中断取消不得发出 Error 事件。
+#[tokio::test]
+async fn user_interrupt_suppresses_auto_bg_wake_until_next_user_input() {
+    let client = Arc::new(ScriptedRetryClient::new(vec![
+        CallOutcome::PendingUntilCancel,
+    ]));
+    let cfg = AgentConfig::new("stub/m1", Path::new("."));
+    let thread = AgentThread::new(
+        cfg,
+        single_cred_registry(client.clone()),
+        Arc::new(ToolRegistry::default()),
+        None,
+        None,
+    );
+    thread.background_watch_policy().apply(true, true, 30_000);
+    let mut sess_rx = thread.subscribe_session();
+
+    let mut h1 = thread.submit(user_sub("u1", "start")).await;
+    // 等流真正进入挂起状态再启动后台任务并发 Interrupt（模拟 7b2e059f 中后台任务先结束、随后用户打断回合）。
+    timeout(Duration::from_secs(5), async {
+        while client.call_count() < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("首轮请求应发出");
+
+    let (program, args) = zhuye_sandbox::default_shell_command("echo bg-after-interrupt");
+    let bg_id = spawn_command(
+        thread.background_tasks(),
+        CancellationToken::new(),
+        std::env::temp_dir(),
+        BackgroundCommand {
+            display: "echo bg-after-interrupt".into(),
+            program,
+            args,
+            landlock: false,
+            sandbox: zhuye_sandbox::OsSandbox::passthrough(),
+            seatbelt_profile: None,
+            full_access_bare: true,
+        },
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(t) = thread
+                .background_tasks()
+                .snapshot()
+                .into_iter()
+                .find(|t| t.id == bg_id)
+                && t.status.is_terminal()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("后台任务应在 5s 内完成");
+
+    let _ = thread
+        .submit(Submission {
+            id: "int-1".into(),
+            op: Op::Interrupt { child_id: None },
+            client_user_message_id: None,
+            trace: None,
+            workspace: None,
+            source_command: None,
+        })
+        .await;
+
+    let mut saw_error = None;
+    let mut saw_aborted = false;
+    while let Some(ev) = h1.next().await {
+        match ev.msg {
+            EventMsg::Error(e) => saw_error = Some(e),
+            EventMsg::TurnAborted(_) => saw_aborted = true,
+            _ => {}
+        }
+    }
+    assert!(saw_aborted, "中断回合应以 TurnAborted 收尾");
+    assert!(
+        saw_error.is_none(),
+        "用户中断取消不得误发 Error 事件: {saw_error:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(Some(ev)) = timeout(Duration::from_millis(5), sess_rx.recv()).await {
+        if matches!(ev.msg, EventMsg::TurnStarted(_)) && ev.id.starts_with("bg-wake-") {
+            panic!("用户中断后不应自动唤醒 bg-wake 回合，却收到: {ev:?}");
+        }
+    }
+    assert_eq!(
+        client.call_count(),
+        1,
+        "用户中断后抑制期间不得被后台任务再次自动打模型"
+    );
+
+    client.push_outcome(CallOutcome::OkEvents(ok_text_events(
+        "resumed after interrupt",
+    )));
+    let mut h2 = thread.submit(user_sub("u2", "continue")).await;
+    let mut t2_done = false;
+    while let Some(ev) = h2.next().await {
+        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+            t2_done = true;
+            break;
+        }
+    }
+    assert!(t2_done, "Turn 2 应正常完成");
+    assert_eq!(client.call_count(), 2);
 }

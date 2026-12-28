@@ -13,7 +13,7 @@ pub mod untrusted;
 
 pub use backend::{
     LandlockBackend, PassthroughBackend, SandboxBackend, SandboxLaunch, SeatbeltBackend,
-    WindowsBackend, prepare_sandboxed_shell, resolve_backend,
+    WindowsBackend, default_shell_command, prepare_sandboxed_shell, resolve_backend,
 };
 #[cfg(unix)]
 pub use backend::{unix_harden_pre_exec, unix_kill_process_group, unix_setpgid_pre_exec};
@@ -58,6 +58,6 @@ pub use windows::{
 };
 pub use windows_ffi::{
     SpawnError, Spawned, build_cmd_script_command_line, build_command_line, build_env_block,
-    enumerate_process_tree, kill_tree, merge_sandbox_env, spawn_sandboxed,
+    decode_output_bytes, enumerate_process_tree, kill_tree, merge_sandbox_env, spawn_sandboxed,
     spawn_sandboxed_cmd_with_stdio, spawn_sandboxed_with_stdio,
 };

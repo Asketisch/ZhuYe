@@ -1274,7 +1274,8 @@ async fn finalize_turn(
     // 必须在 `.take()` 消费 deferred_error 之前捕获失败码、消息与 tried 摘要，
     // 否则下方 RolloutRecord::InputDisposition.reason 只能写笼统的 `"error"`。
     let (terminal_error_reason, suppress_bg_wake_on_failure) = if turn_cancel.is_cancelled() {
-        (None, false)
+        // 用户主动中断回合时同样抑制失败后台任务在毫秒后立刻自动唤醒新回合，待下次用户输入或正常完结再恢复。
+        (None, !shared.cfg.cancel.is_cancelled())
     } else if let Some(error) = final_state.deferred_error.as_ref() {
         let tried_summary = error
             .details

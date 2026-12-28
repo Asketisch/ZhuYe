@@ -192,14 +192,34 @@ impl SandboxBackend for PassthroughBackend {
         _workspace: &Path,
         shell_cmd: &str,
     ) -> std::io::Result<SandboxLaunch> {
+        let (program, args) = default_shell_command(shell_cmd);
         Ok(SandboxLaunch {
-            program: "sh".to_string(),
-            args: vec!["-c".to_string(), shell_cmd.to_string()],
+            program,
+            args,
             seatbelt_profile: None,
             apply_landlock: false,
             apply_unix_hardening: cfg!(unix),
             use_windows_job: false,
         })
+    }
+}
+
+/// 构造当前平台默认无沙箱 Shell 启动参数（Windows 使用 `COMSPEC`/`cmd.exe /D /S /C`，其他平台使用 `sh -c`）。
+pub fn default_shell_command(shell_cmd: &str) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        (
+            shell,
+            vec!["/D".into(), "/S".into(), "/C".into(), shell_cmd.to_string()],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        (
+            "sh".to_string(),
+            vec!["-c".to_string(), shell_cmd.to_string()],
+        )
     }
 }
 
@@ -318,6 +338,30 @@ mod tests {
         assert!(!plan.allow_network);
         assert!(plan.strict);
         assert_eq!(plan.workspace.as_deref(), Some(Path::new("/tmp/ws")));
+    }
+
+    #[test]
+    fn passthrough_backend_uses_platform_default_shell() {
+        let sbx = OsSandbox::passthrough();
+        let launch = PassthroughBackend {
+            status: OsSandboxStatus::Disabled,
+        }
+        .prepare_shell(&sbx, Path::new("."), "echo ok")
+        .expect("passthrough prepare_shell 应成功");
+        #[cfg(windows)]
+        {
+            assert!(
+                launch.program.to_ascii_lowercase().ends_with("cmd.exe"),
+                "Windows 无沙箱 Shell 应为 cmd.exe/COMSPEC，实际: {}",
+                launch.program
+            );
+            assert_eq!(launch.args, vec!["/D", "/S", "/C", "echo ok"]);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(launch.program, "sh");
+            assert_eq!(launch.args, vec!["-c", "echo ok"]);
+        }
     }
 
     #[cfg(unix)]

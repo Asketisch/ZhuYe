@@ -625,8 +625,9 @@ impl OsSandbox {
         }
 
         // 修复原因/依据：Program Files / (x86) 由 TrustedInstaller 拥有，标准账户无 WRITE_DAC；
-        // 系统默认已授予 ALL APPLICATION PACKAGES (S-1-15-2-1) 只读执行权限，此前加入 read_grants
-        // 会在默认 strict = true 下触发 ERROR_ACCESS_DENIED 导致所有沙箱命令无法启动。
+        // 且部分机器上该目录及用户级工具目录（如 .cargo\bin、AppData\Roaming\npm）未必包含
+        // ALL APPLICATION PACKAGES (S-1-15-2-1) 读执行 ACE。此处保持 read_grants 为空以遵守
+        // strict 边界并避免自动改写系统 ACL，缺失读权的 PATH 目录改由 windows_ffi 启动前只读诊断告警。
         let read_grants = Vec::new();
 
         let cfg = crate::windows::WindowsSandboxConfig {

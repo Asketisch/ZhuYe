@@ -932,6 +932,33 @@ fn build_spawn_user_input_skips_footer_when_disabled() {
     assert!(!out.contains("[Coordinator Principle]"));
 }
 
+/// Windows 宿主下子代理输入必须携带 cmd.exe 运行环境说明，避免盲发 POSIX 命令。
+#[test]
+fn build_spawn_user_input_includes_windows_shell_hint() {
+    let spec = dummy_spec("explorer");
+    let win = super::build_spawn_user_input_for_platform(
+        &spec.system_prompt,
+        &spec.name,
+        "diagnose",
+        false,
+        None,
+        Some(r"C:\WINDOWS\system32\cmd.exe"),
+    );
+    assert!(win.contains("[Runtime Environment]"));
+    assert!(win.contains("Platform: windows"));
+    assert!(win.contains(r"C:\WINDOWS\system32\cmd.exe"));
+
+    let unix = super::build_spawn_user_input_for_platform(
+        &spec.system_prompt,
+        &spec.name,
+        "diagnose",
+        false,
+        None,
+        None,
+    );
+    assert!(!unix.contains("[Runtime Environment]"));
+}
+
 /// v1.13:角色提示词按子代理模型智能切换 —— Auto 选择下 claude 模型
 /// 命中 claude 厂商层的策展文案,未知模型回落 default 层;用户显式
 /// system_prompt 原文不动。

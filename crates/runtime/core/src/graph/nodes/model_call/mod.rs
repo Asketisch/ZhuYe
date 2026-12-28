@@ -2082,6 +2082,15 @@ where
     match action {
         RetryAction::GiveUp => {
             *loop_state.last_transient_pool = None;
+            if matches!(error, Some(LlmError::Cancelled)) {
+                // 用户取消或父回合中断不是上游模型失败，不写入 deferred_error 或 model.request.failed。
+                tracing::debug!(
+                    provider = provider_name,
+                    credential_label = label,
+                    "model call cancelled during stream"
+                );
+                return ControlFlow::Break(());
+            }
             if let Some(e) = error {
                 let outcome = outcome_code(&e).to_string();
                 loop_state.tried.push(TriedCredential {
@@ -3059,5 +3068,85 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn handle_retry_or_cooldown_ignores_cancelled_without_deferred_error() {
+        let ctx = NodeContext::for_test(".", "stub/m1");
+        let mut state = AgentState::default();
+        let mut spec = "stub/m1".to_string();
+        let mut tried_specs = Vec::new();
+        let mut tried = Vec::new();
+        let mut request = ChatRequest::default();
+        let mut local_downgrade = 0u8;
+        let mut tail_active = false;
+        let mut exclude = Vec::new();
+        let mut per_cred_attempts = HashMap::new();
+        let mut last_error_code = None;
+        let mut last_transient_pool = None;
+        let resolve =
+            |_s: &str, _t: &mut Vec<zhuye_llm::ToolSpec>, _sys: &mut zhuye_llm::SystemBlocks| {};
+        let client: Arc<dyn zhuye_llm::ModelClient> = Arc::new(DummyClient);
+        let mut loop_state = RetryLoopState {
+            spec: &mut spec,
+            tried_specs: &mut tried_specs,
+            tried: &mut tried,
+            request: &mut request,
+            raw_messages_before_fold: &[],
+            local_structured_downgrade: &mut local_downgrade,
+            structured_tail_reminder_active: &mut tail_active,
+            exclude: &mut exclude,
+            per_cred_attempts: &mut per_cred_attempts,
+            last_error_code: &mut last_error_code,
+            last_transient_pool: &mut last_transient_pool,
+            resolve_for_request: &resolve,
+            preserve_tools_on_wrapup: false,
+            attempt: 1,
+            llm_call_started: std::time::Instant::now(),
+        };
+        let flow = handle_retry_or_cooldown(
+            &ctx,
+            &mut state,
+            &mut loop_state,
+            &client,
+            0,
+            "openai",
+            "openai",
+            "default",
+            RetryAction::GiveUp,
+            Some(LlmError::Cancelled),
+            false,
+            false,
+        )
+        .await;
+        assert!(matches!(flow, ControlFlow::Break(())));
+        assert!(
+            state.deferred_error.is_none(),
+            "LlmError::Cancelled 不得写入 deferred_error"
+        );
+        assert!(tried.is_empty(), "LlmError::Cancelled 不得记为凭据失败");
+    }
+
+    struct DummyClient;
+    #[async_trait::async_trait]
+    impl zhuye_llm::ModelClient for DummyClient {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        fn capabilities(&self) -> zhuye_llm::Capabilities {
+            zhuye_llm::Capabilities::default()
+        }
+        async fn stream(
+            &self,
+            _req: ChatRequest,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<
+            std::pin::Pin<
+                Box<dyn futures::Stream<Item = Result<zhuye_llm::ChatEvent, LlmError>> + Send>,
+            >,
+            LlmError,
+        > {
+            Err(LlmError::Cancelled)
+        }
     }
 }
