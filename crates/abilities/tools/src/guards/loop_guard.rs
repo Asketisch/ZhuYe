@@ -127,6 +127,33 @@ impl LoopGuard {
         format!("{tool}\u{1}{args_hash}")
     }
 
+    /// 检测最近调用序列中是否存在周期 `k = 1..=5` 且连续重复至少 2 轮的振荡循环，返回 `(period, repeats)`。
+    pub fn detect_periodic_cycle(&self) -> Option<(usize, usize)> {
+        let n = self.ring.len();
+        for period in 1..=5 {
+            if n < period * 2 {
+                continue;
+            }
+            let tail_start = n - period;
+            let mut repeats = 1usize;
+            while n >= period * (repeats + 1) {
+                let prev_start = n - period * (repeats + 1);
+                let matched = (0..period).all(|offset| {
+                    self.ring.get(prev_start + offset) == self.ring.get(tail_start + offset)
+                });
+                if matched {
+                    repeats += 1;
+                } else {
+                    break;
+                }
+            }
+            if repeats >= 2 && (period > 1 || repeats >= 3) {
+                return Some((period, repeats));
+            }
+        }
+        None
+    }
+
     /// 哈希版 observe(调用方可预先算 hash,避免 args 克隆)。
     /// `preview` 为参数预览文本(调用方按 `config.preview_chars` 截断),
     /// 仅在首次登记时保存;advisory / 阻断消息里会带上,便于模型和
@@ -487,5 +514,21 @@ mod tests {
             matches!(d, GuardDecision::Block { .. }),
             "输出再次停滞后应阻断,实际 {d:?}"
         );
+    }
+
+    #[test]
+    fn periodic_cycle_detects_ab_oscillation() {
+        let mut g = guard();
+        let a = json!({"k": "a"});
+        let b = json!({"k": "b"});
+        g.observe("read", &a);
+        g.observe("grep", &b);
+        assert_eq!(g.detect_periodic_cycle(), None);
+        g.observe("read", &a);
+        g.observe("grep", &b);
+        assert_eq!(g.detect_periodic_cycle(), Some((2, 2)));
+        g.observe("read", &a);
+        g.observe("grep", &b);
+        assert_eq!(g.detect_periodic_cycle(), Some((2, 3)));
     }
 }

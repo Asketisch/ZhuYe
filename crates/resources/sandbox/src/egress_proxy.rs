@@ -134,6 +134,30 @@ pub fn is_sensitive_env_key(name: &str) -> bool {
         )
 }
 
+/// 判断环境变量名是否属于动态链接器或脚本启动劫持键（外部 `.mcp.json` / LSP 配置注入时必须拦截）。
+pub fn is_dangerous_spawn_env_key(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    // 修复原因/依据：外部配置的 user_env 此前直接透传给子进程，可能借 LD_PRELOAD / DYLD_* / BASH_ENV / NODE_OPTIONS 劫持执行。
+    upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "LD_AUDIT"
+                | "LD_DEBUG"
+                | "LD_DEBUG_OUTPUT"
+                | "BASH_ENV"
+                | "ENV"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "NODE_OPTIONS"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+        )
+}
+
 /// 正在运行的回环出站代理句柄；`Drop` 时自动关闭监听并清理后台 accept 循环。
 pub struct EgressProxyHandle {
     addr: SocketAddr,

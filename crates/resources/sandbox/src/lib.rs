@@ -19,7 +19,7 @@ pub use backend::{
 };
 pub use egress_proxy::{
     CredentialBrokerRule, EgressProxyConfig, EgressProxyHandle, EgressProxyStats,
-    is_sensitive_env_key,
+    is_dangerous_spawn_env_key, is_sensitive_env_key,
 };
 pub use ip_safety::{
     is_blocked_host, is_blocked_hostname, is_blocked_ip, is_blocked_v4, is_blocked_v6,

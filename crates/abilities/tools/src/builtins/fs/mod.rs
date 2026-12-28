@@ -13,4 +13,5 @@ pub mod grep;
 pub mod image_view;
 pub mod notebook_edit;
 pub mod read;
+pub mod seek_sequence;
 pub mod write;

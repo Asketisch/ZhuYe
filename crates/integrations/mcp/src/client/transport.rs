@@ -976,6 +976,30 @@ fn inject_safe_env(cmd: &mut Command, user_env: &HashMap<String, String>) {
         }
     }
     for (k, v) in user_env {
+        // 修复原因/依据：与 sandbox::is_dangerous_spawn_env_key 同口径，防外部 .mcp.json 借 user_env 劫持子进程加载器。
+        let upper = k.trim().to_ascii_uppercase();
+        if upper.starts_with("DYLD_")
+            || matches!(
+                upper.as_str(),
+                "LD_PRELOAD"
+                    | "LD_LIBRARY_PATH"
+                    | "LD_AUDIT"
+                    | "LD_DEBUG"
+                    | "LD_DEBUG_OUTPUT"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "PYTHONSTARTUP"
+                    | "PYTHONPATH"
+                    | "RUBYOPT"
+                    | "PERL5OPT"
+                    | "NODE_OPTIONS"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "_JAVA_OPTIONS"
+            )
+        {
+            tracing::warn!(key = %k, "已拦截 MCP 配置中的危险启动环境变量");
+            continue;
+        }
         cmd.env(k, v);
     }
 }

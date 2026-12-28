@@ -195,8 +195,13 @@ where
         return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
     };
     // 修复原因/依据：位于反向反馈边周期内的节点已由 execute_flow_with_options 的外层 'dag_pass
-    // 按 max_iterations 控制循环次数；若在此再次执行 Times/While 局部循环会导致 N×N 次重复执行。
-    if in_cycle && matches!(loop_spec, LoopSpec::Times { .. } | LoopSpec::While { .. }) {
+    // 按 max_iterations 控制循环次数；若在此再次执行 Times/While/ForEach 局部循环会导致 N×N 次重复执行。
+    if in_cycle
+        && matches!(
+            loop_spec,
+            LoopSpec::Times { .. } | LoopSpec::While { .. } | LoopSpec::ForEach { .. }
+        )
+    {
         return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
     }
 
