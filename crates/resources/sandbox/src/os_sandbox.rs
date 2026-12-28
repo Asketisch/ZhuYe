@@ -1802,25 +1802,24 @@ mod tests {
 
     /// 敏感路径报告:落在可写根之外的路径本就被默认拒绝(等价只读)。
     ///
-    /// 结论必须**如实分平台**:「可写根外的写被默认拒绝」只在沙箱**真的
-    /// 接管了命令执行**的平台成立(macOS Seatbelt / Linux Landlock)。
-    /// Windows 的 Job Object 后端(F24)已实现但**未接入 bash spawn 路径**
-    /// —— 命令透传执行,写权并未被撤销,此时报「已强制只读」是对宿主撒谎。
-    /// 与兄弟用例 `nested_protected_path_verdict_is_platform_specific`
-    /// 同一口径:平台做不到的事如实说做不到。
+    /// 结论必须**如实分平台**:「可写根外的写被默认拒绝」在沙箱已接管命令执行
+    /// 的平台成立(macOS Seatbelt / Linux Landlock / Windows AppContainer + Job Object)。
+    /// 未启用或无可用后端时则如实报 `Unsupported`。
     #[test]
     fn protected_path_outside_writable_root_is_enforced_by_default() {
         let workspace = std::env::temp_dir().join("zhuye-pp-outside-ws");
         let outside = std::env::temp_dir().join("zhuye-pp-outside-target");
-        let sandbox = OsSandbox::enabled(Vec::new()).with_protected_paths([outside.clone()], false);
+        let sandbox = OsSandbox::enabled(Vec::new()).with_protected_paths([outside], false);
         let report = sandbox.path_protection_report(&workspace);
         let target = report
             .iter()
             .find(|item| item.explicit)
             .expect("显式受保护路径必须在报告里");
         match sandbox.status() {
-            // 沙箱真的接管执行:可写根之外的写本就被默认拒绝 → 等价只读。
-            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock => {
+            // 沙箱已接管执行:可写根之外的写默认拒绝 → 等价只读。
+            OsSandboxStatus::Seatbelt
+            | OsSandboxStatus::Landlock
+            | OsSandboxStatus::WindowsJobObject => {
                 assert_eq!(
                     target.verdict,
                     PathProtectionVerdict::EnforcedByDefault,
@@ -1828,17 +1827,7 @@ mod tests {
                 );
                 assert!(sandbox.unprotected_paths(&workspace).is_empty());
             }
-            // 后端存在但未接入执行路径(Windows):命令透传 → 无法强制。
-            OsSandboxStatus::WindowsJobObject => {
-                assert!(
-                    matches!(target.verdict, PathProtectionVerdict::Unsupported { .. }),
-                    "{target:?}"
-                );
-                // 宿主强制要求只读而平台做不到 → 必须失败关闭。
-                let strict = sandbox.with_protected_paths([outside], true);
-                assert!(strict.enforce_protected_paths(&workspace).is_err());
-            }
-            // 沙箱未启用 / 无可用后端:同样无法强制。
+            // 沙箱未启用 / 无可用后端:无法强制。
             OsSandboxStatus::Disabled | OsSandboxStatus::NoBackend => {
                 assert!(
                     matches!(target.verdict, PathProtectionVerdict::Unsupported { .. }),
@@ -2212,13 +2201,12 @@ mod tests {
 
     #[test]
     fn enforce_or_fail_strict_with_backend_returns_ok() {
-        // macOS 上 strict + Seatbelt → Ok；Linux 上 detect_backend() 乐观返回 Landlock，
-        // 但是否放行取决于内核实际支持探测（与上方 enforce_or_fail_strict_probes_kernel_support 同口径）；
-        // WindowsJobObject 尚未接入执行路径，与 NoBackend 同按 Err 处理。
+        // macOS 上 strict + Seatbelt → Ok；Windows 上 WindowsJobObject 已接入执行路径 → Ok；
+        // Linux 上 detect_backend() 乐观返回 Landlock，是否放行取决于内核实际支持探测。
         let mut s = OsSandbox::enabled(Vec::new());
         s.strict = true;
         let expected_ok = match s.status() {
-            OsSandboxStatus::Seatbelt => true,
+            OsSandboxStatus::Seatbelt | OsSandboxStatus::WindowsJobObject => true,
             OsSandboxStatus::Landlock => landlock_kernel_supported(),
             _ => false,
         };
