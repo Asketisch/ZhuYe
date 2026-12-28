@@ -426,7 +426,8 @@ where
 
 fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap) -> LlmError {
     match status {
-        401 => LlmError::Auth,
+        // 修复原因/依据：与 google.rs / ollama.rs 口径对齐，403 与 401 同属凭据鉴权失败，支持冷却并切至备用凭据。
+        401 | 403 => LlmError::Auth,
         429 => {
             // v1.12 智能切换:429 + 耗尽文案(如 usage_limit_reached)按耗尽
             // 处理 —— RateLimited 会丢掉 body,下游 classify_action 无从
@@ -443,7 +444,12 @@ fn classify_status(status: u16, body: &str, headers: &reqwest::header::HeaderMap
         529 => LlmError::Overloaded {
             retry_after_ms: super::parse_retry_after_ms(headers).unwrap_or(1000),
         },
-        400 if body.contains("prompt is too long") => {
+        // 修复原因/依据：兼容 Anthropic 兼容网关的上下文超长文案变体。
+        400 if body.contains("prompt is too long")
+            || body.contains("context_length_exceeded")
+            || body.contains("maximum context length")
+            || body.contains("too many tokens") =>
+        {
             LlmError::ContextLengthExceeded { used: 0, limit: 0 }
         }
         400 => LlmError::InvalidRequest {

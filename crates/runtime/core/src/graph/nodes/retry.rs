@@ -89,6 +89,8 @@ pub(crate) fn classify_action(
         LlmError::Overloaded { retry_after_ms } => RetryAction::CooldownAndFailover {
             cooldown: Duration::from_millis(*retry_after_ms),
         },
+        // 修复原因/依据：HTTP 408 (Request Timeout) 属瞬态网络/网关超时，原先落入 4xx GiveUp 导致单次抖动直接失败。
+        LlmError::Provider { status: 408, .. } => RetryAction::RetrySame { delay_ms: 500 },
         LlmError::Provider { status, .. } if *status >= 500 => RetryAction::CooldownAndFailover {
             cooldown: Duration::from_secs(60),
         },
@@ -180,12 +182,17 @@ pub(crate) fn error_code(e: &LlmError) -> &'static str {
     }
 }
 
-/// 当单凭据且无跨模型 fallback 时，服务端瞬态故障（5xx 网关超时/不可用、529 Overloaded）
-/// 应当走指数退避就地重试（直到耗尽 `max_attempts`），避免第 1 次 5xx 就冷却唯一凭据导致立即失败。
+/// 当单凭据且无跨模型 fallback 时，服务端瞬态故障（5xx、529 Overloaded、408 超时、瞬态 429 限流）
+/// 应当走指数退避就地重试（直到耗尽 `max_attempts`），避免第 1 次瞬态抖动就冷却唯一凭据导致立即失败。
+/// 注：计费/配额耗尽 429 已在上游映射为 `Provider { status: 429 }`，不会进入本分支。
 pub(crate) fn isolated_server_retry_base_ms(e: &LlmError) -> Option<u64> {
     match e {
-        LlmError::Provider { status, .. } if *status >= 500 => Some(1000),
-        LlmError::Overloaded { retry_after_ms } => Some((*retry_after_ms).clamp(500, 10_000)),
+        LlmError::Provider { status, .. } if *status >= 500 || *status == 408 => Some(1000),
+        // 修复原因/依据：E2E 故障矩阵实证单凭据池遇到瞬态 429（含流内 rate_limit/RESOURCE_EXHAUSTED）时，
+        // 原先直接冷却唯一凭据并报 ALL_CREDENTIALS_EXHAUSTED，导致忽略 Retry-After 无法自愈。
+        LlmError::Overloaded { retry_after_ms } | LlmError::RateLimited { retry_after_ms } => {
+            Some((*retry_after_ms).clamp(500, 10_000))
+        }
         _ => None,
     }
 }
@@ -198,7 +205,7 @@ pub(crate) fn classify_error_kind(e: &LlmError) -> zhuye_llm::CooldownErrorKind 
         | LlmError::Http(_)
         | LlmError::SseParse(_)
         | LlmError::Internal(_) => zhuye_llm::CooldownErrorKind::Transient,
-        LlmError::Provider { status, .. } if *status >= 500 => {
+        LlmError::Provider { status, .. } if *status >= 500 || *status == 408 => {
             zhuye_llm::CooldownErrorKind::Transient
         }
         LlmError::Auth
@@ -465,12 +472,29 @@ mod tests {
             }),
             Some(10_000)
         );
-        // 限流 / 鉴权 / 客户端 4xx / SSE 解析均不走该分支。
+        // 修复原因/依据：瞬态 429 与 HTTP 408 纳入单凭据原地退避重试；鉴权 / 402 耗尽 / SSE 解析仍不走该分支。
         assert_eq!(
             isolated_server_retry_base_ms(&LlmError::RateLimited {
                 retry_after_ms: 1_000
             }),
-            None
+            Some(1_000)
+        );
+        assert_eq!(
+            isolated_server_retry_base_ms(&LlmError::Provider {
+                status: 408,
+                message: "request timeout".into(),
+            }),
+            Some(1_000)
+        );
+        assert_eq!(
+            classify_action(
+                &LlmError::Provider {
+                    status: 408,
+                    message: "timeout".into(),
+                },
+                Duration::from_secs(1),
+            ),
+            RetryAction::RetrySame { delay_ms: 500 }
         );
         assert_eq!(isolated_server_retry_base_ms(&LlmError::Auth), None);
         assert_eq!(
