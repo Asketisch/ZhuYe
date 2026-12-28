@@ -1089,11 +1089,15 @@ mod tests {
                     .push((is_stderr, delta.to_string()));
             },
         )));
+        // Windows 无沙箱走 cmd.exe:分号不是分隔符;>&2 语义相同。
+        // 注意 cmd 经典坑:echo x 1>&2 会把 1 前的空格算进文本,须用 echo x>&2。
+        let cmd = if cfg!(windows) {
+            "echo line1& echo err1>&2& echo line2"
+        } else {
+            "echo line1; echo err1 1>&2; echo line2"
+        };
         let out = BashTool::default()
-            .execute(
-                ctx,
-                serde_json::json!({"cmd": "echo line1; echo err1 1>&2; echo line2"}),
-            )
+            .execute(ctx, serde_json::json!({"cmd": cmd}))
             .await;
         match prior_on {
             Some(p) => unsafe { std::env::set_var("ZHUYE_SANDBOX_OS_LEVEL", p) },
@@ -1115,12 +1119,14 @@ mod tests {
             .filter(|(err, _)| *err)
             .map(|(_, d)| d.as_str())
             .collect();
-        assert_eq!(
-            stdout_lines,
-            vec!["line1\n", "line2\n"],
-            "stdout 应按行逐段上报"
-        );
-        assert_eq!(stderr_lines, vec!["err1\n"], "stderr 应单独成段且标记");
+        // cmd.exe 输出 CRLF,增量断言按平台分叉而非用例门控,保留全平台覆盖。
+        let (expect_stdout, expect_stderr): (Vec<&str>, Vec<&str>) = if cfg!(windows) {
+            (vec!["line1\r\n", "line2\r\n"], vec!["err1\r\n"])
+        } else {
+            (vec!["line1\n", "line2\n"], vec!["err1\n"])
+        };
+        assert_eq!(stdout_lines, expect_stdout, "stdout 应按行逐段上报");
+        assert_eq!(stderr_lines, expect_stderr, "stderr 应单独成段且标记");
         // 最终完整输出仍包含全部内容(增量只是预览)。
         let text = match &out.content[0] {
             zhuye_protocol::ContentBlock::Text { text } => text.clone(),
@@ -1178,10 +1184,17 @@ mod tests {
             std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
         }
         let started = std::time::Instant::now();
+        // Windows(cmd.exe)不依赖 Git for Windows 自带 seq:用 PowerShell 输出
+        // 30000 行(约 200KB),同样触发管道排空路径;其余断言(8s 内 + exit 0)不变。
+        let cmd = if cfg!(windows) {
+            "powershell -NoProfile -Command 1..30000"
+        } else {
+            "seq 1 30000"
+        };
         let out = BashTool::default()
             .execute(
                 unsandboxed_ctx(tmp_ws()),
-                serde_json::json!({"cmd": "seq 1 30000", "timeout_ms": 30000}),
+                serde_json::json!({"cmd": cmd, "timeout_ms": 30000}),
             )
             .await;
         match prior_on {
@@ -1242,8 +1255,15 @@ mod tests {
                 captured.lock().unwrap().push_str(delta);
             },
         )));
+        // Windows(cmd.exe)无 printf/false:>&2 语义相同,exit 1 直接以错误码
+        // 退出进程(Windows 路径无 sentinel,退出码取进程状态)。
+        let cmd = if cfg!(windows) {
+            "echo failed>&2& exit 1"
+        } else {
+            "printf failed >&2; false"
+        };
         let output = BashTool::default()
-            .execute(ctx, serde_json::json!({"cmd": "printf failed >&2; false"}))
+            .execute(ctx, serde_json::json!({"cmd": cmd}))
             .await
             .unwrap();
         assert!(output.is_error);
@@ -1260,9 +1280,25 @@ mod tests {
         ctx.os_sandbox = Some(false);
         ctx.progress = Some(crate::tool::ProgressSink(std::sync::Arc::new(|_, _| {})));
         let bytes = OUTPUT_LIMIT + 1024;
-        let output = BashTool::default().execute(ctx, serde_json::json!({
-            "cmd": format!("head -c {bytes} /dev/zero; head -c {bytes} /dev/zero >&2; false")
-        })).await.unwrap();
+        // Windows(cmd.exe)无 head、/dev/zero 与 false:两条 PowerShell 分别向
+        // stdout / stderr 写单行长串,cmd 层 1>&2 重定向,exit 1 保证失败退出码;
+        // 截断元数据断言双平台一致。
+        let cmd = if cfg!(windows) {
+            format!(
+                "powershell -NoProfile -Command Write-Output ([System.String]::new('x',{bytes}))& powershell -NoProfile -Command Write-Output ([System.String]::new('y',{bytes})) 1>&2& exit 1"
+            )
+        } else {
+            format!("head -c {bytes} /dev/zero; head -c {bytes} /dev/zero >&2; false")
+        };
+        let output = BashTool::default()
+            .execute(
+                ctx,
+                serde_json::json!({
+                    "cmd": cmd
+                }),
+            )
+            .await
+            .unwrap();
         assert!(output.is_error);
         assert_eq!(output.metadata["exit_code"], 1);
         assert_eq!(output.metadata["stdout_bytes"], OUTPUT_LIMIT);
@@ -1890,12 +1926,19 @@ mod tests {
             std::env::set_var("ZHUYE_SANDBOX_OS_LEVEL", "0");
             std::env::set_var("ZHUYE_SANDBOX_STRICT", "0");
         }
+        // Windows(cmd.exe)不依赖 Git for Windows 自带 seq:用 PowerShell 双流,
+        // & 分隔、cmd 层 1>&2 重定向,与 Unix 分号语义一致。
+        let big_cmd = if cfg!(windows) {
+            "powershell -NoProfile -Command 1..30000& powershell -NoProfile -Command 1..1000 1>&2"
+        } else {
+            "seq 1 30000; seq 1 1000 1>&2"
+        };
         let out = BashTool::default()
             .execute(
                 unsandboxed_ctx(tmp_ws()),
                 // stdout 与 stderr 双流超限:确保合并文本必然超过
                 // OUTPUT_LIMIT(stdout 单流恰好在 cap 上不会触发截断)。
-                serde_json::json!({"cmd": "seq 1 30000; seq 1 1000 1>&2", "timeout_ms": 30000}),
+                serde_json::json!({"cmd": big_cmd, "timeout_ms": 30000}),
             )
             .await;
         match prior_on {
@@ -1978,11 +2021,15 @@ mod tests {
         protected_ctx.sandbox_policy = Some(zhuye_protocol::SandboxPolicy::OsSandbox);
         assert!(!protected_ctx.is_explicit_full_access_bare());
 
+        // Windows(cmd.exe)无 ${VAR:-missing} 语法:%VAR% 直接展开;测试已显式
+        // set SSH_AUTH_SOCK,两平台断言同一目标值。
+        let cmd = if cfg!(windows) {
+            "echo SSH=%SSH_AUTH_SOCK%"
+        } else {
+            "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""
+        };
         let out = BashTool::default()
-            .execute(
-                ctx,
-                serde_json::json!({"cmd": "echo \"SSH=${SSH_AUTH_SOCK:-missing}\""}),
-            )
+            .execute(ctx, serde_json::json!({"cmd": cmd}))
             .await
             .expect("FullAccess 应允许无沙箱执行并透传 SSH_AUTH_SOCK");
 

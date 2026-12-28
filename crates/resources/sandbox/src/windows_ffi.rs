@@ -842,10 +842,7 @@ mod imp {
 
         // ④ 构造命令行与环境块并 CREATE_SUSPENDED 启动。
         let cmdline = if is_cmd_script {
-            super::build_cmd_script_command_line(
-                command,
-                args.first().map_or("", String::as_str),
-            )
+            super::build_cmd_script_command_line(command, args.first().map_or("", String::as_str))
         } else {
             super::build_command_line(command, args)
         };
