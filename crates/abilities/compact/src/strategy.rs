@@ -83,6 +83,25 @@ pub struct Compactor {
 pub enum TriggerPolicy {
     Fixed(u32),
     WindowRatio(f32),
+    /// 按窗口比例计算并施加绝对 token 封顶（防超大窗口模型触碰长上下文计费悬崖，参考 `goose` `225_000`）。
+    WindowRatioCapped {
+        ratio: f32,
+        abs_cap_tokens: u32,
+    },
+}
+
+/// 按窗口比例与可选绝对上限计算压缩触发阈值（纯函数，跨模块复用）。
+pub fn capped_window_trigger_tokens(window: u32, ratio: f32, abs_cap_tokens: Option<u32>) -> u32 {
+    let clamped_ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio.min(1.0)
+    } else {
+        0.85
+    };
+    let raw = (((window as f64) * (clamped_ratio as f64)) as u32).max(1_024);
+    match abs_cap_tokens {
+        Some(cap) if cap > 0 => raw.min(cap.max(1_024)),
+        _ => raw,
+    }
 }
 
 /// 引擎内部压缩结果。只有 Applied 携带改动后的消息。
@@ -221,6 +240,7 @@ impl Compactor {
         {
             Some(TriggerPolicy::Fixed(_)) => "explicit",
             Some(TriggerPolicy::WindowRatio(_)) => "window_ratio",
+            Some(TriggerPolicy::WindowRatioCapped { .. }) => "window_ratio_capped",
             None => "configured",
         }
     }
@@ -235,12 +255,13 @@ impl Compactor {
         cfg.trigger_tokens = match policy {
             Some(TriggerPolicy::Fixed(value)) => value,
             Some(TriggerPolicy::WindowRatio(ratio)) => {
-                let ratio = if ratio.is_finite() && ratio > 0.0 {
-                    ratio.min(1.0)
-                } else {
-                    0.85
-                };
-                (((window.unwrap_or(128_000) as f64) * (ratio as f64)) as u32).max(1_024)
+                capped_window_trigger_tokens(window.unwrap_or(128_000), ratio, None)
+            }
+            Some(TriggerPolicy::WindowRatioCapped {
+                ratio,
+                abs_cap_tokens,
+            }) => {
+                capped_window_trigger_tokens(window.unwrap_or(128_000), ratio, Some(abs_cap_tokens))
             }
             None => cfg.trigger_tokens,
         };
@@ -1972,5 +1993,22 @@ mod tests {
                 panic!("强制压缩在短会话下应走收紧兜底而非 Noop: {reason}");
             }
         }
+    }
+
+    #[test]
+    fn capped_window_trigger_tokens_respects_abs_cap() {
+        assert_eq!(
+            capped_window_trigger_tokens(1_000_000, 0.85, Some(225_000)),
+            225_000
+        );
+        assert_eq!(
+            capped_window_trigger_tokens(128_000, 0.85, Some(225_000)),
+            108_800
+        );
+        assert_eq!(capped_window_trigger_tokens(500, 0.5, Some(225_000)), 1_024);
+        assert_eq!(
+            capped_window_trigger_tokens(100_000, f32::NAN, None),
+            85_000
+        );
     }
 }

@@ -146,9 +146,13 @@ pub fn collect_full_access_env() -> Vec<(&'static str, String)> {
 /// 工具层读路径校验与 macOS Seatbelt 规则生成共用此列表。
 pub fn candidate_homes() -> Vec<PathBuf> {
     let mut homes = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        homes.push(home.canonicalize().unwrap_or(home));
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(key)
+            && !home.is_empty()
+        {
+            let home = PathBuf::from(home);
+            homes.push(home.canonicalize().unwrap_or(home));
+        }
     }
     #[cfg(target_os = "macos")]
     if let Ok(entries) = std::fs::read_dir("/Users") {
@@ -573,8 +577,53 @@ impl OsSandbox {
 
     /// 构造等价的 Windows AppContainer + Job Object 沙箱执行计划。
     pub fn windows_plan(&self, workspace: &Path) -> crate::windows::WindowsSandboxPlan {
-        let mut grants = vec![workspace.to_path_buf()];
-        grants.extend(self.writable_dirs.iter().cloned());
+        let mut write_grants = vec![workspace.to_path_buf()];
+        write_grants.extend(self.writable_dirs.iter().cloned());
+
+        let mut deny_write_paths: Vec<PathBuf> = Vec::new();
+        for root in &write_grants {
+            for name in DEFAULT_PROTECTED_ENTRIES {
+                if name == ".git" && !self.git_is_protected(root) {
+                    continue;
+                }
+                deny_write_paths.push(root.join(name));
+            }
+            deny_write_paths.push(root.join(".zhuye"));
+        }
+        for requested in &self.protected_paths {
+            let abs = if requested.is_absolute() {
+                requested.clone()
+            } else {
+                workspace.join(requested)
+            };
+            deny_write_paths.push(abs);
+        }
+
+        let mut deny_read_paths: Vec<PathBuf> = Vec::new();
+        for root in &write_grants {
+            for suffix in SENSITIVE_READ_SUFFIXES {
+                let name = suffix.trim_start_matches('/').trim_start_matches('\\');
+                if !name.is_empty() {
+                    let cand = root.join(name);
+                    if cand.exists() {
+                        deny_read_paths.push(cand);
+                    }
+                }
+            }
+        }
+
+        let mut read_grants = Vec::new();
+        if cfg!(windows) {
+            for key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+                if let Some(dir) = std::env::var_os(key) {
+                    let p = PathBuf::from(dir);
+                    if p.is_dir() {
+                        read_grants.push(p);
+                    }
+                }
+            }
+        }
+
         let cfg = crate::windows::WindowsSandboxConfig {
             capabilities: if self.allow_network {
                 vec![
@@ -585,8 +634,14 @@ impl OsSandbox {
                 vec![crate::windows::AppContainerCapability::WorkspaceReadWrite]
             },
             job: crate::windows::JobLimits::default(),
-            read_grants: Vec::new(),
-            write_grants: grants,
+            read_grants,
+            write_grants,
+            workspace: Some(workspace.to_path_buf()),
+            private_temp: None,
+            deny_write_paths,
+            deny_read_paths,
+            strict: self.strict,
+            env: std::collections::BTreeMap::new(),
             allow_network: self.allow_network,
         };
         crate::windows::WindowsSandbox::new(cfg).plan()
@@ -742,7 +797,9 @@ impl OsSandbox {
     pub fn is_active(&self) -> bool {
         matches!(
             self.status(),
-            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
+            OsSandboxStatus::Seatbelt
+                | OsSandboxStatus::Landlock
+                | OsSandboxStatus::WindowsJobObject
         )
     }
 
@@ -805,7 +862,9 @@ impl OsSandbox {
         let status = self.status();
         let verdict = if !matches!(
             status,
-            OsSandboxStatus::Seatbelt | OsSandboxStatus::Landlock
+            OsSandboxStatus::Seatbelt
+                | OsSandboxStatus::Landlock
+                | OsSandboxStatus::WindowsJobObject
         ) {
             PathProtectionVerdict::Unsupported {
                 reason: unsupported_path_protection_reason(status),
@@ -818,11 +877,14 @@ impl OsSandbox {
                 // Seatbelt 支持 deny 规则且后匹配优先 → 可写根内的嵌套
                 // 路径可以真正只读。
                 OsSandboxStatus::Seatbelt => PathProtectionVerdict::Enforced,
+                // Windows AppContainer + 句柄式 ACL 通过 add_deny_write_ace（不含 FILE_DELETE_CHILD）
+                // 强制拒绝写/删受保护子路径（strict 模式下授权失败直接 fail-closed）。
+                OsSandboxStatus::WindowsJobObject => PathProtectionVerdict::Enforced,
                 // Landlock 的规则按位合并,没有按路径撤销的能力。
                 OsSandboxStatus::Landlock => PathProtectionVerdict::Unsupported {
                     reason: LANDLOCK_NESTED_UNSUPPORTED.to_string(),
                 },
-                // 上一分支已排除 Seatbelt/Landlock,此处不可达;
+                // 上一分支已排除 Seatbelt/Landlock/WindowsJobObject,此处不可达;
                 // 仍按「平台无法强制」兜底,不静默宣称成功。
                 _ => PathProtectionVerdict::Unsupported {
                     reason: unsupported_path_protection_reason(status),
@@ -910,15 +972,9 @@ impl OsSandbox {
                 }
                 Ok(())
             }
-            // 修复原因/依据：WindowsJobObject 后端虽已实现 Job/AppContainer 封装，但尚未接入
-            // bash/后台任务/goal-verifier 的执行 spawn 路径，因此不能假定隔离已生效。
-            // strict 模式下必须失败关闭，禁止静默放行无隔离命令；非 strict 模式已在上文放行。
-            OsSandboxStatus::WindowsJobObject => Err(
-                "OS sandbox 尚未接入当前执行路径:Windows Job Object + AppContainer \
-                 后端暂未接入命令执行器(命令不会受文件/网络隔离)；strict 模式下拒绝无沙箱执行。\
-                 如需显式关闭沙箱，设置 ZHUYE_SANDBOX_OS_LEVEL=0 或将 sandbox.strict 设为 false。"
-                    .into(),
-            ),
+            // WindowsJobObject 已接通 bash / 后台任务 / goal-verifier 的 Job + AppContainer
+            // 执行路径（strict 模式下 Profile/SID/ACL 任一失败由 windows_ffi fail-closed 拦截）。
+            OsSandboxStatus::WindowsJobObject => Ok(()),
             OsSandboxStatus::NoBackend => Err(format!(
                 "OS sandbox 后端不可用(平台:{});拒绝裸执行。\
                  在 macOS 需 /usr/bin/sandbox-exec;在 Linux 需 Landlock ABI v3(>= 6.2)。",
@@ -1801,9 +1857,10 @@ mod tests {
     /// Windows runner 上才红」的盲区(上游 CI 的跨平台 job 不跑本 crate
     /// 的全部测试,桌面端 CI 才覆盖 Windows)。
     #[test]
-    fn windows_backend_reports_unsupported_until_spawn_path_wired() {
+    fn windows_backend_enforces_path_protection_once_wired() {
         let workspace = std::env::temp_dir().join("zhuye-pp-win-ws");
         let outside = std::env::temp_dir().join("zhuye-pp-win-target");
+        let inside = workspace.join("secret.key");
         let sandbox = OsSandbox {
             enabled: true,
             writable_dirs: Vec::new(),
@@ -1816,28 +1873,28 @@ mod tests {
             backend: OsSandboxStatus::WindowsJobObject,
             ..Default::default()
         }
-        .with_protected_paths([outside.clone()], false);
+        .with_protected_paths([outside.clone(), inside.clone()], true);
 
         let report = sandbox.path_protection_report(&workspace);
-        let target = report
+        let out_item = report
             .iter()
-            .find(|item| item.explicit)
-            .expect("显式受保护路径必须在报告里");
-        assert!(
-            matches!(target.verdict, PathProtectionVerdict::Unsupported { .. }),
-            "Windows 后端未接入执行路径时不得宣称已强制只读:{target:?}"
+            .find(|item| item.requested == outside)
+            .expect("工作区外显式受保护路径必须在报告里");
+        assert_eq!(
+            out_item.verdict,
+            PathProtectionVerdict::EnforcedByDefault,
+            "AppContainer 默认不授予工作区外写 ACL:{out_item:?}"
         );
-        // 原因说明要如实点出「未接入 spawn 路径」,不能写成「无可用后端」
-        // (后端存在) —— 宿主据此判断能力边界。
-        let reason = match &target.verdict {
-            PathProtectionVerdict::Unsupported { reason } => reason.clone(),
-            _ => String::new(),
-        };
-        assert!(reason.contains("未接入 bash spawn 路径"), "{reason}");
-
-        // 宿主强制要求只读而平台做不到 → 必须失败关闭(绝不无保护执行)。
-        let strict = sandbox.with_protected_paths([outside], true);
-        assert!(strict.enforce_protected_paths(&workspace).is_err());
+        let in_item = report
+            .iter()
+            .find(|item| item.requested == inside)
+            .expect("工作区内显式受保护路径必须在报告里");
+        assert_eq!(
+            in_item.verdict,
+            PathProtectionVerdict::Enforced,
+            "Windows 句柄式 ACL 拒绝可写根内受保护路径:{in_item:?}"
+        );
+        assert!(sandbox.enforce_protected_paths(&workspace).is_ok());
     }
 
     /// 可写根**内**的嵌套路径:macOS Seatbelt 能强制只读,Linux Landlock
@@ -2198,22 +2255,18 @@ mod tests {
     /// 沙箱可用(见 `enforce_or_fail` 文档),降级断言必须按平台分叉,与
     /// `enforce_or_fail_non_strict_respects_platform_policy` 同口径。
     #[test]
-    fn windows_backend_strict_mode_fails_closed_until_spawn_path_wired() {
-        // Windows Job Object 后端在尚未接入 bash/后台任务/goal-verifier 执行路径前，
-        // strict 模式下必须失败关闭，禁止静默放行无隔离命令；非 strict 模式才允许降级。
+    fn windows_backend_wired_passes_enforce_or_fail() {
         let strict_win = OsSandbox {
             enabled: true,
             strict: true,
             backend: OsSandboxStatus::WindowsJobObject,
             ..Default::default()
         };
-        let err = strict_win
-            .enforce_or_fail()
-            .expect_err("Windows 后端未接入执行路径时 strict 模式必须失败关闭");
         assert!(
-            err.contains("Windows") && err.contains("ZHUYE_SANDBOX_OS_LEVEL=0"),
-            "错误信息应诚实说明 Windows 状态与关闭沙箱方法: {err}"
+            strict_win.enforce_or_fail().is_ok(),
+            "WindowsJobObject 接线后 strict 模式应放行至 windows_ffi fail-closed 执行器"
         );
+        assert!(strict_win.is_active());
 
         let non_strict_win = OsSandbox {
             enabled: true,
@@ -2221,14 +2274,7 @@ mod tests {
             backend: OsSandboxStatus::WindowsJobObject,
             ..Default::default()
         };
-        // 非 strict 降级仅在非 Linux 平台生效;Linux 一律要求沙箱可用,未接入的
-        // Windows 后端同样拒绝执行。
-        let non_strict_ok = non_strict_win.enforce_or_fail().is_ok();
-        assert_eq!(
-            non_strict_ok,
-            !cfg!(target_os = "linux"),
-            "非 strict 模式仅允许在非 Linux 平台按显式策略降级(Linux 一律要求沙箱可用)"
-        );
+        assert!(non_strict_win.enforce_or_fail().is_ok());
     }
 
     #[test]

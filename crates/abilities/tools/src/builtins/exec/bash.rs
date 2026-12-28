@@ -42,7 +42,25 @@ use zhuye_protocol::{PermissionMode, RiskLevel};
 /// 每个流(stdout 或 stderr)在截断前最多捕获的字节数。
 const OUTPUT_LIMIT: usize = 100 * 1024;
 
+#[cfg(not(windows))]
 const ENV_WHITELIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"];
+
+#[cfg(windows)]
+const ENV_WHITELIST: &[&str] = &[
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "LANG",
+    "LC_ALL",
+];
 
 /// v1.7 持久 cwd:sentinel 行前缀基座。每次执行拼接随机 nonce（防止命令输出伪造状态行）。
 const SENTINEL_BASE: &str = "__ZHUYE_STATE_";
@@ -50,6 +68,18 @@ const SENTINEL_BASE: &str = "__ZHUYE_STATE_";
 /// 生成单次 bash 调用专用的随机 sentinel 前缀。
 fn new_sentinel_prefix() -> String {
     format!("{SENTINEL_BASE}{}__ ", uuid::Uuid::new_v4().simple())
+}
+
+/// 判断 shell 回报的 `$PWD` / `%CD%` 是否为合法绝对路径（兼容 POSIX 与 Windows 盘符/UNC）。
+fn is_absolute_shell_cwd(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// 持久 shell 状态的工作目录。`BashTool` 实例按注册周期存活
@@ -537,16 +567,22 @@ impl Tool for BashTool {
             .stdin(Stdio::null())
             .kill_on_drop(true);
 
+        #[cfg(windows)]
+        let mut collected_env = std::collections::BTreeMap::new();
         for key in ENV_WHITELIST {
             if zhuye_sandbox::is_sensitive_env_key(key) {
                 continue;
             }
             if let Ok(v) = std::env::var(key) {
+                #[cfg(windows)]
+                collected_env.insert((*key).to_string(), v.clone());
                 command.env(key, v);
             }
         }
         if full_access_bare {
             for (key, v) in zhuye_sandbox::collect_full_access_env() {
+                #[cfg(windows)]
+                collected_env.insert(key.clone(), v.clone());
                 command.env(key, v);
             }
         }
@@ -564,12 +600,21 @@ impl Tool for BashTool {
                 Ok(proxy) => {
                     for (k, v) in proxy.env_pairs() {
                         if v.is_empty() {
+                            #[cfg(windows)]
+                            collected_env.remove(&k);
                             command.env_remove(k);
                         } else {
+                            #[cfg(windows)]
+                            collected_env.insert(k.clone(), v.clone());
                             command.env(k, v);
                         }
                     }
                     // 修复原因/依据：确保无论上游环境或 full_access_env 是否带 NO_PROXY，都不会绕过本地代理。
+                    #[cfg(windows)]
+                    {
+                        collected_env.remove("NO_PROXY");
+                        collected_env.remove("no_proxy");
+                    }
                     command.env_remove("NO_PROXY").env_remove("no_proxy");
                     Some(proxy)
                 }
@@ -587,63 +632,147 @@ impl Tool for BashTool {
             None
         };
 
-        let mut child = match crate::execution::child_process::GroupedChild::spawn(&mut command) {
-            Ok(c) => c,
-            // 已请求 Linux 沙箱时，安装失败绝不能退回裸执行。
-            Err(e) if landlock_applied => {
-                let reason = format!(
-                    "Linux sandboxed spawn 失败({e});无法验证所需的沙箱或断网策略，拒绝无沙箱执行。"
-                );
-                error!(
-                    cmd,
-                    error = %e,
-                    "sandbox fail-closed; refusing to retry without sandbox"
-                );
-                return Err(ToolError::SandboxUnavailable { reason });
-            }
-            Err(e) => {
-                return Err(ToolError::from(e));
-            }
-        };
-        let mut stdout = child.take_stdout();
-        let mut stderr = child.take_stderr();
-        let kill_on_cancel = ctx.cancel.clone();
-        // v1.4 A3:有进度回调时逐行流式上报(经 queue 转发为
-        // ToolCallOutputDelta),无回调时保持原 read_to_end 路径不变。
-        let progress = ctx.progress.clone();
-        // 等待期间保留直接子进程句柄，确保清理进程组时 PID 尚未被回收重用。
-        let result = tokio::select! {
-            biased;
-            _ = kill_on_cancel.cancelled() => None,
-            result = tokio::time::timeout(timeout, async {
-                let stdout_fut = drain_pipe(stdout.as_mut(), progress.as_ref(), false, &sentinel_prefix);
-                let stderr_fut = drain_pipe(stderr.as_mut(), progress.as_ref(), true, &sentinel_prefix);
-                let (out_bytes, err_bytes) = tokio::join!(stdout_fut, stderr_fut);
-                let status = child.wait().await;
-                (out_bytes, err_bytes, status)
-            }) => Some(result),
-        };
-
-        let (out_bytes, err_bytes, stdout_truncated, stderr_truncated, exit_code) = match result {
-            None => {
-                child.terminate();
-                let _ = child.wait().await;
-                (Vec::new(), Vec::new(), false, false, -1)
-            }
-            Some(Ok(((out, out_truncated), (err, err_truncated), status))) => (
-                out,
-                err,
-                out_truncated,
-                err_truncated,
-                status.ok().and_then(|s| s.code()).unwrap_or(-1),
-            ),
-            Some(Err(_)) => {
-                warn!(cmd, "bash tool timed out");
-                child.terminate();
-                let _ = child.wait().await;
+        #[cfg(windows)]
+        let (out_bytes, err_bytes, stdout_truncated, stderr_truncated, exit_code) = if matches!(
+            sandbox.status(),
+            zhuye_sandbox::OsSandboxStatus::WindowsJobObject
+        ) {
+            let _ = landlock_applied;
+            let mut win_plan = sandbox.windows_plan(&workspace);
+            win_plan.env = collected_env;
+            let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+            let cancel_clone = ctx.cancel.clone();
+            let res = zhuye_sandbox::windows_ffi::run_windows_cmd_captured(
+                &win_plan,
+                &shell,
+                &cmd,
+                &workspace,
+                timeout,
+                OUTPUT_LIMIT,
+                move || cancel_clone.is_cancelled(),
+            )
+            .await
+            .map_err(|e| ToolError::SandboxUnavailable {
+                reason: format!("Windows sandbox spawn failed: {e}"),
+            })?;
+            if res.timed_out {
                 return Err(ToolError::Timeout {
                     elapsed_ms: timeout_ms,
                 });
+            }
+            (
+                res.stdout,
+                res.stderr,
+                res.stdout_truncated,
+                res.stderr_truncated,
+                res.exit_code,
+            )
+        } else {
+            let mut child = match crate::execution::child_process::GroupedChild::spawn(&mut command)
+            {
+                Ok(c) => c,
+                Err(e) => return Err(ToolError::from(e)),
+            };
+            let mut stdout = child.take_stdout();
+            let mut stderr = child.take_stderr();
+            let kill_on_cancel = ctx.cancel.clone();
+            let progress = ctx.progress.clone();
+            let result = tokio::select! {
+                biased;
+                _ = kill_on_cancel.cancelled() => None,
+                result = tokio::time::timeout(timeout, async {
+                    let stdout_fut = drain_pipe(stdout.as_mut(), progress.as_ref(), false, &sentinel_prefix);
+                    let stderr_fut = drain_pipe(stderr.as_mut(), progress.as_ref(), true, &sentinel_prefix);
+                    let (out_bytes, err_bytes) = tokio::join!(stdout_fut, stderr_fut);
+                    let status = child.wait().await;
+                    (out_bytes, err_bytes, status)
+                }) => Some(result),
+            };
+            match result {
+                None => {
+                    child.terminate();
+                    let _ = child.wait().await;
+                    (Vec::new(), Vec::new(), false, false, -1)
+                }
+                Some(Ok(((out, out_truncated), (err, err_truncated), status))) => (
+                    out,
+                    err,
+                    out_truncated,
+                    err_truncated,
+                    status.ok().and_then(|s| s.code()).unwrap_or(-1),
+                ),
+                Some(Err(_)) => {
+                    warn!(cmd, "bash tool timed out");
+                    child.terminate();
+                    let _ = child.wait().await;
+                    return Err(ToolError::Timeout {
+                        elapsed_ms: timeout_ms,
+                    });
+                }
+            }
+        };
+
+        #[cfg(not(windows))]
+        let (out_bytes, err_bytes, stdout_truncated, stderr_truncated, exit_code) = {
+            let mut child = match crate::execution::child_process::GroupedChild::spawn(&mut command)
+            {
+                Ok(c) => c,
+                // 已请求 Linux 沙箱时，安装失败绝不能退回裸执行。
+                Err(e) if landlock_applied => {
+                    let reason = format!(
+                        "Linux sandboxed spawn 失败({e});无法验证所需的沙箱或断网策略，拒绝无沙箱执行。"
+                    );
+                    error!(
+                        cmd,
+                        error = %e,
+                        "sandbox fail-closed; refusing to retry without sandbox"
+                    );
+                    return Err(ToolError::SandboxUnavailable { reason });
+                }
+                Err(e) => {
+                    return Err(ToolError::from(e));
+                }
+            };
+            let mut stdout = child.take_stdout();
+            let mut stderr = child.take_stderr();
+            let kill_on_cancel = ctx.cancel.clone();
+            // v1.4 A3:有进度回调时逐行流式上报(经 queue 转发为
+            // ToolCallOutputDelta),无回调时保持原 read_to_end 路径不变。
+            let progress = ctx.progress.clone();
+            // 等待期间保留直接子进程句柄，确保清理进程组时 PID 尚未被回收重用。
+            let result = tokio::select! {
+                biased;
+                _ = kill_on_cancel.cancelled() => None,
+                result = tokio::time::timeout(timeout, async {
+                    let stdout_fut = drain_pipe(stdout.as_mut(), progress.as_ref(), false, &sentinel_prefix);
+                    let stderr_fut = drain_pipe(stderr.as_mut(), progress.as_ref(), true, &sentinel_prefix);
+                    let (out_bytes, err_bytes) = tokio::join!(stdout_fut, stderr_fut);
+                    let status = child.wait().await;
+                    (out_bytes, err_bytes, status)
+                }) => Some(result),
+            };
+
+            match result {
+                None => {
+                    child.terminate();
+                    let _ = child.wait().await;
+                    (Vec::new(), Vec::new(), false, false, -1)
+                }
+                Some(Ok(((out, out_truncated), (err, err_truncated), status))) => (
+                    out,
+                    err,
+                    out_truncated,
+                    err_truncated,
+                    status.ok().and_then(|s| s.code()).unwrap_or(-1),
+                ),
+                Some(Err(_)) => {
+                    warn!(cmd, "bash tool timed out");
+                    child.terminate();
+                    let _ = child.wait().await;
+                    return Err(ToolError::Timeout {
+                        elapsed_ms: timeout_ms,
+                    });
+                }
             }
         };
         // 显式释放 Seatbelt 临时 .sb profile 守卫。
@@ -659,12 +788,11 @@ impl Tool for BashTool {
         let shell_state = state_out.or(state_err);
         let exit_code = shell_state.as_ref().map_or(exit_code, |(rc, _)| *rc);
 
-        // v1.7:最终 cwd 写回持久状态(仅接受绝对路径;`$PWD` 为空或相对
-        // 视为异常,保持旧值)。
+        // v1.7:最终 cwd 写回持久状态(兼容 POSIX 与 Windows 盘符绝对路径)。
         let final_cwd: Option<String> = shell_state
             .as_ref()
             .map(|(_, c)| c.clone())
-            .filter(|c| c.starts_with('/'));
+            .filter(|c| is_absolute_shell_cwd(c));
         if let Some(cwd) = &final_cwd {
             self.shell_cwd
                 .lock()
@@ -1885,19 +2013,29 @@ mod tests {
         }
 
         let assert_blocked_or_sandboxed = |res: Result<ToolOutput, ToolError>, label: &str| {
-            // 修复原因/依据：Windows 目前 OsSandbox 处于 WindowsJobObject 占位状态且 spawn
-            // 隔离尚未接线，ForceSandbox(strict=true) 会 fail-closed 返回 SandboxUnavailable，
-            // 同样证明已被拦截而绝未回退裸执行（对齐 bash_fail_closed_when_strict_and_no_backend）。
+            // 修复原因/依据：Windows 已接通 Job Object + AppContainer 隔离路径；若当前 Windows
+            // 宿主不支持 AppContainer/ACL/嵌套 Job，strict 模式仍 fail-closed 返回 SandboxUnavailable，
+            // 两种情形均确保绝未裸跑并剥离 SSH_AUTH_SOCK。
             if cfg!(target_os = "windows") {
                 match res {
                     Err(ToolError::SandboxUnavailable { reason }) => {
                         assert!(
                             !reason.is_empty(),
-                            "{label} 在 Windows strict 沙箱回退时 reason 不应为空"
+                            "{label} 在 Windows strict 沙箱失败关闭时 reason 不应为空"
+                        );
+                    }
+                    Ok(out) => {
+                        let text = match &out.content[0] {
+                            zhuye_protocol::ContentBlock::Text { text } => text.clone(),
+                            _ => panic!("expected text"),
+                        };
+                        assert!(
+                            !text.contains("secret-sock"),
+                            "{label} 在 Windows 沙箱执行时不得泄露 SSH_AUTH_SOCK: {text}"
                         );
                     }
                     other => panic!(
-                        "{label} 在 Windows strict 沙箱应 fail-closed 返回 SandboxUnavailable，得到: {other:?}"
+                        "{label} 在 Windows strict 沙箱应隔离执行或 fail-closed，得到: {other:?}"
                     ),
                 }
             } else {

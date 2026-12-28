@@ -143,6 +143,15 @@ pub struct NodePolicy {
     /// 失败时的处理:继续 / 中止 / 走错误分支。
     #[serde(default)]
     pub on_error: NodeErrorPolicy,
+    /// 重试初始退避毫秒数（`None` = 默认 100ms）。
+    #[serde(default)]
+    pub retry_initial_ms: Option<u64>,
+    /// 重试最大退避毫秒数（`None` = 默认 30_000ms）。
+    #[serde(default)]
+    pub retry_max_ms: Option<u64>,
+    /// 命中即中止重试的不可重试错误特征子串（小写不敏感匹配）。
+    #[serde(default)]
+    pub non_retryable_errors: Vec<String>,
 }
 
 impl Default for NodePolicy {
@@ -152,6 +161,9 @@ impl Default for NodePolicy {
             timeout_secs: None,
             cacheable: false,
             on_error: NodeErrorPolicy::Abort,
+            retry_initial_ms: None,
+            retry_max_ms: None,
+            non_retryable_errors: Vec::new(),
         }
     }
 }

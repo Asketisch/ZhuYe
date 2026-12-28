@@ -130,6 +130,8 @@ pub struct PolicyConfig {
     pub deny_labels: Vec<RiskLabel>,
     /// 无人值守:Ask → Deny(定时任务无人应答不挂死)。
     pub unattended: bool,
+    /// 禁止被通配符（如 `*`）`Allow` 规则放行的显式高危工具/动作清单（参考 `opencode explicitActions`）。
+    pub explicit_actions: Vec<String>,
 }
 
 impl Default for PolicyConfig {
@@ -140,6 +142,7 @@ impl Default for PolicyConfig {
             self_protection: true,
             deny_labels: vec![RiskLabel::CredentialExport, RiskLabel::PrivilegeEscalation],
             unattended: false,
+            explicit_actions: Vec::new(),
         }
     }
 }
@@ -257,6 +260,32 @@ impl PolicyEngine {
             };
         }
 
+        // 5b. 显式高危动作禁止被通配 `*` Allow 放行（参考 `opencode explicitActions`）。
+        if action == RuleMatch::Allow
+            && self
+                .config
+                .explicit_actions
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(tool_name))
+            && !rules.iter().any(|r| {
+                r.action == crate::rules::PermissionAction::Allow
+                    && r.tool_glob.is_none()
+                    && r.tool.eq_ignore_ascii_case(tool_name)
+            })
+        {
+            return if self.config.unattended {
+                Decision {
+                    action: RuleMatch::Deny,
+                    reason: DecisionReason::UnattendedAskDenied,
+                }
+            } else {
+                Decision {
+                    action: RuleMatch::Ask,
+                    reason: DecisionReason::ControlPlaneSelfProtection,
+                }
+            };
+        }
+
         // 6. 常规结果。
         let reason = if action == RuleMatch::NoMatch {
             DecisionReason::NoMatch
@@ -265,6 +294,129 @@ impl PolicyEngine {
         };
         Decision { action, reason }
     }
+
+    /// 组合主策略与「记住允许」fallback 层：仅当主裁决为 `Ask`/`NoMatch` 时才采纳 fallback，
+    /// 绝不覆盖主层显式的 `Allow` 或 `Deny`（参考 `opencode policy.ts` 双语义代数）。
+    pub fn evaluate_with_fallback(
+        &self,
+        primary_rules: &[PermissionRule],
+        fallback_rules: &[PermissionRule],
+        tool_name: &str,
+        bash_command: Option<&str>,
+        resource: Option<&str>,
+    ) -> Decision {
+        let primary = self.evaluate(primary_rules, tool_name, bash_command, resource);
+        if matches!(primary.action, RuleMatch::Allow | RuleMatch::Deny) {
+            return primary;
+        }
+        // 修复原因/依据：控制面自保护与 explicit_actions 强制降级的 Ask 严禁被 fallback“记住允许”吞掉。
+        if primary.action == RuleMatch::Ask && primary.reason != DecisionReason::Rule {
+            return primary;
+        }
+        let fb = self.evaluate(fallback_rules, tool_name, bash_command, resource);
+        if matches!(fb.action, RuleMatch::Allow | RuleMatch::Deny) {
+            // 若主层无人值守且 fallback 降级为 Ask，保持主层 Deny 语义。
+            if self.config.unattended && fb.action == RuleMatch::Ask {
+                return Decision {
+                    action: RuleMatch::Deny,
+                    reason: DecisionReason::UnattendedAskDenied,
+                };
+            }
+            return fb;
+        }
+        primary
+    }
+
+    /// 静态过近似判定某工具是否对所有资源恒为 `Deny`（供 `core` 在 `ModelCall` 前剔除工具表）。
+    pub fn is_action_denied(&self, rules: &[PermissionRule], tool_name: &str) -> bool {
+        let has_unconditional_deny = rules.iter().any(|r| {
+            r.action == crate::rules::PermissionAction::Deny
+                && r.shell_pattern.is_none()
+                && r.resource_glob.is_none()
+                && match r.tool_glob.as_deref() {
+                    Some(glob) => glob == "*" || glob.eq_ignore_ascii_case(tool_name),
+                    None => r.tool.eq_ignore_ascii_case(tool_name),
+                }
+        });
+        if !has_unconditional_deny {
+            return false;
+        }
+        match self.config.precedence {
+            Precedence::DenyWins => true,
+            Precedence::FirstMatch | Precedence::LastMatch => {
+                self.evaluate(rules, tool_name, None, None).action == RuleMatch::Deny
+            }
+        }
+    }
+}
+
+/// 禁止持久化为“始终允许”的过宽 shell 命令前缀（参考 `codex exec_policy.rs:64-153`）。
+pub const BANNED_PREFIX_SUGGESTIONS: &[&str] = &[
+    "bash -c",
+    "sh -c",
+    "zsh -c",
+    "cmd /c",
+    "cmd.exe /c",
+    "pwsh -command",
+    "powershell -command",
+    "python -c",
+    "python3 -c",
+    "node -e",
+    "npm run",
+    "git",
+    "rm",
+    "sudo",
+    "env",
+];
+
+/// 判断拟保存的 shell 审批前缀是否过宽（禁止持久化为“记住允许”）。
+pub fn is_banned_prefix_suggestion(prefix: &str) -> bool {
+    let norm = prefix
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    BANNED_PREFIX_SUGGESTIONS.contains(&norm.as_str())
+}
+
+/// 校验并提取用于持久化 URL 白名单规则的 `scheme://host[:port]`（拒绝通配符与 `user@host` 欺骗）。
+pub fn sanitize_url_rule_site(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let (scheme, rest) = s.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('*')
+        || authority.contains('?')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+/// 计算分级规则优先级编码 `tier * 1000 + priority`（强制 `priority <= 999`，防低层规则越级覆盖管理员规则）。
+pub fn effective_rule_priority(tier: u8, priority: u16) -> Result<u32, String> {
+    if priority > 999 {
+        return Err(format!(
+            "rule priority must be within 0..=999, got {priority}"
+        ));
+    }
+    Ok(u32::from(tier) * 1000 + u32::from(priority))
+}
+
+/// 计算 Trusted Folders 规范化有效作用域路径长度（修复 `gemini-cli trust.ts` 用原始长度比较的漏洞）。
+pub fn canonical_trust_scope_len(path: &std::path::Path) -> usize {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() { 1 } else { trimmed.len() }
 }
 
 /// FirstMatch:第一条命中的规则(含 Deny —— 与 DenyWins 的差别是
@@ -690,6 +842,69 @@ mod tests {
             e.evaluate(&[rule("Bash", PermissionAction::Allow)], "Bash", None, None)
                 .action,
             RuleMatch::Allow
+        );
+    }
+
+    #[test]
+    fn fallback_never_overrides_primary_deny_or_self_protection_ask() {
+        let e = PolicyEngine::new(PolicyConfig {
+            deny_labels: Vec::new(),
+            explicit_actions: vec!["deploy_prod".into()],
+            ..Default::default()
+        });
+        let primary_deny = vec![rule("Bash", PermissionAction::Deny)];
+        let allow_all = vec![PermissionRule {
+            tool: String::new(),
+            action: PermissionAction::Allow,
+            tool_glob: Some("*".into()),
+            shell_pattern: None,
+            resource_glob: None,
+        }];
+        assert_eq!(
+            e.evaluate_with_fallback(&primary_deny, &allow_all, "Bash", None, None)
+                .action,
+            RuleMatch::Deny
+        );
+        // explicit_actions 禁止被通配 `*` Allow 放行。
+        let wildcard_res = e.evaluate(&allow_all, "deploy_prod", None, None);
+        assert_eq!(wildcard_res.action, RuleMatch::Ask);
+        assert_eq!(
+            e.evaluate_with_fallback(&allow_all, &allow_all, "deploy_prod", None, None)
+                .action,
+            RuleMatch::Ask
+        );
+        // 精确 allow 才放行。
+        assert_eq!(
+            e.evaluate(
+                &[rule("deploy_prod", PermissionAction::Allow)],
+                "deploy_prod",
+                None,
+                None
+            )
+            .action,
+            RuleMatch::Allow
+        );
+        // 无条件 Deny 静态裁剪。
+        assert!(e.is_action_denied(&primary_deny, "Bash"));
+        assert!(!e.is_action_denied(&primary_deny, "Read"));
+    }
+
+    #[test]
+    fn banned_prefix_url_site_priority_and_trust_scope_guards() {
+        assert!(is_banned_prefix_suggestion("  BASH   -c "));
+        assert!(is_banned_prefix_suggestion("git"));
+        assert!(!is_banned_prefix_suggestion("cargo test"));
+        assert_eq!(
+            sanitize_url_rule_site("https://Example.COM:8443/path?x=1"),
+            Some("https://example.com:8443".into())
+        );
+        assert_eq!(sanitize_url_rule_site("https://user@evil.com/x"), None);
+        assert_eq!(sanitize_url_rule_site("https://*.example.com/"), None);
+        assert_eq!(effective_rule_priority(3, 10), Ok(3010));
+        assert!(effective_rule_priority(1, 1000).is_err());
+        assert_eq!(
+            canonical_trust_scope_len(std::path::Path::new("/a/b/c///")),
+            canonical_trust_scope_len(std::path::Path::new("/a/b/c"))
         );
     }
 }

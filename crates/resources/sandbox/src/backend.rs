@@ -23,6 +23,8 @@ pub struct SandboxLaunch {
     pub apply_landlock: bool,
     /// 是否在 Unix 子进程执行前安装 `FD_CLOEXEC` / `RLIMIT_CORE=0` / `PR_SET_DUMPABLE=0` 护栏。
     pub apply_unix_hardening: bool,
+    /// 是否走 Windows Job Object + AppContainer (`windows_ffi::spawn_sandboxed_*`) 隔离执行路径。
+    pub use_windows_job: bool,
 }
 
 /// 各平台 OS 沙箱后端统一接口。
@@ -90,6 +92,7 @@ impl SandboxBackend for SeatbeltBackend {
             seatbelt_profile,
             apply_landlock: false,
             apply_unix_hardening: true,
+            use_windows_job: false,
         })
     }
 }
@@ -119,11 +122,12 @@ impl SandboxBackend for LandlockBackend {
             seatbelt_profile: None,
             apply_landlock: true,
             apply_unix_hardening: true,
+            use_windows_job: false,
         })
     }
 }
 
-/// Windows AppContainer + Job Object 计划/守卫后端（在 bash 执行器显式接通 Win32 spawn 前保持 fail-closed）。
+/// Windows AppContainer + Job Object 隔离后端（已接通 `windows_ffi::spawn_sandboxed_cmd_with_stdio`）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsBackend;
 
@@ -142,11 +146,8 @@ impl SandboxBackend for WindowsBackend {
         _workspace: &Path,
         shell_cmd: &str,
     ) -> std::io::Result<SandboxLaunch> {
-        if sandbox.strict {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                sandbox.enforce_or_fail().unwrap_err_or_msg(),
-            ));
+        if let Err(reason) = sandbox.enforce_or_fail() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason));
         }
         #[cfg(windows)]
         let launch = SandboxLaunch {
@@ -155,6 +156,7 @@ impl SandboxBackend for WindowsBackend {
             seatbelt_profile: None,
             apply_landlock: false,
             apply_unix_hardening: false,
+            use_windows_job: true,
         };
         #[cfg(not(windows))]
         let launch = SandboxLaunch {
@@ -163,21 +165,9 @@ impl SandboxBackend for WindowsBackend {
             seatbelt_profile: None,
             apply_landlock: false,
             apply_unix_hardening: true,
+            use_windows_job: false,
         };
         Ok(launch)
-    }
-}
-
-trait EnforceErrExt {
-    fn unwrap_err_or_msg(self) -> String;
-}
-
-impl EnforceErrExt for Result<(), String> {
-    fn unwrap_err_or_msg(self) -> String {
-        match self {
-            Ok(()) => "windows sandbox enforcement unsupported on this spawn path".to_string(),
-            Err(msg) => msg,
-        }
     }
 }
 
@@ -208,6 +198,7 @@ impl SandboxBackend for PassthroughBackend {
             seatbelt_profile: None,
             apply_landlock: false,
             apply_unix_hardening: cfg!(unix),
+            use_windows_job: false,
         })
     }
 }
@@ -288,7 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_backend_matches_status_and_respects_windows_fail_closed() {
+    fn resolve_backend_matches_status_and_propagates_windows_plan() {
         let win = OsSandbox {
             enabled: true,
             strict: true,
@@ -297,9 +288,14 @@ mod tests {
         };
         let backend = resolve_backend(win.status());
         assert_eq!(backend.kind(), OsSandboxStatus::WindowsJobObject);
-        assert!(backend.enforce(&win).is_err());
+        assert!(
+            backend.enforce(&win).is_ok(),
+            "WindowsJobObject 接线后 enforce 应返回 Ok"
+        );
         let plan = backend.windows_plan(&win, Path::new("/tmp/ws"));
         assert!(!plan.allow_network);
+        assert!(plan.strict);
+        assert_eq!(plan.workspace.as_deref(), Some(Path::new("/tmp/ws")));
     }
 
     #[cfg(unix)]

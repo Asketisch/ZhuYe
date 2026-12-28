@@ -236,6 +236,7 @@ mod tests {
                 deny_labels: Vec::new(),
                 self_protection: false,
                 unattended: false,
+                ..Default::default()
             }),
         );
         assert_eq!(

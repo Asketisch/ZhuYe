@@ -687,6 +687,8 @@ pub fn spawn_command(
     } = spec;
     let id = format!("bg-{}", uuid_stub_like());
     let task_cancel = session_cancel.child_token();
+    #[cfg(windows)]
+    let display_for_win = display.clone();
     queue.register_with_cancel(id.clone(), "bash", display, task_cancel.clone());
     let id_for_task = id.clone();
     let q = queue;
@@ -731,18 +733,39 @@ pub fn spawn_command(
         }
         #[cfg(target_os = "macos")]
         let _ = &sandbox;
+        #[cfg(not(windows))]
+        const BG_ENV_WHITELIST: &[&str] =
+            &["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"];
         #[cfg(windows)]
-        let _ = (landlock, &sandbox);
-        for key in ["PATH", "HOME", "LANG", "LC_ALL", "USER", "SHELL", "TMPDIR"] {
+        const BG_ENV_WHITELIST: &[&str] = &[
+            "PATH",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+        ];
+        #[cfg(windows)]
+        let mut collected_env = std::collections::BTreeMap::new();
+        for key in BG_ENV_WHITELIST {
             if zhuye_sandbox::is_sensitive_env_key(key) {
                 continue;
             }
             if let Ok(v) = std::env::var(key) {
+                #[cfg(windows)]
+                collected_env.insert((*key).to_string(), v.clone());
                 command.env(key, v);
             }
         }
         if full_access_bare {
             for (key, v) in zhuye_sandbox::collect_full_access_env() {
+                #[cfg(windows)]
+                collected_env.insert(key.clone(), v.clone());
                 command.env(key, v);
             }
         }
@@ -759,12 +782,21 @@ pub fn spawn_command(
                 Ok(proxy) => {
                     for (k, v) in proxy.env_pairs() {
                         if v.is_empty() {
+                            #[cfg(windows)]
+                            collected_env.remove(&k);
                             command.env_remove(k);
                         } else {
+                            #[cfg(windows)]
+                            collected_env.insert(k.clone(), v.clone());
                             command.env(k, v);
                         }
                     }
                     // 修复原因/依据：确保后台 bash 同样彻底清除 NO_PROXY/no_proxy，与前台 BashTool 对齐。
+                    #[cfg(windows)]
+                    {
+                        collected_env.remove("NO_PROXY");
+                        collected_env.remove("no_proxy");
+                    }
                     command.env_remove("NO_PROXY").env_remove("no_proxy");
                     Some(proxy)
                 }
@@ -783,6 +815,65 @@ pub fn spawn_command(
         } else {
             None
         };
+        #[cfg(windows)]
+        if matches!(
+            sandbox.status(),
+            zhuye_sandbox::OsSandboxStatus::WindowsJobObject
+        ) {
+            let _ = landlock;
+            let mut win_plan = sandbox.windows_plan(&cwd);
+            win_plan.env = collected_env;
+            let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+            let cancel_clone = task_cancel.clone();
+            match zhuye_sandbox::windows_ffi::run_windows_cmd_captured(
+                &win_plan,
+                &shell,
+                &display_for_win,
+                &cwd,
+                std::time::Duration::from_secs(3600),
+                BG_OUTPUT_LIMIT,
+                move || cancel_clone.is_cancelled(),
+            )
+            .await
+            {
+                Ok(res) if res.cancelled => {
+                    if session_cancel.is_cancelled() {
+                        q.fail_with_code(&id, Some(-1), "[cancelled] 会话关闭,后台任务被终止");
+                    } else {
+                        q.mark_killed_if_not_terminal(&id);
+                    }
+                }
+                Ok(res) => {
+                    let mut text = String::from_utf8_lossy(&res.stdout).to_string();
+                    if !res.stderr.is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&format!(
+                            "stderr:\n{}",
+                            String::from_utf8_lossy(&res.stderr)
+                        ));
+                    }
+                    if text.len() > BG_OUTPUT_LIMIT {
+                        zhuye_protocol::truncate_string_in_place(&mut text, BG_OUTPUT_LIMIT);
+                        text.push_str("\n... [truncated]");
+                    }
+                    text.push_str(&format!("\n[exit_code: {}]", res.exit_code));
+                    if res.exit_code == 0 {
+                        q.complete_with_code(&id, Some(res.exit_code), text);
+                    } else {
+                        q.fail_with_code(&id, Some(res.exit_code), text);
+                    }
+                }
+                Err(e) => {
+                    q.fail(&id, format!("Windows sandbox spawn failed: {e}"));
+                }
+            }
+            if let Some(p) = seatbelt_profile {
+                let _ = std::fs::remove_file(p);
+            }
+            return;
+        }
         // 与前台一致，Linux 沙箱安装失败时不能重试裸命令。
         let child = match zhuye_tools::child_process::GroupedChild::spawn(&mut command) {
             Ok(c) => c,

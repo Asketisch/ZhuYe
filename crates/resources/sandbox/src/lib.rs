@@ -41,6 +41,8 @@ pub mod cow;
 pub mod egress;
 /// F24:Windows 沙箱策略层(AppContainer / Job Object / ACL / 进程树)。
 pub mod windows;
+/// F24:Windows 句柄式 ACL 加固执行层。
+pub mod windows_acl;
 /// F24:Windows FFI 执行层(spawn / job / kill / ACL 的 Win32 落地;
 /// 非 Windows 提供_UNSUPPORTED stub,调用方回退平台原生后端)。
 pub mod windows_ffi;
@@ -51,9 +53,11 @@ pub use cow::{
 pub use egress::{EgressDecision, EgressPolicy, host_of};
 pub use windows::{
     AppContainerCapability, JobLimits, KillPlan, WindowsSandbox, WindowsSandboxConfig,
-    WindowsSandboxError, WindowsSandboxPlan,
+    WindowsSandboxError, WindowsSandboxPlan, appcontainer_profile_name_for,
+    canonical_windows_path_key,
 };
 pub use windows_ffi::{
-    SpawnError, Spawned, build_command_line, build_env_block, enumerate_process_tree, kill_tree,
-    spawn_sandboxed,
+    SpawnError, Spawned, build_cmd_script_command_line, build_command_line, build_env_block,
+    enumerate_process_tree, kill_tree, merge_sandbox_env, spawn_sandboxed,
+    spawn_sandboxed_cmd_with_stdio, spawn_sandboxed_with_stdio,
 };

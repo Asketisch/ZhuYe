@@ -50,11 +50,11 @@ pub use microcompact::{
 };
 pub use smart_prune::{
     MAX_ASSISTANT_CHARS, MAX_TOOL_RESULT_CHARS, MAX_TOOL_RESULT_LINES, SmartPruneConfig,
-    smart_prune,
+    prune_text_unicode_safe, smart_prune,
 };
 pub use strategy::{
     CompactionOutcome, Compactor, CompactorConfig, DEFAULT_TRIGGER_TOKENS, MemoryWriteInfo,
-    TriggerPolicy,
+    TriggerPolicy, capped_window_trigger_tokens,
 };
 pub use summarizer::{
     LlmSummarizer, SUMMARIZE_PROMPT_FULL, SUMMARIZE_PROMPT_RECENT, SUMMARIZE_TIMEOUT, Summarizer,

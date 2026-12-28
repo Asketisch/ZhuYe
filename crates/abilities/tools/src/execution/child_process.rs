@@ -1,19 +1,22 @@
-//! 按命令隔离 Unix 进程组，在取消或任务丢弃时清理仍在组内的后代。
+//! 按命令隔离进程组（Unix 独立 process group，Windows Job Object），
+//! 在取消或任务丢弃时清理仍在组内的后代。
 //!
-//! 自行创建新会话或进程组的后代不受此机制覆盖；Windows 仍依赖直接子进程终止。
+//! 自行创建新会话/逃逸组的后代不受此机制覆盖。
 
 use std::io;
 use tokio::process::{Child, Command};
 
-/// 与子进程共同持有其进程组，确保丢弃时先终止进程组再丢弃子进程。
+/// 与子进程共同持有其进程组（或 Windows Job Object），确保丢弃时先终止整棵进程树再丢弃子进程。
 pub struct GroupedChild {
     child: Child,
     #[cfg(unix)]
     group: Option<rustix::process::Pid>,
+    #[cfg(windows)]
+    job_handle: isize,
 }
 
 impl GroupedChild {
-    /// 在独立进程组中启动命令；调用方仍须配置标准流与环境。
+    /// 在独立进程组（或 Windows Job Object）中启动命令；调用方仍须配置标准流与环境。
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         #[cfg(unix)]
         command.process_group(0);
@@ -29,14 +32,39 @@ impl GroupedChild {
             let _ = child.start_kill();
             return Err(io::Error::other("无法取得安全的子进程组 ID"));
         }
+        #[cfg(windows)]
+        let job_handle = match (
+            zhuye_sandbox::windows_ffi::create_standalone_job(true),
+            child.id(),
+        ) {
+            (Ok(job), Some(pid)) => {
+                if let Err(err) = zhuye_sandbox::windows_ffi::assign_pid_to_job(job, pid) {
+                    tracing::debug!(%err, pid, "GroupedChild 加入 Job Object 失败（可能位于不可嵌套宿主 Job）");
+                    zhuye_sandbox::windows_ffi::close_job_handle(job);
+                    0
+                } else {
+                    job
+                }
+            }
+            (Ok(job), None) => {
+                zhuye_sandbox::windows_ffi::close_job_handle(job);
+                0
+            }
+            (Err(err), _) => {
+                tracing::debug!(%err, "GroupedChild 创建 Job Object 失败");
+                0
+            }
+        };
         Ok(Self {
             child,
             #[cfg(unix)]
             group,
+            #[cfg(windows)]
+            job_handle,
         })
     }
 
-    /// 先向进程组发送终止信号，再终止直接子进程；调用方应继续等待回收。
+    /// 先向进程组（或 Job Object）发送终止信号，再终止直接子进程；调用方应继续等待回收。
     pub fn terminate(&mut self) {
         #[cfg(unix)]
         if let Some(group) = self.group.take() {
@@ -47,6 +75,12 @@ impl GroupedChild {
                     tracing::warn!(%error, "终止子进程组失败");
                 }
             }
+        }
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            let _ = zhuye_sandbox::windows_ffi::terminate_job_handle(self.job_handle);
+            zhuye_sandbox::windows_ffi::close_job_handle(self.job_handle);
+            self.job_handle = 0;
         }
         let _ = self.child.start_kill();
     }
@@ -68,6 +102,11 @@ impl GroupedChild {
         {
             self.group = None;
         }
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            zhuye_sandbox::windows_ffi::close_job_handle(self.job_handle);
+            self.job_handle = 0;
+        }
         result
     }
 }
@@ -76,6 +115,10 @@ impl Drop for GroupedChild {
     fn drop(&mut self) {
         #[cfg(unix)]
         if self.group.is_some() {
+            self.terminate();
+        }
+        #[cfg(windows)]
+        if self.job_handle != 0 {
             self.terminate();
         }
     }
@@ -95,10 +138,6 @@ pub fn current_uid() -> Option<u32> {
 
 /// 探测进程是否存活(`kill(pid, 0)` 语义):进程存在即视为存活,无权限
 /// 信号也算存活;`pid <= 1` 或探测出错时保守返回 `true`。
-///
-/// 修复原因/依据:coordinator scratchpad 按 pid 命名且只建不删,需要在不
-/// 引入新依赖的前提下判断「拥有该目录的进程是否已退出」,才能安全回收
-/// 孤儿目录。
 #[cfg(unix)]
 pub fn process_is_alive(pid: u32) -> bool {
     if pid <= 1 {
@@ -113,8 +152,14 @@ pub fn process_is_alive(pid: u32) -> bool {
     rustix::process::test_kill_process(pid).is_ok()
 }
 
-/// Windows 无等价的零成本探测:保守视为存活,调用方不得据此删除任何目录。
-#[cfg(not(unix))]
+/// Windows 通过 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess == STILL_ACTIVE`
+/// 探测存活（访问被拒等异常保守视作存活，防止误删孤儿目录）。
+#[cfg(windows)]
+pub fn process_is_alive(pid: u32) -> bool {
+    zhuye_sandbox::windows_ffi::process_is_alive_win(pid)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn process_is_alive(pid: u32) -> bool {
     let _ = pid;
     true

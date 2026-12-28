@@ -76,6 +76,30 @@ pub struct CompactReport {
     pub was_compacted: bool,
 }
 
+/// 按 Unicode 标量边界安全裁剪文本（保留头/尾，插入省略标记），返回 `(裁剪结果, 被遮蔽字符数)`。
+///
+/// 修复原因/依据：按字节切片会撕裂多字节 UTF-8 字符并导致崩溃；参考 `deepseek-harness`
+/// `compaction-tool-result-pruner`，同时返回被遮蔽字符数用于无状态影子 token 扣减。
+pub fn prune_text_unicode_safe(text: &str, max_chars: usize) -> (String, usize) {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars || max_chars == 0 {
+        return (text.to_string(), 0);
+    }
+    let marker = MIDDLE_MARKER;
+    let marker_chars = marker.chars().count();
+    if max_chars <= marker_chars + 2 {
+        let kept: String = text.chars().take(max_chars).collect();
+        return (kept, total_chars.saturating_sub(max_chars));
+    }
+    let budget = max_chars - marker_chars;
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total_chars - tail_len).collect();
+    let shadowed = total_chars.saturating_sub(head_len + tail_len);
+    (format!("{head}{marker}{tail}"), shadowed)
+}
+
 /// 执行 smart-prune。返回新的消息列表与报告。
 pub fn smart_prune(
     messages: Vec<ChatMessage>,
@@ -1015,5 +1039,17 @@ mod proptests {
             let twice = truncate_chars(&once, max);
             prop_assert_eq!(once, twice);
         }
+    }
+
+    #[test]
+    fn prune_text_unicode_safe_preserves_boundaries_and_counts_shadowed() {
+        let src = "头部中文😀".repeat(20) + &"尾部结束🚀".repeat(20);
+        let (pruned, shadowed) = prune_text_unicode_safe(&src, 60);
+        assert!(shadowed > 0);
+        assert!(pruned.contains(MIDDLE_MARKER));
+        assert!(pruned.chars().count() <= 60);
+        let (unchanged, zero) = prune_text_unicode_safe("短文本", 60);
+        assert_eq!(unchanged, "短文本");
+        assert_eq!(zero, 0);
     }
 }

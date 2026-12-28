@@ -291,6 +291,53 @@ pub async fn run_verify_command_detailed(
     } else {
         workspace.to_path_buf()
     };
+    #[cfg(windows)]
+    if sandbox.status() == zhuye_sandbox::OsSandboxStatus::WindowsJobObject {
+        let win_plan = sandbox.windows_plan(&cwd);
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        let cancel_clone = cancel.clone();
+        return match zhuye_sandbox::windows_ffi::run_windows_cmd_captured(
+            &win_plan,
+            &shell,
+            cmd,
+            &cwd,
+            cmd_timeout,
+            MAX_VERIFY_CAPTURE_BYTES,
+            move || cancel_clone.is_cancelled(),
+        )
+        .await
+        {
+            Ok(res) if res.cancelled => CommandVerifyOutcome::default(),
+            Ok(res) if res.timed_out => CommandVerifyOutcome {
+                passed: false,
+                output_excerpt: format!(
+                    "verify_command timed out after {}s",
+                    cmd_timeout.as_secs()
+                ),
+                ..Default::default()
+            },
+            Ok(res) => {
+                let mut combined = String::from_utf8_lossy(&res.stdout).to_string();
+                if !res.stderr.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&String::from_utf8_lossy(&res.stderr));
+                }
+                CommandVerifyOutcome {
+                    passed: res.exit_code == 0,
+                    exit_code: Some(res.exit_code),
+                    output_excerpt: combined,
+                    ..Default::default()
+                }
+            }
+            Err(e) => CommandVerifyOutcome {
+                passed: false,
+                output_excerpt: format!("verify_command windows sandbox spawn failed: {e}"),
+                ..Default::default()
+            },
+        };
+    }
     let mut command = match sandbox.status() {
         zhuye_sandbox::OsSandboxStatus::Seatbelt => match sandbox.seatbelt_argv(&cwd, cmd) {
             Ok((bin, args)) => {

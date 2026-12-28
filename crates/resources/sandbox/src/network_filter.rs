@@ -76,6 +76,10 @@ pub(super) fn build() -> Vec<libc::sock_filter> {
         libc::SYS_recvmsg,
         libc::SYS_recvmmsg,
         libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        // 修复原因/依据：request_key 可触发内核态 upcall 绕过网络命名空间（参考 codex seccomp.rs）。
+        libc::SYS_request_key,
         libc::SYS_pidfd_getfd,
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,

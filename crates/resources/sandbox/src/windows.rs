@@ -25,7 +25,8 @@
 //! [`WindowsSandbox::is_supported`] 返回 `false`,调用方据此回退到
 //! 平台原生后端。
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +53,57 @@ impl AppContainerCapability {
             AppContainerCapability::WorkspaceReadWrite => "workspaceReadWrite",
         }
     }
+}
+
+/// 将 Windows 路径规范化为大小写不敏感、无 `\\?\` 前缀、统一 `/` 分隔的稳定键（跨平台纯函数）。
+///
+/// 修复原因/依据：此前 AppContainer profile 仅按 `capabilities` 哈希，跨工作区共用同一容器 SID
+/// 导致工作区 A 可写工作区 B；同时 `\\?\` 前缀与盘符大小写差异会造成路径键分裂。
+pub fn canonical_windows_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut s = raw.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let lowered = s.to_ascii_lowercase();
+    // 保留盘符根（如 "c:/"）或根 "/"，其余去掉末尾多余分隔符。
+    if lowered.len() > 3 && lowered.ends_with('/') {
+        lowered.trim_end_matches('/').to_string()
+    } else if lowered.len() == 2 && lowered.as_bytes()[1] == b':' {
+        format!("{lowered}/")
+    } else {
+        lowered
+    }
+}
+
+/// 使用确定性 FNV-1a 64-bit 计算 AppContainer profile 名称（跨平台、跨编译器版本稳定）。
+pub fn appcontainer_profile_name_for(
+    workspace: Option<&Path>,
+    capabilities: &[AppContainerCapability],
+) -> String {
+    let mut names: Vec<&'static str> = capabilities.iter().map(|c| c.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if let Some(ws) = workspace {
+        feed(b"ws:");
+        feed(canonical_windows_path_key(ws).as_bytes());
+        feed(b"\0");
+    }
+    feed(b"caps:");
+    for name in names {
+        feed(name.as_bytes());
+        feed(b",");
+    }
+    format!("zhuye.sandbox.{hash:016x}")
 }
 
 /// Job Object 限制。
@@ -89,6 +141,24 @@ pub struct WindowsSandboxConfig {
     /// 可写根目录(ACL write grant)。
     #[serde(default)]
     pub write_grants: Vec<PathBuf>,
+    /// 工作区根路径（用于派生每工作区独立 AppContainer SID）。
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    /// 每会话/调用私有临时目录（绝不默认放行宿主共享 `%TEMP%`）。
+    #[serde(default)]
+    pub private_temp: Option<PathBuf>,
+    /// 显式拒绝写入路径（如 `.git` / `.agents` / `.aws` / `.zhuye` / `protected_paths`）。
+    #[serde(default)]
+    pub deny_write_paths: Vec<PathBuf>,
+    /// 显式拒绝读取路径（如 `.env*`，执行层硬拒根目录）。
+    #[serde(default)]
+    pub deny_read_paths: Vec<PathBuf>,
+    /// 严格模式：AppContainer/SID/ACL 任一失败即 fail-closed 返回错误，严禁静默降级为裸 Job。
+    #[serde(default)]
+    pub strict: bool,
+    /// 调用方显式注入的脱敏环境变量（含 `EgressProxyHandle` 代理配置等）。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// 是否允许网络(不启用 InternetClient 即断网)。
     pub allow_network: bool,
 }
@@ -100,6 +170,12 @@ impl Default for WindowsSandboxConfig {
             job: JobLimits::default(),
             read_grants: Vec::new(),
             write_grants: Vec::new(),
+            workspace: None,
+            private_temp: None,
+            deny_write_paths: Vec::new(),
+            deny_read_paths: Vec::new(),
+            strict: false,
+            env: BTreeMap::new(),
             allow_network: false,
         }
     }
@@ -210,6 +286,12 @@ impl WindowsSandbox {
             job: self.config.job.clone(),
             read_grants: self.acl_read_grants(),
             write_grants: self.acl_write_grants(),
+            workspace: self.config.workspace.clone(),
+            private_temp: self.config.private_temp.clone(),
+            deny_write_paths: self.config.deny_write_paths.clone(),
+            deny_read_paths: self.config.deny_read_paths.clone(),
+            strict: self.config.strict,
+            env: self.config.env.clone(),
             allow_network: self.config.allow_network,
         }
     }
@@ -223,6 +305,18 @@ pub struct WindowsSandboxPlan {
     pub read_grants: Vec<PathBuf>,
     #[serde(default)]
     pub write_grants: Vec<PathBuf>,
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub private_temp: Option<PathBuf>,
+    #[serde(default)]
+    pub deny_write_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub deny_read_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     pub allow_network: bool,
 }
 
@@ -482,5 +576,28 @@ mod tests {
         let plan = KillPlan::build(7, &[]);
         assert_eq!(plan.pids, vec![7]);
         assert_eq!(plan.len(), 1);
+    }
+
+    #[test]
+    fn canonical_windows_path_key_normalizes_prefix_slash_and_case() {
+        assert_eq!(
+            canonical_windows_path_key(Path::new(r"\\?\C:\Work\Repo\")),
+            "c:/work/repo"
+        );
+        assert_eq!(canonical_windows_path_key(Path::new(r"C:\")), "c:/");
+        assert_eq!(
+            canonical_windows_path_key(Path::new(r"\\?\UNC\server\share\dir\")),
+            "//server/share/dir"
+        );
+    }
+
+    #[test]
+    fn appcontainer_profile_name_isolates_workspaces_deterministically() {
+        let caps = [AppContainerCapability::WorkspaceReadWrite];
+        let a = appcontainer_profile_name_for(Some(Path::new(r"C:\ws\alpha")), &caps);
+        let a_upper = appcontainer_profile_name_for(Some(Path::new(r"\\?\c:/WS/Alpha/")), &caps);
+        let b = appcontainer_profile_name_for(Some(Path::new(r"C:\ws\beta")), &caps);
+        assert_eq!(a, a_upper, "同一工作区不同拼写必须映射同一 SID");
+        assert_ne!(a, b, "不同工作区必须派生独立 AppContainer Profile 防越权");
     }
 }

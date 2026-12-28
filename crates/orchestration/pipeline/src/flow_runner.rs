@@ -99,6 +99,46 @@ fn inject_loop_meta(base: &serde_json::Value, meta: serde_json::Value) -> serde_
     }
 }
 
+/// 判断单步失败输出是否允许继续重试（命中 `non_retryable_errors` 任一子串即 fail-closed 立即中止）。
+pub fn is_retryable_outcome(outcome: &FlowStepOutcome, policy: &NodePolicy) -> bool {
+    if outcome.success {
+        return false;
+    }
+    let Some(err) = outcome.error.as_deref() else {
+        return true;
+    };
+    let lower = err.to_ascii_lowercase();
+    !policy
+        .non_retryable_errors
+        .iter()
+        .any(|needle| !needle.trim().is_empty() && lower.contains(&needle.to_ascii_lowercase()))
+}
+
+/// 基于 `(node_name, attempt)` 的确定性 FNV-1a 抖动指数退避（`0.8x + 0.2x*unit`，防浮点转整溢出）。
+///
+/// 修复原因/依据：此前 `flow_runner.rs` 使用裸 `yield_now()` 紧循环重试，易瞬时打爆限流下游；
+/// 同时参考 Temporal 溢出警示，在指数计算全链路使用饱和乘法避免睡 292 年或回绕负数。
+pub fn deterministic_retry_backoff_ms(node_name: &str, attempt: u32, policy: &NodePolicy) -> u64 {
+    let initial = policy.retry_initial_ms.unwrap_or(100).max(1);
+    let max_ms = policy.retry_max_ms.unwrap_or(30_000).max(initial);
+    let exp = attempt.min(20);
+    let factor = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+    let base = initial.saturating_mul(factor).min(max_ms);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in node_name.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in attempt.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let jitter_pct = hash % 201; // 0..=200 -> 0.0%..=20.0%
+    let floor_part = (base / 10).saturating_mul(8);
+    let jitter_part = (base / 1000).saturating_mul(jitter_pct);
+    floor_part.saturating_add(jitter_part).min(max_ms)
+}
+
 async fn execute_attempt_with_policy<F, Fut>(
     node_name: &str,
     policy: &NodePolicy,
@@ -126,11 +166,15 @@ where
             }
             None => fut.await,
         };
-        if outcome.success || attempt == policy.max_retries {
+        if outcome.success
+            || attempt == policy.max_retries
+            || !is_retryable_outcome(&outcome, policy)
+        {
             return outcome;
         }
         last_outcome = outcome;
-        tokio::task::yield_now().await;
+        let delay_ms = deterministic_retry_backoff_ms(node_name, attempt, policy);
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
     last_outcome
 }
@@ -927,12 +971,14 @@ mod tests {
                 timeout_secs: Some(2),
                 cacheable: false,
                 on_error: NodeErrorPolicy::Abort,
+                ..Default::default()
             }))
             .add_node(FlowNode::new("soft_fail", "agent").with_policy(NodePolicy {
                 max_retries: 0,
                 timeout_secs: None,
                 cacheable: false,
                 on_error: NodeErrorPolicy::Continue,
+                ..Default::default()
             }))
             .add_node(
                 FlowNode::new("loop_counter", "agent").with_loop(LoopSpec::Times { count: 3 }),
@@ -1044,6 +1090,7 @@ mod tests {
                 timeout_secs: Some(0),
                 cacheable: false,
                 on_error: NodeErrorPolicy::Abort,
+                ..Default::default()
             }));
         let mut state = FlowCheckpointState {
             run_id: "run-timeout".into(),
@@ -1232,5 +1279,46 @@ mod tests {
         .unwrap();
         assert_eq!(report.status, "partial");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn deterministic_backoff_and_non_retryable_error_short_circuit() {
+        let policy = NodePolicy {
+            max_retries: 3,
+            retry_initial_ms: Some(100),
+            retry_max_ms: Some(500),
+            non_retryable_errors: vec!["permission denied".into()],
+            ..Default::default()
+        };
+        let d0 = deterministic_retry_backoff_ms("node_a", 0, &policy);
+        let d0_again = deterministic_retry_backoff_ms("node_a", 0, &policy);
+        assert_eq!(d0, d0_again, "同节点同 attempt 退避应确定性一致");
+        assert!((80..=100).contains(&d0), "d0={d0}");
+        let d_huge = deterministic_retry_backoff_ms("node_a", 50, &policy);
+        assert!(d_huge <= 500, "指数退避必须封顶不得溢出: {d_huge}");
+
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let out =
+            execute_attempt_with_policy("node_a", &policy, serde_json::json!({}), &move |_, _| {
+                let c = Arc::clone(&calls_ref);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    FlowStepOutcome {
+                        success: false,
+                        error: Some("fatal: Permission Denied on target".into()),
+                        ..Default::default()
+                    }
+                }
+            })
+            .await;
+        assert!(!out.success);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "不可重试错误必须立即中止不浪费重试"
+        );
     }
 }

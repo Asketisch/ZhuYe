@@ -14,7 +14,7 @@
 | 进程组回收 | `GroupedChild` 取消/超时/丢弃时先杀 Unix 独立进程组再回收子进程 | [`child_process.rs`](../../crates/abilities/tools/src/execution/child_process.rs) |
 | OS 沙箱（Unix） | Seatbelt / Landlock ABI v3 + seccomp；只要启用沙箱，安装失败严禁裸执行 | [`os_sandbox.rs`](../../crates/resources/sandbox/src/os_sandbox.rs) |
 | OS 沙箱（Linux 网络） | `network_filter` 与空目录跳过逻辑（强制检查 workspace 与 `/dev/null`） | [`network_filter.rs`](../../crates/resources/sandbox/src/network_filter.rs) |
-| OS 沙箱（Windows） | `windows_ffi` 补全 `EXTENDED_STARTUPINFO_PRESENT`、`spawn_sandboxed_with_stdio` 与 `grant_write_acl`；接入命令执行器前 `strict` 模式与 `UntrustedGate` 对 `WindowsJobObject` 失败关闭 | [`windows_ffi.rs`](../../crates/resources/sandbox/src/windows_ffi.rs) |
+| OS 沙箱（Windows） | `windows_ffi` + `windows_acl` 实现按工作区隔离的 AppContainer Profile、句柄式 ACL（防重解析点/跨进程锁/NULL DACL 拒绝/含 `DELETE` 不含 `FILE_DELETE_CHILD`）、`PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子入 Job 与 `run_windows_cmd_captured`，已接通前/后台 bash、`goal-verifier` 与 `GroupedChild`（strict 下失败关闭） | [`windows_ffi.rs`](../../crates/resources/sandbox/src/windows_ffi.rs)、[`windows_acl.rs`](../../crates/resources/sandbox/src/windows_acl.rs) |
 | 会话安全与密钥审计 | `apply_permission_layers` / `apply_sandbox_config`、`resolve_secret_reference` 记账 | [`config_map.rs`](../../crates/runtime/session/src/config_map.rs) |
 
 ## 主运行路径

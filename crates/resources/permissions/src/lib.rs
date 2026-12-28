@@ -43,8 +43,9 @@ pub use command_semantics::{
 };
 pub use matcher::{evaluate_full, evaluate_with_context};
 pub use policy::{
-    Decision, DecisionReason, PolicyConfig, PolicyEngine, Precedence, RiskLabel,
-    UnspecifiedDefault, is_control_plane_tool,
+    BANNED_PREFIX_SUGGESTIONS, Decision, DecisionReason, PolicyConfig, PolicyEngine, Precedence,
+    RiskLabel, UnspecifiedDefault, canonical_trust_scope_len, effective_rule_priority,
+    is_banned_prefix_suggestion, is_control_plane_tool, sanitize_url_rule_site,
 };
 pub use readonly::{AccessKind, classify_access};
 pub use resolver::{PermissionResolver, StorePermissionResolver};

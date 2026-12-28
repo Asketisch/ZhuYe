@@ -81,6 +81,11 @@ impl WindowsSandboxedChild {
         imp::wait_child(self)
     }
 
+    /// 在有界超时内等待子进程结束；超时返回 `Ok(None)`（内部将超时 clamp 至 `u32::MAX - 1`）。
+    pub fn wait_timeout(&mut self, timeout_ms: u64) -> Result<Option<u32>, SpawnError> {
+        imp::wait_child_timeout(self, timeout_ms)
+    }
+
     /// 通过 Job Object（含子孙进程树）终止子进程。
     pub fn kill(&mut self) -> bool {
         imp::kill_child(self)
@@ -176,7 +181,20 @@ pub fn spawn_sandboxed_with_stdio(
     if command.trim().is_empty() {
         return Err(SpawnError::EmptyCommand);
     }
-    imp::spawn_with_stdio(plan, command, args, cwd)
+    imp::spawn_with_stdio(plan, command, args, cwd, false)
+}
+
+/// 专门以 `cmd.exe /s /c "<script>"` 语义 spawn 沙箱子进程（避免 CRT 参数转义破坏内层引号）。
+pub fn spawn_sandboxed_cmd_with_stdio(
+    plan: &WindowsSandboxPlan,
+    program: &str,
+    script: &str,
+    cwd: Option<&std::path::Path>,
+) -> Result<WindowsSandboxedChild, SpawnError> {
+    if program.trim().is_empty() {
+        return Err(SpawnError::EmptyCommand);
+    }
+    imp::spawn_with_stdio(plan, program, &[script.to_string()], cwd, true)
 }
 
 /// 按击杀计划终止进程树。返回是否全部终止成功(非 Windows 恒 false)。
@@ -195,18 +213,66 @@ pub fn grant_read_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
     imp::grant_read_acl(path, sid_bytes)
 }
 
-/// ACL 读写授权:给 SID 授予 path 的读写/执行继承权限（用于 AppContainer 可写工作区）。
+/// ACL 读写授权:给 SID 授予 path 的读写/执行/DELETE 继承权限（不含 `FILE_DELETE_CHILD`）。
 pub fn grant_write_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
     imp::grant_write_acl(path, sid_bytes)
 }
 
+/// 判定命令名是否包含路径分隔符或盘符（不含时 `CreateProcessW` 的 `lpApplicationName` 须传 `NULL` 以触发 `PATH` 搜索）。
+///
+/// 修复原因/依据：此前固定将 `"cmd.exe"` 传给 `lpApplicationName`，Windows 直接报 `ERROR_FILE_NOT_FOUND(2)`。
+pub fn should_pass_application_name(command: &str) -> bool {
+    command.contains('\\') || command.contains('/') || command.contains(':')
+}
+
+/// 将毫秒等待超时裁剪至 `u32::MAX - 1`，避免有限超时值回绕成 `INFINITE (0xFFFF_FFFF)` 永久挂死。
+pub fn clamp_wait_timeout_ms(timeout_ms: u64) -> u32 {
+    timeout_ms.min((u32::MAX - 1) as u64) as u32
+}
+
+/// 合并宿主基础键与调用方显式环境变量（ASCII 大小写不敏感去重，显式项优先覆盖）。
+pub fn merge_sandbox_env(
+    host_env: &std::collections::BTreeMap<String, String>,
+    explicit_env: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut by_lower: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    for (k, v) in host_env {
+        by_lower.insert(k.to_ascii_lowercase(), (k.clone(), v.clone()));
+    }
+    for (k, v) in explicit_env {
+        by_lower.insert(k.to_ascii_lowercase(), (k.clone(), v.clone()));
+    }
+    by_lower.into_values().collect()
+}
+
 /// 从脱敏后的 env map 构建子进程环境块(双 NUL 结尾 UTF-16)。
 ///
-/// 纯函数 —— 跨平台可测。`key=value` 按字典序排序(Windows 要求环境块
-/// 按 name 排序,不区分大小写),空 map 返回仅含终止符的块。
+/// 纯函数 —— 跨平台可测。按变量名 ASCII 大小写不敏感排序并去重（Windows 要求），
+/// 空 map 返回仅含终止符的块。
 pub fn build_env_block(env: &std::collections::BTreeMap<String, String>) -> Vec<u16> {
-    let mut entries: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    entries.sort();
+    let mut dedup: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    for (k, v) in env {
+        let lower = k.to_ascii_lowercase();
+        let replace = match dedup.get(&lower) {
+            None => true,
+            Some((existing_k, _)) => {
+                // 修复原因/依据：BTreeMap 迭代顺序为大写先于小写；若存在 `PATH` 与 `path` 冲突，
+                // 优先保留全大写规范键名（如 `PATH`），同时忽略大小写顺序保持确定性。
+                let new_is_upper = k.chars().all(|c| !c.is_ascii_lowercase());
+                let old_is_upper = existing_k.chars().all(|c| !c.is_ascii_lowercase());
+                new_is_upper && !old_is_upper
+            }
+        };
+        if replace {
+            dedup.insert(lower, (k.clone(), v.clone()));
+        }
+    }
+    let entries: Vec<String> = dedup
+        .into_values()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
     let joined = entries.join("\0");
     let mut block: Vec<u16> = joined.encode_utf16().collect();
     // Windows 环境块以**双** NUL 结尾(join 已含项间 NUL,这里补两个)
@@ -215,10 +281,17 @@ pub fn build_env_block(env: &std::collections::BTreeMap<String, String>) -> Vec<
     block
 }
 
-/// 构建 Windows 命令行(参数引用规则:含空白或引号的参数加双引号,
+/// 按 `cmd.exe /s /c` 契约构造命令行（参考 `codex/cmd_script.rs`：绝不对 script 做 CRT 反斜杠转义，
+/// `/s` 仅剥离最外层一对引号）。
+pub fn build_cmd_script_command_line(program: &str, script: &str) -> String {
+    let exe = quote_windows_arg(program);
+    format!("{exe} /D /S /C \"{script}\"")
+}
+
+/// 构建 Windows 命令行(可执行文件与参数均按空白/引号引用规则处理,
 /// 内部引号转义为 `\"`,引号内结尾反斜杠翻倍)。纯函数 —— 跨平台可测。
 pub fn build_command_line(command: &str, args: &[String]) -> String {
-    let mut out = command.to_string();
+    let mut out = quote_windows_arg(command);
     for a in args {
         out.push(' ');
         out.push_str(&quote_windows_arg(a));
@@ -267,34 +340,29 @@ mod imp {
     use super::super::windows::{KillPlan, WindowsSandboxPlan};
     use super::{SpawnError, Spawned};
     use std::collections::BTreeMap;
-    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE,
         GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
         SetHandleInformation, WAIT_OBJECT_0,
     };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
-    use windows_sys::Win32::Security::Isolation::CreateAppContainerProfile;
-    use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, FreeSid, GetLengthSid, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        FreeSid, GetLengthSid, IsValidSid, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+        SID_AND_ATTRIBUTES,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Memory::{
         GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
@@ -303,21 +371,27 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
+
+    /// `PROC_THREAD_ATTRIBUTE_JOB_LIST`：创建进程时原子加入 Job Object（零逃逸窗口）。
+    const PROC_THREAD_ATTRIBUTE_JOB_LIST_ID: usize = 0x0002_000D;
+    const WAIT_TIMEOUT_STATUS: u32 = 258;
+    const STILL_ACTIVE_CODE: u32 = 259;
+
+    fn last_win32_error(api: &str) -> String {
+        let code = unsafe { GetLastError() };
+        format!("{api} failed (GetLastError={code}, 0x{code:x})")
+    }
 
     /// 已知静态 capability SID(微软文档《App capability SIDs》)。
     ///
     /// 自定义 capability(如 workspaceReadWrite)无静态 SID —— 文件访问
     /// 改由 ACL 授权表达([`super::grant_read_acl`]),此处不列出。
-    ///
-    /// 必须 `pub`:同名跨平台测试 `static_capability_sid_table_matches_docs`
-    /// 在 Windows 上走本函数(非 Windows 侧对应实现即 `pub`);此处私有会让
-    /// Windows 的 `cargo test` 直接以 E0603 编译失败(macOS 编译不到该分支,
-    /// 本地不可见)。
     pub fn static_capability_sid(
         cap: &super::super::windows::AppContainerCapability,
     ) -> Option<&'static str> {
@@ -356,7 +430,9 @@ mod imp {
             let sid_w = to_wide(sid_str);
             let mut psid: PSID = std::ptr::null_mut();
             if unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &mut psid) } == 0 {
-                return Err(format!("ConvertStringSidToSidW({sid_str}) failed"));
+                return Err(last_win32_error(&format!(
+                    "ConvertStringSidToSidW({sid_str})"
+                )));
             }
             sids.push(SID_AND_ATTRIBUTES {
                 Sid: psid,
@@ -366,33 +442,38 @@ mod imp {
         Ok(SidListGuard(sids))
     }
 
-    fn appcontainer_profile_name(
-        capabilities: &[super::super::windows::AppContainerCapability],
-    ) -> String {
-        let mut names: Vec<&'static str> = capabilities.iter().map(|c| c.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        let mut hasher = DefaultHasher::new();
-        names.hash(&mut hasher);
-        format!("zhuye.sandbox.{:016x}", hasher.finish())
-    }
-
-    fn build_minimal_sandbox_env() -> Vec<u16> {
-        let mut env_map = BTreeMap::new();
+    fn build_effective_sandbox_env(plan: &WindowsSandboxPlan) -> Vec<u16> {
+        let mut host_env = BTreeMap::new();
         for key in [
             "PATH",
             "SYSTEMROOT",
             "COMSPEC",
-            "TEMP",
-            "TMP",
             "PATHEXT",
             "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
         ] {
             if let Ok(val) = std::env::var(key) {
-                env_map.insert(key.to_string(), val);
+                host_env.insert(key.to_string(), val);
             }
         }
-        super::build_env_block(&env_map)
+        // 仅在未指定私有临时目录时才回落宿主 TEMP/TMP，避免隔离会话写入共享临时目录。
+        let mut explicit = plan.env.clone();
+        if let Some(ref tmp) = plan.private_temp {
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            explicit.insert("TEMP".to_string(), tmp_str.clone());
+            explicit.insert("TMP".to_string(), tmp_str);
+        } else {
+            for key in ["TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    host_env.insert(key.to_string(), val);
+                }
+            }
+        }
+        let merged = super::merge_sandbox_env(&host_env, &explicit);
+        super::build_env_block(&merged)
     }
 
     /// 持有 `HANDLE` 的轻量 RAII 守卫，保证早退时不泄漏内核句柄。
@@ -437,7 +518,7 @@ mod imp {
             if mem.is_null() {
                 return Err(SpawnError::Ffi {
                     api: "HeapAlloc".into(),
-                    detail: "OOM".into(),
+                    detail: last_win32_error("HeapAlloc"),
                 });
             }
             let mut guard = Self {
@@ -455,7 +536,7 @@ mod imp {
             {
                 return Err(SpawnError::Ffi {
                     api: "InitializeProcThreadAttributeList".into(),
-                    detail: "init failed".into(),
+                    detail: last_win32_error("InitializeProcThreadAttributeList"),
                 });
             }
             guard.initialized = true;
@@ -494,7 +575,7 @@ mod imp {
         if unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) } == 0 {
             return Err(SpawnError::Ffi {
                 api: "CreatePipe".into(),
-                detail: "CreatePipe returned 0".into(),
+                detail: last_win32_error("CreatePipe"),
             });
         }
         let read_guard = RawHandleGuard(read_h);
@@ -507,7 +588,7 @@ mod imp {
         if unsafe { SetHandleInformation(parent_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(SpawnError::Ffi {
                 api: "SetHandleInformation".into(),
-                detail: "failed to clear HANDLE_FLAG_INHERIT on parent pipe".into(),
+                detail: last_win32_error("SetHandleInformation"),
             });
         }
         Ok((read_guard, write_guard))
@@ -518,7 +599,7 @@ mod imp {
         command: &str,
         args: &[String],
     ) -> Result<Spawned, SpawnError> {
-        let child = spawn_internal(plan, command, args, None, false)?;
+        let child = spawn_internal(plan, command, args, None, false, false)?;
         Ok(child.into_spawned_detached())
     }
 
@@ -527,8 +608,21 @@ mod imp {
         command: &str,
         args: &[String],
         cwd: Option<&std::path::Path>,
+        is_cmd_script: bool,
     ) -> Result<super::WindowsSandboxedChild, SpawnError> {
-        spawn_internal(plan, command, args, cwd, true)
+        spawn_internal(plan, command, args, cwd, true, is_cmd_script)
+    }
+
+    fn fail_or_warn(strict: bool, api: &str, detail: String) -> Result<(), SpawnError> {
+        if strict {
+            Err(SpawnError::Ffi {
+                api: api.to_string(),
+                detail,
+            })
+        } else {
+            tracing::warn!(api, error = %detail, "Windows 沙箱非 strict 模式步骤失败，继续降级");
+            Ok(())
+        }
     }
 
     fn spawn_internal(
@@ -537,6 +631,7 @@ mod imp {
         args: &[String],
         cwd: Option<&std::path::Path>,
         with_stdio: bool,
+        is_cmd_script: bool,
     ) -> Result<super::WindowsSandboxedChild, SpawnError> {
         // ① Job Object(kill-on-close + 可选内存/活跃进程数上限)。
         let job_raw = create_job_with_limits(&plan.job).map_err(|e| SpawnError::Ffi {
@@ -545,27 +640,24 @@ mod imp {
         })?;
         let job = RawHandleGuard(job_raw);
 
-        // ② AppContainer profile：无论是否联网均创建对应能力集的 AppContainer
-        //    （断网时传入空能力数组，内核默认阻止全部网络出站）；失败才降级为 Job Object 并 warn。
+        // ② AppContainer profile（按 workspace + capabilities 隔离）；strict 下任一失败 fail-closed。
+        let ws_key = plan.workspace.as_deref().or(cwd);
         let mut appcontainer = false;
         let mut container_sid: Vec<u8> = Vec::new();
-        match create_appcontainer_profile(&plan.capabilities) {
+        match create_appcontainer_profile_for(ws_key, &plan.capabilities) {
             Ok(sid) => {
                 appcontainer = true;
                 container_sid = sid;
             }
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "AppContainer profile 创建失败,降级为仅 Job Object 隔离"
-                );
+                fail_or_warn(plan.strict, "CreateAppContainerProfile", e)?;
             }
         }
         let mut cap_sids_guard = if appcontainer {
             match collect_static_capability_sids(&plan.capabilities) {
                 Ok(g) => g,
                 Err(e) => {
-                    tracing::warn!(error = %e, "能力 SID 转换失败,降级为仅 Job Object 隔离");
+                    fail_or_warn(plan.strict, "ConvertStringSidToSidW", e)?;
                     appcontainer = false;
                     SidListGuard(Vec::new())
                 }
@@ -576,17 +668,65 @@ mod imp {
         if appcontainer && !container_sid.is_empty() {
             for grant in &plan.read_grants {
                 if let Err(e) = grant_read_acl(&grant.to_string_lossy(), &container_sid) {
-                    tracing::warn!(path = %grant.display(), error = %e, "AppContainer 读 ACL 授权失败");
+                    fail_or_warn(
+                        plan.strict,
+                        "grant_read_acl",
+                        format!("{}: {e}", grant.display()),
+                    )?;
                 }
             }
             for grant in &plan.write_grants {
                 if let Err(e) = grant_write_acl(&grant.to_string_lossy(), &container_sid) {
-                    tracing::warn!(path = %grant.display(), error = %e, "AppContainer 写 ACL 授权失败");
+                    fail_or_warn(
+                        plan.strict,
+                        "grant_write_acl",
+                        format!("{}: {e}", grant.display()),
+                    )?;
                 }
+            }
+            if let Some(ref tmp) = plan.private_temp
+                && let Err(e) = grant_write_acl(&tmp.to_string_lossy(), &container_sid)
+            {
+                fail_or_warn(
+                    plan.strict,
+                    "grant_write_acl(private_temp)",
+                    format!("{}: {e}", tmp.display()),
+                )?;
+            }
+            for deny in &plan.deny_write_paths {
+                if deny.exists()
+                    && let Err(e) = super::super::windows_acl::add_deny_write_ace(
+                        &deny.to_string_lossy(),
+                        &container_sid,
+                    )
+                {
+                    fail_or_warn(
+                        plan.strict,
+                        "add_deny_write_ace",
+                        format!("{}: {e}", deny.display()),
+                    )?;
+                }
+            }
+            for deny in &plan.deny_read_paths {
+                if deny.exists()
+                    && let Err(e) = super::super::windows_acl::add_deny_read_ace(
+                        &deny.to_string_lossy(),
+                        &container_sid,
+                    )
+                {
+                    fail_or_warn(
+                        plan.strict,
+                        "add_deny_read_ace",
+                        format!("{}: {e}", deny.display()),
+                    )?;
+                }
+            }
+            if let Err(e) = super::super::windows_acl::grant_nul_device_acl(&container_sid) {
+                tracing::debug!(error = %e, "授权 \\\\.\\NUL 失败（部分受限宿主不允许修改内核对象 DACL）");
             }
         }
 
-        // ③ 准备可选 stdio 管道与 attribute list，确保 HANDLE_LIST + SECURITY_CAPABILITIES 均有效挂载。
+        // ③ 准备可选 stdio 管道与 attribute list：HANDLE_LIST + SECURITY_CAPABILITIES + JOB_LIST。
         let pipes = if with_stdio {
             let (stdin_r, stdin_w) = create_stdio_pipe(true)?;
             let (stdout_r, stdout_w) = create_stdio_pipe(false)?;
@@ -619,9 +759,27 @@ mod imp {
                 Vec::new()
             };
 
-        let attr_count = u32::from(appcontainer) + u32::from(!inherit_handles.is_empty());
-        let attr_guard = if attr_count > 0 {
+        let mut job_list: [HANDLE; 1] = [job.0];
+        let attr_count = 1u32 + u32::from(appcontainer) + u32::from(!inherit_handles.is_empty());
+        let attr_guard = {
             let guard = AttrListGuard::allocate(attr_count)?;
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    guard.as_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST_ID,
+                    job_list.as_mut_ptr() as *mut core::ffi::c_void,
+                    std::mem::size_of_val(&job_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(SpawnError::Ffi {
+                    api: "UpdateProcThreadAttribute(JOB_LIST)".into(),
+                    detail: last_win32_error("UpdateProcThreadAttribute(JOB_LIST)"),
+                });
+            }
             if appcontainer {
                 let cap_ptr = sec_caps.as_mut().map_or(std::ptr::null_mut(), |c| {
                     c as *mut _ as *mut core::ffi::c_void
@@ -639,8 +797,10 @@ mod imp {
                 } == 0
                 {
                     return Err(SpawnError::Ffi {
-                        api: "UpdateProcThreadAttribute".into(),
-                        detail: "security capabilities attach failed".into(),
+                        api: "UpdateProcThreadAttribute(SECURITY_CAPABILITIES)".into(),
+                        detail: last_win32_error(
+                            "UpdateProcThreadAttribute(SECURITY_CAPABILITIES)",
+                        ),
                     });
                 }
             }
@@ -658,27 +818,33 @@ mod imp {
                 } == 0
             {
                 return Err(SpawnError::Ffi {
-                    api: "UpdateProcThreadAttribute".into(),
-                    detail: "handle list attach failed".into(),
+                    api: "UpdateProcThreadAttribute(HANDLE_LIST)".into(),
+                    detail: last_win32_error("UpdateProcThreadAttribute(HANDLE_LIST)"),
                 });
             }
             Some(guard)
-        } else {
-            None
         };
 
-        // ④ CREATE_SUSPENDED → assign → resume(无逃逸窗口)。
-        let cmdline = super::build_command_line(command, args);
+        // ④ 构造命令行与环境块并 CREATE_SUSPENDED 启动。
+        let cmdline = if is_cmd_script {
+            super::build_cmd_script_command_line(
+                command,
+                args.first().map(String::as_str).unwrap_or(""),
+            )
+        } else {
+            super::build_command_line(command, args)
+        };
         let mut cmd_wide = to_wide(&cmdline);
         let exe_wide = to_wide(command);
-        let cwd_wide = cwd.map(|p| to_wide(&p.to_string_lossy()));
-        let env_block = build_minimal_sandbox_env();
-        let mut siex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        siex.StartupInfo.cb = if attr_guard.is_some() {
-            std::mem::size_of::<STARTUPINFOEXW>() as u32
+        let app_name_ptr = if super::should_pass_application_name(command) {
+            exe_wide.as_ptr()
         } else {
-            std::mem::size_of::<STARTUPINFOW>() as u32
+            std::ptr::null()
         };
+        let cwd_wide = cwd.map(|p| to_wide(&p.to_string_lossy()));
+        let env_block = build_effective_sandbox_env(plan);
+        let mut siex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        siex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         if let Some((ref sr, _, _, ref ow, _, ref ew)) = pipes {
             siex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
             siex.StartupInfo.hStdInput = sr.0;
@@ -689,24 +855,16 @@ mod imp {
             siex.lpAttributeList = guard.as_ptr();
         }
 
-        // 修复原因/依据：attr_guard 存在时必须带上 EXTENDED_STARTUPINFO_PRESENT，
-        // 否则 Windows 会忽略 lpAttributeList 并导致 AppContainer 与 HANDLE_LIST 失效。
         let flags = super::compute_creation_flags(attr_guard.is_some());
         debug_assert_eq!(
             flags,
-            CREATE_SUSPENDED
-                | CREATE_UNICODE_ENVIRONMENT
-                | if attr_guard.is_some() {
-                    EXTENDED_STARTUPINFO_PRESENT
-                } else {
-                    0
-                }
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
         );
 
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let create_ok = unsafe {
             CreateProcessW(
-                exe_wide.as_ptr(),
+                app_name_ptr,
                 cmd_wide.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -728,11 +886,11 @@ mod imp {
         // attribute list / sec_caps 仅在 CreateProcessW 调用期需要。
         drop(attr_guard);
         let _ = sec_caps;
+        let _ = job_list;
 
-        // 先构造管道所有权转换：无论 CreateProcessW 成功或失败，子端管道都在此释放（仅父端保留）。
         let (stdout_file, stderr_file) = if let Some((sr, sw, or, ow, er, ew)) = pipes {
             drop(sr);
-            drop(sw); // 关闭父侧写端，立即向子进程 stdin 传递 EOF
+            drop(sw);
             drop(ow);
             drop(ew);
             if create_ok == 0 {
@@ -758,10 +916,14 @@ mod imp {
             });
         }
 
-        // ⑤ 挂起态 assign → resume。若加入 Job Object 失败则立即终止挂起进程并关闭所有句柄，绝不放行逃逸进程。
-        let assigned = unsafe { AssignProcessToJobObject(job.0, pi.hProcess) } != 0;
+        // ⑤ 校验原子 Job 归属（若宿主异常未入 Job 则补 assign，仍失败立刻杀挂起进程）。
+        let mut in_job: i32 = 0;
+        let assigned = unsafe { IsProcessInJob(pi.hProcess, job.0, &mut in_job) } != 0
+            && in_job != 0
+            || unsafe { AssignProcessToJobObject(job.0, pi.hProcess) } != 0;
         let pid = pi.dwProcessId;
         if !assigned {
+            let err = last_win32_error("AssignProcessToJobObject");
             unsafe {
                 TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
@@ -769,7 +931,7 @@ mod imp {
             }
             return Err(SpawnError::Ffi {
                 api: "AssignProcessToJobObject".into(),
-                detail: "无法将挂起进程加入 Job Object，已终止子进程".into(),
+                detail: err,
             });
         }
         unsafe {
@@ -816,10 +978,42 @@ mod imp {
         if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
             return Err(SpawnError::Ffi {
                 api: "GetExitCodeProcess".into(),
-                detail: "GetExitCodeProcess returned 0".into(),
+                detail: last_win32_error("GetExitCodeProcess"),
             });
         }
         Ok(code)
+    }
+
+    pub fn wait_child_timeout(
+        child: &mut super::WindowsSandboxedChild,
+        timeout_ms: u64,
+    ) -> Result<Option<u32>, SpawnError> {
+        if child.process_handle == 0 {
+            return Err(SpawnError::Ffi {
+                api: "WaitForSingleObject".into(),
+                detail: "process handle already closed".into(),
+            });
+        }
+        let h = child.process_handle as HANDLE;
+        let clamped = super::clamp_wait_timeout_ms(timeout_ms);
+        let wait_res = unsafe { WaitForSingleObject(h, clamped) };
+        if wait_res == WAIT_TIMEOUT_STATUS {
+            return Ok(None);
+        }
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(SpawnError::Ffi {
+                api: "WaitForSingleObject".into(),
+                detail: format!("unexpected wait status {wait_res}"),
+            });
+        }
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
+            return Err(SpawnError::Ffi {
+                api: "GetExitCodeProcess".into(),
+                detail: last_win32_error("GetExitCodeProcess"),
+            });
+        }
+        Ok(Some(code))
     }
 
     pub fn kill_child(child: &mut super::WindowsSandboxedChild) -> bool {
@@ -833,10 +1027,78 @@ mod imp {
         ok
     }
 
-    pub fn kill_tree(plan: &KillPlan) -> bool {
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    /// 供 `GroupedChild` 复用：创建仅带 `KILL_ON_JOB_CLOSE` 的轻量 Job Object。
+    pub fn create_standalone_job(kill_on_close: bool) -> Result<isize, String> {
+        let limits = super::super::windows::JobLimits {
+            kill_on_close,
+            memory_limit_mb: None,
+            active_process_limit: None,
         };
+        create_job_with_limits(&limits).map(|h| h as isize)
+    }
+
+    /// 供 `GroupedChild` 复用：将已启动进程绑定到 Job Object。
+    pub fn assign_pid_to_job(job_raw: isize, pid: u32) -> Result<(), String> {
+        if job_raw == 0 || pid == 0 {
+            return Err("invalid job handle or pid".into());
+        }
+        unsafe {
+            let proc_h = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if proc_h.is_null() {
+                return Err(last_win32_error("OpenProcess"));
+            }
+            let ok = AssignProcessToJobObject(job_raw as HANDLE, proc_h) != 0;
+            let err = if ok {
+                String::new()
+            } else {
+                last_win32_error("AssignProcessToJobObject")
+            };
+            CloseHandle(proc_h);
+            if ok { Ok(()) } else { Err(err) }
+        }
+    }
+
+    /// 供 `GroupedChild` 复用：终止 Job Object 内全部进程树。
+    pub fn terminate_job_handle(job_raw: isize) -> bool {
+        if job_raw == 0 {
+            return false;
+        }
+        unsafe { TerminateJobObject(job_raw as HANDLE, 1) != 0 }
+    }
+
+    /// 供 `GroupedChild` 复用：释放 Job Object 句柄。
+    pub fn close_job_handle(job_raw: isize) {
+        if job_raw != 0 {
+            unsafe {
+                CloseHandle(job_raw as HANDLE);
+            }
+        }
+    }
+
+    /// 供 `child_process::process_is_alive` 复用：探测进程是否仍处于活跃态（无权限或错误保守返 `true`）。
+    pub fn process_is_alive_win(pid: u32) -> bool {
+        if pid == 0 {
+            return true;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                let err = GetLastError();
+                // ERROR_INVALID_PARAMETER (87) 表示进程不存在；其余（如 ACCESS_DENIED）保守视作存活。
+                return err != 87;
+            }
+            let mut code = 0u32;
+            let alive = GetExitCodeProcess(h, &mut code) == 0 || code == STILL_ACTIVE_CODE;
+            CloseHandle(h);
+            alive
+        }
+    }
+
+    pub fn kill_tree(plan: &KillPlan) -> bool {
         let mut all_ok = true;
         for &pid in &plan.pids {
             unsafe {
@@ -855,8 +1117,6 @@ mod imp {
     }
 
     pub fn enumerate(root: u32) -> Vec<(u32, u32)> {
-        // ToolHelp 枚举全量 (pid, ppid),复用策略层 KillPlan::build 收集
-        // 树成员(环安全),返回树内成员的 (pid, parent) 对。
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
@@ -885,7 +1145,7 @@ mod imp {
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if handle.is_null() {
-                return Err("CreateJobObjectW returned null".into());
+                return Err(last_win32_error("CreateJobObjectW"));
             }
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             if job.kill_on_close {
@@ -899,7 +1159,6 @@ mod imp {
                         format!("memory_limit_mb 溢出: {mb}")
                     })?;
             }
-            // 修复原因/依据：此前 JobLimits.active_process_limit 从未写入 Win32 Job Object。
             if let Some(max_procs) = job.active_process_limit {
                 if max_procs == 0 {
                     CloseHandle(handle);
@@ -915,34 +1174,31 @@ mod imp {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             ) == 0
             {
+                let err = last_win32_error("SetInformationJobObject");
                 CloseHandle(handle);
-                return Err("SetInformationJobObject failed".into());
+                return Err(err);
             }
             Ok(handle)
         }
     }
 
-    /// 创建 AppContainer profile:
-    /// ① 已知静态 capability SID → ConvertStringSidToSidW 转 PSID;
-    /// ② CreateAppContainerProfile 注册(幂等,同名重建不报错);
-    /// ③ DeriveAppContainerSidFromAppContainerName 取容器 SID。
-    /// 返回容器 SID 字节(供 attribute 注入与 ACL 授权)。
-    ///
-    /// 必须 `pub`:Windows 侧集成测试(profile 幂等性 / ACL 授权)直接
-    /// 调用 `imp::create_appcontainer_profile`;私有会让 `cargo test` 以
-    /// E0603 编译失败(macOS 编译不到该分支,本地不可见)。
     pub fn create_appcontainer_profile(
         capabilities: &[super::super::windows::AppContainerCapability],
     ) -> Result<Vec<u8>, String> {
+        create_appcontainer_profile_for(None, capabilities)
+    }
+
+    pub fn create_appcontainer_profile_for(
+        workspace: Option<&std::path::Path>,
+        capabilities: &[super::super::windows::AppContainerCapability],
+    ) -> Result<Vec<u8>, String> {
         unsafe {
-            // 修复原因：此前用 `capabilities.len()` 命名导致不同能力组合互相碰撞，
-            // 且 `hr != 0` 未豁免 `ERROR_ALREADY_EXISTS`，同时固定读取 68 字节会越界并泄漏 SID。
-            let name = appcontainer_profile_name(capabilities);
+            let name =
+                super::super::windows::appcontainer_profile_name_for(workspace, capabilities);
             let name_w = to_wide(&name);
             let display_w = to_wide("ZhuYe sandbox");
             let desc_w = to_wide("ZhuYe agent sandbox profile");
 
-            // ① 静态 capability SID 字符串 → PSID（RAII 自动释放）。
             let sids = collect_static_capability_sids(capabilities)?;
             let caps_ptr = if sids.0.is_empty() {
                 std::ptr::null()
@@ -950,7 +1206,6 @@ mod imp {
                 sids.0.as_ptr()
             };
 
-            // ② 创建 profile（已存在 HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) 视为幂等成功）。
             let mut profile_psid: PSID = std::ptr::null_mut();
             let hr = CreateAppContainerProfile(
                 name_w.as_ptr(),
@@ -968,7 +1223,6 @@ mod imp {
                 return Err(format!("CreateAppContainerProfile hr=0x{hr:x}"));
             }
 
-            // ③ 取容器 SID 并按实际有效长度复制后用 `FreeSid` 释放。
             let mut container_psid: PSID = std::ptr::null_mut();
             let hr =
                 DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut container_psid);
@@ -993,88 +1247,12 @@ mod imp {
         }
     }
 
-    /// 统一 ACL 授权助手：为 AppContainer SID 授予给定访问掩码并向下继承到子目录与文件。
-    fn grant_acl_mask(path: &str, sid_bytes: &[u8], access_permissions: u32) -> Result<(), String> {
-        if sid_bytes.is_empty() {
-            return Err("empty SID".into());
-        }
-        // 修复原因：此前 GetNamedSecurityInfoW 对 `ppsecuritydescriptor` 传 null 却随后
-        // 对内部指针 `old_dacl` 调用 `LocalFree` 引发堆损坏。现通过 `sd` 统一持并释放。
-        unsafe {
-            let path_w = to_wide(path);
-            // ① 取现有 DACL 与持有其内存的安全描述符。
-            let mut old_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
-            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            let hr = GetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut old_dacl,
-                std::ptr::null_mut(),
-                &mut sd,
-            );
-            if hr != 0 {
-                return Err(format!("GetNamedSecurityInfoW hr=0x{hr:x}"));
-            }
-            // ② 构造显式访问项(BuildExplicitAccessWithName 在 windows-sys 无
-            //    导出,手工填充 —— 语义与 aclapi.h 内联实现一致)。
-            let ea = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: access_permissions,
-                grfAccessMode: GRANT_ACCESS,
-                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: std::ptr::null_mut(),
-                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_UNKNOWN,
-                    ptstrName: sid_bytes.as_ptr() as *mut u16,
-                },
-            };
-            // ③ 合并新 DACL
-            let mut new_dacl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
-            let hr = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
-            if !sd.is_null() {
-                LocalFree(sd);
-            }
-            if hr != 0 {
-                return Err(format!("SetEntriesInAclW hr=0x{hr:x}"));
-            }
-            // ④ 应用
-            let hr = SetNamedSecurityInfoW(
-                path_w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                new_dacl,
-                std::ptr::null_mut(),
-            );
-            if !new_dacl.is_null() {
-                LocalFree(new_dacl as *mut core::ffi::c_void);
-            }
-            if hr != 0 {
-                return Err(format!("SetNamedSecurityInfoW hr=0x{hr:x}"));
-            }
-            Ok(())
-        }
-    }
-
-    /// ACL 读授权:给 AppContainer SID 授予 path 的 GENERIC_READ|EXECUTE
-    /// (目录继承)。策略层 `plan.read_grants` 的落地。
     pub fn grant_read_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        grant_acl_mask(path, sid_bytes, GENERIC_READ | GENERIC_EXECUTE)
+        super::super::windows_acl::grant_read_acl(path, sid_bytes)
     }
 
-    /// ACL 写授权:给 AppContainer SID 授予 path 的 GENERIC_READ|WRITE|EXECUTE
-    /// (目录继承)。策略层 `plan.write_grants` 的落地。
     pub fn grant_write_acl(path: &str, sid_bytes: &[u8]) -> Result<(), String> {
-        grant_acl_mask(
-            path,
-            sid_bytes,
-            GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
-        )
+        super::super::windows_acl::grant_write_acl(path, sid_bytes)
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -1082,7 +1260,6 @@ mod imp {
     }
 
     unsafe fn alloc_heap(size: usize) -> *mut core::ffi::c_void {
-        // edition 2024:unsafe fn 体内的 FFI 调用仍需显式 unsafe 块。
         unsafe {
             let heap = GetProcessHeap();
             HeapAlloc(heap, HEAP_ZERO_MEMORY, size)
@@ -1115,6 +1292,7 @@ mod imp {
         _command: &str,
         _args: &[String],
         _cwd: Option<&std::path::Path>,
+        _is_cmd_script: bool,
     ) -> Result<super::WindowsSandboxedChild, SpawnError> {
         Err(SpawnError::Unsupported)
     }
@@ -1123,8 +1301,33 @@ mod imp {
         Err(SpawnError::Unsupported)
     }
 
+    pub fn wait_child_timeout(
+        _child: &mut super::WindowsSandboxedChild,
+        _timeout_ms: u64,
+    ) -> Result<Option<u32>, SpawnError> {
+        Err(SpawnError::Unsupported)
+    }
+
     pub fn kill_child(_child: &mut super::WindowsSandboxedChild) -> bool {
         false
+    }
+
+    pub fn create_standalone_job(_kill_on_close: bool) -> Result<isize, String> {
+        Err("unsupported".into())
+    }
+
+    pub fn assign_pid_to_job(_job_raw: isize, _pid: u32) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+
+    pub fn terminate_job_handle(_job_raw: isize) -> bool {
+        false
+    }
+
+    pub fn close_job_handle(_job_raw: isize) {}
+
+    pub fn process_is_alive_win(_pid: u32) -> bool {
+        true
     }
 
     pub fn kill_tree(_plan: &KillPlan) -> bool {
@@ -1135,18 +1338,14 @@ mod imp {
         Vec::new()
     }
 
-    /// 非 Windows:ACL 授权不可用。
     pub fn grant_read_acl(_path: &str, _sid: &[u8]) -> Result<(), String> {
         Err("unsupported".into())
     }
 
-    /// 非 Windows:ACL 写授权不可用。
     pub fn grant_write_acl(_path: &str, _sid: &[u8]) -> Result<(), String> {
         Err("unsupported".into())
     }
 
-    /// 非 Windows stub:SID 表是纯逻辑,跨平台可测(与 Windows imp 同表)。
-    /// 仅测试消费(host 平台无 FFI 调用方),故 allow dead_code。
     #[allow(dead_code)]
     pub fn static_capability_sid(
         cap: &super::super::windows::AppContainerCapability,
@@ -1159,6 +1358,144 @@ mod imp {
             C::WorkspaceReadWrite => None,
         }
     }
+}
+
+/// 供 `GroupedChild` 等上层跨平台调用的轻量 Job Object 辅助函数。
+pub fn create_standalone_job(kill_on_close: bool) -> Result<isize, String> {
+    imp::create_standalone_job(kill_on_close)
+}
+
+pub fn assign_pid_to_job(job_raw: isize, pid: u32) -> Result<(), String> {
+    imp::assign_pid_to_job(job_raw, pid)
+}
+
+pub fn terminate_job_handle(job_raw: isize) -> bool {
+    imp::terminate_job_handle(job_raw)
+}
+
+pub fn close_job_handle(job_raw: isize) {
+    imp::close_job_handle(job_raw)
+}
+
+pub fn process_is_alive_win(pid: u32) -> bool {
+    imp::process_is_alive_win(pid)
+}
+
+/// Windows 沙箱命令捕获结果（供前/后台 bash 与 goal verifier 共享）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsCmdOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub spawned: Spawned,
+}
+
+fn read_capped_sync(mut reader: std::fs::File, limit: usize) -> (Vec<u8>, bool) {
+    use std::io::Read;
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = n.min(limit - kept.len());
+                    kept.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (kept, truncated)
+}
+
+/// 以 Windows Job Object + AppContainer 执行 `cmd.exe /D /S /C "<script>"` 并并发排空管道。
+///
+/// 采用 `wait_timeout(0)` 异步轮询与 `spawn_blocking` 排空，避免阻塞 Tokio worker 线程，
+/// 在超时或取消时立即终止整棵 Job 进程树并回收读写线程。
+pub async fn run_windows_cmd_captured<F>(
+    plan: &WindowsSandboxPlan,
+    program: &str,
+    script: &str,
+    cwd: &std::path::Path,
+    timeout: std::time::Duration,
+    output_limit: usize,
+    is_cancelled: F,
+) -> Result<WindowsCmdOutput, SpawnError>
+where
+    F: Fn() -> bool,
+{
+    let mut child = spawn_sandboxed_cmd_with_stdio(plan, program, script, Some(cwd))?;
+    let spawned = child.spawned.clone();
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|f| tokio::task::spawn_blocking(move || read_capped_sync(f, output_limit)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|f| tokio::task::spawn_blocking(move || read_capped_sync(f, output_limit)));
+
+    let start = tokio::time::Instant::now();
+    let mut exit_code: i32 = -1;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    loop {
+        if is_cancelled() {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait_timeout(2000);
+            break;
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait_timeout(2000);
+            break;
+        }
+        match child.wait_timeout(0) {
+            Ok(Some(code)) => {
+                exit_code = code as i32;
+                break;
+            }
+            Ok(None) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(err) => {
+                let _ = child.kill();
+                return Err(err);
+            }
+        }
+    }
+    let (stdout, stdout_truncated) = match stdout_task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
+    let (stderr, stderr_truncated) = match stderr_task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
+    Ok(WindowsCmdOutput {
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        exit_code,
+        timed_out,
+        cancelled,
+        spawned,
+    })
 }
 
 #[cfg(test)]
@@ -1242,6 +1579,63 @@ mod tests {
         env.insert("K".to_string(), "v=1".to_string());
         let text = String::from_utf16_lossy(&build_env_block(&env));
         assert_eq!(text, "K=v=1\u{0}\u{0}", "值中的 = 不拆分");
+    }
+
+    #[test]
+    fn env_block_sorts_and_dedups_case_insensitively() {
+        let mut env = BTreeMap::new();
+        env.insert("path".to_string(), "old".to_string());
+        env.insert("PATH".to_string(), "new".to_string());
+        env.insert("ALPHA".to_string(), "1".to_string());
+        let text = String::from_utf16_lossy(&build_env_block(&env));
+        assert_eq!(text, "ALPHA=1\u{0}PATH=new\u{0}\u{0}");
+    }
+
+    #[test]
+    fn merge_sandbox_env_overrides_case_insensitively() {
+        let mut host = BTreeMap::new();
+        host.insert("PATH".to_string(), "host".to_string());
+        host.insert("SYSTEMROOT".to_string(), r"C:\Windows".to_string());
+        let mut explicit = BTreeMap::new();
+        explicit.insert("path".to_string(), "override".to_string());
+        explicit.insert(
+            "HTTP_PROXY".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+        );
+        let merged = merge_sandbox_env(&host, &explicit);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.get("path").map(String::as_str), Some("override"));
+        assert_eq!(
+            merged.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:8080")
+        );
+    }
+
+    #[test]
+    fn build_command_line_quotes_executable_with_spaces() {
+        assert_eq!(
+            build_command_line(
+                r"C:\Program Files\Git\bin\sh.exe",
+                &["-c".into(), "echo hi".into()]
+            ),
+            "\"C:\\Program Files\\Git\\bin\\sh.exe\" -c \"echo hi\""
+        );
+    }
+
+    #[test]
+    fn build_cmd_script_command_line_avoids_crt_escaping() {
+        let line = build_cmd_script_command_line("cmd.exe", r#"echo "hello world""#);
+        assert_eq!(line, "cmd.exe /D /S /C \"echo \"hello world\"\"");
+    }
+
+    #[test]
+    fn path_search_and_timeout_clamp_guards() {
+        assert!(!should_pass_application_name("cmd.exe"));
+        assert!(should_pass_application_name(r"C:\Windows\System32\cmd.exe"));
+        assert!(should_pass_application_name("/bin/sh"));
+        assert_eq!(clamp_wait_timeout_ms(u64::MAX), u32::MAX - 1);
+        assert_eq!(clamp_wait_timeout_ms(u32::MAX as u64), u32::MAX - 1);
+        assert_eq!(clamp_wait_timeout_ms(500), 500);
     }
 
     #[test]

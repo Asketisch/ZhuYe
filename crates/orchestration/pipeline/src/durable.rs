@@ -68,6 +68,19 @@ pub enum JournalRecord {
         digest: String,
         at: u64,
     },
+    /// 步骤尝试与重试元数据（additive，用于受控环路 `pass`/`attempt` 区分与退避/活跃耗时审计）。
+    StepAttemptMeta {
+        step: String,
+        #[serde(default)]
+        pass: u32,
+        #[serde(default)]
+        attempt: u32,
+        #[serde(default)]
+        retry_delay_ms: Option<u64>,
+        #[serde(default)]
+        elapsed_alive_ms: Option<u64>,
+        at: u64,
+    },
 }
 
 impl JournalRecord {
@@ -78,7 +91,8 @@ impl JournalRecord {
             | JournalRecord::StepCompleted { step, .. }
             | JournalRecord::StepFailed { step, .. }
             | JournalRecord::ApprovalPending { step, .. }
-            | JournalRecord::ApprovalResolved { step, .. } => Some(step),
+            | JournalRecord::ApprovalResolved { step, .. }
+            | JournalRecord::StepAttemptMeta { step, .. } => Some(step),
             JournalRecord::PhaseDigest { .. } => None,
         }
     }
@@ -91,7 +105,8 @@ impl JournalRecord {
             | JournalRecord::StepFailed { at, .. }
             | JournalRecord::ApprovalPending { at, .. }
             | JournalRecord::ApprovalResolved { at, .. }
-            | JournalRecord::PhaseDigest { at, .. } => *at,
+            | JournalRecord::PhaseDigest { at, .. }
+            | JournalRecord::StepAttemptMeta { at, .. } => *at,
         }
     }
 }

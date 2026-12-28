@@ -12,6 +12,7 @@
 //! v0 只做 `{{ var }}` 变量替换;不支持 `{% if %}` / `{% for %}` 块
 //! (与 Zhuye `manager.get_prompt` 语义一致)。
 
+pub mod admission;
 pub mod builder;
 pub mod caching;
 /// v1.7:工具×模型两级提示词目录(sources.json `tools` 段)—— 一级菜单
@@ -28,6 +29,7 @@ pub mod rules;
 pub mod sections;
 pub mod template;
 
+pub use admission::{AdmissionPlan, SectionAdmissions, SectionDelta, render_section_deltas};
 pub use builder::{
     AGENTS_MD_HEADER, CORE_PREFIX, EPHEMERAL_PREFIX, LayeredPrompt, MEMORY_HEADER, PERSONA_HEADER,
     PLAN_MODE_HEADER, PromptBuilder, append_active_mode_section,
