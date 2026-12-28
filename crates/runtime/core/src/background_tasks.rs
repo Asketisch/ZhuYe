@@ -153,11 +153,12 @@ impl BackgroundTaskQueue {
             return;
         };
         let auto_wake = task.notify_on_finish
-            && self
-                .watch_policy
-                .lock()
-                .as_ref()
-                .is_some_and(|p| p.auto_wake_on_finish());
+            && self.watch_policy.lock().as_ref().is_some_and(|p| {
+                // 修复原因/依据：include_failed=false 时 Failed 终态不会触发 bg-wake-*，
+                // 此前仍上报 auto_wake=true 会误导前端持续阻塞消息队列。
+                p.auto_wake_on_finish()
+                    && (task.status != BackgroundTaskStatus::Failed || p.include_failed())
+            });
         let elapsed_ms = task
             .finished_at_ms
             .unwrap_or_else(now_unix_ms)
@@ -1900,5 +1901,46 @@ mod spawn_command_tests {
             !marker.exists(),
             "全局 os_sandbox=false 且非 FullAccess 时后台 bash 不得绕过 UntrustedGate 写出工作区"
         );
+    }
+
+    #[test]
+    fn failed_task_respects_include_failed_for_auto_wake() {
+        let q = BackgroundTaskQueue::new();
+        let policy = Arc::new(zhuye_tools::BackgroundWatchPolicy::default());
+        policy.apply(true, false, 30_000);
+        q.set_watch_policy(policy.clone());
+        let (tx, mut rx) = mpsc::channel(16);
+        q.set_event_tx(tx);
+
+        q.register("bg-fail-1", "bash", "exit 1");
+        let _ = rx.try_recv(); // Pending: auto_wake 仍应为 true
+        assert!(q.fail_with_code("bg-fail-1", Some(1), "boom"));
+        let ev = rx.try_recv().expect("应发出 Failed 事件");
+        match ev.msg {
+            EventMsg::BackgroundTaskUpdated(bg) => {
+                assert_eq!(bg.status, BackgroundTaskStatusMirror::Failed);
+                assert!(
+                    !bg.auto_wake,
+                    "include_failed=false 时 Failed 不应置 auto_wake=true"
+                );
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+
+        policy.apply(true, true, 30_000);
+        q.register("bg-fail-2", "bash", "exit 2");
+        let _ = rx.try_recv();
+        assert!(q.fail_with_code("bg-fail-2", Some(2), "boom2"));
+        let ev2 = rx.try_recv().expect("应发出第二个 Failed 事件");
+        match ev2.msg {
+            EventMsg::BackgroundTaskUpdated(bg) => {
+                assert_eq!(bg.status, BackgroundTaskStatusMirror::Failed);
+                assert!(
+                    bg.auto_wake,
+                    "include_failed=true 时 Failed 应保持 auto_wake=true"
+                );
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
     }
 }

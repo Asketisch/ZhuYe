@@ -1135,6 +1135,7 @@ mod tests {
                 } else {
                     zhuye_protocol::TurnStatus::MaxIterations
                 },
+                has_pending_continuation: false,
             }),
         )
     }

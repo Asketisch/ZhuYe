@@ -334,6 +334,7 @@ export interface TurnComplete {
   turn_id: string;
   status: 'success' | 'max_iterations' | 'stopped' | 'token_budget_exceeded';
   usage: TokenUsage;
+  has_pending_continuation?: boolean;
 }
 
 export interface TurnAborted {

@@ -1124,6 +1124,7 @@ mod tests {
                 cache_write_tokens: 0,
                 total_tokens: 135,
             },
+            has_pending_continuation: false,
         })))
         .await
         .unwrap();

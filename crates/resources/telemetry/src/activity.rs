@@ -853,6 +853,7 @@ mod tests {
                 turn_id: zhuye_protocol::TurnId::new(),
                 usage: TokenUsage::default(),
                 status: zhuye_protocol::TurnStatus::Success,
+                has_pending_continuation: false,
             }),
         };
         let a = map_event(&ev).unwrap();

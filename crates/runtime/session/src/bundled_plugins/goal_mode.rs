@@ -485,6 +485,27 @@ impl Hook for GoalLifecycleHook {
                                         emit_wake: true,
                                     });
                                 }
+                            } else if !externally_driven
+                                && budget_exceeded
+                                && !cancel_requested
+                                && self.state.controller.read().is_some()
+                            {
+                                // 修复原因/依据：会话 token 预算耗尽导致无法继续排程续跑时，若不清理控制器并发射
+                                // GOAL_BUDGET_EXCEEDED，前端会滞留在 Active 无续跑假死态且无法展示恢复/播放入口。
+                                if let Some(c) = self.state.controller.write().take() {
+                                    c.clear();
+                                }
+                                if let Some(host) = &self.state.host {
+                                    host.invalidate_prompt_cache();
+                                }
+                                let err = goal_stop_error_event(
+                                    GoalStopReason::BudgetLimited,
+                                    &tr,
+                                    goal_token_budget,
+                                );
+                                if let Ok(payload) = serde_json::to_value(EventMsg::Error(err)) {
+                                    decisions.push(HookDecision::EmitEvent(payload));
+                                }
                             } else if externally_driven && !cancel_requested && !budget_exceeded {
                                 if let Some(host) = &self.state.host {
                                     host.push_steering_text(

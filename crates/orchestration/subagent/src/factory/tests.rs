@@ -190,6 +190,7 @@ fn collect_result_with_usage_extracts_turn_complete_usage() {
                 turn_id: TurnId::new(),
                 usage: TokenUsage::new(100, 20, 0),
                 status: TurnStatus::Success,
+                has_pending_continuation: false,
             }),
         ),
     ];
@@ -210,6 +211,7 @@ fn collect_result_with_usage_returns_none_when_no_token_event() {
             turn_id: TurnId::new(),
             usage: TokenUsage::default(),
             status: TurnStatus::Success,
+            has_pending_continuation: false,
         }),
     )];
     let (from_tc, from_tok) = drain_usage_only(events);

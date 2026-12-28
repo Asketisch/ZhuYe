@@ -689,7 +689,11 @@ class TurnStarted(_TurnStartedOptionalFields):
     turn_id: str
 
 
-class TurnComplete(TypedDict):
+class _TurnCompleteOptional(TypedDict, total=False):
+    has_pending_continuation: bool
+
+
+class TurnComplete(_TurnCompleteOptional):
     type: Literal["turn_complete"]
     turn_id: str
     status: Literal["success", "max_iterations", "stopped", "token_budget_exceeded"]

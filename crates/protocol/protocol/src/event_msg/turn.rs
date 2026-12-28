@@ -24,6 +24,11 @@ pub struct TurnCompleteEvent {
     pub usage: TokenUsage,
     /// turn 终止状态。
     pub status: TurnStatus,
+    /// 回合收尾时引擎是否已排入待执行的自动续跑回合（如 `goal-cont-*` / `sched-*`）
+    /// 或尚有未投递且允许自动唤醒的终态后台任务（`bg-wake-*`）。
+    /// 为 `true` 时客户端应继续保留排队消息并等待后续续跑回合真正结束。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_pending_continuation: bool,
 }
 
 /// 任务树预算的一个时点快照;同一账本的多个快照不得累加。

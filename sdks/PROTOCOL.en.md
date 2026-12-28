@@ -209,7 +209,7 @@ Core variants the SDK cares about (full list in
 | `agent_message_reset` | `reason_code`, `retry_in_ms` | **v1.10 new (additive)**: streaming call failed and will auto-retry; partial buffered output (text / thinking / unfinished tool calls) is invalidated so clients should clear stream buffers |
 | `background_task_updated` | `task_id`, `kind`, `command`, `status`, `elapsed_ms`, optional `exit_code` / `output_preview` / `auto_wake` | **new (additive)**: background task state change (`status ∈ pending/running/completed/failed/killed`) and idle auto-wake flag |
 | `workspace_changes` | `turn_id`, `workspace`, `files`, `total_added`, `total_deleted`, optional `presented_files` | **new (additive)**: deliverable file change summary emitted before `turn_complete` (`files[]` contains `path`, `kind`, `added_lines`, `deleted_lines`, `presented`, optional `diff_preview`) |
-| `turn_complete` | `turn_id`, `status`, `usage` | Terminal state of the turn (`success` / `max_iterations` / `stopped` / `token_budget_exceeded`) |
+| `turn_complete` | `turn_id`, `status`, `usage`, optional `has_pending_continuation` | Terminal state of the turn (`success` / `max_iterations` / `stopped` / `token_budget_exceeded`); `has_pending_continuation` is emitted only when `true` (engine already scheduled a follow-up turn or has an undelivered auto-wake background task) |
 | `turn_aborted` | `turn_id`, `reason` | Turn was interrupted (terminal) |
 | `shutdown_complete` | — | Session shutdown finished (terminal, see §6) |
 | `submission_closed` | — | This submission's per-turn channel has been drained (terminal, see below) |

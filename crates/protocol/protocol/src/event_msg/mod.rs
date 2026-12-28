@@ -586,6 +586,7 @@ mod tests {
                 turn_id: TurnId::new(),
                 usage: TokenUsage::default(),
                 status: TurnStatus::Success,
+                has_pending_continuation: false,
             }),
             EventMsg::TurnAborted(TurnAbortedEvent {
                 turn_id: TurnId::new(),
@@ -1827,5 +1828,39 @@ mod tests {
         assert_eq!(ev.discriminant(), "ask_user_input");
         let val = serde_json::to_value(&ev).unwrap();
         assert_eq!(val["type"], ev.discriminant());
+    }
+
+    #[test]
+    fn turn_complete_has_pending_continuation_wire_compat() {
+        let plain = EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: TurnId::new(),
+            usage: TokenUsage::default(),
+            status: TurnStatus::Success,
+            has_pending_continuation: false,
+        });
+        let val = serde_json::to_value(&plain).unwrap();
+        assert!(
+            val.get("has_pending_continuation").is_none(),
+            "has_pending_continuation=false 时 wire 上必须省略"
+        );
+        let decoded: EventMsg = serde_json::from_value(val).unwrap();
+        assert!(matches!(
+            decoded,
+            EventMsg::TurnComplete(e) if !e.has_pending_continuation
+        ));
+
+        let pending = EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: TurnId::new(),
+            usage: TokenUsage::default(),
+            status: TurnStatus::Success,
+            has_pending_continuation: true,
+        });
+        let pval = serde_json::to_value(&pending).unwrap();
+        assert_eq!(pval["has_pending_continuation"], true);
+        let pdecoded: EventMsg = serde_json::from_value(pval).unwrap();
+        assert!(matches!(
+            pdecoded,
+            EventMsg::TurnComplete(e) if e.has_pending_continuation
+        ));
     }
 }

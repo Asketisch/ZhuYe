@@ -1234,6 +1234,15 @@ async fn finalize_turn(
             }
         }
 
+        let has_pending_continuation = !final_state.budget_exceeded
+            && !shared.cfg.cancel.is_cancelled()
+            && (!shared.pending_scheduled_turns.lock().is_empty()
+                || (shared.bg_watch_policy.auto_wake_on_finish()
+                    && !*shared.suppress_auto_bg_wake.lock()
+                    && shared
+                        .background_tasks
+                        .has_undelivered_finished(shared.bg_watch_policy.include_failed())));
+
         let _ = turn_tx
             .send(Event::new(
                 sub_id.to_string(),
@@ -1241,6 +1250,7 @@ async fn finalize_turn(
                     turn_id,
                     usage: turn_usage_snapshot,
                     status,
+                    has_pending_continuation,
                 }),
             ))
             .await;

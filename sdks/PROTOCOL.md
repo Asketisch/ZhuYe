@@ -182,7 +182,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `tool_execution_request` | `call_id`, `tool`, `args` | **远程工具**:请求客户端本地执行(见 §5) |
 | `approval_request` | `request_id`, `kind`, `risk` | 等待 `tool_approval` 回执 |
 | `error` | `code`, `message`, `details?` | 会话级或单条 submission 级错误。新增 code:`plugin_disabled`(调用已禁用内置插件对应 Op)、`compact_rapid_refill`(压缩→立即填满死循环熔断,连续 3 次后收口当前 turn)、`suspicious_empty_model_result`(模型正常结束但零产出,details 含 `raw_finish_reason` / `provider`)、`steer_input_too_large`(转向输入超 200KB,details 含 `payload_bytes` / `max_bytes`)、`per_turn_input_tokens_exceeded`(单次请求估算输入 token 超 `[token_budget].per_turn_input_tokens`) |
-| `turn_complete` | `turn_id`, `status`, `usage` | turn 终态(`success` / `max_iterations` / `stopped` / `token_budget_exceeded`) |
+| `turn_complete` | `turn_id`, `status`, `usage`, 可选 `has_pending_continuation` | turn 终态(`success` / `max_iterations` / `stopped` / `token_budget_exceeded`)；`has_pending_continuation` 为 `true` 时表示引擎已排入自动续跑回合或尚有未投递的自动唤醒后台任务（仅在 `true` 时输出） |
 | `turn_aborted` | `turn_id`, `reason` | turn 被打断(终态) |
 | `shutdown_complete` | — | 会话收尾完成(终态,见 §6) |
 | `submission_closed` | — | 该 submission 的 per-turn 通道已排空(终态,见下) |

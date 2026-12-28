@@ -600,7 +600,11 @@ async fn standalone_goal_explicit_budget_counts_effective_tokens_and_emits_error
     let mut turn1_done = false;
     while let Some(ev) = turn1_handle.next().await {
         assert!(!matches!(&ev.msg, EventMsg::Error(e) if e.code == "GOAL_BUDGET_EXCEEDED"));
-        if matches!(ev.msg, EventMsg::TurnComplete(_)) {
+        if let EventMsg::TurnComplete(tc) = &ev.msg {
+            assert!(
+                tc.has_pending_continuation,
+                "Goal 未达成排入续跑时首轮 TurnComplete 必须标记 has_pending_continuation=true"
+            );
             turn1_done = true;
             break;
         }
@@ -617,7 +621,11 @@ async fn standalone_goal_explicit_budget_counts_effective_tokens_and_emits_error
                     assert!(err.message.contains("仍差最后检查"));
                     saw_budget_err = true;
                 }
-                EventMsg::TurnComplete(_) if saw_budget_err => {
+                EventMsg::TurnComplete(tc) if saw_budget_err => {
+                    assert!(
+                        !tc.has_pending_continuation,
+                        "Goal 预算终止轮 TurnComplete 必须标记 has_pending_continuation=false"
+                    );
                     turn2_complete_after_err = true;
                     break;
                 }
