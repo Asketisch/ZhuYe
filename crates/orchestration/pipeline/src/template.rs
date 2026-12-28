@@ -82,6 +82,13 @@ pub fn render_shell(
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
             if let Some(end_rel) = find_close(template, i + 2) {
+                // 修复原因/依据：若占位符前紧邻未转义反斜杠，`Normal` 态 `\'` 会破坏单引号包裹、
+                // `Double` 态 `\\"` 会提前闭合双引号，均会导致 POSIX Shell 命令注入。
+                if escaped && matches!(state, QuoteState::Normal | QuoteState::Double) {
+                    return Err(PipelineError::Render(
+                        "placeholder immediately preceded by unescaped backslash is forbidden in shell template".to_string(),
+                    ));
+                }
                 let path = template[i + 2..i + 2 + end_rel].trim();
                 let resolved = resolve(path, topic, inputs, node_outputs)?;
                 match state {
@@ -538,5 +545,15 @@ mod tests {
         assert_eq!(rendered["plain"], "hello-plain");
         assert_eq!(rendered["raw_text"], "ok-text");
         assert_eq!(rendered["items"], serde_json::json!(["hello-plain", 7]));
+    }
+
+    #[test]
+    fn render_shell_rejects_placeholder_after_unescaped_backslash() {
+        let mut inputs = HashMap::new();
+        inputs.insert("x".into(), "$(echo PWN)'".into());
+        assert!(render_shell(r"echo \{{input.x}}", "t", &inputs, &empty_outputs()).is_err());
+        assert!(render_shell(r#"echo "\{{input.x}}""#, "t", &inputs, &empty_outputs()).is_err());
+        // 偶次反斜杠表示字面反斜杠，未处于转义态，应正常渲染。
+        assert!(render_shell(r"echo \\{{input.x}}", "t", &inputs, &empty_outputs()).is_ok());
     }
 }

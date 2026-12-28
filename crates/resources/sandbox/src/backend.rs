@@ -212,6 +212,28 @@ impl SandboxBackend for PassthroughBackend {
 /// # Safety
 /// 必须在 `Command::pre_exec` 回调内调用，本实现只执行 async-signal-safe 的 libc 系统调用、
 /// 不做任何堆内存分配或锁获取。
+/// 将子进程放入独立进程组（`pgid = pid`），便于超时或取消时整组终止孙进程。
+///
+/// # Safety
+/// 必须在 `Command::pre_exec` 回调内调用，只执行 async-signal-safe 的 `setpgid(0, 0)`。
+#[cfg(unix)]
+pub fn unix_setpgid_pre_exec() -> std::io::Result<()> {
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 向独立进程组发送 `SIGKILL`，清理超时或取消后的遗留孙进程。
+#[cfg(unix)]
+pub fn unix_kill_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn unix_harden_pre_exec() -> std::io::Result<()> {
     // 1. 先清理继承 fd（Linux 优先 `SYS_close_range` + `CLOSE_RANGE_CLOEXEC`）。

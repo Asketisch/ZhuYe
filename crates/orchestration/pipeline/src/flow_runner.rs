@@ -186,6 +186,7 @@ async fn execute_flow_node<F, Fut>(
     node: Option<&FlowNode>,
     upstream: serde_json::Value,
     in_cycle: bool,
+    cycle_pass: usize,
     runner: &F,
 ) -> FlowStepOutcome
 where
@@ -197,7 +198,8 @@ where
         return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
     };
     // 修复原因/依据：位于反向反馈边周期内的 Times/While 已由外层 'dag_pass 按 max_iterations
-    // 控制次数，跳过局部循环避免 N×N 放大；但 0 迭代守卫与 ForEach 的 _loop.{item,index,total} 注入不得绕过。
+    // 控制次数，跳过局部循环避免 N×N 放大；ForEach 在周期内按 cycle_pass 单步取值执行，
+    // 保留 _loop.{item,index,total} 且避免每轮外层循环都重跑全部 items 导致 N×N 放大。
     match loop_spec {
         LoopSpec::Times { count: 0 } => {
             return FlowStepOutcome {
@@ -225,6 +227,29 @@ where
         }
         LoopSpec::Times { .. } | LoopSpec::While { .. } if in_cycle => {
             return execute_attempt_with_policy(node_name, &policy, upstream, runner).await;
+        }
+        LoopSpec::ForEach { items } if in_cycle => {
+            let Some(item) = items.get(cycle_pass) else {
+                return FlowStepOutcome {
+                    success: true,
+                    output_text: String::new(),
+                    output_json: serde_json::json!({
+                        "skipped": "foreach_exhausted",
+                        "index": cycle_pass,
+                        "total": items.len(),
+                    }),
+                    error: None,
+                };
+            };
+            let input = inject_loop_meta(
+                &upstream,
+                serde_json::json!({
+                    "item": item,
+                    "index": cycle_pass,
+                    "total": items.len(),
+                }),
+            );
+            return execute_attempt_with_policy(node_name, &policy, input, runner).await;
         }
         _ => {}
     }
@@ -601,6 +626,7 @@ where
 
     let mut feedback_counts: HashMap<(String, String), u32> = HashMap::new();
     let mut cycle_reentry_targets: HashSet<String> = HashSet::new();
+    let mut node_cycle_pass: HashMap<String, usize> = HashMap::new();
 
     'dag_pass: loop {
         for wave in &waves {
@@ -718,11 +744,18 @@ where
                     let snap = upstream_snapshot.clone();
                     let name_owned = name.clone();
                     let in_cycle = cycle_nodes.contains(&name_owned);
+                    let cycle_pass = node_cycle_pass.get(&name_owned).copied().unwrap_or(0);
                     let runner_ref = &runner;
                     futs.push(async move {
-                        let out =
-                            execute_flow_node(&name_owned, node_ref, snap, in_cycle, runner_ref)
-                                .await;
+                        let out = execute_flow_node(
+                            &name_owned,
+                            node_ref,
+                            snap,
+                            in_cycle,
+                            cycle_pass,
+                            runner_ref,
+                        )
+                        .await;
                         (name_owned, out)
                     });
                 }
@@ -773,11 +806,18 @@ where
                     let snap = upstream_snapshot.clone();
                     let name_owned = name.clone();
                     let in_cycle = cycle_nodes.contains(&name_owned);
+                    let cycle_pass = node_cycle_pass.get(&name_owned).copied().unwrap_or(0);
                     let runner_ref = &runner;
                     futs.push(async move {
-                        let out =
-                            execute_flow_node(&name_owned, node_ref, snap, in_cycle, runner_ref)
-                                .await;
+                        let out = execute_flow_node(
+                            &name_owned,
+                            node_ref,
+                            snap,
+                            in_cycle,
+                            cycle_pass,
+                            runner_ref,
+                        )
+                        .await;
                         (name_owned, out)
                     });
                 }
@@ -793,10 +833,10 @@ where
                             return Err(err);
                         }
                     };
-                    let Some(pair) = next_opt else {
+                    let Some(item) = next_opt else {
                         break;
                     };
-                    wave_results.push(pair);
+                    wave_results.push(item);
                 }
             }
 
@@ -827,7 +867,14 @@ where
                             let has_failure_branch = state.spec.edges.iter().any(|e| {
                                 e.from == name && matches!(e.condition, EdgeCondition::OnFailure)
                             });
-                            if !has_failure_branch {
+                            // 修复原因/依据：竞速组已有其他分支胜出时，先败分支不得再触发 Abort 中止整条流水线。
+                            let in_won_race =
+                                state.spec.parallel.iter().enumerate().any(|(idx, p)| {
+                                    !p.require_all
+                                        && race_won_groups.contains(&idx)
+                                        && p.branches.iter().any(|b| b == &name)
+                                });
+                            if !has_failure_branch && !in_won_race {
                                 wave_abort = true;
                             }
                         }
@@ -881,7 +928,17 @@ where
                     *count += 1;
                     for member in &subset {
                         completed_skip_set.remove(member);
+                        *node_cycle_pass.entry(member.clone()).or_insert(0) += 1;
                     }
+                    // 修复原因/依据：反馈环重入时必须清除涉及环体的竞速胜出记录，
+                    // 防止第 2 轮起整个竞速组被跳过并复用第 1 轮陈旧结果。
+                    race_won_groups.retain(|idx| {
+                        !state
+                            .spec
+                            .parallel
+                            .get(*idx)
+                            .is_some_and(|p| p.branches.iter().any(|b| subset.contains(b)))
+                    });
                     cycle_reentry_targets.insert(to.clone());
                     cycle_restarted = true;
                     break;
@@ -1348,6 +1405,167 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "不可重试错误必须立即中止不浪费重试"
+        );
+    }
+
+    #[tokio::test]
+    async fn race_losing_branch_does_not_abort_when_another_branch_wins() {
+        let mut spec = FlowSpec::new()
+            .add_node(FlowNode::new("fast_fail", "echo"))
+            .add_node(FlowNode::new("winner", "echo"))
+            .add_node(FlowNode::new("after", "echo"))
+            .add_edge(FlowEdge::new("winner", "after").when(EdgeCondition::OnSuccess));
+        spec.parallel = vec![crate::flow::ParallelSpec {
+            branches: vec!["fast_fail".into(), "winner".into()],
+            require_all: false,
+        }];
+        let mut state = FlowCheckpointState {
+            run_id: "race-win-1".into(),
+            spec,
+            ..Default::default()
+        };
+        let report = execute_flow_with_options(
+            &mut state,
+            None,
+            &FlowRunOptions::default(),
+            |name, _| async move {
+                match name.as_str() {
+                    "fast_fail" => FlowStepOutcome {
+                        success: false,
+                        error: Some("lost".into()),
+                        ..Default::default()
+                    },
+                    "winner" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        FlowStepOutcome {
+                            success: true,
+                            output_text: "ok".into(),
+                            ..Default::default()
+                        }
+                    }
+                    _ => FlowStepOutcome {
+                        success: true,
+                        output_text: "done".into(),
+                        ..Default::default()
+                    },
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report.status, "partial",
+            "竞速先败分支应记入失败而不触发 Abort（status=partial，非 failed）"
+        );
+        assert!(report.executed.contains(&"after".to_string()));
+    }
+
+    #[tokio::test]
+    async fn foreach_inside_cycle_executes_n_times_not_n_squared() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let spec = FlowSpec::new()
+            .add_node(FlowNode::new("a", "echo").with_loop(LoopSpec::ForEach {
+                items: vec!["x1".into(), "x2".into(), "x3".into()],
+            }))
+            .add_node(FlowNode::new("b", "echo"))
+            .add_edge(FlowEdge::new("a", "b").when(EdgeCondition::OnSuccess))
+            .add_edge(FlowEdge::new("b", "a").when(EdgeCondition::OnSuccess));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen_c = Arc::clone(&seen);
+        let calls_c = Arc::clone(&calls);
+        let mut state = FlowCheckpointState {
+            run_id: "cyclic-foreach-1".into(),
+            spec,
+            ..Default::default()
+        };
+        let _ = execute_flow_with_options(
+            &mut state,
+            None,
+            &FlowRunOptions::default(),
+            move |name, input| {
+                let s = Arc::clone(&seen_c);
+                let c = Arc::clone(&calls_c);
+                async move {
+                    if name == "a" {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        s.lock().push(input["_loop"]["item"].clone());
+                    }
+                    FlowStepOutcome {
+                        success: true,
+                        output_json: serde_json::json!({"ok": true}),
+                        ..Default::default()
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "周期内 ForEach 应仅执行 N 次"
+        );
+        assert_eq!(
+            *seen.lock(),
+            vec![
+                serde_json::json!("x1"),
+                serde_json::json!("x2"),
+                serde_json::json!("x3"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn race_won_groups_reset_on_cycle_restart() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let mut spec = FlowSpec::new()
+            .add_node(FlowNode::new("r1", "echo").with_loop(LoopSpec::Times { count: 2 }))
+            .add_node(FlowNode::new("r2", "echo"))
+            .add_node(FlowNode::new("tail", "echo"))
+            .add_edge(FlowEdge::new("r1", "tail").when(EdgeCondition::OnSuccess))
+            .add_edge(FlowEdge::new("r2", "tail").when(EdgeCondition::OnSuccess))
+            .add_edge(FlowEdge::new("tail", "r1").when(EdgeCondition::OnSuccess));
+        spec.entry = Some("r1".into());
+        spec.parallel = vec![crate::flow::ParallelSpec {
+            branches: vec!["r1".into(), "r2".into()],
+            require_all: false,
+        }];
+        let race_hits = Arc::new(AtomicU32::new(0));
+        let rh = Arc::clone(&race_hits);
+        let mut state = FlowCheckpointState {
+            run_id: "cyclic-race-1".into(),
+            spec,
+            ..Default::default()
+        };
+        let _ = execute_flow_with_options(
+            &mut state,
+            None,
+            &FlowRunOptions::default(),
+            move |name, _| {
+                let h = Arc::clone(&rh);
+                async move {
+                    if name == "r1" {
+                        h.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if name == "r2" {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    FlowStepOutcome {
+                        success: true,
+                        ..Default::default()
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            race_hits.load(Ordering::SeqCst),
+            2,
+            "第 2 轮反馈重入时竞速组必须重新执行"
         );
     }
 }

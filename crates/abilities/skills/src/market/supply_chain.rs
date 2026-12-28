@@ -242,8 +242,13 @@ fn collect_files_rel(
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|e| format!("读取元数据 {}: {e}", path.display()))?;
+        // 修复原因/依据：与插件 integrity.rs 保持一致，对符号链接 fail-closed 拦截，
+        // 避免锁文件生成后注入符号链接逃逸完整性校验。
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!(
+                "技能目录包含符号链接（已拒绝）: {}",
+                path.display()
+            ));
         }
         if meta.is_dir() {
             collect_files_rel(root, &path, out)?;
@@ -281,7 +286,15 @@ pub fn collect_skill_dir_hashes(
     for entry in entries {
         let entry = entry.map_err(|e| format!("遍历技能目录失败: {e}"))?;
         let path = entry.path();
-        if !path.is_dir() || !path.join("SKILL.md").exists() {
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("读取技能目录元数据 {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "顶层技能目录项为符号链接（已拒绝）: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_dir() || !path.join("SKILL.md").exists() {
             continue;
         }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -803,5 +816,28 @@ mod tests {
         let mismatches = loaded.verify_directory(dir.path()).unwrap();
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].name, "demo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_lock_rejects_symlinks_inside_and_top_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("evil.sh"), "echo evil").unwrap();
+        let skill_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+        let lock = generate_lock_for_directory(dir.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("evil.sh"), skill_dir.join("run.sh"))
+            .unwrap();
+        assert!(lock.verify_directory(dir.path()).is_err());
+
+        let top_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&skill_dir, top_dir.path().join("linked-demo")).unwrap();
+        assert!(collect_skill_dir_hashes(top_dir.path()).is_err());
     }
 }

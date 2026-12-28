@@ -228,7 +228,11 @@ pub fn build_scratchpad_path(cwd: &Path, session_id: &str) -> PathBuf {
     } else {
         session_id
     };
-    PathBuf::from(format!("/tmp/zhuye-{pid}/{sanitized}/{sid}/scratchpad"))
+    scratchpad_base()
+        .join(format!("zhuye-{pid}"))
+        .join(sanitized)
+        .join(sid)
+        .join("scratchpad")
 }
 
 /// 把绝对 cwd 转成单段路径:去掉前导 `/` 与尾随 `/`,中间 `/` 或 `\`
@@ -363,7 +367,7 @@ fn create_private_scratchpad(path: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let pid = current_pid();
-        let tmp_root = PathBuf::from(format!("/tmp/zhuye-{pid}"));
+        let tmp_root = scratchpad_base().join(format!("zhuye-{pid}"));
         if let Ok(meta) = std::fs::symlink_metadata(&tmp_root) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(std::io::Error::new(
@@ -523,11 +527,14 @@ mod tests {
     #[test]
     fn scratchpad_path_format() {
         let p = build_scratchpad_path(Path::new("/Users/me/proj"), "abcd-1234");
-        let s = p.to_string_lossy().to_string();
-        // 前缀严格 /tmp/zhuye-{pid}/,pid 是数字。
-        assert!(s.starts_with("/tmp/zhuye-"), "got: {s}");
-        assert!(s.contains("/Users-me-proj/"), "got: {s}");
-        assert!(s.ends_with("/abcd-1234/scratchpad"), "got: {s}");
+        let expected_root = scratchpad_base().join(format!("zhuye-{}", current_pid()));
+        assert!(p.starts_with(&expected_root), "got: {}", p.display());
+        let s = p.to_string_lossy();
+        assert!(s.contains("Users-me-proj"), "got: {s}");
+        assert!(
+            s.ends_with("abcd-1234/scratchpad") || s.ends_with("abcd-1234\\scratchpad"),
+            "got: {s}"
+        );
     }
 
     /// 空 session_id 兜底为 `unknown`。

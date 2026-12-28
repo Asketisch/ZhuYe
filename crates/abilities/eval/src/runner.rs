@@ -492,7 +492,8 @@ impl RegressionGate {
             .map(|c| c.name.clone())
             .collect();
 
-        // 修复/防指标刷分依据：被冻结的锚点用例在候选集中失败或缺失即视为硬回归，禁止通过容差或抽样绕过。
+        // 修复/防指标刷分依据：被冻结的锚点用例在候选集中失败或缺失即视为硬回归，
+        // 且必须以 baseline 的 anchor tag 为准，禁止通过摘除候选用例 tag 绕过门禁。
         let anchor_set: std::collections::BTreeSet<&str> =
             self.anchor_tags.iter().map(String::as_str).collect();
         let mut broken_anchors: Vec<String> = Vec::new();
@@ -509,9 +510,13 @@ impl RegressionGate {
                     .tags
                     .iter()
                     .any(|t| anchor_set.contains(t.as_str()))
-                    && !cand_by_name.contains_key(base_case.name.as_str())
                 {
-                    broken_anchors.push(base_case.name.clone());
+                    let failed_or_missing = cand_by_name
+                        .get(base_case.name.as_str())
+                        .is_none_or(|c| !c.passed);
+                    if failed_or_missing && !broken_anchors.contains(&base_case.name) {
+                        broken_anchors.push(base_case.name.clone());
+                    }
                 }
             }
         }
@@ -835,6 +840,39 @@ mod tests {
         };
         let cmp = gate.compare(&baseline, &candidate);
         assert!(cmp.regressed, "命中冻结锚点失败时应无视容差判定回退");
+        assert_eq!(cmp.broken_anchors, vec!["anchor_1"]);
+    }
+
+    #[test]
+    fn regression_gate_catches_anchor_whose_tag_was_stripped_in_candidate() {
+        let base_cases = vec![
+            EvalCase::new("anchor_1", "a")
+                .with_tags(vec!["anchor".into()])
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+        ];
+        // 候选集摘除了 anchor tag 且执行失败
+        let cand_cases = vec![
+            EvalCase::new("anchor_1", "a")
+                .with_tags(vec![])
+                .with_assertions(vec![Assertion::Contains { text: "ok".into() }]),
+        ];
+        let runner = EvalRunner::deterministic_only();
+        let baseline = runner
+            .run_set(&base_cases, &map(&[("anchor_1", "ok", &[])]))
+            .unwrap();
+        let candidate = runner
+            .run_set(&cand_cases, &map(&[("anchor_1", "bad", &[])]))
+            .unwrap();
+        let gate = RegressionGate {
+            max_pass_rate_drop: 1.0,
+            fail_on_new_failure: false,
+            anchor_tags: vec!["anchor".into()],
+        };
+        let cmp = gate.compare(&baseline, &candidate);
+        assert!(
+            cmp.regressed,
+            "摘除候选用例 anchor tag 不得绕过冻结锚点门禁"
+        );
         assert_eq!(cmp.broken_anchors, vec!["anchor_1"]);
     }
 }

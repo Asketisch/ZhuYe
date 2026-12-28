@@ -1134,6 +1134,14 @@ where
                             _ => Vec::new(),
                         };
                         for item in list {
+                            // 修复原因/依据：空循环体时 exec_block 立即返回，若此处不计步会绕过 max_steps 预算。
+                            if self.steps_executed >= self.budget.max_steps {
+                                return Err(PlanError::TooManySteps {
+                                    got: self.steps_executed + 1,
+                                    max: self.budget.max_steps,
+                                });
+                            }
+                            self.steps_executed += 1;
                             self.vars.insert(var.clone(), item);
                             if self.exec_block(body, depth + 1).await? {
                                 return Ok(true);
@@ -1296,5 +1304,25 @@ return $b
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn empty_foreach_body_respects_max_steps() {
+        let store = CodeModeStore::new();
+        let prog = ScriptProgram {
+            statements: vec![ScriptStmt::ForEach {
+                var: "item".into(),
+                items: serde_json::json!(["a", "b", "c", "d", "e"]),
+                body: vec![],
+            }],
+            budget: ScriptBudget {
+                max_calls: 10,
+                max_steps: 3,
+            },
+        };
+        let err = execute_script(&prog, &store, |_t, _a| async { ("".into(), false) })
+            .await
+            .expect_err("空体 ForEach 超出 max_steps 应返回 TooManySteps");
+        assert!(matches!(err, PlanError::TooManySteps { max: 3, .. }));
     }
 }

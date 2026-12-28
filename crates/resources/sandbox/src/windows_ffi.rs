@@ -703,7 +703,9 @@ mod imp {
                 )?;
             }
             for deny in &plan.deny_write_paths {
-                if deny.exists()
+                // 修复原因/依据：使用 symlink_metadata 避免 exists() 跟随重解析点，
+                // 并与 open_no_reparse 的防重解析点契约保持一致。
+                if std::fs::symlink_metadata(deny).is_ok_and(|m| !m.file_type().is_symlink())
                     && let Err(e) = super::super::windows_acl::add_deny_write_ace(
                         &deny.to_string_lossy(),
                         &container_sid,
@@ -717,7 +719,7 @@ mod imp {
                 }
             }
             for deny in &plan.deny_read_paths {
-                if deny.exists()
+                if std::fs::symlink_metadata(deny).is_ok_and(|m| !m.file_type().is_symlink())
                     && let Err(e) = super::super::windows_acl::add_deny_read_ace(
                         &deny.to_string_lossy(),
                         &container_sid,

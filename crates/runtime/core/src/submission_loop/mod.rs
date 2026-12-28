@@ -56,6 +56,8 @@ pub(super) struct SessionShared {
     pub poison_detector: Arc<Mutex<crate::poisoned::PoisonDetector>>,
     pub steering_queue: Arc<Mutex<SteeringQueue>>,
     pub active_turns: Arc<Mutex<HashMap<TurnId, CancellationToken>>>,
+    /// 回合级工具并发覆盖表 `(基础上限, {turn_id -> 上限})`；活跃时取最小值，归零时恢复基础上限。
+    pub turn_concurrency_overrides: Arc<Mutex<(usize, HashMap<TurnId, usize>)>>,
     pub approval_enabled: bool,
     pub session_id: zhuye_protocol::ThreadId,
     pub existing_session: bool,
@@ -287,6 +289,7 @@ pub(crate) async fn submission_loop_with_handles(
     let mut turn_wake_rx = handles.turn_wake_rx;
     let persisted_session = handles.persisted_session;
     let suppress_auto_bg_wake = Arc::new(Mutex::new(false));
+    let base_max_concurrency = tools_queue.max_concurrency();
     let shared = Arc::new(SessionShared {
         cfg,
         registry,
@@ -302,6 +305,7 @@ pub(crate) async fn submission_loop_with_handles(
         poison_detector,
         steering_queue,
         active_turns,
+        turn_concurrency_overrides: Arc::new(Mutex::new((base_max_concurrency, HashMap::new()))),
         approval_enabled,
         session_id,
         existing_session,
@@ -889,6 +893,7 @@ pub(super) mod test_support {
         let session_allow = cfg.approval_context.session_allow.clone();
         let session_id = cfg.session_id.unwrap_or_default();
         let (turn_wake_tx, _turn_wake_rx) = tokio::sync::watch::channel(0u64);
+        let base_max_concurrency = tools_queue.max_concurrency();
         let shared = Arc::new(SessionShared {
             cfg,
             registry: Arc::new(zhuye_llm::ModelRegistry::new()),
@@ -904,6 +909,10 @@ pub(super) mod test_support {
             poison_detector: Arc::new(Mutex::new(crate::poisoned::PoisonDetector::with_defaults())),
             steering_queue: Arc::new(Mutex::new(SteeringQueue::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            turn_concurrency_overrides: Arc::new(Mutex::new((
+                base_max_concurrency,
+                HashMap::new(),
+            ))),
             approval_enabled: false,
             session_id,
             existing_session: false,

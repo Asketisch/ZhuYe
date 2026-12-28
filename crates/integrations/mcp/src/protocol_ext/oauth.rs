@@ -663,8 +663,26 @@ struct AuthorizationServerMetadata {
 }
 
 /// 取受保护资源元数据(默认 well-known 路径;也接受显式 URL)。
+/// 校验 OAuth 外部端点 URL（含 DNS 解析与私网/元数据拦截），并构造绑定解析 IP、禁用代理与重定向的客户端。
+async fn validated_pinned_client(url: &str) -> Result<(reqwest::Url, reqwest::Client), McpError> {
+    let (parsed, addrs) = crate::client::transport::validate_mcp_http_url_resolved(url).await?;
+    let client = crate::client::transport::build_mcp_http_client(parsed.host_str(), &addrs)?;
+    Ok((parsed, client))
+}
+
+fn truncate_error_body(body: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut chars = body.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…(truncated)")
+    } else {
+        head
+    }
+}
+
 pub async fn discover_protected_resource(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     resource_url: &str,
     explicit_metadata_url: Option<&str>,
 ) -> Result<OAuthEndpoints, McpError> {
@@ -677,11 +695,16 @@ pub async fn discover_protected_resource(
             format!("{origin}/.well-known/oauth-protected-resource{path}")
         }
     };
-    // 修复原因/依据：发现阶段 URL 来自外部 WWW-Authenticate 头或远端 JSON，必须经 validate_mcp_http_url 阻断元数据/非法 scheme。
-    let _ = crate::client::transport::validate_mcp_http_url(&metadata_url)?;
-    let response = http.get(&metadata_url).send().await.map_err(|error| {
-        McpError::Initialize(format!("取受保护资源元数据失败({metadata_url}): {error}"))
-    })?;
+    // 修复原因/依据：发现阶段 URL 来自外部 WWW-Authenticate 头或远端 JSON，必须经 DNS 解析校验 +
+    // IP pinning + no_proxy + 禁用重定向，阻断 DNS rebinding 与代理绕过 SSRF。
+    let (_parsed, pinned_http) = validated_pinned_client(&metadata_url).await?;
+    let response = pinned_http
+        .get(&metadata_url)
+        .send()
+        .await
+        .map_err(|error| {
+            McpError::Initialize(format!("取受保护资源元数据失败({metadata_url}): {error}"))
+        })?;
     if !response.status().is_success() {
         return Err(McpError::Initialize(format!(
             "受保护资源元数据不可用({metadata_url}): HTTP {}",
@@ -699,7 +722,7 @@ pub async fn discover_protected_resource(
     };
     // 授权服务器元数据:优先用 authorization_servers[0]。
     if let Some(issuer) = metadata.authorization_servers.first() {
-        let discovered = discover_authorization_server(http, issuer).await?;
+        let discovered = discover_authorization_server(&pinned_http, issuer).await?;
         endpoints.authorization_url = discovered.authorization_url;
         endpoints.token_url = discovered.token_url;
         endpoints.registration_url = discovered.registration_url;
@@ -713,7 +736,7 @@ pub async fn discover_protected_resource(
 
 /// 取授权服务器元数据(RFC 8414)。
 pub async fn discover_authorization_server(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     issuer: &str,
 ) -> Result<OAuthEndpoints, McpError> {
     let base = issuer.trim_end_matches('/');
@@ -726,11 +749,14 @@ pub async fn discover_authorization_server(
     ];
     let mut last_error = String::new();
     for candidate in candidates {
-        if let Err(e) = crate::client::transport::validate_mcp_http_url(&candidate) {
-            last_error = e.to_string();
-            continue;
-        }
-        let response = match http.get(&candidate).send().await {
+        let (_parsed, pinned_http) = match validated_pinned_client(&candidate).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_error = e.to_string();
+                continue;
+            }
+        };
+        let response = match pinned_http.get(&candidate).send().await {
             Ok(response) => response,
             Err(error) => {
                 last_error = error.to_string();
@@ -749,13 +775,13 @@ pub async fn discover_authorization_server(
             }
         };
         if let Some(ref u) = metadata.authorization_endpoint {
-            crate::client::transport::validate_mcp_http_url(u)?;
+            let _ = crate::client::transport::validate_mcp_http_url_resolved(u).await?;
         }
         if let Some(ref u) = metadata.token_endpoint {
-            crate::client::transport::validate_mcp_http_url(u)?;
+            let _ = crate::client::transport::validate_mcp_http_url_resolved(u).await?;
         }
         if let Some(ref u) = metadata.registration_endpoint {
-            crate::client::transport::validate_mcp_http_url(u)?;
+            let _ = crate::client::transport::validate_mcp_http_url_resolved(u).await?;
         }
         return Ok(OAuthEndpoints {
             resource_metadata_url: None,
@@ -833,11 +859,12 @@ pub async fn request_token(
 
 /// 内部带可选 `client_secret` 的 token 请求实现（供 refresh_token 等流程透传）。
 async fn request_token_with_client_secret(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     token_url: &str,
     grant: &TokenGrant,
     client_secret: Option<&str>,
 ) -> Result<OAuthToken, McpError> {
+    let (_parsed, pinned_http) = validated_pinned_client(token_url).await?;
     let mut form: Vec<(&str, String)> = Vec::new();
     match grant {
         TokenGrant::ClientCredentials {
@@ -895,7 +922,7 @@ async fn request_token_with_client_secret(
         .map(|(key, value)| format!("{}={}", url_encode(key), url_encode(value)))
         .collect::<Vec<_>>()
         .join("&");
-    let response = http
+    let response = pinned_http
         .post(token_url)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
@@ -904,7 +931,7 @@ async fn request_token_with_client_secret(
         .map_err(|error| McpError::Initialize(format!("token 请求失败({token_url}): {error}")))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = truncate_error_body(&response.text().await.unwrap_or_default());
         return Err(McpError::Initialize(format!(
             "token 请求被拒({token_url}): HTTP {status} {body}"
         )));
@@ -1240,11 +1267,12 @@ fn oauth_binding_hash(oauth: &crate::config::McpOAuthConfig, resource_url: &str)
 
 /// RFC 7591 动态客户端注册：为未预置 `client_id` 的公开 PKCE 客户端申请临时 `client_id`。
 pub async fn register_dynamic_client(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     registration_url: &str,
     client_name: &str,
     redirect_uri: &str,
 ) -> Result<String, McpError> {
+    let (_parsed, pinned_http) = validated_pinned_client(registration_url).await?;
     let payload = serde_json::json!({
         "client_name": client_name,
         "redirect_uris": [redirect_uri],
@@ -1252,7 +1280,7 @@ pub async fn register_dynamic_client(
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     });
-    let response = http
+    let response = pinned_http
         .post(registration_url)
         .header("content-type", "application/json")
         .body(payload.to_string())
@@ -1263,7 +1291,7 @@ pub async fn register_dynamic_client(
         })?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = truncate_error_body(&response.text().await.unwrap_or_default());
         return Err(McpError::AuthRequired(format!(
             "动态客户端注册被拒({registration_url}): HTTP {status} {body}"
         )));
@@ -1302,11 +1330,12 @@ pub async fn run_pkce_auth_flow<F>(
 where
     F: FnOnce(&str),
 {
-    // 修复原因/依据：替换裸 reqwest::Client::new()，增加超时与禁用重定向策略防挂起和 302 SSRF。
+    // 修复原因/依据：替换裸 reqwest::Client::new()，增加超时、禁用重定向与代理防挂起/SSRF/代理绕过。
     let http = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| McpError::Initialize(format!("构建 OAuth HTTP 客户端失败: {e}")))?;
     let mut authorization_url = req
@@ -1347,6 +1376,8 @@ where
             req.server_name
         ))
     })?;
+    let _ = crate::client::transport::validate_mcp_http_url_resolved(&authorization_url).await?;
+    let _ = crate::client::transport::validate_mcp_http_url_resolved(&token_url).await?;
 
     let pkce = generate_pkce_challenge();
     let state = uuid::Uuid::new_v4().simple().to_string();

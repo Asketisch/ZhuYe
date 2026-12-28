@@ -309,9 +309,6 @@ pub(super) async fn handle_user_input(
         let cancel = shared.cfg.cancel.child_token();
         let turn_id = TurnId::new();
         let turn_cancel = cancel.child_token();
-        let prev_max_concurrency = thread_settings
-            .max_tool_concurrency
-            .map(|_| shared.tools_queue.max_concurrency());
         shared
             .active_turns
             .lock()
@@ -319,7 +316,6 @@ pub(super) async fn handle_user_input(
         let active_turn_guard = ActiveTurnGuard {
             shared: Arc::clone(shared),
             turn_id,
-            prev_max_concurrency,
         };
 
         let _ = turn_tx
@@ -410,13 +406,22 @@ pub(super) async fn handle_user_input(
 struct ActiveTurnGuard {
     shared: Arc<SessionShared>,
     turn_id: TurnId,
-    prev_max_concurrency: Option<usize>,
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        if let Some(prev) = self.prev_max_concurrency {
-            self.shared.tools_queue.set_max_concurrency(prev);
+        // 修复原因/依据：并发回合各自覆盖全局队列上限时，按 LIFO/FIFO 保存 prev 会永久错乱；
+        // 改为移除当前 turn_id 后按活跃集合最小值重算，空集合时恢复基础上限。
+        let next_limit = {
+            let mut state = self.shared.turn_concurrency_overrides.lock();
+            if state.1.remove(&self.turn_id).is_some() {
+                Some(state.1.values().copied().min().unwrap_or(state.0))
+            } else {
+                None
+            }
+        };
+        if let Some(limit) = next_limit {
+            self.shared.tools_queue.set_max_concurrency(limit);
         }
         self.shared.active_turns.lock().remove(&self.turn_id);
         if !self.shared.pending_scheduled_turns.lock().is_empty() {
@@ -846,9 +851,19 @@ fn build_node_context(
         .map_or(global_max, |n| n.min(global_max));
 
     if let Some(mc) = thread_settings.max_tool_concurrency {
-        shared.tools_queue.set_max_concurrency(mc);
+        let mc = mc.max(1);
+        let effective = {
+            let mut state = shared.turn_concurrency_overrides.lock();
+            if state.1.is_empty() {
+                state.0 = shared.tools_queue.max_concurrency();
+            }
+            state.1.insert(turn_id, mc);
+            state.1.values().copied().min().unwrap_or(mc)
+        };
+        shared.tools_queue.set_max_concurrency(effective);
         tracing::info!(
-            max_concurrency = mc,
+            turn_max_concurrency = mc,
+            effective_max_concurrency = effective,
             "thread_settings: tool concurrency adjusted"
         );
     }

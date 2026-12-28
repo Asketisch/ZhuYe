@@ -71,8 +71,8 @@ pub(super) async fn handle_mcp_elicitation_response(
     response: zhuye_protocol::McpElicitationResponse,
 ) {
     let id = response.id.clone();
-    let pending_entry =
-        zhuye_tools::approval::pending_resolve(&shared.cfg.approval_context.pending, &id);
+    // 修复原因/依据：先取出 mcp_elicitations waiter；若不存在则不得从共享 pending 表移除，
+    // 防止碰撞或伪造 ID 误删 ToolApproval / AskUserQuestion / PlanApproval 等无关挂起项。
     let waiter = shared
         .cfg
         .approval_context
@@ -81,6 +81,19 @@ pub(super) async fn handle_mcp_elicitation_response(
         .remove(&id);
     if let Some(tx) = waiter {
         let _ = tx.send(response);
+        let pending_entry = {
+            let mut reg = shared.cfg.approval_context.pending.lock();
+            if reg.get(&id).is_some_and(|e| {
+                matches!(
+                    e.kind,
+                    zhuye_protocol::InteractionKind::McpElicitation { .. }
+                )
+            }) {
+                reg.remove(&id)
+            } else {
+                None
+            }
+        };
         if let Some(entry) = pending_entry {
             let ev = zhuye_protocol::Event::new(
                 zhuye_protocol::EVENT_ID_NONE,
@@ -121,5 +134,41 @@ mod tests {
             .insert("req-1".into(), app_tx);
         handle_tool_or_hook_approval(&shared, "req-1".into(), ReviewDecision::Approve).await;
         assert_eq!(app_rx.await.unwrap(), ReviewDecision::Approve);
+    }
+
+    #[tokio::test]
+    async fn mcp_elicitation_without_waiter_preserves_unrelated_pending_entry() {
+        let (shared, _, _, _, _) = new_harness(".");
+        shared.cfg.approval_context.pending.lock().insert(
+            "collide-1".into(),
+            zhuye_protocol::PendingInteraction {
+                request_id: "collide-1".into(),
+                kind: zhuye_protocol::InteractionKind::Tool {
+                    tool_name: "bash".into(),
+                },
+                summary: "bash".into(),
+                created_at_ms: 0,
+                expires_at_ms: None,
+                payload: serde_json::Value::Null,
+            },
+        );
+        handle_mcp_elicitation_response(
+            &shared,
+            zhuye_protocol::McpElicitationResponse {
+                id: "collide-1".into(),
+                action: "accept".into(),
+                content: Some(serde_json::Value::Null),
+            },
+        )
+        .await;
+        assert!(
+            shared
+                .cfg
+                .approval_context
+                .pending
+                .lock()
+                .contains_key("collide-1"),
+            "无对应 waiter 的 elicitation 回复不得删除无关挂起审批"
+        );
     }
 }

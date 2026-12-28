@@ -324,14 +324,18 @@ impl PolicyEngine {
 
     /// 静态过近似判定某工具是否对所有资源恒为 `Deny`（供 `core` 在 `ModelCall` 前剔除工具表）。
     pub fn is_action_denied(&self, rules: &[PermissionRule], tool_name: &str) -> bool {
+        let rule_matches_tool = |r: &PermissionRule, on_bad_glob: bool| match r.tool_glob.as_deref()
+        {
+            Some("*") => true,
+            Some(glob) => globset::Glob::new(glob)
+                .map_or(on_bad_glob, |g| g.compile_matcher().is_match(tool_name)),
+            None => r.tool.eq_ignore_ascii_case(tool_name),
+        };
         let has_unconditional_deny = rules.iter().any(|r| {
             r.action == crate::rules::PermissionAction::Deny
                 && r.shell_pattern.is_none()
                 && r.resource_glob.is_none()
-                && match r.tool_glob.as_deref() {
-                    Some(glob) => glob == "*" || glob.eq_ignore_ascii_case(tool_name),
-                    None => r.tool.eq_ignore_ascii_case(tool_name),
-                }
+                && rule_matches_tool(r, true)
         });
         if !has_unconditional_deny {
             return false;
@@ -339,16 +343,14 @@ impl PolicyEngine {
         match self.config.precedence {
             Precedence::DenyWins => true,
             Precedence::FirstMatch | Precedence::LastMatch => {
-                // 修复原因/依据：若存在带条件的 Allow/Ask 规则，传 None 评估会漏判条件命中，保守返回 false。
+                // 修复原因/依据：若存在带条件的 Allow/Ask 规则，传 None 评估会漏判条件命中，保守返回 false；
+                // 使用 Glob 匹配非 `*` 的 tool_glob，避免误隐藏可用工具。
                 let has_conditional_allow_or_ask = rules.iter().any(|r| {
                     matches!(
                         r.action,
                         crate::rules::PermissionAction::Allow | crate::rules::PermissionAction::Ask
                     ) && (r.shell_pattern.is_some() || r.resource_glob.is_some())
-                        && match r.tool_glob.as_deref() {
-                            Some(glob) => glob == "*" || glob.eq_ignore_ascii_case(tool_name),
-                            None => r.tool.eq_ignore_ascii_case(tool_name),
-                        }
+                        && rule_matches_tool(r, true)
                 });
                 !has_conditional_allow_or_ask
                     && self.evaluate(rules, tool_name, None, None).action == RuleMatch::Deny
@@ -912,6 +914,49 @@ mod tests {
         assert_eq!(
             canonical_trust_scope_len(std::path::Path::new("/a/b/c///")),
             canonical_trust_scope_len(std::path::Path::new("/a/b/c"))
+        );
+    }
+
+    #[test]
+    fn tool_glob_honored_with_shell_pattern_and_conditional_allow() {
+        let deny_shell_glob = PermissionRule {
+            tool: String::new(),
+            tool_glob: Some("bash*".into()),
+            shell_pattern: Some("rm *".into()),
+            resource_glob: None,
+            action: PermissionAction::Deny,
+        };
+        let engine = PolicyEngine::default();
+        assert_eq!(
+            engine
+                .evaluate(&[deny_shell_glob], "bash", Some("rm -rf /"), None)
+                .action,
+            RuleMatch::Deny
+        );
+
+        let rules = vec![
+            PermissionRule {
+                tool: "mcp__srv__op".into(),
+                tool_glob: None,
+                shell_pattern: None,
+                resource_glob: None,
+                action: PermissionAction::Deny,
+            },
+            PermissionRule {
+                tool: String::new(),
+                tool_glob: Some("mcp__*".into()),
+                shell_pattern: None,
+                resource_glob: Some("safe/*".into()),
+                action: PermissionAction::Allow,
+            },
+        ];
+        let last_match = PolicyEngine::new(PolicyConfig {
+            precedence: Precedence::LastMatch,
+            ..Default::default()
+        });
+        assert!(
+            !last_match.is_action_denied(&rules, "mcp__srv__op"),
+            "存在匹配的非 * tool_glob 条件 Allow 时不得静态误隐藏工具"
         );
     }
 }

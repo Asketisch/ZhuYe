@@ -695,7 +695,7 @@ fn is_explicit_localhost_host(host: &str) -> bool {
 /// 在字面量校验后进一步解析 DNS（非 IP 字面量）：
 /// - 显式 IP 字面量与 `localhost` / `*.localhost` 仅拒绝元数据/链路本地/未指定地址，保留显式本地/内网 MCP 兼容；
 /// - 其余域名若 DNS 解析失败直接 fail-closed 拒绝，且解析出的全部 A/AAAA 地址均须通过 `is_blocked_ip`（防 DNS rebinding 绕过到回环/RFC1918）。
-async fn validate_mcp_http_url_resolved(
+pub(crate) async fn validate_mcp_http_url_resolved(
     url_str: &str,
 ) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>), McpError> {
     let parsed = validate_mcp_http_url(url_str)?;
@@ -719,6 +719,12 @@ async fn validate_mcp_http_url_resolved(
             ))
         })?
         .collect();
+    // 修复原因/依据：解析返回空地址列表时必须 fail-closed，防止后续跳过 resolve_to_addrs 引发二次解析绕过。
+    if addrs.is_empty() {
+        return Err(McpError::ConfigInvalid(format!(
+            "mcp http url host {host:?} DNS resolution returned no addresses (fail-closed)"
+        )));
+    }
     for addr in &addrs {
         let ip = addr.ip();
         let blocked = if explicit_local {
@@ -748,7 +754,7 @@ fn is_allowed_mcp_redirect(initial_host_is_private: bool, next: &reqwest::Url) -
             .is_some_and(zhuye_tools::builtins::web::url_safety::is_blocked_host)
 }
 
-fn build_mcp_http_client(
+pub(crate) fn build_mcp_http_client(
     pin_host: Option<&str>,
     pin_addrs: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client, McpError> {
@@ -796,8 +802,20 @@ pub async fn build_http_with_runtime(
     > = std::collections::HashMap::new();
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("authorization") {
+            // 修复原因/依据：http::HeaderValue::from_str 会放行 0x80..=0xFF obs-text 字节，
+            // 故须显式校验 ASCII（拒绝中文等非 ASCII 导致切片或协议异常），再用 HeaderValue::from_str 拦截 CRLF/控制字符。
+            if !v.is_ascii() {
+                return Err(McpError::ConfigInvalid(format!(
+                    "bad header value {k:?}: authorization header must be ASCII"
+                )));
+            }
+            let _ = reqwest::header::HeaderValue::from_str(v)
+                .map_err(|e| McpError::ConfigInvalid(format!("bad header value {k:?}: {e}")))?;
             // 去掉大小写不敏感的 "Bearer " 前缀,rmcp 内部会自己加回去。
-            let token = if v.len() >= 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+            let token = if v
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            {
                 v[7..].to_string()
             } else {
                 v.clone()
@@ -1634,5 +1652,29 @@ mod tests {
             matches!(err, McpError::ConfigInvalid(_)),
             "预期 ConfigInvalid，实际: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn authorization_header_rejects_non_ascii_and_crlf_without_panic() {
+        let (tx, _rx) = mpsc::channel(4);
+        let snaps = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        let rt = Arc::new(McpClientRuntimeState::default());
+        for bad in ["秘钥钥", "Bearer tok\r\nX-Injected: 1"] {
+            let mut headers = HashMap::new();
+            headers.insert("Authorization".to_string(), bad.to_string());
+            let err = build_http_with_runtime(
+                "srv",
+                Some("http://127.0.0.1:9/mcp"),
+                &headers,
+                tx.clone(),
+                Arc::clone(&snaps),
+                None,
+                Arc::clone(&rt),
+            )
+            .await
+            .err()
+            .expect("非法 Authorization 头应被拒绝且不 panic");
+            assert!(matches!(err, McpError::ConfigInvalid(_)), "got {err:?}");
+        }
     }
 }

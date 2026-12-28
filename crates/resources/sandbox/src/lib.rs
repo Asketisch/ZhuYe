@@ -11,12 +11,12 @@ pub mod ip_safety;
 pub mod os_sandbox;
 pub mod untrusted;
 
-#[cfg(unix)]
-pub use backend::unix_harden_pre_exec;
 pub use backend::{
     LandlockBackend, PassthroughBackend, SandboxBackend, SandboxLaunch, SeatbeltBackend,
     WindowsBackend, prepare_sandboxed_shell, resolve_backend,
 };
+#[cfg(unix)]
+pub use backend::{unix_harden_pre_exec, unix_kill_process_group, unix_setpgid_pre_exec};
 pub use egress_proxy::{
     CredentialBrokerRule, EgressProxyConfig, EgressProxyHandle, EgressProxyStats,
     is_dangerous_spawn_env_key, is_sensitive_env_key,

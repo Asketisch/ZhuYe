@@ -97,9 +97,9 @@ fn match_rule_full(
 ) -> Option<RuleMatch> {
     // 先确认工具维度匹配,再对缺失资源执行 fail-closed。
     // 否则某个工具的资源拒绝规则会错误拦截所有其他工具。
-    let tool_matches = if rule.shell_pattern.is_some() {
-        tool_names_equal(&rule.tool, tool_name)
-    } else if let Some(pattern) = rule.tool_glob.as_deref() {
+    // 修复原因/依据：rules.rs 明确规定 tool_glob 覆盖精确 tool 匹配；此前 shell_pattern.is_some()
+    // 时跳过 tool_glob 会使同时配置 tool_glob 与 shell_pattern 的 Deny 规则 fail-open。
+    let tool_matches = if let Some(pattern) = rule.tool_glob.as_deref() {
         match Glob::new(pattern) {
             Ok(glob) => glob.compile_matcher().is_match(tool_name),
             // 修复原因/依据：与 resource_glob 保持一致，Deny 规则的 tool_glob 编译失败须 fail-closed 拦截。

@@ -67,6 +67,8 @@ impl WebSearchTool {
         let client = reqwest::Client::builder()
             .user_agent("ZhuYe/1.0 (web_search)")
             .timeout(DEFAULT_TIMEOUT)
+            // 修复原因/依据：禁用自动重定向，防止白名单内端点返回 302 跳转到非白名单或内网/元数据地址。
+            .redirect(reqwest::redirect::Policy::none())
             // 修复原因/依据：直连客户端（含 !should_proxy 命中 NO_PROXY 或无显式代理分支）
             // 必须显式禁用环境代理，防止 reqwest 隐式读取 HTTP(S)_PROXY 违背 NO_PROXY 语义。
             .no_proxy()
@@ -226,6 +228,8 @@ impl WebSearchTool {
         reqwest::Client::builder()
             .user_agent("ZhuYe/1.0 (web_search)")
             .timeout(timeout)
+            // 修复原因/依据：禁用自动重定向，防止白名单内端点返回 302 跳转到非白名单或内网/元数据地址。
+            .redirect(reqwest::redirect::Policy::none())
             .proxy(proxy)
             .build()
             .map_err(|e| ToolError::Execution(format!("failed to build proxied client: {e}")))

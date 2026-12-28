@@ -97,7 +97,7 @@ pub const SENSITIVE_READ_SUFFIXES: [&str; 15] = [
 /// `.zhuye` 之下的写保护子项(denylist):会话历史 / 配置 / 权限规则 /
 /// 计划任务等「改了就能借宿主身份提权或污染未来上下文」的位置。
 /// 反例(放行):`spill`、`plan`、`worktrees`、`uploads` 等引擎托管的工作数据。
-pub const PROTECTED_ZHUYE_CHILDREN: [&str; 20] = [
+pub const PROTECTED_ZHUYE_CHILDREN: [&str; 24] = [
     "config.toml",
     "permissions.toml",
     "remote-hosts.json",
@@ -112,7 +112,8 @@ pub const PROTECTED_ZHUYE_CHILDREN: [&str; 20] = [
     "secrets.json",
     ".machine.key",
     // 修复原因/依据：Seatbelt .zhuye 三明治仅拒此列表，若放行 settings.toml / plugins / skills /
-    // commands / agents 等宿主求值路径，沙箱子进程可持久化篡改并在重载或下轮会话提权执行。
+    // commands / agents / prompts / prompts.md / agent-memory / hooks.json 等宿主求值路径，
+    // 沙箱子进程可持久化篡改并在重载或下轮会话提权执行或投毒系统提示词与记忆。
     "settings.toml",
     "plugins",
     "skills",
@@ -120,6 +121,10 @@ pub const PROTECTED_ZHUYE_CHILDREN: [&str; 20] = [
     "agents",
     "skills.lock",
     "plugin-data",
+    "prompts",
+    "prompts.md",
+    "agent-memory",
+    "hooks.json",
 ];
 
 /// 显式 `FullAccess` 无约束模式额外透传的 SSH/Git 认证环境键（不含密钥原文）。
@@ -586,9 +591,11 @@ impl OsSandbox {
                 if name == ".git" && !self.git_is_protected(root) {
                     continue;
                 }
-                deny_write_paths.push(root.join(name));
+                let p = root.join(name);
+                deny_write_paths.push(std::fs::canonicalize(&p).unwrap_or(p));
             }
-            deny_write_paths.push(root.join(".zhuye"));
+            let zhuye_dir = root.join(".zhuye");
+            deny_write_paths.push(std::fs::canonicalize(&zhuye_dir).unwrap_or(zhuye_dir));
         }
         for requested in &self.protected_paths {
             let abs = if requested.is_absolute() {
@@ -617,17 +624,10 @@ impl OsSandbox {
             }
         }
 
-        let mut read_grants = Vec::new();
-        if cfg!(windows) {
-            for key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
-                if let Some(dir) = std::env::var_os(key) {
-                    let p = PathBuf::from(dir);
-                    if p.is_dir() {
-                        read_grants.push(p);
-                    }
-                }
-            }
-        }
+        // 修复原因/依据：Program Files / (x86) 由 TrustedInstaller 拥有，标准账户无 WRITE_DAC；
+        // 系统默认已授予 ALL APPLICATION PACKAGES (S-1-15-2-1) 只读执行权限，此前加入 read_grants
+        // 会在默认 strict = true 下触发 ERROR_ACCESS_DENIED 导致所有沙箱命令无法启动。
+        let read_grants = Vec::new();
 
         let cfg = crate::windows::WindowsSandboxConfig {
             capabilities: if self.allow_network {
@@ -882,8 +882,19 @@ impl OsSandbox {
                 // 路径可以真正只读。
                 OsSandboxStatus::Seatbelt => PathProtectionVerdict::Enforced,
                 // Windows AppContainer + 句柄式 ACL 通过 add_deny_write_ace（不含 FILE_DELETE_CHILD）
-                // 强制拒绝写/删受保护子路径（strict 模式下授权失败直接 fail-closed）。
-                OsSandboxStatus::WindowsJobObject => PathProtectionVerdict::Enforced,
+                // 强制拒绝写/删已存在的非重解析点受保护子路径；若目标不存在或为符号链接，
+                // 无法预加 ACE，须如实汇报 Unsupported 并在 strict_paths 下 fail-closed。
+                OsSandboxStatus::WindowsJobObject => match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) if !meta.file_type().is_symlink() => PathProtectionVerdict::Enforced,
+                    Ok(_) => PathProtectionVerdict::Unsupported {
+                        reason: "受保护路径为符号链接/重解析点，Windows 句柄式 ACL 拒绝原地修改"
+                            .to_string(),
+                    },
+                    Err(_) => PathProtectionVerdict::Unsupported {
+                        reason: "受保护路径当前不存在，Windows 句柄式 ACL 无法预加拒绝写 ACE"
+                            .to_string(),
+                    },
+                },
                 // Landlock 的规则按位合并,没有按路径撤销的能力。
                 OsSandboxStatus::Landlock => PathProtectionVerdict::Unsupported {
                     reason: LANDLOCK_NESTED_UNSUPPORTED.to_string(),
@@ -1851,9 +1862,13 @@ mod tests {
     /// 的全部测试,桌面端 CI 才覆盖 Windows)。
     #[test]
     fn windows_backend_enforces_path_protection_once_wired() {
-        let workspace = std::env::temp_dir().join("zhuye-pp-win-ws");
-        let outside = std::env::temp_dir().join("zhuye-pp-win-target");
-        let inside = workspace.join("secret.key");
+        let dir = tempfile::tempdir().expect("创建临时测试目录");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("创建 workspace");
+        let outside = dir.path().join("outside-target");
+        let inside_existing = workspace.join("secret.key");
+        std::fs::write(&inside_existing, "k").expect("创建受保护文件");
+        let inside_missing = workspace.join("missing.key");
         let sandbox = OsSandbox {
             enabled: true,
             writable_dirs: Vec::new(),
@@ -1866,7 +1881,14 @@ mod tests {
             backend: OsSandboxStatus::WindowsJobObject,
             ..Default::default()
         }
-        .with_protected_paths([outside.clone(), inside.clone()], true);
+        .with_protected_paths(
+            [
+                outside.clone(),
+                inside_existing.clone(),
+                inside_missing.clone(),
+            ],
+            true,
+        );
 
         let report = sandbox.path_protection_report(&workspace);
         let out_item = report
@@ -1880,14 +1902,43 @@ mod tests {
         );
         let in_item = report
             .iter()
-            .find(|item| item.requested == inside)
-            .expect("工作区内显式受保护路径必须在报告里");
+            .find(|item| item.requested == inside_existing)
+            .expect("工作区内已存在受保护路径必须在报告里");
         assert_eq!(
             in_item.verdict,
             PathProtectionVerdict::Enforced,
-            "Windows 句柄式 ACL 拒绝可写根内受保护路径:{in_item:?}"
+            "Windows 句柄式 ACL 拒绝可写根内已存在受保护路径:{in_item:?}"
         );
-        assert!(sandbox.enforce_protected_paths(&workspace).is_ok());
+        let miss_item = report
+            .iter()
+            .find(|item| item.requested == inside_missing)
+            .expect("工作区内缺失受保护路径必须在报告里");
+        assert!(
+            matches!(miss_item.verdict, PathProtectionVerdict::Unsupported { .. }),
+            "缺失路径不得虚报 Enforced:{miss_item:?}"
+        );
+        assert!(
+            sandbox.enforce_protected_paths(&workspace).is_err(),
+            "strict_paths=true 且受保护路径不存在时应 fail-closed"
+        );
+        let sandbox_existing_only = OsSandbox {
+            enabled: true,
+            writable_dirs: Vec::new(),
+            allow_network: false,
+            strict: true,
+            protected_paths: Vec::new(),
+            strict_paths: false,
+            git_snapshot: None,
+            allow_git_write: false,
+            backend: OsSandboxStatus::WindowsJobObject,
+            ..Default::default()
+        }
+        .with_protected_paths([outside, inside_existing], true);
+        assert!(
+            sandbox_existing_only
+                .enforce_protected_paths(&workspace)
+                .is_ok()
+        );
     }
 
     /// 可写根**内**的嵌套路径:macOS Seatbelt 能强制只读,Linux Landlock

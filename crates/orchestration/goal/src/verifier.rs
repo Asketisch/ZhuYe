@@ -354,13 +354,22 @@ pub async fn run_verify_command_detailed(
     if sandbox.status() == zhuye_sandbox::OsSandboxStatus::Landlock {
         let mut pre = sandbox.landlock_pre_exec(cwd.clone());
         unsafe {
-            command.pre_exec(move || pre());
+            command.pre_exec(move || {
+                // 修复原因/依据：放入独立进程组，便于取消/超时整组终止孙进程。
+                zhuye_sandbox::unix_setpgid_pre_exec()?;
+                pre()
+            });
         }
     }
     #[cfg(unix)]
     if sandbox.status() != zhuye_sandbox::OsSandboxStatus::Landlock {
         unsafe {
-            command.pre_exec(zhuye_sandbox::unix_harden_pre_exec);
+            command.pre_exec(|| {
+                // 修复原因/依据：unix_harden_pre_exec 不创建进程组，须显式 setpgid(0, 0)
+                // 避免 sh -c 超时或取消后遗留孤儿孙进程。
+                zhuye_sandbox::unix_setpgid_pre_exec()?;
+                zhuye_sandbox::unix_harden_pre_exec()
+            });
         }
     }
     command
@@ -379,6 +388,8 @@ pub async fn run_verify_command_detailed(
             };
         }
     };
+    #[cfg(unix)]
+    let child_pid = child.id();
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let collect = async {
@@ -413,6 +424,10 @@ pub async fn run_verify_command_detailed(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                zhuye_sandbox::unix_kill_process_group(pid);
+            }
             let _ = child.kill().await;
             tracing::info!("goal verify command cancelled");
             CommandVerifyOutcome {
@@ -441,6 +456,10 @@ pub async fn run_verify_command_detailed(
                     }
                 }
                 Err(_) => {
+                    #[cfg(unix)]
+                    if let Some(pid) = child_pid {
+                        zhuye_sandbox::unix_kill_process_group(pid);
+                    }
                     let _ = child.kill().await;
                     tracing::warn!("goal verify command timed out");
                     CommandVerifyOutcome {

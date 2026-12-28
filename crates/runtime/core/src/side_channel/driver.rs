@@ -377,6 +377,7 @@ async fn run_side_channel(
     // 3. 消费事件流:收集最后一条 assistant 文本作 summary;取消 / 断开
     //    时提前结束。
     let mut summary = String::new();
+    let mut session_open = true;
     loop {
         tokio::select! {
             biased;
@@ -384,9 +385,18 @@ async fn run_side_channel(
                 registry.cancel(id);
                 return Err("cancelled".into());
             }
-            Some(event) = session_events.recv() => {
-                if matches!(event.msg, zhuye_protocol::EventMsg::PlanApproved(_) | zhuye_protocol::EventMsg::PlanRejected(_)) {
-                    let _ = approvals.interactions.send((id.to_string(), event.msg));
+            // 修复原因/依据：可反驳模式 `Some(event) = recv()` 在通道提前关闭后会被 select! 跳过，
+            // 触发紧循环 100% CPU 空转；改为显式跟踪开关状态。
+            event_opt = session_events.recv(), if session_open => {
+                match event_opt {
+                    Some(event) => {
+                        if matches!(event.msg, zhuye_protocol::EventMsg::PlanApproved(_) | zhuye_protocol::EventMsg::PlanRejected(_)) {
+                            let _ = approvals.interactions.send((id.to_string(), event.msg));
+                        }
+                    }
+                    None => {
+                        session_open = false;
+                    }
                 }
             }
             event = handle.next() => {
