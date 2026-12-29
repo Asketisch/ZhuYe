@@ -270,6 +270,39 @@ jobs:
           clang --version
           clang-cl --version
 
+      # 固定 Windows ARM64 交叉链接器。
+      # 修复原因/依据：交叉编译 `aarch64-pc-windows-msvc` 时,rustc 需要的
+      # MSVC arm64 宿主链接器(`bin\Hostx64\arm64\x64\link.exe`)不在 runner
+      # 默认 PATH 中,PATH 又先命中 Git for Windows 自带的 Unix 工具
+      # `C:\Program Files\Git\usr\bin\link.exe` —— 于是 cargo 调用到它并报
+      # `linking with 'link.exe' failed: exit code: 1`(CI 实测:windows-dual 腿)。
+      # 显式指定 MSVC 交叉链接器并把其目录前置到 PATH,彻底避开 Git 的 link.exe。
+      - name: Pin MSVC cross linker for Windows ARM64
+        if: matrix.os == 'windows-dual'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @()
+          if ($env:VCToolsInstallDir) {
+            # 交叉 arm64 目标需 host=x64 / target=arm64 的链接器目录。
+            $candidates += (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\arm64\x64')
+            $candidates += (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64')
+          }
+          $dir = $candidates |
+            Where-Object { Test-Path (Join-Path $_ 'link.exe') } |
+            Select-Object -First 1
+          if (-not $dir) {
+            throw "MSVC link.exe not found under VCToolsInstallDir=$env:VCToolsInstallDir"
+          }
+          $linker = Join-Path $dir 'link.exe'
+          "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # 前置到 PATH,确保 cargo 及其子进程优先命中 MSVC 链接器。
+          $env:PATH = "$dir;$env:PATH"
+          "$dir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "MSVC cross linker pinned: $linker"
+          Write-Host "PATH head: $($env:PATH.Substring(0, [Math]::Min(200, $env:PATH.Length)))"
+
       # ── 3) 交叉目标编译、打包与二进制魔数结构校验 ────────────────────
       - name: Build + package cross target
         shell: bash
