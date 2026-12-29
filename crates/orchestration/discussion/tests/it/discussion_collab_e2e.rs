@@ -106,6 +106,7 @@ fn mk_section(role: &str) -> AgentSection {
             "read_messages".into(),
             "finish_discussion".into(),
         ],
+        ..Default::default()
     }
 }
 

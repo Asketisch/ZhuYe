@@ -215,6 +215,7 @@ fn builtin_m4_with_prompt_dir(
         telemetry: None,
         compact_prefix_slot: None,
         tools: None,
+        isolate_skills: false,
     });
     // 强制使用仅含该测试目录的 prompt_dirs，避免受宿主 `~/.zhuye/prompts` 干扰。
     out.deps.prompt_dirs = extra;

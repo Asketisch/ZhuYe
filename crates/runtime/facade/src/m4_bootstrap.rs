@@ -44,6 +44,7 @@ pub fn build_default_m4_with_prompts(
         telemetry: None,
         compact_prefix_slot: None,
         tools: None,
+        isolate_skills: false,
     })
     .deps
 }

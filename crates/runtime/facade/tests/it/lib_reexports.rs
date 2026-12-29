@@ -73,9 +73,18 @@ fn lib_facade_exposes_agent_section_and_misc_types() {
         role: "advocate".into(),
         system_prompt: "argues for async".into(),
         allowed_tools: vec!["send_message".into()],
+        ..Default::default()
     };
     assert_eq!(section.role, "advocate");
     assert_eq!(section.allowed_tools.len(), 1);
+    type WireFn = fn(
+        &SubAgentFactory,
+        Option<&zhuye::ToolRegistry>,
+        &[(zhuye::AgentId, zhuye::DiscussionToolSet)],
+    ) -> Arc<zhuye::ToolRegistry>;
+    let _wire_fn: WireFn = zhuye::wire_participant_tools;
+    let _sbx = zhuye::SandboxSection::default();
+    let _mcp = zhuye::McpServerEntry::default();
 
     // 顶层 `SubAgentFactory` re-export 仍可用(放在 subagent crate 的那一组)
     let _factory_type_check: fn() -> Option<Arc<SubAgentFactory>> = || None;
