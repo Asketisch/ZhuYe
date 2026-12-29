@@ -132,12 +132,12 @@ pub fn build_context(
         let spec = SubAgentSpec {
             name: a.role.clone(),
             role: a.role.clone(),
-            model: None, // 沿用 factory 的 default_model
+            model: a.model.clone(),
             system_prompt: a.system_prompt.clone(),
             allowed_tools: a.allowed_tools.clone(),
             data_transfer: DataTransferConfig::default(),
-            max_turns: None,
-            allowed_skills: vec![],
+            max_turns: a.max_turns,
+            allowed_skills: a.allowed_skills.clone(),
         };
         spec.validate().map_err(|reason| LlmError::SpecInvalid {
             role: a.role.clone(),
@@ -550,7 +550,34 @@ mod tests {
             role: role.into(),
             system_prompt: format!("you are {role}"),
             allowed_tools: vec![],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn build_context_forwards_model_max_turns_and_allowed_skills() {
+        let factory = mk_factory(Arc::new(AtomicU32::new(0)));
+        let participants = vec![AgentId("architect".into())];
+        let agents = vec![AgentSection {
+            role: "architect".into(),
+            system_prompt: "review design".into(),
+            allowed_tools: vec!["send_message".into()],
+            model: Some("mock/mock-small".into()),
+            max_turns: Some(3),
+            allowed_skills: vec!["audit".into()],
+        }];
+        let ctx = build_context(
+            factory,
+            "topic",
+            &participants,
+            &agents,
+            mk_usage(&participants),
+        )
+        .expect("build_context should succeed");
+        let spec = ctx.specs.get(&AgentId("architect".into())).unwrap();
+        assert_eq!(spec.model.as_deref(), Some("mock/mock-small"));
+        assert_eq!(spec.max_turns, Some(3));
+        assert_eq!(spec.allowed_skills, vec!["audit".to_string()]);
     }
 
     // ── build_context(构建上下文)───────────────────────────────────────

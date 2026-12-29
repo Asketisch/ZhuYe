@@ -180,6 +180,7 @@ pub use zhuye_discussion::{
     DiscussionMode,
     DiscussionOrchestrator,
     DiscussionResult,
+    DiscussionToolSet,
     MessageBus,
     MessageId,
     MessageKind,
@@ -188,6 +189,7 @@ pub use zhuye_discussion::{
     // 返回 prompt_for_closure 喂给 DiscussionOrchestrator::run。
     build_context,
     prompt_for_closure,
+    wire_participant_tools,
 };
 
 // ── 目标与编排流水线(Goal & Pipeline)───────────────────────────────────
@@ -209,7 +211,9 @@ pub use zhuye_pipeline::{
 pub use zhuye_permissions::PermissionResolver;
 
 // ── 插件宿主体系(Plugin runtime, manifest & SPI)────────────────────────
-pub use zhuye_config::{PluginWasmConfig, WasmTrustMode};
+pub use zhuye_config::{
+    McpServerEntry, McpTransport, PluginWasmConfig, SandboxSection, WasmTrustMode,
+};
 pub use zhuye_plugin::{
     ActivePromptPolicySnapshot, BUNDLED_PLUGIN_DEFAULTS, CommandRegistry, ExtensionHostBridge,
     ExtensionSnapshotProvider, LlmTrafficTransform, LoadedCommand, OutboundTextBatch,

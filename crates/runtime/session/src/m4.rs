@@ -39,6 +39,8 @@ pub struct M4BootstrapOptions<'a> {
     pub compact_prefix_slot: Option<CompactPrefixSlot>,
     /// 非 `None` 时向注册表挂载 `load_skill` / `read_skill_resource` / `add_session_note`。
     pub tools: Option<&'a ToolRegistry>,
+    /// 为 `true` 时跳过全局/工作区默认 skill 目录与内置 skill 合并，仅加载 `extra_skill_dirs`。
+    pub isolate_skills: bool,
 }
 
 /// `bootstrap_m4` 的产出：除 `M4Deps` 外返回 `memory_stack` 与 `preferences_path`
@@ -160,7 +162,11 @@ pub fn bootstrap_m4(opts: M4BootstrapOptions<'_>) -> M4BootstrapOutput {
     let active_def = Arc::new(apply_active_tool_filter(active_def, opts.cfg));
 
     // 3. Skills 目录扫描（含调用方追加目录与可选内置 skill 包）。
-    let mut skill_dirs_owned = zhuye_config::default_skill_dirs(opts.workspace);
+    let mut skill_dirs_owned = if opts.isolate_skills {
+        Vec::new()
+    } else {
+        zhuye_config::default_skill_dirs(opts.workspace)
+    };
     for dir in opts.extra_skill_dirs {
         if !skill_dirs_owned.contains(dir) {
             skill_dirs_owned.push(dir.clone());
@@ -169,11 +175,11 @@ pub fn bootstrap_m4(opts: M4BootstrapOptions<'_>) -> M4BootstrapOutput {
     let skill_dirs: Vec<&Path> = skill_dirs_owned.iter().map(PathBuf::as_path).collect();
     let skills_catalog = SkillsCatalog::new();
     skills_catalog.scan(&skill_dirs);
-    if !opts.extra_skill_dirs.is_empty() {
+    if !opts.isolate_skills && !opts.extra_skill_dirs.is_empty() {
         let extra_refs: Vec<&Path> = opts.extra_skill_dirs.iter().map(PathBuf::as_path).collect();
         skills_catalog.load_dirs(&extra_refs);
     }
-    if opts.cfg.active.bundled_skills {
+    if !opts.isolate_skills && opts.cfg.active.bundled_skills {
         zhuye_skills::merge_bundled(&skills_catalog);
     }
     let skills_catalog = Arc::new(skills_catalog);

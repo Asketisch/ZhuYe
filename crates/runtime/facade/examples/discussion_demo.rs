@@ -175,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
                 "read_messages".into(),
                 "finish_discussion".into(),
             ],
+            ..Default::default()
         })
         .collect();
     let ctx = build_context(

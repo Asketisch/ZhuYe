@@ -77,12 +77,21 @@ fn default_mailbox_capacity() -> usize {
     64
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentSection {
     pub role: String,
     pub system_prompt: String,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    /// 可选：为该参与者指定独立模型规格（`None` 时沿用工厂默认模型）。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 可选：单轮发言的最大工具调用回合数上限（`None` 时沿用全局默认值）。
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    /// 可选：该参与者可见的 Skill 白名单（空向量表示继承父级全部 Skill）。
+    #[serde(default)]
+    pub allowed_skills: Vec<String>,
 }
 
 impl DiscussionToml {
@@ -217,6 +226,52 @@ type ToolsetUsageMap = HashMap<AgentId, Arc<Mutex<Option<TokenUsage>>>>;
 ///
 /// per-role 表经 `SubAgentFactory::set_role_tools(role, ..)` 按 role 注入,
 /// `spawn` 见到 role 有覆盖时从对应表过滤工具。
+/// 按 participant 组装并向 `factory` 注入隔离的 per-role 工具表（支持可选共享基础工具）。
+///
+/// **同名工具多身份共存**:各 participant 的 comm 工具(`send_message` 等)
+/// **名字相同**但 `self_id` 不同。`ToolRegistry` 按名索引,把所有 participant
+/// 的工具注册进同一张表时后者覆盖前者 —— 所有 participant 最终共用最后一个
+/// 身份(消息的 `from` 取决于注册顺序),身份互串。
+///
+/// 返回共享并集注册表；同时为每个 participant 构建独立注册表（以 `base_tools` 与并集为底，
+/// 再用本 participant 自己的通信工具覆盖同名项），经 `factory.set_role_tools(role, ...)` 注入。
+pub fn wire_participant_tools(
+    factory: &SubAgentFactory,
+    base_tools: Option<&ToolRegistry>,
+    participant_sets: &[(AgentId, DiscussionToolSet)],
+) -> Arc<ToolRegistry> {
+    let parent_tools = Arc::new(ToolRegistry::default());
+    if let Some(base) = base_tools {
+        for (name, source) in base.list_with_source() {
+            if let Some(t) = base.get(&name) {
+                parent_tools.register_with_source(source, t);
+            }
+        }
+    }
+    for (_, set) in participant_sets {
+        for name in set.tool_names() {
+            if let Some(t) = set.registry.get(&name) {
+                parent_tools.register_with_source(zhuye_tools::ToolSource::Runtime, t);
+            }
+        }
+    }
+    for (p, set) in participant_sets {
+        let own = Arc::new(ToolRegistry::default());
+        for (name, source) in parent_tools.list_with_source() {
+            if let Some(t) = parent_tools.get(&name) {
+                own.register_with_source(source, t);
+            }
+        }
+        for name in set.tool_names() {
+            if let Some(t) = set.registry.get(&name) {
+                own.register_with_source(zhuye_tools::ToolSource::Runtime, t);
+            }
+        }
+        factory.set_role_tools(&p.0, own);
+    }
+    parent_tools
+}
+
 fn build_tool_registries(
     participant_sets: &[(AgentId, DiscussionToolSet)],
 ) -> (Arc<ToolRegistry>, Vec<(String, Arc<ToolRegistry>)>) {
@@ -631,5 +686,47 @@ system_prompt = "you are alice"
             cfg.judge,
             "TOML judge=true 必须透传到 DiscussionConfig.judge"
         );
+    }
+
+    #[test]
+    fn wire_participant_tools_preserves_base_and_registers_per_role() {
+        let participants = vec![AgentId("alice".into()), AgentId("bob".into())];
+        let bus = MessageBus::new(DiscussionId::new(), participants.clone(), 16);
+        let finished = Arc::new(Mutex::new(false));
+        let round = Arc::new(AtomicU32::new(0));
+        let mut sets = Vec::new();
+        for p in &participants {
+            sets.push((
+                p.clone(),
+                DiscussionToolSet::with_usage(
+                    p.clone(),
+                    bus.clone(),
+                    finished.clone(),
+                    round.clone(),
+                    Arc::new(Mutex::new(None)),
+                ),
+            ));
+        }
+        let base = ToolRegistry::default();
+        base.register_with_source(
+            zhuye_tools::ToolSource::Builtin,
+            Arc::new(zhuye_tools::builtins::EchoTool),
+        );
+        let factory = SubAgentFactory::new(
+            ThreadId::new(),
+            "mock/mock-1",
+            Arc::new(ModelRegistry::new()),
+            None,
+            Arc::new(ToolRegistry::default()),
+            CancellationToken::new(),
+            None,
+        );
+        let union_reg = wire_participant_tools(&factory, Some(&base), &sets);
+        assert!(union_reg.get("echo").is_some());
+        for p in &participants {
+            let role_reg = factory.role_tools(&p.0).expect("role registry injected");
+            assert!(role_reg.get("echo").is_some());
+            assert!(role_reg.get("send_message").is_some());
+        }
     }
 }

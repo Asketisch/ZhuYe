@@ -146,6 +146,7 @@ pub fn build_side_channel_factory(
                 telemetry: telemetry.clone(),
                 compact_prefix_slot: Some(Arc::new(RwLock::new(None))),
                 tools: Some(&side_tools),
+                isolate_skills: false,
             });
             if let Some(hook) = &post_m4_hook {
                 hook(&side_tools, &m4_out, agent_name, thread_id);

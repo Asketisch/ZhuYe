@@ -47,6 +47,7 @@ pub(crate) fn bootstrap_m4(
         telemetry,
         compact_prefix_slot: Some(compact_prefix_slot),
         tools: Some(tools),
+        isolate_skills: false,
     });
 
     // 与 ZhuyeBuilder / side-channel 共用唯一记忆与偏好工具装配函数。

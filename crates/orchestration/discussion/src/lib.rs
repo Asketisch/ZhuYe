@@ -27,7 +27,7 @@ pub mod orchestrator;
 pub mod runtime;
 pub mod tool;
 
-pub use cli::AgentSection;
+pub use cli::{AgentSection, wire_participant_tools};
 pub use comm_tools::{FinishDiscussionTool, ReadMessagesTool, SendMessageTool};
 pub use llm::{LlmContext, LlmError, build_context, prompt_for_closure};
 pub use message_bus::{AgentMailbox, BusError, MessageBus};

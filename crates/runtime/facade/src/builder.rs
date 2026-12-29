@@ -144,6 +144,18 @@ pub struct ZhuyeBuilder {
     task_budget: Option<zhuye_llm::task_budget::TaskBudgetLimits>,
     /// 宿主自定义权限解析器（覆写默认本地三层文件规则解析）。
     custom_permission_resolver: Option<Arc<dyn zhuye_permissions::PermissionResolver>>,
+    /// 会话级 OS 沙箱配置覆写（仅作用于当前会话内存态，避免改写全局 env/config.toml）。
+    sandbox_override: Option<zhuye_config::SandboxSection>,
+    /// 为 `true` 时忽略宿主机 `config.toml` 的 `[mcp_servers]`，仅挂载编程式注入条目。
+    isolated_mcp: bool,
+    /// 会话级编程式注入的 MCP Server 条目（同名覆盖磁盘配置）。
+    extra_mcp_servers: std::collections::HashMap<String, zhuye_config::McpServerEntry>,
+    /// 为 `true` 时跳过默认全局/工作区 skill 目录与内置 skill 合并，仅加载 `with_skills_dir` 目录。
+    isolated_skills: bool,
+    /// 会话级工具白名单覆盖（写入内存态 `[active].tools`）。
+    allowed_tools: Option<Vec<String>>,
+    /// 会话级工具黑名单追加（写入内存态 `[active].disallowed_tools`）。
+    disallowed_tools: Vec<String>,
 }
 
 impl std::fmt::Debug for ZhuyeBuilder {
@@ -204,7 +216,62 @@ impl ZhuyeBuilder {
             resume_thread_id: None,
             task_budget: None,
             custom_permission_resolver: None,
+            sandbox_override: None,
+            isolated_mcp: false,
+            extra_mcp_servers: std::collections::HashMap::new(),
+            isolated_skills: false,
+            allowed_tools: None,
+            disallowed_tools: Vec::new(),
         }
+    }
+
+    /// 编程式覆写当前会话 OS 沙箱策略（仅内存态生效，不污染同进程其他会话或全局 env）。
+    pub fn with_sandbox_override(mut self, sandbox: zhuye_config::SandboxSection) -> Self {
+        self.sandbox_override = Some(sandbox);
+        self
+    }
+
+    /// 开关 MCP 隔离：为 `true` 时忽略宿主机 `config.toml` 中的 `[mcp_servers]`。
+    pub fn with_isolated_mcp(mut self, isolated: bool) -> Self {
+        self.isolated_mcp = isolated;
+        self
+    }
+
+    /// 编程式注入单个 MCP Server 配置（仅在 `build_async()` 中连接挂载）。
+    pub fn with_mcp_server(
+        mut self,
+        name: impl Into<String>,
+        entry: zhuye_config::McpServerEntry,
+    ) -> Self {
+        self.extra_mcp_servers.insert(name.into(), entry);
+        self
+    }
+
+    /// 批量编程式注入 MCP Server 配置（仅在 `build_async()` 中连接挂载）。
+    pub fn with_mcp_servers(
+        mut self,
+        entries: impl IntoIterator<Item = (String, zhuye_config::McpServerEntry)>,
+    ) -> Self {
+        self.extra_mcp_servers.extend(entries);
+        self
+    }
+
+    /// 开关 Skill 隔离：为 `true` 时跳过默认全局/工作区目录与内置 skill 合并，仅扫描 `with_skills_dir`。
+    pub fn with_isolated_skills(mut self, isolated: bool) -> Self {
+        self.isolated_skills = isolated;
+        self
+    }
+
+    /// 编程式设置会话级工具白名单（写入内存态 `[active].tools`）。
+    pub fn with_allowed_tools(mut self, tools: Vec<String>) -> Self {
+        self.allowed_tools = Some(tools);
+        self
+    }
+
+    /// 编程式设置会话级工具黑名单（写入内存态 `[active].disallowed_tools`）。
+    pub fn with_disallowed_tools(mut self, tools: Vec<String>) -> Self {
+        self.disallowed_tools = tools;
+        self
     }
 
     /// 注入自定义 [`zhuye_protocol::RolloutRecorder`] 实现（覆盖默认本地 JSONL 记录器）。
@@ -529,6 +596,28 @@ impl ZhuyeBuilder {
                 app_cfg.plugins.disabled_plugins.push(trimmed.to_string());
             }
         }
+        if let Some(ref sbx) = self.sandbox_override {
+            app_cfg.sandbox = sbx.clone();
+        }
+        if self.isolated_mcp {
+            app_cfg.mcp_servers.servers.clear();
+        }
+        for (name, entry) in &self.extra_mcp_servers {
+            app_cfg
+                .mcp_servers
+                .servers
+                .insert(name.clone(), entry.clone());
+        }
+        if let Some(ref allow) = self.allowed_tools {
+            app_cfg.active.tools = allow.clone();
+        }
+        if !self.disallowed_tools.is_empty() {
+            for t in &self.disallowed_tools {
+                if !app_cfg.active.disallowed_tools.iter().any(|x| x == t) {
+                    app_cfg.active.disallowed_tools.push(t.clone());
+                }
+            }
+        }
         let registry = match self.custom_model_registry {
             Some(ref r) => Arc::clone(r),
             None => build_registry_from_config_and_env(&app_cfg, &self.model)?,
@@ -605,6 +694,7 @@ impl ZhuyeBuilder {
             telemetry: telemetry_sink.clone(),
             compact_prefix_slot: Some(compact_prefix_slot.clone()),
             tools: Some(&tools),
+            isolate_skills: self.isolated_skills,
         });
         if let Some(custom_rec) = self.custom_rollout_recorder {
             m4_out.deps.recorder = Some(custom_rec);
@@ -827,6 +917,7 @@ impl ZhuyeBuilder {
             thread,
             cancel: prep.cancel,
             plugin_runtime: empty_plugin_runtime(),
+            factory: Some(prep.factory),
         })
     }
 
@@ -950,6 +1041,7 @@ impl ZhuyeBuilder {
             }
             runtime_plugins.push(extra);
         }
+        let factory_for_handle = Arc::clone(&factory);
         let plugin_runtime = try_bootstrap_plugins_v2(
             prep.tools,
             prep.hook_engine,
@@ -978,6 +1070,7 @@ impl ZhuyeBuilder {
             thread,
             cancel: prep.cancel,
             plugin_runtime,
+            factory: Some(factory_for_handle),
         })
     }
 }
@@ -1013,6 +1106,8 @@ pub struct Zhuye {
     /// 使用方可用 [`zhuye_plugin::expand_user_input`] + 此句柄展开
     /// `/plugin:ns:name args` 形式的 slash 命令。
     plugin_runtime: SharedPluginRuntime,
+    /// 会话级子代理工厂句柄（`build` / `build_async` 挂载；`from_thread` 为 `None`）。
+    factory: Option<Arc<zhuye_subagent::SubAgentFactory>>,
 }
 
 impl std::fmt::Debug for Zhuye {
@@ -1036,6 +1131,7 @@ impl Zhuye {
             thread,
             cancel,
             plugin_runtime: empty_plugin_runtime(),
+            factory: None,
         }
     }
 
@@ -1043,6 +1139,11 @@ impl Zhuye {
     /// shell hooks / slash 命令都在这里;`build()` 构造的实例返回空句柄)。
     pub fn plugin_runtime(&self) -> &SharedPluginRuntime {
         &self.plugin_runtime
+    }
+
+    /// 获取当前会话的子代理工厂句柄（供嵌入方驱动多子代理或角色讨论编排）。
+    pub fn subagent_factory(&self) -> Option<Arc<zhuye_subagent::SubAgentFactory>> {
+        self.factory.clone()
     }
 
     /// 返回当前会话已装配插件的启用/禁用状态快照（含 `profile` 与各 bundled 插件态）。
@@ -2601,6 +2702,67 @@ mod tests {
                 .active_plugins
                 .iter()
                 .any(|p| p == "host-injected-stub")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_overrides_isolate_sandbox_skills_tools_and_expose_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_skill = dir.path().join(".zhuye").join("skills").join("leaked");
+        std::fs::create_dir_all(&ws_skill).unwrap();
+        std::fs::write(
+            ws_skill.join("SKILL.md"),
+            "---\nname: leaked\ndescription: should not load\n---\nbody\n",
+        )
+        .unwrap();
+
+        let custom_skills = dir.path().join("only-these");
+        let allowed_skill = custom_skills.join("scoped");
+        std::fs::create_dir_all(&allowed_skill).unwrap();
+        std::fs::write(
+            allowed_skill.join("SKILL.md"),
+            "---\nname: scoped\ndescription: allowed skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let sbx = zhuye_config::SandboxSection {
+            os_level: Some(true),
+            writable_dirs: vec![dir.path().to_path_buf()],
+            allow_network: false,
+            network_allowlist: vec!["api.example.com".into()],
+            strict_network: true,
+            protect_git: Some(true),
+        };
+        let agent = Zhuye::builder("mock")
+            .workspace(dir.path())
+            .with_rollout_dir(dir.path())
+            .with_telemetry(None)
+            .with_sandbox_override(sbx)
+            .with_isolated_skills(true)
+            .with_skills_dir(&custom_skills)
+            .with_isolated_mcp(true)
+            .with_allowed_tools(vec!["read".into(), "echo".into()])
+            .with_disallowed_tools(vec!["bash".into()])
+            .build()
+            .expect("build with isolated session overrides");
+
+        let cfg = agent.thread().config();
+        assert_eq!(cfg.sandbox_default, Some(true));
+        assert_eq!(cfg.sandbox_network, Some(false));
+        assert_eq!(cfg.sandbox_network_allowlist, vec!["api.example.com"]);
+        assert!(cfg.sandbox_strict_network);
+        assert_eq!(cfg.sandbox_protect_git, Some(true));
+        assert!(agent.subagent_factory().is_some());
+
+        let m4 = cfg.m4.as_ref().expect("m4 deps present");
+        let loaded_skills = m4.skills.names();
+        assert_eq!(loaded_skills, vec!["scoped".to_string()]);
+        assert_eq!(m4.active_agent_def.tools, vec!["read", "echo"]);
+        assert!(
+            m4.active_agent_def
+                .disallowed_tools
+                .iter()
+                .any(|t| t == "bash")
         );
     }
 }
