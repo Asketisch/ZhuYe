@@ -386,12 +386,27 @@ jobs:
             pkg_dir="sdks/npm-platform/zhuye-${slug}"
             if npm view "zhuye-${slug}@$VERSION" version >/dev/null 2>&1; then
               echo "zhuye-${slug}@$VERSION 已在 registry,跳过发布"
-            elif (cd "$pkg_dir" && npm publish --provenance --access public); then
+              continue
+            fi
+            pub_log="$(mktemp)"
+            if (cd "$pkg_dir" && npm publish --provenance --access public) >"$pub_log" 2>&1; then
+              cat "$pub_log"
+              rm -f "$pub_log"
               echo "zhuye-${slug}@$VERSION 经 OIDC 发布成功"
+            elif grep -Fq "You cannot publish over the previously published versions" "$pub_log"; then
+              # 修复原因/依据：npm CDN 读缓存（npm view）实测滞后写 API 超 4 分钟（v0.1.34 run 52516298143
+              # attempt 2 中 darwin-x64 已发布却未出现在 npm view，触发重传报错）；按幂等已发布放行。
+              cat "$pub_log"
+              rm -f "$pub_log"
+              echo "zhuye-${slug}@$VERSION 已在 registry（CDN 读缓存滞后），跳过发布"
             elif [ -n "${NPM_TOKEN:-}" ]; then
+              cat "$pub_log"
+              rm -f "$pub_log"
               echo "OIDC 发布未成功(新包首发 Trusted Publishing 不可建包),改用 NPM_TOKEN 首发引导…" >&2
               (cd "$pkg_dir" && npm publish --access public)
             else
+              cat "$pub_log" >&2
+              rm -f "$pub_log"
               echo "FAIL: zhuye-${slug} OIDC 发布失败且未配置 NPM_TOKEN 引导密钥" >&2
               echo "处理:在 npmjs.com 签发 automation token,存为 environment npm 的 NPM_TOKEN 机密后重跑本 job。" >&2
               exit 1
@@ -505,7 +520,19 @@ jobs:
           if npm view "zhuye@$VERSION" version >/dev/null 2>&1; then
             echo "zhuye@$VERSION 已在 registry,跳过发布"
           else
-            npm publish --provenance --access public
+            pub_log="$(mktemp)"
+            if npm publish --provenance --access public >"$pub_log" 2>&1; then
+              cat "$pub_log"
+              rm -f "$pub_log"
+            elif grep -Fq "You cannot publish over the previously published versions" "$pub_log"; then
+              cat "$pub_log"
+              rm -f "$pub_log"
+              echo "zhuye@$VERSION 已在 registry（CDN 读缓存滞后），跳过发布"
+            else
+              cat "$pub_log" >&2
+              rm -f "$pub_log"
+              exit 1
+            fi
           fi
 
       # 消费者视角验证:发布成功后从 npm registry 真实安装(zhuye 主包

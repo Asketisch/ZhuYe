@@ -277,6 +277,10 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertIn("name: pypi-sdist", sdks_yml)
         self.assertIn("max_attempts=30", sdks_yml)
         self.assertIn("process.exitCode = 42", sdks_yml)
+        self.assertGreaterEqual(
+            sdks_yml.count("You cannot publish over the previously published versions"),
+            2,
+        )
 
         # build.sh --dry-run 应按目标三元组派发打包脚本（而非宿主 Linux）
         build_sh = str(ROOT / "scripts/dist/build.sh")
