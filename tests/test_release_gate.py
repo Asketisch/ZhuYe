@@ -249,11 +249,14 @@ class ReleaseGateTest(unittest.TestCase):
         release_job_block = rel_yml.split("  release:", 1)[1]
         self.assertIn("pattern: zhuye-*", release_job_block)
 
-        # release-sdks.yml 不得再保留重复编译的 binaries job，且不能与 release 共享 concurrency group
-        self.assertNotIn("\n  binaries:\n", sdks_yml)
-        self.assertIn("\n  wait-for-release:\n", sdks_yml)
+        # release-sdks.yml 不得再保留重复编译的 binaries job 或拆分过细的 npm-platform/gate/pypi-sdist job，
+        # 且不能与 release 共享 concurrency group。
+        for removed_job in ("binaries", "wait-for-release", "npm-platform", "pypi-sdist", "gate"):
+            self.assertNotIn(f"\n  {removed_job}:\n", sdks_yml)
+        self.assertIn("\n  gate-and-wait:\n", sdks_yml)
+        self.assertIn("\n  npm-publish:\n", sdks_yml)
         self.assertIn("group: release-sdks-${{ github.ref }}", sdks_yml)
-        self.assertIn("run-id: ${{ needs.wait-for-release.outputs.release_run_id }}", sdks_yml)
+        self.assertIn("run-id: ${{ needs.gate-and-wait.outputs.release_run_id }}", sdks_yml)
         self.assertIn("pattern: pypi-wheel-*", sdks_yml)
         self.assertIn("name: pypi-sdist", sdks_yml)
 

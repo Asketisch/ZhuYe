@@ -3,17 +3,15 @@
 # 用户自装 `zhuye`(参考 npm 平台子包与 ruff 的 Python 平台
 # wheel 模式)。
 #
-# 架构说明（零重复编译 / 零额外 macOS 槽位）：
+# 架构说明（零重复编译 / 4 Job 收敛，原 11 Job → 4 Job）：
 #   所有 6 平台二进制与 Python wheel 均由同 commit 的 `release.yml`（3 槽位双架构
 #   交叉矩阵）一次性产出并上传为 `binary-*` 与 `pypi-wheel-*` artifacts。
 #   本 workflow 保留原文件名、`environment: pypi` / `environment: npm` 与 `push tags v*`
-#   触发器以 100% 兼容 PyPI/npm OIDC Trusted Publishing，仅负责：
-#     gate             版本一致性 + 双 SDK 离线单测
-#     wait-for-release 等待/定位同 commit 的 release.yml 成功 run 并输出 release_run_id
-#     npm-platform     从 release run 下载 binary-* 并组装发布 5 平台子包（win32-arm64 暂挂）
-#     pypi-sdist       源码分发包（仅依赖 gate）
+#   触发器以 100% 兼容 PyPI/npm OIDC Trusted Publishing，仅保留 4 个 Job：
+#     dispatch-guard   仅允许 main 分支手动 dispatch（误触时显式红灯）
+#     gate-and-wait    版本一致性 + 双 SDK 离线单测 + sdist 构建校验 + 等待 release.yml
 #     pypi-publish     从 release run 下载 pypi-wheel-* 合并 sdist 校验并统一上传
-#     npm              主包 zhuye（发布前动态注入 optionalDependencies）
+#     npm-publish      一次安装 npm@latest，单机组装发布 5 平台子包（win32-arm64 暂挂）与主包 zhuye
 #
 # 触发:
 #   - `git push --tags v*` → 与 release.yml 同步触发，等待其编完后正式发布;
@@ -46,7 +44,7 @@ permissions:
   id-token: write       # PyPI / npm Trusted Publishing 的 OIDC 令牌所需
 
 concurrency:
-  # 修复原因/依据：本 workflow 改为等待同 commit 的 release.yml 完成并复用其产物，
+  # 修复原因/依据：本 workflow 等待同 commit 的 release.yml 完成并复用其产物，
   # 必须使用独立并发组，严禁再与 release.yml 共享 `dryrun-release-slot`（否则互等死锁）。
   group: release-sdks-${{ github.ref }}
   cancel-in-progress: false
@@ -57,8 +55,7 @@ env:
 
 jobs:
   # workflow_dispatch 仅允许从 main 触发;tag push 与定时(event=push /
-  # schedule)不受限。非 main dispatch 在此失败,经 needs 链(gate → binaries → …)
-  # 级联阻断全部后续 job。
+  # schedule)不受限。非 main dispatch 在此显式判红,经 needs 链级联阻断后续 job。
   dispatch-guard:
     if: github.event_name == 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest
@@ -67,13 +64,17 @@ jobs:
         run: echo "dispatch 来源分支 = ${{ github.ref_name }}(仅 main 可触发)"
 
   # ─────────────────────────────────────────────────────────────────────
-  # 发布门禁:四处版本一致性(手动 dispatch 时跳过与 tag 的比对)+
-  # 双 SDK 离线测试(mock,无网络)。任一失败则后续 job 均不执行。
+  # 合并门禁 + sdist 构建 + 等待 release.yml：
+  # 确定性校验与 sdist 元数据校验均前置 fail-fast，避免等满 75 分钟才发现版本/打包错误。
   # ─────────────────────────────────────────────────────────────────────
-  gate:
-    name: gate(版本一致性 + SDK 测试)
+  gate-and-wait:
+    name: gate + sdist + wait for release.yml
     needs: [dispatch-guard]
     runs-on: ubuntu-latest
+    # 预留门禁/sdist（~1m）+ 最长 75 分钟等待 release.yml（含 macOS 排队重试窗口）。
+    timeout-minutes: 80
+    outputs:
+      release_run_id: ${{ steps.wait.outputs.release_run_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -118,27 +119,23 @@ jobs:
       - name: TS SDK 测试(离线)
         run: (cd sdks/typescript && npm ci --no-fund --no-audit && npm test)
 
-  # ─────────────────────────────────────────────────────────────────────
-  # 平台二进制:一次编译,两条生态线(npm 子包 / Python wheel)共享。
-  # linux-arm64 用 GitHub 官方 arm runner;若不可用,退化方案是
-  # ubuntu-latest + cross 交叉编译(本仓库暂未配置)。
-  # ─────────────────────────────────────────────────────────────────────
-  # [win32-arm64 仅 npm 侧暂停] zhuye-win32-arm64 子包新名被 npm 垃圾
-  # 检测拦截(2026-12-14 实测:真实包与空探针包、win32-x64 新名探针均
-  # 403,名称模式触发,非内容问题;申诉见 https://npmjs.com/support)。
-  # binaries 照常构建 win32-arm64 并同机产出 PyPI wheel(PyPI 已实证不受影响);
-  # 产物同时供 pypi-publish 统一上传。
-  # 恢复办法:仅恢复 npm-platform 矩阵的 win32-arm64 项(已标注)
-  # 并还原主包 optionalDependencies 中的同一项(见 npm job 步骤)。
-  wait-for-release:
-    name: wait for release.yml artifacts
-    needs: gate
-    runs-on: ubuntu-latest
-    # 最长等待 75 分钟（覆盖 release.yml 单机双架构冷编 + 可能的 macOS 排队重试）。
-    timeout-minutes: 75
-    outputs:
-      release_run_id: ${{ steps.wait.outputs.release_run_id }}
-    steps:
+      # sdist(源码分发,平台无关):保留 PyPI 元数据连续性;不含二进制,
+      # 不可独立编译(Rust workspace 依赖),预编译平台请用 wheel —— 见
+      # docs/development/release.md。
+      - name: 构建并校验 sdist
+        run: |
+          pip install --quiet maturin twine
+          (cd sdks/python && maturin sdist -o dist)
+          twine check sdks/python/dist/*
+
+      - name: 上传 sdist 产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-sdist
+          path: sdks/python/dist/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
       - name: 定位并等待同 commit 的 release.yml 完成
         id: wait
         env:
@@ -200,186 +197,6 @@ jobs:
           done
 
   # ─────────────────────────────────────────────────────────────────────
-  # npm 平台子包:zhuye-<slug>,内容 = 二进制 + 动态生成的清单。
-  # 清单不入库(版本随主包动态生成);打包统一在 ubuntu 上做,规避
-  # 各 OS 的 shell/路径差异;--provenance 要求 npm ≥ 11.5.1。
-  # ─────────────────────────────────────────────────────────────────────
-  npm-platform:
-    name: npm(${{ matrix.slug }})
-    needs: [gate, wait-for-release]
-    runs-on: ubuntu-latest
-    environment: npm
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - slug: darwin-arm64
-            exe: ''
-            os: darwin
-            cpu: arm64
-          - slug: darwin-x64
-            exe: ''
-            os: darwin
-            cpu: x64
-          - slug: linux-x64
-            exe: ''
-            os: linux
-            cpu: x64
-          - slug: linux-arm64
-            exe: ''
-            os: linux
-            cpu: arm64
-          - slug: win32-x64
-            exe: '.exe'
-            os: win32
-            cpu: x64
-          # [暂停 win32-arm64] npm 新包名垃圾检测拦截,申诉通过后恢复本项:
-          #- slug: win32-arm64
-          #  exe: '.exe'
-          #  os: win32
-          #  cpu: arm64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: 升级 npm CLI
-        run: npm install -g npm@latest
-
-      - name: 下载平台二进制
-        uses: actions/download-artifact@v8
-        with:
-          name: binary-${{ matrix.slug }}
-          path: binary
-          run-id: ${{ needs.wait-for-release.outputs.release_run_id }}
-          github-token: ${{ github.token }}
-
-      - name: 组装平台子包
-        run: |
-          set -euo pipefail
-          VERSION=$(node -p "require('./sdks/typescript/package.json').version")
-          PKG_DIR="sdks/npm-platform/zhuye-${{ matrix.slug }}"
-          mkdir -p "$PKG_DIR/bin"
-          cp "binary/zhuye${{ matrix.exe }}" "$PKG_DIR/bin/zhuye${{ matrix.exe }}"
-          # artifact 往返不保留可执行位,补齐(npm pack 会记录文件权限)
-          chmod +x "$PKG_DIR/bin/zhuye${{ matrix.exe }}"
-          cp LICENSE "$PKG_DIR/LICENSE"
-          node -e '
-            const fs = require("node:fs");
-            const [slug, version, os, cpu] = process.argv.slice(1);
-            const pkg = {
-              name: `zhuye-${slug}`,
-              version,
-              description: `ZhuYe Agent CLI binary for ${os}/${cpu} (zhuye 平台子包,由主包按平台自动安装)`,
-              license: "Apache-2.0",
-              repository: { type: "git", url: "git+https://github.com/Asketisch/ZhuYe.git" },
-              os: [os],
-              cpu: [cpu],
-              files: ["bin", "LICENSE"],
-            };
-            fs.writeFileSync(process.argv[5], JSON.stringify(pkg, null, 2) + "\n");
-          ' "${{ matrix.slug }}" "$VERSION" "${{ matrix.os }}" "${{ matrix.cpu }}" "$PKG_DIR/package.json"
-
-      - name: 发布包预览(publish --dry-run)
-        # 幂等:重跑场景下版本可能已发布 —— publish --dry-run 会真实
-        # 校验 registry 并报「cannot publish over」,此时以 npm view 查到
-        # 该版本为准视为通过,让后续幂等发布步骤接手。
-        run: |
-          cd "sdks/npm-platform/zhuye-${{ matrix.slug }}"
-          VERSION=$(node -p "require('./package.json').version")
-          if ! npm publish --dry-run; then
-            if npm view "zhuye-${{ matrix.slug }}@$VERSION" version >/dev/null 2>&1; then
-              echo "zhuye-${{ matrix.slug }}@$VERSION 已在 registry,跳过 dry-run 校验(重跑场景)"
-            else
-              echo "FAIL: dry-run 校验失败且版本未在 registry" >&2
-              exit 1
-            fi
-          fi
-
-      - name: 上传发布包预览
-        uses: actions/upload-artifact@v7
-        with:
-          name: npm-platform-${{ matrix.slug }}
-          path: sdks/npm-platform/zhuye-${{ matrix.slug }}/**
-          if-no-files-found: error
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
-
-      - name: 发布到 npm(OIDC + provenance)
-        # 新包 + provenance 要求显式 access public,否则 EUSAGE 拒绝。
-        # 幂等:与主包同理,重跑时已发布版本跳过,避免误红。
-        # 修复原因(v0.1.25 run 49243086474):zhuye-win32-arm64 从未在
-        # registry 建包,Trusted Publishing(OIDC)不能创建新包 → PUT 404
-        # "Not found"(其余 5 个子包历版均成功)。故包不存在时先走 OIDC,
-        # 失败再用环境密钥 NPM_TOKEN 首发引导(仅建包首版;建包后该版本
-        # 已存在 → 走跳过分支,后续版本仍走 OIDC)。Token 需在 npmjs.com
-        # 账号下签发并保存为 repository environment ``npm`` 的机密。
-        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          # 修复原因/依据：npm publish 读取 NODE_AUTH_TOKEN 而非 NPM_TOKEN，缺此映射会导致首发引导分支无凭据失败。
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          cd "sdks/npm-platform/zhuye-${{ matrix.slug }}"
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "zhuye-${{ matrix.slug }}@$VERSION" version >/dev/null 2>&1; then
-            echo "zhuye-${{ matrix.slug }}@$VERSION 已在 registry,跳过发布"
-          elif npm publish --provenance --access public; then
-            echo "zhuye-${{ matrix.slug }}@$VERSION 经 OIDC 发布成功"
-          elif [ -n "${NPM_TOKEN:-}" ]; then
-            echo "OIDC 发布未成功(新包首发 Trusted Publishing 不可建包),改用 NPM_TOKEN 首发引导…" >&2
-            npm publish --access public
-          else
-            echo "FAIL: OIDC 发布失败且未配置 NPM_TOKEN 引导密钥" >&2
-            echo "处理:在 npmjs.com 签发 automation token,存为 environment npm 的 NPM_TOKEN 机密后重跑本 job。" >&2
-            exit 1
-          fi
-
-  # ─────────────────────────────────────────────────────────────────────
-  # sdist(源码分发,平台无关):保留 PyPI 元数据连续性;不含二进制,
-  # 不可独立编译(Rust workspace 依赖),预编译平台请用 wheel —— 见
-  # docs/development/release.md。
-  # ─────────────────────────────────────────────────────────────────────
-  pypi-sdist:
-    name: PyPI(sdist)
-    # 修复原因/依据：sdist 不依赖任何编译产物，无需阻塞等待 binaries 六平台编译完成。
-    needs: gate
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: 安装构建工具
-        run: pip install --quiet maturin twine
-
-      - name: 构建 sdist
-        run: (cd sdks/python && maturin sdist -o dist)
-
-      - name: 元数据检查(twine check)
-        run: twine check sdks/python/dist/*
-
-      - name: 上传 sdist 产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: pypi-sdist
-          path: sdks/python/dist/*
-          if-no-files-found: error
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
-
-  # ─────────────────────────────────────────────────────────────────────
-  # npm 主包:发布前动态注入 optionalDependencies(精确 pin 五个平台
-  # 子包,版本随主包),源码 package.json 不维护该字段。needs
-  # npm-platform 保证消费方安装时平台子包已可解析。
-  # ─────────────────────────────────────────────────────────────────────
   # PyPI 统一发布:全部平台 wheel + sdist 由单一 x64 job 一次上传。
   # gh-action-pypi-publish 是 docker action,linux-arm64 runner 上
   # exec format error(v0.1.3 实证);集中发布也让一次 workflow 只做
@@ -387,7 +204,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   pypi-publish:
     name: PyPI(统一发布)
-    needs: [wait-for-release, pypi-sdist]
+    needs: [gate-and-wait]
     runs-on: ubuntu-latest
     environment: pypi    # 须与 PyPI 侧 Trusted Publisher 登记的 environment 一致
     steps:
@@ -397,7 +214,7 @@ jobs:
           pattern: pypi-wheel-*
           merge-multiple: true
           path: dist
-          run-id: ${{ needs.wait-for-release.outputs.release_run_id }}
+          run-id: ${{ needs.gate-and-wait.outputs.release_run_id }}
           github-token: ${{ github.token }}
 
       - name: 下载 sdist（本 run）
@@ -451,9 +268,16 @@ jobs:
           packages-dir: dist
 
   # ─────────────────────────────────────────────────────────────────────
-  npm:
-    name: npm(主包)
-    needs: npm-platform
+  # npm 统一发布（合并原 5 台 npm-platform + 1 台 npm 主包 → 单台 ubuntu-latest）：
+  # 仅升级 1 次 npm CLI、拉取 1 次全部 binary-*，顺序完成 5 个平台子包与主包 zhuye 的
+  # 组装、dry-run 校验、幂等发布与 registry 安装验证。
+  # [win32-arm64 仅 npm 侧暂停] zhuye-win32-arm64 子包新名被 npm 垃圾检测拦截
+  # (2026-12-14 实测 403,申诉见 https://npmjs.com/support); release.yml 仍正常产出
+  # win32-arm64 wheel 供 PyPI 发布。申诉通过后在子包清单与主包 optionalDependencies 恢复。
+  # ─────────────────────────────────────────────────────────────────────
+  npm-publish:
+    name: npm(5 平台子包 + 主包)
+    needs: [gate-and-wait]
     runs-on: ubuntu-latest
     environment: npm    # 须与 npm 侧 Trusted Publisher 登记的 environment 一致
     steps:
@@ -466,11 +290,115 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
-      # OIDC 发布要求 npm CLI ≥ 11.5.1(Node 22 自带的可能偏旧,显式升级)
+      # OIDC 发布要求 npm CLI ≥ 11.5.1(Node 22 自带的可能偏旧,显式升级一次供全部子包与主包复用)
       - name: 升级 npm CLI
         run: npm install -g npm@latest
 
-      - name: 安装依赖 + 构建
+      - name: 下载全部平台二进制（复用 release.yml run）
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: binaries
+          run-id: ${{ needs.gate-and-wait.outputs.release_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: 组装并校验 5 个平台子包（dry-run）
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./sdks/typescript/package.json').version")
+          PLATFORMS=(
+            "darwin-arm64::darwin:arm64"
+            "darwin-x64::darwin:x64"
+            "linux-x64::linux:x64"
+            "linux-arm64::linux:arm64"
+            "win32-x64:.exe:win32:x64"
+            # [暂停 win32-arm64] npm 新包名垃圾检测拦截,申诉通过后恢复本行:
+            # "win32-arm64:.exe:win32:arm64"
+          )
+          for spec in "${PLATFORMS[@]}"; do
+            IFS=':' read -r slug exe os cpu <<< "$spec"
+            src="binaries/binary-${slug}/zhuye${exe}"
+            test -f "$src" || { echo "FAIL: 缺少平台二进制 $src" >&2; exit 1; }
+            pkg_dir="sdks/npm-platform/zhuye-${slug}"
+            rm -rf "$pkg_dir"
+            mkdir -p "$pkg_dir/bin"
+            cp "$src" "$pkg_dir/bin/zhuye${exe}"
+            # artifact 往返不保留可执行位,补齐(npm pack 会记录文件权限)
+            chmod +x "$pkg_dir/bin/zhuye${exe}"
+            cp LICENSE "$pkg_dir/LICENSE"
+            node -e '
+              const fs = require("node:fs");
+              const [slug, version, os, cpu, outPath] = process.argv.slice(1);
+              const pkg = {
+                name: `zhuye-${slug}`,
+                version,
+                description: `ZhuYe Agent CLI binary for ${os}/${cpu} (zhuye 平台子包,由主包按平台自动安装)`,
+                license: "Apache-2.0",
+                repository: { type: "git", url: "git+https://github.com/Asketisch/ZhuYe.git" },
+                os: [os],
+                cpu: [cpu],
+                files: ["bin", "LICENSE"],
+              };
+              fs.writeFileSync(outPath, JSON.stringify(pkg, null, 2) + "\n");
+            ' "$slug" "$VERSION" "$os" "$cpu" "$pkg_dir/package.json"
+
+            # 幂等:重跑场景下版本可能已发布 —— publish --dry-run 报错时以 npm view 为准放行。
+            if ! (cd "$pkg_dir" && npm publish --dry-run); then
+              if npm view "zhuye-${slug}@$VERSION" version >/dev/null 2>&1; then
+                echo "zhuye-${slug}@$VERSION 已在 registry,跳过 dry-run 校验(重跑场景)"
+              else
+                echo "FAIL: zhuye-${slug} dry-run 校验失败且版本未在 registry" >&2
+                exit 1
+              fi
+            fi
+          done
+
+      - name: 上传平台子包发布预览
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-platform-packages
+          path: sdks/npm-platform/**
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: 发布 5 个平台子包到 npm(OIDC + provenance)
+        # 新包 + provenance 要求显式 access public,否则 EUSAGE 拒绝。
+        # 修复原因(v0.1.25 run 49243086474):新包首发 Trusted Publishing(OIDC)不可建包，
+        # 包不存在时先走 OIDC,失败再用 environment npm 的 NPM_TOKEN 引导首发。
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # 修复原因/依据：npm publish 读取 NODE_AUTH_TOKEN 而非 NPM_TOKEN，缺此映射会导致首发引导分支无凭据失败。
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./sdks/typescript/package.json').version")
+          SLUGS=(
+            "darwin-arm64"
+            "darwin-x64"
+            "linux-x64"
+            "linux-arm64"
+            "win32-x64"
+            # [暂停 win32-arm64] 申诉通过后恢复本行:
+            # "win32-arm64"
+          )
+          for slug in "${SLUGS[@]}"; do
+            pkg_dir="sdks/npm-platform/zhuye-${slug}"
+            if npm view "zhuye-${slug}@$VERSION" version >/dev/null 2>&1; then
+              echo "zhuye-${slug}@$VERSION 已在 registry,跳过发布"
+            elif (cd "$pkg_dir" && npm publish --provenance --access public); then
+              echo "zhuye-${slug}@$VERSION 经 OIDC 发布成功"
+            elif [ -n "${NPM_TOKEN:-}" ]; then
+              echo "OIDC 发布未成功(新包首发 Trusted Publishing 不可建包),改用 NPM_TOKEN 首发引导…" >&2
+              (cd "$pkg_dir" && npm publish --access public)
+            else
+              echo "FAIL: zhuye-${slug} OIDC 发布失败且未配置 NPM_TOKEN 引导密钥" >&2
+              echo "处理:在 npmjs.com 签发 automation token,存为 environment npm 的 NPM_TOKEN 机密后重跑本 job。" >&2
+              exit 1
+            fi
+          done
+
+      - name: 安装依赖 + 构建主包
         run: (cd sdks/typescript && npm ci --no-fund --no-audit && npm run build)
 
       - name: 注入 optionalDependencies(平台子包,精确 pin)
@@ -487,17 +415,14 @@ jobs:
             console.log("optionalDependencies =", JSON.stringify(pkg.optionalDependencies));
           '
 
-      - name: 生成发布包预览
+      - name: 生成主包发布预览
         # npm pack 不会自建 --pack-destination 目录,必须先 mkdir。
         # Apache-2.0 分发合规:随 tarball 一并携带根 LICENSE。
         run: |
           cp LICENSE sdks/typescript/LICENSE
           (cd sdks/typescript && mkdir -p packing && npm pack --pack-destination packing)
 
-      - name: 发布清单校验(publish --dry-run)
-        # 幂等:重跑场景下版本可能已发布 —— publish --dry-run 会真实
-        # 校验 registry 并报「cannot publish over」,此时以 npm view 查到
-        # 该版本为准视为通过,让后续幂等发布步骤接手。
+      - name: 主包发布清单校验(publish --dry-run)
         run: |
           cd sdks/typescript
           VERSION=$(node -p "require('./package.json').version")
@@ -513,7 +438,7 @@ jobs:
       # 安装冒烟:dry-run 时平台子包在 registry 上尚不存在此版本,
       # optional 安装被静默容忍 → 只断言 SDK import;tag 正式发布时
       # 平台子包已发布 → 进一步断言内嵌二进制解析与执行。
-      - name: 安装冒烟(tgz 本地安装 + 内嵌二进制)
+      - name: 主包安装冒烟(tgz 本地安装 + 内嵌二进制)
         run: |
           set -euo pipefail
           SMOKE="$(mktemp -d)"
@@ -541,7 +466,7 @@ jobs:
         env:
           ZHUYE_SMOKE_STRICT: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
 
-      - name: 上传发布包预览
+      - name: 上传主包发布预览
         uses: actions/upload-artifact@v7
         with:
           name: npm-pack
@@ -549,9 +474,7 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
-      - name: 发布到 npm(OIDC + provenance,无 token)
-        # 幂等:重跑失败 job 时该版本可能已发布(npm 传播验证曾超窗,
-        # 但包实际已上线)—— 此时跳过发布,避免误红。
+      - name: 发布主包到 npm(OIDC + provenance,无 token)
         if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         run: |
           cd sdks/typescript

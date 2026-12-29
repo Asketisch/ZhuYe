@@ -44,7 +44,7 @@
 | `sync_plugin_tables.py` | 校验主仓双语文档已统一指向 `Asketisch/ZhuYe-Plugins` 且无旧插件 Release 死链(`--check`) |
 
 - **版本四处同步**:`Cargo.toml`、`sdks/python/pyproject.toml`、`sdks/python/zhuye/__init__.py`、`sdks/typescript/package.json`。
-- `check_docs` 校验 `Op` 全集同步(规则见 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md))。`release.yml` 采用 **3 槽位双架构矩阵**（`macos-15` 同机双架构、`ubuntu-22.04` + `cargo-zigbuild` 编 glibc 2.35 ARM64、`windows-latest` + `amd64_arm64` 编 ARM64）一次性产出 CLI 分发包、裸二进制与 Python wheel；`release-sdks.yml` 仅等待并下载同 commit 的 `release.yml` 产物（零重复编译、零额外 macOS 槽位，保留独立并发组与 OIDC Trusted Publishing）。两者演练仅每晚定时（UTC 19:00/19:20）及 main 手动触发，打 `v*` tag 触发公开发布。**测试阶段严禁跑 `release_sdk.sh tag` 或 `create_tag.sh`。**
+- `check_docs` 校验 `Op` 全集同步(规则见 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md))。`release.yml` 采用 **3 槽位双架构矩阵**（`macos-15` 同机双架构、`ubuntu-22.04` + `cargo-zigbuild` 编 glibc 2.35 ARM64、`windows-latest` + `amd64_arm64` 编 ARM64）一次性产出 CLI 分发包、裸二进制与 Python wheel；`release-sdks.yml` 收敛为 **4 个 Job**（`dispatch-guard` / `gate-and-wait` 合跑版本校验、离线单测、sdist 与等待 / `pypi-publish` / `npm-publish` 单机发 5 平台子包与主包，零重复编译、零额外 macOS 槽位，保留独立并发组与 OIDC Trusted Publishing）。两者演练仅每晚定时（UTC 19:00/19:20）及 main 手动触发，打 `v*` tag 触发公开发布。**测试阶段严禁跑 `release_sdk.sh tag` 或 `create_tag.sh`。**
 
 ### smoke/ —— 冒烟与端到端
 
