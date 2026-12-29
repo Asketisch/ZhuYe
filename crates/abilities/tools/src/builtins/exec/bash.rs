@@ -1206,9 +1206,12 @@ mod tests {
             None => unsafe { std::env::remove_var("ZHUYE_SANDBOX_STRICT") },
         }
         let out = out.unwrap();
+        // Windows(cmd.exe → powershell 启动)在 ARM runner 实测可到 ~10s,
+        // 时间预算按平台分叉:真悬挂仍会被外层 30s timeout 击穿而失败。
+        let budget = if cfg!(windows) { 25 } else { 8 };
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(8),
-            "大输出命令应在 8s 内完成,实际 {:?}(疑似管道排空回归)",
+            started.elapsed() < std::time::Duration::from_secs(budget),
+            "大输出命令应在 {budget}s 内完成,实际 {:?}(疑似管道排空回归)",
             started.elapsed()
         );
         assert_eq!(out.metadata.get("exit_code"), Some(&serde_json::json!(0)));
