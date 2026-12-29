@@ -270,73 +270,97 @@ jobs:
           clang --version
           clang-cl --version
 
-      # 固定 Windows ARM64 交叉链接器。
-      # 修复原因/依据：交叉编译 `aarch64-pc-windows-msvc` 时,rustc 需要的
-      # MSVC arm64 宿主链接器(`bin\Hostx64\arm64\x64\link.exe`)不在 runner
-      # 默认 PATH 中,PATH 又先命中 Git for Windows 自带的 Unix 工具
-      # `C:\Program Files\Git\usr\bin\link.exe` —— 于是 cargo 调用到它并报
-      # `linking with 'link.exe' failed: exit code: 1`(CI 实测:windows-dual 腿)。
-      # 显式指定 MSVC 交叉链接器并把其目录前置到 PATH,彻底避开 Git 的 link.exe。
-      - name: Pin MSVC cross linker for Windows ARM64
+      # 固定 Windows ARM64 交叉链接器并保护 HostX64\ARM64 编译器优先级。
+      # 修复原因/依据：
+      # 1) Git Bash 启动时会把 `/usr/bin` 置于 PATH 最前，导致 rustc 在 bash 步骤中
+      #    误命中 coreutils 的 `/usr/bin/link.exe`（run 52472931803）。
+      # 2) MSVC 的 ARM64 交叉工具目录是 `bin\HostX64\ARM64`（无 `\x64` 后缀）；此前
+      #    误写为 `bin\Hostx64\arm64\x64` 后回落到 `bin\Hostx64\x64` 并将其前置到
+      #    GITHUB_PATH，反而用 x64 `cl.exe` 覆盖了 `HostX64\ARM64\cl.exe`，导致
+      #    tree-sitter / wasmtime / libsqlite3-sys 全部产出 x64 COFF（run 52482817655，
+      #    LNK4272 + LNK1120）。后续误以为 runner 缺少 arm64 工具集而加入的
+      #    clang-cl 环境变量（含连字符键名 `CC_aarch64-pc-windows-msvc`）亦一并移除。
+      # 3) 此处仅将 `HostX64\ARM64` 前置到 GITHUB_PATH 与 BASH_ENV（供 `--noprofile --norc`
+      #    下的 Git Bash 步骤复用，与 ZhuYe-Desktop setup-windows-target 同口径），
+      #    绝不把 `HostX64\x64` 前置覆盖 ARM64 `cl.exe`；`CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER`
+      #    直接锁定 MSVC `link.exe` 绝对路径。
+      - name: Pin MSVC cross linker & protect ARM64 cl.exe
         if: matrix.os == 'windows-dual'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $candidates = @()
-          if ($env:VCToolsInstallDir) {
-            # 交叉 arm64 目标需 host=x64 / target=arm64 的链接器目录。
-            $candidates += (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\arm64\x64')
-            $candidates += (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64')
+          if (-not $env:VCToolsInstallDir) {
+            throw "VCToolsInstallDir is not set; MSVC developer environment was not activated."
           }
-          $dir = $candidates |
-            Where-Object { Test-Path (Join-Path $_ 'link.exe') } |
+          $arm64Bin = Join-Path $env:VCToolsInstallDir 'bin\HostX64\ARM64'
+          $x64Bin = Join-Path $env:VCToolsInstallDir 'bin\HostX64\x64'
+          if (-not (Test-Path -LiteralPath (Join-Path $arm64Bin 'cl.exe'))) {
+            throw "MSVC ARM64 cross compiler not found: $(Join-Path $arm64Bin 'cl.exe')"
+          }
+          $linkerDir = @($arm64Bin, $x64Bin) |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_ 'link.exe') } |
             Select-Object -First 1
-          if (-not $dir) {
-            throw "MSVC link.exe not found under VCToolsInstallDir=$env:VCToolsInstallDir"
+          if (-not $linkerDir) {
+            throw "MSVC link.exe not found under $arm64Bin or $x64Bin"
           }
-          $linker = Join-Path $dir 'link.exe'
-          "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" |
-            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          # 前置到 PATH,确保 cargo 及其子进程优先命中 MSVC 链接器。
-          $env:PATH = "$dir;$env:PATH"
-          "$dir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $linker = Join-Path $linkerDir 'link.exe'
+          function ConvertTo-MsysPath([string]$WinPath) {
+            $full = [System.IO.Path]::GetFullPath($WinPath)
+            $root = [System.IO.Path]::GetPathRoot($full)
+            $drive = $root.Substring(0, 1).ToLowerInvariant()
+            return "/$drive/$($full.Substring($root.Length).Replace('\', '/'))"
+          }
+          $arm64Msys = ConvertTo-MsysPath $arm64Bin
+          $bashEnvWin = Join-Path $env:RUNNER_TEMP 'msvc-arm64-bash-env.sh'
+          $bashEnvMsys = ConvertTo-MsysPath $bashEnvWin
+          # 显式使用 LF 且无 BOM 写出，避免 Git Bash 解析 CRLF 报错。
+          $bashEnvBody = @(
+            '#!/usr/bin/env bash'
+            'if [ -n "${ZHUYE_MSVC_ARM64_DIR:-}" ] && [ -d "${ZHUYE_MSVC_ARM64_DIR}" ]; then'
+            '  export PATH="${ZHUYE_MSVC_ARM64_DIR}:$PATH"'
+            'fi'
+            ''
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($bashEnvWin, $bashEnvBody, (New-Object System.Text.UTF8Encoding($false)))
+          @(
+            "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker"
+            "ZHUYE_MSVC_ARM64_DIR=$arm64Msys"
+            "BASH_ENV=$bashEnvMsys"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+          $arm64Bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8NoBOM
+          $env:PATH = "$arm64Bin;$env:PATH"
+          $resolvedCl = (Get-Command cl.exe -ErrorAction Stop).Source
+          if ($resolvedCl -notmatch '\\Host[Xx]64\\[Aa][Rr][Mm]64\\cl\.exe$') {
+            throw "Expected ARM64 cross cl.exe, got: $resolvedCl"
+          }
+          Write-Host "MSVC ARM64 cl.exe: $resolvedCl"
           Write-Host "MSVC cross linker pinned: $linker"
-          Write-Host "PATH head: $($env:PATH.Substring(0, [Math]::Min(200, $env:PATH.Length)))"
+          Write-Host "BASH_ENV: $bashEnvMsys"
 
-      # 让 cc crate 为 arm64 目标编译 C/C++ 依赖(如 libsqlite3_sys)。
-      # 修复原因/依据：交叉目标 `aarch64-pc-windows-msvc` 下,cc crate 若回落到
-      # 宿主 x86_64 的 cl.exe,C 依赖只会产出 x64 目标文件 —— 链接 arm64 产物时
-      # 报 `unresolved external symbol sqlite3_finalize`(CI 实测:windows-dual 腿)。
-      # 该 runner 的 MSVC 安装不含 arm64 交叉工具集(无 bin\Hostx64\arm64\x64),
-      # 故改用已就位的 LLVM clang-cl 并显式指定 `--target`,让 C 依赖产出 arm64 COFF。
-      - name: Configure clang-cl for Windows ARM64 C/C++ cross
+      - name: Verify bash resolves MSVC ARM64 toolchain
         if: matrix.os == 'windows-dual'
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $clang = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
-          if (-not $clang) { throw "clang-cl.exe not found in PATH" }
-          $target = 'aarch64-pc-windows-msvc'
-          # cc crate 的 `<TARGET>_<ENV>` 约定：编译器名与额外参数分开给出。
-          $envs = @{
-            "CC_$target" = 'clang-cl'
-            "CXX_$target" = 'clang-cl'
-            "CFLAGS_$target" = "--target=$target"
-            "CXXFLAGS_$target" = "--target=$target"
-          }
-          # 归档器：llvm-lib 存在时优先(与 clang-cl 同源),否则沿用 MSVC lib.exe。
-          $llvmLibCmd = Get-Command llvm-lib.exe -ErrorAction SilentlyContinue
-          if ($llvmLibCmd) {
-            $envs["AR_$target"] = 'llvm-lib'
-            (Split-Path $llvmLibCmd.Source) |
-              Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          }
-          foreach ($key in $envs.Keys) {
-            "$key=$($envs[$key])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
-          Write-Host "clang-cl: $($clang.Source)"
-          Write-Host "cc env: $($envs.Keys -join ', ')"
-          clang-cl --version
+          set -euo pipefail
+          resolved_cl="$(type -P cl.exe || true)"
+          resolved_link="$(type -P link.exe || true)"
+          echo "bash cl.exe=${resolved_cl}"
+          echo "bash link.exe=${resolved_link}"
+          case "$resolved_cl" in
+            *[Hh]ost[Xx]64/[Aa][Rr][Mm]64/cl.exe) ;;
+            *)
+              echo "✗ bash cl.exe 未指向 HostX64/ARM64: ${resolved_cl}" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f "${ZHUYE_MSVC_ARM64_DIR}/link.exe" ]; then
+            case "$resolved_link" in
+              ''|/usr/bin/link.exe|*'/Git/usr/bin/link.exe'|*'/Git/usr/bin/link')
+                echo "✗ bash 仍未优先命中 MSVC link.exe: ${resolved_link}" >&2
+                exit 1
+                ;;
+            esac
+          fi
 
       # ── 3) 交叉目标编译、打包与二进制魔数结构校验 ────────────────────
       - name: Build + package cross target

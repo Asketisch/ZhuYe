@@ -245,6 +245,17 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertIn("cargo-zigbuild", rel_yml)
         self.assertIn("aarch64-unknown-linux-gnu.2.35", rel_yml)
         self.assertIn("amd64_arm64", rel_yml)
+        # Windows ARM64 交叉目录为 HostX64\ARM64（无 \x64 后缀），且不得用连字符 cc 变量名。
+        # 过滤注释行以便修复说明如实记录历史错误口径。
+        rel_code = "\n".join(
+            line for line in rel_yml.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn(r"Hostx64\arm64\x64", rel_code)
+        self.assertNotIn(r"HostX64\ARM64\x64", rel_code)
+        self.assertIn(r"bin\HostX64\ARM64", rel_code)
+        self.assertIn("BASH_ENV=", rel_code)
+        self.assertNotIn('"CC_$target"', rel_code)
+        self.assertNotIn("CC_aarch64-pc-windows-msvc", rel_code)
         # release job 必须仅拉取 zhuye-*，避免混入 binary-* / pypi-wheel-*
         release_job_block = rel_yml.split("  release:", 1)[1]
         self.assertIn("pattern: zhuye-*", release_job_block)
