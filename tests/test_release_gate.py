@@ -256,6 +256,11 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertIn("BASH_ENV=", rel_code)
         self.assertNotIn('"CC_$target"', rel_code)
         self.assertNotIn("CC_aarch64-pc-windows-msvc", rel_code)
+        # macOS build-dmg.sh 产出 arm64-apple-darwin.dmg，与 Rust aarch64-apple-darwin 不同名。
+        self.assertIn('PKG_TRIPLE="arm64-apple-darwin"', rel_code)
+        self.assertIn('zhuye-*-${PKG_TRIPLE}.*', rel_code)
+        # Windows Python 默认 cp1252 会导致中文日志 print 报错（run 52499145724）。
+        self.assertIn("PYTHONUTF8: '1'", rel_code)
         # release job 必须仅拉取 zhuye-*，避免混入 binary-* / pypi-wheel-*
         release_job_block = rel_yml.split("  release:", 1)[1]
         self.assertIn("pattern: zhuye-*", release_job_block)

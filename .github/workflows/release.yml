@@ -39,6 +39,9 @@ concurrency:
 env:
   # 演练产物留 3 天备查（供 release-sdks.yml 复用）；tag 发版留 30 天。
   ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
+  # Windows 托管 runner 上 Python 默认 stdout 为 cp1252，中文冒烟输出会触发 UnicodeEncodeError（run 52499145724）。
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
 
 jobs:
   # workflow_dispatch 仅允许从 main 触发；tag push 与 schedule 不受限。
@@ -183,8 +186,16 @@ jobs:
           rm -rf artifacts-native "binaries/${NATIVE_SLUG}" sdks/python/zhuye/bin sdks/python/dist
           mkdir -p artifacts-native "binaries/${NATIVE_SLUG}" sdks/python/zhuye/bin sdks/python/dist
 
-          find dist -maxdepth 1 -type f -name "zhuye-*-${NATIVE_TRIPLE}.*" -print -exec cp {} artifacts-native/ \;
-          test -n "$(ls -A artifacts-native)" || { echo "✗ 未找到原生分发包 (${NATIVE_TRIPLE})" >&2; exit 1; }
+          # 修复原因/依据：build-dmg.sh 按 `uname -m` 输出 `arm64-apple-darwin.dmg`（与
+          # scripts/release/gen_release_notes.py 及下游 submodule_cli.rs 契约一致），
+          # 而矩阵 NATIVE_TRIPLE 是 Rust 三元组 `aarch64-apple-darwin`；直接用
+          # NATIVE_TRIPLE 匹配会导致 macos-dual 找不到已生成的 DMG（run 52499145724）。
+          PKG_TRIPLE="${NATIVE_TRIPLE}"
+          if [ "${PKG_TRIPLE}" = "aarch64-apple-darwin" ]; then
+            PKG_TRIPLE="arm64-apple-darwin"
+          fi
+          find dist -maxdepth 1 -type f -name "zhuye-*-${PKG_TRIPLE}.*" -print -exec cp {} artifacts-native/ \;
+          test -n "$(ls -A artifacts-native)" || { echo "✗ 未找到原生分发包 (${PKG_TRIPLE})" >&2; exit 1; }
 
           SRC_BIN="target/release/zhuye${EXE}"
           cp "$SRC_BIN" "binaries/${NATIVE_SLUG}/zhuye${EXE}"
