@@ -303,6 +303,41 @@ jobs:
           Write-Host "MSVC cross linker pinned: $linker"
           Write-Host "PATH head: $($env:PATH.Substring(0, [Math]::Min(200, $env:PATH.Length)))"
 
+      # 让 cc crate 为 arm64 目标编译 C/C++ 依赖(如 libsqlite3_sys)。
+      # 修复原因/依据：交叉目标 `aarch64-pc-windows-msvc` 下,cc crate 若回落到
+      # 宿主 x86_64 的 cl.exe,C 依赖只会产出 x64 目标文件 —— 链接 arm64 产物时
+      # 报 `unresolved external symbol sqlite3_finalize`(CI 实测:windows-dual 腿)。
+      # 该 runner 的 MSVC 安装不含 arm64 交叉工具集(无 bin\Hostx64\arm64\x64),
+      # 故改用已就位的 LLVM clang-cl 并显式指定 `--target`,让 C 依赖产出 arm64 COFF。
+      - name: Configure clang-cl for Windows ARM64 C/C++ cross
+        if: matrix.os == 'windows-dual'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clang = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+          if (-not $clang) { throw "clang-cl.exe not found in PATH" }
+          $target = 'aarch64-pc-windows-msvc'
+          # cc crate 的 `<TARGET>_<ENV>` 约定：编译器名与额外参数分开给出。
+          $envs = @{
+            "CC_$target" = 'clang-cl'
+            "CXX_$target" = 'clang-cl'
+            "CFLAGS_$target" = "--target=$target"
+            "CXXFLAGS_$target" = "--target=$target"
+          }
+          # 归档器：llvm-lib 存在时优先(与 clang-cl 同源),否则沿用 MSVC lib.exe。
+          $llvmLibCmd = Get-Command llvm-lib.exe -ErrorAction SilentlyContinue
+          if ($llvmLibCmd) {
+            $envs["AR_$target"] = 'llvm-lib'
+            (Split-Path $llvmLibCmd.Source) |
+              Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          foreach ($key in $envs.Keys) {
+            "$key=$($envs[$key])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          Write-Host "clang-cl: $($clang.Source)"
+          Write-Host "cc env: $($envs.Keys -join ', ')"
+          clang-cl --version
+
       # ── 3) 交叉目标编译、打包与二进制魔数结构校验 ────────────────────
       - name: Build + package cross target
         shell: bash
