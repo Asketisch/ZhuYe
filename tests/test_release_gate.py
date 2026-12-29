@@ -275,6 +275,8 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertIn("run-id: ${{ needs.gate-and-wait.outputs.release_run_id }}", sdks_yml)
         self.assertIn("pattern: pypi-wheel-*", sdks_yml)
         self.assertIn("name: pypi-sdist", sdks_yml)
+        self.assertIn("max_attempts=30", sdks_yml)
+        self.assertIn("process.exitCode = 42", sdks_yml)
 
         # build.sh --dry-run 应按目标三元组派发打包脚本（而非宿主 Linux）
         build_sh = str(ROOT / "scripts/dist/build.sh")
