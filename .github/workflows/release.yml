@@ -1,71 +1,47 @@
-# 烛夜跨平台发布构建。
+# 烛夜跨平台统一发布构建（CLI + SDK 双架构合并，3 台 Runner 覆盖 6 平台）。
 #
 # 触发:
-#   - `git push --tags v*` → 在 6 大平台并行构建主程序 `zhuye` CLI 原生分发包
-#     (macOS DMG / Linux tar.gz / Windows zip) 并统一上传到 GitHub Release;
-#     独立插件已迁移至 `https://github.com/Asketisch/ZhuYe-Plugins` 按插件单独构建发版。
-#   - 每晚定时(UTC 19:00)→ 发版演练:同一套矩阵把编译 + 打包 + 校验和汇总 +
-#     Release 下载矩阵校验(gen_release_notes.py)完整跑一遍并暂存 artifacts,
-#     「Attach to GitHub Release」只在 tag 上执行,演练绝不发布;
-#   - Actions 手动 dispatch(仅 main)→ 同演练;打 tag 前先手动跑一次。
+#   - `git push --tags v*` → 在 3 台原生宿主 runner（macOS / Linux / Windows）上
+#     各自串行完成本 OS 双架构（原生 + 同 OS 交叉）构建，一次性产出：
+#       1) 主程序分发包 `zhuye-*`（macOS DMG / Linux tar.gz / Windows zip + .sha256）
+#       2) 裸二进制 `binary-*`（供 release-sdks.yml 组装 npm 平台子包）
+#       3) Python 平台 wheel `pypi-wheel-*`（bindings=bin 内嵌二进制，供 release-sdks.yml 统一发布）
+#     将原有 release.yml + release-sdks.yml 的 12 个构建槽位压至 3 个（macOS 4 → 1）。
+#   - 每晚定时（UTC 19:00）→ 发版演练：完整执行编译、打包、wheel 结构/安装冒烟、
+#     校验和汇总与 Release 下载矩阵校验，「Attach to GitHub Release」仅限 v* tag；
+#   - Actions 手动 dispatch（仅 main）→ 同演练；打 tag 前先手动跑一次。
 #
-# 分支推送(含 main)不触发本 workflow(2026-12-14 起):演练原先跟随 main 的每次
-# 非文档推送,实测一次推送约 123 runner 分钟、8 个 macOS job,并与同一次推送里的
-# release-sdks 演练抢 macOS runner(排队最长实测 12 分钟)。
-#
-# 本地一次性构建无需此 workflow —— 直接 `scripts/dist/build.sh --dist`。
-# develop / PR 推送不触发。
+# 独立插件已迁移至 `https://github.com/Asketisch/ZhuYe-Plugins` 按插件单独构建发版。
+# 本地一次性构建直接运行 `scripts/dist/build.sh --dist`。
 
 name: release
 
 on:
   schedule:
-    # UTC 19:00(北京 03:00):错开 CI nightly(18:23),并比 release-sdks 的演练
-    # (19:20)早 —— 后者的 binaries 与本 workflow 的 build 共用缓存,可直接复用。
+    # UTC 19:00（北京 03:00）：错开 CI nightly（18:23），并早于 release-sdks（19:20），
+    # 后者直接复用本 run 上传的 binary-* 与 pypi-wheel-* 产物，不再重复编译。
     - cron: '0 19 * * *'
   push:
-    # 仅 v* tag 触发正式发版;分支推送不再触发(演练改走 schedule / dispatch)。
-    # 注：GitHub Actions 对 tag push 不评估 paths-ignore，故此处不再保留该字段。
+    # 仅 v* tag 触发正式发版；GitHub Actions 对 tag push 不评估 paths-ignore。
     tags:
       - 'v*'
-  workflow_dispatch:    # Actions 标签页手动触发
+  workflow_dispatch:
 
 permissions:
   contents: write       # softprops/action-gh-release 上传资产所需
 
 concurrency:
-  # 演练(定时 / 手动 dispatch)与 release-sdks.yml **共用同一个 group**:
-  # GitHub 的并发队列按仓库级 group 生效,跨 workflow 同名即互斥,后到者排队等待。
-  #
-  # 修复原因/依据:2026-12-17 两条演练的定时触发被平台一起延后到同一时段
-  # (19:00 与 19:20 的 cron 都挤到 22:37 / 23:06 才启动),macOS 腿同时抢
-  # runner —— release-sdks.yml 的 `binaries(darwin-arm64)` 排队满 15 分钟
-  # 仍未拿到 runner,被平台以 `cancelled` 直接掐掉(run 50179777848:
-  # 无 step、无 runner_id)。托管 macOS runner 的排队硬上限就是 15 分钟,
-  # 平台不会自动重试。
-  #
-  # 互斥后两条演练串行:本 workflow 先跑并落下 `release-cli` 共享缓存,
-  # release-sdks.yml 随后直接命中该缓存 —— 既避免 macOS 池被同时争抢,
-  # 又让它的 binaries 少一次全量编译。
-  #
-  # tag 发版各自独立(发布链不能互相排队)。
+  # release-sdks.yml 已不再编译任何平台二进制（改为等待并下载本 workflow 产物），
+  # 因此本 workflow 独立占用 group，避免与等待方互相死锁。
   group: ${{ github.ref_type == 'tag' && format('release-{0}', github.ref) || 'dryrun-release-slot' }}
-  # 同一 ref 上一次只跑一个,且不打断进行中的那次:定时演练、手动 dispatch 与
-  # tag 发版都完整跑完。原先「main 上的演练被更新提交取代即取消」是为连续推送
-  # 省 runner,分支推送不再触发演练后没有可取消的对象,一并移除。
   cancel-in-progress: false
 
 env:
-  # 演练(定时 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
+  # 演练产物留 3 天备查（供 release-sdks.yml 复用）；tag 发版留 30 天。
   ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────
-  # 矩阵覆盖主要 OS。每个 runner 只产本目标原生包（x86_64 macOS 在 arm64 runner 上交叉编译）。
-  # ─────────────────────────────────────────────────────────────────────
-  # workflow_dispatch 仅允许从 main 触发;tag push(event=push)不受限;定时
-  # (schedule)在默认分支上运行,天然满足。非 main dispatch 在此失败,经 needs
-  # 链级联阻断 build 与 release job。
+  # workflow_dispatch 仅允许从 main 触发；tag push 与 schedule 不受限。
   dispatch-guard:
     if: github.event_name == 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest
@@ -73,6 +49,11 @@ jobs:
       - name: 触发面守卫
         run: echo "dispatch 来源分支 = ${{ github.ref_name }}(仅 main 可触发)"
 
+  # ─────────────────────────────────────────────────────────────────────
+  # 3 槽位双架构矩阵：每台宿主 runner 串行构建本 OS 的 x86_64 与 arm64，
+  # 复用同一份 cargo registry / toolchain / 依赖缓存；
+  # 仅产出 3 份共享缓存（Darwin-arm64 / Linux-x64 / Windows_NT-x64）。
+  # ─────────────────────────────────────────────────────────────────────
   build:
     name: build (${{ matrix.os }})
     needs: [dispatch-guard]
@@ -80,33 +61,55 @@ jobs:
     permissions:
       contents: read
       actions: write
-    # 修复原因/依据:run 50402539189(2026-12-19)的 macos-arm64 腿已拿到 runner,
-    # 「Build + package」一腿悬停 ~52 分钟(各腿历史 4~14 分钟)后托管 runner 以
-    # 「lost communication」失联收场。平台默认 job 超时 360 分钟,悬停腿会白烧
-    # 一小时以上才被掐掉;45 分钟 = 冷缓存全量 release 构建的 3 倍余量,超时即
-    # 失败收场,交给 release-retry.yml 自动重跑兜底。
-    timeout-minutes: 45
+    # 覆盖单机双架构冷缓存全量构建余量；超时失败交给 release-retry.yml 自动重跑。
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-arm64
+          - os: macos-dual
             runner: macos-15
-          # macos-13(Intel)已淘汰、macos-14 镜像 2026-11-02 淘汰(改用
-          # macos-15)—— x64 在 macos-15 arm64 runner 上交叉编译(build.sh --target,DMG 命名同步)。
-          - os: macos-x86_64
-            runner: macos-15
+            timeout: 55
             cross-target: x86_64-apple-darwin
-          - os: linux
+            native-triple: aarch64-apple-darwin
+            native-artifact: macos-arm64
+            native-slug: darwin-arm64
+            cross-artifact: macos-x86_64
+            cross-slug: darwin-x64
+            build-cross-target: x86_64-apple-darwin
+            exe: ''
+            cargo-subcmd: build
+            maturin-cross-args: ''
+          - os: linux-dual
             runner: ubuntu-22.04
-          # 注:与 release-sdks.yml 对齐,补齐 Linux ARM64 独立 CLI(.tar.gz,glibc >= 2.39);
-          # x86_64 仍保留在 ubuntu-22.04 以维持 glibc >= 2.35 兼容性。
-          - os: linux-arm64
-            runner: ubuntu-24.04-arm
-          - os: windows
+            timeout: 45
+            # Linux ARM64 经 cargo-zigbuild 在 ubuntu-22.04 交叉编译，锁定 glibc 2.35
+            # （兼容性优于原 ubuntu-24.04-arm 的 glibc 2.39），免占独立 ARM runner。
+            cross-target: aarch64-unknown-linux-gnu
+            native-triple: x86_64-unknown-linux-gnu
+            native-artifact: linux
+            native-slug: linux-x64
+            cross-artifact: linux-arm64
+            cross-slug: linux-arm64
+            build-cross-target: aarch64-unknown-linux-gnu.2.35
+            exe: ''
+            cargo-subcmd: zigbuild
+            maturin-cross-args: '--zig'
+          - os: windows-dual
             runner: windows-latest
-          - os: windows-arm64
-            runner: windows-11-arm
+            timeout: 55
+            # Windows ARM64 在 windows-latest 上经 MSVC amd64_arm64 + LLVM clang-cl 交叉编译，
+            # 保留原生 x64 冒烟的同时免占独立 windows-11-arm 槽位。
+            cross-target: aarch64-pc-windows-msvc
+            native-triple: x86_64-pc-windows-msvc
+            native-artifact: windows
+            native-slug: win32-x64
+            cross-artifact: windows-arm64
+            cross-slug: win32-arm64
+            build-cross-target: aarch64-pc-windows-msvc
+            exe: '.exe'
+            cargo-subcmd: build
+            maturin-cross-args: ''
 
     steps:
       - name: Checkout
@@ -117,9 +120,24 @@ jobs:
         with:
           targets: ${{ matrix.cross-target }}
 
-      # 与 release-sdks.yml 的 binaries job 是同一条 `cargo build --release -p cli`、
-      # 同一批 runner 镜像:改用 shared-key 共用一份缓存(取代按 workflow + job 名
-      # 的 key 段),每平台只落一份,后跑的 workflow 直接复用先跑的那份。
+      - name: Setup Python (maturin wheel packaging)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install wheel build tools
+        run: pip install --quiet maturin twine
+
+      - name: Install Zig & cargo-zigbuild (linux-arm64 cross)
+        if: matrix.os == 'linux-dual'
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        if: matrix.os == 'linux-dual'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
       - name: Cache cargo registry + target
         uses: Swatinem/rust-cache@v2
         with:
@@ -128,9 +146,7 @@ jobs:
           cache-all-crates: false
 
       - name: Prune stale release-cli caches
-        # 修复原因/依据：macos-arm64 与 macos-x86_64 同跑在 macos-15 (Darwin-arm64) 镜像上，
-        # 仅由原生 macos-arm64 腿清理缓存，避免双腿并发互删。
-        if: ${{ github.ref == 'refs/heads/main' && matrix.os != 'macos-x86_64' }}
+        if: github.ref == 'refs/heads/main'
         continue-on-error: true
         shell: bash
         env:
@@ -140,9 +156,7 @@ jobs:
           case "${RUNNER_OS}-${RUNNER_ARCH}" in
             macOS-ARM64) plat="Darwin-arm64" ;;
             Linux-X64) plat="Linux-x64" ;;
-            Linux-ARM64) plat="Linux-arm64" ;;
             Windows-X64) plat="Windows_NT-x64" ;;
-            Windows-ARM64) plat="Windows_NT-arm64" ;;
             *) exit 0 ;;
           esac
           CACHE_PREFIX="v0-rust-release-cli-${plat}-"
@@ -153,49 +167,208 @@ jobs:
             gh cache delete -R "$GITHUB_REPOSITORY" "$id" || true
           done
 
-      - name: Build + package (unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: scripts/dist/build.sh --dist ${{ matrix.cross-target != '' && format('--target={0}', matrix.cross-target) || '' }}
-
-      - name: Build + package (windows)
-        if: runner.os == 'Windows'
+      # ── 1) 原生目标编译、打包与真实启动冒烟 ──────────────────────────
+      - name: Build + package native target
         shell: bash
         run: scripts/dist/build.sh --dist
 
-      - name: Locate artifacts
-        id: artifacts
+      - name: Stage native CLI + binary + Python wheel (with smoke)
         shell: bash
+        env:
+          NATIVE_TRIPLE: ${{ matrix.native-triple }}
+          NATIVE_SLUG: ${{ matrix.native-slug }}
+          EXE: ${{ matrix.exe }}
         run: |
           set -euo pipefail
-          mkdir -p artifacts
-          # 把 dist/ 下所有主程序分发包及对应 .sha256 侧车复制到扁平 staging 目录
-          find dist -type f \( \
-            -name 'zhuye-*.dmg' -o \
-            -name 'zhuye-*.tar.gz' -o \
-            -name 'zhuye-*.zip' -o \
-            -name 'zhuye-*.sha256' \) -print -exec cp {} artifacts/ \;
-          echo "staged artifacts:"
-          ls -la artifacts/
+          rm -rf artifacts-native "binaries/${NATIVE_SLUG}" sdks/python/zhuye/bin sdks/python/dist
+          mkdir -p artifacts-native "binaries/${NATIVE_SLUG}" sdks/python/zhuye/bin sdks/python/dist
 
-      - name: Upload artifacts
+          find dist -maxdepth 1 -type f -name "zhuye-*-${NATIVE_TRIPLE}.*" -print -exec cp {} artifacts-native/ \;
+          test -n "$(ls -A artifacts-native)" || { echo "✗ 未找到原生分发包 (${NATIVE_TRIPLE})" >&2; exit 1; }
+
+          SRC_BIN="target/release/zhuye${EXE}"
+          cp "$SRC_BIN" "binaries/${NATIVE_SLUG}/zhuye${EXE}"
+          cp "$SRC_BIN" "sdks/python/zhuye/bin/zhuye${EXE}"
+          chmod +x "binaries/${NATIVE_SLUG}/zhuye${EXE}" "sdks/python/zhuye/bin/zhuye${EXE}"
+          cp LICENSE sdks/python/LICENSE
+
+          (cd sdks/python && maturin build -o dist)
+          twine check sdks/python/dist/*
+
+          SMOKE="$(mktemp -d)"
+          python3 -m venv "$SMOKE/venv"
+          if [ -f "$SMOKE/venv/Scripts/python.exe" ]; then
+            VPY="$SMOKE/venv/Scripts/python.exe"
+          else
+            VPY="$SMOKE/venv/bin/python"
+          fi
+          "$VPY" -m pip install --quiet --disable-pip-version-check sdks/python/dist/*.whl
+          "$VPY" -c "import subprocess, zhuye; from zhuye.agent import _bundled_binary; p = _bundled_binary(); assert p, '内嵌二进制解析失败'; r = subprocess.run([p, '--version'], capture_output=True, text=True); assert r.returncode == 0, r.stderr; print('native wheel smoke ok:', r.stdout.strip())"
+          rm -rf "$SMOKE"
+
+      - name: Upload native CLI artifact
         uses: actions/upload-artifact@v7
         with:
-          name: zhuye-${{ matrix.os }}
-          path: artifacts/*
+          name: zhuye-${{ matrix.native-artifact }}
+          path: artifacts-native/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.native-slug }}
+          path: binaries/${{ matrix.native-slug }}/zhuye${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: Upload native Python wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-wheel-${{ matrix.native-slug }}
+          path: sdks/python/dist/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      # ── 2) 同 OS 交叉目标工具链激活（仅 Windows ARM64 需要切 MSVC 交叉环境）──
+      # 放在原生 x64 完整编译与冒烟之后，避免污染原生 x64 构建环境变量。
+      - name: Activate MSVC amd64_arm64 environment
+        if: matrix.os == 'windows-dual'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+
+      - name: Ensure LLVM clang & clang-cl for Windows ARM64 cross
+        if: matrix.os == 'windows-dual'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not ((Get-Command clang.exe -ErrorAction SilentlyContinue) -and (Get-Command clang-cl.exe -ErrorAction SilentlyContinue))) {
+            $candidates = @()
+            if ($env:VCToolsInstallDir) {
+              $candidates += (Join-Path $env:VCToolsInstallDir '..\..\Llvm\x64\bin')
+            }
+            $candidates += @(
+              'C:\Program Files\LLVM\bin',
+              'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin',
+              'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin'
+            )
+            $found = $candidates | Where-Object {
+              (Test-Path (Join-Path $_ 'clang.exe')) -and (Test-Path (Join-Path $_ 'clang-cl.exe'))
+            } | Select-Object -First 1
+            if (-not $found) {
+              choco install llvm -y --no-progress
+              $found = 'C:\Program Files\LLVM\bin'
+            }
+            if (-not ((Test-Path (Join-Path $found 'clang.exe')) -and (Test-Path (Join-Path $found 'clang-cl.exe')))) {
+              throw "LLVM clang/clang-cl not found under $found"
+            }
+            $resolved = (Resolve-Path $found).Path
+            $resolved | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$resolved;$env:PATH"
+          }
+          clang --version
+          clang-cl --version
+
+      # ── 3) 交叉目标编译、打包与二进制魔数结构校验 ────────────────────
+      - name: Build + package cross target
+        shell: bash
+        env:
+          ZHUYE_CARGO_SUBCMD: ${{ matrix.cargo-subcmd }}
+          CROSS_BUILD_TARGET: ${{ matrix.build-cross-target }}
+        run: scripts/dist/build.sh --dist --target="${CROSS_BUILD_TARGET}"
+
+      - name: Stage cross CLI + binary + Python wheel (magic check)
+        shell: bash
+        env:
+          CROSS_TRIPLE: ${{ matrix.cross-target }}
+          CROSS_SLUG: ${{ matrix.cross-slug }}
+          EXE: ${{ matrix.exe }}
+          MATURIN_CROSS_ARGS: ${{ matrix.maturin-cross-args }}
+        run: |
+          set -euo pipefail
+          rm -rf artifacts-cross "binaries/${CROSS_SLUG}" sdks/python/zhuye/bin sdks/python/dist
+          mkdir -p artifacts-cross "binaries/${CROSS_SLUG}" sdks/python/zhuye/bin sdks/python/dist
+
+          find dist -maxdepth 1 -type f -name "zhuye-*-${CROSS_TRIPLE}.*" -print -exec cp {} artifacts-cross/ \;
+          test -n "$(ls -A artifacts-cross)" || { echo "✗ 未找到交叉分发包 (${CROSS_TRIPLE})" >&2; exit 1; }
+
+          SRC_BIN="target/${CROSS_TRIPLE}/release/zhuye${EXE}"
+          cp "$SRC_BIN" "binaries/${CROSS_SLUG}/zhuye${EXE}"
+          cp "$SRC_BIN" "sdks/python/zhuye/bin/zhuye${EXE}"
+          chmod +x "binaries/${CROSS_SLUG}/zhuye${EXE}" "sdks/python/zhuye/bin/zhuye${EXE}"
+          cp LICENSE sdks/python/LICENSE
+
+          # shellcheck disable=SC2086
+          (cd sdks/python && maturin build --target "${CROSS_TRIPLE}" ${MATURIN_CROSS_ARGS} -o dist)
+          twine check sdks/python/dist/*
+
+          WHEEL=$(ls sdks/python/dist/*.whl)
+          python3 - "$WHEEL" "$CROSS_TRIPLE" "$EXE" <<'PY'
+          import os, struct, sys, zipfile
+
+          wheel_path, triple, exe = sys.argv[1], sys.argv[2], sys.argv[3]
+          entry = f"zhuye/bin/zhuye{exe}"
+          wheel_name = os.path.basename(wheel_path)
+          with zipfile.ZipFile(wheel_path) as zf:
+              assert entry in zf.namelist(), f"内嵌二进制缺失: {entry}"
+              info = zf.getinfo(entry)
+              if not exe:
+                  mode = (info.external_attr >> 16) & 0o777
+                  assert mode & 0o111, f"可执行位缺失: {oct(mode)}"
+              data = zf.read(entry)
+
+          if triple == "x86_64-apple-darwin":
+              assert data[:8] == b"\xcf\xfa\xed\xfe\x07\x00\x00\x01", f"Mach-O x86_64 魔数异常: {data[:8]!r}"
+              assert "x86_64" in wheel_name, f"wheel 架构标签异常: {wheel_name}"
+          elif triple == "aarch64-unknown-linux-gnu":
+              assert data[:4] == b"\x7fELF" and data[4] == 2, f"ELF64 魔数异常: {data[:6]!r}"
+              e_machine = struct.unpack("<H", data[18:20])[0]
+              assert e_machine == 183, f"ELF e_machine 非 EM_AARCH64(183): {e_machine}"
+              assert "aarch64" in wheel_name, f"wheel 架构标签异常: {wheel_name}"
+          elif triple == "aarch64-pc-windows-msvc":
+              pe_off = struct.unpack("<I", data[0x3C:0x40])[0]
+              assert data[pe_off:pe_off + 4] == b"PE\x00\x00", "PE 签名异常"
+              machine = struct.unpack("<H", data[pe_off + 4:pe_off + 6])[0]
+              assert machine == 0xAA64, f"PE Machine 非 ARM64(0xAA64): {hex(machine)}"
+              assert "win_arm64" in wheel_name, f"wheel 架构标签异常: {wheel_name}"
+          else:
+              raise SystemExit(f"未知交叉目标: {triple}")
+          print(f"cross wheel 结构冒烟 OK: {wheel_name} ({triple})")
+          PY
+
+      - name: Upload cross CLI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zhuye-${{ matrix.cross-artifact }}
+          path: artifacts-cross/*
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: Upload cross binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.cross-slug }}
+          path: binaries/${{ matrix.cross-slug }}/zhuye${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+      - name: Upload cross Python wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-wheel-${{ matrix.cross-slug }}
+          path: sdks/python/dist/*
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
   # ─────────────────────────────────────────────────────────────────────
-  # Release 校验与上传:演练(定时 / 手动 dispatch)也执行汇总、校验和核对与
-  # gen_release_notes.py 资产完整性检查,仅最后一步上传 GitHub Release 限 tag 触发。
+  # Release 校验与上传：仅拉取 zhuye-* CLI 分发包，避免混入 binary-* / pypi-wheel-*。
   # ─────────────────────────────────────────────────────────────────────
   release:
     name: ${{ startsWith(github.ref, 'refs/tags/v') && 'attach to release' || 'verify release bundle (dry-run)' }}
     needs:
       - build
     runs-on: ubuntu-latest
-    # 下载 artifacts + 校验和汇总 + notes 生成,历史 1~3 分钟;15 分钟防挂死。
     timeout-minutes: 15
     steps:
       - name: Checkout repository metadata
@@ -206,9 +379,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Download all artifacts
+      - name: Download CLI artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: zhuye-*
           path: release-assets
           merge-multiple: true
 
@@ -226,7 +400,6 @@ jobs:
           for sumfile in "${sumfiles[@]}"; do
             sha256sum -c "$sumfile"
           done
-          # 合并单文件 .sha256 为统一 SHA256SUMS.txt，保持 Release 附件列表整洁
           rm -f *.sha256 SHA256SUMS.txt
           files=( *.dmg *.tar.gz *.zip )
           if [[ ${#files[@]} -eq 0 ]]; then

@@ -22,7 +22,7 @@
 
 | 脚本 | 一句话职责 |
 |---|---|
-| `build.sh` | 跨平台构建 CLI 二进制,`--dist` 时按平台打包到 `dist/` |
+| `build.sh` | 跨平台构建 CLI 二进制（支持 `ZHUYE_CARGO_SUBCMD` 与 glibc 版本后缀归一化）,`--dist` 时按目标平台打包到 `dist/`（阻断非 macOS 宿主打包 DMG） |
 | `build-dmg.sh` / `build-targz.sh` / `build-zip.sh` | 分别打包 macOS DMG / Linux·macOS tar.gz / Windows zip 分发包 |
 
 - `make dist` → `dist/build.sh --dist`(`--dist` 强制 release,否则走 `release-fast`)。`build-dmg.sh` 对 `hdiutil create`/`convert` 遇后台安全扫描 `Resource busy` 最多退避重试 6 次(3→48s),重试前只卸载**本脚本临时镜像**挂载并清半成品;`verify` 不重试。
@@ -44,7 +44,7 @@
 | `sync_plugin_tables.py` | 校验主仓双语文档已统一指向 `Asketisch/ZhuYe-Plugins` 且无旧插件 Release 死链(`--check`) |
 
 - **版本四处同步**:`Cargo.toml`、`sdks/python/pyproject.toml`、`sdks/python/zhuye/__init__.py`、`sdks/typescript/package.json`。
-- `check_docs` 校验 `Op` 全集同步(规则见 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md))。`release.yml` 与 `release-sdks.yml` 演练仅每晚定时(UTC 19:00/19:20)及 main 手动触发(共用 `shared-key: release-cli` 缓存,总上限 10 GB),打 `v*` tag 触发公开发布。**测试阶段严禁跑 `release_sdk.sh tag` 或 `create_tag.sh`。**
+- `check_docs` 校验 `Op` 全集同步(规则见 [crates/protocol/protocol/AGENTS.md](../crates/protocol/protocol/AGENTS.md))。`release.yml` 采用 **3 槽位双架构矩阵**（`macos-15` 同机双架构、`ubuntu-22.04` + `cargo-zigbuild` 编 glibc 2.35 ARM64、`windows-latest` + `amd64_arm64` 编 ARM64）一次性产出 CLI 分发包、裸二进制与 Python wheel；`release-sdks.yml` 仅等待并下载同 commit 的 `release.yml` 产物（零重复编译、零额外 macOS 槽位，保留独立并发组与 OIDC Trusted Publishing）。两者演练仅每晚定时（UTC 19:00/19:20）及 main 手动触发，打 `v*` tag 触发公开发布。**测试阶段严禁跑 `release_sdk.sh tag` 或 `create_tag.sh`。**
 
 ### smoke/ —— 冒烟与端到端
 

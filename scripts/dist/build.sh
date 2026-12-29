@@ -120,18 +120,50 @@ else
 fi
 
 # ── target 参数(交叉编译)────────────────────────────────────────────
+# 支持 cargo-zigbuild 的 glibc 版本后缀（如 aarch64-unknown-linux-gnu.2.35）：
+# 传给 cargo 的保留原始 --target，产物目录与打包三元组去掉后缀归一化。
+CARGO_SUBCMD="${ZHUYE_CARGO_SUBCMD:-build}"
+if [[ ! "$CARGO_SUBCMD" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "✗ 非法 ZHUYE_CARGO_SUBCMD: ${CARGO_SUBCMD}" >&2
+    exit 1
+fi
 TARGET_ARGS=()
 TARGET_SUBDIR=""
+TARGET_DIR_TRIPLE=""
+PACK_PLATFORM="$PLATFORM"
 if [[ -n "$TARGET_OVERRIDE" ]]; then
     TARGET_ARGS=(--target "$TARGET_OVERRIDE")
-    TARGET_SUBDIR="${TARGET_OVERRIDE}/"
+    TARGET_DIR_TRIPLE="${TARGET_OVERRIDE}"
+    if [[ "$TARGET_DIR_TRIPLE" =~ ^(.+-linux-(gnu|musl))\.[0-9]+(\.[0-9]+)*$ ]]; then
+        TARGET_DIR_TRIPLE="${BASH_REMATCH[1]}"
+    fi
+    TARGET_SUBDIR="${TARGET_DIR_TRIPLE}/"
+    # 修复原因/依据：此前按宿主 PLATFORM 分发打包脚本，导致 Linux 交叉编译
+    # Windows 目标时误调用 build-targz.sh；改按目标三元组派发并阻断跨平台 DMG。
+    case "$TARGET_DIR_TRIPLE" in
+        *apple-darwin*) PACK_PLATFORM="macos" ;;
+        *windows*)      PACK_PLATFORM="windows" ;;
+        *linux*)        PACK_PLATFORM="linux" ;;
+    esac
 fi
 
-# 二进制产物路径
+if $DO_DIST && [[ "$PACK_PLATFORM" == "macos" && "$PLATFORM" != "macos" ]]; then
+    echo "✗ DMG 打包依赖 hdiutil/osascript，必须在 macOS 宿主执行（target=${TARGET_DIR_TRIPLE}）" >&2
+    exit 1
+fi
+
+# 二进制产物路径（交叉编译 Windows 目标时优先匹配 .exe 后缀）
 BIN_PATH="${REPO_ROOT}/target/${TARGET_SUBDIR}${BIN_SUBDIR}/${BINARY_NAME}"
+if [[ "$PACK_PLATFORM" == "windows" ]]; then
+    if [[ -e "${BIN_PATH}.exe" || ! -e "${BIN_PATH}" ]]; then
+        BIN_PATH="${BIN_PATH}.exe"
+    fi
+fi
 
 echo "── 烛夜构建 ──────────────────────────────────────"
-echo "平台:          $PLATFORM ($OS_NAME)"
+echo "宿主平台:      $PLATFORM ($OS_NAME)"
+echo "目标打包平台:  $PACK_PLATFORM"
+echo "cargo 子命令:  $CARGO_SUBCMD"
 echo "profile:       $PROFILE"
 echo "target:        ${TARGET_OVERRIDE:-<host>}"
 echo "dist:          $DO_DIST"
@@ -150,8 +182,8 @@ need_cmd cargo
 need_cmd rustc
 
 # ── 编译 ──────────────────────────────────────────────────────────────
-echo "→ 编译 ${BINARY_NAME} (${PROFILE}) ..."
-CARGO_CMD=(cargo build "${CARGO_PROFILE_ARGS[@]}")
+echo "→ 编译 ${BINARY_NAME} (${PROFILE}, cargo ${CARGO_SUBCMD}) ..."
+CARGO_CMD=(cargo "${CARGO_SUBCMD}" "${CARGO_PROFILE_ARGS[@]}")
 if [[ ${#TARGET_ARGS[@]} -gt 0 ]]; then
     CARGO_CMD+=("${TARGET_ARGS[@]}")
 fi
@@ -184,18 +216,18 @@ if $DO_DIST; then
         exit 1
     fi
 
-    # 打包参数:传 profile + target 给子脚本
+    # 打包参数:传 profile + 归一化后的 target 给子脚本
     DIST_SCRIPT_ARGS=(--profile "${PROFILE}")
-    if [[ -n "$TARGET_OVERRIDE" ]]; then
-        DIST_SCRIPT_ARGS+=(--target "${TARGET_OVERRIDE}")
+    if [[ -n "$TARGET_DIR_TRIPLE" ]]; then
+        DIST_SCRIPT_ARGS+=(--target "${TARGET_DIR_TRIPLE}")
     fi
 
-    case "$PLATFORM" in
+    case "$PACK_PLATFORM" in
         macos)
             echo "→ 打包 DMG(macOS)..."
             DMG_ARGS=(--binary "${BIN_PATH}")
             # 交叉编译时同步 DMG 命名(否则包名仍是宿主架构)。
-            [[ -n "${TARGET_OVERRIDE}" ]] && DMG_ARGS+=(--triple "${TARGET_OVERRIDE}")
+            [[ -n "${TARGET_DIR_TRIPLE}" ]] && DMG_ARGS+=(--triple "${TARGET_DIR_TRIPLE}")
             run "${REPO_ROOT}/scripts/dist/build-dmg.sh" "${DMG_ARGS[@]}"
             ;;
         linux)

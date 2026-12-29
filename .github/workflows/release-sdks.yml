@@ -3,81 +3,55 @@
 # 用户自装 `zhuye`(参考 npm 平台子包与 ruff 的 Python 平台
 # wheel 模式)。
 #
-# 触发:
-#   - `git push --tags v*` → 正式发布;
-#   - 每晚定时(UTC 19:20)→ 发版演练:gate / 六平台二进制 / wheel / 子包组装 /
-#     dry-run 校验 / 安装冒烟全部照跑,但三个发布步骤都要求 ref 是 v* tag,
-#     演练绝不发布 —— 在打 tag 之前暴露 SDK 侧的构建与打包问题;
-#   - Actions 页手动 dispatch → 默认 dry_run=true,只做构建 + 检查 +
-#     产物上传,绝不发布(改流水线本身时用这条路径验证;打 tag 前也可手动跑一次)。
+# 架构说明（零重复编译 / 零额外 macOS 槽位）：
+#   所有 6 平台二进制与 Python wheel 均由同 commit 的 `release.yml`（3 槽位双架构
+#   交叉矩阵）一次性产出并上传为 `binary-*` 与 `pypi-wheel-*` artifacts。
+#   本 workflow 保留原文件名、`environment: pypi` / `environment: npm` 与 `push tags v*`
+#   触发器以 100% 兼容 PyPI/npm OIDC Trusted Publishing，仅负责：
+#     gate             版本一致性 + 双 SDK 离线单测
+#     wait-for-release 等待/定位同 commit 的 release.yml 成功 run 并输出 release_run_id
+#     npm-platform     从 release run 下载 binary-* 并组装发布 5 平台子包（win32-arm64 暂挂）
+#     pypi-sdist       源码分发包（仅依赖 gate）
+#     pypi-publish     从 release run 下载 pypi-wheel-* 合并 sdist 校验并统一上传
+#     npm              主包 zhuye（发布前动态注入 optionalDependencies）
 #
-# 分支推送(含 main)不触发本 workflow(2026-12-14 起):演练原先跟随 main 的每次
-# 非文档推送,实测一次推送约 68 runner 分钟,并与同一次推送里的 release 演练抢
-# macOS runner(darwin-arm64 腿排队最长实测 12 分钟,占本 workflow 墙钟四成)。
+# 触发:
+#   - `git push --tags v*` → 与 release.yml 同步触发，等待其编完后正式发布;
+#   - 每晚定时(UTC 19:20)→ 发版演练（晚于 release.yml 19:00，复用产物绝不发布）;
+#   - Actions 页手动 dispatch → 默认 dry_run=true（要求同 commit 已存在或正在跑 release.yml）。
 #
 # 认证:两端均走 OIDC Trusted Publishing,仓库 secrets 不存任何 token。
 #   - PyPI 要求 id-token: write + environment `pypi`;
 #   - npm 要求 npm CLI ≥ 11.5.1、Node ≥ 22.14、id-token: write + environment `npm`。
-#
-# 包名与版本一律从包清单文件读取,不在此处硬编码。
-#
-# 流水线结构:
-#   gate        版本一致性 + 双 SDK 离线单测
-#   binaries    6 平台编译 cli 并同机产出 wheel，artifact 共享给 npm 子包与统一发布
-#   npm-platform 5 平台子包(zhuye-<os>-<arch>,二进制 + 动态生成清单；win32-arm64 暂挂)
-#   pypi-sdist  源码分发包(仅依赖 gate)
-#   pypi-publish 集中校验并上传 6 平台 wheel + sdist
-#   npm         主包 zhuye(发布前动态注入 optionalDependencies)
 
 name: release-sdks
 
 on:
   schedule:
-    # UTC 19:20(北京 03:20):比 release.yml 的演练(19:00)晚,避开 macOS runner
-    # 争抢;binaries 与它的 build 共用缓存,届时那份缓存已落盘可直接复用。
+    # UTC 19:20(北京 03:20):晚于 release.yml(19:00),等待并复用其产物。
     - cron: '20 19 * * *'
   push:
-    # 仅 v* tag 触发正式发布;分支推送不再触发(演练改走 schedule / dispatch)。
-    # 注：GitHub Actions 对 tag push 不评估 paths-ignore，故此处不再保留该字段。
     tags:
       - 'v*'
-  workflow_dispatch:    # Actions 标签页手动触发(input dry_run 默认 true)
+  workflow_dispatch:
     inputs:
       dry_run:
-        description: '试运行(只构建 + 检查 + 上传产物,不发布)'
+        description: '试运行(只校验 + 上传预览产物,不发布)'
         type: boolean
         default: true
 
 permissions:
   contents: read        # 仅读代码;发布走 OIDC,无需 contents: write
+  actions: read         # 轮询 release.yml 状态并跨 workflow 下载 binary-* / pypi-wheel-*
   id-token: write       # PyPI / npm Trusted Publishing 的 OIDC 令牌所需
 
 concurrency:
-  # 演练(定时 / 手动 dispatch)与 release.yml **共用同一个 group**:
-  # GitHub 的并发队列按仓库级 group 生效,跨 workflow 同名即互斥,后到者排队等待。
-  #
-  # 修复原因/依据:2026-12-17 两条演练的定时触发被平台一起延后到同一时段,
-  # macOS 腿同时抢 runner —— 本 workflow 的 `binaries(darwin-arm64)` 排队满
-  # 15 分钟仍未拿到 runner,被平台以 `cancelled` 掐掉(run 50179777848:
-  # 无 step、无 runner_id)。托管 macOS runner 的排队硬上限就是 15 分钟,
-  # 平台不会自动重试,只能靠「不同时抢」或手动重跑。
-  #
-  # 互斥后两条演练串行:release.yml 先跑并落下 `release-cli` 共享缓存,
-  # 本 workflow 的 binaries 随后直接命中该缓存,少一次全量编译。
-  #
-  # tag 发版各自独立(发布链不能互相排队)。
-  group: ${{ github.ref_type == 'tag' && format('release-sdks-{0}', github.ref) || 'dryrun-release-slot' }}
-  # 同一 ref 上一次只跑一个,且不打断进行中的那次:定时演练、手动 dispatch 与
-  # tag 发版都完整跑完。原先「main 上的演练被更新提交取代即取消」是为连续推送
-  # 省 runner,分支推送不再触发演练后没有可取消的对象,一并移除。
+  # 修复原因/依据：本 workflow 改为等待同 commit 的 release.yml 完成并复用其产物，
+  # 必须使用独立并发组，严禁再与 release.yml 共享 `dryrun-release-slot`（否则互等死锁）。
+  group: release-sdks-${{ github.ref }}
   cancel-in-progress: false
 
-# ─────────────────────────────────────────────────────────────────────
-# 平台矩阵:slug 同于 npm 平台子包后缀;wheel-tag 仅作文档注释 ——
-# 平台 tag 由 maturin 按构建宿主自动生成。
-# ─────────────────────────────────────────────────────────────────────
 env:
-  ZHUYE_CLI_PACKAGE: cli
   # 演练(定时 / 手动 dispatch)的产物只留 3 天备查;tag 发版留 30 天。
   ARTIFACT_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 3 }}
 
@@ -156,154 +130,74 @@ jobs:
   # 产物同时供 pypi-publish 统一上传。
   # 恢复办法:仅恢复 npm-platform 矩阵的 win32-arm64 项(已标注)
   # 并还原主包 optionalDependencies 中的同一项(见 npm job 步骤)。
-  binaries:
-    name: binaries(${{ matrix.slug }})
+  wait-for-release:
+    name: wait for release.yml artifacts
     needs: gate
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      actions: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - slug: darwin-arm64
-            runner: macos-15
-            exe: ''
-            target: ''
-          # macos-13(Intel)已淘汰、macos-14 镜像 2026-11-02 淘汰(改用
-          # macos-15)—— x64 在 macos-15 arm64 runner 上交叉编译(macOS 双架构交叉是一等公民)。
-          - slug: darwin-x64
-            runner: macos-15
-            exe: ''
-            target: 'x86_64-apple-darwin'
-          - slug: linux-x64
-            runner: ubuntu-22.04
-            exe: ''
-            target: ''
-          - slug: linux-arm64
-            runner: ubuntu-24.04-arm
-            exe: ''
-            target: ''
-          - slug: win32-x64
-            runner: windows-latest
-            exe: '.exe'
-            target: ''
-          - slug: win32-arm64
-            runner: windows-11-arm
-            exe: '.exe'
-            target: ''
-            py_arch: 'arm64'
+    runs-on: ubuntu-latest
+    # 最长等待 75 分钟（覆盖 release.yml 单机双架构冷编 + 可能的 macOS 排队重试）。
+    timeout-minutes: 75
+    outputs:
+      release_run_id: ${{ steps.wait.outputs.release_run_id }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      # 与 release.yml 的 build job 是同一条 `cargo build --release -p cli`、同一批
-      # runner 镜像:改用 shared-key 共用一份缓存(取代按 workflow + job 名的 key
-      # 段),每平台只落一份,后跑的 workflow 直接复用先跑的那份。
-      - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: '. -> target'
-          shared-key: release-cli
-          cache-all-crates: false
-
-      - name: Prune stale release-cli caches
-        # 修复原因/依据：darwin-arm64 与 darwin-x64 同跑在 macos-15 (Darwin-arm64) 镜像上，
-        # 仅由原生 darwin-arm64 腿清理缓存，避免双腿并发互删。
-        if: ${{ github.ref == 'refs/heads/main' && matrix.slug != 'darwin-x64' }}
-        continue-on-error: true
-        shell: bash
+      - name: 定位并等待同 commit 的 release.yml 完成
+        id: wait
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          case "${RUNNER_OS}-${RUNNER_ARCH}" in
-            macOS-ARM64) plat="Darwin-arm64" ;;
-            Linux-X64) plat="Linux-x64" ;;
-            Linux-ARM64) plat="Linux-arm64" ;;
-            Windows-X64) plat="Windows_NT-x64" ;;
-            Windows-ARM64) plat="Windows_NT-arm64" ;;
-            *) exit 0 ;;
-          esac
-          CACHE_PREFIX="v0-rust-release-cli-${plat}-"
-          export CACHE_PREFIX
-          ids="$(gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$CACHE_PREFIX" --limit 50 \
-            --json id,key,createdAt --jq '[.[] | select(.key | startswith(env.CACHE_PREFIX))] | sort_by(.createdAt) | reverse | .[1:] | .[].id')"
-          for id in $ids; do
-            gh cache delete -R "$GITHUB_REPOSITORY" "$id" || true
-          done
+          # tag push 同时触发两条流水线，预留最多 5 分钟发现窗口；
+          # 其余事件（schedule 19:20 晚于 release 19:00 / dispatch）同样允许 5 分钟。
+          discover_deadline=$(( $(date +%s) + 300 ))
+          run_id=""
+          retry_grace_left=2
 
-      - name: 编译 cli(release)
-        run: cargo build --release -p ${{ env.ZHUYE_CLI_PACKAGE }} ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
+          while true; do
+            run_json="$(gh api "repos/${REPO}/actions/workflows/release.yml/runs?head_sha=${TARGET_SHA}&per_page=10" \
+              --jq '.workflow_runs | sort_by(.created_at) | reverse | .[0] // empty' || true)"
 
-      - name: 上传二进制产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: binary-${{ matrix.slug }}
-          path: target/${{ matrix.target }}${{ matrix.target != '' && '/' || '' }}release/zhuye${{ matrix.exe }}
-          if-no-files-found: error
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
-
-      # 修复原因：原独立 pypi job 二次申请 6 台 runner（run 51764682749 中 darwin-x64 仅打包 38s 却排队 1h08m）。
-      # 同机直接内嵌刚刚编好的二进制产出 PyPI wheel 并冒烟，彻底消除二次排队。
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          # 修复原因:Windows ARM64 runner 若未显式指定架构,部分镜像可能解析到 x64 模拟 Python
-          # 导致 maturin 产出 win_amd64 而非 win_arm64 wheel;空字符串保持其余平台默认行为。
-          architecture: ${{ matrix.py_arch || '' }}
-
-      - name: 安装 wheel 构建工具
-        run: pip install --quiet maturin twine
-
-      - name: 内嵌二进制到 Python 包目录
-        shell: bash   # windows runner 默认 pwsh,跑不了 bash 语法
-        run: |
-          set -euo pipefail
-          mkdir -p sdks/python/zhuye/bin
-          cp "target/${{ matrix.target }}${{ matrix.target != '' && '/' || '' }}release/zhuye${{ matrix.exe }}" "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
-          chmod +x "sdks/python/zhuye/bin/zhuye${{ matrix.exe }}"
-          cp LICENSE sdks/python/LICENSE
-
-      - name: 构建平台 wheel(maturin)
-        run: (cd sdks/python && maturin build ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }} -o dist)
-
-      - name: 元数据检查(twine check)
-        run: twine check sdks/python/dist/*
-
-      - name: 安装冒烟(wheel 内嵌二进制)
-        shell: bash   # windows runner 默认 pwsh
-        run: |
-          set -euo pipefail
-          WHEEL=$(ls sdks/python/dist/*.whl)
-          if [ -n "${{ matrix.target }}" ]; then
-            python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert 'zhuye/bin/zhuye' in z.namelist(), '内嵌二进制缺失'; info=z.getinfo('zhuye/bin/zhuye'); mode=(info.external_attr>>16)&0o777; assert mode&0o111, '可执行位缺失:'+oct(mode); magic=z.read('zhuye/bin/zhuye')[:8]; assert magic==b'\xcf\xfa\xed\xfe\x07\x00\x00\x01', 'Mach-O 魔数异常:'+repr(magic); print('cross wheel 结构冒烟 OK')" "$WHEEL"
-          else
-            SMOKE="$(mktemp -d)"
-            python3 -m venv "$SMOKE/venv"
-            if [ -f "$SMOKE/venv/Scripts/python.exe" ]; then   # Windows
-              VPY="$SMOKE/venv/Scripts/python.exe"
-            else
-              VPY="$SMOKE/venv/bin/python"
+            if [ -z "$run_json" ]; then
+              if [ "$(date +%s)" -ge "$discover_deadline" ]; then
+                echo "FAIL: 未找到 commit ${TARGET_SHA} 对应的 release.yml run。" >&2
+                echo "请先触发: gh workflow run release.yml --ref main（或等待定时演练启动）" >&2
+                exit 1
+              fi
+              echo "尚未发现 release.yml run (sha=${TARGET_SHA})，20s 后重试…"
+              sleep 20
+              continue
             fi
-            "$VPY" -m pip install --quiet --disable-pip-version-check sdks/python/dist/*.whl
-            "$VPY" -c "import subprocess, zhuye; from zhuye.agent import _bundled_binary; p = _bundled_binary(); assert p, '内嵌二进制解析失败'; r = subprocess.run([p, '--version'], capture_output=True, text=True); assert r.returncode == 0, r.stderr; print('wheel smoke ok:', r.stdout.strip())"
-          fi
 
-      - name: 上传 wheel 产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: pypi-wheel-${{ matrix.slug }}
-          path: sdks/python/dist/*
-          if-no-files-found: error
-          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+            run_id="$(printf '%s' "$run_json" | jq -r '.id')"
+            status="$(printf '%s' "$run_json" | jq -r '.status')"
+            conclusion="$(printf '%s' "$run_json" | jq -r '.conclusion // ""')"
+            attempt="$(printf '%s' "$run_json" | jq -r '.run_attempt // 1')"
+            html_url="$(printf '%s' "$run_json" | jq -r '.html_url')"
+            echo "release.yml run=${run_id} attempt=${attempt} status=${status} conclusion=${conclusion} (${html_url})"
+
+            if [ "$status" != "completed" ]; then
+              sleep 30
+              continue
+            fi
+
+            if [ "$conclusion" = "success" ]; then
+              echo "✓ release.yml 已成功，复用其产物 run_id=${run_id}"
+              echo "release_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # 修复原因/依据：release-retry.yml 会在打包腿基础设施失败后异步触发
+            # rerun-failed-jobs（run_attempt < 3）；留出短暂观察窗口以免抢跑判死。
+            if [ "$conclusion" = "failure" ] && [ "${attempt}" -lt 3 ] && [ "${retry_grace_left}" -gt 0 ]; then
+              retry_grace_left=$((retry_grace_left - 1))
+              echo "检测到 failure (attempt=${attempt})，等待 90s 观察 release-retry.yml 是否自动重跑…"
+              sleep 90
+              continue
+            fi
+
+            echo "FAIL: release.yml run=${run_id} 结论为 ${conclusion}（${html_url}）" >&2
+            exit 1
+          done
 
   # ─────────────────────────────────────────────────────────────────────
   # npm 平台子包:zhuye-<slug>,内容 = 二进制 + 动态生成的清单。
@@ -312,7 +206,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   npm-platform:
     name: npm(${{ matrix.slug }})
-    needs: binaries
+    needs: [gate, wait-for-release]
     runs-on: ubuntu-latest
     environment: npm
     strategy:
@@ -362,6 +256,8 @@ jobs:
         with:
           name: binary-${{ matrix.slug }}
           path: binary
+          run-id: ${{ needs.wait-for-release.outputs.release_run_id }}
+          github-token: ${{ github.token }}
 
       - name: 组装平台子包
         run: |
@@ -491,15 +387,23 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   pypi-publish:
     name: PyPI(统一发布)
-    needs: [binaries, pypi-sdist]
+    needs: [wait-for-release, pypi-sdist]
     runs-on: ubuntu-latest
     environment: pypi    # 须与 PyPI 侧 Trusted Publisher 登记的 environment 一致
     steps:
-      - name: 下载全部 PyPI 产物
+      - name: 下载全部平台 wheel（复用 release.yml run）
         uses: actions/download-artifact@v8
         with:
-          pattern: pypi-*
+          pattern: pypi-wheel-*
           merge-multiple: true
+          path: dist
+          run-id: ${{ needs.wait-for-release.outputs.release_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: 下载 sdist（本 run）
+        uses: actions/download-artifact@v8
+        with:
+          name: pypi-sdist
           path: dist
 
       - name: 产物清单核对

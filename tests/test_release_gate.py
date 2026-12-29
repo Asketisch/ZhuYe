@@ -235,6 +235,63 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertIn("--tag", help_res.stdout)
         self.assertIn("--status", help_res.stdout)
 
+    def test_双发版流收敛为三槽位双架构交叉编译且复用产物(self) -> None:
+        rel_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        sdks_yml = (ROOT / ".github/workflows/release-sdks.yml").read_text(encoding="utf-8")
+
+        # 3 槽位矩阵：macos-dual / linux-dual / windows-dual
+        for leg in ("macos-dual", "linux-dual", "windows-dual"):
+            self.assertIn(f"- os: {leg}", rel_yml)
+        self.assertIn("cargo-zigbuild", rel_yml)
+        self.assertIn("aarch64-unknown-linux-gnu.2.35", rel_yml)
+        self.assertIn("amd64_arm64", rel_yml)
+        # release job 必须仅拉取 zhuye-*，避免混入 binary-* / pypi-wheel-*
+        release_job_block = rel_yml.split("  release:", 1)[1]
+        self.assertIn("pattern: zhuye-*", release_job_block)
+
+        # release-sdks.yml 不得再保留重复编译的 binaries job，且不能与 release 共享 concurrency group
+        self.assertNotIn("\n  binaries:\n", sdks_yml)
+        self.assertIn("\n  wait-for-release:\n", sdks_yml)
+        self.assertIn("group: release-sdks-${{ github.ref }}", sdks_yml)
+        self.assertIn("run-id: ${{ needs.wait-for-release.outputs.release_run_id }}", sdks_yml)
+        self.assertIn("pattern: pypi-wheel-*", sdks_yml)
+        self.assertIn("name: pypi-sdist", sdks_yml)
+
+        # build.sh --dry-run 应按目标三元组派发打包脚本（而非宿主 Linux）
+        build_sh = str(ROOT / "scripts/dist/build.sh")
+        win_dry = subprocess.run(
+            ["bash", build_sh, "--dist", "--dry-run", "--target=x86_64-pc-windows-msvc"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(win_dry.returncode, 0, win_dry.stderr)
+        self.assertIn("build-zip.sh", win_dry.stdout)
+        self.assertNotIn("build-targz.sh", win_dry.stdout)
+
+        lin_arm_dry = subprocess.run(
+            ["bash", build_sh, "--dist", "--dry-run", "--target=aarch64-unknown-linux-gnu.2.35"],
+            env={**__import__("os").environ, "ZHUYE_CARGO_SUBCMD": "zigbuild"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lin_arm_dry.returncode, 0, lin_arm_dry.stderr)
+        self.assertIn("cargo zigbuild", lin_arm_dry.stdout)
+        self.assertIn("--target aarch64-unknown-linux-gnu.2.35", lin_arm_dry.stdout)
+        self.assertIn("build-targz.sh", lin_arm_dry.stdout)
+        self.assertIn("--target aarch64-unknown-linux-gnu", lin_arm_dry.stdout)
+
+        # 在 Linux 上请求 macOS DMG 打包必须 fail-closed
+        mac_dry = subprocess.run(
+            ["bash", build_sh, "--dist", "--dry-run", "--target=x86_64-apple-darwin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if sys.platform != "darwin":
+            self.assertNotEqual(mac_dry.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
