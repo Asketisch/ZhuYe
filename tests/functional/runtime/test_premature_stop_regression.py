@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import json
-
 from plan_harness import (
     APPROVE,
     drive_plan_turn,
@@ -127,4 +125,17 @@ def test_默认无上限超过旧32步阈值不提前截断(sandbox, serve_sessi
     ends = [e["msg"] for e in events if e["msg"].get("type") == "tool_call_end"]
     assert len(ends) == 35, len(ends)
     assert all(end["is_error"] is False for end in ends), ends
-    assert "35 步全部完成" in json.dumps(events, ensure_ascii=False)
+    # 最终回复按流式分片下发(delta 的切分边界由 provider 决定,协议约定
+    # 「按到达顺序拼接即得完整消息」),先聚合再断言文本 —— 此前直接对原始
+    # JSON 做子串匹配,分片边界一变(如 "35 步" + "全部完成")即误判失败。
+    streamed = "".join(
+        e["msg"].get("delta", "")
+        for e in events
+        if e["msg"].get("type") == "agent_message_delta"
+    )
+    final_text = streamed + "".join(
+        e["msg"].get("text", "")
+        for e in events
+        if e["msg"].get("type") == "agent_message"
+    )
+    assert "35 步全部完成" in final_text, final_text
