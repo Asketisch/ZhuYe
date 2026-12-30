@@ -400,10 +400,10 @@ def _run_plugin_binary_host(cx: lib.Ctx) -> None:
         respond=[lib.on_approval("approve", log=approvals)],
     )
     write_calls = lib.tool_calls_by_name(
-        turn, "mcp__plugin:mock-binary-plugin@inline:mock__mock_write_note"
+        turn, "mcp__plugin_mock-binary-plug_78ced4e3__mock_write_note"
     )
     echo_calls = lib.tool_calls_by_name(
-        turn, "mcp__plugin:mock-binary-plugin@inline:mock__mock_echo"
+        turn, "mcp__plugin_mock-binary-plug_78ced4e3__mock_echo"
     )
 
     if not write_calls and not echo_calls and not cx.gateway:
@@ -456,7 +456,7 @@ def _run_plugin_binary_host(cx: lib.Ctx) -> None:
 
 
 def _gw_binary_host(_params: dict) -> list[dict]:
-    ns = "mcp__plugin:mock-binary-plugin@inline:mock__"
+    ns = "mcp__plugin_mock-binary-plug_78ced4e3__"
     return [
         _tool(f"{ns}mock_write_note", {"key": "k1", "value": "v1"}),
         _tool(f"{ns}mock_echo", {"message": "e2e-binary-host"}),

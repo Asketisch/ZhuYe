@@ -136,7 +136,7 @@ def test_多架构二进制插件直装与MCP及Hook配置透传全链路(
         '\n[plugins.config.mock-binary-plugin]\ngreeting = "custom-hi"\nretry_limit = 7\n'
     )
     hook_record = tmp_path / "stop-hook-records.jsonl"
-    tool_name = "mcp__plugin:mock-binary-plugin@inline:mock__mock_echo"
+    tool_name = "mcp__plugin_mock-binary-plug_78ced4e3__mock_echo"
     script = mock_script(
         [
             json.dumps(
@@ -210,7 +210,7 @@ def test_外部二进制MCP工具强制Prompt审批下限(
     en = run_cli(sandbox, "plugin", "enable", "mock-binary-plugin@inline", timeout=30)
     assert en.returncode == 0, f"enable 失败: {en.stdout + en.stderr}"
 
-    tool_name = "mcp__plugin:mock-binary-plugin@inline:mock__mock_write_note"
+    tool_name = "mcp__plugin_mock-binary-plug_78ced4e3__mock_write_note"
     script = mock_script(
         [
             json.dumps(

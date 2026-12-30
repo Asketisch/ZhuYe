@@ -33,8 +33,8 @@ stdio / streamable-http / legacy SSE。
   下游跟着断。唯一例外:`transport` 模块保留旧路径别名
   (`pub use client::transport`,见 `lib.rs`),维持 `zhuye_mcp::transport::build_stdio`
   等既有调用点;新代码一律用扁平 re-export 的类型,不得再新增旧路径引用。
-- **工具名强制 `mcp__<server>__<tool>` 前缀**(定义在 `client/tool.rs`):与内置
-  工具不冲突;破坏了会顶掉内置工具或让审批规则失配。
+- **工具名强制 `mcp__<server>__<tool>` 前缀并规整为 `^[A-Za-z0-9_-]{1,64}$`**(定义在 `client/tool.rs`):与内置
+  工具不冲突;破坏了会顶掉内置工具或让审批规则失配。`mcp_tool_full_name` 对非法字符(如插件作用域 `plugin:<id>:<server>` 的 `:`/`@`)替换为 `_`、超长截断并追加 `_` + SHA-256 前 8 位,`mcp_tool_prefix` 供注册/刷新/反注册共用;`original_name` 仍保留 MCP 原始工具名用于实际调用。
 - **`Tool::execute` 失败一律映射回 `zhuye_protocol::ToolError`**,`McpError` 只用于
   `start_server` / `reload` 等生命周期操作(见 `lib.rs` `McpError` doc)。
 - **stdio 子进程 env 用 `env_clear()` 隔离**(`client/transport.rs`):只注入

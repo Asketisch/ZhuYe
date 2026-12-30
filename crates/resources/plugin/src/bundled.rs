@@ -3,7 +3,7 @@
 //! 门控型是插件的第三种落地形态(先例 `goal-queue`):能力本体留在
 //! 引擎 crate,注册与否由插件启用状态决定 —— 用于「默认开启且必须
 //! 保持原工具名 / 审批下限 / 默认行为」的能力(外部用法零影响约束),
-//! 区别于 MCP 型的子进程隔离(`mcp__plugin:` 前缀 + Prompt floor)。
+//! 区别于 MCP 型的子进程隔离(`mcp__` 前缀 + 插件作用域规整名 + Prompt floor)。
 //!
 //! 判定语义(泛化并兼容 `goal_queue_plugin_enabled` 的旧口径):
 //! 1. `[plugins].disabled_plugins` 显式禁用(条目 `name@marketplace`

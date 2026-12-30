@@ -30,8 +30,9 @@
 //!
 //! ## 关键约束
 //!
-//! - Tool 名强制 `mcp__<server>__<tool>` 前缀,与 7 个 Zhuye
-//!   内置 tool 不冲突。
+//! - Tool 名强制 `mcp__<server>__<tool>` 前缀并规整为
+//!   `^[A-Za-z0-9_-]{1,64}$`(见 `mcp_tool_full_name`),与 7 个 Zhuye
+//!   内置 tool 不冲突,也满足严格校验工具名的 provider。
 //! - 配置走 `[mcp_servers.<name>]` TOML 表风格(对齐 `.mcp.json`)。
 //! - env 注入用 `env_clear()` 隔离,只传 `HOME`/`PATH` + 用户显式 env,
 //!   避免泄漏 `OPENAI_API_KEY` 等密钥到 MCP 子进程。
@@ -55,7 +56,10 @@ pub use client::manager::{
     McpConnectionManager, McpLifecycleEvent, McpRuntimeSyncOptions, McpServerHandle,
     McpServerStatus, OnToolsSyncedCallback, list_plugin_servers, scoped_plugin_name,
 };
-pub use client::tool::{McpToolAdapter, McpToolDescriptor};
+pub use client::tool::{
+    MAX_MCP_TOOL_NAME_LEN, McpToolAdapter, McpToolDescriptor, mcp_server_key, mcp_tool_full_name,
+    mcp_tool_prefix, sanitize_tool_segment,
+};
 pub use config::{McpOAuthConfig, McpServerConfig, McpTransport};
 pub use protocol::content::convert_mcp_content;
 pub use protocol::version::PROTOCOL_VERSION;
