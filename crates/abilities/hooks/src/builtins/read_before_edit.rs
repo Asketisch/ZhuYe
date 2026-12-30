@@ -178,8 +178,8 @@ impl ReadBeforeEditHook {
         }
     }
 
-    /// PostToolUse:read 成功 → mark;WRITE_TOOLS 内写入成功 → forget(防止
-    /// 陈旧 read 记录误导下次校验)。
+    /// PostToolUse:read 成功 → mark;write/edit 成功且带 `mtime_ms` → 刷新已读时间戳
+    /// (支持同一文件连续/同批多次编辑,外部修改仍会因 mtime 漂移被拦截);缺 `mtime_ms` 时 forget 兜底。
     async fn on_post(&self, event: &HookEvent) -> HookDecision {
         let HookEvent::PostToolUse { tool, result, .. } = event else {
             return HookDecision::Allow;
@@ -218,7 +218,22 @@ impl ReadBeforeEditHook {
                 if matches!(t, "write" | "edit") {
                     if let Some(path_str) = result.metadata.get("path").and_then(|v| v.as_str()) {
                         let path = PathBuf::from(path_str);
-                        self.state.forget(&path);
+                        let mtime = result
+                            .metadata
+                            .get("mtime_ms")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|ms| {
+                                std::time::UNIX_EPOCH
+                                    .checked_add(std::time::Duration::from_millis(ms))
+                            });
+                        if let Some(mtime) = mtime {
+                            // 写入由当前会话自身完成，刷新 mtime 允许同文件连续/同批编辑；外部修改仍会被漂移检测拦截。
+                            self.state
+                                .mark_read(path, std::time::SystemTime::now(), Some(mtime));
+                        } else {
+                            // 缺时间戳时保守清空，避免盲目沿用陈旧记录。
+                            self.state.forget(&path);
+                        }
                     }
                 }
             }
@@ -646,6 +661,51 @@ mod tests {
                 assert!(reason.contains("never read"), "{reason}");
             }
             other => panic!("expected Deny after forget, got {other:?}"),
+        }
+    }
+
+    /// 9b. write/edit 成功且带 mtime_ms → 刷新已读时间戳，支持同文件连续编辑；外部漂移仍拦截。
+    #[tokio::test]
+    async fn write_or_edit_with_mtime_refreshes_entry_and_catches_drift() {
+        let ws = tmp_workspace();
+        let file = ws.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let state: SharedFileReadState = Arc::new(FileReadStateTracker::new());
+        let h = ReadBeforeEditHook::with_defaults(state.clone());
+
+        let canonical =
+            FileReadStateTracker::canonicalize(&ws, std::path::Path::new("a.txt")).unwrap();
+        let mtime = std::fs::metadata(&canonical).unwrap().modified().unwrap();
+        let mtime_ms = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        h.handle(&post_event(
+            "edit",
+            tool_output_ok(serde_json::json!({
+                "path": canonical.to_string_lossy(),
+                "mtime_ms": mtime_ms,
+            })),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(state.len(), 1);
+
+        let pre_next = pre_event(
+            "edit",
+            serde_json::json!({"path": "a.txt", "old_string": "x", "new_string": "y"}),
+            PermissionMode::Auto,
+            &ws,
+        );
+        assert_eq!(h.handle(&pre_next).await.unwrap(), HookDecision::Allow);
+
+        // 外部进程修改 mtime 后仍必须拦截。
+        let future = mtime + std::time::Duration::from_secs(2);
+        filetime::set_file_mtime(&canonical, filetime::FileTime::from_system_time(future)).unwrap();
+        match h.handle(&pre_next).await.unwrap() {
+            HookDecision::Deny { reason } => assert!(reason.contains("modified"), "{reason}"),
+            other => panic!("expected Deny on external drift, got {other:?}"),
         }
     }
 

@@ -107,12 +107,19 @@ impl Tool for WriteTool {
             }
         };
         blocks.insert(0, zhuye_protocol::ContentBlock::text(message));
+        let canonical = std::fs::canonicalize(&final_path).unwrap_or_else(|_| final_path.clone());
+        let mtime_ms = std::fs::metadata(&canonical)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
         Ok(ToolOutput {
             content: blocks,
             is_error: false,
             metadata: serde_json::json!({
-                "path": final_path.to_string_lossy(),
+                "path": canonical.to_string_lossy(),
                 "path_str": path_str,
+                "mtime_ms": mtime_ms,
                 "bytes": content.len(),
                 "diff": unified,
             }),

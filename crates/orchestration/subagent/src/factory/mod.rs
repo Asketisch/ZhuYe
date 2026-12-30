@@ -976,10 +976,17 @@ impl SubAgentFactory {
             .lock()
             .clone()
             .unwrap_or_else(|| self.registry.clone());
-        // v1.x:per-subagent 迭代上限。`spec.max_turns` 存在时取与全局
-        // 默认(32)的 `min`,更严格的优先;`None` 沿用全局默认,向后兼容。
+        // per-subagent 迭代上限：参考 Antigravity 子代理限步策略，
+        // 当全局 `max_iterations == 0`（主代理无上限）时，子代理仍遵守自身 `spec.max_turns`，
+        // 未指定时回退默认安全上限 32，避免递归子代理失控消耗配额。
+        const DEFAULT_SUBAGENT_MAX_ITERATIONS: u32 = 32;
         let global_max = cfg.current_max_iterations();
-        let child_max = spec.max_turns.map_or(global_max, |n| n.min(global_max));
+        let child_max = match (spec.max_turns, global_max) {
+            (Some(n), 0) => n,
+            (Some(n), g) => n.min(g),
+            (None, 0) => DEFAULT_SUBAGENT_MAX_ITERATIONS,
+            (None, g) => g,
+        };
         cfg.set_max_iterations(child_max);
         // v1.4 A1:子 cancel 令牌从 factory 的父级令牌派生(child_token)
         // —— 父会话 `Op::Shutdown` / Ctrl-C 经父令牌自动级联取消所有在飞

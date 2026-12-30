@@ -145,11 +145,12 @@ async fn e2e_write_after_external_mtime_drift_denies() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x", "文件未变");
 }
 
-/// E2E 4:**read → edit → write** → edit 成功,但后续 write 需重 read。
+/// E2E 4:**read → 连续/同批 edit → write** → 写后刷新 mtime 允许链式编辑，外部漂移仍拦截。
 #[tokio::test]
-async fn e2e_edit_success_then_write_requires_re_read() {
+async fn e2e_edit_success_refreshes_mtime_for_chained_edits_and_catches_drift() {
     let ws = tmp_workspace();
-    std::fs::write(ws.join("a.txt"), "alpha beta gamma").unwrap();
+    let file = ws.join("a.txt");
+    std::fs::write(&file, "alpha beta gamma delta").unwrap();
     let q = build_queue(&ws).await;
 
     // 1. 先 read → 打标记
@@ -159,32 +160,54 @@ async fn e2e_edit_success_then_write_requires_re_read() {
     )])
     .await;
 
-    // 2. edit → 成功(因为 read 已 mark)
-    let r_edit = q
-        .execute_all(vec![make_call(
-            "edit",
-            serde_json::json!({"path": "a.txt", "old_string": "beta", "new_string": "BETA"}),
-        )])
+    // 2. 同批连续发起两个 edit → 均应成功（不再因首次 edit forget 误杀后续 edit）
+    let r_batch = q
+        .execute_all(vec![
+            ToolCallRequest {
+                id: "call-edit-1".into(),
+                name: "edit".into(),
+                args: serde_json::json!({"path": "a.txt", "old_string": "beta", "new_string": "BETA"}),
+            },
+            ToolCallRequest {
+                id: "call-edit-2".into(),
+                name: "edit".into(),
+                args: serde_json::json!({"path": "a.txt", "old_string": "delta", "new_string": "DELTA"}),
+            },
+        ])
         .await;
-    assert!(!first(&r_edit).is_error, "edit 在 read 后应允许");
+    assert_eq!(r_batch.len(), 2);
+    assert!(!r_batch[0].is_error, "第 1 个 edit 应成功");
+    assert!(
+        !r_batch[1].is_error,
+        "同批第 2 个 edit 应成功，实际: {:?}",
+        r_batch[1].content
+    );
     assert_eq!(
-        std::fs::read_to_string(ws.join("a.txt")).unwrap(),
-        "alpha BETA gamma"
+        std::fs::read_to_string(&file).unwrap(),
+        "alpha BETA gamma DELTA"
     );
 
-    // 3. 后续 write → Deny(因为 edit 后 tracker 状态需重 read)
+    // 3. 后续 write → 仍应允许（本会话刚写入并刷新 mtime）
     let r_write = q
         .execute_all(vec![make_call(
             "write",
             serde_json::json!({"path": "a.txt", "content": "full replace"}),
         )])
         .await;
-    let res = first(&r_write);
-    assert!(
-        res.is_error,
-        "write 在 edit 后应被拒(需重 read),实际 is_error={}",
-        res.is_error
-    );
+    assert!(!first(&r_write).is_error, "链式 write 应允许");
+
+    // 4. 外部 touch mtime +2s → 必须被拒绝
+    let canonical = FileReadStateTracker::canonicalize(&ws, std::path::Path::new("a.txt")).unwrap();
+    let mtime = std::fs::metadata(&canonical).unwrap().modified().unwrap();
+    let future = mtime + Duration::from_secs(2);
+    filetime::set_file_mtime(&canonical, filetime::FileTime::from_system_time(future)).unwrap();
+    let r_stale = q
+        .execute_all(vec![make_call(
+            "edit",
+            serde_json::json!({"path": "a.txt", "old_string": "full", "new_string": "FULL"}),
+        )])
+        .await;
+    assert!(first(&r_stale).is_error, "外部修改后 edit 必须被拒绝");
 }
 
 /// E2E 5:**read + Plan mode 写入** → PlanModeGate Deny 优先,本 hook Allow。

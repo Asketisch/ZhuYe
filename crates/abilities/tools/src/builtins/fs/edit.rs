@@ -111,14 +111,22 @@ impl Tool for EditTool {
             .replace(after.as_bytes())
             .map_err(|e| ToolError::Io(format!("write {path_str}: {e}")))?;
 
+        let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+        let mtime_ms = std::fs::metadata(&canonical)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+
         Ok(ToolOutput {
             content: vec![zhuye_protocol::ContentBlock::Diff {
                 unified_diff: unified.clone(),
             }],
             is_error: false,
             metadata: serde_json::json!({
-                "path": abs.to_string_lossy(),
+                "path": canonical.to_string_lossy(),
                 "path_str": path_str,
+                "mtime_ms": mtime_ms,
                 "diff": unified,
             }),
             elapsed_ms: 0,

@@ -68,7 +68,7 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     ctx.compaction
         .model_step_counter
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if state.iteration > ctx.max_iterations {
+    if ctx.max_iterations > 0 && state.iteration > ctx.max_iterations {
         if state.force_final_answer {
             state.completed_normally = true;
             state.hit_max_iterations = true;
@@ -289,6 +289,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 zhuye_prompt::render(tpl, &vars).unwrap_or_else(|_| tpl.to_string())
             };
             // 修复原因/依据：收尾催促仅应作用于当前请求，若写入 state.messages.messages 会永久污染后续回合历史。
+            // 同时记录标记：模型若因该强指令停止工具调用，终态仍须诚实结算为 MaxIterations。
+            state.nudge_final_sent = true;
             let msg = crate::reminder::chat_message(&text);
             messages.push(msg);
         }
@@ -1603,6 +1605,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                 })),
             });
             return None;
+        }
+        if state.nudge_final_sent {
+            state.hit_max_iterations = true;
         }
         Some(GraphNode::CheckStop)
     } else {

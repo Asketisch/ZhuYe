@@ -187,11 +187,16 @@ impl TurnMeterSnapshot {
         let cache_str = self
             .cache_hit_rate_pct
             .map_or_else(|| "n/a".to_string(), |pct| format!("{pct:.1}%"));
+        let max_str = if self.max_iterations == 0 {
+            "unlimited".to_string()
+        } else {
+            self.max_iterations.to_string()
+        };
         format!(
             "model={} iter={}/{} in={} out={} cached={} ({}) est_cost=${:.4} elapsed={}ms",
             self.model_spec,
             self.iteration,
-            self.max_iterations,
+            max_str,
             self.input_tokens,
             self.output_tokens,
             self.cached_tokens,
@@ -244,6 +249,10 @@ pub struct AgentState {
     /// `ZHUYE_MAX_ITERATIONS=20`)时会把"用尽迭代未作答"误报为 `Success`,
     /// 既掩盖真因、又丢失诊断信号。由 `model_call` 触发上限时置位。
     pub hit_max_iterations: bool,
+    /// `model_call` 已向模型下发强制收口提醒（`runtime.nudge-final`）时置位。
+    /// 若模型据此提前停止而未再超硬上限，收尾时仍须结算为 `TurnStatus::MaxIterations`，
+    /// 防止未完成回合被误报为 `Success`。每 turn 重置，Plan 批准切换阶段时同步清零。
+    pub nudge_final_sent: bool,
     /// GAIA-fix:`model_call` 触顶 `max_iterations` 后进入"强制收口作答"
     /// 阶段时置 `true`。首次触顶时置位,并退回发一次
     /// **无工具**的收口调用(模型只能写文本,必然产出 `FINAL ANSWER:`);

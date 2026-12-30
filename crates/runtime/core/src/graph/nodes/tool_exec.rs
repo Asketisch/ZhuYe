@@ -5,7 +5,7 @@ use std::sync::Arc;
 use zhuye_llm::ChatMessage;
 use zhuye_protocol::{ContentBlock, Event, EventMsg, ToolCallEndEvent};
 
-use super::nudge::{WEB_HISTORY_CAP, maybe_inject_progress_nudge_with_mode, url_host};
+use super::nudge::{WEB_HISTORY_CAP, maybe_inject_progress_nudge_with_opts, url_host};
 use crate::graph::GraphNode;
 use crate::graph::state::{AgentState, WebFetchEntry};
 use crate::submission_loop::NodeContext;
@@ -144,6 +144,8 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
         .collect();
     state.latest_content.clear();
     let mut stop_turn_requested = false;
+    let mut reset_phase_budget = false;
+    let mut ran_web_fetch = false;
     let mut provenance_labels = Vec::new();
     let mut child_sessions = Vec::new();
     let mut hook_reminders = Vec::new();
@@ -216,6 +218,14 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
             for settlement in &settlements {
                 settlement.settle_tool_result(&settlement_ctx, &mut r).await;
             }
+        }
+        // 阶段切换信号（如 Plan 批准进入执行）：待本批全部结果落盘后清零迭代与抓取计数。
+        if r.metadata
+            .get("reset_phase_budget")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            reset_phase_budget = true;
         }
         // 为 wire 协议发出 ToolCallEnd（必须在限流/历史预算裁剪之前发出完整载荷）。
         let _ = ctx
@@ -329,6 +339,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
             .cloned()
             .unwrap_or(("unknown".into(), serde_json::Value::Null));
         if tool_name_for_history == "web_fetch" {
+            ran_web_fetch = true;
             let url = tool_output
                 .metadata
                 .get("url")
@@ -494,14 +505,25 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
     if stop_turn_requested {
         return Some(GraphNode::CheckStop);
     }
+    if reset_phase_budget {
+        state.iteration = 0;
+        state.force_final_answer = false;
+        state.hit_max_iterations = false;
+        state.nudge_final_sent = false;
+        state.web_fetch_history.clear();
+        state.web_domain_counts.clear();
+        tracing::info!("阶段切换（Plan 已批准）：已重置迭代计数与调研期网页抓取记录");
+    }
     // 收尾阶段迭代余量提醒已下沉到 `model_call` 的 `BeforeModelCall` 之后（便于 `plan-mode`/`goal-mode`
-    // 插件接管措辞）；此处仅检测多源抓取循环 nudge，避免插件模式下冲突输出 `FINAL ANSWER:`。
+    // 插件接管措辞）；此处仅在本批实际执行了 web_fetch 时检测多源抓取循环 nudge，
+    // 避免调研期域名计数在编码/测试阶段持续刷屏 `FINAL ANSWER:`。
     let prompt_set = zhuye_prompt::PromptSet::embedded_default();
-    maybe_inject_progress_nudge_with_mode(
+    maybe_inject_progress_nudge_with_opts(
         state,
         ctx.max_iterations,
         &prompt_set,
         false,
+        ran_web_fetch && !reset_phase_budget,
         zhuye_llm::is_structured_format(ctx.response_format.as_ref()),
     );
     // 工具执行完毕后回到 PreLoop → ModelCall,让模型基于工具结果继续推理。
