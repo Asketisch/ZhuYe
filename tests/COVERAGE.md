@@ -8,7 +8,7 @@
 
 | 层 | 位置 | 测谁 | 依赖 SDK? | 规模 |
 |---|---|---|---|---|
-| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 580 条(pytest 收集,含设施自检) |
+| **能力覆盖层**(主) | `tests/functional/` | **Rust 代码在真产物上的行为**(原始 JSONL wire)与测试设施自检 | ❌ | 583 条(pytest 收集,含设施自检) |
 | CLI 参数面 | `tests/rust/*.sh`、能力层 | 18 个子命令的参数矩阵与输出契约 | ❌ | 128+ 断言 + C10–C19(四份 bash 深度套件已全部迁入能力层) |
 | **事故回放与语义差分层** | `tests/verification/` | 新旧版本二进制在同一确定性输入上的**行为语义对比**(5 个真实事故回放 + 变异自证) | ❌ | 自测 29 条 + 差分用例 5 条 |
 | SDK 绑定层 | `tests/sdk-python/`、`tests/sdk-ts/` | 两个**客户端自己**的行为 | ✅ | Python 19 条 / TS 19 条 |
@@ -85,7 +85,8 @@ CI 功能门禁只构建轻量的核心测辅二进制（`plugin` 的 `mock_plug
 | plan 反馈通道(steer×revise) | `test_plan_feedback.py` 6 条:先 steer 后 revise 确定进入修订请求(D1)、反序反馈不丢失(D2)、无反馈 revise(D3)、超限 steer 被拒不影响 revise(D4)、now/attachment 包裹语义(D5)、同回合两次打回反馈有序累积(D6) | — | — | ✅(steering 队列单测) | — |
 | plan 只读边界×进入路径 | `test_plan_readonly.py` 5 条:五种进入路径(--plan-mode / 工具 EnterPlanMode / op enter / set / cycle×2)× 动作阶梯(写/edit/delete/危险bash/子代理被拒,read/安全bash/PlanWrite 放行),拒绝文案 `Denied by hook`,退出批准后写恢复 | — | — | ✅(plan_mode_gate 25 条含路径穿越/别名绕过) | — |
 | plan 持久化与恢复 | `persistence/test_plan_persistence.py` 6 条:跨周期 plan_ready/plan_rejected 记录落盘带 at 且快照一一对应(F1)、多次打回快照累积与内容一致(F2)、跨进程 --resume 续周期+历史可见(F3)、resume 模式仅来自旗标(写成功/被拒双态,F4)、修订循环中强杀→resume 历史成对(F5) | — | — | ✅(recorder serde + resume 单测) | — |
-| plan 跨功能组合 | `runtime/test_plan_cross_feature.py` 6 条:plan+goal 正交(达成无续作注入 / 未达成经引擎自动续跑回合注入续作并收敛,G1)、执行期远程工具配对(G2)、plan 期拒子代理/执行期放行带进度事件(G3)、执行期逐工具审批(G4)、exec --plan-mode headless 自动应答(产出即打断、退出码非 122,G5) | — | — | ✅(goal controller 单测) | — |
+| plan 跨功能组合 | `runtime/test_plan_cross_feature.py` 6 条:plan+goal 正交(达成无续作注入 / 未达成经引擎自动续跑回合注入续作并收敛,G1)、执行期远程工具配对(G2)、plan 期拒子代理/执行期放行带进度事件(G3)、执行期逐工具审批(G4)、exec --plan-mode headless 自动应答(产出即打断、退出码非 122,G5) | — | — | ✅(goal controller 单测) | live `plan_*` / `compact_*` 场景 |
+| 过早结束与批量编辑返工回归 | `runtime/test_premature_stop_regression.py` 3 条:紧预算(`max_iterations=4`)下 Plan 批准重置阶段迭代且同批 3 次 `edit` 同一文件全部成功、`nudge-final` 强收口提前停手诚实上报 `max_iterations` 与 `input_disposition.reason`、默认无上限(`0`)连续 35 步不截断 | — | — | ✅(`read_before_edit` / `nudge` / `single_turn` 单测与集成测试) | Desktop `e2e-gateway` `plan_dev_commit` + `rewind_and_budgets` |
 | 真实 LLM 调用路径的网关门禁 | `tests/e2e_gateway/run.sh` 三段全绿:cli_e2e 19 组 85 场景(真实 HTTP/SSE wire,移除进程内 mock,覆盖全部内置工具 / 五大编排原语+Side-Channel / MCP+LSP+OAuth / 外部二进制插件宿主协议 / 多方言路由与流恢复 / 安全脱敏治理 / `zhuye exec` 与全部 21 个顶层 CLI 子命令)、实模型演练层 16 条协议形状断言(含 `context_breakdown` 与 `tool_call_delta` 分片归属,网关后端下零 skip)、评测流水线 18 用例 × 2 侧(真实 wire + 压缩摘要路径真实执行) | `sc_cli.py`(21 个顶层子命令与恢复三选一) | — | ✅(`openai_wiremock` 同形解析) | live 真模型层(`ZHUYE_LIVE=1`) / 实测基线 |
 | plan 状态机 wire 等价复跑 | `protocol/test_plan_lifecycle_wire.py` 7 条:三次打回+修订请求含改写文本与反馈(W1)、两周期重入(W2)、挂起打断(W3)各 × openai/anthropic 双真实 SSE 方言(修订请求体经 `gateway.requests` 断言);W4 修订中途 HTTP 429 切凭证后 plan 照常产出,凭证序列与 failover 后上下文逐条断言 | — | — | ✅(wiremock 同形解析) | — |
 | 长会话摘要压缩及恢复 | 本地网关记录摘要请求、落盘摘要、重启后增量摘要和模型请求 | — | — | ✅(压缩策略及回放单测) | — |
@@ -868,7 +869,7 @@ plan 场景组(test_plan_*.py,68 条)以探针口径实测钉行为时发现以�
 | `functional/runtime/test_bundled_runtime_plugins.py` | 4 条(默认 `RuntimePlugin` 与 `ui_hints` 握手上报 / 禁用 `btw`/`arena`/`workflow-dag` 隐藏工具 / `[token_budget].per_turn_input_tokens` 预检拦截 / CLI help·`mcp auth`·`update` 路径与 `compact.trigger_ratio` 保留) |
 | `functional/cli/test_cli.py`（含 `test_C20`） | 新增 `eval score/vcr-check`、`skill lock/verify-lock`、`security audit-verify`、`zhuye mcp-serve` 字段级与防篡改校验 |
 | `functional/protocol/test_serve.py`（含 `test_A31`） | 新增 `custom`、`register_hooks`/`hook_invocation_response`/`unregister_hooks`、`unregister_tools`、`fork_at_turn` 扩展 wire 闭环 |
-| **能力覆盖层合计** | **580 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
+| **能力覆盖层合计** | **583 条**(pytest `--collect-only` 实测,含设施自检;含早期未逐文件登记的漂移) |
 | `live/test_live_basic.py` | 5 条(L1–L5,含 `context_breakdown` 组成快照形状) |
 | `live/test_live_tools.py` | 4 条(T1–T4,含 `tool_call_delta` 分片与 `call_id` 一致性) |
 | `live/test_live_persistence.py` | 3 条(P1–P2、X1) |
