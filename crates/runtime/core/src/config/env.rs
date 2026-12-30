@@ -15,11 +15,15 @@ pub const TOKEN_BUDGET_ENV: &str = "ZHUYE_TOKEN_BUDGET";
 
 /// v1.x:覆盖全局 agent-loop 迭代上限的环境变量。
 /// 优先级:env `ZHUYE_MAX_ITERATIONS` > TOML `active.max_iterations`
-/// > [`DEFAULT_MAX_ITERATIONS`] (32)。
+/// > [`DEFAULT_MAX_ITERATIONS`] (0 = 无上限，参考 Codex / Antigravity 交互式编码策略)。
 pub const MAX_ITERATIONS_ENV: &str = "ZHUYE_MAX_ITERATIONS";
 
-/// 当 env 与 TOML 都未配置时,每轮 `model_call` 迭代上限的默认值。镜像历史硬编码值。
-pub const DEFAULT_MAX_ITERATIONS: u32 = 32;
+/// 当 env 与 TOML 都未配置时,每轮 `model_call` 迭代上限的默认值。
+///
+/// 参考 Codex CLI 与 Antigravity 交互式主代理设计：默认 `0`（不设低步数硬截断），
+/// 由 `LoopGuard`、自动上下文压缩、token/费用预算与用户中断共同收口；
+/// 评测/CI 与子代理仍可显式设置 `N > 0` 作为硬上限。
+pub const DEFAULT_MAX_ITERATIONS: u32 = 0;
 
 /// 按优先级解析 session token 预算:env `ZHUYE_TOKEN_BUDGET` > `toml_budget` > `None`。
 ///
@@ -37,11 +41,11 @@ pub fn token_budget_from_env(toml_budget: Option<u64>) -> Option<u64> {
 }
 
 /// 按优先级解析全局 agent-loop 迭代上限:env `ZHUYE_MAX_ITERATIONS` >
-/// `toml_max_iterations` > [`DEFAULT_MAX_ITERATIONS`] (32)。
+/// `toml_max_iterations` > [`DEFAULT_MAX_ITERATIONS`] (0 = 无上限)。
 ///
 /// 调用时读取 env,以便测试在用例间切换。生产调用方(`exec::bootstrap`)
 /// 在启动时拍快照。与 [`token_budget_from_env`] 形态一致,总是返回具体的
-/// `u32`(缺失时回退到文档化默认值,而非禁用上限 —— 无界 agent loop 永远不可取)。
+/// `u32`；`0` 表示不限制单回合迭代步数（依赖 `LoopGuard` 与压缩/预算护栏）。
 pub fn max_iterations_from_env(toml_max_iterations: Option<u32>) -> u32 {
     if let Some(env_val) = std::env::var(MAX_ITERATIONS_ENV)
         .ok()
@@ -480,7 +484,7 @@ mod tests {
 
     // ── v1.x:最大迭代数(env 与 TOML 合成)─────────────────────
 
-    /// `max_iterations_from_env`:无 env 无 toml → 默认 32。
+    /// `max_iterations_from_env`:无 env 无 toml → 默认 0（无上限）。
     #[test]
     fn max_iterations_from_env_default() {
         let _g = env_lock().lock().unwrap();
@@ -489,7 +493,7 @@ mod tests {
             std::env::remove_var(MAX_ITERATIONS_ENV);
         }
         assert_eq!(max_iterations_from_env(None), DEFAULT_MAX_ITERATIONS);
-        assert_eq!(max_iterations_from_env(None), 32);
+        assert_eq!(max_iterations_from_env(None), 0);
         if let Some(p) = prior {
             unsafe {
                 std::env::set_var(MAX_ITERATIONS_ENV, p);

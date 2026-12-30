@@ -1353,7 +1353,9 @@ async fn finalize_turn(
     // active_turns 移除、turn_wake_tx 与 background_tasks 唤醒统一由 ActiveTurnGuard::drop 执行。
     // v1.x:输入守恒 ledger —— turn 终态处置显式落盘。
     {
-        let (disposition, reason): (String, String) = if final_state.completed_normally {
+        let (disposition, reason): (String, String) = if final_state.hit_max_iterations {
+            ("promoted".into(), "max_iterations".into())
+        } else if final_state.completed_normally {
             ("promoted".into(), "turn_complete".into())
         } else if final_state.budget_exceeded {
             ("promoted".into(), "token_budget_exceeded".into())

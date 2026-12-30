@@ -983,6 +983,17 @@ impl PostToolSettlement for PlanToolSettlement {
                                      now: perform the planned steps and \
                                      report the result.",
                                 );
+                                // 批准进入执行阶段时通知核心图重置本阶段迭代计数与调研期抓取历史，
+                                // 避免规划步数挤占执行预算或把调研期网页提醒带入编码阶段。
+                                if !result.metadata.is_object() {
+                                    result.metadata = serde_json::json!({});
+                                }
+                                if let Some(obj) = result.metadata.as_object_mut() {
+                                    obj.insert(
+                                        "reset_phase_budget".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                }
                             }
                             PlanApprovalChoice::Revise => {
                                 {

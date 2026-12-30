@@ -867,6 +867,143 @@ async fn max_iterations_force_final_answer_is_one_shot() {
     );
 }
 
+/// `max_iterations = 0` 表示无上限（参考 Codex / Antigravity 交互式编码策略），不得在首轮立即熔断。
+#[tokio::test]
+async fn max_iterations_zero_is_unlimited() {
+    use zhuye_protocol::TurnStatus;
+    let registry = Arc::new(ModelRegistry::new());
+    let tool_round = vec![
+        ChatEvent::MessageStart {
+            id: "m".into(),
+            model: "stub-1".into(),
+        },
+        ChatEvent::ToolUseStart {
+            id: "tc".into(),
+            name: "bash".into(),
+            input_json: String::new(),
+        },
+        ChatEvent::Usage {
+            input_tokens: 5,
+            output_tokens: 1,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        ChatEvent::MessageStop,
+    ];
+    let done_round = vec![
+        ChatEvent::MessageStart {
+            id: "md".into(),
+            model: "stub-1".into(),
+        },
+        ChatEvent::ContentDelta("all done".into()),
+        ChatEvent::Usage {
+            input_tokens: 5,
+            output_tokens: 2,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        ChatEvent::MessageStop,
+    ];
+    let stub = Arc::new(SequentialStubClient::new(vec![
+        tool_round.clone(),
+        tool_round.clone(),
+        tool_round,
+        done_round,
+    ]));
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub.clone(),
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_max_iterations(0);
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(EchoTool));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let mut handle = thread.submit(make_sub("run multi-step")).await;
+    let mut final_status = None;
+    while let Some(ev) = handle.next().await {
+        if let EventMsg::TurnComplete(tc) = ev.msg {
+            final_status = Some(tc.status);
+        }
+    }
+    assert_eq!(final_status, Some(TurnStatus::Success));
+}
+
+/// 模型收到 `runtime.nudge-final` 强收口指令后提前停止（未超硬上限）仍须报告 `MaxIterations`。
+#[tokio::test]
+async fn nudge_final_early_stop_reports_max_iterations() {
+    use zhuye_protocol::TurnStatus;
+    let registry = Arc::new(ModelRegistry::new());
+    let tool_round = vec![
+        ChatEvent::MessageStart {
+            id: "m".into(),
+            model: "stub-1".into(),
+        },
+        ChatEvent::ToolUseStart {
+            id: "tc".into(),
+            name: "bash".into(),
+            input_json: String::new(),
+        },
+        ChatEvent::Usage {
+            input_tokens: 5,
+            output_tokens: 1,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        ChatEvent::MessageStop,
+    ];
+    let early_stop = vec![
+        ChatEvent::MessageStart {
+            id: "ms".into(),
+            model: "stub-1".into(),
+        },
+        ChatEvent::ContentDelta("FINAL ANSWER: incomplete handoff".into()),
+        ChatEvent::Usage {
+            input_tokens: 5,
+            output_tokens: 6,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        ChatEvent::MessageStop,
+    ];
+    // max_iterations = 4：第 1、2 轮调用工具，第 3 轮 prev_step=2 剩余 2 触发 nudge-final；
+    // 模型顺从停手并返回纯文本，此时 state.iteration = 3 <= 4，终态仍须为 MaxIterations。
+    let stub = Arc::new(SequentialStubClient::new(vec![
+        tool_round.clone(),
+        tool_round,
+        early_stop,
+    ]));
+    registry.register_pool(
+        "stub",
+        CredentialPool {
+            entries: vec![PoolEntry {
+                client: stub,
+                label: "default".into(),
+                weight: 1,
+            }],
+        },
+    );
+    let cfg = AgentConfig::new("stub/m1", Path::new(".")).with_max_iterations(4);
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(EchoTool));
+    let thread = AgentThread::new(cfg, registry, tools, None, None);
+
+    let mut handle = thread.submit(make_sub("stop on nudge")).await;
+    let mut final_status = None;
+    while let Some(ev) = handle.next().await {
+        if let EventMsg::TurnComplete(tc) = ev.msg {
+            final_status = Some(tc.status);
+        }
+    }
+    assert_eq!(final_status, Some(TurnStatus::MaxIterations));
+}
+
 /// GAIA-fix: 当模型本轮输出被 provider 的 `max_tokens` 截断(发
 /// `MessageStopTruncated`、无工具调用、文本里没有 `FINAL ANSWER:`)时,
 /// `model_call` 应 auto-continue —— 追加一条 User "请继续并收口" 消息回到

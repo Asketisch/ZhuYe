@@ -978,7 +978,11 @@ pub async fn pre_loop(state: &mut AgentState, ctx: &NodeContext) -> Option<Graph
     }
     state.prompt_core = Some(prompt_context);
     let ephemeral_skills = m4.skills.render_for_system_prompt();
-    let reminder = format!("Max iterations per turn: {}", ctx.max_iterations);
+    let reminder = if ctx.max_iterations == 0 {
+        "Max iterations per turn: unlimited".to_string()
+    } else {
+        format!("Max iterations per turn: {}", ctx.max_iterations)
+    };
     let mut base_specs = Vec::new();
     let mut activated_specs = std::collections::HashMap::new();
     for s in ctx.tools_queue.registry().list_specs() {

@@ -91,6 +91,26 @@ pub(crate) fn maybe_inject_progress_nudge_with_mode(
     include_iteration_nudge: bool,
     structured_json_active: bool,
 ) {
+    maybe_inject_progress_nudge_with_opts(
+        state,
+        max_iterations,
+        set,
+        include_iteration_nudge,
+        true,
+        structured_json_active,
+    );
+}
+
+/// 完整参数版本：支持按本批工具是否包含 `web_fetch` 门控网页收敛提醒，
+/// 避免调研期域名计数在切回代码编辑/测试后持续刷屏 `FINAL ANSWER:`。
+pub(crate) fn maybe_inject_progress_nudge_with_opts(
+    state: &mut AgentState,
+    max_iterations: u32,
+    set: &zhuye_prompt::PromptSet,
+    include_iteration_nudge: bool,
+    include_web_nudge: bool,
+    structured_json_active: bool,
+) {
     let mut nudge_lines: Vec<String> = Vec::new();
     let json_wrapup_directive =
         "a single valid raw JSON value matching the required schema (no markdown fences or prose)";
@@ -128,8 +148,8 @@ pub(crate) fn maybe_inject_progress_nudge_with_mode(
         }
     }
 
-    // 触发条件 1:N 次 web_fetch → 列出已抓 URL + 片段(让模型看到自己的进度)
-    if !state.web_fetch_history.is_empty() {
+    // 触发条件 1:N 次 web_fetch → 列出已抓 URL + 片段(仅在本批实际调用 web_fetch 时注入)
+    if include_web_nudge && !state.web_fetch_history.is_empty() {
         let n = state.web_fetch_history.len();
         if n >= WEB_HISTORY_NUDGE_THRESHOLD {
             // v1.6:标题行外置为 `runtime.nudge-web-fetched` section。
@@ -212,4 +232,30 @@ pub(crate) fn maybe_inject_progress_nudge_with_mode(
         .messages
         .messages
         .push(crate::reminder::chat_message(&nudge));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::state::WebFetchEntry;
+
+    #[test]
+    fn web_nudge_suppressed_when_include_web_nudge_is_false() {
+        let mut state = AgentState::default();
+        state.web_fetch_history.push(WebFetchEntry {
+            url: "https://docs.bigmodel.cn/a".into(),
+            snippet: "doc a".into(),
+            bytes: 10,
+        });
+        state.web_domain_counts.insert("docs.bigmodel.cn".into(), 2);
+        let set = zhuye_prompt::PromptSet::embedded_default();
+
+        // 非 web_fetch 批次（如 edit / bash）不应再注入陈旧的同域名收口提醒。
+        maybe_inject_progress_nudge_with_opts(&mut state, 32, &set, false, false, false);
+        assert!(state.messages.messages.is_empty());
+
+        // 本批实际调用 web_fetch 时仍应注入同域名收敛提醒。
+        maybe_inject_progress_nudge_with_opts(&mut state, 32, &set, false, true, false);
+        assert_eq!(state.messages.messages.len(), 1);
+    }
 }

@@ -158,13 +158,13 @@ pub struct AgentConfig {
     pub spend_ledger: Arc<parking_lot::Mutex<zhuye_llm::SpendLedger>>,
     /// `[ask_user_question].default_timeout_secs` 覆盖（`None` = 使用 ApprovalGate 默认 900s）。
     pub ask_user_question_timeout_secs: Arc<RwLock<Option<u64>>>,
-    /// v1.x:agent 主循环全局迭代上限(`model_call` 进入次数)。默认
-    /// [`DEFAULT_MAX_ITERATIONS`] (32),与历史硬编码值一致。`exec`
+    /// agent 主循环全局迭代上限(`model_call` 进入次数)。默认
+    /// [`DEFAULT_MAX_ITERATIONS`] (0 = 无上限，参考 Codex / Antigravity 交互式策略)。`exec`
     /// 启动期从 env `ZHUYE_MAX_ITERATIONS` / TOML
     /// `active.max_iterations` 解析填入。用 `Arc<RwLock>` 包裹(同
     /// `model` / `token_budget` pattern),让 `handle_reload` 热重载后下一轮
     /// `submission_loop` 通过共享句柄读到新值。可被 `AgentDefinition.max_turns`
-    /// / `SubAgentSpec.max_turns` 进一步收紧(取 `min`)。
+    /// / `SubAgentSpec.max_turns` 进一步收紧(全局为 0 时仍尊重子代理上限)。
     pub max_iterations: Arc<RwLock<u32>>,
     /// v1.2 P1-12:当前 model 的上下文窗口大小(token)。引擎在
     /// `SessionConfigured` 时用 `zhuye_llm::context_window_for` 算出后写入
@@ -1728,11 +1728,11 @@ mod tests {
 
     // ── v1.x: max_iterations ─────────────────────────────────────────
 
-    /// `AgentConfig::current_max_iterations` 默认 32。
+    /// `AgentConfig::current_max_iterations` 默认 0（无上限）。
     #[test]
-    fn agent_config_max_iterations_defaults_to_32() {
+    fn agent_config_max_iterations_defaults_to_unlimited() {
         let cfg = AgentConfig::new("anthropic/x", "/tmp");
-        assert_eq!(cfg.current_max_iterations(), 32);
+        assert_eq!(cfg.current_max_iterations(), 0);
     }
 
     /// `with_max_iterations` 构造器 + `current_max_iterations` 读。
