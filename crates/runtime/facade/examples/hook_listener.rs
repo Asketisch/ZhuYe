@@ -136,7 +136,11 @@ async fn main() -> anyhow::Result<()> {
     use std::path::Path;
     use zhuye_core::{AgentConfig, AgentThread};
     use zhuye_tools::builtins;
-    let cfg = AgentConfig::new("mock/danger-mock", Path::new("."));
+    // 固定 mock 模型每轮都请求同一个被 hook 拒绝的命令,而迭代上限默认
+    // 无上限(`max_iterations = 0`)→ 引擎会无限重试,示例永不收尾
+    // (CI 的 examples 冒烟曾因此挂满 4 小时)。这里显式收敛到 4 步:
+    // 既演示「拒绝生效」,又保证示例确定收尾。
+    let cfg = AgentConfig::new("mock/danger-mock", Path::new(".")).with_max_iterations(4);
     let tools = Arc::new(ToolRegistry::default());
     tools.register(Arc::new(builtins::BashTool::default()));
     let thread = Arc::new(AgentThread::new(cfg, registry, tools, None, None));
