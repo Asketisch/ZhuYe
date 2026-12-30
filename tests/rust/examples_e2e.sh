@@ -15,6 +15,32 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 EX_BIN_DIR="$ROOT/target/release/examples"
 
+# 每个示例的运行上限(秒)与构建上限(秒)。
+#
+# 修复原因/依据:示例内的 mock 模型是**确定性重放**的 —— hook_listener 的 mock
+# 每轮都请求同一个被拒命令,而迭代上限默认无上限(max_iterations = 0)时引擎会
+# 无限重试;custom_tool / multi_turn 写死 openai provider,离线环境只注册
+# mock 池 → 请求无凭据,事件流永不收尾。两者都会让本脚本无限期挂住,
+# 曾把 CI 的 examples smoke 作业占满 4 小时 17 分(run 52690397798 /
+# job 163065534487)。示例必须自带超时:超时即失败并快速退出,不得空占 runner。
+EXAMPLE_TIMEOUT_SECS=120
+BUILD_TIMEOUT_SECS=1800
+
+# run_example <名称> <stdout 文件> <stderr 文件> <命令...>
+# 以 EXAMPLE_TIMEOUT_SECS 为上限执行示例;超时(124)单独报「超时」,
+# 便于一眼区分「示例失败」与「示例死循环」。
+run_example() {
+    local label="$1" out_file="$2" err_file="$3"
+    shift 3
+    local rc=0
+    run_with_timeout "$EXAMPLE_TIMEOUT_SECS" "$@" > "$out_file" 2> "$err_file" || rc=$?
+    if [ "$rc" -eq 124 ]; then
+        tcase "example $label 在 ${EXAMPLE_TIMEOUT_SECS}s 内结束(超时疑似死循环)" false
+        return 1
+    fi
+    tcase "example $label 退出 0" test "$rc" -eq 0
+}
+
 examples_e2e() {
     # 隔离 HOME 前保存工具链目录,避免 rustup 在临时 HOME 重新下载工具链。
     local build_rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -36,33 +62,29 @@ examples_e2e() {
     # CI runner(GHA ubuntu)也没配默认 toolchain → cargo 直接报
     # "rustup could not choose a version of cargo to run"。
     # 回到仓库根构建,rust-toolchain.toml 生效。
+    # 构建也带上限:release + LTO 实测约 321s,超过 30 分钟即视为卡死
+    # (构建卡死同样会占住 runner)。
     if ! (cd "$ROOT" && RUSTUP_HOME="$build_rustup_home" CARGO_HOME="$build_cargo_home" \
-          cargo build --release -p facade --examples --quiet); then
+          run_with_timeout "$BUILD_TIMEOUT_SECS" cargo build --release -p facade --examples --quiet); then
         tcase "examples 构建成功" false
         return 1
     fi
 
     # headless_run 需要 prompt 参数
-    "$EX_BIN_DIR/headless_run" "e2e prompt" > ex1.out 2>ex1.err
-    tcase "example headless_run 退出 0" test $? -eq 0
+    run_example headless_run ex1.out ex1.err "$EX_BIN_DIR/headless_run" "e2e prompt"
 
-    "$EX_BIN_DIR/custom_tool" > ex2.out 2>ex2.err
-    tcase "example custom_tool 退出 0" test $? -eq 0
+    run_example custom_tool ex2.out ex2.err "$EX_BIN_DIR/custom_tool"
 
-    "$EX_BIN_DIR/multi_turn" > ex3.out 2>ex3.err
-    tcase "example multi_turn 退出 0" test $? -eq 0
+    run_example multi_turn ex3.out ex3.err "$EX_BIN_DIR/multi_turn"
     tcase "example multi_turn 打印两轮 USER" sh -c "grep -q 'USER 1' ex3.out && grep -q 'USER 2' ex3.out"
 
-    "$EX_BIN_DIR/custom_provider" > ex4.out 2>ex4.err
-    tcase "example custom_provider 退出 0" test $? -eq 0
+    run_example custom_provider ex4.out ex4.err "$EX_BIN_DIR/custom_provider"
     tcase "example custom_provider mock 回复" grep -q "Hello from mock LLM" ex4.out
 
-    "$EX_BIN_DIR/hook_listener" > ex5.out 2>ex5.err
-    tcase "example hook_listener 退出 0" test $? -eq 0
+    run_example hook_listener ex5.out ex5.err "$EX_BIN_DIR/hook_listener"
     tcase "example hook_listener 打印 hook 拦截" grep -q "Denied by hook" ex5.out
 
-    "$EX_BIN_DIR/discussion_demo" > ex6.out 2>ex6.err
-    tcase "example discussion_demo 退出 0" test $? -eq 0
+    run_example discussion_demo ex6.out ex6.err "$EX_BIN_DIR/discussion_demo"
     tcase "example discussion_demo 打印 started" grep -q "started" ex6.out
 }
 

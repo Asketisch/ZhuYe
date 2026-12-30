@@ -12,7 +12,11 @@ use zhuye::{Submission, Zhuye};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let agent = Zhuye::builder("openai/gpt-4o").build()?;
+    // 模型 id 可由 `ZHUYE_MODEL` 覆盖(离线冒烟用 `mock`);未设置时用默认
+    // `openai/gpt-4o` —— 与 `headless_run` 同一口径,避免离线环境因 provider
+    // 无凭据而永不收尾。
+    let model = std::env::var("ZHUYE_MODEL").unwrap_or_else(|_| "openai/gpt-4o".into());
+    let agent = Zhuye::builder(model).build()?;
 
     let turns = [
         "What is the capital of France?",

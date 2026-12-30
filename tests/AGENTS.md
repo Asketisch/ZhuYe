@@ -50,7 +50,7 @@
 | `live` / `eval-offline` / `e2e-gateway` | 实模型演练（需 `ZHUYE_LIVE=1`）/ 评测离线自检 / 本地网关 HTTP/SSE 门禁 |
 
 - `ZHUYE_FUNCTIONAL_DELEGATED`（CI 设为 `examples env-stress native-python`）声明委托给其它 CI job 的环节，未登记名直接报错；**不要把重编译环节塞回能力覆盖层同机并行**（实测拖慢 332s→494s 并超时），委托项必须在 `ci.yml` 有对应 job。
-
+- **每个 CI 作业都要写 `timeout-minutes`**（按实测耗时 2–3 倍取值）：脚本内死循环会让作业挂满默认 6 小时、整轮白占 runner（2026-12-30 run `52690397798` 的 `examples smoke` 独占 runner 4 小时 17 分，见 [docs/LESSONS.md](../docs/LESSONS.md)）。脚本内跑长耗时子进程用 `tests/lib.sh` 的 `run_with_timeout` 包一层，超时（124）单独报成「超时疑似死循环」。
 ### 网关门禁 vs 实模型演练
 
 - `./tests/run_all.sh e2e-gateway`（`tests/e2e_gateway/run.sh`）串联三段零 token HTTP/SSE 链路：`ZHUYE_E2E_GATEWAY=1 bash tests/live/cli_e2e.sh`（19 组 85 场景全 CLI/serve 矩阵，`stage_repo_plugin` 隔离插件产物）、`ZHUYE_LIVE=1 ZHUYE_LIVE_GATEWAY=1 python3 -m pytest tests/live`（16 条协议形状硬断言）与 `python3 tests/eval/run.py --gateway …`。

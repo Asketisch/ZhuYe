@@ -55,7 +55,12 @@ impl Tool for EchoTool {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // 1. 构造 model registry + tool registry,挂上自定义 tool。
-    let agent = Zhuye::builder("openai/gpt-4o").build()?;
+    // 模型 id 可由 `ZHUYE_MODEL` 覆盖(离线冒烟用 `mock`);未设置时用默认
+    // `openai/gpt-4o` —— 与 `headless_run` 同一口径。此前写死 `openai/gpt-4o`,
+    // 离线环境只注册 `mock` 池 → 请求的 provider 无凭据,事件流永不收尾,
+    // CI 的 examples 冒烟会整轮挂死。
+    let model = std::env::var("ZHUYE_MODEL").unwrap_or_else(|_| "openai/gpt-4o".into());
+    let agent = Zhuye::builder(model).build()?;
     let tools: Arc<ToolRegistry> = agent.thread().tools().clone();
     tools.register(Arc::new(EchoTool));
 

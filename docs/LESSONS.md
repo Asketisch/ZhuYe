@@ -6,6 +6,10 @@
 
 ## 构建、CI 与测试探针同步
 
+**CI 作业与示例冒烟必须自带超时上限：脚本内死循环会整轮占住 runner。**
+- 证据：2026-12-30 run `52690397798`（tag `v0.1.35`）的 `examples smoke` 作业（job `163065534487`）自 05:59Z 卡在 `bash tests/rust/examples_e2e.sh`，直到 10:16Z 被取消 —— 独占 runner 4 小时 17 分；同 run 其它作业均在 15 分钟内完成。本地复现两处根因：`hook_listener` 的固定 mock 每轮重复同一个被 hook 拒绝的 `bash` 调用，而迭代上限默认无上限（`max_iterations = 0`，`59943190` 起）→ 引擎无限重试（20 秒内刷 1600+ 次拒绝）；`custom_tool` / `multi_turn` 写死 `openai/gpt-4o`，离线环境只注册 `mock` 池 → 请求的 provider 无凭据，事件流永不收尾（零输出挂死）。
+- 检查动作：新增/修改 CI 作业必须写 `timeout-minutes`（本轮给 13 个 job 全部补齐，上限按实测耗时 2–3 倍取值）；脚本内跑长耗时子进程用 `tests/lib.sh` 的 `run_with_timeout` 包一层，并把超时（124）单独报成「超时疑似死循环」而不是普通失败；示例类程序若用确定性 mock 模型，须显式设迭代上限（`AgentConfig::with_max_iterations`）或让模型可经 `ZHUYE_MODEL` 切到 `mock` 池，否则离线必挂。
+- Seen 1× (2026-12-30).
 **修改共享正则捕获组时，同步检查所有按编号读取捕获值的消费者，并验证完整所属包。**
 - 证据：2026-12-25 修复 `59f7bcdd` 的 JSON 脱敏引号丢失时，新增捕获组使 `privacy_masking::extract_secret_target_span` 仍读取旧编号，实际取到分隔符，插件单元测试出现 3 项失败。
 - 检查动作：检索共享正则的所有 `captures` 消费者，验证 JSON 字符串与原始值、已有标记和伪造占位符；运行 `cargo test -p plugin --lib` 与两处脱敏器测试。
