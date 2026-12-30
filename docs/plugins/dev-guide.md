@@ -240,7 +240,7 @@ tools: [bash]
 }
 ```
 
-- 工具以 `mcp__plugin:<插件id>:<server>__<工具>` 命名注入模型可见集。
+- MCP 工具全名统一规整为 `^[A-Za-z0-9_-]{1,64}$` 后注入模型可见集：内部作用域键仍为 `plugin:<插件id>:<server>`，wire 名由 `mcp_tool_full_name` 生成（非法字符如 `:`/`@` 替换为 `_`，超长截断并追加散列后缀，例如 `mcp__plugin_xxx_<hash>__<工具>`）。
 - **权限下限**:MCP 工具即使声明 `Auto` 也被抬到 `Prompt`(调用前需批准)；插件提供的 MCP server 固定 `oauth: None`（需要远程 OAuth PKCE 请配在 `config.toml` `[mcp_servers.<name>.oauth]`）。
 - **进程隔离**:stdio 子进程清空环境凭据，只拿到 `HOME` / `PATH`、显式声明的 `env`，以及宿主透传的 `ZHUYE_PLUGIN_CONFIG_JSON`（如有配置）、`ZHUYE_HOME`、`ZHUYE_MEMORY_BACKEND` 与 `ZHUYE_ROLLOUT_BASE`。
 - 修改 `[plugins.config.<name>]` 会随 `[plugins]` 同步，运行中修改 `config.toml` `[mcp_servers]` 配置段支持字段级热重载(只重启真变化的

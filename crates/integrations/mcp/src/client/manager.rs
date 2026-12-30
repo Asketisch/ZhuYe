@@ -31,7 +31,9 @@ use zhuye_tools::approval::{PendingRegistry, pending_register, pending_resolve};
 use zhuye_tools::{McpElicitationWaiters, ToolRegistry, ToolSource};
 
 use crate::McpError;
-use crate::client::tool::{McpToolAdapter, McpToolDescriptor, tool_descriptor_from_rmcp};
+use crate::client::tool::{
+    McpToolAdapter, McpToolDescriptor, mcp_tool_prefix, tool_descriptor_from_rmcp,
+};
 use crate::client::transport;
 use crate::config::{McpServerConfig, McpTransport};
 
@@ -408,7 +410,8 @@ impl McpConnectionManager {
         fallback_tools: Option<&[McpToolDescriptor]>,
     ) {
         let _guard = target.sync_lock.lock().await;
-        let prefix = format!("mcp__{server}__");
+        // 注册刷新与反注册共用同一规整前缀函数，避免清洗后工具残留死条目。
+        let prefix = mcp_tool_prefix(server);
         // 若 server 已被 stop_server 移除，只清残余 MCP 工具，防止并发刷新复活已停用工具。
         let Some((client, timeout, always_load)) = self.server_client_with_options(server).await
         else {
@@ -720,9 +723,10 @@ impl McpConnectionManager {
     /// - **scoped_name 是 manager 内部唯一标识** —— 不会与 builtin MCP
     ///   server 名冲突,也不会与其他 plugin 的同名 server 冲突。
     /// - **server_handle 内的 tool full name 仍带 `mcp__` 前缀**(沿用
-    ///   `tool_descriptor_from_rmcp`),但前缀后是 scoped_name —— 因此
-    ///   `ToolRegistry` 通过 `mcp__plugin:foo:fs__read_file` 这种名字
-    ///   区分 plugin tool。
+    ///   `tool_descriptor_from_rmcp`),但 server 段经 `mcp_tool_prefix` 规整为
+    ///   `[A-Za-z0-9_-]` 并带碰撞散列(内部 scoped_name 仍保留 `plugin:` 前缀),
+    ///   因此 `ToolRegistry` 通过清洗后的 `mcp__plugin_foo_fs_<hash>__read_file`
+    ///   这类合法名字区分 plugin tool。
     /// - **plugin unload** 时,`PluginManager` 调 `stop_server(scoped_name)`
     ///   拿到所有 tool 名,再 `tools.unregister(...)`。
     pub async fn start_server_with_namespace(
@@ -798,7 +802,7 @@ impl McpConnectionManager {
         };
         if let Some(target) = &self.sync_target {
             let _guard = target.sync_lock.lock().await;
-            let prefix = format!("mcp__{stopped_name}__");
+            let prefix = mcp_tool_prefix(&stopped_name);
             let removed = unregister_server_mcp_tools(&target.tools, &prefix, &current);
             if removed > 0
                 && let Some(cb) = &target.on_tools_synced
@@ -1379,5 +1383,102 @@ mod tests {
         .await;
         assert!(zhuye_tools::approval::pending_snapshot(&pending).is_empty());
         assert_eq!(cancel_rx.await.unwrap().action, "cancel");
+    }
+
+    #[tokio::test]
+    async fn runtime_sync_registers_and_removes_sanitized_plugin_mcp_tools() {
+        use crate::client::tool::mcp_tool_full_name;
+        use zhuye_tools::Tool;
+
+        struct StubTool(String);
+        #[async_trait::async_trait]
+        impl Tool for StubTool {
+            fn name(&self) -> &str {
+                &self.0
+            }
+            fn description(&self) -> &str {
+                "stub"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn is_concurrency_safe(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _: zhuye_tools::ToolContext,
+                _: serde_json::Value,
+            ) -> Result<zhuye_protocol::ToolOutput, zhuye_protocol::ToolError> {
+                unreachable!()
+            }
+        }
+
+        async fn wait_for(tools: &ToolRegistry, name: &str, present: bool) {
+            for _ in 0..200 {
+                if tools.get(name).is_some() == present {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("工具 {name} 未在预期时间内变成 present={present}");
+        }
+
+        let scoped = scoped_plugin_name("remote-connect@inline", "remote-connect");
+        let prefix = mcp_tool_prefix(&scoped);
+        let generated = mcp_tool_full_name(&scoped, "remote_list_ssh_hosts");
+        let builtin_decoy = format!("{prefix}builtin_decoy");
+
+        let tools = Arc::new(ToolRegistry::default());
+        assert!(tools.register_if_absent(
+            ToolSource::Builtin,
+            Arc::new(StubTool(builtin_decoy.clone()))
+        ));
+        let (host_tx, mut host_rx) = mpsc::channel(8);
+        let mgr = McpConnectionManager::with_runtime_sync(McpRuntimeSyncOptions {
+            tools: Arc::clone(&tools),
+            elicitation_waiters: None,
+            pending_interactions: None,
+            host_event_tx: Some(host_tx),
+            on_tools_synced: None,
+        });
+
+        // 用规整命名注册 MCP 工具，模拟启动/刷新后的注册表状态。
+        assert!(tools.register_if_absent(ToolSource::Mcp, Arc::new(StubTool(generated.clone()))));
+
+        // 刷新清理走 sync_server_tools_internal：按规整前缀移除同 server 的 MCP 工具。
+        mgr.event_tx
+            .send(McpLifecycleEvent::ToolsChanged {
+                server: scoped.clone(),
+                tools: vec![],
+            })
+            .await
+            .expect("send ToolsChanged");
+        wait_for(&tools, &generated, false).await;
+        assert!(tools.get(&builtin_decoy).is_some(), "Builtin 不得被误删");
+
+        // 重新注入后由意外断开路径清理：remove_and_unregister_server 共用同一前缀函数。
+        assert!(tools.register_if_absent(ToolSource::Mcp, Arc::new(StubTool(generated.clone()))));
+
+        // 意外断开走 remove_and_unregister_server：按规整前缀清掉 MCP 工具，保留同前缀 Builtin。
+        mgr.event_tx
+            .send(McpLifecycleEvent::Disconnected {
+                server: scoped.clone(),
+                reason: "eof".into(),
+            })
+            .await
+            .expect("send Disconnected");
+        let ev = tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+            .await
+            .expect("host event timely")
+            .expect("event present");
+        assert!(matches!(ev.msg, EventMsg::McpServerFailed(_)));
+        assert!(
+            tools.get(&generated).is_none(),
+            "清洗后的 MCP 工具必须被反注册"
+        );
+        assert!(tools.get(&builtin_decoy).is_some(), "Builtin 不得被反注册");
+        assert!(generated.starts_with(&prefix));
+        assert!(!generated.contains(':') && !generated.contains('@'));
     }
 }

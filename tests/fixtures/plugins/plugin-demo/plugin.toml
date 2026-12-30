@@ -18,7 +18,7 @@ agents = "./agents"
 skills = "./skills"
 # hooks:外部 agent 风格 hooks.json,包装为外部进程 ShellHook
 hooks = "./hooks/hooks.json"
-# mcp_servers:MCP server 声明(工具以 mcp__plugin:demo:<名>__<工具> 注入)
+# mcp_servers:MCP server 声明(工具以规整后的 mcp__<合法 server key>__<工具> 注入)
 mcp_servers = "./.mcp.json"
 
 # ── WASM 组件工具(v1.x C3;产物经 scripts/plugins/build_plugin_demo_wasm.sh 构建)──

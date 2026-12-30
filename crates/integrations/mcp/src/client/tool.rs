@@ -3,7 +3,9 @@
 //! ## 关键约束
 //!
 //! - 工具全名强制 `mcp__<server>__<tool>` 前缀,与 7 个 Zhuye
-//!   内置工具不冲突。
+//!   内置工具不冲突;并统一规整为 `^[A-Za-z0-9_-]{1,64}$`(见
+//!   [`mcp_tool_full_name`]),避免严格校验工具名的 Anthropic/OpenAI
+//!   兼容端点因插件作用域名中的 `:`/`@` 或超长名拒收整个请求。
 //! - 双 cancel:`ToolContext::cancel`(ctrl-c)+ `McpClientInner::cancel`
 //!   (manager shutdown)同时监听,tokio::select! 任一触发立即返
 //!   `ToolError::Cancelled`。
@@ -20,6 +22,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use rmcp::model::{CallToolRequest, CallToolRequestParams, ClientRequest, ServerResult};
 use rmcp::service::PeerRequestOptions;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use zhuye_protocol::{
     EVENT_ID_NONE, Event, EventMsg, McpToolInvokedEvent, PermissionMode, ToolError, ToolOutput,
@@ -29,6 +32,103 @@ use zhuye_tools::{Tool, ToolContext};
 use crate::client::manager::McpClientInner;
 use crate::protocol::content::convert_mcp_content_checked;
 use crate::protocol_ext::sampling::extract_mcp_app_metadata;
+
+/// MCP 工具全名允许的最大长度。
+///
+/// 取 OpenAI 兼容网关更严格的 64 字符上限（同时满足 Anthropic 的 128 上限），
+/// 防止严格校验工具名的端点在带插件/第三方 server 时以 HTTP 400 拒收整个请求。
+pub const MAX_MCP_TOOL_NAME_LEN: usize = 64;
+
+/// server 名规整片段的最大长度（含碰撞后缀）。
+///
+/// 前缀 `mcp__<server_key>__` 至多 39 字符，工具段仍保留至少 25 字符预算。
+const MAX_MCP_SERVER_KEY_LEN: usize = 32;
+
+/// 碰撞后缀长度：`_` + SHA-256 前 4 字节的 8 位小写十六进制。
+const HASH_SUFFIX_LEN: usize = 9;
+
+/// 把任意名称规整为工具名合法字符集 `[A-Za-z0-9_-]`。
+///
+/// 合法 ASCII 字符原样保留，其余字符（`:`、`@`、`.`、空格、非 ASCII 等）逐字符替换为 `_`。
+pub fn sanitize_tool_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 取 `parts` 的 SHA-256 前 4 字节并格式化为 8 位小写十六进制。
+///
+/// 用 NUL 分隔各段，避免 `("ab", "c")` 与 `("a", "bc")` 生成相同散列输入。
+fn short_hash_hex(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut head = [0u8; 4];
+    head.copy_from_slice(&digest[..4]);
+    format!("{:08x}", u32::from_be_bytes(head))
+}
+
+/// 把 MCP server 名（含 `plugin:<plugin_id>:<server>` 等内部作用域键）规整为合法片段。
+///
+/// 合法且不超长的 server 名原样返回，保持既有 `mcp__mock__echo` 等工具名逐字节不变；
+/// 发生字符替换或超长截断时追加 `_` + 原名 SHA-256 前 8 位十六进制，
+/// 保证不同 server（如 `a:b` 与 `a@b`）不会落入同一前缀。
+pub fn mcp_server_key(server_name: &str) -> String {
+    let sanitized = sanitize_tool_segment(server_name);
+    if !sanitized.is_empty()
+        && sanitized == server_name
+        && sanitized.len() <= MAX_MCP_SERVER_KEY_LEN
+    {
+        return sanitized;
+    }
+    let keep = MAX_MCP_SERVER_KEY_LEN - HASH_SUFFIX_LEN;
+    // 修复原因/依据：规整结果只含 ASCII，按字符截断不会破坏 UTF-8 边界。
+    let mut key: String = sanitized.chars().take(keep).collect();
+    key.push('_');
+    key.push_str(&short_hash_hex(&[server_name]));
+    key
+}
+
+/// 某 MCP server 工具全名的统一前缀 `mcp__<server_key>__`。
+///
+/// 注册刷新与反注册清理共用该函数，保证前缀对同一 server 的所有
+/// [`mcp_tool_full_name`] 结果一致（server 名的碰撞后缀只取决于 server 名本身）。
+pub fn mcp_tool_prefix(server_name: &str) -> String {
+    format!("mcp__{}__", mcp_server_key(server_name))
+}
+
+/// 构造 wire-visible 合法（`^[A-Za-z0-9_-]{1,64}$`）的 MCP 工具全名。
+///
+/// 合法且不超长的 `mcp__<server>__<tool>` 原样返回；否则对工具段做字符规整并按剩余预算截断，
+/// 追加 `_` + `(server_name, tool_name)` SHA-256 前 8 位十六进制，保证确定性且避免
+/// 清洗碰撞（如 `a:b` 与 `a@b`）。原始工具名仍由 [`McpToolDescriptor::original_name`]
+/// 保存用于实际 `tools/call`。
+pub fn mcp_tool_full_name(server_name: &str, tool_name: &str) -> String {
+    let prefix = mcp_tool_prefix(server_name);
+    let remaining = MAX_MCP_TOOL_NAME_LEN.saturating_sub(prefix.len());
+    let sanitized = sanitize_tool_segment(tool_name);
+    if !sanitized.is_empty() && sanitized == tool_name && sanitized.len() <= remaining {
+        return format!("{prefix}{sanitized}");
+    }
+    // 修复原因/依据：不同工具名清洗/截断后可能落入同一可读片段（如 `a:b` 与 `a@b`），
+    // 仅靠字符替换会令两个工具在注册表中互相覆盖；带散列后缀可确定性地区分。
+    let keep = remaining.saturating_sub(HASH_SUFFIX_LEN);
+    let mut segment: String = sanitized.chars().take(keep).collect();
+    segment.push('_');
+    segment.push_str(&short_hash_hex(&[server_name, tool_name]));
+    format!("{prefix}{segment}")
+}
 
 /// MCP server 暴露的单个 tool 描述符,由 `list_all_tools` 缓存。
 #[derive(Debug, Clone)]
@@ -54,7 +154,8 @@ pub(crate) fn tool_descriptor_from_rmcp(
     server_name: &str,
     tool: &rmcp::model::Tool,
 ) -> McpToolDescriptor {
-    let full_name = format!("mcp__{server_name}__{}", tool.name);
+    let tool_name: &str = &tool.name;
+    let full_name = mcp_tool_full_name(server_name, tool_name);
     let is_concurrency_safe = tool
         .annotations
         .as_ref()
@@ -66,7 +167,7 @@ pub(crate) fn tool_descriptor_from_rmcp(
     let input_schema = serde_json::Value::Object((*tool.input_schema).clone());
     McpToolDescriptor {
         full_name,
-        original_name: tool.name.to_string(),
+        original_name: tool_name.to_string(),
         description: tool
             .description
             .as_deref()
@@ -471,5 +572,148 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::Cancelled), "got: {err:?}");
+    }
+
+    fn assert_wire_valid(name: &str) {
+        assert!(!name.is_empty(), "工具名不得为空");
+        assert!(
+            name.len() <= MAX_MCP_TOOL_NAME_LEN,
+            "工具名超长({}): {name}",
+            name.len()
+        );
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+            "工具名含非法字符: {name}"
+        );
+    }
+
+    #[test]
+    fn safe_short_names_stay_unchanged() {
+        assert_eq!(mcp_tool_full_name("mock", "echo"), "mcp__mock__echo");
+        assert_eq!(
+            mcp_tool_full_name("filesystem", "read_file"),
+            "mcp__filesystem__read_file"
+        );
+        assert_eq!(mcp_server_key("filesystem"), "filesystem");
+        assert_eq!(mcp_tool_prefix("filesystem"), "mcp__filesystem__");
+    }
+
+    #[test]
+    fn plugin_scoped_server_tools_are_sanitized_and_share_prefix() {
+        let server = "plugin:remote-connect@inline:remote-connect";
+        let prefix = mcp_tool_prefix(server);
+        assert_wire_valid(&prefix);
+        assert!(prefix.starts_with("mcp__") && prefix.ends_with("__"));
+
+        let tools = [
+            "remote_list_ssh_hosts",
+            "tailscale_probe_peer",
+            "tailscale_status",
+        ];
+        let mut names = Vec::new();
+        for tool in tools {
+            let full = mcp_tool_full_name(server, tool);
+            assert_wire_valid(&full);
+            assert!(full.starts_with(&prefix), "{full} 应以 {prefix} 为前缀");
+            assert!(full.ends_with(tool));
+            assert_eq!(full, mcp_tool_full_name(server, tool), "命名必须确定性");
+            names.push(full);
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), tools.len(), "不同工具不得碰撞");
+    }
+
+    #[test]
+    fn invalid_chars_are_sanitized_without_collisions() {
+        assert_eq!(sanitize_tool_segment("a:b@c.d e/f中"), "a_b_c_d_e_f_");
+        assert_eq!(
+            mcp_tool_full_name("srv", "a_b"),
+            "mcp__srv__a_b",
+            "本就合法的工具名保持原样"
+        );
+        let colon = mcp_tool_full_name("srv", "a:b");
+        let at = mcp_tool_full_name("srv", "a@b");
+        assert_wire_valid(&colon);
+        assert_wire_valid(&at);
+        assert_ne!(colon, at, "清洗后同形的原工具名必须靠散列后缀区分");
+        assert_ne!(colon, "mcp__srv__a_b");
+        assert_eq!(colon, mcp_tool_full_name("srv", "a:b"));
+    }
+
+    #[test]
+    fn overlong_names_are_truncated_and_distinct() {
+        let server = "s".repeat(90);
+        let prefix = mcp_tool_prefix(&server);
+        assert_wire_valid(&prefix);
+        let other_server = format!("{}different", "s".repeat(40));
+        assert_ne!(
+            mcp_server_key(&server),
+            mcp_server_key(&other_server),
+            "超长 server 截断后必须靠散列区分"
+        );
+
+        let long_a = format!("{}a", "x".repeat(200));
+        let long_b = format!("{}b", "x".repeat(200));
+        let name_a = mcp_tool_full_name("mock", &long_a);
+        let name_b = mcp_tool_full_name("mock", &long_b);
+        assert_wire_valid(&name_a);
+        assert_wire_valid(&name_b);
+        assert!(name_a.starts_with("mcp__mock__"));
+        assert_ne!(name_a, name_b, "超长工具名截断后不得碰撞");
+        assert_eq!(name_a, mcp_tool_full_name("mock", &long_a));
+
+        let full_with_long_server = mcp_tool_full_name(&server, "echo");
+        assert_wire_valid(&full_with_long_server);
+        assert!(full_with_long_server.starts_with(&prefix));
+    }
+
+    #[test]
+    fn plugin_scoped_exact_names_match_fixtures() {
+        let server = "plugin:remote-connect@inline:remote-connect";
+        assert_eq!(
+            mcp_tool_full_name(server, "remote_list_ssh_hosts"),
+            "mcp__plugin_remote-connect_i_9d273c97__remote_list_ssh_hosts"
+        );
+        assert_eq!(
+            mcp_tool_full_name(server, "tailscale_probe_peer"),
+            "mcp__plugin_remote-connect_i_9d273c97__tailscale_probe_peer"
+        );
+        assert_eq!(
+            mcp_tool_full_name(server, "tailscale_status"),
+            "mcp__plugin_remote-connect_i_9d273c97__tailscale_status"
+        );
+        let mock = "plugin:mock-binary-plugin@inline:mock";
+        assert_eq!(
+            mcp_tool_full_name(mock, "mock_echo"),
+            "mcp__plugin_mock-binary-plug_78ced4e3__mock_echo"
+        );
+        assert_eq!(
+            mcp_tool_full_name(mock, "mock_write_note"),
+            "mcp__plugin_mock-binary-plug_78ced4e3__mock_write_note"
+        );
+    }
+
+    #[test]
+    fn tool_descriptor_sanitizes_full_name_and_keeps_original_name() {
+        let server = "plugin:remote-connect@inline:remote-connect";
+        let tool = rmcp::model::Tool::new(
+            "remote_list_ssh_hosts",
+            "list hosts",
+            serde_json::Map::new(),
+        );
+        let desc = tool_descriptor_from_rmcp(server, &tool);
+        assert_eq!(desc.original_name, "remote_list_ssh_hosts");
+        assert_eq!(
+            desc.full_name,
+            mcp_tool_full_name(server, "remote_list_ssh_hosts")
+        );
+        assert_wire_valid(&desc.full_name);
+        assert!(
+            !desc.full_name.contains(':') && !desc.full_name.contains('@'),
+            "全名不得泄漏 plugin 作用域非法字符: {}",
+            desc.full_name
+        );
     }
 }
