@@ -352,10 +352,8 @@ pub fn list_model_io_files(base_dir: &Path) -> Vec<(String, PathBuf, std::time::
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut aggregated: std::collections::HashMap<
-        String,
-        (PathBuf, bool, std::time::SystemTime),
-    > = std::collections::HashMap::new();
+    let mut aggregated: std::collections::HashMap<String, (PathBuf, bool, std::time::SystemTime)> =
+        std::collections::HashMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some((id, shard_idx)) = parse_model_io_file_name(&name) else {
@@ -520,7 +518,7 @@ pub fn read_session_model_io(base_dir: &Path, session_id: &str) -> Vec<ModelIoRe
         }
     }
     // 分片序号越大越早，先按序号降序读取再接活跃文件，最后按 started_at 稳定排序。
-    shards.sort_by(|a, b| b.0.cmp(&a.0));
+    shards.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = Vec::new();
     for (_, p) in shards {
         out.extend(read_model_io_file(&p));
