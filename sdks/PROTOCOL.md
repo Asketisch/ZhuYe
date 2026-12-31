@@ -174,7 +174,7 @@ SDK 关心的核心变体(完整列表见 `event_msg/mod.rs`):
 | `agent_message` | `text` | 完整消息(非流式 provider) |
 | `agent_message_reset` | `reason_code`, `retry_in_ms` | **v1.10 新增(additive)**:模型流式调用失败将自动重试,本 turn 的半成品输出(文本 / thinking / 未完成工具调用)作废;客户端应清空对应流式缓冲,等待重试的全新输出,防止两次输出拼接。老客户端按未知 `type` 忽略即可(代价是重试输出与旧输出拼接) |
 | `tool_call_args_delta` | `call_id`, `delta` | **v1.5 新增(additive)**:模型生成工具参数的原始 JSON 片段;按 `call_id` 和到达顺序拼接得到完整参数。老客户端按未知 `type` 忽略即可 |
-| `tool_call_begin` / `tool_call_end` | `call_id`, `tool_name`, `output`, `is_error` | 内置工具调用 |
+| `tool_call_begin` / `tool_call_end` | `call_id`, `tool_name`（end 为可选）, `output`, `is_error`, `elapsed_ms` | 内置工具调用 |
 | `tool_execution_uncertain` | `session_id`, `turn_id`, `call_id`, `tool_name` | 恢复时工具执行结果未知,可能已产生副作用,不会自动重试 |
 | `task_budget_snapshot` | `task_id`, `turn_id`, `estimated_tokens`, `actual_tokens`, `reserved_tokens`, `unknown_estimated_tokens`, `unknown_calls`, `estimate_overrun_tokens`, `dispatched_subagents` | 任务树共享预算的时点快照。空闲保温结算后通过全局事件追加原任务和回合的快照。估算含后来取消的预留，同一 `task_id` 的快照不可累加 |
 | `background_task_updated` | `task_id`, `kind`, `command`, `status`, `elapsed_ms`, 可选 `exit_code` / `output_preview` / `auto_wake` | **新增(additive)**:后台进程状态变化(启动 / 完成 / 失败 / 被终止),`status ∈ pending/running/completed/failed/killed`;`exit_code` 在尚未退出或被信号中断时缺席,`output_preview` 是截断的输出尾部摘要,`auto_wake` 表示该终态是否会触发空闲期自动唤醒 LLM 续跑(缺省 false)。老客户端按未知 `type` 忽略即可 |

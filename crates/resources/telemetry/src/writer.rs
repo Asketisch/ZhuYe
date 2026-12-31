@@ -321,41 +321,74 @@ pub fn list_span_log_files(base_dir: &Path, days: usize) -> Vec<(String, PathBuf
     out
 }
 
+/// 拆分 `model-io-sess_<raw_id>.jsonl` 中的基础 `session_id` 与可选轮转序号。
+///
+/// 写入端会将 session_id 中的 `.` 替换为 `_`，因此末尾 `.<digits>` 只可能是轮转分片副本。
+fn parse_model_io_file_name(name: &str) -> Option<(&str, Option<usize>)> {
+    let raw = name
+        .strip_prefix("model-io-sess_")
+        .and_then(|s| s.strip_suffix(".jsonl"))?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((base_id, digits)) = raw.rsplit_once('.')
+        && !base_id.is_empty()
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(idx) = digits.parse::<usize>()
+    {
+        return Some((base_id, Some(idx)));
+    }
+    Some((raw, None))
+}
+
 /// 列出 `model-io/` 子目录下所有 session 的 `(session_id, path, mtime)`。
 ///
-/// 与 [`list_span_log_files`] 对称 —— 让读写 API 完整,CLI `/traces` 与
-/// TUI overlay 都能复用。扫描 `model-io-sess_<id>.jsonl`(跳过 `.N.jsonl`
-/// 轮转副本与 `.DS_Store` 等噪声),按文件 `mtime` 降序(最近优先)。
-///
-/// `session_id` 从文件名解析(去掉 `model-io-sess_` 前缀与 `.jsonl` 后缀)。
+/// 与 [`list_span_log_files`] 对称 —— 按真实 `session_id` 去重聚合并过滤 `.N.jsonl`
+/// 轮转后缀（避免 `.1/.2/.3` 被误报为独立幽灵会话或导致前缀匹配歧义）。若某会话刚
+/// 轮转导致活跃文件为空，仍保留其条目（取活跃文件与全部轮转分片的最大 `mtime` 降序）。
 pub fn list_model_io_files(base_dir: &Path) -> Vec<(String, PathBuf, std::time::SystemTime)> {
     let dir = base_dir.join(MODEL_IO_SUBDIR);
-    let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else {
-        return out;
+        return Vec::new();
     };
+    let mut aggregated: std::collections::HashMap<
+        String,
+        (PathBuf, bool, std::time::SystemTime),
+    > = std::collections::HashMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        // 只取 active 文件(model-io-sess_<id>.jsonl),跳过 .N 轮转副本与噪声。
-        let Some(id) = name
-            .strip_prefix("model-io-sess_")
-            .and_then(|s| s.strip_suffix(".jsonl"))
-        else {
+        let Some((id, shard_idx)) = parse_model_io_file_name(&name) else {
             continue;
         };
-        if id.is_empty() {
-            continue;
-        }
+        let is_active = shard_idx.is_none();
         let path = entry.path();
         // 读 mtime 用于排序(失败时退化为 EPOCH,排到最后)。
         let mtime = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        out.push((id.to_string(), path, mtime));
+        aggregated
+            .entry(id.to_string())
+            .and_modify(|(best_path, best_is_active, best_mtime)| {
+                if mtime > *best_mtime {
+                    *best_mtime = mtime;
+                }
+                if is_active && !*best_is_active {
+                    *best_path = path.clone();
+                    *best_is_active = true;
+                } else if !*best_is_active && mtime >= *best_mtime {
+                    *best_path = path.clone();
+                }
+            })
+            .or_insert((path, is_active, mtime));
     }
-    // 按 mtime 降序(最近修改的 session 排最前)。
-    out.sort_by_key(|t| std::cmp::Reverse(t.2));
+    let mut out: Vec<(String, PathBuf, std::time::SystemTime)> = aggregated
+        .into_iter()
+        .map(|(id, (path, _, mtime))| (id, path, mtime))
+        .collect();
+    // 按 mtime 降序（同时间戳按 session_id 字典序保持确定性）。
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -466,19 +499,33 @@ pub fn read_session_span_events(base_dir: &Path, session_id: &str, days: usize) 
     events
 }
 
-/// 按时间升序读取指定 `session_id` 的完整 `model-io` 记录（包含轮转 `.N.jsonl` 与活跃文件）。
+/// 按时间升序读取指定 `session_id` 的完整 `model-io` 记录（包含全部轮转 `.N.jsonl` 与活跃文件）。
 pub fn read_session_model_io(base_dir: &Path, session_id: &str) -> Vec<ModelIoRecord> {
     let dir = base_dir.join(MODEL_IO_SUBDIR);
-    let stem = format!("model-io-sess_{session_id}");
-    let mut out = Vec::new();
-    for n in (1..=MAX_ROTATED_FILES).rev() {
-        let p = dir.join(format!("{stem}.{n}.jsonl"));
-        if p.exists() {
-            out.extend(read_model_io_file(&p));
+    let mut shards: Vec<(usize, PathBuf)> = Vec::new();
+    let mut active_path: Option<PathBuf> = None;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((id, shard_idx)) = parse_model_io_file_name(&name) else {
+                continue;
+            };
+            if id != session_id {
+                continue;
+            }
+            match shard_idx {
+                Some(idx) => shards.push((idx, entry.path())),
+                None => active_path = Some(entry.path()),
+            }
         }
     }
-    let active = dir.join(format!("{stem}.jsonl"));
-    if active.exists() {
+    // 分片序号越大越早，先按序号降序读取再接活跃文件，最后按 started_at 稳定排序。
+    shards.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, p) in shards {
+        out.extend(read_model_io_file(&p));
+    }
+    if let Some(active) = active_path {
         out.extend(read_model_io_file(&active));
     }
     out.sort_by_key(|r| r.started_at);
@@ -664,5 +711,58 @@ mod tests {
         let recs = read_session_model_io(dir.path(), "s1");
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].request_id, "req-tree");
+    }
+
+    #[test]
+    fn list_model_io_files_hides_rotated_shards_and_keeps_empty_active_session() {
+        let dir = tempdir().unwrap();
+        let mio_dir = dir.path().join(MODEL_IO_SUBDIR);
+        fs::create_dir_all(&mio_dir).unwrap();
+        let sid = "5facaf17-9cfd-4be1-a124-0ffdb6faf4cc";
+        let mk_line = |req_id: &str, secs: i64| {
+            let ts = chrono::DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+            let rec = ModelIoRecord {
+                started_at: ts,
+                completed_at: ts,
+                duration_ms: 10,
+                attempt: 1,
+                request_id: req_id.into(),
+                trace_id: "t1".into(),
+                turn_id: None,
+                session_id: sid.into(),
+                query_source: "main_turn".into(),
+                model: crate::model::ModelRef::default(),
+                request: serde_json::json!({}),
+                response: serde_json::json!({}),
+                usage: crate::model::UsageSnapshot::default(),
+            };
+            serde_json::to_string(&rec).unwrap() + "\n"
+        };
+        // 模拟轮转后活跃文件为空，真实记录全部在 .1/.2/.3 分片中。
+        fs::write(mio_dir.join(format!("model-io-sess_{sid}.jsonl")), "").unwrap();
+        fs::write(
+            mio_dir.join(format!("model-io-sess_{sid}.1.jsonl")),
+            mk_line("r3", 30),
+        )
+        .unwrap();
+        fs::write(
+            mio_dir.join(format!("model-io-sess_{sid}.2.jsonl")),
+            mk_line("r2", 20),
+        )
+        .unwrap();
+        fs::write(
+            mio_dir.join(format!("model-io-sess_{sid}.3.jsonl")),
+            mk_line("r1", 10),
+        )
+        .unwrap();
+
+        let listed = list_model_io_files(dir.path());
+        assert_eq!(listed.len(), 1, "轮转分片不得被列为独立幽灵会话");
+        assert_eq!(listed[0].0, sid);
+        assert!(listed[0].1.ends_with(format!("model-io-sess_{sid}.jsonl")));
+
+        let recs = read_session_model_io(dir.path(), sid);
+        let ids: Vec<&str> = recs.iter().map(|r| r.request_id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "r3"]);
     }
 }

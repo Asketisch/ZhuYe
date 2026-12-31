@@ -250,6 +250,7 @@ pub async fn tool_exec(state: &mut AgentState, ctx: &NodeContext) -> Option<Grap
                     } else {
                         Some(args.clone())
                     },
+                    tool_name: Some(tool_name.clone()),
                 }),
             ))
             .await;

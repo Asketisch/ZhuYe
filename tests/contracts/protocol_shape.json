@@ -4336,6 +4336,10 @@
         "args": {
           "type": "Option<serde_json::Value>",
           "optional": true
+        },
+        "tool_name": {
+          "type": "Option<String>",
+          "optional": true
         }
       }
     },

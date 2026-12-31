@@ -459,6 +459,7 @@ export interface ToolCallEnd {
   elapsed_ms: number;
   child_id?: string | null;
   args?: Record<string, unknown> | null;
+  tool_name?: string | null;
 }
 
 /** 恢复时工具执行结果未知;调用可能已产生副作用。 */

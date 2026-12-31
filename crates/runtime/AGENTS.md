@@ -39,7 +39,8 @@
 - **来源治理配置**：`zhuye::ProvenanceMode` 可设置 `AgentConfig.provenance_mode`。Builder 与 CLI 共用会话启动校验,显式的未知模式会拒绝启动。
 - **PyO3 绑定**：`py` crate（Python 分发名 `zhuye-py`）的对外契约与 Rust 侧同名，协议形状变更需同步落到绑定层。
 - **模型工具输出**：`core` 对各来源结果统一限制模型侧文本并溢出文件；宿主事件保留工具原始结果，恢复历史沿用包含头尾偏移的模型侧回执；完整性仅针对引擎收到的文本。
-- **上下文压缩审计**：只截断但未删除消息的有效压缩同样发事件并登记审计；空操作不触发守卫。
+- **上下文压缩审计**：只截断但未删除消息的有效压缩同样发事件并登记审计；空操作不触发守卫。`model_call` 遇到上下文超限 `InvalidRequest`（含 MiniMax `2013` 高水位启发）时执行有界强制压缩并重建出站请求重试（最多 2 次），仍失败则返回 `CONTEXT_WINDOW_EXCEEDED`。
+- **Plan 会话隔离与续跑**：`plan-mode` 按 `.zhuye/plan/sessions/<session_id>/` 与 `last_draft_path` 隔离草稿（`ExitPlanMode` 显式 `markdown` 参数优先于草稿）；无活跃回合 `Op::ExitPlanMode` 获批后自动派发实施回合，`ExitPlanMode` 提交/批准清理同会话过期 `ask_user_question` waiter，未命中的 `Op::PlanApproval` 显式报错。
 - **动态待办恢复**：只接受结构化快照和同回合的 TodoWrite 成功回执,回退读取截断后的记录;同步与异步子代理的共享来源状态在结果写入历史前单独记录。
 - **缺失工具回执恢复**：向模型说明执行结果未知及可能的副作用,不自动重放。
 - **工具执行对账**：恢复时对开始和终态记录按 session / turn / call 配对,通过事件与尾部提醒告知未结清调用。

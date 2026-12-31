@@ -636,6 +636,75 @@ impl RolloutRecorder for JsonlRolloutWriter {
         .await
         .map_err(|e| RolloutError::Storage(format!("spawn_blocking 失败: {e}")))?
     }
+
+    async fn save_pending_interaction(
+        &self,
+        interaction: &zhuye_protocol::PendingInteraction,
+        _turn_id: Option<TurnId>,
+    ) -> Result<(), RolloutError> {
+        self.record(RolloutRecord::InteractionRequest {
+            request_id: interaction.request_id.clone(),
+            kind: interaction.kind.clone(),
+            summary: interaction.summary.clone(),
+            created_at_ms: interaction.created_at_ms,
+            expires_at_ms: interaction.expires_at_ms,
+            payload: interaction.payload.clone(),
+        })
+        .await
+    }
+
+    async fn mark_interaction_resolved(
+        &self,
+        request_id: &str,
+        outcome: zhuye_protocol::InteractionOutcome,
+    ) -> Result<(), RolloutError> {
+        self.record(RolloutRecord::InteractionResolution {
+            request_id: request_id.to_string(),
+            outcome,
+            at: chrono::Utc::now(),
+        })
+        .await
+    }
+
+    async fn load_pending_interactions(
+        &self,
+        session_id: ThreadId,
+    ) -> Result<Vec<zhuye_protocol::PendingInteraction>, RolloutError> {
+        let records = self.replay(session_id).await?;
+        let mut pending: std::collections::HashMap<String, zhuye_protocol::PendingInteraction> =
+            std::collections::HashMap::new();
+        for rec in records {
+            match rec {
+                RolloutRecord::InteractionRequest {
+                    request_id,
+                    kind,
+                    summary,
+                    created_at_ms,
+                    expires_at_ms,
+                    payload,
+                } => {
+                    pending.insert(
+                        request_id.clone(),
+                        zhuye_protocol::PendingInteraction {
+                            request_id,
+                            kind,
+                            summary,
+                            created_at_ms,
+                            expires_at_ms,
+                            payload,
+                        },
+                    );
+                }
+                RolloutRecord::InteractionResolution { request_id, .. } => {
+                    pending.remove(&request_id);
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<_> = pending.into_values().collect();
+        out.sort_by_key(|p| p.created_at_ms);
+        Ok(out)
+    }
 }
 
 impl JsonlRolloutWriter {
@@ -1800,5 +1869,51 @@ mod tests {
         let journal_body = std::fs::read_to_string(journal_path).unwrap();
         assert!(journal_body.contains("\"c1\""));
         assert!(!journal_body.contains("\"c2\""));
+    }
+
+    #[tokio::test]
+    async fn pending_interactions_roundtrip_and_resolve_in_jsonl() {
+        let dir = tempdir().unwrap();
+        let sid = ThreadId::new();
+        let w = JsonlRolloutWriter::new(dir.path(), sid);
+        w.record(RolloutRecord::session_meta(sid, "mock/model"))
+            .await
+            .unwrap();
+        let req1 = zhuye_protocol::PendingInteraction {
+            request_id: "plan-1".into(),
+            kind: zhuye_protocol::InteractionKind::Plan {
+                plan_id: "plan-1".into(),
+            },
+            summary: "execute plan".into(),
+            created_at_ms: 100,
+            expires_at_ms: None,
+            payload: serde_json::json!({ "markdown": "# plan" }),
+        };
+        let req2 = zhuye_protocol::PendingInteraction {
+            request_id: "plan-2".into(),
+            kind: zhuye_protocol::InteractionKind::Plan {
+                plan_id: "plan-2".into(),
+            },
+            summary: "second plan".into(),
+            created_at_ms: 200,
+            expires_at_ms: None,
+            payload: serde_json::json!({ "markdown": "# plan 2" }),
+        };
+        w.save_pending_interaction(&req1, None).await.unwrap();
+        w.save_pending_interaction(&req2, None).await.unwrap();
+
+        let loaded = w.load_pending_interactions(sid).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].request_id, "plan-1");
+        assert_eq!(loaded[1].request_id, "plan-2");
+
+        // 模拟冷重启：使用新的 JsonlRolloutWriter 实例回放并核销 plan-1。
+        let w2 = JsonlRolloutWriter::new(dir.path(), sid);
+        w2.mark_interaction_resolved("plan-1", zhuye_protocol::InteractionOutcome::Answered)
+            .await
+            .unwrap();
+        let remaining = w2.load_pending_interactions(sid).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].request_id, "plan-2");
     }
 }

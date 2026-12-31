@@ -28,6 +28,7 @@
 - 压缩记录可携带模型消息恢复快照；旧记录省略该字段时按旧语义读取。
 - 工具执行记录仅保存身份与阶段;严格 recorder 能力必须显式声明,默认不支持。
 - `HistorySnapshot` 记录每回合回放历史边界,不包含消息正文;回放条数不是轮转后的稳定偏移。
+- `ToolCallEndEvent` 新增可选 `tool_name: Option<String>`（`skip_serializing_if = "Option::is_none"`，Protocol v0 additive），供活动日志与无状态消费方直接与 `ToolCallBegin` 配对工具名。
 - `TaskBudgetSnapshot` 通过相同 task_id 关联任务树的账本快照;不可将多个时点快照相加。
 - `ProvenanceSnapshot` 保存已观察与已污染来源摘要键,供恢复重建来源状态。
 - 上层绕开本层自造一份「差不多」的协议类型，等于凭空多出第二套契约——不要这么做。

@@ -52,6 +52,10 @@ pub use auth::{AuthRequestProfile, CredentialAuthResolver, ResolvedCredentialAut
 pub use billing::accounts;
 pub use billing::cooldown;
 pub use billing::credential;
+pub use billing::context_overflow::{
+    MINIMAX_2013_OVERFLOW_MIN_TOKENS, is_context_overflow_error,
+    is_context_overflow_or_likely_2013,
+};
 pub use billing::exhaustion::{ExhaustionKind, classify_exhaustion};
 pub use billing::quota;
 pub use billing::spend::{

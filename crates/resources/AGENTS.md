@@ -43,6 +43,8 @@
   - `wasm` 依赖 `tools` / `hooks` → 同上约束。
 - macOS Seatbelt profile 以随机路径独占创建,避免强杀残留与重用的 PID 冲突;写入失败由临时文件句柄清理,成功后由执行方清理。
 - `[tool_journal].strict` 默认关闭；`JsonlRolloutWriter`、`SqliteRolloutRecorder` 与默认 `HybridRolloutRecorder` 均实现 `supports_strict_tool_journal()`（返回前分别刷出不轮转 `.tool-journal` 或提交 SQLite WAL 事务），可用于严格开始记录，不承诺断电持久性；账本随 rewind 截断或重放跳过损坏 UTF-8 行，主文件与账本续写时补齐尾行分隔符。
+- `JsonlRolloutWriter` 现已完整实现 `save_pending_interaction` / `mark_interaction_resolved` / `load_pending_interactions`（通过回放 JSONL `InteractionRequest` 与 `InteractionResolution` 记录折叠得出未决集合），消除与 `SqliteRolloutRecorder` 的挂起交互能力差异。
+- `telemetry` `MAX_ROTATED_FILES` 为 `10`；`list_model_io_files` 剔除 `.<digits>` 轮转后缀并按真实 `session_id` 聚合去重，`read_session_model_io` 汇总全部分片与活跃文件；`ActivityEvent` 携带可选 `call_id` 与 `tool_name` 成对关联 `ToolCallBegin` / `ToolCallEnd`。
 - 会话搜索逐行扫描并在达到命中上限后停止;大小写转换后的匹配偏移须映射回原文字符边界,避免 Unicode 扩展导致摘要错位或崩溃。
 - JSONL recorder 的增量回放只在会话路径集合不变、文件长度不减、已缓存字节前缀哈希一致时复用记录;rewind、轮转或外部改写会回退到全量回放。
 - `[turn_scheduling].serial` 默认关闭,由会话创建入口读取;变更只影响新建会话。

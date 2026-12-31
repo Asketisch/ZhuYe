@@ -822,6 +822,7 @@ class ToolCallOutputDelta(TypedDict):
 class _ToolCallEndOptionalFields(TypedDict, total=False):
     child_id: str | None
     args: dict[str, Any] | None
+    tool_name: str | None
 
 
 class ToolCallEnd(_ToolCallEndOptionalFields):

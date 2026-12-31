@@ -511,6 +511,7 @@ mod tests {
             elapsed_ms: 42,
             child_id: None,
             args: None,
+            tool_name: Some("bash".into()),
         });
         let j = serde_json::to_string(&msg).unwrap();
         let back: EventMsg = serde_json::from_str(&j).unwrap();
@@ -985,6 +986,7 @@ mod tests {
                 elapsed_ms: 0,
                 child_id: None,
                 args: None,
+                tool_name: None,
             }),
             EventMsg::ToolCallOutputDelta(ToolCallOutputDeltaEvent {
                 call_id: "call-1".into(),

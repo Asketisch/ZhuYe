@@ -25,8 +25,8 @@ pub const MODEL_IO_SUBDIR: &str = "model-io";
 /// 单文件轮转阈值(对齐 rollout `ROTATE_AFTER_BYTES = 256 KiB`)。
 pub const ROTATE_AFTER_BYTES: u64 = 256 * 1024;
 
-/// 最多保留的轮转副本数(对齐 rollout `MAX_ROTATED_FILES = 3`)。
-pub const MAX_ROTATED_FILES: usize = 3;
+/// 最多保留的轮转副本数（适度高于 rollout 旧值 3，避免长规划回合早期 LLM 调用记录被立即淘汰）。
+pub const MAX_ROTATED_FILES: usize = 10;
 
 /// 单个 JSON 字符串字段的截断阈值(对齐 rollout `MAX_JSONL_FIELD_CHARS = 16 KiB`)。
 pub const MAX_FIELD_CHARS: usize = 16 * 1024;

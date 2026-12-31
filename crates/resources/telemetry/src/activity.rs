@@ -118,6 +118,12 @@ pub struct ActivityEvent {
     /// 所属 team(可选)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_name: Option<String>,
+    /// 关联工具调用 id（可选；`ToolCallBegin` / `ToolCallEnd` 成对回填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// 关联工具名（可选；`ToolCallBegin` / `ToolCallEnd` 回填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
     pub level: ActivityLevel,
 }
 
@@ -137,6 +143,8 @@ impl ActivityEvent {
             summary: summary.into(),
             task_id: None,
             team_name: None,
+            call_id: None,
+            tool_name: None,
             level,
         }
     }
@@ -449,18 +457,37 @@ pub fn map_event(event: &Event) -> Option<ActivityEvent> {
             ActivityLevel::Info,
             Actor::system(),
         ),
-        EventMsg::ToolCallBegin(e) => (
-            ActivityKind::ToolCallBegin,
-            format!("Tool started: {}", e.tool_name),
-            ActivityLevel::Info,
-            Actor::system(),
-        ),
-        EventMsg::ToolCallEnd(_) => (
-            ActivityKind::ToolCallEnd,
-            "Tool finished".to_string(),
-            ActivityLevel::Info,
-            Actor::system(),
-        ),
+        EventMsg::ToolCallBegin(e) => {
+            let mut ev = ActivityEvent::new(
+                ActivityKind::ToolCallBegin,
+                Actor::system(),
+                format!("Tool started: {}", e.tool_name),
+                ActivityLevel::Info,
+            );
+            ev.call_id = Some(e.call_id.clone());
+            ev.tool_name = Some(e.tool_name.clone());
+            return Some(ev);
+        }
+        EventMsg::ToolCallEnd(e) => {
+            let tool_name = e
+                .tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (verb, level) = if e.is_error {
+                ("Tool failed", ActivityLevel::Warn)
+            } else {
+                ("Tool finished", ActivityLevel::Info)
+            };
+            let summary = match tool_name {
+                Some(name) => format!("{verb}: {name} ({}ms)", e.elapsed_ms),
+                None => verb.to_string(),
+            };
+            let mut ev = ActivityEvent::new(ActivityKind::ToolCallEnd, Actor::system(), summary, level);
+            ev.call_id = Some(e.call_id.clone());
+            ev.tool_name = tool_name.map(str::to_string);
+            return Some(ev);
+        }
         EventMsg::ApprovalRequest(e) => (
             ActivityKind::ApprovalRequest,
             // 修复原因：审批载荷包含原始工具参数和预览，不能直接写入活动日志。
@@ -632,6 +659,91 @@ mod tests {
         logger.record(activity).unwrap();
         let body = std::fs::read_to_string(dir.path().join("activity.jsonl")).unwrap();
         assert!(!body.contains("private synthetic input"));
+    }
+
+    #[test]
+    fn tool_call_begin_and_end_pair_call_id_and_tool_name() {
+        let begin = Event::new(
+            "sub-1",
+            EventMsg::ToolCallBegin(zhuye_protocol::ToolCallBeginEvent {
+                call_id: "c-42".into(),
+                tool_name: "read".into(),
+                args: serde_json::Value::Null,
+                child_id: None,
+            }),
+        );
+        let end_ok = Event::new(
+            "sub-1",
+            EventMsg::ToolCallEnd(zhuye_protocol::ToolCallEndEvent {
+                call_id: "c-42".into(),
+                output: zhuye_protocol::ToolOutput {
+                    content: vec![],
+                    is_error: false,
+                    metadata: serde_json::Value::Null,
+                    elapsed_ms: 125,
+                },
+                is_error: false,
+                elapsed_ms: 125,
+                child_id: None,
+                args: None,
+                tool_name: Some("read".into()),
+            }),
+        );
+        let end_err = Event::new(
+            "sub-1",
+            EventMsg::ToolCallEnd(zhuye_protocol::ToolCallEndEvent {
+                call_id: "c-43".into(),
+                output: zhuye_protocol::ToolOutput {
+                    content: vec![],
+                    is_error: true,
+                    metadata: serde_json::Value::Null,
+                    elapsed_ms: 80,
+                },
+                is_error: true,
+                elapsed_ms: 80,
+                child_id: None,
+                args: None,
+                tool_name: Some("bash".into()),
+            }),
+        );
+        let end_unnamed = Event::new(
+            "sub-1",
+            EventMsg::ToolCallEnd(zhuye_protocol::ToolCallEndEvent {
+                call_id: "c-44".into(),
+                output: zhuye_protocol::ToolOutput {
+                    content: vec![],
+                    is_error: false,
+                    metadata: serde_json::Value::Null,
+                    elapsed_ms: 10,
+                },
+                is_error: false,
+                elapsed_ms: 10,
+                child_id: None,
+                args: None,
+                tool_name: None,
+            }),
+        );
+
+        let a_begin = map_event(&begin).unwrap();
+        assert_eq!(a_begin.call_id.as_deref(), Some("c-42"));
+        assert_eq!(a_begin.tool_name.as_deref(), Some("read"));
+
+        let a_ok = map_event(&end_ok).unwrap();
+        assert_eq!(a_ok.call_id.as_deref(), Some("c-42"));
+        assert_eq!(a_ok.tool_name.as_deref(), Some("read"));
+        assert_eq!(a_ok.summary, "Tool finished: read (125ms)");
+        assert_eq!(a_ok.level, ActivityLevel::Info);
+
+        let a_err = map_event(&end_err).unwrap();
+        assert_eq!(a_err.call_id.as_deref(), Some("c-43"));
+        assert_eq!(a_err.tool_name.as_deref(), Some("bash"));
+        assert_eq!(a_err.summary, "Tool failed: bash (80ms)");
+        assert_eq!(a_err.level, ActivityLevel::Warn);
+
+        let a_unnamed = map_event(&end_unnamed).unwrap();
+        assert_eq!(a_unnamed.call_id.as_deref(), Some("c-44"));
+        assert_eq!(a_unnamed.tool_name, None);
+        assert_eq!(a_unnamed.summary, "Tool finished");
     }
 
     fn temp_logger() -> (TempDirGuard, ActivityLogger) {

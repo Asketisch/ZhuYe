@@ -30,10 +30,13 @@ use zhuye_plugin::native::{
 };
 use zhuye_prompt::{PLAN_MODE_HEADER, PromptLibrary};
 use zhuye_protocol::{
-    AbortReason, ContentBlock, Event, EventMsg, Op, PermissionMode, PlanApprovalChoice,
-    PlanApprovedEvent, PlanDraftUpdatedEvent, PlanId, PlanReadyEvent, PlanRejectedEvent,
-    PlanRequestEvent, PlanStepEvent, PlanStepStatus, RolloutRecord, RolloutRecorder, TurnId,
+    AbortReason, ContentBlock, Event, EventMsg, InteractionOutcome, InteractionResolvedEvent, Op,
+    PermissionMode, PlanApprovalChoice, PlanApprovedEvent, PlanDraftUpdatedEvent, PlanId,
+    PlanReadyEvent, PlanRejectedEvent, PlanRequestEvent, PlanStepEvent, PlanStepStatus,
+    RolloutRecord, RolloutRecorder, Submission, ThreadId, ThreadSettingsOverrides, TurnId,
+    UserInputItem,
 };
+use zhuye_tools::approval::{AskUserQuestionWaiters, PendingRegistry, pending_resolve};
 use zhuye_tools::builtins::{EnterPlanModeTool, ExitPlanModeTool, PlanWriteTool};
 use zhuye_tools::{PlanApprovalGate, ToolResult};
 
@@ -145,6 +148,14 @@ impl PlanTurnState {
     }
 }
 
+/// 返回指定会话专属的 plan 目录：`<workspace>/.zhuye/plan/sessions/<session_id>/`。
+pub fn session_plan_dir(workspace: &Path, session_id: ThreadId) -> PathBuf {
+    workspace
+        .join(DEFAULT_PLAN_DIR)
+        .join("sessions")
+        .join(session_id.to_string())
+}
+
 /// 把 plan markdown 落盘到 `<workspace>/.zhuye/plan/<plan_id>.md`。
 pub fn persist_plan_markdown(workspace: &Path, plan_id: PlanId, markdown: &str) -> Option<PathBuf> {
     let dir = workspace.join(DEFAULT_PLAN_DIR);
@@ -161,8 +172,39 @@ pub fn persist_plan_markdown(workspace: &Path, plan_id: PlanId, markdown: &str) 
     }
 }
 
-/// 递归扫描 `<workspace>/.zhuye/plan/` 目录，返回最新修改的非空 `.md` 文件正文。
-pub fn read_latest_plan_file(workspace: &Path) -> Option<String> {
+/// 把 plan markdown 落盘到当前会话专属目录 `<workspace>/.zhuye/plan/sessions/<session_id>/<plan_id>.md`。
+pub fn persist_plan_markdown_for_session(
+    workspace: &Path,
+    session_id: ThreadId,
+    plan_id: PlanId,
+    markdown: &str,
+) -> Option<PathBuf> {
+    let dir = session_plan_dir(workspace, session_id);
+    let path = dir.join(format!("{plan_id}.md"));
+    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, markdown)) {
+        Ok(()) => {
+            tracing::info!(
+                session_id = %session_id,
+                plan_id = %plan_id,
+                path = %path.display(),
+                "session-scoped plan markdown persisted"
+            );
+            Some(path)
+        }
+        Err(e) => {
+            tracing::warn!(
+                session_id = %session_id,
+                plan_id = %plan_id,
+                error = %e,
+                "failed to persist session-scoped plan markdown"
+            );
+            None
+        }
+    }
+}
+
+/// 递归扫描指定目录，返回最新修改的非空 `.md` 文件正文。
+pub fn read_latest_plan_file_in(dir: &Path) -> Option<String> {
     fn collect_newest(dir: &Path, best: &mut Option<(std::time::SystemTime, PathBuf)>) {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
@@ -192,9 +234,8 @@ pub fn read_latest_plan_file(workspace: &Path) -> Option<String> {
         }
     }
 
-    let plan_dir = workspace.join(DEFAULT_PLAN_DIR);
     let mut best = None;
-    collect_newest(&plan_dir, &mut best);
+    collect_newest(dir, &mut best);
     let (_, latest) = best?;
     let content = std::fs::read_to_string(&latest).ok()?;
     let trimmed = content.trim();
@@ -203,6 +244,58 @@ pub fn read_latest_plan_file(workspace: &Path) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// 仅当 `<workspace>/.zhuye/plan/sessions/` 下不存在其他会话目录冲突时，读取根目录遗留 `.md` 草稿。
+fn read_legacy_root_plan_file_if_uncontested(
+    workspace: &Path,
+    current_session_id: Option<ThreadId>,
+) -> Option<String> {
+    let plan_dir = workspace.join(DEFAULT_PLAN_DIR);
+    let sessions_dir = plan_dir.join("sessions");
+    if let Ok(rd) = std::fs::read_dir(&sessions_dir) {
+        let current_name = current_session_id.map(|id| id.to_string());
+        for entry in rd.filter_map(|e| e.ok()) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| current_name.as_deref() != Some(name))
+            {
+                return None;
+            }
+        }
+    }
+    let rd = std::fs::read_dir(&plan_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in rd.filter_map(|e| e.ok()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "md")
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && best.as_ref().is_none_or(|(prev, _)| modified > *prev)
+        {
+            best = Some((modified, path));
+        }
+    }
+    let (_, latest) = best?;
+    let content = std::fs::read_to_string(&latest).ok()?;
+    let trimmed = content.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 递归扫描 `<workspace>/.zhuye/plan/` 目录，返回最新修改的非空 `.md` 文件正文。
+pub fn read_latest_plan_file(workspace: &Path) -> Option<String> {
+    read_latest_plan_file_in(&workspace.join(DEFAULT_PLAN_DIR))
 }
 
 /// 解析 `ExitPlanMode` 提交时应展示给用户的计划正文（参数 -> 助手文本块 -> 确定性回退）。
@@ -256,17 +349,15 @@ pub fn resolve_plan_draft_path(
     canon.starts_with(&plan_dir_canon).then_some(canon)
 }
 
-/// 若工具调用成功落盘 plan 草稿，读出正文并发送不阻塞的 `PlanDraftUpdated` 预览事件。
-pub async fn maybe_emit_plan_draft_updated(
+/// 若工具调用成功落盘 plan 草稿，读出正文并发送不阻塞的 `PlanDraftUpdated` 预览事件，返回规范化路径。
+pub async fn maybe_emit_plan_draft_updated_path(
     tool_name: &str,
     args: &serde_json::Value,
     workspace: &Path,
     event_tx: &mpsc::Sender<Event>,
     sub_id: &str,
-) -> bool {
-    let Some(path) = resolve_plan_draft_path(tool_name, args, workspace) else {
-        return false;
-    };
+) -> Option<PathBuf> {
+    let path = resolve_plan_draft_path(tool_name, args, workspace)?;
     let markdown = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
@@ -275,12 +366,12 @@ pub async fn maybe_emit_plan_draft_updated(
                 error = %e,
                 "plan_draft_updated: failed to read plan file after tool write"
             );
-            return false;
+            return None;
         }
     };
     let trimmed = markdown.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
 
     let draft_id = path
@@ -302,11 +393,24 @@ pub async fn maybe_emit_plan_draft_updated(
             EventMsg::PlanDraftUpdated(PlanDraftUpdatedEvent {
                 draft_id,
                 markdown: trimmed.to_string(),
-                path: Some(path),
+                path: Some(path.clone()),
             }),
         ))
         .await;
-    true
+    Some(path)
+}
+
+/// 若工具调用成功落盘 plan 草稿，读出正文并发送不阻塞的 `PlanDraftUpdated` 预览事件。
+pub async fn maybe_emit_plan_draft_updated(
+    tool_name: &str,
+    args: &serde_json::Value,
+    workspace: &Path,
+    event_tx: &mpsc::Sender<Event>,
+    sub_id: &str,
+) -> bool {
+    maybe_emit_plan_draft_updated_path(tool_name, args, workspace, event_tx, sub_id)
+        .await
+        .is_some()
 }
 
 /// 从 Plan Markdown 中抽取清单/有序步骤标题，用于在 `PlanReady` / `TodoWrite` 期间发送 `PlanStep`。
@@ -380,9 +484,86 @@ struct PlanPluginRuntimeState {
     prompt_library: Arc<RwLock<Arc<PromptLibrary>>>,
     turn_states: Mutex<HashMap<TurnId, PlanTurnState>>,
     active_plan: Arc<Mutex<Option<ActivePlanSteps>>>,
+    last_draft_path: Arc<Mutex<Option<PathBuf>>>,
+    question_waiters: Option<AskUserQuestionWaiters>,
+    pending_registry: Option<PendingRegistry>,
 }
 
 impl PlanPluginRuntimeState {
+    fn session_plan_dir(&self, workspace: &Path) -> PathBuf {
+        match self.host.as_ref() {
+            Some(host) => session_plan_dir(workspace, host.session_id()),
+            None => workspace.join(DEFAULT_PLAN_DIR),
+        }
+    }
+
+    fn read_last_draft(&self) -> Option<String> {
+        let path = self.last_draft_path.lock().clone()?;
+        let content = std::fs::read_to_string(&path).ok()?;
+        let trimmed = content.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn cancel_pending_questions(&self, sub_id: &str) -> usize {
+        let Some(waiters) = self.question_waiters.as_ref() else {
+            return 0;
+        };
+        let drained: Vec<(String, _)> = waiters.lock().drain().collect();
+        if drained.is_empty() {
+            return 0;
+        }
+        let mut resolved_entries = Vec::new();
+        if let Some(registry) = self.pending_registry.as_ref() {
+            for (req_id, _) in &drained {
+                if let Some(entry) = pending_resolve(registry, req_id) {
+                    resolved_entries.push(entry);
+                }
+            }
+        }
+        let count = drained.len();
+        drop(drained);
+        if !resolved_entries.is_empty()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let host = self.host.clone();
+            let sub_id = sub_id.to_string();
+            tokio::spawn(async move {
+                let Some(host) = host else {
+                    return;
+                };
+                let recorder = host.recorder();
+                for entry in resolved_entries {
+                    host.emit_session_event_reliable(Event::new(
+                        sub_id.clone(),
+                        EventMsg::InteractionResolved(InteractionResolvedEvent {
+                            request_id: entry.request_id.clone(),
+                            kind: entry.kind,
+                            outcome: InteractionOutcome::Expired,
+                        }),
+                    ))
+                    .await;
+                    if let Some(rec) = recorder.as_ref() {
+                        let _ = rec
+                            .mark_interaction_resolved(
+                                &entry.request_id,
+                                InteractionOutcome::Expired,
+                            )
+                            .await;
+                        let _ = rec
+                            .record(RolloutRecord::InteractionResolution {
+                                request_id: entry.request_id,
+                                outcome: InteractionOutcome::Expired,
+                                at: chrono::Utc::now(),
+                            })
+                            .await;
+                    }
+                }
+            });
+        }
+        tracing::info!(expired_questions = count, "plan exit cancelled stale ask_user_question waiters");
+        count
+    }
+
     fn permission_mode(&self) -> PermissionMode {
         if let Some(host) = &self.host {
             return host.permission_mode();
@@ -431,6 +612,9 @@ impl PlanPluginRuntimeState {
     ) {
         match choice {
             PlanApprovalChoice::AutoMode | PlanApprovalChoice::ManualApprove => {
+                if matches!(direction, PlanDirection::Exit) {
+                    self.cancel_pending_questions(sub_id);
+                }
                 let target_mode = match direction {
                     PlanDirection::Exit => match choice {
                         // 「use auto mode」落到默认档:`AcceptEdits` 已弃用且语义并入 `Auto`。
@@ -574,6 +758,9 @@ impl PlanPluginRuntimeState {
                 prompt_library: Arc::new(RwLock::new(Arc::new(PromptLibrary::embedded()))),
                 turn_states: Mutex::new(HashMap::new()),
                 active_plan: Arc::new(Mutex::new(None)),
+                last_draft_path: Arc::new(Mutex::new(None)),
+                question_waiters: None,
+                pending_registry: None,
             };
             temp.apply_approval_choice(choice, plan_id, PlanDirection::Enter, &sub_id)
                 .await;
@@ -587,13 +774,22 @@ impl PlanPluginRuntimeState {
         markdown: String,
         meta_written: bool,
     ) {
+        self.cancel_pending_questions(&sub_id);
         let plan_id = PlanId::new();
         let rx = self.gate.register_with_summary(
             plan_id,
             markdown.chars().take(120).collect::<String>(),
             serde_json::json!({ "markdown": markdown }),
         );
-        let plan_path = persist_plan_markdown(&self.current_workspace(), plan_id, &markdown);
+        let plan_path = match self.host.as_ref() {
+            Some(host) => persist_plan_markdown_for_session(
+                &self.current_workspace(),
+                host.session_id(),
+                plan_id,
+                &markdown,
+            ),
+            None => persist_plan_markdown(&self.current_workspace(), plan_id, &markdown),
+        };
         if meta_written {
             let ready_path = plan_path.clone();
             let ready_md = markdown.clone();
@@ -610,7 +806,7 @@ impl PlanPluginRuntimeState {
                 EventMsg::PlanReady(PlanReadyEvent {
                     plan_id,
                     markdown: markdown.clone(),
-                    path: plan_path,
+                    path: plan_path.clone(),
                 }),
             ))
             .await
@@ -627,6 +823,10 @@ impl PlanPluginRuntimeState {
         let host = self.host.clone();
         let fallback_mode = self.fallback_permission_mode.clone();
         let active_plan = Arc::clone(&self.active_plan);
+        let last_draft_path = Arc::clone(&self.last_draft_path);
+        let question_waiters = self.question_waiters.clone();
+        let pending_registry = self.pending_registry.clone();
+        let approved_plan_path = plan_path;
         tokio::spawn(async move {
             let Ok(choice) = rx.await else {
                 let _ = gate.cancel(plan_id);
@@ -640,9 +840,22 @@ impl PlanPluginRuntimeState {
                 prompt_library: Arc::new(RwLock::new(Arc::new(PromptLibrary::embedded()))),
                 turn_states: Mutex::new(HashMap::new()),
                 active_plan,
+                last_draft_path,
+                question_waiters,
+                pending_registry,
             };
             temp.apply_approval_choice(choice, plan_id, PlanDirection::Exit, &sub_id)
                 .await;
+            // 无活跃回合的 Op::ExitPlanMode 批准后自动启动实施回合；Revise 不派发。
+            if matches!(
+                choice,
+                PlanApprovalChoice::AutoMode | PlanApprovalChoice::ManualApprove
+            ) && let Some(host) = &temp.host
+                && host.active_turn_ids().is_empty()
+            {
+                dispatch_plan_execution_turn(host.as_ref(), plan_id, approved_plan_path.as_deref())
+                    .await;
+            }
         });
     }
 
@@ -719,13 +932,22 @@ impl PlanPluginRuntimeState {
         markdown: String,
         turn_cancel: &CancellationToken,
     ) -> Option<PlanApprovalChoice> {
+        self.cancel_pending_questions(sub_id);
         let plan_id = PlanId::new();
         let rx = self.gate.register_with_summary(
             plan_id,
             markdown.chars().take(120).collect::<String>(),
             serde_json::json!({ "markdown": markdown }),
         );
-        let plan_path = persist_plan_markdown(&self.current_workspace(), plan_id, &markdown);
+        let plan_path = match self.host.as_ref() {
+            Some(host) => persist_plan_markdown_for_session(
+                &self.current_workspace(),
+                host.session_id(),
+                plan_id,
+                &markdown,
+            ),
+            None => persist_plan_markdown(&self.current_workspace(), plan_id, &markdown),
+        };
         let ready_path = plan_path.clone();
         let ready_md = markdown.clone();
         self.persist_rollout(|| RolloutRecord::PlanReady {
@@ -857,6 +1079,47 @@ impl PlanPluginRuntimeState {
     }
 }
 
+/// 在无活跃回合的 `Op::ExitPlanMode` 获批后自动派发一条实施续跑回合。
+async fn dispatch_plan_execution_turn(
+    host: &dyn ExtensionHostBridge,
+    plan_id: PlanId,
+    plan_path: Option<&Path>,
+) {
+    let prompt = match plan_path {
+        Some(path) => format!(
+            "Plan approved (plan_id={plan_id}). The approved plan file is at `{}`. \
+             Execute the plan now: carry out the planned steps in order and report the result.",
+            path.display()
+        ),
+        None => format!(
+            "Plan approved (plan_id={plan_id}). \
+             Execute the approved plan now: carry out the planned steps in order and report the result."
+        ),
+    };
+    if let Some(sub_tx) = host.submission_sender() {
+        let ws = host.current_workspace();
+        let sub = Submission {
+            id: format!("plan-exec-{plan_id}"),
+            op: Op::UserInput {
+                items: vec![UserInputItem::Text { text: prompt.clone() }],
+                thread_settings: ThreadSettingsOverrides::default(),
+            },
+            trace: None,
+            source_command: Some("__plan_approved__".to_string()),
+            workspace: (!ws.as_os_str().is_empty()).then(|| ws.to_string_lossy().into_owned()),
+            client_user_message_id: None,
+        };
+        if sub_tx.send(sub).await.is_ok() {
+            tracing::info!(plan_id = %plan_id, "dispatched implementation turn after plan approval");
+            return;
+        }
+        tracing::warn!(plan_id = %plan_id, "submission channel closed; falling back to wake_turn");
+    }
+    host.push_steering_text(prompt, Some("plan_approved".to_string()));
+    host.wake_turn("plan_approved");
+    tracing::info!(plan_id = %plan_id, "woke implementation turn via steering fallback after plan approval");
+}
+
 fn rewrite_first_text_block(r: &mut ToolResult, text: &str) {
     if let Some(ContentBlock::Text { text: t }) = r
         .content
@@ -961,9 +1224,27 @@ impl PostToolSettlement for PlanToolSettlement {
                     } else {
                         ctx.workspace.to_path_buf()
                     };
-                    let markdown = read_latest_plan_file(&workspace).unwrap_or_else(|| {
-                        resolve_plan_markdown_from_texts(ctx.args, ctx.assistant_text_blocks)
-                    });
+                    let markdown = {
+                        let explicit = ctx
+                            .args
+                            .get("markdown")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(md) = explicit {
+                            md
+                        } else if let Some(draft) = self.state.read_last_draft() {
+                            draft
+                        } else if let Some(host) = self.state.host.as_ref()
+                            && let Some(md) =
+                                read_latest_plan_file_in(&session_plan_dir(&workspace, host.session_id()))
+                        {
+                            md
+                        } else {
+                            resolve_plan_markdown_from_texts(ctx.args, ctx.assistant_text_blocks)
+                        }
+                    };
                     {
                         let mut map = self.state.turn_states.lock();
                         map.entry(ctx.turn_id).or_default().on_ready_dispatched();
@@ -1027,7 +1308,7 @@ impl PostToolSettlement for PlanToolSettlement {
             } else {
                 ctx.workspace.to_path_buf()
             };
-            if maybe_emit_plan_draft_updated(
+            if let Some(path) = maybe_emit_plan_draft_updated_path(
                 ctx.tool_name,
                 ctx.args,
                 &workspace,
@@ -1036,6 +1317,7 @@ impl PostToolSettlement for PlanToolSettlement {
             )
             .await
             {
+                *self.state.last_draft_path.lock() = Some(path);
                 let mut map = self.state.turn_states.lock();
                 map.entry(ctx.turn_id).or_default().on_draft_written();
             }
@@ -1087,7 +1369,12 @@ impl PluginOpHandler for PlanOpHandler {
             }
             Op::ExitPlanMode => {
                 let ws = ctx.host.current_workspace();
-                let markdown = read_latest_plan_file(&ws)
+                let session_id = ctx.host.session_id();
+                let markdown = self
+                    .state
+                    .read_last_draft()
+                    .or_else(|| read_latest_plan_file_in(&session_plan_dir(&ws, session_id)))
+                    .or_else(|| read_legacy_root_plan_file_if_uncontested(&ws, Some(session_id)))
                     .unwrap_or_else(|| FALLBACK_PLAN_MARKDOWN.to_string());
                 self.state
                     .dispatch_ready_async(
@@ -1122,12 +1409,16 @@ impl PluginOpHandler for PlanOpHandler {
                                     payload = %entry.payload,
                                     "resurrected plan interaction missing markdown/task marker; ignoring"
                                 );
-                                return Ok(());
+                                return Err(format!(
+                                    "持久化计划审批记录缺少方向标记（plan_id={plan_id}），无法继续处理"
+                                ));
                             };
                             // 先在内存原子认领，避免并发重复回执同时穿过 await；此处下方已直接 await 落盘，不再重复 spawn。
                             if !self.state.gate.mark_resolved(plan_id) {
                                 tracing::debug!(plan_id = %plan_id, "plan approval resurrection already claimed; dropping");
-                                return Ok(());
+                                return Err(format!(
+                                    "计划审批已被其他回执认领处理（plan_id={plan_id}）"
+                                ));
                             }
                             let _ = rec
                                 .mark_interaction_resolved(
@@ -1159,14 +1450,23 @@ impl PluginOpHandler for PlanOpHandler {
                             resolved = true;
                         }
                         if !resolved {
-                            tracing::debug!(plan_id = %plan_id, "plan approval reply arrived but no waiter; dropping");
+                            let reason = if self.state.gate.is_resolved(plan_id) {
+                                format!("该计划审批已结算或已取消（plan_id={plan_id}），请勿重复提交")
+                            } else {
+                                format!(
+                                    "计划审批回执未命中任何活动 waiter 或持久化挂起记录（plan_id={plan_id}），可能已过期或会话未持久化"
+                                )
+                            };
+                            tracing::warn!(plan_id = %plan_id, %reason, "plan approval reply unmatched");
+                            return Err(reason);
                         }
+                        Ok(())
                     }
                     Err(e) => {
                         tracing::warn!(plan_id = %id, error = %e, "malformed plan_id in Op::PlanApproval");
+                        Err(format!("非法的 plan_id：{id}（{e}）"))
                     }
                 }
-                Ok(())
             }
             _ => Ok(()),
         }
@@ -1329,11 +1629,18 @@ impl PromptSectionContributor for PlanPromptContributor {
                 out.push_str(text.trim_end());
                 out.push('\n');
             }
-            let plan_dir = ctx.workspace.join(DEFAULT_PLAN_DIR);
+            let plan_dir = self.state.session_plan_dir(ctx.workspace);
+            let write_hint = match self.state.host.as_ref() {
+                Some(host) => format!(
+                    "Pass `sessions/{}/<name>.md` as `path` to `PlanWrite`; it lands in this session-isolated directory automatically.\n",
+                    host.session_id()
+                ),
+                None => "Pass a `.md` filename as `path` to `PlanWrite`; it lands in this directory automatically.\n".to_string(),
+            };
             out.push_str(&format!(
                 "\n## Plan Mode Active\n\
                  Your plan file directory: {}\n\
-                 Pass a `.md` filename as `path` to `PlanWrite`; it lands in this directory automatically.\n",
+                 {write_hint}",
                 plan_dir.display(),
             ));
             out.push_str(
@@ -1401,13 +1708,21 @@ impl RuntimePlugin for PlanModePlugin {
 
     async fn mount(&self, ctx: PluginMountContext) -> Result<PluginContributions, String> {
         let recorder = ctx.host_bridge.as_ref().and_then(|h| h.recorder());
-        let gate = match &ctx.approval_context {
-            Some(ac) => Arc::new(
-                PlanApprovalGate::new()
-                    .with_pending_registry(ac.pending.clone())
-                    .with_recorder(recorder),
+        let (question_waiters, pending_registry, gate) = match &ctx.approval_context {
+            Some(ac) => (
+                Some(ac.question_waiters.clone()),
+                Some(ac.pending.clone()),
+                Arc::new(
+                    PlanApprovalGate::new()
+                        .with_pending_registry(ac.pending.clone())
+                        .with_recorder(recorder),
+                ),
             ),
-            None => Arc::new(PlanApprovalGate::new().with_recorder(recorder)),
+            None => (
+                None,
+                None,
+                Arc::new(PlanApprovalGate::new().with_recorder(recorder)),
+            ),
         };
         let prompt_lib = if ctx.extra_prompt_dirs.is_empty() {
             zhuye_prompt::library()
@@ -1423,6 +1738,9 @@ impl RuntimePlugin for PlanModePlugin {
             prompt_library: Arc::new(RwLock::new(prompt_lib)),
             turn_states: Mutex::new(HashMap::new()),
             active_plan: Arc::new(Mutex::new(None)),
+            last_draft_path: Arc::new(Mutex::new(None)),
+            question_waiters,
+            pending_registry,
         });
 
         Ok(PluginContributions {
@@ -1530,6 +1848,9 @@ mod tests {
             prompt_library: Arc::new(RwLock::new(zhuye_prompt::library())),
             turn_states: Mutex::new(HashMap::new()),
             active_plan: Arc::new(Mutex::new(None)),
+            last_draft_path: Arc::new(Mutex::new(None)),
+            question_waiters: None,
+            pending_registry: None,
         };
         state
             .apply_approval_choice(
@@ -1573,5 +1894,245 @@ mod tests {
             resurrected_plan_direction(&serde_json::json!({ "plan": "legacy" })),
             None
         );
+    }
+
+    struct MockPlanHost {
+        sid: ThreadId,
+        ws: PathBuf,
+        mode: RwLock<PermissionMode>,
+        sub_tx: mpsc::Sender<Submission>,
+        events: Arc<Mutex<Vec<EventMsg>>>,
+    }
+
+    impl ExtensionHostBridge for MockPlanHost {
+        fn session_id(&self) -> ThreadId {
+            self.sid
+        }
+        fn current_workspace(&self) -> PathBuf {
+            self.ws.clone()
+        }
+        fn current_model(&self) -> String {
+            "mock/model".into()
+        }
+        fn main_model_spec(&self) -> String {
+            "mock/model".into()
+        }
+        fn permission_mode(&self) -> PermissionMode {
+            *self.mode.read()
+        }
+        fn set_permission_mode<'a>(
+            &'a self,
+            target: PermissionMode,
+            _sub_id: Option<&'a str>,
+            _persist_rollout: bool,
+        ) -> zhuye_tools::extension::BoxFuture<'a, ()> {
+            *self.mode.write() = target;
+            Box::pin(async {})
+        }
+        fn invalidate_prompt_cache(&self) {}
+        fn recorder(&self) -> Option<Arc<dyn RolloutRecorder>> {
+            None
+        }
+        fn has_persisted_session(&self) -> bool {
+            false
+        }
+        fn emit_session_event(&self, event: Event) {
+            self.events.lock().push(event.msg);
+        }
+        fn emit_session_event_reliable<'a>(
+            &'a self,
+            event: Event,
+        ) -> zhuye_tools::extension::BoxFuture<'a, ()> {
+            self.events.lock().push(event.msg);
+            Box::pin(async {})
+        }
+        fn emit_turn_and_session<'a>(
+            &'a self,
+            _turn_tx: &'a mpsc::Sender<Event>,
+            event: Event,
+        ) -> zhuye_tools::extension::BoxFuture<'a, ()> {
+            self.events.lock().push(event.msg);
+            Box::pin(async {})
+        }
+        fn prompt_dirs(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn cancel_token(&self) -> CancellationToken {
+            CancellationToken::new()
+        }
+        fn push_steering_text(&self, _text: String, _source_command: Option<String>) {}
+        fn wake_turn(&self, _source: &str) {}
+        fn resolve_side_channel_plan<'a>(
+            &'a self,
+            _plan_id: &'a str,
+            _choice: PlanApprovalChoice,
+        ) -> zhuye_tools::extension::BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn telemetry_sink_any(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            None
+        }
+        fn submission_sender(&self) -> Option<mpsc::Sender<Submission>> {
+            Some(self.sub_tx.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_ready_async_auto_starts_turn_on_approve_not_revise() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sub_tx, mut sub_rx) = mpsc::channel(8);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(MockPlanHost {
+            sid: ThreadId::new(),
+            ws: dir.path().to_path_buf(),
+            mode: RwLock::new(PermissionMode::Plan),
+            sub_tx,
+            events: Arc::clone(&events),
+        });
+        let gate = Arc::new(PlanApprovalGate::new());
+        let state = PlanPluginRuntimeState {
+            gate: Arc::clone(&gate),
+            host: Some(host),
+            fallback_permission_mode: None,
+            fallback_workspace: dir.path().to_path_buf(),
+            prompt_library: Arc::new(RwLock::new(zhuye_prompt::library())),
+            turn_states: Mutex::new(HashMap::new()),
+            active_plan: Arc::new(Mutex::new(None)),
+            last_draft_path: Arc::new(Mutex::new(None)),
+            question_waiters: None,
+            pending_registry: None,
+        };
+
+        // 批准后必须派发实施回合。
+        let (tx, mut rx) = mpsc::channel(8);
+        state
+            .dispatch_ready_async(tx, "sub-1".into(), "# Ship it".into(), false)
+            .await;
+        let plan_id = loop {
+            match rx.recv().await.unwrap().msg {
+                EventMsg::PlanReady(ev) => break ev.plan_id,
+                _ => continue,
+            }
+        };
+        assert!(gate.complete(plan_id, PlanApprovalChoice::AutoMode));
+        let sub = tokio::time::timeout(std::time::Duration::from_secs(2), sub_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.source_command.as_deref(), Some("__plan_approved__"));
+        match sub.op {
+            Op::UserInput { items, .. } => {
+                let text = format!("{items:?}");
+                assert!(text.contains(&plan_id.to_string()));
+                assert!(text.contains(".md"));
+            }
+            other => panic!("expected UserInput, got {other:?}"),
+        }
+
+        // Revise 不得派发实施回合。
+        let (tx2, mut rx2) = mpsc::channel(8);
+        state
+            .dispatch_ready_async(tx2, "sub-2".into(), "# Revise me".into(), false)
+            .await;
+        let plan_id2 = loop {
+            match rx2.recv().await.unwrap().msg {
+                EventMsg::PlanReady(ev) => break ev.plan_id,
+                _ => continue,
+            }
+        };
+        assert!(gate.complete(plan_id2, PlanApprovalChoice::Revise));
+        let none = tokio::time::timeout(std::time::Duration::from_millis(120), sub_rx.recv()).await;
+        assert!(none.is_err(), "Revise 不得自动启动实施回合");
+    }
+
+    #[test]
+    fn legacy_root_plan_fallback_blocks_when_other_session_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let root_plan = ws.join(DEFAULT_PLAN_DIR);
+        std::fs::create_dir_all(&root_plan).unwrap();
+        std::fs::write(root_plan.join("legacy.md"), "# legacy").unwrap();
+
+        let s1 = ThreadId::new();
+        let s2 = ThreadId::new();
+        assert_eq!(
+            read_legacy_root_plan_file_if_uncontested(ws, Some(s1)).as_deref(),
+            Some("# legacy")
+        );
+
+        let other_dir = session_plan_dir(ws, s2);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("other.md"), "# other").unwrap();
+        assert_eq!(read_legacy_root_plan_file_if_uncontested(ws, Some(s1)), None);
+        assert_eq!(
+            read_latest_plan_file_in(&session_plan_dir(ws, s2)).as_deref(),
+            Some("# other")
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_approval_unmatched_returns_error_and_cancels_stale_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sub_tx, _sub_rx) = mpsc::channel(4);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host: Arc<dyn ExtensionHostBridge> = Arc::new(MockPlanHost {
+            sid: ThreadId::new(),
+            ws: dir.path().to_path_buf(),
+            mode: RwLock::new(PermissionMode::Plan),
+            sub_tx,
+            events: Arc::clone(&events),
+        });
+        let q_waiters: AskUserQuestionWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let pending = zhuye_tools::approval::new_pending_registry();
+        let (q_tx, _q_rx) = oneshot::channel();
+        q_waiters.lock().insert("q-1".into(), q_tx);
+        zhuye_tools::approval::pending_register(
+            &pending,
+            zhuye_protocol::PendingInteraction {
+                request_id: "q-1".into(),
+                kind: zhuye_protocol::InteractionKind::Question,
+                summary: "scope?".into(),
+                created_at_ms: 1,
+                expires_at_ms: None,
+                payload: serde_json::Value::Null,
+            },
+        );
+        let state = Arc::new(PlanPluginRuntimeState {
+            gate: Arc::new(PlanApprovalGate::new()),
+            host: Some(Arc::clone(&host)),
+            fallback_permission_mode: None,
+            fallback_workspace: dir.path().to_path_buf(),
+            prompt_library: Arc::new(RwLock::new(zhuye_prompt::library())),
+            turn_states: Mutex::new(HashMap::new()),
+            active_plan: Arc::new(Mutex::new(None)),
+            last_draft_path: Arc::new(Mutex::new(None)),
+            question_waiters: Some(Arc::clone(&q_waiters)),
+            pending_registry: Some(Arc::clone(&pending)),
+        });
+
+        assert_eq!(state.cancel_pending_questions("sub-q"), 1);
+        assert!(q_waiters.lock().is_empty());
+        assert!(zhuye_tools::approval::pending_snapshot(&pending).is_empty());
+
+        let (turn_tx, _turn_rx) = mpsc::channel(4);
+        let op_handler = PlanOpHandler { state };
+        let ctx = PluginOpContext {
+            sub_id: "sub-err".into(),
+            source_command: None,
+            has_persisted_session: false,
+            turn_tx,
+            host,
+        };
+        let err = op_handler
+            .handle_op(
+                &Op::PlanApproval {
+                    id: PlanId::new().to_string(),
+                    choice: PlanApprovalChoice::AutoMode,
+                },
+                &ctx,
+            )
+            .await
+            .expect_err("未命中任何 waiter/持久化记录的审批回执必须显式报错");
+        assert!(err.contains("未命中"));
     }
 }

@@ -47,9 +47,10 @@ const CONTEXT_WINDOW_TABLE: &[(&str, u32)] = &[
     ("qwen2.5", 128_000),
     ("mistral-nemo", 128_000),
     ("gemma2", 8_000),
-    // ── MiniMax(M3/M4 系列官方 1M 上下文,MSA 稀疏注意力) ──────────────
-    // `minimax-m` 前缀覆盖 M1/M3/M4 等;`abab` 是老命名(abab6.5 等)。
-    ("minimax-m", 1_000_000),
+    // ── MiniMax(M1/M3/M4 系列官方 1M 上下文;其余变体交由 models.dev/兜底与运行时超限自愈) ──
+    ("minimax-m4", 1_000_000),
+    ("minimax-m3", 1_000_000),
+    ("minimax-m1", 1_000_000),
     ("abab", 245_000),
 ];
 

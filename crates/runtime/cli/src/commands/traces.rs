@@ -9,7 +9,7 @@
 //! session_id 前 8 字符。
 
 use zhuye_rollout::index::list_sessions;
-use zhuye_telemetry::{list_model_io_files, read_model_io_file, resolve_traces_dir};
+use zhuye_telemetry::{list_model_io_files, read_session_model_io, resolve_traces_dir};
 
 /// `zhuye traces ls` —— 列出本地 LLM 调用 session(按最近修改 desc,
 /// limit 默认 20)。
@@ -28,9 +28,9 @@ pub fn ls(limit: usize) -> anyhow::Result<()> {
         "{:<36}  {:<20}  {:<5}  {:<12}  {:<8}",
         "session_id", "title", "calls", "last", "model"
     );
-    for (id, path, _mtime) in files.iter().take(limit) {
-        // 读该 session 全部记录,取调用数 + 最近一条的 model / 时间。
-        let recs = read_model_io_file(path);
+    for (id, _path, _mtime) in files.iter().take(limit) {
+        // 聚合读取活跃文件与全部轮转分片，避免轮转清空活跃文件后显示 calls=0。
+        let recs = read_session_model_io(&base, id);
         let calls = recs.len();
         let last = recs.last().map_or_else(
             || "?".into(),
@@ -68,14 +68,14 @@ pub fn ls(limit: usize) -> anyhow::Result<()> {
 /// `id` 可以是完整 UUID 或前 8 字符前缀。
 pub fn show(id: &str) -> anyhow::Result<()> {
     let base = traces_dir_from_config(&zhuye_config::load_default());
-    let path = resolve_model_io_path(&base, id)?;
-    let recs = read_model_io_file(&path);
+    let (session_id, path) = resolve_model_io_entry(&base, id)?;
+    let recs = read_session_model_io(&base, &session_id);
     if recs.is_empty() {
         println!("(no model-io records in this session)");
         return Ok(());
     }
 
-    println!("Session: {id}");
+    println!("Session: {session_id}");
     println!("Path:    {}", path.display());
     println!("Calls:   {}", recs.len());
     println!();
@@ -113,13 +113,16 @@ pub fn show(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 把 `id`(完整 UUID 或前缀)解析为 model-io 文件路径。
+/// 把 `id`(完整 UUID 或前缀)解析为 `(session_id, 活跃或最新分片路径)`。
 /// 前缀匹配扫描 `list_model_io_files`,要求唯一命中。
-fn resolve_model_io_path(base: &std::path::Path, id: &str) -> anyhow::Result<std::path::PathBuf> {
+fn resolve_model_io_entry(
+    base: &std::path::Path,
+    id: &str,
+) -> anyhow::Result<(String, std::path::PathBuf)> {
     let files = list_model_io_files(base);
     // 完整匹配优先。
-    if let Some((_, path, _)) = files.iter().find(|(sid, _, _)| sid == id) {
-        return Ok(path.clone());
+    if let Some((sid, path, _)) = files.iter().find(|(sid, _, _)| sid == id) {
+        return Ok((sid.clone(), path.clone()));
     }
     // 前缀匹配。
     let matches: Vec<_> = files
@@ -128,7 +131,7 @@ fn resolve_model_io_path(base: &std::path::Path, id: &str) -> anyhow::Result<std
         .collect();
     match matches.len() {
         0 => anyhow::bail!("no trace session matches '{id}'"),
-        1 => Ok(matches[0].1.clone()),
+        1 => Ok((matches[0].0.clone(), matches[0].1.clone())),
         n => anyhow::bail!("prefix '{id}' matches {n} sessions; give a longer prefix or full UUID"),
     }
 }
@@ -220,13 +223,14 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, sid);
 
-        let recs = read_model_io_file(&path);
+        let recs = read_session_model_io(base, sid);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].usage.total_tokens, 15);
         assert_eq!(recs[0].model.model_id, "glm-5.2");
 
         // 前缀解析。
-        let resolved = resolve_model_io_path(base, "11111111").unwrap();
+        let (resolved_sid, resolved) = resolve_model_io_entry(base, "11111111").unwrap();
+        assert_eq!(resolved_sid, sid);
         assert_eq!(resolved, path);
     }
 

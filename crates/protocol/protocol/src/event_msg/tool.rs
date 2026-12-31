@@ -71,6 +71,10 @@ pub struct ToolCallEndEvent {
     /// skip 序列化,老消费方零感知(Protocol v0 additive)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<serde_json::Value>,
+    /// 与 `ToolCallBeginEvent.tool_name` 配对的工具名（可选 + skip 序列化，
+    /// 供活动日志与终态消费方在无状态流中直接关联工具身份，Protocol v0 additive）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
 /// v1.3 SDK:core → 客户端(serve 模式)的**远程工具执行请求**。

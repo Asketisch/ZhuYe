@@ -43,6 +43,8 @@ use crate::graph::nodes::model_call::stream::{MidstreamFailure, process_stream_e
 const RETRY_TOTAL_BUDGET: Duration = Duration::from_secs(1200);
 /// 结构化 JSON 输出校验失败后允许的最大修复重试次数。
 const MAX_STRUCTURED_OUTPUT_REPAIRS: u32 = 2;
+/// 收到上下文超限 HTTP 400 后允许的最大紧急压缩重试次数。
+const MAX_CONTEXT_OVERFLOW_RETRIES: u32 = 2;
 
 /// 是否已超出重试总时长预算(抽成纯函数便于单测)。
 fn retry_budget_exhausted(elapsed: Duration) -> bool {
@@ -103,6 +105,8 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     } else {
         ctx.messages.clone()
     };
+    // 记录基础会话历史长度，供上下文超限紧急压缩时剥离尾部临时提醒消息。
+    let mut base_msg_len = messages.len();
     let last_user_text = extract_last_user_text(&messages);
     // 插件动态提醒(turn-meter 等)请求级注入:**尾部** user `<system-reminder>`
     // 消息(与 ephemeral_text 同型)——不写入 state.messages、不落 rollout,
@@ -507,8 +511,9 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
     // 修复原因/依据：保存 fold_system_messages 与出站流量变换之前的原始消息列表，
     // 供 OnModelPoolExhausted 跨模型 fallback 重建请求时保留内联 System 消息、
     // 避免对已脱敏消息重复执行 transform_outbound，并隔离各模型独立的降级档位。
-    let raw_messages_before_fold = request.messages.clone();
+    let mut raw_messages_before_fold = request.messages.clone();
     let mut local_structured_downgrade = state.structured_output_downgrade;
+    let mut overflow_retries: u32 = 0;
     request.fold_system_messages();
     let mut structured_tail_reminder_active = prepare_structured_request(
         &mut request,
@@ -920,6 +925,79 @@ pub async fn model_call(state: &mut AgentState, ctx: &NodeContext) -> Option<Gra
                         return None;
                     }
                     continue;
+                }
+                // 修复原因/依据：切模型后若目标端点的真实窗口小于估算/静态表（如 Anthropic
+                // prompt too long、OpenAI context_length_exceeded 或高水位 MiniMax 2013），
+                // 原地触发有界强制压缩并重建请求重试，避免连续回合直接报 400 中断任务。
+                if let LlmError::InvalidRequest { ref message } = e {
+                    let estimated_input = zhuye_llm::output_budget::estimate_input_tokens(&request);
+                    if zhuye_llm::is_context_overflow_or_likely_2013(message, estimated_input) {
+                        let recover_res = if overflow_retries < MAX_CONTEXT_OVERFLOW_RETRIES {
+                            overflow_retries += 1;
+                            attempt = attempt.saturating_sub(1);
+                            if let Some(ca) = per_cred_attempts.get_mut(&cred_ptr) {
+                                *ca = ca.saturating_sub(1);
+                            }
+                            tried.push(TriedCredential {
+                                label: label.clone(),
+                                outcome: format!("context_overflow_compact_{overflow_retries}"),
+                            });
+                            try_recover_context_overflow(
+                                ctx,
+                                state,
+                                &spec,
+                                &mut request,
+                                &mut raw_messages_before_fold,
+                                &mut base_msg_len,
+                                local_structured_downgrade,
+                                &mut structured_tail_reminder_active,
+                                &resolve_for_request,
+                                before_decision.preserve_tools_on_wrapup,
+                            )
+                            .await
+                        } else {
+                            Err(format!(
+                                "已达上下文超限自动压缩重试上限（{MAX_CONTEXT_OVERFLOW_RETRIES} 次）"
+                            ))
+                        };
+                        match recover_res {
+                            Ok(()) => {
+                                tracing::warn!(
+                                    model = %spec,
+                                    provider = %provider_name,
+                                    overflow_retries,
+                                    estimated_input,
+                                    "model_call: context overflow 400 recovered via emergency compaction; retrying"
+                                );
+                                continue;
+                            }
+                            Err(reason) => {
+                                record_failed_model_call(
+                                    ctx,
+                                    &spec,
+                                    Some(&provider_name),
+                                    attempt,
+                                    "CONTEXT_WINDOW_EXCEEDED",
+                                    &tried,
+                                    llm_call_started,
+                                );
+                                state.deferred_error = Some(ErrorEvent {
+                                    code: "CONTEXT_WINDOW_EXCEEDED".into(),
+                                    message: format!(
+                                        "请求上下文疑似超出模型 {spec} 的实际窗口上限（估算约 {estimated_input} token）：{reason}。建议执行 /compact 或在 [context_windows] 中为该模型配置实际窗口大小。原始错误：{message}"
+                                    ),
+                                    details: Some(serde_json::json!({
+                                        "model": spec,
+                                        "provider": provider_name,
+                                        "estimated_input_tokens": estimated_input,
+                                        "overflow_retries": overflow_retries,
+                                        "raw_error": message,
+                                    })),
+                                });
+                                return None;
+                            }
+                        }
+                    }
                 }
                 let action = classify_action(&e, default_cooldown_rate_limited);
                 let mut loop_ctx = RetryLoopState {
@@ -1857,6 +1935,125 @@ async fn dispatch_pool_exhausted(
             sw.reason
         },
     })
+}
+
+/// 收到上下文超限 HTTP 400 后执行一次强制压缩，若确实压小则原地重建出站请求。
+#[allow(clippy::too_many_arguments)]
+async fn try_recover_context_overflow<F>(
+    ctx: &NodeContext,
+    state: &mut AgentState,
+    spec: &str,
+    request: &mut ChatRequest,
+    raw_messages_before_fold: &mut Vec<ChatMessage>,
+    base_msg_len: &mut usize,
+    local_structured_downgrade: u8,
+    structured_tail_reminder_active: &mut bool,
+    resolve_for_request: &F,
+    strip_tools: bool,
+) -> Result<(), String>
+where
+    F: Fn(&str, &mut Vec<zhuye_llm::ToolSpec>, &mut zhuye_llm::SystemBlocks),
+{
+    let Some(m4) = ctx.m4.as_ref() else {
+        return Err("当前会话未挂载上下文压缩器".to_string());
+    };
+    let safe_base_len = (*base_msg_len).min(raw_messages_before_fold.len());
+    let base_slice = &raw_messages_before_fold[..safe_base_len];
+    let before_est = zhuye_compact::tokens::estimate_messages(base_slice);
+    let preserve_tools = ctx.tools_queue.registry().preserve_tool_names();
+    let outcome = m4
+        .compactor
+        .compact_outcome_with_policy(
+            base_slice,
+            state.compaction_summary.as_deref(),
+            Some(u32::MAX),
+            None,
+            true,
+            &preserve_tools,
+            None,
+        )
+        .await;
+    let zhuye_compact::CompactionOutcome::Applied {
+        messages: compacted,
+        event,
+        summary_text,
+        ..
+    } = outcome
+    else {
+        return Err("紧急压缩未产生可移除内容".to_string());
+    };
+    let after_est = zhuye_compact::tokens::estimate_messages(&compacted);
+    if after_est >= before_est {
+        return Err(format!(
+            "紧急压缩未能降低估算水位（{before_est} -> {after_est} token）"
+        ));
+    }
+
+    state.messages.messages = compacted.clone();
+    if summary_text.is_some() {
+        state.compaction_summary = summary_text.clone();
+    }
+    state.compact_triggered = true;
+    let strategy_str = match event.strategy {
+        zhuye_protocol::event_msg::ContextCompactedStrategy::Noop => "noop",
+        zhuye_protocol::event_msg::ContextCompactedStrategy::Microcompact => "microcompact",
+        zhuye_protocol::event_msg::ContextCompactedStrategy::SmartPrune => "smart_prune",
+        zhuye_protocol::event_msg::ContextCompactedStrategy::LlMSummarize => "llm_summarize",
+    };
+    let removed_count = event.removed_messages;
+    let before_tokens = event.before_tokens;
+    let after_tokens = event.after_tokens;
+    let _ = ctx
+        .event_tx
+        .send(Event::new(
+            ctx.sub_id.clone(),
+            EventMsg::ContextCompacted(event),
+        ))
+        .await;
+    if let Some(rec) = ctx.recorder.as_ref() {
+        let context_snapshot = crate::resume::encode_context_snapshot(&compacted).ok();
+        let _ = rec
+            .record(RolloutRecord::Compaction {
+                turn_id: ctx.turn_id,
+                strategy: strategy_str.into(),
+                removed_count,
+                summary: summary_text.unwrap_or_default(),
+                before_tokens,
+                after_tokens,
+                context_snapshot,
+            })
+            .await;
+    }
+
+    // 保留尾部临时提醒消息并重建请求，避免重复折叠/脱敏旧消息。
+    let tail = raw_messages_before_fold[safe_base_len..].to_vec();
+    let mut rebuilt = compacted;
+    *base_msg_len = rebuilt.len();
+    rebuilt.extend(tail);
+    *raw_messages_before_fold = rebuilt.clone();
+    request.messages = rebuilt;
+    resolve_for_request(spec, &mut request.tools, &mut request.system);
+    if strip_tools {
+        request.tools.clear();
+    }
+    request.fold_system_messages();
+    *structured_tail_reminder_active = prepare_structured_request(
+        request,
+        ctx.response_format.as_ref(),
+        local_structured_downgrade,
+        ctx.registry
+            .peek_client(spec)
+            .is_none_or(|c| c.capabilities().json_mode),
+        false,
+    );
+    apply_outbound_traffic_transforms(ctx, spec, request)
+        .map_err(|err| format!("重建请求后被出站安全变换拦截（{}）：{}", err.code, err.message))?;
+    if let Some(caps) = ctx.registry.peek_client(spec).map(|c| c.capabilities())
+        && caps.prompt_caching
+    {
+        let _ = zhuye_prompt::inject_cache_control(request, &caps);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3130,6 +3327,114 @@ mod tests {
             "LlmError::Cancelled 不得写入 deferred_error"
         );
         assert!(tried.is_empty(), "LlmError::Cancelled 不得记为凭据失败");
+    }
+
+    #[tokio::test]
+    async fn context_overflow_2013_compacts_and_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zhuye_llm::{
+            AssistantContent, ChatEvent, ContentBlock, CredentialPool, PoolEntry,
+            ToolCallRequest, ToolResult, UserContent,
+        };
+
+        struct OverflowThenOkClient {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl zhuye_llm::ModelClient for OverflowThenOkClient {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            fn capabilities(&self) -> zhuye_llm::Capabilities {
+                zhuye_llm::Capabilities::default()
+            }
+            async fn stream(
+                &self,
+                _req: ChatRequest,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> Result<
+                std::pin::Pin<
+                    Box<dyn futures::Stream<Item = Result<ChatEvent, LlmError>> + Send>,
+                >,
+                LlmError,
+            > {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(LlmError::InvalidRequest {
+                        message: "invalid_request_error: invalid params, 400 (2013)".into(),
+                    })
+                } else {
+                    let events = vec![
+                        Ok(ChatEvent::MessageStart {
+                            id: "resp-2".into(),
+                            model: "m1".into(),
+                        }),
+                        Ok(ChatEvent::ContentDelta("recovered".into())),
+                        Ok(ChatEvent::MessageStop),
+                    ];
+                    Ok(Box::pin(futures::stream::iter(events)))
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ctx = NodeContext::for_test("/tmp", "stub/m1");
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        ctx.event_tx = event_tx;
+        ctx.m4 = Some(crate::config::default_m4_deps("test"));
+        ctx.registry.register_pool(
+            "stub",
+            CredentialPool {
+                entries: vec![PoolEntry {
+                    client: Arc::new(OverflowThenOkClient {
+                        calls: Arc::clone(&calls),
+                    }),
+                    label: "primary".into(),
+                    weight: 1,
+                }],
+            },
+        );
+
+        let mut msgs = vec![ChatMessage::User(UserContent {
+            blocks: vec![ContentBlock::text("分析以下大量工具输出")],
+        })];
+        // 构造超过 MINIMAX_2013_OVERFLOW_MIN_TOKENS(64k) 的可压缩历史，触发强制压缩。
+        let huge = "x".repeat(40_000);
+        for i in 0..10 {
+            let call_id = format!("c-{i}");
+            msgs.push(ChatMessage::Assistant(AssistantContent {
+                text: None,
+                tool_calls: vec![ToolCallRequest {
+                    id: call_id.clone(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": format!("f{i}.txt") }),
+                }],
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: None,
+            }));
+            msgs.push(ChatMessage::Tool(ToolResult {
+                call_id,
+                content: vec![ContentBlock::text(huge.clone())],
+                is_error: false,
+            }));
+        }
+        ctx.messages = msgs;
+        let mut state = AgentState::default();
+
+        let next = model_call(&mut state, &ctx).await;
+        assert!(next.is_some(), "紧急压缩重试后应正常继续图流程: {:?}", state.deferred_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "应在 2013 强制压缩后重试恰好一次");
+        assert!(state.compact_triggered, "必须标记已触发压缩");
+        assert!(state.deferred_error.is_none());
+
+        let mut saw_compacted = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if matches!(ev.msg, EventMsg::ContextCompacted(_)) {
+                saw_compacted = true;
+            }
+        }
+        assert!(saw_compacted, "必须发射 ContextCompacted 事件");
     }
 
     struct DummyClient;

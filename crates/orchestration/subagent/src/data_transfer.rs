@@ -176,6 +176,7 @@ mod tests {
                 elapsed_ms: 0,
                 child_id: None,
                 args: None,
+                tool_name: None,
             }),
         )
     }

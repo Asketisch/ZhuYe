@@ -10,9 +10,11 @@
 //! - [`cooldown`]：credential 的冷却状态与指数退避。
 //! - [`spend`]：USD 预算账本与成本归因（F44 / F55）。
 //! - [`exhaustion`]：额度/余额耗尽错误分类（v1.12 智能切换的判定底座）。
+//! - [`context_overflow`]：上下文窗口超限错误分类（含高水位 MiniMax `2013` 兜底）。
 
 pub mod accounts;
 pub mod circuit_breaker;
+pub mod context_overflow;
 pub mod cooldown;
 pub mod credential;
 pub mod exhaustion;

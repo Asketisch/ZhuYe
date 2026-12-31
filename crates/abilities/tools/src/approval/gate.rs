@@ -1303,7 +1303,7 @@ impl ApprovalGate {
             return Err(match abort {
                 SendEventAbort::Cancelled | SendEventAbort::Interrupted => ToolError::Cancelled,
                 SendEventAbort::TimedOut => ToolError::Execution(format!(
-                    "ask_user_question: timed out after {}s waiting for response",
+                    "ask_user_question: timed out after {}s waiting for response (no answer received and no side effects occurred; proceed with a sensible default or ask the user again if confirmation is required)",
                     self.question_timeout_secs
                 )),
                 SendEventAbort::Closed => {
@@ -1328,7 +1328,7 @@ impl ApprovalGate {
             // v1.x 修复:绝对死线 —— 与发送阶段共享同一截止时间。
             _sleep = sleep_until_opt(deadline) => (
                 Err(ToolError::Execution(format!(
-                    "ask_user_question: timed out after {}s waiting for response",
+                    "ask_user_question: timed out after {}s waiting for response (no answer received and no side effects occurred; proceed with a sensible default or ask the user again if confirmation is required)",
                     self.question_timeout_secs
                 ))),
                 InteractionOutcome::Expired,
