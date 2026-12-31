@@ -43,7 +43,13 @@
 - `src/cache_warming.rs` 为零 I/O 纯决策函数：`evaluate` 按期望收益判定，`effective_ttl_secs` / `refresh_delay_secs` 给刷新节奏（阈值 $0.05、空闲延续概率 0.15、窗口 60/30 分钟）；全零 `CacheObservation` 直接 skip（`no_cache_hits`）。调度器在 `core`（`CacheWarmingScheduler`）。
 - `ModelClient::warming_replayable` 默认 `true`；Anthropic 对显式 thinking（`Enabled{budget_tokens}`）覆写为 `false`（1-token 重放会被拒绝）；新增有 `max_tokens` 约束字段的 provider 须同步覆写。
 
-### 6. Google(Gemini) 线格式的三个非显然差异
+### 6. SSE 首部 BOM 必须先剥离（eventsource-stream 上游缺陷）
+
+- `src/providers/mod.rs` 的 `strip_sse_bom` 在字节层剥离首部 UTF-8 BOM（兼容 BOM 跨 chunk 边界拆分），OpenAI / Responses / Google / Anthropic 四个 provider 的 `stream_sse` 统一经它再喂 `EventStream`。
+- 原因：eventsource-stream 0.2.3 在首块以 U+FEFF 开头时用 `&string[1..]` 切在 3 字节字符内部直接 panic（RUSTSEC-2026-0733，上游尚无修复版本）。BOM 剥离须留在本 crate 内，直到上游发布修复版本后再连同豁免一起移除。
+- 包装流以 `Pin<Box<_>>` 持内层流：`EventStream` 要求底层流 `Unpin`，用 `async_stream` 生成的流不满足该约束。
+
+### 7. Google(Gemini) 线格式的三个非显然差异
 
 `src/providers/google.rs`：
 - `functionResponse` 按**工具名**而非 `call_id` 配对（线缆无 call_id，`From<ChatRequest>` 扫描前序 `tool_calls` 映射；流侧合成 `call_<序号>` 永不上 wire）。
@@ -60,7 +66,7 @@
 | `src/capabilities.rs` / `src/model_catalog.rs` / `src/models_dev.rs` | 能力标志与 `ProviderKind`、`ModelInfo`、models.dev 跨厂商目录与磁盘缓存 |
 | `src/output_budget.rs` / `src/reasoning_effort.rs` | 自适应输出预算与思考强度阶梯钳制（静态表 → models.dev） |
 | `src/registry.rs` / `src/policy.rs` / `src/routing.rs` | 多凭据池注册表、角色 → slot 路由策略、动态选模 |
-| `src/providers/` | 各 provider 实现（含 `cursor`/`cursor_pb`/`cursor_wire` Connect+Protobuf）与 `quota` helper；OpenAI/Responses 透传 `refusal` 为错误并清洗 `json_schema.name`，Google 保留原始 schema 约束，Anthropic 按 object 根避重名注入工具、隔离并行工具分片与散文、thinking 无调用方工具时改用 `auto` + 提醒，`ModelClient::complete()` 回传 `truncated` / `stop_reason` |
+| `src/providers/` | 各 provider 实现（含 `cursor`/`cursor_pb`/`cursor_wire` Connect+Protobuf）与 `quota` helper；`strip_sse_bom` 统一剥离 SSE 首部 BOM 后再喂 `EventStream`；OpenAI/Responses 透传 `refusal` 为错误并清洗 `json_schema.name`，Google 保留原始 schema 约束，Anthropic 按 object 根避重名注入工具、隔离并行工具分片与散文、thinking 无调用方工具时改用 `auto` + 提醒，`ModelClient::complete()` 回传 `truncated` / `stop_reason` |
 | `src/billing/` / `src/smart_switch.rs` | 计费六模块（`accounts`/`quota`/`spend`/`cooldown`/`circuit_breaker`/`credential`/`exhaustion`）与智能切换本体 |
 
 - **模型元数据级联**：`provider 清单 live > 用户 override > 本 crate 静态表 > models.dev 目录`（`models_dev.rs` 只填 `None` 空缺）；目录取内嵌快照（`assets/api.json.gz`）与磁盘缓存（`$ZHUYE_HOME/cache/models-dev.json`）较新者，启动不联网。

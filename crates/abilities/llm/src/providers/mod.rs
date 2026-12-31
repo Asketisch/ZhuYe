@@ -14,7 +14,11 @@ pub mod quota;
 pub mod quota_wallet;
 pub mod responses;
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+use futures::Stream;
 
 use crate::error::LlmError;
 use crate::request::ChatRequest;
@@ -200,6 +204,116 @@ pub use self::quota_wallet::{
 };
 pub use self::responses::{OpenAIResponsesClient, OpenAIResponsesConfig};
 
+/// UTF-8 BOM 的字节前缀。
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// 字节块包装：常规块零拷贝透传，只有首部判定区使用自有缓冲。
+pub(crate) enum BomChunk<B> {
+    Raw(B),
+    Owned(Vec<u8>),
+}
+
+impl<B: AsRef<[u8]>> AsRef<[u8]> for BomChunk<B> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            BomChunk::Raw(raw) => raw.as_ref(),
+            BomChunk::Owned(buf) => buf.as_slice(),
+        }
+    }
+}
+
+/// 剥离字节流首部 UTF-8 BOM 的流包装。
+///
+/// eventsource-stream 0.2.3 在首个 chunk 以 U+FEFF 开头时用 `&string[1..]`
+/// 切在 3 字节字符内部触发 panic（RUSTSEC-2026-0733，上游尚无修复版本）。
+/// 这里在字节层面剥离 BOM，兼容 BOM 跨多个 chunk 边界拆分的情况；非 BOM 数据
+/// 原样透传，首部不足 3 字节且流已结束时按原样放行。
+///
+/// 内层流以 `Pin<Box<_>>` 持有，保证本类型恒为 `Unpin`（eventsource-stream
+/// 的 `EventStream` 要求底层流可 `Unpin`）。
+pub(crate) struct BomStripStream<S> {
+    inner: Pin<Box<S>>,
+    /// 尚未判定是否为 BOM 的首部字节。
+    head: Vec<u8>,
+    /// 判定完成后仍需回放的首部剩余字节。
+    leftover: Option<Vec<u8>>,
+    /// 是否已完成首部判定。
+    decided: bool,
+    /// 内层流是否已结束。
+    eof: bool,
+}
+
+impl<S, B, E> Stream for BomStripStream<S>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    type Item = Result<BomChunk<B>, E>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if this.decided {
+                if let Some(rest) = this.leftover.take() {
+                    if !rest.is_empty() {
+                        return Poll::Ready(Some(Ok(BomChunk::Owned(rest))));
+                    }
+                }
+                if this.eof {
+                    return Poll::Ready(None);
+                }
+            }
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(err))) => {
+                    this.decided = true;
+                    this.eof = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if this.decided {
+                        return Poll::Ready(Some(Ok(BomChunk::Raw(chunk))));
+                    }
+                    this.head.extend_from_slice(chunk.as_ref());
+                    if this.head.len() < UTF8_BOM.len() {
+                        // 首部不足 3 字节：继续等下一块再判定。
+                        continue;
+                    }
+                    let mut rest = std::mem::take(&mut this.head);
+                    if rest.starts_with(&UTF8_BOM) {
+                        rest.drain(..UTF8_BOM.len());
+                    }
+                    this.decided = true;
+                    this.leftover = Some(rest);
+                }
+                Poll::Ready(None) => {
+                    this.eof = true;
+                    this.decided = true;
+                    // 流在判定前结束：首部字节按原样放行（BOM 前缀残片不被吞掉）。
+                    if !this.head.is_empty() {
+                        this.leftover = Some(std::mem::take(&mut this.head));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 构造剥离首部 UTF-8 BOM 的字节流包装。
+pub(crate) fn strip_sse_bom<S, B, E>(stream: S) -> BomStripStream<S>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    BomStripStream {
+        inner: Box::pin(stream),
+        head: Vec::new(),
+        leftover: None,
+        decided: false,
+        eof: false,
+    }
+}
+
 #[cfg(test)]
 mod shared_tests {
     use super::*;
@@ -218,5 +332,53 @@ mod shared_tests {
         h.insert(RETRY_AFTER, HeaderValue::from_str(&future).unwrap());
         let ms = parse_retry_after_ms(&h).unwrap();
         assert!((2500..=6000).contains(&ms), "unexpected delta ms: {ms}");
+    }
+
+    #[tokio::test]
+    async fn strip_sse_bom_removes_bom_before_event_stream() {
+        use eventsource_stream::EventStream;
+        use futures::StreamExt;
+
+        // BOM 跨 chunk 边界拆开，随后跟一条完整 SSE 事件。
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+            Ok(vec![0xEF]),
+            Ok(vec![0xBB, 0xBF]),
+            Ok(b"data: ok\n\n".to_vec()),
+        ];
+        let sse = EventStream::new(strip_sse_bom(futures::stream::iter(chunks)));
+        let events: Vec<_> = sse
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|item| item.expect("首部 BOM 不应导致解析 panic/错误"))
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok");
+    }
+
+    #[tokio::test]
+    async fn strip_sse_bom_keeps_regular_stream_and_partial_bom_at_eof() {
+        use futures::StreamExt;
+
+        async fn collect_bytes(chunks: Vec<Result<Vec<u8>, std::io::Error>>) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut stream = strip_sse_bom(futures::stream::iter(chunks));
+            while let Some(item) = stream.next().await {
+                let chunk = item.expect("字节流不应出错");
+                out.extend_from_slice(chunk.as_ref());
+            }
+            out
+        }
+
+        let regular = collect_bytes(vec![
+            Ok(b"data: hello\n\n".to_vec()),
+            Ok(b"data: world\n\n".to_vec()),
+        ])
+        .await;
+        assert_eq!(regular, b"data: hello\n\ndata: world\n\n");
+
+        // 流在 BOM 前缀中途结束：尾巴原样吐出，不能被静默吞掉。
+        let partial = collect_bytes(vec![Ok(vec![0xEF, 0xBB])]).await;
+        assert_eq!(partial, vec![0xEF, 0xBB]);
     }
 }

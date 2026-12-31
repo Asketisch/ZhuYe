@@ -372,7 +372,7 @@ fn stream_sse(
     response: Response,
     cancel: CancellationToken,
 ) -> impl Stream<Item = Result<ChatEvent, LlmError>> + Send {
-    let byte_stream = response.bytes_stream();
+    let byte_stream = super::strip_sse_bom(response.bytes_stream());
     let mut sse = EventStream::new(byte_stream).peekable();
     let mut tools = StreamingTools::default();
     let mut saw_stop = false;
