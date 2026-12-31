@@ -29,10 +29,10 @@ def test_G1_plan与goal正交(met, sandbox, serve_session, mock_script) -> None:
     脚本里以一行占位文本对应。
 
     直连 goal mode 在 unmet 后由引擎自动续跑(c5615f8):续作文本以
-    <system-reminder>[goal continuation] 包裹注入续跑回合。用户 probe 与
-    自动续跑存在竞速(probe 先到会取消 pending wake、由 steering 队列把
-    续作并入 probe 回合)—— 两种时序下续作都会出现在**全局事件流**的
-    某一回显里,故断言用全量事件流而非单条 submission 事件流。
+    <system-reminder>[goal continuation] 包裹注入续跑回合。先等到
+    goal-cont-* 回合收尾且 has_pending_continuation=false(目标已收敛),
+    再发 probe 消除用户输入与自动续跑的竞速;probe 回显的 messages 是
+    完整会话历史(含此前续跑消息),故只检查「查看」起本轮新增的消息。
     """
     artifact = "done.txt" if met else "other.txt"
     verdict = ('{"verdict":"met","evidence":["done.txt 已创建"]}' if met
@@ -46,6 +46,7 @@ def test_G1_plan与goal正交(met, sandbox, serve_session, mock_script) -> None:
                                    # 达成时无续跑,此行被 probe 回合消耗
                    say(unmet_verdict),  # 未达成时:续跑回合 1 校验器(仍 active → 再续跑)
                    write_file("done.txt", "产物"),  # 未达成时:续跑回合 2 真正补齐目标产物
+                   say("已补齐 done.txt"),  # 未达成时:续跑回合 2 模型最终回复
                    say(met_verdict),  # 未达成时:续跑回合 2 校验器:met 且命令过 → Complete
                    echo())         # probe 回合回显(续跑收敛后不再有续作注入)
     with serve_session(env=sandbox.mock_env(mock_script(steps))) as session:
@@ -57,21 +58,32 @@ def test_G1_plan与goal正交(met, sandbox, serve_session, mock_script) -> None:
         assert (sandbox.cwd / artifact).exists()
         if not met:
             # 直连 goal mode 在 unmet 后自动续跑(goal-cont-* submission)。先等
-            # 续跑收敛(目标补齐 → Complete)再发 probe,消除「用户输入抢先
-            # 取消挂起续跑」的竞速 —— 打断路径下续跑回合的回显会被吞掉。
+            # 续跑回合收尾且 has_pending_continuation=false(目标补齐 → 收敛)
+            # 再发 probe,避免用户输入与仍在排队的自动续跑竞速。
             wait_any(session, lambda ev: ev.get("id", "").startswith("goal-cont-")
-                     and ev["msg"]["type"] == "turn_complete", timeout=30)
+                     and ev["msg"]["type"] == "turn_complete"
+                     and not ev["msg"].get("has_pending_continuation", False),
+                     timeout=30)
         # 下一轮:goal 校验发生在回合结束,续作文本并入自动续跑回合 ——
         # 全局流里应恰好出现一次;probe(收敛后的普通回合)不再注入。
         probe = session.submit({"type": "user_input", "items": [{"type": "text", "text": "查看"}]})
         single_terminal(probe, "turn_complete")
         all_text = echo_text(session.all_events())
-        probe_text = echo_text(probe)
         if met:
             assert "[goal continuation]" not in all_text, all_text[:400]
         else:
-            assert "[goal continuation]" in all_text, all_text[:400]
-            assert "[goal continuation]" not in probe_text, probe_text[:400]
+            goal_text = echo_text([ev for ev in session.all_events()
+                                   if ev.get("id", "").startswith("goal-cont-")])
+            assert "[goal continuation]" in goal_text, goal_text[:400]
+            # probe 回显的 messages 是整个会话历史(包含此前续跑注入),只检查
+            # 「查看」起本轮新增的消息,确认 probe 回合自身未再注入续作。
+            messages = echo_json(probe).get("messages", [])
+            probe_idx = next((i for i, msg in enumerate(messages)
+                              if msg.get("role") == "user" and "查看" in msg.get("text", "")),
+                             None)
+            assert probe_idx is not None, [m.get("text", "")[:80] for m in messages[-4:]]
+            assert all("[goal continuation]" not in msg.get("text", "")
+                       for msg in messages[probe_idx:]), messages[probe_idx:]
             assert (sandbox.cwd / "done.txt").exists()
 
 

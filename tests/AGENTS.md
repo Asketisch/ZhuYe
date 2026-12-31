@@ -39,7 +39,7 @@
 
 - **反馈先 steer 后 revise**：`PlanApprovalChoice::Revise` 不带文本，修改意见走 `Op::Steer` 于随后 `pre_loop` 收割；plan 事件经 turn 与 session 双路送达，驱动器按 `(kind, plan_id)` 去重（计数用 timeline）；`plan_rejected` 可能晚于 `submission_closed`，用 `wait_any` 轮询全量事件。
 - **纯文本回复即收尾**（`latest_content` 每 turn 重置）；`--plan-mode` 启动补发初始模式通告（`auto→plan`）；`PermissionMode::Prompt` 只读拒绝需 `ZHUYE_APPROVALS=1`。
-- **goal 与 resume**：goal 校验器每轮结束消耗一次模型调用（解析见 `crates/orchestration/goal/src/verifier.rs` `parse_verdict`），脚本需留占位行；`resume` 各进程从头独立消耗脚本，强杀前等目标记录落盘。
+- **goal 与 resume**：goal 校验器每轮结束消耗一次模型调用（解析见 `crates/orchestration/goal/src/verifier.rs` `parse_verdict`），脚本需留占位行；自动续跑回合（`goal-cont-*`）的**首轮** `turn_complete` 带 `has_pending_continuation=true`，只等它会与续跑竞速，须等 `has_pending_continuation=false` 的续跑回合收尾（目标收敛）后再发下一条用户输入；续作文本以 `<system-reminder>[goal continuation]` 注入并留在会话历史里，断言「未再注入」只查本轮新增消息，不查整段历史回显；`resume` 各进程从头独立消耗脚本，强杀前等目标记录落盘。
 
 ### 入口子命令（`./tests/run_all.sh` 共 9 项）
 

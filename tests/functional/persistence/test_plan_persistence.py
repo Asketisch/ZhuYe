@@ -57,8 +57,9 @@ def test_F1_plan记录跨周期落盘(sandbox, serve_session, mock_script) -> No
     assert [r["plan_id"] for r in ready_recs] == pids, (ready_recs, pids)
     assert all(r.get("at") and r.get("markdown") for r in ready_recs), ready_recs
     assert len(reject_recs) == 1 and reject_recs[0]["plan_id"] == pids[2], reject_recs
-    # 快照与记录一一对应(只增不删)。
-    plan_dir = sandbox.cwd / ".zhuye" / "plan"
+    # 快照与记录一一对应(只增不删);快照按会话隔离落盘到 sessions/<session_id>/。
+    tid = rollout_thread_id(sandbox.home)
+    plan_dir = sandbox.cwd / ".zhuye" / "plan" / "sessions" / tid
     for pid in pids:
         assert (plan_dir / f"{pid}.md").exists(), sorted(p.name for p in plan_dir.glob("*.md"))
     # 记录时间戳单调(按 at 排序后 plan_id 顺序不变)。
@@ -85,12 +86,14 @@ def test_F2_多次打回的快照累积与内容一致(sandbox, serve_session, m
                 seen.setdefault(m["plan_id"], m)
         ready_msgs = list(seen.values())
         assert len(ready_msgs) == 3, msg_types(events)
-    plan_dir = sandbox.cwd / ".zhuye" / "plan"
-    snapshots = {p.stem: p.read_text() for p in plan_dir.glob("*.md") if p.stem != "draft"}
+    plan_root = sandbox.cwd / ".zhuye" / "plan"
+    tid = rollout_thread_id(sandbox.home)
+    snapshot_dir = plan_root / "sessions" / tid
+    snapshots = {p.stem: p.read_text() for p in snapshot_dir.glob("*.md")}
     assert set(snapshots) == {m['plan_id'] for m in ready_msgs}, snapshots
     for msg in ready_msgs:
         assert snapshots[msg["plan_id"]] == msg["markdown"], msg
-    assert (plan_dir / "draft.md").read_text() == "# plan f2 v3"
+    assert (plan_root / "draft.md").read_text() == "# plan f2 v3"
 
 
 def test_F3_执行完成后跨进程resume继续周期(sandbox, serve_session, mock_script) -> None:

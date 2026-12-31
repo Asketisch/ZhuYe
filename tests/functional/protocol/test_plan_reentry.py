@@ -12,7 +12,7 @@ import json
 from datetime import datetime
 from typing import Any
 
-from wire import first_event, msg_types, rollout_records
+from wire import first_event, msg_types, rollout_records, rollout_thread_id
 
 from plan_harness import (APPROVE, REVISE, drive_plan_turn, echo, echo_json,
                           enter_plan, exit_plan, mode_changes, plan_write, say,
@@ -174,8 +174,9 @@ def test_B6_周期间rewind_对话回退_模式与快照不动(sandbox, serve_se
         second, timeline2 = drive_plan_turn(session, [{"type": "text", "text": "周期二"}], APPROVE)
         single_terminal(second, "turn_complete")
         assert timeline2.of("plan_ready") and timeline2.of("plan_ready")[0] != pid1
-        # 快照只增不删:两份 plan_id 快照都在盘上,内容与 plan_ready 一致。
-        plan_dir = sandbox.cwd / ".zhuye" / "plan"
+        # 快照只增不删:两份 plan_id 快照都在会话隔离目录,内容与 plan_ready 一致。
+        tid = rollout_thread_id(sandbox.home)
+        plan_dir = sandbox.cwd / ".zhuye" / "plan" / "sessions" / tid
         assert (plan_dir / f"{pid1}.md").exists(), sorted(p.name for p in plan_dir.glob("*.md"))
         pid2 = timeline2.of("plan_ready")[0]
         assert (plan_dir / f"{pid2}.md").read_text().startswith("# plan v2")
