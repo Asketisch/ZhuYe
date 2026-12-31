@@ -483,7 +483,8 @@ pub fn map_event(event: &Event) -> Option<ActivityEvent> {
                 Some(name) => format!("{verb}: {name} ({}ms)", e.elapsed_ms),
                 None => verb.to_string(),
             };
-            let mut ev = ActivityEvent::new(ActivityKind::ToolCallEnd, Actor::system(), summary, level);
+            let mut ev =
+                ActivityEvent::new(ActivityKind::ToolCallEnd, Actor::system(), summary, level);
             ev.call_id = Some(e.call_id.clone());
             ev.tool_name = tool_name.map(str::to_string);
             return Some(ev);

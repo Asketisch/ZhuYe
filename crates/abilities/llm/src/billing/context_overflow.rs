@@ -64,8 +64,7 @@ pub fn is_context_overflow_error(message: &str) -> bool {
     if message.trim().is_empty() {
         return false;
     }
-    if classify_exhaustion(400, message).is_some()
-        || is_response_format_unsupported_error(message)
+    if classify_exhaustion(400, message).is_some() || is_response_format_unsupported_error(message)
     {
         return false;
     }
@@ -83,8 +82,7 @@ pub fn is_context_overflow_or_likely_2013(message: &str, estimated_input_tokens:
     if estimated_input_tokens < MINIMAX_2013_OVERFLOW_MIN_TOKENS {
         return false;
     }
-    if classify_exhaustion(400, message).is_some()
-        || is_response_format_unsupported_error(message)
+    if classify_exhaustion(400, message).is_some() || is_response_format_unsupported_error(message)
     {
         return false;
     }

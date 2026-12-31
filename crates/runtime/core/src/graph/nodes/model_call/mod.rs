@@ -2046,8 +2046,12 @@ where
             .is_none_or(|c| c.capabilities().json_mode),
         false,
     );
-    apply_outbound_traffic_transforms(ctx, spec, request)
-        .map_err(|err| format!("重建请求后被出站安全变换拦截（{}）：{}", err.code, err.message))?;
+    apply_outbound_traffic_transforms(ctx, spec, request).map_err(|err| {
+        format!(
+            "重建请求后被出站安全变换拦截（{}）：{}",
+            err.code, err.message
+        )
+    })?;
     if let Some(caps) = ctx.registry.peek_client(spec).map(|c| c.capabilities())
         && caps.prompt_caching
     {
@@ -3333,8 +3337,8 @@ mod tests {
     async fn context_overflow_2013_compacts_and_retries() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use zhuye_llm::{
-            AssistantContent, ChatEvent, ContentBlock, CredentialPool, PoolEntry,
-            ToolCallRequest, ToolResult, UserContent,
+            AssistantContent, ChatEvent, ContentBlock, CredentialPool, PoolEntry, ToolCallRequest,
+            ToolResult, UserContent,
         };
 
         struct OverflowThenOkClient {
@@ -3353,9 +3357,7 @@ mod tests {
                 _req: ChatRequest,
                 _cancel: tokio_util::sync::CancellationToken,
             ) -> Result<
-                std::pin::Pin<
-                    Box<dyn futures::Stream<Item = Result<ChatEvent, LlmError>> + Send>,
-                >,
+                std::pin::Pin<Box<dyn futures::Stream<Item = Result<ChatEvent, LlmError>> + Send>>,
                 LlmError,
             > {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -3423,8 +3425,16 @@ mod tests {
         let mut state = AgentState::default();
 
         let next = model_call(&mut state, &ctx).await;
-        assert!(next.is_some(), "紧急压缩重试后应正常继续图流程: {:?}", state.deferred_error);
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "应在 2013 强制压缩后重试恰好一次");
+        assert!(
+            next.is_some(),
+            "紧急压缩重试后应正常继续图流程: {:?}",
+            state.deferred_error
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "应在 2013 强制压缩后重试恰好一次"
+        );
         assert!(state.compact_triggered, "必须标记已触发压缩");
         assert!(state.deferred_error.is_none());
 

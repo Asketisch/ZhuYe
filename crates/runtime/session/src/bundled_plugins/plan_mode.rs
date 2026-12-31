@@ -522,9 +522,7 @@ impl PlanPluginRuntimeState {
         }
         let count = drained.len();
         drop(drained);
-        if !resolved_entries.is_empty()
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
+        if !resolved_entries.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
             let host = self.host.clone();
             let sub_id = sub_id.to_string();
             tokio::spawn(async move {
@@ -560,7 +558,10 @@ impl PlanPluginRuntimeState {
                 }
             });
         }
-        tracing::info!(expired_questions = count, "plan exit cancelled stale ask_user_question waiters");
+        tracing::info!(
+            expired_questions = count,
+            "plan exit cancelled stale ask_user_question waiters"
+        );
         count
     }
 
@@ -1101,7 +1102,9 @@ async fn dispatch_plan_execution_turn(
         let sub = Submission {
             id: format!("plan-exec-{plan_id}"),
             op: Op::UserInput {
-                items: vec![UserInputItem::Text { text: prompt.clone() }],
+                items: vec![UserInputItem::Text {
+                    text: prompt.clone(),
+                }],
                 thread_settings: ThreadSettingsOverrides::default(),
             },
             trace: None,
@@ -1237,8 +1240,10 @@ impl PostToolSettlement for PlanToolSettlement {
                         } else if let Some(draft) = self.state.read_last_draft() {
                             draft
                         } else if let Some(host) = self.state.host.as_ref()
-                            && let Some(md) =
-                                read_latest_plan_file_in(&session_plan_dir(&workspace, host.session_id()))
+                            && let Some(md) = read_latest_plan_file_in(&session_plan_dir(
+                                &workspace,
+                                host.session_id(),
+                            ))
                         {
                             md
                         } else {
@@ -1451,7 +1456,9 @@ impl PluginOpHandler for PlanOpHandler {
                         }
                         if !resolved {
                             let reason = if self.state.gate.is_resolved(plan_id) {
-                                format!("该计划审批已结算或已取消（plan_id={plan_id}），请勿重复提交")
+                                format!(
+                                    "该计划审批已结算或已取消（plan_id={plan_id}），请勿重复提交"
+                                )
                             } else {
                                 format!(
                                     "计划审批回执未命中任何活动 waiter 或持久化挂起记录（plan_id={plan_id}），可能已过期或会话未持久化"
@@ -2063,7 +2070,10 @@ mod tests {
         let other_dir = session_plan_dir(ws, s2);
         std::fs::create_dir_all(&other_dir).unwrap();
         std::fs::write(other_dir.join("other.md"), "# other").unwrap();
-        assert_eq!(read_legacy_root_plan_file_if_uncontested(ws, Some(s1)), None);
+        assert_eq!(
+            read_legacy_root_plan_file_if_uncontested(ws, Some(s1)),
+            None
+        );
         assert_eq!(
             read_latest_plan_file_in(&session_plan_dir(ws, s2)).as_deref(),
             Some("# other")
